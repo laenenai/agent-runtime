@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -48,6 +49,10 @@ func (f *fakeSender) Call(_ context.Context, service, key, handler string, in, o
 	f.last.err = f.err
 	if f.err != nil {
 		return f.err
+	}
+	if out == nil {
+		// CancelRun's handler has no response body.
+		return nil
 	}
 	sendOut, ok := out.(*agent.SendOutput)
 	if !ok {
@@ -186,6 +191,16 @@ func TestAuthAndValidation(t *testing.T) {
 			want: connect.CodeInvalidArgument,
 		},
 		{
+			name: "cancel an invalid run id",
+			run: func() error {
+				_, err := dev.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+					RunId: "a.b",
+				}), "t1"))
+				return err
+			},
+			want: connect.CodeInvalidArgument,
+		},
+		{
 			name: "invalid tenant",
 			run: func() error {
 				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
@@ -251,6 +266,134 @@ func TestRunInProgress(t *testing.T) {
 	}
 }
 
+// TestSendMessageRejectsUnknownModel proves the gateway refuses a model that is
+// not on the allowlist before a run is started, and that its message lists the
+// models the caller may use.
+func TestSendMessageRejectsUnknownModel(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{
+		DevAuth:      true,
+		Models:       []string{"test-model", "glm"},
+		DefaultModel: "test-model",
+	}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := c.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+		SessionId: "s1",
+		Message:   "hi",
+		Model:     "not-a-model",
+	}), "t1"))
+	if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument (err: %v)", got, err)
+	}
+	for _, want := range []string{"test-model", "glm"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not list the allowed model %q", err, want)
+		}
+	}
+	if got := fs.snapshot(); got.service != "" {
+		t.Errorf("Session was called for a refused model: %s/%s/%s", got.service, got.key, got.handler)
+	}
+}
+
+func TestListModels(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{
+		DevAuth:      true,
+		Models:       []string{"test-model", "glm"},
+		DefaultModel: "test-model",
+	}, js, &fakeSender{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := c.sessions.ListModels(ctx, withDev(connect.NewRequest(&v1.ListModelsRequest{}), "t1"))
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if got, want := res.Msg.GetModels(), []string{"test-model", "glm"}; !slices.Equal(got, want) {
+		t.Errorf("models = %v, want %v", got, want)
+	}
+	if res.Msg.GetDefaultModel() != "test-model" {
+		t.Errorf("default model = %q, want %q", res.Msg.GetDefaultModel(), "test-model")
+	}
+}
+
+// TestCancelRunCallsWorkflow proves a run in the caller's tenant is cancelled
+// through the workflow's Cancel handler.
+func TestCancelRunCallsWorkflow(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if _, err := c.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+		RunId: "r1",
+	}), "t1")); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	got := fs.snapshot()
+	if got.service != "Run" || got.key != "r1" || got.handler != "Cancel" {
+		t.Errorf("call = %s/%s/%s, want Run/r1/Cancel", got.service, got.key, got.handler)
+	}
+}
+
+// TestCancelRunOtherTenantNotFound proves the owner check is the run's first
+// event: another tenant's CancelRun learns nothing and cancels nothing.
+func TestCancelRunOtherTenantNotFound(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := c.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+		RunId: "r1",
+	}), "t2"))
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
+	}
+	if got := fs.snapshot(); got.service != "" {
+		t.Errorf("CancelRun reached the workflow for another tenant: %s/%s/%s", got.service, got.key, got.handler)
+	}
+}
+
+// TestCancelRunUnknownRunNotFound proves a run with no events is refused
+// instead of being handed to the workflow as if it were the caller's.
+func TestCancelRunUnknownRunNotFound(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := c.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+		RunId: "r404",
+	}), "t1"))
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
+	}
+	if got := fs.snapshot(); got.service != "" {
+		t.Errorf("CancelRun reached the workflow for an unknown run: %s/%s/%s", got.service, got.key, got.handler)
+	}
+}
+
+// TestWatchRunReplayAndResume replays a run's events and resumes after a
+// sequence the client already has.
 func TestWatchRunReplayAndResume(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)

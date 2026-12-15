@@ -79,14 +79,22 @@ var claimTimeout = 2 * time.Minute
 // timeout; this is the outer bound.
 const execGrace = 30 * time.Second
 
+// CancelSignal is the value a run's Cancel hands to an in-flight command. Do
+// returns it as the command's error, which the run reads as "the user stopped
+// this", never as a sandbox fault.
+const CancelSignal = "cancelled"
+
 // Assignment is the session's view of where it runs. PendingAwakeable is the
 // awakeable the current Ensure or Do call is waiting on; the bridge checks a
 // result against it, so a stale or forged result cannot complete a command.
+// CancelAwakeable is the one a running command waits on for a cancellation, so
+// a Cancel reaches the command itself instead of queueing behind it.
 type Assignment struct {
 	Tenant           string `json:"tenant"`
 	NodeID           string `json:"node_id"`
 	Status           string `json:"status"`
 	PendingAwakeable string `json:"pending_awakeable"`
+	CancelAwakeable  string `json:"cancel_awakeable,omitempty"`
 }
 
 // EnsureRequest creates a session with an image and optional staged files.
@@ -178,6 +186,9 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 
 // Do runs one command and returns its result. The JobID comes from this
 // object's counter, so two calls can never share a node's idempotency key.
+// While a command is running it races the node's result, its own timeout and a
+// cancellation from the run, so a Cancel releases the object's lock instead of
+// waiting out a long exec.
 func (o *Object) Do(ctx restate.ObjectContext, cmd proto.Command) (proto.Result, error) {
 	sid := restate.Key(ctx)
 	if !natsx.ValidID(sid) {
@@ -199,8 +210,14 @@ func (o *Object) Do(ctx restate.ObjectContext, cmd proto.Command) (proto.Result,
 	cmd.SessionID = sid
 
 	aw := restate.Awakeable[proto.Result](ctx)
+	// The cancellation is a second awakeable rather than the same one: a
+	// rejected command would otherwise be indistinguishable from a result the
+	// bridge could not verify, and the run has to tell "the user stopped this"
+	// from "the sandbox broke".
+	cancelAw := restate.Awakeable[string](ctx)
 	cmd.AwakeableID = aw.Id()
 	a.PendingAwakeable = aw.Id()
+	a.CancelAwakeable = cancelAw.Id()
 	setAssignment(ctx, a)
 	defer o.clearPending(ctx)
 
@@ -210,11 +227,16 @@ func (o *Object) Do(ctx restate.ObjectContext, cmd proto.Command) (proto.Result,
 
 	timeout := execTimeout(cmd) + execGrace
 	after := restate.After(ctx, timeout)
-	first, terr := restate.WaitFirst(ctx, aw, after)
+	first, terr := restate.WaitFirst(ctx, aw, after, cancelAw)
 	if terr != nil {
 		return proto.Result{}, terr
 	}
-	if _, timedOut := first.(restate.AfterFuture); timedOut {
+	switch first.(type) {
+	case restate.AwakeableFuture[string]:
+		// The run cancelled this command. Its node job keeps running; the run
+		// destroys the sandbox next, which is what ends it.
+		return proto.Result{Error: CancelSignal}, nil
+	case restate.AfterFuture:
 		return proto.Result{Error: "sandbox timeout"}, nil
 	}
 	res, terr := aw.Result()
@@ -412,14 +434,16 @@ func (o *Object) publishCreate(ctx context.Context, create proto.CreateMsg) erro
 	return nil
 }
 
-// clearPending removes the awakeable a Do call waited on, so a later result
-// cannot be verified against a finished command.
+// clearPending removes the awakeables a Do call waited on, so a later result
+// cannot be verified against a finished command and a stale cancellation cannot
+// end the next one.
 func (o *Object) clearPending(ctx restate.ObjectContext) {
 	a, err := getAssignment(ctx)
 	if err != nil {
 		return
 	}
 	a.PendingAwakeable = ""
+	a.CancelAwakeable = ""
 	setAssignment(ctx, a)
 }
 

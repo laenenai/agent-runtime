@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -72,6 +74,66 @@ func TestRunWorkflowValidateConfig(t *testing.T) {
 	w.Model = ""
 	if err := w.validate("r1", validInput("r1")); err == nil {
 		t.Fatal("validate accepted an empty model")
+	}
+}
+
+// TestRunWorkflowValidateModel proves a run may only use a model on the
+// workflow's allowlist, and that an empty choice means the default.
+func TestRunWorkflowValidateModel(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		models []string
+		in     string
+		want   string
+	}{
+		{name: "default", models: []string{"m", "glm"}, want: ""},
+		{name: "allowlisted", models: []string{"m", "glm"}, in: "glm", want: ""},
+		{name: "unknown", models: []string{"m", "glm"}, in: "gpt-9", want: "model not allowed: gpt-9"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			w := validWorkflow()
+			w.Models = tt.models
+			in := validInput("r1")
+			in.Model = tt.in
+			err := w.validate("r1", in)
+			switch {
+			case tt.want == "" && err != nil:
+				t.Fatalf("validate error = %v, want nil", err)
+			case tt.want != "" && err == nil:
+				t.Fatalf("validate accepted model %q, want %q", tt.in, tt.want)
+			case tt.want != "" && !strings.Contains(err.Error(), tt.want):
+				t.Fatalf("validate error = %q, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestParseModels checks the environment allowlist: MODELS in order, MODEL as
+// the single-entry fallback, blanks and repeats dropped.
+func TestParseModels(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		models, mod string
+		want        []string
+	}{
+		{name: "models list", models: "test-model, glm", want: []string{"test-model", "glm"}},
+		{name: "model only", mod: "glm", want: []string{"glm"}},
+		{name: "models wins", models: "test-model,glm", mod: "other", want: []string{"test-model", "glm"}},
+		{name: "blanks and repeats", models: "a, ,a,b,", want: []string{"a", "b"}},
+		{name: "empty", want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := ParseModels(tt.models, tt.mod)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("ParseModels(%q, %q) = %v, want %v", tt.models, tt.mod, got, tt.want)
+			}
+		})
 	}
 }
 

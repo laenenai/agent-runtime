@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,9 @@ type fakeSessions struct {
 	tenant, user string
 	runID        string
 	err          error
+	models       []string
+	defaultModel string
+	listErr      error
 }
 
 func (f *fakeSessions) SendMessage(
@@ -49,6 +53,21 @@ func (f *fakeSessions) SendMessage(
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: runID}), nil
 }
 
+func (f *fakeSessions) ListModels(
+	_ context.Context,
+	_ *connect.Request[v1.ListModelsRequest],
+) (*connect.Response[v1.ListModelsResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return connect.NewResponse(&v1.ListModelsResponse{
+		Models:       f.models,
+		DefaultModel: f.defaultModel,
+	}), nil
+}
+
 func (f *fakeSessions) snapshot() (*v1.SendMessageRequest, string, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -57,9 +76,12 @@ func (f *fakeSessions) snapshot() (*v1.SendMessageRequest, string, string) {
 
 // fakeRuns streams a fixed event list. When cancel is set it cancels the
 // caller's context after the events, to behave like a viewer pressing Ctrl+C.
+// It records every CancelRun request.
 type fakeRuns struct {
-	events []*v1.RunEvent
-	cancel context.CancelFunc
+	mu       sync.Mutex
+	events   []*v1.RunEvent
+	cancel   context.CancelFunc
+	canceled []string
 }
 
 func (f *fakeRuns) WatchRun(
@@ -74,10 +96,31 @@ func (f *fakeRuns) WatchRun(
 	}
 	if f.cancel != nil {
 		f.cancel()
-		<-ctx.Done()
+		// The bound keeps a regression from hanging the test's server cleanup:
+		// a handler that never returns would block httptest's Close.
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
 		return ctx.Err()
 	}
 	return nil
+}
+
+func (f *fakeRuns) CancelRun(
+	_ context.Context,
+	req *connect.Request[v1.CancelRunRequest],
+) (*connect.Response[v1.CancelRunResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.canceled = append(f.canceled, req.Msg.GetRunId())
+	return connect.NewResponse(&v1.CancelRunResponse{}), nil
+}
+
+func (f *fakeRuns) cancelledRuns() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.canceled...)
 }
 
 // newClients mounts both fake services behind one httptest server.
@@ -271,6 +314,107 @@ func TestChatRejectsInvalidRunID(t *testing.T) {
 	}
 }
 
+// TestModelCommand lists the allowlist, marks the current model and sends the
+// chosen one with the following message. A name outside the list is refused
+// with the allowed names, and does not change the model in use.
+func TestModelCommand(t *testing.T) {
+	sessions := &fakeSessions{
+		models:       []string{"test-model", "glm"},
+		defaultModel: "test-model",
+	}
+	sc, rc := newClients(t, sessions, &fakeRuns{events: runEvents()})
+
+	var out strings.Builder
+	err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("/models\n/model not-a-model\n/model glm\nhi\n/quit\n"), &out, sc, rc)
+	if err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "* test-model") {
+		t.Errorf("output does not mark the default model:\n%s", text)
+	}
+	if !strings.Contains(text, "  glm") {
+		t.Errorf("output does not list glm:\n%s", text)
+	}
+	if !strings.Contains(text, `unknown model "not-a-model"`) {
+		t.Errorf("output does not refuse the unknown model:\n%s", text)
+	}
+	if !strings.Contains(text, "allowed: test-model, glm") {
+		t.Errorf("output does not list the allowed models:\n%s", text)
+	}
+
+	got, _, _ := sessions.snapshot()
+	if got == nil {
+		t.Fatal("SendMessage was not called")
+	}
+	if got.GetModel() != "glm" {
+		t.Errorf("requested model = %q, want %q", got.GetModel(), "glm")
+	}
+}
+
+// TestCancelCommandCallsCancelRun cancels the run whose watch ended without a
+// terminal event, which is the run /cancel is for.
+func TestCancelCommandCallsCancelRun(t *testing.T) {
+	sessions := &fakeSessions{}
+	runs := &fakeRuns{events: []*v1.RunEvent{
+		{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`},
+	}}
+	sc, rc := newClients(t, sessions, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\n/cancel\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+
+	if got, want := runs.cancelledRuns(), []string{"r1"}; !slices.Equal(got, want) {
+		t.Fatalf("CancelRun calls = %v, want %v", got, want)
+	}
+	if !strings.Contains(out.String(), "cancel requested for run r1") {
+		t.Errorf("output lacks the cancel acknowledgement:\n%s", out.String())
+	}
+}
+
+// TestChatInterruptOffersCancel proves Ctrl+C offers to cancel the running run
+// and that answering yes sends CancelRun for it.
+func TestChatInterruptOffersCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sessions := &fakeSessions{}
+	runs := &fakeRuns{
+		events: []*v1.RunEvent{{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`}},
+		cancel: cancel,
+	}
+	sc, rc := newClients(t, sessions, runs)
+
+	var out strings.Builder
+	done := make(chan error, 1)
+	go func() {
+		done <- chat.Run(ctx, testConfig("http://api.test"),
+			strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("chat.Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("chat.Run did not return after the run was interrupted")
+	}
+
+	if !strings.Contains(out.String(), "cancel the run? [y/N]") {
+		t.Errorf("output does not offer to cancel the run:\n%s", out.String())
+	}
+	if got, want := runs.cancelledRuns(), []string{"r1"}; !slices.Equal(got, want) {
+		t.Fatalf("CancelRun calls = %v, want %v", got, want)
+	}
+}
+
+// TestChatRejectsInvalidSessionID verifies the CLI validates a session before
+// building a request.
 func TestChatRejectsInvalidSessionID(t *testing.T) {
 	// Every ID the CLI sends reaches a Restate key, so it is validated here
 	// before the request is built.

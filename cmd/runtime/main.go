@@ -45,14 +45,14 @@ func run() error {
 
 	natsURL := envOr("NATS_URL", nats.DefaultURL)
 	listen := envOr("LISTEN", ":9080")
-	model := os.Getenv("MODEL")
+	models := agent.ParseModels(os.Getenv("MODELS"), os.Getenv("MODEL"))
 	image := envOr("SANDBOX_IMAGE", agent.DefaultSandboxImage)
 	litellmURL := os.Getenv("LITELLM_URL")
 	if litellmURL == "" {
 		return errors.New("runtime: LITELLM_URL is required")
 	}
-	if model == "" {
-		return errors.New("runtime: MODEL is required")
+	if len(models) == 0 {
+		return errors.New("runtime: MODELS (or MODEL) is required")
 	}
 
 	nc, err := nats.Connect(natsURL,
@@ -84,7 +84,8 @@ func run() error {
 	pub := events.NewPublisher(js)
 	workflow := &agent.RunWorkflow{
 		LLM:      llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
-		Model:    model,
+		Model:    models[0],
+		Models:   models,
 		Image:    image,
 		Registry: registry,
 		Skills:   catalog,
@@ -108,7 +109,7 @@ func run() error {
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
-	slog.Info("runtime: listening", "addr", listen, "model", model)
+	slog.Info("runtime: listening", "addr", listen, "model", models[0], "models", len(models))
 
 	select {
 	case err := <-errCh:

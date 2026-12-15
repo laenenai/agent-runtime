@@ -2,10 +2,13 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -212,6 +215,234 @@ func resultPayload(payloads []string, want string) string {
 	return ""
 }
 
+// recordingLiteLLM answers every completion with the text "ok" and records the
+// model each request named.
+func recordingLiteLLM(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var (
+		mu     sync.Mutex
+		models []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		models = append(models, body.Model)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w,
+			`{"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}`,
+			`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), models...)
+	}
+}
+
+// TestRunUsesRequestedModel proves the model named on the message is the one
+// sent to the gateway, not the workflow's default.
+func TestRunUsesRequestedModel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	llmSrv, requested := recordingLiteLLM(t)
+	nc, js := testenv.NATS(t)
+
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Models:   []string{"test-model", "glm"},
+		Image:    "base",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.SessionObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Session", "t1/s1", "Send",
+		agent.SendInput{Message: "hello", Model: "glm"}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+	got := requested()
+	if len(got) == 0 {
+		t.Fatal("the model gateway received no completion request")
+	}
+	if got[0] != "glm" {
+		t.Errorf("model = %q, want %q", got[0], "glm")
+	}
+}
+
+// sleepLiteLLM asks for one five-minute python exec, then answers every later
+// run with plain text.
+func sleepLiteLLM(t *testing.T) *httptest.Server {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if calls.Add(1) == 1 {
+			writeSSE(w,
+				`{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"python","arguments":"{\"code\":\"import time; time.sleep(300)\",\"timeout_sec\":600}"}}]}}]}`,
+				`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+			)
+			return
+		}
+		writeSSE(w,
+			`{"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}`,
+			`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestCancelDuringSandboxExec proves /cancel ends a run inside a five-minute
+// sandbox exec promptly, destroys the sandbox and releases the session.
+func TestCancelDuringSandboxExec(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate and the sandbox container")
+	}
+	vms := requireDockerSandbox(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	llmSrv := sleepLiteLLM(t)
+	nc, js := testenv.NATS(t)
+
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Models:   []string{"test-model"},
+		Image:    "base",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.SessionObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+	startDaemonWith(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1}, vms)
+	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Session", "t1/s1", "Send",
+		agent.SendInput{Message: "sleep"}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	removeSandboxAt(t, send.RunID)
+	waitSandboxExec(ctx, t, &ing, send.RunID)
+
+	start := time.Now()
+	if err := ing.Call(ctx, "Run", send.RunID, "Cancel", nil, nil); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+
+	wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+	defer wcancel()
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(wctx, t, &ing, send.RunID, &out); err == nil {
+		t.Fatal("WorkflowOutput succeeded, want the cancelled run to fail")
+	} else {
+		t.Logf("cancelled run ended with: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("run took %s to end after Cancel, want <= 10s", elapsed)
+	}
+
+	// The last event the viewer receives is RUN_ERROR saying the user did it,
+	// not that something broke. The interrupted exec is not reported as the
+	// tool's answer: no result event follows it.
+	evCh, err := events.Replay(ctx, js, send.RunID, 0)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var (
+		last events.Event
+		seen = map[events.Type]bool{}
+	)
+	for e := range evCh {
+		last = e
+		seen[e.Type] = true
+	}
+	if last.Type != events.RunError {
+		t.Fatalf("last event = %q, want %s", last.Type, events.RunError)
+	}
+	if want := `{"message":"cancelled by user"}`; string(last.Payload) != want {
+		t.Errorf("RUN_ERROR payload = %s, want %s", last.Payload, want)
+	}
+	if !seen[events.ToolCallStart] {
+		t.Errorf("events = %v, want the exec's TOOL_CALL_START", seen)
+	}
+	if seen[events.ToolCallResult] {
+		t.Errorf("events = %v, want no TOOL_CALL_RESULT for the interrupted exec", seen)
+	}
+
+	// The sandbox is gone, not merely abandoned.
+	waitSandboxGone(ctx, t, send.RunID)
+
+	// The session is released: the same conversation accepts a new message.
+	var second agent.SendOutput
+	if err := ing.Call(ctx, "Session", "t1/s1", "Send",
+		agent.SendInput{Message: "try again"}, &second); err != nil {
+		t.Fatalf("Send after a cancelled run: %v", err)
+	}
+	if second.RunID == "" || second.RunID == send.RunID {
+		t.Errorf("second run ID = %q, want a new run", second.RunID)
+	}
+}
+
+// waitSandboxExec waits until the session is active and a command is waiting on
+// its result, which is when the exec is running in the sandbox.
+func waitSandboxExec(ctx context.Context, t *testing.T, ing *restatex.Ingress, runID string) {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		var a session.Assignment
+		if err := ing.Call(ctx, "SandboxSession", runID, "GetAssignment", nil, &a); err == nil {
+			if a.Status == session.StatusActive && a.PendingAwakeable != "" {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for the sandbox exec: %v", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	t.Fatal("the sandbox exec did not start")
+}
+
 // TestRunEndsWhenModelKeepsFailing proves a model outage ends the run instead
 // of being retried forever: the retry budget turns into RUN_ERROR, and the
 // Session is unlocked so the user can try again.
@@ -337,7 +568,14 @@ func (i ingress) ResolveAwakeable(ctx context.Context, id string, payload any) e
 
 func startDaemon(ctx context.Context, t *testing.T, nc *nats.Conn, js jetstream.JetStream, cfg node.Config) {
 	t.Helper()
-	d := node.New(cfg, nc, js, node.NewLocalManager(t.TempDir()))
+	startDaemonWith(ctx, t, nc, js, cfg, node.NewLocalManager(t.TempDir()))
+}
+
+// startDaemonWith runs a sandbox node with the given backend and stops it at
+// the end of the test.
+func startDaemonWith(ctx context.Context, t *testing.T, nc *nats.Conn, js jetstream.JetStream, cfg node.Config, vms node.VMManager) {
+	t.Helper()
+	d := node.New(cfg, nc, js, vms)
 	dctx, dcancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- d.Run(dctx) }()
@@ -352,6 +590,68 @@ func startDaemon(ctx context.Context, t *testing.T, nc *nats.Conn, js jetstream.
 			t.Error("sandboxd did not stop")
 		}
 	})
+}
+
+// requireDockerSandbox returns the Docker backend, skipping when the Docker
+// daemon or the sandbox image is unavailable. It never uses a build tag.
+func requireDockerSandbox(t *testing.T) node.VMManager {
+	t.Helper()
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skipf("docker: docker CLI not found: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "docker", "info").CombinedOutput(); err != nil {
+		t.Skipf("docker: daemon unavailable: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.CommandContext(ctx, "docker", "image", "inspect", "agent-sandbox-base:dev").CombinedOutput(); err != nil {
+		t.Skipf("docker: image agent-sandbox-base:dev is missing (%v: %s); run mise run image-docker",
+			err, strings.TrimSpace(string(out)))
+	}
+	vms, err := node.NewDockerManager(node.DockerConfig{})
+	if err != nil {
+		t.Fatalf("NewDockerManager: %v", err)
+	}
+	return vms
+}
+
+// removeSandboxAt removes whatever the run leaves behind when the test fails
+// part-way, so a broken cancellation cannot leak a container or a volume.
+func removeSandboxAt(t *testing.T, runID string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// #nosec G204 -- runID came back from Send, which validates it with
+		// natsx.ValidID before a run can exist.
+		_ = exec.CommandContext(ctx, "docker", "rm", "-f", "agent-runtime-"+runID).Run()
+		// #nosec G204 -- see above.
+		_ = exec.CommandContext(ctx, "docker", "volume", "rm", "ws-"+runID).Run()
+	})
+}
+
+// waitSandboxGone waits until no container carries the run's session label.
+func waitSandboxGone(ctx context.Context, t *testing.T, runID string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		// #nosec G204 -- runID came back from Send, which validates it with
+		// natsx.ValidID before a run can exist.
+		out, err := exec.CommandContext(ctx, "docker", "ps", "-aq",
+			"--filter", "label=agent-runtime.session="+runID).Output()
+		if err != nil {
+			t.Fatalf("list containers: %v", err)
+		}
+		if strings.TrimSpace(string(out)) == "" {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for the sandbox container to be removed: %v", ctx.Err())
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	t.Errorf("a sandbox container for run %s is still running", runID)
 }
 
 func startBridge(ctx context.Context, t *testing.T, js jetstream.JetStream, nc *nats.Conn, ing bridge.Ingress, pub events.Publisher) {

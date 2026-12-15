@@ -28,9 +28,9 @@ ingress_url="http://127.0.0.1:${ingress_port}"
 litellm_url="${LITELLM_URL:-}"
 litellm_key="${LITELLM_API_KEY:-}"
 model="${MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}"
+config="${OPENCODE_CONFIG_FILE:-$HOME/.config/opencode/opencode.json}"
 
 if [[ -z $litellm_url ]]; then
-  config="${OPENCODE_CONFIG_FILE:-$HOME/.config/opencode/opencode.json}"
   if [[ -r $config ]]; then
     litellm_url="$(jq -r '.provider.litellm.options.baseURL // empty' "$config")"
     if [[ -z $litellm_key ]]; then
@@ -42,6 +42,19 @@ fi
 if [[ -z $litellm_url ]]; then
   echo "dev: no LiteLLM URL. Set LITELLM_URL and LITELLM_API_KEY, or point OPENCODE_CONFIG_FILE at an opencode config with .provider.litellm.options.baseURL." >&2
   exit 1
+fi
+
+# The runtime's allowlist is every model the litellm provider defines, with
+# MODEL first so the named model stays the default. Without a readable config
+# the allowlist is just MODEL, which keeps the single-model stack working.
+models_csv="$model"
+if [[ -r $config ]]; then
+  extra="$(jq -r --arg m "$model" \
+    '(.provider.litellm.models // {}) | keys[] | select(. != $m)' \
+    "$config" 2>/dev/null | paste -sd, -)"
+  if [[ -n $extra ]]; then
+    models_csv="$model,$extra"
+  fi
 fi
 
 # The key is now in `litellm_key`. Drop it from this shell's environment so
@@ -58,7 +71,7 @@ url_host="${litellm_url#*://}"
 url_host="${url_host%%/*}"
 # A URL may carry userinfo; it is a credential and never printed.
 url_host="${url_host##*@}"
-echo "llm:   ${url_host}  ·  model: ${model}"
+echo "llm:   ${url_host}  ·  model: ${model}  ·  allowlist: ${models_csv}"
 
 # --- children and cleanup --------------------------------------------------
 
@@ -193,6 +206,7 @@ echo "start: runtime, bridge, sandboxd, apigw"
     LITELLM_URL="$litellm_url" \
     LITELLM_API_KEY="$litellm_key" \
     MODEL="$model" \
+    MODELS="$models_csv" \
     SKILLS_DIR=skills/examples \
     LISTEN="$runtime_addr"
   exec build/bin/runtime
@@ -216,6 +230,7 @@ spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" --backe
   export DEV_AUTH=true \
     LISTEN="$apigw_addr" \
     RESTATE_INGRESS="$ingress_url" \
+    MODELS="$models_csv" \
     NATS_URL="$nats_url"
   exec build/bin/apigw
 ) >>"$logs/apigw.log" 2>&1 &

@@ -10,7 +10,10 @@
 // natsx.ValidID first, because both become Restate keys. Rendering is delegated
 // to render, so no event payload is printed through an error. A cancelled
 // context is a viewer leaving, not a failed run: the REPL prints that it stopped
-// watching and returns to the prompt, and the run continues on the server.
+// watching, offers to cancel the run, and returns to the prompt; the run
+// continues on the server. The model a user chooses with /model is checked
+// against the API's allowlist before it is sent, so a typo cannot start a run
+// that the gateway then refuses.
 package chat
 
 import (
@@ -23,7 +26,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect"
 
@@ -71,6 +76,16 @@ type repl struct {
 	runs     v1connect.RunServiceClient
 	pending  []attachment
 	bytes    int
+	// sc is the same scanner the loop reads commands from, so the Ctrl+C
+	// question and the next command cannot both claim a line.
+	sc *bufio.Scanner
+	// model is the choice for the following messages; empty means the API's
+	// default.
+	model string
+	// runID and runActive name the run whose watch ended without a terminal
+	// event, which is what /cancel can still stop.
+	runID     string
+	runActive bool
 }
 
 // Run is the chat REPL. It reads lines from in and writes the prompt, rendered
@@ -112,6 +127,7 @@ func Run(
 func (r *repl) loop(ctx context.Context, in io.Reader, out io.Writer) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	r.sc = sc
 	for {
 		writef(out, "%s", prompt)
 		if !sc.Scan() {
@@ -127,7 +143,7 @@ func (r *repl) loop(ctx context.Context, in io.Reader, out io.Writer) error {
 			continue
 		}
 		if strings.HasPrefix(line, "/") {
-			quit, err := r.command(line, out)
+			quit, err := r.command(ctx, line, out)
 			if err != nil {
 				return err
 			}
@@ -141,7 +157,7 @@ func (r *repl) loop(ctx context.Context, in io.Reader, out io.Writer) error {
 }
 
 // command handles one slash command. It reports whether the REPL should exit.
-func (r *repl) command(line string, out io.Writer) (bool, error) {
+func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, error) {
 	cmd, arg, _ := strings.Cut(line, " ")
 	arg = strings.TrimSpace(arg)
 	switch cmd {
@@ -167,6 +183,16 @@ func (r *repl) command(line string, out io.Writer) (bool, error) {
 		} else {
 			writef(out, "verbose off\n")
 		}
+	case "/models":
+		r.printModels(ctx, out)
+	case "/model":
+		if arg == "" {
+			writef(out, "usage: /model <name>\n")
+			break
+		}
+		r.setModel(ctx, arg, out)
+	case "/cancel":
+		r.cancelCurrent(ctx, out)
 	case "/attach":
 		if arg == "" {
 			writef(out, "usage: /attach <path>\n")
@@ -182,12 +208,99 @@ func (r *repl) command(line string, out io.Writer) (bool, error) {
 // help lists the commands.
 const help = `commands:
   /attach <path>  attach a local file to the next message
+  /model <name>   choose the model for the following messages
+  /models         list the allowed models
+  /cancel         cancel the run whose watch you stopped
   /new            start a new session
   /session        print the current session
   /verbose        show tool arguments and live sandbox output
   /help           this list
   /quit           leave
 `
+
+// printModels lists the allowlist and marks the model the next message uses.
+func (r *repl) printModels(ctx context.Context, out io.Writer) {
+	models, err := r.listModels(ctx)
+	if err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
+	current := r.model
+	if current == "" {
+		current = models.GetDefaultModel()
+	}
+	writef(out, "models (current: %s):\n", current)
+	if len(models.GetModels()) == 0 {
+		writef(out, "  (none configured)\n")
+		return
+	}
+	for _, m := range models.GetModels() {
+		mark := "  "
+		if m == current {
+			mark = "* "
+		}
+		writef(out, "%s%s\n", mark, m)
+	}
+}
+
+// setModel chooses the model for the following messages. The API's list is the
+// authority, so a name it does not know is refused here rather than by a failed
+// run.
+func (r *repl) setModel(ctx context.Context, name string, out io.Writer) {
+	models, err := r.listModels(ctx)
+	if err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
+	if !slices.Contains(models.GetModels(), name) {
+		allowed := "(none configured)"
+		if len(models.GetModels()) > 0 {
+			allowed = strings.Join(models.GetModels(), ", ")
+		}
+		writef(out, "  ✗ unknown model %q; allowed: %s\n", name, allowed)
+		return
+	}
+	r.model = name
+	writef(out, "model %s\n", name)
+}
+
+// listModels asks the API for the allowlist. It is detached from a cancelled
+// viewer context: the prompt still works after Ctrl+C.
+func (r *repl) listModels(ctx context.Context) (*v1.ListModelsResponse, error) {
+	req := connect.NewRequest(&v1.ListModelsRequest{})
+	r.setHeaders(req)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	res, err := r.sessions.ListModels(cctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return res.Msg, nil
+}
+
+// cancelCurrent cancels the run whose watch ended without a terminal event.
+func (r *repl) cancelCurrent(ctx context.Context, out io.Writer) {
+	if !r.runActive || r.runID == "" {
+		writef(out, "no run to cancel\n")
+		return
+	}
+	r.cancelRun(ctx, r.runID, out)
+}
+
+// cancelRun asks the API to stop one run. It runs detached from the viewer's
+// context: the point of cancelling is that the viewer already gave up.
+func (r *repl) cancelRun(ctx context.Context, runID string, out io.Writer) {
+	req := connect.NewRequest(&v1.CancelRunRequest{RunId: runID})
+	r.setHeaders(req)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if _, err := r.runs.CancelRun(cctx, req); err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
+	r.runActive = false
+	writef(out, "cancel requested for run %s\n", runID)
+}
 
 // attach reads one local file into the next message's upload set.
 func (r *repl) attach(path string, out io.Writer) {
@@ -216,6 +329,7 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	req := connect.NewRequest(&v1.SendMessageRequest{
 		SessionId: r.cfg.Session,
 		Message:   text,
+		Model:     r.model,
 		DevFiles:  r.devFiles(),
 	})
 	r.setHeaders(req)
@@ -240,31 +354,70 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		writef(out, "  ✗ the API returned an invalid run ID\n")
 		return
 	}
+	r.runID = runID
+	r.runActive = true
 
 	watch := connect.NewRequest(&v1.WatchRunRequest{RunId: runID})
 	r.setHeaders(watch)
 	stream, err := r.runs.WatchRun(runCtx, watch)
 	if err != nil {
 		if runCtx.Err() != nil {
-			stopped(out)
+			r.afterInterrupt(ctx, runID, out)
 			return
 		}
 		writef(out, "  ✗ %s\n", r.errorLine(err))
+		r.runActive = false
 		return
 	}
 	defer func() { _ = stream.Close() }()
 
 	rd := render.New(out, render.Options{Color: r.cfg.Color, Verbose: r.cfg.Verbose})
 	for stream.Receive() {
-		rd.Event(stream.Msg())
+		e := stream.Msg()
+		rd.Event(e)
+		if terminalEvent(e) {
+			r.runActive = false
+		}
 	}
 	if err := stream.Err(); err != nil {
 		if runCtx.Err() != nil {
-			stopped(out)
+			r.afterInterrupt(ctx, runID, out)
 			return
 		}
 		writef(out, "  ✗ %s\n", r.errorLine(err))
+		r.runActive = false
 	}
+}
+
+// afterInterrupt tells the user the watch ended but the run did not, then
+// offers to cancel it. Answering no leaves the run watchable by its ID.
+func (r *repl) afterInterrupt(ctx context.Context, runID string, out io.Writer) {
+	stopped(out)
+	if !r.runActive {
+		return
+	}
+	if !r.confirm(out, "cancel the run? [y/N] ") {
+		return
+	}
+	r.cancelRun(ctx, runID, out)
+}
+
+// confirm asks one yes/no question on the same input the commands come from.
+// Anything that is not yes, including end of input, is no.
+func (r *repl) confirm(out io.Writer, question string) bool {
+	writef(out, "%s", question)
+	if r.sc == nil || !r.sc.Scan() {
+		writef(out, "\n")
+		return false
+	}
+	answer := strings.ToLower(strings.TrimSpace(r.sc.Text()))
+	return answer == "y" || answer == "yes"
+}
+
+// terminalEvent reports whether e ends a run's event stream, so there is
+// nothing left to cancel.
+func terminalEvent(e *v1.RunEvent) bool {
+	return e.GetType() == "RUN_FINISHED" || e.GetType() == "RUN_ERROR"
 }
 
 // stopped tells the user the watch ended but the run did not: it is still

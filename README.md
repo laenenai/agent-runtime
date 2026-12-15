@@ -82,6 +82,7 @@ mise exec -- go run ./cmd/bridge --nats-url nats://127.0.0.1:14222 --restate-ing
 mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:14222 \
   --backend docker --allow-dev-backends
 NATS_URL=nats://127.0.0.1:14222 RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
+  MODELS=deepseek-ai/DeepSeek-V4.1-Flash \
   mise exec -- go run ./cmd/apigw
 
 # 3. end-to-end check: upload a CSV, ask a question only code can answer

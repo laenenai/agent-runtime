@@ -22,6 +22,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 )
@@ -51,6 +52,14 @@ func run() error {
 		}
 		devAuth = v
 	}
+	// The allowlist the gateway enforces is the runtime's, read from the same
+	// environment. When neither value is set the list is empty: a message may
+	// not choose a model, and the runtime's own default still applies.
+	models := agent.ParseModels(os.Getenv("MODELS"), os.Getenv("MODEL"))
+	defaultModel := ""
+	if len(models) > 0 {
+		defaultModel = models[0]
+	}
 
 	nc, err := nats.Connect(natsURL,
 		nats.Name("apigw"),
@@ -67,7 +76,11 @@ func run() error {
 	}
 
 	handler := apigw.New(
-		apigw.Config{DevAuth: devAuth},
+		apigw.Config{
+			DevAuth:      devAuth,
+			Models:       models,
+			DefaultModel: defaultModel,
+		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},
 	)
@@ -78,7 +91,7 @@ func run() error {
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
-	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth)
+	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models))
 
 	select {
 	case err := <-errCh:

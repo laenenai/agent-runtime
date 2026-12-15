@@ -20,6 +20,24 @@ import (
 // DefaultSandboxImage is the image a run uses when the workflow names none.
 const DefaultSandboxImage = "base"
 
+// promiseCancel is the durable promise a run's Cancel handler resolves and the
+// loop peeks before every step. It is part of the durable journal's meaning:
+// changing it orphans the runs recorded before the change.
+const promiseCancel = "cancel"
+
+// cancelledMessage is what a cancelled run tells its viewer. It says the user
+// did it, because nothing failed.
+const cancelledMessage = "cancelled by user"
+
+// errCancelled ends a run the user cancelled. It is terminal, so Restate does
+// not retry it, and Run publishes it as cancelledMessage rather than as a
+// fault.
+var errCancelled = restate.ToTerminalError(errors.New(cancelledMessage))
+
+// cancelSignal is the value the cancel promise carries; only its presence
+// matters.
+type cancelSignal struct{}
+
 // modelMaxAttempts bounds how many times one model step may be attempted
 // before it fails the run. It is a variable so a test can lower it.
 var modelMaxAttempts uint = 6
@@ -30,6 +48,7 @@ type RunInput struct {
 	Tenant    string            `json:"tenant"`
 	SessionID string            `json:"session_id"`
 	RunID     string            `json:"run_id"`
+	Model     string            `json:"model,omitempty"`
 	History   []llm.Message     `json:"history,omitempty"`
 	Files     []proto.StageFile `json:"files,omitempty"`
 }
@@ -45,8 +64,12 @@ type RunOutput struct {
 // RunWorkflow is the Restate workflow that executes one agent run. It is
 // registered as "Run" and keyed by run ID.
 type RunWorkflow struct {
-	LLM      llm.Client
-	Model    string
+	LLM llm.Client
+	// Model is the default a run gets when its input names none.
+	Model string
+	// Models is the allowlist a run's model must appear in. Empty means the
+	// default is the only allowed model.
+	Models   []string
 	Image    string
 	MaxSteps int
 	Registry *tools.Registry
@@ -89,7 +112,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	}
 	out, err := Loop(d, LoopInput{
 		System:   SystemPrompt(catalogList(w.Skills)),
-		Model:    w.Model,
+		Model:    w.runModel(in),
 		History:  withFileNote(in),
 		Tools:    w.Registry.Specs(),
 		MaxSteps: maxSteps,
@@ -103,7 +126,12 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		if !restate.IsTerminalError(err) {
 			return RunOutput{}, err
 		}
-		if err := w.publish(ctx, in.Tenant, runID, events.RunError, runErrorMessage(err)); err != nil {
+		payload := runErrorMessage(err)
+		if errors.Is(err, errCancelled) {
+			// A cancelled run is not a failure the user should read as one.
+			payload = errorEvent{Message: cancelledMessage}
+		}
+		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
 			return RunOutput{}, err
 		}
 		// A failed run still has to release its sandbox and clear the
@@ -152,6 +180,70 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.ToTerminalError(errors.New("agent: run workflow is missing a model client, registry or publisher"))
 	case w.Model == "":
 		return restate.TerminalErrorf("agent: no model configured")
+	case !w.allows(w.runModel(in)):
+		// The gateway checks the same list; refusing here as well keeps a
+		// caller that bypasses the API from choosing an arbitrary model.
+		return restate.TerminalErrorf("model not allowed: %s", w.runModel(in))
+	}
+	return nil
+}
+
+// allows reports whether model is on the workflow's allowlist. An empty list
+// means the default is the only allowed model.
+func (w *RunWorkflow) allows(model string) bool {
+	if len(w.Models) == 0 {
+		return model == w.Model
+	}
+	for _, m := range w.Models {
+		if m == model {
+			return true
+		}
+	}
+	return false
+}
+
+// runModel is the model this run uses: the input's choice, or the default.
+func (w *RunWorkflow) runModel(in RunInput) string {
+	if in.Model != "" {
+		return in.Model
+	}
+	return w.Model
+}
+
+// Cancel asks the run to stop. It resolves the durable cancel promise the loop
+// peeks before every step, then releases a sandbox command that is waiting on a
+// node so a long exec does not delay the stop. Cancelling twice is a no-op.
+func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext) error {
+	runID := restate.Key(ctx)
+	if !natsx.ValidID(runID) {
+		return restate.TerminalErrorf("run id: %v", natsx.ErrInvalidID)
+	}
+
+	promise := restate.Promise[*cancelSignal](ctx, promiseCancel)
+	resolved, err := promise.Peek()
+	if err != nil {
+		return fmt.Errorf("agent: cancel: %w", err)
+	}
+	if resolved == nil {
+		if err := promise.Resolve(&cancelSignal{}); err != nil {
+			return fmt.Errorf("agent: cancel: %w", err)
+		}
+	}
+
+	// Releasing an in-flight command runs on every call, not only the one that
+	// resolved the promise: a retry after a failed assignment read must still
+	// interrupt the exec, or the run would wait it out.
+	//
+	// The run may have no sandbox at all, and a command that finished while we
+	// resolved the promise is already gone. Either way the resolved promise is
+	// enough for the loop to stop at its next step.
+	a, err := restate.Object[session.Assignment](ctx, "SandboxSession", runID, "GetAssignment").
+		Request(restate.Void{})
+	if err != nil {
+		return fmt.Errorf("agent: cancel: read sandbox assignment: %w", err)
+	}
+	if a.CancelAwakeable != "" {
+		restate.ResolveAwakeable(ctx, a.CancelAwakeable, session.CancelSignal)
 	}
 	return nil
 }
@@ -189,6 +281,9 @@ type durableRun struct {
 // Session would stay locked. When the budget is exhausted Restate returns a
 // terminal error, which Run turns into RUN_ERROR.
 func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Completion, error) {
+	if err := d.stopIfCancelled(); err != nil {
+		return llm.Completion{}, err
+	}
 	meta := StepMeta{Tenant: d.tenant, RunID: d.runID, StepID: stepID}
 	return restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
 		return StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
@@ -203,6 +298,9 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 // sandbox tool runs outside it because its own calls to the SandboxSession
 // object are already journaled by Restate.
 func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error) {
+	if err := d.stopIfCancelled(); err != nil {
+		return tools.Result{}, err
+	}
 	env := tools.Env{
 		Tenant: d.tenant,
 		RunID:  d.runID,
@@ -247,6 +345,12 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	if err != nil {
 		return tools.Result{}, err
 	}
+	// A cancelled run does not report the interrupted call as the tool's
+	// answer: the model never continues, so the result would only be a stale
+	// tool message on a viewer that stayed open.
+	if err := d.stopIfCancelled(); err != nil {
+		return tools.Result{}, err
+	}
 
 	if err := d.publishStep(stepID, events.ToolCallEnd, toolEnd{ToolCallID: call.ID}); err != nil {
 		return tools.Result{}, err
@@ -277,6 +381,21 @@ func (d *durableRun) publishStep(stepID string, t events.Type, payload any) erro
 	return restate.RunVoid(d.ctx, func(rc restate.RunContext) error {
 		return d.w.Pub.Publish(rc, event)
 	})
+}
+
+// stopIfCancelled reports errCancelled once the run's cancel promise is
+// resolved. It runs before every model step and every tool step, and once more
+// after a tool returns, so a cancelled exec ends the run without a model call
+// and without recording the interrupted tool as its answer.
+func (d *durableRun) stopIfCancelled() error {
+	resolved, err := restate.Promise[*cancelSignal](d.ctx, promiseCancel).Peek()
+	if err != nil {
+		return fmt.Errorf("agent: cancel check: %w", err)
+	}
+	if resolved != nil {
+		return errCancelled
+	}
+	return nil
 }
 
 // destroySandbox tears down the run's sandbox. Destroy is idempotent, so a

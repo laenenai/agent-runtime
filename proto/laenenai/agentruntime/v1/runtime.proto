@@ -16,13 +16,19 @@ option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/agentrunt
 service SessionService {
   // SendMessage stages any uploaded files and starts a run for one user turn.
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  // ListModels returns the models a run may use and the one it gets when the
+  // request names none.
+  rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
 }
 
-// RunService streams a run's events to a viewer.
+// RunService streams a run's events to a viewer and stops a run on request.
 service RunService {
   // WatchRun replays the run's events after after_seq, then follows them live
   // and ends after the terminal event.
   rpc WatchRun(WatchRunRequest) returns (stream RunEvent);
+  // CancelRun asks a running run to stop. It is idempotent and returns once
+  // the request is delivered, not once the run has ended.
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
 }
 
 // SendMessageRequest is one user turn.
@@ -35,6 +41,20 @@ message SendMessageRequest {
   // DEV ONLY: replaced by the app's signed presigned-URL manifest (spec §13a)
   // in a later stage.
   repeated DevFile dev_files = 3;
+  // Model names the model for this run. Empty means the default; a name
+  // outside ListModels' list is refused.
+  string model = 4;
+}
+
+// ListModelsRequest asks for the allowed models.
+message ListModelsRequest {}
+
+// ListModelsResponse is the allowlist and the default.
+message ListModelsResponse {
+  // Models are the model names a run may use, in configuration order.
+  repeated string models = 1;
+  // DefaultModel is the model a request that names none gets.
+  string default_model = 2;
 }
 
 // DevFile is one file uploaded with a message. DEV ONLY.
@@ -59,6 +79,16 @@ message WatchRunRequest {
   // replays from the start.
   uint64 after_seq = 2;
 }
+
+// CancelRunRequest asks to stop one run.
+message CancelRunRequest {
+  // RunId names the run. The server validates it and checks that it belongs
+  // to the caller's tenant.
+  string run_id = 1;
+}
+
+// CancelRunResponse is empty: delivery is the acknowledgement.
+message CancelRunResponse {}
 
 // RunEvent is one AG-UI event of a run.
 message RunEvent {

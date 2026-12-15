@@ -1,28 +1,35 @@
-// Package apigw is the public Connect API of the runtime: one unary call that
-// starts a run and one server stream that follows a run's events.
+// Package apigw is the public Connect API of the runtime: the calls that start
+// a run, list the allowed models and cancel a run, and the stream that follows
+// a run's events.
 //
 // It is a thin translation layer and deliberately holds no state. Every value a
 // client sends that becomes a NATS subject, an object-store bucket or key, or a
 // Restate key is validated here first — tenant, session and run IDs through
 // natsx.ValidID, and a dev file's name reduced to a single path segment — so
-// the API is the one place a malformed identifier can enter the system.
+// the API is the one place a malformed identifier can enter the system. A model
+// a message names is checked against the configured allowlist before any run is
+// started; the runtime checks the same list again.
 //
-// Invariant: a caller only ever sees its own tenant's run events. WatchRun
-// checks the first replayed event's tenant before sending anything, and returns
-// NotFound for a run belonging to someone else.
+// Invariant: a caller only ever sees or stops its own tenant's runs. WatchRun
+// checks the replayed events' tenant before sending anything, CancelRun checks
+// it before calling the workflow, and both return NotFound for a run belonging
+// to someone else — the same answer as for a run that does not exist.
 package apigw
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -47,7 +54,9 @@ const maxNameBytes = 255
 // handler name, not Go identifiers.
 const (
 	sessionService = "Session"
+	runService     = "Run"
 	sendHandler    = "Send"
+	cancelHandler  = "Cancel"
 	uploadsPrefix  = "uploads/"
 )
 
@@ -65,6 +74,12 @@ type Config struct {
 	// MaxDevFileBytes caps the total dev-file content of one request; zero
 	// means DefaultMaxDevFileBytes.
 	MaxDevFileBytes int64
+	// Models is the allowlist a message may name, in configuration order. It
+	// is the same list the runtime enforces.
+	Models []string
+	// DefaultModel is the model a message that names none gets. Empty means
+	// the first entry of Models.
+	DefaultModel string
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -73,7 +88,16 @@ func New(cfg Config, js jetstream.JetStream, s SessionSender) http.Handler {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDevFileBytes
 	}
-	api := &api{js: js, sender: s, maxDevFileBytes: maxBytes}
+	api := &api{
+		js:              js,
+		sender:          s,
+		maxDevFileBytes: maxBytes,
+		models:          cfg.Models,
+		defaultModel:    cfg.DefaultModel,
+	}
+	if api.defaultModel == "" && len(api.models) > 0 {
+		api.defaultModel = api.models[0]
+	}
 	opts := []connect.HandlerOption{
 		connect.WithInterceptors(newAuthInterceptor(cfg.DevAuth)),
 	}
@@ -91,6 +115,8 @@ type api struct {
 	js              jetstream.JetStream
 	sender          SessionSender
 	maxDevFileBytes int64
+	models          []string
+	defaultModel    string
 }
 
 // SendMessage stages the request's dev files, then asks the tenant's Session
@@ -110,6 +136,13 @@ func (a *api) SendMessage(
 	if !natsx.ValidID(sessionID) {
 		return nil, invalidArgument("session id")
 	}
+	model := req.Msg.GetModel()
+	if model != "" && !a.allowsModel(model) {
+		return nil, connect.NewError(
+			connect.CodeInvalidArgument,
+			fmt.Errorf("model %q is not allowed; allowed models: %s", model, a.modelList()),
+		)
+	}
 
 	files, err := a.stageFiles(ctx, c.tenant, sessionID, req.Msg.GetDevFiles())
 	if err != nil {
@@ -122,7 +155,7 @@ func (a *api) SendMessage(
 		sessionService,
 		c.tenant+"/"+sessionID,
 		sendHandler,
-		&agent.SendInput{Message: req.Msg.GetMessage(), Files: files},
+		&agent.SendInput{Message: req.Msg.GetMessage(), Model: model, Files: files},
 		&out,
 	)
 	if err != nil {
@@ -132,6 +165,110 @@ func (a *api) SendMessage(
 		return nil, connect.NewError(connect.CodeInternal, errors.New("session returned an invalid run id"))
 	}
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: out.RunID}), nil
+}
+
+// ListModels returns the model allowlist and the model a message that names
+// none gets. It is deliberately not tenant-scoped: it describes the deployment.
+func (a *api) ListModels(
+	ctx context.Context,
+	_ *connect.Request[v1.ListModelsRequest],
+) (*connect.Response[v1.ListModelsResponse], error) {
+	if _, err := callerFrom(ctx); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.ListModelsResponse{
+		Models:       append([]string(nil), a.models...),
+		DefaultModel: a.defaultModel,
+	}), nil
+}
+
+// CancelRun asks a run's workflow to stop. The run's owner is read from its
+// events, the same rule WatchRun applies, so another tenant's run is NotFound
+// and its workflow is never called.
+func (a *api) CancelRun(
+	ctx context.Context,
+	req *connect.Request[v1.CancelRunRequest],
+) (*connect.Response[v1.CancelRunResponse], error) {
+	c, err := callerFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	runID := req.Msg.GetRunId()
+	if !natsx.ValidID(runID) {
+		return nil, invalidArgument("run id")
+	}
+
+	tenant, err := a.runTenant(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if tenant != c.tenant {
+		return nil, runNotFound()
+	}
+	if err := a.sender.Call(ctx, runService, runID, cancelHandler, nil, nil); err != nil {
+		return nil, cancelError(err)
+	}
+	return connect.NewResponse(&v1.CancelRunResponse{}), nil
+}
+
+// runTenant returns the tenant of the run's most recent event. Every event of
+// one run carries the same tenant, so this is the ownership check WatchRun
+// makes from the first event, without opening a stream that a run with no
+// events would hold open.
+func (a *api) runTenant(ctx context.Context, runID string) (string, error) {
+	stream, err := a.js.Stream(ctx, natsx.StreamRunEvents)
+	if err != nil {
+		return "", connect.NewError(connect.CodeUnavailable, errors.New("open the run events stream"))
+	}
+	msg, err := stream.GetLastMsgForSubject(ctx, events.Subject(runID))
+	if err != nil {
+		if errors.Is(err, jetstream.ErrMsgNotFound) || errors.Is(err, nats.ErrMsgNotFound) {
+			return "", runNotFound()
+		}
+		return "", connect.NewError(connect.CodeUnavailable, errors.New("read the run's events"))
+	}
+	var e events.Event
+	if err := json.Unmarshal(msg.Data, &e); err != nil {
+		return "", connect.NewError(connect.CodeInternal, errors.New("decode a run event"))
+	}
+	return e.Tenant, nil
+}
+
+// allowsModel reports whether the gateway may forward model to the runtime.
+// An empty allowlist allows no choice at all: the default still works, because
+// a message that names none is the runtime's to resolve.
+func (a *api) allowsModel(model string) bool {
+	return slices.Contains(a.models, model)
+}
+
+// modelList is the allowlist as an error message reads it.
+func (a *api) modelList() string {
+	if len(a.models) == 0 {
+		return "(none configured)"
+	}
+	return strings.Join(a.models, ", ")
+}
+
+// runNotFound is the one answer for a run that does not exist and for a run
+// that belongs to someone else: the caller learns nothing about the difference.
+func runNotFound() error {
+	return connect.NewError(connect.CodeNotFound, errors.New("run not found"))
+}
+
+// cancelError maps an ingress failure onto a Connect code without forwarding
+// the ingress body.
+func cancelError(err error) error {
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) {
+		if httpErr.Status == http.StatusNotFound {
+			return runNotFound()
+		}
+		return connect.NewError(
+			connect.CodeUnavailable,
+			fmt.Errorf("run ingress returned %d", httpErr.Status),
+		)
+	}
+	return connect.NewError(connect.CodeUnavailable, errors.New("cancel call failed"))
 }
 
 // WatchRun replays a run's events after the requested sequence and follows them

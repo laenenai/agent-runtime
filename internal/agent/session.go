@@ -18,9 +18,11 @@ const (
 	stateHistory   = "history"
 )
 
-// SendInput is one user turn: the message and any files to stage first.
+// SendInput is one user turn: the message, the model it chose and any files to
+// stage first.
 type SendInput struct {
 	Message string            `json:"message"`
+	Model   string            `json:"model,omitempty"`
 	Files   []proto.StageFile `json:"files,omitempty"`
 }
 
@@ -85,6 +87,7 @@ func (o *SessionObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutpu
 		Tenant:    tenant,
 		SessionID: sessionID,
 		RunID:     runID,
+		Model:     in.Model,
 		History:   history,
 		Files:     in.Files,
 	})

@@ -45,14 +45,22 @@ const (
 	// SessionServiceSendMessageProcedure is the fully-qualified name of the SessionService's
 	// SendMessage RPC.
 	SessionServiceSendMessageProcedure = "/laenenai.agentruntime.v1.SessionService/SendMessage"
+	// SessionServiceListModelsProcedure is the fully-qualified name of the SessionService's ListModels
+	// RPC.
+	SessionServiceListModelsProcedure = "/laenenai.agentruntime.v1.SessionService/ListModels"
 	// RunServiceWatchRunProcedure is the fully-qualified name of the RunService's WatchRun RPC.
 	RunServiceWatchRunProcedure = "/laenenai.agentruntime.v1.RunService/WatchRun"
+	// RunServiceCancelRunProcedure is the fully-qualified name of the RunService's CancelRun RPC.
+	RunServiceCancelRunProcedure = "/laenenai.agentruntime.v1.RunService/CancelRun"
 )
 
 // SessionServiceClient is a client for the laenenai.agentruntime.v1.SessionService service.
 type SessionServiceClient interface {
 	// SendMessage stages any uploaded files and starts a run for one user turn.
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
+	// ListModels returns the models a run may use and the one it gets when the
+	// request names none.
+	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 }
 
 // NewSessionServiceClient constructs a client for the laenenai.agentruntime.v1.SessionService
@@ -72,12 +80,19 @@ func NewSessionServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(sessionServiceMethods.ByName("SendMessage")),
 			connect.WithClientOptions(opts...),
 		),
+		listModels: connect.NewClient[v1.ListModelsRequest, v1.ListModelsResponse](
+			httpClient,
+			baseURL+SessionServiceListModelsProcedure,
+			connect.WithSchema(sessionServiceMethods.ByName("ListModels")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // sessionServiceClient implements SessionServiceClient.
 type sessionServiceClient struct {
 	sendMessage *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
+	listModels  *connect.Client[v1.ListModelsRequest, v1.ListModelsResponse]
 }
 
 // SendMessage calls laenenai.agentruntime.v1.SessionService.SendMessage.
@@ -85,11 +100,19 @@ func (c *sessionServiceClient) SendMessage(ctx context.Context, req *connect.Req
 	return c.sendMessage.CallUnary(ctx, req)
 }
 
+// ListModels calls laenenai.agentruntime.v1.SessionService.ListModels.
+func (c *sessionServiceClient) ListModels(ctx context.Context, req *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
+	return c.listModels.CallUnary(ctx, req)
+}
+
 // SessionServiceHandler is an implementation of the laenenai.agentruntime.v1.SessionService
 // service.
 type SessionServiceHandler interface {
 	// SendMessage stages any uploaded files and starts a run for one user turn.
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
+	// ListModels returns the models a run may use and the one it gets when the
+	// request names none.
+	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 }
 
 // NewSessionServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -105,10 +128,18 @@ func NewSessionServiceHandler(svc SessionServiceHandler, opts ...connect.Handler
 		connect.WithSchema(sessionServiceMethods.ByName("SendMessage")),
 		connect.WithHandlerOptions(opts...),
 	)
+	sessionServiceListModelsHandler := connect.NewUnaryHandler(
+		SessionServiceListModelsProcedure,
+		svc.ListModels,
+		connect.WithSchema(sessionServiceMethods.ByName("ListModels")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/laenenai.agentruntime.v1.SessionService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case SessionServiceSendMessageProcedure:
 			sessionServiceSendMessageHandler.ServeHTTP(w, r)
+		case SessionServiceListModelsProcedure:
+			sessionServiceListModelsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -122,11 +153,18 @@ func (UnimplementedSessionServiceHandler) SendMessage(context.Context, *connect.
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.SessionService.SendMessage is not implemented"))
 }
 
+func (UnimplementedSessionServiceHandler) ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.SessionService.ListModels is not implemented"))
+}
+
 // RunServiceClient is a client for the laenenai.agentruntime.v1.RunService service.
 type RunServiceClient interface {
 	// WatchRun replays the run's events after after_seq, then follows them live
 	// and ends after the terminal event.
 	WatchRun(context.Context, *connect.Request[v1.WatchRunRequest]) (*connect.ServerStreamForClient[v1.RunEvent], error)
+	// CancelRun asks a running run to stop. It is idempotent and returns once
+	// the request is delivered, not once the run has ended.
+	CancelRun(context.Context, *connect.Request[v1.CancelRunRequest]) (*connect.Response[v1.CancelRunResponse], error)
 }
 
 // NewRunServiceClient constructs a client for the laenenai.agentruntime.v1.RunService service. By
@@ -146,12 +184,19 @@ func NewRunServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...
 			connect.WithSchema(runServiceMethods.ByName("WatchRun")),
 			connect.WithClientOptions(opts...),
 		),
+		cancelRun: connect.NewClient[v1.CancelRunRequest, v1.CancelRunResponse](
+			httpClient,
+			baseURL+RunServiceCancelRunProcedure,
+			connect.WithSchema(runServiceMethods.ByName("CancelRun")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // runServiceClient implements RunServiceClient.
 type runServiceClient struct {
-	watchRun *connect.Client[v1.WatchRunRequest, v1.RunEvent]
+	watchRun  *connect.Client[v1.WatchRunRequest, v1.RunEvent]
+	cancelRun *connect.Client[v1.CancelRunRequest, v1.CancelRunResponse]
 }
 
 // WatchRun calls laenenai.agentruntime.v1.RunService.WatchRun.
@@ -159,11 +204,19 @@ func (c *runServiceClient) WatchRun(ctx context.Context, req *connect.Request[v1
 	return c.watchRun.CallServerStream(ctx, req)
 }
 
+// CancelRun calls laenenai.agentruntime.v1.RunService.CancelRun.
+func (c *runServiceClient) CancelRun(ctx context.Context, req *connect.Request[v1.CancelRunRequest]) (*connect.Response[v1.CancelRunResponse], error) {
+	return c.cancelRun.CallUnary(ctx, req)
+}
+
 // RunServiceHandler is an implementation of the laenenai.agentruntime.v1.RunService service.
 type RunServiceHandler interface {
 	// WatchRun replays the run's events after after_seq, then follows them live
 	// and ends after the terminal event.
 	WatchRun(context.Context, *connect.Request[v1.WatchRunRequest], *connect.ServerStream[v1.RunEvent]) error
+	// CancelRun asks a running run to stop. It is idempotent and returns once
+	// the request is delivered, not once the run has ended.
+	CancelRun(context.Context, *connect.Request[v1.CancelRunRequest]) (*connect.Response[v1.CancelRunResponse], error)
 }
 
 // NewRunServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -179,10 +232,18 @@ func NewRunServiceHandler(svc RunServiceHandler, opts ...connect.HandlerOption) 
 		connect.WithSchema(runServiceMethods.ByName("WatchRun")),
 		connect.WithHandlerOptions(opts...),
 	)
+	runServiceCancelRunHandler := connect.NewUnaryHandler(
+		RunServiceCancelRunProcedure,
+		svc.CancelRun,
+		connect.WithSchema(runServiceMethods.ByName("CancelRun")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/laenenai.agentruntime.v1.RunService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case RunServiceWatchRunProcedure:
 			runServiceWatchRunHandler.ServeHTTP(w, r)
+		case RunServiceCancelRunProcedure:
+			runServiceCancelRunHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -194,4 +255,8 @@ type UnimplementedRunServiceHandler struct{}
 
 func (UnimplementedRunServiceHandler) WatchRun(context.Context, *connect.Request[v1.WatchRunRequest], *connect.ServerStream[v1.RunEvent]) error {
 	return connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.RunService.WatchRun is not implemented"))
+}
+
+func (UnimplementedRunServiceHandler) CancelRun(context.Context, *connect.Request[v1.CancelRunRequest]) (*connect.Response[v1.CancelRunResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.RunService.CancelRun is not implemented"))
 }
