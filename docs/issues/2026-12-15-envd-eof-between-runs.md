@@ -1,4 +1,4 @@
-# RESOLVED: sandbox envd connection EOF between runs of a thread
+# REOPENED: sandbox envd connection EOF between runs of a thread
 
 **Root cause (2026-12-15):** the Docker backend's startup sweep removed *every* container labelled `agent-runtime.session` on the Docker host. Any other sandboxd/test package starting a Docker backend in parallel destroyed live sandboxes, including a running dev stack's. Container and volume names were also only `<sandbox-id>`, so two nodes could collide. **Fix:** containers and volumes are named and labelled per node (`ar-<node>-<sid>`, `ws-<node>-<sid>`, `agent-runtime.node=<node>`), the sweep removes only its own node's leftovers, and tests use random node IDs. Regression test: `TestDockerSweepOnlyRemovesOwnNode`.
 
@@ -56,4 +56,52 @@
 [test-all] 2026/12/15 14:57:16 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa4xZN0NYVPRRl5Fs79lZbHf
 [test-all] 2026/12/15 14:57:16 WARN Invocation returned a terminal failure method=SandboxSession/Archive invocationID=inv_1dDusAaP9VTa3IbDyG64cTd9rYjZiyBVQd err="sandboxd: archive failed"
 [test-all] 2026/12/15 14:57:17 WARN Invocation returned a terminal failure method=Run/Run invocationID=inv_1lUSqD4prxoa6XPDRea5DcJUEbXZcTBL0H err="session: archive sandbox: sandboxd: archive failed"
+```
+
+## REOPENED 2026-12-15 16:47 — second occurrence after the per-node Docker fix
+
+Gate for task/b5-audit (on main 7ddf6e7). `TestSandboxPersistsAcrossRuns`: second run `print(x+1)` → `ERROR: sandboxd: exec failed`; sandboxd: `exec: Post "http://envd/exec": EOF`. The per-node sweep fix does not explain it, so a second cause exists. Check which backend this test uses (local vs docker) and how envd connections behave across runs.
+
+```
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa2jaWBPeowSIowViJ9ZxwYa
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa3OPU5AauSyiJ3V6DvMKjdv
+[test-all] 2026/12/15 16:47:02 INFO Handling invocation method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa6J6f0vQotMIIgIg39Kaevn
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa6J6f0vQotMIIgIg39Kaevn
+[test-all] 2026/12/15 16:47:02 INFO Handling invocation method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa27G1ukjTQoh011flE9mKnn
+[test-all] 2026/12/15 16:47:02 INFO Handling invocation method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa2bn9eUOGq0zTZEfWuznHsr
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa2bn9eUOGq0zTZEfWuznHsr
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa27G1ukjTQoh011flE9mKnn
+[test-all] 2026/12/15 16:47:02 INFO Handling invocation method=SandboxSession/Archive invocationID=inv_1dDusAaP9VTa6rbGBGYCFKdNsBnr5nYcHT
+[test-all] 2026/12/15 16:47:02 INFO Handling invocation method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa5pmZjCkQhNM6ETL87yv7vP
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa5pmZjCkQhNM6ETL87yv7vP
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/Archive invocationID=inv_1dDusAaP9VTa6rbGBGYCFKdNsBnr5nYcHT
+[test-all] 2026/12/15 16:47:02 INFO Handling invocation method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa1dtTiIVL0Y9DUzwwiwhW7L
+[test-all] 2026/12/15 16:47:02 INFO Invocation completed successfully method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa1dtTiIVL0Y9DUzwwiwhW7L
+[test-all] 2026/12/15 16:47:03 INFO Handling invocation method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa70LqyGXDHPi6HIbcIfA94l
+[test-all] 2026/12/15 16:47:03 INFO Handling invocation method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa0wCeAGqHhwen0THlOXqtX4
+[test-all] 2026/12/15 16:47:03 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa0wCeAGqHhwen0THlOXqtX4
+[test-all] 2026/12/15 16:47:03 INFO Invocation completed successfully method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa70LqyGXDHPi6HIbcIfA94l
+[test-all] 2026/12/15 16:47:03 INFO Handling invocation method=Thread/Complete invocationID=inv_1fEibyHQPgPS4I6tMf7IQhlRUnwezCcTgB
+[test-all] 2026/12/15 16:47:03 INFO Invocation completed successfully method=Thread/Complete invocationID=inv_1fEibyHQPgPS4I6tMf7IQhlRUnwezCcTgB
+[test-all] 2026/12/15 16:47:03 INFO Invocation completed successfully method=Run/Run invocationID=inv_17aRhf5c6d1u5MMWeFimTR2g6DhNbyK5aq
+[test-all] 2026/12/15 16:47:03 INFO Handling invocation method=Thread/Send invocationID=inv_1fEibyHQPgPS1xcUSYzbEKgAgm9YIrhdTG
+[test-all] 2026/12/15 16:47:03 INFO Invocation completed successfully method=Thread/Send invocationID=inv_1fEibyHQPgPS1xcUSYzbEKgAgm9YIrhdTG
+[test-all] 2026/12/15 16:47:03 INFO Handling invocation method=Run/Run invocationID=inv_17WhCULBs2RD1rNKIe4qgANZDJeFzesogz
+[test-all] 2026/12/15 16:47:03 INFO Handling invocation method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa6I2akd6n8RjJfKylWoNuLL
+[test-all] 2026/12/15 16:47:03 INFO Invocation completed successfully method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa6I2akd6n8RjJfKylWoNuLL
+[test-all] 2026/12/15 16:47:03 INFO Handling invocation method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa5VwO74PmLnH2It2PwJaUg1
+[test-all] 2026/12/15 16:47:32 WARN sandboxd: exec error="exec: Post \"http://envd/exec\": EOF"
+[test-all] 2026/12/15 16:47:32 INFO Handling invocation method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa3hj675QFCoXVvyyuBEBWpG
+[test-all] 2026/12/15 16:47:32 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa3hj675QFCoXVvyyuBEBWpG
+[test-all] 2026/12/15 16:47:32 INFO Invocation completed successfully method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa5VwO74PmLnH2It2PwJaUg1
+[test-all] 2026/12/15 16:47:32 INFO Handling invocation method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa2hbVBjCQCDfBVVqJFUd2Eh
+[test-all] 2026/12/15 16:47:32 INFO Invocation completed successfully method=SandboxSession/Ensure invocationID=inv_1dDusAaP9VTa2hbVBjCQCDfBVVqJFUd2Eh
+[test-all] 2026/12/15 16:47:32 INFO Handling invocation method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa6AgRV2Tj4Yd0g8UwhrXssh
+[test-all] 2026/12/15 16:47:32 INFO Handling invocation method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa3vnBoEBP1hcmsPJhminjyH
+[test-all] 2026/12/15 16:47:32 INFO Handling invocation method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa3aT2RkgYUznqJnsCoXf0hM
+[test-all] 2026/12/15 16:47:32 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa3aT2RkgYUznqJnsCoXf0hM
+[test-all] 2026/12/15 16:47:32 INFO Invocation completed successfully method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa3vnBoEBP1hcmsPJhminjyH
+[test-all] 2026/12/15 16:47:32 INFO Invocation completed successfully method=SandboxSession/Do invocationID=inv_1dDusAaP9VTa6AgRV2Tj4Yd0g8UwhrXssh
+[test-all] 2026/12/15 16:47:32 INFO Handling invocation method=SandboxSession/Archive invocationID=inv_1dDusAaP9VTa1lYk6CEM2DjgfIaeIgZGpP
+[test-all] 2026/12/15 16:47:32 INFO Handling invocation method=SandboxSession/GetAssignment invocationID=inv_1dDusAaP9VTa20lDidl0xt44e7uIoyA0YO
 ```
