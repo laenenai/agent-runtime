@@ -21,6 +21,27 @@ The industry is converging on *one capable agent + a library of skills* rather t
 - HTML page / report generation
 - calling internal systems through MCP tools
 
+## 1a. Scope: a stateless runtime and tool-calling engine
+
+*Decided with the user, 2026-12-15.* The runtime executes runs and calls tools. It does not own data that outlives a run.
+
+| State | Owner | Lifetime |
+|---|---|---|
+| In-flight execution (journal, approvals, retries) | Restate | The run, plus short retention |
+| Thread coordination (active run, sandbox binding, settings) | Restate `Thread` object, no transcript | Bounded, expires with the thread |
+| Sandbox workspace | Sandbox + archive | Thread idle timeout / 8 h; archive TTL |
+| Event stream | NATS | Hours (reconnect) |
+| **Conversation history** | **The caller**, AG-UI style: sent with each run, new messages returned in `RUN_FINISHED` | The caller's choice |
+| **Memory** | **An external memory tool** (MCP behind agentgateway) | That tool's choice |
+| Audit | Emitted as events to an external sink | The sink's retention |
+
+What the runtime owns instead:
+- **Trusted context propagation to every tool:** tenant, user, thread, run, model context window and tokens used, data label. Headers now; token-exchange claims later; never model-supplied arguments.
+- **Fitting a run into the window:** trimming or summarising what the caller sent, within the run only.
+- **Treating submitted history as untrusted input:** unlabelled history counts at the tenant's default classification level.
+
+This supersedes the earlier persistence decision in §16a for history and artifacts (callers and external services own them) and makes Postgres + pgvector (§13b) a concern of external memory and retrieval services, not of the runtime.
+
 ## 2. Goals, non-goals, anti-goals
 
 ### Goals
