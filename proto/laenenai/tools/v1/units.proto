@@ -1,0 +1,40 @@
+// Unit conversion from a fixed table of exact factors.
+syntax = "proto3";
+
+package laenenai.tools.v1;
+
+import "mcp/v1/annotations.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1;toolsv1";
+
+// UnitsService converts a value within one category of units.
+service UnitsService {
+  // Convert converts one value from one unit to another in the same category.
+  rpc Convert(UnitsServiceConvertRequest) returns (UnitsServiceConvertResponse) {
+    option (mcp.v1.tool_name) = "units_convert";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: false
+    };
+  }
+}
+
+// UnitsServiceConvertRequest is one value and the units to convert it between.
+message UnitsServiceConvertRequest {
+  // Value is the amount in FromUnit.
+  double value = 1;
+  // FromUnit is the unit to convert from, e.g. km, lb or c.
+  string from_unit = 2;
+  // ToUnit is the unit to convert to, e.g. mi, kg or f.
+  string to_unit = 3;
+}
+
+// UnitsServiceConvertResponse is the converted value and the units used.
+message UnitsServiceConvertResponse {
+  // Value is the converted amount.
+  double value = 1;
+  // FromUnit is the source unit as requested.
+  string from_unit = 2;
+  // ToUnit is the target unit as requested.
+  string to_unit = 3;
+}

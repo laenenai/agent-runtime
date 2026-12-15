@@ -1,0 +1,93 @@
+// Currency conversion against the European Central Bank reference rates
+// published through Frankfurter.
+syntax = "proto3";
+
+package laenenai.tools.v1;
+
+import "mcp/v1/annotations.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1;toolsv1";
+
+// FxService converts between currencies at the daily ECB reference rate.
+//
+// These are reference rates, not tradable quotes: they are one daily fixing,
+// not an executable price. Crypto currencies are not covered, and intraday
+// moves are not available.
+service FxService {
+  // Convert converts one amount between two currencies at the latest or a
+  // historical reference rate.
+  rpc Convert(ConvertRequest) returns (ConvertResponse) {
+    option (mcp.v1.tool_name) = "fx_convert";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: true
+    };
+  }
+
+  // Rates lists the reference rates for one base currency, either the latest
+  // publication or a historical date.
+  rpc Rates(RatesRequest) returns (RatesResponse) {
+    option (mcp.v1.tool_name) = "fx_rates";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: true
+    };
+  }
+}
+
+// ConvertRequest is one amount and the currency pair to convert it through.
+message ConvertRequest {
+  // Amount is the amount in the source currency. It must be finite.
+  double amount = 1;
+  // From is the ISO 4217 code of the source currency, e.g. EUR.
+  string from = 2;
+  // To is the ISO 4217 code of the target currency, e.g. USD.
+  string to = 3;
+  // Date is an optional ISO 8601 date (YYYY-MM-DD) for a historical rate.
+  // Empty means the latest published rate.
+  string date = 4;
+}
+
+// ConvertResponse is the converted amount and the rate that produced it.
+message ConvertResponse {
+  // Amount is the converted amount, rounded to two decimal places.
+  double amount = 1;
+  // From is the source currency code.
+  string from = 2;
+  // To is the target currency code.
+  string to = 3;
+  // Rate is the reference rate from From to To.
+  double rate = 4;
+  // Date is the publication date of the rate, as YYYY-MM-DD.
+  string date = 5;
+}
+
+// RatesRequest asks for one base currency's reference rates.
+message RatesRequest {
+  // Base is the ISO 4217 code of the base currency, e.g. EUR.
+  string base = 1;
+  // Symbols are the ISO 4217 codes to include. Empty means every currency
+  // the upstream publishes.
+  repeated string symbols = 2;
+  // Date is an optional ISO 8601 date (YYYY-MM-DD) for historical rates.
+  // Empty means the latest published rates.
+  string date = 3;
+}
+
+// RatesResponse is one observation of reference rates.
+message RatesResponse {
+  // Base is the base currency code.
+  string base = 1;
+  // Date is the publication date of the rates, as YYYY-MM-DD.
+  string date = 2;
+  // Rates are the reference rates against Base.
+  repeated FxRate rates = 3;
+}
+
+// FxRate is one currency's reference rate against the response's base.
+message FxRate {
+  // Currency is the ISO 4217 code of the quoted currency.
+  string currency = 1;
+  // Rate is one unit of the base currency in the quoted currency.
+  double rate = 2;
+}

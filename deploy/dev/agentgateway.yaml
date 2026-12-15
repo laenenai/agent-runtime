@@ -15,3 +15,9 @@ mcp:
     - name: notes
       mcp:
         host: http://notes-mcp:13001/mcp
+    # toolsd serves its generated MCP tools at /mcp. Its tool names already
+    # carry their own prefixes (fx_, time_, holidays_, weather_, units_), so
+    # they cannot collide with notes' names.
+    - name: tools
+      mcp:
+        host: http://toolsd:13002/mcp

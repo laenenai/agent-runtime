@@ -1,0 +1,73 @@
+// Vendored verbatim from github.com/redpanda-data/protoc-gen-go-mcp
+// (proto/mcp/v1/annotations.proto, Apache-2.0). The generator reads these
+// options, and buf needs the file in the module to resolve the imports. The
+// go_package is the upstream package, so the generated tools code links the
+// one registered copy of mcp/v1 instead of a second definition here.
+syntax = "proto3";
+
+package mcp.v1;
+
+import "google/protobuf/descriptor.proto";
+
+option go_package = "github.com/redpanda-data/protoc-gen-go-mcp/pkg/mcpv1;mcpv1";
+
+extend google.protobuf.MethodOptions {
+  // tool_name overrides the derived MCP tool name for this method.
+  //
+  // By default the tool name is the method's full proto name with dots
+  // replaced by underscores, hash-truncated to 64 characters when too
+  // long. Set this option to publish the method under a stable,
+  // human-chosen name instead, e.g.:
+  //
+  //   rpc GetEquityResearchReport(...) returns (...) {
+  //     option (mcp.v1.tool_name) = "get_equity_research_report";
+  //   }
+  //
+  // The value must match ^[a-z_][a-z0-9_-]{0,63}$ — lowercase
+  // snake/kebab case within every LLM provider's function-name rules
+  // (Gemini requires a leading letter or underscore; OpenAI restricts
+  // the charset; 64 is the strictest length limit). Lowercase is
+  // enforced so a configured name can never resemble a derived
+  // "<Service>Service_<Method>" name and is therefore passed through
+  // untouched by downstream de-mangling heuristics. protoc-gen-go-mcp
+  // fails code generation on an invalid value, or on a duplicate name
+  // within the same service (one service is one MCP server
+  // registration; different services may reuse a name).
+  string tool_name = 58800;
+
+  // tool_annotations publishes hints about the tool's behavior as the
+  // MCP tool's annotations, e.g.:
+  //
+  //   rpc GetDashboard(...) returns (...) {
+  //     option (mcp.v1.tool_annotations) = { read_only: true };
+  //   }
+  //
+  // Hints are not guaranteed to be accurate; clients should not make
+  // security decisions based on them alone.
+  ToolAnnotations tool_annotations = 58801;
+}
+
+// ToolAnnotations mirrors the MCP ToolAnnotations object. An unset hint
+// is left out of the tool definition, so the client applies the MCP
+// default noted on each field.
+message ToolAnnotations {
+  // title is a human-readable title for the tool.
+  string title = 1;
+
+  // read_only means the tool does not modify its environment.
+  // MCP default: false.
+  optional bool read_only = 2;
+
+  // destructive means the tool may perform destructive updates. It is
+  // meaningful only when read_only is false. MCP default: true.
+  optional bool destructive = 3;
+
+  // idempotent means repeated calls with the same arguments have no
+  // additional effect. It is meaningful only when read_only is false.
+  // MCP default: false.
+  optional bool idempotent = 4;
+
+  // open_world means the tool may interact with an open world of
+  // external entities, such as the web. MCP default: true.
+  optional bool open_world = 5;
+}

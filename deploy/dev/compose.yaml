@@ -36,6 +36,27 @@ services:
     environment:
       MCP_ADDR: ":13001"
 
+  # A self-hosted Frankfurter for toolsd's fx tools, so currency conversion
+  # works offline. The Dockerfile pins the v1.0.0 API image and refreshes its
+  # CA roots so the ECB backfill can run.
+  frankfurter:
+    build:
+      context: ./frankfurter
+
+  # The proto-first utility tools, served as Connect and MCP from one process.
+  # The other upstreams (Nager.Date, Open-Meteo) use their public endpoints.
+  toolsd:
+    build:
+      context: ../..
+      dockerfile: deploy/dev/toolsd/Dockerfile
+    environment:
+      LISTEN: ":13002"
+      FRANKFURTER_URL: "http://frankfurter:8080"
+    ports:
+      - "127.0.0.1:${AR_TOOLSD_PORT:-13002}:13002"
+    depends_on:
+      - frankfurter
+
   # Exposes MCP servers to the runtime at 127.0.0.1:13000/mcp, adding targets
   # from agentgateway.yaml.
   agentgateway:
@@ -51,3 +72,4 @@ services:
       - ./agentgateway.yaml:/etc/agentgateway/config.yaml:ro
     depends_on:
       - notes-mcp
+      - toolsd

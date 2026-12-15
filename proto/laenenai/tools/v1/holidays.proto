@@ -1,0 +1,48 @@
+// Public holidays from Nager.Date.
+syntax = "proto3";
+
+package laenenai.tools.v1;
+
+import "mcp/v1/annotations.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1;toolsv1";
+
+// HolidaysService lists the public holidays of one country and year.
+service HolidaysService {
+  // List lists a country's public holidays for one year.
+  rpc List(HolidaysServiceListRequest) returns (HolidaysServiceListResponse) {
+    option (mcp.v1.tool_name) = "holidays_list";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: true
+    };
+  }
+}
+
+// HolidaysServiceListRequest names the country and year to list.
+message HolidaysServiceListRequest {
+  // CountryCode is the ISO 3166-1 alpha-2 code, e.g. DE.
+  string country_code = 1;
+  // Year is the calendar year, e.g. 2026. Zero means the current year.
+  int32 year = 2;
+}
+
+// HolidaysServiceListResponse is one country's holidays for one year.
+message HolidaysServiceListResponse {
+  // CountryCode is the ISO 3166-1 alpha-2 code that was listed.
+  string country_code = 1;
+  // Year is the year that was listed.
+  int32 year = 2;
+  // Holidays are the public holidays, in date order.
+  repeated Holiday holidays = 3;
+}
+
+// Holiday is one public holiday.
+message Holiday {
+  // Date is the holiday's calendar date as YYYY-MM-DD.
+  string date = 1;
+  // Name is the holiday's English name.
+  string name = 2;
+  // LocalName is the holiday's name in the country's own language.
+  string local_name = 3;
+}

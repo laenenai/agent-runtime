@@ -1,0 +1,58 @@
+// Weather forecasts from Open-Meteo.
+syntax = "proto3";
+
+package laenenai.tools.v1;
+
+import "mcp/v1/annotations.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1;toolsv1";
+
+// WeatherService resolves a place name and returns its daily forecast.
+service WeatherService {
+  // Forecast resolves a place name and returns up to seven daily forecasts.
+  rpc Forecast(ForecastRequest) returns (ForecastResponse) {
+    option (mcp.v1.tool_name) = "weather_forecast";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: true
+    };
+  }
+}
+
+// ForecastRequest names a place and a forecast length.
+message ForecastRequest {
+  // Place is a place name to geocode, e.g. Berlin or Paris, Texas.
+  string place = 1;
+  // Days is the number of daily forecasts to return, from 1 to 7. Zero means
+  // seven.
+  int32 days = 2;
+}
+
+// ForecastResponse is the resolved place and its daily forecast.
+message ForecastResponse {
+  // Place is the resolved place, as "name, country".
+  string place = 1;
+  // Country is the resolved country name.
+  string country = 2;
+  // Latitude is the resolved latitude in decimal degrees.
+  double latitude = 3;
+  // Longitude is the resolved longitude in decimal degrees.
+  double longitude = 4;
+  // Daily is one entry per forecast day, in date order.
+  repeated DailyForecast daily = 5;
+  // Alternatives are other geocoding matches when the name was ambiguous,
+  // as "name, country". Empty when the name resolved uniquely.
+  repeated string alternatives = 6;
+}
+
+// DailyForecast is one day's forecast.
+message DailyForecast {
+  // Date is the forecast date as YYYY-MM-DD.
+  string date = 1;
+  // TemperatureMaxC is the maximum air temperature in degrees Celsius.
+  double temperature_max_c = 2;
+  // TemperatureMinC is the minimum air temperature in degrees Celsius.
+  double temperature_min_c = 3;
+  // PrecipitationMm is the total precipitation in millimetres.
+  double precipitation_mm = 4;
+}

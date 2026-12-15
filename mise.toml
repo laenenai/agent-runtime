@@ -15,6 +15,8 @@ gofumpt       = "0.12.0"
 buf = "1.65.0"
 "go:google.golang.org/protobuf/cmd/protoc-gen-go"        = "1.36.11"
 "go:connectrpc.com/connect/cmd/protoc-gen-connect-go"    = "1.21.1"
+# No tagged releases: pin the exact pseudo-version whose output is committed.
+"go:github.com/redpanda-data/protoc-gen-go-mcp/cmd/protoc-gen-go-mcp" = "v0.0.0-20261209153838-dd4986c2dab6"
 
 [env]
 CGO_ENABLED = "0"

@@ -4,6 +4,11 @@ modules:
 lint:
   use:
     - STANDARD
+    # Tool protos are read by the model: every service, method, message and
+    # field carries a comment that becomes the tool description or a schema
+    # field description. A missing one is a missing instruction, so comments
+    # are lint-enforced.
+    - COMMENTS
   except:
     # WatchRun streams the run's events directly, so its response type is
     # RunEvent rather than a wrapper named WatchRunResponse. That is the

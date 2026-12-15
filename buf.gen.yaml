@@ -2,9 +2,23 @@
 # mise.toml so `mise run generate` is reproducible offline.
 version: v2
 plugins:
+  # mcp/v1/annotations.proto is vendored so buf can resolve the options. Its
+  # go_package points at the generator's own package, so generating Go for it
+  # would create a second registration of the same proto file. Excluding it
+  # from this plugin keeps the one registered copy; the other plugins only
+  # emit code for files that declare a service or messages of their own.
   - local: protoc-gen-go
     out: gen/go
     opt: paths=source_relative
+    exclude_types:
+      - mcp.v1
   - local: protoc-gen-connect-go
     out: gen/go
     opt: paths=source_relative
+  - local: protoc-gen-go-mcp
+    out: gen/go
+    opt: paths=source_relative
+    # Only the tool protos become MCP tools; the runtime's own API is not an
+    # MCP server.
+    types:
+      - laenenai.tools.v1

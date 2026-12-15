@@ -1,0 +1,105 @@
+// Time-zone conversion and business-day arithmetic.
+syntax = "proto3";
+
+package laenenai.tools.v1;
+
+import "mcp/v1/annotations.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1;toolsv1";
+
+// ClockService reports and converts wall-clock times in IANA time zones and
+// counts business days.
+service ClockService {
+  // Now reports the current time in one IANA time zone.
+  rpc Now(NowRequest) returns (NowResponse) {
+    option (mcp.v1.tool_name) = "time_now";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: false
+    };
+  }
+
+  // Convert converts one wall-clock instant between two IANA time zones.
+  rpc Convert(ClockServiceConvertRequest) returns (ClockServiceConvertResponse) {
+    option (mcp.v1.tool_name) = "time_convert";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: false
+    };
+  }
+
+  // AddBusinessDays adds or subtracts business days, skipping weekends and the
+  // public holidays of a country.
+  rpc AddBusinessDays(AddBusinessDaysRequest) returns (AddBusinessDaysResponse) {
+    option (mcp.v1.tool_name) = "time_add_business_days";
+    option (mcp.v1.tool_annotations) = {
+      read_only: true
+      open_world: true
+    };
+  }
+}
+
+// NowRequest asks for the current time in one time zone.
+message NowRequest {
+  // Timezone is an IANA time zone name, e.g. Europe/Berlin. Empty means UTC.
+  string timezone = 1;
+}
+
+// NowResponse is the current time rendered for one zone.
+message NowResponse {
+  // Timezone is the IANA name of the zone the time was rendered in.
+  string timezone = 1;
+  // Time is the RFC 3339 timestamp, including its offset.
+  string time = 2;
+  // Date is the local calendar date as YYYY-MM-DD.
+  string date = 3;
+  // TimeOfDay is the local wall-clock time as HH:MM:SS.
+  string time_of_day = 4;
+  // Weekday is the English weekday name.
+  string weekday = 5;
+}
+
+// ClockServiceConvertRequest is one wall-clock instant and the zones to convert between.
+message ClockServiceConvertRequest {
+  // Time is the instant as an RFC 3339 timestamp, e.g.
+  // 2026-03-29T01:30:00+01:00. A value without an offset is read in
+  // FromTimezone.
+  string time = 1;
+  // FromTimezone is the IANA zone of Time when Time carries no offset.
+  string from_timezone = 2;
+  // ToTimezone is the IANA zone to render the instant in.
+  string to_timezone = 3;
+}
+
+// ClockServiceConvertResponse is the instant rendered in the target zone.
+message ClockServiceConvertResponse {
+  // Timezone is the IANA name of the target zone.
+  string timezone = 1;
+  // Time is the RFC 3339 timestamp in the target zone, including its offset.
+  string time = 2;
+  // Date is the local calendar date as YYYY-MM-DD.
+  string date = 3;
+  // TimeOfDay is the local wall-clock time as HH:MM:SS.
+  string time_of_day = 4;
+  // Weekday is the English weekday name.
+  string weekday = 5;
+}
+
+// AddBusinessDaysRequest is one starting date and a signed day count.
+message AddBusinessDaysRequest {
+  // Date is the starting calendar date as YYYY-MM-DD.
+  string date = 1;
+  // Days is the number of business days to add; a negative value subtracts.
+  int32 days = 2;
+  // CountryCode is the ISO 3166-1 alpha-2 code whose public holidays to skip,
+  // e.g. DE. Empty skips weekends only.
+  string country_code = 3;
+}
+
+// AddBusinessDaysResponse is the resulting business day.
+message AddBusinessDaysResponse {
+  // Date is the resulting calendar date as YYYY-MM-DD.
+  string date = 1;
+  // Weekday is the English weekday name of the result.
+  string weekday = 2;
+}
