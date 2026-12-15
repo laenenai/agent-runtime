@@ -33,7 +33,11 @@ if [[ ! -s $js_key_file ]]; then
   )
 fi
 chmod 600 "$js_key_file"
-export JS_KEY="$(cat "$js_key_file")"
+# nats-server parses environment variables in its config as values: a hex key
+# that starts with a digit is read as a number and the server refuses to start.
+# A fixed letter prefix makes it a string and keeps the key stable across
+# restarts (JetStream data is encrypted with it).
+export JS_KEY="k$(cat "$js_key_file")"
 identity_public_key="$(cat "$certs_dir/restate-identity.pub")"
 
 nats_ca="$certs_dir/ca.pem"
