@@ -4,7 +4,7 @@
 //
 // It is a thin translation layer and deliberately holds no state. Every value a
 // client sends that becomes a NATS subject, an object-store bucket or key, or a
-// Restate key is validated here first — tenant, session and run IDs through
+// Restate key is validated here first — tenant, thread and run IDs through
 // natsx.ValidID, and a dev file's name reduced to a single path segment — so
 // the API is the one place a malformed identifier can enter the system. A model
 // a message names is checked against the configured allowlist before any run is
@@ -53,16 +53,16 @@ const maxNameBytes = 255
 // Restate names the gateway addresses. They are the registered service name and
 // handler name, not Go identifiers.
 const (
-	sessionService = "Session"
-	runService     = "Run"
-	sendHandler    = "Send"
-	cancelHandler  = "Cancel"
-	uploadsPrefix  = "uploads/"
+	threadService = "Thread"
+	runService    = "Run"
+	sendHandler   = "Send"
+	cancelHandler = "Cancel"
+	uploadsPrefix = "uploads/"
 )
 
-// SessionSender is the subset of restatex.Ingress the gateway calls. It is an
+// ThreadSender is the subset of restatex.Ingress the gateway calls. It is an
 // interface so a test can answer without a Restate server.
-type SessionSender interface {
+type ThreadSender interface {
 	Call(ctx context.Context, service, key, handler string, in, out any) error
 }
 
@@ -83,7 +83,7 @@ type Config struct {
 }
 
 // New builds the HTTP handler for both Connect services.
-func New(cfg Config, js jetstream.JetStream, s SessionSender) http.Handler {
+func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	maxBytes := cfg.MaxDevFileBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDevFileBytes
@@ -103,8 +103,8 @@ func New(cfg Config, js jetstream.JetStream, s SessionSender) http.Handler {
 	}
 
 	mux := http.NewServeMux()
-	sessionPath, sessionHandler := v1connect.NewSessionServiceHandler(api, opts...)
-	mux.Handle(sessionPath, sessionHandler)
+	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
+	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
 	mux.Handle(runPath, runHandler)
 	return mux
@@ -113,13 +113,13 @@ func New(cfg Config, js jetstream.JetStream, s SessionSender) http.Handler {
 // api serves both Connect services.
 type api struct {
 	js              jetstream.JetStream
-	sender          SessionSender
+	sender          ThreadSender
 	maxDevFileBytes int64
 	models          []string
 	defaultModel    string
 }
 
-// SendMessage stages the request's dev files, then asks the tenant's Session
+// SendMessage stages the request's dev files, then asks the tenant's Thread
 // object to start a run.
 func (a *api) SendMessage(
 	ctx context.Context,
@@ -129,12 +129,12 @@ func (a *api) SendMessage(
 	if err != nil {
 		return nil, err
 	}
-	sessionID := req.Msg.GetSessionId()
+	threadID := req.Msg.GetThreadId()
 	if !natsx.ValidID(c.tenant) {
 		return nil, invalidArgument("tenant")
 	}
-	if !natsx.ValidID(sessionID) {
-		return nil, invalidArgument("session id")
+	if !natsx.ValidID(threadID) {
+		return nil, invalidArgument("thread id")
 	}
 	model := req.Msg.GetModel()
 	if model != "" && !a.allowsModel(model) {
@@ -144,7 +144,7 @@ func (a *api) SendMessage(
 		)
 	}
 
-	files, err := a.stageFiles(ctx, c.tenant, sessionID, req.Msg.GetDevFiles())
+	files, err := a.stageFiles(ctx, c.tenant, threadID, req.Msg.GetDevFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -152,8 +152,8 @@ func (a *api) SendMessage(
 	out := agent.SendOutput{}
 	err = a.sender.Call(
 		ctx,
-		sessionService,
-		c.tenant+"/"+sessionID,
+		threadService,
+		c.tenant+"/"+threadID,
 		sendHandler,
 		&agent.SendInput{Message: req.Msg.GetMessage(), Model: model, Files: files},
 		&out,
@@ -162,7 +162,7 @@ func (a *api) SendMessage(
 		return nil, senderError(err)
 	}
 	if !natsx.ValidID(out.RunID) {
-		return nil, connect.NewError(connect.CodeInternal, errors.New("session returned an invalid run id"))
+		return nil, connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
 	}
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: out.RunID}), nil
 }
@@ -321,10 +321,10 @@ func (a *api) WatchRun(
 }
 
 // stageFiles validates every dev file, then copies it into the tenant's
-// workspace bucket under "uploads/<session>/<random>/<base name>".
+// workspace bucket under "uploads/<thread>/<random>/<base name>".
 func (a *api) stageFiles(
 	ctx context.Context,
-	tenant, sessionID string,
+	tenant, threadID string,
 	files []*v1.DevFile,
 ) ([]sandboxproto.StageFile, error) {
 	if len(files) == 0 {
@@ -362,7 +362,7 @@ func (a *api) stageFiles(
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, errors.New("generate an upload path"))
 		}
-		key := uploadsPrefix + sessionID + "/" + dir + "/" + names[i]
+		key := uploadsPrefix + threadID + "/" + dir + "/" + names[i]
 		if _, err := store.PutBytes(ctx, key, f.GetContent()); err != nil {
 			return nil, connect.NewError(connect.CodeInternal, errors.New("store an uploaded file"))
 		}
@@ -373,7 +373,7 @@ func (a *api) stageFiles(
 
 // baseName reduces a client-supplied file name to one path segment. Windows and
 // POSIX separators are normalised before filepath.Base, so neither "../../x"
-// nor "..\\x" can address a directory outside the session's upload prefix.
+// nor "..\\x" can address a directory outside the thread's upload prefix.
 func baseName(name string) (string, bool) {
 	base := filepath.Base(strings.ReplaceAll(name, `\`, "/"))
 	switch {
@@ -425,18 +425,18 @@ func senderError(err error) error {
 	if errors.As(err, &httpErr) {
 		switch httpErr.Status {
 		case http.StatusConflict:
-			// The session already has an active run; the caller waits for it.
+			// The thread already has an active run; the caller waits for it.
 			return connect.NewError(connect.CodeFailedPrecondition, errors.New("run in progress"))
 		case http.StatusBadRequest, http.StatusUnprocessableEntity:
 			return connect.NewError(
 				connect.CodeInvalidArgument,
-				fmt.Errorf("session refused the message: %d", httpErr.Status),
+				fmt.Errorf("thread refused the message: %d", httpErr.Status),
 			)
 		}
 		return connect.NewError(
 			connect.CodeUnavailable,
-			fmt.Errorf("session ingress returned %d", httpErr.Status),
+			fmt.Errorf("thread ingress returned %d", httpErr.Status),
 		)
 	}
-	return connect.NewError(connect.CodeUnavailable, errors.New("session call failed"))
+	return connect.NewError(connect.CodeUnavailable, errors.New("thread call failed"))
 }

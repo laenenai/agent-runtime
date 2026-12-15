@@ -19,8 +19,8 @@ LLM-generated code running in network-isolated sandboxes.
 
 | Binary | Role |
 |---|---|
-| `cmd/runtime` | Restate service endpoint: `Session` (conversation), `Run` (the agent loop), `SandboxSession` |
-| `cmd/apigw` | Connect API: `SessionService/SendMessage`, `RunService/WatchRun` (streams AG-UI events) |
+| `cmd/runtime` | Restate service endpoint: `Thread` (conversation), `Run` (the agent loop), `SandboxSession` |
+| `cmd/apigw` | Connect API: `ThreadService/SendMessage`, `RunService/WatchRun` (streams AG-UI events) |
 | `cmd/bridge` | Verifies sandbox results from NATS and completes Restate awakeables; relays sandbox output to the run's events |
 | `cmd/sandboxd` | Per-node daemon: claims sandbox sessions from NATS and runs them in a backend |
 | `cmd/envd` | The agent inside each sandbox: exec (bash, persistent python), files |

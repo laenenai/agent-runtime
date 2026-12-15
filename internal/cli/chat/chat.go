@@ -6,7 +6,7 @@
 // a terminal: input and output are io.Reader and io.Writer, and the two Connect
 // clients are interfaces a test can fake over httptest.
 //
-// Invariants. A session and tenant ID that reach the API are validated with
+// Invariants. A thread and tenant ID that reach the API are validated with
 // natsx.ValidID first, because both become Restate keys. Rendering is delegated
 // to render, so no event payload is printed through an error. A cancelled
 // context is a viewer leaving, not a failed run: the REPL prints that it stopped
@@ -55,8 +55,8 @@ type Config struct {
 	API string
 	// Tenant and User become the X-Tenant and X-User development headers.
 	Tenant, User string
-	// Session is the conversation to continue; empty starts a fresh one.
-	Session string
+	// Thread is the conversation to continue; empty starts a fresh one.
+	Thread string
 	// Verbose shows tool arguments and live sandbox output.
 	Verbose bool
 	// Color adds ANSI attributes to rendered output.
@@ -71,11 +71,11 @@ type attachment struct {
 
 // repl holds the state one Run shares across turns.
 type repl struct {
-	cfg      Config
-	sessions v1connect.SessionServiceClient
-	runs     v1connect.RunServiceClient
-	pending  []attachment
-	bytes    int
+	cfg     Config
+	threads v1connect.ThreadServiceClient
+	runs    v1connect.RunServiceClient
+	pending []attachment
+	bytes   int
 	// sc is the same scanner the loop reads commands from, so the Ctrl+C
 	// question and the next command cannot both claim a line.
 	sc *bufio.Scanner
@@ -95,10 +95,10 @@ func Run(
 	cfg Config,
 	in io.Reader,
 	out io.Writer,
-	sessions v1connect.SessionServiceClient,
+	threads v1connect.ThreadServiceClient,
 	runs v1connect.RunServiceClient,
 ) error {
-	if sessions == nil || runs == nil {
+	if threads == nil || runs == nil {
 		return errors.New("chat: missing API client")
 	}
 	if cfg.API == "" {
@@ -108,18 +108,18 @@ func Run(
 		return fmt.Errorf("chat: tenant: %w", natsx.ErrInvalidID)
 	}
 
-	if cfg.Session == "" {
-		id, err := newSessionID()
+	if cfg.Thread == "" {
+		id, err := newThreadID()
 		if err != nil {
 			return err
 		}
-		cfg.Session = id
-		writef(out, "session %s\n", cfg.Session)
-	} else if !natsx.ValidID(cfg.Session) {
-		return fmt.Errorf("chat: session id: %w", natsx.ErrInvalidID)
+		cfg.Thread = id
+		writef(out, "thread %s\n", cfg.Thread)
+	} else if !natsx.ValidID(cfg.Thread) {
+		return fmt.Errorf("chat: thread id: %w", natsx.ErrInvalidID)
 	}
 
-	r := &repl{cfg: cfg, sessions: sessions, runs: runs}
+	r := &repl{cfg: cfg, threads: threads, runs: runs}
 	return r.loop(ctx, in, out)
 }
 
@@ -165,17 +165,17 @@ func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, e
 		return true, nil
 	case "/help":
 		writef(out, "%s", help)
-	case "/session":
-		writef(out, "session %s\n", r.cfg.Session)
+	case "/thread":
+		writef(out, "thread %s\n", r.cfg.Thread)
 	case "/new":
-		id, err := newSessionID()
+		id, err := newThreadID()
 		if err != nil {
 			return false, err
 		}
-		r.cfg.Session = id
+		r.cfg.Thread = id
 		r.pending = nil
 		r.bytes = 0
-		writef(out, "new session %s\n", id)
+		writef(out, "new thread %s\n", id)
 	case "/verbose":
 		r.cfg.Verbose = !r.cfg.Verbose
 		if r.cfg.Verbose {
@@ -211,8 +211,8 @@ const help = `commands:
   /model <name>   choose the model for the following messages
   /models         list the allowed models
   /cancel         cancel the run whose watch you stopped
-  /new            start a new session
-  /session        print the current session
+  /new            start a new thread
+  /thread         print the current thread
   /verbose        show tool arguments and live sandbox output
   /help           this list
   /quit           leave
@@ -271,7 +271,7 @@ func (r *repl) listModels(ctx context.Context) (*v1.ListModelsResponse, error) {
 	r.setHeaders(req)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	res, err := r.sessions.ListModels(cctx, req)
+	res, err := r.threads.ListModels(cctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -327,17 +327,17 @@ func (r *repl) attach(path string, out io.Writer) {
 // send starts one run and streams it through the renderer.
 func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	req := connect.NewRequest(&v1.SendMessageRequest{
-		SessionId: r.cfg.Session,
-		Message:   text,
-		Model:     r.model,
-		DevFiles:  r.devFiles(),
+		ThreadId: r.cfg.Thread,
+		Message:  text,
+		Model:    r.model,
+		DevFiles: r.devFiles(),
 	})
 	r.setHeaders(req)
 
 	runCtx, cancel := r.turnContext(ctx)
 	defer cancel()
 
-	res, err := r.sessions.SendMessage(runCtx, req)
+	res, err := r.threads.SendMessage(runCtx, req)
 	if err != nil {
 		if runCtx.Err() != nil {
 			stopped(out)
@@ -432,7 +432,7 @@ func stopped(out io.Writer) {
 // from it, because the signal has already been consumed and the run they start
 // is still watchable; a second Ctrl+C terminates the process through the
 // default handler. Without this a single interrupt would make the rest of the
-// session unusable.
+// thread unusable.
 func (r *repl) turnContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx.Err() != nil {
 		return context.WithCancel(context.WithoutCancel(ctx))
@@ -464,7 +464,7 @@ func (r *repl) devFiles() []*v1.DevFile {
 func (r *repl) errorLine(err error) string {
 	switch connect.CodeOf(err) {
 	case connect.CodeFailedPrecondition:
-		return "a run is still in progress in this session — wait or /new"
+		return "a run is still in progress in this thread — wait or /new"
 	case connect.CodeUnauthenticated:
 		return "the API rejected the dev headers — is apigw running with DEV_AUTH=true?"
 	case connect.CodeUnavailable:
@@ -474,11 +474,11 @@ func (r *repl) errorLine(err error) string {
 	}
 }
 
-// newSessionID returns a fresh session ID: "s-" and six random hex digits.
-func newSessionID() (string, error) {
+// newThreadID returns a fresh thread ID: "s-" and six random hex digits.
+func newThreadID() (string, error) {
 	var b [3]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("chat: session id: %w", err)
+		return "", fmt.Errorf("chat: thread id: %w", err)
 	}
 	return "s-" + hex.EncodeToString(b[:]), nil
 }

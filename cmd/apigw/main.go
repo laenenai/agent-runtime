@@ -1,5 +1,5 @@
 // Command apigw is the public Connect gateway: clients call SendMessage to start
-// a run and WatchRun to follow it. It translates to the Session object through
+// a run and WatchRun to follow it. It translates to the Thread object through
 // the Restate ingress and reads run events straight from JetStream.
 //
 // Configuration comes from the environment, never from flags: DEV_AUTH trusts

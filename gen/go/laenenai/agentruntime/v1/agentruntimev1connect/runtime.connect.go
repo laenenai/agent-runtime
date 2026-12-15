@@ -28,8 +28,8 @@ import (
 const _ = connect.IsAtLeastVersion1_13_0
 
 const (
-	// SessionServiceName is the fully-qualified name of the SessionService service.
-	SessionServiceName = "laenenai.agentruntime.v1.SessionService"
+	// ThreadServiceName is the fully-qualified name of the ThreadService service.
+	ThreadServiceName = "laenenai.agentruntime.v1.ThreadService"
 	// RunServiceName is the fully-qualified name of the RunService service.
 	RunServiceName = "laenenai.agentruntime.v1.RunService"
 )
@@ -42,20 +42,20 @@ const (
 // reflection-formatted method names, remove the leading slash and convert the remaining slash to a
 // period.
 const (
-	// SessionServiceSendMessageProcedure is the fully-qualified name of the SessionService's
-	// SendMessage RPC.
-	SessionServiceSendMessageProcedure = "/laenenai.agentruntime.v1.SessionService/SendMessage"
-	// SessionServiceListModelsProcedure is the fully-qualified name of the SessionService's ListModels
+	// ThreadServiceSendMessageProcedure is the fully-qualified name of the ThreadService's SendMessage
 	// RPC.
-	SessionServiceListModelsProcedure = "/laenenai.agentruntime.v1.SessionService/ListModels"
+	ThreadServiceSendMessageProcedure = "/laenenai.agentruntime.v1.ThreadService/SendMessage"
+	// ThreadServiceListModelsProcedure is the fully-qualified name of the ThreadService's ListModels
+	// RPC.
+	ThreadServiceListModelsProcedure = "/laenenai.agentruntime.v1.ThreadService/ListModels"
 	// RunServiceWatchRunProcedure is the fully-qualified name of the RunService's WatchRun RPC.
 	RunServiceWatchRunProcedure = "/laenenai.agentruntime.v1.RunService/WatchRun"
 	// RunServiceCancelRunProcedure is the fully-qualified name of the RunService's CancelRun RPC.
 	RunServiceCancelRunProcedure = "/laenenai.agentruntime.v1.RunService/CancelRun"
 )
 
-// SessionServiceClient is a client for the laenenai.agentruntime.v1.SessionService service.
-type SessionServiceClient interface {
+// ThreadServiceClient is a client for the laenenai.agentruntime.v1.ThreadService service.
+type ThreadServiceClient interface {
 	// SendMessage stages any uploaded files and starts a run for one user turn.
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ListModels returns the models a run may use and the one it gets when the
@@ -63,51 +63,50 @@ type SessionServiceClient interface {
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 }
 
-// NewSessionServiceClient constructs a client for the laenenai.agentruntime.v1.SessionService
+// NewThreadServiceClient constructs a client for the laenenai.agentruntime.v1.ThreadService
 // service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
 // gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
 // the connect.WithGRPC() or connect.WithGRPCWeb() options.
 //
 // The URL supplied here should be the base URL for the Connect or gRPC server (for example,
 // http://api.acme.com or https://acme.com/grpc).
-func NewSessionServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) SessionServiceClient {
+func NewThreadServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) ThreadServiceClient {
 	baseURL = strings.TrimRight(baseURL, "/")
-	sessionServiceMethods := v1.File_laenenai_agentruntime_v1_runtime_proto.Services().ByName("SessionService").Methods()
-	return &sessionServiceClient{
+	threadServiceMethods := v1.File_laenenai_agentruntime_v1_runtime_proto.Services().ByName("ThreadService").Methods()
+	return &threadServiceClient{
 		sendMessage: connect.NewClient[v1.SendMessageRequest, v1.SendMessageResponse](
 			httpClient,
-			baseURL+SessionServiceSendMessageProcedure,
-			connect.WithSchema(sessionServiceMethods.ByName("SendMessage")),
+			baseURL+ThreadServiceSendMessageProcedure,
+			connect.WithSchema(threadServiceMethods.ByName("SendMessage")),
 			connect.WithClientOptions(opts...),
 		),
 		listModels: connect.NewClient[v1.ListModelsRequest, v1.ListModelsResponse](
 			httpClient,
-			baseURL+SessionServiceListModelsProcedure,
-			connect.WithSchema(sessionServiceMethods.ByName("ListModels")),
+			baseURL+ThreadServiceListModelsProcedure,
+			connect.WithSchema(threadServiceMethods.ByName("ListModels")),
 			connect.WithClientOptions(opts...),
 		),
 	}
 }
 
-// sessionServiceClient implements SessionServiceClient.
-type sessionServiceClient struct {
+// threadServiceClient implements ThreadServiceClient.
+type threadServiceClient struct {
 	sendMessage *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
 	listModels  *connect.Client[v1.ListModelsRequest, v1.ListModelsResponse]
 }
 
-// SendMessage calls laenenai.agentruntime.v1.SessionService.SendMessage.
-func (c *sessionServiceClient) SendMessage(ctx context.Context, req *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
+// SendMessage calls laenenai.agentruntime.v1.ThreadService.SendMessage.
+func (c *threadServiceClient) SendMessage(ctx context.Context, req *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
 	return c.sendMessage.CallUnary(ctx, req)
 }
 
-// ListModels calls laenenai.agentruntime.v1.SessionService.ListModels.
-func (c *sessionServiceClient) ListModels(ctx context.Context, req *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
+// ListModels calls laenenai.agentruntime.v1.ThreadService.ListModels.
+func (c *threadServiceClient) ListModels(ctx context.Context, req *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
 	return c.listModels.CallUnary(ctx, req)
 }
 
-// SessionServiceHandler is an implementation of the laenenai.agentruntime.v1.SessionService
-// service.
-type SessionServiceHandler interface {
+// ThreadServiceHandler is an implementation of the laenenai.agentruntime.v1.ThreadService service.
+type ThreadServiceHandler interface {
 	// SendMessage stages any uploaded files and starts a run for one user turn.
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ListModels returns the models a run may use and the one it gets when the
@@ -115,46 +114,46 @@ type SessionServiceHandler interface {
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 }
 
-// NewSessionServiceHandler builds an HTTP handler from the service implementation. It returns the
+// NewThreadServiceHandler builds an HTTP handler from the service implementation. It returns the
 // path on which to mount the handler and the handler itself.
 //
 // By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
 // and JSON codecs. They also support gzip compression.
-func NewSessionServiceHandler(svc SessionServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
-	sessionServiceMethods := v1.File_laenenai_agentruntime_v1_runtime_proto.Services().ByName("SessionService").Methods()
-	sessionServiceSendMessageHandler := connect.NewUnaryHandler(
-		SessionServiceSendMessageProcedure,
+func NewThreadServiceHandler(svc ThreadServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	threadServiceMethods := v1.File_laenenai_agentruntime_v1_runtime_proto.Services().ByName("ThreadService").Methods()
+	threadServiceSendMessageHandler := connect.NewUnaryHandler(
+		ThreadServiceSendMessageProcedure,
 		svc.SendMessage,
-		connect.WithSchema(sessionServiceMethods.ByName("SendMessage")),
+		connect.WithSchema(threadServiceMethods.ByName("SendMessage")),
 		connect.WithHandlerOptions(opts...),
 	)
-	sessionServiceListModelsHandler := connect.NewUnaryHandler(
-		SessionServiceListModelsProcedure,
+	threadServiceListModelsHandler := connect.NewUnaryHandler(
+		ThreadServiceListModelsProcedure,
 		svc.ListModels,
-		connect.WithSchema(sessionServiceMethods.ByName("ListModels")),
+		connect.WithSchema(threadServiceMethods.ByName("ListModels")),
 		connect.WithHandlerOptions(opts...),
 	)
-	return "/laenenai.agentruntime.v1.SessionService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return "/laenenai.agentruntime.v1.ThreadService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case SessionServiceSendMessageProcedure:
-			sessionServiceSendMessageHandler.ServeHTTP(w, r)
-		case SessionServiceListModelsProcedure:
-			sessionServiceListModelsHandler.ServeHTTP(w, r)
+		case ThreadServiceSendMessageProcedure:
+			threadServiceSendMessageHandler.ServeHTTP(w, r)
+		case ThreadServiceListModelsProcedure:
+			threadServiceListModelsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
 	})
 }
 
-// UnimplementedSessionServiceHandler returns CodeUnimplemented from all methods.
-type UnimplementedSessionServiceHandler struct{}
+// UnimplementedThreadServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedThreadServiceHandler struct{}
 
-func (UnimplementedSessionServiceHandler) SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.SessionService.SendMessage is not implemented"))
+func (UnimplementedThreadServiceHandler) SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ThreadService.SendMessage is not implemented"))
 }
 
-func (UnimplementedSessionServiceHandler) ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.SessionService.ListModels is not implemented"))
+func (UnimplementedThreadServiceHandler) ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ThreadService.ListModels is not implemented"))
 }
 
 // RunServiceClient is a client for the laenenai.agentruntime.v1.RunService service.

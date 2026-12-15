@@ -1,5 +1,5 @@
 // Command runtime is the Restate endpoint for the agent: it binds the Run
-// workflow, the Session object and the SandboxSession object, and is the only
+// workflow, the Thread object and the SandboxSession object, and is the only
 // process that talks to both Restate and the model gateway.
 //
 // Configuration comes from the environment, never from flags, because the
@@ -107,7 +107,7 @@ func run() error {
 
 	srv, err := server.NewRestate().
 		Bind(restate.Reflect(workflow)).
-		Bind(restate.Reflect(&agent.SessionObject{})).
+		Bind(restate.Reflect(&agent.ThreadObject{})).
 		Bind(restate.Reflect(sandbox)).
 		Handler()
 	if err != nil {

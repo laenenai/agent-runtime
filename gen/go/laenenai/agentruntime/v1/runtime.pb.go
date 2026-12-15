@@ -32,8 +32,8 @@ const (
 // SendMessageRequest is one user turn.
 type SendMessageRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// SessionId names the conversation. The server validates it.
-	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// ThreadId names the conversation. The server validates it.
+	ThreadId string `protobuf:"bytes,1,opt,name=thread_id,json=threadId,proto3" json:"thread_id,omitempty"`
 	// Message is the user's text.
 	Message string `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
 	// DevFiles are staged into the sandbox workspace before the run starts.
@@ -77,9 +77,9 @@ func (*SendMessageRequest) Descriptor() ([]byte, []int) {
 	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *SendMessageRequest) GetSessionId() string {
+func (x *SendMessageRequest) GetThreadId() string {
 	if x != nil {
-		return x.SessionId
+		return x.ThreadId
 	}
 	return ""
 }
@@ -535,10 +535,9 @@ var File_laenenai_agentruntime_v1_runtime_proto protoreflect.FileDescriptor
 
 const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\n" +
-	"&laenenai/agentruntime/v1/runtime.proto\x12\x18laenenai.agentruntime.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa3\x01\n" +
-	"\x12SendMessageRequest\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
+	"&laenenai/agentruntime/v1/runtime.proto\x12\x18laenenai.agentruntime.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa1\x01\n" +
+	"\x12SendMessageRequest\x12\x1b\n" +
+	"\tthread_id\x18\x01 \x01(\tR\bthreadId\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12>\n" +
 	"\tdev_files\x18\x03 \x03(\v2!.laenenai.agentruntime.v1.DevFileR\bdevFiles\x12\x14\n" +
 	"\x05model\x18\x04 \x01(\tR\x05model\"\x13\n" +
@@ -563,8 +562,8 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\astep_id\x18\x03 \x01(\tR\x06stepId\x12\x18\n" +
 	"\aattempt\x18\x04 \x01(\tR\aattempt\x12!\n" +
 	"\fpayload_json\x18\x05 \x01(\tR\vpayloadJson\x12*\n" +
-	"\x02ts\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x02ts2\xe5\x01\n" +
-	"\x0eSessionService\x12j\n" +
+	"\x02ts\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x02ts2\xe4\x01\n" +
+	"\rThreadService\x12j\n" +
 	"\vSendMessage\x12,.laenenai.agentruntime.v1.SendMessageRequest\x1a-.laenenai.agentruntime.v1.SendMessageResponse\x12g\n" +
 	"\n" +
 	"ListModels\x12+.laenenai.agentruntime.v1.ListModelsRequest\x1a,.laenenai.agentruntime.v1.ListModelsResponse2\xcf\x01\n" +
@@ -601,12 +600,12 @@ var file_laenenai_agentruntime_v1_runtime_proto_goTypes = []any{
 var file_laenenai_agentruntime_v1_runtime_proto_depIdxs = []int32{
 	3, // 0: laenenai.agentruntime.v1.SendMessageRequest.dev_files:type_name -> laenenai.agentruntime.v1.DevFile
 	9, // 1: laenenai.agentruntime.v1.RunEvent.ts:type_name -> google.protobuf.Timestamp
-	0, // 2: laenenai.agentruntime.v1.SessionService.SendMessage:input_type -> laenenai.agentruntime.v1.SendMessageRequest
-	1, // 3: laenenai.agentruntime.v1.SessionService.ListModels:input_type -> laenenai.agentruntime.v1.ListModelsRequest
+	0, // 2: laenenai.agentruntime.v1.ThreadService.SendMessage:input_type -> laenenai.agentruntime.v1.SendMessageRequest
+	1, // 3: laenenai.agentruntime.v1.ThreadService.ListModels:input_type -> laenenai.agentruntime.v1.ListModelsRequest
 	5, // 4: laenenai.agentruntime.v1.RunService.WatchRun:input_type -> laenenai.agentruntime.v1.WatchRunRequest
 	6, // 5: laenenai.agentruntime.v1.RunService.CancelRun:input_type -> laenenai.agentruntime.v1.CancelRunRequest
-	4, // 6: laenenai.agentruntime.v1.SessionService.SendMessage:output_type -> laenenai.agentruntime.v1.SendMessageResponse
-	2, // 7: laenenai.agentruntime.v1.SessionService.ListModels:output_type -> laenenai.agentruntime.v1.ListModelsResponse
+	4, // 6: laenenai.agentruntime.v1.ThreadService.SendMessage:output_type -> laenenai.agentruntime.v1.SendMessageResponse
+	2, // 7: laenenai.agentruntime.v1.ThreadService.ListModels:output_type -> laenenai.agentruntime.v1.ListModelsResponse
 	8, // 8: laenenai.agentruntime.v1.RunService.WatchRun:output_type -> laenenai.agentruntime.v1.RunEvent
 	7, // 9: laenenai.agentruntime.v1.RunService.CancelRun:output_type -> laenenai.agentruntime.v1.CancelRunResponse
 	6, // [6:10] is the sub-list for method output_type

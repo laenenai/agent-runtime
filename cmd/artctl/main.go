@@ -62,7 +62,7 @@ func chatCmd(args []string) error {
 	api := fs.String("api", "http://localhost:8088", "API gateway base URL")
 	tenant := fs.String("tenant", "dev", "tenant sent as X-Tenant")
 	user := fs.String("user", "dev", "user sent as X-User")
-	session := fs.String("session", "", "session ID to continue (default: a new one)")
+	thread := fs.String("thread", "", "thread ID to continue (default: a new one)")
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -83,13 +83,13 @@ func chatCmd(args []string) error {
 			API:     *api,
 			Tenant:  *tenant,
 			User:    *user,
-			Session: *session,
+			Thread:  *thread,
 			Verbose: *verbose,
 			Color:   colorEnabled(os.Stdout),
 		},
 		os.Stdin,
 		os.Stdout,
-		v1connect.NewSessionServiceClient(hc, *api),
+		v1connect.NewThreadServiceClient(hc, *api),
 		v1connect.NewRunServiceClient(hc, *api),
 	)
 }

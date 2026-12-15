@@ -12,8 +12,8 @@ import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1";
 
-// SessionService is the client-facing entry point for a conversation.
-service SessionService {
+// ThreadService is the client-facing entry point for a conversation.
+service ThreadService {
   // SendMessage stages any uploaded files and starts a run for one user turn.
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
   // ListModels returns the models a run may use and the one it gets when the
@@ -33,8 +33,8 @@ service RunService {
 
 // SendMessageRequest is one user turn.
 message SendMessageRequest {
-  // SessionId names the conversation. The server validates it.
-  string session_id = 1;
+  // ThreadId names the conversation. The server validates it.
+  string thread_id = 1;
   // Message is the user's text.
   string message = 2;
   // DevFiles are staged into the sandbox workspace before the run starts.

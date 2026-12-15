@@ -11,8 +11,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )
 
-// Session state keys. They are part of the durable journal's meaning: changing
-// one orphans the sessions written before the change.
+// Thread state keys. They are part of the durable journal's meaning: changing
+// one orphans the threads written before the change.
 const (
 	stateActiveRun = "active_run"
 	stateHistory   = "history"
@@ -38,23 +38,23 @@ type CompleteInput struct {
 	Messages []llm.Message `json:"messages"`
 }
 
-// SessionObject is the Restate virtual object that owns one conversation's
-// history and its active run. It is registered as "Session" and keyed by
-// "<tenant>/<session>".
+// ThreadObject is the Restate virtual object that owns one conversation's
+// history and its active run. It is registered as "Thread" and keyed by
+// "<tenant>/<thread>".
 //
-// Invariant: at most one run is active for a session, and a completion is
+// Invariant: at most one run is active for a thread, and a completion is
 // applied only to the run that is active. Two Send calls therefore cannot
 // interleave into one history.
-type SessionObject struct{}
+type ThreadObject struct{}
 
 // ServiceName pins the registered object name.
-func (o *SessionObject) ServiceName() string { return "Session" }
+func (o *ThreadObject) ServiceName() string { return "Thread" }
 
-// Send appends the user message, claims the session's active-run slot and
-// schedules the Run workflow. A session that already has a run gets a terminal
+// Send appends the user message, claims the thread's active-run slot and
+// schedules the Run workflow. A thread that already has a run gets a terminal
 // 409: the caller waits for the current run rather than starting a second.
-func (o *SessionObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput, error) {
-	tenant, sessionID, err := parseSessionKey(restate.Key(ctx))
+func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput, error) {
+	tenant, threadID, err := parseThreadKey(restate.Key(ctx))
 	if err != nil {
 		return SendOutput{}, err
 	}
@@ -84,21 +84,21 @@ func (o *SessionObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutpu
 	restate.Set(ctx, stateActiveRun, runID)
 
 	restate.WorkflowSend(ctx, "Run", runID, "Run").Send(RunInput{
-		Tenant:    tenant,
-		SessionID: sessionID,
-		RunID:     runID,
-		Model:     in.Model,
-		History:   history,
-		Files:     in.Files,
+		Tenant:   tenant,
+		ThreadID: threadID,
+		RunID:    runID,
+		Model:    in.Model,
+		History:  history,
+		Files:    in.Files,
 	})
 	return SendOutput{RunID: runID}, nil
 }
 
 // Complete appends the run's new messages and clears the active run. A
 // completion for a run that is not active is refused: it would append another
-// run's transcript into this session.
-func (o *SessionObject) Complete(ctx restate.ObjectContext, in CompleteInput) error {
-	if _, _, err := parseSessionKey(restate.Key(ctx)); err != nil {
+// run's transcript into this thread.
+func (o *ThreadObject) Complete(ctx restate.ObjectContext, in CompleteInput) error {
+	if _, _, err := parseThreadKey(restate.Key(ctx)); err != nil {
 		return err
 	}
 	if !natsx.ValidID(in.RunID) {
@@ -126,17 +126,17 @@ func (o *SessionObject) Complete(ctx restate.ObjectContext, in CompleteInput) er
 	return nil
 }
 
-// parseSessionKey splits "<tenant>/<session>" and validates both halves, which
-// become a workspace bucket name and a sandbox session ID.
-func parseSessionKey(key string) (tenant, sessionID string, err error) {
-	tenant, sessionID, ok := strings.Cut(key, "/")
+// parseThreadKey splits "<tenant>/<thread>" and validates both halves, which
+// become a workspace bucket name and a sandbox ID.
+func parseThreadKey(key string) (tenant, threadID string, err error) {
+	tenant, threadID, ok := strings.Cut(key, "/")
 	switch {
-	case !ok || tenant == "" || sessionID == "" || strings.Contains(sessionID, "/"):
-		return "", "", restate.TerminalErrorf("session key must be <tenant>/<session>")
+	case !ok || tenant == "" || threadID == "" || strings.Contains(threadID, "/"):
+		return "", "", restate.TerminalErrorf("thread key must be <tenant>/<thread>")
 	case !natsx.ValidID(tenant):
 		return "", "", restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
-	case !natsx.ValidID(sessionID):
-		return "", "", restate.TerminalErrorf("session id: %v", natsx.ErrInvalidID)
+	case !natsx.ValidID(threadID):
+		return "", "", restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
 	}
-	return tenant, sessionID, nil
+	return tenant, threadID, nil
 }

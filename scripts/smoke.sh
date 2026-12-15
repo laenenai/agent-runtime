@@ -8,7 +8,7 @@
 set -euo pipefail
 
 api="${APIGW_URL:-http://localhost:8088}"
-session="smoke$RANDOM"
+thread="smoke$RANDOM"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -28,8 +28,8 @@ curl_api() {
     -H "X-Tenant: dev" -H "X-User: dev" "$@"
 }
 
-send="$(curl_api --data "{\"session_id\":\"$session\",\"message\":\"How many rows per region are in sample.csv? Answer as region=count pairs.\",\"dev_files\":[{\"name\":\"sample.csv\",\"content\":\"$content\"}]}" \
-  "$api/laenenai.agentruntime.v1.SessionService/SendMessage")"
+send="$(curl_api --data "{\"thread_id\":\"$thread\",\"message\":\"How many rows per region are in sample.csv? Answer as region=count pairs.\",\"dev_files\":[{\"name\":\"sample.csv\",\"content\":\"$content\"}]}" \
+  "$api/laenenai.agentruntime.v1.ThreadService/SendMessage")"
 run_id="$(jq -r .runId <<<"$send")"
 echo "run: $run_id"
 

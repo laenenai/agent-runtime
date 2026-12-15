@@ -17,7 +17,7 @@ flowchart LR
   subgraph core["Core zone"]
     apigw[API gateway<br/>OIDC · Connect]
     subgraph restate["Restate cluster ×3"]
-      session[Session<br/>Virtual Object]
+      thread[Thread<br/>Virtual Object]
       run[Run workflow<br/>agent loop]
       sbx[SandboxSession<br/>Virtual Object]
       ingest[Ingestion workflow]
@@ -49,7 +49,7 @@ flowchart LR
     vm[Firecracker microVMs<br/>no NIC · envd over vsock]
   end
 
-  apigw --> session --> run
+  apigw --> thread --> run
   run --> mgw --> litellm --> localllm
   litellm --> egress --> publicllm
   run --> router
@@ -133,7 +133,7 @@ agent-runtime/
 | Tool | Used for | From which stage |
 |---|---|---|
 | **mise** | Every tool version (Go, buf, sqlc, golangci-lint, gofumpt, node, pnpm, nats CLI, restate CLI); every task; the merge gate `mise run check` | 1 |
-| **connect-go + buf** | The public API (`SessionService`, `RunService`) and later the control-plane API. Server streaming (`WatchRun`) works over HTTP/1.1, so browsers use it through connect-es. | 1 |
+| **connect-go + buf** | The public API (`ThreadService`, `RunService`) and later the control-plane API. Server streaming (`WatchRun`) works over HTTP/1.1, so browsers use it through connect-es. | 1 |
 | **Postgres + sqlc** | Conversation history, skill registry, tool and model registry, tenants, approvals, usage. Migrations through `laenenai/pgmigrate`. Tests use testcontainers with `pgvector/pgvector:pg18`. | 2+ (first: skill registry / policy data) |
 | **laenenai/audit** | The append-only, hash-chained audit store (spec §18) | 2+ |
 | **laenenai/keyring + seal** | Envelope encryption with OpenBao Transit, for stored secrets and sensitive conversation data | 3+ |

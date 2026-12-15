@@ -22,8 +22,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
-// fakeSessions records the last SendMessage request.
-type fakeSessions struct {
+// fakeThreads records the last SendMessage request.
+type fakeThreads struct {
 	mu           sync.Mutex
 	got          *v1.SendMessageRequest
 	tenant, user string
@@ -34,7 +34,7 @@ type fakeSessions struct {
 	listErr      error
 }
 
-func (f *fakeSessions) SendMessage(
+func (f *fakeThreads) SendMessage(
 	_ context.Context,
 	req *connect.Request[v1.SendMessageRequest],
 ) (*connect.Response[v1.SendMessageResponse], error) {
@@ -53,7 +53,7 @@ func (f *fakeSessions) SendMessage(
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: runID}), nil
 }
 
-func (f *fakeSessions) ListModels(
+func (f *fakeThreads) ListModels(
 	_ context.Context,
 	_ *connect.Request[v1.ListModelsRequest],
 ) (*connect.Response[v1.ListModelsResponse], error) {
@@ -68,7 +68,7 @@ func (f *fakeSessions) ListModels(
 	}), nil
 }
 
-func (f *fakeSessions) snapshot() (*v1.SendMessageRequest, string, string) {
+func (f *fakeThreads) snapshot() (*v1.SendMessageRequest, string, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.got, f.tenant, f.user
@@ -126,18 +126,18 @@ func (f *fakeRuns) cancelledRuns() []string {
 // newClients mounts both fake services behind one httptest server.
 func newClients(
 	t *testing.T,
-	sessions *fakeSessions,
+	threads *fakeThreads,
 	runs *fakeRuns,
-) (v1connect.SessionServiceClient, v1connect.RunServiceClient) {
+) (v1connect.ThreadServiceClient, v1connect.RunServiceClient) {
 	t.Helper()
 	mux := http.NewServeMux()
-	sessionPath, sessionHandler := v1connect.NewSessionServiceHandler(sessions)
-	mux.Handle(sessionPath, sessionHandler)
+	threadPath, threadHandler := v1connect.NewThreadServiceHandler(threads)
+	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(runs)
 	mux.Handle(runPath, runHandler)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return v1connect.NewSessionServiceClient(srv.Client(), srv.URL),
+	return v1connect.NewThreadServiceClient(srv.Client(), srv.URL),
 		v1connect.NewRunServiceClient(srv.Client(), srv.URL)
 }
 
@@ -155,7 +155,7 @@ func runEvents() []*v1.RunEvent {
 
 // testConfig is the dev identity every test uses.
 func testConfig(api string) chat.Config {
-	return chat.Config{API: api, Tenant: "dev", User: "dev", Session: "s-test"}
+	return chat.Config{API: api, Tenant: "dev", User: "dev", Thread: "s-test"}
 }
 
 func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
@@ -165,9 +165,9 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 		t.Fatalf("write attachment: %v", err)
 	}
 
-	sessions := &fakeSessions{}
+	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents()}
-	sc, rc := newClients(t, sessions, runs)
+	sc, rc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	err := chat.Run(
@@ -182,7 +182,7 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
-	got, tenant, user := sessions.snapshot()
+	got, tenant, user := threads.snapshot()
 	if got == nil {
 		t.Fatal("SendMessage was not called")
 	}
@@ -210,10 +210,10 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 }
 
 func TestChatRunInProgressMessage(t *testing.T) {
-	sessions := &fakeSessions{
+	threads := &fakeThreads{
 		err: connect.NewError(connect.CodeFailedPrecondition, errors.New("run in progress")),
 	}
-	sc, rc := newClients(t, sessions, &fakeRuns{})
+	sc, rc := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
@@ -221,32 +221,32 @@ func TestChatRunInProgressMessage(t *testing.T) {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
-	const want = "a run is still in progress in this session — wait or /new"
+	const want = "a run is still in progress in this thread — wait or /new"
 	if !strings.Contains(out.String(), want) {
 		t.Errorf("output lacks %q:\n%s", want, out.String())
 	}
 }
 
-// sessionIDRe finds "session <id>" lines, including "new session <id>".
-var sessionIDRe = regexp.MustCompile(`session (s-[0-9a-z]+)`)
+// threadIDRe finds "thread <id>" lines, including "new thread <id>".
+var threadIDRe = regexp.MustCompile(`thread (s-[0-9a-z]+)`)
 
-func TestChatNewSessionChangesID(t *testing.T) {
-	sessions := &fakeSessions{}
-	sc, rc := newClients(t, sessions, &fakeRuns{})
+func TestChatNewThreadChangesID(t *testing.T) {
+	threads := &fakeThreads{}
+	sc, rc := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/session\n/new\n/session\n"), &out, sc, rc); err != nil {
+		strings.NewReader("/thread\n/new\n/thread\n"), &out, sc, rc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
-	ids := sessionIDRe.FindAllStringSubmatch(out.String(), -1)
+	ids := threadIDRe.FindAllStringSubmatch(out.String(), -1)
 	if len(ids) < 2 {
-		t.Fatalf("output names fewer than two sessions:\n%s", out.String())
+		t.Fatalf("output names fewer than two threads:\n%s", out.String())
 	}
 	first, last := ids[0][1], ids[len(ids)-1][1]
 	if first == last {
-		t.Errorf("session id did not change: %q", first)
+		t.Errorf("thread id did not change: %q", first)
 	}
 }
 
@@ -259,7 +259,7 @@ func TestChatUnreachableAPI(t *testing.T) {
 	var out strings.Builder
 	err := chat.Run(context.Background(), testConfig(url),
 		strings.NewReader("hi\n/quit\n"), &out,
-		v1connect.NewSessionServiceClient(http.DefaultClient, url),
+		v1connect.NewThreadServiceClient(http.DefaultClient, url),
 		v1connect.NewRunServiceClient(http.DefaultClient, url),
 	)
 	if err != nil {
@@ -274,9 +274,9 @@ func TestChatInterruptedRunReturnsToPrompt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sessions := &fakeSessions{}
+	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents(), cancel: cancel}
-	sc, rc := newClients(t, sessions, runs)
+	sc, rc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	done := make(chan error, 1)
@@ -301,8 +301,8 @@ func TestChatInterruptedRunReturnsToPrompt(t *testing.T) {
 }
 
 func TestChatRejectsInvalidRunID(t *testing.T) {
-	sessions := &fakeSessions{runID: "not a run id"}
-	sc, rc := newClients(t, sessions, &fakeRuns{})
+	threads := &fakeThreads{runID: "not a run id"}
+	sc, rc := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
@@ -318,11 +318,11 @@ func TestChatRejectsInvalidRunID(t *testing.T) {
 // chosen one with the following message. A name outside the list is refused
 // with the allowed names, and does not change the model in use.
 func TestModelCommand(t *testing.T) {
-	sessions := &fakeSessions{
+	threads := &fakeThreads{
 		models:       []string{"test-model", "glm"},
 		defaultModel: "test-model",
 	}
-	sc, rc := newClients(t, sessions, &fakeRuns{events: runEvents()})
+	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
 
 	var out strings.Builder
 	err := chat.Run(context.Background(), testConfig("http://api.test"),
@@ -344,7 +344,7 @@ func TestModelCommand(t *testing.T) {
 		t.Errorf("output does not list the allowed models:\n%s", text)
 	}
 
-	got, _, _ := sessions.snapshot()
+	got, _, _ := threads.snapshot()
 	if got == nil {
 		t.Fatal("SendMessage was not called")
 	}
@@ -356,11 +356,11 @@ func TestModelCommand(t *testing.T) {
 // TestCancelCommandCallsCancelRun cancels the run whose watch ended without a
 // terminal event, which is the run /cancel is for.
 func TestCancelCommandCallsCancelRun(t *testing.T) {
-	sessions := &fakeSessions{}
+	threads := &fakeThreads{}
 	runs := &fakeRuns{events: []*v1.RunEvent{
 		{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`},
 	}}
-	sc, rc := newClients(t, sessions, runs)
+	sc, rc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
@@ -382,12 +382,12 @@ func TestChatInterruptOffersCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sessions := &fakeSessions{}
+	threads := &fakeThreads{}
 	runs := &fakeRuns{
 		events: []*v1.RunEvent{{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`}},
 		cancel: cancel,
 	}
-	sc, rc := newClients(t, sessions, runs)
+	sc, rc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	done := make(chan error, 1)
@@ -413,16 +413,16 @@ func TestChatInterruptOffersCancel(t *testing.T) {
 	}
 }
 
-// TestChatRejectsInvalidSessionID verifies the CLI validates a session before
+// TestChatRejectsInvalidThreadID verifies the CLI validates a thread before
 // building a request.
-func TestChatRejectsInvalidSessionID(t *testing.T) {
+func TestChatRejectsInvalidThreadID(t *testing.T) {
 	// Every ID the CLI sends reaches a Restate key, so it is validated here
 	// before the request is built.
 	cfg := testConfig("http://api.test")
-	cfg.Session = "not a session id"
+	cfg.Thread = "not a thread id"
 	var out strings.Builder
 	err := chat.Run(context.Background(), cfg, strings.NewReader(""), &out,
-		v1connect.NewSessionServiceClient(http.DefaultClient, cfg.API),
+		v1connect.NewThreadServiceClient(http.DefaultClient, cfg.API),
 		v1connect.NewRunServiceClient(http.DefaultClient, cfg.API),
 	)
 	if !errors.Is(err, natsx.ErrInvalidID) {

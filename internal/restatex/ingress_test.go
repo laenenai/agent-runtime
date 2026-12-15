@@ -33,7 +33,7 @@ func TestIngressPaths(t *testing.T) {
 	var out struct {
 		OK bool `json:"ok"`
 	}
-	if err := ing.Call(ctx, "Session", "acme/s1", "Send", map[string]string{"x": "y"}, &out); err != nil {
+	if err := ing.Call(ctx, "Thread", "acme/s1", "Send", map[string]string{"x": "y"}, &out); err != nil {
 		t.Fatalf("Call: %v", err)
 	}
 	if !out.OK {
@@ -47,7 +47,7 @@ func TestIngressPaths(t *testing.T) {
 	}
 
 	cases := []request{
-		{method: http.MethodPost, path: "/Session/acme%2Fs1/Send"},
+		{method: http.MethodPost, path: "/Thread/acme%2Fs1/Send"},
 		{method: http.MethodPost, path: "/restate/awakeables/sign_1abc/resolve"},
 		{method: http.MethodGet, path: "/restate/workflow/Run/r1/output"},
 	}
@@ -74,10 +74,10 @@ func TestIngressEmptyKey(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
-	if err := ing.Call(context.Background(), "Session", "", "Send", nil, nil); err != nil {
+	if err := ing.Call(context.Background(), "Thread", "", "Send", nil, nil); err != nil {
 		t.Fatalf("Call: %v", err)
 	}
-	if want := "/Session/Send"; path != want {
+	if want := "/Thread/Send"; path != want {
 		t.Fatalf("path = %q, want %q", path, want)
 	}
 }
@@ -92,10 +92,10 @@ func TestIngressSend(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
-	if err := ing.Send(context.Background(), "Session", "s1", "Ensure", map[string]string{"t": "x"}, nil); err != nil {
+	if err := ing.Send(context.Background(), "Thread", "s1", "Ensure", map[string]string{"t": "x"}, nil); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	if want := "/Session/s1/Ensure/send"; path != want {
+	if want := "/Thread/s1/Ensure/send"; path != want {
 		t.Fatalf("path = %q, want %q", path, want)
 	}
 }
@@ -110,7 +110,7 @@ func TestIngressHTTPError(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
-	err := ing.Call(context.Background(), "Session", "s1", "Ensure", nil, nil)
+	err := ing.Call(context.Background(), "Thread", "s1", "Ensure", nil, nil)
 	var herr *restatex.HTTPError
 	if !errors.As(err, &herr) {
 		t.Fatalf("err = %v, want *restatex.HTTPError", err)

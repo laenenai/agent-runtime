@@ -32,7 +32,7 @@ func validWorkflow() *RunWorkflow {
 }
 
 func validInput(runID string) RunInput {
-	return RunInput{Tenant: "t1", SessionID: "s1", RunID: runID}
+	return RunInput{Tenant: "t1", ThreadID: "s1", RunID: runID}
 }
 
 // TestRunWorkflowValidate checks every value from outside the process that
@@ -49,10 +49,10 @@ func TestRunWorkflowValidate(t *testing.T) {
 		{name: "empty run id", runID: "", in: validInput(""), want: false},
 		{name: "run id with a dot", runID: "r.1", in: validInput("r.1"), want: false},
 		{name: "mismatched run id", runID: "r1", in: validInput("r2"), want: false},
-		{name: "tenant path", runID: "r1", in: RunInput{Tenant: "../x", SessionID: "s1"}, want: false},
-		{name: "tenant with a slash", runID: "r1", in: RunInput{Tenant: "a/b", SessionID: "s1"}, want: false},
-		{name: "empty session", runID: "r1", in: RunInput{Tenant: "t1"}, want: false},
-		{name: "session with a wildcard", runID: "r1", in: RunInput{Tenant: "t1", SessionID: "*"}, want: false},
+		{name: "tenant path", runID: "r1", in: RunInput{Tenant: "../x", ThreadID: "s1"}, want: false},
+		{name: "tenant with a slash", runID: "r1", in: RunInput{Tenant: "a/b", ThreadID: "s1"}, want: false},
+		{name: "empty thread", runID: "r1", in: RunInput{Tenant: "t1"}, want: false},
+		{name: "thread with a wildcard", runID: "r1", in: RunInput{Tenant: "t1", ThreadID: "*"}, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -137,9 +137,9 @@ func TestParseModels(t *testing.T) {
 	}
 }
 
-// TestParseSessionKey checks the "<tenant>/<session>" key that becomes a
-// workspace bucket and a sandbox session ID.
-func TestParseSessionKey(t *testing.T) {
+// TestParseThreadKey checks the "<tenant>/<thread>" key that becomes a
+// workspace bucket and a sandbox ID.
+func TestParseThreadKey(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		key   string
@@ -156,13 +156,13 @@ func TestParseSessionKey(t *testing.T) {
 		{key: "t1/s.1", ok: false},
 	}
 	for _, tt := range tests {
-		tenant, sessionID, err := parseSessionKey(tt.key)
+		tenant, threadID, err := parseThreadKey(tt.key)
 		if got := err == nil; got != tt.ok {
-			t.Errorf("parseSessionKey(%q) error = %v, want ok=%v", tt.key, err, tt.ok)
+			t.Errorf("parseThreadKey(%q) error = %v, want ok=%v", tt.key, err, tt.ok)
 			continue
 		}
-		if tt.ok && (tenant != tt.parts[0] || sessionID != tt.parts[1]) {
-			t.Errorf("parseSessionKey(%q) = %q, %q, want %q, %q", tt.key, tenant, sessionID, tt.parts[0], tt.parts[1])
+		if tt.ok && (tenant != tt.parts[0] || threadID != tt.parts[1]) {
+			t.Errorf("parseThreadKey(%q) = %q, %q, want %q, %q", tt.key, tenant, threadID, tt.parts[0], tt.parts[1])
 		}
 	}
 }

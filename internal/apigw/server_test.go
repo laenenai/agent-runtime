@@ -29,7 +29,7 @@ type call struct {
 	err                   error
 }
 
-// fakeSender is a SessionSender that records its last call and answers with runID.
+// fakeSender is a ThreadSender that records its last call and answers with runID.
 // It is safe for concurrent use: the Connect server handles the request on its
 // own goroutine.
 type fakeSender struct {
@@ -69,20 +69,20 @@ func (f *fakeSender) snapshot() call {
 }
 
 type clients struct {
-	sessions agentruntimev1connect.SessionServiceClient
-	runs     agentruntimev1connect.RunServiceClient
+	threads agentruntimev1connect.ThreadServiceClient
+	runs    agentruntimev1connect.RunServiceClient
 }
 
 // newClients mounts apigw.New behind an httptest server and returns Connect
 // clients for both services.
-func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.SessionSender) clients {
+func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.ThreadSender) clients {
 	t.Helper()
 	srv := httptest.NewServer(apigw.New(cfg, js, s))
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
 	return clients{
-		sessions: agentruntimev1connect.NewSessionServiceClient(hc, srv.URL),
-		runs:     agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
+		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
+		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
 	}
 }
 
@@ -102,10 +102,10 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	res, err := c.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-		SessionId: "s1",
-		Message:   "count rows",
-		DevFiles:  []*v1.DevFile{{Name: "../../etc/data.csv", Content: []byte("a\n1\n")}},
+	res, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1",
+		Message:  "count rows",
+		DevFiles: []*v1.DevFile{{Name: "../../etc/data.csv", Content: []byte("a\n1\n")}},
 	}), "t1"))
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
@@ -115,8 +115,8 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 	}
 
 	got := fs.snapshot()
-	if got.service != "Session" || got.key != "t1/s1" || got.handler != "Send" {
-		t.Errorf("call = %s/%s/%s, want Session/t1/s1/Send", got.service, got.key, got.handler)
+	if got.service != "Thread" || got.key != "t1/s1" || got.handler != "Send" {
+		t.Errorf("call = %s/%s/%s, want Thread/t1/s1/Send", got.service, got.key, got.handler)
 	}
 	if got.in.Message != "count rows" {
 		t.Errorf("message = %q, want %q", got.in.Message, "count rows")
@@ -163,8 +163,8 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "dev auth disabled",
 			run: func() error {
-				_, err := noAuth.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					SessionId: "s1", Message: "hi",
+				_, err := noAuth.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					ThreadId: "s1", Message: "hi",
 				}), "t1"))
 				return err
 			},
@@ -173,18 +173,18 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "no tenant header",
 			run: func() error {
-				_, err := dev.sessions.SendMessage(ctx, connect.NewRequest(&v1.SendMessageRequest{
-					SessionId: "s1", Message: "hi",
+				_, err := dev.threads.SendMessage(ctx, connect.NewRequest(&v1.SendMessageRequest{
+					ThreadId: "s1", Message: "hi",
 				}))
 				return err
 			},
 			want: connect.CodeUnauthenticated,
 		},
 		{
-			name: "invalid session id",
+			name: "invalid thread id",
 			run: func() error {
-				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					SessionId: "a.b", Message: "hi",
+				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					ThreadId: "a.b", Message: "hi",
 				}), "t1"))
 				return err
 			},
@@ -203,8 +203,8 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "invalid tenant",
 			run: func() error {
-				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					SessionId: "s1", Message: "hi",
+				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					ThreadId: "s1", Message: "hi",
 				}), "x*y"))
 				return err
 			},
@@ -213,8 +213,8 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "dev file escapes the workspace",
 			run: func() error {
-				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					SessionId: "s1", Message: "hi",
+				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					ThreadId: "s1", Message: "hi",
 					DevFiles: []*v1.DevFile{{Name: "..", Content: []byte("x")}},
 				}), "t1"))
 				return err
@@ -224,8 +224,8 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "dev files exceed the cap",
 			run: func() error {
-				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					SessionId: "s1", Message: "hi",
+				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					ThreadId: "s1", Message: "hi",
 					DevFiles: []*v1.DevFile{
 						{Name: "a.csv", Content: make([]byte, 6<<20)},
 						{Name: "b.csv", Content: make([]byte, 5<<20)},
@@ -255,8 +255,8 @@ func TestRunInProgress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-		SessionId: "s1", Message: "hi",
+	_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1", Message: "hi",
 	}), "t1"))
 	if got := connect.CodeOf(err); got != connect.CodeFailedPrecondition {
 		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", got, err)
@@ -282,10 +282,10 @@ func TestSendMessageRejectsUnknownModel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-		SessionId: "s1",
-		Message:   "hi",
-		Model:     "not-a-model",
+	_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1",
+		Message:  "hi",
+		Model:    "not-a-model",
 	}), "t1"))
 	if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {
 		t.Fatalf("code = %v, want InvalidArgument (err: %v)", got, err)
@@ -296,7 +296,7 @@ func TestSendMessageRejectsUnknownModel(t *testing.T) {
 		}
 	}
 	if got := fs.snapshot(); got.service != "" {
-		t.Errorf("Session was called for a refused model: %s/%s/%s", got.service, got.key, got.handler)
+		t.Errorf("Thread was called for a refused model: %s/%s/%s", got.service, got.key, got.handler)
 	}
 }
 
@@ -312,7 +312,7 @@ func TestListModels(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	res, err := c.sessions.ListModels(ctx, withDev(connect.NewRequest(&v1.ListModelsRequest{}), "t1"))
+	res, err := c.threads.ListModels(ctx, withDev(connect.NewRequest(&v1.ListModelsRequest{}), "t1"))
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}

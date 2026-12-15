@@ -45,15 +45,15 @@ var modelMaxAttempts uint = 6
 // RunInput is the workflow's input: who the run is for, the transcript so far,
 // and any files already staged in the tenant's workspace.
 type RunInput struct {
-	Tenant    string            `json:"tenant"`
-	SessionID string            `json:"session_id"`
-	RunID     string            `json:"run_id"`
-	Model     string            `json:"model,omitempty"`
-	History   []llm.Message     `json:"history,omitempty"`
-	Files     []proto.StageFile `json:"files,omitempty"`
+	Tenant   string            `json:"tenant"`
+	ThreadID string            `json:"thread_id"`
+	RunID    string            `json:"run_id"`
+	Model    string            `json:"model,omitempty"`
+	History  []llm.Message     `json:"history,omitempty"`
+	Files    []proto.StageFile `json:"files,omitempty"`
 }
 
-// RunOutput is what the Session object appends to its history when the run
+// RunOutput is what the Thread object appends to its history when the run
 // finishes.
 type RunOutput struct {
 	Final      string        `json:"final"`
@@ -82,7 +82,7 @@ type RunWorkflow struct {
 func (w *RunWorkflow) ServiceName() string { return "Run" }
 
 // Run executes the loop, publishes the run's lifecycle events, then destroys
-// the sandbox and completes the Session object.
+// the sandbox and completes the Thread object.
 func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, error) {
 	runID := restate.Key(ctx)
 	if err := w.validate(runID, in); err != nil {
@@ -135,7 +135,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 			return RunOutput{}, err
 		}
 		// A failed run still has to release its sandbox and clear the
-		// session's active-run slot, or the conversation could never start
+		// thread's active-run slot, or the conversation could never start
 		// another run. Completion carries no messages: a failed run adds
 		// nothing to the transcript.
 		if d.sandboxCreated {
@@ -143,7 +143,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 				return RunOutput{}, err
 			}
 		}
-		if err := completeSession(ctx, in.Tenant, in.SessionID, runID, nil); err != nil {
+		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, nil); err != nil {
 			return RunOutput{}, err
 		}
 		return RunOutput{}, err
@@ -158,7 +158,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 			return RunOutput{}, err
 		}
 	}
-	if err := completeSession(ctx, in.Tenant, in.SessionID, runID, out.Messages); err != nil {
+	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, out.Messages); err != nil {
 		return RunOutput{}, err
 	}
 	return result, nil
@@ -174,8 +174,8 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("run input names a different run")
 	case !natsx.ValidID(in.Tenant):
 		return restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
-	case !natsx.ValidID(in.SessionID):
-		return restate.TerminalErrorf("session id: %v", natsx.ErrInvalidID)
+	case !natsx.ValidID(in.ThreadID):
+		return restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
 	case w.LLM == nil, w.Registry == nil, w.Pub == nil:
 		return restate.ToTerminalError(errors.New("agent: run workflow is missing a model client, registry or publisher"))
 	case w.Model == "":
@@ -278,7 +278,7 @@ type durableRun struct {
 
 // Model journals one model completion and its event stream. The retry budget
 // is bounded: without it a LiteLLM outage would be retried forever and the
-// Session would stay locked. When the budget is exhausted Restate returns a
+// Thread would stay locked. When the budget is exhausted Restate returns a
 // terminal error, which Run turns into RUN_ERROR.
 func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Completion, error) {
 	if err := d.stopIfCancelled(); err != nil {
@@ -416,14 +416,14 @@ func destroySandbox(ctx restate.WorkflowContext, runID string) error {
 	return nil
 }
 
-// completeSession hands the run's new messages to the Session object.
-func completeSession(ctx restate.WorkflowContext, tenant, sessionID, runID string, messages []llm.Message) error {
-	key := tenant + "/" + sessionID
-	if _, err := restate.Object[restate.Void](ctx, "Session", key, "Complete").Request(CompleteInput{
+// completeThread hands the run's new messages to the Thread object.
+func completeThread(ctx restate.WorkflowContext, tenant, threadID, runID string, messages []llm.Message) error {
+	key := tenant + "/" + threadID
+	if _, err := restate.Object[restate.Void](ctx, "Thread", key, "Complete").Request(CompleteInput{
 		RunID:    runID,
 		Messages: messages,
 	}); err != nil {
-		return fmt.Errorf("agent: complete session: %w", err)
+		return fmt.Errorf("agent: complete thread: %w", err)
 	}
 	return nil
 }

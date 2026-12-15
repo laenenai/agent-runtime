@@ -89,7 +89,7 @@ The industry is converging on *one capable agent + a library of skills* rather t
                          │    │                         ▲ AG-UI events (from NATS)             │
                          │    ▼                         │                                      │
                          │ Restate cluster (x3) ◄──► Agent Runtime services (Go)               │
-                         │                            ├─ Session  (Virtual Object)             │
+                         │                            ├─ Thread   (Virtual Object)             │
                          │                            ├─ Run      (workflow: the agent loop)   │
                          │                            ├─ SandboxSession (Virtual Object)       │
                          │                            └─ Ingestion (workflow)                  │
@@ -111,7 +111,7 @@ The industry is converging on *one capable agent + a library of skills* rather t
 | Component | Responsibility |
 |---|---|
 | **API Gateway** | OIDC authentication, tenant resolution, run submission, approval endpoints, HOTL controls, SSE/WebSocket event stream (reads from NATS). The only path to Restate ingress. |
-| **Agent Runtime** | Restate services implementing sessions, runs (agent loop), sandbox session lifecycle and ingestion. |
+| **Agent Runtime** | Restate services implementing threads, runs (agent loop), sandbox session lifecycle and ingestion. |
 | **Model Gateway** | Provider adapters, streaming + tool-call normalisation, classification-aware routing, budgets, metering. |
 | **Tool Router** | Resolves a tool call to its tier, enforces policy, executes, labels output with a classification. |
 | **Policy Engine** | Cedar policies evaluated in-process (`cedar-go`). |
@@ -125,7 +125,7 @@ The industry is converging on *one capable agent + a library of skills* rather t
 
 ## 6. The agent loop (Run workflow)
 
-One run = one Restate workflow invocation, triggered via the `Session` Virtual Object (keyed `tenant/session_id`; single writer per conversation).
+One run = one Restate workflow invocation, triggered via the `Thread` Virtual Object (keyed `tenant/thread_id`; single writer per conversation).
 
 1. **Prepare** (journaled): load tenant policy, user grants, the run's skill catalogue (name + description only — progressive disclosure), model selection, initial run classification level (from conversation inputs).
 2. **Loop** until final answer, step/budget limit, or cancellation:
@@ -171,7 +171,7 @@ Triggers:
 Mechanism: the run creates a Restate awakeable, emits an approval-request event, and suspends. The API Gateway resolves the awakeable when an authorised approver (run owner or tenant admin, per policy) answers. Every approval has a timeout; timeout means **deny**. While waiting, the run's sandbox VM is paused to a snapshot (§14).
 
 ### HOTL (the run continues while a person watches)
-Shared handlers on the `Session` Virtual Object:
+Shared handlers on the `Thread` Virtual Object:
 - `pause` / `resume` — honoured at the next loop iteration
 - `steer(message)` — injected as a user message at the next iteration
 - `cancel` — cancels the Restate invocation; cleanup destroys the sandbox session
@@ -479,7 +479,7 @@ vCPU, memory, workspace disk size, per-exec timeout, session maximum lifetime, o
 
 | Service | Type | Key | Role |
 |---|---|---|---|
-| `Session` | Virtual Object | `tenant/session_id` | Conversation state, starts runs, HOTL handlers |
+| `Thread` | Virtual Object | `tenant/thread_id` | Conversation state, starts runs, HOTL handlers |
 | `Run` | Workflow | `run_id` | The agent loop |
 | `SandboxSession` | Virtual Object | `sandbox_session_id` | Node assignment, lifecycle, snapshot location |
 | `Ingestion` | Workflow | `document_id` | RAG ingestion pipeline |

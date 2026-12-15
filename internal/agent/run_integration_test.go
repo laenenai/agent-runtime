@@ -83,7 +83,7 @@ func writeSSE(w http.ResponseWriter, chunks ...string) {
 }
 
 // TestRunEndToEnd runs the whole agent path against a real Restate server: the
-// Session object schedules the Run workflow, the workflow talks to a fake
+// Thread object schedules the Run workflow, the workflow talks to a fake
 // LiteLLM, runs python in the local sandbox backend, and streams events.
 func TestRunEndToEnd(t *testing.T) {
 	if testing.Short() {
@@ -108,14 +108,14 @@ func TestRunEndToEnd(t *testing.T) {
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
-		restate.Reflect(&agent.SessionObject{}),
+		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Session", "t1/s1", "Send", agent.SendInput{Message: "what is 6*7?"}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "what is 6*7?"}, &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	if first.RunID == "" {
@@ -124,7 +124,7 @@ func TestRunEndToEnd(t *testing.T) {
 
 	// The first completion is held open, so the run is certainly still active.
 	var second agent.SendOutput
-	err := ing.Call(ctx, "Session", "t1/s1", "Send", agent.SendInput{Message: "again"}, &second)
+	err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "again"}, &second)
 	if err == nil {
 		t.Fatal("second Send while a run is active succeeded, want a 409")
 	}
@@ -274,12 +274,12 @@ func TestRunUsesRequestedModel(t *testing.T) {
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
-		restate.Reflect(&agent.SessionObject{}),
+		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js}),
 	)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Session", "t1/s1", "Send",
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
 		agent.SendInput{Message: "hello", Model: "glm"}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -325,7 +325,7 @@ func sleepLiteLLM(t *testing.T) *httptest.Server {
 }
 
 // TestCancelDuringSandboxExec proves /cancel ends a run inside a five-minute
-// sandbox exec promptly, destroys the sandbox and releases the session.
+// sandbox exec promptly, destroys the sandbox and releases the thread.
 func TestCancelDuringSandboxExec(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs Docker for Restate and the sandbox container")
@@ -349,14 +349,14 @@ func TestCancelDuringSandboxExec(t *testing.T) {
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
-		restate.Reflect(&agent.SessionObject{}),
+		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js}),
 	)
 	startDaemonWith(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1}, vms)
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Session", "t1/s1", "Send",
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
 		agent.SendInput{Message: "sleep"}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -411,9 +411,9 @@ func TestCancelDuringSandboxExec(t *testing.T) {
 	// The sandbox is gone, not merely abandoned.
 	waitSandboxGone(ctx, t, send.RunID)
 
-	// The session is released: the same conversation accepts a new message.
+	// The thread is released: the same conversation accepts a new message.
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Session", "t1/s1", "Send",
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
 		agent.SendInput{Message: "try again"}, &second); err != nil {
 		t.Fatalf("Send after a cancelled run: %v", err)
 	}
@@ -445,7 +445,7 @@ func waitSandboxExec(ctx context.Context, t *testing.T, ing *restatex.Ingress, r
 
 // TestRunEndsWhenModelKeepsFailing proves a model outage ends the run instead
 // of being retried forever: the retry budget turns into RUN_ERROR, and the
-// Session is unlocked so the user can try again.
+// Thread is unlocked so the user can try again.
 func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -473,14 +473,14 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
-		restate.Reflect(&agent.SessionObject{}),
+		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Session", "t1/s1", "Send", agent.SendInput{Message: "hello"}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "hello"}, &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 
@@ -514,7 +514,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	// The failed run cleared active_run, so the same session accepts a new
 	// message.
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Session", "t1/s1", "Send", agent.SendInput{Message: "try again"}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "try again"}, &second); err != nil {
 		t.Fatalf("Send after a failed run: %v", err)
 	}
 	if second.RunID == "" || second.RunID == first.RunID {
