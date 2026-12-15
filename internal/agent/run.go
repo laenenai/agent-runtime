@@ -191,13 +191,15 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 			// A cancelled run is not a failure the user should read as one.
 			payload = errorEvent{Message: cancelledMessage}
 		}
-		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
-			return RunOutput{}, err
-		}
 		// A failed run still clears the thread's active-run slot, or the
 		// conversation could never start another run. Completion carries no
-		// messages: a failed run adds nothing to the transcript.
+		// messages: a failed run adds nothing to the transcript. The slot is
+		// released BEFORE RUN_ERROR is published, so a client that sends its
+		// next message on seeing the event finds the thread free.
 		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, nil); err != nil {
+			return RunOutput{}, err
+		}
+		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
 			return RunOutput{}, err
 		}
 		return RunOutput{}, err
@@ -208,10 +210,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	}
 	unexported := d.unexported()
 	result := RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
-	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported)); err != nil {
+	// Release the thread before announcing the end (see the error path).
+	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, out.Messages); err != nil {
 		return RunOutput{}, err
 	}
-	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, out.Messages); err != nil {
+	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported)); err != nil {
 		return RunOutput{}, err
 	}
 	return result, nil

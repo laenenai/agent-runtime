@@ -990,3 +990,43 @@ func startBridge(ctx context.Context, t *testing.T, js jetstream.JetStream, nc *
 		}
 	})
 }
+
+// A client that sends its next message the moment it sees RUN_FINISHED (or
+// RUN_ERROR) must find the thread free: the run releases the thread before
+// it announces the end.
+func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	llmSrv, _ := recordingLiteLLM(t)
+	nc, js := testenv.NATS(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Image:    "base",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+
+	for i := 0; i < 3; i++ {
+		var send agent.SendOutput
+		if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "hello"}, &send); err != nil {
+			t.Fatalf("Send %d right after the previous run ended: %v", i+1, err)
+		}
+		ch, err := events.Replay(ctx, js, send.RunID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range ch { // drains until RUN_FINISHED / RUN_ERROR closes it
+		}
+	}
+}
