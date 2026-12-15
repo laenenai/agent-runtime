@@ -34,6 +34,12 @@ const (
 	// mcpCallTimeout bounds one tools/call. Restate journals the result, so a
 	// request that hangs forever would leave the run stuck on one step.
 	mcpCallTimeout = 60 * time.Second
+
+	// targetArgMetaKey is the tool's _meta key that names the argument
+	// identifying what the call acts on. It is the wire contract shared with a
+	// tool server (see proto/laenenai/tools/v1/options.proto and
+	// deploy/dev/mcp/notes): the proto option's full name, carried verbatim.
+	targetArgMetaKey = "laenenai.tools.v1.target_arg"
 )
 
 // mcpTool is one tool exposed by an MCP server behind the agentgateway. Every
@@ -46,9 +52,13 @@ type mcpTool struct {
 	// model sees.
 	name string
 	spec llm.ToolSpec
-	// approval is true for anything that is not declared read-only. A tool
-	// with no annotations may do anything, so it is treated as a write.
-	approval bool
+	// level is the acknowledgement the annotations require. A tool with no
+	// annotations may do anything, so it is treated as a single write; only an
+	// explicit destructiveHint makes it double.
+	level ApprovalLevel
+	// targetArg is the argument that names the call's target, from the tool's
+	// _meta. The approval phrase includes its value when it is set.
+	targetArg string
 }
 
 // Spec implements Tool.
@@ -60,7 +70,13 @@ func (t *mcpTool) Kind() Kind { return KindMCP }
 // Approval reports whether a call must be confirmed by the user before it
 // runs. Approval is only ever false for a tool whose server declared
 // readOnlyHint; an unannotated tool is a write until proven otherwise.
-func (t *mcpTool) Approval() bool { return t.approval }
+func (t *mcpTool) Approval() bool { return t.level != ApprovalNone }
+
+// Level implements ApprovalPolicy.
+func (t *mcpTool) Level() ApprovalLevel { return t.level }
+
+// TargetArg implements ApprovalPolicy.
+func (t *mcpTool) TargetArg() string { return t.targetArg }
 
 // Invoke implements Tool. The MCP result is outside content: it is wrapped as
 // untrusted data and capped, so instructions a server happens to return are
@@ -147,11 +163,36 @@ func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
 				Description: mt.Description,
 				Parameters:  params,
 			},
-			approval: mt.Annotations == nil || !mt.Annotations.ReadOnlyHint,
+			level:     mcpApprovalLevel(mt.Annotations),
+			targetArg: mcpTargetArg(mt.Meta),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Spec().Name < out[j].Spec().Name })
 	return out, nil
+}
+
+// mcpApprovalLevel maps the MCP hints onto the runtime's levels. Only an
+// explicit destructiveHint makes a tool double; the MCP default for an
+// unannotated tool is a write, which needs one yes.
+func mcpApprovalLevel(annotations *mcp.ToolAnnotations) ApprovalLevel {
+	if annotations == nil {
+		return ApprovalSingle
+	}
+	if annotations.ReadOnlyHint {
+		return ApprovalNone
+	}
+	if annotations.DestructiveHint != nil && *annotations.DestructiveHint {
+		return ApprovalDouble
+	}
+	return ApprovalSingle
+}
+
+// mcpTargetArg reads the target argument from a tool's _meta. A value that is
+// not a string is ignored: the tool then gets the random phrase, which is the
+// safer fallback.
+func mcpTargetArg(meta mcp.Meta) string {
+	value, _ := meta[targetArgMetaKey].(string)
+	return value
 }
 
 // mcpModelName maps an MCP tool name onto a model-safe function name.

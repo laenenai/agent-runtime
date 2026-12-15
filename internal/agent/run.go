@@ -108,9 +108,18 @@ type RunWorkflow struct {
 	IdleTimeoutMax time.Duration
 	Image          string
 	MaxSteps       int
-	Registry       *tools.Registry
-	Skills         *skills.Catalog
-	Controls       Controls
+	// Registry is the tools a model may call.
+	Registry *tools.Registry
+	// DestructiveTools lists runtime tool names that always need a typed
+	// acknowledgement, beyond what the tool's own metadata declares. It is the
+	// tenant's DESTRUCTIVE_TOOLS override.
+	DestructiveTools []string
+	// TargetArgs maps a runtime tool name to the argument that names its
+	// target, overriding the tool's own _meta. It is the tenant's TARGET_ARGS
+	// override.
+	TargetArgs map[string]string
+	Skills     *skills.Catalog
+	Controls   Controls
 	// Ingress makes the out-of-run Restate calls an operator switch needs:
 	// resolving a pending approval awakeable. Production always sets it; nil
 	// leaves a pending approval waiting for its own timeout.
@@ -557,14 +566,18 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		err    error
 	)
 	tool, ok := d.w.Registry.Lookup(call.Name)
+	level, targetArg := tools.ApprovalNone, ""
+	if ok {
+		level, targetArg = d.approvalPolicy(call.Name, tool)
+	}
 	// A tool that changes something outside the runtime waits for a person
 	// before it runs. A denial is a result the model reads, not a Go error: the
 	// run continues and the model can propose something else.
 	approval := approvalOutcomeNone
 	approved := true
-	if ok && tool.Approval() {
+	if ok && level != tools.ApprovalNone {
 		var denial string
-		approval, denial, err = d.requestApproval(stepID, call)
+		approval, denial, err = d.requestApproval(stepID, call, level, targetArg)
 		if err != nil {
 			return tools.Result{}, err
 		}
@@ -636,7 +649,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	if ok {
 		kind = string(tool.Kind())
 	}
-	d.recordToolUse(call.Name, kind, result.IsError, approval)
+	d.recordToolUse(call.Name, kind, result.IsError, approval, string(level), level == tools.ApprovalDouble && approval == approvalOutcomeApproved)
 	if err := d.recordTool(call, result); err != nil {
 		return tools.Result{}, err
 	}
@@ -660,16 +673,33 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	return result, nil
 }
 
+// approvalPolicy is the effective approval policy for one tool call: the
+// tool's own metadata with the tenant's DESTRUCTIVE_TOOLS and TARGET_ARGS
+// overrides applied last.
+func (d *durableRun) approvalPolicy(name string, tool tools.Tool) (tools.ApprovalLevel, string) {
+	level := tools.LevelOf(tool)
+	if containsString(d.w.DestructiveTools, name) {
+		level = tools.ApprovalDouble
+	}
+	target := tools.TargetArgOf(tool)
+	if arg, ok := d.w.TargetArgs[name]; ok {
+		target = arg
+	}
+	return level, target
+}
+
 // stoppedToolResult publishes the events for a tool call an operator stopped.
 // The model still sees what it tried and the operator's reason; the tool itself
 // is never invoked.
 func (d *durableRun) stoppedToolResult(stepID string, call llm.ToolCall, content string) (tools.Result, error) {
 	result := tools.Result{IsError: true, Content: content}
 	kind := ""
+	level := tools.ApprovalNone
 	if tool, ok := d.w.Registry.Lookup(call.Name); ok {
 		kind = string(tool.Kind())
+		level, _ = d.approvalPolicy(call.Name, tool)
 	}
-	d.recordToolUse(call.Name, kind, true, approvalOutcomeNone)
+	d.recordToolUse(call.Name, kind, true, approvalOutcomeNone, string(level), false)
 	if err := d.recordTool(call, result); err != nil {
 		return tools.Result{}, err
 	}

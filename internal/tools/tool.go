@@ -92,6 +92,61 @@ type Env struct {
 	Context toolctx.Context
 }
 
+// ApprovalLevel says how much human acknowledgement a tool call needs. A
+// read-only tool needs none, a write a single yes, and a destructive action a
+// second, typed confirmation of the phrase the runtime generated.
+type ApprovalLevel string
+
+const (
+	// ApprovalNone is a tool that only reads.
+	ApprovalNone ApprovalLevel = "none"
+	// ApprovalSingle is a write: a person answers yes or no.
+	ApprovalSingle ApprovalLevel = "single"
+	// ApprovalDouble is a destructive action: after yes, the person must type
+	// the phrase the runtime computed for this exact call.
+	ApprovalDouble ApprovalLevel = "double"
+)
+
+// Valid reports whether l is one of the three levels.
+func (l ApprovalLevel) Valid() bool {
+	return l == ApprovalNone || l == ApprovalSingle || l == ApprovalDouble
+}
+
+// ApprovalPolicy is implemented by a tool that knows more than whether a call
+// needs approval: how strong the acknowledgement must be and which argument
+// names the object the call changes. A tool that does not implement it is
+// single when Approval is true and none otherwise.
+type ApprovalPolicy interface {
+	Level() ApprovalLevel
+	TargetArg() string
+}
+
+// LevelOf returns a tool's approval level. It is the one place the runtime
+// decides between a yes and a typed phrase. A tool that implements the policy
+// but names an unknown level fails closed as double; a tool that does not
+// implement it is single when Approval is true and none otherwise.
+func LevelOf(t Tool) ApprovalLevel {
+	if policy, ok := t.(ApprovalPolicy); ok {
+		if level := policy.Level(); level.Valid() {
+			return level
+		}
+		return ApprovalDouble // an unknown level fails closed
+	}
+	if t.Approval() {
+		return ApprovalSingle
+	}
+	return ApprovalNone
+}
+
+// TargetArgOf returns the argument that names a tool's target, or "" when the
+// tool does not declare one.
+func TargetArgOf(t Tool) string {
+	if policy, ok := t.(ApprovalPolicy); ok {
+		return policy.TargetArg()
+	}
+	return ""
+}
+
 // Tool is one callable tool. Spec is the model-facing description, Kind says
 // whether it needs a sandbox, Approval says whether a call must be confirmed by
 // a person before it runs, and Invoke runs it with raw, untrusted arguments.

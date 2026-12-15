@@ -150,13 +150,17 @@ type fakeRuns struct {
 	cancel   context.CancelFunc
 	canceled []string
 	answered []approvalAnswer
+	// requireConfirmation, when set, makes Approve refuse any other
+	// confirmation the way the gateway does.
+	requireConfirmation string
 }
 
 // approvalAnswer is one Approve call a test can inspect.
 type approvalAnswer struct {
-	runID      string
-	approvalID string
-	approved   bool
+	runID        string
+	approvalID   string
+	approved     bool
+	confirmation string
 }
 
 func (f *fakeRuns) WatchRun(
@@ -199,10 +203,14 @@ func (f *fakeRuns) Approve(
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.answered = append(f.answered, approvalAnswer{
-		runID:      req.Msg.GetRunId(),
-		approvalID: req.Msg.GetApprovalId(),
-		approved:   req.Msg.GetApproved(),
+		runID:        req.Msg.GetRunId(),
+		approvalID:   req.Msg.GetApprovalId(),
+		approved:     req.Msg.GetApproved(),
+		confirmation: req.Msg.GetConfirmation(),
 	})
+	if want := f.requireConfirmation; want != "" && req.Msg.GetApproved() && req.Msg.GetConfirmation() != want {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("confirmation does not match"))
+	}
 	return connect.NewResponse(&v1.ApproveResponse{}), nil
 }
 
@@ -719,6 +727,90 @@ func TestApprovalAutoApprove(t *testing.T) {
 		t.Errorf("output lacks the auto-approval marker:\n%s", out.String())
 	}
 	if got, want := runs.answers(), []approvalAnswer{{runID: "r1", approvalID: "aw-1", approved: true}}; !slices.Equal(got, want) {
+		t.Errorf("Approve calls = %+v, want %+v", got, want)
+	}
+}
+
+// destructiveApprovalRequest is one run that asks to delete a note and then
+// finishes. The runtime computed the phrase; the model never supplies it.
+func destructiveApprovalRequest() []*v1.RunEvent {
+	ts := timestamppb.New(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+	return []*v1.RunEvent{
+		{Type: "TOOL_CALL_START", StepId: "t1-0", PayloadJson: `{"tool_call_id":"c1","name":"mcp_notes_delete"}`, Ts: ts},
+		{
+			Type: "CUSTOM", StepId: "t1-0", Ts: ts,
+			PayloadJson: `{"name":"approval.requested","approval_id":"aw-2","tool":"mcp_notes_delete","level":"double","phrase":"delete 7","arguments":{"id":"7"},"args":{"id":"7"},"args_sha256":"abc","timeout_sec":600}`,
+		},
+		{Type: "RUN_FINISHED", PayloadJson: `{"final":"done"}`, Ts: timestamppb.New(ts.AsTime().Add(time.Second))},
+	}
+}
+
+// TestApprovalDestructivePhrase proves a destructive action asks for the
+// runtime's phrase after the yes, and sends it with the approval.
+func TestApprovalDestructivePhrase(t *testing.T) {
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: destructiveApprovalRequest()}
+	sc, rc := newClients(t, threads, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\ny\ndelete 7\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	const want = "Type  delete 7  to confirm:"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("output lacks %q:\n%s", want, out.String())
+	}
+	wantCalls := []approvalAnswer{{runID: "r1", approvalID: "aw-2", approved: true, confirmation: "delete 7"}}
+	if got := runs.answers(); !slices.Equal(got, wantCalls) {
+		t.Errorf("Approve calls = %+v, want %+v", got, wantCalls)
+	}
+}
+
+// TestApprovalDestructiveRetriesPhrase proves a wrong phrase is reported by
+// the gateway, prompted again, and the approval only proceeds on a match.
+func TestApprovalDestructiveRetriesPhrase(t *testing.T) {
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: destructiveApprovalRequest(), requireConfirmation: "delete 7"}
+	sc, rc := newClients(t, threads, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\ny\ndelete 6\ndelete 7\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "confirmation does not match") {
+		t.Errorf("output lacks the mismatch report:\n%s", out.String())
+	}
+	want := []approvalAnswer{
+		{runID: "r1", approvalID: "aw-2", approved: true, confirmation: "delete 6"},
+		{runID: "r1", approvalID: "aw-2", approved: true, confirmation: "delete 7"},
+	}
+	if got := runs.answers(); !slices.Equal(got, want) {
+		t.Errorf("Approve calls = %+v, want %+v", got, want)
+	}
+}
+
+// TestYesDoesNotConfirmDestructive proves --yes alone does not approve a
+// destructive action: the scripted path must opt in with --yes-destructive.
+func TestYesDoesNotConfirmDestructive(t *testing.T) {
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: destructiveApprovalRequest()}
+	sc, rc := newClients(t, threads, runs)
+
+	cfg := testConfig("http://api.test")
+	cfg.Yes = true
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if strings.Contains(out.String(), "(auto-approved)") {
+		t.Errorf("--yes auto-approved a destructive action:\n%s", out.String())
+	}
+	want := []approvalAnswer{{runID: "r1", approvalID: "aw-2", approved: false}}
+	if got := runs.answers(); !slices.Equal(got, want) {
 		t.Errorf("Approve calls = %+v, want %+v", got, want)
 	}
 }

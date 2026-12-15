@@ -95,6 +95,11 @@ type (
 	}
 )
 
+// notesTargetArgKey is the tool _meta key the runtime reads to build a
+// destructive action's confirmation phrase (see internal/tools/mcp.go). It is
+// the full name of the proto option laenenai.tools.v1.target_arg.
+const notesTargetArgKey = "laenenai.tools.v1.target_arg"
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(logger)
@@ -140,6 +145,7 @@ func main() {
 		Name:        "notes.delete",
 		Description: "Delete a note by id. This cannot be undone.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
+		Meta:        mcp.Meta{notesTargetArgKey: "id"},
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in deleteArgs) (*mcp.CallToolResult, any, error) {
 		if !s.delete(in.ID) {
 			return nil, nil, fmt.Errorf("no note with id %q", in.ID)

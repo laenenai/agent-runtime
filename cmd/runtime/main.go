@@ -52,6 +52,16 @@ func run() error {
 	listen := envOr("LISTEN", ":9080")
 	models := agent.ParseModels(os.Getenv("MODELS"), os.Getenv("MODEL"))
 	image := envOr("SANDBOX_IMAGE", agent.DefaultSandboxImage)
+	// The tenant's approval overrides. A malformed list is a startup error
+	// rather than a silent fallback to a weaker acknowledgement.
+	destructiveTools, err := agent.ParseDestructiveTools(os.Getenv("DESTRUCTIVE_TOOLS"))
+	if err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
+	targetArgs, err := agent.ParseTargetArgs(os.Getenv("TARGET_ARGS"))
+	if err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
 	litellmURL := os.Getenv("LITELLM_URL")
 	if litellmURL == "" {
 		return errors.New("runtime: LITELLM_URL is required")
@@ -147,19 +157,21 @@ func run() error {
 	}
 	pub := events.NewPublisher(js)
 	workflow := &agent.RunWorkflow{
-		LLM:            llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
-		Model:          models[0],
-		Models:         models,
-		ModelWindows:   windows,
-		DefaultLabel:   envOr("DEFAULT_LABEL", "internal"),
-		IdleTimeoutMax: idleMax,
-		Image:          image,
-		Registry:       registry,
-		Skills:         catalog,
-		Controls:       watcher,
-		Ingress:        ingress,
-		Pub:            pub,
-		Audit:          js,
+		LLM:              llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
+		Model:            models[0],
+		Models:           models,
+		ModelWindows:     windows,
+		DefaultLabel:     envOr("DEFAULT_LABEL", "internal"),
+		IdleTimeoutMax:   idleMax,
+		Image:            image,
+		Registry:         registry,
+		DestructiveTools: destructiveTools,
+		TargetArgs:       targetArgs,
+		Skills:           catalog,
+		Controls:         watcher,
+		Ingress:          ingress,
+		Pub:              pub,
+		Audit:            js,
 	}
 	sandbox := &session.Object{NC: nc, JS: js}
 

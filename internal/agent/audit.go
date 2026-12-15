@@ -50,13 +50,16 @@ func (d *durableRun) recordSkill(skill skills.Skill) {
 }
 
 // recordToolUse notes one attempted tool call. kind is empty for a name the
-// registry does not know; the model still tried it.
-func (d *durableRun) recordToolUse(name, kind string, isError bool, approval string) {
+// registry does not know; the model still tried it. level is the approval level
+// the call required and doubleAck records that its phrase was confirmed.
+func (d *durableRun) recordToolUse(name, kind string, isError bool, approval, level string, doubleAck bool) {
 	d.audit.tools = append(d.audit.tools, audit.ToolUse{
-		Name:     name,
-		Kind:     kind,
-		IsError:  isError,
-		Approval: approval,
+		Name:      name,
+		Kind:      kind,
+		IsError:   isError,
+		Approval:  approval,
+		Level:     level,
+		DoubleAck: doubleAck,
 	})
 }
 

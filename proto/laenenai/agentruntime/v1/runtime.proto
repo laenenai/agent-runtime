@@ -146,6 +146,10 @@ message ApproveRequest {
   string approval_id = 2;
   // Approved is the answer: true lets the tool run, false denies it.
   bool approved = 3;
+  // Confirmation is the typed phrase the approval.requested event showed.
+  // It is required for a destructive tool's approved=true answer and is
+  // ignored otherwise. The phrase comes from the runtime, never the model.
+  string confirmation = 4;
 }
 
 // ApproveResponse is empty: the answer has reached the run.

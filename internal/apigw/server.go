@@ -287,9 +287,57 @@ func (a *api) Approve(
 		return nil, runNotFound()
 	}
 
+	// A destructive action needs the runtime's phrase, not just a yes. The
+	// pending approval is read from the run's events, so its phrase cannot be
+	// supplied or altered by the caller. A mismatch is refused and leaves the
+	// approval pending; the third mismatch denies it.
+	if req.Msg.GetApproved() {
+		pending, err := agent.PendingApproval(ctx, a.js, runID, approvalID)
+		if err != nil {
+			if errors.Is(err, agent.ErrApprovalNotPending) {
+				return nil, approvalNotFound()
+			}
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("read the run's pending approval"))
+		}
+		if pending.Exhausted() {
+			// The attempt limit is spent: deny it again rather than approve it.
+			// If the run already recorded the denial this is a no-op failure
+			// mapped to "no longer pending" below.
+			resolveErr := a.sender.ResolveAwakeable(ctx, approvalID, approvalAnswer{
+				Approved: false,
+				By:       c.user,
+				Reason:   agent.ReasonConfirmationFailed,
+			})
+			if resolveErr != nil {
+				return nil, approvalError(resolveErr)
+			}
+			return nil, approvalNotFound()
+		}
+		if err := pending.CheckConfirmation(req.Msg.GetConfirmation()); err != nil {
+			if !errors.Is(err, agent.ErrConfirmationMismatch) {
+				return nil, connect.NewError(connect.CodeUnavailable, errors.New("check the confirmation"))
+			}
+			if err := agent.RecordApprovalMismatch(ctx, a.js, tenant, runID, approvalID); err != nil {
+				return nil, connect.NewError(connect.CodeUnavailable, errors.New("record the failed confirmation"))
+			}
+			if pending.Mismatches+1 >= agent.MaxConfirmationAttempts {
+				resolveErr := a.sender.ResolveAwakeable(ctx, approvalID, approvalAnswer{
+					Approved: false,
+					By:       c.user,
+					Reason:   agent.ReasonConfirmationFailed,
+				})
+				if resolveErr != nil {
+					return nil, approvalError(resolveErr)
+				}
+			}
+			return nil, connect.NewError(connect.CodeInvalidArgument, agent.ErrConfirmationMismatch)
+		}
+	}
+
 	err = a.sender.ResolveAwakeable(ctx, approvalID, approvalAnswer{
-		Approved: req.Msg.GetApproved(),
-		By:       c.user,
+		Approved:     req.Msg.GetApproved(),
+		By:           c.user,
+		Confirmation: req.Msg.GetConfirmation(),
 	})
 	if err != nil {
 		return nil, approvalError(err)
@@ -297,11 +345,21 @@ func (a *api) Approve(
 	return connect.NewResponse(&v1.ApproveResponse{}), nil
 }
 
-// approvalAnswer is the awakeable payload a run reads: the answer and who gave
-// it. The name is the contract with internal/agent's approvalDecision.
+// approvalNotFound is the one answer for an approval that is no longer pending,
+// because it was already answered or timed out.
+func approvalNotFound() error {
+	return connect.NewError(connect.CodeFailedPrecondition, errors.New("approval is no longer pending"))
+}
+
+// approvalAnswer is the awakeable payload a run reads: the answer, who gave it,
+// the phrase the person typed and, when the typed confirmation failed too often,
+// why it was denied. The name is the contract with internal/agent's
+// approvalDecision.
 type approvalAnswer struct {
-	Approved bool   `json:"approved"`
-	By       string `json:"by,omitempty"`
+	Approved     bool   `json:"approved"`
+	By           string `json:"by,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	Confirmation string `json:"confirmation,omitempty"`
 }
 
 // maxApprovalIDBytes bounds an approval ID before it is put in an ingress path.

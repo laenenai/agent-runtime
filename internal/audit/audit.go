@@ -86,6 +86,10 @@ type ToolUse struct {
 	IsError bool `json:"is_error,omitempty"`
 	// Approval is none, approved, denied or timeout.
 	Approval string `json:"approval"`
+	// Level is the acknowledgement the call required: none, single or double.
+	Level string `json:"level"`
+	// DoubleAck is true when a destructive call's typed phrase was confirmed.
+	DoubleAck bool `json:"double_ack"`
 }
 
 // SandboxUse identifies the sandbox a run executed tools in.

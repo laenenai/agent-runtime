@@ -618,7 +618,11 @@ type ApproveRequest struct {
 	// ApprovalId is the awakeable ID from the run's approval.requested event.
 	ApprovalId string `protobuf:"bytes,2,opt,name=approval_id,json=approvalId,proto3" json:"approval_id,omitempty"`
 	// Approved is the answer: true lets the tool run, false denies it.
-	Approved      bool `protobuf:"varint,3,opt,name=approved,proto3" json:"approved,omitempty"`
+	Approved bool `protobuf:"varint,3,opt,name=approved,proto3" json:"approved,omitempty"`
+	// Confirmation is the typed phrase the approval.requested event showed.
+	// It is required for a destructive tool's approved=true answer and is
+	// ignored otherwise. The phrase comes from the runtime, never the model.
+	Confirmation  string `protobuf:"bytes,4,opt,name=confirmation,proto3" json:"confirmation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -672,6 +676,13 @@ func (x *ApproveRequest) GetApproved() bool {
 		return x.Approved
 	}
 	return false
+}
+
+func (x *ApproveRequest) GetConfirmation() string {
+	if x != nil {
+		return x.Confirmation
+	}
+	return ""
 }
 
 // ApproveResponse is empty: the answer has reached the run.
@@ -1481,12 +1492,13 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\tafter_seq\x18\x02 \x01(\x04R\bafterSeq\")\n" +
 	"\x10CancelRunRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\"\x13\n" +
-	"\x11CancelRunResponse\"d\n" +
+	"\x11CancelRunResponse\"\x88\x01\n" +
 	"\x0eApproveRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1f\n" +
 	"\vapproval_id\x18\x02 \x01(\tR\n" +
 	"approvalId\x12\x1a\n" +
-	"\bapproved\x18\x03 \x01(\bR\bapproved\"\x11\n" +
+	"\bapproved\x18\x03 \x01(\bR\bapproved\x12\"\n" +
+	"\fconfirmation\x18\x04 \x01(\tR\fconfirmation\"\x11\n" +
 	"\x0fApproveResponse\"/\n" +
 	"\x10EndThreadRequest\x12\x1b\n" +
 	"\tthread_id\x18\x01 \x01(\tR\bthreadId\"\x13\n" +

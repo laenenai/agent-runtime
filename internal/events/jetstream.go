@@ -34,6 +34,49 @@ func (p *jsPublisher) Publish(ctx context.Context, e Event) error {
 	return nil
 }
 
+// History returns the events a run has published so far, in stream order. It
+// does not follow the run: unlike Replay it returns once the existing messages
+// are exhausted. The API gateway uses it to read a pending approval's phrase
+// and its mismatch count without waiting for the run to finish.
+func History(ctx context.Context, js jetstream.JetStream, runID string) ([]Event, error) {
+	if !natsx.ValidID(runID) {
+		return nil, fmt.Errorf("events: history: run id: %w", natsx.ErrInvalidID)
+	}
+	cons, err := js.OrderedConsumer(ctx, natsx.StreamRunEvents, jetstream.OrderedConsumerConfig{
+		FilterSubjects: []string{Subject(runID)},
+		DeliverPolicy:  jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("events: history: consumer: %w", err)
+	}
+
+	var out []Event
+	for {
+		batch, err := cons.FetchNoWait(256)
+		if err != nil {
+			return nil, fmt.Errorf("events: history: fetch: %w", err)
+		}
+		got := 0
+		for msg := range batch.Messages() {
+			got++
+			var e Event
+			if json.Unmarshal(msg.Data(), &e) != nil {
+				continue // not an envelope; never returned
+			}
+			if md, err := msg.Metadata(); err == nil {
+				e.Seq = md.Sequence.Stream
+			}
+			out = append(out, e)
+		}
+		if err := batch.Error(); err != nil {
+			return nil, fmt.Errorf("events: history: %w", err)
+		}
+		if got == 0 {
+			return out, nil
+		}
+	}
+}
+
 // Replay streams a run's events with stream sequence greater than afterSeq,
 // then follows new ones live. The channel closes after a terminal event
 // (RUN_FINISHED or RUN_ERROR) or when ctx ends.

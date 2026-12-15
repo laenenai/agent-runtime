@@ -184,6 +184,31 @@ func TestRenderApprovalRequest(t *testing.T) {
 	}
 }
 
+// TestRenderApprovalDouble prints the typed-phrase prompt a destructive tool
+// needs, and proves --yes alone does not treat it as approved.
+func TestRenderApprovalDouble(t *testing.T) {
+	t.Parallel()
+	e := []*v1.RunEvent{
+		event(events.Custom, "t1-0", "", 0,
+			`{"name":"approval.requested","approval_id":"aw-2","tool":"mcp_notes_delete","level":"double","phrase":"delete 7","arguments":{"id":"7"},"args":{"id":"7"},"args_sha256":"abc","timeout_sec":600}`),
+	}
+	got, _ := renderRun(t, e, render.Options{})
+	requireGolden(t, got, "approval_double")
+
+	auto, _ := renderRun(t, e, render.Options{AutoApprove: true})
+	if strings.Contains(auto, "[y/N]") || strings.Contains(auto, "to confirm") {
+		t.Errorf("--yes prompted for a destructive action:\n%s", auto)
+	}
+	if !strings.Contains(auto, "not auto-approved") {
+		t.Errorf("--yes output does not say the destructive action was not approved:\n%s", auto)
+	}
+
+	destructive, _ := renderRun(t, e, render.Options{AutoApprove: true, AutoApproveDestructive: true})
+	if !strings.Contains(destructive, "(auto-approved)") {
+		t.Errorf("--yes-destructive output lacks the auto-approval marker:\n%s", destructive)
+	}
+}
+
 // TestRenderControlApplied proves a control.applied event is rendered as the
 // operator's stop, with the switch's name and reason.
 func TestRenderControlApplied(t *testing.T) {

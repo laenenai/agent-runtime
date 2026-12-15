@@ -1,0 +1,19 @@
+// Options for the runtime's own MCP tools. A tool that changes something
+// outside the runtime can declare which request field names its target, so an
+// approval can show the person what the call would affect.
+syntax = "proto3";
+
+package laenenai.tools.v1;
+
+import "google/protobuf/descriptor.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1;toolsv1";
+
+// target_arg names the request field whose string value is the object the
+// method acts on, e.g. "vendor_id". The MCP server publishes it as the tool's
+// _meta["laenenai.tools.v1.target_arg"]; the runtime turns it into the typed
+// phrase a destructive tool's approval requires (e.g. "delete vendor-7").
+extend google.protobuf.MethodOptions {
+  // target_arg is the request field that names the object the method changes.
+  string target_arg = 58802;
+}

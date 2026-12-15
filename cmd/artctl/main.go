@@ -99,6 +99,7 @@ func chatCmd(args []string) error {
 	thread := fs.String("thread", "", "thread ID to continue (default: a new one)")
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
 	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
+	yesDestructive := fs.Bool("yes-destructive", false, "with --yes, also approve destructive tools by repeating their phrase")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -115,13 +116,14 @@ func chatCmd(args []string) error {
 	return chat.Run(
 		ctx,
 		chat.Config{
-			API:     *api,
-			Tenant:  *tenant,
-			User:    *user,
-			Thread:  *thread,
-			Verbose: *verbose,
-			Yes:     *yes,
-			Color:   colorEnabled(os.Stdout),
+			API:            *api,
+			Tenant:         *tenant,
+			User:           *user,
+			Thread:         *thread,
+			Verbose:        *verbose,
+			Yes:            *yes,
+			YesDestructive: *yesDestructive,
+			Color:          colorEnabled(os.Stdout),
 		},
 		os.Stdin,
 		os.Stdout,

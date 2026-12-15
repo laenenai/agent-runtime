@@ -48,7 +48,11 @@ type Options struct {
 	// Verbose also shows tool arguments and live sandbox output.
 	Verbose bool
 	// AutoApprove renders an approval request as already answered, for --yes.
+	// A destructive action additionally needs AutoApproveDestructive.
 	AutoApprove bool
+	// AutoApproveDestructive lets --yes answer a destructive action too, for
+	// scripted runs that opt in with --yes-destructive.
+	AutoApproveDestructive bool
 }
 
 // Renderer renders one run's events to a writer.
@@ -334,6 +338,8 @@ func (r *Renderer) custom(e *v1.RunEvent) {
 		Name      string          `json:"name"`
 		Data      string          `json:"data"`
 		Tool      string          `json:"tool"`
+		Level     string          `json:"level"`
+		Phrase    string          `json:"phrase"`
 		Target    string          `json:"target"`
 		Reason    string          `json:"reason"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -342,7 +348,7 @@ func (r *Renderer) custom(e *v1.RunEvent) {
 		return
 	}
 	if p.Name == "approval.requested" {
-		r.approval(p.Tool, p.Arguments)
+		r.approval(p.Tool, p.Level, p.Phrase, p.Arguments)
 		return
 	}
 	if p.Name == "control.applied" {
@@ -358,20 +364,39 @@ func (r *Renderer) custom(e *v1.RunEvent) {
 }
 
 // approval prints the question a write tool is waiting on. Without --yes the
-// line stays open for the answer; the CLI reads it from the same input the
-// commands come from. The arguments are the model's raw JSON object, bounded so
-// one large call cannot fill the terminal.
-func (r *Renderer) approval(tool string, arguments json.RawMessage) {
+// line stays open for the answer; a destructive action follows it with the
+// phrase the person must type. A destructive action is not approved by --yes
+// alone: the scripted path opts in with --yes-destructive.
+func (r *Renderer) approval(tool, level, phrase string, arguments json.RawMessage) {
 	r.newlineIfNeeded()
 	r.write("  ? approve " + tool)
 	if len(arguments) > 0 {
 		r.write(" " + capApprovalArgs(string(arguments)))
+	}
+	// The level is the wire value internal/agent writes into the event.
+	if level == "double" {
+		switch {
+		case r.opts.AutoApproveDestructive:
+			r.write("  (auto-approved)\n")
+		case r.opts.AutoApprove:
+			r.write("  (not auto-approved: destructive; use --yes-destructive)\n")
+		default:
+			r.write("  [y/N] ")
+			r.Confirm(phrase)
+		}
+		return
 	}
 	if r.opts.AutoApprove {
 		r.write("  (auto-approved)\n")
 		return
 	}
 	r.write("  [y/N] ")
+}
+
+// Confirm prints the typed-phrase prompt for a destructive approval. The CLI
+// calls it again after a mismatch, so every attempt asks in the same place.
+func (r *Renderer) Confirm(phrase string) {
+	r.write("\n  Type  " + phrase + "  to confirm: ")
 }
 
 // maxApprovalArgsBytes bounds the arguments shown with an approval question.

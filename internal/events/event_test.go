@@ -3,10 +3,12 @@ package events_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -124,4 +126,36 @@ func TestReplayStopsOnContextCancel(t *testing.T) {
 	}
 	cancel()
 	collect(t, ch, nil) // must close within the timeout
+}
+
+// TestHistoryReturnsWithoutATerminalEvent proves History reads what a run has
+// published so far and returns, where Replay would keep following the run.
+func TestHistoryReturnsWithoutATerminalEvent(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	pub := events.NewPublisher(js)
+	for _, typ := range []events.Type{events.RunStarted, events.StepStarted} {
+		if err := pub.Publish(ctx, events.Event{Tenant: "t1", RunID: "r1", Type: typ}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := events.History(ctx, js, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Type != events.RunStarted || got[1].Type != events.StepStarted {
+		t.Fatalf("history = %+v, want the two published events", got)
+	}
+}
+
+// TestHistoryRejectsInvalidRunID proves a run ID that would become a subject
+// filter is validated first.
+func TestHistoryRejectsInvalidRunID(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	if _, err := events.History(context.Background(), js, "a.b"); !errors.Is(err, natsx.ErrInvalidID) {
+		t.Fatalf("History error = %v, want %v", err, natsx.ErrInvalidID)
+	}
 }

@@ -96,7 +96,11 @@ type approvalAsked struct {
 	Name       string          `json:"name"`
 	ApprovalID string          `json:"approval_id"`
 	Tool       string          `json:"tool"`
+	Level      string          `json:"level"`
+	Phrase     string          `json:"phrase"`
 	Arguments  json.RawMessage `json:"arguments"`
+	Args       json.RawMessage `json:"args"`
+	ArgsSHA256 string          `json:"args_sha256"`
 	TimeoutSec int             `json:"timeout_sec"`
 }
 
