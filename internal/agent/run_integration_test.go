@@ -118,6 +118,7 @@ func TestRunEndToEnd(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -232,6 +233,7 @@ func TestRunReturnsNewMessages(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -328,6 +330,7 @@ func TestThreadKeepsNoTranscript(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -381,6 +384,7 @@ func TestThreadStateExpires(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -502,6 +506,7 @@ func TestRunUsesRequestedModel(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -602,6 +607,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -715,6 +721,7 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -844,6 +851,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -913,6 +921,7 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -1095,6 +1104,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -1337,6 +1347,7 @@ func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),

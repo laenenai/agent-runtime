@@ -24,6 +24,7 @@ type restateSandbox struct {
 	req     EnsureRequest
 	done    bool
 	restore bool
+	node    string
 }
 
 // NewRestateSandbox returns a tools.Sandbox backed by the named
@@ -43,6 +44,10 @@ func NewRestateSandbox(ctx restate.Context, sid, runID, thread string, req Ensur
 // The run prefixes its first tool result with the restore notice when it is
 // true.
 func (s *restateSandbox) Restored() bool { return s.restore }
+
+// NodeID is the node the session runs on, once Ensure has assigned one. It is
+// empty before the first operation.
+func (s *restateSandbox) NodeID() string { return s.node }
 
 // Exec runs code in the session's sandbox.
 func (s *restateSandbox) Exec(_ context.Context, lang, code string, timeoutSec int) (proto.Result, error) {
@@ -115,6 +120,7 @@ func (s *restateSandbox) ensure() error {
 		return fmt.Errorf("session: ensure sandbox: %w", err)
 	}
 	s.restore = a.Restored
+	s.node = a.NodeID
 	s.done = true
 	return nil
 }

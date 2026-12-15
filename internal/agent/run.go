@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -108,6 +110,9 @@ type RunWorkflow struct {
 	Registry       *tools.Registry
 	Skills         *skills.Catalog
 	Pub            events.Publisher
+	// Audit is the JetStream connection a finished run publishes its
+	// content-free audit record to. Production always sets it.
+	Audit jetstream.JetStream
 }
 
 // ServiceName pins the registered workflow name. A caller addresses "Run",
@@ -210,6 +215,17 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
 			return RunOutput{}, err
 		}
+		finishedAt, nowErr := journaledNow(ctx)
+		if nowErr != nil {
+			return RunOutput{}, nowErr
+		}
+		outcome := audit.OutcomeError
+		if cancelled {
+			outcome = audit.OutcomeCancelled
+		}
+		if err := w.publishAudit(ctx, d.auditRecord(outcome, finishedAt)); err != nil {
+			return RunOutput{}, err
+		}
 		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
 			return RunOutput{}, err
 		}
@@ -223,6 +239,13 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	result := RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
 	// Release the thread before announcing the end (see the error path).
 	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
+		return RunOutput{}, err
+	}
+	finishedAt, err := journaledNow(ctx)
+	if err != nil {
+		return RunOutput{}, err
+	}
+	if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeFinished, finishedAt)); err != nil {
 		return RunOutput{}, err
 	}
 	newMessages := newMessagesFor(runID, out.Messages)
@@ -396,6 +419,9 @@ type durableRun struct {
 	label      string
 	tokensUsed int
 
+	// audit accumulates the run's content-free record.
+	audit auditState
+
 	idleTimeout time.Duration
 	maxLifetime time.Duration
 	// requested is true when the message set an idle timeout explicitly, so a
@@ -439,6 +465,7 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		return c, err
 	}
 	d.tokensUsed = c.Usage.PromptTokens + c.Usage.CompletionTokens
+	d.recordModel(c)
 	return c, nil
 }
 
@@ -494,13 +521,15 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	// A tool that changes something outside the runtime waits for a person
 	// before it runs. A denial is a result the model reads, not a Go error: the
 	// run continues and the model can propose something else.
+	approval := approvalOutcomeNone
 	approved := true
 	if ok && tool.Approval() {
 		var denial string
-		approved, denial, err = d.requestApproval(stepID, call)
+		approval, denial, err = d.requestApproval(stepID, call)
 		if err != nil {
 			return tools.Result{}, err
 		}
+		approved = approval == approvalOutcomeApproved
 		if !approved {
 			result = tools.Result{IsError: true, Content: denial}
 		}
@@ -516,7 +545,9 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 			sb := d.newSandbox()
 			env.Sandbox = sb
 			d.sandboxUsed = true
+			d.noteSandbox(sb)
 			result, err = d.w.Registry.Invoke(d.ctx, env, call)
+			d.noteSandbox(sb)
 			if err == nil {
 				if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
 					result.Content = restorePrefix + result.Content
@@ -537,6 +568,11 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	if err != nil {
 		return tools.Result{}, err
 	}
+	kind := ""
+	if ok {
+		kind = string(tool.Kind())
+	}
+	d.recordToolUse(call.Name, kind, result.IsError, approval)
 	if err := d.recordTool(call, result); err != nil {
 		return tools.Result{}, err
 	}
@@ -590,13 +626,18 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) error {
 			}
 		}
 	case "activate_skill":
-		if d.requested {
-			return nil
-		}
 		var in struct {
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(call.Arguments, &in) != nil {
+			return nil
+		}
+		if d.w.Skills != nil {
+			if skill, ok := d.w.Skills.Get(in.Name); ok {
+				d.recordSkill(skill)
+			}
+		}
+		if d.requested {
 			return nil
 		}
 		duration, ok := d.skillIdleTimeout(in.Name)

@@ -71,6 +71,7 @@ func startApprovalRun(t *testing.T) *approvalRun {
 		MaxSteps: 5,
 		Registry: tools.NewRegistry(tool),
 		Pub:      events.NewPublisher(js),
+		Audit:    js,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),

@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -58,12 +61,44 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 	if err := natsx.EnsureStreams(context.Background(), js, 1); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"RUN_EVENTS", "SANDBOX_SESSIONS", "SANDBOX_RESULTS"} {
+	for _, name := range []string{"RUN_EVENTS", "SANDBOX_SESSIONS", "SANDBOX_RESULTS", "AUDIT_EVENTS"} {
 		if _, err := js.Stream(context.Background(), name); err != nil {
 			t.Errorf("stream %s: %v", name, err)
 		}
 	}
 	if _, err := js.KeyValue(context.Background(), "sandbox_nodes"); err != nil {
 		t.Errorf("kv sandbox_nodes: %v", err)
+	}
+}
+
+// TestAuditEventsStream pins the retention stream's contract: it carries every
+// audit subject, keeps thirty days by default and deduplicates for a day.
+func TestAuditEventsStream(t *testing.T) {
+	t.Parallel()
+
+	_, js := testenv.NATS(t)
+	stream, err := js.Stream(context.Background(), natsx.StreamAuditEvents)
+	if err != nil {
+		t.Fatalf("stream %s: %v", natsx.StreamAuditEvents, err)
+	}
+	info, err := stream.Info(context.Background())
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	cfg := info.Config
+	if want := []string{"audit.>"}; len(cfg.Subjects) != 1 || cfg.Subjects[0] != want[0] {
+		t.Errorf("subjects = %v, want %v", cfg.Subjects, want)
+	}
+	if cfg.Storage != jetstream.FileStorage {
+		t.Errorf("storage = %v, want file storage", cfg.Storage)
+	}
+	if cfg.Replicas != 1 {
+		t.Errorf("replicas = %d, want 1 in tests", cfg.Replicas)
+	}
+	if want := 720 * time.Hour; cfg.MaxAge != want {
+		t.Errorf("MaxAge = %v, want %v", cfg.MaxAge, want)
+	}
+	if want := 24 * time.Hour; cfg.Duplicates != want {
+		t.Errorf("Duplicates = %v, want %v", cfg.Duplicates, want)
 	}
 }

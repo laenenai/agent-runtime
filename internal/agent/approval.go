@@ -59,15 +59,25 @@ type approvalResolved struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
+// The approval outcomes a ToolUse records. none is a tool that needs no
+// approval; an unanswered request is a denial, but the record distinguishes it
+// from a person saying no.
+const (
+	approvalOutcomeNone     = "none"
+	approvalOutcomeApproved = "approved"
+	approvalOutcomeDenied   = "denied"
+	approvalOutcomeTimeout  = "timeout"
+)
+
 // requestApproval publishes a request, waits for the awakeable or the timeout,
-// and reports whether the tool may run. denial is the model-visible reason when
-// it may not. Both the awakeable in the journal and the events make the wait
-// durable: a replay waits on the same awakeable ID and does not ask twice.
-func (d *durableRun) requestApproval(stepID string, call llm.ToolCall) (approved bool, denial string, err error) {
+// and reports the approval outcome. denial is the model-visible reason when the
+// tool may not run. Both the awakeable in the journal and the events make the
+// wait durable: a replay waits on the same awakeable ID and does not ask twice.
+func (d *durableRun) requestApproval(stepID string, call llm.ToolCall) (outcome, denial string, err error) {
 	awakeable := restate.Awakeable[approvalDecision](d.ctx)
 	approvalID := awakeable.Id()
 	if approvalID == "" {
-		return false, "", fmt.Errorf("agent: approval for %s: awakeable has no id", call.Name)
+		return "", "", fmt.Errorf("agent: approval for %s: awakeable has no id", call.Name)
 	}
 
 	// The model chose the arguments, and a malformed object must not stop the
@@ -84,37 +94,37 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall) (approved
 		Arguments:  arguments,
 		TimeoutSec: int(approvalTimeout / time.Second),
 	}); err != nil {
-		return false, "", err
+		return "", "", err
 	}
 
 	first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, approvalTimeout))
 	if terr != nil {
-		return false, "", fmt.Errorf("agent: wait for approval of %s: %w", call.Name, terr)
+		return "", "", fmt.Errorf("agent: wait for approval of %s: %w", call.Name, terr)
 	}
 	if first != awakeable {
 		// The timer won: an unanswered request is a denial, not a failure.
 		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout"); err != nil {
-			return false, "", err
+			return "", "", err
 		}
-		return false, approvalTimeoutResult, nil
+		return approvalOutcomeTimeout, approvalTimeoutResult, nil
 	}
 
 	decision, terr := awakeable.Result()
 	if terr != nil {
-		return false, "", fmt.Errorf("agent: approval of %s: %w", call.Name, terr)
+		return "", "", fmt.Errorf("agent: approval of %s: %w", call.Name, terr)
 	}
 	if !decision.Approved {
 		if err := d.publishApprovalResolved(stepID, approvalID, false, "denied"); err != nil {
-			return false, "", err
+			return "", "", err
 		}
-		return false, approvalDeniedResult, nil
+		return approvalOutcomeDenied, approvalDeniedResult, nil
 	}
 	// The approval is recorded before the side effect, so a viewer never sees a
 	// write that appears unapproved.
 	if err := d.publishApprovalResolved(stepID, approvalID, true, ""); err != nil {
-		return false, "", err
+		return "", "", err
 	}
-	return true, "", nil
+	return approvalOutcomeApproved, "", nil
 }
 
 // publishApprovalResolved journals one answered request.

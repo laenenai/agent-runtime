@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"time"
 
@@ -24,17 +25,21 @@ const (
 	StreamRunEvents       = "RUN_EVENTS"
 	StreamSandboxSessions = "SANDBOX_SESSIONS"
 	StreamSandboxResults  = "SANDBOX_RESULTS"
+	StreamAuditEvents     = "AUDIT_EVENTS"
 	KVSandboxNodes        = "sandbox_nodes"
 
 	subjectRunEvents      = "run.*.events"
 	subjectSandboxCreate  = "sandbox.sessions.create"
 	subjectSandboxResults = "sandbox.results.>"
+	subjectAudit          = "audit.>"
 	workspaceBucketPrefix = "ws-"
 
-	runEventsMaxAge      = 24 * time.Hour
-	sandboxResultsMaxAge = time.Hour
-	sandboxNodesTTL      = 30 * time.Second
-	workspaceTTL         = 24 * time.Hour
+	runEventsMaxAge       = 24 * time.Hour
+	sandboxResultsMaxAge  = time.Hour
+	sandboxNodesTTL       = 30 * time.Second
+	workspaceTTL          = 24 * time.Hour
+	defaultAuditRetention = 720 * time.Hour
+	auditDuplicates       = 24 * time.Hour
 )
 
 // ErrInvalidID is returned when an identifier fails ValidID.
@@ -50,6 +55,10 @@ func ValidID(s string) bool { return idPattern.MatchString(s) }
 // uses. It is idempotent; replicas is 1 in tests and development and 3 in
 // production.
 func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) error {
+	auditAge, err := auditRetention()
+	if err != nil {
+		return err
+	}
 	streams := []jetstream.StreamConfig{
 		{
 			Name:      StreamRunEvents,
@@ -74,6 +83,15 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 			Replicas:  replicas,
 			Retention: jetstream.LimitsPolicy,
 		},
+		{
+			Name:       StreamAuditEvents,
+			Subjects:   []string{subjectAudit},
+			MaxAge:     auditAge,
+			Duplicates: auditDuplicates,
+			Storage:    jetstream.FileStorage,
+			Replicas:   replicas,
+			Retention:  jetstream.LimitsPolicy,
+		},
 	}
 	for _, cfg := range streams {
 		if _, err := js.CreateOrUpdateStream(ctx, cfg); err != nil {
@@ -89,6 +107,24 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVSandboxNodes, err)
 	}
 	return nil
+}
+
+// auditRetention reads AUDIT_RETENTION, defaulting to thirty days. A malformed
+// or non-positive value is an error rather than a silent fallback: a shorter
+// audit trail than the operator intended is a compliance failure.
+func auditRetention() (time.Duration, error) {
+	raw := os.Getenv("AUDIT_RETENTION")
+	if raw == "" {
+		return defaultAuditRetention, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("natsx: AUDIT_RETENTION: %w", err)
+	}
+	if d <= 0 {
+		return 0, errors.New("natsx: AUDIT_RETENTION must be positive")
+	}
+	return d, nil
 }
 
 // WorkspaceBucket returns the tenant's temporary object store ("ws-<tenant>"),

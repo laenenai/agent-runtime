@@ -126,6 +126,7 @@ func run() error {
 		Registry:       registry,
 		Skills:         catalog,
 		Pub:            pub,
+		Audit:          js,
 	}
 	sandbox := &session.Object{NC: nc, JS: js}
 
