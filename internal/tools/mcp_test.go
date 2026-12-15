@@ -211,10 +211,10 @@ func TestMCPInvokeWrapsAndCaps(t *testing.T) {
 
 	res, err := tool.Invoke(context.Background(), testEnv(), json.RawMessage(`{}`))
 	if err != nil {
-		t.Fatalf("Invoke(mcp.notes.long): %v", err)
+		t.Fatalf("Invoke(mcp_notes_long): %v", err)
 	}
 	if res.IsError {
-		t.Fatalf("Invoke(mcp.notes.long) returned an error result: %s", res.Content)
+		t.Fatalf("Invoke(mcp_notes_long) returned an error result: %s", res.Content)
 	}
 
 	const open = `<untrusted_content source="mcp:notes.long">`
@@ -248,7 +248,7 @@ func TestMCPInvokeErrorResult(t *testing.T) {
 
 	res, err := tool.Invoke(context.Background(), testEnv(), json.RawMessage(`{}`))
 	if err != nil {
-		t.Fatalf("Invoke(mcp.notes.fail): %v", err)
+		t.Fatalf("Invoke(mcp_notes_fail): %v", err)
 	}
 	if !res.IsError {
 		t.Error("isError result was not reported as an error result")
@@ -281,7 +281,7 @@ func TestMCPIdempotencyHeader(t *testing.T) {
 	env.RunID = "run-42"
 	env.StepID = "step-7"
 	if _, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`)); err != nil {
-		t.Fatalf("Invoke(mcp.notes.list): %v", err)
+		t.Fatalf("Invoke(mcp_notes_list): %v", err)
 	}
 
 	mu.Lock()

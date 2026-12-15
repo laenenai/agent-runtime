@@ -70,7 +70,7 @@ The dev stack includes a sample MCP server (`deploy/dev/mcp/notes`, tools
 [agentgateway](https://agentgateway.dev) on `127.0.0.1:13000`. The runtime
 discovers the gateway's tools at startup (`MCP_GATEWAY_URL`, default
 `http://127.0.0.1:13000/mcp`), names them `mcp.<tool name>` (so the model sees
-`mcp.notes.create`) and exposes them to the agent. A tool its server does not
+`mcp_notes_create`) and exposes them to the agent. A tool its server does not
 declare read-only is treated as a write and will ask for approval once the
 approval flow lands.
 
