@@ -1,0 +1,34 @@
+package agent
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/laenenai/agent-runtime/internal/skills"
+)
+
+// SystemPrompt renders the instructions every run starts with. Skills are
+// listed by name and description only: the body stays behind activate_skill so
+// a large catalog does not fill the context, and so the model's choice to load
+// one is visible in the transcript.
+func SystemPrompt(sk []skills.Summary) string {
+	var b strings.Builder
+	b.WriteString("You are an autonomous agent running in a sandboxed Linux VM. ")
+	b.WriteString("Your working directory is /workspace; files you create there persist for the run and can be exported as artifacts.\n\n")
+	b.WriteString("Use the bash and python tools to inspect and change the workspace, read_file and write_file for individual files, ")
+	b.WriteString("and export_artifact to hand a result to the user. Each bash call is a fresh process; the python interpreter keeps its namespace between calls.\n\n")
+	b.WriteString("When a task matches one of the skills listed below, call activate_skill with its name before you start, ")
+	b.WriteString("then read_skill_file for any resource it lists. Use update_plan to keep a short visible plan of what you are doing.\n\n")
+
+	if len(sk) == 0 {
+		b.WriteString("No skills are available for this run.\n")
+	} else {
+		b.WriteString("Available skills:\n")
+		for _, s := range sk {
+			fmt.Fprintf(&b, "- %s: %s\n", s.Name, s.Description)
+		}
+	}
+
+	b.WriteString("\nWork one step at a time. When the task is done, answer with the final result and no further tool calls.")
+	return b.String()
+}
