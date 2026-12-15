@@ -53,7 +53,7 @@ body
 	if err != nil {
 		t.Fatalf("LoadCatalog: %v", err)
 	}
-	d := &durableRun{w: &RunWorkflow{Skills: catalog, IdleTimeoutMax: 2 * time.Hour}}
+	d := &durableRun{w: &RunWorkflow{Skills: catalog, IdleTimeoutMax: 2 * time.Hour}, skills: catalog}
 	got, ok := d.skillIdleTimeout("slow-skill")
 	if !ok {
 		t.Fatal("skillIdleTimeout did not find the metadata")

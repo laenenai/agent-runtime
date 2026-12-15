@@ -17,6 +17,8 @@ import (
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -25,17 +27,36 @@ import (
 // newControlClient mounts apigw.New and returns a ControlService client.
 func newControlClient(t *testing.T, cfg apigw.Config, js jetstream.JetStream) agentruntimev1connect.ControlServiceClient {
 	t.Helper()
+	if cfg.DevAuth && cfg.JWKSURL == "" {
+		cfg.JWKSURL = testJWKSURL
+		cfg.Issuer = authtest.DefaultIssuer
+		cfg.Replay = authn.NewMemoryReplayCache()
+	}
 	srv := httptest.NewServer(apigw.New(cfg, js, &fakeSender{}))
 	t.Cleanup(srv.Close)
 	return agentruntimev1connect.NewControlServiceClient(srv.Client(), srv.URL)
 }
 
-// controlRequest attaches the development control headers to one request.
-func controlRequest[T any](msg *T, role, tenant, user string) *connect.Request[T] {
+// controlRequest attaches a run token carrying role, for the caller's home
+// tenant, to one control request. The target tenant is a request field.
+func controlRequest[T any](msg *T, role, homeTenant, user string) *connect.Request[T] {
 	req := connect.NewRequest(msg)
-	req.Header().Set("X-Role", role)
-	req.Header().Set("X-Tenant", tenant)
-	req.Header().Set("X-User", user)
+	roles := []string(nil)
+	if role != "" {
+		roles = []string{role}
+	}
+	raw, err := testRunIssuer.Mint(authn.RunClaims{
+		Subject: user,
+		Tenant:  homeTenant,
+		Space:   "sp1",
+		Thread:  "s1",
+		Roles:   roles,
+	}, authtest.Options{})
+	if err != nil {
+		req.Header().Set("Authorization", "Bearer token-mint-failed")
+		return req
+	}
+	req.Header().Set("Authorization", "Bearer "+raw)
 	return req
 }
 
@@ -62,7 +83,7 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 		Tenant:      "t1",
 		Reason:      "INC-2041 duplicate bookings",
 		DurationSec: 3600,
-	}, "platform-admin", "t1", "u1"))
+	}, "platform_admin", "t1", "u1"))
 	if err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -142,14 +163,14 @@ func TestResumeDeletes(t *testing.T) {
 		Tenant: "t1",
 		Reason: "INC-7 bad skill",
 	}
-	if _, err := c.Stop(ctx, controlRequest(stop, "platform-admin", "t1", "u1")); err != nil {
+	if _, err := c.Stop(ctx, controlRequest(stop, "platform_admin", "t1", "u1")); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if _, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
 		Kind:   "skill",
 		Name:   "invoice-intake",
 		Tenant: "t1",
-	}, "platform-admin", "t1", "u2")); err != nil {
+	}, "platform_admin", "t1", "u2")); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 
@@ -212,7 +233,7 @@ func TestTenantAdminCannotSetGlobal(t *testing.T) {
 		name string
 		role string
 	}{
-		{name: "tenant admin", role: "tenant-admin"},
+		{name: "tenant admin", role: "admin"},
 		{name: "unknown role", role: "operator"},
 		{name: "no role", role: ""},
 	}
@@ -257,7 +278,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 		Name:   "fetch_url",
 		Tenant: "t2",
 		Reason: "INC-9",
-	}, "platform-admin", "t2", "admin")); err != nil {
+	}, "platform_admin", "t2", "admin")); err != nil {
 		t.Fatalf("platform Stop: %v", err)
 	}
 
@@ -270,7 +291,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 			call: func() error {
 				_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
 					Kind: "tool", Name: "python", Tenant: "t2", Reason: "nope",
-				}, "tenant-admin", "t1", "u1"))
+				}, "admin", "t1", "u1"))
 				return err
 			},
 		},
@@ -279,7 +300,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 			call: func() error {
 				_, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
 					Kind: "tool", Name: "fetch_url", Tenant: "t2",
-				}, "tenant-admin", "t1", "u1"))
+				}, "admin", "t1", "u1"))
 				return err
 			},
 		},
@@ -288,7 +309,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 			call: func() error {
 				_, err := c.List(ctx, controlRequest(&v1.ListRequest{
 					Tenant: "t2",
-				}, "tenant-admin", "t1", "u1"))
+				}, "admin", "t1", "u1"))
 				return err
 			},
 		},
@@ -314,6 +335,45 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 	}
 }
 
+// TestControlRolesFromToken proves ControlService takes platform_admin and
+// admin from the verified run token: an admin may stop its own tenant's
+// switches, no token role may be supplied by the removed X-Role header, and
+// only a platform_admin may stop a global switch.
+func TestControlRolesFromToken(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "tool", Name: "python", Tenant: "t1", Reason: "own tenant",
+	}, "admin", "t1", "u1")); err != nil {
+		t.Fatalf("tenant admin stopping its own tenant: %v", err)
+	}
+
+	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "tool", Name: "python", Tenant: "", Reason: "global",
+	}, "admin", "t1", "u1")); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("tenant admin stopping a global switch: code = %v, want PermissionDenied", connect.CodeOf(err))
+	}
+
+	// The header the old development path trusted is gone: a token with no
+	// control role is refused even when it sends X-Role.
+	req := withBearer(connect.NewRequest(&v1.StopRequest{
+		Kind: "tool", Name: "python", Tenant: "", Reason: "global",
+	}), tokenFor(t, "t1", "s1"))
+	req.Header().Set("X-Role", "platform_admin")
+	if _, err := c.Stop(ctx, req); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("X-Role header: code = %v, want PermissionDenied", connect.CodeOf(err))
+	}
+
+	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "tool", Name: "python", Tenant: "", Reason: "global",
+	}, "platform_admin", "t1", "u1")); err != nil {
+		t.Fatalf("platform admin stopping a global switch: %v", err)
+	}
+}
+
 // TestReasonRequired proves a stop without a usable reason is refused, and
 // nothing is written.
 func TestReasonRequired(t *testing.T) {
@@ -334,7 +394,7 @@ func TestReasonRequired(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
 				Kind: "tool", Name: "python", Tenant: "t1", Reason: tt.reason,
-			}, "platform-admin", "t1", "u1"))
+			}, "platform_admin", "t1", "u1"))
 			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
 			}
@@ -344,7 +404,7 @@ func TestReasonRequired(t *testing.T) {
 	// Exactly 200 characters is allowed.
 	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
 		Kind: "tool", Name: "python", Tenant: "t1", Reason: strings.Repeat("x", 200),
-	}, "platform-admin", "t1", "u1")); err != nil {
+	}, "platform_admin", "t1", "u1")); err != nil {
 		t.Fatalf("Stop with a 200-character reason: %v", err)
 	}
 }
@@ -360,7 +420,7 @@ func TestStopDurationLimit(t *testing.T) {
 	for _, seconds := range []int64{-1, maxStopSeconds + 1} {
 		_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
 			Kind: "tool", Name: "python", Tenant: "t1", Reason: "x", DurationSec: seconds,
-		}, "platform-admin", "t1", "u1"))
+		}, "platform_admin", "t1", "u1"))
 		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 			t.Errorf("duration %ds: code = %v, want InvalidArgument (err: %v)", seconds, code, err)
 		}
@@ -368,7 +428,7 @@ func TestStopDurationLimit(t *testing.T) {
 
 	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
 		Kind: "tool", Name: "python", Tenant: "t1", Reason: "x", DurationSec: maxStopSeconds,
-	}, "platform-admin", "t1", "u1")); err != nil {
+	}, "platform_admin", "t1", "u1")); err != nil {
 		t.Fatalf("Stop for 30 days: %v", err)
 	}
 }
@@ -388,7 +448,7 @@ func TestListScoped(t *testing.T) {
 		{Kind: "model", Name: "t2-model", Tenant: "t2", Reason: "t2 only"},
 	}
 	for _, stop := range stops {
-		if _, err := c.Stop(ctx, controlRequest(stop, "platform-admin", "t1", "u1")); err != nil {
+		if _, err := c.Stop(ctx, controlRequest(stop, "platform_admin", "t1", "u1")); err != nil {
 			t.Fatalf("Stop %+v: %v", stop, err)
 		}
 	}
@@ -396,29 +456,29 @@ func TestListScoped(t *testing.T) {
 	tests := []struct {
 		name   string
 		role   string
-		header string
+		home   string
 		tenant string
 		want   []string
 		code   connect.Code
 	}{
 		{
 			name: "platform admin global scope",
-			role: "platform-admin", header: "", tenant: "",
+			role: "platform_admin", home: "t1", tenant: "",
 			want: []string{"tool/global_tool/"},
 		},
 		{
 			name: "platform admin one tenant",
-			role: "platform-admin", header: "t1", tenant: "t1",
+			role: "platform_admin", home: "t1", tenant: "t1",
 			want: []string{"tool/global_tool/", "tool/t1_tool/t1"},
 		},
 		{
 			name: "tenant admin own tenant sees globals too",
-			role: "tenant-admin", header: "t1", tenant: "t1",
+			role: "admin", home: "t1", tenant: "t1",
 			want: []string{"tool/global_tool/", "tool/t1_tool/t1"},
 		},
 		{
 			name: "tenant admin cannot list the global scope",
-			role: "tenant-admin", header: "t1", tenant: "",
+			role: "admin", home: "t1", tenant: "",
 			code: connect.CodePermissionDenied,
 		},
 	}
@@ -426,7 +486,7 @@ func TestListScoped(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			res, err := c.List(ctx, controlRequest(&v1.ListRequest{
 				Tenant: tt.tenant,
-			}, tt.role, tt.header, "u1"))
+			}, tt.role, tt.home, "u1"))
 			if tt.code != 0 {
 				if got := connect.CodeOf(err); got != tt.code {
 					t.Fatalf("code = %v, want %v (err: %v)", got, tt.code, err)

@@ -171,13 +171,13 @@ func (d *durableRun) hiddenTools(stepID string) ([]string, error) {
 				return hiddenDecision{}, err
 			}
 		}
-		if d.w.Skills != nil {
-			for _, summary := range d.w.Skills.List() {
+		if d.skills != nil {
+			for _, summary := range d.skills.List() {
 				sw, stopped := snapshot.Stopped(controls.KindSkill, summary.Name, d.tenant, now)
 				if !stopped {
 					continue
 				}
-				skill, ok := d.w.Skills.Get(summary.Name)
+				skill, ok := d.skills.Get(summary.Name)
 				if !ok {
 					continue
 				}
@@ -300,7 +300,7 @@ func (d *durableRun) operatorStopResult(call llm.ToolCall, result tools.Result) 
 // tools it names in allowed-tools; a call to any of them was made because of
 // the skill and inherits its stop.
 func (d *durableRun) activeSkillStopped(tool string) (controls.Switch, bool, error) {
-	if d.w.Skills == nil || len(d.active) == 0 {
+	if d.skills == nil || len(d.active) == 0 {
 		return controls.Switch{}, false, nil
 	}
 	names := make([]string, 0, len(d.active))
@@ -309,7 +309,7 @@ func (d *durableRun) activeSkillStopped(tool string) (controls.Switch, bool, err
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		skill, ok := d.w.Skills.Get(name)
+		skill, ok := d.skills.Get(name)
 		if !ok || !containsString(skill.AllowedTools, tool) {
 			continue
 		}

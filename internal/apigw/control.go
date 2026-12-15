@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -20,11 +19,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
-// The two development roles the control API accepts. They are header values,
-// not authenticated identities: OIDC replaces DevAuth in a later stage.
+// The control roles a verified run token may carry. platform_admin acts
+// globally; admin only within its own tenant. They are claims, not headers.
 const (
-	rolePlatformAdmin = "platform-admin"
-	roleTenantAdmin   = "tenant-admin"
+	rolePlatformAdmin = "platform_admin"
+	roleAdmin         = "admin"
 )
 
 // Control API limits. A reason is required and is shown to the model and the
@@ -34,97 +33,55 @@ const (
 	maxStopSeconds = 30 * 24 * 60 * 60
 )
 
-// controlCaller is the authenticated identity of one control request.
+// controlRole is the scope a caller's token grants.
+type controlRole int
+
+const (
+	controlRoleNone controlRole = iota
+	controlRolePlatform
+	controlRoleTenant
+)
+
+// controlCaller is the authenticated identity of one control request, derived
+// entirely from the verified run token.
 type controlCaller struct {
-	role   string
+	role   controlRole
 	tenant string
 	user   string
 }
 
-// controlCallerKey is the request context key holding a controlCaller.
-type controlCallerKey struct{}
-
-// controlAuthInterceptor authenticates ControlService calls. It is separate
-// from authInterceptor because a control caller carries a role, and a
-// platform-admin acts outside any tenant.
-type controlAuthInterceptor struct {
-	devAuth bool
-}
-
-// newControlAuthInterceptor returns the interceptor for one gateway.
-func newControlAuthInterceptor(devAuth bool) connect.Interceptor {
-	return &controlAuthInterceptor{devAuth: devAuth}
-}
-
-func (i *controlAuthInterceptor) authenticate(header http.Header) (controlCaller, error) {
-	if !i.devAuth {
-		return controlCaller{}, connect.NewError(connect.CodeUnauthenticated, errors.New("development auth is not enabled"))
-	}
-	role := header.Get("X-Role")
-	switch role {
-	case rolePlatformAdmin, roleTenantAdmin:
-	default:
-		return controlCaller{}, permissionDenied("control role")
-	}
-	user := header.Get("X-User")
-	if user == "" {
-		return controlCaller{}, connect.NewError(connect.CodeUnauthenticated, errors.New("X-User is required"))
-	}
-	tenant := header.Get("X-Tenant")
-	if role == roleTenantAdmin && tenant == "" {
-		return controlCaller{}, permissionDenied("tenant admin without a tenant")
-	}
-	return controlCaller{role: role, tenant: tenant, user: user}, nil
-}
-
-// WrapUnary implements connect.Interceptor.
-func (i *controlAuthInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
-	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-		c, err := i.authenticate(req.Header())
-		if err != nil {
-			return nil, err
-		}
-		return next(context.WithValue(ctx, controlCallerKey{}, c), req)
-	}
-}
-
-// WrapStreamingClient implements connect.Interceptor. ControlService has no
-// client streams.
-func (i *controlAuthInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
-	return next
-}
-
-// WrapStreamingHandler implements connect.Interceptor. ControlService has no
-// server streams, but the interceptor is complete for a future one.
-func (i *controlAuthInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
-	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
-		c, err := i.authenticate(conn.RequestHeader())
-		if err != nil {
-			return err
-		}
-		return next(context.WithValue(ctx, controlCallerKey{}, c), conn)
-	}
-}
-
-// controlCallerFrom returns the caller the interceptor put in ctx.
+// controlCallerFrom builds the control caller from the run token the shared
+// interceptor verified. A token with neither control role is refused: the
+// runtime's public services share one authentication rule.
 func controlCallerFrom(ctx context.Context) (controlCaller, error) {
-	c, ok := ctx.Value(controlCallerKey{}).(controlCaller)
-	if !ok {
-		return controlCaller{}, connect.NewError(connect.CodeUnauthenticated, errors.New("no control caller in context"))
+	c, err := callerFrom(ctx)
+	if err != nil {
+		return controlCaller{}, err
 	}
-	return c, nil
+	switch {
+	case hasRole(c.claims.Roles, rolePlatformAdmin):
+		return controlCaller{role: controlRolePlatform, user: c.user}, nil
+	case hasRole(c.claims.Roles, roleAdmin):
+		return controlCaller{role: controlRoleTenant, tenant: c.tenant, user: c.user}, nil
+	default:
+		return controlCaller{}, permissionDenied("a control role is required")
+	}
 }
 
-// authorize permits a platform-admin any scope, and a tenant-admin only its own
+// authorize permits a platform_admin any scope, and an admin only its own
 // tenant. A global scope is never a tenant admin's.
 func (c controlCaller) authorize(tenant string) error {
-	if c.role == rolePlatformAdmin {
+	switch c.role {
+	case controlRolePlatform:
 		return nil
+	case controlRoleTenant:
+		if tenant == "" || tenant != c.tenant {
+			return permissionDenied("admin may only manage its own tenant's switches")
+		}
+		return nil
+	default:
+		return permissionDenied("a control role is required")
 	}
-	if tenant == "" || tenant != c.tenant {
-		return permissionDenied("tenant admin may only manage its own tenant's switches")
-	}
-	return nil
 }
 
 // Stop sets a switch, then publishes its audit record.

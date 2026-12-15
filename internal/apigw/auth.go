@@ -78,6 +78,33 @@ func (i *authInterceptor) authenticate(ctx context.Context, header http.Header) 
 	}), nil
 }
 
+// RoleApprover is the run-token role that may answer another user's approval.
+const RoleApprover = "approver"
+
+// mayApprove reports whether this caller may answer runUser's approval in
+// runSpace. The run's own user may always answer; anyone else needs the
+// approver role for the same space. The caller's tenant has already been
+// checked against the run's, so it is not repeated here.
+func (c caller) mayApprove(runUser, runSpace string) bool {
+	if runUser != "" && c.user == runUser {
+		return true
+	}
+	return runSpace != "" &&
+		c.claims.Space == runSpace &&
+		hasRole(c.claims.Roles, RoleApprover)
+}
+
+// hasRole reports whether the verified token carries role. Role names are
+// compared exactly: a role is a claim the runtime acts on, not a job title.
+func hasRole(roles []string, role string) bool {
+	for _, got := range roles {
+		if got == role {
+			return true
+		}
+	}
+	return false
+}
+
 // bearerToken extracts the token from an Authorization header. Only the Bearer
 // scheme is accepted, and the token is never echoed in an error.
 func bearerToken(header http.Header) (string, bool) {

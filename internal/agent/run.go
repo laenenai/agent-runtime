@@ -179,10 +179,15 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	// submitted message carries, and never below the level the app's token
 	// assigned. The event tells a viewer before any data moves.
 	label := highestLabel(w.historyLabel(in.History), in.Label)
-	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, runStarted{Label: label}); err != nil {
+	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, runStarted{
+		Label: label,
+		User:  in.User,
+		Space: in.Space,
+	}); err != nil {
 		return RunOutput{}, err
 	}
 
+	runSkills := w.Skills.Restrict(skillNames(in.Skills))
 	d := &durableRun{
 		ctx:          ctx,
 		w:            w,
@@ -192,6 +197,9 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		runID:        runID,
 		model:        w.runModel(in),
 		label:        label,
+		space:        in.Space,
+		roles:        append([]string(nil), in.Roles...),
+		skills:       runSkills,
 		claims:       tokenClaimsOf(in),
 		sandboxID:    sandboxID,
 		image:        image,
@@ -214,7 +222,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	err = d.checkRunStart()
 	if err == nil {
 		out, err = Loop(d, LoopInput{
-			System:   SystemPrompt(catalogList(w.Skills)),
+			System:   SystemPrompt(catalogList(runSkills)),
 			Model:    d.model,
 			Window:   w.contextWindow(d.model),
 			History:  withFileNote(in, untrustedHistory(in.History)),
@@ -365,6 +373,16 @@ func validSkillNames(skills []authn.SkillRef) bool {
 	return true
 }
 
+// skillNames returns the token's skill names, which is all a run needs from a
+// SkillRef: the hash and URL belong to the fetch step, not the catalogue.
+func skillNames(skills []authn.SkillRef) []string {
+	names := make([]string, 0, len(skills))
+	for _, skill := range skills {
+		names = append(names, skill.Name)
+	}
+	return names
+}
+
 // runModel is the model this run uses: the input's choice, or the default.
 func (w *RunWorkflow) runModel(in RunInput) string {
 	if in.Model != "" {
@@ -488,6 +506,12 @@ type durableRun struct {
 	model      string
 	label      string
 	tokensUsed int
+	// space and roles are the verified token's, carried into the audit record.
+	// skills is this run's catalogue: exactly the token's skills intersected
+	// with the configured source, never the whole configured catalogue.
+	space  string
+	roles  []string
+	skills *skills.Catalog
 	// claims is the run token's identity as an internal tool call sees it, or
 	// nil when the run was started without one. It carries no skill URL.
 	claims *toolctx.TokenClaims
@@ -609,7 +633,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		Tenant:  d.tenant,
 		RunID:   d.runID,
 		StepID:  stepID,
-		Skills:  d.w.Skills,
+		Skills:  d.skills,
 		Events:  d.w.Pub,
 		Context: d.context(),
 	}
@@ -816,8 +840,8 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) error {
 		if json.Unmarshal(call.Arguments, &in) != nil {
 			return nil
 		}
-		if d.w.Skills != nil {
-			if skill, ok := d.w.Skills.Get(in.Name); ok {
+		if d.skills != nil {
+			if skill, ok := d.skills.Get(in.Name); ok {
 				d.recordSkill(skill)
 				d.markSkillActive(skill.Name)
 			}
@@ -842,10 +866,10 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) error {
 
 // skillIdleTimeout parses an activated skill's suggested sandbox idle timeout.
 func (d *durableRun) skillIdleTimeout(name string) (time.Duration, bool) {
-	if d.w.Skills == nil {
+	if d.skills == nil {
 		return 0, false
 	}
-	skill, ok := d.w.Skills.Get(name)
+	skill, ok := d.skills.Get(name)
 	if !ok {
 		return 0, false
 	}
@@ -1039,9 +1063,13 @@ type (
 	errorEvent struct {
 		Message string `json:"message"`
 	}
-	// runStarted is RUN_STARTED's payload: the label the run begins at.
+	// runStarted is RUN_STARTED's payload: the label the run begins at, plus
+	// the run's own user and space. The gateway reads those two to decide who
+	// may answer the run's approvals; they are identity, not secret.
 	runStarted struct {
 		Label string `json:"label"`
+		User  string `json:"user,omitempty"`
+		Space string `json:"space,omitempty"`
 	}
 	// newMessage is one assistant or tool message a run produced, in the
 	// AG-UI field names the caller sends back on its next turn. Label is the

@@ -71,6 +71,26 @@ func (c *Catalog) List() []Summary {
 	return out
 }
 
+// Restrict returns a catalog containing only the named skills, sharing the
+// same underlying filesystem. A name the catalog does not hold is omitted: the
+// run token and the configured source are intersected, never merged, so a token
+// cannot make a skill appear and a source cannot add one the token omits.
+//
+// A nil catalog restricts to nil. Restricting to no names returns an empty,
+// non-nil catalog, which lists no skills and activates none.
+func (c *Catalog) Restrict(names []string) *Catalog {
+	if c == nil {
+		return nil
+	}
+	out := &Catalog{fsys: c.fsys, skills: make(map[string]Skill, len(names))}
+	for _, name := range names {
+		if skill, ok := c.skills[name]; ok {
+			out.skills[name] = skill
+		}
+	}
+	return out
+}
+
 // Get returns the named skill. An absent skill is not an error: the agent may
 // have invented the name.
 func (c *Catalog) Get(name string) (Skill, bool) {

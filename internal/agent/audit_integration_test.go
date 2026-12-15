@@ -16,6 +16,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -138,7 +139,10 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
-		agent.SendInput{Messages: userMessages("SECRET-123: use the demo skill")}, &send); err != nil {
+		agent.SendInput{
+			Messages: userMessages("SECRET-123: use the demo skill"),
+			Skills:   []authn.SkillRef{{Name: "demo", Hash: "sha256:demo"}},
+		}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	asked := waitApprovalRequest(ctx, t, js, send.RunID)
@@ -235,6 +239,61 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 	}
 	if strings.Contains(raw, "SECRET-123") {
 		t.Errorf("audit stream carries the user message: %s", raw)
+	}
+}
+
+// TestAuditCarriesSpace proves a finished run's audit record carries the
+// verified run token's space and roles, and says that skill hashes were not
+// verified yet.
+func TestAuditCarriesSpace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		return withUsage(text("done"))
+	})
+	nc, js := testenv.NATS(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Models:   []string{"test-model"},
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(),
+		Audit:    js,
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{
+		User:     "u1",
+		Messages: userMessages("hello"),
+		Space:    "sp9",
+		Roles:    []string{"member", "approver"},
+	}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	rec, _ := waitAuditRecord(ctx, t, js, "t1", send.RunID)
+	if rec.Space != "sp9" {
+		t.Errorf("space = %q, want sp9", rec.Space)
+	}
+	if !slices.Equal(rec.Roles, []string{"member", "approver"}) {
+		t.Errorf("roles = %v, want [member approver]", rec.Roles)
+	}
+	if rec.SkillsVerified {
+		t.Error("skills_verified = true, want false until skill hashes are checked")
 	}
 }
 

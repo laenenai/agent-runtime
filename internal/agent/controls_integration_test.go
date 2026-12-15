@@ -17,6 +17,7 @@ import (
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -168,10 +169,18 @@ func recordingToolsLiteLLM(t *testing.T) (*httptest.Server, func() [][]string) {
 }
 
 // sendControlRun starts one run through the Thread object and returns its ID.
-func sendControlRun(ctx context.Context, t *testing.T, ing *restatex.Ingress, text string) string {
+// Skills are the run token's skill names, when the run needs a catalogue.
+func sendControlRun(ctx context.Context, t *testing.T, ing *restatex.Ingress, text string, skillNames ...string) string {
 	t.Helper()
+	skills := make([]authn.SkillRef, 0, len(skillNames))
+	for _, name := range skillNames {
+		skills = append(skills, authn.SkillRef{Name: name, Hash: "sha256:" + name})
+	}
 	var out agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages(text)}, &out); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{
+		Messages: userMessages(text),
+		Skills:   skills,
+	}, &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if out.RunID == "" {
@@ -385,7 +394,7 @@ func TestStoppedToolHiddenFromModel(t *testing.T) {
 		restate.Reflect(&session.Object{NC: nc, JS: js}),
 	)
 
-	runID := sendControlRun(ctx, t, &ing, "use a tool")
+	runID := sendControlRun(ctx, t, &ing, "use a tool", "closed-skill")
 	var out agent.RunOutput
 	if err := waitWorkflowOutput(ctx, t, &ing, runID, &out); err != nil {
 		t.Fatalf("WorkflowOutput: %v", err)
@@ -498,7 +507,7 @@ func TestStoppedSkillCannotActivate(t *testing.T) {
 		restate.Reflect(&session.Object{NC: nc, JS: js}),
 	)
 
-	runID := sendControlRun(ctx, t, &ing, "activate the skill")
+	runID := sendControlRun(ctx, t, &ing, "activate the skill", "closed-skill")
 	var out agent.RunOutput
 	if err := waitWorkflowOutput(ctx, t, &ing, runID, &out); err != nil {
 		t.Fatalf("WorkflowOutput: %v", err)

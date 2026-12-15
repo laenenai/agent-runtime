@@ -63,10 +63,18 @@ type RunRecord struct {
 	// Tools is every tool call the run attempted, in call order.
 	Tools []ToolUse `json:"tools,omitempty"`
 	// Sandbox is the sandbox the run used, or nil when it used none.
-	Sandbox          *SandboxUse `json:"sandbox,omitempty"`
-	Label            string      `json:"label,omitempty"`
-	PromptTokens     int         `json:"prompt_tokens"`
-	CompletionTokens int         `json:"completion_tokens"`
+	Sandbox *SandboxUse `json:"sandbox,omitempty"`
+	Label   string      `json:"label,omitempty"`
+	// Space is the verified run token's space. Roles are the roles that token
+	// carried: they are claims the runtime enforced, not job titles.
+	Space string   `json:"space,omitempty"`
+	Roles []string `json:"roles,omitempty"`
+	// SkillsVerified is false until the runtime checks a skill bundle's hash
+	// against the token's (a later task); an auditor must be able to tell the
+	// two cases apart.
+	SkillsVerified   bool `json:"skills_verified"`
+	PromptTokens     int  `json:"prompt_tokens"`
+	CompletionTokens int  `json:"completion_tokens"`
 }
 
 // SkillUse names an activated skill and the hash of the content the run used,

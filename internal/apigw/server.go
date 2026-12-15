@@ -141,12 +141,9 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
 	mux.Handle(runPath, runHandler)
-	// ControlService has its own authorization: a control caller carries a role,
-	// and a platform-admin is deliberately not scoped to a tenant.
-	controlOpts := []connect.HandlerOption{
-		connect.WithInterceptors(newControlAuthInterceptor(cfg.DevAuth)),
-	}
-	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, controlOpts...)
+	// ControlService shares the run-token verifier: its roles come from the
+	// token, never from a request header.
+	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
 	mux.Handle(controlPath, controlHandler)
 	return mux
 }
@@ -332,6 +329,13 @@ func (a *api) Approve(
 	}
 	if tenant != c.tenant {
 		return nil, runNotFound()
+	}
+	ident, err := a.runIdentity(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if !c.mayApprove(ident.User, ident.Space) {
+		return nil, permissionDenied("only the run's user or an approver for its space may answer")
 	}
 
 	// A destructive action needs the runtime's phrase, not just a yes. The
@@ -662,6 +666,42 @@ func (a *api) runTenant(ctx context.Context, runID string) (string, error) {
 		return "", connect.NewError(connect.CodeInternal, errors.New("decode a run event"))
 	}
 	return e.Tenant, nil
+}
+
+// runIdentity returns the tenant, owner user and space a run started with. The
+// runtime records the user and space in RUN_STARTED, which is the only place
+// the gateway can read them without a Restate call. A run with no events is
+// NotFound; a run whose RUN_STARTED predates those fields has no owner identity
+// and fails closed for anyone but an approver with a matching space.
+type runIdentity struct {
+	Tenant string
+	User   string
+	Space  string
+}
+
+func (a *api) runIdentity(ctx context.Context, runID string) (runIdentity, error) {
+	history, err := events.History(ctx, a.js, runID)
+	if err != nil {
+		return runIdentity{}, connect.NewError(connect.CodeUnavailable, errors.New("read the run's events"))
+	}
+	if len(history) == 0 {
+		return runIdentity{}, runNotFound()
+	}
+	ident := runIdentity{Tenant: history[0].Tenant}
+	for _, e := range history {
+		if e.Type != events.RunStarted || len(e.Payload) == 0 {
+			continue
+		}
+		var started struct {
+			User  string `json:"user"`
+			Space string `json:"space"`
+		}
+		if json.Unmarshal(e.Payload, &started) == nil {
+			ident.User, ident.Space = started.User, started.Space
+		}
+		break
+	}
+	return ident, nil
 }
 
 // allowsModel reports whether the gateway may forward model to the runtime.

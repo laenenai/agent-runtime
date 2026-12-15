@@ -605,7 +605,7 @@ func TestApproveStaleApprovalFailedPrecondition(t *testing.T) {
 	_, js := testenv.NATS(t)
 	fs := &fakeSender{resolveErr: &restatex.HTTPError{Status: 404}}
 	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+	publishRunStarted(t, js, "t1", "r1", "u1", "sp1")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
