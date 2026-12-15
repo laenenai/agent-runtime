@@ -95,7 +95,7 @@ The industry is converging on *one capable agent + a library of skills* rather t
                          │                            └─ Ingestion (workflow)                  │
                          │ Model Gateway ──► local LLMs / public LLMs (via egress proxy)       │
                          │ Tool Router ──► built-ins │ MCP servers │ sandbox tools              │
-                         │ Policy (Cedar) · Skill Registry · Retrieval (Qdrant + embeddings)  │
+                         │ Policy (Cedar) · Skill Registry · Retrieval (pgvector + embeddings) │
                          │ Postgres (Patroni x3) · Audit store · Egress proxy · Preview origin │
                          │ NATS cluster (x3, JetStream/KV/Object Store) ◄── Sandbox Bridge     │
                          └──────────────────────────────▲─────────────────────────────────────┘
@@ -116,7 +116,7 @@ The industry is converging on *one capable agent + a library of skills* rather t
 | **Tool Router** | Resolves a tool call to its tier, enforces policy, executes, labels output with a classification. |
 | **Policy Engine** | Cedar policies evaluated in-process (`cedar-go`). |
 | **Skill Registry** | Stores, versions, scans, approves and serves skills. |
-| **Retrieval** | Qdrant (tenant-isolated), local embedding endpoint, `search_knowledge` tool. |
+| **Retrieval and memory** | Postgres + pgvector with row-level security (tenant isolation enforced by the database), embeddings from a local model via LiteLLM, `search_knowledge` and `recall` tools. |
 | **Sandbox Bridge** | Trusted core service: consumes sandbox results from NATS, verifies origin, completes Restate awakeables. |
 | **Egress Proxy** | The only route to the internet for public LLMs, web search/fetch and optional sandbox egress; per-tenant/per-session domain allowlists; injects credentials so secrets never reach the sandbox. |
 | **Preview Origin** | Separate domain serving generated HTML/artifacts with strict CSP and sandboxed iframes. |
@@ -382,10 +382,25 @@ Sandbox outputs inherit the run level at the time they were produced. Content fr
 
 ## 13. RAG
 
-- **Ingestion workflow** (Restate): upload → NATS Object Store → **parse job in the sandbox** (Docling, pdfplumber, tesseract, LibreOffice) → chunks + metadata → embeddings from a local embedding endpoint (TEI or vLLM) → Qdrant.
-- **Tenant isolation:** one Qdrant collection per tenant (not a shared collection with a tenant filter).
+- **Ingestion workflow** (Restate): upload → NATS Object Store → **parse job in the sandbox** (Docling, pdfplumber, tesseract, LibreOffice) → chunks + metadata → embeddings from a local embedding model (via LiteLLM) → Postgres + pgvector.
+- **Tenant isolation:** chunks live in Postgres + pgvector; every row carries its tenant and **row-level security** limits every query to the transaction's tenant (see §13b).
 - **Labels on every chunk:** classification, source, document ACL.
 - **Retrieval:** `search_knowledge` filters by user ACL and classification; results are labelled, and raise the run level accordingly.
+
+## 13b. Vectors and short-term memory: Postgres + pgvector with RLS
+
+*Decided with the user, 2026-12-15: no Qdrant. pgvector in Postgres, with row-level security.*
+
+- **One store for state and vectors.** Thread history, short-term memory and RAG chunks live in the same Postgres (image `pgvector/pgvector:pg18`, per `CONVENTIONS.md`). Memory and history can be written in one transaction, and there is one system less to run, back up and secure.
+- **Tenant isolation by the database (fail-closed):**
+  - every table has `tenant_id`, `ENABLE` + `FORCE ROW LEVEL SECURITY`, and a policy `tenant_id = current_setting('app.tenant', true)`;
+  - the runtime's role has no `BYPASSRLS` and does not own the tables;
+  - every transaction starts with `SET LOCAL app.tenant = $1`. An unset tenant matches no rows, so a missing scope returns nothing instead of everything;
+  - tests prove it against a real Postgres (testcontainers), as the conventions require for RLS.
+- **Short-term memory (scope to confirm):** facts and results from earlier runs that no longer fit the model's context. Each item stores the text, its embedding, the source (thread, run, tool call), the classification label, and an expiry. Retrieval is a `recall(query)` tool plus automatic recall during context compaction.
+- **RAG collections** use the same pattern: chunk rows with the embedding, document ACL and classification as columns. Permissions and labels are filtered in SQL, inside RLS.
+- **Indexes:** HNSW per embedding column (`vector_cosine_ops`). One embedding model per column, because the dimension is fixed; changing models means a new column or table plus a backfill.
+- **Embeddings:** a local embedding model through LiteLLM's embeddings endpoint, so sensitive text never leaves the premises.
 
 ## 13a. File inputs from the app (presigned S3 URLs)
 
@@ -397,7 +412,7 @@ The app owns document storage and its permissions, and hands the runtime **presi
 4. **Only the core fetches.** Sandbox nodes never reach S3; their only connection stays NATS.
 5. **SSRF protection.** URLs are accepted only for the app's configured S3 endpoints and buckets. Redirects are refused. Size limits apply.
 6. **Outputs go back the same way.** The app supplies presigned PUT URLs (or a callback). Durable artifacts live in the app's S3, and MinIO is needed only if the runtime must store artifacts itself.
-7. **Knowledge collections fed by the app:** the app also sends events for document deletions and permission/label changes, so ingestion can update or remove chunks in Qdrant.
+7. **Knowledge collections fed by the app:** the app also sends events for document deletions and permission/label changes, so ingestion can update or remove chunks in pgvector.
 
 ## 14. Sandbox fleet
 
@@ -505,7 +520,7 @@ The Preview Origin serves generated HTML from MinIO.
 
 - Corporate IdP via OIDC; tenant membership derived from IdP groups.
 - **Roles:** platform admin, tenant admin, skill author, user, auditor.
-- **Tenant scoping everywhere:** Restate keys, Postgres rows (row-level security), Qdrant collections, NATS Object Store buckets and subjects, secrets, event streams.
+- **Tenant scoping everywhere:** Restate keys, Postgres rows including vectors (row-level security), NATS Object Store buckets and subjects, secrets, event streams.
 
 ## 18. Security model (summary)
 
@@ -524,7 +539,7 @@ The Preview Origin serves generated HTML from MinIO.
 
 ## 19. Deployment topology
 
-- **Core zone** (hardware not yet specified): Restate ×3, NATS ×3, Postgres/Patroni ×3, Qdrant ×3, stateless Go services ×2+, egress proxy, preview origin. These can share 3–5 machines.
+- **Core zone** (hardware not yet specified): Restate ×3, NATS ×3, Postgres/Patroni ×3 (with pgvector), stateless Go services ×2+, egress proxy, preview origin. These can share 3–5 machines.
 - **Sandbox zone:** 12 × ASRock 1U nodes running sandboxd + Firecracker.
 - **LLM inference:** existing or separate infrastructure exposing OpenAI-compatible endpoints.
 - **OS and config:** NixOS + systemd across all hosts, for reproducible machines.
@@ -563,7 +578,7 @@ Control-plane APIs come first, so everything is scriptable. A CLI (`artctl`) and
 2. Policy and classification: Cedar, model clearance, sinks, skill ceilings.
 3. HITL / HOTL: approvals, pause/steer/cancel, sandbox pause during waits.
 4. Multi-tenancy and identity: OIDC, roles, tenant scoping end to end.
-5. RAG: ingestion workflow, Qdrant, `search_knowledge`.
+5. RAG: ingestion workflow, pgvector, `search_knowledge`.
 6. Skill registry: lifecycle, checks, approvals, versioning.
 7. Deterministic workflows: DSL + interpreter, validator, dry run, `workflow-author` skill, review screen.
 8. Fleet hardening: all 12 nodes, warm pools, limits, node-loss recovery, optional egress.

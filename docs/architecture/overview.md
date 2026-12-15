@@ -29,8 +29,7 @@ flowchart LR
     registry[Skill registry<br/>+ workflow review]
     bridge[Sandbox bridge]
     nats[(NATS ×3<br/>JetStream · KV · Object Store)]
-    pg[(Postgres ×3<br/>sqlc · pgmigrate)]
-    qdrant[(Qdrant ×3)]
+    pg[(Postgres ×3 + pgvector<br/>RLS · sqlc · pgmigrate)]
     audit[(audit<br/>hash-chained log)]
     bao[(OpenBao<br/>secrets · transit · PKI)]
     egress[Egress proxy]
@@ -66,7 +65,7 @@ flowchart LR
   apigw --> s3
   run --> audit
   registry --> pg
-  ingest --> qdrant
+  ingest --> pg
   agw --> bao
 ```
 
@@ -119,7 +118,7 @@ agent-runtime/
 ├── images/                # sandbox rootfs (the only Python in the repo)
 ├── skills/examples/       # example agentskills.io skills
 ├── deploy/
-│   ├── dev/compose.yaml   # Restate, NATS (+ Postgres, Qdrant, OpenBao later)
+│   ├── dev/compose.yaml   # Restate, NATS, SearXNG, agentgateway (+ Postgres/pgvector, OpenBao later)
 │   ├── lima/fc.yaml       # Firecracker on macOS
 │   └── nixos/             # production hosts (later stage)
 ├── spikes/                # throwaway experiments with a written decision
