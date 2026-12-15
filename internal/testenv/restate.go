@@ -23,7 +23,7 @@ import (
 
 // restateImage is pinned to the version deploy/dev/compose.yaml runs, so a
 // passing test and the manual stack disagree about nothing.
-const restateImage = "restatedev/restate:1.5.2"
+const restateImage = "restatedev/restate:1.8.1"
 
 // restateStartAttempts bounds how often RestateEndpoint retries a container
 // start that failed for an infrastructure reason.

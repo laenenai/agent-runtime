@@ -5,7 +5,7 @@
 # to other local projects that already hold 4222/8080. Bound to localhost.
 services:
   restate:
-    image: docker.io/restatedev/restate:1.5.2
+    image: docker.io/restatedev/restate:1.8.1
     ports:
       - "127.0.0.1:${AR_RESTATE_INGRESS_PORT:-18080}:8080" # ingress
       - "127.0.0.1:${AR_RESTATE_ADMIN_PORT:-19070}:9070"   # admin
