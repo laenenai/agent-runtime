@@ -274,6 +274,7 @@ func TestCancelledRunAudited(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 	// Local backend: the sandbox is an in-process envd, so there is no Docker
 	// container to clean up.
+	sid := session.SandboxID("t1", "s1")
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
