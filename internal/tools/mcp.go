@@ -98,9 +98,10 @@ func (t *mcpTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Re
 }
 
 // DiscoverMCP lists the tools an MCP gateway exposes and returns them as tools
-// named "mcp.<tool name>". Names keep their dots, so a server's "notes.create"
-// is the model's "mcp.notes.create": the server, not the runtime, decides how
-// its tools are grouped.
+// named "mcp_<tool name>", with every character outside [a-zA-Z0-9_-] replaced
+// by "_" (OpenAI-compatible endpoints reject other function names): a server's
+// "notes.create" is the model's "mcp_notes_create". The MCP call still uses the
+// server's own name. Two tools that map to the same name keep the first.
 func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
 	ctx, cancel := context.WithTimeout(ctx, mcpDiscoveryTimeout)
 	defer cancel()
@@ -119,7 +120,13 @@ func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
 	}
 
 	out := make([]Tool, 0, len(listed.Tools))
+	seen := make(map[string]bool, len(listed.Tools))
 	for _, mt := range listed.Tools {
+		modelName := mcpModelName(mt.Name)
+		if seen[modelName] || !ValidToolName(modelName) {
+			continue
+		}
+		seen[modelName] = true
 		params, err := mcpParameters(mt.InputSchema)
 		if err != nil {
 			return nil, fmt.Errorf("tools: mcp: %s parameters: %w", mt.Name, err)
@@ -128,7 +135,7 @@ func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
 			endpoint: gatewayURL,
 			name:     mt.Name,
 			spec: llm.ToolSpec{
-				Name:        "mcp." + mt.Name,
+				Name:        modelName,
 				Description: mt.Description,
 				Parameters:  params,
 			},
@@ -137,6 +144,18 @@ func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Spec().Name < out[j].Spec().Name })
 	return out, nil
+}
+
+// mcpModelName maps an MCP tool name onto a model-safe function name.
+func mcpModelName(name string) string {
+	b := []byte("mcp_" + name)
+	for i, c := range b {
+		ok := c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if !ok {
+			b[i] = '_'
+		}
+	}
+	return string(b)
 }
 
 // mcpConnect opens one streamable-HTTP MCP session. key, when set, is sent as

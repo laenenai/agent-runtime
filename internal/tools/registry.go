@@ -3,6 +3,8 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
+	"regexp"
 	"sort"
 	"sync/atomic"
 
@@ -29,13 +31,28 @@ func NewRegistry(ts ...Tool) *Registry {
 // Replace makes ts the registry's whole tool set. A call that is already
 // looking a tool up finishes against the set it began with; every lookup that
 // starts afterwards sees ts.
+//
+// A tool whose name is not a valid function name for OpenAI-compatible
+// endpoints is dropped and logged: one bad name makes the endpoint reject
+// every request, so it must never reach the model.
 func (r *Registry) Replace(ts ...Tool) {
 	set := make(map[string]Tool, len(ts))
 	for _, tool := range ts {
-		set[tool.Spec().Name] = tool
+		name := tool.Spec().Name
+		if !ValidToolName(name) {
+			slog.Warn("tools: dropping tool with an invalid name", "name", name)
+			continue
+		}
+		set[name] = tool
 	}
 	r.tools.Store(&set)
 }
+
+var toolNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// ValidToolName reports whether name is accepted as a function name by
+// OpenAI-compatible endpoints (^[a-zA-Z0-9_-]{1,64}$).
+func ValidToolName(name string) bool { return toolNamePattern.MatchString(name) }
 
 // Specs returns every tool's spec, sorted by name so the prompt and its
 // transcript are deterministic.

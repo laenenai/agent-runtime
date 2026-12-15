@@ -3,6 +3,7 @@ package llm_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -177,5 +178,26 @@ func TestRequestEncodesToolsAndToolMessages(t *testing.T) {
 	opts, _ := rec.body["stream_options"].(map[string]any)
 	if opts["include_usage"] != true {
 		t.Errorf("stream_options = %v", rec.body["stream_options"])
+	}
+}
+
+func TestStreamHTTPErrorIsStatusError(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "bad tool name", http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+	_, err := llm.NewOpenAICompatible(srv.URL, "k", nil).Stream(context.Background(), req, func(llm.Delta) {})
+	var se *llm.StatusError
+	if !errors.As(err, &se) || se.Code != http.StatusBadRequest {
+		t.Fatalf("err = %v, want *llm.StatusError with code 400", err)
+	}
+	if !se.Permanent() {
+		t.Error("400 must be permanent")
+	}
+	for code, permanent := range map[int]bool{400: true, 401: true, 404: true, 408: false, 429: false, 500: false, 503: false} {
+		if got := (&llm.StatusError{Code: code}).Permanent(); got != permanent {
+			t.Errorf("Permanent(%d) = %v, want %v", code, got, permanent)
+		}
 	}
 }

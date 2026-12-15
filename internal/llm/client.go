@@ -19,6 +19,22 @@ const (
 	maxErrorExcerpt = 512
 )
 
+// StatusError is a non-2xx response from the endpoint. Body is a bounded
+// excerpt of the response, never the request.
+type StatusError struct {
+	Code int
+	Body string
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("llm: status %d: %s", e.Code, e.Body) }
+
+// Permanent reports whether retrying the same request cannot succeed: a 4xx
+// other than 408 (timeout) and 429 (rate limit) means the request itself is
+// wrong, e.g. an invalid tool name.
+func (e *StatusError) Permanent() bool {
+	return e.Code >= 400 && e.Code < 500 && e.Code != 408 && e.Code != 429
+}
+
 // ErrTruncatedStream is returned when the stream ends without "[DONE]": a
 // partial answer must not be mistaken for a complete one.
 var ErrTruncatedStream = errors.New("llm: stream ended before [DONE]")
@@ -131,7 +147,7 @@ func (c *openAICompatible) Stream(ctx context.Context, req CompletionRequest, on
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
 		excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorExcerpt))
-		return Completion{}, fmt.Errorf("llm: status %d: %s", resp.StatusCode, strings.TrimSpace(string(excerpt)))
+		return Completion{}, &StatusError{Code: resp.StatusCode, Body: strings.TrimSpace(string(excerpt))}
 	}
 	return accumulate(resp.Body, onDelta)
 }

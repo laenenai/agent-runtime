@@ -139,12 +139,12 @@ func TestDiscoverMCP(t *testing.T) {
 	got := discoverMCP(t, ts.URL)
 
 	want := []string{
-		"mcp.notes.create",
-		"mcp.notes.fail",
-		"mcp.notes.get",
-		"mcp.notes.list",
-		"mcp.notes.long",
-		"mcp.notes.unannotated",
+		"mcp_notes_create",
+		"mcp_notes_fail",
+		"mcp_notes_get",
+		"mcp_notes_list",
+		"mcp_notes_long",
+		"mcp_notes_unannotated",
 	}
 	names := make([]string, 0, len(got))
 	for name := range got {
@@ -164,8 +164,8 @@ func TestDiscoverMCP(t *testing.T) {
 		}
 	}
 
-	if desc := got["mcp.notes.create"].Spec().Description; desc != "Create a note." {
-		t.Errorf("mcp.notes.create description = %q, want the MCP description", desc)
+	if desc := got["mcp_notes_create"].Spec().Description; desc != "Create a note." {
+		t.Errorf("mcp_notes_create description = %q, want the MCP description", desc)
 	}
 
 	// The parameters are the MCP input schema, required fields included.
@@ -174,7 +174,7 @@ func TestDiscoverMCP(t *testing.T) {
 		Properties map[string]any `json:"properties"`
 		Required   []string       `json:"required"`
 	}
-	if err := json.Unmarshal(got["mcp.notes.create"].Spec().Parameters, &schema); err != nil {
+	if err := json.Unmarshal(got["mcp_notes_create"].Spec().Parameters, &schema); err != nil {
 		t.Fatalf("unmarshal create parameters: %v", err)
 	}
 	if schema.Type != "object" {
@@ -182,20 +182,20 @@ func TestDiscoverMCP(t *testing.T) {
 	}
 	for _, field := range []string{"title", "body"} {
 		if _, ok := schema.Properties[field]; !ok {
-			t.Errorf("create parameters have no %q property: %s", field, got["mcp.notes.create"].Spec().Parameters)
+			t.Errorf("create parameters have no %q property: %s", field, got["mcp_notes_create"].Spec().Parameters)
 		}
 		if !slices.Contains(schema.Required, field) {
-			t.Errorf("create parameters do not require %q: %s", field, got["mcp.notes.create"].Spec().Parameters)
+			t.Errorf("create parameters do not require %q: %s", field, got["mcp_notes_create"].Spec().Parameters)
 		}
 	}
 
 	// Approval: read-only tools run directly; a write and an unannotated tool
 	// both ask first.
 	for name, wantApproval := range map[string]bool{
-		"mcp.notes.list":        false,
-		"mcp.notes.get":         false,
-		"mcp.notes.create":      true,
-		"mcp.notes.unannotated": true,
+		"mcp_notes_list":        false,
+		"mcp_notes_get":         false,
+		"mcp_notes_create":      true,
+		"mcp_notes_unannotated": true,
 	} {
 		if gotApproval := approvalOf(t, got[name]); gotApproval != wantApproval {
 			t.Errorf("%s: Approval() = %v, want %v", name, gotApproval, wantApproval)
@@ -207,7 +207,7 @@ func TestMCPInvokeWrapsAndCaps(t *testing.T) {
 	t.Parallel()
 
 	ts := newMCPTestServer(t, nil)
-	tool := discoverMCP(t, ts.URL)["mcp.notes.long"]
+	tool := discoverMCP(t, ts.URL)["mcp_notes_long"]
 
 	res, err := tool.Invoke(context.Background(), testEnv(), json.RawMessage(`{}`))
 	if err != nil {
@@ -244,7 +244,7 @@ func TestMCPInvokeErrorResult(t *testing.T) {
 	t.Parallel()
 
 	ts := newMCPTestServer(t, nil)
-	tool := discoverMCP(t, ts.URL)["mcp.notes.fail"]
+	tool := discoverMCP(t, ts.URL)["mcp_notes_fail"]
 
 	res, err := tool.Invoke(context.Background(), testEnv(), json.RawMessage(`{}`))
 	if err != nil {
@@ -275,7 +275,7 @@ func TestMCPIdempotencyHeader(t *testing.T) {
 			mu.Unlock()
 		}
 	})
-	tool := discoverMCP(t, ts.URL)["mcp.notes.list"]
+	tool := discoverMCP(t, ts.URL)["mcp_notes_list"]
 
 	env := testEnv()
 	env.RunID = "run-42"

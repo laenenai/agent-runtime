@@ -214,3 +214,54 @@ func invoke(t *testing.T, name, args string, opts ...envOption) tools.Result {
 	}
 	return res
 }
+
+// OpenAI-compatible endpoints (vLLM behind LiteLLM) reject the whole request
+// if any tool name falls outside ^[a-zA-Z0-9_-]{1,64}$. The registry must
+// never offer such a name to the model.
+func TestValidToolName(t *testing.T) {
+	t.Parallel()
+	for _, ok := range []string{"python", "mcp_notes_create", "fx-convert", strings.Repeat("a", 64)} {
+		if !tools.ValidToolName(ok) {
+			t.Errorf("want valid: %q", ok)
+		}
+	}
+	for _, bad := range []string{"", "mcp.notes.create", "a b", "naïve", strings.Repeat("a", 65)} {
+		if tools.ValidToolName(bad) {
+			t.Errorf("want invalid: %q", bad)
+		}
+	}
+}
+
+func TestRegistryDropsInvalidNames(t *testing.T) {
+	t.Parallel()
+	r := tools.NewRegistry(append(tools.Builtins(), namedTool("bad.name"))...)
+	for _, s := range r.Specs() {
+		if !tools.ValidToolName(s.Name) {
+			t.Errorf("registry offers invalid tool name %q", s.Name)
+		}
+	}
+	if _, ok := r.Lookup("bad.name"); ok {
+		t.Error("invalid tool is still registered")
+	}
+}
+
+func TestBuiltinAndSandboxToolNamesAreValid(t *testing.T) {
+	t.Parallel()
+	for _, tool := range append(tools.Builtins(), tools.SandboxTools()...) {
+		if !tools.ValidToolName(tool.Spec().Name) {
+			t.Errorf("invalid built-in tool name %q", tool.Spec().Name)
+		}
+	}
+}
+
+type stubTool struct{ name string }
+
+func namedTool(name string) tools.Tool { return stubTool{name: name} }
+
+func (s stubTool) Spec() llm.ToolSpec {
+	return llm.ToolSpec{Name: s.name, Description: "stub", Parameters: json.RawMessage(`{"type":"object"}`)}
+}
+func (stubTool) Kind() tools.Kind { return tools.KindLocal }
+func (stubTool) Invoke(context.Context, tools.Env, json.RawMessage) (tools.Result, error) {
+	return tools.Result{}, nil
+}

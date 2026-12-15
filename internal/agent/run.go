@@ -286,7 +286,13 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	}
 	meta := StepMeta{Tenant: d.tenant, RunID: d.runID, StepID: stepID}
 	return restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
-		return StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
+		c, err := StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
+		var se *llm.StatusError
+		if errors.As(err, &se) && se.Permanent() {
+			// The request itself is wrong (e.g. a 400); retrying cannot help.
+			return c, restate.ToTerminalError(err)
+		}
+		return c, err
 	},
 		restate.WithMaxRetryAttempts(modelMaxAttempts),
 		restate.WithInitialRetryInterval(time.Second),
