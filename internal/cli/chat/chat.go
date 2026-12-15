@@ -75,6 +75,27 @@ type attachment struct {
 	content []byte
 }
 
+// storedMessage is one item of the caller-held conversation as it is saved on
+// disk. The field names are the AG-UI ones the runtime answers with, so a
+// message from RUN_FINISHED round-trips as the next request unchanged.
+type storedMessage struct {
+	ID         string           `json:"id"`
+	Role       string           `json:"role"`
+	Content    string           `json:"content,omitempty"`
+	ToolCalls  []storedToolCall `json:"toolCalls,omitempty"`
+	ToolCallID string           `json:"toolCallId,omitempty"`
+	Label      string           `json:"label,omitempty"`
+}
+
+// storedToolCall is one tool invocation an assistant message requested.
+// Arguments is the model's JSON text, kept opaque: it is untrusted and the
+// runtime validates it.
+type storedToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
 // repl holds the state one Run shares across turns.
 type repl struct {
 	cfg     Config
@@ -95,6 +116,9 @@ type repl struct {
 	// timeout is the requester's sandbox idle timeout for the following
 	// messages; zero means the server's default.
 	timeout time.Duration
+	// history is the conversation this thread owns. It is sent with every
+	// message and saved on disk after each turn.
+	history []storedMessage
 }
 
 // Run is the chat REPL. It reads lines from in and writes the prompt, rendered
@@ -129,6 +153,9 @@ func Run(
 	}
 
 	r := &repl{cfg: cfg, threads: threads, runs: runs}
+	if err := r.loadHistory(); err != nil {
+		writef(out, "  ! %v\n", err)
+	}
 	return r.loop(ctx, in, out)
 }
 
@@ -175,13 +202,18 @@ func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, e
 	case "/help":
 		writef(out, "%s", help)
 	case "/thread":
-		writef(out, "thread %s\n", r.cfg.Thread)
+		if arg == "" {
+			writef(out, "thread %s\n", r.cfg.Thread)
+			break
+		}
+		r.resumeThread(arg, out)
 	case "/new":
 		id, err := newThreadID()
 		if err != nil {
 			return false, err
 		}
 		r.cfg.Thread = id
+		r.history = nil
 		r.pending = nil
 		r.bytes = 0
 		writef(out, "new thread %s\n", id)
@@ -230,6 +262,24 @@ func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, e
 	return false, nil
 }
 
+// resumeThread switches to a saved conversation. The ID becomes a Restate key
+// and a file name, so it is validated before either use.
+func (r *repl) resumeThread(id string, out io.Writer) {
+	if !natsx.ValidID(id) {
+		writef(out, "  ✗ thread id: %v\n", natsx.ErrInvalidID)
+		return
+	}
+	r.cfg.Thread = id
+	r.history = nil
+	r.pending = nil
+	r.bytes = 0
+	if err := r.loadHistory(); err != nil {
+		writef(out, "  ! %v\n", err)
+		return
+	}
+	writef(out, "thread %s\n", id)
+}
+
 // help lists the commands.
 const help = `commands:
   /attach <path>        attach a local file to the next message
@@ -240,7 +290,7 @@ const help = `commands:
   /cancel               cancel the run whose watch you stopped
   /end                  end this thread (files are kept for 24 h)
   /new                  start a new thread
-  /thread               print the current thread
+  /thread [id]          print the current thread, or resume a saved one
   /verbose              show tool arguments and live sandbox output
   /help                 this list
   /quit                 leave
@@ -471,9 +521,12 @@ func (r *repl) attach(path string, out io.Writer) {
 
 // send starts one run and streams it through the renderer.
 func (r *repl) send(ctx context.Context, text string, out io.Writer) {
+	user := storedMessage{ID: newMessageID(), Role: "user", Content: text}
+	conversation := append(append([]storedMessage(nil), r.history...), user)
+
 	req := connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId:              r.cfg.Thread,
-		Message:               text,
+		Messages:              toProtoMessages(conversation),
 		Model:                 r.model,
 		DevFiles:              r.devFiles(),
 		SandboxIdleTimeoutSec: int64((r.timeout + time.Second - 1) / time.Second),
@@ -492,8 +545,10 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
 	}
+	r.history = conversation
 	r.pending = nil
 	r.bytes = 0
+	r.saveHistory(out)
 
 	runID := res.Msg.GetRunId()
 	if !natsx.ValidID(runID) {
@@ -523,6 +578,10 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		rd.Event(e)
 		if approvalID := approvalRequestID(e); approvalID != "" {
 			r.answerApproval(ctx, runID, approvalID, out)
+		}
+		if e.GetType() == string(events.RunFinished) {
+			r.appendNewMessages(e.GetPayloadJson())
+			r.saveHistory(out)
 		}
 		if terminalEvent(e) {
 			r.runActive = false
@@ -657,6 +716,116 @@ func (r *repl) devFiles() []*v1.DevFile {
 	return files
 }
 
+// toProtoMessages converts the saved conversation to the wire type.
+func toProtoMessages(history []storedMessage) []*v1.Message {
+	out := make([]*v1.Message, 0, len(history))
+	for _, m := range history {
+		message := &v1.Message{
+			Id:         m.ID,
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCallId: m.ToolCallID,
+			Label:      m.Label,
+		}
+		for _, call := range m.ToolCalls {
+			message.ToolCalls = append(message.ToolCalls, &v1.ToolCall{
+				Id:            call.ID,
+				Name:          call.Name,
+				ArgumentsJson: call.Arguments,
+			})
+		}
+		out = append(out, message)
+	}
+	return out
+}
+
+// appendNewMessages adds what RUN_FINISHED says the run produced. A payload
+// without new_messages, or one this client cannot decode, appends nothing: the
+// next turn still carries the conversation it already had.
+func (r *repl) appendNewMessages(payload string) {
+	var finished struct {
+		NewMessages []storedMessage `json:"new_messages"`
+	}
+	if json.Unmarshal([]byte(payload), &finished) != nil {
+		return
+	}
+	r.history = append(r.history, finished.NewMessages...)
+}
+
+// threadFile is this thread's saved conversation. Both path components are
+// validated IDs, so the path stays inside the tenant's state directory.
+func (r *repl) threadFile() (string, error) {
+	base := os.Getenv("XDG_STATE_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("chat: find the state directory: %w", err)
+		}
+		base = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(base, "artctl", r.cfg.Tenant, r.cfg.Thread+".json"), nil
+}
+
+// loadHistory restores a saved conversation. A thread with no file starts
+// empty, which is what a new thread is.
+func (r *repl) loadHistory() error {
+	path, err := r.threadFile()
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path) // #nosec G304 -- the path comes from validated IDs.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("chat: read the saved conversation: %w", err)
+	}
+	var messages []storedMessage
+	if err := json.Unmarshal(data, &messages); err != nil {
+		return fmt.Errorf("chat: thread %s: the saved conversation is not valid JSON", r.cfg.Thread)
+	}
+	r.history = messages
+	return nil
+}
+
+// saveHistory writes the conversation with private permissions: the directory
+// is 0700 and the file 0600, because a conversation is the user's data.
+func (r *repl) saveHistory(out io.Writer) {
+	path, err := r.threadFile()
+	if err != nil {
+		writef(out, "  ! %v\n", err)
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		writef(out, "  ! save the conversation: %v\n", err)
+		return
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- a directory needs the execute bit; 0700 is owner-only.
+		writef(out, "  ! save the conversation: %v\n", err)
+		return
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304 -- see threadFile.
+	if err != nil {
+		writef(out, "  ! save the conversation: %v\n", err)
+		return
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		writef(out, "  ! save the conversation: %v\n", err)
+		return
+	}
+	if err := json.NewEncoder(f).Encode(r.history); err != nil {
+		_ = f.Close()
+		writef(out, "  ! save the conversation: %v\n", err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		writef(out, "  ! save the conversation: %v\n", err)
+	}
+}
+
 // errorLine maps an API failure onto what the user can act on. The gateway's
 // error body is not forwarded for the mapped cases; for anything else the
 // Connect message is already a safe description.
@@ -671,6 +840,17 @@ func (r *repl) errorLine(err error) string {
 	default:
 		return err.Error()
 	}
+}
+
+// newMessageID returns a fresh AG-UI message ID.
+func newMessageID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// An ID is conversation metadata, not a security boundary; a clock
+		// value still names this message.
+		return fmt.Sprintf("m-%d", time.Now().UnixNano())
+	}
+	return "m-" + hex.EncodeToString(b[:])
 }
 
 // newThreadID returns a fresh thread ID: "s-" and six random hex digits.

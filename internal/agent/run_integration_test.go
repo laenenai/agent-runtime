@@ -78,6 +78,11 @@ func fakeLiteLLM(t *testing.T, release <-chan struct{}) *httptest.Server {
 	return srv
 }
 
+// userMessages is the caller-held conversation for one user turn.
+func userMessages(text string) []llm.Message {
+	return []llm.Message{{Role: "user", Content: text}}
+}
+
 func writeSSE(w http.ResponseWriter, chunks ...string) {
 	var b strings.Builder
 	for _, chunk := range chunks {
@@ -123,7 +128,7 @@ func TestRunEndToEnd(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "what is 6*7?"}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("what is 6*7?")}, &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	if first.RunID == "" {
@@ -132,7 +137,7 @@ func TestRunEndToEnd(t *testing.T) {
 
 	// The first completion is held open, so the run is certainly still active.
 	var second agent.SendOutput
-	err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "again"}, &second)
+	err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("again")}, &second)
 	if err == nil {
 		t.Fatal("second Send while a run is active succeeded, want a 409")
 	}
@@ -200,6 +205,223 @@ func TestRunEndToEnd(t *testing.T) {
 	unknown := resultPayload(toolResults, "no_such_tool")
 	if !strings.Contains(unknown, `"is_error":true`) || !strings.Contains(unknown, "unknown tool: no_such_tool") {
 		t.Errorf("unknown-tool TOOL_CALL_RESULT = %q, want is_error and the refusal", unknown)
+	}
+}
+
+// TestRunReturnsNewMessages proves RUN_FINISHED carries what the caller must
+// append to its own conversation: the assistant tool call, the tool result and
+// the final assistant message, in order.
+func TestRunReturnsNewMessages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		if n == 1 {
+			return toolCall("no_such_tool", `{}`)
+		}
+		return text("42")
+	})
+	nc, js := testenv.NATS(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(),
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
+		agent.SendInput{Messages: userMessages("run a tool")}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	payload := waitRunFinishedPayload(ctx, t, js, send.RunID)
+	var final struct {
+		NewMessages []struct {
+			ID         string `json:"id"`
+			Role       string `json:"role"`
+			Content    string `json:"content"`
+			ToolCallID string `json:"toolCallId"`
+			ToolCalls  []struct {
+				ID        string `json:"id"`
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"toolCalls"`
+		} `json:"new_messages"`
+	}
+	if err := json.Unmarshal([]byte(payload), &final); err != nil {
+		t.Fatalf("decode RUN_FINISHED %q: %v", payload, err)
+	}
+	if len(final.NewMessages) != 3 {
+		t.Fatalf("new_messages = %d, want assistant call, tool result and final assistant: %s",
+			len(final.NewMessages), payload)
+	}
+	call, result, answer := final.NewMessages[0], final.NewMessages[1], final.NewMessages[2]
+	if call.Role != "assistant" || len(call.ToolCalls) != 1 || call.ToolCalls[0].Name != "no_such_tool" {
+		t.Fatalf("first new message = %+v, want the assistant tool call", call)
+	}
+	if call.ID == "" || call.ToolCalls[0].ID == "" {
+		t.Errorf("assistant message or tool call has no id: %+v", call)
+	}
+	if result.Role != "tool" || result.ToolCallID != call.ToolCalls[0].ID {
+		t.Errorf("second new message = %+v, want the tool result answering %q", result, call.ToolCalls[0].ID)
+	}
+	if !strings.Contains(result.Content, "unknown tool") {
+		t.Errorf("tool result = %q, want the unknown-tool refusal", result.Content)
+	}
+	if answer.Role != "assistant" || answer.Content != "42" {
+		t.Errorf("third new message = %+v, want the final assistant answer 42", answer)
+	}
+	for i, m := range final.NewMessages {
+		if m.ID == "" {
+			t.Errorf("new_messages[%d] has no id", i)
+		}
+	}
+}
+
+// waitRunFinishedPayload replays a run until RUN_FINISHED and returns its
+// payload.
+func waitRunFinishedPayload(ctx context.Context, t *testing.T, js jetstream.JetStream, runID string) string {
+	t.Helper()
+	ch, err := events.Replay(ctx, js, runID, 0)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	for e := range ch {
+		if e.Type == events.RunFinished {
+			return string(e.Payload)
+		}
+	}
+	t.Fatal("the run published no RUN_FINISHED")
+	return ""
+}
+
+// TestThreadKeepsNoTranscript proves the Thread object's state is coordination
+// only: after a run, no key named history or transcript exists, and no key
+// outside the known coordination set does either.
+func TestThreadKeepsNoTranscript(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	llmSrv := scriptedLiteLLM(t, func(int32) []string { return text("ok") })
+	nc, js := testenv.NATS(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(),
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+
+	const secret = "the user message the thread must not keep"
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
+		agent.SendInput{Messages: userMessages(secret)}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	var keys []string
+	if err := ing.Call(ctx, "Thread", "t1/s1", "StateKeys", nil, &keys); err != nil {
+		t.Fatalf("StateKeys: %v", err)
+	}
+	if len(keys) == 0 {
+		t.Fatal("the Thread state is empty, so the test proves nothing")
+	}
+	allowed := []string{"active_run", "settings", "last_used"}
+	for _, key := range keys {
+		if !slices.Contains(allowed, key) {
+			t.Errorf("Thread state key %q is not coordination state; it may hold message text", key)
+		}
+	}
+}
+
+// TestThreadStateExpires proves a thread's coordination state is cleared after
+// it has been idle for the TTL.
+func TestThreadStateExpires(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	restore := agent.SetThreadStateTTLForTest(2 * time.Second)
+	t.Cleanup(restore)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	llmSrv := scriptedLiteLLM(t, func(int32) []string { return text("ok") })
+	nc, js := testenv.NATS(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(),
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Thread", "t2/s2", "Send",
+		agent.SendInput{Messages: userMessages("hello")}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	var keys []string
+	if err := ing.Call(ctx, "Thread", "t2/s2", "StateKeys", nil, &keys); err != nil {
+		t.Fatalf("StateKeys before expiry: %v", err)
+	}
+	if !slices.Contains(keys, "last_used") {
+		t.Fatalf("state keys = %v, want last_used before expiry", keys)
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		keys = nil
+		if err := ing.Call(ctx, "Thread", "t2/s2", "StateKeys", nil, &keys); err != nil {
+			t.Fatalf("StateKeys: %v", err)
+		}
+		if len(keys) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("state keys = %v after the TTL, want none", keys)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for the state to expire: %v", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -288,7 +510,7 @@ func TestRunUsesRequestedModel(t *testing.T) {
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
-		agent.SendInput{Message: "hello", Model: "glm"}, &send); err != nil {
+		agent.SendInput{Messages: userMessages("hello"), Model: "glm"}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -393,7 +615,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 
 	// Run 1 writes a file and finishes; the sandbox stays for the thread.
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "write"}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("write")}, &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	var firstOut agent.RunOutput
@@ -403,7 +625,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 
 	// Run 2 sleeps in a sandbox exec and is cancelled.
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "sleep"}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("sleep")}, &second); err != nil {
 		t.Fatalf("second Send: %v", err)
 	}
 	waitSandboxExec(ctx, t, &ing, sid)
@@ -438,7 +660,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 
 	// Run 3 sees the file run 1 wrote: the sandbox was not destroyed.
 	var third agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "read"}, &third); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("read")}, &third); err != nil {
 		t.Fatalf("third Send: %v", err)
 	}
 	var thirdOut agent.RunOutput
@@ -500,7 +722,7 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 	removeSandboxAt(t, sid)
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "first"}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("first")}, &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	var firstOut agent.RunOutput
@@ -509,7 +731,7 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 	}
 
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "second"}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("second")}, &second); err != nil {
 		t.Fatalf("second Send: %v", err)
 	}
 	var secondOut agent.RunOutput
@@ -577,7 +799,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 	removeSandboxAt(t, sid)
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "write"}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("write")}, &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	var firstOut agent.RunOutput
@@ -588,7 +810,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 	waitForArchiveAndNoWorkspace(ctx, t, js, "t1", "s1", base, sid)
 
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "read"}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("read")}, &second); err != nil {
 		t.Fatalf("second Send: %v", err)
 	}
 	var secondOut agent.RunOutput
@@ -644,7 +866,7 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "export"}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("export")}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -820,7 +1042,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "hello"}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("hello")}, &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 
@@ -854,7 +1076,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	// The failed run cleared active_run, so the same session accepts a new
 	// message.
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "try again"}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("try again")}, &second); err != nil {
 		t.Fatalf("Send after a failed run: %v", err)
 	}
 	if second.RunID == "" || second.RunID == first.RunID {
@@ -1030,7 +1252,7 @@ func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		var send agent.SendOutput
-		if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "hello"}, &send); err != nil {
+		if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("hello")}, &send); err != nil {
 			t.Fatalf("Send %d right after the previous run ended: %v", i+1, err)
 		}
 		ch, err := events.Replay(ctx, js, send.RunID, 0)

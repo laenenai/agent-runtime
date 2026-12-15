@@ -15,19 +15,25 @@ import (
 )
 
 // Thread state keys. They are part of the durable journal's meaning: changing
-// one orphans the threads written before the change.
+// one orphans the threads written before the change. A thread holds
+// coordination state only: the caller owns the conversation, so no key here
+// carries message text.
 const (
-	stateActiveRun   = "active_run"
-	stateHistory     = "history"
-	stateIdleTimeout = "idle_timeout"
+	stateActiveRun = "active_run"
+	stateSettings  = "settings"
+	stateLastUsed  = "last_used"
 )
 
-// SendInput is one user turn: the message, the model it chose and any files to
-// stage first. IdleTimeout is the requester's sandbox idle timeout; zero means
-// the thread keeps its stored choice (a skill's suggestion, or the platform
-// default).
+// threadStateTTL is how long an idle thread keeps its coordination state. It is
+// a variable so a test can watch the state expire without waiting a day.
+var threadStateTTL = 24 * time.Hour
+
+// SendInput is one user turn: the caller's full conversation (ending with the
+// new user message), the model it chose and any files to stage first.
+// IdleTimeout is the requester's sandbox idle timeout; zero means the thread
+// keeps its stored choice (a skill's suggestion, or the platform default).
 type SendInput struct {
-	Message     string            `json:"message"`
+	Messages    []llm.Message     `json:"messages,omitempty"`
 	Model       string            `json:"model,omitempty"`
 	Files       []proto.StageFile `json:"files,omitempty"`
 	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
@@ -38,27 +44,33 @@ type SendOutput struct {
 	RunID string `json:"run_id"`
 }
 
-// CompleteInput is the run's result, appended to the transcript when the run
-// finishes.
+// CompleteInput identifies the run that finished. It carries no messages: the
+// run returns those to the caller in RUN_FINISHED.
 type CompleteInput struct {
-	RunID    string        `json:"run_id"`
-	Messages []llm.Message `json:"messages"`
+	RunID string `json:"run_id"`
+}
+
+// threadSettings is the small set of choices a thread remembers between runs.
+// It holds no content from the conversation.
+type threadSettings struct {
+	Model          string        `json:"model,omitempty"`
+	SandboxTimeout time.Duration `json:"sandbox_timeout,omitempty"`
 }
 
 // ThreadObject is the Restate virtual object that owns one conversation's
-// history and its active run. It is registered as "Thread" and keyed by
-// "<tenant>/<thread>".
+// coordination state and its active run. It is registered as "Thread" and
+// keyed by "<tenant>/<thread>".
 //
 // Invariant: at most one run is active for a thread, and a completion is
-// applied only to the run that is active. Two Send calls therefore cannot
-// interleave into one history.
+// applied only to the run that is active. The conversation itself lives with
+// the caller; this object never stores a transcript.
 type ThreadObject struct{}
 
 // ServiceName pins the registered object name.
 func (o *ThreadObject) ServiceName() string { return "Thread" }
 
-// Send appends the user message, claims the thread's active-run slot and
-// schedules the Run workflow. A thread that already has a run gets a terminal
+// Send claims the thread's active-run slot and schedules the Run workflow with
+// the caller's conversation. A thread that already has a run gets a terminal
 // 409: the caller waits for the current run rather than starting a second.
 func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput, error) {
 	tenant, threadID, err := parseThreadKey(restate.Key(ctx))
@@ -82,36 +94,38 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		return SendOutput{}, restate.TerminalErrorf("run id: %v", natsx.ErrInvalidID)
 	}
 
-	history, err := restate.Get[[]llm.Message](ctx, stateHistory)
+	settings, err := threadSettingsOf(ctx)
 	if err != nil {
 		return SendOutput{}, err
 	}
-	history = append(history, llm.Message{Role: "user", Content: in.Message})
-	restate.Set(ctx, stateHistory, history)
-	restate.Set(ctx, stateActiveRun, runID)
 
 	// A request is the highest-precedence choice and is stored for every later
 	// message. Without one, the thread keeps the stored choice (which a skill
 	// may have set), and the runtime falls back to its platform default.
+	if in.Model != "" {
+		settings.Model = in.Model
+	}
 	idle := in.IdleTimeout
 	if idle > 0 {
-		restate.Set(ctx, stateIdleTimeout, idle)
+		settings.SandboxTimeout = idle
 	} else {
-		stored, err := restate.Get[time.Duration](ctx, stateIdleTimeout)
-		if err != nil {
-			return SendOutput{}, err
-		}
-		idle = stored
+		idle = settings.SandboxTimeout
+	}
+	restate.Set(ctx, stateSettings, settings)
+
+	restate.Set(ctx, stateActiveRun, runID)
+	if err := touchThread(ctx); err != nil {
+		return SendOutput{}, err
 	}
 
 	restate.WorkflowSend(ctx, "Run", runID, "Run").Send(RunInput{
 		Tenant:         tenant,
 		ThreadID:       threadID,
 		RunID:          runID,
-		Model:          in.Model,
+		Model:          settings.Model,
 		IdleTimeout:    idle,
 		IdleTimeoutSet: in.IdleTimeout > 0,
-		History:        history,
+		History:        in.Messages,
 		Files:          in.Files,
 	})
 	return SendOutput{RunID: runID}, nil
@@ -159,13 +173,17 @@ func (o *ThreadObject) SetIdleTimeout(ctx restate.ObjectContext, d time.Duration
 	if d <= 0 {
 		return restate.TerminalErrorf("thread idle timeout must be positive")
 	}
-	restate.Set(ctx, stateIdleTimeout, d)
+	settings, err := threadSettingsOf(ctx)
+	if err != nil {
+		return err
+	}
+	settings.SandboxTimeout = d
+	restate.Set(ctx, stateSettings, settings)
 	return nil
 }
 
-// Complete appends the run's new messages and clears the active run. A
-// completion for a run that is not active is refused: it would append another
-// run's transcript into this thread.
+// Complete clears the active run. A completion for a run that is not active is
+// refused: it would release a slot another run holds.
 func (o *ThreadObject) Complete(ctx restate.ObjectContext, in CompleteInput) error {
 	if _, _, err := parseThreadKey(restate.Key(ctx)); err != nil {
 		return err
@@ -185,14 +203,86 @@ func (o *ThreadObject) Complete(ctx restate.ObjectContext, in CompleteInput) err
 		)
 	}
 
-	history, err := restate.Get[[]llm.Message](ctx, stateHistory)
+	restate.Set(ctx, stateActiveRun, "")
+	if err := touchThread(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Expire clears the thread's coordination state once it has been idle for the
+// TTL. Every Send and Complete schedules one; an Expire that arrives while a
+// later turn has already touched the thread does nothing, because last_used is
+// younger than the TTL.
+func (o *ThreadObject) Expire(ctx restate.ObjectContext) error {
+	if _, _, err := parseThreadKey(restate.Key(ctx)); err != nil {
+		return err
+	}
+	lastUsed, err := restate.Get[time.Time](ctx, stateLastUsed)
 	if err != nil {
 		return err
 	}
-	history = append(history, in.Messages...)
-	restate.Set(ctx, stateHistory, history)
-	restate.Set(ctx, stateActiveRun, "")
+	if lastUsed.IsZero() {
+		restate.ClearAll(ctx)
+		return nil
+	}
+	now, nowErr := journaledNow(ctx)
+	if nowErr != nil {
+		return nowErr
+	}
+	idle := now.Sub(lastUsed)
+	if idle < threadStateTTL {
+		// The timer can fire a little early; remember the remainder instead of
+		// leaving the state to expire never.
+		scheduleThreadExpire(ctx, threadStateTTL-idle)
+		return nil
+	}
+	restate.ClearAll(ctx)
 	return nil
+}
+
+// StateKeys returns the names of the thread's state keys and nothing else. It
+// is a shared handler so a viewer can prove the thread keeps no transcript
+// without reading any value.
+func (o *ThreadObject) StateKeys(ctx restate.ObjectSharedContext) ([]string, error) {
+	if _, _, err := parseThreadKey(restate.Key(ctx)); err != nil {
+		return nil, err
+	}
+	keys, err := restate.Keys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+// threadSettingsOf reads the thread's remembered choices, defaulting to none.
+func threadSettingsOf(ctx restate.ObjectContext) (threadSettings, error) {
+	settings, err := restate.Get[threadSettings](ctx, stateSettings)
+	if err != nil {
+		return threadSettings{}, err
+	}
+	return settings, nil
+}
+
+// touchThread records the time of this turn and schedules the thread's expiry.
+// The time is journaled, so a replayed handler writes the same last_used.
+func touchThread(ctx restate.ObjectContext) error {
+	now, err := journaledNow(ctx)
+	if err != nil {
+		return err
+	}
+	restate.Set(ctx, stateLastUsed, now)
+	scheduleThreadExpire(ctx, threadStateTTL)
+	return nil
+}
+
+// scheduleThreadExpire queues one delayed Expire on this object.
+func scheduleThreadExpire(ctx restate.ObjectContext, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	restate.ObjectSend(ctx, "Thread", restate.Key(ctx), "Expire").
+		Send(restate.Void{}, restate.WithDelay(d))
 }
 
 // parseThreadKey splits "<tenant>/<thread>" and validates both halves, which

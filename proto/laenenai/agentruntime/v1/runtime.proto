@@ -40,24 +40,57 @@ service RunService {
   rpc Approve(ApproveRequest) returns (ApproveResponse);
 }
 
-// SendMessageRequest is one user turn.
+// SendMessageRequest is one user turn, carrying the full conversation the
+// caller owns. The last message is the new user message.
 message SendMessageRequest {
   // ThreadId names the conversation. The server validates it.
   string thread_id = 1;
-  // Message is the user's text.
-  string message = 2;
+  // Field 2 was the single user message; callers now send Messages.
+  reserved 2;
+  reserved "message";
   // DevFiles are staged into the sandbox workspace before the run starts.
   // DEV ONLY: replaced by the app's signed presigned-URL manifest (spec §13a)
   // in a later stage.
   repeated DevFile dev_files = 3;
+  // Messages is the full conversation, oldest first, including the new user
+  // message as the last element. The runtime keeps no transcript.
+  repeated Message messages = 4;
   // Model names the model for this run. Empty means the default; a name
   // outside ListModels' list is refused.
-  string model = 4;
+  string model = 5;
   // SandboxIdleTimeoutSec sets the thread's idle timeout for this and later
   // messages. Zero means the platform default (or an activated skill's
   // suggestion); the server clamps every value to [1 minute, the platform
   // maximum].
-  int64 sandbox_idle_timeout_sec = 5;
+  int64 sandbox_idle_timeout_sec = 6;
+}
+
+// Message is one item of the caller-held conversation, following AG-UI's
+// message shape.
+message Message {
+  // Id identifies the message within the conversation.
+  string id = 1;
+  // Role is the speaker: "user", "assistant" or "tool". The runtime rejects
+  // "system", because it owns the system prompt.
+  string role = 2;
+  // Content is the message text.
+  string content = 3;
+  // ToolCalls are the tool invocations an assistant message requested.
+  repeated ToolCall tool_calls = 4;
+  // ToolCallId answers the call a tool message carries the result of.
+  string tool_call_id = 5;
+  // Label is the message's data-classification level.
+  string label = 6;
+}
+
+// ToolCall is one tool invocation an assistant message requested.
+message ToolCall {
+  // Id is the provider's tool-call identifier, which a tool result answers.
+  string id = 1;
+  // Name is the tool that was called.
+  string name = 2;
+  // ArgumentsJson is the call's arguments as a JSON object.
+  string arguments_json = 3;
 }
 
 // ListModelsRequest asks for the allowed models.

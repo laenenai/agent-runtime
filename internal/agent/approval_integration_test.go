@@ -84,7 +84,7 @@ func startApprovalRun(t *testing.T) *approvalRun {
 func (r *approvalRun) send(ctx context.Context, t *testing.T) {
 	t.Helper()
 	var out agent.SendOutput
-	if err := r.ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "write a note"}, &out); err != nil {
+	if err := r.ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("write a note")}, &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	r.runID = out.RunID

@@ -119,6 +119,62 @@ func withDev[T any](req *connect.Request[T], tenant string) *connect.Request[T] 
 	return req
 }
 
+// userMessages is one user turn as the caller-held conversation sends it.
+func userMessages(text string) []*v1.Message {
+	return []*v1.Message{{Id: "m1", Role: "user", Content: text}}
+}
+
+// TestSendMessageValidatesMessages refuses a conversation the runtime cannot
+// safely model, before the Thread object is asked to start a run.
+func TestSendMessageValidatesMessages(t *testing.T) {
+	t.Parallel()
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tooMany := make([]*v1.Message, 501)
+	for i := range tooMany {
+		tooMany[i] = &v1.Message{Id: "m", Role: "user", Content: "x"}
+	}
+	tests := []struct {
+		name     string
+		messages []*v1.Message
+	}{
+		{name: "empty", messages: nil},
+		{name: "501 messages", messages: tooMany},
+		{name: "over 2 MiB", messages: []*v1.Message{{
+			Id: "m1", Role: "user", Content: strings.Repeat("x", (2<<20)+1),
+		}}},
+		{name: "system role", messages: []*v1.Message{
+			{Id: "m1", Role: "system", Content: "you are helpful"},
+			{Id: "m2", Role: "user", Content: "hi"},
+		}},
+		{name: "last message is assistant", messages: []*v1.Message{
+			{Id: "m1", Role: "user", Content: "hi"},
+			{Id: "m2", Role: "assistant", Content: "hello"},
+		}},
+		{name: "last user message empty", messages: []*v1.Message{
+			{Id: "m1", Role: "user", Content: ""},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+				ThreadId: "s1",
+				Messages: tt.messages,
+			}), "t1"))
+			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
+			}
+			if got := fs.snapshot(); got.service != "" {
+				t.Errorf("Thread was called for a refused conversation: %s/%s/%s", got.service, got.key, got.handler)
+			}
+		})
+	}
+}
+
 func TestSendMessageStoresDevFiles(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
@@ -130,7 +186,7 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 
 	res, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId: "s1",
-		Message:  "count rows",
+		Messages: userMessages("count rows"),
 		DevFiles: []*v1.DevFile{{Name: "../../etc/data.csv", Content: []byte("a\n1\n")}},
 	}), "t1"))
 	if err != nil {
@@ -144,8 +200,8 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 	if got.service != "Thread" || got.key != "t1/s1" || got.handler != "Send" {
 		t.Errorf("call = %s/%s/%s, want Thread/t1/s1/Send", got.service, got.key, got.handler)
 	}
-	if got.in.Message != "count rows" {
-		t.Errorf("message = %q, want %q", got.in.Message, "count rows")
+	if len(got.in.Messages) != 1 || got.in.Messages[0].Content != "count rows" {
+		t.Errorf("messages = %+v, want one user message %q", got.in.Messages, "count rows")
 	}
 	if len(got.in.Files) != 1 {
 		t.Fatalf("files = %d, want 1", len(got.in.Files))
@@ -190,7 +246,7 @@ func TestAuthAndValidation(t *testing.T) {
 			name: "dev auth disabled",
 			run: func() error {
 				_, err := noAuth.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Message: "hi",
+					ThreadId: "s1", Messages: userMessages("hi"),
 				}), "t1"))
 				return err
 			},
@@ -200,7 +256,7 @@ func TestAuthAndValidation(t *testing.T) {
 			name: "no tenant header",
 			run: func() error {
 				_, err := dev.threads.SendMessage(ctx, connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Message: "hi",
+					ThreadId: "s1", Messages: userMessages("hi"),
 				}))
 				return err
 			},
@@ -210,7 +266,7 @@ func TestAuthAndValidation(t *testing.T) {
 			name: "invalid thread id",
 			run: func() error {
 				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "a.b", Message: "hi",
+					ThreadId: "a.b", Messages: userMessages("hi"),
 				}), "t1"))
 				return err
 			},
@@ -230,7 +286,7 @@ func TestAuthAndValidation(t *testing.T) {
 			name: "invalid tenant",
 			run: func() error {
 				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Message: "hi",
+					ThreadId: "s1", Messages: userMessages("hi"),
 				}), "x*y"))
 				return err
 			},
@@ -240,7 +296,7 @@ func TestAuthAndValidation(t *testing.T) {
 			name: "dev file escapes the workspace",
 			run: func() error {
 				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Message: "hi",
+					ThreadId: "s1", Messages: userMessages("hi"),
 					DevFiles: []*v1.DevFile{{Name: "..", Content: []byte("x")}},
 				}), "t1"))
 				return err
@@ -251,7 +307,7 @@ func TestAuthAndValidation(t *testing.T) {
 			name: "dev files exceed the cap",
 			run: func() error {
 				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Message: "hi",
+					ThreadId: "s1", Messages: userMessages("hi"),
 					DevFiles: []*v1.DevFile{
 						{Name: "a.csv", Content: make([]byte, 6<<20)},
 						{Name: "b.csv", Content: make([]byte, 5<<20)},
@@ -282,7 +338,7 @@ func TestRunInProgress(t *testing.T) {
 	defer cancel()
 
 	_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1", Message: "hi",
+		ThreadId: "s1", Messages: userMessages("hi"),
 	}), "t1"))
 	if got := connect.CodeOf(err); got != connect.CodeFailedPrecondition {
 		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", got, err)
@@ -310,7 +366,7 @@ func TestSendMessageRejectsUnknownModel(t *testing.T) {
 
 	_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId: "s1",
-		Message:  "hi",
+		Messages: userMessages("hi"),
 		Model:    "not-a-model",
 	}), "t1"))
 	if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {

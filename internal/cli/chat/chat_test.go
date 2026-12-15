@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -22,10 +23,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
-// fakeThreads records the last SendMessage request.
+// fakeThreads records every SendMessage request.
 type fakeThreads struct {
 	mu           sync.Mutex
 	got          *v1.SendMessageRequest
+	sends        []*v1.SendMessageRequest
 	tenant, user string
 	runID        string
 	err          error
@@ -46,6 +48,7 @@ func (f *fakeThreads) SendMessage(
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.got = req.Msg
+	f.sends = append(f.sends, req.Msg)
 	f.tenant = req.Header().Get("X-Tenant")
 	f.user = req.Header().Get("X-User")
 	if f.err != nil {
@@ -132,6 +135,12 @@ func (f *fakeThreads) snapshot() (*v1.SendMessageRequest, string, string) {
 	return f.got, f.tenant, f.user
 }
 
+func (f *fakeThreads) sendRequests() []*v1.SendMessageRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*v1.SendMessageRequest(nil), f.sends...)
+}
+
 // fakeRuns streams a fixed event list. When cancel is set it cancels the
 // caller's context after the events, to behave like a viewer pressing Ctrl+C.
 // It records every CancelRun request and every approval answer.
@@ -216,6 +225,10 @@ func newClients(
 	runs *fakeRuns,
 ) (v1connect.ThreadServiceClient, v1connect.RunServiceClient) {
 	t.Helper()
+	// A saved conversation must never land in the developer's own state
+	// directory, and one test's history must not leak into another's. A test
+	// that inspects the path sets its own after this call.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	mux := http.NewServeMux()
 	threadPath, threadHandler := v1connect.NewThreadServiceHandler(threads)
 	mux.Handle(threadPath, threadHandler)
@@ -235,7 +248,11 @@ func runEvents() []*v1.RunEvent {
 		{Type: "TEXT_MESSAGE_START", StepId: "m1", Attempt: "a1", Ts: ts},
 		{Type: "TEXT_MESSAGE_CONTENT", StepId: "m1", Attempt: "a1", PayloadJson: `{"delta":"hello"}`, Ts: ts},
 		{Type: "TEXT_MESSAGE_END", StepId: "m1", Attempt: "a1", Ts: ts},
-		{Type: "RUN_FINISHED", PayloadJson: `{"final":"hello"}`, Ts: timestamppb.New(ts.AsTime().Add(time.Second))},
+		{
+			Type:        "RUN_FINISHED",
+			PayloadJson: `{"final":"hello","new_messages":[{"id":"a1","role":"assistant","content":"hello"}]}`,
+			Ts:          timestamppb.New(ts.AsTime().Add(time.Second)),
+		},
 	}
 }
 
@@ -272,8 +289,8 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 	if got == nil {
 		t.Fatal("SendMessage was not called")
 	}
-	if got.GetMessage() != "hi" {
-		t.Errorf("message = %q, want %q", got.GetMessage(), "hi")
+	if msgs := got.GetMessages(); len(msgs) != 1 || msgs[0].GetContent() != "hi" {
+		t.Errorf("messages = %+v, want one user message %q", msgs, "hi")
 	}
 	if len(got.GetDevFiles()) != 1 {
 		t.Fatalf("dev files = %d, want 1", len(got.GetDevFiles()))
@@ -292,6 +309,80 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+// TestHistorySentAndAppended proves the CLI is the conversation's owner: each
+// turn sends everything so far, and the assistant message from RUN_FINISHED is
+// appended before the next turn.
+func TestHistorySentAndAppended(t *testing.T) {
+	t.Chdir(t.TempDir())
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: runEvents()}
+	sc, rc := newClients(t, threads, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+
+	reqs := threads.sendRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("SendMessage calls = %d, want 2", len(reqs))
+	}
+	first := reqs[0].GetMessages()
+	if len(first) != 1 || first[0].GetRole() != "user" || first[0].GetContent() != "hi" {
+		t.Errorf("first turn messages = %+v, want the user message hi", first)
+	}
+	second := reqs[1].GetMessages()
+	if len(second) != 3 {
+		t.Fatalf("second turn messages = %d, want user, assistant, user: %+v", len(second), second)
+	}
+	want := []struct{ role, content string }{
+		{"user", "hi"},
+		{"assistant", "hello"},
+		{"user", "again"},
+	}
+	for i, w := range want {
+		if second[i].GetRole() != w.role || second[i].GetContent() != w.content {
+			t.Errorf("second turn message %d = %s %q, want %s %q",
+				i, second[i].GetRole(), second[i].GetContent(), w.role, w.content)
+		}
+	}
+}
+
+// TestThreadFilePermissions proves a saved conversation is private: its
+// directory is 0700 and its file 0600.
+func TestThreadFilePermissions(t *testing.T) {
+	threads := &fakeThreads{}
+	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+	t.Chdir(t.TempDir())
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+
+	dir := filepath.Join(stateDir, "artctl", "dev")
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat thread directory: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Errorf("thread directory mode = %04o, want 0700", got)
+	}
+
+	file := filepath.Join(dir, "s-test.json")
+	info, err = os.Stat(file)
+	if err != nil {
+		t.Fatalf("stat thread file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("thread file mode = %04o, want 0600", got)
 	}
 }
 
@@ -337,6 +428,7 @@ func TestChatNewThreadChangesID(t *testing.T) {
 }
 
 func TestChatUnreachableAPI(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	// A server that is already closed is a port nothing listens on.
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	url := srv.URL

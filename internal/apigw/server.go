@@ -41,6 +41,7 @@ import (
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
@@ -53,6 +54,13 @@ const DefaultMaxDevFileBytes int64 = 10 << 20
 // maxNameBytes caps one dev file's base name, so an upload key stays a sane
 // length for the object store.
 const maxNameBytes = 255
+
+// Conversation limits. The gateway checks them before a run starts, so a
+// conversation the model could never accept does not reach Restate.
+const (
+	maxMessages     = 500
+	maxMessageBytes = 2 << 20
+)
 
 // Restate names the gateway addresses. They are the registered service name and
 // handler name, not Go identifiers.
@@ -151,6 +159,9 @@ func (a *api) SendMessage(
 	if !natsx.ValidID(threadID) {
 		return nil, invalidArgument("thread id")
 	}
+	if err := validateMessages(req.Msg.GetMessages()); err != nil {
+		return nil, err
+	}
 	model := req.Msg.GetModel()
 	if model != "" && !a.allowsModel(model) {
 		return nil, connect.NewError(
@@ -175,7 +186,7 @@ func (a *api) SendMessage(
 		c.tenant+"/"+threadID,
 		sendHandler,
 		&agent.SendInput{
-			Message:     req.Msg.GetMessage(),
+			Messages:    toLLMMessages(req.Msg.GetMessages()),
 			Model:       model,
 			Files:       files,
 			IdleTimeout: time.Duration(idleSec) * time.Second,
@@ -621,6 +632,72 @@ func (a *api) WatchRun(
 			}
 		}
 	}
+}
+
+// validateMessages rejects a conversation the runtime cannot safely model. The
+// caller owns the history, so this is the one place its shape is checked: the
+// runtime's system prompt is not the caller's to set, and the last message must
+// be the new user turn.
+func validateMessages(messages []*v1.Message) error {
+	switch {
+	case len(messages) == 0:
+		return invalidMessage("messages must not be empty")
+	case len(messages) > maxMessages:
+		return invalidMessage("too many messages (maximum 500)")
+	}
+
+	total := 0
+	for _, m := range messages {
+		switch m.GetRole() {
+		case "user", "assistant", "tool":
+		default:
+			return invalidMessage("message role must be user, assistant or tool")
+		}
+		total += len(m.GetContent())
+		for _, call := range m.GetToolCalls() {
+			total += len(call.GetArgumentsJson())
+		}
+		if total > maxMessageBytes {
+			return invalidMessage("messages exceed 2 MiB")
+		}
+	}
+
+	last := messages[len(messages)-1]
+	if last.GetRole() != "user" {
+		return invalidMessage("the last message must be from the user")
+	}
+	if strings.TrimSpace(last.GetContent()) == "" {
+		return invalidMessage("the last user message must not be empty")
+	}
+	return nil
+}
+
+// invalidMessage is an InvalidArgument with a short, content-free reason.
+func invalidMessage(reason string) error {
+	return connect.NewError(connect.CodeInvalidArgument, errors.New(reason))
+}
+
+// toLLMMessages maps the caller's conversation onto the model's message shape.
+// The caller's message IDs and labels do not reach the model here; they are
+// conversation metadata, not prompt text.
+func toLLMMessages(messages []*v1.Message) []llm.Message {
+	out := make([]llm.Message, 0, len(messages))
+	for _, m := range messages {
+		message := llm.Message{
+			Role:       m.GetRole(),
+			Content:    m.GetContent(),
+			ToolCallID: m.GetToolCallId(),
+		}
+		for _, call := range m.GetToolCalls() {
+			message.ToolCalls = append(message.ToolCalls, llm.ToolCall{
+				ID:        call.GetId(),
+				Name:      call.GetName(),
+				Arguments: json.RawMessage(call.GetArgumentsJson()),
+			})
+		}
+		out = append(out, message)
+	}
+	return out
 }
 
 // stageFiles validates every dev file, then copies it into the tenant's

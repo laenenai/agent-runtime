@@ -192,11 +192,10 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 			payload = errorEvent{Message: cancelledMessage}
 		}
 		// A failed run still clears the thread's active-run slot, or the
-		// conversation could never start another run. Completion carries no
-		// messages: a failed run adds nothing to the transcript. The slot is
-		// released BEFORE RUN_ERROR is published, so a client that sends its
-		// next message on seeing the event finds the thread free.
-		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, nil); err != nil {
+		// conversation could never start another run. The slot is released
+		// BEFORE RUN_ERROR is published, so a client that sends its next
+		// message on seeing the event finds the thread free.
+		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
 			return RunOutput{}, err
 		}
 		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
@@ -211,10 +210,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	unexported := d.unexported()
 	result := RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
 	// Release the thread before announcing the end (see the error path).
-	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, out.Messages); err != nil {
+	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
 		return RunOutput{}, err
 	}
-	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported)); err != nil {
+	newMessages := newMessagesFor(runID, out.Messages)
+	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported, newMessages)); err != nil {
 		return RunOutput{}, err
 	}
 	return result, nil
@@ -704,12 +704,11 @@ func journaledNow(ctx restate.Context) (time.Time, error) {
 	})
 }
 
-// completeThread hands the run's new messages to the Thread object.
-func completeThread(ctx restate.WorkflowContext, tenant, threadID, runID string, messages []llm.Message) error {
+// completeThread clears the Thread object's active-run slot.
+func completeThread(ctx restate.WorkflowContext, tenant, threadID, runID string) error {
 	key := tenant + "/" + threadID
 	if _, err := restate.Object[restate.Void](ctx, "Thread", key, "Complete").Request(CompleteInput{
-		RunID:    runID,
-		Messages: messages,
+		RunID: runID,
 	}); err != nil {
 		return fmt.Errorf("agent: complete thread: %w", err)
 	}
@@ -757,16 +756,55 @@ type (
 		IsError    bool   `json:"is_error,omitempty"`
 	}
 	finalEvent struct {
-		Final      string   `json:"final"`
-		Unexported []string `json:"unexported,omitempty"`
+		Final       string       `json:"final"`
+		Unexported  []string     `json:"unexported,omitempty"`
+		NewMessages []newMessage `json:"new_messages"`
 	}
 	errorEvent struct {
 		Message string `json:"message"`
 	}
+	// newMessage is one assistant or tool message a run produced, in the
+	// AG-UI field names the caller sends back on its next turn.
+	newMessage struct {
+		ID         string        `json:"id"`
+		Role       string        `json:"role"`
+		Content    string        `json:"content,omitempty"`
+		ToolCalls  []newToolCall `json:"toolCalls,omitempty"`
+		ToolCallID string        `json:"toolCallId,omitempty"`
+	}
+	newToolCall struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		Arguments string `json:"arguments,omitempty"`
+	}
 )
 
-func finalPayload(final string, unexported []string) any {
-	return finalEvent{Final: final, Unexported: unexported}
+func finalPayload(final string, unexported []string, newMessages []newMessage) any {
+	return finalEvent{Final: final, Unexported: unexported, NewMessages: newMessages}
+}
+
+// newMessagesFor converts the run's messages to the caller-facing form. IDs are
+// deterministic within the run, so a replayed RUN_FINISHED carries the same
+// ones.
+func newMessagesFor(runID string, messages []llm.Message) []newMessage {
+	out := make([]newMessage, 0, len(messages))
+	for i, m := range messages {
+		message := newMessage{
+			ID:         fmt.Sprintf("%s-%d", runID, i+1),
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+		}
+		for _, call := range m.ToolCalls {
+			message.ToolCalls = append(message.ToolCalls, newToolCall{
+				ID:        call.ID,
+				Name:      call.Name,
+				Arguments: string(call.Arguments),
+			})
+		}
+		out = append(out, message)
+	}
+	return out
 }
 
 func runErrorMessage(err error) any { return errorEvent{Message: err.Error()} }

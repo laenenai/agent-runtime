@@ -20,3 +20,13 @@ func SetApprovalTimeoutForTest(d time.Duration) (restore func()) {
 	approvalTimeout = d
 	return func() { approvalTimeout = previous }
 }
+
+// SetThreadStateTTLForTest overrides how long an idle thread keeps its
+// coordination state, and returns a function that restores the previous value.
+// It exists only in the test binary so an integration test can watch the state
+// expire without waiting a day.
+func SetThreadStateTTLForTest(d time.Duration) (restore func()) {
+	previous := threadStateTTL
+	threadStateTTL = d
+	return func() { threadStateTTL = previous }
+}
