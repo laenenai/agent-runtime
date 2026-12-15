@@ -323,22 +323,24 @@ func TestDockerFailedStartLeavesNothing(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs Docker")
 	}
-	if err := exec.Command("docker", "image", "inspect", testDockerImage).Run(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "docker", "image", "inspect", testDockerImage).Run(); err != nil {
 		t.Skipf("needs %s (mise run image-docker)", testDockerImage)
 	}
-	broken := exec.Command("docker", "build", "-q", "-t", "agent-sandbox-broken:dev", "-")
+	broken := exec.CommandContext(ctx, "docker", "build", "-q", "-t", "agent-sandbox-broken:dev", "-")
 	broken.Stdin = strings.NewReader("FROM " + testDockerImage + "\nUSER root\nRUN rm -rf /usr/local/bin/envd\n")
 	if out, err := broken.CombinedOutput(); err != nil {
 		t.Fatalf("build broken image: %v\n%s", err, out)
 	}
-	t.Cleanup(func() { _ = exec.Command("docker", "image", "rm", "-f", "agent-sandbox-broken:dev").Run() })
+	t.Cleanup(func() {
+		_ = exec.CommandContext(context.Background(), "docker", "image", "rm", "-f", "agent-sandbox-broken:dev").Run()
+	})
 
 	vms, err := node.NewDockerManager(node.DockerConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 	for attempt := 1; attempt <= 2; attempt++ {
 		_, err := vms.Start(ctx, node.VMSpec{SessionID: "dkbroken", Tenant: "t1", Image: "broken", VCPU: 1, MemMiB: 256})
 		if err == nil {
@@ -348,11 +350,11 @@ func TestDockerFailedStartLeavesNothing(t *testing.T) {
 			t.Fatalf("attempt %d: leftover container from the previous attempt: %v", attempt, err)
 		}
 	}
-	out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=agent-runtime.session=dkbroken").Output()
+	out, _ := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=agent-runtime.session=dkbroken").Output()
 	if strings.TrimSpace(string(out)) != "" {
 		t.Errorf("container left behind: %s", out)
 	}
-	if exec.Command("docker", "volume", "inspect", "ws-dkbroken").Run() == nil {
+	if exec.CommandContext(ctx, "docker", "volume", "inspect", "ws-dkbroken").Run() == nil {
 		t.Error("volume ws-dkbroken left behind")
 	}
 }
