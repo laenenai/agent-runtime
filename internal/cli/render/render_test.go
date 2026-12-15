@@ -184,6 +184,21 @@ func TestRenderApprovalRequest(t *testing.T) {
 	}
 }
 
+// TestRenderControlApplied proves a control.applied event is rendered as the
+// operator's stop, with the switch's name and reason.
+func TestRenderControlApplied(t *testing.T) {
+	t.Parallel()
+	e := []*v1.RunEvent{
+		event(events.Custom, "m1", "", time.Second,
+			`{"name":"control.applied","kind":"tool","target":"python","scope":"tenant","reason":"INC-2041 duplicate bookings"}`),
+	}
+	got, _ := renderRun(t, e, render.Options{})
+	requireGolden(t, got, "control_applied")
+	if !strings.Contains(got, "⛔ python stopped by an operator: INC-2041 duplicate bookings") {
+		t.Errorf("output lacks the control marker:\n%s", got)
+	}
+}
+
 func TestRenderNoColorHasNoANSI(t *testing.T) {
 	t.Parallel()
 	got, _ := renderRun(t, happyPath(), render.Options{Color: false})

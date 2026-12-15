@@ -74,6 +74,14 @@ const (
 // tool may not run. Both the awakeable in the journal and the events make the
 // wait durable: a replay waits on the same awakeable ID and does not ask twice.
 func (d *durableRun) requestApproval(stepID string, call llm.ToolCall) (outcome, denial string, err error) {
+	// A switch set before the wait starts is an immediate denial: the person is
+	// never asked to approve something an operator has stopped.
+	if content, stopped, err := d.checkToolCall(call); err != nil {
+		return "", "", err
+	} else if stopped {
+		return approvalOutcomeDenied, content, nil
+	}
+
 	awakeable := restate.Awakeable[approvalDecision](d.ctx)
 	approvalID := awakeable.Id()
 	if approvalID == "" {

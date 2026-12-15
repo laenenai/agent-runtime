@@ -109,6 +109,7 @@ type RunWorkflow struct {
 	MaxSteps       int
 	Registry       *tools.Registry
 	Skills         *skills.Catalog
+	Controls       Controls
 	Pub            events.Publisher
 	// Audit is the JetStream connection a finished run publishes its
 	// content-free audit record to. Production always sets it.
@@ -175,15 +176,21 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		startedAt:    startedAt,
 		exported:     make(map[string]bool),
 		restoredSeen: false,
+		applied:      make(map[string]bool),
+		active:       make(map[string]bool),
 	}
-	out, err := Loop(d, LoopInput{
-		System:   SystemPrompt(catalogList(w.Skills)),
-		Model:    d.model,
-		Window:   w.contextWindow(d.model),
-		History:  withFileNote(in, untrustedHistory(in.History)),
-		Tools:    w.Registry.Specs(),
-		MaxSteps: maxSteps,
-	})
+	var out LoopOutput
+	err = d.checkRunStart()
+	if err == nil {
+		out, err = Loop(d, LoopInput{
+			System:   SystemPrompt(catalogList(w.Skills)),
+			Model:    d.model,
+			Window:   w.contextWindow(d.model),
+			History:  withFileNote(in, untrustedHistory(in.History)),
+			Tools:    w.Registry.Specs(),
+			MaxSteps: maxSteps,
+		})
+	}
 	if err != nil {
 		// A terminal error is our own bounded refusal (no sandbox capacity,
 		// a sandbox that is not active). It will never succeed on retry, so it
@@ -440,6 +447,12 @@ type durableRun struct {
 	// exported records the workspace paths this run exported, so the
 	// RUN_FINISHED payload can name the ones it did not.
 	exported map[string]bool
+	// applied records the switches whose control.applied event was published,
+	// so each switch is announced once per run.
+	applied map[string]bool
+	// active records the skills this run activated, so a call to one of their
+	// tools inherits the skill's stop.
+	active map[string]bool
 }
 
 // Model journals one model completion and its event stream. The retry budget
@@ -450,6 +463,14 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	if err := d.stopIfCancelled(); err != nil {
 		return llm.Completion{}, err
 	}
+	if err := d.checkModelStep(); err != nil {
+		return llm.Completion{}, err
+	}
+	hidden, err := d.hiddenTools(stepID)
+	if err != nil {
+		return llm.Completion{}, err
+	}
+	req.Tools = withoutTools(req.Tools, hidden)
 	meta := StepMeta{Tenant: d.tenant, RunID: d.runID, StepID: stepID}
 	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
 		c, err := StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
@@ -514,6 +535,11 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		Name:       call.Name,
 	}); err != nil {
 		return tools.Result{}, err
+	}
+	if content, stopped, err := d.checkToolCall(call); err != nil {
+		return tools.Result{}, err
+	} else if stopped {
+		return d.stoppedToolResult(stepID, call, content)
 	}
 
 	var (
@@ -599,6 +625,32 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	return result, nil
 }
 
+// stoppedToolResult publishes the events for a tool call an operator stopped.
+// The model still sees what it tried and the operator's reason; the tool itself
+// is never invoked.
+func (d *durableRun) stoppedToolResult(stepID string, call llm.ToolCall, content string) (tools.Result, error) {
+	result := tools.Result{IsError: true, Content: content}
+	kind := ""
+	if tool, ok := d.w.Registry.Lookup(call.Name); ok {
+		kind = string(tool.Kind())
+	}
+	d.recordToolUse(call.Name, kind, true, approvalOutcomeNone)
+	if err := d.recordTool(call, result); err != nil {
+		return tools.Result{}, err
+	}
+	if err := d.publishStep(stepID, events.ToolCallEnd, toolEnd{ToolCallID: call.ID}); err != nil {
+		return tools.Result{}, err
+	}
+	if err := d.publishStep(stepID, events.ToolCallResult, toolResult{
+		ToolCallID: call.ID,
+		Content:    content,
+		IsError:    true,
+	}); err != nil {
+		return tools.Result{}, err
+	}
+	return result, nil
+}
+
 // newSandbox returns the tool-facing sandbox for this run. It is created per
 // tool call, but Ensure inside it is idempotent.
 func (d *durableRun) newSandbox() tools.Sandbox {
@@ -638,6 +690,7 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) error {
 		if d.w.Skills != nil {
 			if skill, ok := d.w.Skills.Get(in.Name); ok {
 				d.recordSkill(skill)
+				d.markSkillActive(skill.Name)
 			}
 		}
 		if d.requested {
@@ -909,4 +962,13 @@ func newMessagesFor(runID, label string, messages []llm.Message) []newMessage {
 	return out
 }
 
-func runErrorMessage(err error) any { return errorEvent{Message: err.Error()} }
+// runErrorMessage is the RUN_ERROR payload. A terminal error is the run's own
+// bounded refusal, so its message is the reason shown; a wrapper's context
+// ("agent: model step m1:") would only obscure it.
+func runErrorMessage(err error) any {
+	message := err.Error()
+	if terminal := restate.AsTerminalError(err); terminal != nil {
+		message = terminal.Message()
+	}
+	return errorEvent{Message: message}
+}

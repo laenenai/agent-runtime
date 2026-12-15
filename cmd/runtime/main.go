@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/restatedev/sdk-go/server"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -87,6 +89,23 @@ func run() error {
 		return fmt.Errorf("runtime: ensure streams: %w", err)
 	}
 
+	// The control view must load before the endpoint is healthy: a run that
+	// starts without it would run unrestricted. After this first snapshot the
+	// watcher keeps enforcing the last known state through NATS outages.
+	watcher, err := controls.NewWatcher(ctx, js)
+	if err != nil {
+		return fmt.Errorf("runtime: controls watcher: %w", err)
+	}
+	select {
+	case <-watcher.Ready():
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	expvar.Publish("controls_stale_seconds", expvar.Func(func() any {
+		return watcher.StaleSeconds()
+	}))
+	go logControlStaleness(ctx, watcher)
+
 	var catalog *skills.Catalog
 	if dir := os.Getenv("SKILLS_DIR"); dir != "" {
 		catalog, err = skills.LoadCatalog(os.DirFS(dir))
@@ -125,6 +144,7 @@ func run() error {
 		Image:          image,
 		Registry:       registry,
 		Skills:         catalog,
+		Controls:       watcher,
 		Pub:            pub,
 		Audit:          js,
 	}
@@ -141,7 +161,7 @@ func run() error {
 
 	httpSrv := &http.Server{
 		Addr:              listen,
-		Handler:           srv,
+		Handler:           runtimeHandler(srv),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
@@ -169,6 +189,36 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// runtimeHandler serves the Restate endpoint and exposes the control staleness
+// gauge (and every other expvar) under /debug/vars.
+func runtimeHandler(srv http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/debug/vars", expvar.Handler())
+	mux.Handle("/", srv)
+	return mux
+}
+
+// controlStaleInterval is how often a disconnected watch is reported.
+const controlStaleInterval = 10 * time.Second
+
+// logControlStaleness logs a WARN every controlStaleInterval while the control
+// watch is disconnected. Runs keep enforcing the last known snapshot meanwhile.
+func logControlStaleness(ctx context.Context, watcher *controls.Watcher) {
+	ticker := time.NewTicker(controlStaleInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if stale := watcher.StaleSeconds(); stale > 0 {
+				slog.Warn("runtime: controls watch is stale; enforcing the last known state",
+					"stale_seconds", stale)
+			}
+		}
+	}
 }
 
 // durationEnv reads a Go duration from the environment, keeping fallback when

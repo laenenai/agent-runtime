@@ -334,6 +334,8 @@ func (r *Renderer) custom(e *v1.RunEvent) {
 		Name      string          `json:"name"`
 		Data      string          `json:"data"`
 		Tool      string          `json:"tool"`
+		Target    string          `json:"target"`
+		Reason    string          `json:"reason"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if !decode(e.GetPayloadJson(), &p) {
@@ -341,6 +343,11 @@ func (r *Renderer) custom(e *v1.RunEvent) {
 	}
 	if p.Name == "approval.requested" {
 		r.approval(p.Tool, p.Arguments)
+		return
+	}
+	if p.Name == "control.applied" {
+		r.newlineIfNeeded()
+		r.write("  ⛔ " + p.Target + " stopped by an operator: " + p.Reason + "\n")
 		return
 	}
 	if !r.opts.Verbose || p.Name != "sandbox.output" || p.Data == "" {
