@@ -42,6 +42,28 @@ func TestExecBash(t *testing.T) {
 	}
 }
 
+func TestExecEnvIsMinimal(t *testing.T) {
+	t.Setenv("ENVD_TEST_SECRET", "s3cr3t")
+	c, root := startEnvdRoot(t)
+	var out, errs string
+	exit, err := c.Exec(context.Background(), proto.ExecRequest{
+		Lang: "bash",
+		Code: "env",
+	}, collectFrames(&out, &errs))
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if exit.Code != 0 {
+		t.Fatalf("exit code = %d, stderr = %q", exit.Code, errs)
+	}
+	if strings.Contains(out, "s3cr3t") {
+		t.Errorf("sandbox process inherited envd's environment:\n%s", out)
+	}
+	if !strings.Contains(out, "HOME="+root) {
+		t.Errorf("env does not contain HOME=%s:\n%s", root, out)
+	}
+}
+
 func TestExecTimeoutKillsGroup(t *testing.T) {
 	c, root := startEnvdRoot(t)
 	start := time.Now()

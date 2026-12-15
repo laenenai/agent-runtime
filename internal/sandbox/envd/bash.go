@@ -26,6 +26,16 @@ func runBash(ctx context.Context, root, code string, timeout time.Duration, emit
 	// is sandboxd, and this process only ever runs inside the sandbox VM.
 	cmd := exec.CommandContext(ctx, "bash", "-c", code) // #nosec G204 G702 -- see above.
 	cmd.Dir = root
+	// Nothing is inherited: in development backends envd runs inside sandboxd,
+	// so an inherited environment would hand LLM-written code NATS credentials
+	// and the node's own configuration. The four values below are all a
+	// workspace shell needs.
+	cmd.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=" + root,
+		"LANG=C.UTF-8",
+		"TMPDIR=/tmp",
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdoutR, stdoutW, err := os.Pipe()
