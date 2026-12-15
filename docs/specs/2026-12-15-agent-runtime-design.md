@@ -459,7 +459,6 @@ The app owns document storage and its permissions, and hands the runtime **presi
    - the runtime never keeps files beyond that window;
    - **a thread resumed after `WORKSPACE_TTL` starts with an empty workspace**: anything that must last belongs in the app's storage, through the output grant;
    - `WORKSPACE_TTL` must be at least the sandbox maximum lifetime (8 h) so an archive outlives the sandbox it came from.
-8. **Knowledge collections fed by the app:**
 8. **Knowledge collections fed by the app:** the app also sends events for document deletions and permission/label changes, so ingestion can update or remove chunks in pgvector.
 
 ## 14. Sandbox fleet
