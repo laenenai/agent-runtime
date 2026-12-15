@@ -15,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/toolctx"
 )
 
 const (
@@ -71,7 +72,7 @@ func (t *mcpTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Re
 	// The idempotency key is derived from the journaled step, so a retry after
 	// a crash carries the same key and the MCP server can recognise the call it
 	// may already have performed.
-	sess, err := mcpConnect(ctx, t.endpoint, env.RunID+"/"+env.StepID, mcpCallTimeout)
+	sess, err := mcpConnect(ctx, t.endpoint, env.RunID+"/"+env.StepID, &env.Context, mcpCallTimeout)
 	if err != nil {
 		return Result{}, err
 	}
@@ -106,7 +107,7 @@ func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
 	ctx, cancel := context.WithTimeout(ctx, mcpDiscoveryTimeout)
 	defer cancel()
 
-	sess, err := mcpConnect(ctx, gatewayURL, "", mcpDiscoveryTimeout)
+	sess, err := mcpConnect(ctx, gatewayURL, "", nil, mcpDiscoveryTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -160,8 +161,11 @@ func mcpModelName(name string) string {
 
 // mcpConnect opens one streamable-HTTP MCP session. key, when set, is sent as
 // the Idempotency-Key header on every request of the session, which includes
-// the tools/call the session exists for.
-func mcpConnect(ctx context.Context, endpoint, key string, timeout time.Duration) (*mcp.ClientSession, error) {
+// the tools/call the session exists for. trusted, when set, is the run's
+// trusted context: its headers are attached to every request, and any X-AR-*
+// header already on the request is removed first so a model-controlled
+// argument cannot forge one.
+func mcpConnect(ctx context.Context, endpoint, key string, trusted *toolctx.Context, timeout time.Duration) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(&mcp.Implementation{
 		Name:    "agent-runtime",
 		Version: "0.1.0",
@@ -169,7 +173,7 @@ func mcpConnect(ctx context.Context, endpoint, key string, timeout time.Duration
 	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: endpoint,
 		HTTPClient: &http.Client{
-			Transport: &mcpHeaderTransport{key: key},
+			Transport: &mcpHeaderTransport{key: key, context: trusted},
 			Timeout:   timeout,
 		},
 		// The runtime only makes request/response calls; a standing SSE stream
@@ -194,19 +198,35 @@ func safeEndpoint(raw string) string {
 	return u.String()
 }
 
-// mcpHeaderTransport adds the call's idempotency key to every request the MCP
-// client makes. The SDK has no per-call header hook, and cloning the request
-// here keeps the key off the shared transport.
+// mcpHeaderTransport adds the call's idempotency key and trusted context to
+// every request the MCP client makes. The SDK has no per-call header hook, and
+// cloning the request here keeps the values off the shared transport.
 type mcpHeaderTransport struct {
-	key  string
-	base http.RoundTripper
+	key     string
+	context *toolctx.Context
+	base    http.RoundTripper
 }
 
-// RoundTrip implements http.RoundTripper.
+// RoundTrip implements http.RoundTripper. The incoming X-AR-* headers are
+// always removed: the only source of trusted context is the Env the runtime
+// built, never a header or argument that travelled through the model.
 func (t *mcpHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
 	if t.key != "" {
-		req = req.Clone(req.Context())
 		req.Header.Set("Idempotency-Key", t.key)
+	}
+	for name := range req.Header {
+		if toolctx.IsContextHeader(name) {
+			delete(req.Header, name)
+		}
+	}
+	if t.context != nil {
+		for name, values := range t.context.Header() {
+			req.Header[name] = values
+		}
 	}
 	base := t.base
 	if base == nil {

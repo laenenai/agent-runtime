@@ -25,6 +25,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/toolctx"
 )
 
 // Kind says where a tool runs. It is how the agent loop tells a tool that
@@ -85,6 +86,10 @@ type Env struct {
 	Skills  *skills.Catalog
 	Sandbox Sandbox
 	Events  events.Publisher
+	// Context is the run's trusted context. An internal tool may forward it to
+	// its server; a web tool must not, because the destination is outside the
+	// platform.
+	Context toolctx.Context
 }
 
 // Tool is one callable tool. Spec is the model-facing description, Kind says

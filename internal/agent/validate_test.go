@@ -53,6 +53,8 @@ func TestRunWorkflowValidate(t *testing.T) {
 		{name: "tenant with a slash", runID: "r1", in: RunInput{Tenant: "a/b", ThreadID: "s1"}, want: false},
 		{name: "empty thread", runID: "r1", in: RunInput{Tenant: "t1"}, want: false},
 		{name: "thread with a wildcard", runID: "r1", in: RunInput{Tenant: "t1", ThreadID: "*"}, want: false},
+		{name: "valid user", runID: "r1", in: RunInput{Tenant: "t1", User: "u1", ThreadID: "s1"}, want: true},
+		{name: "user with a slash", runID: "r1", in: RunInput{Tenant: "t1", User: "a/b", ThreadID: "s1"}, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

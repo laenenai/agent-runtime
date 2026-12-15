@@ -156,6 +156,9 @@ func (a *api) SendMessage(
 	if !natsx.ValidID(c.tenant) {
 		return nil, invalidArgument("tenant")
 	}
+	if !natsx.ValidID(c.user) {
+		return nil, invalidArgument("user")
+	}
 	if !natsx.ValidID(threadID) {
 		return nil, invalidArgument("thread id")
 	}
@@ -187,6 +190,7 @@ func (a *api) SendMessage(
 		sendHandler,
 		&agent.SendInput{
 			Messages:    toLLMMessages(req.Msg.GetMessages()),
+			User:        c.user,
 			Model:       model,
 			Files:       files,
 			IdleTimeout: time.Duration(idleSec) * time.Second,

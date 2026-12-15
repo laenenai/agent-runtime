@@ -106,11 +106,21 @@ func run() error {
 	if gatewayURL := os.Getenv("MCP_GATEWAY_URL"); gatewayURL != "" {
 		go discoverMCPTools(ctx, gatewayURL, registry, base)
 	}
+	windows := map[string]int{}
+	if fetched, err := loadModelWindows(ctx, litellmURL, os.Getenv("LITELLM_API_KEY")); err != nil {
+		// The runtime works without the model list: every model then uses
+		// DefaultContextWindow. It is a warning, not a startup failure.
+		slog.Warn("runtime: model windows unavailable; using defaults", "error", err)
+	} else {
+		windows = fetched
+	}
 	pub := events.NewPublisher(js)
 	workflow := &agent.RunWorkflow{
 		LLM:            llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
 		Model:          models[0],
 		Models:         models,
+		ModelWindows:   windows,
+		DefaultLabel:   envOr("DEFAULT_LABEL", "internal"),
 		IdleTimeoutMax: idleMax,
 		Image:          image,
 		Registry:       registry,

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -45,6 +46,9 @@ type config struct {
 	OpenMeteoURL    string
 	OpenMeteoGeoURL string
 	HTTPClient      *http.Client
+	// RequireContext refuses a tool call that carries no trusted context.
+	// TOOLSD_REQUIRE_CONTEXT is false in development.
+	RequireContext bool
 }
 
 func main() {
@@ -96,6 +100,7 @@ func loadConfig() config {
 		NagerURL:        envOr("NAGER_URL", defaultNagerURL),
 		OpenMeteoURL:    envOr("OPEN_METEO_URL", defaultOpenMeteoURL),
 		OpenMeteoGeoURL: envOr("OPEN_METEO_GEO_URL", defaultOpenMeteoGeoURL),
+		RequireContext:  envBool("TOOLSD_REQUIRE_CONTEXT"),
 	}
 }
 
@@ -175,7 +180,7 @@ func newHandler(cfg config) (http.Handler, error) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	return mux, nil
+	return contextMiddleware(cfg.RequireContext, mux), nil
 }
 
 func envOr(key, fallback string) string {
@@ -183,4 +188,21 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envBool reads a boolean environment flag. Unset is false (the development
+// default). A malformed value is treated as true and logged: silently losing
+// the trusted-context requirement because of a typo would be the unsafe
+// failure.
+func envBool(key string) bool {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return false
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		slog.Warn("toolsd: malformed boolean environment value; using true", "key", key)
+		return true
+	}
+	return v
 }

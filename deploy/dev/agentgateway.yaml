@@ -8,6 +8,16 @@
 # server's tools a prefix of their own if two targets could collide.
 #
 # schema: https://agentgateway.dev/schema/config
+#
+# Trusted context headers. The runtime attaches X-AR-Tenant, X-AR-User,
+# X-AR-Thread, X-AR-Run, X-AR-Model, X-AR-Label, X-AR-Context-Window and
+# X-AR-Tokens-Used to every MCP request. agentgateway (the v1.8.1 image in
+# compose.yaml) propagates the downstream request headers to every MCP target
+# request by default (agentgateway PR #379, released before 1.8.1); it removes
+# only transport headers such as Content-Encoding, so X-AR-* arrives unchanged
+# and no `requestHeaderModifier` is needed here. Because one client request is
+# multiplexed to several targets, every target sees the same trusted context
+# and must enforce it itself: toolsd does so with TOOLSD_REQUIRE_CONTEXT.
 
 mcp:
   port: 13000

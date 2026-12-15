@@ -33,7 +33,9 @@ var threadStateTTL = 24 * time.Hour
 // IdleTimeout is the requester's sandbox idle timeout; zero means the thread
 // keeps its stored choice (a skill's suggestion, or the platform default).
 type SendInput struct {
-	Messages    []llm.Message     `json:"messages,omitempty"`
+	Messages []llm.Message `json:"messages,omitempty"`
+	// User is the authenticated user the run belongs to.
+	User        string            `json:"user,omitempty"`
 	Model       string            `json:"model,omitempty"`
 	Files       []proto.StageFile `json:"files,omitempty"`
 	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
@@ -120,6 +122,7 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 
 	restate.WorkflowSend(ctx, "Run", runID, "Run").Send(RunInput{
 		Tenant:         tenant,
+		User:           in.User,
 		ThreadID:       threadID,
 		RunID:          runID,
 		Model:          settings.Model,

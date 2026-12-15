@@ -52,6 +52,9 @@ services:
     environment:
       LISTEN: ":13002"
       FRANKFURTER_URL: "http://frankfurter:8080"
+      # Development accepts a bare curl or the MCP inspector with no trusted
+      # context. Production tool servers set this to true.
+      TOOLSD_REQUIRE_CONTEXT: "false"
     ports:
       - "127.0.0.1:${AR_TOOLSD_PORT:-13002}:13002"
     depends_on:

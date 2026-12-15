@@ -17,6 +17,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/toolctx"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -63,7 +64,9 @@ var modelMaxAttempts uint = 6
 // RunInput is the workflow's input: who the run is for, the transcript so far,
 // and any files already staged in the tenant's workspace.
 type RunInput struct {
-	Tenant      string        `json:"tenant"`
+	Tenant string `json:"tenant"`
+	// User is the authenticated user the run belongs to.
+	User        string        `json:"user,omitempty"`
 	ThreadID    string        `json:"thread_id"`
 	RunID       string        `json:"run_id"`
 	Model       string        `json:"model,omitempty"`
@@ -92,6 +95,11 @@ type RunWorkflow struct {
 	// Models is the allowlist a run's model must appear in. Empty means the
 	// default is the only allowed model.
 	Models []string
+	// ModelWindows maps a model name to its input window, read once from
+	// LiteLLM at startup. An unknown model uses DefaultContextWindow.
+	ModelWindows map[string]int
+	// DefaultLabel is the run's data label until the request carries one.
+	DefaultLabel string
 	// IdleTimeoutMax caps a requester-defined sandbox idle timeout. Zero means
 	// defaultIdleTimeoutMax.
 	IdleTimeoutMax time.Duration
@@ -145,8 +153,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		ctx:          ctx,
 		w:            w,
 		tenant:       in.Tenant,
+		user:         in.User,
 		threadID:     in.ThreadID,
 		runID:        runID,
+		model:        w.runModel(in),
+		label:        w.defaultLabel(),
 		sandboxID:    sandboxID,
 		image:        image,
 		files:        in.Files,
@@ -159,7 +170,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	}
 	out, err := Loop(d, LoopInput{
 		System:   SystemPrompt(catalogList(w.Skills)),
-		Model:    w.runModel(in),
+		Model:    d.model,
 		History:  withFileNote(in),
 		Tools:    w.Registry.Specs(),
 		MaxSteps: maxSteps,
@@ -230,6 +241,8 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("run input names a different run")
 	case !natsx.ValidID(in.Tenant):
 		return restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
+	case in.User != "" && !natsx.ValidID(in.User):
+		return restate.TerminalErrorf("user: %v", natsx.ErrInvalidID)
 	case !natsx.ValidID(in.ThreadID):
 		return restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
 	case w.LLM == nil, w.Registry == nil, w.Pub == nil:
@@ -368,11 +381,19 @@ type durableRun struct {
 	ctx       restate.WorkflowContext
 	w         *RunWorkflow
 	tenant    string
+	user      string
 	threadID  string
 	runID     string
 	sandboxID string
 	image     string
 	files     []proto.StageFile
+
+	// model is fixed for the run; label is the data classification its tools
+	// receive. tokensUsed is the last completion's prompt plus completion
+	// tokens, which is what the next tool call reports.
+	model      string
+	label      string
+	tokensUsed int
 
 	idleTimeout time.Duration
 	maxLifetime time.Duration
@@ -400,7 +421,7 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		return llm.Completion{}, err
 	}
 	meta := StepMeta{Tenant: d.tenant, RunID: d.runID, StepID: stepID}
-	return restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
+	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
 		c, err := StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
 		var se *llm.StatusError
 		if errors.As(err, &se) && se.Permanent() {
@@ -413,6 +434,26 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		restate.WithInitialRetryInterval(time.Second),
 		restate.WithMaxRetryInterval(30*time.Second),
 	)
+	if err != nil {
+		return c, err
+	}
+	d.tokensUsed = c.Usage.PromptTokens + c.Usage.CompletionTokens
+	return c, nil
+}
+
+// context is the trusted context every tool call of this run carries. It is
+// built from the run's own state, never from tool arguments.
+func (d *durableRun) context() toolctx.Context {
+	return toolctx.Context{
+		Tenant:        d.tenant,
+		User:          d.user,
+		Thread:        d.threadID,
+		Run:           d.runID,
+		Model:         d.model,
+		Label:         d.label,
+		ContextWindow: d.w.contextWindow(d.model),
+		TokensUsed:    d.tokensUsed,
+	}
 }
 
 // Tool journals one tool call. A local or MCP tool runs entirely inside a Run
@@ -423,11 +464,12 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		return tools.Result{}, err
 	}
 	env := tools.Env{
-		Tenant: d.tenant,
-		RunID:  d.runID,
-		StepID: stepID,
-		Skills: d.w.Skills,
-		Events: d.w.Pub,
+		Tenant:  d.tenant,
+		RunID:   d.runID,
+		StepID:  stepID,
+		Skills:  d.w.Skills,
+		Events:  d.w.Pub,
+		Context: d.context(),
 	}
 	if err := d.publishStep(stepID, events.ToolCallStart, toolStart{
 		ToolCallID: call.ID,
