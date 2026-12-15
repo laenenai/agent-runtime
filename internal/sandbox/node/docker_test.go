@@ -22,14 +22,14 @@ const testDockerImage = "agent-sandbox-base:dev"
 
 // TestDockerVMManagerSuite holds the Docker backend to the contract every
 // sandbox backend must satisfy. Isolated is true: Docker gives the session its
-// own network namespace, read-only root filesystem and user, so the no-NIC and
-// read-only-rootfs invariants apply.
+// own network namespace, read-only root filesystem and user, so the
+// no-usable-network and read-only-rootfs invariants apply.
 func TestDockerVMManagerSuite(t *testing.T) {
 	nodetest.RunVMManagerSuite(t, mustDocker, nodetest.Options{Isolated: true})
 }
 
 // TestDockerExecAndIsolation exercises the properties the design promises for
-// the Docker backend: no network device, a read-only root filesystem, a
+// the Docker backend: no usable network, a read-only root filesystem, a
 // non-root user and the pinned data stack.
 func TestDockerExecAndIsolation(t *testing.T) {
 	vms := mustDocker(t)
@@ -48,14 +48,9 @@ func TestDockerExecAndIsolation(t *testing.T) {
 		}
 	})
 
-	out, _, exit := dockerExecFull(t, vm, "bash",
-		"cat /proc/net/dev | tail -n +3 | awk -F: '{print $1}' | tr -d ' '")
-	if exit.Code != 0 {
-		t.Fatalf("read /proc/net/dev: exit = %+v, want code 0", exit)
-	}
-	if out != "lo\n" {
-		t.Errorf("network interfaces = %q, want %q", out, "lo\n")
-	}
+	nodetest.AssertNoUsableNetwork(t, func(lang, code string) (string, string, proto.ExitInfo) {
+		return dockerExecFull(t, vm, lang, code)
+	})
 
 	_, errs, exit := dockerExecFull(t, vm, "bash", "touch /usr/x")
 	if exit.Code == 0 {
@@ -65,7 +60,7 @@ func TestDockerExecAndIsolation(t *testing.T) {
 		t.Errorf("stderr = %q, want it to mention a read-only file system", errs)
 	}
 
-	out, exit = dockerExec(t, vm, "bash", "id -u")
+	out, exit := dockerExec(t, vm, "bash", "id -u")
 	if exit.Code != 0 {
 		t.Fatalf("id -u: exit = %+v, want code 0", exit)
 	}

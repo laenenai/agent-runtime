@@ -143,14 +143,10 @@ func RunVMManagerSuite(t *testing.T, newManager func(t *testing.T) node.VMManage
 
 	t.Run("NoNetworkInterface", func(t *testing.T) {
 		vm := start(t, newManager(t), "network")
-		out, errs, exit := execVMFull(t, vm, "bash",
-			"cat /proc/net/dev | tail -n +3 | awk -F: '{print $1}' | tr -d ' '")
-		if exit.Code != 0 {
-			t.Fatalf("read /proc/net/dev: exit = %+v, want code 0", exit)
-		}
-		if strings.TrimSpace(out) != "lo" {
-			t.Errorf("network interfaces = %q, want only lo\nstderr: %s", out, errs)
-		}
+		requirePython(t, vm)
+		AssertNoUsableNetwork(t, func(lang, code string) (string, string, proto.ExitInfo) {
+			return execVMFull(t, vm, lang, code)
+		})
 	})
 
 	t.Run("RootFSReadOnly", func(t *testing.T) {
@@ -234,3 +230,68 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// AssertNoUsableNetwork asserts that a sandbox has no usable network, not that
+// no interface device exists. Some container kernels create fallback tunnel
+// devices (tunl0, gre0, sit0, ...) in every network namespace; they are down,
+// have no address and carry no route, so they are not a network path. The
+// invariant is therefore: every interface except loopback is not operstate "up",
+// neither routing table carries a route, and an outbound connection fails.
+//
+// exec runs one command in the sandbox and returns stdout, stderr and the exit
+// status. The backend under test must be able to run python; the conformance
+// suite checks that before calling this.
+func AssertNoUsableNetwork(t *testing.T, exec func(lang, code string) (stdout, stderr string, exit proto.ExitInfo)) {
+	t.Helper()
+
+	out, errs, exit := exec("bash", noUsableNetworkShell)
+	if exit.Code != 0 {
+		t.Fatalf("network isolation: exit = %+v\nstdout: %s\nstderr: %s",
+			exit, strings.TrimSpace(out), strings.TrimSpace(errs))
+	}
+
+	_, errs, exit = exec("python", noOutboundConnectPython)
+	if exit.Code == 0 {
+		t.Fatal("python reached 1.1.1.1:53 from a sandbox that must have no usable network")
+	}
+	if strings.TrimSpace(errs) == "" {
+		t.Error("outbound connection failed without an error on stderr")
+	}
+}
+
+// noUsableNetworkShell fails unless every non-loopback interface is down and
+// both routing tables are empty. It runs under bash rather than in Go because
+// only the sandbox can see its own network namespace.
+const noUsableNetworkShell = `set -u
+fail=0
+
+[ -e /sys/class/net/lo ] || { echo "loopback interface is missing" >&2; fail=1; }
+for d in /sys/class/net/*; do
+  # /sys/class/net also holds entries that are not interfaces (bonding_masters).
+  [ -r "$d/operstate" ] || continue
+  name=${d##*/}
+  [ "$name" = lo ] && continue
+  state=$(cat "$d/operstate")
+  if [ "$state" = up ]; then
+    echo "interface $name is up" >&2
+    fail=1
+  fi
+done
+
+if awk 'NR > 1 && NF > 0 { found = 1 } END { exit !found }' /proc/net/route; then
+  echo "/proc/net/route carries a route" >&2
+  fail=1
+fi
+
+if awk 'NF > 0 && $NF != "lo" { found = 1 } END { exit !found }' /proc/net/ipv6_route; then
+  echo "/proc/net/ipv6_route carries a non-loopback route" >&2
+  fail=1
+fi
+
+exit "$fail"`
+
+// noOutboundConnectPython attempts one outbound connection. It must raise,
+// which envd reports as a non-zero exit status.
+const noOutboundConnectPython = `import socket
+socket.create_connection(('1.1.1.1', 53), 2)
+`
