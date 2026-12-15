@@ -275,7 +275,9 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
     MCP_TARGETS=notes,tools \
     BASELINE_TOOLS=fx_convert,fx_rates,time_now,time_convert,time_add_business_days,holidays_list,weather_forecast,units_convert,notes.list,notes.get \
+    SKILL_SOURCE=dir \
     SKILLS_DIR=skills/examples \
+    SKILL_URL_HOSTS=file \
     RESTATE_INGRESS="$ingress_url" \
     LISTEN="$runtime_addr"
   exec build/bin/runtime
@@ -299,7 +301,8 @@ spawn bridge build/bin/bridge --nats-url "$nats_url" \
 spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user node-dev-1 --nats-password "$nats_node_password" \
   --backend docker --allow-dev-backends
-spawn devissuer build/bin/devissuer --addr "$devissuer_addr" --issuer "$issuer_url"
+spawn devissuer build/bin/devissuer --addr "$devissuer_addr" --issuer "$issuer_url" \
+  --skills-from skills/examples
 if ! await_port "${devissuer_addr##*:}" 30 devissuer; then
   echo "dev: the dev issuer did not listen on ${devissuer_addr} within 30s — see $logs/devissuer.log" >&2
   exit 1

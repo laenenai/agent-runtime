@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -154,6 +155,10 @@ func run() error {
 			return fmt.Errorf("runtime: load skills: %w", err)
 		}
 	}
+	skillSource, err := newSkillSource()
+	if err != nil {
+		return err
+	}
 
 	base := append(tools.Builtins(), tools.WebTools(tools.WebConfig{
 		SearxURL: os.Getenv("SEARXNG_URL"),
@@ -192,6 +197,7 @@ func run() error {
 		Signer:           signer,
 		BaselineTools:    baselineTools,
 		Skills:           catalog,
+		SkillSource:      skillSource,
 		Controls:         watcher,
 		Ingress:          ingress,
 		Pub:              pub,
@@ -430,4 +436,85 @@ func logURL(raw string) string {
 	}
 	u.User = nil
 	return u.String()
+}
+
+// newSkillSource builds the run token's skill source from configuration.
+// signed-url is the production default: the app's run token carries one URL
+// per skill, and the runtime holds no credential for the bundle store. dir is
+// the development source; endpoint is for a central skill service.
+func newSkillSource() (skills.Source, error) {
+	name := envOr("SKILL_SOURCE", "signed-url")
+	switch name {
+	case "dir":
+		dir := os.Getenv("SKILLS_DIR")
+		if dir == "" {
+			return nil, errors.New("runtime: SKILLS_DIR is required when SKILL_SOURCE=dir")
+		}
+		slog.Info("runtime: skill source", "source", name)
+		return skills.NewDirSource(dir), nil
+	case "signed-url":
+		cache, err := skillCache()
+		if err != nil {
+			return nil, err
+		}
+		hosts := splitList(os.Getenv("SKILL_URL_HOSTS"))
+		if len(hosts) == 0 {
+			// Not fatal: a run with no skills still works, and no URL can be
+			// fetched until an operator names a host.
+			slog.Warn("runtime: SKILL_URL_HOSTS is empty; every signed skill URL will be refused")
+		}
+		slog.Info("runtime: skill source", "source", name, "hosts", len(hosts))
+		return skills.NewSignedURLSource(skills.SourceConfig{
+			AllowedHosts: hosts,
+			Cache:        cache,
+			Logger:       slog.Default(),
+		}), nil
+	case "endpoint":
+		cache, err := skillCache()
+		if err != nil {
+			return nil, err
+		}
+		endpoint := os.Getenv("SKILLS_ENDPOINT")
+		if endpoint == "" {
+			return nil, errors.New("runtime: SKILLS_ENDPOINT is required when SKILL_SOURCE=endpoint")
+		}
+		slog.Info("runtime: skill source", "source", name)
+		return skills.NewEndpointSource(endpoint, os.Getenv("SKILLS_TOKEN"), cache, slog.Default()), nil
+	default:
+		return nil, fmt.Errorf("runtime: unknown SKILL_SOURCE %q (want signed-url, endpoint or dir)", name)
+	}
+}
+
+// skillCache builds the bounded on-disk bundle cache. A malformed limit is a
+// startup error rather than a silent fallback to a different bound.
+func skillCache() (*skills.Cache, error) {
+	dir := os.Getenv("SKILL_CACHE_DIR")
+	if dir == "" {
+		dir = skills.DefaultCacheDir()
+	}
+	maxBytes := skills.DefaultCacheBytes
+	if raw := os.Getenv("SKILL_CACHE_MB"); raw != "" {
+		mb, err := strconv.Atoi(raw)
+		if err != nil || mb <= 0 {
+			return nil, errors.New("runtime: SKILL_CACHE_MB must be a positive integer")
+		}
+		maxBytes = int64(mb) << 20
+	}
+	cache, err := skills.NewCache(dir, maxBytes)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: skill cache: %w", err)
+	}
+	return cache, nil
+}
+
+// splitList reads a comma-separated configuration list, dropping empty items.
+func splitList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }

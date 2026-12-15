@@ -69,9 +69,9 @@ type RunRecord struct {
 	// carried: they are claims the runtime enforced, not job titles.
 	Space string   `json:"space,omitempty"`
 	Roles []string `json:"roles,omitempty"`
-	// SkillsVerified is false until the runtime checks a skill bundle's hash
-	// against the token's (a later task); an auditor must be able to tell the
-	// two cases apart.
+	// SkillsVerified is true when every skill bundle's canonical hash was
+	// checked against the version the run token approved; false when the
+	// runtime used a catalog it did not verify.
 	SkillsVerified   bool `json:"skills_verified"`
 	PromptTokens     int  `json:"prompt_tokens"`
 	CompletionTokens int  `json:"completion_tokens"`

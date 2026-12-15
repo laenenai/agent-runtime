@@ -40,6 +40,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
 const (
@@ -80,6 +81,10 @@ type config struct {
 	// does not exist and reused otherwise, so a restart does not invalidate
 	// tokens the gateway has already cached keys for.
 	KeyFile string
+	// SkillsFrom is a directory of skill folders. When set, the issuer
+	// advertises every skill in it with its canonical hash and a file:// URL,
+	// so a development run exercises the signed-URL source without an app.
+	SkillsFrom string
 }
 
 // configFromFlags reads the command line.
@@ -90,6 +95,8 @@ func configFromFlags(args []string) config {
 	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18090", "public URL, used as the token's iss")
 	fs.StringVar(&cfg.KeyFile, "key-file", filepath.Join("build", "dev", "secrets", "devissuer.key"),
 		"Ed25519 private key file (created 0600 when absent)")
+	fs.StringVar(&cfg.SkillsFrom, "skills-from", "",
+		"directory of skill folders to advertise (name, canonical hash and file:// URL)")
 	if err := fs.Parse(args); err != nil {
 		// The flag set has already described the problem on stderr.
 		os.Exit(2)
@@ -103,6 +110,7 @@ func run(ctx context.Context, cfg config) error {
 	if err != nil {
 		return err
 	}
+	defer dev.close()
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("devissuer: listen %s: %w", cfg.Addr, err)
@@ -147,6 +155,18 @@ type devIssuer struct {
 	key    ed25519.PrivateKey
 	kid    string
 	issuer string
+	// skills are the bundles --skills-from advertised. A token that names no
+	// skills gets all of them; a token that names some gets its empty hash and
+	// URL fields filled from this list.
+	skills  []authn.SkillRef
+	cleanup func()
+}
+
+// close removes the temporary bundle directory --skills-from created.
+func (d *devIssuer) close() {
+	if d.cleanup != nil {
+		d.cleanup()
+	}
 }
 
 // tokenRequest is the body of POST /token. It carries no credential: it is the
@@ -181,7 +201,11 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &devIssuer{key: key, kid: kid, issuer: cfg.Issuer}, nil
+	advertised, cleanup, err := loadAdvertisedSkills(cfg.SkillsFrom)
+	if err != nil {
+		return nil, err
+	}
+	return &devIssuer{key: key, kid: kid, issuer: cfg.Issuer, skills: advertised, cleanup: cleanup}, nil
 }
 
 // handler is the HTTP surface: the JWKS the gateway fetches and the token
@@ -223,6 +247,11 @@ func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err.Error())
 		return
 	}
+	skills, err := d.advertisedFor(req.Skills)
+	if err != nil {
+		badRequest(w, err.Error())
+		return
+	}
 
 	now := time.Now()
 	expires := now.Add(tokenTTL)
@@ -243,7 +272,7 @@ func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
 		Space:  req.Space,
 		Thread: req.Thread,
 		Roles:  req.Roles,
-		Skills: req.Skills,
+		Skills: skills,
 	})
 	if err != nil {
 		http.Error(w, "cannot mint a token", http.StatusInternalServerError)
@@ -264,6 +293,108 @@ func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		return
 	}
+}
+
+// advertisedFor returns the skills a token should carry. With --skills-from,
+// an empty request gets every advertised skill; a request that names skills
+// gets its empty hash and URL fields filled from the matching bundle.
+func (d *devIssuer) advertisedFor(requested []authn.SkillRef) ([]authn.SkillRef, error) {
+	if len(d.skills) == 0 {
+		return requested, nil
+	}
+	if len(requested) == 0 {
+		return append([]authn.SkillRef(nil), d.skills...), nil
+	}
+	known := make(map[string]authn.SkillRef, len(d.skills))
+	for _, ref := range d.skills {
+		known[ref.Name] = ref
+	}
+	out := append([]authn.SkillRef(nil), requested...)
+	for i := range out {
+		if out[i].Hash != "" && out[i].URL != "" {
+			continue
+		}
+		advertised, ok := known[out[i].Name]
+		if !ok {
+			return nil, fmt.Errorf("devissuer: skill %q is not in --skills-from", out[i].Name)
+		}
+		if out[i].Hash == "" {
+			out[i].Hash = advertised.Hash
+		}
+		if out[i].URL == "" {
+			out[i].URL = advertised.URL
+		}
+	}
+	return out, nil
+}
+
+// loadAdvertisedSkills packages every skill folder below dir and returns the
+// reference a run token should carry. The URL is a file:// URL, which the
+// runtime only accepts when SKILL_URL_HOSTS contains "file"; development sets
+// it. The temporary bundle directory is the returned cleanup function's to
+// remove.
+func loadAdvertisedSkills(dir string) (refs []authn.SkillRef, cleanup func(), err error) {
+	if dir == "" {
+		return nil, nil, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("devissuer: read --skills-from: %w", err)
+	}
+	tmp, err := os.MkdirTemp("", "devissuer-skills-")
+	if err != nil {
+		return nil, nil, fmt.Errorf("devissuer: create bundle directory: %w", err)
+	}
+	cleanup = func() { _ = os.RemoveAll(tmp) }
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		skillDir := filepath.Join(dir, name)
+		document, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md")) // #nosec G304 -- the developer named the directory.
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("devissuer: read %s/SKILL.md: %w", name, err)
+		}
+		if _, err := skills.Parse(name, document); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+
+		fsys := os.DirFS(skillDir)
+		hash, err := skills.CanonicalHash(fsys)
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		bundle := filepath.Join(tmp, name+".tar.gz")
+		file, err := os.OpenFile(bundle, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // the path is the operator's --skills-from directory and a validated skill name.
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("devissuer: create bundle: %w", err)
+		}
+		writeErr := skills.WriteBundle(file, fsys)
+		closeErr := file.Close()
+		if writeErr != nil {
+			cleanup()
+			return nil, nil, writeErr
+		}
+		if closeErr != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("devissuer: close bundle: %w", closeErr)
+		}
+		refs = append(refs, authn.SkillRef{
+			Name: name,
+			Hash: hash,
+			URL:  (&url.URL{Scheme: "file", Path: bundle}).String(),
+		})
+	}
+	return refs, cleanup, nil
 }
 
 // sign produces the compact JWS. EdDSA is the only algorithm the dev issuer

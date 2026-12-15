@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
 // startDevIssuer builds the dev issuer on a temporary key and serves it.
@@ -215,6 +217,78 @@ func TestDevIssuerRefusesNonLoopback(t *testing.T) {
 	err := run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("run error = %v, want a loopback refusal", err)
+	}
+}
+
+// TestDevIssuerAdvertisesSkillsFromDirectory proves --skills-from fills a
+// token's skills with the bundle's canonical hash and a file:// URL the
+// runtime's signed-URL source accepts.
+func TestDevIssuerAdvertisesSkillsFromDirectory(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	skillDir := filepath.Join(root, "demo")
+	if err := os.MkdirAll(filepath.Join(skillDir, "scripts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: demo\ndescription: Demonstrate.\n---\nDo it.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "scripts", "run.sh"), []byte("#!/bin/sh\necho hi\n"), 0o700); err != nil { //nolint:gosec // test data needs an executable bit.
+		t.Fatal(err)
+	}
+
+	cfg := config{
+		Addr:       "127.0.0.1:0",
+		Issuer:     "https://dev.example",
+		KeyFile:    filepath.Join(t.TempDir(), "devissuer.pem"),
+		SkillsFrom: root,
+	}
+	dev, err := newDevIssuer(cfg)
+	if err != nil {
+		t.Fatalf("newDevIssuer: %v", err)
+	}
+	t.Cleanup(dev.close)
+	srv := httptest.NewServer(dev.handler())
+	t.Cleanup(srv.Close)
+
+	status, got := postToken(t, srv, `{"user":"u1","tenant":"t1","space":"s1","thread":"th1"}`)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", status)
+	}
+	verifier := authn.NewVerifier(
+		srv.URL+"/.well-known/jwks.json",
+		cfg.Issuer,
+		authn.Audience,
+		authn.NewMemoryReplayCache(),
+	)
+	claims, err := verifier.Verify(context.Background(), got.Token)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if len(claims.Skills) != 1 {
+		t.Fatalf("skills = %v, want one", claims.Skills)
+	}
+	ref := claims.Skills[0]
+	if ref.Name != "demo" || !strings.HasPrefix(ref.Hash, "sha256:") || !strings.HasPrefix(ref.URL, "file://") {
+		t.Fatalf("skill ref = %v, want demo with a sha256 hash and a file URL", ref)
+	}
+
+	cache, err := skills.NewCache(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+	source := skills.NewSignedURLSource(skills.SourceConfig{
+		AllowedHosts: []string{"file"},
+		Cache:        cache,
+	})
+	fsys, err := source.Fetch(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("Fetch advertised bundle: %v", err)
+	}
+	document, err := fs.ReadFile(fsys, "SKILL.md")
+	if err != nil || !strings.Contains(string(document), "name: demo") {
+		t.Fatalf("advertised bundle is not the skill: %v", err)
 	}
 }
 

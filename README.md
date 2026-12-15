@@ -170,7 +170,8 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=runtime NATS_PASSWORD=dev-runtime-password \
   RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
   LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
-  MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILLS_DIR=skills/examples \
+  MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples \
+  SKILL_URL_HOSTS=file \
   mise exec -- go run ./cmd/runtime
 deploy/dev/register.sh                                  # register it with Restate (once per restart)
 
@@ -183,7 +184,7 @@ mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:1
   --nats-ca build/dev/certs/ca.pem --nats-user node-dev-1 --nats-password dev-node-password \
   --backend docker --allow-dev-backends
 
-mise exec -- go run ./cmd/devissuer                    # run tokens for the CLI, on 127.0.0.1:18090
+mise exec -- go run ./cmd/devissuer --skills-from skills/examples  # run tokens for the CLI, on 127.0.0.1:18090
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=apigw NATS_PASSWORD=dev-apigw-password \
   RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \

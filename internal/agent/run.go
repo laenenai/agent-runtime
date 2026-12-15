@@ -135,8 +135,14 @@ type RunWorkflow struct {
 	// BaselineTools are server-side MCP tool names the tenant allows without
 	// an active skill. Skills' allowed-tools are added per run.
 	BaselineTools []string
-	Skills        *skills.Catalog
-	Controls      Controls
+	// Skills is the configured catalogue; each run restricts it to the names
+	// its token allows.
+	Skills *skills.Catalog
+	// SkillSource, when set, builds each run's catalogue from the bundles the
+	// run token allows. Every bundle is hash-verified before use; the static
+	// Skills catalogue remains for tests and the in-process path.
+	SkillSource skills.Source
+	Controls    Controls
 	// Ingress makes the out-of-run Restate calls an operator switch needs:
 	// resolving a pending approval awakeable. Production always sets it; nil
 	// leaves a pending approval waiting for its own timeout.
@@ -181,6 +187,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	if err != nil {
 		return RunOutput{}, err
 	}
+	// The token names the approved skill versions; fetch and verify them before
+	// the run can activate anything. Without a source the configured catalogue
+	// is restricted to the token's names. The source caches by hash, so a retry
+	// of this handler (or a later turn) does not depend on the URL still working.
+	runSkills, skillsVerified, err := w.skillCatalog(ctx, in)
+	if err != nil {
+		return RunOutput{}, restate.ToTerminalError(fmt.Errorf("agent: load approved skills: %w", err))
+	}
 
 	// The caller owns the history, so the run starts at the highest level any
 	// submitted message carries, and never below the level the app's token
@@ -194,31 +208,31 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		return RunOutput{}, err
 	}
 
-	runSkills := w.Skills.Restrict(skillNames(in.Skills))
 	d := &durableRun{
-		ctx:          ctx,
-		w:            w,
-		tenant:       in.Tenant,
-		user:         in.User,
-		threadID:     in.ThreadID,
-		runID:        runID,
-		model:        w.runModel(in),
-		label:        label,
-		space:        in.Space,
-		roles:        append([]string(nil), in.Roles...),
-		skills:       runSkills,
-		claims:       tokenClaimsOf(in),
-		sandboxID:    sandboxID,
-		image:        image,
-		files:        in.Files,
-		idleTimeout:  w.effectiveIdleTimeout(in.IdleTimeout, 0),
-		maxLifetime:  maxLifetime,
-		requested:    in.IdleTimeoutSet,
-		startedAt:    startedAt,
-		exported:     make(map[string]bool),
-		restoredSeen: false,
-		applied:      make(map[string]bool),
-		active:       make(map[string]bool),
+		ctx:            ctx,
+		w:              w,
+		tenant:         in.Tenant,
+		user:           in.User,
+		threadID:       in.ThreadID,
+		runID:          runID,
+		model:          w.runModel(in),
+		label:          label,
+		space:          in.Space,
+		roles:          append([]string(nil), in.Roles...),
+		skills:         runSkills,
+		skillsVerified: skillsVerified,
+		claims:         tokenClaimsOf(in),
+		sandboxID:      sandboxID,
+		image:          image,
+		files:          in.Files,
+		idleTimeout:    w.effectiveIdleTimeout(in.IdleTimeout, 0),
+		maxLifetime:    maxLifetime,
+		requested:      in.IdleTimeoutSet,
+		startedAt:      startedAt,
+		exported:       make(map[string]bool),
+		restoredSeen:   false,
+		applied:        make(map[string]bool),
+		active:         make(map[string]bool),
 	}
 	// Runs are tracked under the empty tool name so a `runs` switch can reach
 	// this invocation through its existing Cancel handler.
@@ -514,11 +528,13 @@ type durableRun struct {
 	label      string
 	tokensUsed int
 	// space and roles are the verified token's, carried into the audit record.
-	// skills is this run's catalogue: exactly the token's skills intersected
-	// with the configured source, never the whole configured catalogue.
-	space  string
-	roles  []string
-	skills *skills.Catalog
+	// skills is this run's catalogue: exactly the token's skills, fetched and
+	// hash-verified through SkillSource when one is configured, otherwise
+	// intersected with the configured catalogue.
+	space          string
+	roles          []string
+	skills         *skills.Catalog
+	skillsVerified bool
 	// claims is the run token's identity as an internal tool call sees it, or
 	// nil when the run was started without one. It carries no skill URL.
 	claims *toolctx.TokenClaims
@@ -1046,6 +1062,22 @@ func catalogList(c *skills.Catalog) []skills.Summary {
 		return nil
 	}
 	return c.List()
+}
+
+// skillCatalog builds this run's catalogue from the skills its token allows.
+// With a Source, every bundle is fetched and its canonical hash verified; a
+// failure stops the run rather than starting it with an unapproved version.
+// Without one, the configured catalogue is restricted to the token's names,
+// which is the development and test path.
+func (w *RunWorkflow) skillCatalog(ctx context.Context, in RunInput) (*skills.Catalog, bool, error) {
+	if w.SkillSource == nil {
+		return w.Skills.Restrict(skillNames(in.Skills)), false, nil
+	}
+	catalog, err := skills.Resolve(ctx, w.SkillSource, in.Skills)
+	if err != nil {
+		return nil, false, err
+	}
+	return catalog, len(in.Skills) > 0, nil
 }
 
 // Tool-step event payloads. The result carries the model-visible content,

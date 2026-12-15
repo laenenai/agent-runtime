@@ -92,7 +92,7 @@ func (d *durableRun) auditRecord(outcome string, finishedAt time.Time) audit.Run
 		Label:            d.label,
 		Space:            d.space,
 		Roles:            append([]string(nil), d.roles...),
-		SkillsVerified:   false,
+		SkillsVerified:   d.skillsVerified,
 		PromptTokens:     d.audit.promptTokens,
 		CompletionTokens: d.audit.completionTokens,
 	}
