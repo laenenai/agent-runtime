@@ -1,0 +1,128 @@
+// Package tools is the runtime's tool layer: the tools an LLM may call, the
+// registry that routes a call by name, and the mapping from a tool's outcome
+// to what the model sees next.
+//
+// A tool call is untrusted input. The model chose the name and produced the
+// arguments, so a name that is not registered and arguments that are not the
+// tool's schema are the model's mistake and travel back to it as an error
+// result, not as a Go error: the run continues and the model can correct
+// itself. A Go error means something outside the model failed — the sandbox is
+// unreachable, the event stream refused a publish — and the agent loop may
+// retry the step rather than hand a transport failure to the model as if it
+// were advice.
+//
+// Invariant: no tool puts file contents, user messages or a secret in an
+// error, and every failure the model is told about is bounded, because the
+// result becomes part of the next prompt.
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/skills"
+)
+
+// Kind says where a tool runs. It is how the agent loop tells a tool that
+// needs a live sandbox from one that only reads the loaded skill catalog.
+type Kind string
+
+// The two kinds of tool.
+const (
+	KindLocal   Kind = "local"
+	KindSandbox Kind = "sandbox"
+)
+
+// Result is the model-visible outcome of one tool call. IsError marks a
+// result the model should treat as a failed attempt rather than data.
+type Result struct {
+	Content string
+	IsError bool
+}
+
+// Sandbox is the tool-facing view of a sandbox session. The bridge implements
+// it; tools only describe what to run and how to present the answer.
+type Sandbox interface {
+	// Exec runs code in the session and returns the capped output streams.
+	Exec(ctx context.Context, lang, code string, timeoutSec int) (proto.Result, error)
+	// WriteFile writes data to path below the session's workspace root.
+	WriteFile(ctx context.Context, path string, data []byte) error
+	// ReadFile reads path below the session's workspace root.
+	ReadFile(ctx context.Context, path string) ([]byte, error)
+	// List returns the entries below path, relative to the workspace root.
+	List(ctx context.Context, path string) ([]proto.FileInfo, error)
+	// Export copies path to the tenant's workspace store and returns its key.
+	Export(ctx context.Context, path string) (string, error)
+}
+
+// Env is everything a tool may use during one call. It carries identifiers
+// rather than a session: a tool cannot widen the tenant or run it publishes
+// under, because it cannot construct a different Env.
+type Env struct {
+	Tenant  string
+	RunID   string
+	StepID  string
+	Skills  *skills.Catalog
+	Sandbox Sandbox
+	Events  events.Publisher
+}
+
+// Tool is one callable tool. Spec is the model-facing description, Kind says
+// whether it needs a sandbox, and Invoke runs it with raw, untrusted
+// arguments.
+type Tool interface {
+	Spec() llm.ToolSpec
+	Kind() Kind
+	Invoke(ctx context.Context, env Env, args json.RawMessage) (Result, error)
+}
+
+// invalidArguments is the result for arguments that do not satisfy a tool's
+// schema. It reports the decode error, which names the field and expected type
+// but never quotes the model's argument text: arguments can contain user data,
+// and the result is copied into the next prompt.
+func invalidArguments(err error) Result {
+	return Result{IsError: true, Content: fmt.Sprintf("invalid arguments: %v", err)}
+}
+
+// decode unmarshals args into v, returning the model-visible result and false
+// when the arguments do not fit.
+func decode(args json.RawMessage, v any) (Result, bool) {
+	if err := json.Unmarshal(args, v); err != nil {
+		return invalidArguments(err), false
+	}
+	return Result{}, true
+}
+
+// funcTool adapts one spec and invoke function to the Tool interface. Every
+// built-in and sandbox tool is one of these; a named type per tool would add
+// nine empty structs and no behaviour.
+type funcTool struct {
+	spec   llm.ToolSpec
+	kind   Kind
+	invoke func(ctx context.Context, env Env, args json.RawMessage) (Result, error)
+}
+
+func (t funcTool) Spec() llm.ToolSpec { return t.spec }
+
+func (t funcTool) Kind() Kind { return t.kind }
+
+func (t funcTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Result, error) {
+	return t.invoke(ctx, env, args)
+}
+
+// newTool builds a tool from its JSON Schema parameters.
+func newTool(name, description, parameters string, kind Kind, invoke func(context.Context, Env, json.RawMessage) (Result, error)) Tool {
+	return funcTool{
+		spec: llm.ToolSpec{
+			Name:        name,
+			Description: description,
+			Parameters:  json.RawMessage(parameters),
+		},
+		kind:   kind,
+		invoke: invoke,
+	}
+}
