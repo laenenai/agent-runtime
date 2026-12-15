@@ -121,6 +121,17 @@ func execPython(ctx context.Context, env Env, args json.RawMessage) (Result, err
 	return runExec(ctx, env, args, "python")
 }
 
+// sandboxFailure maps a Sandbox error onto what the tool should return. A
+// refusal is the model's mistake, so it becomes an error result and the run
+// continues; every other error is infrastructure and stays a Go error.
+func sandboxFailure(tool string, err error) (Result, error) {
+	var refusal *SandboxRefusal
+	if errors.As(err, &refusal) {
+		return Result{IsError: true, Content: refusal.Msg}, nil
+	}
+	return Result{}, fmt.Errorf("tools: %s: %w", tool, err)
+}
+
 // runExec runs one bash or python call and formats the result the way the
 // model learned to read: the exit code, then both streams, then the markers
 // that say what the sandbox did to them.
@@ -137,9 +148,14 @@ func runExec(ctx context.Context, env Env, args json.RawMessage, lang string) (R
 	}
 	res, err := env.Sandbox.Exec(ctx, lang, in.Code, clampTimeout(in.TimeoutSec))
 	if err != nil {
-		return Result{}, fmt.Errorf("tools: %s: %w", lang, err)
+		return sandboxFailure(lang, err)
 	}
 	if res.Exit == nil {
+		if res.Error != "" {
+			// The node refused the command, and said why in a message meant
+			// for the model; there is no exit status because nothing ran.
+			return Result{IsError: true, Content: res.Error}, nil
+		}
 		// Every completed exec carries the frame that ended it. Without one
 		// the result is a protocol violation, not a successful empty run.
 		return Result{}, fmt.Errorf("tools: %s: sandbox returned no exit status", lang)
@@ -191,7 +207,7 @@ func readFile(ctx context.Context, env Env, args json.RawMessage) (Result, error
 	}
 	data, err := env.Sandbox.ReadFile(ctx, in.Path)
 	if err != nil {
-		return Result{}, fmt.Errorf("tools: read_file: %w", err)
+		return sandboxFailure("read_file", err)
 	}
 	if len(data) <= maxReadBytes {
 		return Result{Content: string(data)}, nil
@@ -219,7 +235,7 @@ func writeFile(ctx context.Context, env Env, args json.RawMessage) (Result, erro
 	}
 	data := []byte(in.Content)
 	if err := env.Sandbox.WriteFile(ctx, in.Path, data); err != nil {
-		return Result{}, fmt.Errorf("tools: write_file: %w", err)
+		return sandboxFailure("write_file", err)
 	}
 	return Result{Content: fmt.Sprintf("wrote %d bytes to %s", len(data), in.Path)}, nil
 }
@@ -236,7 +252,7 @@ func listFiles(ctx context.Context, env Env, args json.RawMessage) (Result, erro
 	}
 	files, err := env.Sandbox.List(ctx, in.Path)
 	if err != nil {
-		return Result{}, fmt.Errorf("tools: list_files: %w", err)
+		return sandboxFailure("list_files", err)
 	}
 
 	lines := make([]string, 0, len(files))
@@ -262,7 +278,7 @@ func exportArtifact(ctx context.Context, env Env, args json.RawMessage) (Result,
 	}
 	key, err := env.Sandbox.Export(ctx, in.Path)
 	if err != nil {
-		return Result{}, fmt.Errorf("tools: export_artifact: %w", err)
+		return sandboxFailure("export_artifact", err)
 	}
 	return Result{Content: "exported as " + key}, nil
 }

@@ -59,6 +59,19 @@ type Sandbox interface {
 	Export(ctx context.Context, path string) (string, error)
 }
 
+// SandboxRefusal reports that a sandbox operation was refused for a reason
+// the model caused — a path outside the workspace, a file that is too large, a
+// file that does not exist. A Sandbox implementation returns *SandboxRefusal
+// for anything the model caused, because Msg is safe to show the model; any
+// other error is an infrastructure failure, and the agent loop must abort or
+// retry the step rather than hand a transport fault to the model as advice.
+type SandboxRefusal struct {
+	Msg string
+}
+
+// Error implements error.
+func (e *SandboxRefusal) Error() string { return e.Msg }
+
 // Env is everything a tool may use during one call. It carries identifiers
 // rather than a session: a tool cannot widen the tenant or run it publishes
 // under, because it cannot construct a different Env.

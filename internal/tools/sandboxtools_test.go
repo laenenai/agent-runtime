@@ -189,6 +189,75 @@ func TestExportArtifact(t *testing.T) {
 	}
 }
 
+func TestSandboxRefusalsAreErrorResults(t *testing.T) {
+	t.Parallel()
+
+	const refusalMsg = "sandboxd: path not allowed"
+	tests := []struct {
+		name   string
+		args   string
+		setErr func(*fakeSandbox, error)
+	}{
+		{"read_file", `{"path":"../x"}`, func(sb *fakeSandbox, err error) { sb.readErr = err }},
+		{"write_file", `{"path":"../x","content":"x"}`, func(sb *fakeSandbox, err error) { sb.writeErr = err }},
+		{"list_files", `{"path":"../x"}`, func(sb *fakeSandbox, err error) { sb.listErr = err }},
+		{"export_artifact", `{"path":"../x"}`, func(sb *fakeSandbox, err error) { sb.exportErr = err }},
+		{"bash", `{"code":"true"}`, func(sb *fakeSandbox, err error) { sb.execErr = err }},
+		{"python", `{"code":"1"}`, func(sb *fakeSandbox, err error) { sb.execErr = err }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := tools.NewRegistry(tools.SandboxTools()...)
+			call := llm.ToolCall{ID: "c1", Name: tc.name, Arguments: json.RawMessage(tc.args)}
+
+			// A refusal is the model's mistake: it must come back as a
+			// result the model can read and correct, not as a Go error.
+			sb := &fakeSandbox{}
+			tc.setErr(sb, &tools.SandboxRefusal{Msg: refusalMsg})
+			res, err := r.Invoke(context.Background(), testEnv(withSandbox(sb)), call)
+			if err != nil {
+				t.Fatalf("refusal returned a Go error: %v", err)
+			}
+			if !res.IsError {
+				t.Errorf("refusal result IsError = false, want true (Content %q)", res.Content)
+			}
+			if res.Content != refusalMsg {
+				t.Errorf("refusal Content = %q, want %q", res.Content, refusalMsg)
+			}
+
+			// Anything else is infrastructure and must abort the step.
+			infra := errors.New("nats down")
+			sb = &fakeSandbox{}
+			tc.setErr(sb, infra)
+			if _, err := r.Invoke(context.Background(), testEnv(withSandbox(sb)), call); !errors.Is(err, infra) {
+				t.Fatalf("infrastructure error = %v, want %v", err, infra)
+			}
+		})
+	}
+}
+
+func TestExecFailureResultIsErrorResult(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"bash", "python"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sb := &fakeSandbox{exec: proto.Result{Error: "sandboxd: exec failed"}}
+			res := invoke(t, name, `{"code":"true"}`, withSandbox(sb))
+			if !res.IsError {
+				t.Errorf("exec failure result IsError = false, want true")
+			}
+			if want := "sandboxd: exec failed"; res.Content != want {
+				t.Errorf("Content = %q, want %q", res.Content, want)
+			}
+		})
+	}
+}
+
 func TestSandboxErrorsPropagate(t *testing.T) {
 	t.Parallel()
 
