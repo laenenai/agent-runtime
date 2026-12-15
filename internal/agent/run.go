@@ -246,6 +246,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		requested:      in.IdleTimeoutSet,
 		startedAt:      startedAt,
 		exported:       make(map[string]bool),
+		staged:         stagedPaths(in.Files),
 		outputGrant:    in.OutputGrant,
 		outputs:        w.Outputs,
 		restoredSeen:   false,
@@ -595,6 +596,10 @@ type durableRun struct {
 	// exported records the workspace paths this run exported, so the
 	// RUN_FINISHED payload can name the ones it did not.
 	exported map[string]bool
+	// staged records the workspace paths the caller supplied in RunInput.Files.
+	// They are present because staging wrote them during the run; they are not
+	// files the agent created and must not appear as unexported work.
+	staged map[string]bool
 	// outputGrant is the app's presigned POST policy, or nil. artifacts is
 	// what the app's storage accepted, in export order.
 	outputGrant *outputgrant.Grant
@@ -1070,6 +1075,22 @@ type artifactExported struct {
 	Artifacts []outputgrant.Artifact `json:"artifacts"`
 }
 
+// stagedPaths is the set of workspace paths the caller supplied. Staging writes
+// them after the run started, so without this set every uploaded input would
+// look like unexported work the agent produced.
+func stagedPaths(files []proto.StageFile) map[string]bool {
+	set := make(map[string]bool, len(files))
+	for _, f := range files {
+		if f.Unpack {
+			continue
+		}
+		if p := exportsPath(f.Path); p != "" {
+			set[p] = true
+		}
+	}
+	return set
+}
+
 // workspaceNotSaved is the CUSTOM payload for an archive the platform refused.
 type workspaceNotSaved struct {
 	Name   string `json:"name"`
@@ -1094,7 +1115,7 @@ func (d *durableRun) unexported() []string {
 			continue
 		}
 		p := exportsPath(f.Path)
-		if p == "" || strings.HasPrefix(p, ".skills/") || d.exported[p] {
+		if p == "" || strings.HasPrefix(p, ".skills/") || d.exported[p] || d.staged[p] {
 			continue
 		}
 		paths = append(paths, p)

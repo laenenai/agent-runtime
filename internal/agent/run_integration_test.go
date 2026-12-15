@@ -36,6 +36,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/s3post"
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
+	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -1110,6 +1111,85 @@ func TestRunUploadsExportWithGrant(t *testing.T) {
 	}
 	if got := sw.Object(t, artifact.Key); string(got) != "report\n" {
 		t.Errorf("stored object = %q, want %q", got, "report\n")
+	}
+}
+
+// TestStagedInputNotListedUnexported proves a caller's uploaded input is not
+// reported as work the agent left behind. Staging writes the file after the run
+// started, so without excluding RunInput.Files it would look modified.
+func TestStagedInputNotListedUnexported(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		if n == 1 {
+			return bashTool("cat s.csv")
+		}
+		return text("read it")
+	})
+	nc, js := testenv.NATS(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Models:   []string{"test-model"},
+		Image:    "base",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
+		Pub:      events.NewPublisher(js),
+		Audit:    js,
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
+	waitForNode(ctx, t, js, "n1")
+	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+
+	store, err := natsx.WorkspaceBucket(ctx, js, "t1")
+	if err != nil {
+		t.Fatalf("workspace bucket: %v", err)
+	}
+	const uploadKey = "uploads/s1/upload1/s.csv"
+	if _, err := store.PutBytes(ctx, uploadKey, []byte("a,b\n1,2\n")); err != nil {
+		t.Fatalf("stage input: %v", err)
+	}
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{
+		Messages: userMessages("read the csv"),
+		Files:    []sandboxproto.StageFile{{ObjectKey: uploadKey, Path: "s.csv"}},
+	}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	evCh, err := events.Replay(ctx, js, send.RunID, 0)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var payload string
+	for e := range evCh {
+		if e.Type == events.RunFinished {
+			payload = string(e.Payload)
+		}
+	}
+	var final struct {
+		Unexported []string `json:"unexported"`
+	}
+	if err := json.Unmarshal([]byte(payload), &final); err != nil {
+		t.Fatalf("decode RUN_FINISHED %q: %v", payload, err)
+	}
+	if len(final.Unexported) != 0 {
+		t.Fatalf("unexported = %v, want none: the input was staged, not created by the agent", final.Unexported)
 	}
 }
 
