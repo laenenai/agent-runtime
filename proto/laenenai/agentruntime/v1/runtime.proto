@@ -1,0 +1,79 @@
+// The public Connect API of the runtime: one call to start a run and one
+// stream to watch it.
+//
+// The messages mirror internal/agent's SendInput/SendOutput and
+// internal/events' Event; the JSON field names there and the field numbers here
+// are separate contracts, so neither may follow a rename of the other.
+syntax = "proto3";
+
+package laenenai.agentruntime.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1";
+
+// SessionService is the client-facing entry point for a conversation.
+service SessionService {
+  // SendMessage stages any uploaded files and starts a run for one user turn.
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+}
+
+// RunService streams a run's events to a viewer.
+service RunService {
+  // WatchRun replays the run's events after after_seq, then follows them live
+  // and ends after the terminal event.
+  rpc WatchRun(WatchRunRequest) returns (stream RunEvent);
+}
+
+// SendMessageRequest is one user turn.
+message SendMessageRequest {
+  // SessionId names the conversation. The server validates it.
+  string session_id = 1;
+  // Message is the user's text.
+  string message = 2;
+  // DevFiles are staged into the sandbox workspace before the run starts.
+  // DEV ONLY: replaced by the app's signed presigned-URL manifest (spec §13a)
+  // in a later stage.
+  repeated DevFile dev_files = 3;
+}
+
+// DevFile is one file uploaded with a message. DEV ONLY.
+message DevFile {
+  // Name is the client's file name. The server keeps only its base name.
+  string name = 1;
+  // Content is the file body. The server caps the total per request.
+  bytes content = 2;
+}
+
+// SendMessageResponse names the run the message started.
+message SendMessageResponse {
+  // RunId is the started run's ID.
+  string run_id = 1;
+}
+
+// WatchRunRequest asks for one run's events.
+message WatchRunRequest {
+  // RunId names the run. The server validates it.
+  string run_id = 1;
+  // AfterSeq resumes after a stream sequence the client already has; zero
+  // replays from the start.
+  uint64 after_seq = 2;
+}
+
+// RunEvent is one AG-UI event of a run.
+message RunEvent {
+  // Seq is the stream sequence, monotonic within a run but not contiguous
+  // across runs.
+  uint64 seq = 1;
+  // Type is the AG-UI event type, e.g. "TEXT_MESSAGE_CONTENT".
+  string type = 2;
+  // StepId names the agent step that emitted the event.
+  string step_id = 3;
+  // Attempt identifies one execution of that step, so a viewer can discard
+  // partial output from an earlier attempt.
+  string attempt = 4;
+  // PayloadJson is the AG-UI payload, passed through unchanged.
+  string payload_json = 5;
+  // Ts is when the event was published.
+  google.protobuf.Timestamp ts = 6;
+}

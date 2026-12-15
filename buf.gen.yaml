@@ -1,0 +1,10 @@
+# Local plugins, not BSR remote ones: the generator versions are pinned in
+# mise.toml so `mise run generate` is reproducible offline.
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: gen/go
+    opt: paths=source_relative
+  - local: protoc-gen-connect-go
+    out: gen/go
+    opt: paths=source_relative

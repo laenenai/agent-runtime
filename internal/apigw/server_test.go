@@ -1,0 +1,353 @@
+package apigw_test
+
+import (
+	"context"
+	"errors"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/nats-io/nats.go/jetstream"
+
+	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+)
+
+// call records the last ingress call a fakeSender received.
+type call struct {
+	service, key, handler string
+	in                    agent.SendInput
+	err                   error
+}
+
+// fakeSender is a SessionSender that records its last call and answers with runID.
+// It is safe for concurrent use: the Connect server handles the request on its
+// own goroutine.
+type fakeSender struct {
+	mu    sync.Mutex
+	runID string
+	err   error
+	last  call
+}
+
+func (f *fakeSender) Call(_ context.Context, service, key, handler string, in, out any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.last = call{service: service, key: key, handler: handler}
+	if sendIn, ok := in.(*agent.SendInput); ok {
+		f.last.in = *sendIn
+	}
+	f.last.err = f.err
+	if f.err != nil {
+		return f.err
+	}
+	sendOut, ok := out.(*agent.SendOutput)
+	if !ok {
+		return errors.New("apigw_test: unexpected out type")
+	}
+	*sendOut = agent.SendOutput{RunID: f.runID}
+	return nil
+}
+
+func (f *fakeSender) snapshot() call {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.last
+}
+
+type clients struct {
+	sessions agentruntimev1connect.SessionServiceClient
+	runs     agentruntimev1connect.RunServiceClient
+}
+
+// newClients mounts apigw.New behind an httptest server and returns Connect
+// clients for both services.
+func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.SessionSender) clients {
+	t.Helper()
+	srv := httptest.NewServer(apigw.New(cfg, js, s))
+	t.Cleanup(srv.Close)
+	hc := srv.Client()
+	return clients{
+		sessions: agentruntimev1connect.NewSessionServiceClient(hc, srv.URL),
+		runs:     agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
+	}
+}
+
+// withDev attaches the development auth headers for tenant.
+func withDev[T any](req *connect.Request[T], tenant string) *connect.Request[T] {
+	req.Header().Set("X-Tenant", tenant)
+	req.Header().Set("X-User", "u1")
+	return req
+}
+
+func TestSendMessageStoresDevFiles(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := c.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+		SessionId: "s1",
+		Message:   "count rows",
+		DevFiles:  []*v1.DevFile{{Name: "../../etc/data.csv", Content: []byte("a\n1\n")}},
+	}), "t1"))
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if res.Msg.RunId != "r1" {
+		t.Errorf("run id = %q, want %q", res.Msg.RunId, "r1")
+	}
+
+	got := fs.snapshot()
+	if got.service != "Session" || got.key != "t1/s1" || got.handler != "Send" {
+		t.Errorf("call = %s/%s/%s, want Session/t1/s1/Send", got.service, got.key, got.handler)
+	}
+	if got.in.Message != "count rows" {
+		t.Errorf("message = %q, want %q", got.in.Message, "count rows")
+	}
+	if len(got.in.Files) != 1 {
+		t.Fatalf("files = %d, want 1", len(got.in.Files))
+	}
+	file := got.in.Files[0]
+	if file.Path != "data.csv" {
+		t.Errorf("file path = %q, want %q", file.Path, "data.csv")
+	}
+	if !strings.HasPrefix(file.ObjectKey, "uploads/s1/") || !strings.HasSuffix(file.ObjectKey, "/data.csv") {
+		t.Errorf("object key = %q, want uploads/s1/<random>/data.csv", file.ObjectKey)
+	}
+
+	store, err := js.ObjectStore(ctx, "ws-t1")
+	if err != nil {
+		t.Fatalf("object store ws-t1: %v", err)
+	}
+	content, err := store.GetBytes(ctx, file.ObjectKey)
+	if err != nil {
+		t.Fatalf("get %q: %v", file.ObjectKey, err)
+	}
+	if string(content) != "a\n1\n" {
+		t.Errorf("stored content = %q, want %q", content, "a\n1\n")
+	}
+}
+
+func TestAuthAndValidation(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{runID: "r1"}
+	dev := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	noAuth := newClients(t, apigw.Config{}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tests := []struct {
+		name string
+		run  func() error
+		want connect.Code
+	}{
+		{
+			name: "dev auth disabled",
+			run: func() error {
+				_, err := noAuth.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					SessionId: "s1", Message: "hi",
+				}), "t1"))
+				return err
+			},
+			want: connect.CodeUnauthenticated,
+		},
+		{
+			name: "no tenant header",
+			run: func() error {
+				_, err := dev.sessions.SendMessage(ctx, connect.NewRequest(&v1.SendMessageRequest{
+					SessionId: "s1", Message: "hi",
+				}))
+				return err
+			},
+			want: connect.CodeUnauthenticated,
+		},
+		{
+			name: "invalid session id",
+			run: func() error {
+				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					SessionId: "a.b", Message: "hi",
+				}), "t1"))
+				return err
+			},
+			want: connect.CodeInvalidArgument,
+		},
+		{
+			name: "invalid tenant",
+			run: func() error {
+				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					SessionId: "s1", Message: "hi",
+				}), "x*y"))
+				return err
+			},
+			want: connect.CodeInvalidArgument,
+		},
+		{
+			name: "dev file escapes the workspace",
+			run: func() error {
+				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					SessionId: "s1", Message: "hi",
+					DevFiles: []*v1.DevFile{{Name: "..", Content: []byte("x")}},
+				}), "t1"))
+				return err
+			},
+			want: connect.CodeInvalidArgument,
+		},
+		{
+			name: "dev files exceed the cap",
+			run: func() error {
+				_, err := dev.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+					SessionId: "s1", Message: "hi",
+					DevFiles: []*v1.DevFile{
+						{Name: "a.csv", Content: make([]byte, 6<<20)},
+						{Name: "b.csv", Content: make([]byte, 5<<20)},
+					},
+				}), "t1"))
+				return err
+			},
+			want: connect.CodeResourceExhausted,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.run()
+			if got := connect.CodeOf(err); got != tt.want {
+				t.Fatalf("code = %v, want %v (err: %v)", got, tt.want, err)
+			}
+		})
+	}
+}
+
+func TestRunInProgress(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{err: &restatex.HTTPError{Status: 409}}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := c.sessions.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+		SessionId: "s1", Message: "hi",
+	}), "t1"))
+	if got := connect.CodeOf(err); got != connect.CodeFailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", got, err)
+	}
+	if !strings.Contains(err.Error(), "run in progress") {
+		t.Fatalf("error %q does not name the run in progress", err)
+	}
+}
+
+func TestWatchRunReplayAndResume(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	publishAll(t, events.NewPublisher(js), "t1", "r1",
+		events.RunStarted, events.TextMessageContent, events.RunFinished)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := c.runs.WatchRun(ctx, withDev(connect.NewRequest(&v1.WatchRunRequest{
+		RunId: "r1",
+	}), "t1"))
+	got, err := drainStream(stream, err)
+	if err != nil {
+		t.Fatalf("WatchRun: %v", err)
+	}
+	var seqs []uint64
+	var types []string
+	for _, e := range got {
+		seqs = append(seqs, e.Seq)
+		types = append(types, e.Type)
+	}
+	if len(seqs) != 3 || seqs[0] != 1 || seqs[1] != 2 || seqs[2] != 3 {
+		t.Fatalf("seqs = %v, want [1 2 3]", seqs)
+	}
+	want := []string{"RUN_STARTED", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"}
+	for i := range want {
+		if types[i] != want[i] {
+			t.Fatalf("types = %v, want %v", types, want)
+		}
+	}
+
+	stream, err = c.runs.WatchRun(ctx, withDev(connect.NewRequest(&v1.WatchRunRequest{
+		RunId:    "r1",
+		AfterSeq: 2,
+	}), "t1"))
+	got, err = drainStream(stream, err)
+	if err != nil {
+		t.Fatalf("WatchRun after seq 2: %v", err)
+	}
+	if len(got) != 1 || got[0].Seq != 3 {
+		t.Fatalf("resumed seqs = %v, want [3]", seqsOf(got))
+	}
+}
+
+func TestWatchRunOtherTenant(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	publishAll(t, events.NewPublisher(js), "t1", "r1",
+		events.RunStarted, events.TextMessageContent, events.RunFinished)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := c.runs.WatchRun(ctx, withDev(connect.NewRequest(&v1.WatchRunRequest{
+		RunId: "r1",
+	}), "t2"))
+	got, err := drainStream(stream, err)
+	if len(got) != 0 {
+		t.Fatalf("received %d events for another tenant, want none", len(got))
+	}
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
+	}
+}
+
+// drainStream reads a stream to its end, returning the events and the stream's
+// error.
+func drainStream(stream *connect.ServerStreamForClient[v1.RunEvent], err error) ([]*v1.RunEvent, error) {
+	if err != nil {
+		return nil, err
+	}
+	var out []*v1.RunEvent
+	for stream.Receive() {
+		out = append(out, stream.Msg())
+	}
+	return out, stream.Err()
+}
+
+func publishAll(t *testing.T, pub events.Publisher, tenant, runID string, types ...events.Type) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, typ := range types {
+		e := events.Event{Tenant: tenant, RunID: runID, Type: typ, TS: time.Now().UTC()}
+		if err := pub.Publish(ctx, e); err != nil {
+			t.Fatalf("publish %s: %v", typ, err)
+		}
+	}
+}
+
+func seqsOf(events []*v1.RunEvent) []uint64 {
+	seqs := make([]uint64, 0, len(events))
+	for _, e := range events {
+		seqs = append(seqs, e.Seq)
+	}
+	return seqs
+}

@@ -1,0 +1,15 @@
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+  except:
+    # WatchRun streams the run's events directly, so its response type is
+    # RunEvent rather than a wrapper named WatchRunResponse. That is the
+    # contract the plan pins for the client, and a wrapper would only add a
+    # hop between the stream and the event it carries.
+    - RPC_RESPONSE_STANDARD_NAME
+breaking:
+  use:
+    - FILE

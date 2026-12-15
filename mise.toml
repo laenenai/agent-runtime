@@ -10,18 +10,40 @@
 go            = "1.27.5"
 golangci-lint = "2.15.0"
 gofumpt       = "0.12.0"
+# Pinned exactly: generated code is committed, so an unpinned generator turns
+# every developer's `mise run generate` into a diff.
+buf = "1.65.0"
+"go:google.golang.org/protobuf/cmd/protoc-gen-go"        = "1.36.11"
+"go:connectrpc.com/connect/cmd/protoc-gen-connect-go"    = "1.21.1"
 
 [env]
 CGO_ENABLED = "0"
 
+# gen/ is pruned: its contents are buf's output, and generate-check is what keeps
+# them honest. Reformatting a generated file here would make every `mise run
+# generate` a diff.
 [tasks.fmt]
-run = "gofumpt -l -w $(find . -path ./.claude -prune -o -name '*.go' -print)"
+run = "gofumpt -l -w $(find . -path ./.claude -prune -o -path ./gen -prune -o -name '*.go' -print)"
 
 [tasks.fmt-check]
-run = "test -z \"$(gofumpt -l $(find . -path ./.claude -prune -o -name '*.go' -print))\""
+run = "test -z \"$(gofumpt -l $(find . -path ./.claude -prune -o -path ./gen -prune -o -name '*.go' -print))\""
 
 [tasks.lint]
-run = "golangci-lint run"
+run = """
+golangci-lint run
+buf lint
+"""
+
+[tasks.generate]
+description = "Regenerate the Connect API from proto/ into gen/. Output is committed."
+run = "buf generate"
+
+[tasks.generate-check]
+description = "Fail when the committed generated code is stale."
+run = """
+buf generate
+git diff --exit-code gen/
+"""
 
 [tasks.test]
 description = "Inner loop: no containers. Tests needing Docker, KVM or root skip at run time, never behind a build tag."
@@ -44,7 +66,7 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
 
 [tasks.check]
 description = "The merge gate."
-depends = ["fmt-check", "lint", "build", "test-all", "vuln"]
+depends = ["fmt-check", "lint", "build", "test-all", "generate-check", "vuln"]
 
 [tasks.dev-up]
 description = "Start Restate and NATS for manual runs (tests do not need this)."
