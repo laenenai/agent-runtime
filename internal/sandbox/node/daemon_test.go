@@ -28,9 +28,15 @@ func TestLocalManager(t *testing.T) {
 }
 
 func TestCreateAssignsAndStagesFiles(t *testing.T) {
-	nc, js := testenv.NATS(t)
+	// This is the restricted-identity path: the daemon connects as node-a and
+	// must be able to claim a session, stage its input and publish a result
+	// using only that user's NATS permissions. The core connection performs
+	// the runtime's setup and publishes the session.
+	dev := testenv.NATSDevConfig(t)
+	coreNC, js := dev.Core(t)
+	nc := dev.Connect(t, "node-a")
 	putObject(t, js, "t1", "uploads/s1/a.csv", "x,y\n1,2\n")
-	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
+	startDaemon(t, nc, js, node.Config{NodeID: "a", Capacity: 2})
 
 	res := createSession(t, js, proto.CreateMsg{
 		SessionID:   "s1",
@@ -42,14 +48,14 @@ func TestCreateAssignsAndStagesFiles(t *testing.T) {
 	if res.Kind != proto.ResultAssigned {
 		t.Errorf("kind = %q, want %q", res.Kind, proto.ResultAssigned)
 	}
-	if res.NodeID != "n1" {
-		t.Errorf("node id = %q, want %q", res.NodeID, "n1")
+	if res.NodeID != "a" {
+		t.Errorf("node id = %q, want %q", res.NodeID, "a")
 	}
 	if res.AwakeableID != "aw1" {
 		t.Errorf("awakeable id = %q, want %q", res.AwakeableID, "aw1")
 	}
 
-	r := command(t, nc, "n1", "s1", proto.Command{JobID: "j1", Op: proto.OpReadFile, Path: "a.csv"})
+	r := command(t, coreNC, "a", "s1", proto.Command{JobID: "j1", Op: proto.OpReadFile, Path: "a.csv"})
 	if string(r.Data) != "x,y\n1,2\n" {
 		t.Errorf("staged file = %q, want %q", r.Data, "x,y\n1,2\n")
 	}

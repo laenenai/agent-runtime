@@ -11,6 +11,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -53,6 +54,13 @@ func TestClaimSurvivesSlowStart(t *testing.T) {
 	t.Cleanup(func() { ackWait = oldWait })
 
 	nc, js := testenv.NATS(t)
+	// The core owns the durable consumer now; this test shortens its ack
+	// window to observe a redelivery.
+	ctxSetup, cancelSetup := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelSetup()
+	if err := natsx.EnsureSandboxConsumer(ctxSetup, js, ackWait); err != nil {
+		t.Fatalf("ensure sandbox consumer: %v", err)
+	}
 	slow := &countingManager{inner: NewLocalManager(t.TempDir()), delay: 3 * time.Second}
 	idle := &countingManager{inner: NewLocalManager(t.TempDir())}
 

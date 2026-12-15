@@ -71,6 +71,10 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 			t.Errorf("kv %s: %v", bucket, err)
 		}
 	}
+	// The core owns the durable sandbox consumer; nodes only look it up.
+	if _, err := js.Consumer(context.Background(), natsx.StreamSandboxSessions, natsx.SandboxConsumer); err != nil {
+		t.Errorf("consumer %s: %v", natsx.SandboxConsumer, err)
+	}
 }
 
 // TestAuditEventsStream pins the retention stream's contract: it carries every

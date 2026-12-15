@@ -4,6 +4,19 @@ package testenv
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +32,7 @@ import (
 // -short.
 func NATS(t *testing.T) (*nats.Conn, jetstream.JetStream) {
 	t.Helper()
-	srv, err := server.NewServer(&server.Options{
+	srv := startServer(t, &server.Options{
 		Host:      "127.0.0.1",
 		Port:      -1,
 		JetStream: true,
@@ -27,14 +40,6 @@ func NATS(t *testing.T) (*nats.Conn, jetstream.JetStream) {
 		NoLog:     true,
 		NoSigs:    true,
 	})
-	if err != nil {
-		t.Fatalf("testenv: nats server: %v", err)
-	}
-	go srv.Start()
-	if !srv.ReadyForConnections(10 * time.Second) {
-		t.Fatal("testenv: nats server not ready")
-	}
-	t.Cleanup(srv.Shutdown)
 
 	nc, err := nats.Connect(srv.ClientURL())
 	if err != nil {
@@ -51,4 +56,215 @@ func NATS(t *testing.T) (*nats.Conn, jetstream.JetStream) {
 		t.Fatalf("testenv: ensure streams: %v", err)
 	}
 	return nc, js
+}
+
+// NATSTLS starts an in-process TLS JetStream server and returns its URL and
+// the path to the CA certificate that trusts it.
+func NATSTLS(t *testing.T) (url, caFile string) {
+	t.Helper()
+	pki := writeTestPKI(t)
+	srv := startServer(t, &server.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+		NoLog:     true,
+		NoSigs:    true,
+		TLSConfig: pki.tlsConfig,
+	})
+	return srv.ClientURL(), pki.caPath
+}
+
+// DevConfig is an in-process server started from the real dev nats.conf.
+// Listen address, store directory and logging are the only settings changed;
+// users, passwords, TLS and subject permissions come from the committed file.
+type DevConfig struct {
+	Server  *server.Server
+	Options *server.Options
+	CAFile  string
+}
+
+// NATSDevConfig starts an in-process server from deploy/dev/nats/nats.conf.
+// It is not safe with t.Parallel: it sets the certificate and JS_KEY
+// environment variables the config file reads.
+func NATSDevConfig(t *testing.T) *DevConfig {
+	t.Helper()
+	pki := writeTestPKI(t)
+	t.Setenv("NATS_TLS_CERT", pki.certPath)
+	t.Setenv("NATS_TLS_KEY", pki.keyPath)
+	t.Setenv("JS_KEY", strings.Repeat("ab", 32))
+
+	// A test's working directory is its own package, not this one, so locate
+	// the repository from this source file.
+	_, source, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("testenv: cannot locate the source tree")
+	}
+	confPath := filepath.Join(filepath.Dir(source), "..", "..", "deploy", "dev", "nats", "nats.conf")
+	opts, err := server.ProcessConfigFile(confPath)
+	if err != nil {
+		t.Fatalf("testenv: parse dev nats.conf: %v", err)
+	}
+	opts.Host = "127.0.0.1"
+	opts.Port = -1
+	opts.NoLog = true
+	opts.NoSigs = true
+	opts.StoreDir = t.TempDir()
+	srv := startServer(t, opts)
+	return &DevConfig{Server: srv, Options: opts, CAFile: pki.caPath}
+}
+
+// Connect connects as one of the dev nats.conf users. The connection uses the
+// same natsx.Connect path as every production process, including its
+// per-identity inbox prefix.
+func (d *DevConfig) Connect(t *testing.T, username string) *nats.Conn {
+	t.Helper()
+	password, ok := d.password(username)
+	if !ok {
+		t.Fatalf("testenv: user %q not present in dev nats.conf", username)
+	}
+	nc, err := natsx.Connect(natsx.Options{
+		URL:      d.Server.ClientURL(),
+		Name:     "test-" + username,
+		CAFile:   d.CAFile,
+		User:     username,
+		Password: password,
+	})
+	if err != nil {
+		t.Fatalf("testenv: connect as %s: %v", username, err)
+	}
+	t.Cleanup(nc.Close)
+	return nc
+}
+
+// Core connects as the runtime identity and ensures the streams and durable
+// sandbox consumer the node expects the core to create.
+func (d *DevConfig) Core(t *testing.T) (*nats.Conn, jetstream.JetStream) {
+	t.Helper()
+	nc := d.Connect(t, "runtime")
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatalf("testenv: jetstream: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatalf("testenv: ensure streams: %v", err)
+	}
+	return nc, js
+}
+
+func (d *DevConfig) password(username string) (string, bool) {
+	for _, u := range d.Options.Users {
+		if u.Username == username {
+			return u.Password, true
+		}
+	}
+	return "", false
+}
+
+func startServer(t *testing.T, opts *server.Options) *server.Server {
+	t.Helper()
+	srv, err := server.NewServer(opts)
+	if err != nil {
+		t.Fatalf("testenv: nats server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("testenv: nats server not ready")
+	}
+	t.Cleanup(srv.Shutdown)
+	return srv
+}
+
+type testPKI struct {
+	caPath    string
+	certPath  string
+	keyPath   string
+	tlsConfig *tls.Config
+}
+
+// writeTestPKI writes a CA and a server certificate for 127.0.0.1 into a
+// temporary directory and returns the CA path plus a server TLS config.
+func writeTestPKI(t *testing.T) testPKI {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("testenv: generate CA key: %v", err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "agent-runtime-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("testenv: create CA certificate: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("testenv: parse CA certificate: %v", err)
+	}
+
+	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("testenv: generate server key: %v", err)
+	}
+	serverTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "nats"},
+		DNSNames:     []string{"nats", "localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caCert, &serverKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("testenv: create server certificate: %v", err)
+	}
+
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	writePEM(t, caPath, "CERTIFICATE", caDER, 0o644)
+	keyPath := filepath.Join(dir, "server-key.pem")
+	keyDER, err := x509.MarshalPKCS8PrivateKey(serverKey)
+	if err != nil {
+		t.Fatalf("testenv: marshal server key: %v", err)
+	}
+	writePEM(t, keyPath, "PRIVATE KEY", keyDER, 0o600)
+	certPath := filepath.Join(dir, "server.pem")
+	writePEM(t, certPath, "CERTIFICATE", serverDER, 0o644)
+
+	return testPKI{
+		caPath:   caPath,
+		certPath: certPath,
+		keyPath:  keyPath,
+		tlsConfig: &tls.Config{
+			Certificates: []tls.Certificate{{Certificate: [][]byte{serverDER}, PrivateKey: serverKey}},
+			MinVersion:   tls.VersionTLS12,
+		},
+	}
+}
+
+func writePEM(t *testing.T, path, blockType string, der []byte, mode os.FileMode) {
+	t.Helper()
+	//nolint:gosec // path is built from t.TempDir, not outside input
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		t.Fatalf("testenv: create %s: %v", path, err)
+	}
+	if err := pem.Encode(f, &pem.Block{Type: blockType, Bytes: der}); err != nil {
+		_ = f.Close()
+		t.Fatalf("testenv: write %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("testenv: close %s: %v", path, err)
+	}
 }

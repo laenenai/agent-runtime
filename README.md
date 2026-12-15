@@ -139,7 +139,14 @@ Every NATS client goes through `natsx.Connect`. It takes `--nats-ca`,
 (the service-style binaries read `NATS_CA`, `NATS_USER`, `NATS_PASSWORD` and
 `NATS_CREDS` from the environment instead of flags, so credentials never appear
 in a process listing). `NATS_CA` turns on TLS and verifies the server against
-that CA.
+that CA. Each client also gets a per-identity inbox prefix
+`_INBOX.<identity>.`; the server permissions let it subscribe only to its own
+inbox tree, never the shared `_INBOX.>`.
+
+The runtime creates the durable `sandboxd` consumer on `SANDBOX_SESSIONS` at
+startup. A sandbox node looks it up rather than creating it, and cannot create,
+update, delete or purge streams, delete consumers, read run events or audit,
+touch controls, or use another client's inbox.
 
 Production uses no passwords and no shared `nats.conf`: issue one NATS JWT
 credentials file per identity (`nsc generate creds`, or the equivalent in your

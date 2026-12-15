@@ -24,11 +24,6 @@ import (
 )
 
 const (
-	// consumerName is the durable pull consumer on SANDBOX_SESSIONS. Every
-	// node shares it, so the work queue hands each pending session to exactly
-	// one node, and a node only fetches when it has free capacity.
-	consumerName = "sandboxd"
-
 	heartbeatInterval = 10 * time.Second
 
 	// commandTimeout bounds one command end to end, including an exec that
@@ -139,17 +134,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	defer d.shutdown(ctx)
 
-	cons, err := d.js.CreateOrUpdateConsumer(ctx, natsx.StreamSandboxSessions, jetstream.ConsumerConfig{
-		Durable:       consumerName,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		DeliverPolicy: jetstream.DeliverAllPolicy,
-		// A session is acked only after its VM booted and its files were
-		// staged. That can outlast the default 30s ack window on a slow node,
-		// and a redelivery would start a second VM for the same session.
-		AckWait: ackWait,
-	})
+	// The core creates the durable consumer at startup. A node only looks it
+	// up: a compromised node must not be able to create, redefine or delete
+	// the work queue's consumer.
+	cons, err := d.js.Consumer(ctx, natsx.StreamSandboxSessions, natsx.SandboxConsumer)
 	if err != nil {
-		return fmt.Errorf("sandboxd: consumer %s: %w", consumerName, err)
+		return fmt.Errorf("sandboxd: consumer %s: %w", natsx.SandboxConsumer, err)
 	}
 
 	go d.heartbeat(ctx)

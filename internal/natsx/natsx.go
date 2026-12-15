@@ -10,6 +10,8 @@ package natsx
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +32,11 @@ const (
 	KVSandboxNodes        = "sandbox_nodes"
 	KVControls            = "controls"
 
+	// SandboxConsumer is the single durable pull consumer over
+	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
+	// at startup so a node never needs to create or update a consumer.
+	SandboxConsumer = "sandboxd"
+
 	subjectRunEvents      = "run.*.events"
 	subjectSandboxCreate  = "sandbox.sessions.create"
 	subjectSandboxResults = "sandbox.results.>"
@@ -42,6 +49,7 @@ const (
 	workspaceTTL          = 24 * time.Hour
 	defaultAuditRetention = 720 * time.Hour
 	auditDuplicates       = 24 * time.Hour
+	defaultSandboxAckWait = 2 * time.Minute
 )
 
 // Options describes one process's NATS connection. The URL is required; CA,
@@ -66,10 +74,29 @@ func Connect(opts Options) (*nats.Conn, error) {
 	if opts.URL == "" {
 		return nil, errors.New("natsx: NATS URL is required")
 	}
+	// Inbox isolation is part of the identity boundary: a client may subscribe
+	// only to its own _INBOX.<identity>.> tree, never the shared _INBOX.>.
+	// The NATS user is the identity when there is one; a creds-file client
+	// uses its configured process name.
+	identity := opts.User
+	if identity == "" {
+		identity = opts.Name
+	}
+	if identity == "" {
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, fmt.Errorf("natsx: inbox identity: %w", err)
+		}
+		identity = "client-" + hex.EncodeToString(random[:])
+	}
+	if !ValidID(identity) {
+		return nil, fmt.Errorf("natsx: inbox identity %q: %w", identity, ErrInvalidID)
+	}
 	nopts := []nats.Option{
 		nats.Name(opts.Name),
 		nats.Timeout(10 * time.Second),
 		nats.MaxReconnects(-1),
+		nats.CustomInboxPrefix("_INBOX." + identity),
 		// Make a denied subscription visible on NextMsg rather than only in
 		// the connection's LastError. A subject boundary that fails open is a
 		// security bug, and the permission tests assert this explicitly.
@@ -168,6 +195,30 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVControls, err)
+	}
+	// The node identities may only fetch from this consumer, not create it.
+	// The runtime owns its lifecycle so a compromised node cannot redefine the
+	// work queue or its acknowledgement window.
+	if err := EnsureSandboxConsumer(ctx, js, defaultSandboxAckWait); err != nil {
+		return err
+	}
+	return nil
+}
+
+// EnsureSandboxConsumer creates or updates the durable SANDBOX_SESSIONS
+// consumer every node shares. Only the core identity calls it; nodes look the
+// consumer up by name.
+func EnsureSandboxConsumer(ctx context.Context, js jetstream.JetStream, ackWait time.Duration) error {
+	if ackWait <= 0 {
+		return errors.New("natsx: sandbox consumer ack wait must be positive")
+	}
+	if _, err := js.CreateOrUpdateConsumer(ctx, StreamSandboxSessions, jetstream.ConsumerConfig{
+		Durable:       SandboxConsumer,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+		AckWait:       ackWait,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure consumer %s: %w", SandboxConsumer, err)
 	}
 	return nil
 }
