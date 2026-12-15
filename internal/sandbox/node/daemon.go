@@ -1,0 +1,795 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
+	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+)
+
+const (
+	// consumerName is the durable pull consumer on SANDBOX_SESSIONS. Every
+	// node shares it, so the work queue hands each pending session to exactly
+	// one node, and a node only fetches when it has free capacity.
+	consumerName = "sandboxd"
+
+	heartbeatInterval = 10 * time.Second
+
+	// commandTimeout bounds one command end to end, including an exec that
+	// envd itself times out. It is the outer deadline, not the exec timeout.
+	commandTimeout = proto.MaxExecTimeout + 30*time.Second
+
+	// startTimeout bounds booting a VM and staging its input files, so a
+	// backend that hangs cannot stall the claim loop forever.
+	startTimeout = 5 * time.Minute
+
+	// maxReadFileBytes caps what OpReadFile returns inline. The result is
+	// published as one NATS message, whose default maximum payload is 1 MiB,
+	// and JSON base64 expands bytes by a third. Larger files go through
+	// OpExport.
+	maxReadFileBytes = 256 << 10
+
+	// fullOutputObject and exportObject are the key prefixes sandboxd writes
+	// to in the tenant's workspace bucket.
+	fullOutputObject = "outputs/"
+	exportObject     = "artifacts/"
+)
+
+// errInvalidPath reports a workspace path that could climb out of the
+// workspace or name an object-store key with "." or ".." segments.
+var errInvalidPath = errors.New("sandboxd: invalid workspace path")
+
+// Config identifies one node and how much work it will take.
+type Config struct {
+	// NodeID is the NATS identity of this node; it is part of every subject
+	// the node publishes or subscribes to.
+	NodeID string
+	// Capacity is the maximum number of concurrent sandbox sessions.
+	Capacity int
+}
+
+// Daemon claims sessions from NATS, runs their VMs and serves their commands.
+type Daemon struct {
+	cfg Config
+	nc  *nats.Conn
+	js  jetstream.JetStream
+	vms VMManager
+	log *slog.Logger
+
+	mu       sync.Mutex
+	sessions map[string]*session
+	jobs     sync.WaitGroup
+
+	// free is signalled when a session ends, so a Run loop waiting for
+	// capacity wakes up instead of polling.
+	free chan struct{}
+}
+
+// New returns a daemon. Its Run claims sessions until ctx ends.
+func New(cfg Config, nc *nats.Conn, js jetstream.JetStream, vms VMManager) *Daemon {
+	return &Daemon{
+		cfg:      cfg,
+		nc:       nc,
+		js:       js,
+		vms:      vms,
+		log:      slog.Default(),
+		sessions: make(map[string]*session),
+		free:     make(chan struct{}, 1),
+	}
+}
+
+// Run claims and serves sessions until ctx is cancelled. On the way out it
+// destroys every VM this node still holds: a sandbox must not outlive the
+// daemon that owns it.
+func (d *Daemon) Run(ctx context.Context) error {
+	if !natsx.ValidID(d.cfg.NodeID) {
+		return fmt.Errorf("sandboxd: node id: %w", natsx.ErrInvalidID)
+	}
+	if d.cfg.Capacity <= 0 {
+		return errors.New("sandboxd: capacity must be positive")
+	}
+	if d.nc == nil || d.js == nil || d.vms == nil {
+		return errors.New("sandboxd: missing NATS connection, JetStream or VM manager")
+	}
+	defer d.shutdown(ctx)
+
+	cons, err := d.js.CreateOrUpdateConsumer(ctx, natsx.StreamSandboxSessions, jetstream.ConsumerConfig{
+		Durable:       consumerName,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+		// A session is acked only after its VM booted and its files were
+		// staged. That can outlast the default 30s ack window on a slow node,
+		// and a redelivery would start a second VM for the same session.
+		AckWait: 2 * time.Minute,
+	})
+	if err != nil {
+		return fmt.Errorf("sandboxd: consumer %s: %w", consumerName, err)
+	}
+
+	go d.heartbeat(ctx)
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if d.active() >= d.cfg.Capacity {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-d.free:
+			}
+			continue
+		}
+
+		batch, err := cons.Fetch(1, jetstream.FetchMaxWait(time.Second))
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			d.log.Warn("sandboxd: fetch", "error", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(250 * time.Millisecond):
+			}
+			continue
+		}
+		for msg := range batch.Messages() {
+			d.createSession(ctx, msg)
+		}
+		if err := batch.Error(); err != nil && !errors.Is(err, nats.ErrTimeout) && ctx.Err() == nil {
+			d.log.Warn("sandboxd: fetch", "error", err)
+		}
+	}
+}
+
+// createSession handles one message from the work queue. The message is acked
+// only once the VM is running, the files are staged and the assignment is
+// published; a transient failure is redelivered instead of losing the session.
+func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
+	var cm proto.CreateMsg
+	if err := json.Unmarshal(msg.Data(), &cm); err != nil {
+		d.log.Warn("sandboxd: rejecting create message", "error", err)
+		_ = msg.Term()
+		return
+	}
+	if err := validateCreate(cm); err != nil {
+		d.log.Warn("sandboxd: rejecting create message", "error", err)
+		_ = msg.Term()
+		return
+	}
+
+	// A redelivery for a session this node already holds is still an
+	// assignment request: answer it with the new awakeable and keep the VM.
+	if s := d.session(cm.SessionID); s != nil {
+		if err := d.publishAssigned(ctx, cm); err != nil {
+			d.log.Warn("sandboxd: publish assignment", "error", err)
+			_ = msg.NakWithDelay(2 * time.Second)
+			return
+		}
+		_ = msg.Ack()
+		return
+	}
+
+	startCtx, cancelStart := context.WithTimeout(ctx, startTimeout)
+	vm, err := d.vms.Start(startCtx, VMSpec{
+		SessionID: cm.SessionID,
+		Tenant:    cm.Tenant,
+		Image:     cm.Image,
+	})
+	if err != nil {
+		cancelStart()
+		d.log.Warn("sandboxd: start vm", "session", cm.SessionID, "error", err)
+		_ = msg.NakWithDelay(2 * time.Second)
+		return
+	}
+
+	s := &session{
+		id:      cm.SessionID,
+		tenant:  cm.Tenant,
+		vm:      vm,
+		ctx:     ctx,
+		results: make(map[string]proto.Result),
+		running: make(map[string]bool),
+	}
+	err = d.stage(startCtx, vm, cm)
+	cancelStart()
+	if err != nil {
+		d.log.Warn("sandboxd: stage files", "session", cm.SessionID, "error", err)
+		d.destroyVM(ctx, vm)
+		_ = msg.NakWithDelay(2 * time.Second)
+		return
+	}
+
+	// Subscribe before publishing the assignment: a command that arrives the
+	// moment the session becomes active must never find no responders.
+	sub, err := d.nc.Subscribe(proto.SubjCmd(d.cfg.NodeID, cm.SessionID), func(m *nats.Msg) {
+		d.handleCommand(ctx, m, s)
+	})
+	if err != nil {
+		d.log.Warn("sandboxd: subscribe commands", "session", cm.SessionID, "error", err)
+		d.destroyVM(ctx, vm)
+		_ = msg.NakWithDelay(2 * time.Second)
+		return
+	}
+	s.sub = sub
+	d.addSession(s)
+
+	if err := d.publishAssigned(ctx, cm); err != nil {
+		d.log.Warn("sandboxd: publish assignment", "session", cm.SessionID, "error", err)
+		d.forgetSession(s)
+		d.destroyVM(ctx, vm)
+		_ = msg.NakWithDelay(2 * time.Second)
+		return
+	}
+	_ = msg.Ack()
+}
+
+// stage copies each input from the tenant's workspace bucket into the VM's
+// workspace. The object store is the only place a node reads inputs from: the
+// sandbox itself has no network.
+func (d *Daemon) stage(ctx context.Context, vm VM, cm proto.CreateMsg) error {
+	if len(cm.Files) == 0 {
+		return nil
+	}
+	store, err := natsx.WorkspaceBucket(ctx, d.js, cm.Tenant)
+	if err != nil {
+		return err
+	}
+	for _, f := range cm.Files {
+		obj, err := store.Get(ctx, f.ObjectKey)
+		if err != nil {
+			return fmt.Errorf("get object: %w", err)
+		}
+		err = vm.Envd().WriteFile(ctx, f.Path, obj)
+		_ = obj.Close()
+		if err != nil {
+			return fmt.Errorf("stage file: %w", err)
+		}
+	}
+	return nil
+}
+
+// handleCommand answers a command and starts it. The reply is sent before any
+// work begins, so a caller that was accepted knows not to retry.
+func (d *Daemon) handleCommand(ctx context.Context, m *nats.Msg, s *session) {
+	var cmd proto.Command
+	if err := json.Unmarshal(m.Data, &cmd); err != nil {
+		d.reply(m, proto.Ack{Error: "invalid command"})
+		return
+	}
+	if err := validateCommand(cmd, s.id); err != nil {
+		d.reply(m, proto.Ack{Error: "invalid command"})
+		return
+	}
+
+	s.mu.Lock()
+	cached, done := s.results[cmd.JobID]
+	switch {
+	case done:
+		s.mu.Unlock()
+		d.reply(m, proto.Ack{Accepted: true})
+		d.republish(ctx, s, cached)
+		return
+	case s.running[cmd.JobID]:
+		// The first delivery is still executing. The repeat is acknowledged
+		// and dropped; its result is published once by the first delivery.
+		s.mu.Unlock()
+		d.reply(m, proto.Ack{Accepted: true})
+		return
+	default:
+		s.running[cmd.JobID] = true
+	}
+	s.mu.Unlock()
+
+	d.reply(m, proto.Ack{Accepted: true})
+	d.jobs.Add(1)
+	go d.runCommand(ctx, s, cmd)
+}
+
+// runCommand executes one command and publishes its result. A JobID runs at
+// most once per session; repeats are served from the result cache.
+func (d *Daemon) runCommand(ctx context.Context, s *session, cmd proto.Command) {
+	defer d.jobs.Done()
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+
+	res := proto.Result{
+		Kind:        proto.ResultCommand,
+		NodeID:      d.cfg.NodeID,
+		JobID:       cmd.JobID,
+		SessionID:   s.id,
+		AwakeableID: cmd.AwakeableID,
+	}
+	switch cmd.Op {
+	case proto.OpExec:
+		d.runExec(ctx, s, cmd, &res)
+	case proto.OpWriteFile:
+		if err := s.vm.Envd().WriteFile(ctx, cmd.Path, bytes.NewReader(cmd.Data)); err != nil {
+			res.Error = operationError("write file", err)
+			d.log.Warn("sandboxd: write file", "error", err)
+		}
+	case proto.OpReadFile:
+		d.readFile(ctx, s, cmd.Path, &res)
+	case proto.OpList:
+		files, err := s.vm.Envd().List(ctx, cmd.Path)
+		if err != nil {
+			res.Error = operationError("list", err)
+			d.log.Warn("sandboxd: list", "error", err)
+		} else {
+			res.Files = files
+		}
+	case proto.OpExport:
+		d.exportFile(ctx, s, cmd.Path, &res)
+	case proto.OpDestroy:
+		if err := s.vm.Destroy(ctx); err != nil {
+			res.Error = "sandboxd: destroy failed"
+			d.log.Warn("sandboxd: destroy session", "session", s.id, "error", err)
+		}
+		d.forgetSession(s)
+	}
+
+	s.mu.Lock()
+	s.results[cmd.JobID] = res
+	delete(s.running, cmd.JobID)
+	s.mu.Unlock()
+	d.republish(ctx, s, res)
+}
+
+// runExec streams one exec call, publishing each frame as it arrives and
+// capping what the result carries. The full output goes to the object store
+// when it is too long for the result.
+func (d *Daemon) runExec(ctx context.Context, s *session, cmd proto.Command, res *proto.Result) {
+	// The whole stream is buffered on disk so a truncated result can still
+	// point at the complete output. Holding it in memory would let megabytes
+	// of model-generated output grow with the daemon's heap.
+	full, err := os.CreateTemp("", "sandboxd-output-*.log")
+	if err != nil {
+		res.Error = "sandboxd: cannot buffer output"
+		d.log.Warn("sandboxd: buffer output", "error", err)
+		return
+	}
+	defer func() {
+		_ = full.Close()
+		_ = os.Remove(full.Name())
+	}()
+
+	var out, errs streamCap
+	exit, err := s.vm.Envd().Exec(ctx, *cmd.Exec, func(f proto.OutputFrame) {
+		if f.Data != "" {
+			_, _ = full.WriteString(f.Data)
+			switch f.Stream {
+			case "stdout":
+				out.add(f.Data)
+			case "stderr":
+				errs.add(f.Data)
+			}
+		}
+		d.publishFrame(s.id, cmd.JobID, f)
+	})
+	if err != nil {
+		res.Error = "sandboxd: exec failed"
+		d.log.Warn("sandboxd: exec", "error", err)
+		return
+	}
+
+	res.Exit = &exit
+	res.Stdout = string(out.buf)
+	res.Stderr = string(errs.buf)
+	res.Truncated = out.truncated() || errs.truncated()
+	if !res.Truncated {
+		return
+	}
+
+	key := fullOutputObject + s.id + "/" + cmd.JobID + ".log"
+	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant)
+	if err != nil {
+		res.Error = "sandboxd: store full output failed"
+		d.log.Warn("sandboxd: store full output", "error", err)
+		return
+	}
+	if _, err := full.Seek(0, io.SeekStart); err != nil {
+		res.Error = "sandboxd: store full output failed"
+		d.log.Warn("sandboxd: rewind output", "error", err)
+		return
+	}
+	if _, err := store.Put(ctx, jetstream.ObjectMeta{Name: key}, full); err != nil {
+		res.Error = "sandboxd: store full output failed"
+		d.log.Warn("sandboxd: store full output", "error", err)
+		return
+	}
+	res.FullOutputKey = key
+}
+
+func (d *Daemon) readFile(ctx context.Context, s *session, p string, res *proto.Result) {
+	rc, err := s.vm.Envd().ReadFile(ctx, p)
+	if err != nil {
+		res.Error = operationError("read file", err)
+		d.log.Warn("sandboxd: read file", "error", err)
+		return
+	}
+	defer func() { _ = rc.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(rc, maxReadFileBytes+1))
+	if err != nil {
+		res.Error = "sandboxd: read file failed"
+		d.log.Warn("sandboxd: read file", "error", err)
+		return
+	}
+	if len(data) > maxReadFileBytes {
+		res.Error = "sandboxd: file too large to return; export it instead"
+		return
+	}
+	res.Data = data
+}
+
+// exportFile copies one workspace file into the tenant's workspace bucket
+// under artifacts/<sid>/<path>, streaming it rather than buffering it.
+func (d *Daemon) exportFile(ctx context.Context, s *session, p string, res *proto.Result) {
+	name, err := cleanWorkspacePath(p)
+	if err != nil || name == "" {
+		res.Error = "sandboxd: path not allowed"
+		return
+	}
+	rc, err := s.vm.Envd().ReadFile(ctx, name)
+	if err != nil {
+		res.Error = operationError("export", err)
+		d.log.Warn("sandboxd: export", "error", err)
+		return
+	}
+	defer func() { _ = rc.Close() }()
+
+	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant)
+	if err != nil {
+		res.Error = "sandboxd: export failed"
+		d.log.Warn("sandboxd: export", "error", err)
+		return
+	}
+	key := exportObject + s.id + "/" + name
+	if _, err := store.Put(ctx, jetstream.ObjectMeta{Name: key}, rc); err != nil {
+		res.Error = "sandboxd: export failed"
+		d.log.Warn("sandboxd: export", "error", err)
+		return
+	}
+	res.ExportKey = key
+}
+
+// publishFrame sends one output frame to the session's ephemeral output
+// subject, tagged with the job it belongs to.
+func (d *Daemon) publishFrame(sid, jobID string, f proto.OutputFrame) {
+	wire := struct {
+		JobID string `json:"job_id"`
+		proto.OutputFrame
+	}{JobID: jobID, OutputFrame: f}
+
+	b, err := json.Marshal(wire)
+	if err != nil {
+		return
+	}
+	_ = d.nc.Publish(proto.SubjOut(d.cfg.NodeID, sid), b)
+}
+
+// publishAssigned tells the waiting SandboxSession which node claimed it.
+func (d *Daemon) publishAssigned(ctx context.Context, cm proto.CreateMsg) error {
+	return d.publishResult(ctx, cm.SessionID, proto.Result{
+		Kind:        proto.ResultAssigned,
+		NodeID:      d.cfg.NodeID,
+		SessionID:   cm.SessionID,
+		AwakeableID: cm.AwakeableID,
+	})
+}
+
+// publishResult publishes a result to the session's result subject. A fresh
+// command result carries "<session>-<job>" as the JetStream message ID, so a
+// node that publishes it twice stores it once; the session is part of the ID
+// because JobIDs are only unique within a session's command sequence. An
+// assignment and the re-publication of a cached result carry no message ID:
+// each is a distinct answer that must reach its own waiter.
+func (d *Daemon) publishResult(ctx context.Context, sid string, res proto.Result) error {
+	subj := proto.SubjResult(d.cfg.NodeID, sid)
+	if subj == "" {
+		return fmt.Errorf("sandboxd: result subject: %w", natsx.ErrInvalidID)
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Errorf("sandboxd: encode result: %w", err)
+	}
+	var opts []jetstream.PublishOpt
+	if res.Kind == proto.ResultCommand && res.JobID != "" {
+		opts = append(opts, jetstream.WithMsgID(res.SessionID+"-"+res.JobID))
+	}
+	if _, err := d.js.Publish(ctx, subj, b, opts...); err != nil {
+		return fmt.Errorf("sandboxd: publish result: %w", err)
+	}
+	return nil
+}
+
+// republish publishes a finished result to whoever asked for it, using a
+// context that survives a cancelled command: the caller still wants its answer.
+func (d *Daemon) republish(ctx context.Context, s *session, res proto.Result) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := d.publishResult(pctx, s.id, res); err != nil {
+		d.log.Warn("sandboxd: publish result", "error", err)
+	}
+}
+
+func (d *Daemon) reply(m *nats.Msg, ack proto.Ack) {
+	b, err := json.Marshal(ack)
+	if err != nil {
+		return
+	}
+	_ = m.Respond(b)
+}
+
+// heartbeat publishes this node's capacity and load to the sandbox_nodes KV
+// bucket and repeats every 10 seconds. The entry expires with the bucket's
+// TTL, so a dead node disappears on its own.
+func (d *Daemon) heartbeat(ctx context.Context) {
+	kv, err := d.js.KeyValue(ctx, natsx.KVSandboxNodes)
+	if err != nil {
+		d.log.Warn("sandboxd: heartbeat disabled", "error", err)
+		return
+	}
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+	for {
+		d.putHeartbeat(ctx, kv)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (d *Daemon) putHeartbeat(ctx context.Context, kv jetstream.KeyValue) {
+	b, err := json.Marshal(struct {
+		Node     string `json:"node"`
+		Capacity int    `json:"capacity"`
+		Active   int    `json:"active"`
+	}{Node: d.cfg.NodeID, Capacity: d.cfg.Capacity, Active: d.active()})
+	if err != nil {
+		return
+	}
+	if _, err := kv.Put(ctx, d.cfg.NodeID, b); err != nil && ctx.Err() == nil {
+		d.log.Warn("sandboxd: heartbeat", "error", err)
+	}
+}
+
+// shutdown destroys every VM this node still owns and stops command
+// processing. It runs when Run returns, including on cancellation.
+func (d *Daemon) shutdown(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		d.jobs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		d.log.Warn("sandboxd: in-flight commands did not stop")
+	}
+
+	d.mu.Lock()
+	sessions := make([]*session, 0, len(d.sessions))
+	for _, s := range d.sessions {
+		sessions = append(sessions, s)
+	}
+	d.mu.Unlock()
+	for _, s := range sessions {
+		if s.sub != nil {
+			_ = s.sub.Unsubscribe()
+		}
+		d.destroyVM(ctx, s.vm)
+	}
+}
+
+func (d *Daemon) destroyVM(ctx context.Context, vm VM) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := vm.Destroy(dctx); err != nil {
+		d.log.Warn("sandboxd: destroy vm", "error", err)
+	}
+}
+
+func (d *Daemon) session(sid string) *session {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sessions[sid]
+}
+
+func (d *Daemon) active() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.sessions)
+}
+
+func (d *Daemon) addSession(s *session) {
+	d.mu.Lock()
+	d.sessions[s.id] = s
+	d.mu.Unlock()
+}
+
+// forgetSession releases the session's slot and stops its command
+// subscription. The VM is destroyed separately, because OpDestroy reports a
+// destroy failure in its result.
+func (d *Daemon) forgetSession(s *session) {
+	d.mu.Lock()
+	if d.sessions[s.id] == s {
+		delete(d.sessions, s.id)
+	}
+	d.mu.Unlock()
+	if s.sub != nil {
+		_ = s.sub.Unsubscribe()
+	}
+	select {
+	case d.free <- struct{}{}:
+	default:
+	}
+}
+
+// session is one running sandbox and the state that makes its commands
+// idempotent.
+type session struct {
+	id     string
+	tenant string
+	vm     VM
+	sub    *nats.Subscription
+	ctx    context.Context
+
+	mu      sync.Mutex
+	results map[string]proto.Result
+	running map[string]bool
+}
+
+// streamCap accumulates one output stream up to proto.MaxStreamBytes and
+// remembers how much was seen, so truncation is detectable without keeping the
+// excess.
+type streamCap struct {
+	buf   []byte
+	total int
+}
+
+func (c *streamCap) add(s string) {
+	c.total += len(s)
+	room := proto.MaxStreamBytes - len(c.buf)
+	if room <= 0 {
+		return
+	}
+	if len(s) < room {
+		room = len(s)
+	}
+	c.buf = append(c.buf, s[:room]...)
+}
+
+func (c *streamCap) truncated() bool { return c.total > len(c.buf) }
+
+// validateCreate rejects a message that could address another node's subject,
+// escape the workspace or name an object-store key with traversal segments.
+// Such a message is terminated rather than retried: no redelivery can fix it.
+func validateCreate(cm proto.CreateMsg) error {
+	switch {
+	case !natsx.ValidID(cm.SessionID):
+		return fmt.Errorf("session id: %w", natsx.ErrInvalidID)
+	case !natsx.ValidID(cm.Tenant):
+		return fmt.Errorf("tenant: %w", natsx.ErrInvalidID)
+	case cm.Image != "" && !natsx.ValidID(cm.Image):
+		// An empty image means the backend's default; a set one names a
+		// root filesystem, so it must not be able to name a path elsewhere.
+		return fmt.Errorf("image: %w", natsx.ErrInvalidID)
+	case cm.AwakeableID == "":
+		return errors.New("missing awakeable id")
+	}
+	for _, f := range cm.Files {
+		if !validObjectKey(f.ObjectKey) {
+			return errors.New("invalid object key")
+		}
+		name, err := cleanWorkspacePath(f.Path)
+		if err != nil || name == "" {
+			return errInvalidPath
+		}
+	}
+	return nil
+}
+
+// validateCommand rejects a command whose JobID could not be a NATS message ID
+// or object key, whose session does not match its subject, or whose operation
+// is unknown.
+func validateCommand(cmd proto.Command, sid string) error {
+	if !natsx.ValidID(cmd.JobID) {
+		return fmt.Errorf("job id: %w", natsx.ErrInvalidID)
+	}
+	if cmd.SessionID != sid {
+		return errors.New("session mismatch")
+	}
+	switch cmd.Op {
+	case proto.OpExec:
+		if cmd.Exec == nil {
+			return errors.New("missing exec request")
+		}
+	case proto.OpWriteFile, proto.OpReadFile, proto.OpExport:
+		name, err := cleanWorkspacePath(cmd.Path)
+		if err != nil || name == "" {
+			return errInvalidPath
+		}
+	case proto.OpList:
+		if _, err := cleanWorkspacePath(cmd.Path); err != nil {
+			return err
+		}
+	case proto.OpDestroy:
+	default:
+		return errors.New("unknown operation")
+	}
+	return nil
+}
+
+// cleanWorkspacePath maps a command path onto a clean path relative to the
+// workspace root. A leading /workspace/ is allowed because envd accepts it, and
+// the root itself becomes "". Everything else that is absolute, climbs out, or
+// is not a clean slash path is refused. envd refuses the same paths; checking
+// here keeps a traversal out of an object-store key and out of the retry loop.
+func cleanWorkspacePath(p string) (string, error) {
+	switch p {
+	case "/workspace", "/workspace/":
+		return "", nil
+	}
+	p = strings.TrimPrefix(p, "/workspace/")
+	if strings.HasPrefix(p, "/") {
+		return "", errInvalidPath
+	}
+	if p == "" {
+		return "", nil
+	}
+	clean := path.Clean(p)
+	if clean == "." {
+		return "", nil
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") || !fs.ValidPath(clean) {
+		return "", errInvalidPath
+	}
+	return clean, nil
+}
+
+// validObjectKey refuses an object key that is absolute or contains empty,
+// "." or ".." segments.
+func validObjectKey(k string) bool {
+	if k == "" || strings.HasPrefix(k, "/") {
+		return false
+	}
+	for _, part := range strings.Split(k, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// operationError is the generic error a result carries. It never includes the
+// path or the underlying message: results are shown to the model, and a
+// refusal that explains which check failed is a dimension to search along.
+func operationError(op string, err error) string {
+	if errors.Is(err, envd.ErrPathEscape) {
+		return "sandboxd: path not allowed"
+	}
+	return "sandboxd: " + op + " failed"
+}

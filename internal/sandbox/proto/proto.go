@@ -3,11 +3,18 @@
 //
 // It exists so that the HTTP frames envd emits, the NATS commands sandboxd
 // consumes and the results the bridge verifies cannot drift apart, and so that
-// the subjects built from session and node IDs have one definition. Any ID used
-// in a subject is validated by the publisher; nothing here trusts a caller.
+// the subjects built from session and node IDs have one definition. There is no
+// unchecked subject builder: each one returns "" for an ID that fails
+// natsx.ValidID, because a malformed ID must never address another node's or
+// tenant's stream.
 package proto
 
-import "time"
+import (
+	"strings"
+	"time"
+
+	"github.com/laenenai/agent-runtime/internal/natsx"
+)
 
 const (
 	// EnvdVsockPort is the vsock port envd listens on inside a sandbox VM.
@@ -22,6 +29,10 @@ const (
 	// MaxExecTimeout is the hard ceiling; longer requests are clamped.
 	MaxExecTimeout = 600 * time.Second
 )
+
+// SubjCreate is the work-queue subject a SandboxSession uses to ask any node
+// with free capacity for a VM.
+const SubjCreate = "sandbox.sessions.create"
 
 // ExecRequest asks envd to run code in the sandbox. Lang is "bash" (a fresh
 // process per call) or "python" (the session's persistent kernel).
@@ -52,4 +63,131 @@ type FileInfo struct {
 	Path  string `json:"path"`
 	Size  int64  `json:"size"`
 	IsDir bool   `json:"is_dir,omitempty"`
+}
+
+// CreateMsg asks a node to create one sandbox session. SessionID, Tenant and
+// Image are validated by the receiving node: the session ID names a VM, a
+// directory and a NATS subject, and the tenant names an object-store bucket.
+type CreateMsg struct {
+	SessionID   string      `json:"session_id"`
+	Tenant      string      `json:"tenant"`
+	Image       string      `json:"image"`
+	AwakeableID string      `json:"awakeable_id"`
+	Files       []StageFile `json:"files,omitempty"`
+}
+
+// StageFile asks the node to copy an object from the tenant's workspace
+// bucket ("ws-<tenant>") into the session's workspace before it is assigned.
+type StageFile struct {
+	ObjectKey string `json:"object_key"`
+	Path      string `json:"path"`
+}
+
+// Op is the operation a Command asks the node to perform.
+type Op string
+
+// The operations a sandbox node accepts.
+const (
+	OpExec      Op = "exec"
+	OpWriteFile Op = "write_file"
+	OpReadFile  Op = "read_file"
+	OpList      Op = "list"
+	OpExport    Op = "export"
+	OpDestroy   Op = "destroy"
+)
+
+// Command is one request on a session's command subject. JobID is the
+// idempotency key: a node executes a JobID once and re-publishes the cached
+// result for every repeat.
+type Command struct {
+	JobID       string       `json:"job_id"`
+	SessionID   string       `json:"session_id"`
+	AwakeableID string       `json:"awakeable_id"`
+	Op          Op           `json:"op"`
+	Exec        *ExecRequest `json:"exec,omitempty"`
+	Path        string       `json:"path,omitempty"`
+	Data        []byte       `json:"data,omitempty"`
+}
+
+// Ack is the immediate reply to a Command, sent before the operation runs. A
+// caller may retry a command that was not accepted; it must not retry one that
+// was.
+type Ack struct {
+	Accepted bool   `json:"accepted"`
+	Error    string `json:"error,omitempty"`
+}
+
+// ResultKind distinguishes a node's claim of a session from the completion of
+// one command.
+type ResultKind string
+
+// The kinds of Result.
+const (
+	ResultAssigned ResultKind = "assigned"
+	ResultCommand  ResultKind = "command"
+)
+
+// Result is what a node publishes to a session's result subject: either the
+// assignment of a newly claimed session, or one command's outcome. Stdout and
+// Stderr are capped at MaxStreamBytes each; when Truncated is set the full
+// output is stored in the tenant's workspace bucket under FullOutputKey.
+type Result struct {
+	Kind          ResultKind `json:"kind"`
+	NodeID        string     `json:"node_id,omitempty"`
+	JobID         string     `json:"job_id,omitempty"`
+	SessionID     string     `json:"session_id"`
+	AwakeableID   string     `json:"awakeable_id,omitempty"`
+	Exit          *ExitInfo  `json:"exit,omitempty"`
+	Stdout        string     `json:"stdout,omitempty"`
+	Stderr        string     `json:"stderr,omitempty"`
+	Truncated     bool       `json:"truncated,omitempty"`
+	FullOutputKey string     `json:"full_output_key,omitempty"`
+	Data          []byte     `json:"data,omitempty"`
+	Files         []FileInfo `json:"files,omitempty"`
+	ExportKey     string     `json:"export_key,omitempty"`
+	Error         string     `json:"error,omitempty"`
+}
+
+// SubjCmd is the request-reply subject for one session's commands.
+func SubjCmd(nodeID, sid string) string { return nodeSubject(nodeID, sid, "cmd") }
+
+// SubjOut is the core NATS subject on which one session's output frames are
+// streamed. Frames are ephemeral: losing one only costs UI smoothness.
+func SubjOut(nodeID, sid string) string { return nodeSubject(nodeID, sid, "out") }
+
+// SubjResult is the JetStream subject a node publishes one session's results
+// to. The node is part of the subject so the trusted bridge can tell which
+// node claimed the session.
+func SubjResult(nodeID, sid string) string {
+	if !natsx.ValidID(nodeID) || !natsx.ValidID(sid) {
+		return ""
+	}
+	return "sandbox.results." + nodeID + "." + sid
+}
+
+// nodeSubject builds "sandbox.node.<node>.<sid>.<suffix>", returning "" when
+// either ID is invalid. An empty subject must never be used: publishing to it
+// would fail, but subscribing to it would silently accept nothing. Callers
+// check the result.
+func nodeSubject(nodeID, sid, suffix string) string {
+	if !natsx.ValidID(nodeID) || !natsx.ValidID(sid) {
+		return ""
+	}
+	return "sandbox.node." + nodeID + "." + sid + "." + suffix
+}
+
+// ParseResultSubject splits "sandbox.results.<node>.<sid>" into its IDs. It
+// returns ok false for any other shape and for IDs that would not pass
+// natsx.ValidID, so a consumer never acts on a subject it could not have
+// produced.
+func ParseResultSubject(subj string) (nodeID, sid string, ok bool) {
+	rest, found := strings.CutPrefix(subj, "sandbox.results.")
+	if !found {
+		return "", "", false
+	}
+	parts := strings.Split(rest, ".")
+	if len(parts) != 2 || !natsx.ValidID(parts[0]) || !natsx.ValidID(parts[1]) {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }

@@ -1,0 +1,101 @@
+// Command sandboxd is the per-node sandbox daemon. It claims sessions from
+// the SANDBOX_SESSIONS work queue, runs one VM per session through the
+// configured backend and serves that session's commands over NATS.
+//
+// The default backend is Firecracker. The local backend runs envd on the host
+// with no isolation at all and is for development only, so it refuses to start
+// without --insecure-local.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/agent-runtime/internal/sandbox/node"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("sandboxd: exit", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	var (
+		nodeID        = flag.String("node-id", "", "unique node identifier, e.g. sandbox-01")
+		natsURL       = flag.String("nats-url", nats.DefaultURL, "NATS server URL")
+		natsCreds     = flag.String("nats-creds", "", "path to this node's NATS credentials file")
+		capacity      = flag.Int("capacity", 4, "maximum number of concurrent sandbox sessions")
+		backend       = flag.String("backend", "firecracker", "VM backend: firecracker or local")
+		insecureLocal = flag.Bool("insecure-local", false, "allow --backend=local, which runs envd on the host")
+	)
+	flag.Parse()
+
+	if *nodeID == "" {
+		return errors.New("sandboxd: --node-id is required")
+	}
+
+	vms, cleanup, err := newVMManager(*backend, *insecureLocal)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	opts := []nats.Option{
+		nats.Name("sandboxd-" + *nodeID),
+		nats.Timeout(10 * time.Second),
+		nats.MaxReconnects(-1),
+	}
+	if *natsCreds != "" {
+		opts = append(opts, nats.UserCredentials(*natsCreds))
+	}
+	nc, err := nats.Connect(*natsURL, opts...)
+	if err != nil {
+		return fmt.Errorf("sandboxd: connect nats: %w", err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("sandboxd: jetstream: %w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	return node.New(node.Config{NodeID: *nodeID, Capacity: *capacity}, nc, js, vms).Run(ctx)
+}
+
+// newVMManager selects the backend. cleanup is always safe to call and removes
+// anything the backend allocated outside a session.
+func newVMManager(backend string, insecureLocal bool) (node.VMManager, func(), error) {
+	noop := func() {}
+	switch backend {
+	case "local":
+		if !insecureLocal {
+			return nil, noop, errors.New("sandboxd: --backend=local requires --insecure-local: envd runs on the host with no isolation")
+		}
+		slog.Warn("sandboxd: local backend is insecure and for development only")
+		dir, err := os.MkdirTemp("", "sandboxd-local-")
+		if err != nil {
+			return nil, noop, fmt.Errorf("sandboxd: local workspace root: %w", err)
+		}
+		return node.NewLocalManager(dir), func() { _ = os.RemoveAll(dir) }, nil
+	case "firecracker":
+		// The Firecracker backend arrives with the sandbox image; refusing
+		// loudly beats silently running something else.
+		return nil, noop, errors.New("sandboxd: firecracker backend is not available in this build")
+	default:
+		return nil, noop, fmt.Errorf("sandboxd: unknown backend %q", backend)
+	}
+}
