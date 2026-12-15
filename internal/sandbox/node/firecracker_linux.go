@@ -57,21 +57,6 @@ var errInvalidImageName = errors.New("invalid image name")
 // digits, dot, underscore or hyphen. Slashes, leading dots and ".." are refused.
 var imageNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-// FirecrackerConfig configures the Firecracker backend.
-//
-// Every VM runs under the jailer: FirecrackerBin is copied into a chroot below
-// ChrootBase, the VM's drives live inside that chroot, and the process runs as
-// UID/GID. The root filesystem for Image is <ImagesDir>/<Image>.ext4.
-type FirecrackerConfig struct {
-	FirecrackerBin string
-	JailerBin      string
-	KernelPath     string
-	ImagesDir      string
-	ChrootBase     string
-	UID            int
-	GID            int
-}
-
 // NewFirecrackerManager returns a backend that boots one jailed microVM per
 // session. It only checks that the configuration is complete; missing binaries
 // or images surface from Start, where the error can name the path.
@@ -89,6 +74,15 @@ func NewFirecrackerManager(cfg FirecrackerConfig) (VMManager, error) {
 		if required.value == "" {
 			return nil, fmt.Errorf("firecracker backend: %s is required", required.name)
 		}
+	}
+	// The jailer drops to UID/GID before exec'ing Firecracker. Root there would
+	// make the jail meaningless, so a zero or negative id is refused rather than
+	// silently running the sandbox with the node's own privileges.
+	if cfg.UID <= 0 {
+		return nil, fmt.Errorf("firecracker backend: uid must be positive, got %d: Firecracker must not run as root in its jail", cfg.UID)
+	}
+	if cfg.GID <= 0 {
+		return nil, fmt.Errorf("firecracker backend: gid must be positive, got %d: Firecracker must not run as root in its jail", cfg.GID)
 	}
 	return &firecrackerManager{cfg: cfg}, nil
 }

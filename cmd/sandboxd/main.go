@@ -39,6 +39,14 @@ func run() error {
 		capacity      = flag.Int("capacity", 4, "maximum number of concurrent sandbox sessions")
 		backend       = flag.String("backend", "firecracker", "VM backend: firecracker or local")
 		insecureLocal = flag.Bool("insecure-local", false, "allow --backend=local, which runs envd on the host")
+
+		fcFirecracker = flag.String("fc-firecracker", "", "path to the Firecracker binary")
+		fcJailer      = flag.String("fc-jailer", "", "path to the jailer binary")
+		fcKernel      = flag.String("fc-kernel", "", "path to the guest kernel")
+		fcImagesDir   = flag.String("fc-images-dir", "", "directory holding <image>.ext4 root filesystems")
+		fcChrootBase  = flag.String("fc-chroot-base", "/srv/jailer", "base directory for Firecracker jails")
+		fcUID         = flag.Int("fc-uid", 0, "uid the jailed Firecracker process drops to (required)")
+		fcGID         = flag.Int("fc-gid", 0, "gid the jailed Firecracker process drops to (required)")
 	)
 	flag.Parse()
 
@@ -46,7 +54,16 @@ func run() error {
 		return errors.New("sandboxd: --node-id is required")
 	}
 
-	vms, cleanup, err := newVMManager(*backend, *insecureLocal)
+	fc := node.FirecrackerConfig{
+		FirecrackerBin: *fcFirecracker,
+		JailerBin:      *fcJailer,
+		KernelPath:     *fcKernel,
+		ImagesDir:      *fcImagesDir,
+		ChrootBase:     *fcChrootBase,
+		UID:            *fcUID,
+		GID:            *fcGID,
+	}
+	vms, cleanup, err := newVMManager(*backend, *insecureLocal, fc)
 	if err != nil {
 		return err
 	}
@@ -78,7 +95,7 @@ func run() error {
 
 // newVMManager selects the backend. cleanup is always safe to call and removes
 // anything the backend allocated outside a session.
-func newVMManager(backend string, insecureLocal bool) (node.VMManager, func(), error) {
+func newVMManager(backend string, insecureLocal bool, fc node.FirecrackerConfig) (node.VMManager, func(), error) {
 	noop := func() {}
 	switch backend {
 	case "local":
@@ -92,9 +109,14 @@ func newVMManager(backend string, insecureLocal bool) (node.VMManager, func(), e
 		}
 		return node.NewLocalManager(dir), func() { _ = os.RemoveAll(dir) }, nil
 	case "firecracker":
-		// The Firecracker backend arrives with the sandbox image; refusing
-		// loudly beats silently running something else.
-		return nil, noop, errors.New("sandboxd: firecracker backend is not available in this build")
+		// NewFirecrackerManager rejects a missing binary path, image dir or
+		// root uid/gid, so a misconfigured node fails here rather than booting
+		// sandboxes with the wrong privileges.
+		vms, err := node.NewFirecrackerManager(fc)
+		if err != nil {
+			return nil, noop, err
+		}
+		return vms, noop, nil
 	default:
 		return nil, noop, fmt.Errorf("sandboxd: unknown backend %q", backend)
 	}

@@ -125,8 +125,8 @@ func TestFirecrackerStartRejectsBadInput(t *testing.T) {
 		KernelPath:     filepath.Join(base, "kernel"),
 		ImagesDir:      base,
 		ChrootBase:     base,
-		UID:            0,
-		GID:            0,
+		UID:            65534,
+		GID:            65534,
 	})
 	if err != nil {
 		t.Fatalf("NewFirecrackerManager: %v", err)
@@ -159,6 +159,44 @@ func TestFirecrackerStartRejectsBadInput(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("rejected specs created %d entries under the base dir, want none", len(entries))
+	}
+}
+
+// TestFirecrackerManagerRejectsRootJail proves a manager refuses a jail that
+// would run Firecracker as root: uid or gid zero (or negative) is a
+// configuration mistake, not a valid node. It needs neither KVM nor root, so it
+// runs even where the boot tests skip.
+func TestFirecrackerManagerRejectsRootJail(t *testing.T) {
+	base := t.TempDir()
+	cfg := node.FirecrackerConfig{
+		FirecrackerBin: "/bin/true",
+		JailerBin:      "/bin/true",
+		KernelPath:     filepath.Join(base, "kernel"),
+		ImagesDir:      base,
+		ChrootBase:     base,
+	}
+	cases := []struct {
+		name string
+		uid  int
+		gid  int
+	}{
+		{"uid zero", 0, 1000},
+		{"gid zero", 1000, 0},
+		{"uid negative", -1, 1000},
+		{"gid negative", 1000, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.UID, cfg.GID = tc.uid, tc.gid
+			_, err := node.NewFirecrackerManager(cfg)
+			if err == nil {
+				t.Fatalf("NewFirecrackerManager(uid=%d, gid=%d) = nil error, want it refused", tc.uid, tc.gid)
+			}
+			msg := strings.ToLower(err.Error())
+			if !strings.Contains(msg, "uid") && !strings.Contains(msg, "gid") {
+				t.Errorf("error = %q, want it to mention uid or gid", err)
+			}
+		})
 	}
 }
 
@@ -280,8 +318,8 @@ func fcConfig(t *testing.T) node.FirecrackerConfig {
 		KernelPath:     fcEnv(t, "FC_KERNEL"),
 		ImagesDir:      fcEnv(t, "FC_IMAGES_DIR"),
 		ChrootBase:     fcEnv(t, "FC_CHROOT_BASE"),
-		UID:            fcEnvInt(t, "FC_UID", 0),
-		GID:            fcEnvInt(t, "FC_GID", 0),
+		UID:            fcEnvInt(t, "FC_UID", 65534),
+		GID:            fcEnvInt(t, "FC_GID", 65534),
 	}
 }
 
