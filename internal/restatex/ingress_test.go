@@ -1,0 +1,130 @@
+package restatex_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/laenenai/agent-runtime/internal/restatex"
+)
+
+// TestIngressPaths pins the ingress URL shapes. They are the wire contract with
+// the Restate server: a wrong path is a 404 that looks like a missing service.
+func TestIngressPaths(t *testing.T) {
+	type request struct {
+		method string
+		path   string
+	}
+
+	got := make(chan request, 3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- request{method: r.Method, path: r.URL.EscapedPath()}
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
+	ctx := context.Background()
+
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if err := ing.Call(ctx, "Session", "acme/s1", "Send", map[string]string{"x": "y"}, &out); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if !out.OK {
+		t.Fatal("Call did not decode the response body")
+	}
+	if err := ing.ResolveAwakeable(ctx, "sign_1abc", map[string]string{"ok": "yes"}); err != nil {
+		t.Fatalf("ResolveAwakeable: %v", err)
+	}
+	if err := ing.WorkflowOutput(ctx, "Run", "r1", &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	cases := []request{
+		{method: http.MethodPost, path: "/Session/acme%2Fs1/Send"},
+		{method: http.MethodPost, path: "/restate/awakeables/sign_1abc/resolve"},
+		{method: http.MethodGet, path: "/restate/workflow/Run/r1/output"},
+	}
+	for i, want := range cases {
+		select {
+		case r := <-got:
+			if r != want {
+				t.Errorf("request %d: got %s %s, want %s %s", i, r.method, r.path, want.method, want.path)
+			}
+		default:
+			t.Fatalf("request %d was not sent", i)
+		}
+	}
+}
+
+// TestIngressEmptyKey checks the keyless shape: a service or workflow call
+// without an object key must not grow an empty path segment.
+func TestIngressEmptyKey(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+
+	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
+	if err := ing.Call(context.Background(), "Session", "", "Send", nil, nil); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if want := "/Session/Send"; path != want {
+		t.Fatalf("path = %q, want %q", path, want)
+	}
+}
+
+// TestIngressSend checks the one-way shape.
+func TestIngressSend(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+
+	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
+	if err := ing.Send(context.Background(), "Session", "s1", "Ensure", map[string]string{"t": "x"}, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if want := "/Session/s1/Ensure/send"; path != want {
+		t.Fatalf("path = %q, want %q", path, want)
+	}
+}
+
+// TestIngressHTTPError checks that a non-2xx response is an *HTTPError the
+// caller can inspect, not an opaque string.
+func TestIngressHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"code":"META0003"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
+	err := ing.Call(context.Background(), "Session", "s1", "Ensure", nil, nil)
+	var herr *restatex.HTTPError
+	if !errors.As(err, &herr) {
+		t.Fatalf("err = %v, want *restatex.HTTPError", err)
+	}
+	if herr.Status != http.StatusConflict {
+		t.Errorf("Status = %d, want %d", herr.Status, http.StatusConflict)
+	}
+	if herr.Body != `{"code":"META0003"}` {
+		t.Errorf("Body = %q", herr.Body)
+	}
+
+	// The error renders both parts, so an operator can tell a 404 from a 500.
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(herr.Body), &raw); err != nil {
+		t.Errorf("Body is not the server's JSON: %v", err)
+	}
+}
