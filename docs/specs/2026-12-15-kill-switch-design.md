@@ -1,7 +1,7 @@
 # Kill Switch — Design
 
 - **Date:** 2026-12-15
-- **Status:** Draft for review
+- **Status:** Approved 2026-12-15
 - **Parent design:** `docs/specs/2026-12-15-agent-runtime-design.md` (§1a stateless scope, §10 tools, §17a identity, §18 security)
 
 ## 1. Intent
@@ -105,11 +105,9 @@ Only the **control API** writes (§7). No runtime component writes to `controls`
 - **For `runs`:** each matching run's cancel promise (the existing `/cancel` path) is resolved, so the run ends with `RUN_ERROR "runs stopped by an operator: <reason>"`.
 - The interrupted call returns the same "stopped by an operator" error result. The run continues unless `runs` or its model was stopped.
 
-**Freshness and failure:**
-- **On start-up,** the runtime refuses to start runs until its first full snapshot has loaded (fail-closed on boot).
-- **If the watch disconnects,** the snapshot is kept (last known state), a WARN is logged every 10 s, and the metric `controls_stale_seconds` grows. **If the snapshot is older than 60 s** (configurable `CONTROLS_MAX_STALENESS`), new runs are refused. Runs already going continue on the last known state.
-
-  *Rationale:* stopping all work because NATS blipped is worse than running briefly on a known-good snapshot, but running indefinitely without knowing the switches is not acceptable.
+**Freshness and failure** *(decided with the user: keep running on the last known state)*:
+- **On start-up,** the runtime refuses to start runs until its first full snapshot has loaded. Without one there is no known state to run on.
+- **If the watch disconnects,** the runtime **keeps enforcing the last known snapshot, with no time limit**, and keeps starting and running runs. It logs a WARN every 10 s while disconnected, exposes `controls_stale_seconds` (an alert threshold is the operator's choice), and resumes the watch automatically. A switch set during the outage takes effect as soon as the watch reconnects.
 
 ### 5.2 STS (MCP tools)
 
@@ -178,7 +176,7 @@ artctl controls [--tenant finance]
   - `TestStopModelEndsRun`;
   - `TestPendingApprovalDeniedWhenToolStopped`;
   - `TestReplaySeesSameDecision`: a decision is journaled, the switch is removed, and the replay still sees "stopped";
-  - `TestRefuseRunsBeforeFirstSnapshot` and `TestRefuseRunsWhenStale`;
+  - `TestRefuseRunsBeforeFirstSnapshot`, and `TestKeepsLastKnownStateWhenDisconnected` (stop NATS after a snapshot → runs still start, the stopped tool stays stopped, the staleness metric grows);
   - `TestTenantAdminCannotSetGlobal`;
   - `TestStopIsAudited`.
 - **Gateway:** `TestGatewayctlRendersDenyList` (golden config), and a dev-stack check that agentgateway refuses a stopped `toolsd` tool within 10 s.
@@ -190,6 +188,6 @@ artctl controls [--tenant finance]
 3. **Stopped tools are hidden from the model,** not just refused.
 4. **A stopped model ends the run;** there's no automatic fallback model.
 5. **A stopped tool resolves its pending approvals as denied.**
-6. **Fail-closed on boot; last-known-good for up to 60 s when the store is unreachable;** after that, no new runs.
+6. **Fail-closed on boot; afterwards, keep running on the last known state** for as long as the store is unreachable (decided with the user), with staleness logged and exposed as a metric.
 7. **Reasons are visible** to the model and the user. Operators are warned not to put secrets in them.
 8. **Switches can expire on their own** (`--for 2h`), so a forgotten stop doesn't linger.
