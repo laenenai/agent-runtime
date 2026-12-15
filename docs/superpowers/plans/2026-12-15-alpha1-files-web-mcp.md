@@ -198,28 +198,49 @@ Commit: `feat: approvals for write tools, answered from the CLI`
 
 ---
 
-### Task 7: `toolsd`, our MCP tools server (Go)
+### Task 7: `toolsd`, proto-first tools served as Connect and MCP
 
 **Why Go:** same toolchain, conventions and gate as the rest; the official Go MCP SDK is already in use; the tools wait on network calls, so Rust's advantages don't pay off.
 
+**Why proto-first:** each tool is a protobuf service method. `buf generate` produces the messages, the Connect handlers and clients, and the MCP registration (input/output JSON Schemas, descriptions from proto comments, annotations from options). One implementation serves both endpoints, so the agent's view and the API can't drift. This is the pattern other teams will use for their own systems.
+
+**Generator:** `github.com/redpanda-data/protoc-gen-go-mcp` (Apache-2.0), **pinned to an exact pseudo-version** (no tagged releases), used through our `buf.gen.yaml` with the official go-sdk adapter (`pkg/runtime/gosdk`). Tool names are set explicitly with `option (mcp.v1.tool_name)` (lowercase snake_case, e.g. `fx_convert`) so they stay stable for future token scopes. Annotations come from `option (mcp.v1.tool_annotations) = { read_only: true, open_world: … }`.
+
+**Step 0, a spike that decides (≤ 1 h, recorded in `docs/spikes/2026-12-protoc-gen-go-mcp.md`):**
+- generate the `fx` service;
+- inspect the produced input and output schemas for `double`, `int64`, `repeated string`, an enum and `google.protobuf.Timestamp`;
+- call `fx_convert` through `mise run chat` with the real model three times.
+
+Outcome: either proceed, or list the proto field types tool messages must avoid (e.g. use `double` amounts and ISO-8601 date strings rather than int64 and Timestamp) and add that list to `CONVENTIONS.md` under a new "Tool protos" heading.
+
 **Interfaces (produces):**
-- `cmd/toolsd`: MCP server (go-sdk, streamable HTTP). Flags/env: `LISTEN` (default `:13002`), `FRANKFURTER_URL` (default `https://api.frankfurter.dev`), `NAGER_URL` (default `https://date.nager.at`), `OPEN_METEO_URL` (default `https://api.open-meteo.com`), `OPEN_METEO_GEO_URL` (default `https://geocoding-api.open-meteo.com`). Every upstream is configurable, so production points at self-hosted instances.
-- One package per tool family under `internal/toolsd/`. Each exposes `Register(srv *mcp.Server, deps Deps)` and talks to its upstream through a small interface, so tests use a fake.
-  - `fx`: `fx.convert{amount, from, to[]}` and `fx.rates{base, date?}` via Frankfurter (ECB reference rates, about 30 currencies, daily, with history). The description states: reference rates, not tradable quotes; no crypto; no intraday. Rates are cached in memory until the next 16:00 CET publication. Currency codes are validated as ISO 4217 against the upstream's `/currencies` (cached).
-  - `clock`: `time.now{tz}`, `time.convert{time, from_tz, to_tz}`, `time.add_business_days{date, days, country}` (uses `holidays`). No network except the holiday lookup. Uses Go's embedded tzdata (`import _ "time/tzdata"`) so results don't depend on the host.
-  - `holidays`: `holidays.list{country, year}` via Nager.Date.
-  - `weather`: `weather.forecast{place | lat+lon, days≤7}`. A place is geocoded first through Open-Meteo geocoding; the result reports the resolved place so the model can say which one it used.
-  - `units`: `units.convert{value, from, to}` for length, mass, temperature, volume, area, speed and data size. Pure Go, a table of exact factors, no network. Converting between categories → error result.
-- Every tool: annotation `readOnlyHint: true`, an `outputSchema`, structured JSON output plus a one-line text summary, an upstream timeout of 5 s, and errors as MCP `isError` results with a short reason (never the upstream body).
-- HTTP client: one shared client per upstream with the timeout and a `User-Agent: agent-runtime-toolsd` header (no contact details).
-- Dev stack: compose adds `toolsd` (built from the repo, a small Dockerfile in `deploy/dev/toolsd/`) and a self-hosted **Frankfurter** container (pinned image), with `FRANKFURTER_URL` pointing at it. `deploy/dev/agentgateway.yaml` gets `toolsd` as a second target. The others use public endpoints in dev.
+- `proto/laenenai/tools/v1/{fx,clock,holidays,weather,units}.proto`: one service each (`FxService`, `ClockService`, `HolidaysService`, `WeatherService`, `UnitsService`). Every method and field has a leading comment (enforced by `buf lint` with the `COMMENTS` rule enabled for `proto/laenenai/tools/`), because those comments are what the LLM reads.
+- Tool names and RPCs:
+  - `fx_convert` (`FxService.Convert`), `fx_rates` (`FxService.Rates`)
+  - `time_now`, `time_convert`, `time_add_business_days` (`ClockService.*`)
+  - `holidays_list`
+  - `weather_forecast`
+  - `units_convert`
+- All have `tool_annotations { read_only: true }`, plus `open_world: true` for those with an upstream.
+- `buf.gen.yaml` adds the `protoc-gen-go-mcp` plugin (out `gen/go`, `paths=source_relative`); the generated `toolsv1mcp` package is committed with the rest of `gen/`.
+- `cmd/toolsd`:
+  - one HTTP server on `LISTEN` (default `:13002`) mounting the Connect handlers for all five services and the MCP streamable-HTTP handler at `/mcp`, both backed by the same service implementations;
+  - flags/env for upstreams: `FRANKFURTER_URL` (default `https://api.frankfurter.dev`), `NAGER_URL` (default `https://date.nager.at`), `OPEN_METEO_URL` (default `https://api.open-meteo.com`), `OPEN_METEO_GEO_URL` (default `https://geocoding-api.open-meteo.com`).
+- `internal/toolsd/{fx,clock,holidays,weather,units}`: one package per service implementing the generated `…ServiceHandler` interface, talking to its upstream through a small interface so tests use a fake.
+  - `fx`: Frankfurter (ECB reference rates, about 30 currencies, daily, with history). The proto comment states: reference rates, not tradable quotes; no crypto; no intraday. Rates are cached in memory until the next 16:00 CET publication. Currency codes are validated against the upstream's `/currencies` (cached).
+  - `clock`: Go's embedded tzdata (`import _ "time/tzdata"`); `time_add_business_days` uses the holidays service in-process.
+  - `holidays`: Nager.Date.
+  - `weather`: Open-Meteo geocoding then forecast (≤ 7 days); the response reports the resolved place.
+  - `units`: pure Go table of exact factors for length, mass, temperature, volume, area, speed and data size; converting between categories → `connect.CodeInvalidArgument`.
+- Errors are Connect errors with short reasons (never the upstream body); through MCP they surface as `isError` results. Upstream timeout 5 s; one shared HTTP client per upstream with `User-Agent: agent-runtime-toolsd` (no contact details).
+- Dev stack: compose adds `toolsd` (built from the repo, Dockerfile in `deploy/dev/toolsd/`) and a self-hosted **Frankfurter** container (pinned image), with `FRANKFURTER_URL` pointing at it. `deploy/dev/agentgateway.yaml` gets `toolsd`'s `/mcp` as a second target. The other upstreams use public endpoints in dev.
 
 **Tests:**
 - Per package, against a fake upstream (`httptest`): `TestFXConvert` (100 EUR to USD, AED with fixed rates → exact amounts, rounded to 2 decimals), `TestFXRejectsUnknownCurrency`, `TestFXCachesUntilNextPublication` (a fake clock; second call does not hit upstream), `TestTimeConvertDST` (a time across a DST change), `TestAddBusinessDaysSkipsHolidays`, `TestHolidaysList`, `TestWeatherGeocodesThenForecasts`, `TestWeatherAmbiguousPlaceReportsChoice`, `TestUnitsConvertTable`, `TestUnitsRejectsCrossCategory`, `TestUpstreamTimeoutIsErrorResult`.
-- `toolsd` end to end (in-process go-sdk client): `TestToolsdListsReadOnlyToolsWithSchemas`. Every tool is read-only and has an `outputSchema`.
+- `toolsd` end to end: `TestToolsdMCPListsToolsWithSchemas` (in-process go-sdk client against `/mcp`: the 8 tool names above, every tool `readOnlyHint: true`, a non-empty description, input and output schemas) and `TestToolsdConnectAndMCPAgree` (the same `fx_convert` request through the Connect client and through MCP gives the same amounts).
 - Optional live check, skipped unless `TOOLSD_LIVE=1`: one real call per upstream.
 
-Commit: `feat(toolsd): MCP tools server with fx, time, holidays, weather and units`
+Commit: `feat(toolsd): proto-first tools served as Connect and MCP`
 
 ---
 
