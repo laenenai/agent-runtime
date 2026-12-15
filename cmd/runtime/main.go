@@ -27,6 +27,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/netguard"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -80,7 +81,14 @@ func run() error {
 		}
 	}
 
-	registry := tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...)
+	allTools := append(tools.Builtins(), tools.WebTools(tools.WebConfig{
+		SearxURL: os.Getenv("SEARXNG_URL"),
+		// fetch_url takes its URL from the model, so the client that dials it
+		// must refuse private addresses on every redirect hop.
+		HTTP: netguard.Client(30 * time.Second),
+	})...)
+	allTools = append(allTools, tools.SandboxTools()...)
+	registry := tools.NewRegistry(allTools...)
 	pub := events.NewPublisher(js)
 	workflow := &agent.RunWorkflow{
 		LLM:      llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),

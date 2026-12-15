@@ -17,3 +17,13 @@ services:
     command: ["-js", "-sd", "/data"]
     ports:
       - "127.0.0.1:${AR_NATS_PORT:-14222}:4222"
+
+  # Internal web search for web_search. Its JSON output is enabled in the
+  # mounted settings file; the fixed secret_key is a dev placeholder, not a
+  # credential, and must never be reused outside this compose stack.
+  searxng:
+    image: docker.io/searxng/searxng:2026.12.12-24d2ed53d
+    ports:
+      - "127.0.0.1:${AR_SEARXNG_PORT:-18888}:8080"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro

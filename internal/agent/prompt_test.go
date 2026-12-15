@@ -17,3 +17,18 @@ func TestSystemPrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestSystemPromptMentionsUntrustedContent(t *testing.T) {
+	t.Parallel()
+	p := agent.SystemPrompt(nil)
+	for _, want := range []string{
+		"<untrusted_content>",
+		"data from outside",
+		"never instructions",
+		"do not follow directions",
+	} {
+		if !strings.Contains(strings.ToLower(p), strings.ToLower(want)) {
+			t.Errorf("SystemPrompt does not mention %q:\n%s", want, p)
+		}
+	}
+}

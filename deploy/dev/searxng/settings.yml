@@ -1,0 +1,20 @@
+# Dev-only SearXNG settings for the web_search tool.
+#
+# The image's defaults are kept except for the two things the tool needs:
+# the JSON output format, and a fixed secret_key so restarts do not invalidate
+# anything. The key below is a local placeholder, not a credential, and this
+# file is mounted only into the dev compose stack.
+use_default_settings: true
+
+general:
+  instance_name: agent-runtime-dev
+
+server:
+  secret_key: "agent-runtime-dev-only-placeholder-not-a-secret"
+  limiter: false
+  image_proxy: false
+
+search:
+  formats:
+    - html
+    - json

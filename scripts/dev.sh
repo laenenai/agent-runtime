@@ -16,12 +16,14 @@ cd "$(dirname "$0")/.."
 nats_port="${AR_NATS_PORT:-14222}"
 ingress_port="${AR_RESTATE_INGRESS_PORT:-18080}"
 admin_port="${AR_RESTATE_ADMIN_PORT:-19070}"
+searxng_port="${AR_SEARXNG_PORT:-18888}"
 runtime_addr=":9080"
 apigw_addr=":8088"
 logs="build/dev/logs"
 
 nats_url="nats://127.0.0.1:${nats_port}"
 ingress_url="http://127.0.0.1:${ingress_port}"
+searxng_url="http://127.0.0.1:${searxng_port}"
 
 # --- model gateway settings ------------------------------------------------
 
@@ -207,6 +209,7 @@ echo "start: runtime, bridge, sandboxd, apigw"
     LITELLM_API_KEY="$litellm_key" \
     MODEL="$model" \
     MODELS="$models_csv" \
+    SEARXNG_URL="$searxng_url" \
     SKILLS_DIR=skills/examples \
     LISTEN="$runtime_addr"
   exec build/bin/runtime
