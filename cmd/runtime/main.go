@@ -183,34 +183,44 @@ func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
 // the dev stack, and in production it is the recovering case.
 const mcpRetryInterval = 30 * time.Second
 
-// discoverMCPTools adds the gateway's tools to registry, retrying until the
-// gateway answers or the process stops. Failure is a warning rather than a
-// fatal error: the runtime works without MCP tools, and a gateway that appears
-// later is picked up by the next attempt.
+// mcpRefreshInterval is how often the runtime re-lists the gateway's tools,
+// so an MCP server added or changed behind the gateway appears without a
+// runtime restart.
+const mcpRefreshInterval = time.Minute
+
+// discoverMCPTools keeps the registry's MCP tools in step with the gateway:
+// it retries until the gateway answers, then re-lists every
+// mcpRefreshInterval. Failure is a warning rather than a fatal error: the
+// runtime works without MCP tools, and a failed refresh keeps the last list.
 func discoverMCPTools(ctx context.Context, url string, registry *tools.Registry, base []tools.Tool) {
+	last := -1
 	for {
+		wait := mcpRefreshInterval
 		discovered, err := tools.DiscoverMCP(ctx, url)
-		if err == nil {
+		switch {
+		case err == nil:
 			all := make([]tools.Tool, 0, len(base)+len(discovered))
 			all = append(all, base...)
 			all = append(all, discovered...)
 			registry.Replace(all...)
-			// The URL is operator configuration, not request data, and logURL
-			// strips any userinfo; a parsed URL also escapes control
-			// characters, so G706's log-injection concern cannot arise here.
-			//nolint:gosec // operator-set URL, userinfo stripped by logURL
-			slog.Info(fmt.Sprintf("mcp: %d tools from %s", len(discovered), logURL(url)))
+			if len(discovered) != last {
+				// The URL is operator configuration, not request data, and
+				// logURL strips any userinfo; a parsed URL also escapes control
+				// characters, so G706's log-injection concern cannot arise here.
+				//nolint:gosec // operator-set URL, userinfo stripped by logURL
+				slog.Info(fmt.Sprintf("mcp: %d tools from %s", len(discovered), logURL(url)))
+				last = len(discovered)
+			}
+		case ctx.Err() != nil:
 			return
+		default:
+			slog.Warn("mcp: discovery failed; retrying", "url", logURL(url), "error", err)
+			wait = mcpRetryInterval
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		slog.Warn("mcp: discovery failed; retrying", "url", logURL(url), "error", err)
-
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(mcpRetryInterval):
+		case <-time.After(wait):
 		}
 	}
 }

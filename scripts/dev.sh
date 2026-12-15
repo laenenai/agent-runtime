@@ -170,7 +170,11 @@ await_port() {
 # --- infra -----------------------------------------------------------------
 
 echo "infra: docker compose up -d"
-docker compose -f deploy/dev/compose.yaml up -d
+docker compose -f deploy/dev/compose.yaml up -d --build
+# agentgateway's config is a single-file bind mount: when git replaces the
+# file, a running container keeps the old one and cannot reload it. Recreate
+# the gateway on every start so its targets always match the repo.
+docker compose -f deploy/dev/compose.yaml up -d --no-deps --force-recreate agentgateway
 
 if ! await_port "$nats_port" 30; then
   echo "dev: NATS did not accept connections on 127.0.0.1:${nats_port} within 30s — see: docker compose -f deploy/dev/compose.yaml logs nats" >&2

@@ -17,11 +17,11 @@ import (
 // wait without waiting ten minutes.
 var approvalTimeout = 10 * time.Minute
 
-// The two answers a denied request can produce. They differ because the model
-// should retry with a smaller request after a denial, but can do nothing about
-// a person who did not answer.
+// The two answers a denied request can produce. A denial tells the model not
+// to try again: retrying the same or a reworded action only asks the person
+// again for something they already refused.
 const (
-	approvalDeniedResult  = "the user denied this action"
+	approvalDeniedResult  = "the user denied this action. Do not retry it or a variation of it; tell the user what you would have done and ask how they want to proceed"
 	approvalTimeoutResult = "no approval within 10 minutes; the action was not performed"
 )
 
