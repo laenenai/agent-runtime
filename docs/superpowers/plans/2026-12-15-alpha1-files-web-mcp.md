@@ -25,6 +25,7 @@
 
 ## Review Focus
 
+0. **Thread sandbox lifetime:** a sandbox must never outlive its idle timeout or maximum lifetime, and an expired thread must come back with its files (Task 2 tests). A thread's sandbox ID must never collide across tenants.
 1. **SSRF:** `fetch_url` given `http://127.0.0.1:9080`, `http://169.254.169.254/`, `http://[::1]/`, a hostname that resolves to a private IP, or a redirect to one, must be refused, and the check must apply to the *connected* IP, not just the first lookup (DNS rebinding). Tests: Task 4.
 2. **Approval timeout and denial:** a write MCP tool with no answer within the timeout must be treated as denied, and the model must be told it was denied, not that it failed. Tests: Task 6.
 3. **Cancel during a sandbox exec:** `/cancel` while a 5-minute Python cell runs must end the run promptly (≤ 10 s), destroy the sandbox and release the session. Tests: Task 1.
@@ -79,24 +80,53 @@ Commit: `feat: per-message model choice and run cancellation`
 
 ---
 
-### Task 2: Files carry over; `/get` downloads artifacts
+### Task 2: Threads: a thread-scoped sandbox, files that persist, and `/get`
+
+**Decided 2026-12-15 with the user:**
+- A **thread** is the multi-turn unit of work (AG-UI `threadId`); a **run** is one turn inside it (AG-UI `RUN_STARTED` … `RUN_FINISHED`). "Session" is renamed to "thread" everywhere.
+- The sandbox lives as long as the thread: files *and* the Python kernel persist between runs. Idle timeout **15 min**, maximum lifetime **8 h**, then the workspace is archived and the sandbox destroyed. The next run restores the files into a fresh sandbox and tells the agent its Python variables were reset.
+- Later (fleet stage): pause idle sandboxes to a Firecracker snapshot instead of destroying them.
+
+**Step 1: the rename (a mechanical commit of its own, `refactor: session → thread`).**
+- proto: `SessionService` → `ThreadService`; every `session_id` → `thread_id`.
+- Restate Virtual Object `Session` → `Thread` (key `<tenant>/<thread>`); Go types `agent.SessionObject` → `agent.ThreadObject`, `SendInput` stays.
+- CLI: `/new` starts a new thread, `/session` → `/thread`. Docs and README updated.
+- `buf breaking` is waived for this one commit (the API is dev-only). Say so in the commit message.
 
 **Interfaces (produces):**
-- At the end of every run (success, error or cancel), before destroying the sandbox, the Run workflow archives `/workspace` as a tar.gz, **excluding `.skills/`**, to `ws-<tenant>` key `sessions/<session>/workspace.tar.gz`.
-  - New sandbox op `OpArchive` (envd: `GET /archive` streams a tar.gz of the root; sandboxd uploads it).
-  - Limit 500 MiB. Over the limit: `CUSTOM {"name":"workspace.not_saved","reason":"too large"}`.
-- On the next run of the same session, `EnsureRequest` stages the archive (`proto.StageFile{ObjectKey: "sessions/<s>/workspace.tar.gz", Path: "", Unpack: true}`) before any new uploads. sandboxd unpacks it through envd `PUT /archive`. Path rules: entries with `..`, absolute paths or links pointing outside the root are rejected; envd extracts through `os.Root`.
-- `export_artifact` keeps writing `artifacts/<run>/<path>`, and its result now also says `download with: /get <run>/<path>`.
-- proto: `rpc GetArtifact(GetArtifactRequest{session_id; run_id; path}) returns (stream ArtifactChunk{bytes data; int64 total_size; string name})`. The server checks the tenant, checks that run ⟂ session (the run's events carry the session ID: add `session_id` to `RUN_STARTED`'s payload), validates `path` as a clean relative path, and reads `artifacts/<run>/<path>` in 256 KiB chunks.
-- CLI `/get <run>/<path> [local-path]` writes the file (default `./<name>`), prints `saved <local> (<size>)`, and refuses to overwrite without `!` (`/get! …`).
+- **Sandbox identity:** `session.SandboxID(tenant, thread string) string` = first 32 hex characters of `sha256(tenant + "/" + thread)`. The `SandboxSession` object is keyed by it (it fits `natsx.ValidID` and never mixes tenants). `RunInput` carries `ThreadID`; the Run workflow uses `SandboxID(tenant, thread)` instead of the run ID.
+- **Lifecycle in `SandboxSession`:**
+  - State gains `Gen int`, `CreatedAt time.Time` and `Restored bool`.
+  - Every `Ensure` and `Do` increments `Gen` and schedules `Expire{Gen}` on itself with `restate.WithDelay(idleTimeout)`.
+  - `Ensure`, when it creates a sandbox, also schedules `Expire{Force: true}` with `restate.WithDelay(maxLifetime)`.
+  - `Expire(ctx, ExpireInput{Gen int; Force bool})`: if the sandbox is active and (`Force` or `Gen == state.Gen`), archive then destroy, and set status `expired`. Otherwise it does nothing (a later command superseded it).
+  - Package vars `idleTimeout = 15*time.Minute`, `maxLifetime = 8*time.Hour`. `cmd/runtime` reads `SANDBOX_IDLE_TIMEOUT` and `SANDBOX_MAX_LIFETIME` (Go durations).
+- **Archive:**
+  - new sandbox op `OpArchive`: envd `GET /archive` streams a tar.gz of the workspace **excluding `.skills/`**; sandboxd uploads it to `ws-<tenant>` key `threads/<thread>/workspace.tar.gz` (≤ 500 MiB; over the limit → `CUSTOM {"name":"workspace.not_saved","reason":"too large"}`);
+  - called by the Run workflow at the end of **every** run (success, error, cancel) and by `Expire`.
+- **Restore:** `Ensure` on a thread whose status is `expired`/`destroyed`/empty and whose archive exists creates the sandbox, then stages the archive with `proto.StageFile{ObjectKey: "threads/<thread>/workspace.tar.gz", Unpack: true}`. envd `PUT /archive` extracts through `os.Root` and rejects `..`, absolute paths and links pointing outside the root. `Assignment.Restored = true`; the first tool result of that run gets the prefix `[sandbox restored: files kept, Python variables reset]\n`.
+- **The Run workflow no longer destroys the sandbox** at the end of a run.
+- **`/cancel` (from Task 1)** must not destroy the sandbox either. A new op `OpInterrupt` makes envd SIGKILL the process group of any running bash call and restart the Python kernel (Python variables are lost; files are kept). The cancel path uses it instead of `Destroy`.
+- **`/end`:** `rpc EndThread(EndThreadRequest{thread_id}) returns (EndThreadResponse{})` → `Thread.End` → archive + `SandboxSession.Destroy`. The archive is kept (TTL of the bucket). CLI `/end` prints `thread ended; files are kept for 24 h`.
+- **Exports and downloads:**
+  - `export_artifact` writes `artifacts/<thread>/<run>/<path>`, and its result says `download with: /get <path>`.
+  - `rpc GetArtifact(GetArtifactRequest{thread_id; run_id; path}) returns (stream ArtifactChunk{bytes data; int64 total_size; string name})`. The server checks the tenant (from the thread's events), validates `path` as a clean relative path, and reads `artifacts/<thread>/<run>/<path>` in 256 KiB chunks. An empty `run_id` means the most recent run in the thread that exported `path`. Use the object store's listing under `artifacts/<thread>/`, newest by modification time.
+  - CLI `/get <path> [local-path]` (or `/get <run>/<path>`) writes the file (default `./<base name>`), prints `saved <local> (<size>)`, and refuses to overwrite unless `/get!` is used.
+- **Not-exported warning:** `proto.FileInfo` gains `ModTime time.Time`. At the end of each run, the Run workflow lists the workspace, excluding `.skills/`, and puts `"unexported": [paths]` in `RUN_FINISHED`'s payload: files modified during this run and not exported by it (≤ 20 paths). The CLI prints `  ⚠ not exported: a.pdf, report.html — ask the agent to export them`.
+- **System prompt** adds: the sandbox belongs to this thread and keeps files between runs; the user can only download files you export with `export_artifact`; export every file the user asked for.
 
 **Tests:**
-- `envd`: `TestArchiveRoundTrip`; `TestUnpackRejectsTraversal` (tar with `../x`, `/etc/x`, a symlink to `/etc` followed by `link/passwd`) → error, nothing written outside the root.
-- `agent` (integration): `TestWorkspaceCarriesOverBetweenRuns` → run 1 writes `out/a.txt` and finishes; run 2 on the same session runs `cat /workspace/out/a.txt` → content matches; `.skills/` is not restored.
-- `apigw`: `TestGetArtifactStreams`, `TestGetArtifactRejectsTraversal` (`../x`), `TestGetArtifactOtherSessionNotFound`, `TestGetArtifactOtherTenantNotFound`.
-- `cli/chat`: `TestGetWritesFileAndRefusesOverwrite`.
+- `session`: `TestSandboxIDStableAndTenantScoped` (same inputs → same ID; different tenant → different ID; always `ValidID`).
+- `envd`: `TestArchiveRoundTrip`, `TestArchiveExcludesSkills`, `TestUnpackRejectsTraversal` (tar with `../x`, `/etc/x`, a symlink to `/etc` followed by `link/passwd` → error, nothing written outside the root), `TestInterruptKillsBashAndResetsKernel`.
+- `agent` (integration, Docker/local backend):
+  - `TestSandboxPersistsAcrossRuns`: run 1 runs python `x = 41` and writes `out/a.txt`; run 2 on the same thread runs `print(x+1)` → `42` and `cat out/a.txt` → content; exactly one sandbox container existed for both runs.
+  - `TestIdleExpiryArchivesAndRestores`: `idleTimeout = 3s`; run 1 writes a file; wait 6 s → the sandbox is gone and the archive object exists; run 2 reads the file → content, and the first tool result starts with `[sandbox restored`.
+  - `TestCancelKeepsSandbox`: cancel during `sleep 300`; the next run on the thread sees earlier files.
+  - `TestRunFinishedListsUnexported`.
+- `apigw`: `TestGetArtifactStreams`, `TestGetArtifactLatestRunByPath`, `TestGetArtifactRejectsTraversal`, `TestGetArtifactOtherThreadNotFound`, `TestGetArtifactOtherTenantNotFound`, `TestEndThread`.
+- `cli`: `TestGetWritesFileAndRefusesOverwrite`, golden `unexported.golden`, `TestEndCommand`.
 
-Commit: `feat: workspace carries over between runs; artifacts download with /get`
+Commits: `refactor: session → thread` then `feat: thread-scoped sandbox with idle expiry, persistent files and /get`
 
 ---
 
@@ -249,7 +279,7 @@ Commit: `feat(toolsd): proto-first tools served as Connect and MCP`
 | Wave | Tasks | Why |
 |---|---|---|
 | 1 | Task 1 · Task 3 · Task 4 · Task 5 | 3/4/5 touch different areas; 1 is the first proto change |
-| 2 | Task 2 | Second proto/run.go change; after Task 1 |
+| 2 | Task 2 | Renames session → thread and changes the sandbox lifecycle; must follow all of wave 1 |
 | 3 | Task 6 · Task 7 | 6 needs Task 5's `KindMCP` and touches proto/run.go/CLI after 1 and 2; 7 needs Task 5's agentgateway dev setup |
 
 ## Done when

@@ -433,8 +433,10 @@ The app owns document storage and its permissions, and hands the runtime **presi
 ### Session lifecycle
 `create → active ⇄ paused → destroyed`
 
-- **One VM per run.** It is never reused across runs or tenants.
-- **Workspace carries over between runs of the same conversation** *(Claude's call)*. At the end of a run, `/workspace` is archived to the NATS Object Store (TTL = conversation idle TTL). The next run's VM restages it, so "now change the chart" works without keeping a VM alive between turns.
+- **Threads and runs** *(decided with the user, 2026-12-15)*: a **thread** is the multi-turn unit of work (AG-UI `threadId`); a **run** is one turn in it.
+- **One sandbox per thread**, never shared across threads or tenants. Files and the Python kernel persist between the thread's runs.
+- **Idle timeout 15 min, maximum lifetime 8 h** (configurable). On expiry the workspace is archived (excluding `.skills/`) and the sandbox destroyed. The workspace is also archived at the end of every run, so a node failure loses at most the current run. The next run restores the files into a fresh sandbox and the agent is told Python variables were reset.
+- **Fleet stage:** idle sandboxes are paused to a Firecracker snapshot (RAM freed, Python state kept, sub-second resume) after about 5 min, and destroyed after about 2 h.
 - **Paused** = snapshot to local disk (idle timeout or HITL wait); resumed on the same node.
 - **Destroyed** at end of run, on cancel, or when the session's maximum lifetime expires.
 - **Node loss (v1):** the session is lost; the `SandboxSession` object creates a fresh VM, restages the inputs and the outputs exported so far, and the agent is told "sandbox restored from checkpoint" so it can redo the last step.
