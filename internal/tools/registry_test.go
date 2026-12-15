@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -65,6 +66,52 @@ func TestRegistryLookup(t *testing.T) {
 	}
 	if _, ok := r.Lookup("missing"); ok {
 		t.Error("Lookup(missing) found")
+	}
+}
+
+// TestRegistryReplace covers the runtime's MCP path: the registry is built
+// before the agent can run, then replaced once discovery finishes, and the
+// handlers read it throughout.
+func TestRegistryReplace(t *testing.T) {
+	t.Parallel()
+
+	r := tools.NewRegistry(tools.Builtins()...)
+	r.Replace(tools.SandboxTools()...)
+
+	if _, ok := r.Lookup("bash"); !ok {
+		t.Error("Lookup(bash) not found after Replace")
+	}
+	if _, ok := r.Lookup("update_plan"); ok {
+		t.Error("Lookup(update_plan) survived a Replace that did not include it")
+	}
+	if got, want := len(r.Specs()), len(tools.SandboxTools()); got != want {
+		t.Errorf("Specs() returned %d tools after Replace, want %d", got, want)
+	}
+
+	// Readers must not race a replacement; run under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				_ = r.Specs()
+				_, _ = r.Lookup("bash")
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 50; j++ {
+			r.Replace(tools.Builtins()...)
+			r.Replace(tools.SandboxTools()...)
+		}
+	}()
+	wg.Wait()
+
+	if _, ok := r.Lookup("bash"); !ok {
+		t.Error("Lookup(bash) not found after concurrent replacements")
 	}
 }
 

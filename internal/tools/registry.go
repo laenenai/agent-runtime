@@ -4,32 +4,45 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"sync/atomic"
 
 	"github.com/laenenai/agent-runtime/internal/llm"
 )
 
-// Registry is an immutable set of tools addressable by name. It is safe for
-// concurrent use.
+// Registry is a set of tools addressable by name. The set behind a Registry is
+// immutable; Replace swaps in a whole new set atomically, so a Registry may be
+// read by running handlers while a later discovery adds tools (the runtime
+// rebuilds it once MCP tools become available). It is safe for concurrent use.
 type Registry struct {
-	tools map[string]Tool
+	tools atomic.Pointer[map[string]Tool]
 }
 
 // NewRegistry returns a Registry containing ts. A repeated name keeps the last
 // tool registered; callers build the set from Builtins and SandboxTools, whose
 // names do not collide.
 func NewRegistry(ts ...Tool) *Registry {
-	r := &Registry{tools: make(map[string]Tool, len(ts))}
-	for _, tool := range ts {
-		r.tools[tool.Spec().Name] = tool
-	}
+	r := &Registry{}
+	r.Replace(ts...)
 	return r
+}
+
+// Replace makes ts the registry's whole tool set. A call that is already
+// looking a tool up finishes against the set it began with; every lookup that
+// starts afterwards sees ts.
+func (r *Registry) Replace(ts ...Tool) {
+	set := make(map[string]Tool, len(ts))
+	for _, tool := range ts {
+		set[tool.Spec().Name] = tool
+	}
+	r.tools.Store(&set)
 }
 
 // Specs returns every tool's spec, sorted by name so the prompt and its
 // transcript are deterministic.
 func (r *Registry) Specs() []llm.ToolSpec {
-	specs := make([]llm.ToolSpec, 0, len(r.tools))
-	for _, tool := range r.tools {
+	set := r.lookupSet()
+	specs := make([]llm.ToolSpec, 0, len(set))
+	for _, tool := range set {
 		specs = append(specs, tool.Spec())
 	}
 	sort.Slice(specs, func(i, j int) bool { return specs[i].Name < specs[j].Name })
@@ -38,7 +51,7 @@ func (r *Registry) Specs() []llm.ToolSpec {
 
 // Lookup returns the named tool.
 func (r *Registry) Lookup(name string) (Tool, bool) {
-	tool, ok := r.tools[name]
+	tool, ok := r.lookupSet()[name]
 	return tool, ok
 }
 
@@ -55,4 +68,14 @@ func (r *Registry) Invoke(ctx context.Context, env Env, call llm.ToolCall) (Resu
 		return Result{IsError: true, Content: "invalid arguments: malformed JSON object"}, nil
 	}
 	return tool.Invoke(ctx, env, call.Arguments)
+}
+
+// lookupSet is the set a single call reads. A zero-value Registry has none;
+// NewRegistry installs a set before returning.
+func (r *Registry) lookupSet() map[string]Tool {
+	set := r.tools.Load()
+	if set == nil {
+		return nil
+	}
+	return *set
 }

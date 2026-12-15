@@ -294,9 +294,9 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	)
 }
 
-// Tool journals one tool call. A local tool runs entirely inside a Run step; a
-// sandbox tool runs outside it because its own calls to the SandboxSession
-// object are already journaled by Restate.
+// Tool journals one tool call. A local or MCP tool runs entirely inside a Run
+// step; a sandbox tool runs outside it because its own calls to the
+// SandboxSession object are already journaled by Restate.
 func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error) {
 	if err := d.stopIfCancelled(); err != nil {
 		return tools.Result{}, err
@@ -335,7 +335,10 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		env.Sandbox = sb
 		d.sandboxCreated = true
 		result, err = d.w.Registry.Invoke(d.ctx, env, call)
-	case tool.Kind() == tools.KindLocal:
+	case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
+		// A local tool and an MCP call both finish inside one journaled step.
+		// For MCP that also covers the retry: a replay reuses the journaled
+		// result, and a retry after a crash carries the same idempotency key.
 		result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
 			return d.w.Registry.Invoke(rc, env, call)
 		})

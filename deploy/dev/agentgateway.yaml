@@ -1,0 +1,17 @@
+# Dev MCP gateway. The runtime connects to it at MCP_GATEWAY_URL
+# (http://127.0.0.1:13000/mcp by default) and discovers every tool the targets
+# below expose; it names them "mcp.<tool name>".
+#
+# To expose another system, add a target and restart the gateway and the
+# runtime (see README, "MCP tools"). A target is one MCP server reachable at a
+# streamable-HTTP endpoint; the gateway does not rename its tools, so give the
+# server's tools a prefix of their own if two targets could collide.
+#
+# schema: https://agentgateway.dev/schema/config
+
+mcp:
+  port: 13000
+  targets:
+    - name: notes
+      mcp:
+        host: http://notes-mcp:13001/mcp

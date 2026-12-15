@@ -63,6 +63,32 @@ to other local projects; override with `AR_NATS_PORT`,
 mise run smoke    # end-to-end: upload a CSV, ask a question only code can answer
 ```
 
+### MCP tools
+
+The dev stack includes a sample MCP server (`deploy/dev/mcp/notes`, tools
+`notes.list`, `notes.get`, `notes.create`, `notes.delete`, state in memory) and
+[agentgateway](https://agentgateway.dev) on `127.0.0.1:13000`. The runtime
+discovers the gateway's tools at startup (`MCP_GATEWAY_URL`, default
+`http://127.0.0.1:13000/mcp`), names them `mcp.<tool name>` (so the model sees
+`mcp.notes.create`) and exposes them to the agent. A tool its server does not
+declare read-only is treated as a write and will ask for approval once the
+approval flow lands.
+
+To expose another system, add it as a target in `deploy/dev/agentgateway.yaml`:
+
+```yaml
+mcp:
+  targets:
+    - name: crm
+      mcp:
+        host: http://crm-mcp:3000/mcp
+```
+
+Then `docker compose -f deploy/dev/compose.yaml restart agentgateway` and
+restart the runtime (`mise run dev`); discovery runs again and the new tools
+appear. The gateway does not rename a server's tools, so prefix them on the
+server if two targets could collide.
+
 ### Manual
 
 Each piece on its own, for when you are changing one of them:

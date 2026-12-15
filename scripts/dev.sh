@@ -24,6 +24,7 @@ logs="build/dev/logs"
 nats_url="nats://127.0.0.1:${nats_port}"
 ingress_url="http://127.0.0.1:${ingress_port}"
 searxng_url="http://127.0.0.1:${searxng_port}"
+gateway_url="http://127.0.0.1:${AR_AGENTGATEWAY_PORT:-13000}/mcp"
 
 # --- model gateway settings ------------------------------------------------
 
@@ -179,6 +180,11 @@ if ! await_port "$admin_port" 30; then
   echo "dev: Restate admin did not accept connections on 127.0.0.1:${admin_port} within 30s — see: docker compose -f deploy/dev/compose.yaml logs restate" >&2
   exit 1
 fi
+# MCP is optional: the runtime retries discovery, so a slow gateway only delays
+# the MCP tools rather than failing the stack.
+if ! await_port "${AR_AGENTGATEWAY_PORT:-13000}" 30; then
+  echo "dev: agentgateway did not listen on 127.0.0.1:${AR_AGENTGATEWAY_PORT:-13000} within 30s — MCP tools will be missing until discovery succeeds" >&2
+fi
 
 if ! docker image inspect agent-sandbox-base:dev >/dev/null 2>&1; then
   echo "image: agent-sandbox-base:dev missing, building it"
@@ -210,6 +216,7 @@ echo "start: runtime, bridge, sandboxd, apigw"
     MODEL="$model" \
     MODELS="$models_csv" \
     SEARXNG_URL="$searxng_url" \
+    MCP_GATEWAY_URL="$gateway_url" \
     SKILLS_DIR=skills/examples \
     LISTEN="$runtime_addr"
   exec build/bin/runtime

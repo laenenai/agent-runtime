@@ -31,10 +31,13 @@ import (
 // needs a live sandbox from one that only reads the loaded skill catalog.
 type Kind string
 
-// The two kinds of tool.
+// The kinds of tool. KindLocal and KindSandbox run in this repository;
+// KindMCP is a tool on an MCP server reached through the agentgateway, and its
+// call is journaled as one durable step.
 const (
 	KindLocal   Kind = "local"
 	KindSandbox Kind = "sandbox"
+	KindMCP     Kind = "mcp"
 )
 
 // Result is the model-visible outcome of one tool call. IsError marks a

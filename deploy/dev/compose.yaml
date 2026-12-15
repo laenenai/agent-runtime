@@ -27,3 +27,27 @@ services:
       - "127.0.0.1:${AR_SEARXNG_PORT:-18888}:8080"
     volumes:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+
+  # The sample MCP server the agent talks to through agentgateway. It has no
+  # host port: only the gateway reaches it.
+  notes-mcp:
+    build:
+      context: ./mcp/notes
+    environment:
+      MCP_ADDR: ":13001"
+
+  # Exposes MCP servers to the runtime at 127.0.0.1:13000/mcp, adding targets
+  # from agentgateway.yaml.
+  agentgateway:
+    image: cr.agentgateway.dev/agentgateway:v1.8.1
+    command: ["-f", "/etc/agentgateway/config.yaml"]
+    ports:
+      - "127.0.0.1:${AR_AGENTGATEWAY_PORT:-13000}:13000"
+    environment:
+      # A fixed disposable key, so the gateway does not try to write a
+      # generated one next to the read-only config mount. Dev only.
+      SESSION_KEY: "8d0e1c4f2a6b9d3e7f5a1c2b4d6e8f0a9c1b3d5e7f2a4c6b8d0e1f3a5c7b9d2e"
+    volumes:
+      - ./agentgateway.yaml:/etc/agentgateway/config.yaml:ro
+    depends_on:
+      - notes-mcp

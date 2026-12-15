@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -81,14 +82,17 @@ func run() error {
 		}
 	}
 
-	allTools := append(tools.Builtins(), tools.WebTools(tools.WebConfig{
+	base := append(tools.Builtins(), tools.WebTools(tools.WebConfig{
 		SearxURL: os.Getenv("SEARXNG_URL"),
 		// fetch_url takes its URL from the model, so the client that dials it
 		// must refuse private addresses on every redirect hop.
 		HTTP: netguard.Client(30 * time.Second),
 	})...)
-	allTools = append(allTools, tools.SandboxTools()...)
-	registry := tools.NewRegistry(allTools...)
+	base = append(base, tools.SandboxTools()...)
+	registry := tools.NewRegistry(base...)
+	if gatewayURL := os.Getenv("MCP_GATEWAY_URL"); gatewayURL != "" {
+		go discoverMCPTools(ctx, gatewayURL, registry, base)
+	}
 	pub := events.NewPublisher(js)
 	workflow := &agent.RunWorkflow{
 		LLM:      llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
@@ -140,4 +144,52 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// mcpRetryInterval is how long discovery waits before retrying a gateway that
+// is not up yet. A gateway that starts after the runtime is the normal case in
+// the dev stack, and in production it is the recovering case.
+const mcpRetryInterval = 30 * time.Second
+
+// discoverMCPTools adds the gateway's tools to registry, retrying until the
+// gateway answers or the process stops. Failure is a warning rather than a
+// fatal error: the runtime works without MCP tools, and a gateway that appears
+// later is picked up by the next attempt.
+func discoverMCPTools(ctx context.Context, url string, registry *tools.Registry, base []tools.Tool) {
+	for {
+		discovered, err := tools.DiscoverMCP(ctx, url)
+		if err == nil {
+			all := make([]tools.Tool, 0, len(base)+len(discovered))
+			all = append(all, base...)
+			all = append(all, discovered...)
+			registry.Replace(all...)
+			// The URL is operator configuration, not request data, and logURL
+			// strips any userinfo; a parsed URL also escapes control
+			// characters, so G706's log-injection concern cannot arise here.
+			//nolint:gosec // operator-set URL, userinfo stripped by logURL
+			slog.Info(fmt.Sprintf("mcp: %d tools from %s", len(discovered), logURL(url)))
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Warn("mcp: discovery failed; retrying", "url", logURL(url), "error", err)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(mcpRetryInterval):
+		}
+	}
+}
+
+// logURL renders a configured URL without its userinfo. A URL may carry a
+// credential, and the one place it must never appear is a log line.
+func logURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(unparsable url)"
+	}
+	u.User = nil
+	return u.String()
 }
