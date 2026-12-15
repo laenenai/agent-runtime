@@ -25,6 +25,10 @@ import (
 // passing test and the manual stack disagree about nothing.
 const restateImage = "restatedev/restate:1.5.2"
 
+// restateStartAttempts bounds how often RestateEndpoint retries a container
+// start that failed for an infrastructure reason.
+const restateStartAttempts = 3
+
 // RestateEndpoint serves defs from this process and returns an ingress client
 // for a Restate container registered against it.
 //
@@ -65,16 +69,29 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 		t.Fatalf("testenv: service port %q: %v", portStr, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
-	ctr, err := testcontainers.Run(ctx, restateImage,
-		testcontainers.WithExposedPorts("8080/tcp", "9070/tcp"),
-		testcontainers.WithHostPortAccess(port),
-		testcontainers.WithWaitStrategy(
-			wait.ForHTTP("/health").WithPort("9070/tcp").WithStartupTimeout(60*time.Second),
-		),
-	)
+	// Starting Restate with host port access also starts testcontainers' sshd
+	// helper. Under a loaded Docker daemon (parallel container tests, image
+	// builds) that helper's readiness check can time out even though nothing
+	// is wrong, which made the merge gate fail at random. Retry the whole
+	// start a bounded number of times, removing any half-started container.
+	var ctr testcontainers.Container
+	for attempt := 1; attempt <= restateStartAttempts; attempt++ {
+		ctr, err = testcontainers.Run(ctx, restateImage,
+			testcontainers.WithExposedPorts("8080/tcp", "9070/tcp"),
+			testcontainers.WithHostPortAccess(port),
+			testcontainers.WithWaitStrategy(
+				wait.ForHTTP("/health").WithPort("9070/tcp").WithStartupTimeout(60*time.Second),
+			),
+		)
+		if err == nil {
+			break
+		}
+		_ = testcontainers.TerminateContainer(ctr) // nil-safe; removes a half-started container
+		t.Logf("testenv: start Restate (attempt %d/%d): %v", attempt, restateStartAttempts, err)
+	}
 	if err != nil {
 		t.Fatalf("testenv: start Restate: %v", err)
 	}
