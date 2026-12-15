@@ -2,9 +2,9 @@
 // the SANDBOX_SESSIONS work queue, runs one VM per session through the
 // configured backend and serves that session's commands over NATS.
 //
-// The default backend is Firecracker. The local backend runs envd on the host
-// with no isolation at all and is for development only, so it refuses to start
-// without --insecure-local.
+// The default backend is Firecracker. The Docker and local backends are
+// development-grade and require --allow-dev-backends; local additionally
+// requires --insecure-local because it runs envd on the host with no isolation.
 package main
 
 import (
@@ -37,7 +37,8 @@ func run() error {
 		natsURL       = flag.String("nats-url", nats.DefaultURL, "NATS server URL")
 		natsCreds     = flag.String("nats-creds", "", "path to this node's NATS credentials file")
 		capacity      = flag.Int("capacity", 4, "maximum number of concurrent sandbox sessions")
-		backend       = flag.String("backend", "firecracker", "VM backend: firecracker or local")
+		backend       = flag.String("backend", "firecracker", "VM backend: firecracker, docker or local")
+		allowDev      = flag.Bool("allow-dev-backends", false, "allow the docker and local backends, whose isolation is development-grade")
 		insecureLocal = flag.Bool("insecure-local", false, "allow --backend=local, which runs envd on the host")
 
 		fcFirecracker = flag.String("fc-firecracker", "", "path to the Firecracker binary")
@@ -63,7 +64,7 @@ func run() error {
 		UID:            *fcUID,
 		GID:            *fcGID,
 	}
-	vms, cleanup, err := newVMManager(*backend, *insecureLocal, fc)
+	vms, cleanup, err := newVMManager(*backend, *allowDev, *insecureLocal, fc)
 	if err != nil {
 		return err
 	}
@@ -95,19 +96,32 @@ func run() error {
 
 // newVMManager selects the backend. cleanup is always safe to call and removes
 // anything the backend allocated outside a session.
-func newVMManager(backend string, insecureLocal bool, fc node.FirecrackerConfig) (node.VMManager, func(), error) {
+func newVMManager(backend string, allowDev, insecureLocal bool, fc node.FirecrackerConfig) (node.VMManager, func(), error) {
 	noop := func() {}
 	switch backend {
 	case "local":
+		if !allowDev {
+			return nil, noop, errors.New("sandboxd: --backend=local requires --allow-dev-backends: its isolation is development-grade")
+		}
 		if !insecureLocal {
 			return nil, noop, errors.New("sandboxd: --backend=local requires --insecure-local: envd runs on the host with no isolation")
 		}
-		slog.Warn("sandboxd: local backend is insecure and for development only")
+		slog.Warn("sandboxd: local backend isolation is development-grade; envd runs on the host with no isolation")
 		dir, err := os.MkdirTemp("", "sandboxd-local-")
 		if err != nil {
 			return nil, noop, fmt.Errorf("sandboxd: local workspace root: %w", err)
 		}
 		return node.NewLocalManager(dir), func() { _ = os.RemoveAll(dir) }, nil
+	case "docker":
+		if !allowDev {
+			return nil, noop, errors.New("sandboxd: --backend=docker requires --allow-dev-backends: its isolation is development-grade")
+		}
+		slog.Warn("sandboxd: docker backend isolation is development-grade; use firecracker in production")
+		vms, err := node.NewDockerManager(node.DockerConfig{})
+		if err != nil {
+			return nil, noop, err
+		}
+		return vms, noop, nil
 	case "firecracker":
 		// NewFirecrackerManager rejects a missing binary path, image dir or
 		// root uid/gid, so a misconfigured node fails here rather than booting

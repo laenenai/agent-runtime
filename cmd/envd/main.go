@@ -1,5 +1,7 @@
 // Command envd is the in-VM sandbox agent. It listens on a vsock port (or on a
 // unix socket with -unix, for development) and serves the envd HTTP API over it.
+// Its -connect mode relays stdin and stdout to a unix socket, which is how the
+// Docker backend carries that API through `docker exec`.
 //
 // It is the only process the sandbox node talks to inside a microVM, and it runs
 // with the workspace as its root. The binary is built with CGO_ENABLED=0 and
@@ -11,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -34,8 +37,16 @@ func run() error {
 		vsockPort = flag.Uint("vsock-port", proto.EnvdVsockPort, "vsock port to listen on")
 		root      = flag.String("root", "/workspace", "workspace root envd may touch")
 		unixPath  = flag.String("unix", "", "listen on this unix socket instead of vsock (development)")
+		connect   = flag.String("connect", "", "relay stdin and stdout to this unix socket (used by docker exec)")
 	)
 	flag.Parse()
+
+	if *connect != "" {
+		if *unixPath != "" {
+			return errors.New("envd: -connect and -unix are mutually exclusive")
+		}
+		return relay(*connect)
+	}
 
 	if *vsockPort == 0 || *vsockPort > math.MaxUint32 {
 		return errors.New("envd: -vsock-port is out of range")
@@ -84,4 +95,46 @@ func listenUnix(path string) (net.Listener, error) {
 		return nil, fmt.Errorf("envd: listen unix: %w", err)
 	}
 	return l, nil
+}
+
+// relay copies stdin to the unix socket and the socket back to stdout. It is the
+// other half of the Docker transport: `docker exec -i <ctr> envd --connect
+// <socket>` makes one process per envd connection, and this process is that
+// connection's pipe. It returns when either side closes, so neither the sandbox
+// node nor the container is left with a half-open connection.
+func relay(socketPath string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		return fmt.Errorf("envd: connect: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Closing the socket must also unblock the stdin pump when the server ends
+	// first; closing stdin unblocks it directly.
+	go func() {
+		<-ctx.Done()
+		_ = conn.Close()
+	}()
+
+	errc := make(chan error, 2)
+	go func() {
+		_, err := io.Copy(conn, os.Stdin)
+		errc <- err
+	}()
+	go func() {
+		_, err := io.Copy(os.Stdout, conn)
+		errc <- err
+	}()
+
+	err = <-errc
+	_ = conn.Close()
+	_ = os.Stdin.Close()
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		return fmt.Errorf("envd: connect: %w", err)
+	}
+	return nil
 }

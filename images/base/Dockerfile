@@ -31,8 +31,12 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages -r /tmp/requir
 
 COPY ${ENVD} /usr/local/bin/envd
 COPY envd-init /sbin/envd-init
+# The Docker backend runs the container as uid 1000 (--user 1000:1000), so the
+# workspace volume must be owned by that user or envd could not write to it. The
+# directory is empty, so the named volume copies this ownership on first use.
 RUN chmod 0755 /usr/local/bin/envd /sbin/envd-init \
- && mkdir -p /workspace /proc /sys /dev /tmp
+ && mkdir -p /workspace /proc /sys /dev /tmp \
+ && chown 1000:1000 /workspace
 
 # The kernel boots with init=/sbin/envd-init; there is no login shell.
 ENTRYPOINT ["/sbin/envd-init"]
