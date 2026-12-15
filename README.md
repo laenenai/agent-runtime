@@ -115,7 +115,7 @@ server's own name (`fx_convert`), so `gatewayctl` strips the runtime's `mcp_`
 and the target prefix. That mapping is lossy for a server name containing
 characters the runtime had to replace (the notes server's `notes.list` is
 `mcp_notes_notes_create` at the runtime): such a tool stays enforced by the
-runtime, and later the STS, but cannot be named in the gateway's deny list.
+runtime (which also refuses to issue tool tokens for them), but cannot be named in the gateway's deny list.
 `curl -i 127.0.0.1:9082/healthz` answers 503 while `gatewayctl`'s watch is
 disconnected; it keeps the last rendered config in place meanwhile.
 

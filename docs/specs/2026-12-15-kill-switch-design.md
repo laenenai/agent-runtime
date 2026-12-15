@@ -8,7 +8,7 @@
 
 An operator must be able to **stop a tool, a skill, a model, or all runs of a tenant immediately**, during an incident, without a deploy and without waiting for anyone. The stop has to hold even if one enforcement point is wrong or slow.
 
-agentgateway alone can't do this: sandbox tools (`python`, `bash`), web tools and built-ins never pass through it. So the switch has **one control source** and **three independent enforcement points**: the runtime, the STS, and agentgateway.
+agentgateway alone can't do this: sandbox tools (`python`, `bash`), web tools and built-ins never pass through it. So the switch has **one control source** and **independent enforcement points**: the runtime (including the tool tokens it issues) and agentgateway.
 
 ## 2. Goals, non-goals, anti-goals
 
@@ -78,7 +78,7 @@ global.model.zai-org/GLM-5.3        (stored with "/" escaped, see §4.1)
 
 ### 4.2 Who writes
 
-Only the **control API** writes (§7). No runtime component writes to `controls`. The NATS permissions: the API gateway's account may `put` and `delete` on `$KV.controls.>`; the runtime, STS and gateway watcher may only read and watch.
+Only the **control API** writes (§7). No runtime component writes to `controls`. The NATS permissions: the API gateway's account may `put` and `delete` on `$KV.controls.>`; the runtime and the gateway watcher may only read and watch.
 
 ## 5. Enforcement points
 
@@ -109,11 +109,10 @@ Only the **control API** writes (§7). No runtime component writes to `controls`
 - **On start-up,** the runtime refuses to start runs until its first full snapshot has loaded. Without one there is no known state to run on.
 - **If the watch disconnects,** the runtime **keeps enforcing the last known snapshot, with no time limit**, and keeps starting and running runs. It logs a WARN every 10 s while disconnected, exposes `controls_stale_seconds` (an alert threshold is the operator's choice), and resumes the watch automatically. A switch set during the outage takes effect as soon as the watch reconnects.
 
-### 5.2 STS (MCP tools)
+### 5.2 Tool-token issuance (MCP tools)
 
-- The STS runs the same `controls.Watcher` and **refuses to issue a tool token** for a stopped tool, skill or tenant run. An MCP call therefore can't happen even if the runtime and agentgateway were both wrong.
-- Tokens issued before the stop expire within 60 s. That's the maximum window, and the runtime's own call-time check normally closes it immediately.
-- *(The STS is not built yet; this section is its contract. Until it exists, the runtime and agentgateway carry the enforcement.)*
+*(Updated 2026-12-15: there is no STS; the runtime issues tool tokens itself, design §17a.)*
+- The runtime **refuses to issue a tool token** for a stopped tool, skill, model or tenant run, using the same snapshot. An MCP call can then reach agentgateway only with a token minted before the stop; such tokens expire within 60 s, and agentgateway's own deny list (§5.3) refuses them sooner.
 
 ### 5.3 agentgateway (MCP tools, independent of the runtime)
 
@@ -137,7 +136,7 @@ Only the **control API** writes (§7). No runtime component writes to `controls`
 
 **Authorization:**
 - **now (dev auth):** the `X-Role: platform-admin` or `tenant-admin` header;
-- **with the STS:** `platform_admin` for global switches; `admin` of the tenant for that tenant's switches. A tenant admin can never set or remove a global switch.
+- **with run tokens (design §17a):** `platform_admin` for global switches; `admin` of the tenant for that tenant's switches, taken from the caller's app-issued token. A tenant admin can never set or remove a global switch.
 
 **Audit:** every Stop and Resume publishes `audit.<tenant>.control` (or `audit._global.control`) with kind, name, scope, reason, who, until and the previous value. Same JetStream stream as run audits; de-duplicated by the KV revision.
 

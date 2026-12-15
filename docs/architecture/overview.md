@@ -26,13 +26,13 @@ flowchart LR
     end
     mgw[Model gateway<br/>classification routing]
     router[Tool router]
-    policy[Policy<br/>Cedar + token scopes — see open question]
+    policy[Authorization<br/>app-issued run token · runtime-issued tool tokens]
     registry[Skill registry<br/>+ workflow review]
     bridge[Sandbox bridge]
     nats[(NATS ×3<br/>JetStream · KV · Object Store)]
     pg[(Postgres ×3 + pgvector<br/>RLS · sqlc · pgmigrate)]
     audit[(audit<br/>hash-chained log)]
-    bao[(OpenBao<br/>secrets · transit · PKI)]
+    bao[(OpenBao<br/>signing + encryption keys · secrets · PKI)]
     egress[Egress proxy]
   end
 
