@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -42,6 +43,56 @@ const (
 	defaultAuditRetention = 720 * time.Hour
 	auditDuplicates       = 24 * time.Hour
 )
+
+// Options describes one process's NATS connection. The URL is required; CA,
+// user and password or a creds file are optional so the same code runs against
+// a TLS development server, a local unauthenticated server in tests, and a
+// production server with per-identity JWT credentials.
+type Options struct {
+	URL           string
+	Name          string
+	CAFile        string
+	User          string
+	Password      string
+	CredsFile     string
+	RetryOnFailed bool
+}
+
+// Connect centralises every process's NATS client options: a name for server
+// logs, TLS rooted at CAFile, and either a credentials file or a dev
+// user/password. A CAFile turns on TLS (nats.RootCAs does), so a process
+// configured with the dev CA cannot silently fall back to plaintext.
+func Connect(opts Options) (*nats.Conn, error) {
+	if opts.URL == "" {
+		return nil, errors.New("natsx: NATS URL is required")
+	}
+	nopts := []nats.Option{
+		nats.Name(opts.Name),
+		nats.Timeout(10 * time.Second),
+		nats.MaxReconnects(-1),
+		// Make a denied subscription visible on NextMsg rather than only in
+		// the connection's LastError. A subject boundary that fails open is a
+		// security bug, and the permission tests assert this explicitly.
+		nats.PermissionErrOnSubscribe(true),
+	}
+	switch {
+	case opts.CredsFile != "":
+		nopts = append(nopts, nats.UserCredentials(opts.CredsFile))
+	case opts.User != "" || opts.Password != "":
+		nopts = append(nopts, nats.UserInfo(opts.User, opts.Password))
+	}
+	if opts.CAFile != "" {
+		nopts = append(nopts, nats.RootCAs(opts.CAFile))
+	}
+	if opts.RetryOnFailed {
+		nopts = append(nopts, nats.RetryOnFailedConnect(true))
+	}
+	nc, err := nats.Connect(opts.URL, nopts...)
+	if err != nil {
+		return nil, fmt.Errorf("natsx: connect: %w", err)
+	}
+	return nc, nil
+}
 
 // ErrInvalidID is returned when an identifier fails ValidID.
 var ErrInvalidID = errors.New("natsx: invalid identifier")

@@ -17,12 +17,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
@@ -38,17 +38,24 @@ func main() {
 func run() error {
 	var (
 		natsURL        = flag.String("nats-url", nats.DefaultURL, "NATS server URL")
+		natsCA         = flag.String("nats-ca", os.Getenv("NATS_CA"), "path to the CA certificate for NATS TLS")
+		natsUser       = flag.String("nats-user", os.Getenv("NATS_USER"), "NATS username")
+		natsPassword   = flag.String("nats-password", os.Getenv("NATS_PASSWORD"), "NATS password")
+		natsCreds      = flag.String("nats-creds", os.Getenv("NATS_CREDS"), "path to a NATS credentials file (production)")
 		restateIngress = flag.String("restate-ingress", "http://127.0.0.1:8080", "Restate ingress base URL")
 	)
 	flag.Parse()
 
-	nc, err := nats.Connect(*natsURL,
-		nats.Name("bridge"),
-		nats.Timeout(10*time.Second),
-		nats.MaxReconnects(-1),
-	)
+	nc, err := natsx.Connect(natsx.Options{
+		URL:       *natsURL,
+		Name:      "bridge",
+		CAFile:    *natsCA,
+		User:      *natsUser,
+		Password:  *natsPassword,
+		CredsFile: *natsCreds,
+	})
 	if err != nil {
-		return fmt.Errorf("bridge: connect nats: %w", err)
+		return fmt.Errorf("bridge: %w", err)
 	}
 	defer nc.Close()
 	js, err := jetstream.New(nc)

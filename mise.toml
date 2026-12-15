@@ -80,7 +80,7 @@ run = "go run ./cmd/artctl chat"
 
 [tasks.dev-up]
 description = "Start Restate and NATS for manual runs (tests do not need this)."
-run = "docker compose -f deploy/dev/compose.yaml up -d"
+run = "bash scripts/dev.sh --infra-only"
 
 [tasks.dev-down]
 run = "docker compose -f deploy/dev/compose.yaml down"

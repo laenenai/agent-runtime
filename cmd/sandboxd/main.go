@@ -16,11 +16,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 )
 
@@ -35,7 +35,10 @@ func run() error {
 	var (
 		nodeID        = flag.String("node-id", "", "unique node identifier, e.g. sandbox-01")
 		natsURL       = flag.String("nats-url", nats.DefaultURL, "NATS server URL")
-		natsCreds     = flag.String("nats-creds", "", "path to this node's NATS credentials file")
+		natsCA        = flag.String("nats-ca", os.Getenv("NATS_CA"), "path to the CA certificate for NATS TLS")
+		natsUser      = flag.String("nats-user", os.Getenv("NATS_USER"), "NATS username")
+		natsPassword  = flag.String("nats-password", os.Getenv("NATS_PASSWORD"), "NATS password")
+		natsCreds     = flag.String("nats-creds", os.Getenv("NATS_CREDS"), "path to this node's NATS credentials file")
 		capacity      = flag.Int("capacity", 4, "maximum number of concurrent sandbox sessions")
 		backend       = flag.String("backend", "firecracker", "VM backend: firecracker, docker or local")
 		allowDev      = flag.Bool("allow-dev-backends", false, "allow the docker and local backends, whose isolation is development-grade")
@@ -70,17 +73,16 @@ func run() error {
 	}
 	defer cleanup()
 
-	opts := []nats.Option{
-		nats.Name("sandboxd-" + *nodeID),
-		nats.Timeout(10 * time.Second),
-		nats.MaxReconnects(-1),
-	}
-	if *natsCreds != "" {
-		opts = append(opts, nats.UserCredentials(*natsCreds))
-	}
-	nc, err := nats.Connect(*natsURL, opts...)
+	nc, err := natsx.Connect(natsx.Options{
+		URL:       *natsURL,
+		Name:      "sandboxd-" + *nodeID,
+		CAFile:    *natsCA,
+		User:      *natsUser,
+		Password:  *natsPassword,
+		CredsFile: *natsCreds,
+	})
 	if err != nil {
-		return fmt.Errorf("sandboxd: connect nats: %w", err)
+		return fmt.Errorf("sandboxd: %w", err)
 	}
 	defer nc.Close()
 	js, err := jetstream.New(nc)

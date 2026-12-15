@@ -73,13 +73,16 @@ func run() error {
 	}
 	session.SetLifecycle(idle, lifetime)
 
-	nc, err := nats.Connect(natsURL,
-		nats.Name("runtime"),
-		nats.Timeout(10*time.Second),
-		nats.MaxReconnects(-1),
-	)
+	nc, err := natsx.Connect(natsx.Options{
+		URL:       natsURL,
+		Name:      "runtime",
+		CAFile:    os.Getenv("NATS_CA"),
+		User:      os.Getenv("NATS_USER"),
+		Password:  os.Getenv("NATS_PASSWORD"),
+		CredsFile: os.Getenv("NATS_CREDS"),
+	})
 	if err != nil {
-		return fmt.Errorf("runtime: connect nats: %w", err)
+		return fmt.Errorf("runtime: %w", err)
 	}
 	defer nc.Close()
 	js, err := jetstream.New(nc)
@@ -160,7 +163,12 @@ func run() error {
 	}
 	sandbox := &session.Object{NC: nc, JS: js}
 
-	srv, err := server.NewRestate().
+	identityKey := os.Getenv("RESTATE_IDENTITY_PUBLIC_KEY")
+	if identityKey == "" {
+		return errors.New("runtime: RESTATE_IDENTITY_PUBLIC_KEY is required: the endpoint must reject unsigned requests")
+	}
+
+	srv, err := newRestateServer(identityKey).
 		Bind(restate.Reflect(workflow)).
 		Bind(restate.Reflect(&agent.ThreadObject{})).
 		Bind(restate.Reflect(sandbox)).
@@ -199,6 +207,18 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// newRestateServer builds the SDK endpoint. A non-empty identity key makes
+// every request validate Restate's signature; the key is the public half of
+// the private key the Restate server signs with. It is deliberately a helper
+// so the endpoint's identity requirement is exercised by a test.
+func newRestateServer(identityKey string) *server.Restate {
+	srv := server.NewRestate()
+	if identityKey != "" {
+		srv = srv.WithIdentityV1(identityKey)
+	}
+	return srv
 }
 
 // runtimeHandler serves the Restate endpoint and exposes the control staleness

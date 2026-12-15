@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Generate the development TLS certificates and the Restate request-identity
+# key into build/dev/certs/ (git-ignored).
+#
+# The files are idempotent: an existing key is never replaced, because Restate
+# and every connected client must keep trusting the same identity across a
+# restart. Delete the directory to rotate everything.
+#
+# Files:
+#   ca.pem, ca-key.pem                 self-signed CA
+#   server.pem, server-key.pem         NATS listener for "nats", "localhost"
+#                                      and 127.0.0.1
+#   restate-identity.pem               Ed25519 private key for Restate request
+#                                      signing (mode 0600)
+#   restate-identity.pub               "publickeyv1_..." given to cmd/runtime
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+certs_dir="build/dev/certs"
+mkdir -p "$certs_dir"
+chmod 700 "$certs_dir"
+
+openssl_bin="${OPENSSL_BIN:-}"
+if [[ -z $openssl_bin ]]; then
+  for candidate in \
+    "$(command -v openssl 2>/dev/null || true)" \
+    /opt/homebrew/bin/openssl \
+    /usr/local/bin/openssl \
+    /opt/homebrew/opt/openssl@3/bin/openssl \
+    /usr/local/opt/openssl@3/bin/openssl; do
+    if [[ -n $candidate && -x $candidate ]] && "$candidate" version 2>/dev/null | grep -qE '^OpenSSL ([3-9])\.'; then
+      openssl_bin="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z $openssl_bin ]]; then
+  echo "dev-certs: OpenSSL 3+ is required (macOS: brew install openssl@3, then retry)" >&2
+  exit 1
+fi
+
+# --- CA --------------------------------------------------------------------
+
+if [[ ! -s "$certs_dir/ca.pem" || ! -s "$certs_dir/ca-key.pem" ]]; then
+  (
+    umask 077
+    "$openssl_bin" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+      -out "$certs_dir/ca-key.pem"
+  )
+  "$openssl_bin" req -x509 -new -key "$certs_dir/ca-key.pem" -sha256 -days 3650 \
+    -subj "/CN=agent-runtime-dev-ca" -out "$certs_dir/ca.pem"
+fi
+
+# --- NATS server certificate ----------------------------------------------
+
+if [[ ! -s "$certs_dir/server.pem" || ! -s "$certs_dir/server-key.pem" ]]; then
+  (
+    umask 077
+    "$openssl_bin" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+      -out "$certs_dir/server-key.pem"
+  )
+  csr="$(mktemp "${TMPDIR:-/tmp}/agent-runtime-csr.XXXXXX")"
+  ext="$(mktemp "${TMPDIR:-/tmp}/agent-runtime-ext.XXXXXX")"
+  trap 'rm -f "$csr" "$ext"' EXIT
+  "$openssl_bin" req -new -key "$certs_dir/server-key.pem" -subj "/CN=nats" -out "$csr"
+  cat >"$ext" <<'EOF'
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:nats,DNS:localhost,IP:127.0.0.1
+EOF
+  "$openssl_bin" x509 -req -in "$csr" -CA "$certs_dir/ca.pem" \
+    -CAkey "$certs_dir/ca-key.pem" -CAcreateserial \
+    -out "$certs_dir/server.pem" -days 825 -sha256 -extfile "$ext"
+  rm -f "$csr" "$ext"
+  trap - EXIT
+fi
+
+# --- Restate request identity ---------------------------------------------
+
+if [[ ! -s "$certs_dir/restate-identity.pem" ]]; then
+  (
+    umask 077
+    "$openssl_bin" genpkey -algorithm ed25519 -out "$certs_dir/restate-identity.pem"
+  )
+fi
+
+# Restate expects "publickeyv1_" plus the base58 encoding of the raw 32-byte
+# Ed25519 public key. The DER SubjectPublicKeyInfo is 44 bytes, so its last 32
+# bytes are the key.
+public_key="$(
+  "$openssl_bin" pkey -in "$certs_dir/restate-identity.pem" -pubout -outform DER 2>/dev/null |
+    tail -c 32 |
+    python3 -c '
+import sys
+alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+data = sys.stdin.buffer.read()
+if len(data) != 32:
+    raise SystemExit("expected a 32-byte Ed25519 public key")
+zeros = 0
+for b in data:
+    if b != 0:
+        break
+    zeros += 1
+n = int.from_bytes(data, "big")
+out = ""
+while n:
+    n, rem = divmod(n, 58)
+    out = alphabet[rem] + out
+print("1" * zeros + out)
+'
+)"
+
+chmod 600 "$certs_dir/ca-key.pem" "$certs_dir/server-key.pem" "$certs_dir/restate-identity.pem"
+chmod 644 "$certs_dir/ca.pem" "$certs_dir/server.pem"
+printf 'publickeyv1_%s\n' "$public_key" >"$certs_dir/restate-identity.pub"
+chmod 644 "$certs_dir/restate-identity.pub"
+
+echo "dev-certs: wrote TLS material and Restate identity to $certs_dir"

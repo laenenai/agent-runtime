@@ -24,6 +24,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 )
 
@@ -61,13 +62,16 @@ func run() error {
 		defaultModel = models[0]
 	}
 
-	nc, err := nats.Connect(natsURL,
-		nats.Name("apigw"),
-		nats.Timeout(10*time.Second),
-		nats.MaxReconnects(-1),
-	)
+	nc, err := natsx.Connect(natsx.Options{
+		URL:       natsURL,
+		Name:      "apigw",
+		CAFile:    os.Getenv("NATS_CA"),
+		User:      os.Getenv("NATS_USER"),
+		Password:  os.Getenv("NATS_PASSWORD"),
+		CredsFile: os.Getenv("NATS_CREDS"),
+	})
 	if err != nil {
-		return fmt.Errorf("apigw: connect nats: %w", err)
+		return fmt.Errorf("apigw: %w", err)
 	}
 	defer nc.Close()
 	js, err := jetstream.New(nc)

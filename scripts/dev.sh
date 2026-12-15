@@ -13,6 +13,45 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# --- development secrets ---------------------------------------------------
+#
+# Certificates and the Restate request-identity key are generated once under
+# build/dev/certs (git-ignored). JS_KEY encrypts JetStream at rest and is
+# generated once into build/dev/secrets/js.key with mode 0600. Neither value is
+# ever printed.
+bash scripts/dev-certs.sh
+
+certs_dir="build/dev/certs"
+secrets_dir="build/dev/secrets"
+mkdir -p "$secrets_dir"
+chmod 700 "$secrets_dir"
+js_key_file="$secrets_dir/js.key"
+if [[ ! -s $js_key_file ]]; then
+  (
+    umask 077
+    head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' >"$js_key_file"
+  )
+fi
+chmod 600 "$js_key_file"
+export JS_KEY="$(cat "$js_key_file")"
+identity_public_key="$(cat "$certs_dir/restate-identity.pub")"
+
+nats_ca="$certs_dir/ca.pem"
+# These dev-only passwords must match deploy/dev/nats/nats.conf.
+nats_runtime_password="dev-runtime-password"
+nats_apigw_password="dev-apigw-password"
+nats_bridge_password="dev-bridge-password"
+nats_node_password="dev-node-password"
+
+# `mise run dev-up` starts just the containers; it still needs the same
+# certificates and encryption key, so it comes through this path rather than
+# asking the developer to reproduce the generation by hand.
+if [[ ${1:-} == "--infra-only" ]]; then
+  echo "infra: docker compose up -d --build"
+  docker compose -f deploy/dev/compose.yaml up -d --build
+  exit 0
+fi
+
 nats_port="${AR_NATS_PORT:-14222}"
 ingress_port="${AR_RESTATE_INGRESS_PORT:-18080}"
 admin_port="${AR_RESTATE_ADMIN_PORT:-19070}"
@@ -215,6 +254,10 @@ echo "start: runtime, bridge, sandboxd, apigw"
 # runtime process's environment and no other child's.
 (
   export NATS_URL="$nats_url" \
+    NATS_CA="$nats_ca" \
+    NATS_USER=runtime \
+    NATS_PASSWORD="$nats_runtime_password" \
+    RESTATE_IDENTITY_PUBLIC_KEY="$identity_public_key" \
     LITELLM_URL="$litellm_url" \
     LITELLM_API_KEY="$litellm_key" \
     MODEL="$model" \
@@ -239,14 +282,21 @@ if ! RESTATE_ADMIN_URL="http://localhost:${admin_port}" deploy/dev/register.sh >
   exit 1
 fi
 
-spawn bridge build/bin/bridge --nats-url "$nats_url" --restate-ingress "$ingress_url"
-spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" --backend docker --allow-dev-backends
+spawn bridge build/bin/bridge --nats-url "$nats_url" \
+  --nats-ca "$nats_ca" --nats-user bridge --nats-password "$nats_bridge_password" \
+  --restate-ingress "$ingress_url"
+spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \
+  --nats-ca "$nats_ca" --nats-user node-dev-1 --nats-password "$nats_node_password" \
+  --backend docker --allow-dev-backends
 (
   export DEV_AUTH=true \
     LISTEN="$apigw_addr" \
     RESTATE_INGRESS="$ingress_url" \
     MODELS="$models_csv" \
-    NATS_URL="$nats_url"
+    NATS_URL="$nats_url" \
+    NATS_CA="$nats_ca" \
+    NATS_USER=apigw \
+    NATS_PASSWORD="$nats_apigw_password"
   exec build/bin/apigw
 ) >>"$logs/apigw.log" 2>&1 &
 children+=("$!")

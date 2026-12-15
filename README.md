@@ -54,7 +54,9 @@ another file). `LITELLM_URL`, `LITELLM_API_KEY` and `MODEL` override what it
 finds there. The key is passed only in the runtime process's environment and is
 never printed or logged. The launcher builds `build/bin/`, builds the sandbox
 image on first run, writes one log per process to `build/dev/logs/`, and if any
-process dies it names the log, stops the rest and exits non-zero.
+process dies it names the log, stops the rest and exits non-zero. It also
+generates the dev TLS certificates and the JetStream encryption key under
+`build/dev/` before starting the containers (see "NATS TLS and credentials").
 
 Ctrl+C stops the Go processes and leaves Restate and NATS running;
 `mise run dev-down` stops those too. The stack uses offset ports (NATS 14222,
@@ -119,25 +121,62 @@ runtime (which also refuses to issue tool tokens for them), but cannot be named 
 `curl -i 127.0.0.1:9082/healthz` answers 503 while `gatewayctl`'s watch is
 disconnected; it keeps the last rendered config in place meanwhile.
 
+### NATS TLS and credentials
+
+The dev stack does not run a plaintext or unauthenticated NATS.
+`scripts/dev-certs.sh` writes a self-signed CA and a server certificate for
+`nats`, `localhost` and `127.0.0.1` into `build/dev/certs/` (git-ignored);
+`scripts/dev.sh` generates the JetStream encryption key once into
+`build/dev/secrets/js.key` (mode 0600) and starts NATS with the per-identity
+users and subject permissions in `deploy/dev/nats/nats.conf`. The runtime may
+read and watch the controls bucket but not write it; only `apigw` puts or
+deletes kill switches; `gatewayctl` only reads controls; a `node-<id>` identity
+reaches only its own `sandbox.node.<id>.>`, `sandbox.results.<id>.>`, the
+session work queue and its own `sandbox_nodes` heartbeat key.
+
+Every NATS client goes through `natsx.Connect`. It takes `--nats-ca`,
+`--nats-user` and `--nats-password`, or `NATS_CREDS` for a credentials file
+(the service-style binaries read `NATS_CA`, `NATS_USER`, `NATS_PASSWORD` and
+`NATS_CREDS` from the environment instead of flags, so credentials never appear
+in a process listing). `NATS_CA` turns on TLS and verifies the server against
+that CA.
+
+Production uses no passwords and no shared `nats.conf`: issue one NATS JWT
+credentials file per identity (`nsc generate creds`, or the equivalent in your
+account server) with the same subject boundaries, mount it into the process and
+set `NATS_CREDS`. Point `NATS_CA` at the cluster's CA. Give NATS its JetStream
+key from your secret manager; give the Restate server its request-identity
+private key with `RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE`, and give
+`cmd/runtime` the matching `publickeyv1_...` value in
+`RESTATE_IDENTITY_PUBLIC_KEY`.
+
 ### Manual
 
 Each piece on its own, for when you are changing one of them:
 
 ```bash
-mise run dev-up                                         # Restate + NATS
+mise run dev-up                                         # certs + JS key, then Restate + NATS
 mise run image-docker                                   # sandbox image for the docker backend
 
 # 1. runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
-NATS_URL=nats://127.0.0.1:14222 LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
+NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
+  NATS_USER=runtime NATS_PASSWORD=dev-runtime-password \
+  RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
+  LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
   MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILLS_DIR=skills/examples \
   mise exec -- go run ./cmd/runtime
 deploy/dev/register.sh                                  # register it with Restate (once per restart)
 
 # 2. bridge, sandbox node, API gateway
-mise exec -- go run ./cmd/bridge --nats-url nats://127.0.0.1:14222 --restate-ingress http://127.0.0.1:18080
+mise exec -- go run ./cmd/bridge --nats-url nats://127.0.0.1:14222 \
+  --nats-ca build/dev/certs/ca.pem --nats-user bridge --nats-password dev-bridge-password \
+  --restate-ingress http://127.0.0.1:18080
 mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:14222 \
+  --nats-ca build/dev/certs/ca.pem --nats-user node-dev-1 --nats-password dev-node-password \
   --backend docker --allow-dev-backends
-NATS_URL=nats://127.0.0.1:14222 RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
+NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
+  NATS_USER=apigw NATS_PASSWORD=dev-apigw-password \
+  RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
   MODELS=deepseek-ai/DeepSeek-V4.1-Flash \
   mise exec -- go run ./cmd/apigw
 
