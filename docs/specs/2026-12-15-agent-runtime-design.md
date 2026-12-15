@@ -82,7 +82,7 @@ This supersedes the earlier persistence decision in §16a for history and artifa
 | Deployment | On-premise; single installation, multi-tenant |
 | Models | Local LLMs (OpenAI-compatible: vLLM / Ollama / TGI) plus some public LLM APIs |
 | Skills | agentskills.io standard; runtime extensions only via `metadata` |
-| Policy | Cedar (`cedar-go`) |
+| Authorization | App-issued run token + runtime-issued tool tokens (§17a); no policy engine (Cedar dropped 2026-12-15) |
 | UI event protocol | AG-UI event types |
 | LLM access | **LiteLLM** (already in use) behind our Model Gateway |
 | MCP tools gateway | **agentgateway** (agentgateway.dev) with an authorization plugin backed by our policy service |
@@ -99,7 +99,7 @@ This supersedes the earlier persistence decision in §16a for history and artifa
 | Durable execution | Restate; Temporal; DBOS/Inngest; build our own | **Restate** | Single binary, journaled steps, Virtual Objects fit agent sessions (single writer per key), awakeables fit HITL, good Go SDK, simple to self-host. Temporal is heavier to operate; DBOS/Inngest are weaker fits for Go and self-hosting. |
 | Sandbox isolation | Kata Containers on Talos/K8s; gVisor; Firecracker on bare metal | **Firecracker on bare metal** | No NIC at all (vsock only) gives network isolation by construction; millisecond snapshot restore; no K8s/CNI layer to operate or misconfigure. Kata needed K8s + CNI policy and starts in 1–3 s. |
 | Sandbox dispatch | Restate service endpoints on nodes behind a load balancer; core→node gRPC push; **NATS with node daemons pulling work** | **NATS** | Nodes pull only when they have capacity; nodes make outbound connections only (no listening ports); session→node affinity through per-node subjects; per-node credentials limit blast radius; same bus carries stdout and token streams. Restate stays off the exposed machines. |
-| Language | Rust; Rust + Python service; **Go** | **Go** | Go is native for NATS, has the official Firecracker SDK, plus Restate, MCP and Cedar SDKs. The workload is I/O-bound orchestration; Rust's advantages don't pay off here. |
+| Language | Rust; Rust + Python service; **Go** | **Go** | Go is native for NATS, has the official Firecracker SDK, plus Restate and MCP SDKs. The workload is I/O-bound orchestration; Rust's advantages don't pay off here. |
 | Document parsing for RAG | Python service in the core; **parse jobs in the sandbox** | **Sandbox** | Parsing untrusted documents is itself an attack surface; Python tooling (Docling etc.) is already in the sandbox image; keeps the core single-language. |
 
 ## 5. Architecture overview
@@ -116,7 +116,7 @@ This supersedes the earlier persistence decision in §16a for history and artifa
                          │                            └─ Ingestion (workflow)                  │
                          │ Model Gateway ──► local LLMs / public LLMs (via egress proxy)       │
                          │ Tool Router ──► built-ins │ MCP servers │ sandbox tools              │
-                         │ Policy (Cedar) · Skill Registry · Retrieval (pgvector + embeddings) │
+                         │ Authorization (tokens) · Controls (kill switch) · Retrieval (ext.)   │
                          │ Postgres (Patroni x3) · Audit store · Egress proxy · Preview origin │
                          │ NATS cluster (x3, JetStream/KV/Object Store) ◄── Sandbox Bridge     │
                          └──────────────────────────────▲─────────────────────────────────────┘
@@ -135,7 +135,7 @@ This supersedes the earlier persistence decision in §16a for history and artifa
 | **Agent Runtime** | Restate services implementing threads, runs (agent loop), sandbox session lifecycle and ingestion. |
 | **Model Gateway** | Provider adapters, streaming + tool-call normalisation, classification-aware routing, budgets, metering. |
 | **Tool Router** | Resolves a tool call to its tier, enforces policy, executes, labels output with a classification. |
-| **Policy Engine** | Cedar policies evaluated in-process (`cedar-go`). |
+| **Authorization** | Verifies the app-issued run token, enforces tenant, skills, approver role and kill switches, and mints per-tool tokens (§17a). No separate policy engine. |
 | **Skill Registry** | Stores, versions, scans, approves and serves skills. |
 | **Retrieval and memory** | Postgres + pgvector with row-level security (tenant isolation enforced by the database), embeddings from a local model via LiteLLM, `search_knowledge` and `recall` tools. |
 | **Sandbox Bridge** | Trusted core service: consumes sandbox results from NATS, verifies origin, completes Restate awakeables. |
@@ -185,7 +185,7 @@ One run = one Restate workflow invocation, triggered via the `Thread` Virtual Ob
 ### HITL (the run waits for a person)
 Triggers:
 - a tool or tool access level marked `requires_approval`
-- a Cedar policy returning "approval required" (implemented as a separate policy set evaluated after `permit`)
+- a tool marked as a write (no `readOnlyHint`) or listed as requiring approval for the tenant
 - a declassification request (§11)
 - `ask_user`
 
@@ -325,7 +325,7 @@ steps:
 
 ### Execution
 - A Go interpreter runs each workflow as a Restate workflow; every step is a journaled step.
-- Every step goes through the Tool Router, Cedar and the classification rules. A workflow can never bypass policy.
+- Every step goes through the Tool Router, the token and kill-switch checks, and the classification rules. A workflow can never bypass them.
 - Each step emits started/finished events: the workflow *is* the plan shown in the UI.
 - The workflow definition is part of the pinned skill version. The journal records its hash, so in-flight runs finish on the version they started with.
 - **Triggers:** the agent (an activated skill exposes its workflows as `run_workflow` tools), the API, a schedule, or an event.
@@ -370,7 +370,7 @@ MCP connections use **per-user OAuth** (MCP auth spec) with tokens held in OpenB
 - **All tier-1 MCP traffic goes through agentgateway.** The network allows MCP servers to be reached *only* from agentgateway, so a bug in the Tool Router can't bypass it.
 - **Two enforcement points (defence in depth):**
   - The **Tool Router** (Go) makes the decisions that need run state: classification and compartment rules, approvals, budgets, idempotency.
-  - **agentgateway** enforces authorization on every call through its authorization plugin, which calls our policy service (Cedar). That is the single policy source.
+  - **agentgateway** enforces authorization on every call through its authorization plugin, which checks the runtime-issued tool token (signature, `aud`, CEL `scope`). That is the single policy source.
 - **Passing run context:** agentgateway doesn't know about runs. For each tool call, the Tool Router mints a short-lived signed token (JWT, signing key in OpenBao Transit). The token holds: tenant, user, run ID, skill and version, approved access level, run label, and approval ID if one applies. agentgateway validates the token and passes its claims to the authorization plugin.
 - **Downstream credentials:** agentgateway (or a small credential plugin) fetches the user's OAuth token from OpenBao and injects it. Neither the Router nor the LLM ever sees it.
 - **Output labelling** stays in the Tool Router, based on the tool registry. agentgateway's policy language is CEL, which matches the workflow DSL.
@@ -388,7 +388,7 @@ Levels come from the organisation's existing classification scheme. This doc use
 - **Users** hold a clearance label, derived from IdP groups. A run may only read data whose label the *user* dominates, regardless of skill or tool grants.
 - **Models and sinks** declare a clearance label. Example: local models `(restricted, all)`; a public LLM `(internal, {})`; the Legal team's chat channel `(confidential, {Legal})`.
 - **Declassification** may lower the level and/or remove compartments; removing a compartment requires an approver who holds that compartment.
-- In Cedar this is expressed with entity attributes (`level` as a number, `compartments` as a set) and `containsAll`.
+- The runtime evaluates dominance in Go: `level` compared as a number, `compartments` as a subset check.
 
 | Entity | Declares | Set by |
 |---|---|---|
@@ -630,7 +630,7 @@ Control-plane APIs come first, so everything is scriptable. A CLI (`artctl`) and
 | Skills | Registry, review queue, permission approval, version history, deprecation |
 | Workflows | Review screen (§9a), dry-run results, test fixtures |
 | Knowledge | Collections, ingestion status, re-index |
-| Policy | Cedar policy editing with validation, and a "what-if" evaluator |
+| Controls | Kill switches (`artctl kill`, later in the console) and their audit history |
 | Runs | Live run viewer (HOTL), approvals inbox, cancel/steer |
 | Sandbox fleet | Node health, capacity, image versions, drain/cordon |
 | Audit and usage | Audit search and export, spend per tenant (from LiteLLM and run metering) |
@@ -640,7 +640,7 @@ Control-plane APIs come first, so everything is scriptable. A CLI (`artctl`) and
 **With 5 FTE the full design is large. v1 needs a cut-line.** Proposed v1: stages 1–5, plus a minimal stage 6 (registry with manual review, no automated scanning beyond frontmatter validation). Workflows (stage 7) and full fleet hardening (stage 8) follow in v1.x. Control-plane UIs are built alongside each stage, but only the screens that stage needs.
 
 1. **Walking skeleton:** one tenant; `Run` workflow with one local model through the Model Gateway; AG-UI streaming via NATS; one sandbox node with `bash`/`python`; one skill.
-2. Policy and classification: Cedar, model clearance, sinks, skill ceilings.
+2. Authorization and classification: app-issued run tokens, per-tool tokens, model clearance, sinks, skill ceilings.
 3. HITL / HOTL: approvals, pause/steer/cancel, sandbox pause during waits.
 4. Multi-tenancy and identity: OIDC, roles, tenant scoping end to end.
 5. RAG: ingestion workflow, pgvector, `search_knowledge`.
@@ -655,5 +655,5 @@ Control-plane APIs come first, so everything is scriptable. A CLI (`artctl`) and
 - Exact AG-UI custom event names and payloads.
 - Size thresholds (journal payload offload, output truncation) and default limits.
 - Snapshot, idle and approval timeouts.
-- Cedar schema and the initial policy set.
+- The run-token claim schema and the app's JWKS integration.
 - Image build tooling (OCI → ext4 pipeline).
