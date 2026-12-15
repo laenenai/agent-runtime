@@ -161,6 +161,10 @@ func (m *dockerManager) Start(ctx context.Context, spec VMSpec) (VM, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if _, err := cmd.Output(); err != nil {
+		// `docker run` creates the container (and the volume already exists)
+		// before the process fails to start. Remove both, or every retry for
+		// this session fails on the container name.
+		destroyDockerVM(ctx, vm)
 		return nil, fmt.Errorf("docker backend: start container: %w%s", err, commandError(stderr.Bytes()))
 	}
 

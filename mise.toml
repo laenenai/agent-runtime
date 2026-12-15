@@ -90,3 +90,7 @@ run = "images/build.sh"
 [tasks.smoke]
 description = "End-to-end smoke test against a running dev stack (see README)."
 run = "bash scripts/smoke.sh"
+
+[tasks.image-docker]
+description = "Build agent-sandbox-base:dev for the local docker backend."
+run = "bash images/docker-image.sh"

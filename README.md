@@ -44,7 +44,7 @@ The dev stack uses offset ports (NATS 14222, Restate ingress 18080, admin 19070)
 
 ```bash
 mise run dev-up                                         # Restate + NATS
-docker build -t agent-sandbox-base:dev images/base      # sandbox image for the docker backend
+mise run image-docker                                   # sandbox image for the docker backend
 
 # 1. runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
 NATS_URL=nats://127.0.0.1:14222 LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \

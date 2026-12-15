@@ -9,7 +9,10 @@
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-ARG ENVD
+# ENVD names the prebuilt envd binary in the build context. The default points
+# at a file that never exists, so a plain `docker build` without it fails
+# instead of copying the whole context to /usr/local/bin/envd.
+ARG ENVD=__set_ENVD_build_arg__
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
