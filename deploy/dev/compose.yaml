@@ -72,11 +72,17 @@ services:
     environment:
       LISTEN: ":13002"
       FRANKFURTER_URL: "http://frankfurter:8080"
-      # Development accepts a bare curl or the MCP inspector with no trusted
-      # context. Production tool servers set this to true.
-      TOOLSD_REQUIRE_CONTEXT: "${AR_TOOLSD_REQUIRE_CONTEXT:-false}"
+      # Every tools/call must carry a tool token minted by the runtime; only
+      # metadata (initialize, tools/list) may go without one. The token's aud
+      # is the agentgateway target name ("tools"). toolsd fetches the runtime's
+      # JWKS on first use, so it may start before the host-side runtime.
+      TOOLSD_REQUIRE_TOKEN: "${AR_TOOLSD_REQUIRE_TOKEN:-true}"
+      TOOLSD_JWKS_URL: "${AR_TOOLSD_JWKS_URL:-http://host.docker.internal:9080/.well-known/jwks.json}"
+      TOOLSD_AUDIENCE: "${AR_TOOLSD_AUDIENCE:-tools}"
     ports:
       - "127.0.0.1:${AR_TOOLSD_PORT:-13002}:13002"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       - frankfurter
 
@@ -118,6 +124,10 @@ services:
       SESSION_KEY: "8d0e1c4f2a6b9d3e7f5a1c2b4d6e8f0a9c1b3d5e7f2a4c6b8d0e1f3a5c7b9d2e"
     volumes:
       - ./agentgateway:/etc/agentgateway:ro
+      # The runtime's public tool-signing keys. A file mount keeps the gateway
+      # independent of the host-side runtime's start order; the runtime serves
+      # the same set at GET /.well-known/jwks.json, which toolsd uses.
+      - ../../build/dev/certs/tool-jwks.json:/etc/agentgateway-jwks.json:ro
     depends_on:
       - gatewayctl
       - notes-mcp

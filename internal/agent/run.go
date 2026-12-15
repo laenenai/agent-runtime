@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -128,8 +129,14 @@ type RunWorkflow struct {
 	// target, overriding the tool's own _meta. It is the tenant's TARGET_ARGS
 	// override.
 	TargetArgs map[string]string
-	Skills     *skills.Catalog
-	Controls   Controls
+	// Signer mints the per-call MCP tool tokens. Nil refuses every MCP call:
+	// without a key the runtime cannot prove a tool call's identity.
+	Signer *toolauth.Signer
+	// BaselineTools are server-side MCP tool names the tenant allows without
+	// an active skill. Skills' allowed-tools are added per run.
+	BaselineTools []string
+	Skills        *skills.Catalog
+	Controls      Controls
 	// Ingress makes the out-of-run Restate calls an operator switch needs:
 	// resolving a pending approval awakeable. Production always sets it; nil
 	// leaves a pending approval waiting for its own timeout.
@@ -636,6 +643,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		Skills:  d.skills,
 		Events:  d.w.Pub,
 		Context: d.context(),
+		MCP:     d.mcpAuth(),
 	}
 	if err := d.publishStep(stepID, events.ToolCallStart, toolStart{
 		ToolCallID: call.ID,

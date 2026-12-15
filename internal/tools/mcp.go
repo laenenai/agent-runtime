@@ -14,7 +14,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 )
 
@@ -42,16 +45,193 @@ const (
 	targetArgMetaKey = "laenenai.tools.v1.target_arg"
 )
 
+// MCPAuth is the run's authority to call MCP tools. The runtime supplies it
+// from the verified run identity and the operator's kill switches; the tool
+// router turns it into one narrow token per call. A nil MCPAuth, or one without
+// a signer, refuses every call: an MCP call without a tool token has no
+// identity, and agentgateway would refuse it anyway.
+type MCPAuth struct {
+	// Signer mints the per-call token.
+	Signer *toolauth.Signer
+	// ActiveSkills are the skills this run has activated. A tool they declare
+	// in allowed-tools is permitted even when the tenant baseline omits it.
+	ActiveSkills []string
+	// BaselineTools are server-side tool names the tenant allows without a
+	// skill. They are narrowed further by the kill switches.
+	BaselineTools []string
+	// Stopped reports whether a runtime tool name (and the server-side scope
+	// the call will use) is stopped by a kill switch. nil means no switch.
+	Stopped func(runtimeName, scope string) bool
+}
+
+// permits reports whether the call may be minted. The run can call a tool only
+// when an active skill declares it or the tenant baseline names it; nothing
+// else widens the run token's reach.
+func (a *MCPAuth) permits(catalog *skills.Catalog, runtimeName, scope string) bool {
+	if a == nil {
+		return false
+	}
+	for _, name := range a.BaselineTools {
+		if name == scope || name == runtimeName {
+			return true
+		}
+	}
+	for _, name := range a.ActiveSkills {
+		if catalog == nil {
+			return false
+		}
+		skill, ok := catalog.Get(name)
+		if !ok {
+			continue
+		}
+		for _, allowed := range skill.AllowedTools {
+			if allowed == scope || allowed == runtimeName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// runClaimsOf narrows the Env's trusted context to the identity Mint needs. A
+// run started without a token has no space or roles, so no tool token is
+// minted: an MCP call without a verified identity is refused.
+func runClaimsOf(env Env) (authn.RunClaims, bool) {
+	c := env.Context
+	if c.Claims == nil || c.Tenant == "" || c.User == "" || c.Thread == "" ||
+		env.RunID == "" || c.Claims.Space == "" {
+		return authn.RunClaims{}, false
+	}
+	if c.Run != "" && c.Run != env.RunID {
+		return authn.RunClaims{}, false
+	}
+	return authn.RunClaims{
+		Subject: c.User,
+		Tenant:  c.Tenant,
+		Space:   c.Claims.Space,
+		Thread:  c.Thread,
+		Label:   c.Label,
+		Roles:   append([]string(nil), c.Claims.Roles...),
+	}, true
+}
+
+// DiscoverMCP lists the tools an MCP gateway exposes and returns them as tools
+// named "mcp_<tool name>", with every character outside [a-zA-Z0-9_-] replaced
+// by "_" (OpenAI-compatible endpoints reject other function names): a server's
+// "notes.create" is the model's "mcp_notes_create". The MCP call still uses the
+// server's own name. Two tools that map to the same name keep the first.
+//
+// It keeps the original signature for a gateway with a single target and no
+// discovery token. The runtime uses Discover with the target names and service
+// token so a multiplexed gateway's audience and scope are exact.
+func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
+	return Discover(ctx, DiscoverConfig{URL: gatewayURL})
+}
+
+// DiscoverConfig describes one discovery against an MCP gateway.
+type DiscoverConfig struct {
+	// URL is the gateway's streamable-HTTP MCP endpoint.
+	URL string
+	// Token is the runtime's service token (scope tools/list). agentgateway in
+	// strict mode requires it.
+	Token string
+	// Target names a single-target gateway: its tool names are not prefixed.
+	Target string
+	// Targets names a multiplexing gateway's targets. A tool whose exposed name
+	// begins with "<target>_" belongs to that target; the longest match wins.
+	Targets []string
+}
+
+// Discover lists the tools a gateway exposes. It attributes each tool to its
+// gateway target (the future token's aud) and recovers the server-side tool
+// name agentgateway authorizes on (the token's scope).
+func Discover(ctx context.Context, cfg DiscoverConfig) ([]Tool, error) {
+	ctx, cancel := context.WithTimeout(ctx, mcpDiscoveryTimeout)
+	defer cancel()
+
+	sess, err := mcpConnect(ctx, cfg.URL, "", cfg.Token, mcpDiscoveryTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = sess.Close()
+	}()
+
+	listed, err := sess.ListTools(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("tools: mcp: list tools: %w", err)
+	}
+
+	out := make([]Tool, 0, len(listed.Tools))
+	seen := make(map[string]bool, len(listed.Tools))
+	for _, mt := range listed.Tools {
+		modelName := mcpModelName(mt.Name)
+		if seen[modelName] || !ValidToolName(modelName) {
+			continue
+		}
+		seen[modelName] = true
+		params, err := mcpParameters(mt.InputSchema)
+		if err != nil {
+			return nil, fmt.Errorf("tools: mcp: %s parameters: %w", mt.Name, err)
+		}
+		target, scope := mcpTargetAndScope(mt.Name, cfg.Target, cfg.Targets)
+		out = append(out, &mcpTool{
+			endpoint: cfg.URL,
+			name:     mt.Name,
+			target:   target,
+			scope:    scope,
+			spec: llm.ToolSpec{
+				Name:        modelName,
+				Description: mt.Description,
+				Parameters:  params,
+			},
+			level:     mcpApprovalLevel(mt.Annotations),
+			targetArg: mcpTargetArg(mt.Meta),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Spec().Name < out[j].Spec().Name })
+	return out, nil
+}
+
+// mcpTargetAndScope maps an exposed tool name onto the gateway target and the
+// server-side name. A single-target gateway does not prefix, so the whole name
+// is the scope. A multiplexing gateway exposes "<target>_<server name>" and
+// agentgateway evaluates CEL against the server-side name, so the prefix is
+// stripped; an unlisted prefix leaves the target empty, and the router then
+// refuses to mint (fail closed).
+func mcpTargetAndScope(exposed, single string, targets []string) (target, scope string) {
+	if single != "" {
+		return single, exposed
+	}
+	longest := ""
+	for _, candidate := range targets {
+		if candidate == "" || len(candidate) <= len(longest) {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(exposed, candidate+"_"); ok && rest != "" {
+			longest = candidate
+		}
+	}
+	if longest == "" {
+		return "", exposed
+	}
+	return longest, strings.TrimPrefix(exposed, longest+"_")
+}
+
 // mcpTool is one tool exposed by an MCP server behind the agentgateway. Every
 // call redials the gateway: the gateway is the only address the runtime knows,
 // a session outlives neither the process nor the call, and a fresh connection
 // cannot be a stale one after a gateway restart.
 type mcpTool struct {
 	endpoint string
-	// name is the tool's name on the MCP server, without the namespace the
-	// model sees.
+	// name is the tool's name as the gateway exposes it, used for the MCP call.
 	name string
-	spec llm.ToolSpec
+	// target is the gateway target, which is the tool token's aud.
+	target string
+	// scope is the server-side tool name agentgateway authorizes on, which is
+	// the tool token's scope.
+	scope string
+	spec  llm.ToolSpec
 	// level is the acknowledgement the annotations require. A tool with no
 	// annotations may do anything, so it is treated as a single write; only an
 	// explicit destructiveHint makes it double.
@@ -81,14 +261,37 @@ func (t *mcpTool) TargetArg() string { return t.targetArg }
 // Invoke implements Tool. The MCP result is outside content: it is wrapped as
 // untrusted data and capped, so instructions a server happens to return are
 // never mistaken for the user's or the system's.
+//
+// Before connecting, Invoke decides whether this run may call this tool at all
+// and mints the one narrow token the call may use. The check is here, in the
+// router that owns the call, rather than only in the agent loop: a caller that
+// reaches the registry another way still cannot widen the run's reach.
 func (t *mcpTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Result, error) {
+	if env.MCP == nil || env.MCP.Signer == nil {
+		return Result{IsError: true, Content: "mcp: tool access is not configured"}, nil
+	}
+	if env.MCP.Stopped != nil && env.MCP.Stopped(t.spec.Name, t.scope) {
+		return Result{IsError: true, Content: "tool stopped by an operator"}, nil
+	}
+	if !env.MCP.permits(env.Skills, t.spec.Name, t.scope) {
+		return Result{IsError: true, Content: "mcp: tool not permitted for this run"}, nil
+	}
+	run, ok := runClaimsOf(env)
+	if !ok {
+		return Result{IsError: true, Content: "mcp: tool token unavailable"}, nil
+	}
+	token, err := env.MCP.Signer.Mint(run, toolauth.Act{Run: env.RunID, Thread: env.Context.Thread}, t.target, t.scope)
+	if err != nil {
+		return Result{IsError: true, Content: "mcp: tool token unavailable"}, nil
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
 	defer cancel()
 
 	// The idempotency key is derived from the journaled step, so a retry after
 	// a crash carries the same key and the MCP server can recognise the call it
 	// may already have performed.
-	sess, err := mcpConnect(ctx, t.endpoint, env.RunID+"/"+env.StepID, &env.Context, mcpCallTimeout)
+	sess, err := mcpConnect(ctx, t.endpoint, env.RunID+"/"+env.StepID, token, mcpCallTimeout)
 	if err != nil {
 		return Result{}, err
 	}
@@ -119,56 +322,6 @@ func (t *mcpTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Re
 		Content: wrapMCPContent("mcp:"+t.name, capMCPText(text)),
 		IsError: res.IsError,
 	}, nil
-}
-
-// DiscoverMCP lists the tools an MCP gateway exposes and returns them as tools
-// named "mcp_<tool name>", with every character outside [a-zA-Z0-9_-] replaced
-// by "_" (OpenAI-compatible endpoints reject other function names): a server's
-// "notes.create" is the model's "mcp_notes_create". The MCP call still uses the
-// server's own name. Two tools that map to the same name keep the first.
-func DiscoverMCP(ctx context.Context, gatewayURL string) ([]Tool, error) {
-	ctx, cancel := context.WithTimeout(ctx, mcpDiscoveryTimeout)
-	defer cancel()
-
-	sess, err := mcpConnect(ctx, gatewayURL, "", nil, mcpDiscoveryTimeout)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = sess.Close()
-	}()
-
-	listed, err := sess.ListTools(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("tools: mcp: list tools: %w", err)
-	}
-
-	out := make([]Tool, 0, len(listed.Tools))
-	seen := make(map[string]bool, len(listed.Tools))
-	for _, mt := range listed.Tools {
-		modelName := mcpModelName(mt.Name)
-		if seen[modelName] || !ValidToolName(modelName) {
-			continue
-		}
-		seen[modelName] = true
-		params, err := mcpParameters(mt.InputSchema)
-		if err != nil {
-			return nil, fmt.Errorf("tools: mcp: %s parameters: %w", mt.Name, err)
-		}
-		out = append(out, &mcpTool{
-			endpoint: gatewayURL,
-			name:     mt.Name,
-			spec: llm.ToolSpec{
-				Name:        modelName,
-				Description: mt.Description,
-				Parameters:  params,
-			},
-			level:     mcpApprovalLevel(mt.Annotations),
-			targetArg: mcpTargetArg(mt.Meta),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Spec().Name < out[j].Spec().Name })
-	return out, nil
 }
 
 // mcpApprovalLevel maps the MCP hints onto the runtime's levels. Only an
@@ -209,11 +362,12 @@ func mcpModelName(name string) string {
 
 // mcpConnect opens one streamable-HTTP MCP session. key, when set, is sent as
 // the Idempotency-Key header on every request of the session, which includes
-// the tools/call the session exists for. trusted, when set, is the run's
-// trusted context: its headers are attached to every request, and any X-AR-*
-// header already on the request is removed first so a model-controlled
-// argument cannot forge one.
-func mcpConnect(ctx context.Context, endpoint, key string, trusted *toolctx.Context, timeout time.Duration) (*mcp.ClientSession, error) {
+// the tools/call the session exists for. token, when set, is the per-call tool
+// token (or the discovery service token) sent as Authorization: Bearer.
+// Any X-AR-* header already on the request is removed first, and the trusted
+// context the token carries is never re-sent as headers: the token is the only
+// source, so a model-controlled argument cannot forge either.
+func mcpConnect(ctx context.Context, endpoint, key, token string, timeout time.Duration) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(&mcp.Implementation{
 		Name:    "agent-runtime",
 		Version: "0.1.0",
@@ -221,7 +375,7 @@ func mcpConnect(ctx context.Context, endpoint, key string, trusted *toolctx.Cont
 	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: endpoint,
 		HTTPClient: &http.Client{
-			Transport: &mcpHeaderTransport{key: key, context: trusted},
+			Transport: &mcpHeaderTransport{key: key, token: token},
 			Timeout:   timeout,
 		},
 		// The runtime only makes request/response calls; a standing SSE stream
@@ -246,18 +400,19 @@ func safeEndpoint(raw string) string {
 	return u.String()
 }
 
-// mcpHeaderTransport adds the call's idempotency key and trusted context to
-// every request the MCP client makes. The SDK has no per-call header hook, and
+// mcpHeaderTransport adds the call's idempotency key and tool token to every
+// request the MCP client makes. The SDK has no per-call header hook, and
 // cloning the request here keeps the values off the shared transport.
 type mcpHeaderTransport struct {
-	key     string
-	context *toolctx.Context
-	base    http.RoundTripper
+	key   string
+	token string
+	base  http.RoundTripper
 }
 
 // RoundTrip implements http.RoundTripper. The incoming X-AR-* headers are
-// always removed: the only source of trusted context is the Env the runtime
-// built, never a header or argument that travelled through the model.
+// always removed: the token, minted from the Env the runtime built, is the only
+// source of trusted context, never a header or argument that travelled through
+// the model.
 func (t *mcpHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	if req.Header == nil {
@@ -271,10 +426,10 @@ func (t *mcpHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error
 			delete(req.Header, name)
 		}
 	}
-	if t.context != nil {
-		for name, values := range t.context.Header() {
-			req.Header[name] = values
-		}
+	if t.token != "" {
+		req.Header.Set("Authorization", "Bearer "+t.token)
+	} else {
+		req.Header.Del("Authorization")
 	}
 	base := t.base
 	if base == nil {

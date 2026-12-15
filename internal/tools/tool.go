@@ -90,6 +90,10 @@ type Env struct {
 	// its server; a web tool must not, because the destination is outside the
 	// platform.
 	Context toolctx.Context
+	// MCP is the run's authority to call MCP tools. The tool router mints a
+	// narrower tool token from it per call; nil or a nil signer refuses every
+	// MCP call (fail closed).
+	MCP *MCPAuth
 }
 
 // ApprovalLevel says how much human acknowledgement a tool call needs. A

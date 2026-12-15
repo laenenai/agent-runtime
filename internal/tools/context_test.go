@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -57,34 +58,43 @@ func TestMCPCallCarriesContext(t *testing.T) {
 
 	rec := &headerRecorder{}
 	ts := newMCPTestServer(t, rec.record)
-	tool := discoverMCP(t, ts.URL)["mcp_notes_list"]
+	tool := discoverForTarget(t, ts.URL, "notes")["mcp_notes_list"]
+	env, signer := mcpTestEnv(t, "notes.list")
 	rec.reset()
 
-	env := testEnv()
-	env.Context = trustContext()
 	if _, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`)); err != nil {
 		t.Fatalf("Invoke(mcp_notes_list): %v", err)
 	}
 
-	want := env.Context.Header()
+	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(signer.JWKS())
+	}))
+	t.Cleanup(jwks.Close)
+	verifier := toolauth.NewToolVerifier(jwks.URL, "notes")
+
 	calls := rec.headers()
 	if len(calls) == 0 {
 		t.Fatal("the MCP server saw no HTTP request")
 	}
 	for i, got := range calls {
-		for _, name := range []string{
-			toolctx.HeaderTenant,
-			toolctx.HeaderUser,
-			toolctx.HeaderThread,
-			toolctx.HeaderRun,
-			toolctx.HeaderModel,
-			toolctx.HeaderLabel,
-			toolctx.HeaderContextWindow,
-			toolctx.HeaderTokensUsed,
-		} {
-			if gotValue, wantValue := got.Get(name), want.Get(name); gotValue != wantValue {
-				t.Errorf("request %d: %s = %q, want %q", i, name, gotValue, wantValue)
+		for name := range got {
+			if toolctx.IsContextHeader(name) {
+				t.Errorf("request %d still sends trusted context header %s", i, name)
 			}
+		}
+		raw := strings.TrimPrefix(got.Get("Authorization"), "Bearer ")
+		claims, err := verifier.Verify(context.Background(), raw)
+		if err != nil {
+			t.Errorf("request %d token did not verify: %v", i, err)
+			continue
+		}
+		if claims.Tenant != env.Context.Tenant || claims.Subject != env.Context.User ||
+			claims.Thread != env.Context.Thread || claims.Run != env.Context.Run ||
+			claims.Label != env.Context.Label || claims.Space != env.Context.Claims.Space {
+			t.Errorf("request %d token identity = %+v, want the Env context", i, claims)
+		}
+		if len(claims.Roles) != 1 || claims.Roles[0] != "member" {
+			t.Errorf("request %d token roles = %v, want [member]", i, claims.Roles)
 		}
 	}
 }
@@ -94,30 +104,41 @@ func TestModelCannotOverrideContext(t *testing.T) {
 
 	rec := &headerRecorder{}
 	ts := newMCPTestServer(t, rec.record)
-	tool := discoverMCP(t, ts.URL)["mcp_notes_list"]
+	tool := discoverForTarget(t, ts.URL, "notes")["mcp_notes_list"]
+	env, signer := mcpTestEnv(t, "notes.list")
 	rec.reset()
 
-	env := testEnv()
-	env.Context = trustContext()
 	args := json.RawMessage(`{"X-AR-Tenant":"evil","tenant":"evil","_meta":{"tenant":"evil"}}`)
 	if _, err := tool.Invoke(context.Background(), env, args); err != nil {
 		t.Fatalf("Invoke(mcp_notes_list): %v", err)
 	}
+
+	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(signer.JWKS())
+	}))
+	t.Cleanup(jwks.Close)
+	verifier := toolauth.NewToolVerifier(jwks.URL, "notes")
 
 	calls := rec.headers()
 	if len(calls) == 0 {
 		t.Fatal("the MCP server saw no HTTP request")
 	}
 	for i, got := range calls {
-		if tenant := got.Get(toolctx.HeaderTenant); tenant != env.Context.Tenant {
-			t.Errorf("request %d: %s = %q, want the Env tenant %q", i, toolctx.HeaderTenant, tenant, env.Context.Tenant)
-		}
 		for name, values := range got {
 			for _, value := range values {
 				if strings.Contains(value, "evil") {
-					t.Errorf("request %d: model-controlled value reached header %s: %q", i, name, value)
+					t.Errorf("request %d: model-controlled value reached header %s", i, name)
 				}
 			}
+		}
+		raw := strings.TrimPrefix(got.Get("Authorization"), "Bearer ")
+		claims, err := verifier.Verify(context.Background(), raw)
+		if err != nil {
+			t.Errorf("request %d token did not verify: %v", i, err)
+			continue
+		}
+		if claims.Tenant != env.Context.Tenant {
+			t.Errorf("request %d token tenant = %q, want %q", i, claims.Tenant, env.Context.Tenant)
 		}
 	}
 }

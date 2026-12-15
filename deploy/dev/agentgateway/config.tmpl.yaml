@@ -14,39 +14,47 @@
 #
 # schema: https://agentgateway.dev/schema/config
 #
-# Trusted context headers. The runtime attaches X-AR-Tenant, X-AR-User,
-# X-AR-Thread, X-AR-Run, X-AR-Model, X-AR-Label, X-AR-Context-Window and
-# X-AR-Tokens-Used to every MCP request. agentgateway (the v1.8.1 image in
-# compose.yaml) propagates the downstream request headers to every MCP target
-# request by default (agentgateway PR #379, released before 1.8.1); it removes
-# only transport headers such as Content-Encoding, so X-AR-* arrives unchanged
-# and no `requestHeaderModifier` is needed here. Because one client request is
-# multiplexed to several targets, every target sees the same trusted context
-# and must enforce it itself: toolsd does so with TOOLSD_REQUIRE_CONTEXT.
+# Tool tokens. The runtime mints one Ed25519 JWT per MCP call: iss
+# "agent-runtime", aud the gateway target ("notes" or "tools"), scope the
+# server-side tool name, a sixty-second lifetime, and the run's identity in
+# act. The runtime also mints a service token (aud "agentgateway", scope
+# "tools/list") for discovery, so listing needs no user. jwtAuth validates
+# every request in strict mode; preserveToken forwards the validated token to
+# the MCP target, and toolsd verifies it again with aud "tools". The X-AR-*
+# headers are gone: the token is the only source of trusted context.
 
 mcp:
   port: 13000
 
   policies:
+    jwtAuth:
+      mode: strict
+      issuer: agent-runtime
+      audiences: [agentgateway, notes, tools]
+      jwks:
+        # Written by scripts/dev-certs.sh and mounted read-only by compose.
+        # The runtime serves the same keys at /.well-known/jwks.json.
+        file: /etc/agentgateway-jwks.json
+      preserveToken: true
+
     # The kill-switch deny list, rendered by cmd/gatewayctl from the controls
-    # bucket. agentgateway authorizes the server-side tool name ("fx_convert");
-    # controls stores the runtime's name, which carries the target prefix and
-    # the runtime's own ("mcp_tools_fx_convert"). gatewayctl strips both
-    # prefixes. See cmd/gatewayctl for the mapping and its limits.
+    # bucket, combined with the per-token scope. agentgateway authorizes the
+    # server-side tool name ("fx_convert"); controls stores the runtime's name,
+    # which carries the target prefix ("mcp_tools_fx_convert"). gatewayctl
+    # strips both prefixes. See cmd/gatewayctl for the mapping and its limits.
     #
-    # mcpAuthorization allow rules are exhaustive: a call matching none of them
-    # is denied, and a denied tool disappears from tools/list as well. The one
-    # rule below allows every tool except a stopped one, so an empty list
-    # allows everything. The per-tenant condition (jwt.tenant) arrives with the
-    # STS; until then a stop for any tenant denies that tool for every tenant,
-    # which is the safe direction.
-    #
-    # This policy belongs to the MCP listener, not to a target: agentgateway
-    # applies mcpAuthorization to the full target set (see agentgateway's
-    # LocalMcpTarget.policies documentation).
+    # The two allow rules are exhaustive: a call matching neither is denied,
+    # and a denied tool disappears from tools/list as well. The discovery
+    # service token may list only tools that are not stopped, and cannot call
+    # one because its scope is not the tool's name. A user token may call
+    # exactly the one tool its scope names. The per-tenant condition
+    # (jwt.tenant) arrives with the runtime's tenant-aware deny renderer; until
+    # then a stop for any tenant denies that tool for every tenant, which is
+    # the safe direction.
     mcpAuthorization:
       rules:
-        - allow: '!(mcp.tool.name in {{ .DeniedTools | celList }})'
+        - allow: 'jwt.scope == "tools/list" && !(mcp.tool.name in {{ .DeniedTools | celList }})'
+        - allow: 'jwt.scope == mcp.tool.name && !(mcp.tool.name in {{ .DeniedTools | celList }})'
 
   targets:
     - name: notes

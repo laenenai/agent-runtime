@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -61,6 +63,23 @@ func run() error {
 	targetArgs, err := agent.ParseTargetArgs(os.Getenv("TARGET_ARGS"))
 	if err != nil {
 		return fmt.Errorf("runtime: %w", err)
+	}
+	gatewayURL := os.Getenv("MCP_GATEWAY_URL")
+	mcpTargets := envList("MCP_TARGETS")
+	baselineTools := envList("BASELINE_TOOLS")
+	// The tool-token signing key is required as soon as the runtime can reach
+	// an MCP gateway: without it, no tool token can be minted and every MCP
+	// call would have to be refused. A runtime with no MCP gateway may run
+	// without one.
+	signer, err := toolauth.LoadSignerFromEnv(ctx)
+	if err != nil {
+		return fmt.Errorf("runtime: tool signing key: %w", err)
+	}
+	if signer == nil && gatewayURL != "" {
+		return errors.New("runtime: TOOL_SIGNING_KEY_FILE (or TOOL_SIGNING_KEY_BAO) is required when MCP_GATEWAY_URL is set")
+	}
+	if signer == nil || gatewayURL == "" {
+		mcpTargets = nil
 	}
 	litellmURL := os.Getenv("LITELLM_URL")
 	if litellmURL == "" {
@@ -144,8 +163,11 @@ func run() error {
 	})...)
 	base = append(base, tools.SandboxTools()...)
 	registry := tools.NewRegistry(base...)
-	if gatewayURL := os.Getenv("MCP_GATEWAY_URL"); gatewayURL != "" {
-		go discoverMCPTools(ctx, gatewayURL, registry, base)
+	if gatewayURL != "" {
+		if len(mcpTargets) == 0 {
+			slog.Warn("runtime: MCP_TARGETS is empty; MCP tool calls will be refused because no token audience can be chosen")
+		}
+		go discoverMCPTools(ctx, gatewayURL, registry, base, signer, mcpTargets)
 	}
 	windows := map[string]int{}
 	if fetched, err := loadModelWindows(ctx, litellmURL, os.Getenv("LITELLM_API_KEY")); err != nil {
@@ -167,6 +189,8 @@ func run() error {
 		Registry:         registry,
 		DestructiveTools: destructiveTools,
 		TargetArgs:       targetArgs,
+		Signer:           signer,
+		BaselineTools:    baselineTools,
 		Skills:           catalog,
 		Controls:         watcher,
 		Ingress:          ingress,
@@ -191,7 +215,7 @@ func run() error {
 
 	httpSrv := &http.Server{
 		Addr:              listen,
-		Handler:           runtimeHandler(srv),
+		Handler:           runtimeHandler(srv, signer),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
@@ -233,13 +257,44 @@ func newRestateServer(identityKey string) *server.Restate {
 	return srv
 }
 
-// runtimeHandler serves the Restate endpoint and exposes the control staleness
-// gauge (and every other expvar) under /debug/vars.
-func runtimeHandler(srv http.Handler) http.Handler {
+// runtimeHandler serves the Restate endpoint, the tool-token JWKS and the
+// control staleness gauge (and every other expvar) under /debug/vars.
+func runtimeHandler(srv http.Handler, signer *toolauth.Signer) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/debug/vars", expvar.Handler())
+	if signer != nil {
+		mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+			data := signer.JWKS()
+			if data == nil {
+				http.Error(w, "no signing key", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			// A rotation must be visible to a verifier promptly; the poll is
+			// cheap and the tokens are short-lived.
+			w.Header().Set("Cache-Control", "public, max-age=60")
+			_, _ = w.Write(data)
+		})
+	}
 	mux.Handle("/", srv)
 	return mux
+}
+
+// envList reads a comma-separated list from the environment, dropping empty
+// entries and surrounding spaces. It is used for operator configuration, never
+// for request data.
+func envList(key string) []string {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return nil
+	}
+	out := make([]string, 0)
+	for _, item := range strings.Split(raw, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // controlStaleInterval is how often a disconnected watch is reported.
@@ -312,11 +367,32 @@ const mcpRefreshInterval = time.Minute
 // it retries until the gateway answers, then re-lists every
 // mcpRefreshInterval. Failure is a warning rather than a fatal error: the
 // runtime works without MCP tools, and a failed refresh keeps the last list.
-func discoverMCPTools(ctx context.Context, url string, registry *tools.Registry, base []tools.Tool) {
+func discoverMCPTools(ctx context.Context, url string, registry *tools.Registry, base []tools.Tool, signer *toolauth.Signer, targets []string) {
 	last := -1
 	for {
 		wait := mcpRefreshInterval
-		discovered, err := tools.DiscoverMCP(ctx, url)
+		token := ""
+		if signer != nil {
+			var err error
+			token, err = signer.MintService("agentgateway", "tools/list")
+			if err != nil {
+				slog.Warn("mcp: cannot mint the discovery token; retrying", "error", err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(mcpRetryInterval):
+					continue
+				}
+			}
+		}
+		cfg := tools.DiscoverConfig{URL: url, Token: token}
+		if len(targets) == 1 {
+			// A single-target gateway does not prefix its exposed tool names.
+			cfg.Target = targets[0]
+		} else {
+			cfg.Targets = targets
+		}
+		discovered, err := tools.Discover(ctx, cfg)
 		switch {
 		case err == nil:
 			all := make([]tools.Tool, 0, len(base)+len(discovered))

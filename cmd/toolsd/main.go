@@ -22,6 +22,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1/toolsv1connect"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1/toolsv1mcp"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolsd/clock"
 	"github.com/laenenai/agent-runtime/internal/toolsd/fx"
 	"github.com/laenenai/agent-runtime/internal/toolsd/holidays"
@@ -46,9 +47,16 @@ type config struct {
 	OpenMeteoURL    string
 	OpenMeteoGeoURL string
 	HTTPClient      *http.Client
-	// RequireContext refuses a tool call that carries no trusted context.
-	// TOOLSD_REQUIRE_CONTEXT is false in development.
-	RequireContext bool
+	// RequireToken refuses a tool call that carries no verified tool token.
+	// TOOLSD_REQUIRE_TOKEN is true in compose; a bare curl in development may
+	// leave it false, but an invalid token is always refused.
+	RequireToken bool
+	// JWKSURL is the runtime's key set. It is required when RequireToken is
+	// true: a server that cannot verify a token must not accept one.
+	JWKSURL string
+	// Audience is the aud this server accepts. In compose it is the
+	// agentgateway target name ("tools"); the code default is "toolsd".
+	Audience string
 }
 
 func main() {
@@ -100,7 +108,9 @@ func loadConfig() config {
 		NagerURL:        envOr("NAGER_URL", defaultNagerURL),
 		OpenMeteoURL:    envOr("OPEN_METEO_URL", defaultOpenMeteoURL),
 		OpenMeteoGeoURL: envOr("OPEN_METEO_GEO_URL", defaultOpenMeteoGeoURL),
-		RequireContext:  envBool("TOOLSD_REQUIRE_CONTEXT"),
+		RequireToken:    envBool("TOOLSD_REQUIRE_TOKEN"),
+		JWKSURL:         os.Getenv("TOOLSD_JWKS_URL"),
+		Audience:        envOr("TOOLSD_AUDIENCE", "toolsd"),
 	}
 }
 
@@ -180,7 +190,15 @@ func newHandler(cfg config) (http.Handler, error) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	return contextMiddleware(cfg.RequireContext, mux), nil
+
+	var verifier *toolauth.ToolVerifier
+	if cfg.JWKSURL != "" {
+		verifier = toolauth.NewToolVerifier(cfg.JWKSURL, cfg.Audience)
+	}
+	if cfg.RequireToken && verifier == nil {
+		return nil, errors.New("toolsd: TOOLSD_JWKS_URL is required when TOOLSD_REQUIRE_TOKEN is set")
+	}
+	return tokenMiddleware(cfg.RequireToken, verifier, mux), nil
 }
 
 func envOr(key, fallback string) string {

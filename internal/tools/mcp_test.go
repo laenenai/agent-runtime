@@ -206,9 +206,10 @@ func TestMCPInvokeWrapsAndCaps(t *testing.T) {
 	t.Parallel()
 
 	ts := newMCPTestServer(t, nil)
-	tool := discoverMCP(t, ts.URL)["mcp_notes_long"]
+	tool := discoverForTarget(t, ts.URL, "notes")["mcp_notes_long"]
+	env, _ := mcpTestEnv(t, "notes.long")
 
-	res, err := tool.Invoke(context.Background(), testEnv(), json.RawMessage(`{}`))
+	res, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("Invoke(mcp_notes_long): %v", err)
 	}
@@ -243,9 +244,10 @@ func TestMCPInvokeErrorResult(t *testing.T) {
 	t.Parallel()
 
 	ts := newMCPTestServer(t, nil)
-	tool := discoverMCP(t, ts.URL)["mcp_notes_fail"]
+	tool := discoverForTarget(t, ts.URL, "notes")["mcp_notes_fail"]
+	env, _ := mcpTestEnv(t, "notes.fail")
 
-	res, err := tool.Invoke(context.Background(), testEnv(), json.RawMessage(`{}`))
+	res, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("Invoke(mcp_notes_fail): %v", err)
 	}
@@ -274,11 +276,12 @@ func TestMCPIdempotencyHeader(t *testing.T) {
 			mu.Unlock()
 		}
 	})
-	tool := discoverMCP(t, ts.URL)["mcp_notes_list"]
+	tool := discoverForTarget(t, ts.URL, "notes")["mcp_notes_list"]
 
-	env := testEnv()
+	env, _ := mcpTestEnv(t, "notes.list")
 	env.RunID = "run-42"
 	env.StepID = "step-7"
+	env.Context.Run = "run-42"
 	if _, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`)); err != nil {
 		t.Fatalf("Invoke(mcp_notes_list): %v", err)
 	}

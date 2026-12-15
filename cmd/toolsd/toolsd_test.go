@@ -98,12 +98,33 @@ func newTestServer(t *testing.T, upstream *testUpstream, client *http.Client) *h
 
 func mcpSession(t *testing.T, srv *httptest.Server) *mcp.ClientSession {
 	t.Helper()
+	return mcpSessionWithToken(t, srv, "")
+}
+
+// mcpSessionWithToken opens a session whose requests carry a bearer token.
+// Discovery and listing do not need one; tools/call does when RequireToken is
+// set.
+func mcpSessionWithToken(t *testing.T, srv *httptest.Server, token string) *mcp.ClientSession {
+	t.Helper()
 	client := mcp.NewClient(&mcp.Implementation{Name: "toolsd-test", Version: "0"}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
+	base := srv.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	var httpClient *http.Client
+	if token != "" {
+		httpClient = &http.Client{Transport: headerTransport{
+			base:   base,
+			header: http.Header{"Authorization": []string{"Bearer " + token}},
+		}}
+	} else {
+		httpClient = srv.Client()
+	}
 	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             srv.URL + "/mcp",
-		HTTPClient:           srv.Client(),
+		HTTPClient:           httpClient,
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {

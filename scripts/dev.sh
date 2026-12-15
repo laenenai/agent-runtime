@@ -272,6 +272,9 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     MODELS="$models_csv" \
     SEARXNG_URL="$searxng_url" \
     MCP_GATEWAY_URL="$gateway_url" \
+    TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
+    MCP_TARGETS=notes,tools \
+    BASELINE_TOOLS=fx_convert,fx_rates,time_now,time_convert,time_add_business_days,holidays_list,weather_forecast,units_convert,notes.list,notes.get \
     SKILLS_DIR=skills/examples \
     RESTATE_INGRESS="$ingress_url" \
     LISTEN="$runtime_addr"

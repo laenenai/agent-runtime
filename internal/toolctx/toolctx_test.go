@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 )
 
@@ -100,5 +101,67 @@ func TestFromHeaderRejectsMissing(t *testing.T) {
 
 	if _, err := toolctx.FromHeader(http.Header{}); err == nil {
 		t.Fatal("FromHeader accepted an empty header")
+	}
+}
+
+func TestFromToken(t *testing.T) {
+	t.Parallel()
+
+	claims := toolauth.ToolClaims{
+		Subject: "u1",
+		Tenant:  "t1",
+		Space:   "s1",
+		Thread:  "th1",
+		Label:   "internal",
+		Roles:   []string{"member", "approver"},
+		Run:     "r1",
+		Scope:   "fx_convert",
+	}
+	got, err := toolctx.FromToken(claims)
+	if err != nil {
+		t.Fatalf("FromToken: %v", err)
+	}
+	want := toolctx.Context{
+		Tenant: "t1",
+		User:   "u1",
+		Thread: "th1",
+		Run:    "r1",
+		Label:  "internal",
+		Claims: &toolctx.TokenClaims{Space: "s1", Roles: []string{"member", "approver"}},
+	}
+	if got.Tenant != want.Tenant || got.User != want.User || got.Thread != want.Thread ||
+		got.Run != want.Run || got.Label != want.Label {
+		t.Errorf("identity = %+v, want %+v", got, want)
+	}
+	if got.Claims == nil || got.Claims.Space != "s1" || len(got.Claims.Roles) != 2 {
+		t.Errorf("claims = %+v, want space s1 and two roles", got.Claims)
+	}
+	if got.ContextWindow != 0 || got.TokensUsed != 0 || got.Model != "" {
+		t.Errorf("token context leaked runtime state: %+v", got)
+	}
+}
+
+func TestFromTokenRejectsIncompleteIdentity(t *testing.T) {
+	t.Parallel()
+
+	valid := toolauth.ToolClaims{
+		Subject: "u1", Tenant: "t1", Space: "s1", Thread: "th1", Run: "r1",
+	}
+	tests := map[string]func(*toolauth.ToolClaims){
+		"tenant wildcard": func(c *toolauth.ToolClaims) { c.Tenant = "t.*" },
+		"empty subject":   func(c *toolauth.ToolClaims) { c.Subject = "" },
+		"empty space":     func(c *toolauth.ToolClaims) { c.Space = "" },
+		"path in run":     func(c *toolauth.ToolClaims) { c.Run = "a/b" },
+		"empty thread":    func(c *toolauth.ToolClaims) { c.Thread = "" },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := valid
+			mutate(&c)
+			if _, err := toolctx.FromToken(c); err == nil {
+				t.Fatal("FromToken accepted an incomplete identity")
+			}
+		})
 	}
 }

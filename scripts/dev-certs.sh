@@ -13,6 +13,10 @@
 #   restate-identity.pem               Ed25519 private key for Restate request
 #                                      signing (mode 0600)
 #   restate-identity.pub               "publickeyv1_..." given to cmd/runtime
+#   tool-signing.pem                   Ed25519 key for runtime-issued tool
+#                                      tokens (mode 0600)
+#   tool-jwks.json                     its public key set, mounted read-only
+#                                      into agentgateway (public)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -116,5 +120,39 @@ chmod 600 "$certs_dir/ca-key.pem" "$certs_dir/server-key.pem" "$certs_dir/restat
 chmod 644 "$certs_dir/ca.pem" "$certs_dir/server.pem"
 printf 'publickeyv1_%s\n' "$public_key" >"$certs_dir/restate-identity.pub"
 chmod 644 "$certs_dir/restate-identity.pub"
+
+# --- Tool-token signing key ------------------------------------------------
+#
+# The runtime signs one short-lived token per MCP call with this Ed25519 key.
+# agentgateway validates the token against tool-jwks.json, mounted read-only.
+# The key is never printed and never leaves the git-ignored certs directory;
+# only the public key set is published.
+
+if [[ ! -s "$certs_dir/tool-signing.pem" ]]; then
+  (
+    umask 077
+    "$openssl_bin" genpkey -algorithm ed25519 -out "$certs_dir/tool-signing.pem"
+  )
+fi
+chmod 600 "$certs_dir/tool-signing.pem"
+
+tool_pub_x="$(
+  "$openssl_bin" pkey -in "$certs_dir/tool-signing.pem" -pubout -outform DER 2>/dev/null |
+    tail -c 32 |
+    base64 | tr '+/' '-_' | tr -d '='
+)"
+# RFC 7638 thumbprint, the same kid toolauth.KeyID computes in Go.
+tool_kid="$(
+  python3 - "$tool_pub_x" <<'PY'
+import base64, hashlib, json, sys
+x = sys.argv[1]
+canonical = json.dumps({"crv": "Ed25519", "kty": "OKP", "x": x}, separators=(",", ":"), sort_keys=True)
+print(base64.urlsafe_b64encode(hashlib.sha256(canonical.encode()).digest()).rstrip(b"=").decode())
+PY
+)"
+cat >"$certs_dir/tool-jwks.json" <<EOF
+{"keys":[{"kty":"OKP","crv":"Ed25519","x":"$tool_pub_x","kid":"$tool_kid","alg":"EdDSA","use":"sig"}]}
+EOF
+chmod 644 "$certs_dir/tool-jwks.json"
 
 echo "dev-certs: wrote TLS material and Restate identity to $certs_dir"

@@ -2,6 +2,8 @@ package agent_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +24,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/testenv"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -258,9 +261,9 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 	started := make(chan struct{}, 1)
 	mcpSrv := slowMCPServer(t, started)
 
-	discovered, err := tools.DiscoverMCP(ctx, mcpSrv.URL)
+	discovered, err := tools.Discover(ctx, tools.DiscoverConfig{URL: mcpSrv.URL, Target: "tools"})
 	if err != nil {
-		t.Fatalf("DiscoverMCP: %v", err)
+		t.Fatalf("Discover: %v", err)
 	}
 	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
 		if n == 1 {
@@ -268,15 +271,25 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 		}
 		return text("done")
 	})
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate tool signing key: %v", err)
+	}
+	kid, err := toolauth.KeyID(pub)
+	if err != nil {
+		t.Fatalf("tool key id: %v", err)
+	}
 	w := &agent.RunWorkflow{
-		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
-		Model:    "test-model",
-		Models:   []string{"test-model"},
-		MaxSteps: 5,
-		Registry: tools.NewRegistry(discovered...),
-		Pub:      events.NewPublisher(js),
-		Audit:    js,
-		Controls: watcher,
+		LLM:           llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:         "test-model",
+		Models:        []string{"test-model"},
+		MaxSteps:      5,
+		Registry:      tools.NewRegistry(discovered...),
+		Pub:           events.NewPublisher(js),
+		Audit:         js,
+		Controls:      watcher,
+		Signer:        toolauth.NewSigner(priv, kid),
+		BaselineTools: []string{"slow"},
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
@@ -287,7 +300,13 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 	startInflightStopper(ctx, t, watcher, &ing)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("call the slow tool")}, &send); err != nil {
+	sendInput := agent.SendInput{
+		Messages: userMessages("call the slow tool"),
+		User:     "u1",
+		Space:    "sp1",
+		Roles:    []string{"member"},
+	}
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", sendInput, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	select {

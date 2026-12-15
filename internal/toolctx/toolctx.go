@@ -3,9 +3,10 @@
 // and its window, the data label, and how many tokens the run has used.
 //
 // The values come from the request and the run's own state, never from a tool
-// call's arguments. A tool server reads them from the X-AR-* request headers
-// with FromHeader; it must not accept the same names from an MCP argument or
-// any other model-controlled channel.
+// call's arguments. A tool server reads them from the verified tool token with
+// FromToken; it must not accept the same names from an MCP argument or any
+// other model-controlled channel. FromHeader remains as the older header wire
+// format; no tool server accepts it for a tool call any more.
 package toolctx
 
 import (
@@ -17,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
 // The header names are a wire contract between the runtime and every tool
@@ -117,6 +119,46 @@ func FromHeader(h http.Header) (Context, error) {
 	c.ContextWindow = window
 	c.TokensUsed = used
 	return c, nil
+}
+
+// FromToken parses the trusted context a tool server received as a verified
+// tool token. It replaces FromHeader: the token carries the identity, so the
+// server no longer trusts a set of X-AR-* request headers.
+//
+// The identifiers were validated when the token was minted and again when it
+// was verified; they are checked once more here because this function is the
+// boundary where the values enter a handler. Identifier errors never echo the
+// value.
+//
+// Model, ContextWindow and TokensUsed are zero: they are runtime state for the
+// next model call, not part of a tool token.
+func FromToken(c toolauth.ToolClaims) (Context, error) {
+	ctx := Context{
+		Tenant: c.Tenant,
+		User:   c.Subject,
+		Thread: c.Thread,
+		Run:    c.Run,
+		Label:  c.Label,
+	}
+	for _, f := range []struct {
+		name  string
+		value string
+	}{
+		{"token tenant", ctx.Tenant},
+		{"token subject", ctx.User},
+		{"token thread", ctx.Thread},
+		{"token run", ctx.Run},
+		{"token space", c.Space},
+	} {
+		if !natsx.ValidID(f.value) {
+			return Context{}, fmt.Errorf("toolctx: %s: %w", f.name, natsx.ErrInvalidID)
+		}
+	}
+	ctx.Claims = &TokenClaims{
+		Space: c.Space,
+		Roles: append([]string(nil), c.Roles...),
+	}
+	return ctx, nil
 }
 
 // nonNegative parses one required header as a non-negative integer.

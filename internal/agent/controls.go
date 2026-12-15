@@ -212,6 +212,53 @@ func (d *durableRun) hiddenTools(stepID string) ([]string, error) {
 	return decision.Hidden, nil
 }
 
+// mcpAuth is the tool router's authority for this run. The active skills are
+// sorted so the mint decision is deterministic; the baseline and the stop
+// function are the tenant's and the operator's current settings.
+func (d *durableRun) mcpAuth() *tools.MCPAuth {
+	names := make([]string, 0, len(d.active))
+	for name := range d.active {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return &tools.MCPAuth{
+		Signer:        d.w.Signer,
+		ActiveSkills:  names,
+		BaselineTools: d.w.BaselineTools,
+		Stopped:       d.toolStopped,
+	}
+}
+
+// toolStopped is the tool router's own kill-switch check, just before a token
+// is minted. It is deliberately a narrowing check: reading the live snapshot
+// here can only refuse a token the journaled decision already allowed, never
+// mint one the journaled decision refused. The tool name is the runtime's
+// ("mcp_tools_fx_convert"); scope is agentgateway's server-side name, which a
+// skill declares in allowed-tools.
+func (d *durableRun) toolStopped(runtimeName, scope string) bool {
+	if d.w.Controls == nil {
+		return false
+	}
+	now := time.Now().UTC()
+	snapshot := d.w.Controls.Snapshot()
+	if _, stopped := snapshot.Stopped(controls.KindTool, runtimeName, d.tenant, now); stopped {
+		return true
+	}
+	if d.w.Skills == nil {
+		return false
+	}
+	for name := range d.active {
+		skill, ok := d.w.Skills.Get(name)
+		if !ok || !containsString(skill.AllowedTools, scope) {
+			continue
+		}
+		if _, stopped := snapshot.Stopped(controls.KindSkill, name, d.tenant, now); stopped {
+			return true
+		}
+	}
+	return false
+}
+
 // checkRunStart refuses a run before any side effect when the first control
 // snapshot has not loaded, or when every run of the tenant is stopped.
 func (d *durableRun) checkRunStart() error {
