@@ -1,0 +1,52 @@
+# Toolchain and tasks for agent-runtime.
+#
+# Single source of tool versions: CI installs mise and runs `mise run check`.
+# Task names and meanings follow the laenen-ai modules (see CONVENTIONS.md);
+# tasks are added when the thing they run exists — `generate` arrives with the
+# first proto (walking-skeleton Task 11), `image`/`kernel`/`fc-vm` with the
+# sandbox image (Task 7).
+
+[tools]
+go            = "1.27.5"
+golangci-lint = "2.15.0"
+gofumpt       = "0.12.0"
+
+[env]
+CGO_ENABLED = "0"
+
+[tasks.fmt]
+run = "gofumpt -l -w $(find . -path ./.claude -prune -o -name '*.go' -print)"
+
+[tasks.fmt-check]
+run = "test -z \"$(gofumpt -l $(find . -path ./.claude -prune -o -name '*.go' -print))\""
+
+[tasks.lint]
+run = "golangci-lint run"
+
+[tasks.test]
+description = "Inner loop: no containers. Tests needing Docker, KVM or root skip at run time, never behind a build tag."
+run = "go test ./... -short"
+
+[tasks.build]
+description = "Proves every binary is cgo-free: inherits CGO_ENABLED=0 from [env]."
+run = "go build ./..."
+
+[tasks.test-all]
+description = "Full suite including container-backed tests. The race detector needs cgo."
+env = { CGO_ENABLED = "1" }
+run = "go test ./... -race"
+
+[tasks.vuln]
+description = "Report reachable Go vulnerabilities."
+run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
+
+[tasks.check]
+description = "The merge gate."
+depends = ["fmt-check", "lint", "build", "test-all", "vuln"]
+
+[tasks.dev-up]
+description = "Start Restate and NATS for manual runs (tests do not need this)."
+run = "docker compose -f deploy/dev/compose.yaml up -d"
+
+[tasks.dev-down]
+run = "docker compose -f deploy/dev/compose.yaml down"

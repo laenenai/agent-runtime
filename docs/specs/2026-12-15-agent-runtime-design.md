@@ -1,0 +1,577 @@
+# Agent Runtime — Design
+
+- **Date:** 2026-12-15
+- **Status:** Draft for review
+- **Language:** Go (all platform services). Python exists only inside sandbox VM images.
+
+---
+
+## 1. Intent
+
+Build an internal, on-premise, multi-tenant **agent runtime**: a single-agent system that loads **skills** (the [agentskills.io](https://agentskills.io) standard), calls **tools** (MCP and built-ins), and executes **LLM-generated and user-authored code** safely in network-isolated microVMs.
+
+The industry is converging on *one capable agent + a library of skills* rather than multi-agent graphs. We want that model, but on our own hardware, with local LLMs for sensitive data, public LLMs where allowed, and the durability, streaming and human oversight needed for real multi-step work.
+
+**Who uses it:** internal tenants (business units / teams) sharing one installation. Users in each tenant author their own skills. Skill authors are colleagues but their skills are treated as **untrusted** (careless, malicious, or hijacked by prompt injection).
+
+**Primary workload:** multi-step actions on systems, grounded with RAG. Concretely:
+- web search and page fetching
+- document transformations using LLM-written code (PDF/Office/Markdown/HTML conversion)
+- analytics on files (e.g. DuckDB over Parquet)
+- HTML page / report generation
+- calling internal systems through MCP tools
+
+## 2. Goals, non-goals, anti-goals
+
+### Goals
+1. Durable agent runs: a crash or deploy never loses a run or repeats a completed side effect or LLM call.
+2. Token streaming plus live intermediate updates (plan, progress, tool calls, sandbox stdout) to the UI.
+3. ReAct-style tool loops and RAG in one execution model.
+4. agentskills.io-compliant skills with per-skill tool access levels.
+5. Safe execution of untrusted code in network-isolated Firecracker microVMs.
+6. Human-in-the-loop (approvals, declassification) and human-on-the-loop (watch, pause, steer, cancel).
+7. Data-classification enforcement so sensitive data never reaches a model or destination not cleared for it.
+8. Hard logical isolation between tenants; full audit trail.
+
+### Non-goals (v1)
+- Multi-agent orchestration / agent-to-agent protocols.
+- Offering the platform to external customers as SaaS.
+- A public, cross-organisation skill marketplace (an org-wide curated catalog is in scope later).
+- Kubernetes.
+- Designing LLM inference hosting (we consume OpenAI-compatible endpoints; where they run is outside this doc).
+- Model training / fine-tuning.
+
+### Anti-goals (failure even if it "works")
+- Data above a model's clearance is sent to that model (especially a public LLM).
+- Any data, file, vector, secret or event crosses tenants.
+- A sandbox escape gives access to core services, Restate state, or the corporate network.
+- A skill grants itself tools, egress or a classification level an admin didn't approve.
+- A completed step re-executes after recovery (double email, double charge, double LLM bill).
+- LLM-generated HTML is served from the application's own origin.
+
+## 3. Constraints (decided)
+
+| Area | Decision |
+|---|---|
+| Language | Go for all platform services, the sandbox node daemon and the in-VM agent |
+| Durable execution | Restate (self-hosted cluster; internal use, BSL licence is fine) |
+| Messaging / streaming / temp files | NATS with JetStream, KV and Object Store |
+| Sandbox | Firecracker microVMs on bare metal, no Kubernetes |
+| Sandbox hardware | 12 × ASRock 1U servers, dedicated to sandboxes only |
+| Deployment | On-premise; single installation, multi-tenant |
+| Models | Local LLMs (OpenAI-compatible: vLLM / Ollama / TGI) plus some public LLM APIs |
+| Skills | agentskills.io standard; runtime extensions only via `metadata` |
+| Policy | Cedar (`cedar-go`) |
+| UI event protocol | AG-UI event types |
+| LLM access | **LiteLLM** (already in use) behind our Model Gateway |
+| MCP tools gateway | **agentgateway** (agentgateway.dev) with an authorization plugin backed by our policy service |
+| Secrets / PKI | **OpenBao** |
+| File inputs | The app supplies **presigned S3 URLs** (see §13a) |
+| UIs | We build the end-user app **and** the control-plane UIs/tools (see §19a) |
+| Team | 5 FTE |
+| Scale | ~300-person company; tenants and concurrency TBD (sized below as an assumption) |
+
+## 4. Approaches considered
+
+| Decision | Options considered | Chosen | Why |
+|---|---|---|---|
+| Durable execution | Restate; Temporal; DBOS/Inngest; build our own | **Restate** | Single binary, journaled steps, Virtual Objects fit agent sessions (single writer per key), awakeables fit HITL, good Go SDK, simple to self-host. Temporal is heavier to operate; DBOS/Inngest are weaker fits for Go and self-hosting. |
+| Sandbox isolation | Kata Containers on Talos/K8s; gVisor; Firecracker on bare metal | **Firecracker on bare metal** | No NIC at all (vsock only) gives network isolation by construction; millisecond snapshot restore; no K8s/CNI layer to operate or misconfigure. Kata needed K8s + CNI policy and starts in 1–3 s. |
+| Sandbox dispatch | Restate service endpoints on nodes behind a load balancer; core→node gRPC push; **NATS with node daemons pulling work** | **NATS** | Nodes pull only when they have capacity; nodes make outbound connections only (no listening ports); session→node affinity through per-node subjects; per-node credentials limit blast radius; same bus carries stdout and token streams. Restate stays off the exposed machines. |
+| Language | Rust; Rust + Python service; **Go** | **Go** | Go is native for NATS, has the official Firecracker SDK, plus Restate, MCP and Cedar SDKs. The workload is I/O-bound orchestration; Rust's advantages don't pay off here. |
+| Document parsing for RAG | Python service in the core; **parse jobs in the sandbox** | **Sandbox** | Parsing untrusted documents is itself an attack surface; Python tooling (Docling etc.) is already in the sandbox image; keeps the core single-language. |
+
+## 5. Architecture overview
+
+```
+                         ┌──────────────────────────── CORE ZONE ────────────────────────────┐
+ Browser / local app ───►│ API Gateway (OIDC, REST + SSE/WebSocket)                           │
+                         │    │                         ▲ AG-UI events (from NATS)             │
+                         │    ▼                         │                                      │
+                         │ Restate cluster (x3) ◄──► Agent Runtime services (Go)               │
+                         │                            ├─ Session  (Virtual Object)             │
+                         │                            ├─ Run      (workflow: the agent loop)   │
+                         │                            ├─ SandboxSession (Virtual Object)       │
+                         │                            └─ Ingestion (workflow)                  │
+                         │ Model Gateway ──► local LLMs / public LLMs (via egress proxy)       │
+                         │ Tool Router ──► built-ins │ MCP servers │ sandbox tools              │
+                         │ Policy (Cedar) · Skill Registry · Retrieval (Qdrant + embeddings)  │
+                         │ Postgres (Patroni x3) · Audit store · Egress proxy · Preview origin │
+                         │ NATS cluster (x3, JetStream/KV/Object Store) ◄── Sandbox Bridge     │
+                         └──────────────────────────────▲─────────────────────────────────────┘
+                                                        │ outbound-only NATS connections
+                         ┌──────────── SANDBOX ZONE (own VLAN, 12 nodes) ────────────┐
+                         │ sandboxd (Go) ─ firecracker + jailer ─► microVMs           │
+                         │                    vsock ◄──► envd (Go) inside each VM     │
+                         └────────────────────────────────────────────────────────────┘
+```
+
+### Components
+
+| Component | Responsibility |
+|---|---|
+| **API Gateway** | OIDC authentication, tenant resolution, run submission, approval endpoints, HOTL controls, SSE/WebSocket event stream (reads from NATS). The only path to Restate ingress. |
+| **Agent Runtime** | Restate services implementing sessions, runs (agent loop), sandbox session lifecycle and ingestion. |
+| **Model Gateway** | Provider adapters, streaming + tool-call normalisation, classification-aware routing, budgets, metering. |
+| **Tool Router** | Resolves a tool call to its tier, enforces policy, executes, labels output with a classification. |
+| **Policy Engine** | Cedar policies evaluated in-process (`cedar-go`). |
+| **Skill Registry** | Stores, versions, scans, approves and serves skills. |
+| **Retrieval** | Qdrant (tenant-isolated), local embedding endpoint, `search_knowledge` tool. |
+| **Sandbox Bridge** | Trusted core service: consumes sandbox results from NATS, verifies origin, completes Restate awakeables. |
+| **Egress Proxy** | The only route to the internet for public LLMs, web search/fetch and optional sandbox egress; per-tenant/per-session domain allowlists; injects credentials so secrets never reach the sandbox. |
+| **Preview Origin** | Separate domain serving generated HTML/artifacts with strict CSP and sandboxed iframes. |
+| **sandboxd** | Per-node daemon: claims sessions from NATS, manages Firecracker VMs, moves files, streams output. |
+| **envd** | Tiny static Go binary inside each VM: exec with streamed output, file read/write/list, signals. Listens on vsock only. |
+
+## 6. The agent loop (Run workflow)
+
+One run = one Restate workflow invocation, triggered via the `Session` Virtual Object (keyed `tenant/session_id`; single writer per conversation).
+
+1. **Prepare** (journaled): load tenant policy, user grants, the run's skill catalogue (name + description only — progressive disclosure), model selection, initial run classification level (from conversation inputs).
+2. **Loop** until final answer, step/budget limit, or cancellation:
+   1. **Model call** — a journaled step. Tokens are streamed to NATS as they arrive; only the final assistant message is journaled. On replay, the journaled result is returned and nothing is re-streamed or re-billed.
+   2. **Tool calls** — for each call: policy check → if approval needed, HITL wait (§8) → execute through the Tool Router as a journaled step → label the output's classification → raise the run's level if needed.
+   3. **Context management** — when near the context window, a journaled compaction step summarises older turns.
+3. **Finish** — emit final events, release the sandbox session, write audit record.
+
+**ReAct and RAG are the same loop.** RAG is the `search_knowledge` tool, plus an optional pre-retrieval step a skill or tenant can enable.
+
+**Built-in tools (tier 0):**
+- `activate_skill(name)` — after a policy check, loads the full SKILL.md body into context
+- `read_skill_file(name, path)` — loads a skill resource on demand
+- `update_plan(items)` — the agent's todo list; drives plan/progress events
+- `search_knowledge(query, filters)` — RAG
+- `web_search(query)`, `fetch_url(url)` — via the egress proxy; output labelled public, marked untrusted
+- `ask_user(question)` — HITL question
+
+**Side effects interrupted by a crash** *(Claude's call)*: Restate gives exactly-once for *completed* journaled steps, but a crash after a side effect was sent and before its journal entry was written re-runs that step. Rules:
+- Every tool call carries a deterministic **idempotency key** (`run_id/step_id`). Tools that accept one (including all MCP servers we write) must honour it.
+- `write`/`destructive` tools whose target system has no idempotency support are registered as `non_idempotent`. When such a step is retried, the Tool Router does not call it again. It emits an "unknown outcome" HITL request, and a person confirms whether it happened before the run continues.
+- An interrupted model call is simply re-issued: a possible double charge for one call is accepted.
+
+**Large payloads never go in the journal.** Tool outputs above a size threshold are stored in the NATS Object Store; the journal holds a reference; the model receives a truncated view plus the reference.
+
+## 7. Streaming and events
+
+- Every run publishes to `run.<run_id>.events`, using AG-UI event types: `RUN_STARTED/FINISHED/ERROR`, `TEXT_MESSAGE_START/CONTENT/END`, `TOOL_CALL_START/ARGS/END`, `STATE_SNAPSHOT/DELTA` (plan, progress, run classification), plus custom events for sandbox stdout, approval requests and checkpoints.
+- **Envelope:** `{tenant, run_id, seq, step_id, attempt, type, payload, ts}`.
+- **Retries:** if a step retries after a crash, its new events carry a higher `attempt`. The runtime emits a `STEP_RESET{step_id, attempt}` event, and the UI discards partial output from earlier attempts.
+- **Reconnect:** events are kept in a JetStream stream `RUN_EVENTS` (retention by age, e.g. 24 h), so a client can reconnect and replay from `seq`. The Restate journal is the source of truth for final state; the event stream is for live display.
+- The API Gateway subscribes on behalf of authenticated clients and enforces tenant/run access before relaying.
+
+## 8. Human-in-the-loop and human-on-the-loop
+
+### HITL (the run waits for a person)
+Triggers:
+- a tool or tool access level marked `requires_approval`
+- a Cedar policy returning "approval required" (implemented as a separate policy set evaluated after `permit`)
+- a declassification request (§11)
+- `ask_user`
+
+Mechanism: the run creates a Restate awakeable, emits an approval-request event, and suspends. The API Gateway resolves the awakeable when an authorised approver (run owner or tenant admin, per policy) answers. Every approval has a timeout; timeout means **deny**. While waiting, the run's sandbox VM is paused to a snapshot (§14).
+
+### HOTL (the run continues while a person watches)
+Shared handlers on the `Session` Virtual Object:
+- `pause` / `resume` — honoured at the next loop iteration
+- `steer(message)` — injected as a user message at the next iteration
+- `cancel` — cancels the Restate invocation; cleanup destroys the sandbox session
+
+## 9. Skills
+
+### Format
+Standard agentskills.io skill folders (`SKILL.md` with YAML frontmatter + optional `scripts/`, `references/`, `assets/`). Standard fields are honoured: `name`, `description`, `license`, `compatibility`, `allowed-tools`, `metadata`.
+
+Runtime-specific requests go in `metadata` (string → string) with an `x-runtime.` prefix, so skills stay spec-compliant and portable:
+
+```yaml
+---
+name: contract-review
+description: Reviews contracts against our standard clauses and drafts a redline.
+allowed-tools: search_knowledge crm.get_account python bash
+metadata:
+  x-runtime.tool-access: "crm=read"
+  x-runtime.data.max-classification: confidential
+  x-runtime.model.requires: local
+  x-runtime.sandbox.image: docs
+  x-runtime.egress: ""
+---
+```
+
+| Key | Meaning |
+|---|---|
+| `x-runtime.tool-access` | Access level per MCP server/tool family: `read`, `write`, `destructive` |
+| `x-runtime.data.max-classification` | Highest classification this skill may work with |
+| `x-runtime.model.requires` | `local` or `any` |
+| `x-runtime.sandbox.image` | Sandbox image variant |
+| `x-runtime.egress` | Comma-separated domains the sandbox may reach (empty = none) |
+
+All of these are **requests**. They take effect only when a tenant admin approves them.
+
+### Lifecycle
+`draft → submitted → automated checks → admin approval → published → deprecated`
+
+- **Automated checks:** frontmatter validation, size limits, secret scanning, static analysis of scripts, a diff of requested permissions against the previous version.
+- **Published versions are immutable** and content-hashed (and signed). Runs pin the exact version they activated.
+- **Scope:** tenant-private by default. A platform-team curated org-wide catalogue can come later.
+
+### Effective permissions
+`user grants ∩ approved skill permissions ∩ tenant policy`, evaluated by Cedar for every tool call. Skills are activated only when the run's classification level is within the skill's approved maximum.
+
+### Skill scripts
+Skill folders are mounted read-only at `/skills/<name>` inside the run's sandbox VM. Skill scripts only ever run in the sandbox.
+
+### Knowledge (RAG) in skills
+Knowledge collections are defined by tenant admins outside skills (sources, chunking, embedding model, classification, permissions). A skill only references them via `metadata`, and its body says *how* to use them:
+
+```yaml
+allowed-tools: search_knowledge
+metadata:
+  x-runtime.knowledge.collections: "clause-library,signed-contracts"
+  x-runtime.knowledge.mode: agentic      # agentic | pre-retrieve | both
+  x-runtime.knowledge.top-k: "8"
+```
+
+Searchable collections = user permissions ∩ skill's approved collections ∩ tenant collections. Small reference material stays in the skill's `references/` folder (no RAG). A large corpus bundled in `assets/knowledge/` may optionally be ingested into a skill-scoped collection at publish time, through the normal ingestion pipeline.
+
+## 9a. Deterministic workflows
+
+For processes that must run in a fixed order with explicit branching, a skill can ship **declarative workflows**: `workflows/<name>.yaml`, referenced from `metadata` (`x-runtime.workflows: "workflows/invoice-intake.yaml"`).
+
+### DSL
+- Versioned (`dsl: 1`), defined by a published JSON Schema.
+- **All expressions are CEL** (`cel-go`), with cost limits. CEL has no clock or randomness except values taken from the journal, so replays make the same decisions.
+- **Step types:** `tool`, `sandbox`, `llm` (single call, structured output), `retrieve`, `agent` (bounded ReAct: tool subset, `max_steps`, `output_schema`), `approval`, `switch` (CEL conditions), `map` (fan-out with concurrency limit), `wait`, `return`.
+- Loops only via `map` or an explicit bounded `goto` with a maximum iteration count.
+- The DSL is kept deliberately small: fewer constructs means better LLM drafts and easier review.
+
+```yaml
+dsl: 1
+name: invoice-intake
+inputs: { file: file }
+steps:
+  - id: extract
+    type: sandbox
+    run: python /skills/invoice-intake/scripts/extract.py
+    files: [inputs.file]
+  - id: vendor
+    type: tool
+    tool: erp.find_vendor
+    args: { vat_id: steps.extract.output.vat_id }
+  - id: route
+    type: switch
+    cases:
+      - when: "!has(steps.vendor.output.id)"
+        goto: new_vendor
+      - when: "steps.extract.output.total > 10000.0"
+        goto: approval
+    default: book
+  - id: new_vendor
+    type: agent
+    instructions: Find or create the vendor from the extracted data.
+    tools: [erp.find_vendor, erp.create_vendor, web_search]
+    max_steps: 8
+    output_schema: { id: string }
+    next: book
+  - id: approval
+    type: approval
+    approvers: "tenant.role('finance-approver')"
+    message: "'Book invoice of ' + string(steps.extract.output.total) + '?'"
+    next: book
+  - id: book
+    type: tool
+    tool: erp.book_invoice
+    args: { vendor_id: "steps.vendor.output.id", amount: "steps.extract.output.total" }
+```
+
+### Execution
+- A Go interpreter runs each workflow as a Restate workflow; every step is a journaled step.
+- Every step goes through the Tool Router, Cedar and the classification rules. A workflow can never bypass policy.
+- Each step emits started/finished events: the workflow *is* the plan shown in the UI.
+- The workflow definition is part of the pinned skill version. The journal records its hash, so in-flight runs finish on the version they started with.
+- **Triggers:** the agent (an activated skill exposes its workflows as `run_workflow` tools), the API, a schedule, or an event.
+
+### Authoring: the LLM drafts, a person reviews
+Authoring is itself a built-in skill (`workflow-author`). The agent drafts the YAML against the JSON Schema using structured output, then loops on the validator and a dry run until both pass, then submits for review.
+
+**Validator** (deterministic, in Go):
+1. JSON Schema validation.
+2. **CEL type-checking** against declared inputs and each step's output schema. This requires every tool used in a workflow to declare an output schema; MCP tools without one can't be used in workflows.
+3. Graph checks: every step reachable, every `goto` target exists, loops are bounded, a `return` is reachable.
+4. Permission check: the tools, collections and egress used ⊆ what the skill requests.
+5. **Static data-flow check:** computes the highest classification each step can see, and flags any write to a sink with a lower clearance or any model step below the required clearance. These are reported before the workflow ever runs.
+
+**Dry run:** executes the workflow with tool outputs mocked from fixtures. Test cases live in `workflows/tests/*.yaml` (the LLM drafts these too). An optional **shadow run** executes read-only steps against real systems and stubs all write and destructive steps.
+
+**Review screen** (for the human reviewer). It is generated by the validator, never by the LLM, because the drafting LLM may have read untrusted content:
+- a rendered flow diagram
+- a diff against the previous version
+- a deterministic risk summary: write and destructive tools, approval points, egress, classifications read and written, `agent` steps and their tool sets
+- dry-run results
+
+After the reviewer accepts, the workflow follows the normal skill lifecycle (admin approval of permissions → published, immutable version). Optional tenant setting: for workflows containing destructive tools, the person who requested the draft can't be its only approver.
+
+## 10. Tools
+
+| Tier | What | Runs where | Examples |
+|---|---|---|---|
+| 0 | Built-in Go tools | Core, in-process | `activate_skill`, `update_plan`, `search_knowledge`, `web_search`, `fetch_url`, `ask_user` |
+| 1 | MCP servers operated by the platform team or admins (trusted code, untrusted output) | Core zone, reached via the official Go MCP SDK over streamable HTTP | CRM, ticketing, file shares |
+| 2 | Sandbox tools | Firecracker VM | `bash`, `python`, `read_file`, `write_file`, `list_files`, `export_artifact` |
+
+Every tier-1 tool registration declares:
+- its **access level** (`read` / `write` / `destructive`)
+- its **output classification** (what it returns)
+- for write tools, its **sink classification** (the highest level it may receive)
+- whether it `requires_approval`
+
+MCP connections use **per-user OAuth** (MCP auth spec) with tokens held in OpenBao, never shared service accounts, wherever the target system supports it.
+
+### agentgateway as the tier-1 tools gateway
+- **All tier-1 MCP traffic goes through agentgateway.** The network allows MCP servers to be reached *only* from agentgateway, so a bug in the Tool Router can't bypass it.
+- **Two enforcement points (defence in depth):**
+  - The **Tool Router** (Go) makes the decisions that need run state: classification and compartment rules, approvals, budgets, idempotency.
+  - **agentgateway** enforces authorization on every call through its authorization plugin, which calls our policy service (Cedar). That is the single policy source.
+- **Passing run context:** agentgateway doesn't know about runs. For each tool call, the Tool Router mints a short-lived signed token (JWT, signing key in OpenBao Transit). The token holds: tenant, user, run ID, skill and version, approved access level, run label, and approval ID if one applies. agentgateway validates the token and passes its claims to the authorization plugin.
+- **Downstream credentials:** agentgateway (or a small credential plugin) fetches the user's OAuth token from OpenBao and injects it. Neither the Router nor the LLM ever sees it.
+- **Output labelling** stays in the Tool Router, based on the tool registry. agentgateway's policy language is CEL, which matches the workflow DSL.
+- **Not used for:** LLM traffic (LiteLLM handles that) or sandbox egress (the egress proxy handles that). One job per gateway.
+
+Web search: self-hosted SearXNG or a search API (provider is the builder's choice), always through the egress proxy.
+
+## 11. Data classification
+
+Levels come from the organisation's existing classification scheme. This doc uses `public < internal < confidential < restricted` as placeholders.
+
+**Labels have compartments.** The organisation uses need-to-know compartments (e.g. HR, Legal, M&A), so a label is a pair `(level, {compartments})`, not a single value:
+- **Dominance:** label A ≤ label B iff `A.level ≤ B.level` **and** `A.compartments ⊆ B.compartments`. Every "≤" below means dominance.
+- **Raising a run's label** = the higher level and the **union** of compartments.
+- **Users** hold a clearance label, derived from IdP groups. A run may only read data whose label the *user* dominates, regardless of skill or tool grants.
+- **Models and sinks** declare a clearance label. Example: local models `(restricted, all)`; a public LLM `(internal, {})`; the Legal team's chat channel `(confidential, {Legal})`.
+- **Declassification** may lower the level and/or remove compartments; removing a compartment requires an approver who holds that compartment.
+- In Cedar this is expressed with entity attributes (`level` as a number, `compartments` as a set) and `containsAll`.
+
+| Entity | Declares | Set by |
+|---|---|---|
+| Data sources (tools, MCP servers, knowledge collections, uploads) | Output classification; actual label = max(declared, DLP classifier result if enabled) | Admin |
+| Models | Maximum classification they may receive | Admin |
+| Sinks (write tools, exports, email, chat) | Maximum classification they may receive | Admin |
+| Skills | Maximum classification; optionally requires a local model | Author requests, admin approves |
+| Runs | High-water mark of everything read; only goes up | Runtime |
+
+**Enforced rules:**
+1. **Model clearance:** a model call is allowed only if `run level ≤ model clearance`. Otherwise the gateway routes to a cleared (local) model or fails the step.
+2. **No write-down:** a write to a sink is allowed only if `run level ≤ sink clearance`.
+3. **Skill ceiling:** a skill can be activated only if `run level ≤ skill max`; once active, if the run level rises above it, the skill's further tool calls are refused.
+
+**Declassification** (lowering the run level) only happens through a HITL approval by an authorised person, and is audited.
+
+Sandbox outputs inherit the run level at the time they were produced. Content from the web, documents and sandbox output is additionally flagged **untrusted** in the model context (prompt-injection hygiene).
+
+## 12. Model Gateway
+
+- **LiteLLM does provider translation.** Our Go Model Gateway talks only to LiteLLM, using the OpenAI-compatible API. LiteLLM handles provider adapters, provider keys, rate limits and per-tenant spend (one virtual key per tenant, for chargeback).
+- **Our Model Gateway makes the security decisions.** LiteLLM doesn't know run labels. The Go gateway chooses the LiteLLM model alias from the run label, the skill's requirements and the tenant allowlist, and enforces budgets.
+- **Clearance is attached to LiteLLM aliases**, so the alias → deployment mapping is security-relevant. Changing it (e.g. pointing a "local" alias at a public provider) goes through change control and is audited.
+- **Only the Model Gateway can reach LiteLLM** (network policy). LiteLLM's calls to public providers go out through the egress proxy. LiteLLM's own MCP and agent features are not used.
+- **LiteLLM is pinned** to reviewed versions (supply-chain caution).
+- **Normalisation:** one internal streaming + tool-call format. For local models, structured output / constrained decoding is used for tool calls where the server supports it; malformed tool calls get one automatic repair round trip.
+- **Routing:** filter candidate models by classification clearance, skill requirement (`local`), and tenant allowlist; then choose by configured preference with a fallback chain.
+- **Budgets and metering:** per tenant and per run (tokens, cost); usage recorded in Postgres for chargeback. Exceeding a run budget ends the run gracefully.
+- **Public LLM calls** always leave through the egress proxy.
+- **Prompt/response logging** follows tenant policy and classification (e.g. never log `restricted` content in clear).
+
+## 13. RAG
+
+- **Ingestion workflow** (Restate): upload → NATS Object Store → **parse job in the sandbox** (Docling, pdfplumber, tesseract, LibreOffice) → chunks + metadata → embeddings from a local embedding endpoint (TEI or vLLM) → Qdrant.
+- **Tenant isolation:** one Qdrant collection per tenant (not a shared collection with a tenant filter).
+- **Labels on every chunk:** classification, source, document ACL.
+- **Retrieval:** `search_knowledge` filters by user ACL and classification; results are labelled, and raise the run level accordingly.
+
+## 13a. File inputs from the app (presigned S3 URLs)
+
+The app owns document storage and its permissions, and hands the runtime **presigned S3 URLs**. This is good least privilege: the runtime holds no broad S3 credentials. Rules:
+
+1. **URLs are bearer secrets.** They never enter the LLM context, logs or events. The agent sees only a file ID, name and type.
+2. **Signed manifest, not bare URLs.** The app passes a manifest it signs (JWT), containing for each file: URL, file ID, content hash (if known), owner, **classification label with compartments**, and permissions. Labels in an unsigned request are not trusted.
+3. **Copy at intake.** The core fetches each file immediately into the tenant's NATS Object Store and records its hash. That handles URL expiry during long runs and approvals, makes the input immutable for the whole run, and gives the audit trail an exact record.
+4. **Only the core fetches.** Sandbox nodes never reach S3; their only connection stays NATS.
+5. **SSRF protection.** URLs are accepted only for the app's configured S3 endpoints and buckets. Redirects are refused. Size limits apply.
+6. **Outputs go back the same way.** The app supplies presigned PUT URLs (or a callback). Durable artifacts live in the app's S3, and MinIO is needed only if the runtime must store artifacts itself.
+7. **Knowledge collections fed by the app:** the app also sends events for document deletions and permission/label changes, so ingestion can update or remove chunks in Qdrant.
+
+## 14. Sandbox fleet
+
+### Network
+- Dedicated VLAN for the 12 nodes.
+- **No inbound connections.** Outbound only to the NATS cluster, and to the egress proxy for sessions that have egress allowed.
+- No route to the corporate network or other core services.
+
+### sandboxd (per node, Go)
+- Connects to NATS with **per-node credentials** (NATS JWT); subject permissions limit it to its own subjects.
+- Claims new sessions from the `SANDBOX_SESSIONS` work-queue stream **only when it has free capacity**.
+- Manages Firecracker through `firecracker-go-sdk`, always via the **jailer** (per-VM chroot, unprivileged UID, cgroups, seccomp).
+- Publishes heartbeat, capacity and image versions to the `sandbox_nodes` KV bucket.
+
+### The VM
+- **No network device by default.** Communicates with sandboxd over vsock only.
+- `envd` inside provides: exec (streaming stdout/stderr, exit code), read/write/list files, signals.
+- Disks: read-only root filesystem (the image), a per-session read-write `/workspace` disk, read-only `/skills`.
+- **Optional egress** (only if the session's approved allowlist is non-empty): a tap device whose only route, enforced by host nftables, is the egress proxy.
+
+### Images
+- Built as OCI images, converted to ext4 root filesystems, versioned.
+- **Base image contents:** Python with pandas, polars, duckdb, pyarrow, matplotlib, openpyxl, python-docx, pypdf, pdfplumber, Docling; LibreOffice (headless), pandoc, poppler-utils, tesseract, ImageMagick, ffmpeg, headless Chromium, Node.
+- Variants allowed (e.g. `docs`, `data`), selected per skill.
+- A warmed snapshot per image (Python started, heavy libraries imported) for fast restore. On restore: reseed randomness and regenerate per-VM identifiers, per Firecracker's snapshot guidance.
+- No package installs from the internet at runtime. If installs are needed, the only allowed destination is a local PyPI mirror.
+
+### Interpreter model *(Claude's call)*
+- `python` is a **persistent interpreter per sandbox session**, like a notebook kernel run by envd: variables and imports survive between calls. This is what the warmed snapshot pre-loads.
+- `bash` runs a fresh process per call, in `/workspace`.
+- On node loss the interpreter's in-memory state is lost. The restore message to the agent says so explicitly ("variables lost, files restored").
+
+### Session lifecycle
+`create → active ⇄ paused → destroyed`
+
+- **One VM per run.** It is never reused across runs or tenants.
+- **Workspace carries over between runs of the same conversation** *(Claude's call)*. At the end of a run, `/workspace` is archived to the NATS Object Store (TTL = conversation idle TTL). The next run's VM restages it, so "now change the chart" works without keeping a VM alive between turns.
+- **Paused** = snapshot to local disk (idle timeout or HITL wait); resumed on the same node.
+- **Destroyed** at end of run, on cancel, or when the session's maximum lifetime expires.
+- **Node loss (v1):** the session is lost; the `SandboxSession` object creates a fresh VM, restages the inputs and the outputs exported so far, and the agent is told "sandbox restored from checkpoint" so it can redo the last step.
+
+### Files
+1. Inputs are placed in the NATS Object Store (per-tenant bucket with TTL).
+2. sandboxd copies them onto the VM's `/workspace` disk.
+3. On `export_artifact` or end of run, sandboxd collects outputs, checks size and type, uploads them to the Object Store, and returns references plus hashes.
+
+The VM never touches NATS.
+
+### Limits (per session, configurable per tenant)
+vCPU, memory, workspace disk size, per-exec timeout, session maximum lifetime, output size, process count.
+
+### Host hardening
+- Minimal OS (NixOS), KVM only, no other workloads.
+- Follow Firecracker's production host guidance, including **disabling SMT** and applying CPU vulnerability mitigations.
+- No interactive access from the sandbox VLAN.
+- Optionally reserve a subset of nodes for `restricted` sessions.
+
+## 15. NATS
+
+- **Cluster:** 3 servers in the core zone, JetStream with three replicas.
+- **Accounts:** `CORE` (platform services) and `SANDBOX` (nodes, one user per node). Exports and imports between accounts expose only the subjects below.
+
+| Subject / resource | Type | Purpose |
+|---|---|---|
+| `sandbox.sessions.create` | JetStream work-queue (`SANDBOX_SESSIONS`) | Any node with capacity claims a new session |
+| `sandbox.node.<node>.<sid>.cmd` | Request-reply | exec / write / read / pause / resume / destroy |
+| `sandbox.node.<node>.<sid>.out` | Core NATS | Streamed stdout/stderr (ephemeral) |
+| `sandbox.results.<sid>` | JetStream | Command completions, consumed by the Sandbox Bridge |
+| `run.<run_id>.events` | JetStream (`RUN_EVENTS`, retention by age) | UI events |
+| `sandbox_nodes` | KV | Heartbeat, capacity, image versions |
+| `ws-<tenant>` | Object Store (TTL) | Temporary inputs, outputs and large tool payloads |
+
+- **Idempotency:** job IDs are deterministic (derived from Restate invocation and step); publishes set `Nats-Msg-Id` for JetStream de-duplication; sandboxd also deduplicates by job ID.
+- **Sandbox Bridge:** consumes `sandbox.results.>`, checks that the publishing node is the node assigned to that session (from `SandboxSession` state), then completes the corresponding Restate awakeable. Sandbox nodes never talk to Restate.
+
+## 16. Restate
+
+| Service | Type | Key | Role |
+|---|---|---|---|
+| `Session` | Virtual Object | `tenant/session_id` | Conversation state, starts runs, HOTL handlers |
+| `Run` | Workflow | `run_id` | The agent loop |
+| `SandboxSession` | Virtual Object | `sandbox_session_id` | Node assignment, lifecycle, snapshot location |
+| `Ingestion` | Workflow | `document_id` | RAG ingestion pipeline |
+
+- Restate cluster of 3 nodes with replicated log, in the core zone only.
+- Request identity (signing) enabled; services verify that calls come from the cluster.
+- Ingress is reachable only from the API Gateway.
+- Journals are retained for a limited period; anything needed long-term is copied to the audit store.
+
+## 16a. Persistence *(Claude's call)*
+
+| Data | Store | Retention |
+|---|---|---|
+| Conversation history (messages, tool calls, results references) | Postgres | Per tenant policy |
+| Run state while running | Restate | Journals retained briefly, then dropped |
+| Run audit records | Audit store (append-only) | Per compliance policy |
+| Temporary files, large tool payloads, workspace archives | NATS Object Store | TTL |
+| Durable artifacts (exported reports, generated HTML, converted documents) | **MinIO** (S3-compatible), per-tenant buckets | Until deleted / per tenant policy |
+
+The Preview Origin serves generated HTML from MinIO.
+
+## 17. Identity and tenancy
+
+- Corporate IdP via OIDC; tenant membership derived from IdP groups.
+- **Roles:** platform admin, tenant admin, skill author, user, auditor.
+- **Tenant scoping everywhere:** Restate keys, Postgres rows (row-level security), Qdrant collections, NATS Object Store buckets and subjects, secrets, event streams.
+
+## 18. Security model (summary)
+
+| Threat | Mitigations |
+|---|---|
+| Malicious or careless skill instructions | Least-privilege tool grants, admin approval of permissions, classification ceilings, no write-down, egress allowlists, approvals on write/destructive tools |
+| Prompt injection via web pages, documents or sandbox output | Untrusted flag in context; same controls as above, so a hijacked agent still can't exceed its grants |
+| Sensitive data to a public LLM | Model clearance rule in the gateway; run high-water mark |
+| VM escape | Firecracker + jailer + seccomp; dedicated hosts; SMT off; hosts hold no secrets or durable state; per-node NATS credentials |
+| Compromised sandbox node | Outbound-only; subject permissions limited to own sessions; Bridge verifies the result's origin; no Restate or corporate network access |
+| Cross-tenant leakage | Tenant scoping in every store; VM never reused across runs; per-tenant collections and buckets |
+| Secret leakage | Secrets never enter VMs; egress proxy injects credentials; per-user OAuth for MCP |
+| Generated HTML attacking users | Served only from the separate preview origin with strict CSP and sandboxed iframes |
+| Supply chain (images, skills) | Versioned, scanned images; local PyPI mirror; immutable, hashed, signed skill versions |
+| Lack of accountability | Audit record per run: user, tenant, skill versions, tools, models, classification levels, approvals |
+
+## 19. Deployment topology
+
+- **Core zone** (hardware not yet specified): Restate ×3, NATS ×3, Postgres/Patroni ×3, Qdrant ×3, stateless Go services ×2+, egress proxy, preview origin. These can share 3–5 machines.
+- **Sandbox zone:** 12 × ASRock 1U nodes running sandboxd + Firecracker.
+- **LLM inference:** existing or separate infrastructure exposing OpenAI-compatible endpoints.
+- **OS and config:** NixOS + systemd across all hosts, for reproducible machines.
+- **Observability:** OpenTelemetry traces propagated across Restate steps, NATS messages and sandbox commands; metrics and logs per tenant.
+
+### Sizing assumption
+For a ~300-person company: expect tens of concurrent runs, not hundreds. The 3-node core clusters are about high availability, not throughput. Of the 12 sandbox nodes, plan for:
+- 1 as a staging/dev host
+- 1–2 as a dedicated pool for `restricted` or compartmented sessions
+- the rest as the general pool, with large headroom
+
+Revisit when tenant counts are known.
+
+## 19a. Control plane
+
+Control-plane APIs come first, so everything is scriptable. A CLI (`artctl`) and admin UIs sit on top of the same APIs.
+
+| Area | Capabilities |
+|---|---|
+| Tenants and identity | Tenants, IdP group → tenant/role/compartment mappings |
+| Classification | Levels, compartments, clearances for models (LiteLLM aliases), sinks, tools and collections |
+| Tools | Tool registry (agentgateway targets): access levels, output and sink labels, approvals, idempotency, output schemas |
+| Skills | Registry, review queue, permission approval, version history, deprecation |
+| Workflows | Review screen (§9a), dry-run results, test fixtures |
+| Knowledge | Collections, ingestion status, re-index |
+| Policy | Cedar policy editing with validation, and a "what-if" evaluator |
+| Runs | Live run viewer (HOTL), approvals inbox, cancel/steer |
+| Sandbox fleet | Node health, capacity, image versions, drain/cordon |
+| Audit and usage | Audit search and export, spend per tenant (from LiteLLM and run metering) |
+
+## 20. Suggested build order (for the planner to refine)
+
+**With 5 FTE the full design is large. v1 needs a cut-line.** Proposed v1: stages 1–5, plus a minimal stage 6 (registry with manual review, no automated scanning beyond frontmatter validation). Workflows (stage 7) and full fleet hardening (stage 8) follow in v1.x. Control-plane UIs are built alongside each stage, but only the screens that stage needs.
+
+1. **Walking skeleton:** one tenant; `Run` workflow with one local model through the Model Gateway; AG-UI streaming via NATS; one sandbox node with `bash`/`python`; one skill.
+2. Policy and classification: Cedar, model clearance, sinks, skill ceilings.
+3. HITL / HOTL: approvals, pause/steer/cancel, sandbox pause during waits.
+4. Multi-tenancy and identity: OIDC, roles, tenant scoping end to end.
+5. RAG: ingestion workflow, Qdrant, `search_knowledge`.
+6. Skill registry: lifecycle, checks, approvals, versioning.
+7. Deterministic workflows: DSL + interpreter, validator, dry run, `workflow-author` skill, review screen.
+8. Fleet hardening: all 12 nodes, warm pools, limits, node-loss recovery, optional egress.
+
+## 21. Left to the builder
+
+- Choice of Go libraries beyond those named (HTTP router, Postgres driver, etc.).
+- Web search provider.
+- Exact AG-UI custom event names and payloads.
+- Size thresholds (journal payload offload, output truncation) and default limits.
+- Snapshot, idle and approval timeouts.
+- Cedar schema and the initial policy set.
+- Image build tooling (OCI → ext4 pipeline).

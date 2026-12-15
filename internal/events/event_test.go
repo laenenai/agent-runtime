@@ -1,0 +1,127 @@
+package events_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+)
+
+func TestSubject(t *testing.T) {
+	t.Parallel()
+	if got := events.Subject("r1"); got != "run.r1.events" {
+		t.Fatal(got)
+	}
+}
+
+func TestEventJSONShape(t *testing.T) {
+	t.Parallel()
+	e := events.Event{Tenant: "t1", RunID: "r1", Type: events.RunStarted, TS: time.Unix(0, 0).UTC()}
+	b, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"tenant":"t1","run_id":"r1","type":"RUN_STARTED","ts":"1970-01-01T00:00:00Z"}`
+	if string(b) != want {
+		t.Fatalf("got  %s\nwant %s", b, want)
+	}
+}
+
+func TestPublishRejectsInvalidRunID(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	err := events.NewPublisher(js).Publish(context.Background(), events.Event{Tenant: "t1", RunID: "a.b", Type: events.RunStarted})
+	if err == nil {
+		t.Fatal("want error")
+	}
+}
+
+func collect(t *testing.T, ch <-chan events.Event, err error) []events.Event {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []events.Event
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case e, ok := <-ch:
+			if !ok {
+				return out
+			}
+			out = append(out, e)
+		case <-timeout:
+			t.Fatalf("channel not closed; got %d events", len(out))
+		}
+	}
+}
+
+func TestReplay(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, js := testenv.NATS(t)
+	pub := events.NewPublisher(js)
+	for _, ty := range []events.Type{events.RunStarted, events.TextMessageContent, events.TextMessageContent, events.RunFinished} {
+		if err := pub.Publish(ctx, events.Event{Tenant: "t1", RunID: "r1", Type: ty}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Another run's events must not leak into r1's replay.
+	if err := pub.Publish(ctx, events.Event{Tenant: "t1", RunID: "r2", Type: events.RunStarted}); err != nil {
+		t.Fatal(err)
+	}
+
+	ch, err := events.Replay(ctx, js, "r1", 0)
+	all := collect(t, ch, err)
+	if len(all) != 4 {
+		t.Fatalf("got %d events, want 4", len(all))
+	}
+	for i, e := range all {
+		if e.Seq != uint64(i+1) || e.RunID != "r1" {
+			t.Errorf("event %d: seq %d run %s", i, e.Seq, e.RunID)
+		}
+	}
+	if all[3].Type != events.RunFinished {
+		t.Errorf("last type %s", all[3].Type)
+	}
+
+	ch, err = events.Replay(ctx, js, "r1", 2)
+	tail := collect(t, ch, err)
+	if len(tail) != 2 || tail[0].Seq != 3 {
+		t.Fatalf("tail: %+v", tail)
+	}
+}
+
+func TestReplayFollowsLiveEvents(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, js := testenv.NATS(t)
+	pub := events.NewPublisher(js)
+	ch, err := events.Replay(ctx, js, "r1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = pub.Publish(ctx, events.Event{Tenant: "t1", RunID: "r1", Type: events.RunStarted})
+		_ = pub.Publish(ctx, events.Event{Tenant: "t1", RunID: "r1", Type: events.RunError})
+	}()
+	got := collect(t, ch, nil)
+	if len(got) != 2 || got[1].Type != events.RunError {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestReplayStopsOnContextCancel(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := events.Replay(ctx, js, "r1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	collect(t, ch, nil) // must close within the timeout
+}

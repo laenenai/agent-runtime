@@ -1,0 +1,16 @@
+# Dev stack for MANUAL runs only. Tests start their own containers with
+# testcontainers-go and never depend on this file.
+services:
+  restate:
+    image: docker.io/restatedev/restate:1.5.2
+    ports:
+      - "8080:8080" # ingress
+      - "9070:9070" # admin
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  nats:
+    image: docker.io/library/nats:2.12.1
+    command: ["-js", "-sd", "/data"]
+    ports:
+      - "4222:4222"

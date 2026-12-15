@@ -1,0 +1,120 @@
+// Package natsx holds the NATS topology shared by every agent-runtime
+// process: identifier validation, the JetStream streams and buckets, and the
+// per-tenant workspace object stores.
+//
+// Invariant: any identifier that becomes part of a subject, stream, bucket or
+// key passes ValidID first. NATS gives '.', '*' and '>' meaning inside a
+// subject, so an unvalidated tenant or run ID could address another tenant's
+// subjects; ValidID admits only [A-Za-z0-9_-], 1 to 64 characters.
+package natsx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Stream, subject and bucket names. Change them only together with every
+// consumer: they are a wire contract between processes.
+const (
+	StreamRunEvents       = "RUN_EVENTS"
+	StreamSandboxSessions = "SANDBOX_SESSIONS"
+	StreamSandboxResults  = "SANDBOX_RESULTS"
+	KVSandboxNodes        = "sandbox_nodes"
+
+	subjectRunEvents      = "run.*.events"
+	subjectSandboxCreate  = "sandbox.sessions.create"
+	subjectSandboxResults = "sandbox.results.>"
+	workspaceBucketPrefix = "ws-"
+
+	runEventsMaxAge      = 24 * time.Hour
+	sandboxResultsMaxAge = time.Hour
+	sandboxNodesTTL      = 30 * time.Second
+	workspaceTTL         = 24 * time.Hour
+)
+
+// ErrInvalidID is returned when an identifier fails ValidID.
+var ErrInvalidID = errors.New("natsx: invalid identifier")
+
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// ValidID reports whether s is safe to embed in a subject, stream, bucket or
+// key name.
+func ValidID(s string) bool { return idPattern.MatchString(s) }
+
+// EnsureStreams creates or updates every stream and KV bucket the runtime
+// uses. It is idempotent; replicas is 1 in tests and development and 3 in
+// production.
+func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) error {
+	streams := []jetstream.StreamConfig{
+		{
+			Name:      StreamRunEvents,
+			Subjects:  []string{subjectRunEvents},
+			MaxAge:    runEventsMaxAge,
+			Storage:   jetstream.FileStorage,
+			Replicas:  replicas,
+			Retention: jetstream.LimitsPolicy,
+		},
+		{
+			Name:      StreamSandboxSessions,
+			Subjects:  []string{subjectSandboxCreate},
+			Storage:   jetstream.FileStorage,
+			Replicas:  replicas,
+			Retention: jetstream.WorkQueuePolicy,
+		},
+		{
+			Name:      StreamSandboxResults,
+			Subjects:  []string{subjectSandboxResults},
+			MaxAge:    sandboxResultsMaxAge,
+			Storage:   jetstream.FileStorage,
+			Replicas:  replicas,
+			Retention: jetstream.LimitsPolicy,
+		},
+	}
+	for _, cfg := range streams {
+		if _, err := js.CreateOrUpdateStream(ctx, cfg); err != nil {
+			return fmt.Errorf("natsx: ensure stream %s: %w", cfg.Name, err)
+		}
+	}
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVSandboxNodes,
+		TTL:      sandboxNodesTTL,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVSandboxNodes, err)
+	}
+	return nil
+}
+
+// WorkspaceBucket returns the tenant's temporary object store ("ws-<tenant>"),
+// creating it on first use. Objects expire after 24 hours.
+func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, tenant string) (jetstream.ObjectStore, error) {
+	if !ValidID(tenant) {
+		return nil, fmt.Errorf("natsx: workspace bucket: tenant: %w", ErrInvalidID)
+	}
+	name := workspaceBucketPrefix + tenant
+	store, err := js.ObjectStore(ctx, name)
+	if err == nil {
+		return store, nil
+	}
+	if !errors.Is(err, jetstream.ErrBucketNotFound) {
+		return nil, fmt.Errorf("natsx: open bucket %s: %w", name, err)
+	}
+	store, err = js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{
+		Bucket:  name,
+		TTL:     workspaceTTL,
+		Storage: jetstream.FileStorage,
+	})
+	if errors.Is(err, jetstream.ErrBucketExists) {
+		return js.ObjectStore(ctx, name) // lost a creation race; reuse
+	}
+	if err != nil {
+		return nil, fmt.Errorf("natsx: create bucket %s: %w", name, err)
+	}
+	return store, nil
+}

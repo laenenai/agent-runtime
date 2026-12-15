@@ -1,0 +1,20 @@
+# Build and test artifacts
+/dist/
+/build/
+*.test
+*.out
+coverage.*
+
+# Local workspace files
+go.work
+go.work.sum
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# Local overrides
+.env
+.env.*
+!.env.example
