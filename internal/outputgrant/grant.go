@@ -9,6 +9,7 @@
 package outputgrant
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -199,8 +200,13 @@ func (u *Uploader) checkURL(g Grant) error {
 }
 
 // Upload streams one export to the app's storage and returns what the app
-// needs to find and verify it. The reader is the plaintext; encryption, when
-// configured, happens here so the caller never handles a second copy.
+// needs to find and verify it.
+//
+// When a recipient is set the source is read exactly once into the digest and
+// age's encryptor, so only ciphertext is ever spooled. The plaintext spool
+// exists only for the explicit OUTPUT_PLAINTEXT_TENANTS opt-out, where nothing
+// is encrypted anyway. Every temporary file lives in a 0700 directory that is
+// removed on every return path.
 func (u *Uploader) Upload(ctx context.Context, tenant string, g Grant, name string, r io.Reader, size int64) (Artifact, error) {
 	if err := u.Check(g, tenant); err != nil {
 		return Artifact{}, err
@@ -213,71 +219,85 @@ func (u *Uploader) Upload(ctx context.Context, tenant string, g Grant, name stri
 		return Artifact{}, err
 	}
 
-	plain, err := os.CreateTemp("", "outputgrant-plain-*")
+	dir, err := os.MkdirTemp("", "outputgrant-*")
 	if err != nil {
 		return Artifact{}, errors.New("output upload failed: cannot stage the export")
 	}
-	defer removeFile(plain.Name())
-	defer func() { _ = plain.Close() }()
+	defer func() { _ = os.RemoveAll(dir) }()
 
 	digest := sha256.New()
-	written, err := io.Copy(io.MultiWriter(plain, digest), io.LimitReader(r, g.MaxBytes+1))
-	if err != nil {
-		return Artifact{}, fmt.Errorf("%w: read the export", ErrUploadFailed)
-	}
-	if written > g.MaxBytes {
-		return Artifact{}, ErrTooLarge
-	}
-	if size >= 0 && written != size {
-		return Artifact{}, fmt.Errorf("%w: export size changed while uploading", ErrUploadFailed)
-	}
-
-	payload := plain
+	var (
+		payload     *os.File
+		payloadSize int64
+		written     int64
+	)
 	if g.Recipient != "" {
 		recipient, err := age.ParseX25519Recipient(g.Recipient) //nolint:staticcheck // X25519 is the required wire format (design §13a).
 		if err != nil {
 			return Artifact{}, fmt.Errorf("%w: recipient is not an age X25519 key", ErrInvalid)
 		}
-		ciphertext, err := os.CreateTemp("", "outputgrant-cipher-*")
+		ciphertext, err := createTemp(dir, "cipher-*")
 		if err != nil {
 			return Artifact{}, errors.New("output upload failed: cannot stage the encrypted export")
 		}
-		defer removeFile(ciphertext.Name())
-		if _, err := plain.Seek(0, io.SeekStart); err != nil {
-			_ = ciphertext.Close()
-			return Artifact{}, fmt.Errorf("%w: rewind the export", ErrUploadFailed)
-		}
+		defer func() { _ = ciphertext.Close() }()
 		encryptor, err := age.Encrypt(ciphertext, recipient)
 		if err != nil {
-			_ = ciphertext.Close()
 			return Artifact{}, fmt.Errorf("%w: encrypt the export", ErrUploadFailed)
 		}
-		if _, err := io.Copy(encryptor, plain); err != nil {
-			_ = ciphertext.Close()
-			return Artifact{}, fmt.Errorf("%w: encrypt the export", ErrUploadFailed)
+		// One pass: the plaintext goes to the digest and the encryptor; only
+		// the encryptor's output reaches the file. The limit is on the
+		// plaintext, so an oversized export is refused before it can fill the
+		// disk.
+		written, err = io.Copy(io.MultiWriter(digest, encryptor), io.LimitReader(r, g.MaxBytes+1))
+		if err != nil {
+			_ = encryptor.Close()
+			return Artifact{}, fmt.Errorf("%w: read the export", ErrUploadFailed)
+		}
+		if written > g.MaxBytes {
+			_ = encryptor.Close()
+			return Artifact{}, ErrTooLarge
+		}
+		if size >= 0 && written != size {
+			_ = encryptor.Close()
+			return Artifact{}, fmt.Errorf("%w: export size changed while uploading", ErrUploadFailed)
 		}
 		if err := encryptor.Close(); err != nil {
-			_ = ciphertext.Close()
 			return Artifact{}, fmt.Errorf("%w: finish encrypting the export", ErrUploadFailed)
 		}
 		info, err := ciphertext.Stat()
 		if err != nil {
-			_ = ciphertext.Close()
 			return Artifact{}, fmt.Errorf("%w: encrypted export size", ErrUploadFailed)
 		}
 		// The policy's content-length-range applies to the ciphertext: the
 		// object the app's bucket stores must fit too.
 		if info.Size() > g.MaxBytes {
-			_ = ciphertext.Close()
 			return Artifact{}, ErrTooLarge
 		}
-		payload = ciphertext
+		payload, payloadSize = ciphertext, info.Size()
+	} else {
+		plain, err := createTemp(dir, "plain-*")
+		if err != nil {
+			return Artifact{}, errors.New("output upload failed: cannot stage the export")
+		}
+		defer func() { _ = plain.Close() }()
+		written, err = io.Copy(io.MultiWriter(plain, digest), io.LimitReader(r, g.MaxBytes+1))
+		if err != nil {
+			return Artifact{}, fmt.Errorf("%w: read the export", ErrUploadFailed)
+		}
+		if written > g.MaxBytes {
+			return Artifact{}, ErrTooLarge
+		}
+		if size >= 0 && written != size {
+			return Artifact{}, fmt.Errorf("%w: export size changed while uploading", ErrUploadFailed)
+		}
+		payload, payloadSize = plain, written
 	}
 
 	if _, err := payload.Seek(0, io.SeekStart); err != nil {
 		return Artifact{}, fmt.Errorf("%w: rewind the export", ErrUploadFailed)
 	}
-	if err := u.post(ctx, g, key, name, payload); err != nil {
+	if err := u.post(ctx, g, key, name, payload, payloadSize); err != nil {
 		return Artifact{}, err
 	}
 	return Artifact{
@@ -288,17 +308,26 @@ func (u *Uploader) Upload(ctx context.Context, tenant string, g Grant, name stri
 	}, nil
 }
 
-// post sends the multipart form. The body is spooled so Content-Length is
-// known, which S3 POST policies require; it is never buffered in memory.
-func (u *Uploader) post(ctx context.Context, g Grant, key, name string, payload io.Reader) error {
-	body, err := os.CreateTemp("", "outputgrant-body-*")
+// createTemp makes a 0600 file in the upload's private staging directory.
+func createTemp(dir, pattern string) (*os.File, error) {
+	file, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return errors.New("output upload failed: cannot stage the request")
+		return nil, err
 	}
-	defer removeFile(body.Name())
-	defer func() { _ = body.Close() }()
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+		return nil, err
+	}
+	return file, nil
+}
 
-	w := multipart.NewWriter(body)
+// post sends the multipart form. The body is assembled from the field headers,
+// the payload and the closing boundary, so the request streams and its
+// Content-Length is computed rather than spooled.
+func (u *Uploader) post(ctx context.Context, g Grant, key, name string, payload *os.File, payloadSize int64) error {
+	var head bytes.Buffer
+	w := multipart.NewWriter(&head)
 	for field, value := range g.Fields {
 		if field == "key" {
 			value = key
@@ -307,29 +336,26 @@ func (u *Uploader) post(ctx context.Context, g Grant, key, name string, payload 
 			return fmt.Errorf("%w: encode the form", ErrUploadFailed)
 		}
 	}
-	part, err := w.CreateFormFile("file", name)
-	if err != nil {
+	// CreateFormFile writes the file part's headers into head. The payload and
+	// the closing boundary follow it directly; that is exactly the byte
+	// sequence Close would produce, without ever buffering the payload.
+	if _, err := w.CreateFormFile("file", name); err != nil {
 		return fmt.Errorf("%w: encode the file part", ErrUploadFailed)
 	}
-	if _, err := io.Copy(part, payload); err != nil {
-		return fmt.Errorf("%w: read the export for upload", ErrUploadFailed)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("%w: close the form", ErrUploadFailed)
-	}
-	total, err := body.Stat()
-	if err != nil {
-		return fmt.Errorf("%w: request size", ErrUploadFailed)
-	}
-	if _, err := body.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("%w: rewind the request", ErrUploadFailed)
-	}
+	prefix := append([]byte(nil), head.Bytes()...)
+	tail := []byte("\r\n--" + w.Boundary() + "--\r\n")
+	body := io.MultiReader(
+		bytes.NewReader(prefix),
+		io.NewSectionReader(payload, 0, payloadSize),
+		bytes.NewReader(tail),
+	)
+	contentLength := int64(len(prefix)) + payloadSize + int64(len(tail))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.URL, body)
 	if err != nil {
 		return fmt.Errorf("%w: build the request", ErrUploadFailed)
 	}
-	req.ContentLength = total.Size()
+	req.ContentLength = contentLength
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	// A redirect would replay the signed fields and the export to whatever
 	// host the storage named. The grant is for one allowlisted URL; any 3xx
@@ -380,8 +406,4 @@ func validName(name string) bool {
 		return false
 	}
 	return path.Base(name) == name
-}
-
-func removeFile(name string) {
-	_ = os.Remove(name)
 }

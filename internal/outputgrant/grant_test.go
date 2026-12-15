@@ -7,10 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -287,6 +291,85 @@ func TestGrantNeverInEventsOrLogs(t *testing.T) {
 			t.Errorf("artifact payload has grant field %q", key)
 		}
 	}
+}
+
+// TestNoPlaintextOnDiskWhenEncrypting proves the encrypted path never writes
+// the export's plaintext to disk. The test points TMPDIR at a private
+// directory, uploads a payload with a unique marker, and scans that directory
+// while the storage server is receiving the body and again after the upload.
+// A plaintext spool — even one removed by a defer — is found during the
+// request and fails the test.
+func TestNoPlaintextOnDiskWhenEncrypting(t *testing.T) {
+	root := t.TempDir()
+	tmp := filepath.Join(root, "tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatalf("mkdir TMPDIR: %v", err)
+	}
+	t.Setenv("TMPDIR", tmp)
+
+	identity, err := agex.Generate()
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	marker := []byte("PLAINTEXT-MARKER-6f1c0a9e")
+	var foundDuring []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Read the whole body, as S3 would before answering, then look at the
+		// runtime's temporary directory while the upload is still in flight.
+		_, _ = io.Copy(io.Discard, r.Body)
+		foundDuring = filesContaining(t, tmp, marker)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	up := outputgrant.NewUploader(outputgrant.Config{
+		RequireEncryption: true,
+		AllowedHosts:      []string{hostOnly(t, srv.URL)},
+		AllowPrivate:      true,
+	})
+	g := grantFor(srv.URL, time.Now().Add(time.Minute), agex.Recipient(identity))
+	body := append(bytes.Repeat([]byte("ciphertext-only "), 64), marker...)
+	artifact, err := up.Upload(context.Background(), "tenant1", g, "report.txt", bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if artifact.Size != int64(len(body)) {
+		t.Errorf("size = %d, want %d", artifact.Size, len(body))
+	}
+	if len(foundDuring) != 0 {
+		t.Fatalf("plaintext is on disk during the upload: %v", foundDuring)
+	}
+	if found := filesContaining(t, tmp, marker); len(found) != 0 {
+		t.Fatalf("plaintext is on disk after the upload: %v", found)
+	}
+}
+
+// filesContaining returns the files under root whose contents contain marker.
+// It is deliberately a byte scan: any file that holds the export, whatever its
+// name, is a leak.
+func filesContaining(t *testing.T, root string, marker []byte) []string {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		data, err := os.ReadFile(path) // #nosec G122/G304 -- a test-owned temporary tree, not an attacker-controlled path.
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(data, marker) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan %s: %v", root, err)
+	}
+	return found
 }
 
 // grantFor builds a valid grant for an httptest endpoint. maxBytes is a
