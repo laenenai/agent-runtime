@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/laenenai/keyring"
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
@@ -90,6 +92,9 @@ type RunInput struct {
 	Roles  []string         `json:"roles,omitempty"`
 	Label  string           `json:"label,omitempty"`
 	Skills []authn.SkillRef `json:"skills,omitempty"`
+	// OutputGrant is the app's presigned POST policy for this run's exports.
+	// Nil keeps them in temporary storage and reachable through /get.
+	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
 }
 
 // RunOutput is what the Thread object appends to its history when the run
@@ -147,10 +152,21 @@ type RunWorkflow struct {
 	// resolving a pending approval awakeable. Production always sets it; nil
 	// leaves a pending approval waiting for its own timeout.
 	Ingress Ingress
+	// Outputs delivers exports to the app's storage when a run carries an
+	// output grant. Nil refuses such a run at its first export: the runtime
+	// cannot deliver without the policy that validates the target.
+	Outputs *outputgrant.Uploader
 	Pub     events.Publisher
 	// Audit is the JetStream connection a finished run publishes its
 	// content-free audit record to. Production always sets it.
 	Audit jetstream.JetStream
+	// JS is the JetStream connection that holds the tenant's temporary
+	// workspace bucket, read to deliver exports. Production sets it to the
+	// same connection as Audit.
+	JS jetstream.JetStream
+	// Keys unwraps the workspace DEKs for the export upload. The store returns
+	// plaintext; the raw sealed bytes are never read here.
+	Keys keyring.KeyManager
 }
 
 // ServiceName pins the registered workflow name. A caller addresses "Run",
@@ -230,6 +246,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		requested:      in.IdleTimeoutSet,
 		startedAt:      startedAt,
 		exported:       make(map[string]bool),
+		outputGrant:    in.OutputGrant,
+		outputs:        w.Outputs,
 		restoredSeen:   false,
 		applied:        make(map[string]bool),
 		active:         make(map[string]bool),
@@ -305,6 +323,26 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	if err := d.archive(); err != nil {
 		return RunOutput{}, err
 	}
+	if err := d.deliverExports(); err != nil {
+		// A failed delivery is not a finished run: the app never received a
+		// file it was promised. End the run the same way a terminal loop error
+		// does, with the grant's own (URL-free) reason.
+		payload := runErrorMessage(err)
+		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
+			return RunOutput{}, err
+		}
+		finishedAt, err := journaledNow(ctx)
+		if err != nil {
+			return RunOutput{}, err
+		}
+		if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeError, finishedAt)); err != nil {
+			return RunOutput{}, err
+		}
+		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
+			return RunOutput{}, err
+		}
+		return RunOutput{}, err
+	}
 	unexported := d.unexported()
 	result := RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
 	// Release the thread before announcing the end (see the error path).
@@ -319,7 +357,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		return RunOutput{}, err
 	}
 	newMessages := newMessagesFor(runID, label, out.Messages)
-	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported, newMessages)); err != nil {
+	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported, d.artifacts, newMessages)); err != nil {
 		return RunOutput{}, err
 	}
 	return result, nil
@@ -557,6 +595,11 @@ type durableRun struct {
 	// exported records the workspace paths this run exported, so the
 	// RUN_FINISHED payload can name the ones it did not.
 	exported map[string]bool
+	// outputGrant is the app's presigned POST policy, or nil. artifacts is
+	// what the app's storage accepted, in export order.
+	outputGrant *outputgrant.Grant
+	outputs     *outputgrant.Uploader
+	artifacts   []outputgrant.Artifact
 	// applied records the switches whose control.applied event was published,
 	// so each switch is announced once per run.
 	applied map[string]bool
@@ -936,6 +979,97 @@ func (d *durableRun) archive() error {
 	return nil
 }
 
+// deliverExports uploads every export to the app's storage and announces what
+// landed. Without a grant the files stay in temporary storage; that is the
+// CLI and development path, and it is deliberately untouched.
+//
+// The upload is one journaled step: a replayed run returns the artifacts it
+// already delivered instead of uploading twice. The grant never enters the
+// event or audit record — only the resolved key, size and plaintext hash do.
+func (d *durableRun) deliverExports() error {
+	if len(d.exported) == 0 || d.outputGrant == nil {
+		return nil
+	}
+	if d.outputs == nil || d.w.JS == nil || d.w.Keys == nil {
+		return restate.TerminalErrorf("agent: output grants are not configured")
+	}
+	paths := make([]string, 0, len(d.exported))
+	for p := range d.exported {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	artifacts, err := restate.Run(d.ctx, func(rc restate.RunContext) ([]outputgrant.Artifact, error) {
+		store, err := natsx.WorkspaceBucket(rc, d.w.JS, d.tenant, d.w.Keys)
+		if err != nil {
+			return nil, fmt.Errorf("agent: open the workspace: %w", err)
+		}
+		return uploadExports(rc, store, d.outputs, d.tenant, d.outputGrant, d.threadID, d.runID, paths)
+	})
+	if err != nil {
+		return err
+	}
+	d.artifacts = artifacts
+	return d.w.publish(d.ctx, d.tenant, d.runID, events.Custom, artifactExported{
+		Name:      "artifact.exported",
+		Artifacts: artifacts,
+	})
+}
+
+// uploadExports is the whole delivery decision, separated from Restate so a
+// test can prove the no-grant path leaves temporary storage alone. A nil grant
+// delivers nothing and deletes nothing: that is the CLI and development path.
+func uploadExports(
+	ctx context.Context,
+	store *natsx.SealedStore,
+	uploader *outputgrant.Uploader,
+	tenant string,
+	grant *outputgrant.Grant,
+	threadID, runID string,
+	paths []string,
+) ([]outputgrant.Artifact, error) {
+	if grant == nil || len(paths) == 0 {
+		return nil, nil
+	}
+	if uploader == nil {
+		return nil, errors.New("agent: output grants are not configured")
+	}
+	delivered := make([]outputgrant.Artifact, 0, len(paths))
+	for _, p := range paths {
+		name := natsx.ArtifactKey(threadID, runID, p)
+		info, err := store.Stat(ctx, tenant, threadID, name)
+		if err != nil {
+			return nil, restate.ToTerminalError(errors.New("agent: read an export's size"))
+		}
+		// Get returns the object's plaintext: the sealed store unwraps the
+		// DEK and decrypts. The uploader's one pass age-encrypts that stream;
+		// the raw sealed bytes are never read here.
+		plaintext, err := store.Get(ctx, tenant, threadID, name)
+		if err != nil {
+			return nil, restate.ToTerminalError(errors.New("agent: read an export to upload"))
+		}
+		artifact, err := uploader.Upload(ctx, tenant, *grant, path.Base(p), plaintext, info.Size)
+		closeErr := plaintext.Close()
+		if err != nil {
+			return nil, restate.ToTerminalError(fmt.Errorf("agent: upload export %q: %w", path.Base(p), err))
+		}
+		if closeErr != nil {
+			// seal authenticates unread frames on Close; a failed close means
+			// the object did not decrypt cleanly.
+			return nil, restate.ToTerminalError(fmt.Errorf("agent: verify export %q: %w", path.Base(p), closeErr))
+		}
+		delivered = append(delivered, artifact)
+	}
+	return delivered, nil
+}
+
+// artifactExported is the CUSTOM payload that tells a viewer what reached the
+// app's storage while the run is still live.
+type artifactExported struct {
+	Name      string                 `json:"name"`
+	Artifacts []outputgrant.Artifact `json:"artifacts"`
+}
+
 // workspaceNotSaved is the CUSTOM payload for an archive the platform refused.
 type workspaceNotSaved struct {
 	Name   string `json:"name"`
@@ -1096,9 +1230,10 @@ type (
 		IsError    bool   `json:"is_error,omitempty"`
 	}
 	finalEvent struct {
-		Final       string       `json:"final"`
-		Unexported  []string     `json:"unexported,omitempty"`
-		NewMessages []newMessage `json:"new_messages"`
+		Final       string                 `json:"final"`
+		Unexported  []string               `json:"unexported,omitempty"`
+		Artifacts   []outputgrant.Artifact `json:"artifacts,omitempty"`
+		NewMessages []newMessage           `json:"new_messages"`
 	}
 	errorEvent struct {
 		Message string `json:"message"`
@@ -1129,8 +1264,8 @@ type (
 	}
 )
 
-func finalPayload(final string, unexported []string, newMessages []newMessage) any {
-	return finalEvent{Final: final, Unexported: unexported, NewMessages: newMessages}
+func finalPayload(final string, unexported []string, artifacts []outputgrant.Artifact, newMessages []newMessage) any {
+	return finalEvent{Final: final, Unexported: unexported, Artifacts: artifacts, NewMessages: newMessages}
 }
 
 // newMessagesFor converts the run's messages to the caller-facing form. IDs are

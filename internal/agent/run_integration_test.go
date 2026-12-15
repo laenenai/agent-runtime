@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,7 +31,9 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/s3post"
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
@@ -965,6 +968,148 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 	}
 	if slices.Contains(final.Unexported, "b.txt") {
 		t.Errorf("unexported = %v, want the exported b.txt omitted", final.Unexported)
+	}
+}
+
+// TestRunUploadsExportWithGrant proves the runtime core delivers what
+// export_artifact put in temporary storage: the object lands in the app's
+// bucket under the resolved key, its bytes match, and RUN_FINISHED and the
+// artifact.exported event name it with the plaintext hash.
+func TestRunUploadsExportWithGrant(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate and SeaweedFS")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	sw := testenv.StartSeaweedFS(t)
+	policy, err := s3post.Sign(s3post.Config{
+		Endpoint:  sw.S3URL,
+		Bucket:    sw.Bucket,
+		AccessKey: sw.AccessKey,
+		SecretKey: sw.SecretKey,
+	}, "dev/s1/${filename}", 1<<20, 5*time.Minute, time.Now())
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	grant := outputgrant.Grant{
+		URL:      policy.URL,
+		Fields:   policy.Fields,
+		MaxBytes: 1 << 20,
+		Expires:  policy.Expires,
+	}
+
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		switch n {
+		case 1:
+			return bashTool("printf 'report\\n' > out.txt")
+		case 2:
+			return toolCall("export_artifact", `{"path":"out.txt"}`)
+		default:
+			return text("exported")
+		}
+	})
+	nc, js := testenv.NATS(t)
+	keys := testenv.Keys(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Models:   []string{"test-model"},
+		Image:    "base",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
+		Outputs: outputgrant.NewUploader(outputgrant.Config{
+			// The uploader's encryption path has its own test; this test is
+			// about the core wiring, so the tenant accepts plaintext.
+			PlaintextTenants: []string{"t1"},
+			AllowedHosts:     []string{strings.TrimPrefix(sw.S3URL, "http://")},
+			AllowPrivate:     true,
+		}),
+		Pub:   events.NewPublisher(js),
+		Audit: js,
+		JS:    js,
+		Keys:  keys,
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+	)
+	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
+	waitForNode(ctx, t, js, "n1")
+	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{
+		Messages:    userMessages("export a report"),
+		OutputGrant: &grant,
+	}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	evCh, err := events.Replay(ctx, js, send.RunID, 0)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var (
+		payload     string
+		announced   []outputgrant.Artifact
+		announcedAt string
+	)
+	for e := range evCh {
+		switch e.Type {
+		case events.RunFinished:
+			payload = string(e.Payload)
+		case events.Custom:
+			var custom struct {
+				Name      string                 `json:"name"`
+				Artifacts []outputgrant.Artifact `json:"artifacts"`
+			}
+			if json.Unmarshal(e.Payload, &custom) == nil && custom.Name == "artifact.exported" {
+				announced = custom.Artifacts
+				announcedAt = string(e.Payload)
+			}
+		}
+	}
+	// The grant is a bearer credential: neither event may carry its URL or a
+	// signed field.
+	for _, secret := range []string{grant.URL, grant.Fields["policy"], grant.Fields["x-amz-signature"]} {
+		if secret == "" {
+			continue
+		}
+		if strings.Contains(payload, secret) || strings.Contains(announcedAt, secret) {
+			t.Error("a run event carries the output grant")
+		}
+	}
+	var final struct {
+		Artifacts []outputgrant.Artifact `json:"artifacts"`
+	}
+	if err := json.Unmarshal([]byte(payload), &final); err != nil {
+		t.Fatalf("decode RUN_FINISHED %q: %v", payload, err)
+	}
+	if len(final.Artifacts) != 1 {
+		t.Fatalf("RUN_FINISHED artifacts = %+v, want one", final.Artifacts)
+	}
+	artifact := final.Artifacts[0]
+	if artifact.Key != "dev/s1/out.txt" {
+		t.Errorf("key = %q, want dev/s1/out.txt", artifact.Key)
+	}
+	if artifact.Name != "out.txt" || artifact.Size != int64(len("report\n")) {
+		t.Errorf("artifact = %+v, want out.txt of 7 bytes", artifact)
+	}
+	wantSum := sha256.Sum256([]byte("report\n"))
+	if artifact.Sha256 != hex.EncodeToString(wantSum[:]) {
+		t.Errorf("sha256 = %q, want the plaintext's", artifact.Sha256)
+	}
+	if len(announced) != 1 || announced[0].Key != artifact.Key {
+		t.Errorf("artifact.exported = %+v, want the same artifact", announced)
+	}
+	if got := sw.Object(t, artifact.Key); string(got) != "report\n" {
+		t.Errorf("stored object = %q, want %q", got, "report\n")
 	}
 }
 

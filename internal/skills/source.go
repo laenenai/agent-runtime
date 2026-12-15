@@ -83,16 +83,21 @@ type SourceConfig struct {
 	// Client overrides the HTTP client. Nil means the source's own client,
 	// which follows no redirects and disables transparent compression.
 	Client *http.Client
+	// Decrypt opens a bundle the app encrypted to the runtime's age
+	// recipient. It is applied after download and before hash verification;
+	// nil accepts plaintext only.
+	Decrypt func([]byte) ([]byte, error)
 }
 
 // SignedURLSource fetches a skill from the presigned URL in the run token. It
 // is the production source: the app already has the bundle, so the runtime
 // needs no credential of its own.
 type SignedURLSource struct {
-	hosts  []string
-	cache  *Cache
-	logger *slog.Logger
-	client *http.Client
+	hosts   []string
+	cache   *Cache
+	logger  *slog.Logger
+	client  *http.Client
+	decrypt func([]byte) ([]byte, error)
 }
 
 // NewSignedURLSource returns the signed-URL source. An empty allowlist refuses
@@ -112,7 +117,7 @@ func NewSignedURLSource(cfg SourceConfig) *SignedURLSource {
 			hosts = append(hosts, strings.ToLower(host))
 		}
 	}
-	return &SignedURLSource{hosts: hosts, cache: cfg.Cache, logger: logger, client: client}
+	return &SignedURLSource{hosts: hosts, cache: cfg.Cache, logger: logger, client: client, decrypt: cfg.Decrypt}
 }
 
 // Fetch downloads ref.URL unless ref.Hash is already cached, verifies the
@@ -174,6 +179,17 @@ func (s *SignedURLSource) read(ctx context.Context, rawURL string) ([]byte, erro
 	}
 	if int64(len(data)) > maxBundleBytes {
 		return nil, ErrBundleTooLarge
+	}
+	if s.decrypt != nil {
+		data, err = s.decrypt(data)
+		if err != nil {
+			// The app's ciphertext is a bundle the runtime could not open;
+			// its host and bytes stay out of the error.
+			return nil, fmt.Errorf("%w: encrypted bundle cannot be decrypted", ErrFetchFailed)
+		}
+		if int64(len(data)) > maxBundleBytes {
+			return nil, ErrBundleTooLarge
+		}
 	}
 	return data, nil
 }

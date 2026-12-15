@@ -38,9 +38,12 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"filippo.io/age"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/cli/render"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -81,6 +84,10 @@ type Config struct {
 	// YesDestructive lets a scripted run type the phrase for a destructive
 	// action without a person.
 	YesDestructive bool
+	// OutputGrant asks the dev issuer for a presigned POST grant per message,
+	// so exports go to the development app's storage encrypted to a key the
+	// CLI keeps for /get.
+	OutputGrant bool
 }
 
 // attachment is one file waiting for the next message.
@@ -136,6 +143,10 @@ type repl struct {
 	// http is the client that asks the issuer for tokens. It is bounded, so a
 	// dead issuer cannot hold a turn open.
 	http *http.Client
+	// ageIdentity opens an export fetched by /get when the app's storage held
+	// age ciphertext. It is set from the dev issuer's grant response and is
+	// never printed.
+	ageIdentity string
 }
 
 // Run is the chat REPL. It reads lines from in and writes the prompt, rendered
@@ -465,6 +476,15 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 	} else {
 		flags |= os.O_EXCL
 	}
+
+	// With an output grant the dev issuer also gave this client the age
+	// identity. The bytes may therefore be ciphertext: save to a temporary
+	// file first, inspect the header, and only then write the user's file.
+	if r.ageIdentity != "" {
+		r.savePossiblyEncrypted(stream, local, force, out)
+		return
+	}
+
 	f, err := os.OpenFile(local, flags, 0o600) // #nosec G304 -- the user chose the local path.
 	if err != nil {
 		writef(out, "  ✗ %v\n", err)
@@ -499,8 +519,104 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 	writef(out, "saved %s (%s)\n", local, formatBytes(int(written)))
 }
 
-// splitArtifactArg separates an optional "<run>/" prefix from the workspace
-// path. A run ID is the 32-hex identifier Send produced, which no ordinary
+// savePossiblyEncrypted spools a download, then either decrypts an age
+// ciphertext with the identity the grant response carried or moves the bytes
+// into place unchanged. The plaintext never appears in an error; only the
+// local path the user chose does.
+func (r *repl) savePossiblyEncrypted(stream *connect.ServerStreamForClient[v1.ArtifactChunk], local string, force bool, out io.Writer) {
+	dir := filepath.Dir(local)
+	tmp, err := os.CreateTemp(dir, ".artifact-*")
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+
+	var written int64
+	for stream.Receive() {
+		data := stream.Msg().GetData()
+		if len(data) == 0 {
+			continue
+		}
+		n, err := tmp.Write(data)
+		written += int64(n)
+		if err != nil {
+			_ = tmp.Close()
+			writef(out, "  ✗ write the download: %v\n", err)
+			return
+		}
+	}
+	if err := stream.Err(); err != nil {
+		_ = tmp.Close()
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+
+	head := make([]byte, len(agex.Header))
+	src, err := os.Open(tmpName) // #nosec G304 -- a temp file this function created.
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	n, _ := io.ReadFull(src, head)
+	_ = src.Close()
+	if n == len(head) && agex.IsEncrypted(head) {
+		identity, err := age.ParseX25519Identity(r.ageIdentity)
+		if err != nil {
+			writef(out, "  ✗ the client's age identity is not valid\n")
+			return
+		}
+		ciphertext, err := os.Open(tmpName) // #nosec G304 -- see above.
+		if err != nil {
+			writef(out, "  ✗ %v\n", err)
+			return
+		}
+		defer func() { _ = ciphertext.Close() }()
+		plaintext, err := age.Decrypt(ciphertext, identity)
+		if err != nil {
+			writef(out, "  ✗ the export cannot be decrypted with the client's key\n")
+			return
+		}
+		flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+		dest, err := os.OpenFile(local, flags, 0o600) // #nosec G304 -- the user chose the local path.
+		if err != nil {
+			writef(out, "  ✗ %v\n", err)
+			return
+		}
+		if _, err := io.Copy(dest, plaintext); err != nil {
+			_ = dest.Close()
+			_ = os.Remove(local)
+			writef(out, "  ✗ write %s: %v\n", local, err)
+			return
+		}
+		if err := dest.Close(); err != nil {
+			_ = os.Remove(local)
+			writef(out, "  ✗ %v\n", err)
+			return
+		}
+		writef(out, "saved %s (decrypted)\n", local)
+		return
+	}
+
+	if !force {
+		if _, err := os.Stat(local); err == nil {
+			writef(out, "  ✗ %s exists; use /get! to overwrite\n", local)
+			return
+		}
+	}
+	if err := os.Rename(tmpName, local); err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	writef(out, "saved %s (%s)\n", local, formatBytes(int(written)))
+}
+
+// splitArtifactArg separates an optional "<run>/" prefix from the workspace// path. A run ID is the 32-hex identifier Send produced, which no ordinary
 // first path segment looks like.
 func splitArtifactArg(arg string) (path, runID string) {
 	first, rest, ok := strings.Cut(arg, "/")
@@ -570,12 +686,24 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	user := storedMessage{ID: newMessageID(), Role: "user", Content: text}
 	conversation := append(append([]storedMessage(nil), r.history...), user)
 
+	var grant *v1.OutputGrant
+	if r.cfg.OutputGrant {
+		g, identity, err := r.fetchGrant(ctx)
+		if err != nil {
+			writef(out, "  ✗ %s\n", r.errorLine(err))
+			return
+		}
+		grant = g
+		r.ageIdentity = identity
+	}
+
 	req := connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId:              r.cfg.Thread,
 		Messages:              toProtoMessages(conversation),
 		Model:                 r.model,
 		DevFiles:              r.devFiles(),
 		SandboxIdleTimeoutSec: int64((r.timeout + time.Second - 1) / time.Second),
+		OutputGrant:           grant,
 	})
 	runCtx, cancel := r.turnContext(ctx)
 	defer cancel()
@@ -904,6 +1032,60 @@ func (r *repl) fetchToken(ctx context.Context) (string, error) {
 		return "", errors.New("chat: the token issuer returned no token")
 	}
 	return out.Token, nil
+}
+
+// grantResponse is the dev issuer's answer to POST /grant: the signed fields
+// the next message carries, and the age identity that opens what the runtime
+// writes. Both are credentials and are never printed.
+type grantResponse struct {
+	URL       string            `json:"url"`
+	Fields    map[string]string `json:"fields"`
+	MaxBytes  int64             `json:"max_bytes"`
+	Expires   time.Time         `json:"expires"`
+	Recipient string            `json:"recipient"`
+	Identity  string            `json:"identity"`
+}
+
+// fetchGrant asks the dev issuer for this message's output grant. A failure is
+// reported by class only: the response carries the signed fields, and those are
+// bearer secrets.
+func (r *repl) fetchGrant(ctx context.Context) (*v1.OutputGrant, string, error) {
+	body, err := json.Marshal(struct {
+		Thread string `json:"thread"`
+	}{Thread: r.cfg.Thread})
+	if err != nil {
+		return nil, "", errors.New("chat: encode the grant request")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
+		strings.TrimRight(r.cfg.Issuer, "/")+"/grant", bytes.NewReader(body))
+	if err != nil {
+		return nil, "", errors.New("chat: build the grant request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := r.http.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("chat: ask the issuer at %s for an output grant: %w", r.cfg.Issuer, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("chat: the issuer at %s refused the output grant (%d)", r.cfg.Issuer, res.StatusCode)
+	}
+	var out grantResponse
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
+		return nil, "", errors.New("chat: the issuer's grant is not JSON")
+	}
+	if out.URL == "" || out.Fields["key"] == "" || out.MaxBytes <= 0 || out.Recipient == "" {
+		return nil, "", errors.New("chat: the issuer returned an incomplete output grant")
+	}
+	return &v1.OutputGrant{
+		Url:       out.URL,
+		Fields:    out.Fields,
+		MaxBytes:  out.MaxBytes,
+		Expires:   timestamppb.New(out.Expires),
+		Recipient: out.Recipient,
+	}, out.Identity, nil
 }
 
 // devFiles converts the pending attachments to the wire type.

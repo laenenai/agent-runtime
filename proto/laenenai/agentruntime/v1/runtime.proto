@@ -63,6 +63,29 @@ message SendMessageRequest {
   // suggestion); the server clamps every value to [1 minute, the platform
   // maximum].
   int64 sandbox_idle_timeout_sec = 6;
+  // OutputGrant, when present, is the app's presigned POST policy that
+  // receives every file the run exports. It is a bearer credential: the
+  // runtime never logs it, events it or shows it to the model.
+  OutputGrant output_grant = 7;
+}
+
+// OutputGrant is one S3 presigned POST policy for a run's exports (spec §13a).
+// The app owns the bucket and the policy; S3 enforces the key prefix, the size
+// and the expiry.
+message OutputGrant {
+  // Url is the bucket's POST endpoint, e.g. https://s3.example/app-artifacts.
+  string url = 1;
+  // Fields are the signed form fields. Fields["key"] contains the literal
+  // ${filename}, which the runtime replaces with each export's base name.
+  map<string, string> fields = 2;
+  // MaxBytes is the largest export the policy accepts.
+  int64 max_bytes = 3;
+  // Expires is when the policy stops accepting uploads.
+  google.protobuf.Timestamp expires = 4;
+  // Recipient is the app's age X25519 public key ("age1..."). The runtime
+  // encrypts every export to it while uploading; an empty recipient is
+  // refused unless the tenant explicitly opts out of output encryption.
+  string recipient = 5;
 }
 
 // Message is one item of the caller-held conversation, following AG-UI's

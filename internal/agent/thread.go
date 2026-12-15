@@ -11,6 +11,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 )
@@ -51,6 +52,9 @@ type SendInput struct {
 	Roles  []string         `json:"roles,omitempty"`
 	Label  string           `json:"label,omitempty"`
 	Skills []authn.SkillRef `json:"skills,omitempty"`
+	// OutputGrant is the app's presigned POST policy for this run's exports.
+	// Nil keeps them in temporary storage for /get.
+	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
 }
 
 // SendOutput names the run the message started.
@@ -154,6 +158,7 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		Roles:          in.Roles,
 		Label:          in.Label,
 		Skills:         in.Skills,
+		OutputGrant:    in.OutputGrant,
 	})
 	return SendOutput{RunID: runID}, nil
 }

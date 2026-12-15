@@ -17,6 +17,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"filippo.io/age"
+
+	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/skills"
 )
@@ -119,6 +122,61 @@ func TestSourceRejectsInvalidRef(t *testing.T) {
 		if _, err := urlSource.Fetch(context.Background(), refFor("demo", badHash, "https://skills.example/demo.tar.gz")); !errors.Is(err, skills.ErrInvalidHash) {
 			t.Errorf("SignedURLSource.Fetch(hash %q) error = %v, want ErrInvalidHash", badHash, err)
 		}
+	}
+}
+
+// TestEncryptedSkillBundleDecrypted proves a bundle the app encrypted to the
+// runtime's age recipient is opened before hash verification: the canonical
+// hash the run token approved is of the plaintext bundle.
+func TestEncryptedSkillBundleDecrypted(t *testing.T) {
+	t.Parallel()
+	bundle, hash := testBundle(t, skillFiles("encrypted-skill"))
+	identity, err := agex.Generate()
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	recipient, err := age.ParseX25519Recipient(agex.Recipient(identity)) //nolint:staticcheck // X25519 is the design's recipient format (§13a).
+	if err != nil {
+		t.Fatalf("parse recipient: %v", err)
+	}
+	var ciphertext bytes.Buffer
+	w, err := age.Encrypt(&ciphertext, recipient)
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	if _, err := w.Write(bundle); err != nil {
+		t.Fatalf("encrypt write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("encrypt close: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(ciphertext.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+	cache := mustCache(t)
+	source := skills.NewSignedURLSource(skills.SourceConfig{
+		AllowedHosts: []string{"127.0.0.1"},
+		Cache:        cache,
+		Decrypt: func(data []byte) ([]byte, error) {
+			return agex.DecryptIfEncrypted(data, identity)
+		},
+	})
+	fsys, err := source.Fetch(context.Background(), authn.SkillRef{
+		Name: "encrypted-skill",
+		Hash: hash,
+		URL:  srv.URL + "/bundle.tar.gz",
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	document, err := fs.ReadFile(fsys, "SKILL.md")
+	if err != nil {
+		t.Fatalf("read SKILL.md: %v", err)
+	}
+	if !strings.Contains(string(document), "encrypted-skill") {
+		t.Errorf("SKILL.md = %q, want the decrypted bundle", document)
 	}
 }
 

@@ -174,3 +174,39 @@ services:
       - gatewayctl
       - notes-mcp
       - toolsd
+
+  # The development app's object storage. It stands in for the bucket the app
+  # owns in production: exports arrive here through the runtime's presigned
+  # POST grant. Volume data is encrypted at rest, the baseline beneath the
+  # runtime's end-to-end age encryption.
+  #
+  # The credentials are disposable placeholders, not secrets: the S3 listener
+  # is bound to localhost and only development uses them.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.57
+    command:
+      - server
+      - -s3
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -dir=/data
+      - -filer.encryptVolumeData
+    ports:
+      - "127.0.0.1:${AR_SEAWEEDFS_S3_PORT:-18333}:8333"   # S3 gateway
+      - "127.0.0.1:${AR_SEAWEEDFS_FILER_PORT:-18334}:8888" # filer (inspecting what landed)
+    volumes:
+      - ./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+      - seaweedfs-data:/data
+
+  # Creates app-artifacts once, so the first granted upload does not race the
+  # bucket. The loop tolerates a restart of an existing development volume.
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:4.57
+    entrypoint: ["sh", "-c"]
+    command:
+      - until out=$$(echo "s3.bucket.create -name app-artifacts" | weed shell -master=seaweedfs:9333 2>&1); echo "$$out"; echo "$$out" | grep -qE "created bucket|already exists"; do sleep 1; done
+    depends_on:
+      - seaweedfs
+    restart: "no"
+
+volumes:
+  seaweedfs-data:

@@ -75,6 +75,10 @@ type RunRecord struct {
 	SkillsVerified   bool `json:"skills_verified"`
 	PromptTokens     int  `json:"prompt_tokens"`
 	CompletionTokens int  `json:"completion_tokens"`
+	// OutputsEncrypted is true when a run with an output grant encrypted its
+	// exports to the app's recipient. A plaintext delivery is only possible
+	// for a tenant in OUTPUT_PLAINTEXT_TENANTS, and the record says so.
+	OutputsEncrypted bool `json:"outputs_encrypted"`
 }
 
 // SkillUse names an activated skill and the hash of the content the run used,

@@ -122,7 +122,15 @@ var (
 // because an environment proxy would make the request from somewhere the
 // dialer cannot check.
 func Client(timeout time.Duration) *http.Client {
-	d := &Dialer{}
+	return ClientWithPolicy(timeout, nil)
+}
+
+// ClientWithPolicy is Client with a caller-chosen address policy. A nil policy
+// means PublicOnly. It exists for an operator who explicitly allows one
+// private endpoint (a development S3 on localhost); the host allowlist is
+// still checked before the client is used.
+func ClientWithPolicy(timeout time.Duration, allow func(netip.Addr) bool) *http.Client {
+	d := &Dialer{Allow: allow}
 	tr := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           d.DialContext,

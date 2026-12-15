@@ -111,6 +111,7 @@ func chatCmd(args []string) error {
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
 	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
 	yesDestructive := fs.Bool("yes-destructive", false, "with --yes, also approve destructive tools by repeating their phrase")
+	outputGrant := fs.Bool("output-grant", false, "send exports to the dev app's storage through a presigned POST grant")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -137,6 +138,7 @@ func chatCmd(args []string) error {
 			Verbose:        *verbose,
 			Yes:            *yes,
 			YesDestructive: *yesDestructive,
+			OutputGrant:    *outputGrant,
 			Color:          colorEnabled(os.Stdout),
 		},
 		os.Stdin,

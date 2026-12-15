@@ -38,8 +38,10 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/s3post"
 	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
@@ -48,6 +50,12 @@ const (
 	// anything longer than authn.MaxLifetime, so the reference implementation
 	// stays at the limit and no further.
 	tokenTTL = authn.MaxLifetime
+	// grantTTL is the lifetime of one output grant. It spans the longest
+	// sandbox lifetime, because the app cannot know when the agent decides to
+	// export; S3 still enforces the exact expiry.
+	grantTTL = 8 * time.Hour
+	// maxGrantBytes is the largest export one development grant accepts.
+	maxGrantBytes int64 = 100 << 20
 	// maxRequestBytes bounds a token request before it is decoded.
 	maxRequestBytes = 64 << 10
 	// maxSkillFieldBytes bounds the opaque hash and URL of one skill.
@@ -85,6 +93,13 @@ type config struct {
 	// advertises every skill in it with its canonical hash and a file:// URL,
 	// so a development run exercises the signed-URL source without an app.
 	SkillsFrom string
+	// S3URL, S3Bucket, S3AccessKey and S3SecretKey describe the development
+	// app's storage. POST /grant signs a POST policy for it; the values are
+	// disposable placeholders from deploy/dev/compose.yaml.
+	S3URL       string
+	S3Bucket    string
+	S3AccessKey string
+	S3SecretKey string
 }
 
 // configFromFlags reads the command line.
@@ -97,6 +112,11 @@ func configFromFlags(args []string) config {
 		"Ed25519 private key file (created 0600 when absent)")
 	fs.StringVar(&cfg.SkillsFrom, "skills-from", "",
 		"directory of skill folders to advertise (name, canonical hash and file:// URL)")
+	fs.StringVar(&cfg.S3URL, "s3-url", "http://127.0.0.1:18333",
+		"S3 endpoint POST /grant signs uploads for (development SeaweedFS)")
+	fs.StringVar(&cfg.S3Bucket, "s3-bucket", "app-artifacts", "bucket POST /grant uploads into")
+	fs.StringVar(&cfg.S3AccessKey, "s3-access-key", "dev-access", "development S3 access key")
+	fs.StringVar(&cfg.S3SecretKey, "s3-secret-key", "dev-secret", "development S3 secret key")
 	if err := fs.Parse(args); err != nil {
 		// The flag set has already described the problem on stderr.
 		os.Exit(2)
@@ -158,7 +178,10 @@ type devIssuer struct {
 	// skills are the bundles --skills-from advertised. A token that names no
 	// skills gets all of them; a token that names some gets its empty hash and
 	// URL fields filled from this list.
-	skills  []authn.SkillRef
+	skills []authn.SkillRef
+	// storage signs each run's POST policy. Its secret key is the dev
+	// placeholder from compose, never logged.
+	storage s3post.Config
 	cleanup func()
 }
 
@@ -189,6 +212,18 @@ type tokenResponse struct {
 
 // newDevIssuer loads or creates the signing key and validates the issuer URL.
 func newDevIssuer(cfg config) (*devIssuer, error) {
+	if cfg.S3URL == "" {
+		cfg.S3URL = "http://127.0.0.1:18333"
+	}
+	if cfg.S3Bucket == "" {
+		cfg.S3Bucket = "app-artifacts"
+	}
+	if cfg.S3AccessKey == "" {
+		cfg.S3AccessKey = "dev-access"
+	}
+	if cfg.S3SecretKey == "" {
+		cfg.S3SecretKey = "dev-secret"
+	}
 	u, err := url.Parse(cfg.Issuer)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, errors.New("devissuer: issuer must be an http or https URL")
@@ -205,16 +240,97 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &devIssuer{key: key, kid: kid, issuer: cfg.Issuer, skills: advertised, cleanup: cleanup}, nil
+	return &devIssuer{
+		key:    key,
+		kid:    kid,
+		issuer: cfg.Issuer,
+		skills: advertised,
+		storage: s3post.Config{
+			Endpoint:  cfg.S3URL,
+			Bucket:    cfg.S3Bucket,
+			AccessKey: cfg.S3AccessKey,
+			SecretKey: cfg.S3SecretKey,
+		},
+		cleanup: cleanup,
+	}, nil
 }
 
-// handler is the HTTP surface: the JWKS the gateway fetches and the token
-// endpoint the CLI calls.
+// handler is the HTTP surface: the JWKS the gateway fetches, the token
+// endpoint the CLI calls, and the output grant that points a run at the
+// development app's storage.
 func (d *devIssuer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/jwks.json", d.serveJWKS)
 	mux.HandleFunc("POST /token", d.serveToken)
+	mux.HandleFunc("POST /grant", d.serveGrant)
 	return mux
+}
+
+// grantRequest asks for one run's storage grant.
+type grantRequest struct {
+	Thread string `json:"thread"`
+}
+
+// grantResponse is the presigned POST policy plus the age identity that opens
+// what the runtime writes. The identity is a development convenience and is
+// only ever served to loopback; it is never logged.
+type grantResponse struct {
+	URL       string            `json:"url"`
+	Fields    map[string]string `json:"fields"`
+	MaxBytes  int64             `json:"max_bytes"`
+	Expires   time.Time         `json:"expires"`
+	Recipient string            `json:"recipient"`
+	Identity  string            `json:"identity"`
+	Run       string            `json:"run"`
+}
+
+// serveGrant signs a POST policy under dev/<thread>/<run>/${filename}. The run
+// segment is the app's run identifier, not the runtime's: the CLI needs a grant
+// before SendMessage has returned one.
+func (d *devIssuer) serveGrant(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	var req grantRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		badRequest(w, "request body must be JSON with thread")
+		return
+	}
+	if !natsx.ValidID(req.Thread) {
+		badRequest(w, "thread must be a valid identifier")
+		return
+	}
+	runBytes := make([]byte, 8)
+	if _, err := rand.Read(runBytes); err != nil {
+		http.Error(w, "cannot sign a grant", http.StatusInternalServerError)
+		return
+	}
+	run := hex.EncodeToString(runBytes)
+	keyTemplate := "dev/" + req.Thread + "/" + run + "/${filename}"
+	policy, err := s3post.Sign(d.storage, keyTemplate, maxGrantBytes, grantTTL, time.Now())
+	if err != nil {
+		http.Error(w, "cannot sign a grant", http.StatusInternalServerError)
+		return
+	}
+	identity, err := agex.Generate()
+	if err != nil {
+		http.Error(w, "cannot generate an age key", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(grantResponse{
+		URL:       policy.URL,
+		Fields:    policy.Fields,
+		MaxBytes:  maxGrantBytes,
+		Expires:   policy.Expires,
+		Recipient: agex.Recipient(identity),
+		Identity:  identity.String(),
+		Run:       run,
+	}); err != nil {
+		return
+	}
 }
 
 // serveJWKS publishes the public key.

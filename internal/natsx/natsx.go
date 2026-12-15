@@ -243,3 +243,10 @@ func auditRetention() (time.Duration, error) {
 // The tenant's workspace object store is in sealed.go: WorkspaceBucket returns
 // an encrypting *SealedStore, because a plaintext workspace is not a state this
 // package offers.
+
+// ArtifactKey is where a run's exported file lives in the tenant's workspace
+// bucket: artifacts/<thread>/<run>/<path>. The path is already normalised by
+// the caller; this function only joins.
+func ArtifactKey(threadID, runID, artifactPath string) string {
+	return "artifacts/" + threadID + "/" + runID + "/" + artifactPath
+}

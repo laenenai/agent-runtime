@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"filippo.io/age"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -44,10 +45,12 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )
@@ -122,6 +125,13 @@ type Config struct {
 	// required by every call that touches the workspace: without it the
 	// gateway cannot read or write a sealed object, and it fails closed.
 	Keys keyring.KeyManager
+	// InputIdentity opens input files the app encrypted to the runtime's age
+	// recipient. Nil accepts plaintext only.
+	InputIdentity *age.X25519Identity
+	// OutputGrants validates a SendMessageRequest's output grant. Nil refuses
+	// every grant: without the policy the gateway cannot decide whether the
+	// upload target and recipient are acceptable.
+	OutputGrants *outputgrant.Uploader
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -137,6 +147,8 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		maxDevFileBytes: maxBytes,
 		models:          cfg.Models,
 		defaultModel:    cfg.DefaultModel,
+		inputIdentity:   cfg.InputIdentity,
+		outputGrants:    cfg.OutputGrants,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
@@ -165,6 +177,8 @@ type api struct {
 	maxDevFileBytes int64
 	models          []string
 	defaultModel    string
+	inputIdentity   *age.X25519Identity
+	outputGrants    *outputgrant.Uploader
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
@@ -189,6 +203,42 @@ func runTokenVerifier(cfg Config) *authn.Verifier {
 		return nil
 	}
 	return authn.NewVerifier(cfg.JWKSURL, cfg.Issuer, authn.Audience, cfg.Replay)
+}
+
+// outputGrant converts and validates the request's presigned POST policy. A
+// nil grant means the run keeps exports in temporary storage. Every refusal is
+// InvalidArgument with a message safe to show: the grant itself is never
+// quoted back.
+func (a *api) outputGrant(raw *v1.OutputGrant, tenant string) (*outputgrant.Grant, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if a.outputGrants == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("output grants are not enabled"))
+	}
+	fields := make(map[string]string, len(raw.GetFields()))
+	for name, value := range raw.GetFields() {
+		fields[name] = value
+	}
+	grant := &outputgrant.Grant{
+		URL:       raw.GetUrl(),
+		Fields:    fields,
+		MaxBytes:  raw.GetMaxBytes(),
+		Expires:   raw.GetExpires().AsTime(),
+		Recipient: raw.GetRecipient(),
+	}
+	if err := a.outputGrants.Check(*grant, tenant); err != nil {
+		switch {
+		case errors.Is(err, outputgrant.ErrRecipientRequired),
+			errors.Is(err, outputgrant.ErrExpired),
+			errors.Is(err, outputgrant.ErrHostNotAllowed),
+			errors.Is(err, outputgrant.ErrInvalid):
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		default:
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("output grant is not valid"))
+		}
+	}
+	return grant, nil
 }
 
 // SendMessage stages the request's dev files, then asks the tenant's Thread
@@ -232,6 +282,10 @@ func (a *api) SendMessage(
 	if idleSec < 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("sandbox idle timeout must not be negative"))
 	}
+	grant, err := a.outputGrant(req.Msg.GetOutputGrant(), c.tenant)
+	if err != nil {
+		return nil, err
+	}
 
 	files, err := a.stageFiles(ctx, c.tenant, threadID, req.Msg.GetDevFiles())
 	if err != nil {
@@ -255,6 +309,7 @@ func (a *api) SendMessage(
 			Roles:       c.claims.Roles,
 			Label:       c.claims.Label,
 			Skills:      c.claims.Skills,
+			OutputGrant: grant,
 		},
 		&out,
 	)
@@ -649,7 +704,7 @@ func artifactPrefix(threadID string) string {
 }
 
 func artifactKey(threadID, runID, artifactPath string) string {
-	return artifactPrefix(threadID) + runID + "/" + artifactPath
+	return natsx.ArtifactKey(threadID, runID, artifactPath)
 }
 
 // artifactNotFound is the one answer for a missing artifact and for one that
@@ -921,9 +976,17 @@ func (a *api) stageFiles(
 	}
 
 	names := make([]string, len(files))
+	contents := make([][]byte, len(files))
 	var total int64
 	for i, f := range files {
-		total += int64(len(f.GetContent()))
+		content, err := agex.DecryptIfEncrypted(f.GetContent(), a.inputIdentity)
+		if err != nil {
+			// An input the app encrypted to us but we cannot open is refused
+			// here; staging it as ciphertext would fail the run later, after
+			// the user has waited for a sandbox.
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("encrypted input cannot be decrypted"))
+		}
+		total += int64(len(content))
 		if total > a.maxDevFileBytes {
 			return nil, connect.NewError(
 				connect.CodeResourceExhausted,
@@ -938,6 +1001,7 @@ func (a *api) stageFiles(
 			)
 		}
 		names[i] = name
+		contents[i] = content
 	}
 
 	store, err := natsx.WorkspaceBucket(ctx, a.js, tenant, a.keys)
@@ -946,13 +1010,16 @@ func (a *api) stageFiles(
 	}
 
 	staged := make([]sandboxproto.StageFile, 0, len(files))
-	for i, f := range files {
+	for i := range files {
 		dir, err := randomName()
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, errors.New("generate an upload path"))
 		}
 		key := uploadsPrefix + threadID + "/" + dir + "/" + names[i]
-		if _, err := store.Put(ctx, tenant, threadID, key, bytes.NewReader(f.GetContent())); err != nil {
+		// The upload is age-decrypted above; the sealed store is what
+		// envelope-encrypts the plaintext for the workspace. Neither raw
+		// plaintext nor age ciphertext reaches the bucket.
+		if _, err := store.Put(ctx, tenant, threadID, key, bytes.NewReader(contents[i])); err != nil {
 			return nil, connect.NewError(connect.CodeInternal, errors.New("store an uploaded file"))
 		}
 		staged = append(staged, sandboxproto.StageFile{ObjectKey: key, Path: names[i]})

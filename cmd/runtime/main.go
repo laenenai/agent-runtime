@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"filippo.io/age"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
@@ -30,11 +31,13 @@ import (
 	"github.com/laenenai/keyring"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/netguard"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
@@ -168,6 +171,18 @@ func run() error {
 	defer stopSwitches()
 	go stopInFlight(ctx, switches, ingress)
 
+	// The runtime's age identity opens inputs the app encrypted to it and is
+	// published at /.well-known/age-recipient. Without a file it is ephemeral,
+	// so encrypted input survives only this process.
+	inputIdentity, ephemeralIdentity, err := agex.LoadOrGenerate(os.Getenv("INPUT_AGE_IDENTITY_FILE"))
+	if err != nil {
+		return fmt.Errorf("runtime: input age identity: %w", err)
+	}
+	if ephemeralIdentity {
+		slog.Warn("runtime: INPUT_AGE_IDENTITY_FILE is unset; using an ephemeral age identity",
+			"recipient", agex.Recipient(inputIdentity))
+	}
+
 	var catalog *skills.Catalog
 	if dir := os.Getenv("SKILLS_DIR"); dir != "" {
 		catalog, err = skills.LoadCatalog(os.DirFS(dir))
@@ -175,10 +190,18 @@ func run() error {
 			return fmt.Errorf("runtime: load skills: %w", err)
 		}
 	}
-	skillSource, err := newSkillSource()
+	skillSource, err := newSkillSource(func(data []byte) ([]byte, error) {
+		return agex.DecryptIfEncrypted(data, inputIdentity)
+	})
 	if err != nil {
 		return err
 	}
+	outputs := outputgrant.NewUploader(outputgrant.Config{
+		RequireEncryption: boolEnvDefault("REQUIRE_OUTPUT_ENCRYPTION", true),
+		PlaintextTenants:  envList("OUTPUT_PLAINTEXT_TENANTS"),
+		AllowedHosts:      envList("OUTPUT_URL_HOSTS"),
+		AllowPrivate:      boolEnvDefault("OUTPUT_ALLOW_PRIVATE", false),
+	})
 
 	base := append(tools.Builtins(), tools.WebTools(tools.WebConfig{
 		SearxURL: os.Getenv("SEARXNG_URL"),
@@ -220,8 +243,11 @@ func run() error {
 		SkillSource:      skillSource,
 		Controls:         watcher,
 		Ingress:          ingress,
+		Outputs:          outputs,
 		Pub:              pub,
 		Audit:            js,
+		JS:               js,
+		Keys:             keys,
 	}
 	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
 
@@ -241,7 +267,7 @@ func run() error {
 
 	httpSrv := &http.Server{
 		Addr:              listen,
-		Handler:           runtimeHandler(srv, signer),
+		Handler:           runtimeHandler(srv, signer, inputIdentity),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
@@ -271,6 +297,22 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+// boolEnvDefault reads a boolean whose unset value is fallback. A malformed
+// value keeps the fallback, which is the safe choice for both encryption
+// settings: REQUIRE defaults to true and ALLOW_PRIVATE to false.
+func boolEnvDefault(key string, fallback bool) bool {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		slog.Warn("runtime: ignoring malformed boolean", "key", key)
+		return fallback
+	}
+	return v
+}
+
 // newRestateServer builds the SDK endpoint. A non-empty identity key makes
 // every request validate Restate's signature; the key is the public half of
 // the private key the Restate server signs with. It is deliberately a helper
@@ -283,9 +325,10 @@ func newRestateServer(identityKey string) *server.Restate {
 	return srv
 }
 
-// runtimeHandler serves the Restate endpoint, the tool-token JWKS and the
-// control staleness gauge (and every other expvar) under /debug/vars.
-func runtimeHandler(srv http.Handler, signer *toolauth.Signer) http.Handler {
+// runtimeHandler serves the Restate endpoint, the tool-token JWKS, the age
+// recipient and the control staleness gauge (and every other expvar) under
+// /debug/vars.
+func runtimeHandler(srv http.Handler, signer *toolauth.Signer, recipients ...*age.X25519Identity) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/debug/vars", expvar.Handler())
 	if signer != nil {
@@ -301,6 +344,17 @@ func runtimeHandler(srv http.Handler, signer *toolauth.Signer) http.Handler {
 			w.Header().Set("Cache-Control", "public, max-age=60")
 			_, _ = w.Write(data)
 		})
+	}
+	for _, identity := range recipients {
+		if identity == nil {
+			continue
+		}
+		recipient := agex.Recipient(identity)
+		mux.HandleFunc("/.well-known/age-recipient", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte(recipient + "\n"))
+		})
+		break
 	}
 	mux.Handle("/", srv)
 	return mux
@@ -462,7 +516,7 @@ func logURL(raw string) string {
 // signed-url is the production default: the app's run token carries one URL
 // per skill, and the runtime holds no credential for the bundle store. dir is
 // the development source; endpoint is for a central skill service.
-func newSkillSource() (skills.Source, error) {
+func newSkillSource(decrypt func([]byte) ([]byte, error)) (skills.Source, error) {
 	name := envOr("SKILL_SOURCE", "signed-url")
 	switch name {
 	case "dir":
@@ -488,6 +542,7 @@ func newSkillSource() (skills.Source, error) {
 			AllowedHosts: hosts,
 			Cache:        cache,
 			Logger:       slog.Default(),
+			Decrypt:      decrypt,
 		}), nil
 	case "endpoint":
 		cache, err := skillCache()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/skills"
@@ -55,6 +57,69 @@ func postToken(t *testing.T, srv *httptest.Server, body string) (int, tokenRespo
 		}
 	}
 	return res.StatusCode, got
+}
+
+// TestDevIssuerGrantsOutputStorage proves the development reference for the
+// app's side: POST /grant returns a signed policy under dev/<thread>/<run>/,
+// a positive size bound and a future expiry, plus the age recipient the
+// runtime encrypts to and the identity the CLI uses to open the result. The S3
+// secret never appears in the answer.
+func TestDevIssuerGrantsOutputStorage(t *testing.T) {
+	t.Parallel()
+	srv, _ := startDevIssuer(t)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		srv.URL+"/grant", strings.NewReader(`{"thread":"th1"}`))
+	if err != nil {
+		t.Fatalf("build POST /grant: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /grant: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read grant: %v", err)
+	}
+	var got grantResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode grant: %v", err)
+	}
+	if got.URL == "" || got.Fields["key"] == "" {
+		t.Fatalf("grant = %+v, want a URL and a key template", got)
+	}
+	if !strings.HasPrefix(got.Fields["key"], "dev/th1/") || !strings.Contains(got.Fields["key"], "${filename}") {
+		t.Errorf("key = %q, want dev/th1/<run>/${filename}", got.Fields["key"])
+	}
+	if got.MaxBytes <= 0 || !got.Expires.After(time.Now()) {
+		t.Errorf("grant bounds = %d/%v, want positive and in the future", got.MaxBytes, got.Expires)
+	}
+	if !strings.HasPrefix(got.Recipient, "age1") || !strings.HasPrefix(got.Identity, "AGE-SECRET-KEY-") {
+		t.Errorf("age pair = %q/%q, want an age recipient and identity", got.Recipient, got.Identity)
+	}
+	if strings.Contains(string(body), "dev-secret") {
+		t.Error("the grant response contains the S3 secret key")
+	}
+
+	bad, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		srv.URL+"/grant", strings.NewReader(`{"thread":"../../etc"}`))
+	if err != nil {
+		t.Fatalf("build bad POST /grant: %v", err)
+	}
+	bad.Header.Set("Content-Type", "application/json")
+	badRes, err := srv.Client().Do(bad)
+	if err != nil {
+		t.Fatalf("bad POST /grant: %v", err)
+	}
+	defer func() { _ = badRes.Body.Close() }()
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Errorf("invalid thread status = %d, want 400", badRes.StatusCode)
+	}
 }
 
 // TestDevIssuerMintsAVerifiableToken is the reference implementation's contract:

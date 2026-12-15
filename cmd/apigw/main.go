@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,9 +29,11 @@ import (
 	"github.com/laenenai/keyring"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 )
 
@@ -104,15 +107,37 @@ func run() error {
 		defer func() { _ = closer.Close() }()
 	}
 
+	// The age identity opens inputs the app encrypted to the runtime. Without
+	// a file it is ephemeral: encrypted input survives only this process, and
+	// the warning says so.
+	inputIdentity, ephemeral, err := agex.LoadOrGenerate(os.Getenv("INPUT_AGE_IDENTITY_FILE"))
+	if err != nil {
+		return fmt.Errorf("apigw: input age identity: %w", err)
+	}
+	if ephemeral {
+		slog.Warn("apigw: INPUT_AGE_IDENTITY_FILE is unset; using an ephemeral age identity",
+			"recipient", agex.Recipient(inputIdentity))
+	}
+	// The grant policy is the same one the runtime applies before uploading.
+	// A missing OUTPUT_URL_HOSTS refuses every grant rather than trusting one.
+	grants := outputgrant.NewUploader(outputgrant.Config{
+		RequireEncryption: boolEnv("REQUIRE_OUTPUT_ENCRYPTION", true),
+		PlaintextTenants:  splitEnv("OUTPUT_PLAINTEXT_TENANTS"),
+		AllowedHosts:      splitEnv("OUTPUT_URL_HOSTS"),
+		AllowPrivate:      boolEnv("OUTPUT_ALLOW_PRIVATE", false),
+	})
+
 	handler := apigw.New(
 		apigw.Config{
-			DevAuth:      devAuth,
-			JWKSURL:      jwksURL,
-			Issuer:       issuer,
-			Replay:       replay,
-			Models:       models,
-			DefaultModel: defaultModel,
-			Keys:         keys,
+			DevAuth:       devAuth,
+			JWKSURL:       jwksURL,
+			Issuer:        issuer,
+			Replay:        replay,
+			Models:        models,
+			DefaultModel:  defaultModel,
+			Keys:          keys,
+			InputIdentity: inputIdentity,
+			OutputGrants:  grants,
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},
@@ -151,6 +176,36 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// splitEnv reads a comma-separated operator setting, dropping empty entries.
+func splitEnv(key string) []string {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// boolEnv reads a boolean whose unset value is fallback. A malformed value is
+// an error rather than a silent change of security posture.
+func boolEnv(key string, fallback bool) bool {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		slog.Warn("apigw: ignoring malformed boolean", "key", key)
+		return fallback
+	}
+	return v
 }
 
 // checkTokenAuth refuses a start-up whose run-token verification cannot work.

@@ -304,6 +304,8 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     SKILL_SOURCE=dir \
     SKILLS_DIR=skills/examples \
     SKILL_URL_HOSTS=file \
+    OUTPUT_URL_HOSTS=127.0.0.1 \
+    OUTPUT_ALLOW_PRIVATE=true \
     RESTATE_INGRESS="$ingress_url" \
     LISTEN="$runtime_addr"
   exec build/bin/runtime
@@ -328,7 +330,8 @@ spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user node-dev-1 --nats-password "$nats_node_password" \
   --backend docker --allow-dev-backends
 spawn devissuer build/bin/devissuer --addr "$devissuer_addr" --issuer "$issuer_url" \
-  --skills-from skills/examples
+  --skills-from skills/examples \
+  --s3-url "http://127.0.0.1:${AR_SEAWEEDFS_S3_PORT:-18333}"
 if ! await_port "${devissuer_addr##*:}" 30 devissuer; then
   echo "dev: the dev issuer did not listen on ${devissuer_addr} within 30s — see $logs/devissuer.log" >&2
   exit 1
@@ -342,6 +345,8 @@ fi
     OPENBAO_ADDR="$openbao_url" \
     OPENBAO_TOKEN="$openbao_token" \
     MODELS="$models_csv" \
+    OUTPUT_URL_HOSTS=127.0.0.1 \
+    OUTPUT_ALLOW_PRIVATE=true \
     NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=apigw \
