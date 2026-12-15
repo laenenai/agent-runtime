@@ -68,6 +68,14 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
 description = "The merge gate."
 depends = ["fmt-check", "lint", "build", "test-all", "generate-check", "vuln"]
 
+[tasks.dev]
+description = "Start the whole dev stack against the opencode LiteLLM and supervise it (see README)."
+run = "bash scripts/dev.sh"
+
+[tasks.chat]
+description = "Chat with the runtime through apigw."
+run = "go run ./cmd/artctl chat"
+
 [tasks.dev-up]
 description = "Start Restate and NATS for manual runs (tests do not need this)."
 run = "docker compose -f deploy/dev/compose.yaml up -d"

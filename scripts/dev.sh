@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# One-command dev stack: Restate and NATS in docker, then the five Go
+# processes supervised from this shell.
+#
+# The model gateway is the LiteLLM the team already uses with opencode. Its API
+# key is resolved from the environment or opencode's own config and is passed
+# only in the runtime process's environment: never on a command line, never in
+# a log line, never printed.
+#
+# Infra containers are left running when this script stops, because restarting
+# them costs more than the Go processes; `mise run dev-down` stops them.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+nats_port="${AR_NATS_PORT:-14222}"
+ingress_port="${AR_RESTATE_INGRESS_PORT:-18080}"
+admin_port="${AR_RESTATE_ADMIN_PORT:-19070}"
+runtime_addr=":9080"
+apigw_addr=":8088"
+logs="build/dev/logs"
+
+nats_url="nats://127.0.0.1:${nats_port}"
+ingress_url="http://127.0.0.1:${ingress_port}"
+
+# --- model gateway settings ------------------------------------------------
+
+litellm_url="${LITELLM_URL:-}"
+litellm_key="${LITELLM_API_KEY:-}"
+model="${MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}"
+
+if [[ -z $litellm_url ]]; then
+  config="${OPENCODE_CONFIG_FILE:-$HOME/.config/opencode/opencode.json}"
+  if [[ -r $config ]]; then
+    litellm_url="$(jq -r '.provider.litellm.options.baseURL // empty' "$config")"
+    if [[ -z $litellm_key ]]; then
+      litellm_key="$(jq -r '.provider.litellm.options.apiKey // empty' "$config")"
+    fi
+  fi
+fi
+
+if [[ -z $litellm_url ]]; then
+  echo "dev: no LiteLLM URL. Set LITELLM_URL and LITELLM_API_KEY, or point OPENCODE_CONFIG_FILE at an opencode config with .provider.litellm.options.baseURL." >&2
+  exit 1
+fi
+
+# The key is now in `litellm_key`. Drop it from this shell's environment so
+# only the runtime subshell below exports it; bridge, sandboxd and apigw must
+# not inherit it (their environments are readable outside this process).
+unset LITELLM_API_KEY
+
+# The runtime's OpenAI-compatible client appends /v1 itself.
+if [[ $litellm_url == */v1 ]]; then
+  litellm_url="${litellm_url%/v1}"
+fi
+
+url_host="${litellm_url#*://}"
+url_host="${url_host%%/*}"
+# A URL may carry userinfo; it is a credential and never printed.
+url_host="${url_host##*@}"
+echo "llm:   ${url_host}  ·  model: ${model}"
+
+# --- children and cleanup --------------------------------------------------
+
+children=()
+names=()
+stopping=0
+
+stop_children() {
+  local i deadline alive
+  for ((i = 0; i < ${#children[@]}; i++)); do
+    kill -TERM "${children[$i]}" 2>/dev/null || true
+  done
+  deadline=$((SECONDS + 5))
+  while ((SECONDS < deadline)); do
+    alive=0
+    for ((i = 0; i < ${#children[@]}; i++)); do
+      if kill -0 "${children[$i]}" 2>/dev/null; then
+        alive=1
+      fi
+    done
+    if ((alive == 0)); then
+      break
+    fi
+    sleep 0.1
+  done
+  for ((i = 0; i < ${#children[@]}; i++)); do
+    kill -KILL "${children[$i]}" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+}
+
+cleanup() {
+  stop_children
+  if ((stopping == 1)); then
+    echo "stopped — Restate and NATS are still up; mise run dev-down stops them"
+  fi
+}
+trap cleanup EXIT
+
+# Let the trap own Ctrl+C: children in the foreground process group get the
+# same SIGINT from the terminal and shut themselves down.
+on_signal() {
+  stopping=1
+  exit 0
+}
+trap on_signal INT TERM
+
+spawn() { # name command...
+  local name="$1"
+  shift
+  : >"$logs/$name.log"
+  "$@" >>"$logs/$name.log" 2>&1 &
+  children+=("$!")
+  names+=("$name")
+}
+
+proc_pid() { # name
+  local i
+  for ((i = 0; i < ${#names[@]}; i++)); do
+    if [[ ${names[$i]} == "$1" ]]; then
+      echo "${children[$i]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+port_open() { # port
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# await_port PORT TIMEOUT [NAME]: waits for a local listener. With NAME, also
+# gives up at once if that child has already exited, naming its log.
+await_port() {
+  local port="$1" timeout="$2" name="${3:-}" pid deadline
+  deadline=$((SECONDS + timeout))
+  while ((SECONDS < deadline)); do
+    if port_open "$port"; then
+      return 0
+    fi
+    if [[ -n $name ]]; then
+      pid="$(proc_pid "$name")"
+      if ! kill -0 "$pid" 2>/dev/null; then
+        echo "$name exited — see $logs/$name.log" >&2
+        exit 1
+      fi
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+# --- infra -----------------------------------------------------------------
+
+echo "infra: docker compose up -d"
+docker compose -f deploy/dev/compose.yaml up -d
+
+if ! await_port "$nats_port" 30; then
+  echo "dev: NATS did not accept connections on 127.0.0.1:${nats_port} within 30s — see: docker compose -f deploy/dev/compose.yaml logs nats" >&2
+  exit 1
+fi
+if ! await_port "$admin_port" 30; then
+  echo "dev: Restate admin did not accept connections on 127.0.0.1:${admin_port} within 30s — see: docker compose -f deploy/dev/compose.yaml logs restate" >&2
+  exit 1
+fi
+
+if ! docker image inspect agent-sandbox-base:dev >/dev/null 2>&1; then
+  echo "image: agent-sandbox-base:dev missing, building it"
+  bash images/docker-image.sh
+fi
+
+# --- build -----------------------------------------------------------------
+
+mkdir -p build/bin "$logs"
+echo "build: build/bin/"
+build_targets=(./cmd/runtime ./cmd/bridge ./cmd/sandboxd ./cmd/apigw)
+# cmd/artctl arrives with the chat CLI; build it here once it exists so one
+# command keeps the whole dev toolchain current.
+if [[ -d cmd/artctl ]]; then
+  build_targets+=(./cmd/artctl)
+fi
+mise exec -- go build -o build/bin/ "${build_targets[@]}"
+
+# --- start -----------------------------------------------------------------
+
+echo "start: runtime, bridge, sandboxd, apigw"
+
+# The key is exported in a subshell and the binary exec'd, so it reaches the
+# runtime process's environment and no other child's.
+(
+  export NATS_URL="$nats_url" \
+    LITELLM_URL="$litellm_url" \
+    LITELLM_API_KEY="$litellm_key" \
+    MODEL="$model" \
+    SKILLS_DIR=skills/examples \
+    LISTEN="$runtime_addr"
+  exec build/bin/runtime
+) >>"$logs/runtime.log" 2>&1 &
+children+=("$!")
+names+=(runtime)
+
+if ! await_port 9080 30 runtime; then
+  echo "dev: runtime did not listen on ${runtime_addr} within 30s — see $logs/runtime.log" >&2
+  exit 1
+fi
+
+if ! RESTATE_ADMIN_URL="http://localhost:${admin_port}" deploy/dev/register.sh >>"$logs/register.log" 2>&1; then
+  echo "dev: registering the runtime with Restate failed — see $logs/register.log" >&2
+  exit 1
+fi
+
+spawn bridge build/bin/bridge --nats-url "$nats_url" --restate-ingress "$ingress_url"
+spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" --backend docker --allow-dev-backends
+(
+  export DEV_AUTH=true \
+    LISTEN="$apigw_addr" \
+    RESTATE_INGRESS="$ingress_url" \
+    NATS_URL="$nats_url"
+  exec build/bin/apigw
+) >>"$logs/apigw.log" 2>&1 &
+children+=("$!")
+names+=(apigw)
+
+if ! await_port 8088 30 apigw; then
+  echo "dev: apigw did not listen on ${apigw_addr} within 30s — see $logs/apigw.log" >&2
+  exit 1
+fi
+
+echo "ready — run: mise run chat   (logs: build/dev/logs/)"
+
+# --- supervise -------------------------------------------------------------
+#
+# bash 3.2 (macOS) has no `wait -n`, so poll: the first child to exit is named
+# and the rest are stopped. Polling is enough because the shell reaps exited
+# children before the next tick.
+
+while true; do
+  for ((i = 0; i < ${#names[@]}; i++)); do
+    if ! kill -0 "${children[$i]}" 2>/dev/null; then
+      echo "${names[$i]} exited — see $logs/${names[$i]}.log" >&2
+      exit 1
+    fi
+  done
+  sleep 0.5
+done

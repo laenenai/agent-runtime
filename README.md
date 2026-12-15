@@ -40,7 +40,32 @@ mise run check     # the merge gate: fmt, lint, build, all tests with -race, gov
 
 ## Run it locally
 
-The dev stack uses offset ports (NATS 14222, Restate ingress 18080, admin 19070) so it runs next to other local projects; override with `AR_NATS_PORT`, `AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT`.
+```bash
+mise run dev      # Restate + NATS in docker, then runtime, bridge, sandboxd, apigw
+mise run chat     # in a second terminal
+```
+
+`mise run dev` uses the same LiteLLM the team already has configured for
+opencode (`~/.config/opencode/opencode.json`; point `OPENCODE_CONFIG_FILE` at
+another file). `LITELLM_URL`, `LITELLM_API_KEY` and `MODEL` override what it
+finds there. The key is passed only in the runtime process's environment and is
+never printed or logged. The launcher builds `build/bin/`, builds the sandbox
+image on first run, writes one log per process to `build/dev/logs/`, and if any
+process dies it names the log, stops the rest and exits non-zero.
+
+Ctrl+C stops the Go processes and leaves Restate and NATS running;
+`mise run dev-down` stops those too. The stack uses offset ports (NATS 14222,
+Restate ingress 18080, admin 19070, runtime 9080, apigw 8088) so it runs next
+to other local projects; override with `AR_NATS_PORT`,
+`AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT`.
+
+```bash
+mise run smoke    # end-to-end: upload a CSV, ask a question only code can answer
+```
+
+### Manual
+
+Each piece on its own, for when you are changing one of them:
 
 ```bash
 mise run dev-up                                         # Restate + NATS
