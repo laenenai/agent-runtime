@@ -54,8 +54,25 @@ const commandRequestTimeout = 5 * time.Second
 
 // commandAttempts is how many request attempts a command may make before the
 // node is declared unavailable. With commandRequestTimeout it caps one Run
-// step's work at 25 s.
+// step's work at 25 s, plus the backoff between attempts.
 const commandAttempts = 5
+
+// commandBackoffs are the delays between command attempts. A node that is
+// reconnecting answers "no responders" instantly, so retrying without a delay
+// would exhaust every attempt before it can come back. The last delay repeats
+// if the schedule is ever shorter than the attempt count.
+var commandBackoffs = []time.Duration{
+	200 * time.Millisecond,
+	400 * time.Millisecond,
+	800 * time.Millisecond,
+	1600 * time.Millisecond,
+}
+
+// claimTimeout is how long Ensure waits for a node to claim a session before
+// giving up. It is a variable so a test can shorten it; production always uses
+// the default. Without it a session nobody claims would block the object's lock
+// forever.
+var claimTimeout = 2 * time.Minute
 
 // execGrace is how long the object waits past a command's exec timeout before
 // deciding the node will never answer. The node enforces its own, shorter,
@@ -125,6 +142,23 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		return o.publishCreate(rctx, create)
 	}); err != nil {
 		return Assignment{}, err
+	}
+
+	after := restate.After(ctx, claimTimeout)
+	first, terr := restate.WaitFirst(ctx, aw, after)
+	if terr != nil {
+		return Assignment{}, terr
+	}
+	if _, timedOut := first.(restate.AfterFuture); timedOut {
+		// No node claimed the session. Clear the assignment rather than leave
+		// it pending, so a later claim's result is rejected instead of
+		// completing a GiveUp that nobody is waiting for, and a retried Ensure
+		// starts from scratch.
+		setAssignment(ctx, Assignment{Tenant: req.Tenant})
+		return Assignment{}, restate.ToTerminalError(
+			errors.New("no sandbox capacity"),
+			restate.WithErrorCode(503),
+		)
 	}
 
 	res, terr := aw.Result()
@@ -298,6 +332,12 @@ func (o *Object) send(ctx restate.ObjectContext, nodeID, sid string, cmd proto.C
 	return restate.RunVoid(ctx, func(rctx restate.RunContext) error {
 		for attempt := 0; attempt < commandAttempts; attempt++ {
 			if err := o.request(rctx, subj, body); err != nil {
+				if attempt == commandAttempts-1 {
+					break
+				}
+				if err := waitCommandBackoff(rctx, commandBackoff(attempt)); err != nil {
+					return err
+				}
 				continue
 			}
 			return nil
@@ -311,6 +351,32 @@ func (o *Object) send(ctx restate.ObjectContext, nodeID, sid string, cmd proto.C
 			restate.WithErrorCode(503),
 		)
 	})
+}
+
+// commandBackoff is the delay before the next attempt. Attempts beyond the
+// schedule reuse its last delay.
+func commandBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		return commandBackoffs[0]
+	}
+	if attempt >= len(commandBackoffs) {
+		return commandBackoffs[len(commandBackoffs)-1]
+	}
+	return commandBackoffs[attempt]
+}
+
+// waitCommandBackoff waits out one delay or returns as soon as the Run step is
+// cancelled. Sleeping in the Run closure is durable: a replay returns the
+// journaled outcome without sending again.
+func waitCommandBackoff(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // request sends one command and accepts only an explicit acknowledgement.
