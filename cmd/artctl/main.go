@@ -2,9 +2,10 @@
 // has one command, chat, which talks to apigw over Connect: it sends one user
 // turn at a time and streams the run's AG-UI events back.
 //
-// Configuration is per invocation. Development identity comes from --tenant and
-// --user, matching apigw's DEV_AUTH headers; colour is enabled only when stdout
-// is a terminal and NO_COLOR is unset.
+// Configuration is per invocation. The CLI gets a run token from the dev issuer
+// (--issuer) for each request; the token carries the identity (--tenant,
+// --user, --space, --roles) and the gateway verifies it. Colour is enabled only
+// when stdout is a terminal and NO_COLOR is unset.
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -71,6 +73,12 @@ control commands:
   artctl resume <tool|skill|model|runs> [name] [--tenant T]
   artctl controls [--tenant T]
   --role (default platform-admin) sets X-Role for development
+
+chat flags:
+  --issuer URL          dev issuer that mints run tokens (default http://127.0.0.1:18090)
+  --tenant, --user      identity the token names
+  --space               space the token names (default dev)
+  --roles               comma-separated roles (default member)
 `)
 }
 
@@ -94,8 +102,11 @@ func controlCmd(
 func chatCmd(args []string) error {
 	fs := flag.NewFlagSet("artctl chat", flag.ContinueOnError)
 	api := fs.String("api", "http://localhost:8088", "API gateway base URL")
-	tenant := fs.String("tenant", "dev", "tenant sent as X-Tenant")
-	user := fs.String("user", "dev", "user sent as X-User")
+	issuer := fs.String("issuer", "http://127.0.0.1:18090", "dev issuer that mints this client's run tokens")
+	tenant := fs.String("tenant", "dev", "tenant the run token names")
+	user := fs.String("user", "dev", "user the run token names")
+	space := fs.String("space", "dev", "space the run token names")
+	roles := fs.String("roles", "member", "comma-separated roles the run token carries")
 	thread := fs.String("thread", "", "thread ID to continue (default: a new one)")
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
 	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
@@ -117,8 +128,11 @@ func chatCmd(args []string) error {
 		ctx,
 		chat.Config{
 			API:            *api,
+			Issuer:         *issuer,
 			Tenant:         *tenant,
 			User:           *user,
+			Space:          *space,
+			Roles:          splitRoles(*roles),
 			Thread:         *thread,
 			Verbose:        *verbose,
 			Yes:            *yes,
@@ -130,6 +144,18 @@ func chatCmd(args []string) error {
 		v1connect.NewThreadServiceClient(hc, *api),
 		v1connect.NewRunServiceClient(hc, *api),
 	)
+}
+
+// splitRoles turns "member,approver" into the list a token carries. Empty
+// entries are dropped, so a trailing comma is not a role called "".
+func splitRoles(raw string) []string {
+	var roles []string
+	for _, role := range strings.Split(raw, ",") {
+		if role = strings.TrimSpace(role); role != "" {
+			roles = append(roles, role)
+		}
+	}
+	return roles
 }
 
 // colorEnabled reports whether stdout may carry ANSI attributes: a terminal,

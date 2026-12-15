@@ -2,9 +2,11 @@
 // a run and WatchRun to follow it. It translates to the Thread object through
 // the Restate ingress and reads run events straight from JetStream.
 //
-// Configuration comes from the environment, never from flags: DEV_AUTH trusts
-// caller-supplied headers, and a process listing must not be the place someone
-// learns it is on.
+// Every call must carry a run token the user's app issued; the gateway verifies
+// it against the app's JWKS (APP_JWKS_URL) and requires its iss to be
+// APP_ISSUER. DEV_AUTH only permits the plaintext JWKS URL the local dev issuer
+// serves — it never turns authentication off. Configuration comes from the
+// environment, never from flags.
 package main
 
 import (
@@ -13,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -24,6 +27,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 )
@@ -53,6 +57,11 @@ func run() error {
 		}
 		devAuth = v
 	}
+	jwksURL := os.Getenv("APP_JWKS_URL")
+	issuer := os.Getenv("APP_ISSUER")
+	if err := checkTokenAuth(jwksURL, issuer, devAuth); err != nil {
+		return err
+	}
 	// The allowlist the gateway enforces is the runtime's, read from the same
 	// environment. When neither value is set the list is empty: a message may
 	// not choose a model, and the runtime's own default still applies.
@@ -78,10 +87,17 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("apigw: jetstream: %w", err)
 	}
+	replay, err := authn.NewNATSReplayCache(ctx, js, 1)
+	if err != nil {
+		return fmt.Errorf("apigw: replay cache: %w", err)
+	}
 
 	handler := apigw.New(
 		apigw.Config{
 			DevAuth:      devAuth,
+			JWKSURL:      jwksURL,
+			Issuer:       issuer,
+			Replay:       replay,
 			Models:       models,
 			DefaultModel: defaultModel,
 		},
@@ -122,4 +138,31 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// checkTokenAuth refuses a start-up whose run-token verification cannot work.
+// Starting anyway would leave a gateway that answers every call with
+// Unauthenticated, which looks like a client problem rather than a
+// configuration one. A plaintext JWKS URL is permitted only in dev.
+func checkTokenAuth(jwksURL, issuer string, devAuth bool) error {
+	if jwksURL == "" || issuer == "" {
+		return errors.New("apigw: APP_JWKS_URL and APP_ISSUER are required")
+	}
+	u, err := url.Parse(jwksURL)
+	if err != nil || u.Host == "" {
+		return errors.New("apigw: APP_JWKS_URL must be an http or https URL")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !devAuth {
+			return errors.New("apigw: APP_JWKS_URL must use https unless DEV_AUTH is set")
+		}
+	default:
+		return errors.New("apigw: APP_JWKS_URL must be an http or https URL")
+	}
+	if iu, err := url.Parse(issuer); err != nil || iu.Host == "" {
+		return errors.New("apigw: APP_ISSUER must be an http or https URL")
+	}
+	return nil
 }

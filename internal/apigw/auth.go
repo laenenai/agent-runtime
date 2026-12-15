@@ -4,14 +4,20 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"connectrpc.com/connect"
+
+	"github.com/laenenai/agent-runtime/internal/authn"
 )
 
-// caller is the authenticated identity of one request.
+// caller is the authenticated identity of one request, taken from the run token
+// the interceptor verified. No part of it comes from a request header: a caller
+// cannot name its own tenant, user, thread, space or roles.
 type caller struct {
 	tenant string
 	user   string
+	claims authn.RunClaims
 }
 
 // callerKey is the request context key holding the caller.
@@ -22,37 +28,72 @@ type callerKey struct{}
 func callerFrom(ctx context.Context) (caller, error) {
 	c, ok := ctx.Value(callerKey{}).(caller)
 	if !ok {
-		return caller{}, connect.NewError(connect.CodeUnauthenticated, errors.New("no caller in context"))
+		return caller{}, unauthenticated("the request carries no verified run token")
 	}
 	return c, nil
 }
 
-// authInterceptor authenticates every call before its handler runs.
+// authInterceptor verifies the run token every call must carry.
 //
-// Development auth only: it trusts the X-Tenant and X-User headers, and only
-// when Config.DevAuth is set. With it false every call is refused, which is the
-// safe default until OIDC arrives — a gateway that silently accepted
-// unauthenticated traffic when misconfigured would expose every tenant's runs.
+// There is no development shortcut left: DEV_AUTH only widens which JWKS URL is
+// allowed (plaintext for the local issuer), never whether a token is checked.
+// A gateway whose verifier is not configured refuses every call, because a
+// gateway that silently accepted unauthenticated traffic when misconfigured
+// would expose every tenant's runs.
 type authInterceptor struct {
-	devAuth bool
+	verifier *authn.Verifier
 }
 
 // newAuthInterceptor returns the interceptor for one gateway.
-func newAuthInterceptor(devAuth bool) connect.Interceptor {
-	return &authInterceptor{devAuth: devAuth}
+func newAuthInterceptor(verifier *authn.Verifier) connect.Interceptor {
+	return &authInterceptor{verifier: verifier}
 }
 
-// authenticate checks the request headers and stores the caller in ctx.
+// authenticate verifies the request's bearer token and stores the caller in
+// ctx.
 func (i *authInterceptor) authenticate(ctx context.Context, header http.Header) (context.Context, error) {
-	if !i.devAuth {
-		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("development auth is not enabled"))
+	raw, ok := bearerToken(header)
+	if !ok {
+		return nil, unauthenticated("a run token is required")
 	}
-	tenant := header.Get("X-Tenant")
-	user := header.Get("X-User")
-	if tenant == "" || user == "" {
-		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("X-Tenant and X-User are required"))
+	if i.verifier == nil {
+		return nil, unauthenticated("authentication is not configured")
 	}
-	return context.WithValue(ctx, callerKey{}, caller{tenant: tenant, user: user}), nil
+	claims, err := i.verifier.Verify(ctx, raw)
+	if err != nil {
+		if errors.Is(err, authn.ErrInvalidToken) {
+			// One message for every refusal: which check failed is not the
+			// caller's to learn.
+			return nil, unauthenticated("the run token was refused")
+		}
+		// The key set or the replay store is unreachable. That is the
+		// gateway's problem, not the token's, so it is not an authentication
+		// failure — but it is still a refusal.
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("run token verification is unavailable"))
+	}
+	return context.WithValue(ctx, callerKey{}, caller{
+		tenant: claims.Tenant,
+		user:   claims.Subject,
+		claims: claims,
+	}), nil
+}
+
+// bearerToken extracts the token from an Authorization header. Only the Bearer
+// scheme is accepted, and the token is never echoed in an error.
+func bearerToken(header http.Header) (string, bool) {
+	value := header.Get("Authorization")
+	scheme, token, found := strings.Cut(value, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	return token, token != ""
+}
+
+// unauthenticated refuses a request the gateway cannot authenticate. It never
+// says whether a token was missing, malformed or refused.
+func unauthenticated(reason string) error {
+	return connect.NewError(connect.CodeUnauthenticated, errors.New(reason))
 }
 
 // WrapUnary implements connect.Interceptor.

@@ -2,7 +2,10 @@ package chat_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,7 +31,7 @@ type fakeThreads struct {
 	mu           sync.Mutex
 	got          *v1.SendMessageRequest
 	sends        []*v1.SendMessageRequest
-	tenant, user string
+	auths        []string
 	runID        string
 	err          error
 	models       []string
@@ -49,8 +52,7 @@ func (f *fakeThreads) SendMessage(
 	defer f.mu.Unlock()
 	f.got = req.Msg
 	f.sends = append(f.sends, req.Msg)
-	f.tenant = req.Header().Get("X-Tenant")
-	f.user = req.Header().Get("X-User")
+	f.auths = append(f.auths, req.Header().Get("Authorization"))
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -129,10 +131,25 @@ func (f *fakeThreads) endedThreads() []string {
 	return append([]string(nil), f.ended...)
 }
 
-func (f *fakeThreads) snapshot() (*v1.SendMessageRequest, string, string) {
+func (f *fakeThreads) snapshot() (*v1.SendMessageRequest, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.got, f.tenant, f.user
+	return f.got, f.lastAuthLocked()
+}
+
+// lastAuthLocked is the Authorization header of the most recent send.
+func (f *fakeThreads) lastAuthLocked() string {
+	if len(f.auths) == 0 {
+		return ""
+	}
+	return f.auths[len(f.auths)-1]
+}
+
+// authsSent returns the Authorization header of every send, in order.
+func (f *fakeThreads) authsSent() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.auths...)
 }
 
 func (f *fakeThreads) sendRequests() []*v1.SendMessageRequest {
@@ -226,6 +243,157 @@ func (f *fakeRuns) answers() []approvalAnswer {
 	return append([]approvalAnswer(nil), f.answered...)
 }
 
+// testIssuerURL is the token issuer TestMain serves. Every test that does not
+// care about token fetching uses it through testConfig.
+var testIssuerURL string
+
+// TestMain runs one token issuer for the whole binary: starting a server per
+// test would only repeat what TestChatFetchesTokenPerMessage examines.
+func TestMain(m *testing.M) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/token" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+	}))
+	testIssuerURL = srv.URL
+	code := m.Run()
+	srv.Close()
+	os.Exit(code)
+}
+
+// fakeIssuer is a token issuer that hands out a distinct token per request and
+// records every request body, so a test can prove the CLI asks per message.
+type fakeIssuer struct {
+	mu       sync.Mutex
+	requests []chatTokenRequest
+}
+
+// chatTokenRequest is the body the CLI posts. It mirrors the dev issuer's
+// contract without importing it, which keeps this a CLI test.
+type chatTokenRequest struct {
+	User   string   `json:"user"`
+	Tenant string   `json:"tenant"`
+	Space  string   `json:"space"`
+	Thread string   `json:"thread"`
+	Roles  []string `json:"roles"`
+}
+
+// start serves the issuer on a fresh httptest server.
+func (f *fakeIssuer) start(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/token" {
+			http.NotFound(w, r)
+			return
+		}
+		var body chatTokenRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		f.requests = append(f.requests, body)
+		n := len(f.requests)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":      fmt.Sprintf("token-%d", n),
+			"expires_in": 900,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// requested returns the bodies the CLI sent, in order.
+func (f *fakeIssuer) requested() []chatTokenRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]chatTokenRequest(nil), f.requests...)
+}
+
+// TestChatFetchesTokenPerMessage proves the CLI asks the issuer for a fresh run
+// token for every message it sends, and that each request carries the thread,
+// tenant, space and roles the token must prove. One token per message is a
+// correctness requirement, not a nicety: the gateway records every jti, so a
+// reused token is a replay.
+func TestChatFetchesTokenPerMessage(t *testing.T) {
+	threads := &fakeThreads{}
+	testIssuer := &fakeIssuer{}
+	apiIssuer := testIssuer.start(t)
+	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
+
+	cfg := testConfig("http://api.test")
+	cfg.Issuer = apiIssuer
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+
+	if got := len(threads.sendRequests()); got != 2 {
+		t.Fatalf("SendMessage calls = %d, want 2", got)
+	}
+	auths := threads.authsSent()
+	if len(auths) != 2 {
+		t.Fatalf("authorization headers = %d, want 2", len(auths))
+	}
+	if auths[0] == "" || auths[1] == "" {
+		t.Fatalf("a message was sent without a token: %q", auths)
+	}
+	if auths[0] == auths[1] {
+		t.Errorf("both messages used the token %q, want a fresh one per message", auths[0])
+	}
+	for _, auth := range auths {
+		if !strings.HasPrefix(auth, "Bearer ") {
+			t.Errorf("authorization = %q, want a Bearer token", auth)
+		}
+	}
+
+	requests := testIssuer.requested()
+	if len(requests) < 2 {
+		t.Fatalf("token requests = %d, want at least one per message", len(requests))
+	}
+	for _, r := range requests {
+		if r.Tenant != "dev" || r.Space != "space1" || r.User != "dev" {
+			t.Errorf("token request identity = %+v, want dev/space1/dev", r)
+		}
+		if r.Thread != "s-test" {
+			t.Errorf("token request thread = %q, want s-test", r.Thread)
+		}
+		if len(r.Roles) != 1 || r.Roles[0] != "member" {
+			t.Errorf("token request roles = %v, want [member]", r.Roles)
+		}
+	}
+	if out.Len() == 0 {
+		t.Error("the REPL wrote nothing")
+	}
+}
+
+// TestChatWritesNothingSecret proves the token never reaches the terminal: a
+// user running chat sees the conversation, not their credential.
+func TestChatWritesNothingSecret(t *testing.T) {
+	threads := &fakeThreads{}
+	testIssuer := &fakeIssuer{}
+	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
+
+	cfg := testConfig("http://api.test")
+	cfg.Issuer = testIssuer.start(t)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if strings.Contains(out.String(), "token-1") {
+		t.Errorf("the terminal output contains the run token:\n%s", out.String())
+	}
+}
+
 // newClients mounts both fake services behind one httptest server.
 func newClients(
 	t *testing.T,
@@ -264,9 +432,18 @@ func runEvents() []*v1.RunEvent {
 	}
 }
 
-// testConfig is the dev identity every test uses.
+// testConfig is the dev identity every test uses. The issuer is the one
+// TestMain starts, so no test needs a live dev stack.
 func testConfig(api string) chat.Config {
-	return chat.Config{API: api, Tenant: "dev", User: "dev", Thread: "s-test"}
+	return chat.Config{
+		API:    api,
+		Issuer: testIssuerURL,
+		Tenant: "dev",
+		User:   "dev",
+		Space:  "space1",
+		Roles:  []string{"member"},
+		Thread: "s-test",
+	}
 }
 
 func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
@@ -293,9 +470,12 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
-	got, tenant, user := threads.snapshot()
+	got, auth := threads.snapshot()
 	if got == nil {
 		t.Fatal("SendMessage was not called")
+	}
+	if want := "Bearer test-token"; auth != want {
+		t.Errorf("authorization = %q, want %q", auth, want)
 	}
 	if msgs := got.GetMessages(); len(msgs) != 1 || msgs[0].GetContent() != "hi" {
 		t.Errorf("messages = %+v, want one user message %q", msgs, "hi")
@@ -308,9 +488,6 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 	}
 	if content := string(got.GetDevFiles()[0].GetContent()); content != csv {
 		t.Errorf("dev file content = %q, want %q", content, csv)
-	}
-	if tenant != "dev" || user != "dev" {
-		t.Errorf("headers = tenant %q user %q, want dev/dev", tenant, user)
 	}
 
 	for _, want := range []string{"agent> ", "done ·"} {
@@ -530,7 +707,7 @@ func TestModelCommand(t *testing.T) {
 		t.Errorf("output does not list the allowed models:\n%s", text)
 	}
 
-	got, _, _ := threads.snapshot()
+	got, _ := threads.snapshot()
 	if got == nil {
 		t.Fatal("SendMessage was not called")
 	}

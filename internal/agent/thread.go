@@ -8,6 +8,7 @@ import (
 
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
@@ -32,6 +33,11 @@ var threadStateTTL = 24 * time.Hour
 // new user message), the model it chose and any files to stage first.
 // IdleTimeout is the requester's sandbox idle timeout; zero means the thread
 // keeps its stored choice (a skill's suggestion, or the platform default).
+//
+// Tenant, Space, Roles, Label and Skills come from the verified run token, not
+// from the request body. The Thread key already names the tenant, so Tenant is
+// a consistency check rather than a second source: a disagreement means the
+// gateway passed on a token for a different tenant, and the turn is refused.
 type SendInput struct {
 	Messages []llm.Message `json:"messages,omitempty"`
 	// User is the authenticated user the run belongs to.
@@ -39,6 +45,12 @@ type SendInput struct {
 	Model       string            `json:"model,omitempty"`
 	Files       []proto.StageFile `json:"files,omitempty"`
 	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
+
+	Tenant string           `json:"tenant,omitempty"`
+	Space  string           `json:"space,omitempty"`
+	Roles  []string         `json:"roles,omitempty"`
+	Label  string           `json:"label,omitempty"`
+	Skills []authn.SkillRef `json:"skills,omitempty"`
 }
 
 // SendOutput names the run the message started.
@@ -78,6 +90,14 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 	tenant, threadID, err := parseThreadKey(restate.Key(ctx))
 	if err != nil {
 		return SendOutput{}, err
+	}
+	if in.Tenant != "" && in.Tenant != tenant {
+		// The key and the token disagree about who the run is for. There is no
+		// safe way to pick one.
+		return SendOutput{}, restate.ToTerminalError(
+			errors.New("thread key names a different tenant"),
+			restate.WithErrorCode(400),
+		)
 	}
 
 	active, err := restate.Get[string](ctx, stateActiveRun)
@@ -130,6 +150,10 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		IdleTimeoutSet: in.IdleTimeout > 0,
 		History:        in.Messages,
 		Files:          in.Files,
+		Space:          in.Space,
+		Roles:          in.Roles,
+		Label:          in.Label,
+		Skills:         in.Skills,
 	})
 	return SendOutput{RunID: runID}, nil
 }

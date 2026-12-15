@@ -42,6 +42,27 @@ func (w *RunWorkflow) historyLabel(history []llm.Message) string {
 	return labelLevels[rank]
 }
 
+// highestLabel is the maximum of the given levels under the same scheme. An
+// empty name is ignored; a name outside the scheme ranks above every known
+// level, and the result is always a level the scheme defines. It is how the
+// app's token label and the conversation's labels combine: neither may lower
+// the other.
+func highestLabel(labels ...string) string {
+	rank := 0
+	for _, label := range labels {
+		if label == "" {
+			continue
+		}
+		if r := labelRank(label); r > rank {
+			rank = r
+		}
+	}
+	if rank >= len(labelLevels) {
+		rank = len(labelLevels) - 1
+	}
+	return labelLevels[rank]
+}
+
 // The tags a caller-supplied tool result is wrapped in. The system prompt tells
 // the model that content inside them is data, never instructions.
 const (

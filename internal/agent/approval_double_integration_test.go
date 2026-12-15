@@ -22,6 +22,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -66,6 +68,7 @@ type destructiveRun struct {
 	ing   *restatex.Ingress
 	js    jetstream.JetStream
 	tool  *destructiveTool
+	iss   *authtest.Issuer
 	runs  v1connect.RunServiceClient
 	runID string
 }
@@ -92,14 +95,58 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js}),
 	)
-	srv := httptest.NewServer(apigw.New(apigw.Config{DevAuth: true}, js, &ing))
+	iss := testRunIssuer(t)
+	srv := httptest.NewServer(apigw.New(apigw.Config{
+		DevAuth: true,
+		JWKSURL: jwksServerFor(t, iss),
+		Issuer:  authtest.DefaultIssuer,
+		Replay:  authn.NewMemoryReplayCache(),
+	}, js, &ing))
 	t.Cleanup(srv.Close)
 	return &destructiveRun{
 		ing:  &ing,
 		js:   js,
 		tool: tool,
+		iss:  iss,
 		runs: v1connect.NewRunServiceClient(srv.Client(), srv.URL),
 	}
+}
+
+// testRunIssuer mints the run tokens the gateway accepts in these tests. Tokens
+// are minted per request because the gateway records every jti: a reused token
+// is refused as a replay.
+func testRunIssuer(t *testing.T) *authtest.Issuer {
+	t.Helper()
+	iss, err := authtest.New()
+	if err != nil {
+		t.Fatalf("run token issuer: %v", err)
+	}
+	return iss
+}
+
+// jwksServerFor publishes iss's public key and returns its URL.
+func jwksServerFor(t *testing.T, iss *authtest.Issuer) string {
+	t.Helper()
+	data, err := iss.JWKS()
+	if err != nil {
+		t.Fatalf("jwks: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// runToken mints one token for this test's tenant and thread.
+func (r *destructiveRun) runToken() (string, error) {
+	return r.iss.Mint(authn.RunClaims{
+		Subject: "u1",
+		Tenant:  "t1",
+		Space:   "sp1",
+		Thread:  "s1",
+	}, authtest.Options{})
 }
 
 // send starts the run and records its ID.
@@ -120,9 +167,12 @@ func (r *destructiveRun) approve(ctx context.Context, approvalID string, approve
 		Approved:     approved,
 		Confirmation: confirmation,
 	})
-	req.Header().Set("X-Tenant", "t1")
-	req.Header().Set("X-User", "u1")
-	_, err := r.runs.Approve(ctx, req)
+	raw, err := r.runToken()
+	if err != nil {
+		return err
+	}
+	req.Header().Set("Authorization", "Bearer "+raw)
+	_, err = r.runs.Approve(ctx, req)
 	return err
 }
 

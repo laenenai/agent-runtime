@@ -45,6 +45,20 @@ type Context struct {
 	Label         string
 	ContextWindow int
 	TokensUsed    int
+	// Claims is the verified run token's identity: the space the run belongs
+	// to, the roles the caller holds and the skill names it may use. It is nil
+	// for a run started without one (a test, or the walking skeleton's dev
+	// path). It is a pointer so Context stays comparable.
+	Claims *TokenClaims
+}
+
+// TokenClaims is the part of a run token's identity a run carries internally.
+// It deliberately has no skill URL or hash: a skill URL is a bearer credential
+// and must not travel where a tool context might be rendered.
+type TokenClaims struct {
+	Space  string
+	Roles  []string
+	Skills []string
 }
 
 // Header renders the context as the request headers every internal tool call

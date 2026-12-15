@@ -14,6 +14,7 @@ import (
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -66,6 +67,10 @@ var modelMaxAttempts uint = 6
 
 // RunInput is the workflow's input: who the run is for, the transcript so far,
 // and any files already staged in the tenant's workspace.
+//
+// Space, Roles, Label and Skills are the verified run token's identity, carried
+// through from the gateway. Space, roles and the skill names bound what the run
+// may do; Label seeds its classification.
 type RunInput struct {
 	Tenant string `json:"tenant"`
 	// User is the authenticated user the run belongs to.
@@ -79,6 +84,11 @@ type RunInput struct {
 	IdleTimeoutSet bool              `json:"idle_timeout_set,omitempty"`
 	History        []llm.Message     `json:"history,omitempty"`
 	Files          []proto.StageFile `json:"files,omitempty"`
+
+	Space  string           `json:"space,omitempty"`
+	Roles  []string         `json:"roles,omitempty"`
+	Label  string           `json:"label,omitempty"`
+	Skills []authn.SkillRef `json:"skills,omitempty"`
 }
 
 // RunOutput is what the Thread object appends to its history when the run
@@ -166,8 +176,9 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	}
 
 	// The caller owns the history, so the run starts at the highest level any
-	// submitted message carries. The event tells a viewer before any data moves.
-	label := w.historyLabel(in.History)
+	// submitted message carries, and never below the level the app's token
+	// assigned. The event tells a viewer before any data moves.
+	label := highestLabel(w.historyLabel(in.History), in.Label)
 	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, runStarted{Label: label}); err != nil {
 		return RunOutput{}, err
 	}
@@ -181,6 +192,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		runID:        runID,
 		model:        w.runModel(in),
 		label:        label,
+		claims:       tokenClaimsOf(in),
 		sandboxID:    sandboxID,
 		image:        image,
 		files:        in.Files,
@@ -296,8 +308,14 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
 	case in.User != "" && !natsx.ValidID(in.User):
 		return restate.TerminalErrorf("user: %v", natsx.ErrInvalidID)
+	case in.Space != "" && !natsx.ValidID(in.Space):
+		return restate.TerminalErrorf("space: %v", natsx.ErrInvalidID)
 	case !natsx.ValidID(in.ThreadID):
 		return restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
+	case !validRoles(in.Roles), !validSkillNames(in.Skills):
+		// The gateway checked these already; a run started another way must not
+		// carry a value the rest of the system cannot name.
+		return restate.TerminalErrorf("run token claims are not valid identifiers")
 	case w.LLM == nil, w.Registry == nil, w.Pub == nil:
 		return restate.ToTerminalError(errors.New("agent: run workflow is missing a model client, registry or publisher"))
 	case w.Model == "":
@@ -322,6 +340,29 @@ func (w *RunWorkflow) allows(model string) bool {
 		}
 	}
 	return false
+}
+
+// validRoles reports whether every role the token carried is an identifier.
+// A role is a claim the runtime acts on (approver, admin), never a free-form
+// job title, so an unrecognisable one is refused rather than ignored.
+func validRoles(roles []string) bool {
+	for _, role := range roles {
+		if !natsx.ValidID(role) {
+			return false
+		}
+	}
+	return true
+}
+
+// validSkillNames reports whether every skill the token allows has a name the
+// skill registry can address.
+func validSkillNames(skills []authn.SkillRef) bool {
+	for _, skill := range skills {
+		if !natsx.ValidID(skill.Name) {
+			return false
+		}
+	}
+	return true
 }
 
 // runModel is the model this run uses: the input's choice, or the default.
@@ -447,6 +488,9 @@ type durableRun struct {
 	model      string
 	label      string
 	tokensUsed int
+	// claims is the run token's identity as an internal tool call sees it, or
+	// nil when the run was started without one. It carries no skill URL.
+	claims *toolctx.TokenClaims
 
 	// audit accumulates the run's content-free record.
 	audit auditState
@@ -524,6 +568,26 @@ func (d *durableRun) context() toolctx.Context {
 		Label:         d.label,
 		ContextWindow: d.w.contextWindow(d.model),
 		TokensUsed:    d.tokensUsed,
+		Claims:        d.claims,
+	}
+}
+
+// tokenClaimsOf narrows the run token's identity to what a tool call carries:
+// the space, the roles and the skill names. A skill's hash and URL stay behind,
+// because a signed URL is a bearer credential and a tool context is a value
+// that may be rendered.
+func tokenClaimsOf(in RunInput) *toolctx.TokenClaims {
+	if in.Space == "" && len(in.Roles) == 0 && len(in.Skills) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(in.Skills))
+	for _, skill := range in.Skills {
+		names = append(names, skill.Name)
+	}
+	return &toolctx.TokenClaims{
+		Space:  in.Space,
+		Roles:  append([]string(nil), in.Roles...),
+		Skills: names,
 	}
 }
 

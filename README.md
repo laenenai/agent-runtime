@@ -174,16 +174,21 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   mise exec -- go run ./cmd/runtime
 deploy/dev/register.sh                                  # register it with Restate (once per restart)
 
-# 2. bridge, sandbox node, API gateway
+# 2. bridge, sandbox node, dev issuer, API gateway
 mise exec -- go run ./cmd/bridge --nats-url nats://127.0.0.1:14222 \
   --nats-ca build/dev/certs/ca.pem --nats-user bridge --nats-password dev-bridge-password \
   --restate-ingress http://127.0.0.1:18080
+
 mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:14222 \
   --nats-ca build/dev/certs/ca.pem --nats-user node-dev-1 --nats-password dev-node-password \
   --backend docker --allow-dev-backends
+
+mise exec -- go run ./cmd/devissuer                    # run tokens for the CLI, on 127.0.0.1:18090
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=apigw NATS_PASSWORD=dev-apigw-password \
   RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
+  APP_JWKS_URL=http://127.0.0.1:18090/.well-known/jwks.json \
+  APP_ISSUER=http://127.0.0.1:18090 \
   MODELS=deepseek-ai/DeepSeek-V4.1-Flash \
   mise exec -- go run ./cmd/apigw
 
@@ -200,4 +205,9 @@ mise run kernel && limactl shell agent-runtime-fc sudo images/build.sh aarch64
 # pointing --nats-url at the host: nats://host.lima.internal:14222
 ```
 
-`DEV_AUTH=true` trusts `X-Tenant`/`X-User` headers. Never enable it outside local development.
+Every API call carries a run token the app issues. In development `cmd/devissuer`
+plays the app: it publishes its Ed25519 key at `/.well-known/jwks.json` and mints
+a token per `POST /token`. `DEV_AUTH=true` only lets apigw accept that issuer's
+plaintext-http JWKS URL; it never turns authentication off. Never enable it
+outside local development, and never let the dev issuer listen beyond
+127.0.0.1.

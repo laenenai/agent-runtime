@@ -1,0 +1,434 @@
+// Command devissuer is the development app that issues run tokens, and the
+// reference implementation for the user's real app (design §17a, option B).
+//
+// It listens on the loopback interface only, publishes its Ed25519 public key
+// at /.well-known/jwks.json and mints one short-lived token per POST /token.
+// The token's claims, lifetime and jti are exactly what the API gateway
+// verifies; `artctl chat` is its client and `scripts/dev.sh` starts it.
+//
+// The private key lives in a file the operator can persist across restarts
+// (build/dev/secrets/devissuer.key by default), is created 0600 and is never
+// logged, printed or returned over HTTP. The server refuses to start on any
+// interface but loopback: it hands out tokens without authenticating anyone, so
+// reaching it must mean being on this machine.
+package main
+
+import (
+	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/natsx"
+)
+
+const (
+	// tokenTTL is the app's lifetime for one run token. The runtime refuses
+	// anything longer than authn.MaxLifetime, so the reference implementation
+	// stays at the limit and no further.
+	tokenTTL = authn.MaxLifetime
+	// maxRequestBytes bounds a token request before it is decoded.
+	maxRequestBytes = 64 << 10
+	// maxSkillFieldBytes bounds the opaque hash and URL of one skill.
+	maxSkillFieldBytes = 4096
+	// requestTimeout bounds how long one request may take to arrive.
+	requestTimeout = 10 * time.Second
+)
+
+func main() {
+	if err := serve(); err != nil {
+		slog.Error("devissuer: exit", "error", err)
+		os.Exit(1)
+	}
+}
+
+// serve owns the signal context, so the deferred stop runs before main can
+// exit.
+func serve() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return run(ctx, configFromFlags(os.Args[1:]))
+}
+
+// config is what the server needs to start.
+type config struct {
+	// Addr is the listen address. It must be loopback.
+	Addr string
+	// Issuer is the iss every token carries, and the URL the app answers on.
+	Issuer string
+	// KeyFile is the PEM-encoded Ed25519 private key. It is created when it
+	// does not exist and reused otherwise, so a restart does not invalidate
+	// tokens the gateway has already cached keys for.
+	KeyFile string
+}
+
+// configFromFlags reads the command line.
+func configFromFlags(args []string) config {
+	fs := flag.NewFlagSet("devissuer", flag.ContinueOnError)
+	cfg := config{}
+	fs.StringVar(&cfg.Addr, "addr", "127.0.0.1:18090", "loopback address to listen on")
+	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18090", "public URL, used as the token's iss")
+	fs.StringVar(&cfg.KeyFile, "key-file", filepath.Join("build", "dev", "secrets", "devissuer.key"),
+		"Ed25519 private key file (created 0600 when absent)")
+	if err := fs.Parse(args); err != nil {
+		// The flag set has already described the problem on stderr.
+		os.Exit(2)
+	}
+	return cfg
+}
+
+// run serves until ctx is cancelled.
+func run(ctx context.Context, cfg config) error {
+	dev, err := newDevIssuer(cfg)
+	if err != nil {
+		return err
+	}
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("devissuer: listen %s: %w", cfg.Addr, err)
+	}
+	if tcp, ok := ln.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
+		_ = ln.Close()
+		return fmt.Errorf("devissuer: refusing to listen on %s: the issuer binds the loopback interface only", cfg.Addr)
+	}
+
+	srv := &http.Server{
+		Handler:           dev.handler(),
+		ReadHeaderTimeout: requestTimeout,
+		ReadTimeout:       requestTimeout,
+		WriteTimeout:      requestTimeout,
+		IdleTimeout:       time.Minute,
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	slog.Info("devissuer: listening", "addr", ln.Addr().String(), "issuer", cfg.Issuer)
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("devissuer: serve: %w", err)
+	case <-ctx.Done():
+		// The signal context is already cancelled; shutdown gets its own
+		// bounded window rather than the cancelled one.
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+			return fmt.Errorf("devissuer: shutdown: %w", err)
+		}
+		return nil
+	}
+}
+
+// devIssuer holds the signing key and mints tokens.
+type devIssuer struct {
+	key    ed25519.PrivateKey
+	kid    string
+	issuer string
+}
+
+// tokenRequest is the body of POST /token. It carries no credential: it is the
+// dev stand-in for an authenticated user the app has already identified.
+type tokenRequest struct {
+	User   string           `json:"user"`
+	Tenant string           `json:"tenant"`
+	Space  string           `json:"space"`
+	Thread string           `json:"thread"`
+	Roles  []string         `json:"roles"`
+	Skills []authn.SkillRef `json:"skills"`
+}
+
+// tokenResponse is what a caller receives. It never carries key material.
+type tokenResponse struct {
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
+	ExpiresIn int       `json:"expires_in"`
+}
+
+// newDevIssuer loads or creates the signing key and validates the issuer URL.
+func newDevIssuer(cfg config) (*devIssuer, error) {
+	u, err := url.Parse(cfg.Issuer)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, errors.New("devissuer: issuer must be an http or https URL")
+	}
+	key, err := loadOrCreateKey(cfg.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	kid, err := keyID(key.Public().(ed25519.PublicKey))
+	if err != nil {
+		return nil, err
+	}
+	return &devIssuer{key: key, kid: kid, issuer: cfg.Issuer}, nil
+}
+
+// handler is the HTTP surface: the JWKS the gateway fetches and the token
+// endpoint the CLI calls.
+func (d *devIssuer) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/jwks.json", d.serveJWKS)
+	mux.HandleFunc("POST /token", d.serveToken)
+	return mux
+}
+
+// serveJWKS publishes the public key.
+func (d *devIssuer) serveJWKS(w http.ResponseWriter, _ *http.Request) {
+	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+		Key:       d.key.Public(),
+		KeyID:     d.kid,
+		Algorithm: string(jose.EdDSA),
+		Use:       "sig",
+	}}}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(set); err != nil {
+		// The response is already underway; there is nothing to recover.
+		return
+	}
+}
+
+// serveToken mints one run token.
+func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	var req tokenRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		badRequest(w, "request body must be JSON with user, tenant, space and thread")
+		return
+	}
+	if err := req.validate(); err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+
+	now := time.Now()
+	expires := now.Add(tokenTTL)
+	jti, err := newJTI()
+	if err != nil {
+		http.Error(w, "cannot mint a token", http.StatusInternalServerError)
+		return
+	}
+	payload, err := json.Marshal(mintedClaims{
+		Iss:    d.issuer,
+		Sub:    req.User,
+		Aud:    authn.Audience,
+		Exp:    expires.Unix(),
+		Nbf:    now.Unix(),
+		Iat:    now.Unix(),
+		JTI:    jti,
+		Tenant: req.Tenant,
+		Space:  req.Space,
+		Thread: req.Thread,
+		Roles:  req.Roles,
+		Skills: req.Skills,
+	})
+	if err != nil {
+		http.Error(w, "cannot mint a token", http.StatusInternalServerError)
+		return
+	}
+	raw, err := d.sign(payload)
+	if err != nil {
+		http.Error(w, "cannot mint a token", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(tokenResponse{
+		Token:     raw,
+		ExpiresAt: expires.UTC(),
+		ExpiresIn: int(tokenTTL.Seconds()),
+	}); err != nil {
+		return
+	}
+}
+
+// sign produces the compact JWS. EdDSA is the only algorithm the dev issuer
+// uses; the gateway accepts it along with the app's ES256 and RS256.
+func (d *devIssuer) sign(payload []byte) (string, error) {
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.EdDSA, Key: d.key},
+		(&jose.SignerOptions{}).WithHeader("kid", d.kid),
+	)
+	if err != nil {
+		return "", fmt.Errorf("devissuer: signer: %w", err)
+	}
+	signed, err := signer.Sign(payload)
+	if err != nil {
+		return "", fmt.Errorf("devissuer: sign: %w", err)
+	}
+	raw, err := signed.CompactSerialize()
+	if err != nil {
+		return "", fmt.Errorf("devissuer: serialize: %w", err)
+	}
+	return raw, nil
+}
+
+// mintedClaims is the wire form of a run token.
+type mintedClaims struct {
+	Iss    string           `json:"iss"`
+	Sub    string           `json:"sub"`
+	Aud    string           `json:"aud"`
+	Exp    int64            `json:"exp"`
+	Nbf    int64            `json:"nbf"`
+	Iat    int64            `json:"iat"`
+	JTI    string           `json:"jti"`
+	Tenant string           `json:"tenant"`
+	Space  string           `json:"space"`
+	Thread string           `json:"thread"`
+	Label  string           `json:"label,omitempty"`
+	Roles  []string         `json:"roles,omitempty"`
+	Skills []authn.SkillRef `json:"skills,omitempty"`
+}
+
+// validate refuses a request whose identifiers the runtime could not carry. It
+// names the field and never echoes the value: the value came from outside.
+func (r tokenRequest) validate() error {
+	for _, f := range []struct{ name, value string }{
+		{"user", r.User},
+		{"tenant", r.Tenant},
+		{"space", r.Space},
+		{"thread", r.Thread},
+	} {
+		if !natsx.ValidID(f.value) {
+			return fmt.Errorf("%s: %w", f.name, natsx.ErrInvalidID)
+		}
+	}
+	for _, role := range r.Roles {
+		if !natsx.ValidID(role) {
+			return fmt.Errorf("role: %w", natsx.ErrInvalidID)
+		}
+	}
+	for _, skill := range r.Skills {
+		if !natsx.ValidID(skill.Name) {
+			return fmt.Errorf("skill name: %w", natsx.ErrInvalidID)
+		}
+		if len(skill.Hash) > maxSkillFieldBytes || len(skill.URL) > maxSkillFieldBytes {
+			return errors.New("skill hash or url is longer than 4096 bytes")
+		}
+	}
+	return nil
+}
+
+// badRequest answers a refused request with a short, content-free reason.
+func badRequest(w http.ResponseWriter, reason string) {
+	http.Error(w, reason, http.StatusBadRequest)
+}
+
+// loadOrCreateKey reads an Ed25519 private key from path, creating one when the
+// file does not exist. The file is 0600 and its directory 0700.
+func loadOrCreateKey(path string) (ed25519.PrivateKey, error) {
+	if path == "" {
+		return generateKey()
+	}
+	data, err := os.ReadFile(path) // #nosec G304 -- the path is the operator's --key-file.
+	switch {
+	case err == nil:
+		return parseKey(data)
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("devissuer: read key file: %w", err)
+	}
+
+	key, err := generateKey()
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("devissuer: encode key: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("devissuer: create the key directory: %w", err)
+	}
+	// O_EXCL rather than a truncating write: a key that already exists is
+	// never replaced, even if another process created it since the ReadFile.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- see loadOrCreateKey.
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			// Lost the creation race; use the winner's key.
+			existing, readErr := os.ReadFile(path) // #nosec G304 -- see loadOrCreateKey.
+			if readErr != nil {
+				return nil, fmt.Errorf("devissuer: read the key file: %w", readErr)
+			}
+			return parseKey(existing)
+		}
+		return nil, fmt.Errorf("devissuer: create the key file: %w", err)
+	}
+	block := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	if _, err := f.Write(block); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("devissuer: write the key file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("devissuer: close the key file: %w", err)
+	}
+	return key, nil
+}
+
+// parseKey decodes a PEM PKCS#8 Ed25519 private key.
+func parseKey(data []byte) (ed25519.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("devissuer: key file is not PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("devissuer: parse key: %w", err)
+	}
+	key, ok := parsed.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("devissuer: key file is not an Ed25519 private key")
+	}
+	return key, nil
+}
+
+// generateKey returns a fresh Ed25519 private key.
+func generateKey() (ed25519.PrivateKey, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("devissuer: generate key: %w", err)
+	}
+	return key, nil
+}
+
+// keyID is the RFC 7638 thumbprint of the public key, base64url encoded. It is
+// public: it names the key a token was signed with, not the key.
+func keyID(pub ed25519.PublicKey) (string, error) {
+	sum, err := (&jose.JSONWebKey{Key: pub}).Thumbprint(crypto.SHA256)
+	if err != nil {
+		return "", fmt.Errorf("devissuer: thumbprint: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(sum), nil
+}
+
+// newJTI returns a fresh token identifier.
+func newJTI() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("devissuer: jti: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}

@@ -1,0 +1,236 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/laenenai/agent-runtime/internal/authn"
+)
+
+// startDevIssuer builds the dev issuer on a temporary key and serves it.
+func startDevIssuer(t *testing.T) (*httptest.Server, config) {
+	t.Helper()
+	cfg := config{
+		Addr:    "127.0.0.1:0",
+		Issuer:  "https://dev.example",
+		KeyFile: filepath.Join(t.TempDir(), "devissuer.pem"),
+	}
+	dev, err := newDevIssuer(cfg)
+	if err != nil {
+		t.Fatalf("newDevIssuer: %v", err)
+	}
+	srv := httptest.NewServer(dev.handler())
+	t.Cleanup(srv.Close)
+	return srv, cfg
+}
+
+// postToken asks the issuer for a run token. The response body is consumed and
+// closed here, so no caller can leak it.
+func postToken(t *testing.T, srv *httptest.Server, body string) (int, tokenResponse) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		srv.URL+"/token", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build POST /token: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /token: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	var got tokenResponse
+	if res.StatusCode == http.StatusOK {
+		if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+			t.Fatalf("decode token response: %v", err)
+		}
+	}
+	return res.StatusCode, got
+}
+
+// TestDevIssuerMintsAVerifiableToken is the reference implementation's contract:
+// a token it issues carries every claim the runtime checks, lives no longer than
+// the limit and has a jti, so the authn verifier accepts it exactly once.
+func TestDevIssuerMintsAVerifiableToken(t *testing.T) {
+	t.Parallel()
+	srv, cfg := startDevIssuer(t)
+
+	status, got := postToken(t, srv, `{
+		"user":"u1","tenant":"t1","space":"s1","thread":"th1",
+		"roles":["member","approver"],
+		"skills":[{"name":"contract-review","hash":"sha256:abc","url":"https://skills.example/b?sig=x"}]
+	}`)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", status)
+	}
+	if got.Token == "" {
+		t.Fatal("no token in the response")
+	}
+
+	verifier := authn.NewVerifier(
+		srv.URL+"/.well-known/jwks.json",
+		cfg.Issuer,
+		authn.Audience,
+		authn.NewMemoryReplayCache(),
+	)
+	claims, err := verifier.Verify(context.Background(), got.Token)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if claims.Subject != "u1" || claims.Tenant != "t1" || claims.Space != "s1" || claims.Thread != "th1" {
+		t.Errorf("claims = %+v, want u1/t1/s1/th1", claims)
+	}
+	if strings.Join(claims.Roles, ",") != "member,approver" {
+		t.Errorf("roles = %v, want [member approver]", claims.Roles)
+	}
+	if len(claims.Skills) != 1 || claims.Skills[0].Name != "contract-review" {
+		t.Errorf("skills = %v, want contract-review", claims.Skills)
+	}
+	if claims.JTI == "" {
+		t.Error("jti is empty")
+	}
+	if lifetime := claims.ExpiresAt.Sub(claims.IssuedAt); lifetime > authn.MaxLifetime || lifetime <= 0 {
+		t.Errorf("lifetime = %v, want within (0, %v]", lifetime, authn.MaxLifetime)
+	}
+
+	// One token, one use: presenting the same token again is a replay.
+	if _, err := verifier.Verify(context.Background(), got.Token); err == nil {
+		t.Fatal("the same token was accepted twice")
+	}
+}
+
+// TestDevIssuerJWKS proves the key set is published and is a JSON key list.
+func TestDevIssuerJWKS(t *testing.T) {
+	t.Parallel()
+	srv, _ := startDevIssuer(t)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+		srv.URL+"/.well-known/jwks.json", nil)
+	if err != nil {
+		t.Fatalf("build GET jwks: %v", err)
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET jwks: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Errorf("content type = %q, want JSON", ct)
+	}
+	var set struct {
+		Keys []struct {
+			Kty string `json:"kty"`
+			Kid string `json:"kid"`
+			Crv string `json:"crv"`
+		} `json:"keys"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&set); err != nil {
+		t.Fatalf("decode jwks: %v", err)
+	}
+	if len(set.Keys) != 1 || set.Keys[0].Kty != "OKP" || set.Keys[0].Crv != "Ed25519" || set.Keys[0].Kid == "" {
+		t.Fatalf("jwks = %+v, want one Ed25519 key with a kid", set.Keys)
+	}
+}
+
+// TestDevIssuerRejectsBadRequests proves a token request is refused when an
+// identifier it would put in the claims is not one the runtime can carry.
+func TestDevIssuerRejectsBadRequests(t *testing.T) {
+	t.Parallel()
+	srv, _ := startDevIssuer(t)
+
+	tests := []struct{ name, body string }{
+		{name: "not JSON", body: `{`},
+		{name: "no user", body: `{"tenant":"t1","space":"s1","thread":"th1"}`},
+		{name: "no tenant", body: `{"user":"u1","space":"s1","thread":"th1"}`},
+		{name: "no space", body: `{"user":"u1","tenant":"t1","thread":"th1"}`},
+		{name: "no thread", body: `{"user":"u1","tenant":"t1","space":"s1"}`},
+		{name: "tenant with a wildcard", body: `{"user":"u1","tenant":"t*","space":"s1","thread":"th1"}`},
+		{name: "thread with a slash", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"a/b"}`},
+		{name: "role with a space", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","roles":["a b"]}`},
+		{name: "skill name with a dot", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","skills":[{"name":"a.b"}]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, got := postToken(t, srv, tt.body)
+			if status != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", status)
+			}
+			if got.Token != "" {
+				t.Error("a refused request returned a token")
+			}
+		})
+	}
+}
+
+// TestDevIssuerKeyFileIsPrivateAndStable proves the signing key survives a
+// restart (so tokens already issued stay verifiable) and is readable only by
+// its owner.
+func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
+	t.Parallel()
+	cfg := config{
+		Addr:    "127.0.0.1:0",
+		Issuer:  "https://dev.example",
+		KeyFile: filepath.Join(t.TempDir(), "devissuer.pem"),
+	}
+	first, err := newDevIssuer(cfg)
+	if err != nil {
+		t.Fatalf("newDevIssuer: %v", err)
+	}
+	info, err := os.Stat(cfg.KeyFile)
+	if err != nil {
+		t.Fatalf("stat key file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("key file mode = %04o, want 0600", perm)
+	}
+
+	second, err := newDevIssuer(cfg)
+	if err != nil {
+		t.Fatalf("newDevIssuer again: %v", err)
+	}
+	if first.kid != second.kid {
+		t.Errorf("key id changed across restarts: %q then %q", first.kid, second.kid)
+	}
+}
+
+// TestDevIssuerRefusesNonLoopback proves the server never listens beyond the
+// loopback interface: it hands out tokens without authenticating anyone.
+func TestDevIssuerRefusesNonLoopback(t *testing.T) {
+	t.Parallel()
+	cfg := config{
+		Addr:    ":0",
+		Issuer:  "https://dev.example",
+		KeyFile: filepath.Join(t.TempDir(), "devissuer.pem"),
+	}
+	err := run(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("run error = %v, want a loopback refusal", err)
+	}
+}
+
+// TestTokenResponseHasNoPrivateKey proves the HTTP surface never returns key
+// material: only the token and its lifetime.
+func TestTokenResponseHasNoPrivateKey(t *testing.T) {
+	t.Parallel()
+	srv, _ := startDevIssuer(t)
+	_, got := postToken(t, srv, `{"user":"u1","tenant":"t1","space":"s1","thread":"th1"}`)
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal response: %v", err)
+	}
+	for _, forbidden := range []string{"private", "seed", "PRIVATE"} {
+		if bytes.Contains(encoded, []byte(forbidden)) {
+			t.Errorf("token response contains %q: %s", forbidden, encoded)
+		}
+	}
+}

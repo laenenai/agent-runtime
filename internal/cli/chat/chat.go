@@ -7,17 +7,20 @@
 // clients are interfaces a test can fake over httptest.
 //
 // Invariants. A thread and tenant ID that reach the API are validated with
-// natsx.ValidID first, because both become Restate keys. Rendering is delegated
-// to render, so no event payload is printed through an error. A cancelled
-// context is a viewer leaving, not a failed run: the REPL prints that it stopped
-// watching, offers to cancel the run, and returns to the prompt; the run
-// continues on the server. The model a user chooses with /model is checked
-// against the API's allowlist before it is sent, so a typo cannot start a run
-// that the gateway then refuses.
+// natsx.ValidID first, because both become Restate keys. Every request carries a
+// run token the dev issuer minted, fetched fresh for that request: the gateway
+// records each jti, so reusing one would be refused as a replay. The token is a
+// credential and is never printed. Rendering is delegated to render, so no event
+// payload is printed through an error. A cancelled context is a viewer leaving,
+// not a failed run: the REPL prints that it stopped watching, offers to cancel
+// the run, and returns to the prompt; the run continues on the server. The model
+// a user chooses with /model is checked against the API's allowlist before it is
+// sent, so a typo cannot start a run that the gateway then refuses.
 package chat
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -25,6 +28,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -56,8 +61,13 @@ const (
 type Config struct {
 	// API is the gateway base URL, shown when it cannot be reached.
 	API string
-	// Tenant and User become the X-Tenant and X-User development headers.
-	Tenant, User string
+	// Issuer is the dev issuer that mints this client's run tokens; the
+	// gateway verifies them against the same issuer's JWKS.
+	Issuer string
+	// Tenant, User, Space and Roles are the identity its tokens carry. The
+	// gateway takes every one of them from the token, never from a header.
+	Tenant, User, Space string
+	Roles               []string
 	// Thread is the conversation to continue; empty starts a fresh one.
 	Thread string
 	// Verbose shows tool arguments and live sandbox output.
@@ -123,6 +133,9 @@ type repl struct {
 	// history is the conversation this thread owns. It is sent with every
 	// message and saved on disk after each turn.
 	history []storedMessage
+	// http is the client that asks the issuer for tokens. It is bounded, so a
+	// dead issuer cannot hold a turn open.
+	http *http.Client
 }
 
 // Run is the chat REPL. It reads lines from in and writes the prompt, rendered
@@ -141,8 +154,21 @@ func Run(
 	if cfg.API == "" {
 		cfg.API = "http://localhost:8088"
 	}
+	if cfg.Issuer == "" {
+		cfg.Issuer = "http://127.0.0.1:18090"
+	}
+	if u, err := url.Parse(cfg.Issuer); err != nil || u.Host == "" ||
+		(u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("chat: the token issuer must be an http or https URL")
+	}
 	if !natsx.ValidID(cfg.Tenant) {
 		return fmt.Errorf("chat: tenant: %w", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(cfg.Space) {
+		return fmt.Errorf("chat: space: %w", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(cfg.User) {
+		return fmt.Errorf("chat: user: %w", natsx.ErrInvalidID)
 	}
 
 	if cfg.Thread == "" {
@@ -156,7 +182,12 @@ func Run(
 		return fmt.Errorf("chat: thread id: %w", natsx.ErrInvalidID)
 	}
 
-	r := &repl{cfg: cfg, threads: threads, runs: runs}
+	r := &repl{
+		cfg:     cfg,
+		threads: threads,
+		runs:    runs,
+		http:    &http.Client{Timeout: 10 * time.Second},
+	}
 	if err := r.loadHistory(); err != nil {
 		writef(out, "  ! %v\n", err)
 	}
@@ -350,9 +381,11 @@ func (r *repl) setModel(ctx context.Context, name string, out io.Writer) {
 // viewer context: the prompt still works after Ctrl+C.
 func (r *repl) listModels(ctx context.Context) (*v1.ListModelsResponse, error) {
 	req := connect.NewRequest(&v1.ListModelsRequest{})
-	r.setHeaders(req)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	if err := r.authorize(cctx, req); err != nil {
+		return nil, err
+	}
 	res, err := r.threads.ListModels(cctx, req)
 	if err != nil {
 		return nil, err
@@ -373,9 +406,12 @@ func (r *repl) cancelCurrent(ctx context.Context, out io.Writer) {
 // context: the point of cancelling is that the viewer already gave up.
 func (r *repl) cancelRun(ctx context.Context, runID string, out io.Writer) {
 	req := connect.NewRequest(&v1.CancelRunRequest{RunId: runID})
-	r.setHeaders(req)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	if err := r.authorize(cctx, req); err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
 	if _, err := r.runs.CancelRun(cctx, req); err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
@@ -411,9 +447,12 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 		RunId:    runID,
 		Path:     remote,
 	})
-	r.setHeaders(req)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
+	if err := r.authorize(cctx, req); err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
 	stream, err := r.threads.GetArtifact(cctx, req)
 	if err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
@@ -490,9 +529,12 @@ func isRunID(s string) bool {
 // archive outlives the thread for the bucket's TTL.
 func (r *repl) endThread(ctx context.Context, out io.Writer) {
 	req := connect.NewRequest(&v1.EndThreadRequest{ThreadId: r.cfg.Thread})
-	r.setHeaders(req)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	if err := r.authorize(cctx, req); err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
 	if _, err := r.threads.EndThread(cctx, req); err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
@@ -535,11 +577,17 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		DevFiles:              r.devFiles(),
 		SandboxIdleTimeoutSec: int64((r.timeout + time.Second - 1) / time.Second),
 	})
-	r.setHeaders(req)
-
 	runCtx, cancel := r.turnContext(ctx)
 	defer cancel()
 
+	if err := r.authorize(runCtx, req); err != nil {
+		if runCtx.Err() != nil {
+			stopped(out)
+			return
+		}
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
 	res, err := r.threads.SendMessage(runCtx, req)
 	if err != nil {
 		if runCtx.Err() != nil {
@@ -563,7 +611,14 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	r.runActive = true
 
 	watch := connect.NewRequest(&v1.WatchRunRequest{RunId: runID})
-	r.setHeaders(watch)
+	if err := r.authorize(runCtx, watch); err != nil {
+		if runCtx.Err() != nil {
+			r.afterInterrupt(ctx, runID, out)
+			return
+		}
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
 	stream, err := r.runs.WatchRun(runCtx, watch)
 	if err != nil {
 		if runCtx.Err() != nil {
@@ -694,9 +749,12 @@ func (r *repl) sendApproval(ctx context.Context, runID, approvalID string, appro
 		Approved:     approved,
 		Confirmation: confirmation,
 	})
-	r.setHeaders(req)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	if err := r.authorize(cctx, req); err != nil {
+		writef(out, "\n  ✗ %s\n", r.errorLine(err))
+		return err
+	}
 	if _, err := r.runs.Approve(cctx, req); err != nil {
 		writef(out, "\n  ✗ %s\n", r.errorLine(err))
 		return err
@@ -781,10 +839,71 @@ func (r *repl) turnContext(ctx context.Context) (context.Context, context.Cancel
 	return context.WithCancel(ctx)
 }
 
-// setHeaders attaches the development identity to one request.
-func (r *repl) setHeaders[T any](req *connect.Request[T]) {
-	req.Header().Set("X-Tenant", r.cfg.Tenant)
-	req.Header().Set("X-User", r.cfg.User)
+// tokenRequest is the body the dev issuer expects. It carries no credential:
+// it is the CLI's stand-in for the app identifying its user.
+type tokenRequest struct {
+	User   string   `json:"user"`
+	Tenant string   `json:"tenant"`
+	Space  string   `json:"space"`
+	Thread string   `json:"thread"`
+	Roles  []string `json:"roles,omitempty"`
+}
+
+// tokenResponse is what the issuer answers with.
+type tokenResponse struct {
+	Token     string `json:"token"`
+	ExpiresIn int    `json:"expires_in"`
+}
+
+// authorize fetches a fresh run token for the current thread and attaches it to
+// one request. It is fetched per request, not per turn: the gateway records
+// every jti it accepts, so a token used twice is refused as a replay.
+func (r *repl) authorize(ctx context.Context, req interface{ Header() http.Header }) error {
+	token, err := r.fetchToken(ctx)
+	if err != nil {
+		return err
+	}
+	req.Header().Set("Authorization", "Bearer "+token)
+	return nil
+}
+
+// fetchToken asks the issuer for one token. The token is a credential: it goes
+// into the request header and nowhere else — not the terminal, not an error.
+func (r *repl) fetchToken(ctx context.Context) (string, error) {
+	body, err := json.Marshal(tokenRequest{
+		User:   r.cfg.User,
+		Tenant: r.cfg.Tenant,
+		Space:  r.cfg.Space,
+		Thread: r.cfg.Thread,
+		Roles:  r.cfg.Roles,
+	})
+	if err != nil {
+		return "", errors.New("chat: encode the token request")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
+		strings.TrimRight(r.cfg.Issuer, "/")+"/token", bytes.NewReader(body))
+	if err != nil {
+		return "", errors.New("chat: build the token request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := r.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("chat: ask the issuer at %s for a run token: %w", r.cfg.Issuer, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("chat: the token issuer at %s refused the request (%d)", r.cfg.Issuer, res.StatusCode)
+	}
+	var out tokenResponse
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
+		return "", errors.New("chat: the token issuer's answer is not JSON")
+	}
+	if out.Token == "" {
+		return "", errors.New("chat: the token issuer returned no token")
+	}
+	return out.Token, nil
 }
 
 // devFiles converts the pending attachments to the wire type.
@@ -917,7 +1036,7 @@ func (r *repl) errorLine(err error) string {
 	case connect.CodeFailedPrecondition:
 		return "a run is still in progress in this thread — wait or /new"
 	case connect.CodeUnauthenticated:
-		return "the API rejected the dev headers — is apigw running with DEV_AUTH=true?"
+		return "the API refused the run token — is the dev issuer running at " + r.cfg.Issuer + "?"
 	case connect.CodeUnavailable:
 		return "cannot reach " + r.cfg.API + " — is mise run dev running?"
 	default:

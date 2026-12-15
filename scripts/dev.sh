@@ -64,6 +64,10 @@ nats_url="nats://127.0.0.1:${nats_port}"
 ingress_url="http://127.0.0.1:${ingress_port}"
 searxng_url="http://127.0.0.1:${searxng_port}"
 gateway_url="http://127.0.0.1:${AR_AGENTGATEWAY_PORT:-13000}/mcp"
+# The dev issuer plays the app: it mints the run tokens the CLI sends and
+# publishes the JWKS apigw verifies them against.
+devissuer_addr="127.0.0.1:${AR_DEV_ISSUER_PORT:-18090}"
+issuer_url="http://${devissuer_addr}"
 
 # --- model gateway settings ------------------------------------------------
 
@@ -238,7 +242,7 @@ fi
 
 mkdir -p build/bin "$logs"
 echo "build: build/bin/"
-build_targets=(./cmd/runtime ./cmd/bridge ./cmd/sandboxd ./cmd/apigw)
+build_targets=(./cmd/runtime ./cmd/bridge ./cmd/sandboxd ./cmd/apigw ./cmd/devissuer)
 # cmd/artctl arrives with the chat CLI; build it here once it exists so one
 # command keeps the whole dev toolchain current.
 if [[ -d cmd/artctl ]]; then
@@ -248,7 +252,7 @@ mise exec -- go build -o build/bin/ "${build_targets[@]}"
 
 # --- start -----------------------------------------------------------------
 
-echo "start: runtime, bridge, sandboxd, apigw"
+echo "start: runtime, bridge, sandboxd, devissuer, apigw"
 
 # The key is exported in a subshell and the binary exec'd, so it reaches the
 # runtime process's environment and no other child's.
@@ -288,10 +292,17 @@ spawn bridge build/bin/bridge --nats-url "$nats_url" \
 spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user node-dev-1 --nats-password "$nats_node_password" \
   --backend docker --allow-dev-backends
+spawn devissuer build/bin/devissuer --addr "$devissuer_addr" --issuer "$issuer_url"
+if ! await_port "${devissuer_addr##*:}" 30 devissuer; then
+  echo "dev: the dev issuer did not listen on ${devissuer_addr} within 30s — see $logs/devissuer.log" >&2
+  exit 1
+fi
 (
   export DEV_AUTH=true \
     LISTEN="$apigw_addr" \
     RESTATE_INGRESS="$ingress_url" \
+    APP_JWKS_URL="$issuer_url/.well-known/jwks.json" \
+    APP_ISSUER="$issuer_url" \
     MODELS="$models_csv" \
     NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \

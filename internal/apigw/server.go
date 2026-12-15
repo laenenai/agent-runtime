@@ -26,6 +26,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path"
 	"path/filepath"
 	"slices"
@@ -40,6 +41,7 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -91,9 +93,18 @@ type ThreadSender interface {
 
 // Config configures the gateway.
 type Config struct {
-	// DevAuth trusts the X-Tenant and X-User headers. Development only: with
-	// it false every call is Unauthenticated. OIDC replaces it in a later stage.
+	// DevAuth allows an http JWKS URL, which is how the local dev issuer
+	// serves its key. It never disables verification: every call still needs a
+	// valid run token.
 	DevAuth bool
+	// JWKSURL is the app's published key set and Issuer the iss its tokens
+	// carry. Both are required for any call to be authenticated; when either
+	// is missing the gateway refuses every request.
+	JWKSURL string
+	Issuer  string
+	// Replay records every accepted token's jti so one token cannot be used
+	// twice, also at another replica in front of the same store. Required.
+	Replay authn.ReplayCache
 	// MaxDevFileBytes caps the total dev-file content of one request; zero
 	// means DefaultMaxDevFileBytes.
 	MaxDevFileBytes int64
@@ -122,7 +133,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		api.defaultModel = api.models[0]
 	}
 	opts := []connect.HandlerOption{
-		connect.WithInterceptors(newAuthInterceptor(cfg.DevAuth)),
+		connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg))),
 	}
 
 	mux := http.NewServeMux()
@@ -149,8 +160,36 @@ type api struct {
 	defaultModel    string
 }
 
+// runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
+// is not configured to verify anything. A nil verifier refuses every call, so a
+// missing setting fails closed rather than open. A plaintext JWKS URL is
+// accepted only with DevAuth, which is what the local dev issuer serves.
+func runTokenVerifier(cfg Config) *authn.Verifier {
+	if cfg.JWKSURL == "" || cfg.Issuer == "" || cfg.Replay == nil {
+		return nil
+	}
+	u, err := url.Parse(cfg.JWKSURL)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !cfg.DevAuth {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return authn.NewVerifier(cfg.JWKSURL, cfg.Issuer, authn.Audience, cfg.Replay)
+}
+
 // SendMessage stages the request's dev files, then asks the tenant's Thread
 // object to start a run.
+//
+// The thread, tenant, user, space, roles and skills all come from the verified
+// run token. A request that names a different thread is refused: a token is
+// minted for one thread, and a caller must not be able to spend it on another.
 func (a *api) SendMessage(
 	ctx context.Context,
 	req *connect.Request[v1.SendMessageRequest],
@@ -159,7 +198,10 @@ func (a *api) SendMessage(
 	if err != nil {
 		return nil, err
 	}
-	threadID := req.Msg.GetThreadId()
+	threadID := c.claims.Thread
+	if requested := req.Msg.GetThreadId(); requested != "" && requested != threadID {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("the run token names a different thread"))
+	}
 	if !natsx.ValidID(c.tenant) {
 		return nil, invalidArgument("tenant")
 	}
@@ -201,6 +243,11 @@ func (a *api) SendMessage(
 			Model:       model,
 			Files:       files,
 			IdleTimeout: time.Duration(idleSec) * time.Second,
+			Tenant:      c.tenant,
+			Space:       c.claims.Space,
+			Roles:       c.claims.Roles,
+			Label:       c.claims.Label,
+			Skills:      c.claims.Skills,
 		},
 		&out,
 	)

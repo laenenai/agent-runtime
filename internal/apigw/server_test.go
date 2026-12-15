@@ -18,6 +18,8 @@ import (
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -100,9 +102,16 @@ type clients struct {
 }
 
 // newClients mounts apigw.New behind an httptest server and returns Connect
-// clients for both services.
+// clients for both services. A development config is pointed at the shared test
+// issuer, so every test that asks for DevAuth gets a working verifier without
+// naming the JWKS URL itself.
 func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.ThreadSender) clients {
 	t.Helper()
+	if cfg.DevAuth && cfg.JWKSURL == "" {
+		cfg.JWKSURL = testJWKSURL
+		cfg.Issuer = authtest.DefaultIssuer
+		cfg.Replay = authn.NewMemoryReplayCache()
+	}
 	srv := httptest.NewServer(apigw.New(cfg, js, s))
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
@@ -110,13 +119,6 @@ func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.
 		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
 		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
 	}
-}
-
-// withDev attaches the development auth headers for tenant.
-func withDev[T any](req *connect.Request[T], tenant string) *connect.Request[T] {
-	req.Header().Set("X-Tenant", tenant)
-	req.Header().Set("X-User", "u1")
-	return req
 }
 
 // userMessages is one user turn as the caller-held conversation sends it.
@@ -161,7 +163,7 @@ func TestSendMessageValidatesMessages(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+			_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: tt.messages,
 			}), "t1"))
@@ -226,7 +228,7 @@ func TestHistoryStructureValidation(t *testing.T) {
 			fs := &fakeSender{runID: "r1"}
 			c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
 
-			_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+			_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: tt.messages,
 			}), "t1"))
@@ -246,7 +248,7 @@ func TestHistoryStructureValidation(t *testing.T) {
 		fs := &fakeSender{runID: "r1"}
 		c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
 
-		_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+		_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{
 				{Id: "m1", Role: "user", Content: "hi"},
@@ -275,7 +277,7 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	res, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+	res, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: userMessages("count rows"),
 		DevFiles: []*v1.DevFile{{Name: "../../etc/data.csv", Content: []byte("a\n1\n")}},
@@ -336,7 +338,7 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "dev auth disabled",
 			run: func() error {
-				_, err := noAuth.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+				_, err := noAuth.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 					ThreadId: "s1", Messages: userMessages("hi"),
 				}), "t1"))
 				return err
@@ -344,7 +346,7 @@ func TestAuthAndValidation(t *testing.T) {
 			want: connect.CodeUnauthenticated,
 		},
 		{
-			name: "no tenant header",
+			name: "no run token",
 			run: func() error {
 				_, err := dev.threads.SendMessage(ctx, connect.NewRequest(&v1.SendMessageRequest{
 					ThreadId: "s1", Messages: userMessages("hi"),
@@ -354,19 +356,22 @@ func TestAuthAndValidation(t *testing.T) {
 			want: connect.CodeUnauthenticated,
 		},
 		{
-			name: "invalid thread id",
+			name: "the token's thread is not an identifier",
 			run: func() error {
-				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+				// The gateway no longer reads thread_id from the request, so an
+				// unusable thread can only arrive in the token, and the verifier
+				// refuses that token before a run starts.
+				_, err := dev.threads.SendMessage(ctx, withBearer(connect.NewRequest(&v1.SendMessageRequest{
 					ThreadId: "a.b", Messages: userMessages("hi"),
-				}), "t1"))
+				}), tokenFor(t, "t1", "a.b")))
 				return err
 			},
-			want: connect.CodeInvalidArgument,
+			want: connect.CodeUnauthenticated,
 		},
 		{
 			name: "cancel an invalid run id",
 			run: func() error {
-				_, err := dev.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+				_, err := dev.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
 					RunId: "a.b",
 				}), "t1"))
 				return err
@@ -376,17 +381,19 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "invalid tenant",
 			run: func() error {
-				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+				// A tenant the verifier refuses is a refused token, not a
+				// refused message: nothing downstream ever sees the value.
+				_, err := dev.threads.SendMessage(ctx, withBearer(connect.NewRequest(&v1.SendMessageRequest{
 					ThreadId: "s1", Messages: userMessages("hi"),
-				}), "x*y"))
+				}), tokenFor(t, "x*y", "s1")))
 				return err
 			},
-			want: connect.CodeInvalidArgument,
+			want: connect.CodeUnauthenticated,
 		},
 		{
 			name: "dev file escapes the workspace",
 			run: func() error {
-				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+				_, err := dev.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 					ThreadId: "s1", Messages: userMessages("hi"),
 					DevFiles: []*v1.DevFile{{Name: "..", Content: []byte("x")}},
 				}), "t1"))
@@ -397,7 +404,7 @@ func TestAuthAndValidation(t *testing.T) {
 		{
 			name: "dev files exceed the cap",
 			run: func() error {
-				_, err := dev.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+				_, err := dev.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 					ThreadId: "s1", Messages: userMessages("hi"),
 					DevFiles: []*v1.DevFile{
 						{Name: "a.csv", Content: make([]byte, 6<<20)},
@@ -428,7 +435,7 @@ func TestRunInProgress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+	_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId: "s1", Messages: userMessages("hi"),
 	}), "t1"))
 	if got := connect.CodeOf(err); got != connect.CodeFailedPrecondition {
@@ -455,7 +462,7 @@ func TestSendMessageRejectsUnknownModel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+	_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: userMessages("hi"),
 		Model:    "not-a-model",
@@ -485,7 +492,7 @@ func TestListModels(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	res, err := c.threads.ListModels(ctx, withDev(connect.NewRequest(&v1.ListModelsRequest{}), "t1"))
+	res, err := c.threads.ListModels(ctx, withDev(t, connect.NewRequest(&v1.ListModelsRequest{}), "t1"))
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
@@ -509,7 +516,7 @@ func TestCancelRunCallsWorkflow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if _, err := c.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+	if _, err := c.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
 		RunId: "r1",
 	}), "t1")); err != nil {
 		t.Fatalf("CancelRun: %v", err)
@@ -532,7 +539,7 @@ func TestCancelRunOtherTenantNotFound(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+	_, err := c.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
 		RunId: "r1",
 	}), "t2"))
 	if code := connect.CodeOf(err); code != connect.CodeNotFound {
@@ -554,7 +561,7 @@ func TestCancelRunUnknownRunNotFound(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.runs.CancelRun(ctx, withDev(connect.NewRequest(&v1.CancelRunRequest{
+	_, err := c.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
 		RunId: "r404",
 	}), "t1"))
 	if code := connect.CodeOf(err); code != connect.CodeNotFound {
@@ -577,7 +584,7 @@ func TestApproveOtherTenantNotFound(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.runs.Approve(ctx, withDev(connect.NewRequest(&v1.ApproveRequest{
+	_, err := c.runs.Approve(ctx, withDev(t, connect.NewRequest(&v1.ApproveRequest{
 		RunId:      "r1",
 		ApprovalId: "aw1",
 		Approved:   true,
@@ -603,7 +610,7 @@ func TestApproveStaleApprovalFailedPrecondition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := c.runs.Approve(ctx, withDev(connect.NewRequest(&v1.ApproveRequest{
+	_, err := c.runs.Approve(ctx, withDev(t, connect.NewRequest(&v1.ApproveRequest{
 		RunId:      "r1",
 		ApprovalId: "aw1",
 		Approved:   false,
@@ -634,7 +641,7 @@ func TestApproveRejectsInvalidApprovalID(t *testing.T) {
 	defer cancel()
 
 	for _, id := range []string{"", "a b", "a\nb", strings.Repeat("a", 513)} {
-		_, err := c.runs.Approve(ctx, withDev(connect.NewRequest(&v1.ApproveRequest{
+		_, err := c.runs.Approve(ctx, withDev(t, connect.NewRequest(&v1.ApproveRequest{
 			RunId:      "r1",
 			ApprovalId: id,
 			Approved:   true,
@@ -659,7 +666,7 @@ func TestEndThread(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if _, err := c.threads.EndThread(ctx, withDev(connect.NewRequest(&v1.EndThreadRequest{
+	if _, err := c.threads.EndThread(ctx, withDev(t, connect.NewRequest(&v1.EndThreadRequest{
 		ThreadId: "s1",
 	}), "t1")); err != nil {
 		t.Fatalf("EndThread: %v", err)
@@ -681,7 +688,7 @@ func TestGetArtifactStreams(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		RunId:    "r1",
 		Path:     "out/a.txt",
@@ -713,7 +720,7 @@ func TestGetArtifactLatestRunByPath(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		Path:     "out/a.txt",
 	}), "t1"))
@@ -736,7 +743,7 @@ func TestGetArtifactRejectsTraversal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, p := range []string{"../x", "/etc/passwd", "a/../../x", "", "a//b"} {
-		stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+		stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
 			ThreadId: "th1",
 			Path:     p,
 		}), "t1"))
@@ -762,7 +769,7 @@ func TestGetArtifactOtherThreadNotFound(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		RunId:    "r1",
 		Path:     "out/a.txt",
@@ -788,7 +795,7 @@ func TestGetArtifactOtherTenantNotFound(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		RunId:    "r1",
 		Path:     "out/a.txt",
@@ -860,7 +867,7 @@ func TestWatchRunReplayAndResume(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.runs.WatchRun(ctx, withDev(connect.NewRequest(&v1.WatchRunRequest{
+	stream, err := c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
 		RunId: "r1",
 	}), "t1"))
 	got, err := drainStream(stream, err)
@@ -883,7 +890,7 @@ func TestWatchRunReplayAndResume(t *testing.T) {
 		}
 	}
 
-	stream, err = c.runs.WatchRun(ctx, withDev(connect.NewRequest(&v1.WatchRunRequest{
+	stream, err = c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
 		RunId:    "r1",
 		AfterSeq: 2,
 	}), "t1"))
@@ -896,7 +903,7 @@ func TestWatchRunReplayAndResume(t *testing.T) {
 	}
 }
 
-func TestWatchRunOtherTenant(t *testing.T) {
+func TestWatchRunOtherTenantRejected(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
@@ -906,7 +913,7 @@ func TestWatchRunOtherTenant(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.runs.WatchRun(ctx, withDev(connect.NewRequest(&v1.WatchRunRequest{
+	stream, err := c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
 		RunId: "r1",
 	}), "t2"))
 	got, err := drainStream(stream, err)
