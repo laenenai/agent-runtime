@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,7 +111,11 @@ type RunWorkflow struct {
 	Registry       *tools.Registry
 	Skills         *skills.Catalog
 	Controls       Controls
-	Pub            events.Publisher
+	// Ingress makes the out-of-run Restate calls an operator switch needs:
+	// resolving a pending approval awakeable. Production always sets it; nil
+	// leaves a pending approval waiting for its own timeout.
+	Ingress Ingress
+	Pub     events.Publisher
 	// Audit is the JetStream connection a finished run publishes its
 	// content-free audit record to. Production always sets it.
 	Audit jetstream.JetStream
@@ -179,6 +184,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		applied:      make(map[string]bool),
 		active:       make(map[string]bool),
 	}
+	// Runs are tracked under the empty tool name so a `runs` switch can reach
+	// this invocation through its existing Cancel handler.
+	doneRun := processInflight.Track(d.tenant, "", d.runID, "", nil)
+	defer doneRun()
+
 	var out LoopOutput
 	err = d.checkRunStart()
 	if err == nil {
@@ -575,7 +585,12 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 			env.Sandbox = sb
 			d.sandboxUsed = true
 			d.noteSandbox(sb)
+			// A sandbox call is aborted by the session's OpInterrupt handler,
+			// sent from outside the run; cancelling the local context would
+			// only abandon the client side of a durable request.
+			done := processInflight.Track(d.tenant, call.Name, d.runID, d.sandboxID, nil)
 			result, err = d.w.Registry.Invoke(d.ctx, env, call)
+			done()
 			d.noteSandbox(sb)
 			if err == nil {
 				if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
@@ -588,7 +603,18 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 			// For MCP that also covers the retry: a replay reuses the journaled
 			// result, and a retry after a crash carries the same idempotency key.
 			result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
-				return d.w.Registry.Invoke(rc, env, call)
+				callCtx, cancel := context.WithCancel(rc)
+				defer cancel()
+				done := processInflight.Track(d.tenant, call.Name, d.runID, "", cancel)
+				defer done()
+				res, invokeErr := d.w.Registry.Invoke(callCtx, env, call)
+				if invokeErr != nil && callCtx.Err() != nil {
+					// A switch cancelled the request. The operator check below
+					// turns this into the switch's reason instead of a
+					// transport failure.
+					return tools.Result{IsError: true, Content: operatorAbortedResult}, nil
+				}
+				return res, invokeErr
 			})
 		default:
 			return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
@@ -596,6 +622,15 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	}
 	if err != nil {
 		return tools.Result{}, err
+	}
+	// A call aborted by a switch reports the operator's reason. The switch is
+	// read after the abort, so a user /cancel - which resolves no switch - is
+	// left to the cancellation path below.
+	if result.IsError {
+		result, err = d.operatorStopResult(call, result)
+		if err != nil {
+			return tools.Result{}, err
+		}
 	}
 	kind := ""
 	if ok {

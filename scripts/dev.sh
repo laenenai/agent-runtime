@@ -222,6 +222,7 @@ echo "start: runtime, bridge, sandboxd, apigw"
     SEARXNG_URL="$searxng_url" \
     MCP_GATEWAY_URL="$gateway_url" \
     SKILLS_DIR=skills/examples \
+    RESTATE_INGRESS="$ingress_url" \
     LISTEN="$runtime_addr"
   exec build/bin/runtime
 ) >>"$logs/runtime.log" 2>&1 &

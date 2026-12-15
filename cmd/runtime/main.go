@@ -31,6 +31,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/netguard"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -106,6 +107,14 @@ func run() error {
 	}))
 	go logControlStaleness(ctx, watcher)
 
+	// A switch must reach work that is already executing, not only the next
+	// journaled decision. The ingress is how a process outside the invocation
+	// interrupts a sandbox, denies an approval, or asks a run to cancel.
+	ingress := &restatex.Ingress{BaseURL: envOr("RESTATE_INGRESS", "http://127.0.0.1:8080")}
+	switches, stopSwitches := watcher.Subscribe()
+	defer stopSwitches()
+	go stopInFlight(ctx, switches, ingress)
+
 	var catalog *skills.Catalog
 	if dir := os.Getenv("SKILLS_DIR"); dir != "" {
 		catalog, err = skills.LoadCatalog(os.DirFS(dir))
@@ -145,6 +154,7 @@ func run() error {
 		Registry:       registry,
 		Skills:         catalog,
 		Controls:       watcher,
+		Ingress:        ingress,
 		Pub:            pub,
 		Audit:          js,
 	}
@@ -217,6 +227,23 @@ func logControlStaleness(ctx context.Context, watcher *controls.Watcher) {
 				slog.Warn("runtime: controls watch is stale; enforcing the last known state",
 					"stale_seconds", stale)
 			}
+		}
+	}
+}
+
+// stopInFlight applies every switch the watcher publishes to the process's
+// in-flight tool calls and runs. A reconnect republishes what changed while the
+// watch was away, so a switch set during an outage takes effect on recovery.
+func stopInFlight(ctx context.Context, switches <-chan controls.Switch, ing *restatex.Ingress) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sw, ok := <-switches:
+			if !ok {
+				return
+			}
+			agent.StopInFlight(ctx, sw, ing)
 		}
 	}
 }

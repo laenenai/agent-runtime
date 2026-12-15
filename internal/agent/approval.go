@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	restate "github.com/restatedev/sdk-go"
@@ -23,6 +25,9 @@ var approvalTimeout = 10 * time.Minute
 const (
 	approvalDeniedResult  = "the user denied this action. Do not retry it or a variation of it; tell the user what you would have done and ask how they want to proceed"
 	approvalTimeoutResult = "no approval within 10 minutes; the action was not performed"
+	// approvalStoppedResult answers a request whose tool an operator stopped
+	// while it was waiting. The tool never runs, and the model is told why.
+	approvalStoppedResult = "tool stopped by an operator"
 )
 
 // Event names of the approval exchange. They ride in a CUSTOM event's payload,
@@ -33,10 +38,12 @@ const (
 )
 
 // approvalDecision is the awakeable's payload: the answer the gateway delivers
-// and, for the record, who gave it.
+// and, for the record, who gave it. Stopped marks a denial an operator's switch
+// produced rather than a person's answer.
 type approvalDecision struct {
 	Approved bool   `json:"approved"`
 	By       string `json:"by,omitempty"`
+	Stopped  bool   `json:"stopped,omitempty"`
 }
 
 // approvalRequest is the CUSTOM payload that asks a person to decide. Arguments
@@ -95,6 +102,13 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall) (outcome,
 	if len(arguments) == 0 || !json.Valid(arguments) {
 		arguments = json.RawMessage(`{}`)
 	}
+	// Until the person answers, the process registry can deny this request if
+	// an operator stops the tool. The awakeable is the only way to interrupt a
+	// durable wait, and tracking starts before the request is visible so a
+	// switch can never arrive between the two.
+	done := d.trackApproval(call.Name, approvalID)
+	defer done()
+
 	if err := d.publishStep(stepID, events.Custom, approvalRequest{
 		Name:       approvalRequestedName,
 		ApprovalID: approvalID,
@@ -122,10 +136,16 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall) (outcome,
 		return "", "", fmt.Errorf("agent: approval of %s: %w", call.Name, terr)
 	}
 	if !decision.Approved {
-		if err := d.publishApprovalResolved(stepID, approvalID, false, "denied"); err != nil {
+		reason := "denied"
+		content := approvalDeniedResult
+		if decision.Stopped {
+			reason = "stopped by an operator"
+			content = approvalStoppedResult
+		}
+		if err := d.publishApprovalResolved(stepID, approvalID, false, reason); err != nil {
 			return "", "", err
 		}
-		return approvalOutcomeDenied, approvalDeniedResult, nil
+		return approvalOutcomeDenied, content, nil
 	}
 	// The approval is recorded before the side effect, so a viewer never sees a
 	// write that appears unapproved.
@@ -142,5 +162,28 @@ func (d *durableRun) publishApprovalResolved(stepID, approvalID string, approved
 		ApprovalID: approvalID,
 		Approved:   approved,
 		Reason:     reason,
+	})
+}
+
+// trackApproval registers a waiting approval so a tool switch can deny it. The
+// cancel closure resolves the awakeable through the ingress, because a durable
+// wait can only be interrupted from outside the run. Without an ingress the
+// approval still works; it just cannot be stopped before its timeout.
+func (d *durableRun) trackApproval(tool, approvalID string) func() {
+	if d.w.Ingress == nil {
+		return func() {}
+	}
+	ing := d.w.Ingress
+	return processInflight.Track(d.tenant, tool, d.runID, "", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+		defer cancel()
+		err := ing.ResolveAwakeable(ctx, approvalID, approvalDecision{
+			Approved: false,
+			By:       "operator",
+			Stopped:  true,
+		})
+		if err != nil {
+			slog.Warn("agent: deny stopped approval: ingress", "run", d.runID, "error", err)
+		}
 	})
 }

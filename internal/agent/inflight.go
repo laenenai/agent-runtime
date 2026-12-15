@@ -1,0 +1,190 @@
+package agent
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+)
+
+// stopTimeout bounds one out-of-run interrupt. A switch watcher must not block
+// on a slow ingress: the next switch is what stops everything else.
+const stopTimeout = 10 * time.Second
+
+// operatorAbortedResult is what a tool call returns when its context was
+// cancelled by an operator's switch. The switch check after the abort replaces
+// it with the operator's reason; a resume that removed the switch in the
+// meantime leaves this neutral result for the model.
+const operatorAbortedResult = "tool call aborted"
+
+// entry is one in-flight tool call or run. Tool is empty for a run. SandboxID
+// is set for a sandbox tool, whose abort is an OpInterrupt rather than a context
+// cancellation. cancel is the in-process way to abort an MCP or web request,
+// or to resolve a pending approval; a run is cancelled through the ingress
+// instead.
+type entry struct {
+	tenant    string
+	tool      string
+	run       string
+	sandboxID string
+	cancel    context.CancelFunc
+}
+
+// inflight is the process-local registry of calls a control switch may
+// interrupt. It is ephemeral bookkeeping, not durable state: a process restart
+// loses it, and Restate's journal remains the record of what a run decided.
+//
+// Invariant: a switch only ever matches entries of the tenant it names, or of
+// every tenant when it is global. A tenant's switch can never stop another
+// tenant's in-flight work.
+type inflight struct {
+	mu      sync.Mutex
+	entries map[*entry]struct{}
+}
+
+// Track registers one in-flight call and returns the function that removes it.
+// Track is called before the call starts, so a switch arriving while it runs
+// finds it; the returned function is safe to call more than once.
+func (r *inflight) Track(tenant, tool, run, sandboxID string, cancel context.CancelFunc) (done func()) {
+	e := &entry{tenant: tenant, tool: tool, run: run, sandboxID: sandboxID, cancel: cancel}
+
+	r.mu.Lock()
+	if r.entries == nil {
+		r.entries = make(map[*entry]struct{})
+	}
+	r.entries[e] = struct{}{}
+	r.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			delete(r.entries, e)
+			r.mu.Unlock()
+		})
+	}
+}
+
+// Match returns the in-flight calls sw stops. An expired switch matches
+// nothing: it takes no capability away any more.
+func (r *inflight) Match(sw controls.Switch) []entry {
+	if sw.Until != nil && !time.Now().UTC().Before(*sw.Until) {
+		return nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []entry
+	for e := range r.entries {
+		if !matchesSwitch(sw, e) {
+			continue
+		}
+		out = append(out, *e)
+	}
+	return out
+}
+
+// matchesSwitch applies the switch's kind, name and tenant to one entry.
+func matchesSwitch(sw controls.Switch, e *entry) bool {
+	if sw.Tenant != "" && e.tenant != sw.Tenant {
+		return false
+	}
+	switch sw.Kind {
+	case controls.KindRuns:
+		return e.tool == ""
+	case controls.KindTool:
+		return e.tool != "" && e.tool == sw.Name
+	default:
+		// Skill and model switches are enforced at the run's journaled
+		// decision points; they do not abort a call that is already running.
+		return false
+	}
+}
+
+// Ingress is the outbound Restate surface the runtime uses to stop work that
+// is already executing: a sandbox's Interrupt handler, a run's Cancel handler,
+// and an approval awakeable. internal/restatex.Ingress implements it.
+type Ingress interface {
+	Call(ctx context.Context, service, key, handler string, in, out any) error
+	ResolveAwakeable(ctx context.Context, id string, payload any) error
+}
+
+// processInflight is the one registry per process.
+var processInflight = &inflight{}
+
+// StopInFlight applies one switch to every matching in-flight call: it
+// interrupts a sandbox, cancels an MCP or web request, denies a pending
+// approval, or asks a run to cancel through its existing Cancel handler.
+//
+// A failure is logged and does not stop the remaining entries: one broken
+// ingress call must not leave the rest of the work running.
+func StopInFlight(ctx context.Context, sw controls.Switch, ing Ingress) {
+	for _, e := range processInflight.Match(sw) {
+		switch {
+		case e.tool == "":
+			stopRun(ctx, e, ing)
+		case e.sandboxID != "":
+			stopSandbox(ctx, e, ing)
+		case e.cancel != nil:
+			e.cancel()
+		}
+	}
+}
+
+// stopRun resolves a matching run's cancel promise through the workflow's
+// existing shared handler, so the run ends the same way a user's /cancel does.
+func stopRun(ctx context.Context, e entry, ing Ingress) {
+	if ing == nil {
+		return
+	}
+	if !natsx.ValidID(e.run) {
+		slog.Warn("agent: stop run: invalid run id", "error", natsx.ErrInvalidID)
+		return
+	}
+	callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
+	defer cancel()
+	if err := ing.Call(callCtx, "Run", e.run, "Cancel", nil, nil); err != nil {
+		slog.Warn("agent: stop run: ingress", "run", e.run, "error", err)
+	}
+}
+
+// stopSandbox interrupts a running sandbox command. The object's Interrupt
+// handler is exclusive, so it cannot run while the command's own Do handler
+// holds the object. The dispatcher therefore first resolves the pending
+// command's cancel awakeable - the same signal a user /cancel sends - which
+// makes Do return, and then sends OpInterrupt through the existing handler to
+// kill the node job and restart the Python kernel. The sandbox and its files
+// stay.
+func stopSandbox(ctx context.Context, e entry, ing Ingress) {
+	if ing == nil {
+		return
+	}
+	if !natsx.ValidID(e.sandboxID) {
+		slog.Warn("agent: stop sandbox: invalid sandbox id", "error", natsx.ErrInvalidID)
+		return
+	}
+	callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
+	defer cancel()
+
+	var a session.Assignment
+	if err := ing.Call(callCtx, "SandboxSession", e.sandboxID, "GetAssignment", nil, &a); err != nil {
+		slog.Warn("agent: stop sandbox: assignment", "sandbox", e.sandboxID, "error", err)
+		return
+	}
+	if a.CancelAwakeable == "" {
+		// No command is waiting on a result: there is nothing to release, and
+		// an OpInterrupt now could reach the next command instead.
+		return
+	}
+	if err := ing.ResolveAwakeable(callCtx, a.CancelAwakeable, session.CancelSignal); err != nil {
+		slog.Warn("agent: stop sandbox: cancel awakeable", "sandbox", e.sandboxID, "error", err)
+		return
+	}
+	if err := ing.Call(callCtx, "SandboxSession", e.sandboxID, "Interrupt", nil, nil); err != nil {
+		slog.Warn("agent: stop sandbox: interrupt", "sandbox", e.sandboxID, "error", err)
+	}
+}

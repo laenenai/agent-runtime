@@ -12,6 +12,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
 // Controls is the runtime's view of the operator's kill switches: a live
@@ -275,6 +276,24 @@ func (d *durableRun) checkToolCall(call llm.ToolCall) (string, bool, error) {
 		return "tool stopped by an operator: " + sw.Reason, true, nil
 	}
 	return "", false, nil
+}
+
+// operatorStopResult rewrites an error result from a call that an operator's
+// switch aborted. The decision is journaled like every other switch decision,
+// so a replay sees the same answer; a user /cancel resolves no switch and is
+// left to the existing cancellation path.
+func (d *durableRun) operatorStopResult(call llm.ToolCall, result tools.Result) (tools.Result, error) {
+	if !result.IsError {
+		return result, nil
+	}
+	sw, stopped, err := d.stopped(controls.KindTool, call.Name)
+	if err != nil {
+		return result, err
+	}
+	if !stopped {
+		return result, nil
+	}
+	return tools.Result{IsError: true, Content: "tool stopped by an operator: " + sw.Reason}, nil
 }
 
 // activeSkillStopped reports a stopped skill that owns tool. A skill owns the

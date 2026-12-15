@@ -78,7 +78,14 @@ func (t *mcpTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Re
 	}
 	defer func() {
 		// A failed close only means the server forgot the session; the call's
-		// result is already in hand.
+		// result is already in hand. A cancelled call must return at once:
+		// Close sends a session DELETE that the SDK gives its own timeout, and
+		// waiting for it would make an operator's stop look slow. The close
+		// still runs, and is bounded by the SDK's own timeout.
+		if ctx.Err() != nil {
+			go func() { _ = sess.Close() }()
+			return
+		}
 		_ = sess.Close()
 	}()
 

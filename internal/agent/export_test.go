@@ -30,3 +30,12 @@ func SetThreadStateTTLForTest(d time.Duration) (restore func()) {
 	threadStateTTL = d
 	return func() { threadStateTTL = previous }
 }
+
+// ResetInflightForTest empties the process-wide in-flight registry, so one
+// integration test cannot stop another test's calls. It exists only in the
+// test binary.
+func ResetInflightForTest() {
+	processInflight.mu.Lock()
+	processInflight.entries = make(map[*entry]struct{})
+	processInflight.mu.Unlock()
+}
