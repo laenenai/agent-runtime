@@ -67,6 +67,7 @@ func (m *LocalManager) Start(ctx context.Context, spec VMSpec) (VM, error) {
 		}),
 	}
 	srv := envd.New(envd.Config{Root: workspace})
+	vm.srv = srv
 	go func() {
 		defer close(vm.done)
 		if err := srv.Serve(l); err != nil {
@@ -80,6 +81,7 @@ type localVM struct {
 	workspace string
 	sockDir   string
 	listener  net.Listener
+	srv       *envd.Server
 	client    *envd.Client
 	done      chan struct{}
 
@@ -89,7 +91,8 @@ type localVM struct {
 
 func (v *localVM) Envd() *envd.Client { return v.client }
 
-// Destroy closes the listener, waits for the server goroutine to return and
+// Destroy closes the listener, stops the envd server (which ends the session's
+// persistent python kernel), waits for the server goroutine to return and
 // removes the workspace and socket directories. Repeating it returns the same
 // result.
 func (v *localVM) Destroy(ctx context.Context) error {
@@ -99,6 +102,9 @@ func (v *localVM) Destroy(ctx context.Context) error {
 		case <-v.done:
 		case <-ctx.Done():
 			v.err = ctx.Err()
+		}
+		if err := v.srv.Close(); err != nil && v.err == nil {
+			v.err = err
 		}
 		if err := os.RemoveAll(v.sockDir); err != nil && v.err == nil {
 			v.err = err

@@ -51,6 +51,13 @@ const (
 	exportObject     = "artifacts/"
 )
 
+// ackWait is how long JetStream waits for a session claim to be acknowledged. A
+// session is acked only after its VM booted and its files were staged, which
+// routinely takes longer; the claim loop sends in-progress acks until then, so
+// a slow boot cannot cause a redelivery and a second VM. It is a variable so a
+// test can shorten it; production always uses the default.
+var ackWait = 2 * time.Minute
+
 // errInvalidPath reports a workspace path that could climb out of the
 // workspace or name an object-store key with "." or ".." segments.
 var errInvalidPath = errors.New("sandboxd: invalid workspace path")
@@ -116,7 +123,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// A session is acked only after its VM booted and its files were
 		// staged. That can outlast the default 30s ack window on a slow node,
 		// and a redelivery would start a second VM for the same session.
-		AckWait: 2 * time.Minute,
+		AckWait: ackWait,
 	})
 	if err != nil {
 		return fmt.Errorf("sandboxd: consumer %s: %w", consumerName, err)
@@ -187,6 +194,11 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 		return
 	}
 
+	// Booting the VM and staging its files can outlast ackWait. Keep the claim
+	// alive until it is acked so the server cannot hand it to another node.
+	stopClaim := keepClaim(ctx, msg)
+	defer stopClaim()
+
 	startCtx, cancelStart := context.WithTimeout(ctx, startTimeout)
 	vm, err := d.vms.Start(startCtx, VMSpec{
 		SessionID: cm.SessionID,
@@ -239,6 +251,42 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 		return
 	}
 	_ = msg.Ack()
+}
+
+// keepClaim sends in-progress acknowledgements for msg until the returned stop
+// function is called. A claim is acknowledged only after its VM booted and its
+// files were staged, and that can outlast ackWait; without these the server
+// redelivers the claim and another node starts a second VM for the same
+// session. The interval is a quarter of the ack window, so 30 s at the
+// production setting.
+func keepClaim(ctx context.Context, msg jetstream.Msg) (stop func()) {
+	interval := ackWait / 4
+	if interval < 100*time.Millisecond {
+		interval = 100 * time.Millisecond
+	}
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := msg.InProgress(); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-stopped
+	}
 }
 
 // stage copies each input from the tenant's workspace bucket into the VM's
