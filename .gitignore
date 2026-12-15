@@ -18,3 +18,7 @@ go.work.sum
 .env
 .env.*
 !.env.example
+
+# Spike runtime output
+spikes/agentgateway/out/*
+!spikes/agentgateway/out/.gitkeep

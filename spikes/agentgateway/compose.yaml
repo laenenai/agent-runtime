@@ -1,0 +1,53 @@
+# agentgateway authorization spike.
+#
+# Builds and runs:
+#   - agentgateway v1.8.1 (pinned)      -> host :3000
+#   - mcpserver (Go MCP SDK)            -> internal :3001, tools echo + delete_all
+#   - authz (Envoy ext_authz v3 gRPC)   -> internal :9000, denies delete_all
+#
+# The authz container writes newline-delimited JSON to ./out/authz.log, which
+# client_test.go reads after a denied call. Run:
+#   docker compose -f spikes/agentgateway/compose.yaml up -d --build
+#   SPIKE_AGENTGATEWAY=1 mise exec -- go test ./spikes/agentgateway/
+#   docker compose -f spikes/agentgateway/compose.yaml down
+
+name: agentgateway-spike
+
+services:
+  agentgateway:
+    image: cr.agentgateway.dev/agentgateway:v1.8.1
+    command: ["-f", "/etc/agentgateway/config.yaml"]
+    ports:
+      # Defaults to the plan's :3000. Set SPIKE_GATEWAY_PORT when something
+      # else already owns 3000 on the host.
+      - "${SPIKE_GATEWAY_PORT:-3000}:3000"
+    environment:
+      # Deterministic 32-byte key for this disposable spike so the gateway does
+      # not try to write a generated key into the read-only config mount.
+      SESSION_KEY: "8d0e1c4f2a6b9d3e7f5a1c2b4d6e8f0a9c1b3d5e7f2a4c6b8d0e1f3a5c7b9d2e"
+    volumes:
+      - ./config.yaml:/etc/agentgateway/config.yaml:ro
+      - ./jwt/jwks.json:/etc/agentgateway/jwt/jwks.json:ro
+    depends_on:
+      - mcpserver
+      - authz
+
+  mcpserver:
+    build:
+      context: ../..
+      dockerfile: spikes/agentgateway/Dockerfile
+      args:
+        BIN: mcpserver
+    environment:
+      MCP_ADDR: ":3001"
+
+  authz:
+    build:
+      context: ../..
+      dockerfile: spikes/agentgateway/Dockerfile
+      args:
+        BIN: authz
+    environment:
+      AUTHZ_ADDR: ":9000"
+    volumes:
+      - ./out:/out

@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "use": "sig",
+      "alg": "RS256",
+      "kid": "spike-2026-12",
+      "n": "usCAWloPDXhAyjO6oWYSYlVG7hafypO_HMzovHsWd2kt9F3fNmldIvfXAfGstIINa4B6e6-LqfGf-HwI11Mv7OE5Vn9kAwf8QGHKYfyTXJ4TH63PKk-OrvwP0VzQeKlRvDgAftgfR5I3Iof4V0W2IwyMql2CpVUFgXRTThDQOOdFmc7LseWnSl-gVzHqTQLvheTR6lcOVXCqta6zDZi0EN60Vn2NwNCswo1i-VNOFbS_lJkt8h_8-xIpNvksLnGxbP4dceXK9Bg-MSIb3QsJ5u2A81OJmgPvRKoS_6tCHDPKZ-cYV-98HZo6vIo5zZ3HeMZeQ2y8qCZ-3XKDTn89aw",
+      "e": "AQAB"
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+# agentgateway v1.8.1 configuration for the authorization spike.
+#
+# Surfaces exercised:
+#   - mcp.targets: a streamable HTTP MCP server behind the gateway.
+#   - jwtAuth: strict validation of the per-call signed JWT.
+#   - extAuthz: Envoy ext_authz v3 gRPC, with the raw MCP request body and the
+#     validated JWT claims forwarded to the authz service.
+#   - mcpAuthorization: native CEL rules on mcp.tool.name and jwt claims.
+#
+# schema: https://agentgateway.dev/schema/config
+
+mcp:
+  port: 3000
+  policies:
+    cors:
+      allowOrigins: ["*"]
+      allowHeaders: ["*"]
+      exposeHeaders: ["Mcp-Session-Id"]
+
+    jwtAuth:
+      mode: strict
+      issuer: agentgateway.dev
+      audiences: [agent-runtime]
+      jwks:
+        # Mounted read-only by compose.yaml. The key pair is a disposable test
+        # fixture checked in under spikes/agentgateway/jwt/.
+        file: /etc/agentgateway/jwt/jwks.json
+
+    extAuthz:
+      host: authz:9000
+      failureMode: deny
+      # This is the key question for the spike: with body forwarding enabled,
+      # CheckRequest.attributes.request.http.body is the raw MCP JSON-RPC body,
+      # including params.name (tool) and params.arguments.
+      includeRequestBody:
+        maxRequestBytes: 65536
+        allowPartialMessage: false
+      protocol:
+        grpc:
+          metadata:
+            dev.agentgateway.jwt: '{"claims": jwt}'
+
+    # Native CEL authorization. Allow rules are exhaustive: a call matching
+    # none of them is denied. delete_all therefore never has an allow rule.
+    # The second rule is the RFC 8693 scope/tool-name comparison.
+    mcpAuthorization:
+      rules:
+        - allow: 'jwt.tenant == "t1" && mcp.tool.name == "echo"'
+        - allow: 'jwt.scope == mcp.tool.name'
+
+  targets:
+    - name: spikemcp
+      mcp:
+        host: http://mcpserver:3001/mcp
