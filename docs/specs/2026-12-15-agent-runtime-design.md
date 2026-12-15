@@ -228,18 +228,37 @@ metadata:
 
 All of these are **requests**. They take effect only when a tenant admin approves them.
 
-### Lifecycle
-`draft → submitted → automated checks → admin approval → published → deprecated`
+### Lifecycle and ownership *(updated 2026-12-15: the runtime does not own a skill registry)*
+`draft → submitted → automated checks → approval for a space → published → deprecated`
 
-- **Automated checks:** frontmatter validation, size limits, secret scanning, static analysis of scripts, a diff of requested permissions against the previous version.
-- **Published versions are immutable** and content-hashed (and signed). Runs pin the exact version they activated.
-- **Scope:** tenant-private by default. A platform-team curated org-wide catalogue can come later.
+- **Authoring, review and approval live outside the runtime:** in the user's app (next to spaces and memberships) or a dedicated skill service. The runtime keeps no registry.
+- **Automated checks** (outside the runtime): frontmatter validation, size limits, secret scanning, static analysis of scripts, a diff of requested permissions against the previous version.
+- **Published versions are immutable and content-addressed.** A skill version *is* its hash: SHA-256 over a canonical tar of the skill folder (files sorted by path, normalised mode and mtime, no owner info). Approving a skill approves the tools it declares, pinned to that hash.
+
+### Skill sources *(decided with the user, 2026-12-15)*
+How a run gets the bundles of the skills it may use:
+
+| Source | Request | Use |
+|---|---|---|
+| **`signed-url` (default)** | `skills: [{name, hash, url}]`: the app sends a presigned URL per skill | Production. Same pattern as file inputs (§13a); the runtime needs no credentials for it |
+| `endpoint` | `skills: [{name, hash}]`; the runtime calls `GET {SKILLS_ENDPOINT}/skills/{name}/{hash}` with its service token | If a central skill service appears later |
+| `dir` | Nothing; skills come from `SKILLS_DIR` and the runtime computes the hashes | Local development and tests |
+
+All three sit behind one `SkillSource` interface; switching is configuration, not code.
+
+**Rules (every source):**
+1. **The hash comes from the signed run token** (`skills: [{name, hash}]`, §17a), never from the URL, the endpoint or the request body alone. Until the STS exists, the request's hash is used and marked unverified in the audit record.
+2. **Fetch, then verify:** the bundle's computed hash must equal the token's. A mismatch refuses that skill (`skill bundle does not match its approved version`) and is logged as a security event.
+3. **Signed URLs are bearer secrets:** never logged, never shown to the model, never in events or audit records. The file-input rules apply: allowlisted hosts (`SKILL_URL_HOSTS`), no redirects, ≤ 20 MiB per bundle, tar.gz only, and extraction through `os.Root`, rejecting links, absolute paths and `..`.
+4. **Cache by hash:** a verified bundle is cached on local disk under its hash (a disposable cache, not state), so later runs and turns skip the download and an expired URL doesn't matter once cached. The cache is bounded (LRU, `SKILL_CACHE_MB`, default 512).
+5. **Catalogue for the model:** the names and descriptions come from the verified bundles, only for skills in the token. Activation (`activate_skill`) still requires the skill to be in the token (enforced since the kill-switch work).
+6. **Kill switch:** a stopped skill (`artctl kill skill`) is refused regardless of its source.
 
 ### Effective permissions
-`user grants ∩ approved skill permissions ∩ tenant policy`, evaluated by Cedar for every tool call. Skills are activated only when the run's classification level is within the skill's approved maximum.
+A skill may run only if it is in the run token for the space (approved version, matching hash), and it is not stopped. Its tools are the ones it declares, intersected with the tenant baseline and the kill switches. agentgateway re-checks every MCP call against the per-tool token (§17a). Skills are activated only when the run's classification level is within the skill's approved maximum.
 
 ### Skill scripts
-Skill folders are mounted read-only at `/skills/<name>` inside the run's sandbox VM. Skill scripts only ever run in the sandbox.
+Verified skill bundles are copied into the thread's sandbox at `/workspace/.skills/<name>/` on activation (today), and will move to a read-only mount at `/skills/<name>` with the image work. Skill scripts only ever run in the sandbox.
 
 ### Knowledge (RAG) in skills
 Knowledge collections are defined by tenant admins outside skills (sources, chunking, embedding model, classification, permissions). A skill only references them via `metadata`, and its body says *how* to use them:
