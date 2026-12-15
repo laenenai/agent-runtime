@@ -543,6 +543,18 @@ The Preview Origin serves generated HTML from MinIO.
 - **Roles:** platform admin, tenant admin, skill author, user, auditor.
 - **Tenant scoping everywhere:** Restate keys, Postgres rows including vectors (row-level security), NATS Object Store buckets and subjects, secrets, event streams.
 
+## 17a. Identity, spaces and the run token *(decided with the user, 2026-12-15)*
+
+- **Authentication:** Entra ID proves identity only, federated through **Dex** (dev: Dex directly). Our services validate Dex tokens; the stable user ID is Dex's `sub`, and email is for display only. Entra does not manage groups for us.
+- **Tenants, spaces and memberships live in the user's app** (the system of record). A **space** is the boundary for content and context within a tenant. A thread belongs to exactly one space, chosen when it starts.
+- **Roles per space:** `member` (runs the space's approved skills), `approver` (answers approvals for others), `admin` (manages the space). Job function is not a claim.
+- **Token exchange (option A):** the app sends the user's Dex token plus a short-lived assertion **signed with the app's own key** (`{tenant, space, roles}`). Our STS verifies both and issues the **run token**: `sub`, `tenant`, `space`, `roles`, `skills: [{name, hash}]`, `label`, `act: {sub: "agent-runtime", run, thread}`, `aud`, short `exp`. Per tool call, the run token is exchanged for a **tool token** with `aud` = the target and `scope` = the one tool. agentgateway validates it and checks `jwt.scope == mcp.tool.name` with CEL.
+- **What the runtime does with the run token:**
+  - **enforces:** `tenant` (audit subject `audit.<tenant>.<kind>`, file bucket, sandbox scope, event access, model allowlist); `skills` (refuses to activate a skill the token doesn't list); `roles` (only `approver`s may answer approvals);
+  - **carries, without deciding:** `space`, `sub`, `label`. The memory, RAG and tool services enforce space boundaries (for example RLS on tenant + space).
+- **Skill approvals per space:** reviewed config for now; may move into the app later.
+- **Alpha stand-in:** grants YAML listing user IDs and the `X-AR-*` context headers, shaped so that the run token replaces both without changing what tools receive.
+
 ## 18. Security model (summary)
 
 | Threat | Mitigations |
