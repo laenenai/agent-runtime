@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	restate "github.com/restatedev/sdk-go"
 
@@ -18,6 +19,10 @@ import (
 
 // DefaultSandboxImage is the image a run uses when the workflow names none.
 const DefaultSandboxImage = "base"
+
+// modelMaxAttempts bounds how many times one model step may be attempted
+// before it fails the run. It is a variable so a test can lower it.
+var modelMaxAttempts uint = 6
 
 // RunInput is the workflow's input: who the run is for, the transcript so far,
 // and any files already staged in the tenant's workspace.
@@ -179,12 +184,19 @@ type durableRun struct {
 	sandboxCreated bool
 }
 
-// Model journals one model completion and its event stream.
+// Model journals one model completion and its event stream. The retry budget
+// is bounded: without it a LiteLLM outage would be retried forever and the
+// Session would stay locked. When the budget is exhausted Restate returns a
+// terminal error, which Run turns into RUN_ERROR.
 func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Completion, error) {
 	meta := StepMeta{Tenant: d.tenant, RunID: d.runID, StepID: stepID}
 	return restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
 		return StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
-	})
+	},
+		restate.WithMaxRetryAttempts(modelMaxAttempts),
+		restate.WithInitialRetryInterval(time.Second),
+		restate.WithMaxRetryInterval(30*time.Second),
+	)
 }
 
 // Tool journals one tool call. A local tool runs entirely inside a Run step; a
@@ -198,13 +210,6 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		Skills: d.w.Skills,
 		Events: d.w.Pub,
 	}
-	tool, ok := d.w.Registry.Lookup(call.Name)
-	if !ok {
-		// An unknown tool is the model's mistake and needs no sandbox; the
-		// registry turns it into an error result.
-		return d.w.Registry.Invoke(d.ctx, env, call)
-	}
-
 	if err := d.publishStep(stepID, events.ToolCallStart, toolStart{
 		ToolCallID: call.ID,
 		Name:       call.Name,
@@ -216,8 +221,14 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		result tools.Result
 		err    error
 	)
-	switch tool.Kind() {
-	case tools.KindSandbox:
+	tool, ok := d.w.Registry.Lookup(call.Name)
+	switch {
+	case !ok:
+		// An unknown tool is the model's mistake: the registry turns it into
+		// an error result and the run continues. It still gets a start and a
+		// result event, so a viewer shows what the model tried.
+		result, err = d.w.Registry.Invoke(d.ctx, env, call)
+	case tool.Kind() == tools.KindSandbox:
 		sb := session.NewRestateSandbox(d.ctx, d.runID, session.EnsureRequest{
 			Tenant: d.tenant,
 			Image:  d.image,
@@ -226,7 +237,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		env.Sandbox = sb
 		d.sandboxCreated = true
 		result, err = d.w.Registry.Invoke(d.ctx, env, call)
-	case tools.KindLocal:
+	case tool.Kind() == tools.KindLocal:
 		result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
 			return d.w.Registry.Invoke(rc, env, call)
 		})
