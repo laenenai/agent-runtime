@@ -27,6 +27,7 @@ const (
 	StreamSandboxResults  = "SANDBOX_RESULTS"
 	StreamAuditEvents     = "AUDIT_EVENTS"
 	KVSandboxNodes        = "sandbox_nodes"
+	KVControls            = "controls"
 
 	subjectRunEvents      = "run.*.events"
 	subjectSandboxCreate  = "sandbox.sessions.create"
@@ -105,6 +106,17 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVSandboxNodes, err)
+	}
+	// controls holds the operator's kill switches. History keeps the last 10
+	// values per key for forensics; the bucket itself never expires, because a
+	// switch stays in force until someone removes or replaces it.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVControls,
+		History:  10,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVControls, err)
 	}
 	return nil
 }

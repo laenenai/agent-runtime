@@ -1,0 +1,283 @@
+package controls
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/agent-runtime/internal/natsx"
+)
+
+const (
+	// reconnectWait is how long the watcher waits before trying to rebuild its
+	// KV watch after a disconnect.
+	reconnectWait = 100 * time.Millisecond
+	// apiTimeout bounds the bucket lookup on each rebuild attempt, so a dead
+	// connection cannot wedge the watcher goroutine.
+	apiTimeout = 5 * time.Second
+	// subscribeBuffer is how many switches a Subscriber may lag before events
+	// are dropped. A watcher must never block on a slow consumer.
+	subscribeBuffer = 64
+)
+
+// Watcher holds a live snapshot of every switch in the controls bucket.
+//
+// It watches the bucket for updates, survives NATS outages by keeping the last
+// known snapshot, and rebuilds that snapshot from the current values as soon
+// as the watch reconnects. Ready is closed after the first snapshot has
+// loaded; a runtime must not start runs before then.
+type Watcher struct {
+	js jetstream.JetStream
+
+	mu         sync.RWMutex
+	switches   map[string]Switch
+	staleSince time.Time // zero while connected
+
+	readyOnce sync.Once
+	ready     chan struct{}
+
+	subsMu sync.Mutex
+	subs   map[chan Switch]struct{}
+}
+
+// NewWatcher starts a watcher over the controls bucket. The watcher runs until
+// ctx is cancelled. It returns an error only when the bucket cannot be opened;
+// the initial snapshot loads asynchronously and is announced by Ready.
+func NewWatcher(ctx context.Context, js jetstream.JetStream) (*Watcher, error) {
+	if js == nil {
+		return nil, errors.New("controls: nil JetStream")
+	}
+	if _, err := js.KeyValue(ctx, natsx.KVControls); err != nil {
+		return nil, fmt.Errorf("controls: open kv %s: %w", natsx.KVControls, err)
+	}
+	w := &Watcher{
+		js:       js,
+		switches: make(map[string]Switch),
+		ready:    make(chan struct{}),
+		subs:     make(map[chan Switch]struct{}),
+	}
+	go w.run(ctx)
+	return w, nil
+}
+
+// Ready is closed once the initial snapshot has loaded.
+func (w *Watcher) Ready() <-chan struct{} { return w.ready }
+
+// Snapshot returns an immutable copy of the switches currently in force.
+func (w *Watcher) Snapshot() Snapshot {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	m := make(map[string]Switch, len(w.switches))
+	for key, sw := range w.switches {
+		m[key] = sw
+	}
+	return Snapshot{switches: m}
+}
+
+// Subscribe returns a channel receiving every applied put, and a function that
+// stops the subscription and closes the channel. Deletes are not fanned out.
+// A subscriber that falls far behind drops events rather than delaying the
+// watch.
+func (w *Watcher) Subscribe() (<-chan Switch, func()) {
+	ch := make(chan Switch, subscribeBuffer)
+	w.subsMu.Lock()
+	w.subs[ch] = struct{}{}
+	w.subsMu.Unlock()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			w.subsMu.Lock()
+			delete(w.subs, ch)
+			close(ch)
+			w.subsMu.Unlock()
+		})
+	}
+	return ch, cancel
+}
+
+// StaleSeconds is zero while the watch is connected, and the time since the
+// disconnect otherwise. While stale, the snapshot keeps enforcing the last
+// known state.
+func (w *Watcher) StaleSeconds() float64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.staleSince.IsZero() {
+		return 0
+	}
+	return time.Since(w.staleSince).Seconds()
+}
+
+func (w *Watcher) run(ctx context.Context) {
+	nc := w.js.Conn()
+	var statusCh chan nats.Status
+	if nc != nil {
+		statusCh = nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.DISCONNECTED, nats.CLOSED)
+		defer nc.RemoveStatusListener(statusCh)
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if nc != nil && !nc.IsConnected() {
+			w.markStale()
+			if !sleepContext(ctx, reconnectWait) {
+				return
+			}
+			continue
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, apiTimeout)
+		kv, err := w.js.KeyValue(reqCtx, natsx.KVControls)
+		cancel()
+		if err != nil {
+			w.markStale()
+			if !sleepContext(ctx, reconnectWait) {
+				return
+			}
+			continue
+		}
+
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		kw, err := kv.WatchAll(watchCtx)
+		if err != nil {
+			stopWatch()
+			w.markStale()
+			if !sleepContext(ctx, reconnectWait) {
+				return
+			}
+			continue
+		}
+		w.markLive()
+		w.consume(watchCtx, kw, statusCh)
+		_ = kw.Stop()
+		stopWatch()
+	}
+}
+
+// consume applies watch entries until the channel closes, a reconnect asks for
+// a rebuild, or ctx ends. While the first values load it builds a fresh
+// snapshot and keeps the previous one available until that load completes.
+func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh <-chan nats.Status) {
+	fresh := make(map[string]Switch)
+	pending := make([]Switch, 0)
+	loading := true
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case status, ok := <-statusCh:
+			if !ok {
+				statusCh = nil
+				continue
+			}
+			switch status {
+			case nats.CONNECTED:
+				// Back online: rebuild from the current values so a switch set
+				// during the outage takes effect immediately.
+				w.markLive()
+				return
+			default:
+				w.markStale()
+			}
+		case entry, ok := <-kw.Updates():
+			if !ok {
+				w.markStale()
+				return
+			}
+			if entry == nil {
+				w.mu.Lock()
+				w.switches = fresh
+				w.mu.Unlock()
+				loading = false
+				w.readyOnce.Do(func() { close(w.ready) })
+				for _, sw := range pending {
+					w.publish(sw)
+				}
+				pending = nil
+				continue
+			}
+			key := entry.Key()
+			if entry.Operation() != jetstream.KeyValuePut {
+				w.mu.Lock()
+				if loading {
+					delete(fresh, key)
+				} else {
+					delete(w.switches, key)
+				}
+				w.mu.Unlock()
+				continue
+			}
+			sw, ok := decodeSwitch(key, entry.Value())
+			if !ok {
+				continue
+			}
+			if loading {
+				fresh[key] = sw
+				pending = append(pending, sw)
+				continue
+			}
+			w.mu.Lock()
+			w.switches[key] = sw
+			w.mu.Unlock()
+			w.publish(sw)
+		}
+	}
+}
+
+func decodeSwitch(key string, value []byte) (Switch, bool) {
+	kind, name, tenant, err := ParseKey(key)
+	if err != nil {
+		return Switch{}, false
+	}
+	var sw Switch
+	if err := json.Unmarshal(value, &sw); err != nil {
+		return Switch{}, false
+	}
+	sw.Kind, sw.Name, sw.Tenant = kind, name, tenant
+	return sw, true
+}
+
+func (w *Watcher) markStale() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.staleSince.IsZero() {
+		w.staleSince = time.Now()
+	}
+}
+
+func (w *Watcher) markLive() {
+	w.mu.Lock()
+	w.staleSince = time.Time{}
+	w.mu.Unlock()
+}
+
+func (w *Watcher) publish(sw Switch) {
+	w.subsMu.Lock()
+	defer w.subsMu.Unlock()
+	for ch := range w.subs {
+		select {
+		case ch <- sw:
+		default:
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
