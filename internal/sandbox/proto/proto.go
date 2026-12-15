@@ -82,6 +82,11 @@ type CreateMsg struct {
 	MaxLifetime time.Duration `json:"max_lifetime,omitempty"`
 	ExpiresAt   time.Time     `json:"expires_at,omitempty"`
 	Files       []StageFile   `json:"files,omitempty"`
+
+	// WorkspaceKey is the thread's DEK for the workspace objects this node
+	// will stage, write and read. It is never part of the message struct's
+	// JSON; EncodeCreateMsg carries it explicitly.
+	WorkspaceKey *ThreadKey `json:"-"`
 }
 
 // StageFile asks the node to copy an object from the tenant's workspace
@@ -122,6 +127,10 @@ type Command struct {
 	Exec        *ExecRequest `json:"exec,omitempty"`
 	Path        string       `json:"path,omitempty"`
 	Data        []byte       `json:"data,omitempty"`
+
+	// WorkspaceKey is the thread's DEK, present on the operations that may
+	// read or write the workspace. EncodeCommand carries it explicitly.
+	WorkspaceKey *ThreadKey `json:"-"`
 }
 
 // Ack is the immediate reply to a Command, sent before the operation runs. A

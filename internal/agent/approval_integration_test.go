@@ -76,7 +76,7 @@ func startApprovalRun(t *testing.T) *approvalRun {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	return &approvalRun{ing: &ing, js: js, tool: tool}
 }

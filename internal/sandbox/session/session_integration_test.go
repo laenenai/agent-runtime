@@ -48,7 +48,7 @@ func TestSandboxSessionEndToEnd(t *testing.T) {
 	defer cancel()
 
 	nc, js := testenv.NATS(t)
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&session.Object{NC: nc, JS: js}))
+	ing := testenv.RestateEndpoint(t, restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 

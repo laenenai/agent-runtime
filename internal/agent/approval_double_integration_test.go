@@ -93,7 +93,7 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	iss := testRunIssuer(t)
 	srv := httptest.NewServer(apigw.New(apigw.Config{

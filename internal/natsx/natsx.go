@@ -46,7 +46,6 @@ const (
 	runEventsMaxAge       = 24 * time.Hour
 	sandboxResultsMaxAge  = time.Hour
 	sandboxNodesTTL       = 30 * time.Second
-	workspaceTTL          = 24 * time.Hour
 	defaultAuditRetention = 720 * time.Hour
 	auditDuplicates       = 24 * time.Hour
 	defaultSandboxAckWait = 2 * time.Minute
@@ -241,30 +240,6 @@ func auditRetention() (time.Duration, error) {
 	return d, nil
 }
 
-// WorkspaceBucket returns the tenant's temporary object store ("ws-<tenant>"),
-// creating it on first use. Objects expire after 24 hours.
-func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, tenant string) (jetstream.ObjectStore, error) {
-	if !ValidID(tenant) {
-		return nil, fmt.Errorf("natsx: workspace bucket: tenant: %w", ErrInvalidID)
-	}
-	name := workspaceBucketPrefix + tenant
-	store, err := js.ObjectStore(ctx, name)
-	if err == nil {
-		return store, nil
-	}
-	if !errors.Is(err, jetstream.ErrBucketNotFound) {
-		return nil, fmt.Errorf("natsx: open bucket %s: %w", name, err)
-	}
-	store, err = js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{
-		Bucket:  name,
-		TTL:     workspaceTTL,
-		Storage: jetstream.FileStorage,
-	})
-	if errors.Is(err, jetstream.ErrBucketExists) {
-		return js.ObjectStore(ctx, name) // lost a creation race; reuse
-	}
-	if err != nil {
-		return nil, fmt.Errorf("natsx: create bucket %s: %w", name, err)
-	}
-	return store, nil
-}
+// The tenant's workspace object store is in sealed.go: WorkspaceBucket returns
+// an encrypting *SealedStore, because a plaintext workspace is not a state this
+// package offers.

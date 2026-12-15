@@ -38,6 +38,48 @@ services:
       - ./nats/nats.conf:/etc/nats/nats.conf:ro
       - ../../build/dev/certs:/etc/nats/certs:ro
 
+  # OpenBao transit holds the tenant key-encryption keys for the workspace
+  # object store: the runtime asks it to wrap and unwrap per-thread DEKs, and
+  # the keys themselves never leave the server. Dev mode with a fixed root
+  # token is a local placeholder, never a credential to reuse; production
+  # issues the runtime a scoped token (deploy/openbao/runtime-policy.hcl).
+  openbao:
+    image: docker.io/openbao/openbao:2.2.1
+    command:
+      - server
+      - -dev
+      - -dev-root-token-id=dev-root-token
+      - -dev-listen-address=0.0.0.0:8200
+    ports:
+      - "127.0.0.1:${AR_OPENBAO_PORT:-18200}:8200"
+    healthcheck:
+      # `bao status` exits 0 once the server is unsealed and serving.
+      test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Dev mode starts with the KV engine only. The transit engine is mounted
+  # once, before the runtime starts; the per-tenant keys under it are created
+  # on first use by the runtime itself, which is the path production exercises.
+  # A second `enable` of an existing mount fails, so the retry loop treats the
+  # mount already being present as success.
+  openbao-init:
+    image: docker.io/openbao/openbao:2.2.1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        until bao status -address=http://openbao:8200 >/dev/null 2>&1; do sleep 1; done
+        if ! bao secrets list -address=http://openbao:8200 -format=json | grep -q '"transit/"'; then
+          bao secrets enable -address=http://openbao:8200 -path=transit transit
+        fi
+    environment:
+      BAO_TOKEN: dev-root-token
+    depends_on:
+      openbao:
+        condition: service_healthy
+
   # Internal web search for web_search. Its JSON output is enabled in the
   # mounted settings file; the fixed secret_key is a dev placeholder, not a
   # credential, and must never be reused outside this compose stack.

@@ -126,7 +126,7 @@ func startSkillRun(
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")

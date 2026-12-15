@@ -131,7 +131,7 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
@@ -268,7 +268,7 @@ func TestAuditCarriesSpace(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 
 	var send agent.SendOutput
@@ -326,7 +326,7 @@ func TestCancelledRunAudited(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")

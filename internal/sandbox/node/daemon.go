@@ -18,6 +18,8 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/keyring"
+
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
@@ -184,8 +186,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 // only once the VM is running, the files are staged and the assignment is
 // published; a transient failure is redelivered instead of losing the session.
 func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
-	var cm proto.CreateMsg
-	if err := json.Unmarshal(msg.Data(), &cm); err != nil {
+	cm, err := proto.DecodeCreateMsg(msg.Data())
+	if err != nil {
 		d.log.Warn("sandboxd: rejecting create message", "error", err)
 		_ = msg.Term()
 		return
@@ -234,11 +236,19 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 	if maximum <= 0 {
 		maximum = defaultSandboxMaxLifetime
 	}
+	// validateCreate proved the key is present and belongs to this tenant
+	// and thread; the node keeps it in memory for the session's lifetime and
+	// destroys it when the sandbox is destroyed.
+	dek, _ := cm.WorkspaceKey.DEK()
+	wrapped, _ := cm.WorkspaceKey.Wrapped()
+
 	now := time.Now()
 	s := &session{
 		id:           cm.SessionID,
 		tenant:       cm.Tenant,
 		thread:       cm.Thread,
+		dek:          dek,
+		wrapped:      wrapped,
 		vm:           vm,
 		ctx:          ctx,
 		createdAt:    now,
@@ -248,7 +258,7 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 		results:      make(map[string]proto.Result),
 		running:      make(map[string]bool),
 	}
-	err = d.stage(startCtx, vm, cm)
+	err = d.stage(startCtx, vm, cm, s)
 	cancelStart()
 	if err != nil {
 		d.log.Warn("sandboxd: stage files", "session", cm.SessionID, "error", err)
@@ -317,19 +327,72 @@ func keepClaim(ctx context.Context, msg jetstream.Msg) (stop func()) {
 	}
 }
 
-// stage copies each input from the tenant's workspace bucket into the VM's
-// workspace. The object store is the only place a node reads inputs from: the
-// sandbox itself has no network.
-func (d *Daemon) stage(ctx context.Context, vm VM, cm proto.CreateMsg) error {
-	if len(cm.Files) == 0 {
+// workspace returns the session's sealed view of the tenant's workspace: the
+// node has no key manager, so it encrypts and decrypts with the DEK it was
+// given for this thread only.
+//
+// The returned DEK is a copy owned by the call, which must destroy it when the
+// operation ends; the session's own copy is zeroized when the sandbox is
+// destroyed, and an operation already in flight must not lose its key under it.
+func (d *Daemon) workspace(ctx context.Context, s *session) (*natsx.SealedStore, keyring.DEK, error) {
+	dek, wrapped, err := s.workspaceKey()
+	if err != nil {
+		return nil, keyring.DEK{}, err
+	}
+	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant, nil)
+	if err != nil {
+		dek.Destroy()
+		return nil, keyring.DEK{}, err
+	}
+	view, err := store.WithThreadKey(s.thread, dek, wrapped)
+	if err != nil {
+		dek.Destroy()
+		return nil, keyring.DEK{}, err
+	}
+	return view, dek, nil
+}
+
+// checkCommandKey refuses a command that carries a key other than this
+// session's. Commands that may touch the workspace carry it so a node never
+// acts on a thread it holds no key for; the key itself is the one CreateMsg
+// delivered.
+func checkCommandKey(cmd proto.Command, s *session) error {
+	if cmd.WorkspaceKey == nil {
 		return nil
 	}
-	store, err := natsx.WorkspaceBucket(ctx, d.js, cm.Tenant)
+	dek, ok := cmd.WorkspaceKey.DEK()
+	wrapped, okWrapped := cmd.WorkspaceKey.Wrapped()
+	if !ok || !okWrapped {
+		return natsx.ErrNoWorkspaceKey
+	}
+	if err := natsx.ValidateThreadKey(s.tenant, s.thread, dek, wrapped); err != nil {
+		return err
+	}
+	sessionKey, _, err := s.workspaceKey()
 	if err != nil {
 		return err
 	}
+	defer sessionKey.Destroy()
+	if !dek.Equal(sessionKey) {
+		return natsx.ErrWorkspaceKeyMismatch
+	}
+	return nil
+}
+
+// stage copies each input from the tenant's workspace bucket into the VM's
+// workspace. The object store is the only place a node reads inputs from: the
+// sandbox itself has no network.
+func (d *Daemon) stage(ctx context.Context, vm VM, cm proto.CreateMsg, s *session) error {
+	if len(cm.Files) == 0 {
+		return nil
+	}
+	store, dek, err := d.workspace(ctx, s)
+	if err != nil {
+		return err
+	}
+	defer dek.Destroy()
 	for _, f := range cm.Files {
-		obj, err := store.Get(ctx, f.ObjectKey)
+		obj, err := store.Get(ctx, s.tenant, s.thread, f.ObjectKey)
 		if err != nil {
 			return fmt.Errorf("get object: %w", err)
 		}
@@ -349,12 +412,16 @@ func (d *Daemon) stage(ctx context.Context, vm VM, cm proto.CreateMsg) error {
 // handleCommand answers a command and starts it. The reply is sent before any
 // work begins, so a caller that was accepted knows not to retry.
 func (d *Daemon) handleCommand(ctx context.Context, m *nats.Msg, s *session) {
-	var cmd proto.Command
-	if err := json.Unmarshal(m.Data, &cmd); err != nil {
+	cmd, err := proto.DecodeCommand(m.Data)
+	if err != nil {
 		d.reply(m, proto.Ack{Error: "invalid command"})
 		return
 	}
-	if err := validateCommand(cmd, s.id); err != nil {
+	if err := validateCommand(cmd, s.id, s.thread); err != nil {
+		d.reply(m, proto.Ack{Error: "invalid command"})
+		return
+	}
+	if err := checkCommandKey(cmd, s); err != nil {
 		d.reply(m, proto.Ack{Error: "invalid command"})
 		return
 	}
@@ -487,18 +554,19 @@ func (d *Daemon) runExec(ctx context.Context, s *session, cmd proto.Command, res
 	}
 
 	key := fullOutputObject + s.id + "/" + cmd.JobID + ".log"
-	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant)
+	store, dek, err := d.workspace(ctx, s)
 	if err != nil {
 		res.Error = "sandboxd: store full output failed"
 		d.log.Warn("sandboxd: store full output", "error", err)
 		return
 	}
+	defer dek.Destroy()
 	if _, err := full.Seek(0, io.SeekStart); err != nil {
 		res.Error = "sandboxd: store full output failed"
 		d.log.Warn("sandboxd: rewind output", "error", err)
 		return
 	}
-	if _, err := store.Put(ctx, jetstream.ObjectMeta{Name: key}, full); err != nil {
+	if _, err := store.Put(ctx, s.tenant, s.thread, key, full); err != nil {
 		res.Error = "sandboxd: store full output failed"
 		d.log.Warn("sandboxd: store full output", "error", err)
 		return
@@ -579,12 +647,13 @@ func (d *Daemon) writeArchive(ctx context.Context, s *session) (key string, tooL
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return "", false, err
 	}
-	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant)
+	store, dek, err := d.workspace(ctx, s)
 	if err != nil {
 		return "", false, err
 	}
+	defer dek.Destroy()
 	key = archiveObject + s.thread + "/workspace.tar.gz"
-	if _, err := store.Put(ctx, jetstream.ObjectMeta{Name: key}, tmp); err != nil {
+	if _, err := store.Put(ctx, s.tenant, s.thread, key, tmp); err != nil {
 		return "", false, err
 	}
 	return key, false, nil
@@ -608,14 +677,15 @@ func (d *Daemon) exportFile(ctx context.Context, s *session, cmd proto.Command, 
 	}
 	defer func() { _ = rc.Close() }()
 
-	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant)
+	store, dek, err := d.workspace(ctx, s)
 	if err != nil {
 		res.Error = "sandboxd: export failed"
 		d.log.Warn("sandboxd: export", "error", err)
 		return
 	}
+	defer dek.Destroy()
 	key := exportObject + cmd.Thread + "/" + cmd.RunID + "/" + name
-	if _, err := store.Put(ctx, jetstream.ObjectMeta{Name: key}, rc); err != nil {
+	if _, err := store.Put(ctx, s.tenant, s.thread, key, rc); err != nil {
 		res.Error = "sandboxd: export failed"
 		d.log.Warn("sandboxd: export", "error", err)
 		return
@@ -874,6 +944,14 @@ func (d *Daemon) forgetSession(s *session) {
 		delete(d.sessions, s.id)
 	}
 	d.mu.Unlock()
+	// A destroyed session must not leave usable key material in this
+	// process: the DEK is zeroized, and the next command for the session
+	// finds no session at all. Operations already in flight took their own
+	// copy under workspaceKey, so this cannot pull a key out from under one.
+	s.mu.Lock()
+	s.dek.Destroy()
+	s.wrapped = keyring.WrappedDEK{}
+	s.mu.Unlock()
 	if s.sub != nil {
 		_ = s.sub.Unsubscribe()
 	}
@@ -886,10 +964,16 @@ func (d *Daemon) forgetSession(s *session) {
 // session is one running sandbox and the state that makes its commands
 // idempotent.
 type session struct {
-	id        string
-	tenant    string
-	thread    string
-	vm        VM
+	id     string
+	tenant string
+	thread string
+	vm     VM
+
+	// dek is this thread's plaintext workspace key, and wrapped is the
+	// record every object the node writes carries. Both live only in this
+	// process's memory for the session's lifetime.
+	dek       keyring.DEK
+	wrapped   keyring.WrappedDEK
 	sub       *nats.Subscription
 	ctx       context.Context
 	createdAt time.Time
@@ -902,6 +986,22 @@ type session struct {
 	expiring     bool
 	results      map[string]proto.Result
 	running      map[string]bool
+}
+
+// workspaceKey returns a copy of the session's workspace DEK and its wrapped
+// record. The copy is separate key material: zeroizing the session's key does
+// not disturb an operation that already took one.
+func (s *session) workspaceKey() (keyring.DEK, keyring.WrappedDEK, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dek.IsZero() {
+		return keyring.DEK{}, keyring.WrappedDEK{}, natsx.ErrNoWorkspaceKey
+	}
+	dek, err := keyring.DEKFrom(s.dek.Bytes())
+	if err != nil {
+		return keyring.DEK{}, keyring.WrappedDEK{}, err
+	}
+	return dek, s.wrapped, nil
 }
 
 // activity records that the sandbox just did something: a command arrived or
@@ -985,6 +1085,19 @@ func validateCreate(cm proto.CreateMsg) error {
 	case cm.AwakeableID == "":
 		return errors.New("missing awakeable id")
 	}
+	// The thread's workspace key is not optional: without it the node could
+	// neither stage the session's files nor archive them.
+	if cm.WorkspaceKey == nil {
+		return natsx.ErrNoWorkspaceKey
+	}
+	dek, ok := cm.WorkspaceKey.DEK()
+	wrapped, okWrapped := cm.WorkspaceKey.Wrapped()
+	if !ok || !okWrapped {
+		return natsx.ErrNoWorkspaceKey
+	}
+	if err := natsx.ValidateThreadKey(cm.Tenant, cm.Thread, dek, wrapped); err != nil {
+		return err
+	}
 	for _, f := range cm.Files {
 		if !validObjectKey(f.ObjectKey) {
 			return errors.New("invalid object key")
@@ -1004,7 +1117,7 @@ func validateCreate(cm proto.CreateMsg) error {
 // validateCommand rejects a command whose JobID could not be a NATS message ID
 // or object key, whose session does not match its subject, or whose operation
 // is unknown.
-func validateCommand(cmd proto.Command, sid string) error {
+func validateCommand(cmd proto.Command, sid, thread string) error {
 	if !natsx.ValidID(cmd.JobID) {
 		return fmt.Errorf("job id: %w", natsx.ErrInvalidID)
 	}
@@ -1013,6 +1126,9 @@ func validateCommand(cmd proto.Command, sid string) error {
 	}
 	if cmd.Thread != "" && !natsx.ValidID(cmd.Thread) {
 		return fmt.Errorf("thread: %w", natsx.ErrInvalidID)
+	}
+	if cmd.Thread != "" && cmd.Thread != thread {
+		return errors.New("thread mismatch")
 	}
 	if cmd.RunID != "" && !natsx.ValidID(cmd.RunID) {
 		return fmt.Errorf("run id: %w", natsx.ErrInvalidID)

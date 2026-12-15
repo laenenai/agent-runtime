@@ -157,6 +157,35 @@ private key with `RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE`, and give
 `cmd/runtime` the matching `publickeyv1_...` value in
 `RESTATE_IDENTITY_PUBLIC_KEY`.
 
+### Temporary storage encryption
+
+The tenant workspace object store (`ws-<tenant>`) holds uploads, thread
+archives, full tool outputs and exports: temporary, but not public. It is
+envelope-encrypted per thread. OpenBao's transit engine holds one KEK per
+tenant, named `agent-runtime-<tenant>` (the keyring adapter prefixes it with
+`kek-` on the server, so the transit path is
+`transit/keys/kek-agent-runtime-*`). The runtime mints a DEK per thread, wraps
+it under that KEK, records the wrapped form in every object's metadata, and
+seals the content with `laenenai/seal` bound to tenant/thread/name. A moved
+object fails to decrypt. Deleting the tenant's transit key shreds every DEK
+wrapped under it.
+
+`cmd/runtime` and `cmd/apigw` read `OPENBAO_ADDR` and `OPENBAO_TOKEN` (both
+required) and optionally `OPENBAO_TRANSIT_MOUNT` (default `transit`). A sandbox
+node never gets either: the runtime delivers the plaintext DEK for the threads
+the node was assigned in the `CreateMsg` and in the workspace commands, the
+node keeps it in memory for the session and destroys it when the sandbox is
+destroyed.
+
+`WORKSPACE_TTL` (default `24h`) is the bucket's retention. It must be at least
+`SANDBOX_MAX_LIFETIME` or the runtime refuses to start, because an archive that
+expires before the sandbox it came from would silently empty a resumed thread's
+workspace. The dev stack runs OpenBao in dev mode with a fixed local root token
+(`dev-root-token`, never a credential to reuse) and mounts transit before the
+runtime starts. Production issues the runtime the scoped policy in
+`deploy/openbao/runtime-policy.hcl`, which can mint, unwrap and rotate keys but
+not delete them — shredding stays an operator action.
+
 ### Manual
 
 Each piece on its own, for when you are changing one of them:
@@ -168,6 +197,7 @@ mise run image-docker                                   # sandbox image for the 
 # 1. runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=runtime NATS_PASSWORD=dev-runtime-password \
+  OPENBAO_ADDR=http://127.0.0.1:18200 OPENBAO_TOKEN=dev-root-token \
   RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
   LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
   MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples \
@@ -190,6 +220,7 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
   APP_JWKS_URL=http://127.0.0.1:18090/.well-known/jwks.json \
   APP_ISSUER=http://127.0.0.1:18090 \
+  OPENBAO_ADDR=http://127.0.0.1:18200 OPENBAO_TOKEN=dev-root-token \
   MODELS=deepseek-ai/DeepSeek-V4.1-Flash \
   mise exec -- go run ./cmd/apigw
 

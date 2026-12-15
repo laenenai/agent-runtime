@@ -1,0 +1,737 @@
+package natsx
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/keyring"
+	"github.com/laenenai/keyring/keymanager/openbaotransit"
+	"github.com/laenenai/seal"
+)
+
+// The workspace object store holds uploads, thread archives, full tool outputs
+// and exports: everything a run reads, writes or leaves behind. It is
+// temporary storage, but it is not public storage — a run's files routinely
+// contain the user's documents and model output — so it is envelope-encrypted
+// per thread.
+//
+// The shape follows the design's three key levels: the tenant's key encryption
+// key lives in OpenBao (never in this process), a data encryption key is minted
+// per thread, and every object is sealed with it by laenenai/seal under an
+// address of tenant/thread/name (the name enters as a digest; see
+// sealedAddress). Seal's additional authenticated data is what makes a
+// relocation fail closed: an object copied to another key, thread or tenant —
+// by a bug or by anyone with object-store write access — does not decrypt into
+// the wrong answer, it fails to decrypt at all.
+//
+// The wrapped DEK is stored in each object's metadata, so an object is
+// self-describing and readable by any core replica. A per-thread marker object
+// (threads/<thread>/dek) records the thread's current wrapped DEK so two core
+// processes that write the same thread — the API gateway staging an upload and
+// the runtime starting the sandbox — agree on one key instead of minting two.
+//
+// The unwrap step stays in the core. A sandbox node has no key manager and no
+// access to the tenant's KEK: it receives the plaintext DEK for the threads it
+// was assigned in the CreateMsg and in the commands that may write to the
+// workspace, keeps it in memory for the session's lifetime and destroys it when
+// the session dies. Two bindings keep that from widening: seal's address ties
+// the ciphertext to tenant/thread/name, and the wrapped record's KEK and key
+// identifiers tie the DEK to the same tenant and thread before any unwrap.
+//
+// No error and no log line in this file contains key material, plaintext or a
+// wrapped record; identifiers and lengths are not secrets.
+
+// DefaultWorkspaceTTL is how long a workspace object lives when WORKSPACE_TTL
+// is not set. It must be at least SANDBOX_MAX_LIFETIME so an archive outlives
+// the sandbox it came from; cmd/runtime enforces that at startup.
+const DefaultWorkspaceTTL = 24 * time.Hour
+
+const (
+	// workspaceKeyObject is where a thread's wrapped DEK is recorded. The
+	// object has no content: its metadata is the record, and it exists so
+	// every core process converges on one DEK per thread.
+	workspaceKeyObject = "threads/%s/dek"
+
+	// metadataWrappedDEK and metadataPlaintextSize are the object metadata
+	// keys this store owns. Object names themselves are IDs only.
+	metadataWrappedDEK    = "ar-wrapped-dek"
+	metadataPlaintextSize = "ar-plaintext-bytes"
+
+	// maxObjectNameBytes bounds an object key. It is generous for the
+	// deepest artifact path the API accepts and keeps a bad name from
+	// reaching the object store's chunk subjects.
+	maxObjectNameBytes = 1024
+
+	// workspaceKEKPrefix names a tenant's KEK: "agent-runtime-<tenant>".
+	// OpenBao's transit adapter prefixes the backend key name with "kek-",
+	// so the transit key an operator sees is "kek-agent-runtime-<tenant>".
+	workspaceKEKPrefix = "agent-runtime-"
+)
+
+// Workspace errors. They carry no key material and never say which part of a
+// record failed to authenticate.
+var (
+	// ErrTenantMismatch is returned when a caller addresses a workspace other
+	// than the one this store was opened for.
+	ErrTenantMismatch = errors.New("natsx: workspace store belongs to another tenant")
+	// ErrThreadMismatch is returned when a node-side store is asked for a
+	// thread other than the one whose key it holds.
+	ErrThreadMismatch = errors.New("natsx: workspace key belongs to another thread")
+	// ErrInvalidObjectName is returned for an object key that is absolute,
+	// empty, over-long or contains an empty, "." or ".." segment.
+	ErrInvalidObjectName = errors.New("natsx: invalid workspace object name")
+	// ErrKeyManagerRequired is returned when a core-side operation needs to
+	// wrap or unwrap a DEK and no key manager was configured.
+	ErrKeyManagerRequired = errors.New("natsx: workspace encryption requires a key manager")
+	// ErrNoWorkspaceKey is returned for an object with no wrapped DEK in its
+	// metadata. It is the fail-closed answer for an object written before
+	// this store existed or by something that bypassed it.
+	ErrNoWorkspaceKey = errors.New("natsx: workspace key is missing")
+	// ErrWorkspaceKeyMismatch is returned for a wrapped DEK that names another
+	// tenant's KEK or another thread.
+	ErrWorkspaceKeyMismatch = errors.New("natsx: wrapped workspace key does not match its tenant and thread")
+)
+
+// ObjectInfo describes one workspace object. Size is the plaintext size when
+// the object records it, which is what a download reports to its client.
+type ObjectInfo struct {
+	Name    string
+	Size    int64
+	ModTime time.Time
+}
+
+// SealedStore is a tenant's workspace object store with per-thread envelope
+// encryption. A core-side store holds a key manager and unwraps; a node-side
+// store is derived with WithThreadKey and uses only the DEK it was given.
+//
+// It is safe for concurrent use.
+type SealedStore struct {
+	store  jetstream.ObjectStore
+	tenant string
+
+	// km is nil on a node, which has no path to the tenant's KEK.
+	km keyring.KeyManager
+
+	// thread, dek and wrapped are set only on a node-side view.
+	thread  string
+	dek     keyring.DEK
+	wrapped keyring.WrappedDEK
+
+	mu   sync.Mutex
+	keys map[string]threadKey
+}
+
+// threadKey is one thread's DEK and the wrapped record it came from. The
+// wrapped record is what every object written with that DEK records.
+type threadKey struct {
+	dek     keyring.DEK
+	wrapped keyring.WrappedDEK
+}
+
+// WorkspaceBucket returns the tenant's temporary object store ("ws-<tenant>"),
+// creating it on first use with WORKSPACE_TTL. km is required for the core
+// processes that write and read workspace objects; a sandbox node passes nil
+// and derives a per-thread view with WithThreadKey.
+//
+// The bucket's TTL is applied on every core-side open, so a changed
+// WORKSPACE_TTL takes effect without recreating the bucket. A node only opens
+// an existing bucket: it has no permission to create or update streams, and a
+// missing bucket is an error rather than a quietly unencrypted workspace.
+func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, tenant string, km keyring.KeyManager) (*SealedStore, error) {
+	if !ValidID(tenant) {
+		return nil, fmt.Errorf("natsx: workspace bucket: tenant: %w", ErrInvalidID)
+	}
+	name := workspaceBucketPrefix + tenant
+	var store jetstream.ObjectStore
+	var err error
+	if km != nil {
+		// The core owns the bucket's lifecycle, including its retention.
+		ttl, terr := WorkspaceTTLFromEnv()
+		if terr != nil {
+			return nil, terr
+		}
+		store, err = js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{
+			Bucket:  name,
+			TTL:     ttl,
+			Storage: jetstream.FileStorage,
+		})
+	} else {
+		// A node may only open what the core created, and it has no business
+		// reading the runtime's retention setting.
+		store, err = js.ObjectStore(ctx, name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("natsx: open bucket %s: %w", name, err)
+	}
+	return &SealedStore{store: store, tenant: tenant, km: km, keys: make(map[string]threadKey)}, nil
+}
+
+// WithThreadKey returns a node-side view of the store that encrypts and
+// decrypts with one thread's plaintext DEK, as delivered in a CreateMsg. It
+// fails closed for a key that does not belong to this tenant and thread, so a
+// message cannot widen a node beyond the thread it was assigned.
+func (s *SealedStore) WithThreadKey(thread string, dek keyring.DEK, wrapped keyring.WrappedDEK) (*SealedStore, error) {
+	if err := ValidateThreadKey(s.tenant, thread, dek, wrapped); err != nil {
+		return nil, err
+	}
+	return &SealedStore{
+		store:   s.store,
+		tenant:  s.tenant,
+		thread:  thread,
+		dek:     dek,
+		wrapped: wrapped,
+	}, nil
+}
+
+// ValidateThreadKey checks that a delivered DEK and its wrapped record belong
+// to the tenant and thread they claim. A node has no key manager to ask, so it
+// checks the binding the record carries.
+func ValidateThreadKey(tenant, thread string, dek keyring.DEK, wrapped keyring.WrappedDEK) error {
+	if !ValidID(tenant) || !ValidID(thread) {
+		return ErrInvalidID
+	}
+	if err := dek.Validate(); err != nil {
+		return fmt.Errorf("natsx: workspace DEK: %w", err)
+	}
+	return validateWrapped(tenant, thread, wrapped)
+}
+
+// WorkspaceKEKID names the key encryption key that wraps a tenant's DEKs. It
+// is a keyring record identifier, not a secret.
+func WorkspaceKEKID(tenant string) keyring.KEKID {
+	return keyring.KEKID(workspaceKEKPrefix + tenant)
+}
+
+// ThreadKey returns the thread's current DEK and its wrapped record, minting
+// the DEK on first use under the tenant's KEK. Only the core calls it: a node
+// receives the result over NATS instead.
+//
+// The returned DEK is a copy the caller owns; destroying it does not disturb
+// the store's cache.
+func (s *SealedStore) ThreadKey(ctx context.Context, thread string) (keyring.DEK, keyring.WrappedDEK, error) {
+	if !ValidID(thread) {
+		return keyring.DEK{}, keyring.WrappedDEK{}, fmt.Errorf("natsx: workspace thread: %w", ErrInvalidID)
+	}
+	k, err := s.ensureThreadKey(ctx, thread)
+	if err != nil {
+		return keyring.DEK{}, keyring.WrappedDEK{}, err
+	}
+	dek, err := keyring.DEKFrom(k.dek.Bytes())
+	if err != nil {
+		return keyring.DEK{}, keyring.WrappedDEK{}, fmt.Errorf("natsx: copy workspace DEK: %w", err)
+	}
+	return dek, k.wrapped, nil
+}
+
+// Put encrypts r into the tenant's workspace under name, bound to
+// tenant/thread/name, and returns the object's information. name is the whole
+// object key ("artifacts/<thread>/<run>/<path>", "uploads/...", ...); it is not
+// a secret, and it is not what the ciphertext is bound to directly — see
+// sealedAddress.
+func (s *SealedStore) Put(ctx context.Context, tenant, thread, name string, r io.Reader) (ObjectInfo, error) {
+	if err := s.checkTarget(tenant, thread, name); err != nil {
+		return ObjectInfo{}, err
+	}
+	key, err := s.keyFor(ctx, thread)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	addr, err := sealedAddress(tenant, thread, name)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	wrapped, err := encodeWrapped(key.wrapped)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+
+	pr, pw := io.Pipe()
+	var size int64
+	encErr := make(chan error, 1)
+	go func() {
+		w, werr := seal.NewEncryptWriter(pw, key.dek, addr)
+		if werr != nil {
+			_ = pw.CloseWithError(werr)
+			encErr <- werr
+			return
+		}
+		n, cerr := io.Copy(w, r)
+		if cerr == nil {
+			cerr = w.Close()
+		}
+		size = n
+		_ = pw.CloseWithError(cerr)
+		encErr <- cerr
+	}()
+
+	meta := jetstream.ObjectMeta{
+		Name:     name,
+		Metadata: map[string]string{metadataWrappedDEK: wrapped},
+	}
+	info, putErr := s.store.Put(ctx, meta, pr)
+	if putErr != nil {
+		// Unblock the encryptor: Put stopped reading, so its next Write
+		// would otherwise wait forever.
+		_ = pr.CloseWithError(putErr)
+	}
+	if err := <-encErr; err != nil {
+		s.discard(ctx, name)
+		return ObjectInfo{}, fmt.Errorf("natsx: seal workspace object: %w", err)
+	}
+	if putErr != nil {
+		return ObjectInfo{}, fmt.Errorf("natsx: put workspace object: %w", putErr)
+	}
+
+	// The size is only known once the stream ended, so it is a second write.
+	// It is metadata, not authentication: a tampered size can only misreport
+	// a download's length, never change what decrypts.
+	meta.Metadata[metadataPlaintextSize] = strconv.FormatInt(size, 10)
+	if err := s.store.UpdateMeta(ctx, name, meta); err != nil {
+		s.discard(ctx, name)
+		return ObjectInfo{}, fmt.Errorf("natsx: record workspace object size: %w", err)
+	}
+	out := ObjectInfo{Name: name, Size: size}
+	if info != nil {
+		out.ModTime = info.ModTime
+	}
+	return out, nil
+}
+
+// Get returns a reader that decrypts the named object. The caller must close
+// it: seal authenticates every unread frame on Close, which is what stops a
+// short read from suppressing a later authentication failure.
+func (s *SealedStore) Get(ctx context.Context, tenant, thread, name string) (io.ReadCloser, error) {
+	if err := s.checkTarget(tenant, thread, name); err != nil {
+		return nil, err
+	}
+	obj, err := s.store.Get(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("natsx: get workspace object: %w", err)
+	}
+	info, err := obj.Info()
+	if err != nil {
+		_ = obj.Close()
+		return nil, fmt.Errorf("natsx: workspace object info: %w", err)
+	}
+	wrapped, err := wrappedFromInfo(info)
+	if err != nil {
+		_ = obj.Close()
+		return nil, err
+	}
+	if err := validateWrapped(tenant, thread, wrapped); err != nil {
+		_ = obj.Close()
+		return nil, err
+	}
+	dek, owns, err := s.unwrapForRead(ctx, wrapped)
+	if err != nil {
+		_ = obj.Close()
+		return nil, err
+	}
+	addr, err := sealedAddress(tenant, thread, name)
+	if err != nil {
+		if owns {
+			dek.Destroy()
+		}
+		_ = obj.Close()
+		return nil, err
+	}
+	rc, err := seal.NewDecryptReader(obj, dek, addr, plaintextCeiling(info))
+	if err != nil {
+		if owns {
+			dek.Destroy()
+		}
+		_ = obj.Close()
+		return nil, fmt.Errorf("natsx: unseal workspace object: %w", err)
+	}
+	return &sealedReader{rc: rc, obj: obj, dek: dek, owns: owns}, nil
+}
+
+// Stat returns one object's information without decrypting it. Size is the
+// plaintext size when the object recorded it.
+func (s *SealedStore) Stat(ctx context.Context, tenant, thread, name string) (ObjectInfo, error) {
+	if err := s.checkTarget(tenant, thread, name); err != nil {
+		return ObjectInfo{}, err
+	}
+	info, err := s.store.GetInfo(ctx, name)
+	if err != nil {
+		return ObjectInfo{}, fmt.Errorf("natsx: stat workspace object: %w", err)
+	}
+	return objectInfo(info), nil
+}
+
+// List returns every object in the tenant's workspace. Object names are IDs and
+// paths, never content, so a caller filters by its own prefix.
+func (s *SealedStore) List(ctx context.Context, tenant string) ([]ObjectInfo, error) {
+	if err := s.checkTenant(tenant); err != nil {
+		return nil, err
+	}
+	infos, err := s.store.List(ctx)
+	if errors.Is(err, jetstream.ErrNoObjectsFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("natsx: list workspace: %w", err)
+	}
+	out := make([]ObjectInfo, 0, len(infos))
+	for _, info := range infos {
+		out = append(out, objectInfo(info))
+	}
+	return out, nil
+}
+
+// checkTenant rejects a caller addressing a workspace other than this store's.
+func (s *SealedStore) checkTenant(tenant string) error {
+	if tenant != s.tenant {
+		return ErrTenantMismatch
+	}
+	return nil
+}
+
+// checkTarget validates every value that becomes an object key or part of the
+// authenticated address.
+func (s *SealedStore) checkTarget(tenant, thread, name string) error {
+	if err := s.checkTenant(tenant); err != nil {
+		return err
+	}
+	if !ValidID(thread) {
+		return fmt.Errorf("natsx: workspace thread: %w", ErrInvalidID)
+	}
+	if s.thread != "" && thread != s.thread {
+		return ErrThreadMismatch
+	}
+	if !validObjectName(name) {
+		return ErrInvalidObjectName
+	}
+	return nil
+}
+
+// keyFor returns the DEK a write uses: the delivered one on a node, the
+// thread's current one in the core.
+func (s *SealedStore) keyFor(ctx context.Context, thread string) (threadKey, error) {
+	if s.thread != "" {
+		if thread != s.thread {
+			return threadKey{}, ErrThreadMismatch
+		}
+		if s.dek.IsZero() {
+			return threadKey{}, ErrNoWorkspaceKey
+		}
+		return threadKey{dek: s.dek, wrapped: s.wrapped}, nil
+	}
+	return s.ensureThreadKey(ctx, thread)
+}
+
+// unwrapForRead returns the DEK for one object, and whether the caller owns it.
+// The core unwraps the object's own record every time, so destroying the
+// tenant's KEK takes effect on the very next read rather than when a cache
+// expires.
+func (s *SealedStore) unwrapForRead(ctx context.Context, wrapped keyring.WrappedDEK) (keyring.DEK, bool, error) {
+	if s.thread != "" {
+		return s.dek, false, nil
+	}
+	if s.km == nil {
+		return keyring.DEK{}, false, ErrKeyManagerRequired
+	}
+	dek, err := s.km.UnwrapDEK(ctx, wrapped)
+	if err != nil {
+		return keyring.DEK{}, false, fmt.Errorf("natsx: unwrap workspace DEK: %w", err)
+	}
+	return dek, true, nil
+}
+
+// ensureThreadKey returns the thread's DEK, creating the per-thread marker on
+// first use. A concurrent first writer is resolved by re-reading the marker
+// after writing it, so both processes converge on whoever wrote last; every
+// object still records its own wrapped DEK, so a lost race can never make an
+// object unreadable by the core.
+func (s *SealedStore) ensureThreadKey(ctx context.Context, thread string) (threadKey, error) {
+	if s.km == nil {
+		return threadKey{}, ErrKeyManagerRequired
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if k, ok := s.keys[thread]; ok {
+		return k, nil
+	}
+
+	marker := fmt.Sprintf(workspaceKeyObject, thread)
+	info, err := s.store.GetInfo(ctx, marker)
+	switch {
+	case err == nil:
+		k, err := s.unwrapMarker(ctx, thread, info)
+		if err != nil {
+			return threadKey{}, err
+		}
+		s.keys[thread] = k
+		return k, nil
+	case !errors.Is(err, jetstream.ErrObjectNotFound):
+		return threadKey{}, fmt.Errorf("natsx: read workspace key record: %w", err)
+	}
+
+	// First use for this thread: mint the DEK in the key manager (OpenBao
+	// transit generates it server-side) and publish its wrapped form.
+	_, wrapped, err := s.km.GenerateDEK(ctx, WorkspaceKEKID(s.tenant), keyring.KeyID(thread))
+	if err != nil {
+		return threadKey{}, fmt.Errorf("natsx: create workspace DEK: %w", err)
+	}
+	encoded, err := encodeWrapped(wrapped)
+	if err != nil {
+		return threadKey{}, err
+	}
+	if _, err := s.store.Put(ctx, jetstream.ObjectMeta{
+		Name:     marker,
+		Metadata: map[string]string{metadataWrappedDEK: encoded},
+	}, bytes.NewReader(nil)); err != nil {
+		return threadKey{}, fmt.Errorf("natsx: record workspace DEK: %w", err)
+	}
+	info, err = s.store.GetInfo(ctx, marker)
+	if err != nil {
+		return threadKey{}, fmt.Errorf("natsx: read back workspace DEK: %w", err)
+	}
+	k, err := s.unwrapMarker(ctx, thread, info)
+	if err != nil {
+		return threadKey{}, err
+	}
+	s.keys[thread] = k
+	return k, nil
+}
+
+// unwrapMarker turns a key record's metadata into the thread's DEK.
+func (s *SealedStore) unwrapMarker(ctx context.Context, thread string, info *jetstream.ObjectInfo) (threadKey, error) {
+	wrapped, err := wrappedFromInfo(info)
+	if err != nil {
+		return threadKey{}, err
+	}
+	if err := validateWrapped(s.tenant, thread, wrapped); err != nil {
+		return threadKey{}, err
+	}
+	dek, err := s.km.UnwrapDEK(ctx, wrapped)
+	if err != nil {
+		return threadKey{}, fmt.Errorf("natsx: unwrap workspace DEK: %w", err)
+	}
+	return threadKey{dek: dek, wrapped: wrapped}, nil
+}
+
+// discard removes a partially written object. It is best effort: the caller is
+// already returning the error that made the write fail.
+func (s *SealedStore) discard(ctx context.Context, name string) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_ = s.store.Delete(dctx, name)
+}
+
+// sealedReader closes the sealed stream, the object and the DEK it unwrapped.
+type sealedReader struct {
+	rc   io.ReadCloser
+	obj  jetstream.ObjectResult
+	dek  keyring.DEK
+	owns bool
+}
+
+func (r *sealedReader) Read(p []byte) (int, error) { return r.rc.Read(p) }
+
+func (r *sealedReader) Close() error {
+	err := r.rc.Close()
+	if cerr := r.obj.Close(); err == nil {
+		err = cerr
+	}
+	if r.owns {
+		r.dek.Destroy()
+	}
+	return err
+}
+
+// validObjectName refuses an object key that is absolute, too long, or
+// contains an empty, "." or ".." segment. The same rule guards what reaches the
+// object store's chunk subjects.
+func validObjectName(name string) bool {
+	if name == "" || len(name) > maxObjectNameBytes || strings.HasPrefix(name, "/") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		switch part {
+		case "", ".", "..":
+			return false
+		}
+	}
+	for _, c := range name {
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// sealedAddress is what the ciphertext is bound to. seal's object address takes
+// exactly two components and permits no "/" in either, while a workspace name
+// is a full object key that may be long and contain slashes. The address is
+// therefore the thread plus the SHA-256 of the exact object key: moving the
+// object to another key, thread or tenant changes the address and the object
+// stops authenticating, without weakening the binding to a truncated name.
+func sealedAddress(tenant, thread, name string) (seal.ObjectAddress, error) {
+	sum := sha256.Sum256([]byte(name))
+	object := thread + ":" + hex.EncodeToString(sum[:])
+	addr, err := seal.NewObjectAddress(tenant, object)
+	if err != nil {
+		return seal.ObjectAddress{}, fmt.Errorf("natsx: workspace address: %w", err)
+	}
+	return addr, nil
+}
+
+// validateWrapped binds a wrapped DEK to the tenant's KEK and the thread it
+// protects. The record carries both, so a record lifted from another object or
+// another tenant is refused before it reaches the key manager.
+func validateWrapped(tenant, thread string, wrapped keyring.WrappedDEK) error {
+	if err := wrapped.Validate(); err != nil {
+		return fmt.Errorf("natsx: workspace key: %w", err)
+	}
+	if wrapped.KEKID != WorkspaceKEKID(tenant) || wrapped.KeyID != keyring.KeyID(thread) {
+		return ErrWorkspaceKeyMismatch
+	}
+	return nil
+}
+
+// encodeWrapped renders a wrapped DEK for object metadata.
+func encodeWrapped(wrapped keyring.WrappedDEK) (string, error) {
+	raw, err := wrapped.MarshalBinary()
+	if err != nil {
+		return "", fmt.Errorf("natsx: encode workspace key: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// wrappedFromInfo reads and validates the wrapped DEK an object carries.
+func wrappedFromInfo(info *jetstream.ObjectInfo) (keyring.WrappedDEK, error) {
+	if info == nil || info.Metadata == nil {
+		return keyring.WrappedDEK{}, ErrNoWorkspaceKey
+	}
+	encoded := info.Metadata[metadataWrappedDEK]
+	if encoded == "" {
+		return keyring.WrappedDEK{}, ErrNoWorkspaceKey
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return keyring.WrappedDEK{}, ErrNoWorkspaceKey
+	}
+	var wrapped keyring.WrappedDEK
+	if err := wrapped.UnmarshalBinary(raw); err != nil {
+		return keyring.WrappedDEK{}, fmt.Errorf("natsx: workspace key record: %w", err)
+	}
+	return wrapped, nil
+}
+
+// objectInfo maps an object store record to the store's view, preferring the
+// recorded plaintext size.
+func objectInfo(info *jetstream.ObjectInfo) ObjectInfo {
+	size := ciphertextSize(info)
+	out := ObjectInfo{Name: info.Name, Size: size, ModTime: info.ModTime}
+	if raw, ok := info.Metadata[metadataPlaintextSize]; ok {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 && n <= size {
+			out.Size = n
+		}
+	}
+	return out
+}
+
+// ciphertextSize converts the store's unsigned length, saturating rather than
+// wrapping. An object larger than MaxInt64 is not a workspace object.
+func ciphertextSize(info *jetstream.ObjectInfo) int64 {
+	if info == nil {
+		return 0
+	}
+	if info.Size > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(info.Size)
+}
+
+// plaintextCeiling is the decryption ceiling for one object: its recorded
+// plaintext size when that is believable, otherwise the ciphertext size, which
+// is always at least as large as the plaintext.
+func plaintextCeiling(info *jetstream.ObjectInfo) int64 {
+	if info == nil {
+		return 1
+	}
+	size := ciphertextSize(info)
+	if raw, ok := info.Metadata[metadataPlaintextSize]; ok {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= size {
+			return n
+		}
+	}
+	if size <= 0 {
+		return 1
+	}
+	return size
+}
+
+// WorkspaceTTLFromEnv returns WORKSPACE_TTL as a duration, defaulting to
+// DefaultWorkspaceTTL. A malformed or non-positive value is an error rather
+// than a silent fallback: a shorter retention than the operator intended loses
+// files, and a longer one keeps them past the design's promise.
+func WorkspaceTTLFromEnv() (time.Duration, error) {
+	raw := os.Getenv("WORKSPACE_TTL")
+	if raw == "" {
+		return DefaultWorkspaceTTL, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("natsx: WORKSPACE_TTL: %w", err)
+	}
+	if d <= 0 {
+		return 0, errors.New("natsx: WORKSPACE_TTL must be positive")
+	}
+	return d, nil
+}
+
+// CheckWorkspaceTTL refuses a workspace retention shorter than the sandbox
+// maximum lifetime. An archive must outlive the sandbox it came from, or a
+// resumed thread starts with an empty workspace.
+func CheckWorkspaceTTL(ttl, maxLifetime time.Duration) error {
+	if ttl <= 0 {
+		return errors.New("natsx: WORKSPACE_TTL must be positive")
+	}
+	if maxLifetime <= 0 {
+		return errors.New("natsx: sandbox maximum lifetime must be positive")
+	}
+	if ttl < maxLifetime {
+		return fmt.Errorf(
+			"natsx: WORKSPACE_TTL %s is shorter than SANDBOX_MAX_LIFETIME %s", ttl, maxLifetime)
+	}
+	return nil
+}
+
+// KeyManagerFromEnv opens the key manager the core processes use to wrap and
+// unwrap workspace DEKs: OpenBao transit in development and production alike.
+// OPENBAO_ADDR and OPENBAO_TOKEN are required; a core with no key manager can
+// neither read nor write the workspace, so failing at startup is the only
+// answer that is not an outage later. The token never appears in an error, a
+// log line or the returned value.
+func KeyManagerFromEnv(ctx context.Context) (keyring.KeyManager, error) {
+	addr := os.Getenv("OPENBAO_ADDR")
+	token := os.Getenv("OPENBAO_TOKEN")
+	if addr == "" || token == "" {
+		return nil, errors.New("natsx: OPENBAO_ADDR and OPENBAO_TOKEN are required for workspace encryption")
+	}
+	km, err := openbaotransit.Open(ctx, openbaotransit.Config{
+		Address:   addr,
+		Token:     token,
+		MountPath: os.Getenv("OPENBAO_TRANSIT_MOUNT"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("natsx: openbao transit: %w", err)
+	}
+	return km, nil
+}

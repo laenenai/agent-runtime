@@ -2,6 +2,7 @@ package natsx_test
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestValidID(t *testing.T) {
 func TestWorkspaceBucketRejectsBadTenant(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	if _, err := natsx.WorkspaceBucket(context.Background(), js, "a.b"); err == nil {
+	if _, err := natsx.WorkspaceBucket(context.Background(), js, "a.b", nil); err == nil {
 		t.Fatal("want error for invalid tenant")
 	}
 }
@@ -38,18 +39,24 @@ func TestWorkspaceBucketCreatesAndReuses(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	_, js := testenv.NATS(t)
-	b1, err := natsx.WorkspaceBucket(ctx, js, "t1")
+	km := testKeys(t)
+	b1, err := natsx.WorkspaceBucket(ctx, js, "t1", km)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b1.PutBytes(ctx, "k", []byte("v")); err != nil {
+	if _, err := b1.Put(ctx, "t1", "th1", "k", strings.NewReader("v")); err != nil {
 		t.Fatal(err)
 	}
-	b2, err := natsx.WorkspaceBucket(ctx, js, "t1")
+	b2, err := natsx.WorkspaceBucket(ctx, js, "t1", km)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := b2.GetBytes(ctx, "k")
+	rc, err := b2.Get(ctx, "t1", "th1", "k")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	got, err := io.ReadAll(rc)
 	if err != nil || string(got) != "v" {
 		t.Fatalf("got %q, %v", got, err)
 	}

@@ -27,6 +27,8 @@ import (
 	restate "github.com/restatedev/sdk-go"
 	"github.com/restatedev/sdk-go/server"
 
+	"github.com/laenenai/keyring"
+
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -101,6 +103,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// An archive must outlive the sandbox it came from. A WORKSPACE_TTL below
+	// SANDBOX_MAX_LIFETIME loses users' files, so it is a startup error.
+	workspaceTTL, err := natsx.WorkspaceTTLFromEnv()
+	if err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
+	if err := natsx.CheckWorkspaceTTL(workspaceTTL, lifetime); err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
 	session.SetLifecycle(idle, lifetime)
 
 	nc, err := natsx.Connect(natsx.Options{
@@ -121,6 +132,15 @@ func run() error {
 	}
 	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
 		return fmt.Errorf("runtime: ensure streams: %w", err)
+	}
+	// The core holds the unwrap step: sandbox nodes only ever receive the
+	// plaintext DEK for the threads they were assigned.
+	keys, err := natsx.KeyManagerFromEnv(ctx)
+	if err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
+	if closer, ok := keys.(keyring.Closer); ok {
+		defer func() { _ = closer.Close() }()
 	}
 
 	// The control view must load before the endpoint is healthy: a run that
@@ -203,7 +223,7 @@ func run() error {
 		Pub:              pub,
 		Audit:            js,
 	}
-	sandbox := &session.Object{NC: nc, JS: js}
+	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
 
 	identityKey := os.Getenv("RESTATE_IDENTITY_PUBLIC_KEY")
 	if identityKey == "" {

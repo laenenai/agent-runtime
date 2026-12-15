@@ -67,6 +67,12 @@ logs="build/dev/logs"
 nats_url="nats://127.0.0.1:${nats_port}"
 ingress_url="http://127.0.0.1:${ingress_port}"
 searxng_url="http://127.0.0.1:${searxng_port}"
+# OpenBao transit wraps the per-thread workspace DEKs. The dev root token is
+# the same disposable placeholder deploy/dev/compose.yaml starts with; it is
+# passed only in the runtime's and the gateway's environments and never
+# printed.
+openbao_url="http://127.0.0.1:${AR_OPENBAO_PORT:-18200}"
+openbao_token="dev-root-token"
 gateway_url="http://127.0.0.1:${AR_AGENTGATEWAY_PORT:-13000}/mcp"
 # The dev issuer plays the app: it mints the run tokens the CLI sends and
 # publishes the JWKS apigw verifies them against.
@@ -231,6 +237,24 @@ if ! await_port "$admin_port" 30; then
   echo "dev: Restate admin did not accept connections on 127.0.0.1:${admin_port} within 30s — see: docker compose -f deploy/dev/compose.yaml logs restate" >&2
   exit 1
 fi
+if ! await_port "${AR_OPENBAO_PORT:-18200}" 30; then
+  echo "dev: OpenBao did not listen on ${openbao_url} within 30s — see: docker compose -f deploy/dev/compose.yaml logs openbao" >&2
+  exit 1
+fi
+# The runtime creates a tenant's transit key on first use, so the transit mount
+# itself has to exist before the first workspace write. openbao-init makes it,
+# and a grep on the mount list is the readiness signal that says so.
+openbao_deadline=$((SECONDS + 30))
+while ((SECONDS < openbao_deadline)); do
+  if curl -fsS -H "X-Vault-Token: $openbao_token" "$openbao_url/v1/sys/mounts" 2>/dev/null | grep -q '"transit/"'; then
+    break
+  fi
+  sleep 0.3
+done
+if ((SECONDS >= openbao_deadline)); then
+  echo "dev: OpenBao never showed the transit mount — see: docker compose -f deploy/dev/compose.yaml logs openbao-init" >&2
+  exit 1
+fi
 # MCP is optional: the runtime retries discovery, so a slow gateway only delays
 # the MCP tools rather than failing the stack.
 if ! await_port "${AR_AGENTGATEWAY_PORT:-13000}" 30; then
@@ -272,6 +296,8 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     MODELS="$models_csv" \
     SEARXNG_URL="$searxng_url" \
     MCP_GATEWAY_URL="$gateway_url" \
+    OPENBAO_ADDR="$openbao_url" \
+    OPENBAO_TOKEN="$openbao_token" \
     TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
     MCP_TARGETS=notes,tools \
     BASELINE_TOOLS=fx_convert,fx_rates,time_now,time_convert,time_add_business_days,holidays_list,weather_forecast,units_convert,notes.list,notes.get \
@@ -313,6 +339,8 @@ fi
     RESTATE_INGRESS="$ingress_url" \
     APP_JWKS_URL="$issuer_url/.well-known/jwks.json" \
     APP_ISSUER="$issuer_url" \
+    OPENBAO_ADDR="$openbao_url" \
+    OPENBAO_TOKEN="$openbao_token" \
     MODELS="$models_csv" \
     NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \

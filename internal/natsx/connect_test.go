@@ -261,7 +261,7 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := natsx.WorkspaceBucket(ctx, rjs, "t1"); err != nil {
+	if _, err := natsx.WorkspaceBucket(ctx, rjs, "t1", testKeys(t)); err != nil {
 		t.Fatalf("runtime creates ws-t1: %v", err)
 	}
 

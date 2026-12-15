@@ -22,6 +22,8 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/keyring"
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
@@ -123,7 +125,7 @@ func TestRunEndToEnd(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
@@ -238,7 +240,7 @@ func TestRunReturnsNewMessages(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 
 	var send agent.SendOutput
@@ -335,7 +337,7 @@ func TestThreadKeepsNoTranscript(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 
 	const secret = "the user message the thread must not keep"
@@ -389,7 +391,7 @@ func TestThreadStateExpires(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 
 	var send agent.SendOutput
@@ -511,7 +513,7 @@ func TestRunUsesRequestedModel(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 
 	var send agent.SendOutput
@@ -612,7 +614,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
@@ -726,7 +728,7 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemonWith(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1}, vms)
 	waitForNode(ctx, t, js, "n1")
@@ -853,10 +855,11 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 		Pub:      events.NewPublisher(js),
 		Audit:    js,
 	}
+	keys := testenv.Keys(t)
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
 	base := t.TempDir()
 	startDaemonWith(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1}, node.NewLocalManager(base))
@@ -873,7 +876,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 		t.Fatalf("first WorkflowOutput: %v", err)
 	}
 
-	waitForArchiveAndNoWorkspace(ctx, t, js, "t1", "s1", base, sid)
+	waitForArchiveAndNoWorkspace(ctx, t, js, keys, "t1", "s1", base, sid)
 
 	var second agent.SendOutput
 	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("read")}, &second); err != nil {
@@ -926,7 +929,7 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
@@ -992,15 +995,15 @@ func waitForNode(ctx context.Context, t *testing.T, js jetstream.JetStream, node
 
 // waitForArchiveAndNoWorkspace waits until the thread's archive exists and the
 // sandbox's local workspace directory is gone.
-func waitForArchiveAndNoWorkspace(ctx context.Context, t *testing.T, js jetstream.JetStream, tenant, thread, base, sid string) {
+func waitForArchiveAndNoWorkspace(ctx context.Context, t *testing.T, js jetstream.JetStream, keys keyring.KeyManager, tenant, thread, base, sid string) {
 	t.Helper()
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant)
+	store, err := natsx.WorkspaceBucket(ctx, js, tenant, keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		_, aerr := store.GetInfo(ctx, "threads/"+thread+"/workspace.tar.gz")
+		_, aerr := store.Stat(ctx, tenant, thread, "threads/"+thread+"/workspace.tar.gz")
 		_, serr := os.Stat(filepath.Join(base, sid))
 		if aerr == nil && os.IsNotExist(serr) {
 			return
@@ -1109,7 +1112,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
@@ -1352,7 +1355,7 @@ func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
 
 	for i := 0; i < 3; i++ {

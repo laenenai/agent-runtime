@@ -27,7 +27,7 @@ func TestEnsureWithoutNodeTimesOut(t *testing.T) {
 	claimTimeout = 2 * time.Second
 	t.Cleanup(func() { claimTimeout = old })
 
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&Object{NC: nc, JS: js}))
+	ing := testenv.RestateEndpoint(t, restate.Reflect(&Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
 
 	// No daemon is started, so nothing can claim the session.
 	var a Assignment

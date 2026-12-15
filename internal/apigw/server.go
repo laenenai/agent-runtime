@@ -17,6 +17,7 @@
 package apigw
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -37,6 +38,8 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/laenenai/keyring"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
@@ -114,6 +117,11 @@ type Config struct {
 	// DefaultModel is the model a message that names none gets. Empty means
 	// the first entry of Models.
 	DefaultModel string
+	// Keys is the tenant key manager this gateway uses to unwrap a thread's
+	// workspace DEK when it stages an upload or streams an artifact. It is
+	// required by every call that touches the workspace: without it the
+	// gateway cannot read or write a sealed object, and it fails closed.
+	Keys keyring.KeyManager
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -124,6 +132,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	}
 	api := &api{
 		js:              js,
+		keys:            cfg.Keys,
 		sender:          s,
 		maxDevFileBytes: maxBytes,
 		models:          cfg.Models,
@@ -151,6 +160,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 // api serves both Connect services.
 type api struct {
 	js              jetstream.JetStream
+	keys            keyring.KeyManager
 	sender          ThreadSender
 	maxDevFileBytes int64
 	models          []string
@@ -498,7 +508,7 @@ func (a *api) GetArtifact(
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("artifact path"))
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, a.js, c.tenant)
+	store, err := natsx.WorkspaceBucket(ctx, a.js, c.tenant, a.keys)
 	if err != nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("open the tenant's workspace"))
 	}
@@ -511,38 +521,50 @@ func (a *api) GetArtifact(
 		if tenant != c.tenant {
 			return artifactNotFound()
 		}
-		obj, err := store.Get(ctx, artifactKey(threadID, runID, artifactPath))
-		if err != nil {
-			if errors.Is(err, jetstream.ErrObjectNotFound) {
-				return artifactNotFound()
-			}
-			return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
-		}
-		return streamArtifact(stream, obj, artifactPath)
+		return a.streamArtifact(ctx, stream, store, c.tenant, threadID,
+			artifactKey(threadID, runID, artifactPath), artifactPath)
 	}
 
-	key, err := a.latestArtifact(ctx, store, threadID, artifactPath)
+	key, err := a.latestArtifact(ctx, store, c.tenant, threadID, artifactPath)
 	if err != nil {
 		return err
 	}
-	obj, err := store.Get(ctx, key)
+	return a.streamArtifact(ctx, stream, store, c.tenant, threadID, key, artifactPath)
+}
+
+// streamArtifact decrypts one exported object and streams it. Size is the
+// recorded plaintext length, which the first chunk reports.
+func (a *api) streamArtifact(
+	ctx context.Context,
+	stream *connect.ServerStream[v1.ArtifactChunk],
+	store *natsx.SealedStore,
+	tenant, threadID, key, artifactPath string,
+) error {
+	info, err := store.Stat(ctx, tenant, threadID, key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrObjectNotFound) {
 			return artifactNotFound()
 		}
 		return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
 	}
-	return streamArtifact(stream, obj, artifactPath)
+	if info.Size > maxArtifactDownloadBytes {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("artifact is larger than the download limit"))
+	}
+	obj, err := store.Get(ctx, tenant, threadID, key)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrObjectNotFound) {
+			return artifactNotFound()
+		}
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
+	}
+	return streamSealed(stream, obj, info.Size, artifactPath)
 }
 
 // latestArtifact returns the newest key under artifacts/<thread>/ whose path
 // below its run directory is artifactPath.
-func (a *api) latestArtifact(ctx context.Context, store jetstream.ObjectStore, threadID, artifactPath string) (string, error) {
-	infos, err := store.List(ctx)
+func (a *api) latestArtifact(ctx context.Context, store *natsx.SealedStore, tenant, threadID, artifactPath string) (string, error) {
+	infos, err := store.List(ctx, tenant)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrNoObjectsFound) {
-			return "", artifactNotFound()
-		}
 		return "", connect.NewError(connect.CodeUnavailable, errors.New("list the tenant's artifacts"))
 	}
 	prefix := artifactPrefix(threadID)
@@ -570,19 +592,11 @@ func (a *api) latestArtifact(ctx context.Context, store jetstream.ObjectStore, t
 	return best, nil
 }
 
-// streamArtifact sends one object in fixed-size chunks. The first chunk names
-// the file and its total size; a stream that fails mid-file is a transport
-// error, which Connect ends the stream with.
-func streamArtifact(stream *connect.ServerStream[v1.ArtifactChunk], obj jetstream.ObjectResult, p string) error {
+// streamSealed sends one decrypted object in fixed-size chunks. The first
+// chunk names the file and its total size; a stream that fails mid-file is a
+// transport error, which Connect ends the stream with.
+func streamSealed(stream *connect.ServerStream[v1.ArtifactChunk], obj io.ReadCloser, total int64, p string) error {
 	defer func() { _ = obj.Close() }()
-	info, err := obj.Info()
-	if err != nil {
-		return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
-	}
-	if info.Size > uint64(maxArtifactDownloadBytes) {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("artifact is larger than the download limit"))
-	}
-	total := int64(info.Size)
 	buf := make([]byte, artifactChunkBytes)
 	first := true
 	for {
@@ -926,7 +940,7 @@ func (a *api) stageFiles(
 		names[i] = name
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, a.js, tenant)
+	store, err := natsx.WorkspaceBucket(ctx, a.js, tenant, a.keys)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("open the tenant's workspace"))
 	}
@@ -938,7 +952,7 @@ func (a *api) stageFiles(
 			return nil, connect.NewError(connect.CodeInternal, errors.New("generate an upload path"))
 		}
 		key := uploadsPrefix + threadID + "/" + dir + "/" + names[i]
-		if _, err := store.PutBytes(ctx, key, f.GetContent()); err != nil {
+		if _, err := store.Put(ctx, tenant, threadID, key, bytes.NewReader(f.GetContent())); err != nil {
 			return nil, connect.NewError(connect.CodeInternal, errors.New("store an uploaded file"))
 		}
 		staged = append(staged, sandboxproto.StageFile{ObjectKey: key, Path: names[i]})

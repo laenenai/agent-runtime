@@ -25,6 +25,8 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/keyring"
+
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn"
@@ -91,6 +93,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("apigw: replay cache: %w", err)
 	}
+	// Staging an upload and streaming an artifact both read or write the
+	// sealed workspace, so the gateway needs the same tenant key manager the
+	// runtime holds. A gateway without one could not open an artifact.
+	keys, err := natsx.KeyManagerFromEnv(ctx)
+	if err != nil {
+		return fmt.Errorf("apigw: %w", err)
+	}
+	if closer, ok := keys.(keyring.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
 
 	handler := apigw.New(
 		apigw.Config{
@@ -100,6 +112,7 @@ func run() error {
 			Replay:       replay,
 			Models:       models,
 			DefaultModel: defaultModel,
+			Keys:         keys,
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},

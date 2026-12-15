@@ -35,6 +35,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/keyring"
+
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )
@@ -179,6 +181,10 @@ type ArchiveResult struct {
 type Object struct {
 	NC *nats.Conn
 	JS jetstream.JetStream
+	// Keys is the tenant key manager the core uses to unwrap thread DEKs.
+	// The node that runs the sandbox never sees it; the DEK it needs travels
+	// in the CreateMsg and in workspace commands.
+	Keys keyring.KeyManager
 }
 
 // ServiceName pins the registered name. A caller addresses "SandboxSession",
@@ -352,7 +358,7 @@ func (o *Object) Do(ctx restate.ObjectContext, cmd proto.Command) (proto.Result,
 	setAssignment(ctx, a)
 	defer o.clearPending(ctx)
 
-	if err := o.send(ctx, a.NodeID, sid, cmd); err != nil {
+	if err := o.send(ctx, a, sid, cmd); err != nil {
 		return proto.Result{}, err
 	}
 
@@ -593,11 +599,11 @@ func (o *Object) restoreArchive(ctx restate.ObjectContext, tenant, thread string
 		return false, nil
 	}
 	exists, err := restate.Run(ctx, func(rctx restate.RunContext) (bool, error) {
-		store, err := natsx.WorkspaceBucket(rctx, o.JS, tenant)
+		store, err := natsx.WorkspaceBucket(rctx, o.JS, tenant, o.Keys)
 		if err != nil {
 			return false, err
 		}
-		_, err = store.GetInfo(rctx, workspaceArchiveKey(thread))
+		_, err = store.Stat(rctx, tenant, thread, workspaceArchiveKey(thread))
 		if errors.Is(err, jetstream.ErrObjectNotFound) {
 			return false, nil
 		}
@@ -657,7 +663,7 @@ func (o *Object) runOp(ctx restate.ObjectContext, sid string, a Assignment, op p
 		AwakeableID: aw.Id(),
 		Op:          op,
 	}
-	if err := o.send(ctx, a.NodeID, sid, cmd); err != nil {
+	if err := o.send(ctx, a, sid, cmd); err != nil {
 		return proto.Result{}, err
 	}
 	after := restate.After(ctx, timeout+execGrace)
@@ -707,20 +713,31 @@ func (o *Object) nextJobID(ctx restate.ObjectContext, sid string) (string, error
 // send delivers a command to the assigned node, retrying an unacknowledged
 // attempt a bounded number of times. It runs inside a Restate Run step, so
 // "sent" is journaled and a replay does not send twice.
-func (o *Object) send(ctx restate.ObjectContext, nodeID, sid string, cmd proto.Command) error {
-	if !natsx.ValidID(nodeID) {
+//
+// The thread's workspace key is attached inside that step, for the commands
+// that may move files: the key is derived and used within one journaled step
+// and never becomes a Restate state value.
+func (o *Object) send(ctx restate.ObjectContext, a Assignment, sid string, cmd proto.Command) error {
+	if !natsx.ValidID(a.NodeID) {
 		return restate.TerminalErrorf("sandbox node id: %v", natsx.ErrInvalidID)
 	}
-	subj := proto.SubjCmd(nodeID, sid)
+	subj := proto.SubjCmd(a.NodeID, sid)
 	if subj == "" {
 		return restate.TerminalErrorf("sandbox command subject: %v", natsx.ErrInvalidID)
 	}
-	body, err := json.Marshal(cmd)
-	if err != nil {
-		return restate.TerminalErrorf("sandbox command: encode: %v", err)
-	}
 
 	return restate.RunVoid(ctx, func(rctx restate.RunContext) error {
+		if workspaceKeyOp(cmd.Op) {
+			key, err := o.threadKey(rctx, a.Tenant, a.Thread)
+			if err != nil {
+				return fmt.Errorf("workspace key: %w", err)
+			}
+			cmd.WorkspaceKey = key
+		}
+		body, err := proto.EncodeCommand(cmd)
+		if err != nil {
+			return restate.ToTerminalError(fmt.Errorf("encode command: %w", err))
+		}
 		for attempt := 0; attempt < commandAttempts; attempt++ {
 			if err := o.request(rctx, subj, body); err != nil {
 				if attempt == commandAttempts-1 {
@@ -789,12 +806,46 @@ func (o *Object) request(ctx context.Context, subj string, body []byte) error {
 	return nil
 }
 
+// threadKey returns the thread's workspace key for one message. It is called
+// from inside a Restate Run step, so the key is derived and used there and is
+// never written to Restate state.
+func (o *Object) threadKey(ctx context.Context, tenant, thread string) (*proto.ThreadKey, error) {
+	if o.Keys == nil {
+		return nil, errors.New("sandbox session: workspace key manager is required")
+	}
+	store, err := natsx.WorkspaceBucket(ctx, o.JS, tenant, o.Keys)
+	if err != nil {
+		return nil, err
+	}
+	dek, wrapped, err := store.ThreadKey(ctx, thread)
+	if err != nil {
+		return nil, err
+	}
+	return proto.NewThreadKey(dek, wrapped), nil
+}
+
+// workspaceKeyOp reports whether a command may read or write the tenant's
+// workspace, and therefore needs the thread's DEK.
+func workspaceKeyOp(op proto.Op) bool {
+	switch op {
+	case proto.OpExec, proto.OpExport, proto.OpArchive:
+		return true
+	default:
+		return false
+	}
+}
+
 // publishCreate asks any node with capacity for a VM. The JetStream message ID
 // includes the journaled creation instant: a retried publish for one creation
 // is deduplicated, while a sandbox recreated after expiry inside the stream's
 // dedup window still reaches a node.
 func (o *Object) publishCreate(ctx context.Context, create proto.CreateMsg) error {
-	body, err := json.Marshal(create)
+	key, err := o.threadKey(ctx, create.Tenant, create.Thread)
+	if err != nil {
+		return fmt.Errorf("workspace key: %w", err)
+	}
+	create.WorkspaceKey = key
+	body, err := proto.EncodeCreateMsg(create)
 	if err != nil {
 		return fmt.Errorf("encode create message: %w", err)
 	}
