@@ -559,9 +559,9 @@ vCPU, memory, workspace disk size, per-exec timeout, session maximum lifetime, o
 | Run state while running | Restate | Journals retained briefly, then dropped |
 | Run audit records | Audit store (append-only) | Per compliance policy |
 | Temporary files, large tool payloads, workspace archives | NATS Object Store | TTL |
-| Durable artifacts (exported reports, generated HTML, converted documents) | **MinIO** (S3-compatible), per-tenant buckets | Until deleted / per tenant policy |
+| Durable artifacts (exported reports, generated HTML, converted documents) | **The app's own S3 storage** (SeaweedFS in development), through the output grant (§13a); superseded by §1a: the runtime keeps no durable artifacts. Per-tenant buckets | Until deleted / per tenant policy |
 
-The Preview Origin serves generated HTML from MinIO.
+The Preview Origin serves generated HTML from the app's storage.
 
 ## 17. Identity and tenancy
 
