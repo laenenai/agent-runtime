@@ -1,10 +1,13 @@
 package natsx_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/nats-io/nats.go"
 
@@ -241,4 +244,64 @@ func assertSubscribeAllowed(t *testing.T, sub *nats.Subscription) {
 func isPermissionViolation(err error) bool {
 	return err != nil && (errors.Is(err, nats.ErrPermissionViolation) ||
 		strings.Contains(strings.ToLower(err.Error()), "permissions violation"))
+}
+
+// TestNodeCanDoItsWork proves the least-privilege rules still let a node do
+// its job against the real dev nats.conf: stream live output on its own
+// subject, and read and write a tenant's workspace object store (staging,
+// archives, exports). NATS wildcards match whole tokens only, so a rule such
+// as "OBJ_ws-*" would silently match nothing; this test catches that.
+func TestNodeCanDoItsWork(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// The core creates the tenant bucket; the node only uses it.
+	rjs, err := jetstream.New(dev.Connect(t, "runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := natsx.WorkspaceBucket(ctx, rjs, "t1"); err != nil {
+		t.Fatalf("runtime creates ws-t1: %v", err)
+	}
+
+	nc := dev.Connect(t, "node-a")
+	if err := nc.Publish("sandbox.node.a.s1.out", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.FlushTimeout(2 * time.Second); err != nil || nc.LastError() != nil {
+		t.Fatalf("node-a publishing its own output: flush=%v last=%v", err, nc.LastError())
+	}
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := js.ObjectStore(ctx, "ws-t1")
+	if err != nil {
+		t.Fatalf("node-a opening ws-t1: %v", err)
+	}
+	if _, err := store.PutBytes(ctx, "outputs/s1/j1.log", []byte("hello")); err != nil {
+		t.Fatalf("node-a writing an object: %v", err)
+	}
+	got, err := store.GetBytes(ctx, "outputs/s1/j1.log")
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("node-a reading an object: %q, %v", got, err)
+	}
+}
+
+// TestNodeDeniedOnEveryNonObjectStream guards future streams too: every
+// stream the runtime creates that is not a workspace object store must be
+// closed to nodes.
+func TestNodeDeniedOnEveryNonObjectStream(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	for _, stream := range []string{"RUN_EVENTS", "AUDIT_EVENTS", "SANDBOX_RESULTS", "KV_controls", "KV_token_jti"} {
+		for _, api := range []string{"STREAM.INFO.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE."} {
+			subject := "$JS.API." + api + stream
+			if api == "CONSUMER.CREATE." {
+				subject += ".node-a"
+			}
+			t.Run(subject, func(t *testing.T) { assertPublishDenied(t, dev, "node-a", subject) })
+		}
+	}
 }
