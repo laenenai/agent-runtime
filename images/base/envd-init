@@ -11,6 +11,18 @@ mountpoint -q /proc || mount -t proc proc /proc
 mountpoint -q /sys || mount -t sysfs sysfs /sys
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
 
+# /tmp is read-only on the root image, but LibreOffice and Chromium both need a
+# writable scratch directory (a UNO pipe, a profile socket directory). A tmpfs
+# gives every session its own, matching the Docker backend's /tmp tmpfs.
+mkdir -p /tmp
+mountpoint -q /tmp || mount -t tmpfs -o size=256m,mode=1777 tmpfs /tmp
+
+# Chromium backs its shared memory with /dev/shm and hangs in headless mode when
+# the directory is missing. devtmpfs does not provide it; the Docker backend
+# does, so mount one here too.
+mkdir -p /dev/shm
+mountpoint -q /dev/shm || mount -t tmpfs -o size=256m,mode=1777 tmpfs /dev/shm
+
 mkdir -p /workspace
 mount -t ext4 /dev/vdb /workspace
 

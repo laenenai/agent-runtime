@@ -159,6 +159,43 @@ func RunVMManagerSuite(t *testing.T, newManager func(t *testing.T) node.VMManage
 			t.Errorf("stderr = %q, want it to mention a read-only file system", errs)
 		}
 	})
+
+	t.Run("DocumentToolchain", func(t *testing.T) {
+		vm := start(t, newManager(t), "doc-tools")
+
+		// Every document skill in skills/examples drives one of these; a
+		// backend whose image lacks one cannot run those skills at all.
+		commands := []struct {
+			name string
+			code string
+		}{
+			{"pandoc", "pandoc --version"},
+			{"soffice", "soffice --headless --version"},
+			{"chromium", "chromium --headless=new --no-sandbox --dump-dom about:blank"},
+			{"pdftotext", "pdftotext -v"},
+		}
+		for _, cmd := range commands {
+			_, errs, exit := execVMFull(t, vm, "bash", cmd.code)
+			if exit.Code != 0 {
+				t.Errorf("%s: exit = %+v, want code 0\nstderr: %s", cmd.name, exit, strings.TrimSpace(errs))
+			}
+		}
+
+		// Markdown to docx with pandoc, then docx to PDF with LibreOffice
+		// headless: the two conversions the doc-converter skill relies on.
+		// Both outputs must be non-empty, so a converter that exits 0 without
+		// writing a file fails here.
+		_, errs, exit := execVMFull(t, vm, "bash", `set -euo pipefail
+mkdir -p out
+printf '# Report\n\nTwo lines of markdown.\n' > doc.md
+pandoc doc.md -o out/doc.docx
+soffice --headless --convert-to pdf --outdir out out/doc.docx
+test -s out/doc.docx
+test -s out/doc.pdf`)
+		if exit.Code != 0 {
+			t.Fatalf("markdown conversion: exit = %+v, want code 0\nstderr: %s", exit, strings.TrimSpace(errs))
+		}
+	})
 }
 
 // start launches one session through the manager under test and destroys it

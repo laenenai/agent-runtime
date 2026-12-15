@@ -30,4 +30,31 @@ func TestExampleSkillsLoad(t *testing.T) {
 	if !slices.Contains(files, "scripts/profile.py") {
 		t.Errorf("Files = %v, want scripts/profile.py", files)
 	}
+
+	converter, ok := c.Get("doc-converter")
+	if !ok {
+		t.Fatal("doc-converter not loaded")
+	}
+	for _, tool := range []string{"bash", "python"} {
+		if !slices.Contains(converter.AllowedTools, tool) {
+			t.Errorf("doc-converter AllowedTools = %v, want %s", converter.AllowedTools, tool)
+		}
+	}
+
+	report, ok := c.Get("html-report")
+	if !ok {
+		t.Fatal("html-report not loaded")
+	}
+	for _, tool := range []string{"bash", "python"} {
+		if !slices.Contains(report.AllowedTools, tool) {
+			t.Errorf("html-report AllowedTools = %v, want %s", report.AllowedTools, tool)
+		}
+	}
+	files, err = c.Files("html-report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(files, "assets/report.html.j2") {
+		t.Errorf("html-report Files = %v, want assets/report.html.j2", files)
+	}
 }
