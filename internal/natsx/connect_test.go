@@ -288,6 +288,18 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	if err != nil || string(got) != "hello" {
 		t.Fatalf("node-a reading an object: %q, %v", got, err)
 	}
+	// A follow-up run re-archives the workspace under the same name: the
+	// client purges the old object's chunks and deletes its read consumer.
+	if _, err := store.PutBytes(ctx, "outputs/s1/j1.log", []byte("again")); err != nil {
+		t.Fatalf("node-a overwriting an object: %v", err)
+	}
+	got, err = store.GetBytes(ctx, "outputs/s1/j1.log")
+	if err != nil || string(got) != "again" {
+		t.Fatalf("node-a reading an overwritten object: %q, %v", got, err)
+	}
+	if err := nc.FlushTimeout(2 * time.Second); err != nil || nc.LastError() != nil {
+		t.Fatalf("node-a object-store housekeeping: flush=%v last=%v", err, nc.LastError())
+	}
 }
 
 // TestNodeDeniedOnEveryNonObjectStream guards future streams too: every
@@ -296,9 +308,9 @@ func TestNodeCanDoItsWork(t *testing.T) {
 func TestNodeDeniedOnEveryNonObjectStream(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 	for _, stream := range []string{"RUN_EVENTS", "AUDIT_EVENTS", "SANDBOX_RESULTS", "KV_controls", "KV_token_jti"} {
-		for _, api := range []string{"STREAM.INFO.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE."} {
+		for _, api := range []string{"STREAM.INFO.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE.", "STREAM.PURGE.", "STREAM.DELETE.", "CONSUMER.DELETE."} {
 			subject := "$JS.API." + api + stream
-			if api == "CONSUMER.CREATE." {
+			if api == "CONSUMER.CREATE." || api == "CONSUMER.DELETE." {
 				subject += ".node-a"
 			}
 			t.Run(subject, func(t *testing.T) { assertPublishDenied(t, dev, "node-a", subject) })
