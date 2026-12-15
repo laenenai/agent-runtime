@@ -8,6 +8,7 @@ LLM-generated code running in network-isolated sandboxes.
 |---|---|
 | `docs/specs/2026-12-15-agent-runtime-design.md` | The design (start here) |
 | `docs/architecture/map.html` | **Interactive architecture map**: open it in a browser (`open docs/architecture/map.html`). Click components, follow a run step by step, see trust boundaries, thread/sandbox lifecycle and build status |
+| `docs/architecture/authz.html` | **Interactive authorization flow**: tenant, space, user and skill checks as tokens travel from your app to the tools; attack scenarios; token anatomy |
 | `docs/architecture/overview.md` | Diagrams, monorepo layout, how the build is coordinated |
 | `docs/superpowers/plans/` | Implementation plans |
 | `docs/spikes/` | Spike findings (e.g. agentgateway authorization) |

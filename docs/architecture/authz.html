@@ -1,0 +1,321 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Agent Runtime Authorization</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Archivo:wght@600;700&display=swap">
+<style>
+/* Layout: same console family as the architecture map — a swimlane sequence on the left that the step list re-lights, details on the right. */
+:root {
+  --bg: #f3f5f7; --panel: #ffffff; --ink: #18212b; --muted: #5b6876; --line: #cdd5de;
+  --id: #2f7a4f; --id-soft: #e3f1e8; --core: #1f6f8b; --core-soft: #e1eef3; --tool: #6a4c93; --tool-soft: #eee8f6;
+  --sbx: #b0601b; --sbx-soft: #f8ecdf; --hot: #d23f31; --hot-soft: #fbe4e1; --ok: #2f7a4f; --planned: #8a96a3; --tok: #8a5a00; --tok-soft: #fbf1d9;
+  --font-display: "Archivo", "IBM Plex Sans", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f151b; --panel: #161e26; --ink: #e3e9ef; --muted: #93a1af; --line: #2b3742;
+  --id: #6fc494; --id-soft: #17321f; --core: #5fb3d1; --core-soft: #15303b; --tool: #b49ae0; --tool-soft: #2a2238;
+  --sbx: #e39a5a; --sbx-soft: #3a2817; --hot: #ff6b5e; --hot-soft: #3a1c19; --ok: #6fc494; --planned: #6b7886; --tok: #e6b85c; --tok-soft: #33290f; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0f151b; --panel: #161e26; --ink: #e3e9ef; --muted: #93a1af; --line: #2b3742;
+  --id: #6fc494; --id-soft: #17321f; --core: #5fb3d1; --core-soft: #15303b; --tool: #b49ae0; --tool-soft: #2a2238;
+  --sbx: #e39a5a; --sbx-soft: #3a2817; --hot: #ff6b5e; --hot-soft: #3a1c19; --ok: #6fc494; --planned: #6b7886; --tok: #e6b85c; --tok-soft: #33290f; color-scheme: dark }
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.5;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 20px 40px }
+.wrap { max-width: 1280px; margin: 0 auto; display: grid; gap: 16px }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px }
+h1 { font-family: var(--font-display); font-size: clamp(24px, 3.2vw, 34px); letter-spacing: -0.01em; margin: 0 }
+.sub { color: var(--muted); margin: 0; max-width: 74ch }
+.meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted) }
+nav.tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--line) }
+nav.tabs button { font: 500 14px var(--font-body); color: var(--muted); background: none; border: 0; border-bottom: 2px solid transparent; padding: 8px 12px; cursor: pointer }
+nav.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--core) }
+button:focus-visible, .step:focus-visible, .card:focus-visible { outline: 2px solid var(--core); outline-offset: 2px }
+.main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start }
+@media (max-width: 1020px) { .main { grid-template-columns: minmax(0, 1fr) } }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0 }
+.diagram { overflow-x: auto }
+.diagram svg { display: block; width: 100%; min-width: 980px; height: auto }
+.side { padding: 16px; display: grid; gap: 12px }
+.side h2 { font-family: var(--font-display); font-size: 19px; margin: 0 }
+.side h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 4px 0 0; font-weight: 600 }
+.side p { margin: 0 } .side ul { margin: 0; padding-left: 18px; display: grid; gap: 4px }
+code { font-family: var(--font-mono); font-size: 12.5px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; overflow-wrap: anywhere }
+.chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font-body); padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor }
+.chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
+.chip.built { color: var(--ok) } .chip.planned { color: var(--planned) } .chip.standin { color: var(--tok) }
+.controls { display: flex; gap: 8px; flex-wrap: wrap }
+.btn { font: 500 13px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer }
+.btn.primary { background: var(--core); color: var(--panel); border-color: var(--core) }
+.steps { display: grid; gap: 6px; max-height: 260px; overflow: auto; padding-right: 4px }
+.step { text-align: left; font: 400 13px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; cursor: pointer; display: grid; grid-template-columns: 24px 1fr; gap: 8px }
+.step b { font-family: var(--font-mono); color: var(--muted); font-weight: 500 }
+.step[aria-current="true"] { border-color: var(--hot); background: var(--panel) }
+.token { border: 1px solid var(--tok); background: var(--tok-soft); border-radius: 8px; padding: 10px 12px; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; overflow-x: auto; white-space: pre }
+.token .k { color: var(--tok); font-weight: 500 }
+.check { border-left: 3px solid var(--ok); padding: 6px 10px; background: var(--bg); border-radius: 0 6px 6px 0; font-size: 13.5px }
+.check.fail { border-left-color: var(--hot) }
+/* svg */
+.lane-head rect { stroke-width: 1.5 }
+.lane-head text { font: 600 12px var(--font-body); fill: var(--ink) }
+.lane-head text.small { font: 400 10.5px var(--font-mono); fill: var(--muted) }
+.life { stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 3 4 }
+.msg path { fill: none; stroke: var(--muted); stroke-width: 1.4 }
+.msg text { font: 400 11px var(--font-body); fill: var(--muted) }
+.msg text.num { font: 500 10.5px var(--font-mono) }
+svg.dim .msg:not(.lit) { opacity: 0.2 }
+svg.dim .lane-head:not(.lit) { opacity: 0.35 }
+.msg.lit path { stroke: var(--hot); stroke-width: 2.4 }
+.msg.lit text { fill: var(--ink); font-weight: 600 }
+.msg.blocked path { stroke: var(--hot); stroke-dasharray: 6 4 }
+.badge rect { fill: var(--tok-soft); stroke: var(--tok); stroke-width: 1 }
+.badge text { font: 500 10px var(--font-mono); fill: var(--tok) }
+.xmark { stroke: var(--hot); stroke-width: 3 }
+@media (prefers-reduced-motion: no-preference) { .msg.lit path { stroke-dasharray: 8 5; animation: flow .9s linear infinite } .msg.blocked path { animation: none } }
+@keyframes flow { to { stroke-dashoffset: -26 } }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top }
+th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600 }
+.tablewrap { overflow-x: auto; padding: 8px 12px }
+.cards { display: grid; gap: 8px }
+.card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); cursor: pointer; text-align: left; font: inherit; color: inherit }
+.card[aria-pressed="true"] { border-color: var(--hot); background: var(--panel) }
+.card h4 { margin: 0 0 2px; font-size: 14px } .card p { margin: 0; font-size: 13px; color: var(--muted) }
+.tokens { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; padding: 12px }
+.tokens h3 { margin: 0 0 6px; font-size: 14px }
+.tokens p { margin: 6px 0 0; font-size: 13px; color: var(--muted) }
+footer { color: var(--muted); font-size: 12.5px }
+</style>
+
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Agent Runtime Authorization</h1>
+      <p class="sub">Who the user is, which tenant and space they act in, which skills they may run, and how that travels as tokens from your app through the runtime to every tool. Step through a call, or try an attack and see where it stops.</p>
+    </div>
+    <div class="meta">design §17a · Dex (Entra) · STS · agentgateway CEL</div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button role="tab" aria-selected="true" data-view="flow">Call &amp; token flow</button>
+    <button role="tab" aria-selected="false" data-view="checks">Where each check happens</button>
+    <button role="tab" aria-selected="false" data-view="attacks">Attacks</button>
+    <button role="tab" aria-selected="false" data-view="tokens">Token anatomy</button>
+  </nav>
+
+  <div class="main" id="mainView">
+    <div class="panel diagram"><svg id="svg" viewBox="0 0 1120 760" role="img" aria-label="Authorization sequence diagram"></svg></div>
+    <aside class="panel side" id="side" aria-live="polite"></aside>
+  </div>
+  <div class="panel" id="altView" hidden></div>
+
+  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Status as of 15 Dec 2026: the identity flow is <b>planned</b>; today the runtime passes the same identity as <code>X-AR-*</code> headers (the stand-in).</footer>
+</div>
+
+<script>
+const LANES = [
+  { id: "app", l: "Your app", s: "spaces · members", c: "id" },
+  { id: "dex", l: "Dex", s: "Entra ID behind", c: "id" },
+  { id: "gw", l: "API gateway", s: "Connect", c: "core" },
+  { id: "sts", l: "STS", s: "keys in OpenBao", c: "core" },
+  { id: "rt", l: "Runtime", s: "Run · tool router", c: "core" },
+  { id: "agw", l: "agentgateway", s: "JWT + CEL", c: "tool" },
+  { id: "tool", l: "MCP tool server", s: "toolsd · CRM MCP", c: "tool" },
+  { id: "down", l: "Downstream", s: "CRM · ERP", c: "tool" },
+  { id: "sbx", l: "Sandbox", s: "no network", c: "sbx" },
+  { id: "audit", l: "Audit", s: "NATS audit.<tenant>", c: "core" },
+];
+const X0 = 60, DX = 111, Y0 = 92, DY = 50;
+const lx = (id) => X0 + LANES.findIndex((l) => l.id === id) * DX + 40;
+
+const TOK = {
+  dex: { name: "Dex ID token", by: "Dex", body: { iss: "https://dex.example", sub: "CgVhbGljZRIFZW50cmE", email: "alice@corp.example", aud: "your-app", exp: "+1h" } },
+  assert: { name: "App assertion", by: "your app (its own key)", body: { iss: "your-app", sub: "CgVhbGljZRIFZW50cmE", tenant: "finance", space: "q4-close", roles: ["member", "approver"], aud: "sts", exp: "+60s" } },
+  run: { name: "Run token", by: "STS", body: { iss: "sts", sub: "CgVhbGljZRIFZW50cmE", tenant: "finance", space: "q4-close", roles: ["member", "approver"], skills: [{ name: "invoice-intake", hash: "abc123" }, { name: "data-analyst", hash: "9f1e" }], label: "confidential", act: { sub: "agent-runtime", run: "r-7c2", thread: "t-41" }, aud: "agent-runtime", exp: "+15m" } },
+  tool: { name: "Tool token", by: "STS (exchanged per call)", body: { iss: "sts", sub: "CgVhbGljZRIFZW50cmE", tenant: "finance", space: "q4-close", roles: ["member", "approver"], label: "confidential", act: { sub: "agent-runtime", run: "r-7c2", thread: "t-41" }, aud: "erp-mcp", scope: "erp_book_invoice", exp: "+60s" } },
+  down: { name: "Downstream credential", by: "OpenBao / ERP token exchange", body: { note: "the ERP's own token for alice (per-user OAuth from OpenBao, or ERP token exchange) — never our token" } },
+  none: null,
+};
+
+const STEPS = [
+  { t: "Alice signs in to your app. Dex federates to Entra ID and returns an ID token: who she is, nothing else.", m: [["app", "dex", "sign in (OIDC)"], ["dex", "app", "ID token: sub, email"]], tok: "dex", st: "planned",
+    checks: ["Entra authenticates Alice; Dex signs the ID token", "No groups or memberships come from Entra"] },
+  { t: "Your app looks up Alice's membership in its own database and signs a short-lived assertion with its own key: tenant, space, roles.", m: [["app", "app", "membership lookup → sign"]], tok: "assert", st: "planned",
+    checks: ["Your app is the system of record for tenants, spaces and roles", "Only your app's key can sign an assertion the STS accepts"] },
+  { t: "Your app calls SendMessage with the conversation, Alice's ID token and the assertion.", m: [["app", "gw", "SendMessage + ID token + assertion"]], tok: "assert", st: "planned",
+    checks: ["The API gateway validates the ID token against Dex's public keys", "The assertion's sub must equal the ID token's sub"] },
+  { t: "The API gateway exchanges both for a run token at the STS (RFC 8693). The STS adds the skills approved for this space and Alice's roles.", m: [["gw", "sts", "token exchange"], ["sts", "gw", "run token"]], tok: "run", st: "planned",
+    checks: ["STS verifies both signatures and that they name the same user", "skills = skills approved for the space (pinned by content hash)", "The run token is signed with a key held in OpenBao"] },
+  { t: "The runtime starts the run. It reads the tenant for audit, files, sandbox scope and the model allowlist. Space, user and label it only carries.", m: [["gw", "rt", "start run (run token)"]], tok: "run", st: "standin",
+    checks: ["Enforced by the runtime: tenant, skills, approver role", "Carried untouched: space, sub, label", "Today: the same values travel as X-AR-* headers"] },
+  { t: "The model activates invoice-intake. The runtime checks it is in the token's skills, with the same content hash.", m: [["rt", "rt", "activate_skill: in token?"]], tok: "run", st: "planned",
+    checks: ["A skill not in the token is refused with an error result", "A changed skill (different hash) needs re-approval"] },
+  { t: "The model calls erp_book_invoice. The runtime only offered tools of the active skill, and it is a write: it asks for approval first.", m: [["rt", "gw", "approval.requested"], ["gw", "rt", "approved by an approver"]], tok: "run", st: "built",
+    checks: ["Only tools in the active skill (plus the baseline) are offered and accepted", "Write tools wait for an approval; only a user with the approver role may answer"] },
+  { t: "For this one call, the runtime exchanges the run token for a tool token: same identity, audience = the ERP MCP server, scope = this tool, 60 seconds.", m: [["rt", "sts", "exchange for tool"], ["sts", "rt", "tool token"]], tok: "tool", st: "planned",
+    checks: ["Never the run token itself (no token passthrough)", "A tool token works for one tool, one minute"] },
+  { t: "agentgateway validates the tool token and checks with CEL that its audience and scope match the target and the tool being called.", m: [["rt", "agw", "tools/call + tool token"], ["agw", "tool", "forward"]], tok: "tool", st: "planned",
+    checks: ["JWT signature, expiry, aud == target", "CEL: jwt.scope == mcp.tool.name", "Discovery (tools/list) needs no user token"] },
+  { t: "The MCP server checks the token is for it, applies tenant + space to its own data, and gets the ERP's own credential for Alice to act as her.", m: [["tool", "down", "ERP call as Alice"]], tok: "down", st: "planned",
+    checks: ["aud must be this server", "tenant + space limit what it reads and writes (e.g. RLS)", "The ERP decides about its own data with Alice's own permissions"] },
+  { t: "Sandbox tools (python, bash) get no token at all. LLM-written code never sees a credential, and the VM has no network.", m: [["rt", "sbx", "exec (no token)"]], tok: "none", st: "built",
+    checks: ["No credential enters the sandbox", "No network device; vsock to the node only"] },
+  { t: "When the run ends, the runtime publishes one audit record to audit.finance.run: who, space, skills, tools, approvals, label. No content.", m: [["rt", "audit", "audit.finance.run"]], tok: "none", st: "built",
+    checks: ["Exactly once per run (de-duplicated by run ID)", "No message text, tool arguments or output"] },
+];
+
+const ATTACKS = [
+  { h: "Prompt injection asks for a tool outside the skill", p: "A web page tells the model to call erp_delete_vendor.", stop: 6,
+    where: "Runtime: the tool is not offered and the call is refused. Even if it got out, agentgateway would refuse: the tool token's scope names only the requested, permitted tool.", m: [["rt", "agw", "erp_delete_vendor"]] },
+  { h: "A tool replays its token against another tool", p: "A compromised MCP server sends the tool token it received to the CRM's MCP server.", stop: 8,
+    where: "agentgateway: aud is erp-mcp, not crm-mcp, and the scope names one ERP tool. The token is also expired after 60 s.", m: [["tool", "agw", "replay to crm-mcp"]] },
+  { h: "Another client claims a space", p: "A script calls the API with Alice's ID token and a self-made assertion for space 'board'.", stop: 3,
+    where: "STS: the assertion is not signed by your app's key, so no run token is issued.", m: [["gw", "sts", "forged assertion"]] },
+  { h: "A non-member tries a skill", p: "Bob, member of q4-close but not approved for invoice-intake, asks the agent to use it.", stop: 5,
+    where: "Runtime: invoice-intake is not in Bob's run token, so activation is refused.", m: [["rt", "rt", "activate invoice-intake"]] },
+  { h: "LLM-written code tries to steal credentials", p: "The model writes Python that reads environment variables and posts them out.", stop: 10,
+    where: "Sandbox: no token or secret is ever inside it, and it has no network to send anything to.", m: [["sbx", "down", "exfiltrate"]] },
+  { h: "Someone approves their own risky action", p: "A user without the approver role answers an approval request.", stop: 6,
+    where: "API gateway / runtime: answering an approval requires the approver role in the caller's token.", m: [["gw", "rt", "approve (no role)"]] },
+];
+
+const CHECKS = [
+  ["Your app", "Membership: which tenant, space and roles Alice has", "No assertion is signed", "planned"],
+  ["API gateway", "Dex ID token valid; assertion's sub == ID token's sub", "Unauthenticated", "planned"],
+  ["STS", "Both signatures; skills approved for the space; issues run and tool tokens", "No token issued", "planned"],
+  ["Runtime", "tenant (audit, files, sandbox, models); skill ∈ token.skills; tool ∈ active skill; approver role for approvals", "Error result to the model / approval refused", "standin"],
+  ["agentgateway", "Tool token signature, expiry, aud == target, CEL scope == tool", "403, nothing reaches the server", "planned"],
+  ["MCP tool server", "aud == itself; tenant + space on its own data", "Error result", "planned"],
+  ["Downstream system", "Alice's own permissions, through its own credential", "Its own refusal", "planned"],
+  ["Sandbox", "No credentials inside, no network", "Nothing to steal, nowhere to send", "built"],
+  ["Audit", "One record per run on audit.<tenant>.run, no content", "—", "built"],
+];
+
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("svg");
+const el = (tag, a, p) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); (p || svg).appendChild(e); return e; };
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+let msgEls = [], laneEls = {};
+
+function draw(steps, blocked) {
+  svg.innerHTML = ""; msgEls = []; laneEls = {};
+  const defs = el("defs", {});
+  for (const [id, col] of [["arr", css("--muted")], ["arrHot", css("--hot")]]) {
+    const m = el("marker", { id, viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "7", markerHeight: "7", orient: "auto-start-reverse" }, defs);
+    el("path", { d: "M0,0 L10,5 L0,10 z", fill: col }, m);
+  }
+  const H = Y0 + steps.length * DY + 30;
+  svg.setAttribute("viewBox", `0 0 1120 ${H}`);
+  LANES.forEach((L, i) => {
+    const x = X0 + i * DX;
+    const g = el("g", { class: "lane-head" });
+    el("rect", { x, y: 14, width: 96, height: 50, rx: 8, fill: css(`--${L.c}-soft`), stroke: css(`--${L.c}`) }, g);
+    el("text", { x: x + 8, y: 34 }, g).textContent = L.l;
+    el("text", { class: "small", x: x + 8, y: 52 }, g).textContent = L.s;
+    laneEls[L.id] = g;
+    el("line", { class: "life", x1: lx(L.id), y1: 64, x2: lx(L.id), y2: H - 10 });
+  });
+  steps.forEach((s, i) => {
+    const group = [];
+    s.m.forEach(([a, b, label], j) => {
+      const y = Y0 + i * DY + j * 16;
+      const g = el("g", { class: "msg" });
+      const x1 = lx(a), x2 = lx(b);
+      let d;
+      if (a === b) d = `M${x1},${y} h34 v12 h-32`;
+      else d = `M${x1},${y} L${x2 + (x2 > x1 ? -3 : 3)},${y}`;
+      el("path", { d, "marker-end": "url(#arr)" }, g);
+      const tx = a === b ? x1 + 40 : Math.min(x1, x2) + 8;
+      el("text", { x: tx, y: y - 5 }, g).textContent = label;
+      if (j === 0) { const n = el("text", { class: "num", x: 14, y: y + 4 }, g); n.textContent = String(i + 1).padStart(2, "0"); }
+      group.push(g);
+    });
+    msgEls.push(group);
+  });
+  if (blocked) {
+    const s = blocked;
+    const y = Y0 + s.at * DY + 8;
+    const [a, b, label] = s.m[0];
+    const g = el("g", { class: "msg lit blocked" });
+    const x1 = lx(a), x2 = lx(b);
+    const d = a === b ? `M${x1},${y} h34 v12 h-32` : `M${x1},${y} L${(x1 + x2) / 2},${y}`;
+    el("path", { d, "marker-end": "url(#arrHot)" }, g);
+    el("text", { x: Math.min(x1, x2) + 8, y: y - 6 }, g).textContent = "✕ " + label;
+    const cx = a === b ? x1 + 44 : (x1 + x2) / 2, cy = y;
+    el("line", { class: "xmark", x1: cx - 7, y1: cy - 7, x2: cx + 7, y2: cy + 7 });
+    el("line", { class: "xmark", x1: cx - 7, y1: cy + 7, x2: cx + 7, y2: cy - 7 });
+  }
+}
+
+function lightStep(i) {
+  svg.classList.toggle("dim", i != null);
+  msgEls.forEach((group, k) => group.forEach((g) => g.classList.toggle("lit", k === i)));
+  const lanes = i == null ? [] : STEPS[i].m.flatMap(([a, b]) => [a, b]);
+  for (const id in laneEls) laneEls[id].classList.toggle("lit", lanes.includes(id));
+}
+const chip = (st) => `<span class="chip ${st}">${{ built: "Built", planned: "Planned", standin: "Built as headers today" }[st]}</span>`;
+function tokenHTML(key) {
+  const t = TOK[key];
+  if (!t) return `<div class="check">No token at this hop.</div>`;
+  const json = JSON.stringify(t.body, null, 2).replace(/"([a-z_]+)":/g, '<span class="k">"$1"</span>:');
+  return `<h3>${esc(t.name)} · issued by ${esc(t.by)}</h3><div class="token">${json}</div>`;
+}
+
+const side = document.getElementById("side");
+let view = "flow", step = 0, timer = null;
+function stop() { clearInterval(timer); timer = null; const b = document.getElementById("play"); if (b) b.textContent = "Play"; }
+function renderFlow() {
+  draw(STEPS);
+  side.innerHTML = `<h2>Follow one call</h2><div class="controls"><button class="btn primary" id="play">Play</button><button class="btn" id="prev">Back</button><button class="btn" id="next">Next</button></div>
+    <div class="steps">${STEPS.map((s, i) => `<button class="step" data-i="${i}"><b>${String(i + 1).padStart(2, "0")}</b><span>${esc(s.t)}</span></button>`).join("")}</div><div id="detail"></div>`;
+  side.querySelectorAll(".step").forEach((b) => b.onclick = () => { stop(); go(+b.dataset.i); });
+  document.getElementById("prev").onclick = () => { stop(); go(Math.max(0, step - 1)); };
+  document.getElementById("next").onclick = () => { stop(); go(Math.min(STEPS.length - 1, step + 1)); };
+  document.getElementById("play").onclick = () => { if (timer) return stop(); document.getElementById("play").textContent = "Pause"; timer = setInterval(() => go((step + 1) % STEPS.length), 3600); };
+  go(step);
+}
+function go(i) {
+  step = i; lightStep(i);
+  side.querySelectorAll(".step").forEach((b) => b.setAttribute("aria-current", String(+b.dataset.i === i)));
+  side.querySelector(`.step[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" });
+  const s = STEPS[i];
+  document.getElementById("detail").innerHTML = `<div>${chip(s.st)}</div><h3>Checked here</h3>${s.checks.map((c) => `<div class="check">${esc(c)}</div>`).join("")}${tokenHTML(s.tok)}`;
+}
+function renderAttacks(sel = 0) {
+  const a = ATTACKS[sel];
+  draw(STEPS, { at: a.stop, m: a.m });
+  lightStep(null);
+  svg.classList.add("dim");
+  side.innerHTML = `<h2>Try an attack</h2><div class="cards">${ATTACKS.map((x, i) => `<button class="card" aria-pressed="${i === sel}" data-i="${i}"><h4>${esc(x.h)}</h4><p>${esc(x.p)}</p></button>`).join("")}</div>
+    <h3>Stopped by</h3><div class="check fail">${esc(a.where)}</div>`;
+  side.querySelectorAll(".card").forEach((c) => c.onclick = () => renderAttacks(+c.dataset.i));
+}
+
+const mainView = document.getElementById("mainView"), alt = document.getElementById("altView");
+function setView(v) {
+  stop(); view = v;
+  document.querySelectorAll("nav.tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === v)));
+  const diagramViews = v === "flow" || v === "attacks";
+  mainView.hidden = !diagramViews; alt.hidden = diagramViews;
+  if (v === "flow") renderFlow();
+  else if (v === "attacks") renderAttacks();
+  else if (v === "checks") alt.innerHTML = `<div class="tablewrap"><table><thead><tr><th>Where</th><th>What is checked</th><th>If it fails</th><th>Status</th></tr></thead><tbody>${CHECKS.map(([w, c, f, st]) => `<tr><td><b>${esc(w)}</b></td><td>${esc(c)}</td><td>${esc(f)}</td><td>${chip(st)}</td></tr>`).join("")}</tbody></table></div>
+    <p style="padding:0 16px 14px;color:var(--muted);margin:0">One idea, several independent checks: <b>the skill asks, your app and the grants approve, the runtime filters, the gateway enforces, and the target system decides about its own data.</b></p>`;
+  else if (v === "tokens") alt.innerHTML = `<div class="tokens">
+      <div><h3>1 · App assertion</h3>${tokenHTML("assert")}<p>Signed by your app. Says which tenant and space Alice acts in, and her roles there. Lives 60 seconds; only the STS accepts it.</p></div>
+      <div><h3>2 · Run token</h3>${tokenHTML("run")}<p>Issued by the STS for one run. The runtime enforces tenant, skills and roles; it carries space, user and label untouched. Never sent to a tool.</p></div>
+      <div><h3>3 · Tool token</h3>${tokenHTML("tool")}<p>Exchanged per tool call. Same identity, bound to one target and one tool, 60 seconds. agentgateway checks it; the server checks aud.</p></div>
+    </div>`;
+  try { location.hash = v === "flow" ? "" : v; } catch (e) {}
+}
+document.querySelectorAll("nav.tabs button").forEach((b) => b.onclick = () => setView(b.dataset.view));
+const start = (location.hash || "").replace("#", "");
+setView(["checks", "attacks", "tokens"].includes(start) ? start : "flow");
+const redraw = () => setView(view);
+matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", redraw);
+new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+</script>
