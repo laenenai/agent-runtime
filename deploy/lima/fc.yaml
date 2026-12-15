@@ -1,0 +1,83 @@
+# Lima VM for developing and testing the Firecracker sandbox backend.
+#
+# The host is macOS on Apple silicon; Firecracker needs KVM, so the work happens
+# in this guest. `vmType: vz` plus `nestedVirtualization: true` exposes
+# /dev/kvm to the VM (Lima >= 1.0 on macOS 15+ / M3+). The probe fails loudly if
+# it does not, because every Firecracker test skips without it.
+#
+# `mise run fc-vm` starts this instance. Everything else (the kernel, the base
+# image, the Go tests) runs inside it with sudo; see AGENTS.md and the Task 7
+# report for the exact commands.
+vmType: vz
+arch: aarch64
+nestedVirtualization: true
+cpus: 8
+memory: 32GiB
+disk: 100GiB
+
+# Ubuntu 24.04 cloud image, pinned by digest. Lima no longer ships a default
+# image list, and an unpinned image would make the dev VM drift.
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: aarch64
+    digest: "sha256:ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7"
+
+# The repo lives under the home directory; make that mount writable so the VM
+# can write build/ and run `go test -c` output in place.
+mounts:
+  - location: "~"
+    writable: true
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        ca-certificates curl docker.io docker-buildx e2fsprogs
+
+      # Docker builds images/base; it does not need KVM.
+      systemctl enable --now docker
+
+      # Firecracker release pin. Keep this in step with images/fetch-kernel.sh:
+      # that script pins the same tag when it downloads the matching CI kernel.
+      fc_version=v1.15.0
+      fc_sha256=58325e6c3c539482a412ec0b60e6f539c3320adebcf8179c7629d06736aee0bd
+      cd /tmp
+      tarball="firecracker-${fc_version}-aarch64.tgz"
+      curl -fsSLO "https://github.com/firecracker-microvm/firecracker/releases/download/${fc_version}/${tarball}"
+      echo "${fc_sha256}  ${tarball}" | sha256sum -c -
+      tar -xzf "${tarball}"
+      release_dir="release-${fc_version}-aarch64"
+      install -m 0755 "${release_dir}/firecracker-${fc_version}-aarch64" /usr/local/bin/firecracker
+      install -m 0755 "${release_dir}/jailer-${fc_version}-aarch64" /usr/local/bin/jailer
+      rm -rf "${tarball}" "${release_dir}"
+
+      firecracker --version
+      jailer --version
+
+      # Go 1.27.5, the version mise.toml pins, so images/build.sh can build envd
+      # inside this VM without mise. Pinned by sha256 from go.dev/dl.
+      go_version=1.27.5
+      go_sha256=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+      cd /tmp
+      go_tarball="go${go_version}.linux-arm64.tar.gz"
+      curl -fsSLO "https://go.dev/dl/${go_tarball}"
+      echo "${go_sha256}  ${go_tarball}" | sha256sum -c -
+      rm -rf /usr/local/go
+      tar -C /usr/local -xzf "${go_tarball}"
+      ln -sf /usr/local/go/bin/go /usr/local/bin/go
+      ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+      rm -f "${go_tarball}"
+      go version
+
+probes:
+  - script: |
+      #!/bin/bash
+      set -eux
+      test -e /dev/kvm
+      /usr/local/bin/firecracker --version
+    hint: "Nested virtualization did not expose /dev/kvm; Firecracker cannot boot a microVM here."

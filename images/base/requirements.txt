@@ -1,0 +1,8 @@
+# Pinned exactly. images/base/Dockerfile installs these into the sandbox image;
+# a change here is the only reason to rebuild it.
+pandas==2.2.3
+polars==1.17.1
+duckdb==1.1.3
+pyarrow==18.1.0
+matplotlib==3.9.3
+openpyxl==3.1.5

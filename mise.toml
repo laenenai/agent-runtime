@@ -52,3 +52,15 @@ run = "docker compose -f deploy/dev/compose.yaml up -d"
 
 [tasks.dev-down]
 run = "docker compose -f deploy/dev/compose.yaml down"
+
+[tasks.fc-vm]
+description = "Create/start the Lima VM that exposes /dev/kvm for Firecracker (macOS host)."
+run = "limactl start --name=agent-runtime-fc --tty=false deploy/lima/fc.yaml"
+
+[tasks.kernel]
+description = "Download and verify the pinned guest kernel into build/kernels/."
+run = "images/fetch-kernel.sh"
+
+[tasks.image]
+description = "Build build/images/base-<arch>.ext4 (inside the Lima VM; mkfs.ext4 -d is Linux-only)."
+run = "images/build.sh"

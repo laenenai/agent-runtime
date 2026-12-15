@@ -1,0 +1,21 @@
+#!/bin/sh
+# First userspace process in the sandbox VM. The kernel boots with
+# init=/sbin/envd-init, so this script mounts the pseudo-filesystems, mounts the
+# workspace drive and then hands the VM to envd.
+#
+# /dev/vda is the read-only root filesystem; /dev/vdb is the workspace drive the
+# node formats for this session.
+set -e
+
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys || mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+
+mkdir -p /workspace
+mount -t ext4 /dev/vdb /workspace
+
+# The kernel gives init an empty environment. envd resolves bash and python3
+# through PATH when it starts them, so set the same PATH its children get.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+exec /usr/local/bin/envd --root /workspace --vsock-port 5000

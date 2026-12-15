@@ -1,0 +1,5 @@
+# SHA-256 of the guest kernels from Firecracker's CI bucket, one line per
+# architecture: "<arch> <sha256>". images/fetch-kernel.sh downloads
+# firecracker-ci/v1.15/<arch>/vmlinux-6.1.155 and checks it against this file.
+aarch64 e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591
+x86_64  e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
