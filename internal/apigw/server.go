@@ -130,6 +130,13 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
 	mux.Handle(runPath, runHandler)
+	// ControlService has its own authorization: a control caller carries a role,
+	// and a platform-admin is deliberately not scoped to a tenant.
+	controlOpts := []connect.HandlerOption{
+		connect.WithInterceptors(newControlAuthInterceptor(cfg.DevAuth)),
+	}
+	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, controlOpts...)
+	mux.Handle(controlPath, controlHandler)
 	return mux
 }
 

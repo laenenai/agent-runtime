@@ -17,9 +17,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
+	controlcli "github.com/laenenai/agent-runtime/internal/cli/control"
 )
 
 func main() {
@@ -38,6 +40,12 @@ func run(args []string) error {
 	switch args[0] {
 	case "chat":
 		return chatCmd(args[1:])
+	case "kill":
+		return controlCmd(args[1:], controlcli.Kill)
+	case "resume":
+		return controlCmd(args[1:], controlcli.Resume)
+	case "controls":
+		return controlCmd(args[1:], controlcli.Controls)
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return nil
@@ -52,8 +60,34 @@ func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `usage: artctl <command> [flags]
 
 commands:
-  chat    start an interactive conversation with the runtime
+  chat      start an interactive conversation with the runtime
+  kill      stop a tool, skill, model or every run
+  resume    remove a switch
+  controls  list the switches in force
+
+control commands:
+  artctl kill <tool|skill|model> <name> [--tenant T] --reason R [--for D]
+  artctl kill runs [--tenant T] --reason R [--for D]
+  artctl resume <tool|skill|model|runs> [name] [--tenant T]
+  artctl controls [--tenant T]
+  --role (default platform-admin) sets X-Role for development
 `)
+}
+
+// controlCmd runs one ControlService command with a bounded request context.
+func controlCmd(
+	args []string,
+	command func(context.Context, controlcli.Config, []string, io.Writer, controlcli.Dial) error,
+) error {
+	hc := &http.Client{Timeout: 30 * time.Second}
+	ctx, stop := interruptContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	dial := func(base string) controlcli.Client {
+		return v1connect.NewControlServiceClient(hc, base)
+	}
+	return command(ctx, controlcli.Config{}, args, os.Stdout, dial)
 }
 
 // chatCmd runs the interactive client against the gateway.

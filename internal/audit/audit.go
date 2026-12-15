@@ -1,22 +1,31 @@
-// Package audit publishes one content-free record per finished run to the
-// AUDIT_EVENTS stream.
+// Package audit publishes content-free operational records to the AUDIT_EVENTS
+// stream: one per finished run, and one per control switch change.
 //
-// A record is what an auditor needs to answer who ran what, with which skills
-// and tools, and how it ended. It deliberately cannot answer what was said:
-// the type has no field for message text, tool arguments, tool output or file
-// names, and ToolUse carries only the tool's name. The conversation lives in
-// the caller's history and the run's journal, never here.
+// A run record is what an auditor needs to answer who ran what, with which
+// skills and tools, and how it ended. It deliberately cannot answer what was
+// said: the type has no field for message text, tool arguments, tool output or
+// file names, and ToolUse carries only the tool's name. The conversation lives
+// in the caller's history and the run's journal, never here.
+//
+// A control record says which switch an operator set or removed, for which
+// scope, why, and until when. Its reason is the one operator-supplied string the
+// record carries, because the reason is shown to the model and the user; it is
+// never interpolated into an error.
 //
 // Invariants:
-//   - Every record goes to audit.<tenant>.run, and tenant and run pass
-//     natsx.ValidID before either becomes part of a subject or a message ID.
+//   - Every record goes to audit.<tenant>.<kind>, and a tenant passes
+//     natsx.ValidID before it becomes part of a subject or a message ID. A
+//     global record uses the fixed tenant token "_global".
 //   - A run's message ID is run/<run_id>, so a run replayed after a crash
 //     leaves one message on the stream rather than two.
+//   - A control record's message ID is control/<kv revision>, so retrying the
+//     same change cannot duplicate it and two changes cannot collapse into one.
 package audit
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -85,9 +94,44 @@ type SandboxUse struct {
 	SandboxID string `json:"sandbox_id"`
 }
 
-// Subject is the NATS subject carrying a tenant's audit records. tenant must
-// pass natsx.ValidID; Publish checks it before using the result.
+// ControlSchema identifies a control record's shape.
+const ControlSchema = "agent-runtime.audit.control.v1"
+
+// The actions a control record reports.
+const (
+	ActionStop   = "stop"
+	ActionResume = "resume"
+)
+
+// ControlRecord is one switch change: who did what, for which scope, why, and
+// until when. The reason is the operator's own text; it is the only
+// operator-supplied content this record carries.
+type ControlRecord struct {
+	Schema         string     `json:"schema"`
+	Action         string     `json:"action"`
+	Kind           string     `json:"kind"`
+	Name           string     `json:"name,omitempty"`
+	Tenant         string     `json:"tenant,omitempty"`
+	Reason         string     `json:"reason,omitempty"`
+	By             string     `json:"by"`
+	At             time.Time  `json:"at"`
+	Until          *time.Time `json:"until,omitempty"`
+	PreviousReason string     `json:"previous_reason,omitempty"`
+}
+
+// Subject is the NATS subject carrying a tenant's run audit records. tenant
+// must pass natsx.ValidID; Publish checks it before using the result.
 func Subject(tenant string) string { return "audit." + tenant + ".run" }
+
+// ControlSubject is the NATS subject carrying control records for tenant. An
+// empty tenant is the global scope. PublishControl checks the tenant before
+// using the result.
+func ControlSubject(tenant string) string {
+	if tenant == "" {
+		return "audit._global.control"
+	}
+	return "audit." + tenant + ".control"
+}
 
 // Publish writes rec to the tenant's audit subject with Nats-Msg-Id
 // run/<run_id>. The message ID makes a republished record a no-op, so a run
@@ -105,6 +149,33 @@ func Publish(ctx context.Context, js jetstream.JetStream, rec RunRecord) error {
 	}
 	if _, err := js.Publish(ctx, Subject(rec.Tenant), data, jetstream.WithMsgID("run/"+rec.Run)); err != nil {
 		return fmt.Errorf("audit: publish run %s: %w", rec.Run, err)
+	}
+	return nil
+}
+
+// PublishControl writes rec to the control subject for its scope with
+// Nats-Msg-Id control/<revision>, where revision is the control store's
+// revision of the change. The message ID makes a republished record a no-op
+// without collapsing two distinct changes.
+func PublishControl(ctx context.Context, js jetstream.JetStream, rec ControlRecord, revision uint64) error {
+	if rec.Tenant != "" && !natsx.ValidID(rec.Tenant) {
+		return fmt.Errorf("audit: publish control: tenant: %w", natsx.ErrInvalidID)
+	}
+	switch rec.Action {
+	case ActionStop, ActionResume:
+	default:
+		return fmt.Errorf("audit: publish control: unknown action %q", rec.Action)
+	}
+	if revision == 0 {
+		return errors.New("audit: publish control: revision is zero")
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("audit: encode control %s: %w", rec.Action, err)
+	}
+	msgID := fmt.Sprintf("control/%d", revision)
+	if _, err := js.Publish(ctx, ControlSubject(rec.Tenant), data, jetstream.WithMsgID(msgID)); err != nil {
+		return fmt.Errorf("audit: publish control %s: %w", rec.Action, err)
 	}
 	return nil
 }

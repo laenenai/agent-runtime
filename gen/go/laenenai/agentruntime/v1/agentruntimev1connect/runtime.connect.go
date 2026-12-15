@@ -32,6 +32,8 @@ const (
 	ThreadServiceName = "laenenai.agentruntime.v1.ThreadService"
 	// RunServiceName is the fully-qualified name of the RunService service.
 	RunServiceName = "laenenai.agentruntime.v1.RunService"
+	// ControlServiceName is the fully-qualified name of the ControlService service.
+	ControlServiceName = "laenenai.agentruntime.v1.ControlService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -59,6 +61,12 @@ const (
 	RunServiceCancelRunProcedure = "/laenenai.agentruntime.v1.RunService/CancelRun"
 	// RunServiceApproveProcedure is the fully-qualified name of the RunService's Approve RPC.
 	RunServiceApproveProcedure = "/laenenai.agentruntime.v1.RunService/Approve"
+	// ControlServiceStopProcedure is the fully-qualified name of the ControlService's Stop RPC.
+	ControlServiceStopProcedure = "/laenenai.agentruntime.v1.ControlService/Stop"
+	// ControlServiceResumeProcedure is the fully-qualified name of the ControlService's Resume RPC.
+	ControlServiceResumeProcedure = "/laenenai.agentruntime.v1.ControlService/Resume"
+	// ControlServiceListProcedure is the fully-qualified name of the ControlService's List RPC.
+	ControlServiceListProcedure = "/laenenai.agentruntime.v1.ControlService/List"
 )
 
 // ThreadServiceClient is a client for the laenenai.agentruntime.v1.ThreadService service.
@@ -355,4 +363,135 @@ func (UnimplementedRunServiceHandler) CancelRun(context.Context, *connect.Reques
 
 func (UnimplementedRunServiceHandler) Approve(context.Context, *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.RunService.Approve is not implemented"))
+}
+
+// ControlServiceClient is a client for the laenenai.agentruntime.v1.ControlService service.
+type ControlServiceClient interface {
+	// Stop sets a switch. The reason is required and is shown to the model and
+	// the user.
+	Stop(context.Context, *connect.Request[v1.StopRequest]) (*connect.Response[v1.StopResponse], error)
+	// Resume removes a switch.
+	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)
+	// List returns the active switches for the requested scope.
+	List(context.Context, *connect.Request[v1.ListRequest]) (*connect.Response[v1.ListResponse], error)
+}
+
+// NewControlServiceClient constructs a client for the laenenai.agentruntime.v1.ControlService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewControlServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) ControlServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	controlServiceMethods := v1.File_laenenai_agentruntime_v1_runtime_proto.Services().ByName("ControlService").Methods()
+	return &controlServiceClient{
+		stop: connect.NewClient[v1.StopRequest, v1.StopResponse](
+			httpClient,
+			baseURL+ControlServiceStopProcedure,
+			connect.WithSchema(controlServiceMethods.ByName("Stop")),
+			connect.WithClientOptions(opts...),
+		),
+		resume: connect.NewClient[v1.ResumeRequest, v1.ResumeResponse](
+			httpClient,
+			baseURL+ControlServiceResumeProcedure,
+			connect.WithSchema(controlServiceMethods.ByName("Resume")),
+			connect.WithClientOptions(opts...),
+		),
+		list: connect.NewClient[v1.ListRequest, v1.ListResponse](
+			httpClient,
+			baseURL+ControlServiceListProcedure,
+			connect.WithSchema(controlServiceMethods.ByName("List")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// controlServiceClient implements ControlServiceClient.
+type controlServiceClient struct {
+	stop   *connect.Client[v1.StopRequest, v1.StopResponse]
+	resume *connect.Client[v1.ResumeRequest, v1.ResumeResponse]
+	list   *connect.Client[v1.ListRequest, v1.ListResponse]
+}
+
+// Stop calls laenenai.agentruntime.v1.ControlService.Stop.
+func (c *controlServiceClient) Stop(ctx context.Context, req *connect.Request[v1.StopRequest]) (*connect.Response[v1.StopResponse], error) {
+	return c.stop.CallUnary(ctx, req)
+}
+
+// Resume calls laenenai.agentruntime.v1.ControlService.Resume.
+func (c *controlServiceClient) Resume(ctx context.Context, req *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error) {
+	return c.resume.CallUnary(ctx, req)
+}
+
+// List calls laenenai.agentruntime.v1.ControlService.List.
+func (c *controlServiceClient) List(ctx context.Context, req *connect.Request[v1.ListRequest]) (*connect.Response[v1.ListResponse], error) {
+	return c.list.CallUnary(ctx, req)
+}
+
+// ControlServiceHandler is an implementation of the laenenai.agentruntime.v1.ControlService
+// service.
+type ControlServiceHandler interface {
+	// Stop sets a switch. The reason is required and is shown to the model and
+	// the user.
+	Stop(context.Context, *connect.Request[v1.StopRequest]) (*connect.Response[v1.StopResponse], error)
+	// Resume removes a switch.
+	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)
+	// List returns the active switches for the requested scope.
+	List(context.Context, *connect.Request[v1.ListRequest]) (*connect.Response[v1.ListResponse], error)
+}
+
+// NewControlServiceHandler builds an HTTP handler from the service implementation. It returns the
+// path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewControlServiceHandler(svc ControlServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	controlServiceMethods := v1.File_laenenai_agentruntime_v1_runtime_proto.Services().ByName("ControlService").Methods()
+	controlServiceStopHandler := connect.NewUnaryHandler(
+		ControlServiceStopProcedure,
+		svc.Stop,
+		connect.WithSchema(controlServiceMethods.ByName("Stop")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlServiceResumeHandler := connect.NewUnaryHandler(
+		ControlServiceResumeProcedure,
+		svc.Resume,
+		connect.WithSchema(controlServiceMethods.ByName("Resume")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlServiceListHandler := connect.NewUnaryHandler(
+		ControlServiceListProcedure,
+		svc.List,
+		connect.WithSchema(controlServiceMethods.ByName("List")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/laenenai.agentruntime.v1.ControlService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ControlServiceStopProcedure:
+			controlServiceStopHandler.ServeHTTP(w, r)
+		case ControlServiceResumeProcedure:
+			controlServiceResumeHandler.ServeHTTP(w, r)
+		case ControlServiceListProcedure:
+			controlServiceListHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedControlServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedControlServiceHandler struct{}
+
+func (UnimplementedControlServiceHandler) Stop(context.Context, *connect.Request[v1.StopRequest]) (*connect.Response[v1.StopResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ControlService.Stop is not implemented"))
+}
+
+func (UnimplementedControlServiceHandler) Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ControlService.Resume is not implemented"))
+}
+
+func (UnimplementedControlServiceHandler) List(context.Context, *connect.Request[v1.ListRequest]) (*connect.Response[v1.ListResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ControlService.List is not implemented"))
 }

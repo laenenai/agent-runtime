@@ -1,0 +1,448 @@
+package apigw_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/nats-io/nats.go/jetstream"
+
+	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+)
+
+// newControlClient mounts apigw.New and returns a ControlService client.
+func newControlClient(t *testing.T, cfg apigw.Config, js jetstream.JetStream) agentruntimev1connect.ControlServiceClient {
+	t.Helper()
+	srv := httptest.NewServer(apigw.New(cfg, js, &fakeSender{}))
+	t.Cleanup(srv.Close)
+	return agentruntimev1connect.NewControlServiceClient(srv.Client(), srv.URL)
+}
+
+// controlRequest attaches the development control headers to one request.
+func controlRequest[T any](msg *T, role, tenant, user string) *connect.Request[T] {
+	req := connect.NewRequest(msg)
+	req.Header().Set("X-Role", role)
+	req.Header().Set("X-Tenant", tenant)
+	req.Header().Set("X-User", user)
+	return req
+}
+
+// controlTestContext bounds every control call in these tests.
+func controlTestContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// TestStopWritesKVAndAudits proves Stop stores the switch through controls.Key
+// and publishes one audit record whose message ID is the KV revision.
+func TestStopWritesKVAndAudits(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	before := time.Now().UTC()
+	_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind:        "tool",
+		Name:        "python",
+		Tenant:      "t1",
+		Reason:      "INC-2041 duplicate bookings",
+		DurationSec: 3600,
+	}, "platform-admin", "t1", "u1"))
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	key, err := controls.Key(controls.KindTool, "python", "t1")
+	if err != nil {
+		t.Fatalf("controls.Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	entry, err := kv.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get %q: %v", key, err)
+	}
+	var stored controls.Switch
+	if err := json.Unmarshal(entry.Value(), &stored); err != nil {
+		t.Fatalf("decode switch: %v", err)
+	}
+	if stored.State != "stopped" {
+		t.Errorf("state = %q, want %q", stored.State, "stopped")
+	}
+	if stored.Reason != "INC-2041 duplicate bookings" || stored.By != "u1" {
+		t.Errorf("switch = %+v, want the request's reason and user", stored)
+	}
+	if stored.At.Before(before.Add(-time.Second)) || stored.At.After(time.Now().Add(time.Second)) {
+		t.Errorf("at = %v, want the time of the request", stored.At)
+	}
+	if stored.Until == nil || !stored.Until.After(stored.At) {
+		t.Fatalf("until = %v, want a future expiry", stored.Until)
+	}
+	if got := stored.Until.Sub(stored.At); got != time.Hour {
+		t.Errorf("duration = %v, want 1h", got)
+	}
+
+	stream, err := js.Stream(ctx, natsx.StreamAuditEvents)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	msg, err := stream.GetLastMsgForSubject(ctx, "audit.t1.control")
+	if err != nil {
+		t.Fatalf("GetLastMsgForSubject: %v", err)
+	}
+	if want := fmt.Sprintf("control/%d", entry.Revision()); msg.Header.Get("Nats-Msg-Id") != want {
+		t.Errorf("Nats-Msg-Id = %q, want %q", msg.Header.Get("Nats-Msg-Id"), want)
+	}
+	var rec audit.ControlRecord
+	if err := json.Unmarshal(msg.Data, &rec); err != nil {
+		t.Fatalf("decode control record: %v", err)
+	}
+	if rec.Schema != audit.ControlSchema || rec.Action != audit.ActionStop {
+		t.Errorf("record = %+v, want schema %q and action %q", rec, audit.ControlSchema, audit.ActionStop)
+	}
+	if rec.Kind != "tool" || rec.Name != "python" || rec.Tenant != "t1" {
+		t.Errorf("record scope = %s/%s/%s, want tool/python/t1", rec.Kind, rec.Name, rec.Tenant)
+	}
+	if rec.Reason != "INC-2041 duplicate bookings" || rec.By != "u1" {
+		t.Errorf("record = %+v, want the request's reason and user", rec)
+	}
+	if rec.Until == nil {
+		t.Error("record until is nil, want the switch's expiry")
+	}
+}
+
+// TestResumeDeletes proves Resume removes the key and audits the removal with
+// the delete marker's revision.
+func TestResumeDeletes(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	stop := &v1.StopRequest{
+		Kind:   "skill",
+		Name:   "invoice-intake",
+		Tenant: "t1",
+		Reason: "INC-7 bad skill",
+	}
+	if _, err := c.Stop(ctx, controlRequest(stop, "platform-admin", "t1", "u1")); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
+		Kind:   "skill",
+		Name:   "invoice-intake",
+		Tenant: "t1",
+	}, "platform-admin", "t1", "u2")); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	key, err := controls.Key(controls.KindSkill, "invoice-intake", "t1")
+	if err != nil {
+		t.Fatalf("controls.Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if _, err := kv.Get(ctx, key); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("Get after Resume = %v, want ErrKeyNotFound", err)
+	}
+
+	history, err := kv.History(ctx, key)
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(history) == 0 || history[len(history)-1].Operation() != jetstream.KeyValueDelete {
+		t.Fatalf("history does not end with a delete marker: %+v", history)
+	}
+	revision := history[len(history)-1].Revision()
+
+	stream, err := js.Stream(ctx, natsx.StreamAuditEvents)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	msg, err := stream.GetLastMsgForSubject(ctx, "audit.t1.control")
+	if err != nil {
+		t.Fatalf("GetLastMsgForSubject: %v", err)
+	}
+	if want := fmt.Sprintf("control/%d", revision); msg.Header.Get("Nats-Msg-Id") != want {
+		t.Errorf("Nats-Msg-Id = %q, want %q", msg.Header.Get("Nats-Msg-Id"), want)
+	}
+	var rec audit.ControlRecord
+	if err := json.Unmarshal(msg.Data, &rec); err != nil {
+		t.Fatalf("decode control record: %v", err)
+	}
+	if rec.Action != audit.ActionResume || rec.Kind != "skill" || rec.Name != "invoice-intake" || rec.Tenant != "t1" {
+		t.Errorf("record = %+v, want resume skill/invoice-intake/t1", rec)
+	}
+	if rec.By != "u2" {
+		t.Errorf("by = %q, want u2", rec.By)
+	}
+	if rec.PreviousReason != "INC-7 bad skill" {
+		t.Errorf("previous reason = %q, want the removed switch's reason", rec.PreviousReason)
+	}
+}
+
+// TestTenantAdminCannotSetGlobal proves a tenant admin can never set a global
+// switch, and that a role the API does not know is refused outright.
+func TestTenantAdminCannotSetGlobal(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	tests := []struct {
+		name string
+		role string
+	}{
+		{name: "tenant admin", role: "tenant-admin"},
+		{name: "unknown role", role: "operator"},
+		{name: "no role", role: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+				Kind:   "tool",
+				Name:   "python",
+				Tenant: "",
+				Reason: "global stop",
+			}, tt.role, "t1", "u1"))
+			if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
+				t.Fatalf("code = %v, want PermissionDenied (err: %v)", code, err)
+			}
+		})
+	}
+
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	keys, err := kv.Keys(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
+		t.Fatalf("Keys: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Errorf("refused stops wrote %v, want no switches", keys)
+	}
+}
+
+// TestTenantAdminCannotTouchOtherTenant proves a tenant admin cannot set,
+// remove or list another tenant's switches.
+func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	// A platform admin sets tenant t2's switch; t1's admin must not remove it.
+	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind:   "tool",
+		Name:   "fetch_url",
+		Tenant: "t2",
+		Reason: "INC-9",
+	}, "platform-admin", "t2", "admin")); err != nil {
+		t.Fatalf("platform Stop: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "stop another tenant",
+			call: func() error {
+				_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+					Kind: "tool", Name: "python", Tenant: "t2", Reason: "nope",
+				}, "tenant-admin", "t1", "u1"))
+				return err
+			},
+		},
+		{
+			name: "resume another tenant",
+			call: func() error {
+				_, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
+					Kind: "tool", Name: "fetch_url", Tenant: "t2",
+				}, "tenant-admin", "t1", "u1"))
+				return err
+			},
+		},
+		{
+			name: "list another tenant",
+			call: func() error {
+				_, err := c.List(ctx, controlRequest(&v1.ListRequest{
+					Tenant: "t2",
+				}, "tenant-admin", "t1", "u1"))
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if code := connect.CodeOf(tt.call()); code != connect.CodePermissionDenied {
+				t.Fatalf("code = %v, want PermissionDenied", code)
+			}
+		})
+	}
+
+	key, err := controls.Key(controls.KindTool, "fetch_url", "t2")
+	if err != nil {
+		t.Fatalf("controls.Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if _, err := kv.Get(ctx, key); err != nil {
+		t.Errorf("the other tenant's switch was removed: %v", err)
+	}
+}
+
+// TestReasonRequired proves a stop without a usable reason is refused, and
+// nothing is written.
+func TestReasonRequired(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	tests := []struct {
+		name   string
+		reason string
+	}{
+		{name: "empty", reason: ""},
+		{name: "whitespace", reason: "   \t\n"},
+		{name: "over 200 characters", reason: strings.Repeat("x", 201)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+				Kind: "tool", Name: "python", Tenant: "t1", Reason: tt.reason,
+			}, "platform-admin", "t1", "u1"))
+			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
+			}
+		})
+	}
+
+	// Exactly 200 characters is allowed.
+	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "tool", Name: "python", Tenant: "t1", Reason: strings.Repeat("x", 200),
+	}, "platform-admin", "t1", "u1")); err != nil {
+		t.Fatalf("Stop with a 200-character reason: %v", err)
+	}
+}
+
+// TestStopDurationLimit proves a stop may last at most thirty days.
+func TestStopDurationLimit(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	const maxStopSeconds = 30 * 24 * 60 * 60
+	for _, seconds := range []int64{-1, maxStopSeconds + 1} {
+		_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+			Kind: "tool", Name: "python", Tenant: "t1", Reason: "x", DurationSec: seconds,
+		}, "platform-admin", "t1", "u1"))
+		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+			t.Errorf("duration %ds: code = %v, want InvalidArgument (err: %v)", seconds, code, err)
+		}
+	}
+
+	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "tool", Name: "python", Tenant: "t1", Reason: "x", DurationSec: maxStopSeconds,
+	}, "platform-admin", "t1", "u1")); err != nil {
+		t.Fatalf("Stop for 30 days: %v", err)
+	}
+}
+
+// TestListScoped proves List returns the global switches plus the requested
+// tenant's, never another tenant's, and that a tenant admin cannot ask for the
+// global scope.
+func TestListScoped(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	stops := []*v1.StopRequest{
+		{Kind: "tool", Name: "global_tool", Reason: "global"},
+		{Kind: "tool", Name: "t1_tool", Tenant: "t1", Reason: "t1 only"},
+		{Kind: "model", Name: "t2-model", Tenant: "t2", Reason: "t2 only"},
+	}
+	for _, stop := range stops {
+		if _, err := c.Stop(ctx, controlRequest(stop, "platform-admin", "t1", "u1")); err != nil {
+			t.Fatalf("Stop %+v: %v", stop, err)
+		}
+	}
+
+	tests := []struct {
+		name   string
+		role   string
+		header string
+		tenant string
+		want   []string
+		code   connect.Code
+	}{
+		{
+			name: "platform admin global scope",
+			role: "platform-admin", header: "", tenant: "",
+			want: []string{"tool/global_tool/"},
+		},
+		{
+			name: "platform admin one tenant",
+			role: "platform-admin", header: "t1", tenant: "t1",
+			want: []string{"tool/global_tool/", "tool/t1_tool/t1"},
+		},
+		{
+			name: "tenant admin own tenant sees globals too",
+			role: "tenant-admin", header: "t1", tenant: "t1",
+			want: []string{"tool/global_tool/", "tool/t1_tool/t1"},
+		},
+		{
+			name: "tenant admin cannot list the global scope",
+			role: "tenant-admin", header: "t1", tenant: "",
+			code: connect.CodePermissionDenied,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := c.List(ctx, controlRequest(&v1.ListRequest{
+				Tenant: tt.tenant,
+			}, tt.role, tt.header, "u1"))
+			if tt.code != 0 {
+				if got := connect.CodeOf(err); got != tt.code {
+					t.Fatalf("code = %v, want %v (err: %v)", got, tt.code, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			got := make([]string, 0, len(res.Msg.GetSwitches()))
+			for _, sw := range res.Msg.GetSwitches() {
+				got = append(got, sw.GetKind()+"/"+sw.GetName()+"/"+sw.GetTenant())
+			}
+			if strings.Join(got, ",") != strings.Join(tt.want, ",") {
+				t.Errorf("switches = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
