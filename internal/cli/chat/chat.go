@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +37,7 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/cli/render"
+	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
@@ -62,6 +64,9 @@ type Config struct {
 	Verbose bool
 	// Color adds ANSI attributes to rendered output.
 	Color bool
+	// Yes approves every write tool without asking. It is for scripted runs,
+	// where there is no person to answer.
+	Yes bool
 }
 
 // attachment is one file waiting for the next message.
@@ -512,10 +517,13 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	}
 	defer func() { _ = stream.Close() }()
 
-	rd := render.New(out, render.Options{Color: r.cfg.Color, Verbose: r.cfg.Verbose})
+	rd := render.New(out, render.Options{Color: r.cfg.Color, Verbose: r.cfg.Verbose, AutoApprove: r.cfg.Yes})
 	for stream.Receive() {
 		e := stream.Msg()
 		rd.Event(e)
+		if approvalID := approvalRequestID(e); approvalID != "" {
+			r.answerApproval(ctx, runID, approvalID, out)
+		}
 		if terminalEvent(e) {
 			r.runActive = false
 		}
@@ -528,6 +536,56 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		r.runActive = false
 	}
+}
+
+// approvalRequestID returns the approval ID of an approval.requested event,
+// or "" for any other event. The renderer has already printed the question when
+// this is called, so the CLI only has to read the answer.
+func approvalRequestID(e *v1.RunEvent) string {
+	if e.GetType() != string(events.Custom) {
+		return ""
+	}
+	var p struct {
+		Name       string `json:"name"`
+		ApprovalID string `json:"approval_id"`
+	}
+	if json.Unmarshal([]byte(e.GetPayloadJson()), &p) != nil || p.Name != "approval.requested" {
+		return ""
+	}
+	return p.ApprovalID
+}
+
+// answerApproval reads one line for a pending write and sends the answer while
+// the run is still being watched. With --yes there is no person, so it approves
+// and the renderer has already said so. Anything that is not yes, including end
+// of input, is a denial: a write must never happen by accident.
+func (r *repl) answerApproval(ctx context.Context, runID, approvalID string, out io.Writer) {
+	approved := r.cfg.Yes
+	if !approved {
+		approved = r.readAnswer()
+	}
+
+	req := connect.NewRequest(&v1.ApproveRequest{
+		RunId:      runID,
+		ApprovalId: approvalID,
+		Approved:   approved,
+	})
+	r.setHeaders(req)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if _, err := r.runs.Approve(cctx, req); err != nil {
+		writef(out, "\n  ✗ %s\n", r.errorLine(err))
+	}
+}
+
+// readAnswer reads one yes/no answer from the same input the commands come
+// from. End of input is no.
+func (r *repl) readAnswer() bool {
+	if r.sc == nil || !r.sc.Scan() {
+		return false
+	}
+	answer := strings.ToLower(strings.TrimSpace(r.sc.Text()))
+	return answer == "y" || answer == "yes"
 }
 
 // afterInterrupt tells the user the watch ended but the run did not, then

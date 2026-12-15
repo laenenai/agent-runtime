@@ -262,6 +262,7 @@ func (s stubTool) Spec() llm.ToolSpec {
 	return llm.ToolSpec{Name: s.name, Description: "stub", Parameters: json.RawMessage(`{"type":"object"}`)}
 }
 func (stubTool) Kind() tools.Kind { return tools.KindLocal }
+func (stubTool) Approval() bool   { return false }
 func (stubTool) Invoke(context.Context, tools.Env, json.RawMessage) (tools.Result, error) {
 	return tools.Result{}, nil
 }

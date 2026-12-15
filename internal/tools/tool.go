@@ -88,11 +88,15 @@ type Env struct {
 }
 
 // Tool is one callable tool. Spec is the model-facing description, Kind says
-// whether it needs a sandbox, and Invoke runs it with raw, untrusted
-// arguments.
+// whether it needs a sandbox, Approval says whether a call must be confirmed by
+// a person before it runs, and Invoke runs it with raw, untrusted arguments.
 type Tool interface {
 	Spec() llm.ToolSpec
 	Kind() Kind
+	// Approval reports whether a call must be confirmed by the user before it
+	// runs. It is true for a tool that changes something in a system the user
+	// cares about; a read-only tool answers false.
+	Approval() bool
 	Invoke(ctx context.Context, env Env, args json.RawMessage) (Result, error)
 }
 
@@ -125,6 +129,11 @@ type funcTool struct {
 func (t funcTool) Spec() llm.ToolSpec { return t.spec }
 
 func (t funcTool) Kind() Kind { return t.kind }
+
+// Approval implements Tool. Every built-in and sandbox tool is either
+// read-only or runs inside the sandbox, where the workspace is the user's own;
+// only an MCP tool can change a system outside the runtime, so only it asks.
+func (t funcTool) Approval() bool { return false }
 
 func (t funcTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Result, error) {
 	return t.invoke(ctx, env, args)

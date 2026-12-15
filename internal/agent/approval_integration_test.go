@@ -1,0 +1,286 @@
+package agent_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+	restate "github.com/restatedev/sdk-go"
+
+	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+	"github.com/laenenai/agent-runtime/internal/tools"
+)
+
+// approvalTool is a write tool: it reports that a call needs the user's answer
+// and counts how often it actually ran.
+type approvalTool struct{ calls atomic.Int32 }
+
+func (t *approvalTool) Spec() llm.ToolSpec {
+	return llm.ToolSpec{
+		Name:        "write_note",
+		Description: "Write a note.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"}}}`),
+	}
+}
+
+func (t *approvalTool) Kind() tools.Kind { return tools.KindLocal }
+
+func (t *approvalTool) Approval() bool { return true }
+
+func (t *approvalTool) Invoke(context.Context, tools.Env, json.RawMessage) (tools.Result, error) {
+	t.calls.Add(1)
+	return tools.Result{Content: "note created"}, nil
+}
+
+// approvalRun is one workflow, endpoint and event stream a test drives.
+type approvalRun struct {
+	ing   *restatex.Ingress
+	js    jetstream.JetStream
+	tool  *approvalTool
+	runID string
+}
+
+// startApprovalRun builds a workflow whose model calls write_note first and
+// answers "done" after the tool step. It starts nothing: send starts the run
+// with the test's context.
+func startApprovalRun(t *testing.T) *approvalRun {
+	t.Helper()
+
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		if n == 1 {
+			return toolCall("write_note", `{"title":"test"}`)
+		}
+		return text("done")
+	})
+	nc, js := testenv.NATS(t)
+	tool := &approvalTool{}
+
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Models:   []string{"test-model"},
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(tool),
+		Pub:      events.NewPublisher(js),
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js}),
+	)
+	return &approvalRun{ing: &ing, js: js, tool: tool}
+}
+
+// send starts the run and records its ID.
+func (r *approvalRun) send(ctx context.Context, t *testing.T) {
+	t.Helper()
+	var out agent.SendOutput
+	if err := r.ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Message: "write a note"}, &out); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	r.runID = out.RunID
+}
+
+// approvalAsked is the subset of the approval.requested payload a test reads.
+type approvalAsked struct {
+	Name       string          `json:"name"`
+	ApprovalID string          `json:"approval_id"`
+	Tool       string          `json:"tool"`
+	Arguments  json.RawMessage `json:"arguments"`
+	TimeoutSec int             `json:"timeout_sec"`
+}
+
+// waitApprovalRequest waits until the run has published an approval.requested
+// event and returns it.
+func waitApprovalRequest(ctx context.Context, t *testing.T, js jetstream.JetStream, runID string) approvalAsked {
+	t.Helper()
+
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		ch, err := events.Replay(rctx, js, runID, 0)
+		if err == nil {
+			for e := range ch {
+				if e.Type != events.Custom {
+					continue
+				}
+				var asked approvalAsked
+				if json.Unmarshal(e.Payload, &asked) == nil && asked.Name == "approval.requested" {
+					cancel()
+					return asked
+				}
+			}
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for the approval request: %v", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	t.Fatal("the run never published approval.requested")
+	return approvalAsked{}
+}
+
+// replayEvents returns every event the run published up to its terminal event.
+func replayEvents(ctx context.Context, t *testing.T, js jetstream.JetStream, runID string) []events.Event {
+	t.Helper()
+	ch, err := events.Replay(ctx, js, runID, 0)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var out []events.Event
+	for e := range ch {
+		out = append(out, e)
+	}
+	return out
+}
+
+// TestApprovalApproved proves an approved write runs, and that the answer is
+// recorded in the event stream before the tool is called.
+func TestApprovalApproved(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	r := startApprovalRun(t)
+	r.send(ctx, t)
+	asked := waitApprovalRequest(ctx, t, r.js, r.runID)
+	if asked.ApprovalID == "" {
+		t.Fatal("approval.requested carries an empty approval id")
+	}
+	if asked.Tool != "write_note" {
+		t.Errorf("approval.requested tool = %q, want write_note", asked.Tool)
+	}
+	if asked.TimeoutSec != 600 {
+		t.Errorf("approval.requested timeout_sec = %d, want 600", asked.TimeoutSec)
+	}
+	if !strings.Contains(string(asked.Arguments), `"title":"test"`) {
+		t.Errorf("approval.requested arguments = %s, want the tool arguments", asked.Arguments)
+	}
+
+	if err := r.ing.ResolveAwakeable(ctx, asked.ApprovalID,
+		map[string]any{"approved": true, "by": "tester"}); err != nil {
+		t.Fatalf("ResolveAwakeable: %v", err)
+	}
+
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, r.ing, r.runID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+	if out.Final != "done" {
+		t.Errorf("Final = %q, want done", out.Final)
+	}
+	if got := r.tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want 1", got)
+	}
+	if !messagesContain(out.Messages, "note created") {
+		t.Errorf("the model did not see the tool result: %+v", out.Messages)
+	}
+
+	evs := replayEvents(ctx, t, r.js, r.runID)
+	if !hasResolved(evs, asked.ApprovalID, true, "") {
+		t.Errorf("events lack an approved approval.resolved for %s", asked.ApprovalID)
+	}
+}
+
+// TestApprovalDenied proves a denied tool never runs, and that the model is
+// told the user denied it rather than that it failed.
+func TestApprovalDenied(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	r := startApprovalRun(t)
+	r.send(ctx, t)
+	asked := waitApprovalRequest(ctx, t, r.js, r.runID)
+	if err := r.ing.ResolveAwakeable(ctx, asked.ApprovalID,
+		map[string]any{"approved": false, "by": "tester"}); err != nil {
+		t.Fatalf("ResolveAwakeable: %v", err)
+	}
+
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, r.ing, r.runID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+	if got := r.tool.calls.Load(); got != 0 {
+		t.Errorf("the denied write_note ran %d times, want 0", got)
+	}
+	if !messagesContain(out.Messages, "the user denied this action") {
+		t.Errorf("the model did not see the denial: %+v", out.Messages)
+	}
+
+	evs := replayEvents(ctx, t, r.js, r.runID)
+	if !hasResolved(evs, asked.ApprovalID, false, "denied") {
+		t.Errorf("events lack a denied approval.resolved with reason denied")
+	}
+}
+
+// TestApprovalTimeout proves an unanswered request is a denial: the tool never
+// runs and the model is told no approval arrived.
+func TestApprovalTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	restore := agent.SetApprovalTimeoutForTest(2 * time.Second)
+	t.Cleanup(restore)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	r := startApprovalRun(t)
+	r.send(ctx, t)
+	asked := waitApprovalRequest(ctx, t, r.js, r.runID)
+
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, r.ing, r.runID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+	if got := r.tool.calls.Load(); got != 0 {
+		t.Errorf("the timed-out write_note ran %d times, want 0", got)
+	}
+	if !messagesContain(out.Messages, "no approval within") {
+		t.Errorf("the model was not told the approval timed out: %+v", out.Messages)
+	}
+
+	evs := replayEvents(ctx, t, r.js, r.runID)
+	if !hasResolved(evs, asked.ApprovalID, false, "timeout") {
+		t.Errorf("events lack a denied approval.resolved with reason timeout")
+	}
+}
+
+// hasResolved reports whether evs carry the named approval.resolved payload.
+func hasResolved(evs []events.Event, approvalID string, approved bool, reason string) bool {
+	for _, e := range evs {
+		if e.Type != events.Custom {
+			continue
+		}
+		var resolved struct {
+			Name       string `json:"name"`
+			ApprovalID string `json:"approval_id"`
+			Approved   bool   `json:"approved"`
+			Reason     string `json:"reason"`
+		}
+		if json.Unmarshal(e.Payload, &resolved) != nil {
+			continue
+		}
+		if resolved.Name == "approval.resolved" && resolved.ApprovalID == approvalID &&
+			resolved.Approved == approved && resolved.Reason == reason {
+			return true
+		}
+	}
+	return false
+}

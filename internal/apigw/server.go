@@ -76,6 +76,9 @@ const (
 // interface so a test can answer without a Restate server.
 type ThreadSender interface {
 	Call(ctx context.Context, service, key, handler string, in, out any) error
+	// ResolveAwakeable completes an awakeable with payload. Approve uses it to
+	// hand the answer to a run that is waiting.
+	ResolveAwakeable(ctx context.Context, id string, payload any) error
 }
 
 // Config configures the gateway.
@@ -230,6 +233,91 @@ func (a *api) CancelRun(
 		return nil, cancelError(err)
 	}
 	return connect.NewResponse(&v1.CancelRunResponse{}), nil
+}
+
+// Approve answers a run's pending approval request. The run's owner is read
+// from its events, the same rule CancelRun applies, so another tenant's run is
+// NotFound and its awakeable is never touched. An approval that is no longer
+// pending is refused: the answer arrived after the run timed out or already
+// used a different one.
+func (a *api) Approve(
+	ctx context.Context,
+	req *connect.Request[v1.ApproveRequest],
+) (*connect.Response[v1.ApproveResponse], error) {
+	c, err := callerFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	runID := req.Msg.GetRunId()
+	if !natsx.ValidID(runID) {
+		return nil, invalidArgument("run id")
+	}
+	approvalID := req.Msg.GetApprovalId()
+	if !validApprovalID(approvalID) {
+		return nil, invalidArgument("approval id")
+	}
+
+	tenant, err := a.runTenant(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if tenant != c.tenant {
+		return nil, runNotFound()
+	}
+
+	err = a.sender.ResolveAwakeable(ctx, approvalID, approvalAnswer{
+		Approved: req.Msg.GetApproved(),
+		By:       c.user,
+	})
+	if err != nil {
+		return nil, approvalError(err)
+	}
+	return connect.NewResponse(&v1.ApproveResponse{}), nil
+}
+
+// approvalAnswer is the awakeable payload a run reads: the answer and who gave
+// it. The name is the contract with internal/agent's approvalDecision.
+type approvalAnswer struct {
+	Approved bool   `json:"approved"`
+	By       string `json:"by,omitempty"`
+}
+
+// maxApprovalIDBytes bounds an approval ID before it is put in an ingress path.
+// Restate's IDs are short opaque strings; anything longer is not one.
+const maxApprovalIDBytes = 512
+
+// validApprovalID reports whether id may be sent to the ingress. It is not a
+// natsx ID (it never becomes a subject or key), but it comes from outside the
+// process, so it is bounded and must be printable: a control character has no
+// business in a URL path or an error line.
+func validApprovalID(id string) bool {
+	if id == "" || len(id) > maxApprovalIDBytes {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] <= ' ' || id[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// approvalError maps an ingress failure onto a Connect code without forwarding
+// the ingress body. A 404 or 409 means the awakeable is unknown or was already
+// resolved: the approval is gone, and retrying the same answer cannot help.
+func approvalError(err error) error {
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusNotFound, http.StatusConflict:
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("approval is no longer pending"))
+		}
+		return connect.NewError(
+			connect.CodeUnavailable,
+			fmt.Errorf("approval ingress returned %d", httpErr.Status),
+		)
+	}
+	return connect.NewError(connect.CodeUnavailable, errors.New("approval call failed"))
 }
 
 // EndThread archives the thread's workspace and destroys its sandbox. The

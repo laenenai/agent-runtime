@@ -64,6 +64,7 @@ func chatCmd(args []string) error {
 	user := fs.String("user", "dev", "user sent as X-User")
 	thread := fs.String("thread", "", "thread ID to continue (default: a new one)")
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
+	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -85,6 +86,7 @@ func chatCmd(args []string) error {
 			User:    *user,
 			Thread:  *thread,
 			Verbose: *verbose,
+			Yes:     *yes,
 			Color:   colorEnabled(os.Stdout),
 		},
 		os.Stdin,

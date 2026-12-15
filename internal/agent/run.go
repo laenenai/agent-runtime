@@ -441,32 +441,48 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		err    error
 	)
 	tool, ok := d.w.Registry.Lookup(call.Name)
-	switch {
-	case !ok:
-		// An unknown tool is the model's mistake: the registry turns it into
-		// an error result and the run continues. It still gets a start and a
-		// result event, so a viewer shows what the model tried.
-		result, err = d.w.Registry.Invoke(d.ctx, env, call)
-	case tool.Kind() == tools.KindSandbox:
-		sb := d.newSandbox()
-		env.Sandbox = sb
-		d.sandboxUsed = true
-		result, err = d.w.Registry.Invoke(d.ctx, env, call)
-		if err == nil {
-			if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
-				result.Content = restorePrefix + result.Content
-				d.restoredSeen = true
-			}
+	// A tool that changes something outside the runtime waits for a person
+	// before it runs. A denial is a result the model reads, not a Go error: the
+	// run continues and the model can propose something else.
+	approved := true
+	if ok && tool.Approval() {
+		var denial string
+		approved, denial, err = d.requestApproval(stepID, call)
+		if err != nil {
+			return tools.Result{}, err
 		}
-	case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
-		// A local tool and an MCP call both finish inside one journaled step.
-		// For MCP that also covers the retry: a replay reuses the journaled
-		// result, and a retry after a crash carries the same idempotency key.
-		result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
-			return d.w.Registry.Invoke(rc, env, call)
-		})
-	default:
-		return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
+		if !approved {
+			result = tools.Result{IsError: true, Content: denial}
+		}
+	}
+	if approved {
+		switch {
+		case !ok:
+			// An unknown tool is the model's mistake: the registry turns it into
+			// an error result and the run continues. It still gets a start and a
+			// result event, so a viewer shows what the model tried.
+			result, err = d.w.Registry.Invoke(d.ctx, env, call)
+		case tool.Kind() == tools.KindSandbox:
+			sb := d.newSandbox()
+			env.Sandbox = sb
+			d.sandboxUsed = true
+			result, err = d.w.Registry.Invoke(d.ctx, env, call)
+			if err == nil {
+				if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
+					result.Content = restorePrefix + result.Content
+					d.restoredSeen = true
+				}
+			}
+		case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
+			// A local tool and an MCP call both finish inside one journaled step.
+			// For MCP that also covers the retry: a replay reuses the journaled
+			// result, and a retry after a crash carries the same idempotency key.
+			result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
+				return d.w.Registry.Invoke(rc, env, call)
+			})
+		default:
+			return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
+		}
 	}
 	if err != nil {
 		return tools.Result{}, err

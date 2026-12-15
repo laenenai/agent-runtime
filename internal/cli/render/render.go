@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -46,6 +47,8 @@ type Options struct {
 	Color bool
 	// Verbose also shows tool arguments and live sandbox output.
 	Verbose bool
+	// AutoApprove renders an approval request as already answered, for --yes.
+	AutoApprove bool
 }
 
 // Renderer renders one run's events to a writer.
@@ -322,21 +325,61 @@ func (r *Renderer) plan(e *v1.RunEvent) {
 	r.write(b.String())
 }
 
-// custom streams sandbox output in verbose mode and hides it otherwise. It is
-// model-run code's output, so it is rendered as data, never parsed for control.
+// custom renders the runtime's CUSTOM events. An approval request is always
+// shown: it is the question the run is blocked on. Sandbox output is model-run
+// code's output, shown only in verbose mode and rendered as data, never parsed
+// for control.
 func (r *Renderer) custom(e *v1.RunEvent) {
-	if !r.opts.Verbose {
+	var p struct {
+		Name      string          `json:"name"`
+		Data      string          `json:"data"`
+		Tool      string          `json:"tool"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if !decode(e.GetPayloadJson(), &p) {
 		return
 	}
-	var p struct {
-		Name string `json:"name"`
-		Data string `json:"data"`
+	if p.Name == "approval.requested" {
+		r.approval(p.Tool, p.Arguments)
+		return
 	}
-	if !decode(e.GetPayloadJson(), &p) || p.Name != "sandbox.output" || p.Data == "" {
+	if !r.opts.Verbose || p.Name != "sandbox.output" || p.Data == "" {
 		return
 	}
 	r.newlineIfNeeded()
 	r.write(r.colorize(ansiFaint, p.Data))
+}
+
+// approval prints the question a write tool is waiting on. Without --yes the
+// line stays open for the answer; the CLI reads it from the same input the
+// commands come from. The arguments are the model's raw JSON object, bounded so
+// one large call cannot fill the terminal.
+func (r *Renderer) approval(tool string, arguments json.RawMessage) {
+	r.newlineIfNeeded()
+	r.write("  ? approve " + tool)
+	if len(arguments) > 0 {
+		r.write(" " + capApprovalArgs(string(arguments)))
+	}
+	if r.opts.AutoApprove {
+		r.write("  (auto-approved)\n")
+		return
+	}
+	r.write("  [y/N] ")
+}
+
+// maxApprovalArgsBytes bounds the arguments shown with an approval question.
+const maxApprovalArgsBytes = 400
+
+// capApprovalArgs shortens a long argument object without splitting a rune.
+func capApprovalArgs(args string) string {
+	if len(args) <= maxApprovalArgsBytes {
+		return args
+	}
+	cut := maxApprovalArgsBytes
+	for cut > 0 && !utf8.RuneStart(args[cut]) {
+		cut--
+	}
+	return args[:cut] + "…"
 }
 
 // runFinished prints the closing line: step count and wall time. It then

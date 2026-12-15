@@ -164,6 +164,26 @@ func TestRenderUnexported(t *testing.T) {
 	}
 }
 
+// TestRenderApprovalRequest prints the write-approval question with the tool
+// and its arguments, and `(auto-approved)` instead of the prompt in --yes mode.
+func TestRenderApprovalRequest(t *testing.T) {
+	t.Parallel()
+	e := []*v1.RunEvent{
+		event(events.Custom, "t1-0", "", 0,
+			`{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_create","arguments":{"title":"test","body":"hello"},"timeout_sec":600}`),
+	}
+	got, _ := renderRun(t, e, render.Options{})
+	requireGolden(t, got, "approval")
+
+	auto, _ := renderRun(t, e, render.Options{AutoApprove: true})
+	if !strings.Contains(auto, "(auto-approved)") {
+		t.Errorf("auto-approve output lacks the marker:\n%s", auto)
+	}
+	if strings.Contains(auto, "[y/N]") {
+		t.Errorf("auto-approve output still asks:\n%s", auto)
+	}
+}
+
 func TestRenderNoColorHasNoANSI(t *testing.T) {
 	t.Parallel()
 	got, _ := renderRun(t, happyPath(), render.Options{Color: false})

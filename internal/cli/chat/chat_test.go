@@ -134,12 +134,20 @@ func (f *fakeThreads) snapshot() (*v1.SendMessageRequest, string, string) {
 
 // fakeRuns streams a fixed event list. When cancel is set it cancels the
 // caller's context after the events, to behave like a viewer pressing Ctrl+C.
-// It records every CancelRun request.
+// It records every CancelRun request and every approval answer.
 type fakeRuns struct {
 	mu       sync.Mutex
 	events   []*v1.RunEvent
 	cancel   context.CancelFunc
 	canceled []string
+	answered []approvalAnswer
+}
+
+// approvalAnswer is one Approve call a test can inspect.
+type approvalAnswer struct {
+	runID      string
+	approvalID string
+	approved   bool
 }
 
 func (f *fakeRuns) WatchRun(
@@ -175,10 +183,30 @@ func (f *fakeRuns) CancelRun(
 	return connect.NewResponse(&v1.CancelRunResponse{}), nil
 }
 
+func (f *fakeRuns) Approve(
+	_ context.Context,
+	req *connect.Request[v1.ApproveRequest],
+) (*connect.Response[v1.ApproveResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answered = append(f.answered, approvalAnswer{
+		runID:      req.Msg.GetRunId(),
+		approvalID: req.Msg.GetApprovalId(),
+		approved:   req.Msg.GetApproved(),
+	})
+	return connect.NewResponse(&v1.ApproveResponse{}), nil
+}
+
 func (f *fakeRuns) cancelledRuns() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.canceled...)
+}
+
+func (f *fakeRuns) answers() []approvalAnswer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]approvalAnswer(nil), f.answered...)
 }
 
 // newClients mounts both fake services behind one httptest server.
@@ -522,6 +550,84 @@ func TestEndCommand(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "thread ended; files are kept for 24 h") {
 		t.Errorf("output lacks the end acknowledgement:\n%s", out.String())
+	}
+}
+
+// approvalRequest is one run that asks to write a note and then finishes.
+func approvalRequest() []*v1.RunEvent {
+	ts := timestamppb.New(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+	return []*v1.RunEvent{
+		{Type: "TOOL_CALL_START", StepId: "t1-0", PayloadJson: `{"tool_call_id":"c1","name":"mcp_notes_create"}`, Ts: ts},
+		{
+			Type: "CUSTOM", StepId: "t1-0", Ts: ts,
+			PayloadJson: `{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_create","arguments":{"title":"test"},"timeout_sec":600}`,
+		},
+		{Type: "RUN_FINISHED", PayloadJson: `{"final":"done"}`, Ts: timestamppb.New(ts.AsTime().Add(time.Second))},
+	}
+}
+
+// TestApprovalPromptYes proves the CLI prints the approval question and sends
+// the user's yes to the run while it is still watching.
+func TestApprovalPromptYes(t *testing.T) {
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: approvalRequest()}
+	sc, rc := newClients(t, threads, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+
+	const want = `? approve mcp_notes_create {"title":"test"}  [y/N] `
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("output lacks %q:\n%s", want, out.String())
+	}
+	if got, want := runs.answers(), []approvalAnswer{{runID: "r1", approvalID: "aw-1", approved: true}}; !slices.Equal(got, want) {
+		t.Errorf("Approve calls = %+v, want %+v", got, want)
+	}
+}
+
+// TestApprovalPromptDefaultNo proves anything that is not yes denies the
+// action, so pressing enter never approves a write.
+func TestApprovalPromptDefaultNo(t *testing.T) {
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: approvalRequest()}
+	sc, rc := newClients(t, threads, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\n\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "[y/N]") {
+		t.Errorf("output lacks the approval prompt:\n%s", out.String())
+	}
+	if got, want := runs.answers(), []approvalAnswer{{runID: "r1", approvalID: "aw-1", approved: false}}; !slices.Equal(got, want) {
+		t.Errorf("Approve calls = %+v, want %+v", got, want)
+	}
+}
+
+// TestApprovalAutoApprove proves --yes answers the question without reading
+// stdin, so a scripted run cannot block on a prompt.
+func TestApprovalAutoApprove(t *testing.T) {
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: approvalRequest()}
+	sc, rc := newClients(t, threads, runs)
+
+	cfg := testConfig("http://api.test")
+	cfg.Yes = true
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "(auto-approved)") {
+		t.Errorf("output lacks the auto-approval marker:\n%s", out.String())
+	}
+	if got, want := runs.answers(), []approvalAnswer{{runID: "r1", approvalID: "aw-1", approved: true}}; !slices.Equal(got, want) {
+		t.Errorf("Approve calls = %+v, want %+v", got, want)
 	}
 }
 

@@ -2,6 +2,7 @@ package apigw_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"slices"
@@ -38,6 +39,13 @@ type fakeSender struct {
 	runID string
 	err   error
 	last  call
+
+	// resolve records the last awakeable resolution, so a test can prove an
+	// approval reached the run with the caller's answer.
+	resolveID      string
+	resolvePayload any
+	resolveErr     error
+	resolves       int
 }
 
 func (f *fakeSender) Call(_ context.Context, service, key, handler string, in, out any) error {
@@ -61,6 +69,23 @@ func (f *fakeSender) Call(_ context.Context, service, key, handler string, in, o
 	}
 	*sendOut = agent.SendOutput{RunID: f.runID}
 	return nil
+}
+
+// ResolveAwakeable records the approval it was asked to deliver.
+func (f *fakeSender) ResolveAwakeable(_ context.Context, id string, payload any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resolveID = id
+	f.resolvePayload = payload
+	f.resolves++
+	return f.resolveErr
+}
+
+// resolved returns the last resolution and how many were attempted.
+func (f *fakeSender) resolved() (string, any, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resolveID, f.resolvePayload, f.resolves
 }
 
 func (f *fakeSender) snapshot() call {
@@ -390,6 +415,89 @@ func TestCancelRunUnknownRunNotFound(t *testing.T) {
 	}
 	if got := fs.snapshot(); got.service != "" {
 		t.Errorf("CancelRun reached the workflow for an unknown run: %s/%s/%s", got.service, got.key, got.handler)
+	}
+}
+
+// TestApproveOtherTenantNotFound proves the owner check is the run's events:
+// another tenant's approval learns nothing and never reaches the awakeable.
+func TestApproveOtherTenantNotFound(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := c.runs.Approve(ctx, withDev(connect.NewRequest(&v1.ApproveRequest{
+		RunId:      "r1",
+		ApprovalId: "aw1",
+		Approved:   true,
+	}), "t2"))
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
+	}
+	if _, _, resolves := fs.resolved(); resolves != 0 {
+		t.Errorf("Approve resolved an awakeable for another tenant")
+	}
+}
+
+// TestApproveStaleApprovalFailedPrecondition proves an approval that was
+// already answered or timed out is refused as no longer pending, not as a
+// transport failure the caller should retry.
+func TestApproveStaleApprovalFailedPrecondition(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{resolveErr: &restatex.HTTPError{Status: 404}}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := c.runs.Approve(ctx, withDev(connect.NewRequest(&v1.ApproveRequest{
+		RunId:      "r1",
+		ApprovalId: "aw1",
+		Approved:   false,
+	}), "t1"))
+	if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", code, err)
+	}
+	if !strings.Contains(err.Error(), "approval is no longer pending") {
+		t.Errorf("error %q does not say the approval is no longer pending", err)
+	}
+	if id, payload, resolves := fs.resolved(); resolves != 1 || id != "aw1" {
+		t.Errorf("resolve calls = %d for %q, want 1 for aw1", resolves, id)
+	} else if answer, err := json.Marshal(payload); err != nil || string(answer) != `{"approved":false,"by":"u1"}` {
+		t.Errorf("resolved with %s (err %v), want the caller's denial", answer, err)
+	}
+}
+
+// TestApproveRejectsInvalidApprovalID proves the approval ID, which reaches an
+// ingress path, is bounded and printable before the gateway uses it.
+func TestApproveRejectsInvalidApprovalID(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, id := range []string{"", "a b", "a\nb", strings.Repeat("a", 513)} {
+		_, err := c.runs.Approve(ctx, withDev(connect.NewRequest(&v1.ApproveRequest{
+			RunId:      "r1",
+			ApprovalId: id,
+			Approved:   true,
+		}), "t1"))
+		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+			t.Errorf("Approve(%q) code = %v, want InvalidArgument (err: %v)", id, code, err)
+		}
+	}
+	if _, _, resolves := fs.resolved(); resolves != 0 {
+		t.Errorf("Approve resolved %d awakeables for invalid IDs, want 0", resolves)
 	}
 }
 

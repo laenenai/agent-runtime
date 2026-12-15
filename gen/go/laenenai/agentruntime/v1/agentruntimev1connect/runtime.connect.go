@@ -57,6 +57,8 @@ const (
 	RunServiceWatchRunProcedure = "/laenenai.agentruntime.v1.RunService/WatchRun"
 	// RunServiceCancelRunProcedure is the fully-qualified name of the RunService's CancelRun RPC.
 	RunServiceCancelRunProcedure = "/laenenai.agentruntime.v1.RunService/CancelRun"
+	// RunServiceApproveProcedure is the fully-qualified name of the RunService's Approve RPC.
+	RunServiceApproveProcedure = "/laenenai.agentruntime.v1.RunService/Approve"
 )
 
 // ThreadServiceClient is a client for the laenenai.agentruntime.v1.ThreadService service.
@@ -229,6 +231,9 @@ type RunServiceClient interface {
 	// CancelRun asks a running run to stop. It is idempotent and returns once
 	// the request is delivered, not once the run has ended.
 	CancelRun(context.Context, *connect.Request[v1.CancelRunRequest]) (*connect.Response[v1.CancelRunResponse], error)
+	// Approve answers a run's pending approval request. An approval that is no
+	// longer pending, because it was already answered or timed out, is refused.
+	Approve(context.Context, *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error)
 }
 
 // NewRunServiceClient constructs a client for the laenenai.agentruntime.v1.RunService service. By
@@ -254,6 +259,12 @@ func NewRunServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...
 			connect.WithSchema(runServiceMethods.ByName("CancelRun")),
 			connect.WithClientOptions(opts...),
 		),
+		approve: connect.NewClient[v1.ApproveRequest, v1.ApproveResponse](
+			httpClient,
+			baseURL+RunServiceApproveProcedure,
+			connect.WithSchema(runServiceMethods.ByName("Approve")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -261,6 +272,7 @@ func NewRunServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...
 type runServiceClient struct {
 	watchRun  *connect.Client[v1.WatchRunRequest, v1.RunEvent]
 	cancelRun *connect.Client[v1.CancelRunRequest, v1.CancelRunResponse]
+	approve   *connect.Client[v1.ApproveRequest, v1.ApproveResponse]
 }
 
 // WatchRun calls laenenai.agentruntime.v1.RunService.WatchRun.
@@ -273,6 +285,11 @@ func (c *runServiceClient) CancelRun(ctx context.Context, req *connect.Request[v
 	return c.cancelRun.CallUnary(ctx, req)
 }
 
+// Approve calls laenenai.agentruntime.v1.RunService.Approve.
+func (c *runServiceClient) Approve(ctx context.Context, req *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error) {
+	return c.approve.CallUnary(ctx, req)
+}
+
 // RunServiceHandler is an implementation of the laenenai.agentruntime.v1.RunService service.
 type RunServiceHandler interface {
 	// WatchRun replays the run's events after after_seq, then follows them live
@@ -281,6 +298,9 @@ type RunServiceHandler interface {
 	// CancelRun asks a running run to stop. It is idempotent and returns once
 	// the request is delivered, not once the run has ended.
 	CancelRun(context.Context, *connect.Request[v1.CancelRunRequest]) (*connect.Response[v1.CancelRunResponse], error)
+	// Approve answers a run's pending approval request. An approval that is no
+	// longer pending, because it was already answered or timed out, is refused.
+	Approve(context.Context, *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error)
 }
 
 // NewRunServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -302,12 +322,20 @@ func NewRunServiceHandler(svc RunServiceHandler, opts ...connect.HandlerOption) 
 		connect.WithSchema(runServiceMethods.ByName("CancelRun")),
 		connect.WithHandlerOptions(opts...),
 	)
+	runServiceApproveHandler := connect.NewUnaryHandler(
+		RunServiceApproveProcedure,
+		svc.Approve,
+		connect.WithSchema(runServiceMethods.ByName("Approve")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/laenenai.agentruntime.v1.RunService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case RunServiceWatchRunProcedure:
 			runServiceWatchRunHandler.ServeHTTP(w, r)
 		case RunServiceCancelRunProcedure:
 			runServiceCancelRunHandler.ServeHTTP(w, r)
+		case RunServiceApproveProcedure:
+			runServiceApproveHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -323,4 +351,8 @@ func (UnimplementedRunServiceHandler) WatchRun(context.Context, *connect.Request
 
 func (UnimplementedRunServiceHandler) CancelRun(context.Context, *connect.Request[v1.CancelRunRequest]) (*connect.Response[v1.CancelRunResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.RunService.CancelRun is not implemented"))
+}
+
+func (UnimplementedRunServiceHandler) Approve(context.Context, *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.RunService.Approve is not implemented"))
 }

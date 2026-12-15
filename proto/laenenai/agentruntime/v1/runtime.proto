@@ -35,6 +35,9 @@ service RunService {
   // CancelRun asks a running run to stop. It is idempotent and returns once
   // the request is delivered, not once the run has ended.
   rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  // Approve answers a run's pending approval request. An approval that is no
+  // longer pending, because it was already answered or timed out, is refused.
+  rpc Approve(ApproveRequest) returns (ApproveResponse);
 }
 
 // SendMessageRequest is one user turn.
@@ -100,6 +103,20 @@ message CancelRunRequest {
 
 // CancelRunResponse is empty: delivery is the acknowledgement.
 message CancelRunResponse {}
+
+// ApproveRequest answers one pending approval of a run.
+message ApproveRequest {
+  // RunId names the run that asked. The server validates it and checks that
+  // it belongs to the caller's tenant.
+  string run_id = 1;
+  // ApprovalId is the awakeable ID from the run's approval.requested event.
+  string approval_id = 2;
+  // Approved is the answer: true lets the tool run, false denies it.
+  bool approved = 3;
+}
+
+// ApproveResponse is empty: the answer has reached the run.
+message ApproveResponse {}
 
 // EndThreadRequest ends one thread.
 message EndThreadRequest {

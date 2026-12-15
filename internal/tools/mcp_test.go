@@ -120,8 +120,7 @@ func discoverMCP(t *testing.T, url string) map[string]tools.Tool {
 	return byName
 }
 
-// approvalOf reads the approval flag Task 6 will move onto the Tool
-// interface; until then only the tool that has one is asked.
+// approvalOf reads the approval flag from the Tool interface.
 func approvalOf(t *testing.T, tool tools.Tool) bool {
 	t.Helper()
 
