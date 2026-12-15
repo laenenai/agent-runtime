@@ -176,18 +176,30 @@ func (s Snapshot) RunsStopped(tenant string, now time.Time) (Switch, bool) {
 // by scope, kind and name.
 func (s Snapshot) Active(tenant string, now time.Time) []Switch {
 	out := make([]Switch, 0, len(s.switches))
-	for key, sw := range s.switches {
-		kind, name, swTenant, err := ParseKey(key)
-		if err != nil {
+	for _, sw := range s.All(now) {
+		if sw.Tenant != "" && sw.Tenant != tenant {
 			continue
 		}
-		if swTenant != "" && swTenant != tenant {
+		out = append(out, sw)
+	}
+	return out
+}
+
+// All returns every switch in force at now, across all tenants and globally.
+// Expired switches are omitted. It is what a component that enforces a switch
+// for every tenant at once reads, such as agentgateway's deny list; a
+// per-tenant reader uses Active.
+func (s Snapshot) All(now time.Time) []Switch {
+	out := make([]Switch, 0, len(s.switches))
+	for key, sw := range s.switches {
+		kind, name, tenant, err := ParseKey(key)
+		if err != nil {
 			continue
 		}
 		if sw.expired(now) {
 			continue
 		}
-		sw.Kind, sw.Name, sw.Tenant = kind, name, swTenant
+		sw.Kind, sw.Name, sw.Tenant = kind, name, tenant
 		out = append(out, sw)
 	}
 	sort.Slice(out, func(i, j int) bool {

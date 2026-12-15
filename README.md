@@ -26,6 +26,7 @@ LLM-generated code running in network-isolated sandboxes.
 | `cmd/bridge` | Verifies sandbox results from NATS and completes Restate awakeables; relays sandbox output to the run's events |
 | `cmd/sandboxd` | Per-node daemon: claims sandbox sessions from NATS and runs them in a backend |
 | `cmd/envd` | The agent inside each sandbox: exec (bash, persistent python), files |
+| `cmd/gatewayctl` | Renders the kill-switch deny list into agentgateway's config (dev compose sidecar) |
 
 Sandbox backends: `firecracker` (production; jailed microVMs, no network device), `docker` (development; `--network none`, read-only rootfs, all capabilities dropped) and `local` (unit tests only; no isolation).
 
@@ -57,9 +58,10 @@ process dies it names the log, stops the rest and exits non-zero.
 
 Ctrl+C stops the Go processes and leaves Restate and NATS running;
 `mise run dev-down` stops those too. The stack uses offset ports (NATS 14222,
-Restate ingress 18080, admin 19070, runtime 9080, apigw 8088) so it runs next
-to other local projects; override with `AR_NATS_PORT`,
-`AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT`.
+Restate ingress 18080, admin 19070, runtime 9080, apigw 8088, gatewayctl
+health 9082) so it runs next to other local projects; override with
+`AR_NATS_PORT`, `AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT`,
+`AR_GATEWAYCTL_PORT`.
 
 ```bash
 mise run smoke    # end-to-end: upload a CSV, ask a question only code can answer
@@ -71,12 +73,21 @@ The dev stack includes a sample MCP server (`deploy/dev/mcp/notes`, tools
 `notes.list`, `notes.get`, `notes.create`, `notes.delete`, state in memory) and
 [agentgateway](https://agentgateway.dev) on `127.0.0.1:13000`. The runtime
 discovers the gateway's tools at startup (`MCP_GATEWAY_URL`, default
-`http://127.0.0.1:13000/mcp`), names them `mcp.<tool name>` (so the model sees
-`mcp_notes_create`) and exposes them to the agent. A tool its server does not
+`http://127.0.0.1:13000/mcp`) and exposes them to the agent. The gateway
+multiplexes its targets as `<target>_<tool>` (`tools_fx_convert`,
+`notes_notes.create`), and the runtime prefixes that with `mcp_`, replacing
+anything outside `[A-Za-z0-9_-]` with `_`: the model sees
+`mcp_tools_fx_convert` and `mcp_notes_notes_create`. A tool its server does not
 declare read-only is treated as a write and will ask for approval once the
 approval flow lands.
 
-To expose another system, add it as a target in `deploy/dev/agentgateway.yaml`:
+The gateway's config is rendered, never edited in place: `cmd/gatewayctl` (a
+compose sidecar) watches the NATS KV bucket `controls` and writes
+`deploy/dev/agentgateway/config.yaml` from
+`deploy/dev/agentgateway/config.tmpl.yaml`. It replaces the file atomically,
+and the whole directory is mounted into both containers, so the running
+gateway notices the rename and reloads. To expose another system, add it as a
+target in the template:
 
 ```yaml
 mcp:
@@ -86,10 +97,27 @@ mcp:
         host: http://crm-mcp:3000/mcp
 ```
 
-Then `docker compose -f deploy/dev/compose.yaml restart agentgateway` and
-restart the runtime (`mise run dev`); discovery runs again and the new tools
-appear. The gateway does not rename a server's tools, so prefix them on the
-server if two targets could collide.
+Then restart gatewayctl so it renders the new template, and restart the runtime
+(`mise run dev`) so discovery runs again:
+
+```bash
+docker compose -f deploy/dev/compose.yaml restart gatewayctl
+```
+
+The gateway adds the target prefix itself, so two targets with the same tool
+name stay distinct; within one target the server owns its tool names.
+
+**Stopping an MCP tool at the gateway.** A tool stopped through the kill switch
+is rendered into an `mcpAuthorization` rule, so agentgateway refuses it even
+when the runtime is bypassed, within the design's ten-second budget. controls
+stores the runtime name (`mcp_tools_fx_convert`); the gateway authorizes the
+server's own name (`fx_convert`), so `gatewayctl` strips the runtime's `mcp_`
+and the target prefix. That mapping is lossy for a server name containing
+characters the runtime had to replace (the notes server's `notes.list` is
+`mcp_notes_notes_create` at the runtime): such a tool stays enforced by the
+runtime, and later the STS, but cannot be named in the gateway's deny list.
+`curl -i 127.0.0.1:9082/healthz` answers 503 while `gatewayctl`'s watch is
+disconnected; it keeps the last rendered config in place meanwhile.
 
 ### Manual
 

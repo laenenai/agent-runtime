@@ -22,3 +22,6 @@ go.work.sum
 # Spike runtime output
 spikes/agentgateway/out/*
 !spikes/agentgateway/out/.gitkeep
+
+# gatewayctl's in-flight config write (renamed over config.yaml when complete)
+deploy/dev/agentgateway/.config.yaml.tmp-*

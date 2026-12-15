@@ -60,8 +60,29 @@ services:
     depends_on:
       - frankfurter
 
+  # Renders the kill-switch deny list from the controls bucket into
+  # agentgateway's config. It shares the config *directory* with the gateway:
+  # a single-file mount pins the old inode across the atomic rename, which is
+  # why the directory is mounted instead. It waits for the runtime to create
+  # the controls bucket on first start.
+  gatewayctl:
+    build:
+      context: ../..
+      dockerfile: deploy/dev/gatewayctl/Dockerfile
+    command:
+      - --nats-url=nats://nats:4222
+      - --template=/etc/agentgateway/config.tmpl.yaml
+      - --out=/etc/agentgateway/config.yaml
+      - --listen=:9082
+    ports:
+      - "127.0.0.1:${AR_GATEWAYCTL_PORT:-9082}:9082" # /healthz
+    volumes:
+      - ./agentgateway:/etc/agentgateway
+    depends_on:
+      - nats
+
   # Exposes MCP servers to the runtime at 127.0.0.1:13000/mcp, adding targets
-  # from agentgateway.yaml.
+  # from the rendered config.yaml.
   agentgateway:
     image: cr.agentgateway.dev/agentgateway:v1.8.1
     command: ["-f", "/etc/agentgateway/config.yaml"]
@@ -72,7 +93,8 @@ services:
       # generated one next to the read-only config mount. Dev only.
       SESSION_KEY: "8d0e1c4f2a6b9d3e7f5a1c2b4d6e8f0a9c1b3d5e7f2a4c6b8d0e1f3a5c7b9d2e"
     volumes:
-      - ./agentgateway.yaml:/etc/agentgateway/config.yaml:ro
+      - ./agentgateway:/etc/agentgateway:ro
     depends_on:
+      - gatewayctl
       - notes-mcp
       - toolsd

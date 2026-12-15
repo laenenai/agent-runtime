@@ -1,0 +1,60 @@
+# Dev MCP gateway config. cmd/gatewayctl renders config.tmpl.yaml into
+# config.yaml; edit the template, not the rendered file, and restart gatewayctl
+# afterwards. agentgateway watches config.yaml and reloads it on change.
+#
+# The runtime connects to the gateway at MCP_GATEWAY_URL
+# (http://127.0.0.1:13000/mcp by default) and discovers every tool the targets
+# below expose; it names them "mcp_<target>_<server tool name>".
+#
+# To expose another system, add a target and restart gatewayctl and the
+# runtime (see README, "MCP tools"). A target is one MCP server reachable at a
+# streamable-HTTP endpoint. The gateway prefixes an exposed tool with its
+# target's name when it multiplexes, so two targets with the same tool name
+# stay distinct.
+#
+# schema: https://agentgateway.dev/schema/config
+#
+# Trusted context headers. The runtime attaches X-AR-Tenant, X-AR-User,
+# X-AR-Thread, X-AR-Run, X-AR-Model, X-AR-Label, X-AR-Context-Window and
+# X-AR-Tokens-Used to every MCP request. agentgateway (the v1.8.1 image in
+# compose.yaml) propagates the downstream request headers to every MCP target
+# request by default (agentgateway PR #379, released before 1.8.1); it removes
+# only transport headers such as Content-Encoding, so X-AR-* arrives unchanged
+# and no `requestHeaderModifier` is needed here. Because one client request is
+# multiplexed to several targets, every target sees the same trusted context
+# and must enforce it itself: toolsd does so with TOOLSD_REQUIRE_CONTEXT.
+
+mcp:
+  port: 13000
+
+  policies:
+    # The kill-switch deny list, rendered by cmd/gatewayctl from the controls
+    # bucket. agentgateway authorizes the server-side tool name ("fx_convert");
+    # controls stores the runtime's name, which carries the target prefix and
+    # the runtime's own ("mcp_tools_fx_convert"). gatewayctl strips both
+    # prefixes. See cmd/gatewayctl for the mapping and its limits.
+    #
+    # mcpAuthorization allow rules are exhaustive: a call matching none of them
+    # is denied, and a denied tool disappears from tools/list as well. The one
+    # rule below allows every tool except a stopped one, so an empty list
+    # allows everything. The per-tenant condition (jwt.tenant) arrives with the
+    # STS; until then a stop for any tenant denies that tool for every tenant,
+    # which is the safe direction.
+    #
+    # This policy belongs to the MCP listener, not to a target: agentgateway
+    # applies mcpAuthorization to the full target set (see agentgateway's
+    # LocalMcpTarget.policies documentation).
+    mcpAuthorization:
+      rules:
+        - allow: '!(mcp.tool.name in ["fx_convert", "time_now", "zebra_tool"])'
+
+  targets:
+    - name: notes
+      mcp:
+        host: http://notes-mcp:13001/mcp
+    # toolsd serves its generated MCP tools at /mcp. Its tool names already
+    # carry their own prefixes (fx_, time_, holidays_, weather_, units_), so
+    # they cannot collide with notes' names.
+    - name: tools
+      mcp:
+        host: http://toolsd:13002/mcp
