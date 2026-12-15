@@ -101,6 +101,17 @@ Commit: `feat: per-message model choice and run cancellation`
   - `Ensure`, when it creates a sandbox, also schedules `Expire{Force: true}` with `restate.WithDelay(maxLifetime)`.
   - `Expire(ctx, ExpireInput{Gen int; Force bool})`: if the sandbox is active and (`Force` or `Gen == state.Gen`), archive then destroy, and set status `expired`. Otherwise it does nothing (a later command superseded it).
   - Package vars `idleTimeout = 15*time.Minute`, `maxLifetime = 8*time.Hour`. `cmd/runtime` reads `SANDBOX_IDLE_TIMEOUT` and `SANDBOX_MAX_LIFETIME` (Go durations).
+- **Requester-defined timeout, clamped by the platform (decided with the user):**
+  - `SendMessageRequest.sandbox_idle_timeout_sec` (optional) and CLI `/timeout <duration>` set the thread's idle timeout; the `Thread` object stores it and applies it from then on.
+  - A skill may suggest one in metadata: `x-runtime.sandbox.idle-timeout: 45m`.
+  - Precedence: request > activated skill > platform default. The result is always clamped to `[1m, SANDBOX_IDLE_TIMEOUT_MAX]` (default max 2 h); the maximum lifetime is `SANDBOX_MAX_LIFETIME` (default 8 h) and is not raisable by the requester.
+  - `EnsureRequest` and `proto.CreateMsg` carry `IdleTimeout`, `MaxLifetime` and `ExpiresAt`.
+- **sandboxd as observer and backstop:**
+  - sandboxd records `lastActivity` per sandbox: every command, and every output frame.
+  - A reaper loop (every 30 s) archives and destroys a sandbox whose `lastActivity + IdleTimeout + 5 min grace` or `CreatedAt + MaxLifetime + 5 min grace` has passed. It then publishes `Result{Kind: "expired", NodeID, SessionID}` on its result subject.
+  - `bridge.Verify` accepts `expired` only from the assigned node for an active sandbox, and the bridge calls `SandboxSession.MarkExpired` (new handler) instead of resolving an awakeable.
+  - The heartbeat in `sandbox_nodes` KV adds per-sandbox `last_activity` and `expires_at`.
+  - A backstop expiry is logged at WARN `sandboxd: backstop expired sandbox` (normally Restate's timer fires first).
 - **Archive:**
   - new sandbox op `OpArchive`: envd `GET /archive` streams a tar.gz of the workspace **excluding `.skills/`**; sandboxd uploads it to `ws-<tenant>` key `threads/<thread>/workspace.tar.gz` (≤ 500 MiB; over the limit → `CUSTOM {"name":"workspace.not_saved","reason":"too large"}`);
   - called by the Run workflow at the end of **every** run (success, error, cancel) and by `Expire`.
@@ -123,6 +134,9 @@ Commit: `feat: per-message model choice and run cancellation`
   - `TestIdleExpiryArchivesAndRestores`: `idleTimeout = 3s`; run 1 writes a file; wait 6 s → the sandbox is gone and the archive object exists; run 2 reads the file → content, and the first tool result starts with `[sandbox restored`.
   - `TestCancelKeepsSandbox`: cancel during `sleep 300`; the next run on the thread sees earlier files.
   - `TestRunFinishedListsUnexported`.
+  - `TestIdleTimeoutClamped`: a request for 10 h → effective 2 h; a request for 5 s → 1 min; a skill's 45 m is used when the request sets none.
+  - `TestSandboxdBackstopExpires` (node package): `IdleTimeout = 1s` and grace lowered to 1 s through a package var, no Restate → the sandbox is archived and destroyed, and an `expired` result is published.
+  - `TestBridgeAcceptsExpiredOnlyFromAssignedNode` (bridge unit test).
 - `apigw`: `TestGetArtifactStreams`, `TestGetArtifactLatestRunByPath`, `TestGetArtifactRejectsTraversal`, `TestGetArtifactOtherThreadNotFound`, `TestGetArtifactOtherTenantNotFound`, `TestEndThread`.
 - `cli`: `TestGetWritesFileAndRefusesOverwrite`, golden `unexported.golden`, `TestEndCommand`.
 
