@@ -309,6 +309,7 @@ type fakeSandbox struct {
 	writePath string
 	writeData []byte
 	writeErr  error
+	writes    map[string][]byte
 
 	exportPath string
 	exportKey  string
@@ -322,6 +323,10 @@ func (s *fakeSandbox) Exec(_ context.Context, lang, code string, timeoutSec int)
 
 func (s *fakeSandbox) WriteFile(_ context.Context, path string, data []byte) error {
 	s.writePath, s.writeData = path, data
+	if s.writes == nil {
+		s.writes = map[string][]byte{}
+	}
+	s.writes[path] = data
 	return s.writeErr
 }
 

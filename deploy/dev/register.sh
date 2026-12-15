@@ -8,7 +8,7 @@
 # script idempotent.
 set -euo pipefail
 
-admin_url="${RESTATE_ADMIN_URL:-http://localhost:9070}"
+admin_url="${RESTATE_ADMIN_URL:-http://localhost:19070}"
 runtime_url="${RUNTIME_URL:-http://host.docker.internal:9080}"
 
 curl --fail --silent --show-error \

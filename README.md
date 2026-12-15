@@ -1,0 +1,75 @@
+# agent-runtime
+
+A durable, multi-tenant agent runtime: one agent, a library of
+[agentskills.io](https://agentskills.io) skills, tools over MCP, and
+LLM-generated code running in network-isolated sandboxes.
+
+| Where | What |
+|---|---|
+| `docs/specs/2026-12-15-agent-runtime-design.md` | The design (start here) |
+| `docs/architecture/overview.md` | Diagrams, monorepo layout, how the build is coordinated |
+| `docs/superpowers/plans/` | Implementation plans |
+| `docs/spikes/` | Spike findings (e.g. agentgateway authorization) |
+| `AGENTS.md` | Rules for coding agents working in this repo |
+| `CONVENTIONS.md` | laenen-ai Go conventions (binding) |
+
+**Status: walking skeleton.** One tenant, dev-only auth, no policy, classification, HITL, RAG or skill registry yet (see the design's build order).
+
+## Pieces
+
+| Binary | Role |
+|---|---|
+| `cmd/runtime` | Restate service endpoint: `Session` (conversation), `Run` (the agent loop), `SandboxSession` |
+| `cmd/apigw` | Connect API: `SessionService/SendMessage`, `RunService/WatchRun` (streams AG-UI events) |
+| `cmd/bridge` | Verifies sandbox results from NATS and completes Restate awakeables; relays sandbox output to the run's events |
+| `cmd/sandboxd` | Per-node daemon: claims sandbox sessions from NATS and runs them in a backend |
+| `cmd/envd` | The agent inside each sandbox: exec (bash, persistent python), files |
+
+Sandbox backends: `firecracker` (production; jailed microVMs, no network device), `docker` (development; `--network none`, read-only rootfs, all capabilities dropped) and `local` (unit tests only; no isolation).
+
+## Prerequisites
+
+`mise` (installs every tool version from `mise.toml`: `mise install`), Docker Desktop, `jq`. For Firecracker on macOS: Lima on Apple Silicon M3 or newer.
+
+## Checks
+
+```bash
+mise run test      # fast inner loop, no containers
+mise run check     # the merge gate: fmt, lint, build, all tests with -race, govulncheck
+```
+
+## Run it locally
+
+The dev stack uses offset ports (NATS 14222, Restate ingress 18080, admin 19070) so it runs next to other local projects; override with `AR_NATS_PORT`, `AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT`.
+
+```bash
+mise run dev-up                                         # Restate + NATS
+docker build -t agent-sandbox-base:dev images/base      # sandbox image for the docker backend
+
+# 1. runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
+NATS_URL=nats://127.0.0.1:14222 LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
+  MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILLS_DIR=skills/examples \
+  mise exec -- go run ./cmd/runtime
+deploy/dev/register.sh                                  # register it with Restate (once per restart)
+
+# 2. bridge, sandbox node, API gateway
+mise exec -- go run ./cmd/bridge --nats-url nats://127.0.0.1:14222 --restate-ingress http://127.0.0.1:18080
+mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:14222 \
+  --backend docker --allow-dev-backends
+NATS_URL=nats://127.0.0.1:14222 RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
+  mise exec -- go run ./cmd/apigw
+
+# 3. end-to-end check: upload a CSV, ask a question only code can answer
+mise run smoke
+```
+
+### Firecracker on macOS
+
+```bash
+mise run fc-vm                    # Lima VM (vz, nested virtualization), Firecracker + jailer
+mise run kernel && limactl shell agent-runtime-fc sudo images/build.sh aarch64
+# then run sandboxd inside the VM with --backend firecracker (flags: --fc-*, see `sandboxd -h`),
+# pointing --nats-url at the host: nats://host.lima.internal:14222
+```
+
+`DEV_AUTH=true` trusts `X-Tenant`/`X-User` headers. Never enable it outside local development.

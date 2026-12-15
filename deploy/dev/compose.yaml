@@ -1,11 +1,14 @@
 # Dev stack for MANUAL runs only. Tests start their own containers with
 # testcontainers-go and never depend on this file.
+#
+# Ports are offset from the defaults (and overridable) so this stack runs next
+# to other local projects that already hold 4222/8080. Bound to localhost.
 services:
   restate:
     image: docker.io/restatedev/restate:1.5.2
     ports:
-      - "8080:8080" # ingress
-      - "9070:9070" # admin
+      - "127.0.0.1:${AR_RESTATE_INGRESS_PORT:-18080}:8080" # ingress
+      - "127.0.0.1:${AR_RESTATE_ADMIN_PORT:-19070}:9070"   # admin
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -13,4 +16,4 @@ services:
     image: docker.io/library/nats:2.12.1
     command: ["-js", "-sd", "/data"]
     ports:
-      - "4222:4222"
+      - "127.0.0.1:${AR_NATS_PORT:-14222}:4222"

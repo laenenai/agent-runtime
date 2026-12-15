@@ -33,6 +33,30 @@ func TestActivateSkill(t *testing.T) {
 	}
 }
 
+func TestActivateSkillStagesFilesInSandbox(t *testing.T) {
+	t.Parallel()
+
+	sb := &fakeSandbox{}
+	res := invoke(t, "activate_skill", `{"name":"data-analyst"}`, withSkills(testCatalog(t)), withSandbox(sb))
+	if res.IsError {
+		t.Fatalf("activate_skill: %s", res.Content)
+	}
+	if got := string(sb.writes[".skills/data-analyst/scripts/p.py"]); got == "" {
+		t.Fatalf("skill file not staged; writes = %v", keys(sb.writes))
+	}
+	if !strings.Contains(res.Content, "/workspace/.skills/data-analyst/") {
+		t.Errorf("result does not tell the model where the files are:\n%s", res.Content)
+	}
+}
+
+func keys(m map[string][]byte) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
 func TestReadSkillFileEscape(t *testing.T) {
 	t.Parallel()
 

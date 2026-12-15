@@ -26,7 +26,10 @@ func Builtins() []Tool {
   "required": ["name"],
   "additionalProperties": false
 }`,
-			KindLocal,
+			// Sandbox kind: activating copies the skill's files into the
+			// sandbox, which is a durable call that must not run inside a
+			// journaled local step.
+			KindSandbox,
 			activateSkill,
 		),
 		newTool(
@@ -77,7 +80,11 @@ func Builtins() []Tool {
 // can recognise. The catalog validates the name, and Files only lists regular
 // files below that skill's directory, so neither half can reach another
 // skill.
-func activateSkill(_ context.Context, env Env, args json.RawMessage) (Result, error) {
+// skillsDir is where activate_skill stages a skill's files in the workspace.
+// The skill body refers to them as /workspace/.skills/<name>/<file>.
+const skillsDir = ".skills/"
+
+func activateSkill(ctx context.Context, env Env, args json.RawMessage) (Result, error) {
 	var in struct {
 		Name string `json:"name"`
 	}
@@ -96,8 +103,26 @@ func activateSkill(_ context.Context, env Env, args json.RawMessage) (Result, er
 		return Result{}, fmt.Errorf("tools: activate_skill: %w", err)
 	}
 
+	// Stage the skill's files so its scripts can run in the sandbox. Without a
+	// sandbox (a run that has none) the instructions are still returned.
+	if env.Sandbox != nil {
+		for _, file := range files {
+			data, err := env.Skills.ReadFile(skill.Name, file)
+			if err != nil {
+				return Result{}, fmt.Errorf("tools: activate_skill: read %s: %w", file, err)
+			}
+			if err := env.Sandbox.WriteFile(ctx, skillsDir+skill.Name+"/"+file, data); err != nil {
+				var refusal *SandboxRefusal
+				if errors.As(err, &refusal) {
+					return Result{IsError: true, Content: refusal.Msg}, nil
+				}
+				return Result{}, fmt.Errorf("tools: activate_skill: stage %s: %w", file, err)
+			}
+		}
+	}
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "<skill name=%q>%s\nFiles:\n", skill.Name, skill.Body)
+	fmt.Fprintf(&b, "<skill name=%q>%s\nFiles (copied to /workspace/%s%s/):\n", skill.Name, skill.Body, skillsDir, skill.Name)
 	for i, file := range files {
 		if i > 0 {
 			b.WriteString("\n")

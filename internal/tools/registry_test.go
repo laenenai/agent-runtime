@@ -72,8 +72,14 @@ func TestKinds(t *testing.T) {
 	t.Parallel()
 
 	for _, tool := range tools.Builtins() {
-		if got := tool.Kind(); got != tools.KindLocal {
-			t.Errorf("Builtins(): %s kind = %q, want %q", tool.Spec().Name, got, tools.KindLocal)
+		// activate_skill copies the skill's files into the sandbox, so it
+		// makes durable sandbox calls and must not run inside restate.Run.
+		want := tools.KindLocal
+		if tool.Spec().Name == "activate_skill" {
+			want = tools.KindSandbox
+		}
+		if got := tool.Kind(); got != want {
+			t.Errorf("Builtins(): %s kind = %q, want %q", tool.Spec().Name, got, want)
 		}
 	}
 	for _, tool := range tools.SandboxTools() {
