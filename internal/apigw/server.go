@@ -673,6 +673,43 @@ func validateMessages(messages []*v1.Message) error {
 	if strings.TrimSpace(last.GetContent()) == "" {
 		return invalidMessage("the last user message must not be empty")
 	}
+	if err := validateHistoryStructure(messages); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateHistoryStructure checks the tool-call graph the caller sent. The
+// caller owns its history, so it can hand back an orphaned result, two results
+// for one call, or arguments that were never JSON; some model providers answer
+// such a history with a 400 that names no cause, so it is refused here instead.
+//
+// A tool call is only usable by a tool message that comes after it, which is
+// why the calls are collected as the conversation is walked in order.
+func validateHistoryStructure(messages []*v1.Message) error {
+	answered := make(map[string]bool, len(messages))
+	for _, m := range messages {
+		switch m.GetRole() {
+		case "assistant":
+			for _, call := range m.GetToolCalls() {
+				if !json.Valid([]byte(call.GetArgumentsJson())) {
+					return invalidMessage("a tool call's arguments must be valid JSON")
+				}
+				if _, seen := answered[call.GetId()]; !seen {
+					answered[call.GetId()] = false
+				}
+			}
+		case "tool":
+			seen, ok := answered[m.GetToolCallId()]
+			switch {
+			case !ok:
+				return invalidMessage("a tool message answers no earlier tool call")
+			case seen:
+				return invalidMessage("a tool call has more than one result")
+			}
+			answered[m.GetToolCallId()] = true
+		}
+	}
 	return nil
 }
 
@@ -682,8 +719,9 @@ func invalidMessage(reason string) error {
 }
 
 // toLLMMessages maps the caller's conversation onto the model's message shape.
-// The caller's message IDs and labels do not reach the model here; they are
-// conversation metadata, not prompt text.
+// A message's ID does not cross into the run; its label does, because the run
+// sizes its own label from the conversation. Neither reaches the model: the llm
+// client encodes only the role, content and tool call.
 func toLLMMessages(messages []*v1.Message) []llm.Message {
 	out := make([]llm.Message, 0, len(messages))
 	for _, m := range messages {
@@ -691,6 +729,7 @@ func toLLMMessages(messages []*v1.Message) []llm.Message {
 			Role:       m.GetRole(),
 			Content:    m.GetContent(),
 			ToolCallID: m.GetToolCallId(),
+			Label:      m.GetLabel(),
 		}
 		for _, call := range m.GetToolCalls() {
 			message.ToolCalls = append(message.ToolCalls, llm.ToolCall{

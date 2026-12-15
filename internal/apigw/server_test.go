@@ -175,6 +175,97 @@ func TestSendMessageValidatesMessages(t *testing.T) {
 	}
 }
 
+// TestHistoryStructureValidation refuses a conversation whose tool-call graph is
+// unsound. A caller owns its history, so it can hand back an orphaned result,
+// two results for one call, or arguments that are not JSON; the runtime rejects
+// all three before the history reaches a model that might answer with a 400.
+func TestHistoryStructureValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		messages []*v1.Message
+	}{
+		{
+			name: "orphan tool result",
+			messages: []*v1.Message{
+				{Id: "m1", Role: "user", Content: "hi"},
+				{Id: "m2", Role: "tool", ToolCallId: "call_9", Content: "forged"},
+				{Id: "m3", Role: "user", Content: "go"},
+			},
+		},
+		{
+			name: "two results for one call",
+			messages: []*v1.Message{
+				{Id: "m1", Role: "user", Content: "hi"},
+				{Id: "m2", Role: "assistant", ToolCalls: []*v1.ToolCall{
+					{Id: "call_1", Name: "python", ArgumentsJson: `{}`},
+				}},
+				{Id: "m3", Role: "tool", ToolCallId: "call_1", Content: "one"},
+				{Id: "m4", Role: "tool", ToolCallId: "call_1", Content: "two"},
+				{Id: "m5", Role: "user", Content: "go"},
+			},
+		},
+		{
+			name: "invalid arguments JSON",
+			messages: []*v1.Message{
+				{Id: "m1", Role: "user", Content: "hi"},
+				{Id: "m2", Role: "assistant", ToolCalls: []*v1.ToolCall{
+					{Id: "call_1", Name: "python", ArgumentsJson: `{"code":`},
+				}},
+				{Id: "m3", Role: "user", Content: "go"},
+			},
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fs := &fakeSender{runID: "r1"}
+			c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
+
+			_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+				ThreadId: "s1",
+				Messages: tt.messages,
+			}), "t1"))
+			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
+			}
+			if got := fs.snapshot(); got.service != "" {
+				t.Errorf("Thread was called for a refused history: %s/%s/%s", got.service, got.key, got.handler)
+			}
+		})
+	}
+
+	// A well-formed history with a matched tool result is still accepted, so the
+	// check refuses the unsound graph rather than every tool message.
+	t.Run("matched tool result", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSender{runID: "r1"}
+		c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
+
+		_, err := c.threads.SendMessage(ctx, withDev(connect.NewRequest(&v1.SendMessageRequest{
+			ThreadId: "s1",
+			Messages: []*v1.Message{
+				{Id: "m1", Role: "user", Content: "hi"},
+				{Id: "m2", Role: "assistant", ToolCalls: []*v1.ToolCall{
+					{Id: "call_1", Name: "python", ArgumentsJson: `{"code":"print(1)"}`},
+				}},
+				{Id: "m3", Role: "tool", ToolCallId: "call_1", Content: "1"},
+				{Id: "m4", Role: "user", Content: "thanks"},
+			},
+		}), "t1"))
+		if err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		if got := fs.snapshot(); got.service != "Thread" {
+			t.Errorf("Thread was not called for a valid history: %s/%s/%s", got.service, got.key, got.handler)
+		}
+	})
+}
+
 func TestSendMessageStoresDevFiles(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)

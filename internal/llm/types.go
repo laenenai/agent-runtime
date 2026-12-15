@@ -16,11 +16,17 @@ import (
 // Message is one chat message. Role is "system", "user", "assistant" or
 // "tool". An assistant message may carry ToolCalls; a tool message answers
 // the call named by ToolCallID.
+//
+// Label is the message's data-classification level. It is conversation
+// metadata the runtime keeps with the message (to size the run's label), not
+// part of the wire request: the client encodes only Role, Content, ToolCalls
+// and ToolCallID for the model.
 type Message struct {
 	Role       string
 	Content    string
 	ToolCalls  []ToolCall
 	ToolCallID string
+	Label      string
 }
 
 // ToolCall is a model's request to run a tool. Arguments is the raw JSON

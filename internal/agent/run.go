@@ -150,7 +150,10 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		return RunOutput{}, err
 	}
 
-	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, nil); err != nil {
+	// The caller owns the history, so the run starts at the highest level any
+	// submitted message carries. The event tells a viewer before any data moves.
+	label := w.historyLabel(in.History)
+	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, runStarted{Label: label}); err != nil {
 		return RunOutput{}, err
 	}
 
@@ -162,7 +165,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		threadID:     in.ThreadID,
 		runID:        runID,
 		model:        w.runModel(in),
-		label:        w.defaultLabel(),
+		label:        label,
 		sandboxID:    sandboxID,
 		image:        image,
 		files:        in.Files,
@@ -177,7 +180,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		System:   SystemPrompt(catalogList(w.Skills)),
 		Model:    d.model,
 		Window:   w.contextWindow(d.model),
-		History:  withFileNote(in),
+		History:  withFileNote(in, untrustedHistory(in.History)),
 		Tools:    w.Registry.Specs(),
 		MaxSteps: maxSteps,
 	})
@@ -248,7 +251,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeFinished, finishedAt)); err != nil {
 		return RunOutput{}, err
 	}
-	newMessages := newMessagesFor(runID, out.Messages)
+	newMessages := newMessagesFor(runID, label, out.Messages)
 	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported, newMessages)); err != nil {
 		return RunOutput{}, err
 	}
@@ -806,11 +809,11 @@ func completeThread(ctx restate.WorkflowContext, tenant, threadID, runID string)
 	return nil
 }
 
-// withFileNote puts a user note naming the staged files before the history.
+// withFileNote puts a user note naming the staged files before history.
 // The model sees the workspace paths, not the object keys they came from.
-func withFileNote(in RunInput) []llm.Message {
+func withFileNote(in RunInput, history []llm.Message) []llm.Message {
 	if len(in.Files) == 0 {
-		return in.History
+		return history
 	}
 	var b strings.Builder
 	b.WriteString("These files are already in your workspace:\n")
@@ -819,9 +822,9 @@ func withFileNote(in RunInput) []llm.Message {
 		b.WriteString(strings.TrimPrefix(f.Path, "/"))
 		b.WriteString("\n")
 	}
-	out := make([]llm.Message, 0, len(in.History)+1)
+	out := make([]llm.Message, 0, len(history)+1)
 	out = append(out, llm.Message{Role: "user", Content: strings.TrimSuffix(b.String(), "\n")})
-	return append(out, in.History...)
+	return append(out, history...)
 }
 
 func catalogList(c *skills.Catalog) []skills.Summary {
@@ -854,14 +857,20 @@ type (
 	errorEvent struct {
 		Message string `json:"message"`
 	}
+	// runStarted is RUN_STARTED's payload: the label the run begins at.
+	runStarted struct {
+		Label string `json:"label"`
+	}
 	// newMessage is one assistant or tool message a run produced, in the
-	// AG-UI field names the caller sends back on its next turn.
+	// AG-UI field names the caller sends back on its next turn. Label is the
+	// run's label, so the caller can send the message back at the same level.
 	newMessage struct {
 		ID         string        `json:"id"`
 		Role       string        `json:"role"`
 		Content    string        `json:"content,omitempty"`
 		ToolCalls  []newToolCall `json:"toolCalls,omitempty"`
 		ToolCallID string        `json:"toolCallId,omitempty"`
+		Label      string        `json:"label"`
 	}
 	newToolCall struct {
 		ID        string `json:"id"`
@@ -876,8 +885,9 @@ func finalPayload(final string, unexported []string, newMessages []newMessage) a
 
 // newMessagesFor converts the run's messages to the caller-facing form. IDs are
 // deterministic within the run, so a replayed RUN_FINISHED carries the same
-// ones.
-func newMessagesFor(runID string, messages []llm.Message) []newMessage {
+// ones. Every message carries the run's label, so the caller can send the
+// conversation back at the level the run reached.
+func newMessagesFor(runID, label string, messages []llm.Message) []newMessage {
 	out := make([]newMessage, 0, len(messages))
 	for i, m := range messages {
 		message := newMessage{
@@ -885,6 +895,7 @@ func newMessagesFor(runID string, messages []llm.Message) []newMessage {
 			Role:       m.Role,
 			Content:    m.Content,
 			ToolCallID: m.ToolCallID,
+			Label:      label,
 		}
 		for _, call := range m.ToolCalls {
 			message.ToolCalls = append(message.ToolCalls, newToolCall{
