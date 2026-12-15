@@ -1,0 +1,418 @@
+<title>Agent Runtime Map</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Archivo:wght@600;700&display=swap">
+<style>
+/* Layout: a control-room console — one live system diagram, with tabs that re-light it (walkthrough, boundaries, lifecycle, status). */
+:root {
+  --bg: #f3f5f7; --panel: #ffffff; --ink: #18212b; --muted: #5b6876; --line: #cdd5de;
+  --core: #1f6f8b; --core-soft: #e1eef3; --ext: #6a4c93; --ext-soft: #eee8f6;
+  --sbx: #b0601b; --sbx-soft: #f8ecdf; --client: #2f7a4f; --client-soft: #e3f1e8;
+  --hot: #d23f31; --planned: #8a96a3; --ok: #2f7a4f; --wip: #b0601b;
+  --font-display: "Archivo", "IBM Plex Sans", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f151b; --panel: #161e26; --ink: #e3e9ef; --muted: #93a1af; --line: #2b3742;
+  --core: #5fb3d1; --core-soft: #15303b; --ext: #b49ae0; --ext-soft: #2a2238;
+  --sbx: #e39a5a; --sbx-soft: #3a2817; --client: #6fc494; --client-soft: #17321f;
+  --hot: #ff6b5e; --planned: #6b7886; --ok: #6fc494; --wip: #e39a5a; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0f151b; --panel: #161e26; --ink: #e3e9ef; --muted: #93a1af; --line: #2b3742;
+  --core: #5fb3d1; --core-soft: #15303b; --ext: #b49ae0; --ext-soft: #2a2238;
+  --sbx: #e39a5a; --sbx-soft: #3a2817; --client: #6fc494; --client-soft: #17321f;
+  --hot: #ff6b5e; --planned: #6b7886; --ok: #6fc494; --wip: #e39a5a; color-scheme: dark }
+
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.5;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 20px 40px }
+.wrap { max-width: 1240px; margin: 0 auto; display: grid; gap: 16px }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px }
+h1 { font-family: var(--font-display); font-size: clamp(24px, 3.2vw, 34px); letter-spacing: -0.01em; margin: 0; text-wrap: balance }
+.sub { color: var(--muted); margin: 0; max-width: 70ch }
+.meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted) }
+nav.tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--line) }
+nav.tabs button { font: 500 14px var(--font-body); color: var(--muted); background: none; border: 0; border-bottom: 2px solid transparent;
+  padding: 8px 12px; cursor: pointer }
+nav.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--core) }
+nav.tabs button:focus-visible, .btn:focus-visible, .node:focus-visible { outline: 2px solid var(--core); outline-offset: 2px }
+.main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start }
+@media (max-width: 980px) { .main { grid-template-columns: minmax(0, 1fr) } }
+.diagram { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto }
+.diagram svg { display: block; width: 100%; min-width: 760px; height: auto }
+.side { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 12px; min-width: 0 }
+.side h2 { font-family: var(--font-display); font-size: 19px; margin: 0 }
+.side h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 6px 0 0 }
+.side p { margin: 0 }
+.side ul { margin: 0; padding-left: 18px; display: grid; gap: 4px }
+code, .mono { font-family: var(--font-mono); font-size: 12.5px }
+code { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; overflow-wrap: anywhere }
+.chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font-body); padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor }
+.chip.built { color: var(--ok) } .chip.wip { color: var(--wip) } .chip.planned { color: var(--planned) }
+.chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12.5px; color: var(--muted) }
+.legend span { display: inline-flex; align-items: center; gap: 6px }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 1.5px solid }
+
+/* svg */
+.zone rect { stroke-width: 1.2; stroke-dasharray: 5 4 }
+.zone text { font: 600 11px var(--font-body); letter-spacing: 0.1em; text-transform: uppercase }
+.node { cursor: pointer }
+.node rect { stroke-width: 1.5; transition: stroke-width .15s, opacity .2s }
+.node text { font: 500 12.5px var(--font-body); fill: var(--ink); pointer-events: none }
+.node text.small { font: 400 10.5px var(--font-mono); fill: var(--muted) }
+.node.planned rect { stroke-dasharray: 4 3 }
+.node.selected rect { stroke-width: 3 }
+.edge { fill: none; stroke: var(--line); stroke-width: 1.6; transition: stroke .2s, opacity .2s }
+.edge-label { font: 400 10px var(--font-mono); fill: var(--muted) }
+svg.dim .node:not(.lit) { opacity: 0.25 }
+svg.dim .edge:not(.lit) { opacity: 0.15 }
+svg.dim .edge-label:not(.lit) { opacity: 0.15 }
+.edge.lit { stroke: var(--hot); stroke-width: 2.4; stroke-dasharray: 7 5; animation: flow 0.9s linear infinite }
+.node.lit rect { stroke-width: 2.6 }
+.boundary { fill: none; stroke: var(--hot); stroke-width: 2.5; stroke-dasharray: 2 5; opacity: 0; transition: opacity .2s }
+.boundary.on { opacity: 1 }
+@keyframes flow { to { stroke-dashoffset: -24 } }
+@media (prefers-reduced-motion: reduce) { .edge.lit { animation: none } .node rect, .edge { transition: none } }
+
+.steps { display: grid; gap: 6px; max-height: 330px; overflow: auto; padding-right: 4px }
+.step { text-align: left; font: 400 13.5px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px 10px; cursor: pointer; display: grid; grid-template-columns: 26px 1fr; gap: 8px }
+.step b { font-family: var(--font-mono); color: var(--muted); font-weight: 500 }
+.step[aria-current="true"] { border-color: var(--hot); background: var(--panel) }
+.controls { display: flex; gap: 8px; flex-wrap: wrap }
+.btn { font: 500 13px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer }
+.btn.primary { background: var(--core); color: var(--panel); border-color: var(--core) }
+.list { display: grid; gap: 8px }
+.card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); cursor: default }
+.card:hover, .card:focus-within { border-color: var(--hot) }
+.card h4 { margin: 0 0 4px; font-size: 14px }
+.card p { margin: 0; font-size: 13.5px; color: var(--muted) }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top }
+th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600 }
+.tablewrap { overflow-x: auto }
+.timeline { display: grid; gap: 10px }
+.tl { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: start }
+.tl .t { font-family: var(--font-mono); font-size: 12px; color: var(--muted); padding-top: 2px }
+.bar { height: 10px; border-radius: 5px; background: var(--sbx-soft); border: 1px solid var(--sbx); position: relative; margin-top: 4px }
+footer { color: var(--muted); font-size: 12.5px }
+</style>
+
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Agent Runtime Map</h1>
+      <p class="sub">How a message to the agent travels through the durable core, the model gateway, the tools and the network-isolated sandboxes, and back. Click any component, or follow a run step by step.</p>
+    </div>
+    <div class="meta">laenenai/agent-runtime · main · Restate 1.8.1 · NATS 2.12 · Firecracker 1.15</div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button role="tab" id="tab-map" aria-selected="true" data-view="map">Map</button>
+    <button role="tab" id="tab-run" aria-selected="false" data-view="run">Follow a run</button>
+    <button role="tab" id="tab-trust" aria-selected="false" data-view="trust">Trust boundaries</button>
+    <button role="tab" id="tab-life" aria-selected="false" data-view="life">Threads &amp; sandboxes</button>
+    <button role="tab" id="tab-status" aria-selected="false" data-view="status">What's built</button>
+  </nav>
+
+  <div class="legend" aria-label="Legend">
+    <span><i class="sw" style="border-color:var(--client);background:var(--client-soft)"></i>Clients</span>
+    <span><i class="sw" style="border-color:var(--core);background:var(--core-soft)"></i>Core zone</span>
+    <span><i class="sw" style="border-color:var(--ext);background:var(--ext-soft)"></i>Models &amp; tools</span>
+    <span><i class="sw" style="border-color:var(--sbx);background:var(--sbx-soft)"></i>Sandbox zone (own VLAN)</span>
+    <span><i class="sw" style="border-color:var(--planned);border-style:dashed"></i>Planned, not built yet</span>
+  </div>
+
+  <div class="main">
+    <div class="diagram"><svg id="svg" viewBox="0 0 1080 640" role="img" aria-label="Architecture diagram"></svg></div>
+    <aside class="side" id="side" aria-live="polite"></aside>
+  </div>
+
+  <footer>Source: <code>docs/architecture/map.html</code> in the repo. Design: <code>docs/specs/2026-12-15-agent-runtime-design.md</code>. Status as of 15 Dec 2026.</footer>
+</div>
+
+<script>
+const S = { built: "built", wip: "wip", planned: "planned" };
+const ZONES = [
+  { id: "clients", label: "Clients", x: 14, y: 40, w: 172, h: 300, c: "client" },
+  { id: "core", label: "Core zone", x: 200, y: 20, w: 540, h: 606, c: "core" },
+  { id: "ext", label: "Models & tools", x: 760, y: 20, w: 306, h: 330, c: "ext" },
+  { id: "sbx", label: "Sandbox zone · 12 nodes · own VLAN", x: 760, y: 368, w: 306, h: 258, c: "sbx" },
+  { id: "rt", label: "cmd/runtime · Restate services", x: 410, y: 60, w: 316, h: 300, c: "core" },
+];
+const N = [
+  { id: "cli", z: "client", x: 30, y: 80, l: "artctl chat", s: "CLI", st: S.built,
+    what: "The test client. Sends messages, attaches files, streams the run, downloads exports.",
+    how: ["Connect client of the API gateway", "Commands: /attach /get /new /thread /end /model /models /cancel /timeout /verbose"],
+    code: "cmd/artctl, internal/cli" },
+  { id: "app", z: "client", x: 30, y: 160, l: "Web app", s: "end users", st: S.planned,
+    what: "The end-user chat app. Will use the same Connect API through connect-es.", how: ["Planned after the alpha"], code: "web/app" },
+  { id: "console", z: "client", x: 30, y: 240, l: "Control console", s: "admins", st: S.planned,
+    what: "Tenants, skills review, tools, classification, runs, audit.", how: ["API-first; see design §19a"], code: "web/console" },
+  { id: "apigw", z: "core", x: 220, y: 120, l: "API gateway", s: "Connect · dev auth", st: S.built,
+    what: "The only door in. Stores attached files, starts runs, streams events, serves downloads.",
+    how: ["ThreadService: SendMessage, ListModels, EndThread", "RunService: WatchRun (stream), CancelRun, GetArtifact", "Dev auth via X-Tenant/X-User headers; OIDC + token exchange planned"],
+    code: "cmd/apigw, internal/apigw, proto/laenenai/agentruntime/v1" },
+  { id: "restate", z: "core", x: 220, y: 250, l: "Restate", s: "durable execution", st: S.built,
+    what: "Journals every step of every run, so a crash or deploy resumes exactly where it stopped. Holds per-thread state and durable timers.",
+    how: ["Dev: one container, 1.8.1, UI on :19070", "Prod: 3-node cluster, core zone only, never on sandbox nodes"],
+    code: "deploy/dev/compose.yaml" },
+  { id: "thread", z: "core", x: 428, y: 92, l: "Thread", s: "Virtual Object", st: S.built,
+    what: "One conversation: history, settings (model, sandbox timeout), and the one run that may be active at a time.",
+    how: ["Key: <tenant>/<thread>", "A thread has many runs; it is released before RUN_FINISHED is published", "History moves to Postgres next (state size)"],
+    code: "internal/agent/session.go" },
+  { id: "run", z: "core", x: 428, y: 182, l: "Run", s: "Workflow · one turn", st: S.built,
+    what: "The agent loop for one message: model step, tool steps, repeat. Each step is journaled.",
+    how: ["Bounded model retries; 4xx errors end the run", "Cancel is a durable promise checked between steps", "Archives the workspace at the end of every run"],
+    code: "internal/agent/run.go, loop.go" },
+  { id: "sbxs", z: "core", x: 428, y: 272, l: "SandboxSession", s: "Virtual Object", st: S.built,
+    what: "The thread's sandbox: claim, commands, archive, restore, expiry.",
+    how: ["One sandbox per thread; ID = sha256(tenant/thread)[:32]", "Idle 15 min (requester-settable, clamped), max 8 h", "Expiry is a durable timer; sandboxd is the backstop"],
+    code: "internal/sandbox/session" },
+  { id: "mgw", z: "core", x: 580, y: 92, l: "Model gateway", s: "allowlist · routing", st: S.built,
+    what: "Picks the model a run may use and streams tokens out as events.",
+    how: ["Allowlist from MODELS (the opencode LiteLLM provider in dev)", "Classification-based routing local vs public: planned"],
+    code: "internal/llm, internal/agent/modelstep.go" },
+  { id: "router", z: "core", x: 580, y: 182, l: "Tool router", s: "registry", st: S.built,
+    what: "Resolves each tool call: built-ins, web, MCP, sandbox. Wraps outside content as untrusted.",
+    how: ["Built-ins: activate_skill, read_skill_file, update_plan", "Web: web_search, fetch_url (SSRF-safe)", "MCP: mcp_<tool> via agentgateway", "Sandbox: bash, python, read/write/list files, export_artifact", "Approvals for write tools: in progress"],
+    code: "internal/tools, internal/netguard" },
+  { id: "skills", z: "core", x: 580, y: 272, l: "Skills", s: "agentskills.io", st: S.built,
+    what: "SKILL.md folders. The agent sees names and descriptions, activates one to load it; its files are copied into the sandbox.",
+    how: ["Examples: data-analyst, doc-converter, html-report", "Registry with review and approval: planned"],
+    code: "internal/skills, skills/examples" },
+  { id: "nats", z: "core", x: 410, y: 400, l: "NATS JetStream", s: "bus · KV · objects", st: S.built,
+    what: "Carries run events, sandbox work and results, and temporary files.",
+    how: ["run.<id>.events (AG-UI events)", "sandbox.sessions.create (work queue)", "sandbox.node.<node>.<sid>.cmd / .out", "sandbox.results.<node>.<sid>", "Object store ws-<tenant>: uploads, archives, artifacts"],
+    code: "internal/natsx, internal/events" },
+  { id: "bridge", z: "core", x: 580, y: 400, l: "Bridge", s: "verifies results", st: S.built,
+    what: "The only path from sandbox nodes back into Restate. Checks every result came from the node assigned to that sandbox, then completes the waiting awakeable.",
+    how: ["Relays sandbox stdout into the run's events", "Rejects and logs anything from the wrong node"],
+    code: "cmd/bridge, internal/sandbox/bridge" },
+  { id: "pg", z: "core", x: 220, y: 500, l: "Postgres", s: "sqlc · pgmigrate", st: S.planned,
+    what: "Thread history, skill registry, tool registry, tenants, approvals, usage.", how: ["Next: move thread history out of Restate state"], code: "db/, internal/store" },
+  { id: "audit", z: "core", x: 410, y: 500, l: "Audit · Qdrant", s: "laenenai/audit · RAG", st: S.planned,
+    what: "Tamper-evident audit log per run; vector store for RAG collections.", how: ["laenenai/audit (hash-chained)", "Qdrant, one collection per tenant"], code: "—" },
+  { id: "bao", z: "core", x: 580, y: 500, l: "OpenBao · STS", s: "secrets · tokens", st: S.planned,
+    what: "Per-user OAuth tokens, signing keys, certificates; a token service for RFC 8693 token exchange.", how: ["Auth comes after the alpha"], code: "—" },
+  { id: "litellm", z: "ext", x: 780, y: 60, l: "LiteLLM", s: "existing", st: S.built,
+    what: "Your existing gateway to local and public models (the same one opencode uses).",
+    how: ["DeepSeek V4.1 Flash default; GLM, Qwen, Kimi via /model", "Only the model gateway may call it"], code: "scripts/dev.sh reads the opencode config" },
+  { id: "agw", z: "ext", x: 780, y: 140, l: "agentgateway", s: "MCP gateway", st: S.built,
+    what: "All MCP tool traffic goes through it. Later it checks a per-call token's scope with CEL (proven in the spike).",
+    how: ["v1.8.1 in dev compose", "Targets: notes (stand-in), toolsd (in progress)"], code: "deploy/dev/agentgateway.yaml, docs/spikes" },
+  { id: "mcp", z: "ext", x: 925, y: 140, l: "MCP servers", s: "notes · toolsd", st: S.wip,
+    what: "Your systems as tools. toolsd is proto-first: one definition serves Connect and MCP (fx, time, holidays, weather, units).",
+    how: ["notes: built (stand-in)", "toolsd: in progress"], code: "deploy/dev/mcp/notes, cmd/toolsd" },
+  { id: "searx", z: "ext", x: 780, y: 250, l: "SearXNG", s: "web search", st: S.built,
+    what: "Self-hosted metasearch behind web_search. fetch_url reads pages directly through an SSRF-safe dialer.",
+    how: ["Refuses loopback, private, link-local, metadata IPs, also after redirects"], code: "deploy/dev/searxng" },
+  { id: "sandboxd", z: "sbx", x: 780, y: 420, l: "sandboxd ×12", s: "node daemon", st: S.built,
+    what: "Claims sandboxes when it has capacity, runs commands, streams output, archives, and expires idle sandboxes as a backstop.",
+    how: ["Outbound-only to NATS; no listening ports", "Backends: firecracker (prod), docker (dev), local (tests)"], code: "cmd/sandboxd, internal/sandbox/node" },
+  { id: "vm", z: "sbx", x: 780, y: 520, l: "microVM · envd", s: "no network device", st: S.built,
+    what: "Where LLM-written code runs. Firecracker + jailer, read-only root, a workspace disk, vsock to sandboxd only.",
+    how: ["Python (persistent kernel), bash, pandas, DuckDB", "pandoc, LibreOffice, headless Chromium", "Docker in dev: --network none, read-only, caps dropped"], code: "cmd/envd, images/base" },
+];
+const E = [
+  ["cli", "apigw", "Connect"], ["app", "apigw", ""], ["console", "apigw", ""],
+  ["apigw", "restate", "ingress"], ["restate", "thread", ""], ["thread", "run", "starts"],
+  ["run", "mgw", ""], ["mgw", "litellm", "chat stream"], ["run", "router", ""], ["router", "skills", ""],
+  ["router", "agw", "MCP"], ["agw", "mcp", ""], ["router", "searx", "search"],
+  ["router", "sbxs", "sandbox tools"], ["sbxs", "nats", "cmd"], ["nats", "sandboxd", "claim · cmd"],
+  ["sandboxd", "vm", "vsock"], ["sandboxd", "nats", "results"], ["nats", "bridge", ""], ["bridge", "restate", "awakeable"],
+  ["run", "nats", "events"], ["nats", "apigw", "WatchRun"], ["apigw", "nats", "files"],
+  ["thread", "pg", ""],
+];
+const STEPS = [
+  { t: "You type in artctl and attach a file. The CLI calls SendMessage on the API gateway.", n: ["cli", "apigw"], e: [["cli", "apigw"]] },
+  { t: "The gateway stores the file in the tenant's object store and calls Thread.Send through Restate's ingress.", n: ["apigw", "nats", "restate", "thread"], e: [["apigw", "nats"], ["apigw", "restate"], ["restate", "thread"]] },
+  { t: "The Thread object allows one run at a time, records your message and starts a Run workflow: one turn.", n: ["thread", "run"], e: [["thread", "run"]] },
+  { t: "Model step (journaled): the model gateway checks the model is allowed and streams from LiteLLM. Tokens go out as AG-UI events on NATS.", n: ["run", "mgw", "litellm", "nats"], e: [["run", "mgw"], ["mgw", "litellm"], ["run", "nats"]] },
+  { t: "The model asks for a tool. The tool router picks it: a skill, web search, an MCP tool through agentgateway, or a sandbox tool.", n: ["run", "router", "skills", "searx", "agw", "mcp"], e: [["run", "router"], ["router", "skills"], ["router", "searx"], ["router", "agw"], ["agw", "mcp"]] },
+  { t: "A sandbox tool goes to the thread's SandboxSession. If the thread has no sandbox yet, a create goes on the NATS work queue and a sandboxd with capacity claims it.", n: ["router", "sbxs", "nats", "sandboxd"], e: [["router", "sbxs"], ["sbxs", "nats"], ["nats", "sandboxd"]] },
+  { t: "sandboxd starts the microVM and sends the command to envd over vsock. Output streams back live. The VM has no network device.", n: ["sandboxd", "vm", "nats"], e: [["sandboxd", "vm"], ["sandboxd", "nats"]] },
+  { t: "The bridge checks the result came from the node assigned to this sandbox, then completes the awakeable the run is waiting on.", n: ["nats", "bridge", "restate", "run"], e: [["nats", "bridge"], ["bridge", "restate"]] },
+  { t: "The loop repeats until the model answers. The run archives the workspace, releases the thread, then publishes RUN_FINISHED.", n: ["run", "thread", "nats"], e: [["thread", "run"], ["run", "nats"]] },
+  { t: "WatchRun streams every event to the CLI as it happens. /get downloads anything the agent exported.", n: ["nats", "apigw", "cli"], e: [["nats", "apigw"], ["cli", "apigw"]] },
+  { t: "After 15 idle minutes (or your /timeout), SandboxSession's durable timer archives and destroys the sandbox. sandboxd enforces the same deadline as a backstop. The next run restores the files.", n: ["sbxs", "sandboxd", "vm", "nats"], e: [["sbxs", "nats"], ["nats", "sandboxd"], ["sandboxd", "vm"]] },
+];
+const TRUST = [
+  { h: "Browser or CLI → core", p: "Everything enters through the API gateway. Dev uses trusted headers; OIDC and RFC 8693 token exchange come next.", n: ["cli", "app", "console", "apigw"] },
+  { h: "Core → sandbox zone", p: "Separate VLAN. Nodes only connect out to NATS, with per-node credentials. The bridge verifies every result's sender. Sandbox nodes never talk to Restate.", n: ["nats", "bridge", "sandboxd"] },
+  { h: "microVM → node", p: "Firecracker + jailer (never as root), read-only root, no network device, vsock to sandboxd only. Minimal environment for every process.", n: ["sandboxd", "vm"] },
+  { h: "Outside content → model", p: "Web pages, search results and MCP output reach the model inside <untrusted_content>; the system prompt says to treat it as data.", n: ["router", "searx", "agw", "mcp"] },
+  { h: "Run → models", p: "Only allow-listed models. Next: route by the run's data label (level + compartments) so sensitive data only reaches local models.", n: ["mgw", "litellm"] },
+  { h: "Run → MCP tools", p: "agentgateway is the only path to MCP servers. Next: a short-lived token per call whose scope names the tool, checked with CEL.", n: ["router", "agw", "mcp", "bao"] },
+];
+const STATUS = [
+  ["Durable agent loop (Restate)", "built", "Run workflow, Thread object, cancel, bounded retries"],
+  ["Streaming events and CLI", "built", "AG-UI events over NATS, WatchRun, artctl chat"],
+  ["Sandboxes", "built", "Firecracker (Lima on Mac, prod nodes), Docker for dev"],
+  ["Thread-scoped sandbox", "built", "Files and Python persist; 15 min idle, 8 h max, backstop"],
+  ["Skills", "built", "data-analyst, doc-converter, html-report"],
+  ["Web tools", "built", "SearXNG search, SSRF-safe fetch"],
+  ["MCP via agentgateway", "built", "notes stand-in server"],
+  ["Approvals (HITL)", "wip", "Write tools ask y/N in the CLI"],
+  ["toolsd, proto-first", "wip", "fx, time, holidays, weather, units as Connect + MCP"],
+  ["Thread history in Postgres", "planned", "Keeps Restate state small"],
+  ["Auth: OIDC + token exchange", "planned", "Scopes checked by agentgateway CEL"],
+  ["Classification and model routing", "planned", "Levels + compartments; local vs public models"],
+  ["RAG", "planned", "Ingestion in the sandbox, Qdrant per tenant"],
+  ["Skill registry and workflows DSL", "planned", "Review, approval, CEL-driven workflows"],
+  ["Web app and console", "planned", "connect-es clients"],
+];
+
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const svg = document.getElementById("svg");
+const NS = "http://www.w3.org/2000/svg";
+const W = 140, H = 50;
+const byId = Object.fromEntries(N.map((n) => [n.id, n]));
+const el = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); (parent || svg).appendChild(e); return e; };
+const center = (n) => ({ x: n.x + W / 2, y: n.y + H / 2 });
+function anchor(a, b) {
+  const ca = center(a), cb = center(b), dx = cb.x - ca.x, dy = cb.y - ca.y;
+  const sx = Math.abs(dx) / (W / 2), sy = Math.abs(dy) / (H / 2);
+  const s = Math.max(sx, sy) || 1;
+  return { x: ca.x + dx / s, y: ca.y + dy / s };
+}
+const edgeKey = (a, b) => [a, b].sort().join("|");
+const edgeEls = {}, nodeEls = {};
+
+function draw() {
+  svg.innerHTML = "";
+  const defs = el("defs", {});
+  const m = el("marker", { id: "arr", viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "6", markerHeight: "6", orient: "auto-start-reverse" }, defs);
+  el("path", { d: "M0,0 L10,5 L0,10 z", fill: css("--muted") }, m);
+  for (const z of ZONES) {
+    const g = el("g", { class: "zone" });
+    el("rect", { x: z.x, y: z.y, width: z.w, height: z.h, rx: 12, fill: z.id === "rt" ? "none" : css(`--${z.c}-soft`), "fill-opacity": z.id === "rt" ? 0 : 0.55, stroke: css(`--${z.c}`) }, g);
+    el("text", { x: z.x + 12, y: z.y + 18, fill: css(`--${z.c}`) }, g).textContent = z.label;
+  }
+  for (const [a, b, label] of E) {
+    const A = byId[a], B = byId[b];
+    const p1 = anchor(A, B), p2 = anchor(B, A);
+    const path = el("path", { class: "edge", d: `M${p1.x},${p1.y} L${p2.x},${p2.y}`, "marker-end": "url(#arr)" });
+    if (A.st === S.planned || B.st === S.planned) path.setAttribute("stroke-dasharray", "3 4");
+    const key = edgeKey(a, b);
+    (edgeEls[key] = edgeEls[key] || []).push(path);
+    if (label) {
+      const t = el("text", { class: "edge-label", x: (p1.x + p2.x) / 2 + 4, y: (p1.y + p2.y) / 2 - 4 });
+      t.textContent = label; edgeEls[key].push(t);
+    }
+  }
+  for (const n of N) {
+    const zc = { client: "client", core: "core", ext: "ext", sbx: "sbx" }[n.z];
+    const g = el("g", { class: `node ${n.st === S.planned ? "planned" : ""}`, tabindex: "0", role: "button", "aria-label": n.l, "data-id": n.id });
+    el("rect", { x: n.x, y: n.y, width: W, height: H, rx: 8, fill: css("--panel"), stroke: n.st === S.planned ? css("--planned") : css(`--${zc}`) }, g);
+    el("text", { x: n.x + 10, y: n.y + 21 }, g).textContent = n.l;
+    el("text", { class: "small", x: n.x + 10, y: n.y + 38 }, g).textContent = n.s;
+    if (n.st === S.wip) el("circle", { cx: n.x + W - 11, cy: n.y + 11, r: 4.5, fill: css("--wip") }, g);
+    g.addEventListener("click", () => selectNode(n.id));
+    g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectNode(n.id); } });
+    nodeEls[n.id] = g;
+  }
+  el("path", { id: "vlan", class: "boundary", d: "M748,360 L1072,360" });
+  el("path", { id: "door", class: "boundary", d: "M194,20 L194,626" });
+}
+
+function light(nodes, edges) {
+  svg.classList.toggle("dim", !!nodes);
+  for (const id in nodeEls) nodeEls[id].classList.toggle("lit", !!nodes && nodes.includes(id));
+  const lit = new Set((edges || []).map(([a, b]) => edgeKey(a, b)));
+  for (const k in edgeEls) for (const e of edgeEls[k]) e.classList.toggle("lit", lit.has(k));
+}
+function boundaries(on) { for (const id of ["vlan", "door"]) svg.querySelector("#" + id)?.classList.toggle("on", on); }
+
+const side = document.getElementById("side");
+let view = "map", selected = null, step = 0, timer = null;
+const chip = (st) => `<span class="chip ${st}">${{ built: "Built", wip: "In progress", planned: "Planned" }[st]}</span>`;
+const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
+function selectNode(id) {
+  if (view !== "map") setView("map");
+  selected = id;
+  for (const k in nodeEls) nodeEls[k].classList.toggle("selected", k === id);
+  const n = byId[id];
+  const near = E.filter(([a, b]) => a === id || b === id);
+  light([id, ...near.flatMap(([a, b]) => [a, b])], near.map(([a, b]) => [a, b]));
+  side.innerHTML = `<div>${chip(n.st)}</div><h2>${esc(n.l)}</h2><p>${esc(n.what)}</p>
+    <h3>Details</h3><ul>${n.how.map((h) => `<li>${esc(h)}</li>`).join("")}</ul>
+    <h3>Code</h3><p><code>${esc(n.code)}</code></p>
+    <h3>Talks to</h3><p>${near.map(([a, b]) => byId[a === id ? b : a].l).map(esc).join(" · ") || "—"}</p>
+    <div class="controls"><button class="btn" id="clear">Show everything</button></div>`;
+  document.getElementById("clear").onclick = () => { selected = null; for (const k in nodeEls) nodeEls[k].classList.remove("selected"); renderSide(); };
+}
+
+function renderSide() {
+  stopPlay(); boundaries(false);
+  if (view === "map") {
+    light(null);
+    side.innerHTML = `<h2>The system at a glance</h2>
+      <p>A user's message becomes a <b>run</b> inside a <b>thread</b>. Restate makes every run durable. The run talks to models through LiteLLM and to tools through the tool router. Code runs in a microVM with no network, on separate machines.</p>
+      <h3>Try</h3><ul><li>Click <b>SandboxSession</b> or <b>Bridge</b> to see how sandbox results are trusted.</li>
+      <li>Open <b>Follow a run</b> and press Play.</li></ul>
+      <h3>Zones</h3><ul><li><b>Core</b>: API, Restate, runtime services, NATS, bridge.</li><li><b>Models &amp; tools</b>: LiteLLM, agentgateway, MCP servers, SearXNG.</li><li><b>Sandbox</b>: 12 bare-metal nodes on their own VLAN.</li></ul>`;
+  } else if (view === "run") {
+    side.innerHTML = `<h2>Follow a run</h2><div class="controls"><button class="btn primary" id="play">Play</button><button class="btn" id="prev">Back</button><button class="btn" id="next">Next</button></div>
+      <div class="steps" id="steps">${STEPS.map((s, i) => `<button class="step" data-i="${i}"><b>${String(i + 1).padStart(2, "0")}</b><span>${esc(s.t)}</span></button>`).join("")}</div>`;
+    side.querySelectorAll(".step").forEach((b) => b.onclick = () => { stopPlay(); goStep(+b.dataset.i); });
+    document.getElementById("prev").onclick = () => { stopPlay(); goStep(Math.max(0, step - 1)); };
+    document.getElementById("next").onclick = () => { stopPlay(); goStep(Math.min(STEPS.length - 1, step + 1)); };
+    document.getElementById("play").onclick = () => timer ? stopPlay() : startPlay();
+    goStep(step);
+  } else if (view === "trust") {
+    light(null); boundaries(true);
+    side.innerHTML = `<h2>Trust boundaries</h2><p>The red dotted lines mark the API door and the sandbox VLAN. Hover a boundary to light up the components that enforce it.</p>
+      <div class="list">${TRUST.map((t, i) => `<div class="card" tabindex="0" data-i="${i}"><h4>${esc(t.h)}</h4><p>${esc(t.p)}</p></div>`).join("")}</div>`;
+    side.querySelectorAll(".card").forEach((c) => {
+      const on = () => { const t = TRUST[+c.dataset.i]; light(t.n, E.filter(([a, b]) => t.n.includes(a) && t.n.includes(b)).map(([a, b]) => [a, b])); };
+      c.onmouseenter = on; c.onfocus = on; c.onmouseleave = () => light(null); c.onblur = () => light(null);
+    });
+  } else if (view === "life") {
+    light(["thread", "run", "sbxs", "sandboxd", "vm"], [["thread", "run"], ["sbxs", "nats"], ["nats", "sandboxd"], ["sandboxd", "vm"]]);
+    side.innerHTML = `<h2>Threads, runs and sandboxes</h2>
+      <p>A <b>thread</b> is the conversation. Each message starts a <b>run</b>: one turn of the agent loop. The thread owns one sandbox for its whole life.</p>
+      <div class="timeline">
+        <div class="tl"><span class="t">run 1 · 10:00</span><span>Sandbox created; files and Python variables start here.</span></div>
+        <div class="tl"><span class="t">run 2 · 10:06</span><span>Same sandbox: <code>df</code> still loaded, files still there.</span></div>
+        <div class="tl"><span class="t">idle · 10:21</span><span>15 min without a command: workspace archived, sandbox destroyed. sandboxd would do the same 5 min later if Restate's timer were missed.</span></div>
+        <div class="tl"><span class="t">run 3 · 11:30</span><span>New sandbox; files restored from the archive. The agent is told Python variables were reset.</span></div>
+        <div class="tl"><span class="t">8 h max</span><span>A sandbox never lives longer, whatever the activity.</span></div>
+      </div>
+      <h3>Who sets the timeout</h3><ul><li>Request (<code>/timeout 45m</code>) &gt; skill metadata &gt; platform default (15 min)</li><li>Always clamped: 1 min to 2 h idle, 8 h total</li></ul>
+      <h3>Why a workflow per run, not per thread</h3><ul><li>Bounded journals: fast recovery</li><li>New code applies from the next run</li><li>A failed turn never poisons the thread</li></ul>
+      <h3>Later</h3><p>Idle sandboxes pause to a Firecracker snapshot (RAM freed, Python state kept) after about 5 min.</p>`;
+  } else if (view === "status") {
+    const lit = N.filter((n) => n.st !== S.planned).map((n) => n.id);
+    light(lit, E.filter(([a, b]) => lit.includes(a) && lit.includes(b)).map(([a, b]) => [a, b]));
+    side.innerHTML = `<h2>What's built</h2><p>Lit components run today in the dev stack (<code>mise run dev</code>). Dashed ones are planned.</p>
+      <div class="tablewrap"><table><thead><tr><th>Capability</th><th>Status</th></tr></thead><tbody>
+      ${STATUS.map(([c, st, d]) => `<tr><td><b>${esc(c)}</b><br><span style="color:var(--muted)">${esc(d)}</span></td><td>${chip(st)}</td></tr>`).join("")}
+      </tbody></table></div>`;
+  }
+}
+function goStep(i) {
+  step = i; const s = STEPS[i]; light(s.n, s.e);
+  side.querySelectorAll(".step").forEach((b) => b.setAttribute("aria-current", String(+b.dataset.i === i)));
+  side.querySelector(`.step[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" });
+}
+function startPlay() { const b = document.getElementById("play"); if (b) b.textContent = "Pause"; timer = setInterval(() => goStep((step + 1) % STEPS.length), 3200); }
+function stopPlay() { clearInterval(timer); timer = null; const b = document.getElementById("play"); if (b) b.textContent = "Play"; }
+
+function setView(v) {
+  view = v;
+  document.querySelectorAll("nav.tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === v)));
+  for (const k in nodeEls) nodeEls[k].classList.remove("selected");
+  try { location.hash = v === "map" ? "" : v; } catch (e) {}
+  renderSide();
+}
+document.querySelectorAll("nav.tabs button").forEach((b) => b.onclick = () => setView(b.dataset.view));
+draw();
+const start = (location.hash || "").replace("#", "");
+setView(["run", "trust", "life", "status"].includes(start) ? start : "map");
+matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => { draw(); renderSide(); });
+new MutationObserver(() => { draw(); renderSide(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+</script>
