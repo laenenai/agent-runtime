@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -1132,6 +1133,7 @@ func TestStagedInputNotListedUnexported(t *testing.T) {
 		return text("read it")
 	})
 	nc, js := testenv.NATS(t)
+	keys := testenv.Keys(t)
 	w := &agent.RunWorkflow{
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
@@ -1141,22 +1143,23 @@ func TestStagedInputNotListedUnexported(t *testing.T) {
 		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Pub:      events.NewPublisher(js),
 		Audit:    js,
+		Keys:     keys,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&session.Object{NC: nc, JS: js}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1")
+	store, err := natsx.WorkspaceBucket(ctx, js, "t1", keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
 	const uploadKey = "uploads/s1/upload1/s.csv"
-	if _, err := store.PutBytes(ctx, uploadKey, []byte("a,b\n1,2\n")); err != nil {
+	if _, err := store.Put(ctx, "t1", "s1", uploadKey, bytes.NewReader([]byte("a,b\n1,2\n"))); err != nil {
 		t.Fatalf("stage input: %v", err)
 	}
 
