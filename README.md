@@ -197,7 +197,7 @@ mise run image-docker                                   # sandbox image for the 
 # 1. runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=runtime NATS_PASSWORD=dev-runtime-password \
-  OPENBAO_ADDR=http://127.0.0.1:18200 OPENBAO_TOKEN=dev-root-token \
+  OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
   RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
   LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
   MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples \
@@ -220,7 +220,7 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
   APP_JWKS_URL=http://127.0.0.1:18090/.well-known/jwks.json \
   APP_ISSUER=http://127.0.0.1:18090 \
-  OPENBAO_ADDR=http://127.0.0.1:18200 OPENBAO_TOKEN=dev-root-token \
+  OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
   MODELS=deepseek-ai/DeepSeek-V4.1-Flash \
   mise exec -- go run ./cmd/apigw
 

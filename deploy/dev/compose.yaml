@@ -51,7 +51,7 @@ services:
       - -dev-root-token-id=dev-root-token
       - -dev-listen-address=0.0.0.0:8200
     ports:
-      - "127.0.0.1:${AR_OPENBAO_PORT:-18200}:8200"
+      - "127.0.0.1:${AR_OPENBAO_PORT:-18210}:8200"
     healthcheck:
       # `bao status` exits 0 once the server is unsealed and serving.
       test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]

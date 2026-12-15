@@ -71,7 +71,7 @@ searxng_url="http://127.0.0.1:${searxng_port}"
 # the same disposable placeholder deploy/dev/compose.yaml starts with; it is
 # passed only in the runtime's and the gateway's environments and never
 # printed.
-openbao_url="http://127.0.0.1:${AR_OPENBAO_PORT:-18200}"
+openbao_url="http://127.0.0.1:${AR_OPENBAO_PORT:-18210}"
 openbao_token="dev-root-token"
 gateway_url="http://127.0.0.1:${AR_AGENTGATEWAY_PORT:-13000}/mcp"
 # The dev issuer plays the app: it mints the run tokens the CLI sends and
@@ -237,7 +237,7 @@ if ! await_port "$admin_port" 30; then
   echo "dev: Restate admin did not accept connections on 127.0.0.1:${admin_port} within 30s — see: docker compose -f deploy/dev/compose.yaml logs restate" >&2
   exit 1
 fi
-if ! await_port "${AR_OPENBAO_PORT:-18200}" 30; then
+if ! await_port "${AR_OPENBAO_PORT:-18210}" 30; then
   echo "dev: OpenBao did not listen on ${openbao_url} within 30s — see: docker compose -f deploy/dev/compose.yaml logs openbao" >&2
   exit 1
 fi
