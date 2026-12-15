@@ -141,7 +141,7 @@ agent-runtime/
 
 ### Authorization: not `laenenai/iam`
 
-Decided 2026-12-15: agent-runtime does **not** use `laenenai/iam`. Authorization is to be "simple, based on tokens, with a token exchange". How that combines with the Cedar policy check from the design is settled in the policy-stage plan.
+Decided 2026-12-15: agent-runtime does **not** use `laenenai/iam` or Cedar. **Your app issues a signed run token** (tenant, space, user, roles, approved skills); **the runtime mints a narrower token per tool call**; agentgateway checks each tool token's scope with CEL. See design §17a and [`authz.html`](authz.html).
 
 ## 3. How the build is coordinated
 
