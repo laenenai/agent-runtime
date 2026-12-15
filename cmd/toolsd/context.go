@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 
@@ -26,7 +29,7 @@ func contextMiddleware(require bool, next http.Handler) http.Handler {
 		}
 		c, err := toolctx.FromHeader(r.Header)
 		if err != nil {
-			if require {
+			if require && needsContext(r) {
 				http.Error(w, "unauthenticated", http.StatusUnauthorized)
 				return
 			}
@@ -36,4 +39,43 @@ func contextMiddleware(require bool, next http.Handler) http.Handler {
 		slog.Debug("toolsd: tool call", "tenant", c.Tenant, "run", c.Run)
 		next.ServeHTTP(w, r.WithContext(toolctx.WithContext(r.Context(), c)))
 	})
+}
+
+// maxMCPBody bounds how much of an MCP request is read to find its method.
+const maxMCPBody = 1 << 20
+
+// needsContext reports whether a request touches tenant data and so must carry
+// the trusted context. Every Connect call does. On the MCP endpoint only
+// tools/call does: initialize, tools/list and notifications are metadata, and
+// the runtime discovers tools outside any run. The body is restored for the
+// handler; an unreadable or oversized body is treated as needing context
+// (fail-closed).
+func needsContext(r *http.Request) bool {
+	if r.URL.Path != "/mcp" || r.Method != http.MethodPost {
+		return r.URL.Path != "/mcp" // GET/DELETE on /mcp manage the stream itself
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxMCPBody+1))
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil || len(body) > maxMCPBody {
+		return true
+	}
+	var one struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(body, &one) == nil {
+		return one.Method == "tools/call"
+	}
+	var batch []struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(body, &batch) != nil {
+		return true
+	}
+	for _, m := range batch {
+		if m.Method == "tools/call" {
+			return true
+		}
+	}
+	return false
 }
