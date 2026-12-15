@@ -217,7 +217,7 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (RunClaims, error) {
 		return RunClaims{}, ErrInvalidToken
 	}
 
-	signed, err := jose.ParseSigned(raw, allowedAlgorithms)
+	signed, err := jose.ParseSignedCompact(raw, allowedAlgorithms) // JWTs are compact; JSON serialization is refused
 	if err != nil {
 		// The parse error can describe the input, so it is not wrapped.
 		return RunClaims{}, ErrInvalidToken
