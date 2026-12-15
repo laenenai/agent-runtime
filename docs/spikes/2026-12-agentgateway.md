@@ -220,18 +220,24 @@ Plan B is not required.
 
 ## Reproduction
 
+The spike is its own Go module, so it does not add gateway/MCP dependencies to
+the product's root `go.mod`.
+
 ```sh
 # Default host port is 3000. If 3000 is occupied, pick another host port:
 SPIKE_GATEWAY_PORT=3100 docker compose -f spikes/agentgateway/compose.yaml up -d --build
+cd spikes/agentgateway
 SPIKE_AGENTGATEWAY=1 SPIKE_GATEWAY_URL=http://localhost:3100/mcp \
-  mise exec -- go test ./spikes/agentgateway/ -v
+  mise exec -- go test ./... -v
+cd -
 docker compose -f spikes/agentgateway/compose.yaml down
 ```
 
 The isolated native-CEL check (no ext_authz) starts a second gateway with
 `config.cel-only.yaml` on host port 3101, then runs
 `TestGatewayCELDeniesDeleteAll` and `TestGatewayAuthzScope` with
-`SPIKE_CEL_ONLY=1` and `SPIKE_GATEWAY_URL=http://localhost:3101/mcp`.
+`SPIKE_CEL_ONLY=1` and `SPIKE_GATEWAY_URL=http://localhost:3101/mcp` from
+`spikes/agentgateway`.
 
 ### Mutation checks
 

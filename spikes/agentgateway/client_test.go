@@ -32,7 +32,7 @@ const (
 // started by hand:
 //
 //	docker compose -f spikes/agentgateway/compose.yaml up -d --build
-//	SPIKE_AGENTGATEWAY=1 mise exec -- go test ./spikes/agentgateway/
+//	(cd spikes/agentgateway && SPIKE_AGENTGATEWAY=1 mise exec -- go test ./...)
 func TestGatewayAuthz(t *testing.T) {
 	skipUnlessSpike(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -137,9 +137,9 @@ func TestGatewayAuthzScope(t *testing.T) {
 // ext_authz. Start a second gateway with config.cel-only.yaml on :3101 (see
 // docs/spikes/2026-12-agentgateway.md) and run:
 //
-//	SPIKE_AGENTGATEWAY=1 SPIKE_CEL_ONLY=1 \
-//	SPIKE_GATEWAY_URL=http://localhost:3101/mcp \
-//	mise exec -- go test ./spikes/agentgateway/ -run TestGatewayCELDeniesDeleteAll -v
+//	(cd spikes/agentgateway && \
+//	  SPIKE_AGENTGATEWAY=1 SPIKE_CEL_ONLY=1 SPIKE_GATEWAY_URL=http://localhost:3101/mcp \
+//	  mise exec -- go test ./... -run TestGatewayCELDeniesDeleteAll -v)
 func TestGatewayCELDeniesDeleteAll(t *testing.T) {
 	skipUnlessSpike(t)
 	if os.Getenv("SPIKE_CEL_ONLY") != "1" {

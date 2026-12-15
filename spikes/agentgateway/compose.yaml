@@ -6,9 +6,9 @@
 #   - authz (Envoy ext_authz v3 gRPC)   -> internal :9000, denies delete_all
 #
 # The authz container writes newline-delimited JSON to ./out/authz.log, which
-# client_test.go reads after a denied call. Run:
+# client_test.go reads after a denied call. Run from the repository root:
 #   docker compose -f spikes/agentgateway/compose.yaml up -d --build
-#   SPIKE_AGENTGATEWAY=1 mise exec -- go test ./spikes/agentgateway/
+#   (cd spikes/agentgateway && SPIKE_AGENTGATEWAY=1 mise exec -- go test ./...)
 #   docker compose -f spikes/agentgateway/compose.yaml down
 
 name: agentgateway-spike
@@ -34,8 +34,8 @@ services:
 
   mcpserver:
     build:
-      context: ../..
-      dockerfile: spikes/agentgateway/Dockerfile
+      context: .
+      dockerfile: Dockerfile
       args:
         BIN: mcpserver
     environment:
@@ -43,8 +43,8 @@ services:
 
   authz:
     build:
-      context: ../..
-      dockerfile: spikes/agentgateway/Dockerfile
+      context: .
+      dockerfile: Dockerfile
       args:
         BIN: authz
     environment:
