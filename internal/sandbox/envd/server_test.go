@@ -163,6 +163,7 @@ func startEnvdRoot(t *testing.T) (*envd.Client, string) {
 	t.Cleanup(func() { _ = l.Close() })
 
 	srv := envd.New(envd.Config{Root: root})
+	t.Cleanup(func() { _ = srv.Close() })
 	go func() { _ = srv.Serve(l) }()
 
 	c := envd.NewClient(func(ctx context.Context) (net.Conn, error) {

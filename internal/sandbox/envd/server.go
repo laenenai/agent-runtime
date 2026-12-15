@@ -11,7 +11,8 @@
 // A second invariant: a bash call is a process group, and the whole group is
 // killed when the call times out or the client goes away. No background child
 // outlives its call, and no background child can hold the output pipes open
-// past the deadline.
+// past the deadline. The persistent python kernel follows the same rule when a
+// cell times out: its whole process group dies before the error is reported.
 package envd
 
 import (
@@ -47,7 +48,8 @@ type Config struct {
 // listener: a vsock listener in production, a unix socket in tests and local
 // development.
 type Server struct {
-	cfg Config
+	cfg    Config
+	python *pythonKernel
 }
 
 // New returns a Server rooted at cfg.Root.
@@ -55,7 +57,17 @@ func New(cfg Config) *Server {
 	if cfg.Python == "" {
 		cfg.Python = "python3"
 	}
-	return &Server{cfg: cfg}
+	return &Server{cfg: cfg, python: newPythonKernel(cfg.Root, cfg.Python)}
+}
+
+// Close stops the persistent python kernel, if one was started. The kernel
+// outlives individual exec calls by design, so the process that owns the
+// server decides when it ends; in a sandbox that is when the VM goes away.
+func (s *Server) Close() error {
+	s.python.mu.Lock()
+	defer s.python.mu.Unlock()
+	s.python.stop()
+	return nil
 }
 
 // Serve serves HTTP on l until l is closed. It returns nil when the listener
@@ -113,9 +125,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if req.Lang != "bash" {
-		// Persistent python kernels arrive with the kernel task; until then
-		// any other language is a client error rather than a silent success.
+	if req.Lang != "bash" && req.Lang != "python" {
 		http.Error(w, "unsupported language", http.StatusBadRequest)
 		return
 	}
@@ -136,7 +146,13 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	exit, err := runBash(r.Context(), s.cfg.Root, req.Code, execTimeout(req.TimeoutSec), emit)
+	var exit proto.ExitInfo
+	var err error
+	if req.Lang == "python" {
+		exit, err = s.python.exec(r.Context(), req.Code, execTimeout(req.TimeoutSec), emit)
+	} else {
+		exit, err = runBash(r.Context(), s.cfg.Root, req.Code, execTimeout(req.TimeoutSec), emit)
+	}
 	if err != nil {
 		// The client went away; there is nobody left to tell.
 		if r.Context().Err() != nil {
