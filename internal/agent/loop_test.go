@@ -3,6 +3,7 @@ package agent_test
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
@@ -19,6 +20,19 @@ type scripted struct {
 	modelStepIDs []string
 	toolStepIDs  []string
 	modelReqs    []llm.CompletionRequest
+	compactions  []compaction
+}
+
+// compaction is one context.compacted notice the loop asked the Durable to
+// journal.
+type compaction struct {
+	stepID string
+	event  agent.ContextCompacted
+}
+
+func (s *scripted) Compact(stepID string, event agent.ContextCompacted) error {
+	s.compactions = append(s.compactions, compaction{stepID: stepID, event: event})
+	return nil
 }
 
 func (s *scripted) Model(stepID string, req llm.CompletionRequest) (llm.Completion, error) {
@@ -155,5 +169,62 @@ func assertStrings(t *testing.T, what string, got, want []string) {
 	t.Helper()
 	if !slices.Equal(got, want) {
 		t.Fatalf("%s = %v, want %v", what, got, want)
+	}
+}
+
+// TestLoopPublishesContextCompacted drives a two-step run through a window too
+// small for its history. Every step drops the same two older messages, and each
+// step journals one context.compacted notice with what it dropped.
+func TestLoopPublishesContextCompacted(t *testing.T) {
+	t.Parallel()
+	call := llm.ToolCall{ID: "c1", Name: "python", Arguments: json.RawMessage(`{"code":"print(1)"}`)}
+	d := &scripted{
+		t: t,
+		models: []llm.Completion{
+			{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{call}}},
+			{Message: llm.Message{Role: "assistant", Content: "done"}},
+		},
+		tools: []tools.Result{{Content: strings.Repeat("x", 5000)}},
+	}
+
+	out, err := agent.Loop(d, agent.LoopInput{
+		System: "sys",
+		Model:  "small-model",
+		Window: 9000, // 808 tokens after the 8192 output reserve
+		History: []llm.Message{
+			{Role: "user", Content: strings.Repeat("a", 4000)},
+			{Role: "assistant", Content: strings.Repeat("b", 4000)},
+			{Role: "user", Content: "the newest question"},
+		},
+		MaxSteps: 5,
+	})
+	if err != nil {
+		t.Fatalf("Loop: %v", err)
+	}
+	if out.StopReason != "final" {
+		t.Errorf("StopReason = %q, want final", out.StopReason)
+	}
+
+	want := []compaction{
+		{stepID: "m1", event: agent.ContextCompacted{Name: "context.compacted", Dropped: 2, Kept: 3, Window: 9000}},
+		{stepID: "m2", event: agent.ContextCompacted{Name: "context.compacted", Dropped: 2, Kept: 5, Window: 9000}},
+	}
+	if len(d.compactions) != len(want) {
+		t.Fatalf("compaction notices = %+v, want one per step: %+v", d.compactions, want)
+	}
+	for i := range want {
+		if d.compactions[i] != want[i] {
+			t.Errorf("compaction %d = %+v, want %+v", i, d.compactions[i], want[i])
+		}
+	}
+
+	// The second step's request carries the trimmed history, with the note
+	// right after the system message.
+	if len(d.modelReqs) != 2 {
+		t.Fatalf("model requests = %d, want 2", len(d.modelReqs))
+	}
+	second := d.modelReqs[1].Messages
+	if len(second) < 2 || second[0].Role != "system" || second[1].Content != note(2) {
+		t.Errorf("second request = %v, want the system message, the omission note and the run's messages", second)
 	}
 }

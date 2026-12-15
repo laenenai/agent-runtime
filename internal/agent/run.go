@@ -171,6 +171,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	out, err := Loop(d, LoopInput{
 		System:   SystemPrompt(catalogList(w.Skills)),
 		Model:    d.model,
+		Window:   w.contextWindow(d.model),
 		History:  withFileNote(in),
 		Tools:    w.Registry.Specs(),
 		MaxSteps: maxSteps,
@@ -456,6 +457,13 @@ func (d *durableRun) context() toolctx.Context {
 	}
 }
 
+// Compact journals the context.compacted notice for a model step that had to
+// drop earlier messages. It is a journaled step of its own, so a replay
+// returns the recorded publication rather than publishing it again.
+func (d *durableRun) Compact(stepID string, c ContextCompacted) error {
+	return d.publishStep(stepID, events.Custom, c)
+}
+
 // Tool journals one tool call. A local or MCP tool runs entirely inside a Run
 // step; a sandbox tool runs outside it because its own calls to the
 // SandboxSession object are already journaled by Restate.
@@ -705,7 +713,7 @@ func exportsPath(p string) string {
 	return clean
 }
 
-// publishStep journals one tool-step event.
+// publishStep journals one step event.
 func (d *durableRun) publishStep(stepID string, t events.Type, payload any) error {
 	raw, err := encodePayload(payload)
 	if err != nil {
