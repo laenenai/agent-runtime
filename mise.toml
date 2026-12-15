@@ -33,7 +33,9 @@ run = "go build ./..."
 
 [tasks.test-all]
 description = "Full suite including container-backed tests. The race detector needs cgo."
-env = { CGO_ENABLED = "1" }
+# CC=cc: the system compiler on macOS and Linux. Without it Go picks `clang`,
+# which on a mise-managed machine can resolve to an unconfigured shim.
+env = { CGO_ENABLED = "1", CC = "cc" }
 run = "go test ./... -race"
 
 [tasks.vuln]
