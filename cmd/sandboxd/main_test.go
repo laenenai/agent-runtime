@@ -24,7 +24,7 @@ func TestNewVMManagerDevBackendGate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, cleanup, err := newVMManager(tc.backend, tc.allowDev, tc.insecureLocal, node.FirecrackerConfig{})
+			_, cleanup, err := newVMManager(tc.backend, "test-node", tc.allowDev, tc.insecureLocal, node.FirecrackerConfig{})
 			cleanup()
 			if err == nil {
 				t.Fatalf("newVMManager(%q, allowDev=%t, insecureLocal=%t) = nil error, want a refusal",
@@ -40,7 +40,7 @@ func TestNewVMManagerDevBackendGate(t *testing.T) {
 // TestNewVMManagerRejectsUnknownBackend proves a typo cannot silently select a
 // backend: the only names sandboxd accepts are the three it documents.
 func TestNewVMManagerRejectsUnknownBackend(t *testing.T) {
-	_, cleanup, err := newVMManager("containerd", false, false, node.FirecrackerConfig{})
+	_, cleanup, err := newVMManager("containerd", "test-node", false, false, node.FirecrackerConfig{})
 	cleanup()
 	if err == nil {
 		t.Fatal("newVMManager(\"containerd\") = nil error, want a refusal")

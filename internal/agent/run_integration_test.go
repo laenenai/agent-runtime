@@ -2,6 +2,8 @@ package agent_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -950,7 +952,7 @@ func requireDockerSandbox(t *testing.T) node.VMManager {
 		t.Skipf("docker: image agent-sandbox-base:dev is missing (%v: %s); run mise run image-docker",
 			err, strings.TrimSpace(string(out)))
 	}
-	vms, err := node.NewDockerManager(node.DockerConfig{})
+	vms, err := node.NewDockerManager(node.DockerConfig{NodeID: testDockerNode(t)})
 	if err != nil {
 		t.Fatalf("NewDockerManager: %v", err)
 	}
@@ -964,11 +966,20 @@ func removeSandboxAt(t *testing.T, sid string) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		// #nosec G204 -- sid is SandboxID, which validates its inputs and
-		// returns natsx.ValidID output.
-		_ = exec.CommandContext(ctx, "docker", "rm", "-f", "agent-runtime-"+sid).Run()
+		// Names include a random per-test node ID, so find them by label and
+		// suffix. sid is SandboxID output, which passes natsx.ValidID.
 		// #nosec G204 -- see above.
-		_ = exec.CommandContext(ctx, "docker", "volume", "rm", "ws-"+sid).Run()
+		out, _ := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=agent-runtime.session="+sid).Output()
+		for _, id := range strings.Fields(string(out)) {
+			_ = exec.CommandContext(ctx, "docker", "rm", "-f", id).Run() // #nosec G204 -- ID printed by docker ps.
+		}
+		// #nosec G204 -- see above.
+		vols, _ := exec.CommandContext(ctx, "docker", "volume", "ls", "-q", "--filter", "name=-"+sid).Output()
+		for _, v := range strings.Fields(string(vols)) {
+			if strings.HasSuffix(v, "-"+sid) {
+				_ = exec.CommandContext(ctx, "docker", "volume", "rm", v).Run() // #nosec G204 -- name printed by docker.
+			}
+		}
 	})
 }
 
@@ -1029,4 +1040,15 @@ func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
 		for range ch { // drains until RUN_FINISHED / RUN_ERROR closes it
 		}
 	}
+}
+
+// testDockerNode is a Docker node ID unique to this test, so concurrent test
+// packages and a running dev stack never share container names or sweeps.
+func testDockerNode(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return "agt" + hex.EncodeToString(b)
 }

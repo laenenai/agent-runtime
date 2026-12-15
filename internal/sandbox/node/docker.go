@@ -46,6 +46,10 @@ const (
 	// sessionLabel is the label every sandbox container carries. It is what the
 	// startup sweep and the tests use to find containers by session.
 	sessionLabel = "agent-runtime.session"
+	// nodeLabel scopes every container to the sandboxd node that owns it. One
+	// Docker host can run several nodes (tests next to a dev stack), and a
+	// node's startup sweep must never touch another node's sandboxes.
+	nodeLabel = "agent-runtime.node"
 
 	// The container's fixed paths and identity. The workspace is a named
 	// volume, and envd listens on a tmpfs so the read-only root needs no
@@ -72,8 +76,21 @@ var dockerImageRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // ImagePrefix to "agent-sandbox-"; the image for a spec is
 // <ImagePrefix><Image>:dev.
 type DockerConfig struct {
+	// NodeID is this sandboxd's node ID. It is required: it names and labels
+	// every container and volume, and scopes the startup sweep.
+	NodeID      string
 	DockerBin   string
 	ImagePrefix string
+}
+
+// DockerContainerName is the container name of a node's sandbox session.
+func DockerContainerName(nodeID, sessionID string) string {
+	return "ar-" + nodeID + "-" + sessionID
+}
+
+// DockerVolumeName is the workspace volume of a node's sandbox session.
+func DockerVolumeName(nodeID, sessionID string) string {
+	return "ws-" + nodeID + "-" + sessionID
 }
 
 // NewDockerManager returns a backend that runs one container per session.
@@ -82,6 +99,9 @@ type DockerConfig struct {
 // the label is the only durable record of them, and a restarted node must not
 // accumulate containers whose session is no longer claimed.
 func NewDockerManager(cfg DockerConfig) (VMManager, error) {
+	if !natsx.ValidID(cfg.NodeID) {
+		return nil, fmt.Errorf("docker backend: node id: %w", natsx.ErrInvalidID)
+	}
 	if cfg.DockerBin == "" {
 		cfg.DockerBin = "docker"
 	}
@@ -91,7 +111,7 @@ func NewDockerManager(cfg DockerConfig) (VMManager, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), dockerStaleTimeout)
 	defer cancel()
-	if err := removeStaleContainers(ctx, cfg.DockerBin); err != nil {
+	if err := removeStaleContainers(ctx, cfg.DockerBin, cfg.NodeID); err != nil {
 		return nil, err
 	}
 	return &dockerManager{cfg: cfg}, nil
@@ -128,8 +148,8 @@ func (m *dockerManager) Start(ctx context.Context, spec VMSpec) (VM, error) {
 
 	vm := &dockerVM{
 		cfg:    m.cfg,
-		name:   "agent-runtime-" + spec.SessionID,
-		volume: "ws-" + spec.SessionID,
+		name:   DockerContainerName(m.cfg.NodeID, spec.SessionID),
+		volume: DockerVolumeName(m.cfg.NodeID, spec.SessionID),
 	}
 	vm.client = envd.NewClient(vm.dial)
 
@@ -149,6 +169,7 @@ func (m *dockerManager) Start(ctx context.Context, spec VMSpec) (VM, error) {
 		"--user", dockerUser,
 		"-v", vm.volume + ":" + dockerWorkspace,
 		"--label", sessionLabel + "=" + spec.SessionID,
+		"--label", nodeLabel + "=" + m.cfg.NodeID,
 		"--entrypoint", dockerEnvdBin,
 		imageRef,
 		"--unix", dockerEnvdSocket,
@@ -331,11 +352,12 @@ func commandError(out []byte) string {
 	return ": " + s
 }
 
-// removeStaleContainers removes every container carrying the sandbox label. A
-// node that restarts after a crash must not keep serving sessions it no longer
-// claims.
-func removeStaleContainers(ctx context.Context, bin string) error {
-	out, err := exec.CommandContext(ctx, bin, "ps", "-a", "--filter", "label="+sessionLabel, "-q").Output()
+// removeStaleContainers removes every sandbox container this node left behind.
+// A node that restarts after a crash must not keep serving sessions it no
+// longer claims. Only containers labelled with this node's ID are touched.
+func removeStaleContainers(ctx context.Context, bin, nodeID string) error {
+	// #nosec G204 -- nodeID passed natsx.ValidID in NewDockerManager.
+	out, err := exec.CommandContext(ctx, bin, "ps", "-a", "--filter", "label="+nodeLabel+"="+nodeID, "-q").Output()
 	if err != nil {
 		return fmt.Errorf("docker backend: list stale containers: %w", err)
 	}

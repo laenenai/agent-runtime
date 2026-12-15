@@ -64,7 +64,7 @@ func run() error {
 		UID:            *fcUID,
 		GID:            *fcGID,
 	}
-	vms, cleanup, err := newVMManager(*backend, *allowDev, *insecureLocal, fc)
+	vms, cleanup, err := newVMManager(*backend, *nodeID, *allowDev, *insecureLocal, fc)
 	if err != nil {
 		return err
 	}
@@ -96,7 +96,7 @@ func run() error {
 
 // newVMManager selects the backend. cleanup is always safe to call and removes
 // anything the backend allocated outside a session.
-func newVMManager(backend string, allowDev, insecureLocal bool, fc node.FirecrackerConfig) (node.VMManager, func(), error) {
+func newVMManager(backend, nodeID string, allowDev, insecureLocal bool, fc node.FirecrackerConfig) (node.VMManager, func(), error) {
 	noop := func() {}
 	switch backend {
 	case "local":
@@ -117,7 +117,7 @@ func newVMManager(backend string, allowDev, insecureLocal bool, fc node.Firecrac
 			return nil, noop, errors.New("sandboxd: --backend=docker requires --allow-dev-backends: its isolation is development-grade")
 		}
 		slog.Warn("sandboxd: docker backend isolation is development-grade; use firecracker in production")
-		vms, err := node.NewDockerManager(node.DockerConfig{})
+		vms, err := node.NewDockerManager(node.DockerConfig{NodeID: nodeID})
 		if err != nil {
 			return nil, noop, err
 		}

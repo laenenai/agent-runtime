@@ -1,4 +1,6 @@
-# Intermittent: sandbox envd connection EOF between runs of a thread
+# RESOLVED: sandbox envd connection EOF between runs of a thread
+
+**Root cause (2026-12-15):** the Docker backend's startup sweep removed *every* container labelled `agent-runtime.session` on the Docker host. Any other sandboxd/test package starting a Docker backend in parallel destroyed live sandboxes, including a running dev stack's. Container and volume names were also only `<sandbox-id>`, so two nodes could collide. **Fix:** containers and volumes are named and labelled per node (`ar-<node>-<sid>`, `ws-<node>-<sid>`, `agent-runtime.node=<node>`), the sweep removes only its own node's leftovers, and tests use random node IDs. Regression test: `TestDockerSweepOnlyRemovesOwnNode`.
 
 - **Seen:** 2026-12-15, merge gate for task/a6-approvals, `TestSandboxPersistsAcrossRuns`, full suite under load (`mise run check`).
 - **Not reproduced:** 5× in isolation (branch and main), 3× `-race -count=3 ./internal/agent/ ./internal/sandbox/...`.
