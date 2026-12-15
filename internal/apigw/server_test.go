@@ -18,6 +18,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -390,6 +391,206 @@ func TestCancelRunUnknownRunNotFound(t *testing.T) {
 	if got := fs.snapshot(); got.service != "" {
 		t.Errorf("CancelRun reached the workflow for an unknown run: %s/%s/%s", got.service, got.key, got.handler)
 	}
+}
+
+// TestEndThread proves the gateway asks the caller's own Thread object to end
+// the thread.
+func TestEndThread(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{}
+	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if _, err := c.threads.EndThread(ctx, withDev(connect.NewRequest(&v1.EndThreadRequest{
+		ThreadId: "s1",
+	}), "t1")); err != nil {
+		t.Fatalf("EndThread: %v", err)
+	}
+	got := fs.snapshot()
+	if got.service != "Thread" || got.key != "t1/s1" || got.handler != "End" {
+		t.Errorf("call = %s/%s/%s, want Thread/t1/s1/End", got.service, got.key, got.handler)
+	}
+}
+
+// TestGetArtifactStreams streams one exported file, with the first chunk
+// carrying the total size and the base name.
+func TestGetArtifactStreams(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+	putArtifact(t, js, "t1", "artifacts/th1/r1/out/a.txt", "hello")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: "th1",
+		RunId:    "r1",
+		Path:     "out/a.txt",
+	}), "t1"))
+	got, err := drainArtifact(stream, err)
+	if err != nil {
+		t.Fatalf("GetArtifact: %v", err)
+	}
+	if got.data != "hello" {
+		t.Errorf("artifact = %q, want %q", got.data, "hello")
+	}
+	if got.total != 5 {
+		t.Errorf("total size = %d, want 5", got.total)
+	}
+	if got.name != "a.txt" {
+		t.Errorf("name = %q, want %q", got.name, "a.txt")
+	}
+}
+
+// TestGetArtifactLatestRunByPath chooses the newest run that exported a path
+// when the request names none.
+func TestGetArtifactLatestRunByPath(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	putArtifact(t, js, "t1", "artifacts/th1/r1/out/a.txt", "first")
+	time.Sleep(10 * time.Millisecond)
+	putArtifact(t, js, "t1", "artifacts/th1/r2/out/a.txt", "second")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: "th1",
+		Path:     "out/a.txt",
+	}), "t1"))
+	got, err := drainArtifact(stream, err)
+	if err != nil {
+		t.Fatalf("GetArtifact: %v", err)
+	}
+	if got.data != "second" {
+		t.Errorf("artifact = %q, want the newest run's %q", got.data, "second")
+	}
+}
+
+// TestGetArtifactRejectsTraversal proves /get never builds a key from a path
+// that could climb out of the thread's artifacts.
+func TestGetArtifactRejectsTraversal(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, p := range []string{"../x", "/etc/passwd", "a/../../x", "", "a//b"} {
+		stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+			ThreadId: "th1",
+			Path:     p,
+		}), "t1"))
+		if err == nil {
+			for stream.Receive() {
+			}
+			err = stream.Err()
+		}
+		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+			t.Errorf("GetArtifact(%q) code = %v, want InvalidArgument (err: %v)", p, code, err)
+		}
+	}
+}
+
+// TestGetArtifactOtherThreadNotFound proves another thread's artifact is
+// indistinguishable from a missing one.
+func TestGetArtifactOtherThreadNotFound(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+	putArtifact(t, js, "t1", "artifacts/other/r1/out/a.txt", "secret")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: "th1",
+		RunId:    "r1",
+		Path:     "out/a.txt",
+	}), "t1"))
+	if err == nil {
+		for stream.Receive() {
+		}
+		err = stream.Err()
+	}
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
+	}
+}
+
+// TestGetArtifactOtherTenantNotFound proves a run belonging to another tenant
+// never yields an artifact, and the tenant bucket is the caller's own.
+func TestGetArtifactOtherTenantNotFound(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+	putArtifact(t, js, "t1", "artifacts/th1/r1/out/a.txt", "secret")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := c.threads.GetArtifact(ctx, withDev(connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: "th1",
+		RunId:    "r1",
+		Path:     "out/a.txt",
+	}), "t2"))
+	if err == nil {
+		for stream.Receive() {
+		}
+		err = stream.Err()
+	}
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
+	}
+}
+
+// putArtifact stores one object in a tenant's workspace bucket.
+func putArtifact(t *testing.T, js jetstream.JetStream, tenant, key, content string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, err := natsx.WorkspaceBucket(ctx, js, tenant)
+	if err != nil {
+		t.Fatalf("workspace bucket: %v", err)
+	}
+	if _, err := store.PutBytes(ctx, key, []byte(content)); err != nil {
+		t.Fatalf("put %s: %v", key, err)
+	}
+}
+
+// artifact is what drainArtifact collected.
+type artifact struct {
+	data  string
+	total int64
+	name  string
+}
+
+// drainArtifact reads an artifact stream to its end.
+func drainArtifact(stream *connect.ServerStreamForClient[v1.ArtifactChunk], err error) (artifact, error) {
+	var got artifact
+	if err != nil {
+		return got, err
+	}
+	var data []byte
+	for stream.Receive() {
+		chunk := stream.Msg()
+		if chunk.GetTotalSize() != 0 && got.total == 0 {
+			got.total = chunk.GetTotalSize()
+		}
+		if chunk.GetName() != "" && got.name == "" {
+			got.name = chunk.GetName()
+		}
+		data = append(data, chunk.GetData()...)
+	}
+	if err := stream.Err(); err != nil {
+		return got, err
+	}
+	got.data = string(data)
+	return got, nil
 }
 
 // TestWatchRunReplayAndResume replays a run's events and resumes after a

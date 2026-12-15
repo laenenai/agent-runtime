@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +42,17 @@ type pythonKernel struct {
 	stdout *os.File
 	stderr *os.File
 	cells  int
+
+	// procMu guards pid, which interrupt reads without taking mu: a cell holds
+	// mu for its whole run, and the point of an interrupt is to reach a running
+	// cell.
+	procMu sync.Mutex
+	pid    int
+	// dead is set by interrupt. The next cell (or the interrupted one, when it
+	// returns) frees the old process and starts a fresh interpreter, so a
+	// killed idle kernel does not hang the following cell on a pipe nobody
+	// reads.
+	dead atomic.Bool
 }
 
 func newPythonKernel(root, python string) *pythonKernel {
@@ -54,6 +66,9 @@ func (k *pythonKernel) exec(ctx context.Context, code string, timeout time.Durat
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
+	if k.dead.Swap(false) {
+		k.stop()
+	}
 	if k.cmd == nil {
 		if err := k.start(ctx); err != nil {
 			return proto.ExitInfo{Code: -1}, fmt.Errorf("python: start kernel: %w", err)
@@ -155,7 +170,29 @@ func (k *pythonKernel) start(ctx context.Context) error {
 	k.stdin = stdinW
 	k.stdout = stdoutR
 	k.stderr = stderrR
+	k.procMu.Lock()
+	k.pid = cmd.Process.Pid
+	k.procMu.Unlock()
 	return nil
+}
+
+// interrupt kills the interpreter's process group without waiting for it. A
+// running cell sees EOF and returns KernelRestarted; an idle kernel is marked
+// dead and replaced by the next cell.
+func (k *pythonKernel) interrupt() {
+	k.dead.Store(true)
+	k.killGroup()
+}
+
+// killGroup kills the kernel's process group, if one is running. It is safe to
+// call while a cell holds mu.
+func (k *pythonKernel) killGroup() {
+	k.procMu.Lock()
+	pid := k.pid
+	k.procMu.Unlock()
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
 }
 
 // stop kills the kernel's process group, reaps it and closes its pipes. A
@@ -163,7 +200,7 @@ func (k *pythonKernel) start(ctx context.Context) error {
 // or keeps the pipes open — after the cell that created it has ended.
 func (k *pythonKernel) stop() {
 	if k.cmd != nil {
-		_ = syscall.Kill(-k.cmd.Process.Pid, syscall.SIGKILL)
+		k.killGroup()
 		_ = k.cmd.Wait()
 	}
 	k.closePipes()
@@ -207,6 +244,9 @@ func (k *pythonKernel) closePipes() {
 	k.stdin = nil
 	k.stdout = nil
 	k.stderr = nil
+	k.procMu.Lock()
+	k.pid = 0
+	k.procMu.Unlock()
 	// A new interpreter numbers its cells from one again, so the counter that
 	// the expected sentinel is built from restarts with it.
 	k.cells = 0

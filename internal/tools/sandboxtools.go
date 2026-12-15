@@ -280,5 +280,5 @@ func exportArtifact(ctx context.Context, env Env, args json.RawMessage) (Result,
 	if err != nil {
 		return sandboxFailure("export_artifact", err)
 	}
-	return Result{Content: "exported as " + key}, nil
+	return Result{Content: "exported as " + key + "\ndownload with: /get " + strings.TrimPrefix(in.Path, "/workspace/")}, nil
 }

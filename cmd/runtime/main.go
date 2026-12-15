@@ -56,6 +56,19 @@ func run() error {
 	if len(models) == 0 {
 		return errors.New("runtime: MODELS (or MODEL) is required")
 	}
+	idle, err := durationEnv("SANDBOX_IDLE_TIMEOUT", 15*time.Minute)
+	if err != nil {
+		return err
+	}
+	lifetime, err := durationEnv("SANDBOX_MAX_LIFETIME", 8*time.Hour)
+	if err != nil {
+		return err
+	}
+	idleMax, err := durationEnv("SANDBOX_IDLE_TIMEOUT_MAX", 2*time.Hour)
+	if err != nil {
+		return err
+	}
+	session.SetLifecycle(idle, lifetime)
 
 	nc, err := nats.Connect(natsURL,
 		nats.Name("runtime"),
@@ -95,13 +108,14 @@ func run() error {
 	}
 	pub := events.NewPublisher(js)
 	workflow := &agent.RunWorkflow{
-		LLM:      llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
-		Model:    models[0],
-		Models:   models,
-		Image:    image,
-		Registry: registry,
-		Skills:   catalog,
-		Pub:      pub,
+		LLM:            llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
+		Model:          models[0],
+		Models:         models,
+		IdleTimeoutMax: idleMax,
+		Image:          image,
+		Registry:       registry,
+		Skills:         catalog,
+		Pub:            pub,
 	}
 	sandbox := &session.Object{NC: nc, JS: js}
 
@@ -144,6 +158,24 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// durationEnv reads a Go duration from the environment, keeping fallback when
+// it is unset. A malformed value is a startup error, not a silent default: the
+// sandbox lifetime is a safety bound.
+func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("runtime: %s: %w", key, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("runtime: %s must be positive", key)
+	}
+	return d, nil
 }
 
 // mcpRetryInterval is how long discovery waits before retrying a gateway that

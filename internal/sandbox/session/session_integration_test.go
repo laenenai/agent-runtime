@@ -32,6 +32,10 @@ func (i ingress) ResolveAwakeable(ctx context.Context, id string, payload any) e
 	return i.ing.ResolveAwakeable(ctx, id, payload)
 }
 
+func (i ingress) MarkExpired(ctx context.Context, sid string) error {
+	return i.ing.Call(ctx, "SandboxSession", sid, "MarkExpired", nil, nil)
+}
+
 // TestSandboxSessionEndToEnd runs the whole sandbox path against a real Restate
 // server: the object asks for a VM, a node claims it, a command runs in the
 // local backend's envd, and the result comes back through the bridge.
@@ -49,7 +53,7 @@ func TestSandboxSessionEndToEnd(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var a session.Assignment
-	if err := ing.Call(ctx, "SandboxSession", "s1", "Ensure", session.EnsureRequest{Tenant: "t1", Image: "base"}, &a); err != nil {
+	if err := ing.Call(ctx, "SandboxSession", "s1", "Ensure", session.EnsureRequest{Tenant: "t1", Thread: "th1", Image: "base"}, &a); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	if a.Status != session.StatusActive {

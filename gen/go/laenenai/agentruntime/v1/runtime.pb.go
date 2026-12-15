@@ -42,9 +42,14 @@ type SendMessageRequest struct {
 	DevFiles []*DevFile `protobuf:"bytes,3,rep,name=dev_files,json=devFiles,proto3" json:"dev_files,omitempty"`
 	// Model names the model for this run. Empty means the default; a name
 	// outside ListModels' list is refused.
-	Model         string `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Model string `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
+	// SandboxIdleTimeoutSec sets the thread's idle timeout for this and later
+	// messages. Zero means the platform default (or an activated skill's
+	// suggestion); the server clamps every value to [1 minute, the platform
+	// maximum].
+	SandboxIdleTimeoutSec int64 `protobuf:"varint,5,opt,name=sandbox_idle_timeout_sec,json=sandboxIdleTimeoutSec,proto3" json:"sandbox_idle_timeout_sec,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *SendMessageRequest) Reset() {
@@ -103,6 +108,13 @@ func (x *SendMessageRequest) GetModel() string {
 		return x.Model
 	}
 	return ""
+}
+
+func (x *SendMessageRequest) GetSandboxIdleTimeoutSec() int64 {
+	if x != nil {
+		return x.SandboxIdleTimeoutSec
+	}
+	return 0
 }
 
 // ListModelsRequest asks for the allowed models.
@@ -438,6 +450,221 @@ func (*CancelRunResponse) Descriptor() ([]byte, []int) {
 	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{7}
 }
 
+// EndThreadRequest ends one thread.
+type EndThreadRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ThreadId names the thread. The server validates it and scopes it to the
+	// caller's tenant.
+	ThreadId      string `protobuf:"bytes,1,opt,name=thread_id,json=threadId,proto3" json:"thread_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndThreadRequest) Reset() {
+	*x = EndThreadRequest{}
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndThreadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndThreadRequest) ProtoMessage() {}
+
+func (x *EndThreadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndThreadRequest.ProtoReflect.Descriptor instead.
+func (*EndThreadRequest) Descriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *EndThreadRequest) GetThreadId() string {
+	if x != nil {
+		return x.ThreadId
+	}
+	return ""
+}
+
+// EndThreadResponse is empty: the archive and destroy have completed.
+type EndThreadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndThreadResponse) Reset() {
+	*x = EndThreadResponse{}
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndThreadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndThreadResponse) ProtoMessage() {}
+
+func (x *EndThreadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndThreadResponse.ProtoReflect.Descriptor instead.
+func (*EndThreadResponse) Descriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{9}
+}
+
+// GetArtifactRequest asks for one exported artifact.
+type GetArtifactRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ThreadId names the thread that exported the file.
+	ThreadId string `protobuf:"bytes,1,opt,name=thread_id,json=threadId,proto3" json:"thread_id,omitempty"`
+	// RunId names the run that exported it. Empty means the most recent run in
+	// the thread that exported path.
+	RunId string `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Path is the workspace-relative path that was exported.
+	Path          string `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetArtifactRequest) Reset() {
+	*x = GetArtifactRequest{}
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetArtifactRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetArtifactRequest) ProtoMessage() {}
+
+func (x *GetArtifactRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetArtifactRequest.ProtoReflect.Descriptor instead.
+func (*GetArtifactRequest) Descriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *GetArtifactRequest) GetThreadId() string {
+	if x != nil {
+		return x.ThreadId
+	}
+	return ""
+}
+
+func (x *GetArtifactRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *GetArtifactRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+// ArtifactChunk is one piece of an exported file. The first chunk carries the
+// file's total size and base name; later chunks carry only data.
+type ArtifactChunk struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Data is the next bytes of the file.
+	Data []byte `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	// TotalSize is the file's size in bytes.
+	TotalSize int64 `protobuf:"varint,2,opt,name=total_size,json=totalSize,proto3" json:"total_size,omitempty"`
+	// Name is the file's base name, for a client that wants a default local
+	// name.
+	Name          string `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ArtifactChunk) Reset() {
+	*x = ArtifactChunk{}
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ArtifactChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ArtifactChunk) ProtoMessage() {}
+
+func (x *ArtifactChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ArtifactChunk.ProtoReflect.Descriptor instead.
+func (*ArtifactChunk) Descriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ArtifactChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ArtifactChunk) GetTotalSize() int64 {
+	if x != nil {
+		return x.TotalSize
+	}
+	return 0
+}
+
+func (x *ArtifactChunk) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
 // RunEvent is one AG-UI event of a run.
 type RunEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -461,7 +688,7 @@ type RunEvent struct {
 
 func (x *RunEvent) Reset() {
 	*x = RunEvent{}
-	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[8]
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -473,7 +700,7 @@ func (x *RunEvent) String() string {
 func (*RunEvent) ProtoMessage() {}
 
 func (x *RunEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[8]
+	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -486,7 +713,7 @@ func (x *RunEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunEvent.ProtoReflect.Descriptor instead.
 func (*RunEvent) Descriptor() ([]byte, []int) {
-	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{8}
+	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *RunEvent) GetSeq() uint64 {
@@ -535,12 +762,13 @@ var File_laenenai_agentruntime_v1_runtime_proto protoreflect.FileDescriptor
 
 const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\n" +
-	"&laenenai/agentruntime/v1/runtime.proto\x12\x18laenenai.agentruntime.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa1\x01\n" +
+	"&laenenai/agentruntime/v1/runtime.proto\x12\x18laenenai.agentruntime.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xda\x01\n" +
 	"\x12SendMessageRequest\x12\x1b\n" +
 	"\tthread_id\x18\x01 \x01(\tR\bthreadId\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12>\n" +
 	"\tdev_files\x18\x03 \x03(\v2!.laenenai.agentruntime.v1.DevFileR\bdevFiles\x12\x14\n" +
-	"\x05model\x18\x04 \x01(\tR\x05model\"\x13\n" +
+	"\x05model\x18\x04 \x01(\tR\x05model\x127\n" +
+	"\x18sandbox_idle_timeout_sec\x18\x05 \x01(\x03R\x15sandboxIdleTimeoutSec\"\x13\n" +
 	"\x11ListModelsRequest\"Q\n" +
 	"\x12ListModelsResponse\x12\x16\n" +
 	"\x06models\x18\x01 \x03(\tR\x06models\x12#\n" +
@@ -555,18 +783,32 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\tafter_seq\x18\x02 \x01(\x04R\bafterSeq\")\n" +
 	"\x10CancelRunRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\"\x13\n" +
-	"\x11CancelRunResponse\"\xb2\x01\n" +
+	"\x11CancelRunResponse\"/\n" +
+	"\x10EndThreadRequest\x12\x1b\n" +
+	"\tthread_id\x18\x01 \x01(\tR\bthreadId\"\x13\n" +
+	"\x11EndThreadResponse\"\\\n" +
+	"\x12GetArtifactRequest\x12\x1b\n" +
+	"\tthread_id\x18\x01 \x01(\tR\bthreadId\x12\x15\n" +
+	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x12\n" +
+	"\x04path\x18\x03 \x01(\tR\x04path\"V\n" +
+	"\rArtifactChunk\x12\x12\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\x12\x1d\n" +
+	"\n" +
+	"total_size\x18\x02 \x01(\x03R\ttotalSize\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\"\xb2\x01\n" +
 	"\bRunEvent\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x17\n" +
 	"\astep_id\x18\x03 \x01(\tR\x06stepId\x12\x18\n" +
 	"\aattempt\x18\x04 \x01(\tR\aattempt\x12!\n" +
 	"\fpayload_json\x18\x05 \x01(\tR\vpayloadJson\x12*\n" +
-	"\x02ts\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x02ts2\xe4\x01\n" +
+	"\x02ts\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x02ts2\xb2\x03\n" +
 	"\rThreadService\x12j\n" +
 	"\vSendMessage\x12,.laenenai.agentruntime.v1.SendMessageRequest\x1a-.laenenai.agentruntime.v1.SendMessageResponse\x12g\n" +
 	"\n" +
-	"ListModels\x12+.laenenai.agentruntime.v1.ListModelsRequest\x1a,.laenenai.agentruntime.v1.ListModelsResponse2\xcf\x01\n" +
+	"ListModels\x12+.laenenai.agentruntime.v1.ListModelsRequest\x1a,.laenenai.agentruntime.v1.ListModelsResponse\x12d\n" +
+	"\tEndThread\x12*.laenenai.agentruntime.v1.EndThreadRequest\x1a+.laenenai.agentruntime.v1.EndThreadResponse\x12f\n" +
+	"\vGetArtifact\x12,.laenenai.agentruntime.v1.GetArtifactRequest\x1a'.laenenai.agentruntime.v1.ArtifactChunk0\x012\xcf\x01\n" +
 	"\n" +
 	"RunService\x12[\n" +
 	"\bWatchRun\x12).laenenai.agentruntime.v1.WatchRunRequest\x1a\".laenenai.agentruntime.v1.RunEvent0\x01\x12d\n" +
@@ -584,7 +826,7 @@ func file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP() []byte {
 	return file_laenenai_agentruntime_v1_runtime_proto_rawDescData
 }
 
-var file_laenenai_agentruntime_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_laenenai_agentruntime_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_laenenai_agentruntime_v1_runtime_proto_goTypes = []any{
 	(*SendMessageRequest)(nil),    // 0: laenenai.agentruntime.v1.SendMessageRequest
 	(*ListModelsRequest)(nil),     // 1: laenenai.agentruntime.v1.ListModelsRequest
@@ -594,25 +836,33 @@ var file_laenenai_agentruntime_v1_runtime_proto_goTypes = []any{
 	(*WatchRunRequest)(nil),       // 5: laenenai.agentruntime.v1.WatchRunRequest
 	(*CancelRunRequest)(nil),      // 6: laenenai.agentruntime.v1.CancelRunRequest
 	(*CancelRunResponse)(nil),     // 7: laenenai.agentruntime.v1.CancelRunResponse
-	(*RunEvent)(nil),              // 8: laenenai.agentruntime.v1.RunEvent
-	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
+	(*EndThreadRequest)(nil),      // 8: laenenai.agentruntime.v1.EndThreadRequest
+	(*EndThreadResponse)(nil),     // 9: laenenai.agentruntime.v1.EndThreadResponse
+	(*GetArtifactRequest)(nil),    // 10: laenenai.agentruntime.v1.GetArtifactRequest
+	(*ArtifactChunk)(nil),         // 11: laenenai.agentruntime.v1.ArtifactChunk
+	(*RunEvent)(nil),              // 12: laenenai.agentruntime.v1.RunEvent
+	(*timestamppb.Timestamp)(nil), // 13: google.protobuf.Timestamp
 }
 var file_laenenai_agentruntime_v1_runtime_proto_depIdxs = []int32{
-	3, // 0: laenenai.agentruntime.v1.SendMessageRequest.dev_files:type_name -> laenenai.agentruntime.v1.DevFile
-	9, // 1: laenenai.agentruntime.v1.RunEvent.ts:type_name -> google.protobuf.Timestamp
-	0, // 2: laenenai.agentruntime.v1.ThreadService.SendMessage:input_type -> laenenai.agentruntime.v1.SendMessageRequest
-	1, // 3: laenenai.agentruntime.v1.ThreadService.ListModels:input_type -> laenenai.agentruntime.v1.ListModelsRequest
-	5, // 4: laenenai.agentruntime.v1.RunService.WatchRun:input_type -> laenenai.agentruntime.v1.WatchRunRequest
-	6, // 5: laenenai.agentruntime.v1.RunService.CancelRun:input_type -> laenenai.agentruntime.v1.CancelRunRequest
-	4, // 6: laenenai.agentruntime.v1.ThreadService.SendMessage:output_type -> laenenai.agentruntime.v1.SendMessageResponse
-	2, // 7: laenenai.agentruntime.v1.ThreadService.ListModels:output_type -> laenenai.agentruntime.v1.ListModelsResponse
-	8, // 8: laenenai.agentruntime.v1.RunService.WatchRun:output_type -> laenenai.agentruntime.v1.RunEvent
-	7, // 9: laenenai.agentruntime.v1.RunService.CancelRun:output_type -> laenenai.agentruntime.v1.CancelRunResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	3,  // 0: laenenai.agentruntime.v1.SendMessageRequest.dev_files:type_name -> laenenai.agentruntime.v1.DevFile
+	13, // 1: laenenai.agentruntime.v1.RunEvent.ts:type_name -> google.protobuf.Timestamp
+	0,  // 2: laenenai.agentruntime.v1.ThreadService.SendMessage:input_type -> laenenai.agentruntime.v1.SendMessageRequest
+	1,  // 3: laenenai.agentruntime.v1.ThreadService.ListModels:input_type -> laenenai.agentruntime.v1.ListModelsRequest
+	8,  // 4: laenenai.agentruntime.v1.ThreadService.EndThread:input_type -> laenenai.agentruntime.v1.EndThreadRequest
+	10, // 5: laenenai.agentruntime.v1.ThreadService.GetArtifact:input_type -> laenenai.agentruntime.v1.GetArtifactRequest
+	5,  // 6: laenenai.agentruntime.v1.RunService.WatchRun:input_type -> laenenai.agentruntime.v1.WatchRunRequest
+	6,  // 7: laenenai.agentruntime.v1.RunService.CancelRun:input_type -> laenenai.agentruntime.v1.CancelRunRequest
+	4,  // 8: laenenai.agentruntime.v1.ThreadService.SendMessage:output_type -> laenenai.agentruntime.v1.SendMessageResponse
+	2,  // 9: laenenai.agentruntime.v1.ThreadService.ListModels:output_type -> laenenai.agentruntime.v1.ListModelsResponse
+	9,  // 10: laenenai.agentruntime.v1.ThreadService.EndThread:output_type -> laenenai.agentruntime.v1.EndThreadResponse
+	11, // 11: laenenai.agentruntime.v1.ThreadService.GetArtifact:output_type -> laenenai.agentruntime.v1.ArtifactChunk
+	12, // 12: laenenai.agentruntime.v1.RunService.WatchRun:output_type -> laenenai.agentruntime.v1.RunEvent
+	7,  // 13: laenenai.agentruntime.v1.RunService.CancelRun:output_type -> laenenai.agentruntime.v1.CancelRunResponse
+	8,  // [8:14] is the sub-list for method output_type
+	2,  // [2:8] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_laenenai_agentruntime_v1_runtime_proto_init() }
@@ -626,7 +876,7 @@ func file_laenenai_agentruntime_v1_runtime_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_laenenai_agentruntime_v1_runtime_proto_rawDesc), len(file_laenenai_agentruntime_v1_runtime_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

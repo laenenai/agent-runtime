@@ -16,6 +16,8 @@
 package envd
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
@@ -50,6 +53,11 @@ type Config struct {
 type Server struct {
 	cfg    Config
 	python *pythonKernel
+
+	// bashMu guards the process groups of running bash calls, so an
+	// interrupt can kill exactly the work this sandbox is running.
+	bashMu sync.Mutex
+	bash   map[int]struct{}
 }
 
 // New returns a Server rooted at cfg.Root.
@@ -57,7 +65,7 @@ func New(cfg Config) *Server {
 	if cfg.Python == "" {
 		cfg.Python = "python3"
 	}
-	return &Server{cfg: cfg, python: newPythonKernel(cfg.Root, cfg.Python)}
+	return &Server{cfg: cfg, python: newPythonKernel(cfg.Root, cfg.Python), bash: make(map[int]struct{})}
 }
 
 // Close stops the persistent python kernel, if one was started. The kernel
@@ -113,6 +121,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleList(w, strings.TrimPrefix(r.URL.Path, "/list/"))
+	case r.URL.Path == "/archive":
+		switch r.Method {
+		case http.MethodGet:
+			s.handleArchive(w)
+		case http.MethodPut:
+			s.handleUnpack(w, r)
+		default:
+			methodNotAllowed(w)
+		}
+	case r.URL.Path == "/interrupt":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w)
+			return
+		}
+		s.handleInterrupt(w)
 	default:
 		http.NotFound(w, r)
 	}
@@ -151,7 +174,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	if req.Lang == "python" {
 		exit, err = s.python.exec(r.Context(), req.Code, execTimeout(req.TimeoutSec), emit)
 	} else {
-		exit, err = runBash(r.Context(), s.cfg.Root, req.Code, execTimeout(req.TimeoutSec), emit)
+		exit, err = runBash(r.Context(), s.cfg.Root, req.Code, execTimeout(req.TimeoutSec), s.trackBash, emit)
 	}
 	if err != nil {
 		// The client went away; there is nobody left to tell.
@@ -256,7 +279,7 @@ func (s *Server) handleList(w http.ResponseWriter, reqPath string) {
 		if err != nil {
 			return err
 		}
-		infos = append(infos, proto.FileInfo{Path: p, Size: info.Size(), IsDir: d.IsDir()})
+		infos = append(infos, proto.FileInfo{Path: p, Size: info.Size(), IsDir: d.IsDir(), ModTime: info.ModTime().UTC()})
 		return nil
 	})
 	if err != nil {
@@ -270,6 +293,213 @@ func (s *Server) handleList(w http.ResponseWriter, reqPath string) {
 		return
 	}
 }
+
+// handleArchive streams a gzip-compressed tar of the workspace, excluding the
+// .skills directory: those files are staged from the skill catalog on every
+// activation and are not part of the user's workspace.
+func (s *Server) handleArchive(w http.ResponseWriter) {
+	root, err := os.OpenRoot(s.cfg.Root)
+	if err != nil {
+		http.Error(w, "workspace unavailable", http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = root.Close() }()
+
+	w.Header().Set("Content-Type", "application/gzip")
+	w.WriteHeader(http.StatusOK)
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	defer func() {
+		_ = tw.Close()
+		_ = gz.Close()
+	}()
+
+	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == "." {
+			return nil
+		}
+		if p == skillsDir || strings.HasPrefix(p, skillsDir+"/") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			return tw.WriteHeader(&tar.Header{
+				Name:     p + "/",
+				Mode:     int64(info.Mode().Perm()),
+				ModTime:  info.ModTime(),
+				Typeflag: tar.TypeDir,
+			})
+		case d.Type().IsRegular():
+			f, err := root.Open(p)
+			if err != nil {
+				return err
+			}
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     p,
+				Mode:     int64(info.Mode().Perm()),
+				Size:     info.Size(),
+				ModTime:  info.ModTime(),
+				Typeflag: tar.TypeReg,
+			}); err != nil {
+				_ = f.Close()
+				return err
+			}
+			_, copyErr := io.Copy(tw, f)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			return closeErr
+		default:
+			// Symlinks, devices and sockets are not workspace data; a restored
+			// sandbox must not gain a path that points outside itself.
+			return nil
+		}
+	})
+	if err != nil {
+		// The response has already started; the client sees a truncated stream
+		// and reports the archive as failed.
+		return
+	}
+}
+
+// handleUnpack extracts a workspace archive through os.Root. Every entry must
+// be a clean relative path; a link is refused rather than resolved, because a
+// link is the one archive entry that can name something outside the root.
+func (s *Server) handleUnpack(w http.ResponseWriter, r *http.Request) {
+	root, err := os.OpenRoot(s.cfg.Root)
+	if err != nil {
+		http.Error(w, "workspace unavailable", http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := unpack(root, r.Body); err != nil {
+		// Every refusal is one message: telling a client which entry was
+		// rejected describes the archive it sent and adds nothing it can use.
+		http.Error(w, "archive rejected", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// maxRestoreBytes bounds what one archive may expand to. The uploader caps the
+// compressed archive at 500 MiB; this ceiling stops a crafted tar.gz from
+// filling the sandbox's disk through decompression.
+const maxRestoreBytes = 2 << 30
+
+// unpack extracts a tar.gz into root. Directories are created as needed; a
+// regular file is written through os.Root, and a link, device or other special
+// entry is refused.
+func unpack(root *os.Root, body io.Reader) error {
+	gz, err := gzip.NewReader(body)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		name, err := cleanArchivePath(hdr.Name)
+		if err != nil {
+			return err
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := root.MkdirAll(name, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if hdr.Size < 0 || total+hdr.Size > maxRestoreBytes {
+				return errors.New("archive expands past the restore limit")
+			}
+			if dir := path.Dir(name); dir != "." {
+				if err := root.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
+			}
+			f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+			if err != nil {
+				return err
+			}
+			n, copyErr := io.CopyN(f, tr, hdr.Size)
+			total += n
+			closeErr := f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		default:
+			return ErrPathEscape
+		}
+	}
+}
+
+// cleanArchivePath accepts only a relative, clean path with no empty, "." or
+// ".." segment. A directory entry's trailing slash is not a segment.
+func cleanArchivePath(name string) (string, error) {
+	name = strings.TrimSuffix(name, "/")
+	if name == "" || strings.HasPrefix(name, "/") {
+		return "", ErrPathEscape
+	}
+	for _, segment := range strings.Split(name, "/") {
+		switch segment {
+		case "", ".", "..":
+			return "", ErrPathEscape
+		}
+	}
+	if !fs.ValidPath(name) {
+		return "", ErrPathEscape
+	}
+	return name, nil
+}
+
+// handleInterrupt kills every running bash process group and restarts the
+// Python kernel. Files are untouched.
+func (s *Server) handleInterrupt(w http.ResponseWriter) {
+	s.bashMu.Lock()
+	for pid := range s.bash {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	s.bashMu.Unlock()
+	s.python.interrupt()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// trackBash records a running bash process group until untrack is called.
+func (s *Server) trackBash(pid int) (untrack func()) {
+	s.bashMu.Lock()
+	s.bash[pid] = struct{}{}
+	s.bashMu.Unlock()
+	return func() {
+		s.bashMu.Lock()
+		delete(s.bash, pid)
+		s.bashMu.Unlock()
+	}
+}
+
+// skillsDir mirrors the agent tool's staging directory: archives never carry
+// it, because an activation stages it again on every run.
+const skillsDir = ".skills"
 
 // resolvePath maps a request path onto a path relative to the workspace root.
 // A leading "/workspace/" is stripped so callers may use either the root or

@@ -58,29 +58,39 @@ type ExitInfo struct {
 }
 
 // FileInfo describes one entry under the workspace root. Path is relative to
-// the root and slash-separated.
+// the root and slash-separated. ModTime is the file's modification time, which
+// the runtime uses to report files a run changed but did not export.
 type FileInfo struct {
-	Path  string `json:"path"`
-	Size  int64  `json:"size"`
-	IsDir bool   `json:"is_dir,omitempty"`
+	Path    string    `json:"path"`
+	Size    int64     `json:"size"`
+	IsDir   bool      `json:"is_dir,omitempty"`
+	ModTime time.Time `json:"mod_time,omitempty"`
 }
 
 // CreateMsg asks a node to create one sandbox session. SessionID, Tenant and
 // Image are validated by the receiving node: the session ID names a VM, a
 // directory and a NATS subject, and the tenant names an object-store bucket.
+// Thread names the archive prefix and RunID names the artifact prefix; both
+// are validated where they reach an object key.
 type CreateMsg struct {
-	SessionID   string      `json:"session_id"`
-	Tenant      string      `json:"tenant"`
-	Image       string      `json:"image"`
-	AwakeableID string      `json:"awakeable_id"`
-	Files       []StageFile `json:"files,omitempty"`
+	SessionID   string        `json:"session_id"`
+	Tenant      string        `json:"tenant"`
+	Thread      string        `json:"thread"`
+	Image       string        `json:"image"`
+	AwakeableID string        `json:"awakeable_id"`
+	IdleTimeout time.Duration `json:"idle_timeout,omitempty"`
+	MaxLifetime time.Duration `json:"max_lifetime,omitempty"`
+	ExpiresAt   time.Time     `json:"expires_at,omitempty"`
+	Files       []StageFile   `json:"files,omitempty"`
 }
 
 // StageFile asks the node to copy an object from the tenant's workspace
 // bucket ("ws-<tenant>") into the session's workspace before it is assigned.
+// Unpack restores a workspace archive instead of writing one file.
 type StageFile struct {
 	ObjectKey string `json:"object_key"`
 	Path      string `json:"path"`
+	Unpack    bool   `json:"unpack,omitempty"`
 }
 
 // Op is the operation a Command asks the node to perform.
@@ -93,15 +103,20 @@ const (
 	OpReadFile  Op = "read_file"
 	OpList      Op = "list"
 	OpExport    Op = "export"
+	OpArchive   Op = "archive"
+	OpInterrupt Op = "interrupt"
 	OpDestroy   Op = "destroy"
 )
 
 // Command is one request on a session's command subject. JobID is the
 // idempotency key: a node executes a JobID once and re-publishes the cached
-// result for every repeat.
+// result for every repeat. Thread and RunID are the archive and artifact
+// prefixes; the node validates both before either names an object key.
 type Command struct {
 	JobID       string       `json:"job_id"`
 	SessionID   string       `json:"session_id"`
+	Thread      string       `json:"thread,omitempty"`
+	RunID       string       `json:"run_id,omitempty"`
 	AwakeableID string       `json:"awakeable_id"`
 	Op          Op           `json:"op"`
 	Exec        *ExecRequest `json:"exec,omitempty"`
@@ -125,6 +140,10 @@ type ResultKind string
 const (
 	ResultAssigned ResultKind = "assigned"
 	ResultCommand  ResultKind = "command"
+	// ResultExpired is a sandboxd backstop expiry: the node archived and
+	// destroyed the sandbox because its idle or maximum lifetime passed before
+	// Restate's own timer did.
+	ResultExpired ResultKind = "expired"
 )
 
 // Result is what a node publishes to a session's result subject: either the
@@ -132,20 +151,22 @@ const (
 // Stderr are capped at MaxStreamBytes each; when Truncated is set the full
 // output is stored in the tenant's workspace bucket under FullOutputKey.
 type Result struct {
-	Kind          ResultKind `json:"kind"`
-	NodeID        string     `json:"node_id,omitempty"`
-	JobID         string     `json:"job_id,omitempty"`
-	SessionID     string     `json:"session_id"`
-	AwakeableID   string     `json:"awakeable_id,omitempty"`
-	Exit          *ExitInfo  `json:"exit,omitempty"`
-	Stdout        string     `json:"stdout,omitempty"`
-	Stderr        string     `json:"stderr,omitempty"`
-	Truncated     bool       `json:"truncated,omitempty"`
-	FullOutputKey string     `json:"full_output_key,omitempty"`
-	Data          []byte     `json:"data,omitempty"`
-	Files         []FileInfo `json:"files,omitempty"`
-	ExportKey     string     `json:"export_key,omitempty"`
-	Error         string     `json:"error,omitempty"`
+	Kind            ResultKind `json:"kind"`
+	NodeID          string     `json:"node_id,omitempty"`
+	JobID           string     `json:"job_id,omitempty"`
+	SessionID       string     `json:"session_id"`
+	AwakeableID     string     `json:"awakeable_id,omitempty"`
+	Exit            *ExitInfo  `json:"exit,omitempty"`
+	Stdout          string     `json:"stdout,omitempty"`
+	Stderr          string     `json:"stderr,omitempty"`
+	Truncated       bool       `json:"truncated,omitempty"`
+	FullOutputKey   string     `json:"full_output_key,omitempty"`
+	Data            []byte     `json:"data,omitempty"`
+	Files           []FileInfo `json:"files,omitempty"`
+	ExportKey       string     `json:"export_key,omitempty"`
+	ArchiveKey      string     `json:"archive_key,omitempty"`
+	ArchiveTooLarge bool       `json:"archive_too_large,omitempty"`
+	Error           string     `json:"error,omitempty"`
 }
 
 // SubjCmd is the request-reply subject for one session's commands.

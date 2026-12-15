@@ -85,3 +85,7 @@ func (c restateIngressClient) ResolveAwakeable(ctx context.Context, id string, p
 	}
 	return c.ing.ResolveAwakeable(ctx, id, payload)
 }
+
+func (c restateIngressClient) MarkExpired(ctx context.Context, sid string) error {
+	return c.ing.Call(ctx, "SandboxSession", sid, "MarkExpired", nil, nil)
+}

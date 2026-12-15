@@ -39,6 +39,12 @@ const (
 	// backend that hangs cannot stall the claim loop forever.
 	startTimeout = 5 * time.Minute
 
+	// defaultSandboxIdleTimeout and defaultSandboxMaxLifetime apply when a
+	// CreateMsg does not carry the effective limits. The runtime normally
+	// supplies them; the node still needs a bound if it does not.
+	defaultSandboxIdleTimeout = 15 * time.Minute
+	defaultSandboxMaxLifetime = 8 * time.Hour
+
 	// maxReadFileBytes caps what OpReadFile returns inline. The result is
 	// published as one NATS message, whose default maximum payload is 1 MiB,
 	// and JSON base64 expands bytes by a third. Larger files go through
@@ -49,6 +55,23 @@ const (
 	// to in the tenant's workspace bucket.
 	fullOutputObject = "outputs/"
 	exportObject     = "artifacts/"
+
+	// archiveObject is the thread's workspace archive prefix. The full key is
+	// archiveObject + <thread> + "/workspace.tar.gz".
+	archiveObject = "threads/"
+
+	// maxArchiveBytes caps a workspace archive at 500 MiB. A larger workspace
+	// is reported as not saved rather than uploaded.
+	maxArchiveBytes = 500 << 20
+)
+
+// backstopGrace is how long past a sandbox's idle or maximum lifetime the node
+// waits before acting. Restate's own timer normally fires first; the grace
+// keeps the backstop from racing it. Both this and reapInterval are variables
+// so tests can shorten them.
+var (
+	backstopGrace = 5 * time.Minute
+	reapInterval  = 30 * time.Second
 )
 
 // ackWait is how long JetStream waits for a session claim to be acknowledged. A
@@ -130,6 +153,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	go d.heartbeat(ctx)
+	go d.reap(ctx)
 
 	for {
 		if ctx.Err() != nil {
@@ -212,13 +236,27 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 		return
 	}
 
+	idle := cm.IdleTimeout
+	if idle <= 0 {
+		idle = defaultSandboxIdleTimeout
+	}
+	maximum := cm.MaxLifetime
+	if maximum <= 0 {
+		maximum = defaultSandboxMaxLifetime
+	}
+	now := time.Now()
 	s := &session{
-		id:      cm.SessionID,
-		tenant:  cm.Tenant,
-		vm:      vm,
-		ctx:     ctx,
-		results: make(map[string]proto.Result),
-		running: make(map[string]bool),
+		id:           cm.SessionID,
+		tenant:       cm.Tenant,
+		thread:       cm.Thread,
+		vm:           vm,
+		ctx:          ctx,
+		createdAt:    now,
+		lastActivity: now,
+		idleTimeout:  idle,
+		maxLifetime:  maximum,
+		results:      make(map[string]proto.Result),
+		running:      make(map[string]bool),
 	}
 	err = d.stage(startCtx, vm, cm)
 	cancelStart()
@@ -305,7 +343,11 @@ func (d *Daemon) stage(ctx context.Context, vm VM, cm proto.CreateMsg) error {
 		if err != nil {
 			return fmt.Errorf("get object: %w", err)
 		}
-		err = vm.Envd().WriteFile(ctx, f.Path, obj)
+		if f.Unpack {
+			err = vm.Envd().Restore(ctx, obj)
+		} else {
+			err = vm.Envd().WriteFile(ctx, f.Path, obj)
+		}
 		_ = obj.Close()
 		if err != nil {
 			return fmt.Errorf("stage file: %w", err)
@@ -326,6 +368,7 @@ func (d *Daemon) handleCommand(ctx context.Context, m *nats.Msg, s *session) {
 		d.reply(m, proto.Ack{Error: "invalid command"})
 		return
 	}
+	s.activity()
 
 	s.mu.Lock()
 	cached, done := s.results[cmd.JobID]
@@ -384,7 +427,14 @@ func (d *Daemon) runCommand(ctx context.Context, s *session, cmd proto.Command) 
 			res.Files = files
 		}
 	case proto.OpExport:
-		d.exportFile(ctx, s, cmd.Path, &res)
+		d.exportFile(ctx, s, cmd, &res)
+	case proto.OpArchive:
+		d.archiveWorkspace(ctx, s, &res)
+	case proto.OpInterrupt:
+		if err := s.vm.Envd().Interrupt(ctx); err != nil {
+			res.Error = "sandboxd: interrupt failed"
+			d.log.Warn("sandboxd: interrupt", "session", s.id, "error", err)
+		}
 	case proto.OpDestroy:
 		if err := s.vm.Destroy(ctx); err != nil {
 			res.Error = "sandboxd: destroy failed"
@@ -420,6 +470,7 @@ func (d *Daemon) runExec(ctx context.Context, s *session, cmd proto.Command, res
 
 	var out, errs streamCap
 	exit, err := s.vm.Envd().Exec(ctx, *cmd.Exec, func(f proto.OutputFrame) {
+		s.activity()
 		if f.Data != "" {
 			_, _ = full.WriteString(f.Data)
 			switch f.Stream {
@@ -487,10 +538,74 @@ func (d *Daemon) readFile(ctx context.Context, s *session, p string, res *proto.
 	res.Data = data
 }
 
+// archiveWorkspace streams the workspace archive into the thread's archive
+// key. It is buffered on disk first so a workspace over the 500 MiB limit is
+// reported without uploading a partial object.
+func (d *Daemon) archiveWorkspace(ctx context.Context, s *session, res *proto.Result) {
+	if s.thread == "" {
+		res.Error = "sandboxd: archive failed"
+		return
+	}
+	key, tooLarge, err := d.writeArchive(ctx, s)
+	if err != nil {
+		res.Error = "sandboxd: archive failed"
+		d.log.Warn("sandboxd: archive", "session", s.id, "error", err)
+		return
+	}
+	if tooLarge {
+		res.ArchiveTooLarge = true
+		return
+	}
+	res.ArchiveKey = key
+}
+
+// writeArchive downloads the workspace archive and puts it in the tenant's
+// workspace bucket. It reports tooLarge instead of uploading when the limit is
+// crossed.
+func (d *Daemon) writeArchive(ctx context.Context, s *session) (key string, tooLarge bool, err error) {
+	rc, err := s.vm.Envd().Archive(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = rc.Close() }()
+
+	tmp, err := os.CreateTemp("", "sandboxd-archive-*.tar.gz")
+	if err != nil {
+		return "", false, err
+	}
+	name := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+	}()
+
+	n, err := io.Copy(tmp, io.LimitReader(rc, maxArchiveBytes+1))
+	if err != nil {
+		return "", false, err
+	}
+	if n > maxArchiveBytes {
+		return "", true, nil
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return "", false, err
+	}
+	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant)
+	if err != nil {
+		return "", false, err
+	}
+	key = archiveObject + s.thread + "/workspace.tar.gz"
+	if _, err := store.Put(ctx, jetstream.ObjectMeta{Name: key}, tmp); err != nil {
+		return "", false, err
+	}
+	return key, false, nil
+}
+
 // exportFile copies one workspace file into the tenant's workspace bucket
-// under artifacts/<sid>/<path>, streaming it rather than buffering it.
-func (d *Daemon) exportFile(ctx context.Context, s *session, p string, res *proto.Result) {
-	name, err := cleanWorkspacePath(p)
+// under artifacts/<thread>/<run>/<path>, streaming it rather than buffering
+// it. A thread's artifacts are scoped by both IDs, so one run cannot overwrite
+// another's file and /get can find the newest run that exported a path.
+func (d *Daemon) exportFile(ctx context.Context, s *session, cmd proto.Command, res *proto.Result) {
+	name, err := cleanWorkspacePath(cmd.Path)
 	if err != nil || name == "" {
 		res.Error = "sandboxd: path not allowed"
 		return
@@ -509,7 +624,7 @@ func (d *Daemon) exportFile(ctx context.Context, s *session, p string, res *prot
 		d.log.Warn("sandboxd: export", "error", err)
 		return
 	}
-	key := exportObject + s.id + "/" + name
+	key := exportObject + cmd.Thread + "/" + cmd.RunID + "/" + name
 	if _, err := store.Put(ctx, jetstream.ObjectMeta{Name: key}, rc); err != nil {
 		res.Error = "sandboxd: export failed"
 		d.log.Warn("sandboxd: export", "error", err)
@@ -589,6 +704,71 @@ func (d *Daemon) reply(m *nats.Msg, ack proto.Ack) {
 	_ = m.Respond(b)
 }
 
+// reap is sandboxd's backstop: every reapInterval it archives and destroys any
+// sandbox whose idle timeout or maximum lifetime plus grace has passed, and
+// publishes an expired result so the bridge can move the SandboxSession to
+// expired. Restate's own timer normally fires first; this covers a lost timer
+// or a Restate outage, and it is the reason a sandbox can never outlive its
+// limit.
+func (d *Daemon) reap(ctx context.Context) {
+	ticker := time.NewTicker(reapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.reapOnce(ctx)
+		}
+	}
+}
+
+func (d *Daemon) reapOnce(ctx context.Context) {
+	d.mu.Lock()
+	sessions := make([]*session, 0, len(d.sessions))
+	for _, s := range d.sessions {
+		sessions = append(sessions, s)
+	}
+	d.mu.Unlock()
+
+	now := time.Now()
+	for _, s := range sessions {
+		if !s.shouldExpire(now) {
+			continue
+		}
+		d.expireSession(ctx, s)
+	}
+}
+
+// expireSession archives and destroys one sandbox, then reports it on the
+// result subject. An archive failure is logged but does not extend the
+// sandbox's lifetime: the maximum is a hard bound.
+func (d *Daemon) expireSession(ctx context.Context, s *session) {
+	s.mu.Lock()
+	if s.expiring || len(s.running) > 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.expiring = true
+	s.mu.Unlock()
+
+	// The backstop is expected to lose the race to Restate's timer; WARN is
+	// for the operator, because a run here means a timer did not fire.
+	d.log.Warn("sandboxd: backstop expired sandbox", "session", s.id)
+	if _, _, err := d.writeArchive(ctx, s); err != nil {
+		d.log.Warn("sandboxd: backstop archive", "session", s.id, "error", err)
+	}
+	d.destroyVM(ctx, s.vm)
+	d.forgetSession(s)
+	if err := d.publishResult(ctx, s.id, proto.Result{
+		Kind:      proto.ResultExpired,
+		NodeID:    d.cfg.NodeID,
+		SessionID: s.id,
+	}); err != nil {
+		d.log.Warn("sandboxd: publish expired", "session", s.id, "error", err)
+	}
+}
+
 // heartbeat publishes this node's capacity and load to the sandbox_nodes KV
 // bucket and repeats every 10 seconds. The entry expires with the bucket's
 // TTL, so a dead node disappears on its own.
@@ -611,11 +791,28 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 }
 
 func (d *Daemon) putHeartbeat(ctx context.Context, kv jetstream.KeyValue) {
+	type sandboxHeartbeat struct {
+		ID           string    `json:"id"`
+		LastActivity time.Time `json:"last_activity"`
+		ExpiresAt    time.Time `json:"expires_at"`
+	}
+	d.mu.Lock()
+	sandboxes := make([]sandboxHeartbeat, 0, len(d.sessions))
+	for _, s := range d.sessions {
+		sandboxes = append(sandboxes, sandboxHeartbeat{
+			ID:           s.id,
+			LastActivity: s.lastActivityAt(),
+			ExpiresAt:    s.expiresAt(),
+		})
+	}
+	d.mu.Unlock()
+
 	b, err := json.Marshal(struct {
-		Node     string `json:"node"`
-		Capacity int    `json:"capacity"`
-		Active   int    `json:"active"`
-	}{Node: d.cfg.NodeID, Capacity: d.cfg.Capacity, Active: d.active()})
+		Node      string             `json:"node"`
+		Capacity  int                `json:"capacity"`
+		Active    int                `json:"active"`
+		Sandboxes []sandboxHeartbeat `json:"sandboxes,omitempty"`
+	}{Node: d.cfg.NodeID, Capacity: d.cfg.Capacity, Active: d.active(), Sandboxes: sandboxes})
 	if err != nil {
 		return
 	}
@@ -699,15 +896,63 @@ func (d *Daemon) forgetSession(s *session) {
 // session is one running sandbox and the state that makes its commands
 // idempotent.
 type session struct {
-	id     string
-	tenant string
-	vm     VM
-	sub    *nats.Subscription
-	ctx    context.Context
+	id        string
+	tenant    string
+	thread    string
+	vm        VM
+	sub       *nats.Subscription
+	ctx       context.Context
+	createdAt time.Time
 
-	mu      sync.Mutex
-	results map[string]proto.Result
-	running map[string]bool
+	idleTimeout time.Duration
+	maxLifetime time.Duration
+
+	mu           sync.Mutex
+	lastActivity time.Time
+	expiring     bool
+	results      map[string]proto.Result
+	running      map[string]bool
+}
+
+// activity records that the sandbox just did something: a command arrived or
+// an output frame was produced.
+func (s *session) activity() {
+	s.mu.Lock()
+	s.lastActivity = time.Now()
+	s.mu.Unlock()
+}
+
+// lastActivityAt reads the last activity instant.
+func (s *session) lastActivityAt() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastActivity
+}
+
+// expiresAt is the earliest instant the backstop would act: the idle deadline
+// plus grace, or the maximum lifetime plus grace.
+func (s *session) expiresAt() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return minTime(
+		s.lastActivity.Add(s.idleTimeout+backstopGrace),
+		s.createdAt.Add(s.maxLifetime+backstopGrace),
+	)
+}
+
+// shouldExpire reports whether either deadline has passed.
+func (s *session) shouldExpire(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return now.After(s.lastActivity.Add(s.idleTimeout+backstopGrace)) ||
+		now.After(s.createdAt.Add(s.maxLifetime+backstopGrace))
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 // streamCap accumulates one output stream up to proto.MaxStreamBytes and
@@ -741,6 +986,8 @@ func validateCreate(cm proto.CreateMsg) error {
 		return fmt.Errorf("session id: %w", natsx.ErrInvalidID)
 	case !natsx.ValidID(cm.Tenant):
 		return fmt.Errorf("tenant: %w", natsx.ErrInvalidID)
+	case !natsx.ValidID(cm.Thread):
+		return fmt.Errorf("thread: %w", natsx.ErrInvalidID)
 	case cm.Image != "" && !natsx.ValidID(cm.Image):
 		// An empty image means the backend's default; a set one names a
 		// root filesystem, so it must not be able to name a path elsewhere.
@@ -751,6 +998,10 @@ func validateCreate(cm proto.CreateMsg) error {
 	for _, f := range cm.Files {
 		if !validObjectKey(f.ObjectKey) {
 			return errors.New("invalid object key")
+		}
+		if f.Unpack {
+			// An archive is restored into the root; it has no file path.
+			continue
 		}
 		name, err := cleanWorkspacePath(f.Path)
 		if err != nil || name == "" {
@@ -770,12 +1021,27 @@ func validateCommand(cmd proto.Command, sid string) error {
 	if cmd.SessionID != sid {
 		return errors.New("session mismatch")
 	}
+	if cmd.Thread != "" && !natsx.ValidID(cmd.Thread) {
+		return fmt.Errorf("thread: %w", natsx.ErrInvalidID)
+	}
+	if cmd.RunID != "" && !natsx.ValidID(cmd.RunID) {
+		return fmt.Errorf("run id: %w", natsx.ErrInvalidID)
+	}
 	switch cmd.Op {
 	case proto.OpExec:
 		if cmd.Exec == nil {
 			return errors.New("missing exec request")
 		}
-	case proto.OpWriteFile, proto.OpReadFile, proto.OpExport:
+	case proto.OpWriteFile, proto.OpReadFile:
+		name, err := cleanWorkspacePath(cmd.Path)
+		if err != nil || name == "" {
+			return errInvalidPath
+		}
+	case proto.OpExport:
+		// The export key carries both IDs, so neither may be empty here.
+		if !natsx.ValidID(cmd.Thread) || !natsx.ValidID(cmd.RunID) {
+			return errors.New("export needs a thread and a run")
+		}
 		name, err := cleanWorkspacePath(cmd.Path)
 		if err != nil || name == "" {
 			return errInvalidPath
@@ -784,7 +1050,11 @@ func validateCommand(cmd proto.Command, sid string) error {
 		if _, err := cleanWorkspacePath(cmd.Path); err != nil {
 			return err
 		}
-	case proto.OpDestroy:
+	case proto.OpArchive:
+		if !natsx.ValidID(cmd.Thread) {
+			return errors.New("archive needs a thread")
+		}
+	case proto.OpInterrupt, proto.OpDestroy:
 	default:
 		return errors.New("unknown operation")
 	}

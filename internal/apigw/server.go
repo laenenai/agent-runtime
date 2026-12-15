@@ -23,10 +23,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go"
@@ -56,8 +60,16 @@ const (
 	threadService = "Thread"
 	runService    = "Run"
 	sendHandler   = "Send"
+	endHandler    = "End"
 	cancelHandler = "Cancel"
 	uploadsPrefix = "uploads/"
+
+	// artifactChunkBytes is the read size of one GetArtifact chunk. It keeps
+	// each stream message well below the transport's default limits while
+	// moving a 100 MiB artifact in a few hundred chunks.
+	artifactChunkBytes = 256 << 10
+	// maxArtifactDownloadBytes is the platform's artifact-download limit.
+	maxArtifactDownloadBytes = 100 << 20
 )
 
 // ThreadSender is the subset of restatex.Ingress the gateway calls. It is an
@@ -143,6 +155,10 @@ func (a *api) SendMessage(
 			fmt.Errorf("model %q is not allowed; allowed models: %s", model, a.modelList()),
 		)
 	}
+	idleSec := req.Msg.GetSandboxIdleTimeoutSec()
+	if idleSec < 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("sandbox idle timeout must not be negative"))
+	}
 
 	files, err := a.stageFiles(ctx, c.tenant, threadID, req.Msg.GetDevFiles())
 	if err != nil {
@@ -155,7 +171,12 @@ func (a *api) SendMessage(
 		threadService,
 		c.tenant+"/"+threadID,
 		sendHandler,
-		&agent.SendInput{Message: req.Msg.GetMessage(), Model: model, Files: files},
+		&agent.SendInput{
+			Message:     req.Msg.GetMessage(),
+			Model:       model,
+			Files:       files,
+			IdleTimeout: time.Duration(idleSec) * time.Second,
+		},
 		&out,
 	)
 	if err != nil {
@@ -209,6 +230,200 @@ func (a *api) CancelRun(
 		return nil, cancelError(err)
 	}
 	return connect.NewResponse(&v1.CancelRunResponse{}), nil
+}
+
+// EndThread archives the thread's workspace and destroys its sandbox. The
+// key is the caller's own tenant plus the thread, so one tenant can never end
+// another's thread.
+func (a *api) EndThread(
+	ctx context.Context,
+	req *connect.Request[v1.EndThreadRequest],
+) (*connect.Response[v1.EndThreadResponse], error) {
+	c, err := callerFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	threadID := req.Msg.GetThreadId()
+	if !natsx.ValidID(threadID) {
+		return nil, invalidArgument("thread id")
+	}
+	if err := a.sender.Call(ctx, threadService, c.tenant+"/"+threadID, endHandler, nil, nil); err != nil {
+		return nil, senderError(err)
+	}
+	return connect.NewResponse(&v1.EndThreadResponse{}), nil
+}
+
+// GetArtifact streams one exported file. A path is a clean, relative workspace
+// path; a run ID, when present, is checked against the run's events so another
+// tenant's run is NotFound. With no run ID, the newest run in this tenant's
+// thread that exported path is chosen from the object-store listing.
+func (a *api) GetArtifact(
+	ctx context.Context,
+	req *connect.Request[v1.GetArtifactRequest],
+	stream *connect.ServerStream[v1.ArtifactChunk],
+) error {
+	c, err := callerFrom(ctx)
+	if err != nil {
+		return err
+	}
+	threadID := req.Msg.GetThreadId()
+	if !natsx.ValidID(threadID) {
+		return invalidArgument("thread id")
+	}
+	runID := req.Msg.GetRunId()
+	if runID != "" && !natsx.ValidID(runID) {
+		return invalidArgument("run id")
+	}
+	artifactPath, err := cleanArtifactPath(req.Msg.GetPath())
+	if err != nil {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("artifact path"))
+	}
+
+	store, err := natsx.WorkspaceBucket(ctx, a.js, c.tenant)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("open the tenant's workspace"))
+	}
+
+	if runID != "" {
+		tenant, err := a.runTenant(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if tenant != c.tenant {
+			return artifactNotFound()
+		}
+		obj, err := store.Get(ctx, artifactKey(threadID, runID, artifactPath))
+		if err != nil {
+			if errors.Is(err, jetstream.ErrObjectNotFound) {
+				return artifactNotFound()
+			}
+			return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
+		}
+		return streamArtifact(stream, obj, artifactPath)
+	}
+
+	key, err := a.latestArtifact(ctx, store, threadID, artifactPath)
+	if err != nil {
+		return err
+	}
+	obj, err := store.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrObjectNotFound) {
+			return artifactNotFound()
+		}
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
+	}
+	return streamArtifact(stream, obj, artifactPath)
+}
+
+// latestArtifact returns the newest key under artifacts/<thread>/ whose path
+// below its run directory is artifactPath.
+func (a *api) latestArtifact(ctx context.Context, store jetstream.ObjectStore, threadID, artifactPath string) (string, error) {
+	infos, err := store.List(ctx)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrNoObjectsFound) {
+			return "", artifactNotFound()
+		}
+		return "", connect.NewError(connect.CodeUnavailable, errors.New("list the tenant's artifacts"))
+	}
+	prefix := artifactPrefix(threadID)
+	var (
+		best     string
+		bestTime time.Time
+	)
+	for _, info := range infos {
+		name := info.Name
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, prefix)
+		run, sub, ok := strings.Cut(rest, "/")
+		if !ok || sub != artifactPath || !natsx.ValidID(run) {
+			continue
+		}
+		if best == "" || info.ModTime.After(bestTime) {
+			best, bestTime = name, info.ModTime
+		}
+	}
+	if best == "" {
+		return "", artifactNotFound()
+	}
+	return best, nil
+}
+
+// streamArtifact sends one object in fixed-size chunks. The first chunk names
+// the file and its total size; a stream that fails mid-file is a transport
+// error, which Connect ends the stream with.
+func streamArtifact(stream *connect.ServerStream[v1.ArtifactChunk], obj jetstream.ObjectResult, p string) error {
+	defer func() { _ = obj.Close() }()
+	info, err := obj.Info()
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
+	}
+	if info.Size > uint64(maxArtifactDownloadBytes) {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("artifact is larger than the download limit"))
+	}
+	total := int64(info.Size)
+	buf := make([]byte, artifactChunkBytes)
+	first := true
+	for {
+		n, err := obj.Read(buf)
+		if n > 0 {
+			chunk := &v1.ArtifactChunk{Data: buf[:n]}
+			if first {
+				chunk.TotalSize = total
+				chunk.Name = path.Base(p)
+				first = false
+			}
+			if serr := stream.Send(chunk); serr != nil {
+				return serr
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			if first {
+				if serr := stream.Send(&v1.ArtifactChunk{TotalSize: total, Name: path.Base(p)}); serr != nil {
+					return serr
+				}
+			}
+			return nil
+		}
+		if err != nil {
+			return connect.NewError(connect.CodeUnavailable, errors.New("read the artifact"))
+		}
+	}
+}
+
+// cleanArtifactPath accepts only a clean relative path with no empty, "." or
+// ".." segment. That is what keeps /get inside artifacts/<thread>/<run>/.
+func cleanArtifactPath(p string) (string, error) {
+	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") {
+		return "", errors.New("artifact path")
+	}
+	for _, segment := range strings.Split(p, "/") {
+		switch segment {
+		case "", ".", "..":
+			return "", errors.New("artifact path")
+		}
+	}
+	if !fs.ValidPath(p) {
+		return "", errors.New("artifact path")
+	}
+	return p, nil
+}
+
+func artifactPrefix(threadID string) string {
+	return "artifacts/" + threadID + "/"
+}
+
+func artifactKey(threadID, runID, artifactPath string) string {
+	return artifactPrefix(threadID) + runID + "/" + artifactPath
+}
+
+// artifactNotFound is the one answer for a missing artifact and for one that
+// belongs to another thread or tenant: the caller learns nothing about the
+// difference.
+func artifactNotFound() error {
+	return connect.NewError(connect.CodeNotFound, errors.New("artifact not found"))
 }
 
 // runTenant returns the tenant of the run's most recent event. Every event of

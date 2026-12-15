@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,9 +28,24 @@ const DefaultSandboxImage = "base"
 // changing it orphans the runs recorded before the change.
 const promiseCancel = "cancel"
 
+// stateSandboxID is the run's sandbox key, written before the first sandbox
+// use so the Cancel shared handler can reach a command that is already running.
+const stateSandboxID = "sandbox_id"
+
 // cancelledMessage is what a cancelled run tells its viewer. It says the user
 // did it, because nothing failed.
 const cancelledMessage = "cancelled by user"
+
+// minIdleTimeout and defaultIdleTimeoutMax bound a requester-defined sandbox
+// idle timeout. The platform default is lower; a requester may not ask for a
+// shorter sandbox than a minute, nor for longer than the configured maximum.
+const (
+	minIdleTimeout          = time.Minute
+	defaultIdleTimeoutMax   = 2 * time.Hour
+	maxUnexportedPaths      = 20
+	restorePrefix           = "[sandbox restored: files kept, Python variables reset]\n"
+	skillIdleTimeoutMetaKey = "x-runtime.sandbox.idle-timeout"
+)
 
 // errCancelled ends a run the user cancelled. It is terminal, so Restate does
 // not retry it, and Run publishes it as cancelledMessage rather than as a
@@ -45,12 +63,16 @@ var modelMaxAttempts uint = 6
 // RunInput is the workflow's input: who the run is for, the transcript so far,
 // and any files already staged in the tenant's workspace.
 type RunInput struct {
-	Tenant   string            `json:"tenant"`
-	ThreadID string            `json:"thread_id"`
-	RunID    string            `json:"run_id"`
-	Model    string            `json:"model,omitempty"`
-	History  []llm.Message     `json:"history,omitempty"`
-	Files    []proto.StageFile `json:"files,omitempty"`
+	Tenant      string        `json:"tenant"`
+	ThreadID    string        `json:"thread_id"`
+	RunID       string        `json:"run_id"`
+	Model       string        `json:"model,omitempty"`
+	IdleTimeout time.Duration `json:"idle_timeout,omitempty"`
+	// IdleTimeoutSet distinguishes a requester's explicit choice from a value
+	// the Thread object remembers from an earlier skill suggestion.
+	IdleTimeoutSet bool              `json:"idle_timeout_set,omitempty"`
+	History        []llm.Message     `json:"history,omitempty"`
+	Files          []proto.StageFile `json:"files,omitempty"`
 }
 
 // RunOutput is what the Thread object appends to its history when the run
@@ -69,25 +91,37 @@ type RunWorkflow struct {
 	Model string
 	// Models is the allowlist a run's model must appear in. Empty means the
 	// default is the only allowed model.
-	Models   []string
-	Image    string
-	MaxSteps int
-	Registry *tools.Registry
-	Skills   *skills.Catalog
-	Pub      events.Publisher
+	Models []string
+	// IdleTimeoutMax caps a requester-defined sandbox idle timeout. Zero means
+	// defaultIdleTimeoutMax.
+	IdleTimeoutMax time.Duration
+	Image          string
+	MaxSteps       int
+	Registry       *tools.Registry
+	Skills         *skills.Catalog
+	Pub            events.Publisher
 }
 
 // ServiceName pins the registered workflow name. A caller addresses "Run",
 // not the Go type, so the name may not follow a rename of this struct.
 func (w *RunWorkflow) ServiceName() string { return "Run" }
 
-// Run executes the loop, publishes the run's lifecycle events, then destroys
-// the sandbox and completes the Thread object.
+// Run executes the loop, publishes the run's lifecycle events, archives the
+// thread's workspace and completes the Thread object. The sandbox is not
+// destroyed: it belongs to the thread and expires on its own idle or maximum
+// lifetime.
 func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, error) {
 	runID := restate.Key(ctx)
 	if err := w.validate(runID, in); err != nil {
 		return RunOutput{}, err
 	}
+
+	sandboxID := session.SandboxID(in.Tenant, in.ThreadID)
+	if !natsx.ValidID(sandboxID) {
+		return RunOutput{}, restate.TerminalErrorf("sandbox id: %v", natsx.ErrInvalidID)
+	}
+	// The Cancel shared handler reads this to release an in-flight command.
+	restate.Set(ctx, stateSandboxID, sandboxID)
 
 	image := w.Image
 	if image == "" {
@@ -97,18 +131,31 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	if maxSteps <= 0 {
 		maxSteps = DefaultMaxSteps
 	}
+	_, maxLifetime := session.Lifecycle()
+	startedAt, err := journaledNow(ctx)
+	if err != nil {
+		return RunOutput{}, err
+	}
 
 	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, nil); err != nil {
 		return RunOutput{}, err
 	}
 
 	d := &durableRun{
-		ctx:    ctx,
-		w:      w,
-		tenant: in.Tenant,
-		runID:  runID,
-		image:  image,
-		files:  in.Files,
+		ctx:          ctx,
+		w:            w,
+		tenant:       in.Tenant,
+		threadID:     in.ThreadID,
+		runID:        runID,
+		sandboxID:    sandboxID,
+		image:        image,
+		files:        in.Files,
+		idleTimeout:  w.effectiveIdleTimeout(in.IdleTimeout, 0),
+		maxLifetime:  maxLifetime,
+		requested:    in.IdleTimeoutSet,
+		startedAt:    startedAt,
+		exported:     make(map[string]bool),
+		restoredSeen: false,
 	}
 	out, err := Loop(d, LoopInput{
 		System:   SystemPrompt(catalogList(w.Skills)),
@@ -119,44 +166,50 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	})
 	if err != nil {
 		// A terminal error is our own bounded refusal (no sandbox capacity,
-		// a session that is not active). It will never succeed on retry, so it
+		// a sandbox that is not active). It will never succeed on retry, so it
 		// ends the run as RUN_ERROR instead of looping forever. Anything else
 		// is a transient fault: returning it lets Restate retry the run, and a
 		// replayed run does not republish the events it already journaled.
 		if !restate.IsTerminalError(err) {
 			return RunOutput{}, err
 		}
+		cancelled := errors.Is(err, errCancelled)
+		if cancelled {
+			// An interrupted command leaves the sandbox alive; stop its work
+			// and keep its files.
+			if err := d.interrupt(); err != nil {
+				return RunOutput{}, err
+			}
+		}
+		// Every terminal run archives what it has, so the next run of the
+		// thread keeps the files whether this one succeeded or not.
+		if err := d.archive(); err != nil {
+			return RunOutput{}, err
+		}
 		payload := runErrorMessage(err)
-		if errors.Is(err, errCancelled) {
+		if cancelled {
 			// A cancelled run is not a failure the user should read as one.
 			payload = errorEvent{Message: cancelledMessage}
 		}
 		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
 			return RunOutput{}, err
 		}
-		// A failed run still has to release its sandbox and clear the
-		// thread's active-run slot, or the conversation could never start
-		// another run. Completion carries no messages: a failed run adds
-		// nothing to the transcript.
-		if d.sandboxCreated {
-			if err := destroySandbox(ctx, runID); err != nil {
-				return RunOutput{}, err
-			}
-		}
+		// A failed run still clears the thread's active-run slot, or the
+		// conversation could never start another run. Completion carries no
+		// messages: a failed run adds nothing to the transcript.
 		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, nil); err != nil {
 			return RunOutput{}, err
 		}
 		return RunOutput{}, err
 	}
 
-	result := RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
-	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final)); err != nil {
+	if err := d.archive(); err != nil {
 		return RunOutput{}, err
 	}
-	if d.sandboxCreated {
-		if err := destroySandbox(ctx, runID); err != nil {
-			return RunOutput{}, err
-		}
+	unexported := d.unexported()
+	result := RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
+	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported)); err != nil {
+		return RunOutput{}, err
 	}
 	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID, out.Messages); err != nil {
 		return RunOutput{}, err
@@ -210,6 +263,46 @@ func (w *RunWorkflow) runModel(in RunInput) string {
 	return w.Model
 }
 
+// effectiveIdleTimeout applies the precedence request > activated skill >
+// platform default, then clamps the result to [1m, the platform maximum]. The
+// maximum lifetime is deliberately not raisable here.
+func (w *RunWorkflow) effectiveIdleTimeout(requested, skillSuggested time.Duration) time.Duration {
+	switch {
+	case requested > 0:
+		return clampIdleTimeout(requested, w.idleTimeoutMax())
+	case skillSuggested > 0:
+		return clampIdleTimeout(skillSuggested, w.idleTimeoutMax())
+	default:
+		// The platform default is an operator setting, not a requester value:
+		// a test or a deployment may run a shorter sandbox than a requester
+		// could ask for.
+		d, _ := session.Lifecycle()
+		return d
+	}
+}
+
+func (w *RunWorkflow) idleTimeoutMax() time.Duration {
+	if w.IdleTimeoutMax > 0 {
+		return w.IdleTimeoutMax
+	}
+	return defaultIdleTimeoutMax
+}
+
+// clampIdleTimeout bounds one idle timeout to the platform's range.
+func clampIdleTimeout(d, maximum time.Duration) time.Duration {
+	if maximum <= 0 {
+		maximum = defaultIdleTimeoutMax
+	}
+	switch {
+	case d < minIdleTimeout:
+		return minIdleTimeout
+	case d > maximum:
+		return maximum
+	default:
+		return d
+	}
+}
+
 // Cancel asks the run to stop. It resolves the durable cancel promise the loop
 // peeks before every step, then releases a sandbox command that is waiting on a
 // node so a long exec does not delay the stop. Cancelling twice is a no-op.
@@ -233,11 +326,16 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext) error {
 	// Releasing an in-flight command runs on every call, not only the one that
 	// resolved the promise: a retry after a failed assignment read must still
 	// interrupt the exec, or the run would wait it out.
-	//
-	// The run may have no sandbox at all, and a command that finished while we
-	// resolved the promise is already gone. Either way the resolved promise is
-	// enough for the loop to stop at its next step.
-	a, err := restate.Object[session.Assignment](ctx, "SandboxSession", runID, "GetAssignment").
+	sandboxID, err := restate.Get[string](ctx, stateSandboxID)
+	if err != nil {
+		return fmt.Errorf("agent: cancel: read sandbox id: %w", err)
+	}
+	if !natsx.ValidID(sandboxID) {
+		// The run has not reached the sandbox yet; the resolved promise is
+		// enough for the loop to stop at its next step.
+		return nil
+	}
+	a, err := restate.Object[session.Assignment](ctx, "SandboxSession", sandboxID, "GetAssignment").
 		Request(restate.Void{})
 	if err != nil {
 		return fmt.Errorf("agent: cancel: read sandbox assignment: %w", err)
@@ -264,16 +362,30 @@ func (w *RunWorkflow) publish(ctx restate.Context, tenant, runID string, t event
 // durableRun is the Durable the loop drives. Each method is one journaled
 // step.
 type durableRun struct {
-	ctx    restate.WorkflowContext
-	w      *RunWorkflow
-	tenant string
-	runID  string
-	image  string
-	files  []proto.StageFile
+	ctx       restate.WorkflowContext
+	w         *RunWorkflow
+	tenant    string
+	threadID  string
+	runID     string
+	sandboxID string
+	image     string
+	files     []proto.StageFile
 
-	// sandboxCreated is set once a sandbox tool has been invoked, so the run
-	// destroys only a sandbox that Ensure could have made.
-	sandboxCreated bool
+	idleTimeout time.Duration
+	maxLifetime time.Duration
+	// requested is true when the message set an idle timeout explicitly, so a
+	// skill's suggestion must not override it.
+	requested bool
+	startedAt time.Time
+
+	// sandboxUsed is set once a sandbox tool has been invoked, so the run
+	// archives only a thread that has a sandbox.
+	sandboxUsed bool
+	// restoredSeen is set after the restore notice has been added once.
+	restoredSeen bool
+	// exported records the workspace paths this run exported, so the
+	// RUN_FINISHED payload can name the ones it did not.
+	exported map[string]bool
 }
 
 // Model journals one model completion and its event stream. The retry budget
@@ -333,14 +445,16 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		// result event, so a viewer shows what the model tried.
 		result, err = d.w.Registry.Invoke(d.ctx, env, call)
 	case tool.Kind() == tools.KindSandbox:
-		sb := session.NewRestateSandbox(d.ctx, d.runID, session.EnsureRequest{
-			Tenant: d.tenant,
-			Image:  d.image,
-			Files:  d.files,
-		})
+		sb := d.newSandbox()
 		env.Sandbox = sb
-		d.sandboxCreated = true
+		d.sandboxUsed = true
 		result, err = d.w.Registry.Invoke(d.ctx, env, call)
+		if err == nil {
+			if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
+				result.Content = restorePrefix + result.Content
+				d.restoredSeen = true
+			}
+		}
 	case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
 		// A local tool and an MCP call both finish inside one journaled step.
 		// For MCP that also covers the retry: a replay reuses the journaled
@@ -352,6 +466,9 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
 	}
 	if err != nil {
+		return tools.Result{}, err
+	}
+	if err := d.recordTool(call, result); err != nil {
 		return tools.Result{}, err
 	}
 	// A cancelled run does not report the interrupted call as the tool's
@@ -372,6 +489,159 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		return tools.Result{}, err
 	}
 	return result, nil
+}
+
+// newSandbox returns the tool-facing sandbox for this run. It is created per
+// tool call, but Ensure inside it is idempotent.
+func (d *durableRun) newSandbox() tools.Sandbox {
+	return session.NewRestateSandbox(d.ctx, d.sandboxID, d.runID, d.threadID, session.EnsureRequest{
+		Tenant:      d.tenant,
+		Thread:      d.threadID,
+		Image:       d.image,
+		IdleTimeout: d.idleTimeout,
+		MaxLifetime: d.maxLifetime,
+		Files:       d.files,
+	})
+}
+
+// recordTool records the run-level effects a tool result has: an exported path,
+// or a skill's sandbox-timeout suggestion.
+func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) error {
+	if result.IsError {
+		return nil
+	}
+	switch call.Name {
+	case "export_artifact":
+		var in struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(call.Arguments, &in) == nil {
+			if path := exportsPath(in.Path); path != "" {
+				d.exported[path] = true
+			}
+		}
+	case "activate_skill":
+		if d.requested {
+			return nil
+		}
+		var in struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(call.Arguments, &in) != nil {
+			return nil
+		}
+		duration, ok := d.skillIdleTimeout(in.Name)
+		if !ok {
+			return nil
+		}
+		if err := session.SetIdleTimeout(d.ctx, d.sandboxID, duration); err != nil {
+			return err
+		}
+		d.idleTimeout = duration
+		if _, err := restate.Object[restate.Void](d.ctx, "Thread", d.tenant+"/"+d.threadID, "SetIdleTimeout").Request(duration); err != nil {
+			return fmt.Errorf("agent: store skill idle timeout: %w", err)
+		}
+	}
+	return nil
+}
+
+// skillIdleTimeout parses an activated skill's suggested sandbox idle timeout.
+func (d *durableRun) skillIdleTimeout(name string) (time.Duration, bool) {
+	if d.w.Skills == nil {
+		return 0, false
+	}
+	skill, ok := d.w.Skills.Get(name)
+	if !ok {
+		return 0, false
+	}
+	raw := skill.Metadata[skillIdleTimeoutMetaKey]
+	if raw == "" {
+		return 0, false
+	}
+	suggested, err := time.ParseDuration(raw)
+	if err != nil || suggested <= 0 {
+		return 0, false
+	}
+	return d.w.effectiveIdleTimeout(0, suggested), true
+}
+
+// interrupt stops the sandbox's running work without destroying its files.
+func (d *durableRun) interrupt() error {
+	if !d.sandboxUsed {
+		return nil
+	}
+	return session.Interrupt(d.ctx, d.sandboxID)
+}
+
+// archive copies the thread's workspace to its archive key. A run that never
+// touched a sandbox has nothing to archive. A workspace over the platform
+// limit is not saved and the viewer is told so with a CUSTOM event.
+func (d *durableRun) archive() error {
+	if !d.sandboxUsed {
+		return nil
+	}
+	res, err := session.Archive(d.ctx, d.sandboxID)
+	if err != nil {
+		return err
+	}
+	if res.TooLarge {
+		return d.w.publish(d.ctx, d.tenant, d.runID, events.Custom, workspaceNotSaved{
+			Name:   "workspace.not_saved",
+			Reason: "too large",
+		})
+	}
+	return nil
+}
+
+// workspaceNotSaved is the CUSTOM payload for an archive the platform refused.
+type workspaceNotSaved struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// unexported lists the workspace files this run modified but did not export,
+// capped so one wide workspace cannot bloat RUN_FINISHED. A failed listing is
+// advisory only: it must not fail an otherwise successful run.
+func (d *durableRun) unexported() []string {
+	if !d.sandboxUsed {
+		return nil
+	}
+	sb := d.newSandbox()
+	files, err := sb.List(d.ctx, "")
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, f := range files {
+		if f.IsDir || !f.ModTime.After(d.startedAt) {
+			continue
+		}
+		p := exportsPath(f.Path)
+		if p == "" || strings.HasPrefix(p, ".skills/") || d.exported[p] {
+			continue
+		}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	if len(paths) > maxUnexportedPaths {
+		paths = paths[:maxUnexportedPaths]
+	}
+	return paths
+}
+
+// exportsPath normalises a model-supplied workspace path to the form a
+// workspace listing returns.
+func exportsPath(p string) string {
+	p = strings.TrimPrefix(p, "/workspace/")
+	p = strings.TrimPrefix(p, "/")
+	if p == "" {
+		return ""
+	}
+	clean := path.Clean(p)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	return clean
 }
 
 // publishStep journals one tool-step event.
@@ -407,13 +677,12 @@ func (d *durableRun) stopIfCancelled() error {
 	return nil
 }
 
-// destroySandbox tears down the run's sandbox. Destroy is idempotent, so a
-// replayed run that already destroyed it returns the same result.
-func destroySandbox(ctx restate.WorkflowContext, runID string) error {
-	if _, err := restate.Object[restate.Void](ctx, "SandboxSession", runID, "Destroy").Request(restate.Void{}); err != nil {
-		return fmt.Errorf("agent: destroy sandbox: %w", err)
-	}
-	return nil
+// journaledNow records an instant in the workflow journal, so a replay uses the
+// same value.
+func journaledNow(ctx restate.Context) (time.Time, error) {
+	return restate.Run(ctx, func(restate.RunContext) (time.Time, error) {
+		return time.Now().UTC(), nil
+	})
 }
 
 // completeThread hands the run's new messages to the Thread object.
@@ -469,13 +738,16 @@ type (
 		IsError    bool   `json:"is_error,omitempty"`
 	}
 	finalEvent struct {
-		Final string `json:"final"`
+		Final      string   `json:"final"`
+		Unexported []string `json:"unexported,omitempty"`
 	}
 	errorEvent struct {
 		Message string `json:"message"`
 	}
 )
 
-func finalPayload(final string) any { return finalEvent{Final: final} }
+func finalPayload(final string, unexported []string) any {
+	return finalEvent{Final: final, Unexported: unexported}
+}
 
 func runErrorMessage(err error) any { return errorEvent{Message: err.Error()} }

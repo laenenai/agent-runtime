@@ -144,6 +144,63 @@ func (c *Client) List(ctx context.Context, path string) ([]proto.FileInfo, error
 	return infos, nil
 }
 
+// Archive opens a gzip-compressed tar of the workspace. The caller must close
+// the returned body. ErrPathEscape is not used here: an archive failure is an
+// infrastructure fault.
+func (c *Client) Archive(ctx context.Context) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/archive", nil)
+	if err != nil {
+		return nil, fmt.Errorf("archive: build request: %w", err)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("archive: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("archive: unexpected status %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
+// Restore extracts a gzip-compressed workspace tar into the workspace root.
+// ErrPathEscape means the server refused an entry that could leave the root.
+func (c *Client) Restore(ctx context.Context, r io.Reader) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+"/archive", r)
+	if err != nil {
+		return fmt.Errorf("restore: build request: %w", err)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if err := statusError(resp); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+// Interrupt kills running bash calls and restarts the Python kernel. Files are
+// kept; Python state is not.
+func (c *Client) Interrupt(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/interrupt", nil)
+	if err != nil {
+		return fmt.Errorf("interrupt: build request: %w", err)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("interrupt: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if err := statusError(resp); err != nil {
+		return fmt.Errorf("interrupt: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
 func statusError(resp *http.Response) error {
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusNoContent:

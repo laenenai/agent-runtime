@@ -21,7 +21,7 @@ import (
 // outlive its call — cannot keep running, and cannot hold the output pipes open
 // past the deadline. A shell that exits normally takes its group with it for the
 // same reason.
-func runBash(ctx context.Context, root, code string, timeout time.Duration, emit func(proto.OutputFrame)) (proto.ExitInfo, error) {
+func runBash(ctx context.Context, root, code string, timeout time.Duration, track func(int) func(), emit func(proto.OutputFrame)) (proto.ExitInfo, error) {
 	// Running caller-supplied code is the entire purpose of envd; the caller
 	// is sandboxd, and this process only ever runs inside the sandbox VM.
 	cmd := exec.CommandContext(ctx, "bash", "-c", code) // #nosec G204 G702 -- see above.
@@ -62,6 +62,10 @@ func runBash(ctx context.Context, root, code string, timeout time.Duration, emit
 	// stop the readers ever seeing EOF.
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
+
+	if track != nil {
+		defer track(cmd.Process.Pid)()
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)

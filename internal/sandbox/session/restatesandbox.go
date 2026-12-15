@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"time"
 
 	restate "github.com/restatedev/sdk-go"
 
@@ -16,23 +17,32 @@ import (
 // the session's SandboxSession object, so a retried tool step resumes the
 // command the bridge already completed instead of running it twice.
 type restateSandbox struct {
-	ctx  restate.Context
-	sid  string
-	req  EnsureRequest
-	done bool
+	ctx     restate.Context
+	sid     string
+	runID   string
+	thread  string
+	req     EnsureRequest
+	done    bool
+	restore bool
 }
 
 // NewRestateSandbox returns a tools.Sandbox backed by the named
 // SandboxSession object. Ensure runs lazily on the first operation, so a run
-// that never touches the sandbox never creates a VM.
+// that never touches the sandbox never creates a VM. runID and thread name the
+// artifact and archive prefixes the node writes to.
 //
 // The context.Context argument of each tools.Sandbox method is deliberately
 // ignored: the durable Restate context carries the invocation's cancellation
 // and replay state, and mixing a plain context into a Restate call would lose
 // both.
-func NewRestateSandbox(ctx restate.Context, sid string, req EnsureRequest) tools.Sandbox {
-	return &restateSandbox{ctx: ctx, sid: sid, req: req}
+func NewRestateSandbox(ctx restate.Context, sid, runID, thread string, req EnsureRequest) tools.Sandbox {
+	return &restateSandbox{ctx: ctx, sid: sid, runID: runID, thread: thread, req: req}
 }
+
+// Restored reports whether this sandbox was created from the thread's archive.
+// The run prefixes its first tool result with the restore notice when it is
+// true.
+func (s *restateSandbox) Restored() bool { return s.restore }
 
 // Exec runs code in the session's sandbox.
 func (s *restateSandbox) Exec(_ context.Context, lang, code string, timeoutSec int) (proto.Result, error) {
@@ -100,9 +110,11 @@ func (s *restateSandbox) ensure() error {
 	if !natsx.ValidID(s.sid) {
 		return fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
 	}
-	if _, err := restate.Object[Assignment](s.ctx, "SandboxSession", s.sid, "Ensure").Request(s.req); err != nil {
+	a, err := restate.Object[Assignment](s.ctx, "SandboxSession", s.sid, "Ensure").Request(s.req)
+	if err != nil {
 		return fmt.Errorf("session: ensure sandbox: %w", err)
 	}
+	s.restore = a.Restored
 	s.done = true
 	return nil
 }
@@ -112,11 +124,48 @@ func (s *restateSandbox) do(cmd proto.Command) (proto.Result, error) {
 	if err := s.ensure(); err != nil {
 		return proto.Result{}, err
 	}
+	cmd.RunID = s.runID
+	cmd.Thread = s.thread
 	res, err := restate.Object[proto.Result](s.ctx, "SandboxSession", s.sid, "Do").Request(cmd)
 	if err != nil {
 		return proto.Result{}, fmt.Errorf("session: sandbox command: %w", err)
 	}
 	return res, nil
+}
+
+// Archive copies the sandbox's workspace to the thread's archive key. It is
+// what a run calls at the end of every turn, success, error or cancellation.
+func Archive(ctx restate.Context, sid string) (ArchiveResult, error) {
+	if !natsx.ValidID(sid) {
+		return ArchiveResult{}, fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
+	}
+	res, err := restate.Object[ArchiveResult](ctx, "SandboxSession", sid, "Archive").Request(restate.Void{})
+	if err != nil {
+		return ArchiveResult{}, fmt.Errorf("session: archive sandbox: %w", err)
+	}
+	return res, nil
+}
+
+// Interrupt stops the sandbox's running work without destroying the sandbox.
+func Interrupt(ctx restate.Context, sid string) error {
+	if !natsx.ValidID(sid) {
+		return fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
+	}
+	if _, err := restate.Object[restate.Void](ctx, "SandboxSession", sid, "Interrupt").Request(restate.Void{}); err != nil {
+		return fmt.Errorf("session: interrupt sandbox: %w", err)
+	}
+	return nil
+}
+
+// SetIdleTimeout changes the sandbox's idle timeout from now on.
+func SetIdleTimeout(ctx restate.Context, sid string, d time.Duration) error {
+	if !natsx.ValidID(sid) {
+		return fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
+	}
+	if _, err := restate.Object[restate.Void](ctx, "SandboxSession", sid, "SetIdleTimeout").Request(d); err != nil {
+		return fmt.Errorf("session: set sandbox idle timeout: %w", err)
+	}
+	return nil
 }
 
 // execOutcome maps an exec result onto what the tool layer expects. A result

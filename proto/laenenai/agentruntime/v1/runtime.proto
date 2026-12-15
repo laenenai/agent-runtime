@@ -19,6 +19,12 @@ service ThreadService {
   // ListModels returns the models a run may use and the one it gets when the
   // request names none.
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
+  // EndThread archives the thread's workspace and destroys its sandbox. The
+  // archive is kept for the tenant's workspace TTL.
+  rpc EndThread(EndThreadRequest) returns (EndThreadResponse);
+  // GetArtifact streams one exported file from the thread's run. An empty
+  // run_id means the most recent run that exported path.
+  rpc GetArtifact(GetArtifactRequest) returns (stream ArtifactChunk);
 }
 
 // RunService streams a run's events to a viewer and stops a run on request.
@@ -44,6 +50,11 @@ message SendMessageRequest {
   // Model names the model for this run. Empty means the default; a name
   // outside ListModels' list is refused.
   string model = 4;
+  // SandboxIdleTimeoutSec sets the thread's idle timeout for this and later
+  // messages. Zero means the platform default (or an activated skill's
+  // suggestion); the server clamps every value to [1 minute, the platform
+  // maximum].
+  int64 sandbox_idle_timeout_sec = 5;
 }
 
 // ListModelsRequest asks for the allowed models.
@@ -89,6 +100,39 @@ message CancelRunRequest {
 
 // CancelRunResponse is empty: delivery is the acknowledgement.
 message CancelRunResponse {}
+
+// EndThreadRequest ends one thread.
+message EndThreadRequest {
+  // ThreadId names the thread. The server validates it and scopes it to the
+  // caller's tenant.
+  string thread_id = 1;
+}
+
+// EndThreadResponse is empty: the archive and destroy have completed.
+message EndThreadResponse {}
+
+// GetArtifactRequest asks for one exported artifact.
+message GetArtifactRequest {
+  // ThreadId names the thread that exported the file.
+  string thread_id = 1;
+  // RunId names the run that exported it. Empty means the most recent run in
+  // the thread that exported path.
+  string run_id = 2;
+  // Path is the workspace-relative path that was exported.
+  string path = 3;
+}
+
+// ArtifactChunk is one piece of an exported file. The first chunk carries the
+// file's total size and base name; later chunks carry only data.
+message ArtifactChunk {
+  // Data is the next bytes of the file.
+  bytes data = 1;
+  // TotalSize is the file's size in bytes.
+  int64 total_size = 2;
+  // Name is the file's base name, for a client that wants a default local
+  // name.
+  string name = 3;
+}
 
 // RunEvent is one AG-UI event of a run.
 message RunEvent {

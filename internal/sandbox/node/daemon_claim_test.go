@@ -95,7 +95,7 @@ func TestClaimSurvivesSlowStart(t *testing.T) {
 		t.Fatalf("flush: %v", err)
 	}
 
-	msg := proto.CreateMsg{SessionID: "s1", Tenant: "t1", AwakeableID: "aw1"}
+	msg := proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"}
 	b, err := json.Marshal(msg)
 	if err != nil {
 		t.Fatalf("encode create: %v", err)

@@ -147,6 +147,23 @@ func TestRenderRetriedStep(t *testing.T) {
 	}
 }
 
+// TestRenderUnexported lists the files the run changed but did not export:
+// those are the files the user cannot download.
+func TestRenderUnexported(t *testing.T) {
+	t.Parallel()
+	e := []*v1.RunEvent{
+		event(events.StepStarted, "m1", "a1", 0, ""),
+		event(events.TextMessageContent, "m1", "a1", 100*time.Millisecond, `{"delta":"done"}`),
+		event(events.RunFinished, "", "", time.Second,
+			`{"final":"done","unexported":["a.pdf","report.html"]}`),
+	}
+	got, _ := renderRun(t, e, render.Options{})
+	requireGolden(t, got, "unexported")
+	if !strings.Contains(got, "  ⚠ not exported: a.pdf, report.html — ask the agent to export them") {
+		t.Errorf("output lacks the unexported warning:\n%s", got)
+	}
+}
+
 func TestRenderNoColorHasNoANSI(t *testing.T) {
 	t.Parallel()
 	got, _ := renderRun(t, happyPath(), render.Options{Color: false})

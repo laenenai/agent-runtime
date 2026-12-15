@@ -339,11 +339,21 @@ func (r *Renderer) custom(e *v1.RunEvent) {
 	r.write(r.colorize(ansiFaint, p.Data))
 }
 
-// runFinished prints the closing line: step count and wall time.
+// runFinished prints the closing line: step count and wall time. It then
+// names the files the run changed but did not export, which are the files the
+// user cannot download.
 func (r *Renderer) runFinished(e *v1.RunEvent) {
 	r.finished = true
+	var p struct {
+		Unexported []string `json:"unexported"`
+	}
+	_ = decode(e.GetPayloadJson(), &p)
 	r.newlineIfNeeded()
 	r.write(fmt.Sprintf("  done · %d steps · %.1fs\n", r.steps, r.elapsed(e)))
+	if len(p.Unexported) > 0 {
+		r.write(r.colorize(ansiRed, "  ⚠ not exported: "+strings.Join(p.Unexported, ", ")+
+			" — ask the agent to export them") + "\n")
+	}
 }
 
 // runError prints the failure and records it for Summary. A caller watching a

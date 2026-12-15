@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -86,6 +87,9 @@ type repl struct {
 	// event, which is what /cancel can still stop.
 	runID     string
 	runActive bool
+	// timeout is the requester's sandbox idle timeout for the following
+	// messages; zero means the server's default.
+	timeout time.Duration
 }
 
 // Run is the chat REPL. It reads lines from in and writes the prompt, rendered
@@ -193,6 +197,22 @@ func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, e
 		r.setModel(ctx, arg, out)
 	case "/cancel":
 		r.cancelCurrent(ctx, out)
+	case "/timeout":
+		if arg == "" {
+			writef(out, "usage: /timeout <duration> (e.g. 45m)\n")
+			break
+		}
+		d, err := time.ParseDuration(arg)
+		if err != nil || d <= 0 {
+			writef(out, "  ✗ invalid duration %q\n", arg)
+			break
+		}
+		r.timeout = d
+		writef(out, "sandbox idle timeout %s\n", d)
+	case "/get", "/get!":
+		r.getArtifact(ctx, arg, cmd == "/get!", out)
+	case "/end":
+		r.endThread(ctx, out)
 	case "/attach":
 		if arg == "" {
 			writef(out, "usage: /attach <path>\n")
@@ -207,15 +227,18 @@ func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, e
 
 // help lists the commands.
 const help = `commands:
-  /attach <path>  attach a local file to the next message
-  /model <name>   choose the model for the following messages
-  /models         list the allowed models
-  /cancel         cancel the run whose watch you stopped
-  /new            start a new thread
-  /thread         print the current thread
-  /verbose        show tool arguments and live sandbox output
-  /help           this list
-  /quit           leave
+  /attach <path>        attach a local file to the next message
+  /model <name>         choose the model for the following messages
+  /models               list the allowed models
+  /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
+  /get <path> [local]   download an exported file; /get! overwrites
+  /cancel               cancel the run whose watch you stopped
+  /end                  end this thread (files are kept for 24 h)
+  /new                  start a new thread
+  /thread               print the current thread
+  /verbose              show tool arguments and live sandbox output
+  /help                 this list
+  /quit                 leave
 `
 
 // printModels lists the allowlist and marks the model the next message uses.
@@ -302,6 +325,123 @@ func (r *repl) cancelRun(ctx context.Context, runID string, out io.Writer) {
 	writef(out, "cancel requested for run %s\n", runID)
 }
 
+// getArtifact downloads one exported file. arg is "<path>" or
+// "<run>/<path>", optionally followed by a local path. force overwrites an
+// existing local file; without it the command refuses.
+func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.Writer) {
+	fields := strings.Fields(arg)
+	if len(fields) == 0 || len(fields) > 2 {
+		writef(out, "usage: /get <path> [local-path] (or /get! to overwrite)\n")
+		return
+	}
+	remote, runID := splitArtifactArg(fields[0])
+	local := "./" + path.Base(remote)
+	if len(fields) == 2 {
+		local = fields[1]
+	}
+
+	if !force {
+		if _, err := os.Stat(local); err == nil {
+			writef(out, "  ✗ %s exists; use /get! to overwrite\n", local)
+			return
+		}
+	}
+
+	req := connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: r.cfg.Thread,
+		RunId:    runID,
+		Path:     remote,
+	})
+	r.setHeaders(req)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	defer cancel()
+	stream, err := r.threads.GetArtifact(cctx, req)
+	if err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
+
+	flags := os.O_WRONLY | os.O_CREATE
+	if force {
+		flags |= os.O_TRUNC
+	} else {
+		flags |= os.O_EXCL
+	}
+	f, err := os.OpenFile(local, flags, 0o600) // #nosec G304 -- the user chose the local path.
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	var written int64
+	for stream.Receive() {
+		data := stream.Msg().GetData()
+		if len(data) == 0 {
+			continue
+		}
+		n, err := f.Write(data)
+		written += int64(n)
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(local)
+			writef(out, "  ✗ write %s: %v\n", local, err)
+			return
+		}
+	}
+	if err := stream.Err(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(local)
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(local)
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	writef(out, "saved %s (%s)\n", local, formatBytes(int(written)))
+}
+
+// splitArtifactArg separates an optional "<run>/" prefix from the workspace
+// path. A run ID is the 32-hex identifier Send produced, which no ordinary
+// first path segment looks like.
+func splitArtifactArg(arg string) (path, runID string) {
+	first, rest, ok := strings.Cut(arg, "/")
+	if !ok || !isRunID(first) {
+		return arg, ""
+	}
+	return rest, first
+}
+
+// isRunID reports whether s is the 32-character lowercase hex ID the runtime
+// uses for runs.
+func isRunID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// endThread archives the thread's workspace and destroys its sandbox. The
+// archive outlives the thread for the bucket's TTL.
+func (r *repl) endThread(ctx context.Context, out io.Writer) {
+	req := connect.NewRequest(&v1.EndThreadRequest{ThreadId: r.cfg.Thread})
+	r.setHeaders(req)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if _, err := r.threads.EndThread(cctx, req); err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
+	}
+	r.runActive = false
+	writef(out, "thread ended; files are kept for 24 h\n")
+}
+
 // attach reads one local file into the next message's upload set.
 func (r *repl) attach(path string, out io.Writer) {
 	// #nosec G304 -- the path is the local file the user asked to attach.
@@ -327,10 +467,11 @@ func (r *repl) attach(path string, out io.Writer) {
 // send starts one run and streams it through the renderer.
 func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	req := connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: r.cfg.Thread,
-		Message:  text,
-		Model:    r.model,
-		DevFiles: r.devFiles(),
+		ThreadId:              r.cfg.Thread,
+		Message:               text,
+		Model:                 r.model,
+		DevFiles:              r.devFiles(),
+		SandboxIdleTimeoutSec: int64((r.timeout + time.Second - 1) / time.Second),
 	})
 	r.setHeaders(req)
 

@@ -56,6 +56,7 @@ const (
 type Ingress interface {
 	GetAssignment(ctx context.Context, sid string) (session.Assignment, error)
 	ResolveAwakeable(ctx context.Context, id string, payload any) error
+	MarkExpired(ctx context.Context, sid string) error
 }
 
 // Bridge consumes verified node results and relays session output frames.
@@ -172,6 +173,18 @@ func (b *Bridge) handle(ctx context.Context, msg jetstream.Msg) {
 		_ = msg.Ack()
 		return
 	}
+	if r.Kind == proto.ResultExpired {
+		// A backstop expiry is not an answer to an awakeable: the node
+		// archived and destroyed the sandbox, and the session must move to
+		// expired so the next Ensure restores the files.
+		if err := b.ing.MarkExpired(mctx, sid); err != nil {
+			b.log.Warn("bridge: mark expired", "node", nodeID, "session", sid, "error", err)
+			_ = msg.NakWithDelay(nakDelay)
+			return
+		}
+		_ = msg.Ack()
+		return
+	}
 	if err := b.ing.ResolveAwakeable(mctx, r.AwakeableID, r); err != nil {
 		b.log.Warn("bridge: resolve awakeable", "node", nodeID, "session", sid, "error", err)
 		_ = msg.NakWithDelay(nakDelay)
@@ -235,6 +248,22 @@ func Verify(subjNode, subjSID string, a session.Assignment, r proto.Result) erro
 		return fmt.Errorf("verify: session id: %w", natsx.ErrInvalidID)
 	case r.SessionID != subjSID:
 		return errors.New("verify: result session does not match its subject")
+	}
+
+	// A backstop expiry answers no awakeable: it is a lifecycle notice from
+	// the node that held the sandbox. Only that node, and only while the
+	// sandbox is active, may send one.
+	if r.Kind == proto.ResultExpired {
+		switch {
+		case a.Status != session.StatusActive:
+			return errors.New("verify: session is not active")
+		case a.NodeID != subjNode:
+			return errors.New("verify: node is not the session's assigned node")
+		}
+		return nil
+	}
+
+	switch {
 	case a.PendingAwakeable == "":
 		return errors.New("verify: session is not waiting on a result")
 	case r.AwakeableID != a.PendingAwakeable:

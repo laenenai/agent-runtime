@@ -17,7 +17,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -91,9 +90,15 @@ func RunVMManagerSuite(t *testing.T, newManager func(t *testing.T) node.VMManage
 
 		files, err := vm.Envd().List(ctx, "data")
 		must(t, err)
-		want := []proto.FileInfo{{Path: "data/a.csv", Size: 4}}
-		if !reflect.DeepEqual(files, want) {
-			t.Errorf("List = %+v, want %+v", files, want)
+		if len(files) != 1 {
+			t.Fatalf("List = %+v, want one entry", files)
+		}
+		entry := files[0]
+		if entry.Path != "data/a.csv" || entry.Size != 4 || entry.IsDir {
+			t.Errorf("List = %+v, want data/a.csv of 4 bytes", entry)
+		}
+		if entry.ModTime.IsZero() {
+			t.Error("List ModTime is zero, want the file's modification time")
 		}
 	})
 

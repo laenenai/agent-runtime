@@ -54,6 +54,27 @@ func TestVerify(t *testing.T) {
 	}
 }
 
+// TestBridgeAcceptsExpiredOnlyFromAssignedNode pins the backstop rule: a
+// sandboxd expiry is a lifecycle notice for an active sandbox, and only the
+// node that holds it may report one. Another node, or an inactive sandbox, is
+// a security event.
+func TestBridgeAcceptsExpiredOnlyFromAssignedNode(t *testing.T) {
+	t.Parallel()
+	active := session.Assignment{NodeID: "n1", Status: "active"}
+	expired := proto.Result{Kind: proto.ResultExpired, SessionID: "s1", NodeID: "n1"}
+
+	if err := bridge.Verify("n1", "s1", active, expired); err != nil {
+		t.Errorf("Verify(assigned node) = %v, want nil", err)
+	}
+	if err := bridge.Verify("n2", "s1", active, expired); err == nil {
+		t.Error("Verify accepted an expiry from a node that is not assigned")
+	}
+	inactive := session.Assignment{NodeID: "n1", Status: "expired"}
+	if err := bridge.Verify("n1", "s1", inactive, expired); err == nil {
+		t.Error("Verify accepted an expiry for an inactive sandbox")
+	}
+}
+
 type fakePub struct {
 	events []events.Event
 }

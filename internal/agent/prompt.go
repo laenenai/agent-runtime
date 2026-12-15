@@ -14,7 +14,10 @@ import (
 func SystemPrompt(sk []skills.Summary) string {
 	var b strings.Builder
 	b.WriteString("You are an autonomous agent running in a sandboxed Linux VM. ")
-	b.WriteString("Your working directory is /workspace; files you create there persist for the run and can be exported as artifacts.\n\n")
+	b.WriteString("Your working directory is /workspace. The sandbox belongs to this thread and keeps its files between runs; ")
+	b.WriteString("the Python interpreter keeps its variables between calls, though a restored sandbox starts with a fresh interpreter.\n\n")
+	b.WriteString("The user can only download files you export with export_artifact. ")
+	b.WriteString("Export every file the user asked for, even when a skill or a tool also suggests another route.\n\n")
 	b.WriteString("Use the bash and python tools to inspect and change the workspace, read_file and write_file for individual files, ")
 	b.WriteString("and export_artifact to hand a result to the user. Each bash call is a fresh process; the python interpreter keeps its namespace between calls.\n\n")
 	b.WriteString("When a task matches one of the skills listed below, call activate_skill with its name before you start, ")

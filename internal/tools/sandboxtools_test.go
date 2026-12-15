@@ -181,7 +181,7 @@ func TestExportArtifact(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("export_artifact: %s", res.Content)
 	}
-	if want := "exported as outputs/s1/chart.png"; res.Content != want {
+	if want := "exported as outputs/s1/chart.png\ndownload with: /get chart.png"; res.Content != want {
 		t.Errorf("Content = %q, want %q", res.Content, want)
 	}
 	if sb.exportPath != "chart.png" {

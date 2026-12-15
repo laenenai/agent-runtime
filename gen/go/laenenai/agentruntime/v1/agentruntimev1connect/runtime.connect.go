@@ -48,6 +48,11 @@ const (
 	// ThreadServiceListModelsProcedure is the fully-qualified name of the ThreadService's ListModels
 	// RPC.
 	ThreadServiceListModelsProcedure = "/laenenai.agentruntime.v1.ThreadService/ListModels"
+	// ThreadServiceEndThreadProcedure is the fully-qualified name of the ThreadService's EndThread RPC.
+	ThreadServiceEndThreadProcedure = "/laenenai.agentruntime.v1.ThreadService/EndThread"
+	// ThreadServiceGetArtifactProcedure is the fully-qualified name of the ThreadService's GetArtifact
+	// RPC.
+	ThreadServiceGetArtifactProcedure = "/laenenai.agentruntime.v1.ThreadService/GetArtifact"
 	// RunServiceWatchRunProcedure is the fully-qualified name of the RunService's WatchRun RPC.
 	RunServiceWatchRunProcedure = "/laenenai.agentruntime.v1.RunService/WatchRun"
 	// RunServiceCancelRunProcedure is the fully-qualified name of the RunService's CancelRun RPC.
@@ -61,6 +66,12 @@ type ThreadServiceClient interface {
 	// ListModels returns the models a run may use and the one it gets when the
 	// request names none.
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
+	// EndThread archives the thread's workspace and destroys its sandbox. The
+	// archive is kept for the tenant's workspace TTL.
+	EndThread(context.Context, *connect.Request[v1.EndThreadRequest]) (*connect.Response[v1.EndThreadResponse], error)
+	// GetArtifact streams one exported file from the thread's run. An empty
+	// run_id means the most recent run that exported path.
+	GetArtifact(context.Context, *connect.Request[v1.GetArtifactRequest]) (*connect.ServerStreamForClient[v1.ArtifactChunk], error)
 }
 
 // NewThreadServiceClient constructs a client for the laenenai.agentruntime.v1.ThreadService
@@ -86,6 +97,18 @@ func NewThreadServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(threadServiceMethods.ByName("ListModels")),
 			connect.WithClientOptions(opts...),
 		),
+		endThread: connect.NewClient[v1.EndThreadRequest, v1.EndThreadResponse](
+			httpClient,
+			baseURL+ThreadServiceEndThreadProcedure,
+			connect.WithSchema(threadServiceMethods.ByName("EndThread")),
+			connect.WithClientOptions(opts...),
+		),
+		getArtifact: connect.NewClient[v1.GetArtifactRequest, v1.ArtifactChunk](
+			httpClient,
+			baseURL+ThreadServiceGetArtifactProcedure,
+			connect.WithSchema(threadServiceMethods.ByName("GetArtifact")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -93,6 +116,8 @@ func NewThreadServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 type threadServiceClient struct {
 	sendMessage *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
 	listModels  *connect.Client[v1.ListModelsRequest, v1.ListModelsResponse]
+	endThread   *connect.Client[v1.EndThreadRequest, v1.EndThreadResponse]
+	getArtifact *connect.Client[v1.GetArtifactRequest, v1.ArtifactChunk]
 }
 
 // SendMessage calls laenenai.agentruntime.v1.ThreadService.SendMessage.
@@ -105,6 +130,16 @@ func (c *threadServiceClient) ListModels(ctx context.Context, req *connect.Reque
 	return c.listModels.CallUnary(ctx, req)
 }
 
+// EndThread calls laenenai.agentruntime.v1.ThreadService.EndThread.
+func (c *threadServiceClient) EndThread(ctx context.Context, req *connect.Request[v1.EndThreadRequest]) (*connect.Response[v1.EndThreadResponse], error) {
+	return c.endThread.CallUnary(ctx, req)
+}
+
+// GetArtifact calls laenenai.agentruntime.v1.ThreadService.GetArtifact.
+func (c *threadServiceClient) GetArtifact(ctx context.Context, req *connect.Request[v1.GetArtifactRequest]) (*connect.ServerStreamForClient[v1.ArtifactChunk], error) {
+	return c.getArtifact.CallServerStream(ctx, req)
+}
+
 // ThreadServiceHandler is an implementation of the laenenai.agentruntime.v1.ThreadService service.
 type ThreadServiceHandler interface {
 	// SendMessage stages any uploaded files and starts a run for one user turn.
@@ -112,6 +147,12 @@ type ThreadServiceHandler interface {
 	// ListModels returns the models a run may use and the one it gets when the
 	// request names none.
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
+	// EndThread archives the thread's workspace and destroys its sandbox. The
+	// archive is kept for the tenant's workspace TTL.
+	EndThread(context.Context, *connect.Request[v1.EndThreadRequest]) (*connect.Response[v1.EndThreadResponse], error)
+	// GetArtifact streams one exported file from the thread's run. An empty
+	// run_id means the most recent run that exported path.
+	GetArtifact(context.Context, *connect.Request[v1.GetArtifactRequest], *connect.ServerStream[v1.ArtifactChunk]) error
 }
 
 // NewThreadServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -133,12 +174,28 @@ func NewThreadServiceHandler(svc ThreadServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(threadServiceMethods.ByName("ListModels")),
 		connect.WithHandlerOptions(opts...),
 	)
+	threadServiceEndThreadHandler := connect.NewUnaryHandler(
+		ThreadServiceEndThreadProcedure,
+		svc.EndThread,
+		connect.WithSchema(threadServiceMethods.ByName("EndThread")),
+		connect.WithHandlerOptions(opts...),
+	)
+	threadServiceGetArtifactHandler := connect.NewServerStreamHandler(
+		ThreadServiceGetArtifactProcedure,
+		svc.GetArtifact,
+		connect.WithSchema(threadServiceMethods.ByName("GetArtifact")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/laenenai.agentruntime.v1.ThreadService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ThreadServiceSendMessageProcedure:
 			threadServiceSendMessageHandler.ServeHTTP(w, r)
 		case ThreadServiceListModelsProcedure:
 			threadServiceListModelsHandler.ServeHTTP(w, r)
+		case ThreadServiceEndThreadProcedure:
+			threadServiceEndThreadHandler.ServeHTTP(w, r)
+		case ThreadServiceGetArtifactProcedure:
+			threadServiceGetArtifactHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -154,6 +211,14 @@ func (UnimplementedThreadServiceHandler) SendMessage(context.Context, *connect.R
 
 func (UnimplementedThreadServiceHandler) ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ThreadService.ListModels is not implemented"))
+}
+
+func (UnimplementedThreadServiceHandler) EndThread(context.Context, *connect.Request[v1.EndThreadRequest]) (*connect.Response[v1.EndThreadResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ThreadService.EndThread is not implemented"))
+}
+
+func (UnimplementedThreadServiceHandler) GetArtifact(context.Context, *connect.Request[v1.GetArtifactRequest], *connect.ServerStream[v1.ArtifactChunk]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ThreadService.GetArtifact is not implemented"))
 }
 
 // RunServiceClient is a client for the laenenai.agentruntime.v1.RunService service.

@@ -32,6 +32,11 @@ type fakeThreads struct {
 	models       []string
 	defaultModel string
 	listErr      error
+	artifacts    map[string][]byte
+	get          *v1.GetArtifactRequest
+	getErr       error
+	ended        []string
+	endErr       error
 }
 
 func (f *fakeThreads) SendMessage(
@@ -66,6 +71,59 @@ func (f *fakeThreads) ListModels(
 		Models:       f.models,
 		DefaultModel: f.defaultModel,
 	}), nil
+}
+
+func (f *fakeThreads) GetArtifact(
+	_ context.Context,
+	req *connect.Request[v1.GetArtifactRequest],
+	stream *connect.ServerStream[v1.ArtifactChunk],
+) error {
+	f.mu.Lock()
+	f.get = req.Msg
+	f.mu.Unlock()
+	if f.getErr != nil {
+		return f.getErr
+	}
+	key := req.Msg.GetThreadId() + "/" + req.Msg.GetRunId() + "/" + req.Msg.GetPath()
+	data, ok := f.artifacts[key]
+	if !ok {
+		return connect.NewError(connect.CodeNotFound, errors.New("artifact not found"))
+	}
+	const chunk = 3
+	for i := 0; i < len(data); i += chunk {
+		end := i + chunk
+		if end > len(data) {
+			end = len(data)
+		}
+		c := &v1.ArtifactChunk{Data: data[i:end]}
+		if i == 0 {
+			c.TotalSize = int64(len(data))
+			c.Name = "a.txt"
+		}
+		if err := stream.Send(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *fakeThreads) EndThread(
+	_ context.Context,
+	req *connect.Request[v1.EndThreadRequest],
+) (*connect.Response[v1.EndThreadResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ended = append(f.ended, req.Msg.GetThreadId())
+	if f.endErr != nil {
+		return nil, f.endErr
+	}
+	return connect.NewResponse(&v1.EndThreadResponse{}), nil
+}
+
+func (f *fakeThreads) endedThreads() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.ended...)
 }
 
 func (f *fakeThreads) snapshot() (*v1.SendMessageRequest, string, string) {
@@ -410,6 +468,60 @@ func TestChatInterruptOffersCancel(t *testing.T) {
 	}
 	if got, want := runs.cancelledRuns(), []string{"r1"}; !slices.Equal(got, want) {
 		t.Fatalf("CancelRun calls = %v, want %v", got, want)
+	}
+}
+
+// TestGetWritesFileAndRefusesOverwrite downloads an artifact to its default
+// local name and refuses to replace an existing file unless /get! is used.
+func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("a.txt", []byte("old"), 0o600); err != nil {
+		t.Fatalf("seed local file: %v", err)
+	}
+	threads := &fakeThreads{artifacts: map[string][]byte{
+		"s-test//out/a.txt": []byte("new"),
+	}}
+	sc, rc := newClients(t, threads, &fakeRuns{})
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("/get out/a.txt\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "exists; use /get!") {
+		t.Errorf("output does not refuse the overwrite:\n%s", out.String())
+	}
+	if got, err := os.ReadFile("a.txt"); err != nil || string(got) != "old" {
+		t.Fatalf("local file = %q (err %v), want the original content", got, err)
+	}
+
+	out.Reset()
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("/get! out/a.txt\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if got, err := os.ReadFile("a.txt"); err != nil || string(got) != "new" {
+		t.Fatalf("local file = %q (err %v), want the downloaded content", got, err)
+	}
+	if !strings.Contains(out.String(), "saved ./a.txt (3 B)") {
+		t.Errorf("output does not report the saved file:\n%s", out.String())
+	}
+}
+
+// TestEndCommand ends the current thread and says the files are kept.
+func TestEndCommand(t *testing.T) {
+	threads := &fakeThreads{}
+	sc, rc := newClients(t, threads, &fakeRuns{})
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("/end\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if got, want := threads.endedThreads(), []string{"s-test"}; !slices.Equal(got, want) {
+		t.Errorf("EndThread calls = %v, want %v", got, want)
+	}
+	if !strings.Contains(out.String(), "thread ended; files are kept for 24 h") {
+		t.Errorf("output lacks the end acknowledgement:\n%s", out.String())
 	}
 }
 

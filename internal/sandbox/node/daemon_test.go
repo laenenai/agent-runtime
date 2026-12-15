@@ -35,6 +35,7 @@ func TestCreateAssignsAndStagesFiles(t *testing.T) {
 	res := createSession(t, js, proto.CreateMsg{
 		SessionID:   "s1",
 		Tenant:      "t1",
+		Thread:      "th1",
 		AwakeableID: "aw1",
 		Files:       []proto.StageFile{{ObjectKey: "uploads/s1/a.csv", Path: "a.csv"}},
 	})
@@ -58,8 +59,8 @@ func TestCapacityLimitsClaims(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", AwakeableID: "aw1"})
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s2", Tenant: "t1", AwakeableID: "aw2"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "s2", Tenant: "t1", Thread: "th2", AwakeableID: "aw2"})
 
 	if _, ok := awaitAssigned(t, js, "s1", 5*time.Second); !ok {
 		t.Fatal("s1 was not assigned")
@@ -81,7 +82,7 @@ func TestCapacityLimitsClaims(t *testing.T) {
 func TestExecStreamsAndTruncates(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
 
 	var frames atomic.Int64
 	var tagged atomic.Bool
@@ -137,7 +138,7 @@ func TestExecStreamsAndTruncates(t *testing.T) {
 func TestDuplicateJobExecutesOnce(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
 
 	cmd := proto.Command{
 		JobID: "j3", Op: proto.OpExec,
@@ -158,7 +159,7 @@ func TestDuplicateJobExecutesOnce(t *testing.T) {
 func TestExport(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
 
 	const content = "<h1>hi</h1>"
 	w := command(t, nc, "n1", "s1", proto.Command{JobID: "j5", Op: proto.OpWriteFile, Path: "out.html", Data: []byte(content)})
@@ -166,9 +167,9 @@ func TestExport(t *testing.T) {
 		t.Fatalf("write file: %q", w.Error)
 	}
 
-	r := command(t, nc, "n1", "s1", proto.Command{JobID: "j6", Op: proto.OpExport, Path: "out.html"})
-	if r.ExportKey != "artifacts/s1/out.html" {
-		t.Errorf("export key = %q, want %q", r.ExportKey, "artifacts/s1/out.html")
+	r := command(t, nc, "n1", "s1", proto.Command{JobID: "j6", Op: proto.OpExport, Thread: "th1", RunID: "r1", Path: "out.html"})
+	if r.ExportKey != "artifacts/th1/r1/out.html" {
+		t.Errorf("export key = %q, want %q", r.ExportKey, "artifacts/th1/r1/out.html")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -212,13 +213,13 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 
 	// A session ID that climbs out of the workspace, and a tenant that does
 	// not name a bucket, both leave the work queue for good.
-	publishCreate(t, js, proto.CreateMsg{SessionID: "../escape", Tenant: "t1", AwakeableID: "aw1"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "../escape", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
 	awaitQueueDrained(t, js)
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s0", Tenant: "../t1", AwakeableID: "aw2"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "s0", Tenant: "../t1", Thread: "th1", AwakeableID: "aw2"})
 	awaitQueueDrained(t, js)
 
 	// The node is still healthy and claims a valid session afterwards.
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", AwakeableID: "aw3"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw3"})
 
 	for _, cmd := range []proto.Command{
 		{JobID: "j1", Op: proto.OpExport, Path: "../x"},
