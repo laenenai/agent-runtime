@@ -1,6 +1,9 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT 4. Agreed between the agent-runtime lead and the Kin lead
+- **Status:** AGREED BASE, accepted by both leads on 2026-12-16 at commit
+  0fc4ad8 (plus the `seq`-source note in §13). §8.2 (fail behaviour) and §12
+  (memory) are PENDING the product owner; a run-cancel command is proposed.
+  History: DRAFT 4. Agreed between the agent-runtime lead and the Kin lead
   on 2026-12-16. Draft 2 applied Kin's first review (32 comments) and the
   context-only token model agreed by the product owner and the Kin lead.
   Draft 3 applied Kin's second review (R2-1 to R2-8) and turned Kin's answers
