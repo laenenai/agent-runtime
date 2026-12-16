@@ -267,7 +267,10 @@ message MemoryHit {
   // MemoryId is Kin's memory id.
   string memory_id = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"}
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
   ];
   // Text is the memory's text.
   string text = 2 [
@@ -326,10 +329,15 @@ message WriteMemoryResponse {
   // MemoryId is the new memory's id.
   string memory_id = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"}
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
   ];
-  // StoredLabel is the label Kin stored.
-  kin.threads.v1.SensitivityLabel stored_label = 2 [(buf.validate.field).required = true];
+  // Field 2 was stored_label; a command response may hold only scalars,
+  // enums, ids and timestamps, and the runtime does not need it.
+  reserved 2;
+  reserved "stored_label";
   // State is the memory's state.
   MemoryState state = 3;
 }
@@ -339,7 +347,10 @@ message ForgetMemoryRequest {
   // MemoryId is the memory to retire.
   string memory_id = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"}
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
   ];
 }
 
@@ -348,7 +359,10 @@ message ForgetMemoryResponse {
   // MemoryId is the retired memory.
   string memory_id = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"}
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
   ];
 }
 
@@ -402,12 +416,18 @@ message DocumentReadRequest {
   // DocumentId is Kin's document id.
   string document_id = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$"}
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
   ];
   // SectionId narrows the read to one section; empty reads the document.
   string section_id = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"}
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
   ];
   // MaxTokens is 0 for the default of 4,000, otherwise up to 8,000.
   int32 max_tokens = 3 [(buf.validate.field).int32 = {

@@ -1,7 +1,8 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT 5, on branch `docs/kin-v1-additions` for the Kin lead's
-  review. The base (draft 4) was accepted by both leads on 2026-12-16 at
+- **Status:** DRAFT 6, on branch `docs/kin-v1-additions` for the Kin lead's
+  review. Draft 6 applies Kin's round 5 review of draft 5 (3c0e813): R5-1 to
+  R5-6 and the conditions on D1 to D11 (Appendix A, Round 5). The base (draft 4) was accepted by both leads on 2026-12-16 at
   commit 69ea774. Draft 5 adds §9a (approval continuation), §12 (memory and
   conversation), §12a (Kin files for runs), §12b (jobs), §12c (qualified
   names), §12d (tool-connection credentials) and a `space` on control
@@ -34,8 +35,9 @@
     needs every verifier updated first, then the signer. Draft 5 adds members
     to the settings document (`approval_hold_seconds`), the message and call
     tokens (`agent`, `grant`) and the control command (`target.space`,
-    `target.mjti`, the actions `cancel_run` and `shred`); nothing is deployed
-    yet, and the rule applies from the first deployment.
+    `target.mjti`, the actions `cancel_run` and `shred`), and draft 6 renames
+    the control command's `decided_at` to `decided`; nothing is deployed yet,
+    and the rule applies from the first deployment.
 - **Files:**
   - [`kin/skills/v1/skills.proto`](kin/skills/v1/skills.proto): `SkillDelivery`.
   - [`kin/threads/v1/thread_settings.proto`](kin/threads/v1/thread_settings.proto):
@@ -48,7 +50,7 @@
   - [`kin/memory/v1/memory.proto`](kin/memory/v1/memory.proto): the memory and
     Kin data tools (§12.4).
   - [`kin/files/v1/files.proto`](kin/files/v1/files.proto): `GetFileLink`,
-    `CreateOutputGrant`, the upload grant, the job document and
+    `GetOutputGrant`, the upload grant, the job document and
     `ReportJobResult` (§12a, §12b).
   - [`laenenai/agentruntime/threads/v1/threads.proto`](laenenai/agentruntime/threads/v1/threads.proto):
     the runtime's `CreateThread`, `UpdateThreadSettings`, `ShredThread`,
@@ -267,6 +269,12 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
   A bug that mints long-lived tokens then fails at once.
 - **Maximum lifetimes:** message token 900 s, call token 60 s, approval and
   control commands 300 s; the settings document has no `exp`.
+- **Times.** In every signed object, the time claims (`iat`, `exp`, and the
+  control command's `decided`) are JWT NumericDate values: integer seconds
+  since the Unix epoch, as JSON numbers. The typed views carry them as
+  `int64`. Fields of RPC messages whose names end in `_at` (for example
+  `expires_at`, `written_at`) are `google.protobuf.Timestamp`, RFC 3339 in
+  JSON; no signed object has an `_at` member.
 - **`typ` is checked everywhere**, so no object can stand in for another.
 - **Unknown `kid`:** the verifier refetches the issuer's JWKS once, at most
   once per 60 s per issuer, then refuses.
@@ -309,6 +317,10 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
   - is unknown;
   - belongs to another `thread` or another `sub`;
   - is past its run's maximum life plus 60 s.
+- **Landing window.** The scopes `run.land` and `run.transcript_grant`, and
+  only those, are accepted until the run's maximum life plus **24 hours**, so
+  a landing delayed by an outage is not lost (§12.5). A cancelled or shredded
+  run still answers 401.
 - **Per run, Kin also records** each ref it answered `STATE_ACTIVE` to a
   `GetStatus` under that `mjti`; that record backs `act.kind = skill` (§2.6).
 - **Per-run limits:** the record gives the per-run rate limits in §3.5.
@@ -837,21 +849,37 @@ Additive to §9. A run may wait for an approval longer than it may live.
      `failed_precondition` `approval_mismatch`;
    - the held run's label is no longer covered by the thread's ceiling →
      `failed_precondition` `label_above_ceiling`.
-5. **What runs.** On `approve`, the continuation first executes the held
+5. **Live re-check: `GetRunContext` in resume mode.** Before anything runs,
+   the continuation calls `GetRunContext` with `resume = {prev_run_id}`
+   (`act = runtime`, scope `run.context`, the continuation's own `mjti`). In
+   that mode Kin returns **no items**, the **current** `allowed_tools` and a
+   fresh transcript grant. Before answering, Kin re-checks live the asker's
+   rights in the space, the grant (under an agent), and that every item in
+   the linked read set is still visible to the asker and not erased. On
+   failure it answers `failed_precondition` `context_revoked`: the
+   continuation ends, the person is told that access changed since the
+   request, and Kin offers Try again as a fresh run.
+6. **Re-check of the held action.** The runtime executes the held action
+   only if its tool is in the new `allowed_tools` and, when the action came
+   from an active skill, in that skill's tools from a fresh `GetStatus` (§6),
+   which must still answer `STATE_ACTIVE`. Otherwise the continuation ends
+   with `failed_precondition` `tool_not_allowed`, and the person is told.
+7. **What runs.** On `approve`, the continuation then executes the held
    action **exactly as hashed**, with the stored arguments; the model is not
    asked to produce it again. Then the model carries on from the held state
-   with the result. On `reject`, the model is told the action was rejected
-   and carries on. The continuation does not call `GetRunContext`: it
-   resumes from the held state, whose label is its starting label. Kin
-   links the continuation's `mjti` to the previous one, so the read set
-   carries over.
-6. **Limits.** `model_calls`, `seconds` and `max_run_seconds` apply to each
+   with the result, under the new `allowed_tools`. On `reject`, the model is
+   told the action was rejected and carries on. The held run's label is the
+   continuation's starting label. Kin links the continuation's `mjti` to the
+   previous one, so the read set carries over.
+8. **Limits.** `model_calls`, `seconds` and `max_run_seconds` apply to each
    run of the chain from its own message token. `max_approvals_per_run`
    counts across the whole chain.
-7. **Once.** A held run continues at most once; afterwards its state is
+9. **Once.** A held run continues at most once; afterwards its state is
    dropped. A cancel (§10a) of a run that has already landed is `stale`; Kin
    withdraws a held approval by not continuing it, or with `ShredRun`.
-8. **Kin's hold.** Kin sets `approval_hold_seconds` at least as long as it
+   **When an erasure reaches an item in a held run's read set**, Kin sends
+   `ShredRun` for that held run and withdraws the card.
+10. **Kin's hold.** Kin sets `approval_hold_seconds` at least as long as it
    keeps the approval card open for that thread.
 
 ## 10. Controls and the kill switch
@@ -881,8 +909,8 @@ Additive to §9. A run may wait for an approval longer than it may live.
   | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
   | `reason` | required for `stop`, ≤ 200 chars, shown to the person, and to the model only as untrusted text inside a delimited system notice, never mixed into instructions |
   | `seq` | strictly increasing per `(tenant, target)`; Kin allocates it when the decision is made |
-  | `decided_at` | when Kin made the decision |
-  | `duration_seconds` | 0 (until resumed) to 30 days, counted from `decided_at` |
+  | `decided` | when Kin made the decision |
+  | `duration_seconds` | 0 (until resumed) to 30 days, counted from `decided` |
   | `jti` | one-time |
   | `iat`, `exp` | `exp − iat` ≤ 300 s |
 
@@ -905,12 +933,12 @@ Additive to §9. A run may wait for an approval longer than it may live.
   replicated; the kill-switch design §4) under a key space of their own,
   separate from operator switches. They survive restarts, and every runtime
   process sees them through its controls watcher.
-- **Timed stops** end at `decided_at + duration_seconds`, whatever the delivery
+- **Timed stops** end at `decided + duration_seconds`, whatever the delivery
   delay, so a late delivery cannot lengthen a stop. A stop that has already
   ended on arrival still records its `seq`.
 - A stop applies from the next step of every affected run.
 - **Lifetime and retries:** 300 s is confirmed by Kin. Kin's outbox re-signs
-  the same decision (same `seq` and `decided_at`; new `jti`, `iat` and `exp`)
+  the same decision (same `seq` and `decided`; new `jti`, `iat` and `exp`)
   until the runtime acknowledges it; an expired command is never resent
   unchanged.
 - **Kin enforces its own stops at once**, whatever the delivery: a stopped
@@ -930,7 +958,7 @@ to §10.
    does today). Kin records `(message jti ↔ run_id)` for audit and display.
 2. **The command** is a Kin-signed `kin-control+jwt` (§10) with
    `action: cancel_run` and `target: {kind: "thread", id: <thread>, mjti}`, under the same `seq`,
-   `decided_at`, 300 s life and outbox re-signing rules. `ApplyKinControl`
+   `decided`, 300 s life and outbox re-signing rules. `ApplyKinControl`
    answers `applied | stale`. Kin's door decides who may cancel (the asker or
    a space manager); the runtime performs no role check.
 3. **Kin cuts first.** From the decision on, Kin refuses every call token
@@ -1008,10 +1036,15 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   binding (§2.9). A cancelled run (§10a) and an ended grant answer 401.
 - **Idempotency levels.** `GetRunContext` and the searches and reads record
   what they serve in the run's **read set** (§12.4). That is an audit side
-  effect the caller cannot observe, so they are `NO_SIDE_EFFECTS`; Kin's
-  listener is POST only (§3.4), so nothing travels in a URL. (Kin confirms
-  this against its generator.) `WriteMemory` and `ForgetMemory` are
-  `IDEMPOTENT`.
+  effect the caller cannot observe, so they are `NO_SIDE_EFFECTS` (confirmed
+  by Kin against its generator). The grant calls `GetTranscriptGrant` and
+  `GetOutputGrant` (§12a) are `NO_SIDE_EFFECTS` too: a grant is a capability,
+  not a stored change. Kin's listener is POST only (§3.4), so nothing
+  travels in a URL. `WriteMemory`, `ForgetMemory`, `LandRun` and
+  `ReportJobResult` are `IDEMPOTENT`.
+- **Command responses.** Kin's generator lets an RPC that is not
+  `NO_SIDE_EFFECTS` return only scalars, enums, ids and timestamps; the
+  protos follow that rule (so `WriteMemoryResponse` carries no stored label).
 - **Errors** are declared as `AgentsError` and `MemoryError`, with the same
   rules as §3.3. Hidden, absent and another tenant's item answer
   byte-identically.
@@ -1033,6 +1066,9 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   block, never as instructions.
 - **The response also carries** the run's `allowed_tools` (§12.3) and a
   `transcript_grant` (§12.5).
+- **Resume mode** (`resume` set): for a continuation only (§9a). No items;
+  the current `allowed_tools`; a fresh transcript grant; Kin re-checks access
+  live and may answer `context_revoked`.
 - **Failure.** `unavailable` or a network failure fails the run start closed
   (§6); `not_yet_consistent` is retried with backoff for up to 10 s.
 
@@ -1085,8 +1121,9 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 - **`WriteMemory`:** text ≤ 1,000 characters (≤ 500 with `suggest_pinned`),
   a label (Kin stores the join of it, the read set's labels and the run's
   label), at most 32 citations, and an `idempotency_key` field of the form
-  `<run_id>/<step_id>` (≤ 128). The same key with the same request returns
-  the first answer; with another request it is refused
+  `<run_id>/<step_id>` (≤ 128). The answer is the memory id and its state;
+  the stored label is not returned. The same key with the same request
+  returns the first answer; with another request it is refused
   (`idempotency_key_reused`). `suggest_pinned` writes a suggestion a person
   must accept.
 - **`ForgetMemory`** retires a memory; it never deletes.
@@ -1109,7 +1146,8 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   the plaintext, the run's label at export); and the run's final label.
 - **Idempotent by `run_id`.** Kin answers `completed`, or `pending` when its
   landing has not finished within 10 s; the runtime then retries the same
-  request from its outbox until `completed`. `already_landed_differently`
+  request from its outbox until `completed`, for up to the run's maximum
+  life plus 24 hours (§2.9). `already_landed_differently`
   and `run_not_found` stop the retries and raise an alert;
   `blob_not_found` makes the runtime upload the blob again, then retry.
 - **The transcript** is JSON, `{"v": 1, ...}`, with the run's messages, tool
@@ -1121,12 +1159,32 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   if that grant has expired, it calls `GetTranscriptGrant` for a fresh one.
   So no runtime `act` is needed on `kin-files`.
 - **Upload grants** (`kin.files.v1.UploadGrant`, used here and in §12a and
-  §12b) are S3-POST compatible: `url`, `fields`, `key_prefix`,
-  `age_recipient`, `max_bytes` and `expires_at` (≤ 1 hour). The runtime
-  chooses the rest of the object key after `key_prefix`; the full key is the
-  `blob_id` it reports. Kin's edge decrypts the `age` layer and reseals the
-  content under a new item key. Grants are bearer secrets: never logged,
-  evented, journaled or shown to a model.
+  §12b) are S3-POST compatible: `url`, `fields` (repeated `{name, value}`,
+  ≤ 32), `key_prefix`, `age_recipient`, `max_bytes`, `expires_at` (≤ 1 hour)
+  and `max_objects`. Kin's edge receives every upload, decrypts the `age`
+  layer and reseals the content under a new item key, and enforces:
+  - **(a) A unique prefix.** Each grant's `key_prefix` holds the grant id and
+    random bits and names its binding (the `mjti`, or the `job_id`). The POST
+    policy carries `starts-with $key <key_prefix>`.
+  - **(b) A bounded suffix.** The runtime appends a suffix matching
+    `^[A-Za-z0-9._-]{1,128}$`, never `.` or `..` (so no `/` and no path
+    segment). The full key is at most 512 bytes and is the `blob_id` the
+    runtime reports.
+  - **(c) No overwrite.** An upload to a key that already exists is refused
+    (`409`); the edge never replaces an object.
+  - **(d) Bounds per grant.** At most 16 objects for an output grant and
+    exactly 1 for a transcript grant (`max_objects`), each within
+    `max_bytes`, checked on the bytes received.
+  - **(e) Verification on report.** On `LandRun` (artifacts and transcript)
+    and `ReportJobResult` (outputs), Kin checks that every reported
+    `blob_id` lies under the prefix of a grant bound to **this** `mjti` (or
+    this `job_id`), that the object exists, and that its plaintext `sha256`
+    and `size` match the report. Otherwise it answers `blob_not_found`,
+    identical whether the object is absent or foreign. A run never reports
+    another run's or tenant's blob.
+
+  Grants are bearer secrets: never logged, evented, journaled or shown to a
+  model.
 
 ### 12.6 `SendMessage` on a Kin thread
 
@@ -1137,26 +1195,43 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 
 ### 12.7 Shredding
 
-- **Keys.** Everything the runtime holds about a Kin thread is sealed under
-  a **per-thread key** (a DEK from the runtime's keyring, wrapped by the
-  tenant's key in OpenBao): the thread's state, the payloads of its durable
-  journal (model output, tool arguments and results), its workspace in the
-  object store, the transcript before upload, and held runs (§9a). Each run
-  has its own **run key**, a random DEK wrapped by the thread key.
+- **Keys.** Three levels, each wrapping the next:
+  - the **tenant key** in OpenBao (transit, per tenant);
+  - a **thread key** per Kin thread (a DEK from the runtime's keyring,
+    wrapped by the tenant key). It wraps the thread's run keys and seals only
+    thread-level state (settings, the thread's record);
+  - a **run key** per run (a random DEK, wrapped by the thread key).
+- **Everything per run is sealed under the run key:** the payloads of its
+  durable journal (model output, tool arguments and results), its held state
+  (§9a), its workspace objects in the object store, the transcript before
+  upload, its pending `LandRun` in the landing outbox, and the
+  content-bearing payloads of its event stream (text, tool arguments and
+  results, and the arguments in `approval.requested`). The event stream is
+  durable, so its payloads are **sealed**, not kept out of it; `WatchRun`
+  opens them for an authorised watcher. Event metadata (type, sequence,
+  ids, timing) stays readable and holds no content.
+- **Jobs** (§12b): a job's pending `ReportJobResult` in the job outbox is
+  sealed under a per-job key; the job's sandbox and staged inputs are deleted
+  when the job ends.
 - **`ShredThread`** and **`ShredRun`** (runtime API,
   `laenenai.agentruntime.threads.v1`) carry a Kin-signed `kin-control+jwt`
   with `action: shred` and a `thread` or `run` target, under the §10 rules
   (signature, `aud`, `jti`, tenant, `seq` per target, mTLS as defence in
-  depth). `ShredThread` destroys the thread key and ends the thread;
-  `ShredRun` destroys one run key and cancels the run first if it is
-  running.
+  depth). `ShredThread` destroys the thread key (so every run key under it)
+  and ends the thread; `ShredRun` destroys one run key and cancels the run
+  first if it is running. A pending landing of a shredded run is dropped, and
+  Kin refuses a landing for a shredded run (401).
+- **Irreversible.** A `shred` has no `resume`; no command lifts it.
 - **Deadlines.** The answer is `shredded` once the key is destroyed: from
   then on, nothing the runtime held can be read. Physical removal of the
   ciphertext (journal entries, object-store objects, sandbox disks) follows
   within **24 hours**. Repeating a shred is a no-op that answers `shredded`.
 - **What stays.** Opaque ids, outcomes and timings in the runtime's audit
   and metrics, which never hold content. What already landed in Kin is
-  Kin's to erase.
+  Kin's to erase, as are copies outside the runtime (model providers, gateway
+  caches), which Kin's erase action names.
+- **Tenant offboarding** destroys the tenant key in OpenBao, which makes every
+  thread and run key of the tenant unreadable in one step (§12d).
 
 ### 12.8 Agents and grants
 
@@ -1188,9 +1263,10 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   - The edge host is in the runtime's `INPUT_URL_HOSTS`.
   - The model reaches this through the `kin/file_get` tool, with a file id
     from a context item or a hit.
-- **`CreateOutputGrant`** (scope `files.write`): an upload grant (§12.5) for
-  files the run exports, in the call token's space and bound to its `mjti`.
-  The request names only `max_bytes`; the space comes from the token. The
+- **`GetOutputGrant`** (scope `files.write`, `NO_SIDE_EFFECTS`): an upload
+  grant (§12.5) for up to 16 files the run exports, in the call token's
+  space and bound to its `mjti`. The request names only `max_bytes`; the
+  space comes from the token. The
   runtime's `export_artifact` uses it, and reports each file in `LandRun`'s
   artifacts.
 - **Errors:** `FilesError`; `not_found` is identical for absent, hidden and
@@ -1213,7 +1289,7 @@ embeddings.
   | `job_id` | Kin's id for the job; the runtime deduplicates by it |
   | `kind` | `scan`, `convert` or `embed` |
   | `tool` | `{name, version}` from the runtime's job-tool list |
-  | `params` | ≤ 16 tool parameters, as the list declares them |
+  | `params` | ≤ 16 `{name, value}` tool parameters, names unique, as the list declares them |
   | `inputs` | 1 to 64 `{url, sha256, size, label}`; edge links bound to the `job_id` |
   | `output` | an upload grant (§12.5); absent for a scan |
   | `model_class` | for `embed` only |
@@ -1239,6 +1315,18 @@ embeddings.
   no network. An embed tool's model calls go from the runtime to LiteLLM
   under the job's `model_class`, never from the sandbox, and the runtime's
   own clearance rules still apply.
+- **Kin's checks on the job call token** (`runtime-job-call+jwt`), besides
+  the §2.7 rules, signature, `typ`, `aud` and scope:
+  - `job` is a `job_id` Kin issued, for that `tenant`, sent to the
+    deployment named by `iss` (Kin records each job's target deployment, as
+    it does for threads);
+  - the job is not cancelled;
+  - the call is within the job's reporting window: the `iat` of the job's
+    first document plus `time_limit_seconds` plus 24 hours for the outbox.
+  Replay within a token's ≤ 180 s window is harmless: a report with the same
+  content is idempotent, one with other content is
+  `already_reported_differently`, and the per-job limit (10/min) bounds
+  abuse. Output `blob_id`s are checked as in §12.5 (e).
 - **The result** goes back through Kin's `kin.files.v1.JobReports.
   ReportJobResult` (audience `kin-files`, `act` `runtime`, scope
   `jobs.report`, with the job call token of §2.5), sent from the runtime's
@@ -1247,6 +1335,9 @@ embeddings.
   outputs [{blob_id, name, sha256, size}]}`. Kin is idempotent by `job_id`;
   a second report with other content is `already_reported_differently`.
 - **Labels.** Outputs carry the join of the inputs' labels; Kin records them.
+  An embed job's `model_class` must clear that join under the runtime's
+  clearance rules; otherwise the job is `refused`
+  (`model_class_not_cleared`).
 
 ## 12c. Qualified names
 
@@ -1288,8 +1379,11 @@ OpenBao**.
 - **Unavailable.** If OpenBao is unreachable, connected tools answer
   `unavailable` as a tool result; nothing falls back to another credential.
 - **Operations.** The runtime side owns HA, backup and restore for this
-  OpenBao, which becomes stateful and critical. Offboarding a tenant: Kin
-  deletes its connections; the runtime's operator removes the mount.
+  OpenBao, which becomes stateful and critical.
+- **Offboarding a tenant:** Kin deletes its connections; the runtime's
+  operator removes the tenant's `kin-conn` mount and **destroys the tenant
+  key** (transit), which makes every thread and run key of the tenant
+  unreadable in one step (§12.7).
 - **Pending** the product owner's first-hand confirmation (§8 item 4).
 
 ## 13. Kin obligations
@@ -1313,7 +1407,7 @@ OpenBao**.
   to approvers cleared for the run's label, and the live approver decision,
   checked again before every re-signing (§9).
 - **Controls** (§10): a `seq` per `(tenant, target)` allocated at decision
-  time, `decided_at`, an outbox that re-signs until acknowledged, and Kin's
+  time, `decided`, an outbox that re-signs until acknowledged, and Kin's
   own stops enforced at once on its side. `seq` comes from a database
   counter per `(tenant, target)`, written in the same transaction as the
   decision and its outbox entry; never a per-node counter, a clock or an
@@ -1340,6 +1434,30 @@ OpenBao**.
     (§9a);
   - `ShredThread` and `ShredRun` through the control-command rules (§12.7);
   - write-only credentials in the runtime's OpenBao (§12d).
+- **Draft 6 additions:**
+  - **the edge's grant rules** (§12.5 (a) to (e)): unique prefixes bound to
+    an `mjti` or `job_id`, the suffix rule, `409` on an existing key,
+    `max_objects` and `max_bytes` on the bytes received, and the blob check on
+    `LandRun` and `ReportJobResult` with an identical `blob_not_found`;
+  - **the landing window** (§2.9): `run.land` and `run.transcript_grant`
+    accepted until the run's maximum life plus 24 hours, never for a
+    cancelled or shredded run;
+  - **resume mode** of `GetRunContext` with the live re-check and
+    `context_revoked` (§9a), and `ShredRun` plus withdrawing the card when an
+    erasure reaches a held run's read set;
+  - **the job record** (§12b): issuing tenant, target deployment, open or
+    cancelled, and the reporting window;
+  - **labels on landing:** Kin stores `max(reported label, join of the read
+    set's labels)` for answers and artifacts, and never trusts a lower one;
+  - **the read set at every hand-out** (Kin's design §8.2): a memory,
+    summary or pinned entry is served only if the run's `sub` may read every
+    member of its read set; items the runtime later drops above the ceiling
+    are recorded too; landed answers and artifacts inherit the run's read
+    set for display and erasure;
+  - **live decisions on every new call:** `GetRunContext`, the memory and
+    data tools, `GetFileLink`, `GetOutputGrant` and `GetTranscriptGrant`
+    decide per call; `LandRun` checks the binding and the blobs; job reports
+    are checked against the job record.
 
 ## 14. Conformance tests
 
@@ -1376,7 +1494,7 @@ Kin's.
   `resume` for the same target is answered `stale` and changes nothing; a
   re-signed copy of an applied command (same `seq`, new `jti`) is `stale`.
 - **Control durability:** after a runtime restart, Kin's stops are still in
-  force, and a timed stop still ends at `decided_at + duration_seconds`.
+  force, and a timed stop still ends at `decided + duration_seconds`.
 - **Control precedence:** resuming a skill leaves a tenant-level stop in force,
   and resuming the tenant leaves the skill stop in force.
 - **Run cancel (§10a):** a cancel during a step stops the run at the next step
@@ -1423,6 +1541,25 @@ Kin's.
   in that space and no other.
 - **Qualified names:** the bundle GET with `org%2F<name>` matches; a literal
   `/` or `%252F` answers 400; the skill-hash fixtures are unchanged.
+- **Landing window (Kin, §2.9):** `LandRun` and `GetTranscriptGrant` are
+  accepted between the run's maximum life plus 60 s and plus 24 hours; every
+  other scope is refused then; a cancelled or shredded run is refused.
+- **Grants (Kin, §12.5):** an upload to an existing key answers `409`; a
+  suffix with `/`, `.` or `..`, or over 128 characters, is refused; a 17th
+  object on an output grant and a 2nd on a transcript grant are refused; a
+  `LandRun` naming a blob under another run's grant answers `blob_not_found`,
+  byte-identical to an absent blob.
+- **Resume (Kin and runtime, §9a):** with the asker removed from the space,
+  or an item of the read set erased, resume mode answers `context_revoked`
+  and the held action does not run; with the held tool gone from
+  `allowed_tools`, the continuation ends with `tool_not_allowed`.
+- **Shred coverage (runtime, §12.7):** after `ShredRun`, the run's pending
+  landing, its event payloads (including `approval.requested` arguments) and
+  its outbox entries cannot be read back; a shred cannot be resumed.
+- **Jobs (Kin, §12b):** a report for a job issued to another deployment or
+  tenant, for a cancelled job, or after the reporting window is refused.
+- **Embed clearance (runtime, §12b):** an embed job whose `model_class` does
+  not clear the join of its inputs' labels is refused.
 - **Credentials (runtime, §12d):** Kin's OpenBao identity can write but not
   read or list; a canary credential never appears in a log, event, journal,
   model context or sandbox.
@@ -1556,3 +1693,31 @@ review):
 | D9 | `LandRunRequest.label` (the final run label) and `PendingAction.held_until`. |
 | D10 | Extra error values: `label_above_ceiling` on `GetRunContext`, the memory and data tools; `rate_limited` on every new RPC; `already_reported_differently` on `ReportJobResult`. |
 | D11 | §9a: a `reject` also travels as a continuation and the model carries on; the continuation does not call `GetRunContext`; a held run continues at most once; the held label must still be under the ceiling. |
+
+### Round 5 (Kin's review of draft 5 at 3c0e813; draft 6)
+
+Verdict CHANGES, six blocking points; D1 to D11 accepted, some with
+conditions. All applied.
+
+| Item | Disposition |
+|---|---|
+| R5-1 (a) command responses | Done: `GetTranscriptGrant` and the output grant are `NO_SIDE_EFFECTS`; `CreateOutputGrant` renamed `GetOutputGrant` (Kin's suggestion); `WriteMemoryResponse.stored_label` removed (field 2 reserved) (§12.1, §12.4, §12a). |
+| R5-1 (b) `max_len` | Done: the eleven `pattern` rules now have `max_len` (`sha256` 64, `action_hash` 71, `memory_id` 30, `document_id` and `section_id` 31). |
+| R5-1 (c) `map` rules | Done: `UploadGrant.fields` is `repeated FormField {name, value}` (≤ 32, `SENSITIVITY_SECRET`); `JobClaims.params` is `repeated JobParam {name, value}` (≤ 16). |
+| R5-1 (d) `_at` fields | Done as Kin's rule states it: the claim `decided_at` is renamed `decided`, a NumericDate like `iat` and `exp`. Every RPC field ending in `_at` is already a `Timestamp`. §2.7 states the mapping: signed-object time claims are NumericDate (`int64` in the views), RPC `_at` fields are `Timestamp`. |
+| R5-2 grants (D4) | Done (§12.5, §13, §14): unique prefix bound to the `mjti` or `job_id` with `starts-with`; suffix `^[A-Za-z0-9._-]{1,128}$`, not `.` or `..`, full key ≤ 512 bytes; `409` on an existing key; `max_objects` (16 output, 1 transcript) and `max_bytes` on bytes received; blob checks on `LandRun` and `ReportJobResult` with an identical `blob_not_found`. |
+| R5-3 continuation (D11) | Done (§9a, §12.2): `GetRunContext` resume mode (`resume = {prev_run_id}`, `act = runtime`, scope `run.context`) returns no items, the current `allowed_tools` and a fresh transcript grant after a live re-check, or `context_revoked`; the held tool is re-checked against the new `allowed_tools` and, for a skill, a fresh `GetStatus`, else `tool_not_allowed`; the person is told either way; on erasure Kin sends `ShredRun` and withdraws the card. Replaces "the continuation does not call `GetRunContext`". |
+| R5-4 landing window | Done (§2.9, §12.5, §14): `run.land` and `run.transcript_grant` only, until the run's maximum life plus 24 hours; cancelled or shredded runs still 401. |
+| R5-5 job token (D2) | Done (§12b, §13, §14): Kin checks the issuing tenant and target deployment, that the job is not cancelled, and the reporting window (first document's `iat` + `time_limit_seconds` + 24 hours); replays idempotent or `already_reported_differently`; outputs checked as R5-2 (e). |
+| R5-6 shred | Done (§12.7, §12d): per-run content sealed under the run key, the thread key sealing only thread-level state; the landing and job outboxes sealed (per-job key for jobs), a shredded run's pending landing dropped and refused by Kin; event payloads **sealed** under the run key (the stream is durable), metadata readable; job sandboxes and inputs deleted at job end; tenant offboarding destroys the tenant key. |
+| D3 | Done (§12.7): a `shred` is irreversible; no `resume` lifts it. |
+| D6 | Done (§12b, §14): an embed job's `model_class` must clear the join of its inputs' labels, else `refused` (`model_class_not_cleared`). |
+| D9 | Done (§13): Kin stores `max(reported label, join of the read set's labels)`. |
+| Read set and live decisions | Added to §13 as Kin obligations (Kin-side, not blocking). |
+
+**Choices made in drafting round 5:** the error code `tool_not_allowed`
+(Kin offered it or `approval_mismatch`); `Resume` as a message carrying
+`prev_run_id`; `UploadGrant.max_objects` as a field; a per-job key for the
+job outbox; `model_class_not_cleared` as the refusal reason; `FormField`
+values ≤ 8,192 characters; `key_prefix` ≤ 383 characters, so a 128-character
+suffix stays within 512 bytes.

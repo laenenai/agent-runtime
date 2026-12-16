@@ -569,7 +569,7 @@ message ControlCommand {
     (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
     (buf.validate.field).string = {max_len: 200}
   ];
-  // DurationSeconds expires a stop at decided_at + duration_seconds; 0 means
+  // DurationSeconds expires a stop at decided + duration_seconds; 0 means
   // until resumed. At most 30 days.
   uint32 duration_seconds = 7 [(buf.validate.field).uint32 = {lte: 2592000}];
   // Seq orders Kin's decisions on one target: strictly increasing per
@@ -579,9 +579,9 @@ message ControlCommand {
     gte: 1
     lte: 9007199254740991
   }];
-  // DecidedAt is when Kin made the decision; a stop's duration runs from it.
-  // Kept when the command is re-signed.
-  int64 decided_at = 12 [
+  // Decided is when Kin made the decision, a NumericDate like iat and exp; a
+  // stop's duration runs from it. Kept when the command is re-signed.
+  int64 decided = 12 [
     (buf.validate.field).required = true,
     (buf.validate.field).int64 = {gt: 0}
   ];

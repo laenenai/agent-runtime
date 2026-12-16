@@ -30,6 +30,7 @@ service AgentContext {
       errors: "AGENTS_ERROR_INVALID_ARGUMENT"
       errors: "AGENTS_ERROR_LABEL_ABOVE_CEILING"
       errors: "AGENTS_ERROR_NOT_YET_CONSISTENT"
+      errors: "AGENTS_ERROR_CONTEXT_REVOKED"
       errors: "AGENTS_ERROR_RATE_LIMITED"
       errors: "AGENTS_ERROR_UNAVAILABLE"
     };
@@ -39,7 +40,8 @@ service AgentContext {
 // RunLanding receives a finished run.
 service RunLanding {
   // LandRun records a finished run's answers, artifacts, transcript and
-  // outcome (README §12.5). Idempotent by run_id. Scope: run.land.
+  // outcome (README §12.5). Idempotent by run_id. Accepted until the run's
+  // maximum life plus 24 hours (README §2.9). Scope: run.land.
   rpc LandRun(LandRunRequest) returns (LandRunResponse) {
     option idempotency_level = IDEMPOTENT;
     option (kin.method) = {
@@ -53,8 +55,12 @@ service RunLanding {
     };
   }
   // GetTranscriptGrant returns a fresh transcript grant when the one from
-  // GetRunContext has expired. Scope: run.transcript_grant.
+  // GetRunContext has expired. A grant is a capability, not a stored change,
+  // so the method is NO_SIDE_EFFECTS; the listener is POST only. Accepted
+  // until the run's maximum life plus 24 hours (README §2.9). Scope:
+  // run.transcript_grant.
   rpc GetTranscriptGrant(GetTranscriptGrantRequest) returns (GetTranscriptGrantResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
     option (kin.method) = {
       errors: "AGENTS_ERROR_UNAUTHENTICATED"
       errors: "AGENTS_ERROR_INVALID_ARGUMENT"
@@ -121,6 +127,13 @@ enum AgentsError {
     connect_code: "unavailable"
     guidance: "GetRunContext: fail closed. LandRun: retry with backoff."
   }];
+  // GetRunContext in resume mode only: the asker's rights, the grant, or an
+  // item of the held run's read set changed since the run was held (README
+  // §9a).
+  AGENTS_ERROR_CONTEXT_REVOKED = 10 [(kin.error) = {
+    connect_code: "failed_precondition"
+    guidance: "End the continuation and tell the person; Kin offers Try again."
+  }];
 }
 
 // GetRunContextRequest asks for the starting context. The focus is Kin's own
@@ -141,8 +154,27 @@ message GetRunContextRequest {
     gte: 256
     lte: 64000
   }];
-  // RunState is the run's starting state (README §11.1).
+  // RunState is the run's starting state (README §11.1); in resume mode,
+  // the held run's label.
   kin.threads.v1.RunState run_state = 3 [(buf.validate.field).required = true];
+  // Resume, when set, asks for resume mode for a continuation (README §9a):
+  // Kin re-checks access live and returns no items, only the current
+  // allowed_tools and a fresh transcript grant.
+  Resume resume = 4;
+}
+
+// Resume names the held run a continuation resumes.
+message Resume {
+  // PrevRunId is the run id of the held run; it must equal the continuation's
+  // prev_run_id, and the call token's mjti must be the continuation's.
+  string prev_run_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
 }
 
 // ContextKind says what a context item is.
@@ -203,7 +235,7 @@ message ContextItem {
 // GetRunContextResponse is the starting context.
 message GetRunContextResponse {
   // Items are the focus, then pinned entries, then the conversation (oldest
-  // first).
+  // first). Empty in resume mode.
   repeated ContextItem items = 1 [(buf.validate.field).repeated = {max_items: 2000}];
   // AllowedTools are the qualified names of the tools this run may use
   // (README §12.3). Empty means no tools beyond the runtime's mechanics.
@@ -336,8 +368,8 @@ message LandedArtifact {
       max_len: 255
     }
   ];
-  // BlobId is the object key it was uploaded under, from an output grant of
-  // this run.
+  // BlobId is the object key it was uploaded under, under the prefix of an
+  // output grant bound to this run's mjti (README §12.5).
   string blob_id = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -348,7 +380,10 @@ message LandedArtifact {
   // Sha256 is the lowercase hex SHA-256 of the plaintext.
   string sha256 = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^[0-9a-f]{64}$"}
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
   ];
   // Size is the plaintext size in bytes.
   int64 size = 4 [(buf.validate.field).int64 = {gte: 0}];
@@ -391,7 +426,10 @@ message PendingAction {
   // ActionHash is the action hash v1 (README §9.1).
   string action_hash = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^sha256:[0-9a-f]{64}$"}
+    (buf.validate.field).string = {
+      max_len: 71
+      pattern: "^sha256:[0-9a-f]{64}$"
+    }
   ];
   // Label is the run's label when it asked.
   kin.threads.v1.SensitivityLabel label = 4 [(buf.validate.field).required = true];

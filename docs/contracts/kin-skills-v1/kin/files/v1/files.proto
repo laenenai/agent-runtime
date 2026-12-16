@@ -30,9 +30,12 @@ service FileAccess {
       errors: "FILES_ERROR_UNAVAILABLE"
     };
   }
-  // CreateOutputGrant returns an upload grant for files the run exports, in
-  // the call token's space and bound to its mjti. Scope: files.write.
-  rpc CreateOutputGrant(CreateOutputGrantRequest) returns (CreateOutputGrantResponse) {
+  // GetOutputGrant returns an upload grant for files the run exports, in the
+  // call token's space and bound to its mjti. The grant is a capability, not
+  // a stored change, so the method is NO_SIDE_EFFECTS (README §12.5); the
+  // listener is POST only. Scope: files.write.
+  rpc GetOutputGrant(GetOutputGrantRequest) returns (GetOutputGrantResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
     option (kin.method) = {
       errors: "FILES_ERROR_UNAUTHENTICATED"
       errors: "FILES_ERROR_INVALID_ARGUMENT"
@@ -137,16 +140,17 @@ message UploadGrant {
     (kin.field) = {sensitivity: SENSITIVITY_SECRET},
     (buf.validate.field).string = {max_len: 2048}
   ];
-  // Fields are the form fields to send with the POST, policy included.
-  map<string, string> fields = 2 [
-    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
-    (buf.validate.field).map = {max_pairs: 32}
-  ];
-  // KeyPrefix is the prefix every object key must start with. The runtime
-  // chooses the rest of the key; the full key is the blob id it reports.
+  // Fields are the form fields to send with the POST, policy included, in
+  // order. Names are unique.
+  repeated FormField fields = 2 [(buf.validate.field).repeated = {max_items: 32}];
+  // KeyPrefix is unique to this grant: it holds the grant id and random
+  // bits, and names the grant's binding (the mjti or the job_id). The POST
+  // policy carries "starts-with $key <key_prefix>". The runtime appends a
+  // suffix matching ^[A-Za-z0-9._-]{1,128}$ (not "." or ".."); the full key,
+  // at most 512 bytes, is the blob id it reports (README §12.5).
   string key_prefix = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {max_len: 256}
+    (buf.validate.field).string = {max_len: 383}
   ];
   // AgeRecipient is Kin's age X25519 recipient for this grant.
   string age_recipient = 4 [
@@ -160,6 +164,30 @@ message UploadGrant {
   }];
   // ExpiresAt is when the grant stops accepting uploads; at most 1 hour away.
   google.protobuf.Timestamp expires_at = 6 [(buf.validate.field).required = true];
+  // MaxObjects is how many objects the grant accepts: at most 16 for an
+  // output grant, exactly 1 for a transcript grant.
+  int32 max_objects = 7 [(buf.validate.field).int32 = {
+    gte: 1
+    lte: 16
+  }];
+}
+
+// FormField is one form field of an upload grant. Both parts are secret: the
+// policy and its signature are among them.
+message FormField {
+  // Name is the form field's name.
+  string name = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 128
+    }
+  ];
+  // Value is the form field's value.
+  string value = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
+    (buf.validate.field).string = {max_len: 8192}
+  ];
 }
 
 // GetFileLinkRequest names one file version or copy.
@@ -199,7 +227,10 @@ message GetFileLinkResponse {
   // Sha256 is the lowercase hex SHA-256 of the plaintext the edge streams.
   string sha256 = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^[0-9a-f]{64}$"}
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
   ];
   // Size is the plaintext size in bytes.
   int64 size = 3 [(buf.validate.field).int64 = {gte: 0}];
@@ -210,9 +241,9 @@ message GetFileLinkResponse {
   google.protobuf.Timestamp expires_at = 5 [(buf.validate.field).required = true];
 }
 
-// CreateOutputGrantRequest asks for one upload grant. The space and run come
+// GetOutputGrantRequest asks for one upload grant. The space and run come
 // from the call token, never from the request.
-message CreateOutputGrantRequest {
+message GetOutputGrantRequest {
   // MaxBytes is the largest object the runtime will upload.
   int64 max_bytes = 1 [(buf.validate.field).int64 = {
     gt: 0
@@ -220,8 +251,8 @@ message CreateOutputGrantRequest {
   }];
 }
 
-// CreateOutputGrantResponse carries the grant.
-message CreateOutputGrantResponse {
+// GetOutputGrantResponse carries the grant.
+message GetOutputGrantResponse {
   // Grant is the upload grant, bound to the call token's mjti.
   UploadGrant grant = 1 [(buf.validate.field).required = true];
 }
@@ -280,22 +311,8 @@ message JobClaims {
   // Tool is one entry of the runtime's published job-tool list.
   JobTool tool = 6 [(buf.validate.field).required = true];
   // Params are the tool's parameters, as its published list declares them
-  // (for example the target format of a conversion).
-  map<string, string> params = 7 [
-    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).map = {
-      max_pairs: 16
-      keys: {
-        string: {
-          max_len: 64
-          pattern: "^[a-z0-9_]+$"
-        }
-      }
-      values: {
-        string: {max_len: 256}
-      }
-    }
-  ];
+  // (for example the target format of a conversion). Names are unique.
+  repeated JobParam params = 7 [(buf.validate.field).repeated = {max_items: 16}];
   // Inputs are the files the job reads, 1 to 64.
   repeated JobInput inputs = 8 [(buf.validate.field).repeated = {
     min_items: 1
@@ -328,6 +345,23 @@ message JobClaims {
   int64 exp = 14 [
     (buf.validate.field).required = true,
     (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
+// JobParam is one parameter of a job tool.
+message JobParam {
+  // Name is a parameter name the tool's published list declares.
+  string name = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[a-z0-9_]+$"
+    }
+  ];
+  // Value is the parameter's value.
+  string value = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {max_len: 256}
   ];
 }
 
@@ -364,7 +398,10 @@ message JobInput {
   // Sha256 is the lowercase hex SHA-256 of the plaintext.
   string sha256 = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^[0-9a-f]{64}$"}
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
   ];
   // Size is the plaintext size in bytes.
   int64 size = 3 [(buf.validate.field).int64 = {gte: 0}];
@@ -423,7 +460,8 @@ message ReportJobResultRequest {
 
 // JobOutput is one object a job uploaded.
 message JobOutput {
-  // BlobId is the full object key, which starts with the grant's key_prefix.
+  // BlobId is the full object key, under the prefix of the job's output
+  // grant (README §12.5).
   string blob_id = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -443,7 +481,10 @@ message JobOutput {
   // Sha256 is the lowercase hex SHA-256 of the plaintext.
   string sha256 = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {pattern: "^[0-9a-f]{64}$"}
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
   ];
   // Size is the plaintext size in bytes.
   int64 size = 4 [(buf.validate.field).int64 = {gte: 0}];
