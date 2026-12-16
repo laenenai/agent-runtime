@@ -32,6 +32,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -126,6 +127,15 @@ func run() error {
 		AllowedHosts:      splitEnv("OUTPUT_URL_HOSTS"),
 		AllowPrivate:      boolEnv("OUTPUT_ALLOW_PRIVATE", false),
 	})
+	// The input policy is fail-closed: an empty INPUT_URL_HOSTS refuses every
+	// input URL. A malformed value is a startup error rather than a silent
+	// change of limit or security posture.
+	inputCfg, err := inputfetch.ConfigFromEnv()
+	if err != nil {
+		return fmt.Errorf("apigw: %w", err)
+	}
+	inputCfg.Identity = inputIdentity
+	inputs := inputfetch.New(inputCfg)
 
 	handler := apigw.New(
 		apigw.Config{
@@ -143,6 +153,7 @@ func run() error {
 			// so this is a development convenience; large production inputs
 			// come as presigned URLs.
 			MaxDevFileBytes: int64Env("MAX_DEV_FILE_BYTES", 0),
+			Inputs:          inputs,
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},

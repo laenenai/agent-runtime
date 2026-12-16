@@ -447,7 +447,7 @@ Sandbox outputs inherit the run level at the time they were produced. Content fr
 The app owns document storage and its permissions, and hands the runtime **presigned S3 URLs**. This is good least privilege: the runtime holds no broad S3 credentials. Rules:
 
 1. **URLs are bearer secrets.** They never enter the LLM context, logs or events. The agent sees only a file ID, name and type.
-2. **Signed manifest, not bare URLs.** The app passes a manifest it signs (JWT), containing for each file: URL, file ID, content hash (if known), owner, **classification label with compartments**, and permissions. Labels in an unsigned request are not trusted.
+2. **Bare presigned URLs, no separate manifest** *(amended 2026-12-16, input design §5 decision 4)*. Each input is `{name, url, sha256?}` on `SendMessage`. Classification labels and compartments travel in the run token (§17a), which the app signs; the presigned URL is itself signed by the app's storage, so a per-file signed manifest would add a second signature with nothing new to protect. Labels in an unsigned request are still not trusted.
 3. **Copy at intake.** The core fetches each file immediately into the tenant's NATS Object Store and records its hash. That handles URL expiry during long runs and approvals, makes the input immutable for the whole run, and gives the audit trail an exact record.
 4. **Only the core fetches.** Sandbox nodes never reach S3; their only connection stays NATS.
 5. **SSRF protection.** URLs are accepted only for the app's configured S3 endpoints and buckets. Redirects are refused. Size limits apply.

@@ -1,5 +1,6 @@
 // Package audit publishes content-free operational records to the AUDIT_EVENTS
-// stream: one per finished run, and one per control switch change.
+// stream: one per finished run, one per control switch change, and one per
+// intake that fetched input files from presigned URLs.
 //
 // A run record is what an auditor needs to answer who ran what, with which
 // skills and tools, and how it ended. It deliberately cannot answer what was
@@ -12,6 +13,10 @@
 // record carries, because the reason is shown to the model and the user; it is
 // never interpolated into an error.
 //
+// An input record says which files one request staged and their plaintext
+// digests. It has no field for the presigned URL or its host: the URL is a
+// bearer credential.
+//
 // Invariants:
 //   - Every record goes to audit.<tenant>.<kind>, and a tenant passes
 //     natsx.ValidID before it becomes part of a subject or a message ID. A
@@ -20,6 +25,8 @@
 //     leaves one message on the stream rather than two.
 //   - A control record's message ID is control/<kv revision>, so retrying the
 //     same change cannot duplicate it and two changes cannot collapse into one.
+//   - An input record's message ID is input/<run_id>, so a retried intake
+//     leaves one record.
 package audit
 
 import (
@@ -141,6 +148,32 @@ type ControlRecord struct {
 // must pass natsx.ValidID; Publish checks it before using the result.
 func Subject(tenant string) string { return "audit." + tenant + ".run" }
 
+// InputSchema identifies an intake record's shape.
+const InputSchema = "agent-runtime.audit.input.v1"
+
+// InputRecord is one request's content-free intake record: which run it belonged
+// to and what each staged file was. It has no URL and no host field; the
+// presigned URL is a bearer credential.
+type InputRecord struct {
+	Schema string            `json:"schema"`
+	Tenant string            `json:"tenant"`
+	Thread string            `json:"thread"`
+	Run    string            `json:"run"`
+	Files  []InputFileRecord `json:"files,omitempty"`
+}
+
+// InputFileRecord is one input that landed in temporary storage. SHA256 is the
+// hex digest of the plaintext the sandbox received.
+type InputFileRecord struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// InputSubject is the NATS subject carrying a tenant's input audit records.
+// PublishInput checks the tenant before using the result.
+func InputSubject(tenant string) string { return "audit." + tenant + ".input" }
+
 // ControlSubject is the NATS subject carrying control records for tenant. An
 // empty tenant is the global scope. PublishControl checks the tenant before
 // using the result.
@@ -167,6 +200,30 @@ func Publish(ctx context.Context, js jetstream.JetStream, rec RunRecord) error {
 	}
 	if _, err := js.Publish(ctx, Subject(rec.Tenant), data, jetstream.WithMsgID("run/"+rec.Run)); err != nil {
 		return fmt.Errorf("audit: publish run %s: %w", rec.Run, err)
+	}
+	return nil
+}
+
+// PublishInput writes one intake record to the tenant's input subject with
+// Nats-Msg-Id input/<run_id>, so a retried intake leaves one record. Every
+// identifier that reaches the subject or message ID is validated first; the
+// record carries no URL.
+func PublishInput(ctx context.Context, js jetstream.JetStream, rec InputRecord) error {
+	if !natsx.ValidID(rec.Tenant) {
+		return fmt.Errorf("audit: publish input: tenant: %w", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(rec.Thread) {
+		return fmt.Errorf("audit: publish input: thread: %w", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(rec.Run) {
+		return fmt.Errorf("audit: publish input: run: %w", natsx.ErrInvalidID)
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("audit: encode input for run %s: %w", rec.Run, err)
+	}
+	if _, err := js.Publish(ctx, InputSubject(rec.Tenant), data, jetstream.WithMsgID("input/"+rec.Run)); err != nil {
+		return fmt.Errorf("audit: publish input for run %s: %w", rec.Run, err)
 	}
 	return nil
 }

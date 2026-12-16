@@ -137,3 +137,71 @@ func TestPublishRejectsInvalidIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestInputSubject(t *testing.T) {
+	t.Parallel()
+	if got, want := audit.InputSubject("t1"), "audit.t1.input"; got != want {
+		t.Fatalf("InputSubject = %q, want %q", got, want)
+	}
+}
+
+// TestPublishInput proves an intake record lands on the tenant's input subject
+// exactly once, carries only the file names, sizes and plaintext digests, and
+// validates every identifier before it reaches the subject or message ID.
+func TestPublishInput(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	rec := audit.InputRecord{
+		Schema: audit.InputSchema,
+		Tenant: "t1",
+		Thread: "s1",
+		Run:    "r1",
+		Files: []audit.InputFileRecord{
+			{Name: "a.pdf", Size: 10, SHA256: strings.Repeat("a", 64)},
+		},
+	}
+	for i := 0; i < 2; i++ {
+		if err := audit.PublishInput(ctx, js, rec); err != nil {
+			t.Fatalf("PublishInput %d: %v", i+1, err)
+		}
+	}
+
+	stream, err := js.Stream(ctx, natsx.StreamAuditEvents)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if info.State.Msgs != 1 {
+		t.Fatalf("AUDIT_EVENTS holds %d messages, want 1 after publishing the same intake twice", info.State.Msgs)
+	}
+	msg, err := stream.GetMsg(ctx, info.State.LastSeq)
+	if err != nil {
+		t.Fatalf("GetMsg: %v", err)
+	}
+	if want := "audit.t1.input"; msg.Subject != want {
+		t.Errorf("message subject = %q, want %q", msg.Subject, want)
+	}
+	var stored audit.InputRecord
+	if err := json.Unmarshal(msg.Data, &stored); err != nil {
+		t.Fatalf("decode record: %v", err)
+	}
+	if stored.Run != rec.Run || len(stored.Files) != 1 || stored.Files[0].Name != "a.pdf" {
+		t.Errorf("stored record = %+v, want run %q with a.pdf", stored, rec.Run)
+	}
+
+	for _, bad := range []audit.InputRecord{
+		{Tenant: "a.b", Thread: "s1", Run: "r1"},
+		{Tenant: "t1", Thread: "a/b", Run: "r1"},
+		{Tenant: "t1", Thread: "s1", Run: "../r1"},
+	} {
+		if err := audit.PublishInput(ctx, js, bad); err == nil {
+			t.Errorf("PublishInput(%+v) succeeded, want an invalid identifier error", bad)
+		}
+	}
+}

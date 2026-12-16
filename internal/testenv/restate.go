@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +29,10 @@ const restateImage = "restatedev/restate:1.8.1"
 // restateStartAttempts bounds how often RestateEndpoint retries a container
 // start that failed for an infrastructure reason.
 const restateStartAttempts = 3
+
+// restateAdmins maps an ingress base URL to the admin base URL of the same
+// container, so a test can read application state through the admin query API.
+var restateAdmins sync.Map
 
 // RestateEndpoint serves defs from this process and returns an ingress client
 // for a Restate container registered against it.
@@ -117,11 +122,55 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 	}
 
 	uri := "http://host.testcontainers.internal:" + portStr
-	if err := register(ctx, "http://"+net.JoinHostPort(host, adminPort.Port()), uri); err != nil {
+	adminBase := "http://" + net.JoinHostPort(host, adminPort.Port())
+	if err := register(ctx, adminBase, uri); err != nil {
 		t.Fatalf("testenv: register deployment: %v", err)
 	}
 
-	return restatex.Ingress{BaseURL: "http://" + net.JoinHostPort(host, ingressPort.Port())}
+	ingressBase := "http://" + net.JoinHostPort(host, ingressPort.Port())
+	restateAdmins.Store(ingressBase, adminBase)
+	return restatex.Ingress{BaseURL: ingressBase}
+}
+
+// RestateQuery runs one SQL introspection query against the Restate container
+// RestateEndpoint started for ing and returns its rows. It is how a test reads
+// application state (the admin /query API) without calling a service handler.
+func RestateQuery(t *testing.T, ing restatex.Ingress, query string) []map[string]any {
+	t.Helper()
+	adminBase, ok := restateAdmins.Load(ing.BaseURL)
+	if !ok {
+		t.Fatalf("testenv: no Restate admin endpoint for ingress %s", ing.BaseURL)
+	}
+	payload, err := json.Marshal(struct {
+		Query string `json:"query"`
+	}{Query: query})
+	if err != nil {
+		t.Fatalf("testenv: encode query: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, adminBase.(string)+"/query", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("testenv: build query: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("testenv: query Restate: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<10))
+		t.Fatalf("testenv: query Restate returned %d: %s", res.StatusCode, body)
+	}
+	var out struct {
+		Rows []map[string]any `json:"rows"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("testenv: decode query result: %v", err)
+	}
+	return out.Rows
 }
 
 // register tells the admin API to discover the service endpoint. use_http_11

@@ -65,6 +65,18 @@ The runtime's sandbox-image settings:
 | `SANDBOX_IMAGE` | `base` | The deployment's default sandbox image. |
 | `SANDBOX_IMAGES` | the value of `SANDBOX_IMAGE` | Comma-separated allowlist of sandbox images. It must contain `SANDBOX_IMAGE`; a skill's `x-runtime.sandbox.image` is enforced against it. The dev stack sets `base,docs` and builds both images. |
 
+The gateway's input-file settings (`input_files` on `SendMessage`: presigned
+GET URLs the gateway fetches at intake and seals into temporary storage):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `INPUT_URL_HOSTS` | empty | Comma-separated hosts an input URL may name. Empty refuses every input URL. Compared exactly, case-insensitive, trailing dot ignored. |
+| `INPUT_ALLOW_PRIVATE` | `false` | `true` also allows loopback addresses and plain `http` (development). Private (RFC 1918, ULA) addresses of an allowlisted host are allowed either way; link-local never is. |
+| `INPUT_MAX_FILES` | `20` | Input files per request. |
+| `INPUT_MAX_BYTES` | `104857600` (100 MiB) | Per file, counted on the bytes read, not the `Content-Length`. |
+| `INPUT_MAX_TOTAL_BYTES` | `524288000` (500 MiB) | All input files of one request together. |
+| `INPUT_FETCH_TIMEOUT` | `2m` | Per file download. |
+
 Ctrl+C stops the Go processes and leaves Restate and NATS running;
 `mise run dev-down` stops those too. The stack uses offset ports (NATS 14222,
 Restate ingress 18080, admin 19070, runtime 9080, apigw 8088, gatewayctl

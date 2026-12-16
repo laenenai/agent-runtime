@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -47,8 +48,10 @@ import (
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
+	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -133,6 +136,10 @@ type Config struct {
 	// every grant: without the policy the gateway cannot decide whether the
 	// upload target and recipient are acceptable.
 	OutputGrants *outputgrant.Uploader
+	// Inputs fetches the presigned input URLs a message names. Nil refuses any
+	// input_files request: without the policy the gateway cannot decide which
+	// hosts are acceptable.
+	Inputs *inputfetch.Fetcher
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -150,6 +157,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		defaultModel:    cfg.DefaultModel,
 		inputIdentity:   cfg.InputIdentity,
 		outputGrants:    cfg.OutputGrants,
+		inputs:          cfg.Inputs,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
@@ -180,6 +188,7 @@ type api struct {
 	defaultModel    string
 	inputIdentity   *age.X25519Identity
 	outputGrants    *outputgrant.Uploader
+	inputs          *inputfetch.Fetcher
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
@@ -288,7 +297,7 @@ func (a *api) SendMessage(
 		return nil, err
 	}
 
-	files, err := a.stageFiles(ctx, c.tenant, threadID, req.Msg.GetDevFiles())
+	files, storedInputs, err := a.stageFiles(ctx, c.tenant, threadID, req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +328,29 @@ func (a *api) SendMessage(
 	}
 	if !natsx.ValidID(out.RunID) {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
+	}
+	if len(storedInputs) > 0 && a.js != nil {
+		rec := audit.InputRecord{
+			Schema: audit.InputSchema,
+			Tenant: c.tenant,
+			Thread: threadID,
+			Run:    out.RunID,
+			Files:  make([]audit.InputFileRecord, 0, len(storedInputs)),
+		}
+		for _, stored := range storedInputs {
+			rec.Files = append(rec.Files, audit.InputFileRecord{
+				Name:   stored.Name,
+				Size:   stored.Size,
+				SHA256: stored.SHA256,
+			})
+		}
+		if err := audit.PublishInput(ctx, a.js, rec); err != nil {
+			// The run has started; a failed audit write must not invite a retry
+			// that would be refused as a run in progress. Log the identity of
+			// the record, never the input URL.
+			slog.Warn("apigw: publish the input audit record",
+				"tenant", c.tenant, "thread", threadID, "run", out.RunID, "error", err)
+		}
 	}
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: out.RunID}), nil
 }
@@ -1071,19 +1103,21 @@ func toLLMMessages(messages []*v1.Message) []llm.Message {
 	return out
 }
 
-// stageFiles validates every dev file, then copies it into the tenant's
-// workspace bucket under "uploads/<thread>/<random>/<base name>".
-func (a *api) stageFiles(
-	ctx context.Context,
-	tenant, threadID string,
-	files []*v1.DevFile,
-) ([]sandboxproto.StageFile, error) {
+// preparedDevFile is one validated dev file, still in memory.
+type preparedDevFile struct {
+	name    string
+	content []byte
+}
+
+// prepareDevFiles validates and decrypts every dev file without writing
+// anything. Splitting it from the store lets the gateway refuse a duplicate
+// name or an unacceptable input URL before the first object is staged.
+func (a *api) prepareDevFiles(files []*v1.DevFile) ([]preparedDevFile, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
 
-	names := make([]string, len(files))
-	contents := make([][]byte, len(files))
+	prepared := make([]preparedDevFile, len(files))
 	var total int64
 	for i, f := range files {
 		content, err := agex.DecryptIfEncrypted(f.GetContent(), a.inputIdentity)
@@ -1107,31 +1141,146 @@ func (a *api) stageFiles(
 				fmt.Errorf("dev file name %q is not a plain file name", f.GetName()),
 			)
 		}
-		names[i] = name
-		contents[i] = content
+		prepared[i] = preparedDevFile{name: name, content: content}
+	}
+	return prepared, nil
+}
+
+// inputFilesOf maps the wire type to the fetch package's input.
+func inputFilesOf(files []*v1.InputFile) []inputfetch.File {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]inputfetch.File, len(files))
+	for i, f := range files {
+		out[i] = inputfetch.File{Name: f.GetName(), URL: f.GetUrl(), SHA256: f.GetSha256()}
+	}
+	return out
+}
+
+// uniqueInputNames refuses an input whose workspace name a dev file already
+// uses, and an input listed twice. The two lists share one workspace.
+func uniqueInputNames(dev []preparedDevFile, inputs []inputfetch.File) error {
+	seen := make(map[string]struct{}, len(dev)+len(inputs))
+	for _, file := range dev {
+		seen[file.name] = struct{}{}
+	}
+	for _, file := range inputs {
+		if _, dup := seen[file.Name]; dup {
+			return connect.NewError(
+				connect.CodeInvalidArgument,
+				fmt.Errorf("file name %q is used more than once in this request", file.Name),
+			)
+		}
+		seen[file.Name] = struct{}{}
+	}
+	return nil
+}
+
+// inputError maps an inputfetch refusal onto a Connect code. The typed error is
+// passed through unchanged, so the caller sees the file's name and never the
+// URL: inputfetch wraps no underlying cause.
+func inputError(err error) error {
+	var typed *inputfetch.Error
+	if !errors.As(err, &typed) {
+		return connect.NewError(connect.CodeUnavailable, errors.New("input files could not be fetched"))
+	}
+	code := connect.CodeInvalidArgument
+	switch typed.Kind {
+	case inputfetch.KindRefused:
+		code = connect.CodeFailedPrecondition
+	case inputfetch.KindTooLarge:
+		code = connect.CodeResourceExhausted
+	case inputfetch.KindUnavailable:
+		code = connect.CodeUnavailable
+	}
+	return connect.NewError(code, typed)
+}
+
+// stageFiles validates every dev file and input, then stages them into the
+// tenant's workspace bucket under "uploads/<thread>/<random>/<base name>".
+//
+// Nothing is written until both lists have passed validation. If an input
+// fails part-way, inputfetch deletes its own objects and this function deletes
+// the dev files it already stored, so a refused request leaves nothing staged.
+func (a *api) stageFiles(
+	ctx context.Context,
+	tenant, threadID string,
+	dev []*v1.DevFile,
+	inputFiles []*v1.InputFile,
+) ([]sandboxproto.StageFile, []inputfetch.Stored, error) {
+	prepared, err := a.prepareDevFiles(dev)
+	if err != nil {
+		return nil, nil, err
+	}
+	requested := inputFilesOf(inputFiles)
+	if len(requested) > 0 && a.inputs == nil {
+		return nil, nil, connect.NewError(
+			connect.CodeFailedPrecondition,
+			errors.New("input files are not configured"),
+		)
+	}
+	if err := uniqueInputNames(prepared, requested); err != nil {
+		return nil, nil, err
+	}
+	if len(requested) > 0 {
+		if err := a.inputs.Validate(requested); err != nil {
+			return nil, nil, inputError(err)
+		}
+	}
+	if len(prepared) == 0 && len(requested) == 0 {
+		return nil, nil, nil
 	}
 
 	store, err := natsx.WorkspaceBucket(ctx, a.js, tenant, a.keys)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, errors.New("open the tenant's workspace"))
+		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("open the tenant's workspace"))
 	}
 
-	staged := make([]sandboxproto.StageFile, 0, len(files))
-	for i := range files {
+	staged := make([]sandboxproto.StageFile, 0, len(prepared)+len(requested))
+	devKeys := make([]string, 0, len(prepared))
+	for _, file := range prepared {
 		dir, err := randomName()
 		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, errors.New("generate an upload path"))
+			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("generate an upload path"))
 		}
-		key := uploadsPrefix + threadID + "/" + dir + "/" + names[i]
+		key := uploadsPrefix + threadID + "/" + dir + "/" + file.name
 		// The upload is age-decrypted above; the sealed store is what
 		// envelope-encrypts the plaintext for the workspace. Neither raw
 		// plaintext nor age ciphertext reaches the bucket.
-		if _, err := store.Put(ctx, tenant, threadID, key, bytes.NewReader(contents[i])); err != nil {
-			return nil, connect.NewError(connect.CodeInternal, errors.New("store an uploaded file"))
+		if _, err := store.Put(ctx, tenant, threadID, key, bytes.NewReader(file.content)); err != nil {
+			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("store an uploaded file"))
 		}
-		staged = append(staged, sandboxproto.StageFile{ObjectKey: key, Path: names[i]})
+		devKeys = append(devKeys, key)
+		staged = append(staged, sandboxproto.StageFile{ObjectKey: key, Path: file.name})
 	}
-	return staged, nil
+
+	if len(requested) == 0 {
+		return staged, nil, nil
+	}
+	stored, err := a.inputs.Fetch(ctx, store, tenant, threadID, uploadsPrefix+threadID+"/", requested)
+	if err != nil {
+		deleteStaged(ctx, store, tenant, threadID, devKeys)
+		return nil, nil, inputError(err)
+	}
+	for _, one := range stored {
+		staged = append(staged, sandboxproto.StageFile{ObjectKey: one.ObjectKey, Path: one.Name})
+	}
+	return staged, stored, nil
+}
+
+// deleteStaged removes objects this request stored before a later step failed.
+// It runs detached from the caller's cancellation, so a timed-out request still
+// cleans up after itself.
+func deleteStaged(ctx context.Context, store *natsx.SealedStore, tenant, threadID string, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for _, key := range keys {
+		_ = store.Delete(cleanupCtx, tenant, threadID, key)
+	}
 }
 
 // baseName reduces a client-supplied file name to one path segment. Windows and

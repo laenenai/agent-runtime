@@ -2,13 +2,18 @@ package apigw_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,10 +25,12 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -1082,4 +1089,327 @@ func seqsOf(events []*v1.RunEvent) []uint64 {
 		seqs = append(seqs, e.Seq)
 	}
 	return seqs
+}
+
+// TestSendMessageInputErrorCodes pins the mapping from each inputfetch Kind to
+// the Connect code a caller sees, and that the message is exactly the typed
+// error's text: the file's name, never the URL.
+func TestSendMessageInputErrorCodes(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	keys := testenv.Keys(t)
+
+	ciphertext := func() []byte {
+		other, err := agex.Generate()
+		if err != nil {
+			t.Fatalf("generate age identity: %v", err)
+		}
+		return encryptTo(t, agex.Recipient(other), []byte("input encrypted to another runtime"))
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/refused":
+			http.Error(w, "denied", http.StatusForbidden)
+		case "/unavailable":
+			http.Error(w, "broken", http.StatusInternalServerError)
+		case "/large":
+			w.Header().Set("Content-Length", "4096")
+			_, _ = w.Write(make([]byte, 4096))
+		case "/hash":
+			_, _ = w.Write([]byte("the wrong bytes"))
+		case "/encrypted":
+			_, _ = w.Write(ciphertext)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	inputs := inputfetch.New(inputfetch.Config{
+		AllowedHosts: []string{u.Hostname()},
+		AllowPrivate: true,
+		MaxBytes:     1 << 10,
+	})
+
+	tests := []struct {
+		name string
+		file *v1.InputFile
+		want connect.Code
+		msg  string
+	}{
+		{
+			name: "invalid name",
+			file: &v1.InputFile{Name: "../x", Url: srv.URL + "/hash"},
+			want: connect.CodeInvalidArgument,
+			msg:  `input "../x": invalid file name`,
+		},
+		{
+			name: "host not allowed",
+			file: &v1.InputFile{Name: "a.txt", Url: "https://evil.example/x"},
+			want: connect.CodeInvalidArgument,
+			msg:  `input "a.txt": host not allowed`,
+		},
+		{
+			name: "refused",
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/refused"},
+			want: connect.CodeFailedPrecondition,
+			msg:  `input "a.txt": the link was refused or has expired`,
+		},
+		{
+			name: "too large",
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/large"},
+			want: connect.CodeResourceExhausted,
+			msg:  `input "a.txt": larger than 1 KiB`,
+		},
+		{
+			name: "hash mismatch",
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/hash", Sha256: strings.Repeat("0", 64)},
+			want: connect.CodeInvalidArgument,
+			msg:  `input "a.txt": content does not match sha256`,
+		},
+		{
+			name: "unavailable",
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/unavailable"},
+			want: connect.CodeUnavailable,
+			msg:  `input "a.txt": could not be downloaded`,
+		},
+		{
+			name: "undecryptable",
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/encrypted"},
+			want: connect.CodeInvalidArgument,
+			msg:  `input "a.txt": cannot be decrypted`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := &fakeSender{runID: "r1"}
+			c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: keys}, js, fs)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+				ThreadId:   "s1",
+				Messages:   userMessages("read it"),
+				InputFiles: []*v1.InputFile{tt.file},
+			}), "t1"))
+			if got := connect.CodeOf(err); got != tt.want {
+				t.Fatalf("code = %v, want %v (err: %v)", got, tt.want, err)
+			}
+			var connectErr *connect.Error
+			if !errors.As(err, &connectErr) {
+				t.Fatalf("error = %T, want a Connect error", err)
+			}
+			if got := connectErr.Message(); got != tt.msg {
+				t.Errorf("message = %q, want %q", got, tt.msg)
+			}
+			if got := fs.snapshot(); got.service != "" {
+				t.Errorf("Thread was called for a refused input: %s/%s/%s", got.service, got.key, got.handler)
+			}
+		})
+	}
+}
+
+// TestSendMessageInputFailureStartsNoRun proves a failed intake is atomic
+// across the request: the first file's object is deleted, no run is started and
+// nothing remains under the thread's upload prefix.
+func TestSendMessageInputFailureStartsNoRun(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	keys := testenv.Keys(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/boom" {
+			http.Error(w, "broken", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("first file"))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	inputs := inputfetch.New(inputfetch.Config{
+		AllowedHosts: []string{u.Hostname()},
+		AllowPrivate: true,
+	})
+
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: keys}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: userMessages("read both"),
+		InputFiles: []*v1.InputFile{
+			{Name: "first.txt", Url: srv.URL + "/first"},
+			{Name: "second.txt", Url: srv.URL + "/boom"},
+		},
+	}), "t1"))
+	if got := connect.CodeOf(err); got != connect.CodeUnavailable {
+		t.Fatalf("code = %v, want Unavailable (err: %v)", got, err)
+	}
+	if got := fs.snapshot(); got.service != "" {
+		t.Errorf("Thread was called despite a failed input: %s/%s/%s", got.service, got.key, got.handler)
+	}
+
+	store, err := natsx.WorkspaceBucket(ctx, js, "t1", c.keys)
+	if err != nil {
+		t.Fatalf("workspace bucket: %v", err)
+	}
+	infos, err := store.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("list the workspace: %v", err)
+	}
+	for _, info := range infos {
+		if strings.HasPrefix(info.Name, "uploads/s1/") {
+			t.Errorf("refused intake left object %q staged", info.Name)
+		}
+	}
+}
+
+// TestSendMessageDuplicateNamesAcrossDevAndInputFiles proves the two file lists
+// share one namespace: a duplicate is refused before the object store or the
+// network is touched.
+func TestSendMessageDuplicateNamesAcrossDevAndInputFiles(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		_, _ = w.Write([]byte("from the link"))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	inputs := inputfetch.New(inputfetch.Config{
+		AllowedHosts: []string{u.Hostname()},
+		AllowPrivate: true,
+	})
+
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: testenv.Keys(t)}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: userMessages("read it"),
+		DevFiles: []*v1.DevFile{{Name: "../../data.csv", Content: []byte("inline")}},
+		InputFiles: []*v1.InputFile{
+			{Name: "data.csv", Url: srv.URL + "/data.csv"},
+		},
+	}), "t1"))
+	if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument (err: %v)", got, err)
+	}
+	if got := fetches.Load(); got != 0 {
+		t.Errorf("the duplicate was fetched %d times, want none", got)
+	}
+	if got := fs.snapshot(); got.service != "" {
+		t.Errorf("Thread was called for a duplicate name: %s/%s/%s", got.service, got.key, got.handler)
+	}
+}
+
+// TestAuditInputRecord proves a successful intake publishes exactly one record
+// on audit.<tenant>.input with each file's name, size and plaintext SHA-256,
+// and that neither the URL nor its host reaches the record.
+func TestAuditInputRecord(t *testing.T) {
+	t.Parallel()
+	const marker = "SECRETMARKER-audit"
+	body := []byte("audit input body\n")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	inputs := inputfetch.New(inputfetch.Config{
+		AllowedHosts: []string{u.Hostname()},
+		AllowPrivate: true,
+	})
+
+	_, js := testenv.NATS(t)
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: testenv.Keys(t)}, js, fs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: userMessages("read it"),
+		InputFiles: []*v1.InputFile{{
+			Name: "report.txt",
+			Url:  srv.URL + "/report.txt?token=" + marker,
+		}},
+	}), "t1")); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	stream, err := js.Stream(ctx, natsx.StreamAuditEvents)
+	if err != nil {
+		t.Fatalf("audit stream: %v", err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("audit stream info: %v", err)
+	}
+	var found []json.RawMessage
+	for seq := uint64(1); seq <= info.State.LastSeq; seq++ {
+		msg, err := stream.GetMsg(ctx, seq)
+		if err != nil {
+			continue
+		}
+		if msg.Subject == "audit.t1.input" {
+			found = append(found, json.RawMessage(msg.Data))
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("audit.t1.input holds %d records, want one", len(found))
+	}
+
+	var rec struct {
+		Tenant string `json:"tenant"`
+		Thread string `json:"thread"`
+		Run    string `json:"run"`
+		Files  []struct {
+			Name   string `json:"name"`
+			Size   int64  `json:"size"`
+			SHA256 string `json:"sha256"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(found[0], &rec); err != nil {
+		t.Fatalf("decode input record: %v", err)
+	}
+	if rec.Tenant != "t1" || rec.Thread != "s1" || rec.Run != "r1" {
+		t.Errorf("record identity = %s/%s/%s, want t1/s1/r1", rec.Tenant, rec.Thread, rec.Run)
+	}
+	if len(rec.Files) != 1 {
+		t.Fatalf("files = %d, want one", len(rec.Files))
+	}
+	sum := sha256.Sum256(body)
+	if rec.Files[0].Name != "report.txt" ||
+		rec.Files[0].Size != int64(len(body)) ||
+		rec.Files[0].SHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("file record = %+v, want report.txt/%d/%x", rec.Files[0], len(body), sum)
+	}
+	raw := string(found[0])
+	for _, forbidden := range []string{marker, srv.URL, u.Hostname(), "token="} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("input record contains %q: %s", forbidden, raw)
+		}
+	}
 }

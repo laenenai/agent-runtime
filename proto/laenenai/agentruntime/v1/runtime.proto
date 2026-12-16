@@ -67,6 +67,21 @@ message SendMessageRequest {
   // receives every file the run exports. It is a bearer credential: the
   // runtime never logs it, events it or shows it to the model.
   OutputGrant output_grant = 7;
+  // InputFiles are fetched by the runtime at intake from the app's storage
+  // and staged into the sandbox workspace. Each URL is a bearer credential:
+  // the runtime never logs it, events it, journals it or shows it to the model.
+  repeated InputFile input_files = 8;
+}
+
+// InputFile is one presigned GET URL for a file the run should receive.
+message InputFile {
+  // Name is the file's name in the workspace: one path segment.
+  string name = 1;
+  // Url is a presigned GET URL on an allowed host.
+  string url = 2;
+  // Sha256 is the optional hex SHA-256 of the file's content (after age
+  // decryption). When set, a mismatch refuses the request.
+  string sha256 = 3;
 }
 
 // OutputGrant is one S3 presigned POST policy for a run's exports (spec §13a).
