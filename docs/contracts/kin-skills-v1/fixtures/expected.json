@@ -57,6 +57,12 @@
       }
     },
     {
+      "path": "accepted/08-entry-limit-with-root.tar.gz",
+      "expect": {
+        "hash": "sha256:09a28a4c89631c7ba7b9f6ef547af1eeefc6f34ff520148a29de2ad41211c017"
+      }
+    },
+    {
       "path": "refused/case-collision.tar.gz",
       "expect": {
         "refused": "case_collision"
@@ -222,6 +228,18 @@
       "path": "refused/gnu-sparse.tar.gz",
       "expect": {
         "refused": "bad_entry_type"
+      }
+    },
+    {
+      "path": "refused/root-twice.tar.gz",
+      "expect": {
+        "refused": "duplicate_entry"
+      }
+    },
+    {
+      "path": "refused/pax-size-overflow.tar.gz",
+      "expect": {
+        "refused": "bad_header"
       }
     },
     {

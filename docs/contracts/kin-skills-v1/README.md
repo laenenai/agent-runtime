@@ -1,25 +1,29 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT. Agreed between the agent-runtime lead and the Kin lead
-  on 2026-12-16. Revised the same day to apply Kin's review
-  (`skills-contract-review.md`, 32 comments; disposition in Appendix A) and the
-  context-only token model agreed by the product owner and the Kin lead
-  (§2). It becomes binding when the product owner confirms the decisions in §8
-  first-hand and both leads approve this document. Kin's ADR 0021 references
-  it pinned by commit.
+- **Status:** DRAFT 3. Agreed between the agent-runtime lead and the Kin lead
+  on 2026-12-16. Draft 2 applied Kin's first review (32 comments) and the
+  context-only token model agreed by the product owner and the Kin lead.
+  Draft 3 applies Kin's second review (R2-1 to R2-8) and turns Kin's answers
+  to the former open points into contract text (§9 to §11). Dispositions are
+  in Appendix A. It becomes binding when the product owner confirms the
+  decisions in §8 first-hand and both leads approve this document. Kin's ADR
+  0021 references it pinned by commit.
 - **Owners:**
   - This document, the reference implementation and the fixtures: agent-runtime.
-  - `kin.skills.v1` and `kin.threads.v1` (Kin is the server): Kin.
+  - `kin.skills.v1` and `kin.threads.v1` (Kin is the server or the signer): Kin.
   - `laenenai.agentruntime.threads.v1` (the runtime is the server): agent-runtime.
 - **Versioning:**
   - A breaking change means `kin-skills-v2`, with a new path, packages and
     hash version.
   - Additive proto fields are allowed within v1, except in the signed
-    settings document (§2.2), whose unknown members the runtime refuses.
+    documents (§2), whose unknown members the receiver refuses.
 - **Files:**
   - [`kin/skills/v1/skills.proto`](kin/skills/v1/skills.proto): `SkillDelivery`.
   - [`kin/threads/v1/thread_settings.proto`](kin/threads/v1/thread_settings.proto):
     the settings document, `SensitivityLabel`, `RunState`, `GetThreadSettings`.
+  - [`kin/threads/v1/signed_documents.proto`](kin/threads/v1/signed_documents.proto):
+    the claims of the message token, call token, approval command, control
+    command and input manifest.
   - [`laenenai/agentruntime/threads/v1/threads.proto`](laenenai/agentruntime/threads/v1/threads.proto):
     the runtime's `CreateThread` and `UpdateThreadSettings`.
   - [`reference/`](reference/): skill hash v1 reference, fixture generator and checker.
@@ -33,16 +37,16 @@
   - enablement per space;
   - its own kill switch;
   - semantic search.
-- **Kin owns people and access.** It decides every call live (§2.5); no token
-  carries a permission or a skill.
+- **Kin owns people and access.** It decides every call live (§2.10),
+  including who may approve (§9). No token carries a permission or a skill.
 - **Bundles** are stored in Kin's encrypted store.
 - **The agent runtime executes skills:**
   - it verifies each bundle against its hash;
   - it enforces tools, classification and the thread's settings;
   - it keeps its own independent kill switch (`artctl kill skill`).
-- A skill must pass both kill switches.
+- A skill must pass both kill switches (§10).
 - **Policy comes from the approved record.** Everywhere Kin states a skill's
-  policy (`SkillHit.policy` in `ListSuggestedSkills` and `SearchSkills`, and
+  policy (`SkillHit.policy` in `GetSuggestedSkills` and `SearchSkills`, and
   `SkillState.policy` in `GetStatus`), the hash, `tools`, `max_classification`
   and `requires_local_model` come from the approved version's record in Kin,
   never from the bundle's own front matter at serve time. The runtime may only
@@ -53,16 +57,42 @@
 
 ### 2.1 The model
 
-- **Settings are set once per thread** in a Kin-signed document (§2.2) that
+- **Settings are set once per thread** in a Kin-signed document (§2.3) that
   Kin hands to the runtime with `CreateThread`, and changes with
-  `UpdateThreadSettings` (§2.4).
-- **Tokens carry context only:** who (person), where (tenant, space, thread)
-  and, for call tokens, through what (the acting skill or tool). No
+  `UpdateThreadSettings` (§2.8).
+- **Tokens carry context only:** who (person), where (tenant, space, thread),
+  which run (`mjti`) and, for call tokens, through what (`act`). No
   permissions, roles, skills or limits. Target size: about 300 to 400 bytes;
   a token over 1 KiB encoded is refused.
-- **Kin decides every call live** (§2.5).
+- **Kin decides every call live** (§2.10), and binds each call to the message
+  that started its run (§2.9).
 
-### 2.2 Thread settings document
+### 2.2 Deployments and issuers
+
+- **A runtime deployment** is one runtime installation with one replay store,
+  named by a configured **deployment id** (for example
+  `agent-runtime:prod-eu-1`; `^[A-Za-z0-9._:-]{1,128}$`).
+  - Every Kin-signed object (settings document, message token, approval
+    command, control command) has `aud` = the deployment id of the runtime
+    that holds the thread, and `iss` = Kin's issuer id.
+  - The runtime refuses any of them whose `aud` is not its own deployment id.
+    So a settings document or token leaked from one deployment cannot create
+    or drive a thread at another.
+  - The runtime's call tokens have `iss` = its deployment id. Kin records, per
+    thread, the deployment it created the thread at, and refuses call tokens
+    from any other.
+- **Per-issuer configuration in the runtime:** each accepted issuer `iss` maps
+  to a pinned JWKS URL, the allowed `typ` values and the deployment id it must
+  use as `aud`. Kin is one such issuer; another app, or the development
+  issuer, uses the same model with its own entry. Production configuration
+  refuses the development issuer. The v1 `typ` names stay as written; generic
+  names are a v2 matter.
+- **Caller authentication, as defence in depth:** `CreateThread`,
+  `UpdateThreadSettings`, `Approve` with a Kin command and `ApplyKinControl`
+  also require Kin's service credential (mTLS with Kin's client certificate,
+  pinned in the issuer's entry). The signature stays the authority.
+
+### 2.3 Thread settings document
 
 - **Shape:** a compact JWS, header `typ: "kin-thread-settings+jwt"`,
   `alg: "ES256"`, with a `kid` from Kin's JWKS
@@ -73,116 +103,179 @@
   | Member | Meaning |
   |---|---|
   | `iss` | Kin's issuer id |
-  | `aud` | `agent-runtime` |
+  | `aud` | the deployment id of the runtime that holds the thread (§2.2) |
   | `iat` | when Kin signed this version |
   | `thread` | Kin's opaque thread id; the runtime creates the thread under it |
   | `tenant`, `space`, `owner` | opaque ids; `owner` is the person who created the thread |
   | `settings_version` | 1, then strictly increasing; ≤ 2^53 − 1 |
   | `ceiling` | `{level, compartments}`: the highest label any run in the thread may reach (§3.1) |
-  | `limits` | per run: `model_calls` (1 to 1,000) and `seconds` (1 to 7,200), both required. No cost limit until the runtime meters cost; a document carrying one is refused |
-  | `approval_wait_seconds` | 0 to 86,400; 0 refuses approvals at once; not counted in `limits.seconds` |
-  | `model_policy` | `allowed_classes` (`MODEL_CLASS_LOCAL`, `MODEL_CLASS_PUBLIC`; at least one) and optional `allowed_models` (aliases; empty means every alias of those classes) |
+  | `limits` | per run, all required: `model_calls` (1 to 1,000), `seconds` (1 to 7,200, approval waits excluded), `max_approvals_per_run` (0 to 100, e.g. 10), `max_run_seconds` (60 to 604,800, ≥ `seconds`; the run's maximum age from the message token's `iat`, approval waits included). No cost limit until the runtime meters cost; a document carrying one is refused |
+  | `approval_wait_seconds` | 0 to 86,400 per approval; 0 refuses approvals at once |
+  | `model_policy` | `allowed_classes` (`MODEL_CLASS_LOCAL`, `MODEL_CLASS_PUBLIC`; at least one; `UNSPECIFIED` refused) and optional `allowed_models` (aliases; empty means every alias of those classes) |
 
-  The bounds above are initial values. The document is at most 8 KiB.
+  The bounds are initial values. Kin should set `max_run_seconds` to at least
+  `900 + seconds + max_approvals_per_run × approval_wait_seconds`. The
+  document is at most 8 KiB.
 - **`CreateThread`** (runtime API, `laenenai.agentruntime.threads.v1`):
   Kin sends the document; the runtime verifies it, creates the thread and
-  stores the settings with it. Kin keeps the master copy and records which
-  runtime (`iss` of its call tokens) holds each thread.
+  stores the settings with it. Kin keeps the master copy.
 - **The runtime verifies:**
   - `alg` is `ES256`; every other `alg`, `none` included, is refused;
     `jku`, `x5u`, `x5c` and `jwk` headers are ignored (RFC 8725 §3.1);
-  - the signature, against Kin's JWKS pinned in the runtime's configuration;
-  - `typ`, `iss`, `aud`; `iat` is not more than 60 s in the future;
-  - every member is valid against the proto's rules, and no unknown member is
-    present. Unknown members are refused, not ignored: a setting the runtime
-    does not understand may be a restriction it would fail to enforce;
+  - the signature, against the JWKS pinned for `iss` (§2.2);
+  - `typ`; `aud` is its own deployment id; `iat` is not more than 60 s in the
+    future;
+  - every member is valid against the proto's rules, `max_run_seconds` ≥
+    `limits.seconds`, and no unknown member is present. Unknown members are
+    refused, not ignored: a setting the runtime does not understand may be a
+    restriction it would fail to enforce;
   - on update, `thread`, `tenant`, `space` and `owner` equal the stored ones.
 
-### 2.3 Tokens
+### 2.4 Message token
 
-**Message token** (Kin signs; the runtime verifies at `SendMessage`):
+Kin signs it; the runtime verifies it at `SendMessage`. Claims
+(`MessageTokenClaims`):
 
 | Claim | Meaning |
 |---|---|
 | header `typ` | `kin-message+jwt` |
 | `iss` | Kin's issuer id |
-| `aud` | `agent-runtime` |
+| `aud` | the deployment id of the runtime that holds the thread |
 | `sub` | opaque id of the person sending the message |
 | `tenant` | Kin's opaque organisation id |
-| `thread` | must equal `SendMessage`'s `thread_id` and an existing thread of that tenant |
+| `thread` | the thread id |
 | `settings_version` | the thread's settings version when Kin issued the token |
-| `jti` | one-time |
+| `inputs` | `sha256:<hex>` of the canonical input manifest (§11.1); present exactly when the message carries input or dev files |
+| `jti` | one-time; it becomes the run's `mjti` |
 | `iat`, `exp` | `exp − iat` ≤ 15 minutes |
 
-- Signed `ES256` only, with the same header rules as §2.2.
-- `jti` is one-time across **every node of the runtime deployment**: the
-  replay store is shared, and keeps a `jti` until its `exp` plus the leeway.
-  A token presented to another runtime deployment fails there, because the
-  thread exists only at the runtime Kin created it at.
-- **No names, emails, titles, roles, skills, labels or limits** go in the token.
+**The runtime checks, in full:**
 
-**Runtime call token** (the runtime signs; Kin verifies on every call in §3):
+- header: `alg` is `ES256`, the §2.3 header rules, and `typ` is
+  `kin-message+jwt`, so a settings document, command or call token is refused;
+- the signature, against the JWKS pinned for `iss`;
+- `aud` is its own deployment id;
+- the lifetime from `iat` (§2.7);
+- `jti` is unused across **every node of the deployment** (a shared replay
+  store keeps it until `exp` plus the leeway), then records it;
+- `thread` equals `SendMessage.thread_id`, the thread exists here, and its
+  stored `tenant` equals `tenant`;
+- `sub` is present and `settings_version` ≥ 1 (§2.8 for a newer version);
+- `inputs` matches the message's input manifest (§11.1).
+
+**No names, emails, titles, roles, skills, labels or limits** go in the token.
+
+### 2.5 Runtime call token
+
+The runtime signs it; Kin verifies it on every call in §3. Claims
+(`CallTokenClaims`):
 
 | Claim | Meaning |
 |---|---|
 | header `typ` | `runtime-call+jwt` |
-| `iss` | the runtime instance or cluster id |
-| `aud` | `kin-skills` for this contract; a Kin data API uses its own audience |
-| `sub`, `tenant`, `space`, `thread` | the run's context: `sub` from the message token, `space` from the thread settings |
-| `rjti` | the `jti` of the message token that started the run |
-| `act` | the acting party: `{"kind": "skill" \| "tool" \| "runtime", "name": ..., "hash": ...}`; `hash` is required for a skill. `runtime` is the runtime itself, for the calls in this contract |
-| `scope` | one of `skills.fetch`, `skills.status`, `skills.search`, `threads.settings`, matching the endpoint |
+| `iss` | the runtime's deployment id |
+| `aud` | `kin-skills` for this contract; a Kin data API uses its own audience (§2.6) |
+| `sub`, `tenant`, `thread` | copied from the run's message token |
+| `space` | copied from the thread settings |
+| `mjti` | the `jti` of the message token that started the run |
+| `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
+| `scope` | `skills.fetch`, `skills.status`, `skills.search` or `threads.settings`, matching the endpoint |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
 
 - Signed `EdDSA` only, from the runtime's JWKS. Kin pins the JWKS URL per
-  runtime `iss` from its own configuration, never from the token.
-- **Replay:** a call token may be replayed within its ≤ 60 s life. That is
-  accepted: the calls are read-only and bound to one thread, scope and actor.
+  deployment id from its own configuration, never from the token.
+- **Kin's checks** are in §2.9 and §2.10.
+- **Replay window.** A call token can be replayed while Kin accepts it. With
+  the rules of §2.7 (`iat` ≤ now + 60 s, `exp − iat` ≤ 60 s, `exp` ≤ now +
+  120 s, accepted until `exp` + 60 s), one token is accepted for at most
+  **180 s** of Kin's clock, and for **120 s** from minting when the runtime's
+  clock is correct. That is accepted: the calls are read-only and bound to one
+  run, scope and actor.
 - **The same call token shape** serves skills and tools that work with Kin
-  data; only `aud` and `scope` differ.
+  data; only `aud`, `scope` and `act` differ.
 
-**Rules for all three signed objects:**
+### 2.6 What `act` may claim
+
+| Audience | Accepted `act.kind` | Notes |
+|---|---|---|
+| `kin-skills` (this contract) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
+| Kin data APIs (e.g. `kin-memory`) | `skill` or `tool`, never `runtime` | see below |
+
+- **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
+  Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
+  the same run (same `iss`, `thread` and `mjti`; Kin records it, §2.9), and the
+  skill is still visible to the person and not stopped.
+- **`act.kind = tool`** carries `name` and no hash: tools have no version.
+  Tool names come from Kin's closed tool registry, and a tool's approval for
+  Kin data lives there, per space.
+- **`act = runtime` tokens stay inside the runtime.** They never enter a skill
+  or tool sandbox. Each sandboxed actor receives only tokens minted with its
+  own `act`.
+
+### 2.7 Rules for all signed objects
 
 - **Clock skew:** a leeway of **±60 s** applies to every `iat`, `nbf` and
   `exp` check.
-- **Lifetimes are checked from `iat`:** the verifier refuses a token whose
-  `exp − iat` exceeds its maximum, and one whose `exp` is more than the
-  maximum plus the leeway after now. A bug that mints long-lived tokens then
-  fails at once.
+- **Lifetimes are checked from `iat`:** the verifier refuses an object whose
+  `iat` is more than the leeway in the future, whose `exp − iat` exceeds its
+  maximum, or whose `exp` is more than the maximum plus the leeway after now.
+  A bug that mints long-lived tokens then fails at once.
+- **Maximum lifetimes:** message token 900 s, call token 60 s, approval and
+  control commands 300 s; the settings document has no `exp`.
+- **`typ` is checked everywhere**, so no object can stand in for another.
 - **Unknown `kid`:** the verifier refetches the issuer's JWKS once, at most
   once per 60 s per issuer, then refuses.
 
-### 2.4 Settings changes
+### 2.8 Settings changes
 
-- **Kin pushes `UpdateThreadSettings`** with the next signed version. The
-  runtime refuses a version at or below its stored one (an identical repeat
-  is a no-op).
+- **Kin pushes `UpdateThreadSettings`** with the next signed version, through
+  an **outbox**: it retries until the runtime acknowledges. The runtime
+  refuses a version at or below its stored one (an identical repeat is a
+  no-op).
 - **Tightening applies from the next step**, even in a running run;
   **loosening applies from the next run.** Each member is judged on its own:
   - `ceiling`: tighter when the new ceiling is covered by the old one;
-  - `limits.*` and `approval_wait_seconds`: tighter when smaller;
+  - each `limits` member and `approval_wait_seconds`: tighter when smaller;
   - `model_policy`: tighter when it allows a subset.
 
   So a running run uses, member by member, the stricter of the settings it
   started with and the newest. When a tightened setting is already exceeded
-  (the run's label is above the new ceiling, or it has used more model calls),
-  the runtime stops the run before its next step.
+  (the run's label is above the new ceiling, or it has used more model calls,
+  approvals or time), the runtime stops the run before its next step.
 - **A message token with a newer `settings_version`** than the runtime's copy
   makes the runtime call Kin's `GetThreadSettings` (scope `threads.settings`)
   before the run starts. If Kin's answer is still older than the token's
   version, or Kin is unreachable, the runtime refuses the message. An older
   `settings_version` is fine; the runtime uses its newest verified copy.
 
-### 2.5 Kin decides every call live
+### 2.9 Run binding (`mjti`) and run life
+
+- **Kin records every message token it signs:** `jti`, `thread`, `sub`,
+  `iat` and `settings_version`. The record lives until the run's maximum life
+  ends.
+- **A run's maximum life** is `iat + limits.max_run_seconds` of that message
+  token, using Kin's current settings for the thread. The runtime stops a run
+  at that age; Kin's checks add the 60 s leeway.
+- **Kin refuses (401) a call token** whose `mjti`:
+  - is unknown;
+  - belongs to another `thread` or another `sub`;
+  - is past its run's maximum life plus 60 s.
+- **Per run, Kin also records** each ref it answered `STATE_ACTIVE` to a
+  `GetStatus` under that `mjti`; that record backs `act.kind = skill` (§2.6).
+- **Per-run limits:** the record gives the per-run rate limits in §3.5.
+
+### 2.10 Kin decides every call live
 
 - **What is allowed** = the person's rights ∩ what agents may do in that space
   ∩ what the acting skill or tool is approved for.
 - **Kin checks on every call:**
-  - the signature, `typ`, `aud`, the times (§2.3), and that `scope` matches
+  - the signature, `typ`, `aud`, the times (§2.7), and that `scope` matches
     the endpoint;
+  - that `act.kind` is allowed for the audience, and the `act` rules (§2.6);
   - that `thread` is a thread Kin created with this `tenant` and `space`, at
-    the runtime named by `iss`, and that it has not ended;
+    the deployment named by `iss`, and that it has not ended;
+  - the run binding (§2.9);
   - the live decision above, for `sub` in `space` through `act`.
 - **Kin decides visibility before any registry lookup**, so neither the
   timing nor the error of an answer depends on whether a skill the person may
@@ -192,7 +285,7 @@
   answer. An ended thread answers `GetThreadSettings` with `not_found` and
   every call token for it with 401.
 - **Audit:** "agent acting for `<sub>` through `<act>`", with `iss`, `thread`,
-  `rjti`, the call token's `jti`, `scope`, the ref and the outcome; never
+  `mjti`, the call token's `jti`, `scope`, the ref and the outcome; never
   payloads or query text.
 
 ## 3. Endpoints and security
@@ -208,6 +301,8 @@
   `A.compartments ⊇ B.compartments`.
   - A skill is usable only while its `max_classification` covers the run's label.
   - A run's label must stay covered by the thread's `ceiling`.
+- **Raise (join):** raising a label by another gives their least upper bound:
+  the higher level and the **union** of compartments.
 - **An empty `tools` list means no tools**, never all tools.
 
 ### 3.2 Bundle download
@@ -217,12 +312,14 @@
 
 - `{hash}` appears literally as `sha256:<64 hex>`. `%3A` for the colon is also
   accepted, because the path is percent-decoded before matching.
+- This is the one GET Kin's service-caller listener accepts; it carries no
+  user content.
 
 | Answer | Meaning |
 |---|---|
 | **200** | `application/gzip` (tar.gz ≤ 20 MiB), streamed, with `ETag: "<skill hash>"` (the skill hash v1, not a digest of the gzip bytes) and `Cache-Control: private, immutable` |
 | **400 `invalid_argument`** | malformed name or hash; it does not depend on whether a skill exists |
-| **401 `unauthenticated`** | bad or expired token, wrong scope, or an unknown or ended thread |
+| **401 `unauthenticated`** | bad or expired token, wrong scope or `act`, a failed run binding, or an unknown or ended thread |
 | **403 `skill_stopped`** | only for a skill the person may see in this space that Kin has since stopped |
 | **404 `not_found`** | **identical** for absent, not visible to the person in this space, or another tenant's skill |
 | **429 `rate_limited`** | with `Retry-After` in seconds |
@@ -236,7 +333,7 @@
 ### 3.3 Connect API
 
 - **`kin.skills.v1.SkillDelivery`**, in [`skills.proto`](kin/skills/v1/skills.proto):
-  - `ListSuggestedSkills` (scope `skills.status`): ≤ 16 suggested skills
+  - `GetSuggestedSkills` (scope `skills.status`): ≤ 16 suggested skills
     usable under the run state, and `total_available`.
   - `GetStatus` (scope `skills.status`): 1 to 64 refs; duplicates answered
     once; refs the person may not see are omitted; entries in no particular
@@ -244,6 +341,8 @@
   - `SearchSkills` (scope `skills.search`): §5.
   - All three take a `RunState {label, model}`. Kin filters on it, and refuses
     a label the thread's ceiling does not cover (`label_above_ceiling`).
+  - All three are `NO_SIDE_EFFECTS`. Connect would allow GET for them; Kin's
+    listener refuses it (§3.4), so the query never travels in a URL.
 - **`kin.threads.v1.ThreadSettingsDelivery.GetThreadSettings`**
   (scope `threads.settings`): the thread's current signed document.
 - **Errors** are declared as `SkillDeliveryError` and `ThreadSettingsError`,
@@ -261,30 +360,31 @@
   | `not_found` | `not_found` | 404 | the GET; `GetThreadSettings` (ended thread) |
   | `skill_stopped` | `permission_denied` | 403 | the GET |
 
-- **Kin-side note (no contract change):** `(kin.method).access` offers only
-  permission, authenticated_only or public; Kin's generator needs a "service
-  caller" access mode for this listener, which Kin tracks. The RPCs therefore
-  declare only their errors for now.
+- The RPCs declare their errors but no `(kin.method).access` yet: the
+  `service_caller` access mode is a Kin obligation (§13).
 
 ### 3.4 Transport
 
 - TLS 1.3 only.
-- A Kin listener for service callers only: never the browser edge, no cookies,
-  and **POST only**. It does not accept Connect GET on any of these services,
-  so no request (and no query text) ever appears in a URL.
+- A Kin listener of its own for service callers: never mounted on the browser
+  edge, no cookies, and **POST only** for every Connect method, a property
+  Kin's tests assert. So no request (and no query text) ever appears in a URL.
+  The bundle download (§3.2) is the only GET.
 - Every answer carries an `x-request-id` header.
 
 ### 3.5 Rate limits (initial values)
 
-Kin limits per **thread** (`iss` + `thread`, which Kin can verify, unlike
-`rjti`) and per **runtime** (`iss`), over a sliding 60 s window:
+Kin limits per **run** (`mjti`), per **thread** (`iss` + `thread`), per
+**tenant** and per **runtime deployment** (`iss`), each over a sliding 60 s
+window. The tenant limit keeps one noisy tenant from using a shared runtime's
+whole budget.
 
-| Scope | Per thread | Per runtime |
-|---|---|---|
-| `skills.status` | 60/min | 6,000/min |
-| `skills.search` | 30/min (each search costs a gateway call) | 1,200/min |
-| `skills.fetch` | 120/min | 6,000/min |
-| `threads.settings` | 30/min | 600/min |
+| Scope | Per run | Per thread | Per tenant | Per runtime |
+|---|---|---|---|---|
+| `skills.status` | 30/min | 60/min | 1,500/min | 6,000/min |
+| `skills.search` | 15/min | 30/min (each search costs a gateway call) | 300/min | 1,200/min |
+| `skills.fetch` | 60/min | 120/min | 1,500/min | 6,000/min |
+| `threads.settings` | n/a | 30/min | 150/min | 600/min |
 
 An excess answers `resource_exhausted` / 429 with `Retry-After`.
 
@@ -304,7 +404,7 @@ rule below has a fixture.
 | Compressed size | ≤ 20 MiB (20,971,520 bytes), counted on the bytes read |
 | Decompressed tar stream | ≤ 108 MiB (113,246,208 bytes), padding included |
 | File data | ≤ 100 MiB in total |
-| Entries | ≤ 2,000, files and directories together, the `.` root entry included |
+| Entries | ≤ 2,000, files and directories together; the `.` root entry is not counted and may appear once |
 | One extended header | ≤ 64 KiB (65,536 bytes) per PAX `x`, PAX `g` or GNU `L` record |
 | Path | ≤ 255 UTF-8 bytes, ≤ 16 segments |
 
@@ -312,10 +412,19 @@ rule below has a fixture.
   folding maps one code point to one code point, so the key is a plain table
   lookup in Go and Rust. Under it `straße.md` and `strasse.md` are distinct,
   and so are U+1F80 and U+1F00 U+03B9; fixture 06 pins that.
-- **Implementations carry their own 16.0.0 tables.** Go's and Rust's standard
-  libraries may ship another Unicode version; both generate NFC, general
-  category and folding data from UCD 16.0.0. The reference refuses to run on
-  a Python whose `unicodedata` is not 16.0.0 (Python 3.14 is).
+- **Which tables must be exactly 16.0.0.** The Cn, Cc and Cf checks use a
+  pinned **16.0.0** general-category table, and folding uses the vendored
+  `CaseFolding-16.0.0.txt`. An implementation refuses unassigned (Cn) code
+  points **before** the NFC check, so NFC tables of **any version ≥ 16.0.0**
+  give identical results on what is left (Unicode's normalization stability
+  policy). NFC tables below 16.0.0 are not allowed. Kin uses
+  `unicode-normalization` (UCD 18.0.0) for NFC and generates its general
+  category and fold tables from UCD 16.0.0; the runtime does the same in Go.
+  The reference refuses to run on a Python whose `unicodedata` is not 16.0.0
+  (Python 3.14 is).
+- **Unpack onto a case-sensitive filesystem.** Simple folding does not
+  reproduce macOS APFS case-insensitive matching, so a bundle unpacked on a
+  default macOS volume (development only) may still merge paths.
 
 ### 4.2 Reading the bundle
 
@@ -326,7 +435,8 @@ rule below has a fixture.
 2. **tar headers:** ustar (`ustar\0` `00`, with the `prefix` field), PAX
    (ustar plus `x` records) or GNU (`ustar  \0`, no prefix field). Any other
    magic, a wrong checksum (unsigned or signed sum), a non-octal or base-256
-   number, a directory with data, or truncation is `bad_header`.
+   number, a PAX `size` outside 0..2^63−1, a directory with data, or
+   truncation is `bad_header`.
 3. **Member types:** typeflag `0` or `\0` is a regular file and `5` a
    directory, decided by the typeflag alone. Every other type (hard and
    symbolic links, devices, FIFOs, contiguous `7`, GNU sparse `S`, and any PAX
@@ -350,8 +460,10 @@ rule below has a fixture.
 ### 4.3 From names to paths (files and directories alike)
 
 1. The name must be valid **UTF-8** (`invalid_utf8`).
-2. A directory entry named `.` or `./` is the **root entry**: it counts towards
-   the 2,000 entries and is otherwise skipped.
+2. A directory entry named `.` or `./` is the **root entry**: it is skipped and
+   **not counted** towards the 2,000 entries, so a directory and its
+   `tar -C dir .` archive count the same. A second root entry is
+   `duplicate_entry`.
 3. **Exactly one** leading `./` is removed from every name, as
    `tar -czf b.tgz -C dir .` writes it. `././x` keeps a `.` segment and is
    refused.
@@ -388,7 +500,10 @@ rule below has a fixture.
   of file data is `files_too_large`.
 
 Each refusal has a stable reason code, listed in `REASON_CODES` in the
-reference. Unpacking stops at the first refusal.
+reference. Unpacking stops at the first refusal. The order between rules is
+**not** fixed: a bundle that breaks several rules may get any of their codes,
+so tests compare reason codes only on single-violation bundles (every refused
+fixture is one).
 
 ### 4.5 The manifest
 
@@ -413,6 +528,13 @@ skillhash v1\n
   optional directory entries. The unpacker creates directories only as
   parents of manifest files, writes every file as exactly `0644` or `0755`,
   and ignores ownership and the other mode bits.
+- **Follow §4.2, not the library's defaults.** Go's `gzip.Reader` reads
+  several members unless `Multistream(false)` is set; Rust's flate2
+  `GzDecoder` ignores trailing bytes unless they are checked; neither Go's
+  `archive/tar` nor Rust's `tar` crate applies these rules. Each
+  implementation checks every rule itself.
+- **Authoring:** the 2,000-entry bound counts directories too, so it is
+  tighter than "2,000 files": a skill with many folders reaches it sooner.
 - **Writing:** any writer that emits ustar, PAX or GNU headers with only the
   allowed types works, for example Go's `archive/tar` or
   `tar -czf b.tgz -C dir .`. On macOS use
@@ -434,8 +556,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 ## 5. Skill search
 
 - **Scope, decided live:** approved, not stopped skills that the person may
-  use in this space, through `act` (§2.5), whose policy admits the request's
-  `RunState`.
+  use in this space (§2.10), whose policy admits the request's `RunState`.
   - No hit, count or score reveals another skill.
   - An empty result looks the same whether nothing matched or nothing is
     allowed.
@@ -447,9 +568,9 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
     an agent run.
   - `score` is relative within one response.
 - **Queries are untrusted user content** (`SENSITIVITY_PERSONAL`):
-  - 1 to 200 **code points** (protovalidate counts code points), at most 800
-    UTF-8 bytes, no control characters (Cc), plain text, no query language;
-  - sent in a POST body only, never in a URL;
+  - 1 to 200 **code points** (protovalidate counts code points), so at most
+    800 UTF-8 bytes; no control characters (Cc); plain text, no query language;
+  - sent in a POST body only, never in a URL (§3.4);
   - never logged or audited; only the hit count is.
 - **No query text at the model gateway either.** This is a requirement on the
   gateway configuration for Kin's key: no LiteLLM log, spend log, cache entry
@@ -462,13 +583,13 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   - `page_size` 0 means 20; at most 50. A larger value is refused as
     `invalid_argument`, not clamped, because the bound is a validation rule.
   - `next_page_token` is opaque, holds no query text, and is bound to the call
-    token's `iss`, `sub`, `thread` and `rjti`, the query and the run state. It
-    expires after 15 minutes.
+    token's `iss`, `sub`, `thread` and `mjti`, the query and the run state. It
+    expires after 15 minutes, and with the run.
 - **Policy, tags and descriptions** come from the approved version's record (§1).
 
 ## 6. Runtime behaviour
 
-- **Run start:** the runtime calls `ListSuggestedSkills` with the run state and
+- **Run start:** the runtime calls `GetSuggestedSkills` with the run state and
   lists the suggestions in the system prompt. When `total_available` exceeds
   the suggestions, it adds "N more available — use `search_skills`", and only
   then does the `search_skills` tool exist.
@@ -488,55 +609,231 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 - **Cache:**
   - Bundles are cached by hash and shared; `GetStatus` gates every use.
   - **The status cache is per run:** keyed by run, ref and run state, held for
-    at most 30 s, and never shared across runs.
-  - If Kin is unreachable, the runtime follows the fail behaviour in §8. A
-    last-known state applies only to a ref that was `STATE_ACTIVE` earlier in
-    **the same run**; a first activation without a status fails closed.
+    at most 30 s, and never shared across runs. A Kin control command for a
+    skill (§10) clears it at once.
+- **When Kin is unreachable** (fail behaviour pending the owner, §8.2; the
+  leads recommend last-known state for at most 5 minutes, then fail closed):
+  - a last-known state applies only to a ref that was `STATE_ACTIVE` earlier
+    in **the same run**;
+  - first activations and every Kin-data call fail closed;
+  - a message that needs newer settings is refused (§2.8);
+  - the runtime emits a metric and raises an alert.
 
 ## 7. Out of scope
 
 - The authoring and approval UI (inside Kin).
 - RAG collections (they stay in Kin).
 - The runtime's generic skill sources (`dir`, `signed-url`), which stay for
-  development and other apps (see §9 d).
+  development and other apps, subject to §8.3. Kin recommends dropping them in
+  production, so there is one path.
 
 ## 8. Decisions pending the product owner (first-hand)
 
 1. The skill registry lives in Kin, as relayed by the Kin lead.
-2. **Fail behaviour** when Kin is unreachable at activation. Both leads
-   recommend: last-known state for at most 5 minutes, then fail closed. The
-   alternative is fail closed after 30 s.
-3. Whether the runtime serves only Kin, or other apps too. This affects which
-   generic sources stay supported in production.
+2. **Fail behaviour** when Kin is unreachable. **Still pending.** Both leads
+   recommend: last-known state for at most 5 minutes, then fail closed, with
+   the limits in §6. The alternative is fail closed after 30 s.
+3. Whether the runtime serves only Kin, or other apps too. This decides
+   whether the generic sources stay supported in production. The per-issuer
+   model (§2.2) supports other apps either way.
 
-## 9. Open points (runtime)
+## 9. Approvals
 
-The context-only model does not cover these yet. They are listed, not resolved.
+- **Kin decides who may approve, live** (for example a space permission
+  `agents.approve`). Approvals appear as cards in the person's Kin inbox.
+- **Kin learns of a pending approval** from the run's `approval.requested`
+  event (`WatchRun`), which carries the run id, the approval id, the tool
+  name, the arguments, the action hash and, for a destructive tool, the
+  confirmation phrase.
+- **The decision reaches the runtime as a Kin-signed approval command**
+  through the runtime's `Approve` RPC (a new field
+  `ApproveRequest.kin_approval = 5`, the compact JWS; `run_id`, `approval_id`
+  and `approved` must then match the command). Claims (`ApprovalCommand`):
 
-- **(a) Approvals.** Today the runtime checks the `approver` role from the
-  token. Under this model, who may approve must be decided live by Kin.
-  Options: the runtime calls a Kin `CheckApproval(person, run, tool)` before
-  accepting an approval, or approvals are taken in Kin and relayed to the
-  runtime.
-- **(b) Controls and the kill switch.** Today the runtime checks the `admin`
-  role from the token. Decide whether Kin-initiated kills go through Kin's own
-  authority with a Kin service credential, and whether operator kills stay
-  runtime-local.
-- **(c) Availability.** Every skill and Kin-data call depends on Kin being
-  reachable. The fail behaviour is still pending the owner (§8.2); the leads
-  recommend last-known state for at most 5 minutes, then fail closed.
-- **(d) Other apps.** `CreateThread` and the settings document as a generic,
-  app-signed mechanism, so non-Kin apps (and the dev issuer) use the same flow.
-- **(e) Input classification labels.** The agent-runtime design spec has the
-  app put the classification of input files in the run token; tokens no longer
-  carry labels. Where an input's label comes from is undefined: options are a
-  label per entry in `SendMessage.input_files` signed by Kin (e.g. inside the
-  message token as a digest of the input list, or a Kin-signed input manifest),
-  or Kin raising the thread's label with `UpdateThreadSettings` before the
-  message. Until decided, the runtime treats every input as the thread's
-  ceiling.
+  | Claim | Meaning |
+  |---|---|
+  | header `typ` | `kin-approval+jwt`, `alg` `ES256` |
+  | `iss`, `aud` | Kin's issuer id; the deployment id that holds the thread |
+  | `tenant`, `thread`, `mjti` | the run's context and run binding |
+  | `run`, `approval` | the run id and pending approval id from the event |
+  | `action_hash` | §9.1, of the pending action |
+  | `approver` | the opaque id of the person who decided |
+  | `decision` | `approve` or `reject` |
+  | `confirmation` | the typed phrase, for a destructive tool's `approve`; else empty |
+  | `jti` | one-time |
+  | `iat`, `exp` | `exp − iat` ≤ 300 s |
 
-## Appendix A. Disposition of Kin's review
+- **The runtime checks** the §2.7 rules, the signature against Kin's JWKS,
+  `typ`, `aud` = its deployment id, `jti` unused (shared replay store), that
+  the thread, `mjti`, run and approval name a pending approval of a Kin thread
+  in that tenant, that `action_hash` equals the pending action's, and the
+  confirmation phrase for a destructive tool. It then **drops its own
+  approver-role check** for Kin threads: the signature is the authority.
+- **Limits:** each approval waits at most `approval_wait_seconds`; a run may
+  request at most `max_approvals_per_run`, and the next request ends the run.
+
+### 9.1 Action hash v1
+
+`action_hash = "sha256:" + lowercase hex(sha256(JCS(action)))`, where JCS is
+the JSON Canonicalization Scheme, **RFC 8785**, and
+
+```json
+{"v": 1, "tool": "<tool name>", "arguments": <the tool call's arguments object>}
+```
+
+- `arguments` is the object exactly as the `approval.requested` event carries
+  it; numbers follow RFC 8785 (IEEE 754 double), so both sides parse them as
+  doubles before canonicalising.
+- The runtime puts its own `action_hash` in the event, and Kin recomputes it
+  before showing the card; a mismatch is not shown.
+- **Test vector:** tool `write_file`, arguments
+  `{"path":"report.md","overwrite":true,"lines":3}` canonicalise to
+  `{"arguments":{"lines":3,"overwrite":true,"path":"report.md"},"tool":"write_file","v":1}`,
+  whose hash is
+  `sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843`.
+
+## 10. Controls and the kill switch
+
+- **Two switches by design, and the most restrictive wins:** a thing is
+  stopped when either Kin or the runtime's operator has stopped it.
+  - **Kin-signed control commands** stop or resume Kin-owned things: a thread,
+    a run, a skill (optionally one version), a tool, a space's agents or a
+    tenant's agents.
+  - **`artctl`** (the runtime's `ControlService`, operator credentials) stays
+    runtime-local and independent.
+  - A Kin `resume` lifts only Kin's own stop; it never lifts an operator stop,
+    and an operator resume never lifts Kin's.
+- **Delivery:** a new `ControlService.ApplyKinControl` RPC carrying the
+  compact JWS (`ApplyKinControlRequest.command`), POST only, with Kin's
+  service credential (§2.2). Claims (`ControlCommand`):
+
+  | Claim | Meaning |
+  |---|---|
+  | header `typ` | `kin-control+jwt`, `alg` `ES256` |
+  | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
+  | `tenant` | confines the command to that tenant's threads and runs |
+  | `action` | `stop` or `resume` |
+  | `target` | `{kind, id, name, hash}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone |
+  | `reason` | required for `stop`, ≤ 200 chars, shown to the model and the person |
+  | `duration_seconds` | 0 (until resumed) to 30 days |
+  | `jti` | one-time |
+  | `iat`, `exp` | `exp − iat` ≤ 300 s |
+
+- **The runtime checks** the §2.7 rules, the signature, `typ`, `aud`, `jti`,
+  and that a `thread`, `run` or `space` target belongs to `tenant`. A stop
+  applies from the next step of every affected run.
+- **Kin's skill kill switch** also keeps acting through `GetStatus` and the
+  403 on the bundle GET; a `skill` control command only cuts the 30 s status
+  cache.
+
+## 11. Input and data labels
+
+### 11.1 Input manifest digest
+
+- **SendMessage entries carry a label:** `InputFile` and `DevFile` gain
+  `level` and `compartments` (runtime proto change). For Kin threads,
+  `InputFile.sha256` is required; for a `DevFile` the runtime computes it
+  from the content.
+- **The canonical input manifest** is the JCS (RFC 8785) encoding of
+
+  ```json
+  {"v": 1, "inputs": [{"set": "input" | "dev", "name": ..., "sha256": ..., "label": {"level": ..., "compartments": [...]}}, ...]}
+  ```
+
+  with one entry per `input_files` (`"input"`) and `dev_files` (`"dev"`)
+  entry, `sha256` in lowercase hex, `compartments` sorted and without
+  duplicates, and entries sorted by `set`, then by `name` (UTF-8 bytes).
+  Names are unique within a set.
+- **The digest** is `"sha256:" + lowercase hex(sha256(manifest bytes))`, in the
+  message token's `inputs` claim. The runtime recomputes it and refuses the
+  message on a mismatch, or when the claim and the inputs are not both present
+  or both absent.
+- **Test vector:** two inputs, `brief.pdf` (content `brief`, `internal`) and
+  `salaries.xlsx` (content `salaries`, `confidential`, `{hr}`), give
+  `{"inputs":[{"label":{"compartments":[],"level":"internal"},"name":"brief.pdf","set":"input","sha256":"29a8825bd242f14386ee528d76e0e8f1e38f3c8c4047d7b2d6df7493368a17d0"},{"label":{"compartments":["hr"],"level":"confidential"},"name":"salaries.xlsx","set":"input","sha256":"e54207260c3c9f22df95e55553a1cd8174d778d3570866fa92aff4a20edf2181"}],"v":1}`
+  and `sha256:dcf5ceff46d42a0b57f5f7c6631f5c0024b65f93ba772e68342381b95d9e71a5`.
+- **The run's starting label** is the join (§3.1) of the inputs' labels
+  (`public` with no compartments when there are none). The runtime refuses
+  the message when the thread's ceiling does not cover it.
+- Until a Kin deployment sends the `inputs` claim, the interim rule applies:
+  every input counts as the thread's ceiling.
+
+### 11.2 Labels on Kin data
+
+- Every item Kin returns to a run (a conversation summary, a file, a memory)
+  carries a `SensitivityLabel`.
+- **The runtime raises the run's label** by the join (§3.1) as it reads each
+  item, before the item reaches a model. An item the ceiling does not cover is
+  not read, and the call is reported as `label_above_ceiling`. Kin should
+  already filter by the `RunState` it receives.
+
+## 12. Memory and conversation (pending owner approval of Kin's design)
+
+Coming, not designed here: `GetConversationSummary`, `SearchMemory`,
+`WriteMemory`, `ForgetMemory` and `LandRun`. They will use the call token of
+§2.5 with their own audience and `act.kind` `skill` or `tool` (§2.6), and the
+labels of §11.2.
+
+## 13. Kin obligations
+
+- **`service_caller` access mode** in `(kin.method).access`, for example
+  `ServiceCaller service_caller = 9 { string audience; repeated string scopes; }`,
+  accepted by the generator's exactly-one rule and shown in the reference and
+  OpenAPI. The RPCs in this contract then declare it.
+- **A runtime call-token verifier** on a separate listener (§3.4): EdDSA, JWKS
+  pinned per deployment id from configuration, `typ`, `aud`, scope against the
+  method, lifetime from `iat`, ±60 s leeway, the `act` table (§2.6), the
+  thread check and the run binding (§2.9); refusals mapped to the declared
+  `unauthenticated` value; the audit line of §2.10.
+- **POST only** on that listener, asserted by a test.
+- **The message-token record and the per-run ACTIVE record** (§2.9).
+- **The settings outbox** with retry until acknowledged (§2.8).
+- **Signing** of settings documents, message tokens, approval and control
+  commands with deployment-bound `aud` (§2.2); the approval inbox and the live
+  approver decision (§9).
+- **Unicode** (§4.1): a 16.0.0 general-category table (for example
+  `unicode-general-category = "=1.1.0"` as a named, audited dependency, or a
+  generated table); a simple-fold table generated from the vendored
+  `CaseFolding-16.0.0.txt` (C + S), checked in and covered by the drift check;
+  a test asserting each Unicode crate's `UNICODE_VERSION`; and
+  `fixtures/expected.json` with all fixtures in Kin's test suite.
+
+## 14. Conformance tests
+
+Both sides keep these tests green; the runtime's are in its suite, Kin's in
+Kin's.
+
+- **Skill hash:** every fixture in `fixtures/expected.json` (§4.7).
+- **Deployment binding (required):** a settings document signed for
+  deployment A is refused by deployment B at `CreateThread` and
+  `UpdateThreadSettings`; a message token for A is refused by B at
+  `SendMessage`; an approval or control command for A is refused by B.
+- **`typ` confusion:** each signed object is refused where another is expected.
+- **Algorithms:** `none`, `HS256` and `RS256` are refused everywhere; `jku`,
+  `x5u`, `x5c` and `jwk` headers have no effect.
+- **Replay:** a message token's `jti` is refused on a second node of the same
+  deployment; an approval or control command's `jti` likewise.
+- **Lifetimes:** each object one second past its maximum lifetime plus leeway
+  is refused; within it, accepted.
+- **Run binding (Kin):** a call token with an unknown `mjti`, an `mjti` of
+  another thread or `sub`, or one past the run's maximum life is refused (401).
+- **`act` (Kin):** `kin-skills` refuses `skill` and `tool`; a Kin data API
+  refuses `runtime`, and refuses a `skill` that Kin did not answer
+  `STATE_ACTIVE` for in that run.
+- **Listener (Kin):** a Connect GET to any method is refused.
+- **Settings:** an equal or lower `settings_version` is refused; a document
+  with an unknown member is refused; `max_run_seconds < seconds` is refused.
+- **Inputs:** a manifest digest mismatch, a missing claim with inputs, and a
+  claim without inputs are each refused; the §11.1 test vector reproduces.
+- **Approvals:** the §9.1 test vector reproduces; a command whose
+  `action_hash` differs from the pending action is refused.
+
+## Appendix A. Disposition of Kin's reviews
+
+### Round 1 (draft 1)
+
+Kept as written for draft 2. Rows 21 to 24 were reopened by round 2 (R2-1 to
+R2-3), and `rjti` is now `mjti`.
 
 "Moot" means the context-only token model (§2) removes what the comment was
 about.
@@ -575,3 +872,28 @@ about.
 | 30 | Done (§3.2): ETag is the skill hash; literal `sha256:` in the path, `%3A` accepted; 20 MiB body cap. |
 | 31 | Moot: tokens carry no skills or tools; ≤ 1 KiB cap. Tool lists in answers are bounded (32 × 64). |
 | 32 | Done: `x-request-id`; scopes per endpoint in §3.3; unknown `kid` refetch rule; the Kin-side access mode noted in §3.3. |
+
+### Round 2 (draft 2)
+
+| Item | Disposition |
+|---|---|
+| R2-1 run binding | Done (§2.9): Kin records each message token (`jti`, `thread`, `sub`, `iat`, `settings_version`); the call token carries `mjti`; unknown, foreign or expired `mjti` → 401. Run life is an explicit `limits.max_run_seconds` with `limits.max_approvals_per_run` (§2.3); Kin's formula is kept as guidance for setting it. Per-run rate limits added (§3.5). |
+| R2-2 deployment binding | Done (§2.2): `aud` = deployment id on the settings document, message token and both commands; refused elsewhere; mTLS caller authentication as defence in depth; the A-to-B test is in §14. |
+| R2-3 `act` | Done (§2.6): skill claims only after Kin's own `STATE_ACTIVE` in the same run; `kin-skills` accepts `runtime` only, Kin data APIs `skill` or `tool` only; `runtime` tokens never enter a sandbox; tools have no hash and come from Kin's closed registry. |
+| R2-4 settings versions | Done: Kin's outbox with retry (§2.8); the message-token checks written out in full (§2.4). |
+| R2-5 | No change needed. |
+| R2-6 generator | Done: `string.max_bytes` dropped; `enum.not_in` replaced by `required` + `defined_only` (repeated items: `defined_only`, `UNSPECIFIED` refused by the receiver as documented); `ListSuggestedSkills` renamed `GetSuggestedSkills` (a `Get*`, not Kin's suggested `SuggestSkills`); `SearchSkills` back to `NO_SIDE_EFFECTS`, POST-only listener a tested Kin obligation (§3.4, §13). |
+| R2-7 | Done: `thread_id` in `GetThreadSettingsRequest` and `CreateThreadResponse`; claim names unchanged. |
+| R2-8 | Done: codes compared only on single-violation bundles; PAX `size` outside int64 → `bad_header` (fixture `pax-size-overflow`); library defaults (§4.6). |
+| Retraction of #8 | Applied: `SearchSkills` is `NO_SIDE_EFFECTS`. |
+| #12 | Accepted by Kin; case-sensitive unpacking sentence added (§4.1). |
+| #17 | Accepted by Kin. The root entry is now **not counted**, in both the directory and the tar path, and may appear once (fixtures `08-entry-limit-with-root`, `root-twice`); authoring note added (§4.6). |
+| #20 | Accepted by Kin; the exact replay window is stated: ≤ 180 s, 120 s with a correct clock (§2.5). |
+| #27 | Accepted by Kin; per-tenant and per-run limits added (§3.5). |
+| Unicode answer (a) | Done (§4.1, §13): Cn refused first with a pinned 16.0.0 table; NFC tables ≥ 16.0.0 allowed; Kin's fold table from the vendored file. |
+| Service caller answer (b) | Done (§13). |
+| §9 (a) approvals | Done (§9): Kin-signed `kin-approval+jwt` through `Approve`, action hash v1 by RFC 8785 JCS with a test vector. |
+| §9 (b) controls | Done (§10): `kin-control+jwt` through `ApplyKinControl`; `artctl` local; most restrictive wins. |
+| §9 (c) availability | Kept pending the owner (§8.2), with Kin's limits (§6). |
+| §9 (d) other apps | Done (§2.2): per-issuer configuration; dev issuer refused in production. |
+| §9 (e) input labels | Done (§11): `inputs` digest over a JCS manifest with a test vector; labels on Kin data raise the run's label by join. |

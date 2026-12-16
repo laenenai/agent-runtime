@@ -11,14 +11,14 @@ import "kin/options.proto";
 import "kin/threads/v1/thread_settings.proto";
 
 // SkillDelivery answers the runtime during a run. Every call carries a runtime
-// call token (README §2.3) with the scope named on the method. Kin decides
+// call token (README §2.5) with the scope named on the method. Kin decides
 // every answer live, for the token's person and space and the acting skill or
-// tool (README §2.5). Kin's service-caller listener accepts POST only, so no
+// tool (README §2.10). Kin's service-caller listener accepts POST only, so no
 // request ever travels in a URL.
 service SkillDelivery {
-  // ListSuggestedSkills returns up to 16 skills to name in the system prompt,
+  // GetSuggestedSkills returns up to 16 skills to name in the system prompt,
   // and how many are available in all. Scope: skills.status.
-  rpc ListSuggestedSkills(ListSuggestedSkillsRequest) returns (ListSuggestedSkillsResponse) {
+  rpc GetSuggestedSkills(GetSuggestedSkillsRequest) returns (GetSuggestedSkillsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (kin.method) = {
       errors: "SKILL_DELIVERY_ERROR_UNAUTHENTICATED"
@@ -40,11 +40,12 @@ service SkillDelivery {
     };
   }
   // SearchSkills finds skills the person may use in this space (README §5).
-  // It is IDEMPOTENT, not NO_SIDE_EFFECTS: Connect would let a NO_SIDE_EFFECTS
-  // method be called with GET, which puts the query text in the URL.
-  // Scope: skills.search.
+  // It is NO_SIDE_EFFECTS, which Connect would let a client call with GET,
+  // putting the query text in a URL. Kin's service-caller listener is POST
+  // only (a tested property, README §3.4), so the query never travels in a
+  // URL. Scope: skills.search.
   rpc SearchSkills(SearchSkillsRequest) returns (SearchSkillsResponse) {
-    option idempotency_level = IDEMPOTENT;
+    option idempotency_level = NO_SIDE_EFFECTS;
     option (kin.method) = {
       errors: "SKILL_DELIVERY_ERROR_UNAUTHENTICATED"
       errors: "SKILL_DELIVERY_ERROR_INVALID_ARGUMENT"
@@ -155,14 +156,14 @@ message SkillPolicy {
   bool requires_local_model = 3;
 }
 
-// ListSuggestedSkillsRequest carries the run's state at the start of the run.
-message ListSuggestedSkillsRequest {
+// GetSuggestedSkillsRequest carries the run's state at the start of the run.
+message GetSuggestedSkillsRequest {
   // RunState filters the suggestions to skills usable in it.
   kin.threads.v1.RunState run_state = 1 [(buf.validate.field).required = true];
 }
 
-// ListSuggestedSkillsResponse is the system prompt's skill list.
-message ListSuggestedSkillsResponse {
+// GetSuggestedSkillsResponse is the system prompt's skill list.
+message GetSuggestedSkillsResponse {
   // Skills are at most 16 suggestions, best first.
   repeated SkillHit skills = 1 [(buf.validate.field).repeated = {max_items: 16}];
   // TotalAvailable counts every skill the person may use in this space under
@@ -217,15 +218,14 @@ message GetStatusResponse {
 message SearchSkillsRequest {
   // RunState is the run's state now; only skills usable in it are returned.
   kin.threads.v1.RunState run_state = 1 [(buf.validate.field).required = true];
-  // Query is plain text, 1 to 200 code points (at most 800 UTF-8 bytes), with
-  // no control characters and no query language. It is user content: never
-  // logged, audited or put in a URL.
+  // Query is plain text, 1 to 200 code points (so at most 800 UTF-8 bytes),
+  // with no control characters and no query language. It is user content:
+  // never logged, audited or put in a URL.
   string query = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
     (buf.validate.field).string = {
       min_len: 1
       max_len: 200
-      max_bytes: 800
       pattern: "^[^\\p{Cc}]+$"
     }
   ];
@@ -251,7 +251,7 @@ message SkillHit {
     (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
     (buf.validate.field).string = {max_len: 1024}
   ];
-  // Score is relative within one response only; 0 in ListSuggestedSkills.
+  // Score is relative within one response only; 0 in GetSuggestedSkills.
   float score = 3;
   // Tags are for display only.
   repeated string tags = 4 [
@@ -273,7 +273,7 @@ message SearchSkillsResponse {
   repeated SkillHit hits = 1 [(buf.validate.field).repeated = {max_items: 50}];
   // NextPageToken continues the search, or is empty on the last page. It is
   // opaque, holds no query text, and is valid only for the same call-token
-  // iss, sub, thread and rjti, the same query and run state, for 15 minutes.
+  // iss, sub, thread and mjti, the same query and run state, for 15 minutes.
   string next_page_token = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {max_len: 512}

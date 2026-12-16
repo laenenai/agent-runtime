@@ -10,12 +10,12 @@ import "buf/validate/validate.proto";
 import "kin/options.proto";
 
 // ThreadSettingsDelivery serves the current settings of a thread to the agent
-// runtime. Every call carries a runtime call token (README §2.3) with scope
+// runtime. Every call carries a runtime call token (README §2.5) with scope
 // threads.settings. Kin's service-caller listener accepts POST only.
 service ThreadSettingsDelivery {
   // GetThreadSettings returns the thread's current signed settings document.
   // The runtime calls it when a message token names a settings_version newer
-  // than its stored copy, before the run starts (README §2.4).
+  // than its stored copy, before the run starts (README §2.8).
   rpc GetThreadSettings(GetThreadSettingsRequest) returns (GetThreadSettingsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (kin.method) = {
@@ -63,8 +63,8 @@ enum ThreadSettingsError {
 // GetThreadSettingsRequest names the thread. It must equal the call token's
 // thread claim.
 message GetThreadSettingsRequest {
-  // Thread is Kin's opaque thread id.
-  string thread = 1 [
+  // ThreadId is Kin's opaque thread id.
+  string thread_id = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
@@ -77,7 +77,7 @@ message GetThreadSettingsRequest {
 // GetThreadSettingsResponse carries the current settings document.
 message GetThreadSettingsResponse {
   // Settings is the compact JWS (typ "kin-thread-settings+jwt") whose payload
-  // is a ThreadSettings document (README §2.2).
+  // is a ThreadSettings document (README §2.3).
   string settings = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {max_len: 8192}
@@ -96,10 +96,15 @@ message ThreadSettings {
     (buf.validate.field).required = true,
     (buf.validate.field).string = {max_len: 256}
   ];
-  // Aud is "agent-runtime".
+  // Aud is the id of the ONE runtime deployment that may hold the thread
+  // (README §2.2). Every other deployment refuses the document.
   string aud = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {in: ["agent-runtime"]}
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
   ];
   // Iat is when Kin signed this version, in seconds since the Unix epoch.
   int64 iat = 3 [(buf.validate.field).int64 = {gt: 0}];
@@ -159,7 +164,8 @@ message ThreadSettings {
 // SensitivityLabel is a level plus need-to-know compartments (README §3.1).
 // Label A covers label B when A.level is at or above B.level in the order
 // public < internal < confidential < restricted, and A.compartments contains
-// every one of B.compartments.
+// every one of B.compartments. The join of labels (raising) takes the highest
+// level and the union of compartments.
 message SensitivityLabel {
   // Level is one of the four ordered levels. Any other value is refused.
   string level = 1 [
@@ -190,7 +196,8 @@ message SensitivityLabel {
 }
 
 // RunLimits bound one run. There is no cost limit until the runtime meters
-// cost; a document that carries one is refused.
+// cost; a document that carries one is refused. max_run_seconds must be at
+// least seconds; the runtime refuses a document where it is not.
 message RunLimits {
   // ModelCalls is the run's step budget.
   uint32 model_calls = 1 [(buf.validate.field).uint32 = {
@@ -201,6 +208,16 @@ message RunLimits {
   uint32 seconds = 2 [(buf.validate.field).uint32 = {
     gte: 1
     lte: 7200
+  }];
+  // MaxApprovalsPerRun is how many approvals one run may request; the next
+  // request ends the run. 0 means none.
+  uint32 max_approvals_per_run = 3 [(buf.validate.field).uint32 = {lte: 100}];
+  // MaxRunSeconds is the run's maximum age, counted from the message token's
+  // iat, approval waits included. The runtime stops the run at this age, and
+  // Kin refuses call tokens whose mjti is older than it plus the leeway.
+  uint32 max_run_seconds = 4 [(buf.validate.field).uint32 = {
+    gte: 60
+    lte: 604800
   }];
 }
 
@@ -218,15 +235,14 @@ enum ModelClass {
 // still applies its own clearance rules; the policy can only remove choices.
 message ModelPolicy {
   // AllowedClasses are the model classes runs may use; at least one.
+  // MODEL_CLASS_UNSPECIFIED is refused by the receiver (Kin's generator
+  // accepts only defined_only on enum items).
   repeated ModelClass allowed_classes = 1 [(buf.validate.field).repeated = {
     min_items: 1
     max_items: 2
     unique: true
     items: {
-      enum: {
-        defined_only: true
-        not_in: [0]
-      }
+      enum: {defined_only: true}
     }
   }];
   // AllowedModels, when not empty, are the only model aliases runs may use.
@@ -247,13 +263,14 @@ message ModelPolicy {
 }
 
 // RunState is the run's state at the moment of a call. The runtime sends it
-// with SearchSkills, GetStatus and ListSuggestedSkills; Kin filters on it.
+// with SearchSkills, GetStatus and GetSuggestedSkills; Kin filters on it.
 message RunState {
   // Label is the run's current label.
   SensitivityLabel label = 1 [(buf.validate.field).required = true];
-  // Model is the class of the model the run is using now.
-  ModelClass model = 2 [(buf.validate.field).enum = {
-    defined_only: true
-    not_in: [0]
-  }];
+  // Model is the class of the model the run is using now. Required, which
+  // for an enum means not MODEL_CLASS_UNSPECIFIED.
+  ModelClass model = 2 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).enum = {defined_only: true}
+  ];
 }

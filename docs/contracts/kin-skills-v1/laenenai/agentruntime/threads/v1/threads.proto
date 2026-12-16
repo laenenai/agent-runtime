@@ -1,4 +1,4 @@
-// kin-skills-v1: the runtime's thread API that Kin calls (README §2.2, §2.4).
+// kin-skills-v1: the runtime's thread API that Kin calls (README §2.2, §2.3, §2.8).
 // The agent runtime owns this package and implements the server; Kin generates
 // its client from this file. It moves into the runtime's proto/ tree when the
 // contract is approved.
@@ -8,8 +8,10 @@ package laenenai.agentruntime.threads.v1;
 
 // ThreadService creates threads and changes their settings. Each request
 // carries a Kin-signed settings document (compact JWS, typ
-// "kin-thread-settings+jwt", ES256, verified against Kin's JWKS); the
-// signature, not the caller, is the authority. POST only.
+// "kin-thread-settings+jwt", ES256, verified against Kin's JWKS) whose aud is
+// this runtime's deployment id; any other aud is refused. The signature is
+// the authority; the caller is also authenticated with Kin's service
+// credential (mTLS) as defence in depth. POST only.
 service ThreadService {
   // CreateThread creates the thread named in the document and stores the
   // settings with it. Repeating it with the same document is a no-op that
@@ -22,7 +24,7 @@ service ThreadService {
   // A version at or below the stored one is refused (failed_precondition),
   // except an identical repeat, which is a no-op. Tightened settings apply
   // from the next step, even in a running run; loosened ones from the next
-  // run (README §2.4).
+  // run (README §2.8).
   rpc UpdateThreadSettings(UpdateThreadSettingsRequest) returns (UpdateThreadSettingsResponse) {
     option idempotency_level = IDEMPOTENT;
   }
@@ -37,8 +39,8 @@ message CreateThreadRequest {
 
 // CreateThreadResponse confirms the stored thread.
 message CreateThreadResponse {
-  // Thread is the thread id from the document.
-  string thread = 1;
+  // ThreadId is the thread id from the document.
+  string thread_id = 1;
   // SettingsVersion is the version the runtime now holds.
   uint64 settings_version = 2;
 }

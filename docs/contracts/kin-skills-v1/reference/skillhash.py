@@ -31,7 +31,7 @@ CASEFOLDING_SHA256 = "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e687805359
 MAX_COMPRESSED_BYTES = 20 * 1024 * 1024        # the .tar.gz as received
 MAX_STREAM_BYTES = 108 * 1024 * 1024           # the decompressed tar stream
 MAX_FILE_BYTES_TOTAL = 100 * 1024 * 1024       # sum of regular-file sizes
-MAX_ENTRIES = 2000                             # files + directories, incl. "."
+MAX_ENTRIES = 2000                             # files + directories; "." not counted
 MAX_EXT_HEADER_BYTES = 64 * 1024               # one PAX 'x'/'g' or GNU 'L' record
 MAX_PATH_BYTES = 255
 MAX_SEGMENTS = 16
@@ -259,6 +259,7 @@ def from_bundle(blob):
     entries = []
     count = 0
     file_total = 0
+    root_seen = False
     pos = 0
     pax = None          # pending PAX 'x' records
     longname = None     # pending GNU 'L' name
@@ -319,12 +320,11 @@ def from_bundle(blob):
             if not pax[b"size"].isdigit():
                 raise Refused("bad_header", "PAX size")
             size = int(pax[b"size"])
+            if size > 2**63 - 1:
+                raise Refused("bad_header", "PAX size does not fit in int64")
         mode = _octal(h[100:108], "mode")
         pax = longname = None
 
-        count += 1
-        if count > MAX_ENTRIES:
-            raise Refused("too_many_entries", f"more than {MAX_ENTRIES}")
         if is_dir and size != 0:
             raise Refused("bad_header", "directory with data")
         if not is_dir:
@@ -337,8 +337,14 @@ def from_bundle(blob):
         pos += (size + 511) // 512 * 512
 
         path = entry_path(name, is_dir)
-        if path is None:
-            continue                        # the "." root entry: counted, not listed
+        if path is None:                    # the "." root entry: not counted, at most once
+            if root_seen:
+                raise Refused("duplicate_entry", "root entry twice")
+            root_seen = True
+            continue
+        count += 1                          # counted the same way as from_dir
+        if count > MAX_ENTRIES:
+            raise Refused("too_many_entries", f"more than {MAX_ENTRIES}")
         entries.append((path, "dir" if is_dir else "file", mode, b"" if is_dir else data))
     if pax is not None or longname is not None:
         raise Refused("bad_header", "extended header without an entry")

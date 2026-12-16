@@ -169,6 +169,12 @@ def accepted():
                 "PAX global header `g` (ignored) and an old-style typeflag `\\0` regular file",
                 tar(raw_ext(b"g", _pax([(b"comment", b"0123456789abcdef")])), member("SKILL.md", SKILL, typ=b"\0")),
                 [("SKILL.md", 0o644, SKILL)]))
+    # 08: exactly 2,000 counted entries plus the "." root entry, which is not counted.
+    out.append(("accepted/08-entry-limit-with-root.tar.gz",
+                "`./` root + `SKILL.md` + 1,999 directories: 2,000 counted entries, the root not counted",
+                tar(member("./", typ=b"5", mode=0o755), member("./SKILL.md", SKILL),
+                    *(member(f"./d{i:04d}/", typ=b"5", mode=0o755) for i in range(1999))),
+                [("SKILL.md", 0o644, SKILL)]))
     return out
 
 
@@ -234,6 +240,11 @@ def refused():
         gz(tar(skill(), member("c.md", NOTE, typ=b"7"))))
     add("gnu-sparse", "bad_entry_type", "typeflag `S` (GNU sparse)",
         gz(tar(skill(), member("s.md", NOTE, typ=b"S", how="gnu"))))
+    add("root-twice", "duplicate_entry", "the `./` root entry twice",
+        gz(tar(member("./", typ=b"5", mode=0o755), member("./", typ=b"5", mode=0o755), skill())))
+    add("pax-size-overflow", "bad_header", "a PAX `size` of 2^63, which does not fit in int64",
+        gz(tar(skill(), raw_ext(b"x", _pax([(b"size", b"9223372036854775808")])),
+               _hdr(b"n.md", b"0", 0))))
     add("too-many-entries", "too_many_entries", "`SKILL.md` + 2,000 directories = 2,001 entries",
         gz(tar(skill(), *(member(f"d{i:04d}/", typ=b"5", mode=0o755) for i in range(2000)))))
     add("pax-header-too-large", "header_too_large", "a PAX `x` record of 64 KiB + 1",
