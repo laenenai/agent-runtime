@@ -862,7 +862,11 @@ labels of §11.2.
   checked again before every re-signing (§9).
 - **Controls** (§10): a `seq` per `(tenant, target)` allocated at decision
   time, `decided_at`, an outbox that re-signs until acknowledged, and Kin's
-  own stops enforced at once on its side.
+  own stops enforced at once on its side. `seq` comes from a database
+  counter per `(tenant, target)`, written in the same transaction as the
+  decision and its outbox entry; never a per-node counter, a clock or an
+  in-memory value. Kin counts `stale` answers as a metric so reordering is
+  visible.
 - **Unicode** (§4.1): a 16.0.0 general-category table (for example
   `unicode-general-category = "=1.1.0"` as a named, audited dependency, or a
   generated table); a simple-fold table generated from the vendored
