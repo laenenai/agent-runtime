@@ -1,4 +1,8 @@
 #!/bin/bash
+# Adapted for the agent runtime (see skills/vendor/anthropic/README.md): the
+# bundling tools (parcel, @parcel/config-default, parcel-resolver-tspaths,
+# html-inline) are preinstalled in the project init-artifact.sh copied, so
+# nothing is installed here; the sandbox has no network.
 set -e
 
 echo "📦 Bundling React app to single HTML artifact..."
@@ -16,9 +20,10 @@ if [ ! -f "index.html" ]; then
   exit 1
 fi
 
-# Install bundling dependencies
-echo "📦 Installing bundling dependencies..."
-pnpm add -D parcel @parcel/config-default parcel-resolver-tspaths html-inline
+if [ ! -x "node_modules/.bin/parcel" ]; then
+  echo "❌ Error: parcel is not in node_modules; create the project with init-artifact.sh"
+  exit 1
+fi
 
 # Create Parcel config with tspaths resolver
 if [ ! -f ".parcelrc" ]; then
@@ -33,11 +38,13 @@ fi
 
 # Clean previous build
 echo "🧹 Cleaning previous build..."
-rm -rf dist bundle.html
+rm -rf dist bundle.html .parcel-cache
 
 # Build with Parcel
 echo "🔨 Building with Parcel..."
-pnpm exec parcel build index.html --dist-dir dist --no-source-maps
+# The cache goes to /tmp: the workspace is archived after the run, and
+# Parcel's cache is tens of megabytes.
+pnpm exec parcel build index.html --dist-dir dist --no-source-maps --cache-dir "${TMPDIR:-/tmp}/parcel-cache"
 
 # Inline everything into single HTML
 echo "🎯 Inlining all assets into single HTML file..."
@@ -50,5 +57,4 @@ echo ""
 echo "✅ Bundle complete!"
 echo "📄 Output: bundle.html ($FILE_SIZE)"
 echo ""
-echo "You can now use this single HTML file as an artifact in Claude conversations."
-echo "To test locally: open bundle.html in your browser"
+echo "Copy it to /workspace/out/ and export_artifact it to deliver it."

@@ -1,7 +1,10 @@
 ---
 name: xlsx
-description: "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or fix an existing .xlsx, .xlsm, .xltx, .csv, or .tsv file (e.g., adding columns, computing formulas, formatting, charting, cleaning messy data); create a new spreadsheet from scratch or from other data sources; or convert between tabular file formats. Trigger especially when the user references a spreadsheet file by name or path — even casually (like \"the xlsx in my downloads\") — and wants something done to it or produced from it. Also trigger for cleaning or restructuring messy tabular data files (malformed rows, misplaced headers, junk data) into proper spreadsheets. The deliverable must be a spreadsheet file. Do NOT trigger when the primary deliverable is a Word document, HTML report, standalone Python script, database pipeline, or Google Sheets API integration, even if tabular data is involved."
+description: "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or fix an existing .xlsx, .xlsm, .xltx, .csv, or .tsv file (e.g., adding columns, computing formulas, formatting, charting, cleaning messy data); create a new spreadsheet from scratch or from other data sources. Trigger especially when the user references a spreadsheet file by name or path — even casually (like \"the xlsx in my downloads\") — and wants something done to it or produced from it. Also trigger for cleaning or restructuring messy tabular data files (malformed rows, misplaced headers, junk data) into proper spreadsheets. The deliverable must be a spreadsheet file. Do NOT trigger when the primary deliverable is a Word document, HTML report, standalone Python script, database pipeline, or Google Sheets API integration, even if tabular data is involved. A plain format conversion with no change to the data (xlsx to PDF or CSV, CSV to xlsx) is doc-converter's job."
 license: Complete terms in LICENSE.txt
+allowed-tools: bash python read_file write_file list_files export_artifact update_plan read_skill_file
+metadata:
+  x-runtime.sandbox.image: docs
 ---
 
 # XLSX creation, editing, and analysis
@@ -13,9 +16,9 @@ license: Complete terms in LICENSE.txt
 | **Quick look** at a sheet | `markitdown file.xlsx` — `## SheetName` per sheet; reads `.xlsm` too. No cell coordinates, so don't plan edits from it |
 | **Read** a model (formulas *and* values) | two `load_workbook` passes — see gotchas |
 
-> `openpyxl`, `pandas`, and `markitdown` are preinstalled — do not run `pip install` first; write the script and import directly. Only if an import fails (or the `markitdown` command is missing): `pip install` the missing package.
+> `openpyxl`, `pandas`, and `markitdown` are preinstalled; write the script and import directly. Nothing can be installed here (no network): if an import fails, say so instead of working around it.
 
-> Script paths below are relative to this skill's directory.
+> This skill's files are at `/workspace/.skills/xlsx/`; the commands below use full paths, so run them from `/workspace`, where the user's files are.
 
 ## Requirements for every output
 
@@ -34,7 +37,7 @@ formula cell reads back as `None` to anything reading cached values — `pandas`
 `load_workbook(data_only=True)`, and most previewers.
 
 ```bash
-python scripts/recalc.py output.xlsx [timeout_seconds]   # default 30
+python3 /workspace/.skills/xlsx/scripts/recalc.py output.xlsx [timeout_seconds]   # default 30
 ```
 
 LibreOffice computes the formulas **on a copy**, only their values go into your file, and you get JSON:
@@ -101,4 +104,8 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 ## Dependencies
 
-`openpyxl`, `pandas`, `markitdown` (pip, preinstalled — install only if an import fails or the command is missing) · LibreOffice (`soffice`, auto-configured for sandboxed environments via `scripts/office/soffice.py`)
+`openpyxl`, `pandas`, `markitdown` (pip, preinstalled) · LibreOffice (`soffice`, auto-configured for sandboxed environments via `scripts/office/soffice.py`)
+
+## Delivering the result
+
+Write each final file to `/workspace/out/` and `export_artifact` it (path `out/<file>`). That is the only way the user receives a file: there is no other upload, and nothing else in the sandbox reaches them. Recalculate before exporting; intermediate files stay where they are.

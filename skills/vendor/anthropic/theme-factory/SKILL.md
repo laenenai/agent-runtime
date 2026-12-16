@@ -2,6 +2,9 @@
 name: theme-factory
 description: Toolkit for styling artifacts with a theme. These artifacts can be slides, docs, reportings, HTML landing pages, etc. There are 10 pre-set themes with colors/fonts that you can apply to any artifact that has been creating, or can generate a new theme on-the-fly.
 license: Complete terms in LICENSE.txt
+allowed-tools: bash python read_file write_file list_files export_artifact update_plan read_skill_file
+metadata:
+  x-runtime.sandbox.image: docs
 ---
 
 
@@ -20,7 +23,7 @@ To apply consistent, professional styling to presentation slide decks, use this 
 
 To apply styling to a slide deck or other artifact:
 
-1. **Show the theme showcase**: Display the `theme-showcase.pdf` file to allow users to see all available themes visually. Do not make any modifications to it; simply show the file for viewing.
+1. **Show the theme showcase**: Copy `/workspace/.skills/theme-factory/theme-showcase.pdf` to `/workspace/out/theme-showcase.pdf` and `export_artifact` it (path `out/theme-showcase.pdf`) so the user can see all available themes visually. Do not make any modifications to it; simply share the file for viewing.
 2. **Ask for their choice**: Ask which theme to apply to the deck
 3. **Wait for selection**: Get explicit confirmation about the chosen theme
 4. **Apply the theme**: Once a theme has been chosen, apply the selected theme's colors and fonts to the deck/artifact
@@ -50,10 +53,14 @@ Each theme is defined in the `themes/` directory with complete specifications in
 ## Application Process
 
 After a preferred theme is selected:
-1. Read the corresponding theme file from the `themes/` directory
+1. Read the corresponding theme file from the `themes/` directory (`read_skill_file`, e.g. `themes/ocean-depths.md`)
 2. Apply the specified colors and fonts consistently throughout the deck
 3. Ensure proper contrast and readability
 4. Maintain the theme's visual identity across all slides
 
 ## Create your Own Theme
 To handle cases where none of the existing themes work for an artifact, create a custom theme. Based on provided inputs, generate a new theme similar to the ones above. Give the theme a similar name describing what the font/color combinations represent. Use any basic description provided to choose appropriate colors/fonts. After generating the theme, show it for review and verification. Following that, apply the theme as described above.
+
+## Delivering the result
+
+The themed file is delivered by whichever skill made it (docx, pptx, xlsx, pdf, frontend-design): write it to `/workspace/out/` and `export_artifact` it; there is no other upload. Theme fonts the sandbox lacks are substituted in renders made here; the user's own software uses the named fonts if they are installed.

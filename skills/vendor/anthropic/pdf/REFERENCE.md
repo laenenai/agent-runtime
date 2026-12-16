@@ -170,6 +170,8 @@ async function mergePDFs() {
 
 ### pdfjs-dist (Apache License)
 
+The sandbox's Node is 18, so import the legacy build there (`import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs'`, in an `.mjs` script) and leave out `GlobalWorkerOptions`. Rendering to a canvas (the first example) is browser code; in the sandbox, render pages with pypdfium2 or `pdftoppm` instead.
+
 PDF.js is Mozilla's JavaScript library for rendering PDFs in the browser.
 
 #### Basic PDF Loading and Rendering

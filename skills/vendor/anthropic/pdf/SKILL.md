@@ -1,12 +1,17 @@
 ---
 name: pdf
-description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.
+description: Use this skill when the user wants to work inside PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs from code, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR text extraction from scanned pages. Turning another file into a PDF (Word, PowerPoint, Excel, HTML, images) or making a scan searchable is a conversion; use doc-converter for that.
 license: Complete terms in LICENSE.txt
+allowed-tools: bash python read_file write_file list_files export_artifact update_plan read_skill_file
+metadata:
+  x-runtime.sandbox.image: docs
 ---
 
 # PDF Processing Guide
 
 ## Overview
+
+This skill's files are at `/workspace/.skills/pdf/`; read REFERENCE.md and FORMS.md with `read_skill_file`, and run its scripts by full path from `/workspace`, where the user's files are. Every library below is preinstalled; nothing can be installed here (no network).
 
 This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see REFERENCE.md. If you need to fill out a PDF form, read FORMS.md and follow its instructions.
 
@@ -216,23 +221,14 @@ qpdf input.pdf output.pdf --rotate=+90:1  # Rotate page 1 by 90 degrees
 qpdf --password=mypassword --decrypt encrypted.pdf decrypted.pdf
 ```
 
-### pdftk (if available)
-```bash
-# Merge
-pdftk file1.pdf file2.pdf cat output merged.pdf
-
-# Split
-pdftk input.pdf burst
-
-# Rotate
-pdftk input.pdf rotate 1east output rotated.pdf
-```
+### pdftk
+Not installed (it needs Java). qpdf above does the same: merge (`--empty --pages`), split (`--split-pages`), rotate (`--rotate`).
 
 ## Common Tasks
 
 ### Extract Text from Scanned PDFs
 ```python
-# Requires: pip install pytesseract pdf2image
+# pytesseract and pdf2image are preinstalled; tesseract has eng, nld, fra, deu (lang='nld', 'eng+fra', ...)
 import pytesseract
 from pdf2image import convert_from_path
 
@@ -312,3 +308,7 @@ with open("encrypted.pdf", "wb") as output:
 - For JavaScript libraries (pdf-lib), see REFERENCE.md
 - If you need to fill out a PDF form, follow the instructions in FORMS.md
 - For troubleshooting guides, see REFERENCE.md
+
+## Delivering the result
+
+Write each final file to `/workspace/out/` and `export_artifact` it (path `out/<file>`). That is the only way the user receives a file: there is no other upload, and nothing else in the sandbox reaches them. Page images, JSON field lists and other intermediate files stay where they are; do not export them.

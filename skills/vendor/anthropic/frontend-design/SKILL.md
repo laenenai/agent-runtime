@@ -2,6 +2,9 @@
 name: frontend-design
 description: Guidance for distinctive, intentional visual design when building new UI or reshaping an existing one. Helps with aesthetic direction, typography, and making choices that don't read as templated defaults.
 license: Complete terms in LICENSE.txt
+allowed-tools: bash python read_file write_file list_files export_artifact update_plan
+metadata:
+  x-runtime.sandbox.image: docs
 ---
 
 # Frontend Design
@@ -69,3 +72,7 @@ Use active voice as default. A CTA says exactly what happens when it is used: "S
 Treat failure and emptiness as moments for direction, not mood. Explain what went wrong and how to fix it, in the interface's voice rather than a person's. Errors don't apologize, and they are never vague about what happened. An empty screen is an invitation to act.
 
 Keep the tone conversational: plain verbs, sentence case, no filler, with tone matched to the brand and the audience. Let each written element do exactly one job.
+
+## Delivering the result
+
+Write the page (or other UI files) under `/workspace/out/` and `export_artifact` each file the user should receive (path `out/<file>`); there is no other upload. The sandbox has no network: assets the page fetches (web fonts, CDN scripts) load in the user's browser, not here, so a headless Chromium render or PDF made in the sandbox falls back to local fonts. For a React + Tailwind + shadcn/ui build, use the web-artifacts-builder skill.
