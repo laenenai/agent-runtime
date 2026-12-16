@@ -63,3 +63,37 @@ func TestLabels(t *testing.T) {
 		t.Fatal("more than 32 compartments must be refused")
 	}
 }
+
+func TestJoinUnknownLevelFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		left  labels.Label
+		right labels.Label
+	}{
+		{
+			name:  "unknown on the left",
+			left:  labels.Label{Level: "secret", Compartments: []string{"a"}},
+			right: mustParse(t, "internal", []string{"b"}),
+		},
+		{
+			name:  "unknown on the right",
+			left:  mustParse(t, "internal", []string{"a"}),
+			right: labels.Label{Level: "secret", Compartments: []string{"b"}},
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tc.left.Join(tc.right)
+			if got.Level != "restricted" {
+				t.Fatalf("joined level: got %q, want restricted", got.Level)
+			}
+			if want := []string{"a", "b"}; !slices.Equal(got.Compartments, want) {
+				t.Fatalf("joined compartments: got %v, want %v", got.Compartments, want)
+			}
+		})
+	}
+}

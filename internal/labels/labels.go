@@ -81,11 +81,15 @@ func (a Label) Covers(b Label) bool {
 	return true
 }
 
-// Join returns the least label that covers both a and b.
+// Join returns the least label that covers both a and b. It fails closed: if
+// either level is unknown, the joined level is restricted.
 func (a Label) Join(b Label) Label {
-	level := a.Level
-	if rb, ok := rank[b.Level]; ok {
-		if ra, ok := rank[a.Level]; !ok || rb > ra {
+	level := "restricted"
+	ra, okA := rank[a.Level]
+	rb, okB := rank[b.Level]
+	if okA && okB {
+		level = a.Level
+		if rb > ra {
 			level = b.Level
 		}
 	}
