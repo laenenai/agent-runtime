@@ -27,6 +27,20 @@ service ConnectReports {
       errors: "CONNECTIONS_ERROR_UNAVAILABLE"
     };
   }
+  // ReportSecretOutdated tells Kin that a connection's stored secret is older
+  // than the descriptor's secret_version, typically after a restore, so the
+  // connection is unusable until an administrator re-enters the credentials
+  // (README §12d.6). It carries a sync call token (typ runtime-sync-call+jwt)
+  // with scope connections.report; Kin accepts it only for a connection it
+  // addressed to that deployment. Idempotent.
+  rpc ReportSecretOutdated(ReportSecretOutdatedRequest) returns (ReportSecretOutdatedResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (kin.method) = {
+      errors: "CONNECTIONS_ERROR_UNAUTHENTICATED"
+      errors: "CONNECTIONS_ERROR_INVALID_ARGUMENT"
+      errors: "CONNECTIONS_ERROR_UNAVAILABLE"
+    };
+  }
 }
 
 // ConnectionsError lists every documented refusal of this package.
@@ -421,6 +435,12 @@ message ConnectionDescriptorClaims {
       ]
     }
   ];
+  // SecretVersion is Kin's own strictly increasing counter of writes to the
+  // connection's secret at kin-conn/<tenant>/<connection_id>; Kin writes the
+  // same number inside the entry. 0 means the connection has no secret. The
+  // broker uses the secret only when the entry's number is at least this one
+  // (README §12d.6).
+  uint64 secret_version = 23 [(buf.validate.field).uint64 = {lte: 9007199254740991}];
   // Jti is one-time.
   string jti = 18 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
@@ -482,3 +502,24 @@ message ReportConnectCompletedRequest {
 
 // ReportConnectCompletedResponse confirms the report.
 message ReportConnectCompletedResponse {}
+
+// ReportSecretOutdatedRequest names a connection whose secret must be
+// re-entered.
+message ReportSecretOutdatedRequest {
+  // ConnectionId is the connection.
+  string connection_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^con_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // StoredSecretVersion is the secret_version found in the stored entry
+  // (0 when the entry is missing).
+  uint64 stored_secret_version = 2 [(buf.validate.field).uint64 = {lte: 9007199254740991}];
+  // DescriptorSecretVersion is the descriptor's secret_version.
+  uint64 descriptor_secret_version = 3 [(buf.validate.field).uint64 = {lte: 9007199254740991}];
+}
+
+// ReportSecretOutdatedResponse confirms the report.
+message ReportSecretOutdatedResponse {}

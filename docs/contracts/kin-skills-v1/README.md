@@ -1,7 +1,9 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT 9, on branch `docs/kin-v1-additions` for the Kin lead's
-  review. Draft 9 applies Kin's round 8 review of draft 8 (d37707b): the
+- **Status:** **ACCEPTED by both leads; product owner decisions recorded in
+  §8.** Draft 9 (a6a5b6e) was accepted by the Kin lead with two last items
+  (R9-1, R9-2), added here without a further review round (Appendix A,
+  Round 9). On branch `docs/kin-v1-additions`. Draft 9 applied Kin's round 8 review of draft 8 (d37707b): the
   post-restore sweep replays every Kin command, a disconnect is a Kin-signed
   command, and the conditions on F3, F4 and F6 (Appendix A, Round 8).
   Draft 8 applied Kin's round 7 review of draft 7 (cd44318): the
@@ -256,7 +258,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `space` | copied from the thread settings |
 | `mjti` | the `jti` of the message token that started the run |
 | `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
-| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b), `connect.report` (§12d.4) and `commands.sync` (§12d.6) |
+| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b), `connect.report` (§12d.4), `commands.sync` and `connections.report` (§12d.6) |
 | `agent`, `grant` | copied unchanged from the run's message token; absent when it has none |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
@@ -287,7 +289,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `kin-skills` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
 | `kin-agents` (§12) | `runtime` only, for `run.context`, `run.land` and `run.transcript_grant` only | the run's own calls, made before or after any skill or tool |
 | `kin-memory` (§12.4) | `skill` or `tool`, never `runtime` | see below |
-| `kin-files` (§12a, §12b, §12d) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` (job call token), `connect.report` (connect call token) and `commands.sync` (sync call token) only | the audience for run-less runtime reports bound to a Kin-issued object (§12d.4) |
+| `kin-files` (§12a, §12b, §12d) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` (job call token), `connect.report` (connect call token), and `commands.sync` and `connections.report` (sync call token) only | the audience for run-less runtime reports bound to a Kin-issued object (§12d.4) |
 
 - **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
   Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
@@ -500,6 +502,7 @@ whole budget.
 | `jobs.report` | n/a (per job: 10/min) | n/a | 3,000/min | 12,000/min |
 | `connect.report` | n/a (per intent: 10/min) | n/a | 600/min | 2,400/min |
 | `commands.sync` | n/a | n/a | n/a | 60/min |
+| `connections.report` | n/a | n/a | n/a | 60/min |
 
 An excess answers `resource_exhausted` / 429 with `Retry-After`.
 
@@ -1495,7 +1498,20 @@ outbox that re-signs until it gets `applied` or `stale`. It carries
 `context_keys` (§12e), `max_idle_days`, `idp_connection_id`, the provider's
 `issuer` and its authorization, token and revocation endpoints, the
 broker's `client_id`, `shared` (true for `static_key`), `operator`
-(`outside` | `runtime` | `kin`, §12e), and `jti`, `iat`, `exp` (≤ 300 s). A
+(`outside` | `runtime` | `kin`, §12e), `secret_version` (below), and `jti`,
+`iat`, `exp` (≤ 300 s).
+
+- **`secret_version`.** Every Kin write of the connection's secret at
+  `kin-conn/<tenant>/<connection_id>` carries Kin's own strictly increasing
+  counter, stored inside the entry beside the secret and recorded by Kin;
+  Kin then sends a descriptor version with the same `secret_version` (the
+  descriptor carries it because it is the Kin-signed object the sweep
+  replays, §12d.6). Kin writes the secret before the descriptor. The broker
+  uses the secret only when the entry's number is **at least** the
+  descriptor's; otherwise the connection is **unusable** (its tools answer
+  `unavailable`) and the broker reports it (§12d.6). A counter of Kin's own,
+  not the KV version, because a restored KV store would reuse version
+  numbers. A
 version at or below the stored one is `stale`. `removed` deletes and
 revokes every person's token of the connection.
 
@@ -1686,6 +1702,26 @@ A restore must not bring back anything Kin has destroyed or revoked.
 - **Closed until done.** If Kin is unreachable, or a page fails, the
   restored runtime keeps serving nothing and retries (fail closed). It opens
   only after the last page has been applied.
+- **Kin's secrets are not replayed** (Kin is write-only and keeps no copy).
+  After the sweep, each connection whose stored secret is older than the
+  replayed descriptor's `secret_version` (§12d.3), or missing, is
+  **unusable** until an administrator re-enters the credentials. The broker
+  calls Kin's `kin.connections.v1.ConnectReports.ReportSecretOutdated`
+  (sync call token, scope `connections.report`, from its outbox), and Kin's
+  UI shows the connection as **"re-enter credentials"**. Re-entering writes
+  a higher `secret_version` and a new descriptor version, and the
+  connection is usable again.
+- **No old signatures after reopening.** The restored replay store
+  (§2.4) is older than the restore, so `jti`s used after the backup could be
+  accepted again. So, once reopened, the runtime **refuses every Kin-signed
+  object whose `iat` is earlier than the moment it reopened** (no leeway),
+  except the commands it received through `ListCommandsSince`. Message
+  tokens in flight are refused, and Kin resends with fresh tokens; outbox
+  commands are re-signed with a fresh `iat` anyway; a person in the middle
+  of a consent flow starts it again.
+- **Restored pending connect tokens.** On opening, the broker deletes and
+  revokes (best-effort) every restored pending connect token (§12d.4) older
+  than 10 minutes.
 - **Kin keeps the command log** for at least **31 days** (backups ≤ 30).
 - **The runtime's own commands** (operator `artctl` stops and destructions)
   are replayed from the runtime's audit log, which is kept outside the
@@ -1860,6 +1896,13 @@ both per thread and per message.
   - **context:** run `ctx` derived only from the run's focus refs, never from
     free UI input; opaque ids only; `ctx` treated as a hint by the data tools,
     never as authorisation; `ctx` values never logged with person ids.
+- **Round 9 additions:**
+  - **`secret_version`** (§12d.3): Kin's own counter, written inside the
+    secret entry and in the descriptor, the secret written before the
+    descriptor; showing "re-enter credentials" on `ReportSecretOutdated`;
+  - **resending after a restore** (§12d.6): a message token, intent or
+    command refused because its `iat` predates the runtime's reopening is
+    re-signed and resent.
 - **Draft 9 additions:**
   - **disconnect as a command** (§12d.5): a person's disconnect signed as
     `action: disconnect` with its own `seq` per `(tenant, person,
@@ -2030,7 +2073,12 @@ Kin's.
   the disconnected person's and the removed connection's tokens are gone and
   were revoked; the shrunk scopes and the tightened ceiling apply; the skill
   is resumed (the newest decision wins). With Kin unreachable it stays
-  closed.
+  closed. Also after the backup: re-enter a connection's static key. After
+  the restore, that connection is unusable, Kin receives
+  `ReportSecretOutdated` and shows "re-enter credentials", and after
+  re-entry it works again. A message token signed before the reopening is
+  refused, and its `jti` is never accepted twice; a restored pending connect
+  token older than 10 minutes is gone.
 - **Command log scope (Kin, §12d.6):** `ListCommandsSince` returns nothing
   addressed to another deployment, and every `reason` in it is empty.
 - **Operator check (runtime, §12d.3):** `operator: runtime` for a host not on
@@ -2309,3 +2357,15 @@ accepted, F3, F4 and F6 accepted with conditions. All applied.
 | G4 | **Disconnect as a control action** rather than a descriptor state, because it is per person, while the descriptor is per connection; a whole connection still goes through `removed`. No command lifts a disconnect; reconnecting is a new consent flow. |
 | G5 | **F3, both behaviours.** A wrong `operator` is refused at `PutConnection` (Kin's wording), and a host that later leaves the configured list is treated as `outside` at use (the coordinator's wording). Either way, full ids reach only configured hosts. |
 | G6 | **The F4 re-key procedure** gives outside connections new `connection_id`s and makes persons reconsent, so no old token or old id survives. |
+
+### Round 9 (Kin's acceptance of draft 9 at a6a5b6e)
+
+Kin accepted draft 9 and G1 to G6, subject to two last items, with no
+further review round. Both applied; the contract is **ACCEPTED by both
+leads**, and the product owner's decisions are recorded in §8.
+
+| Item | Disposition |
+|---|---|
+| R9-1 secrets and restore | Done (§12d.3, §12d.6, §13, §14): `secret_version` in the **connection descriptor** (the Kin-signed object the sweep replays), a counter of Kin's own written inside the entry (not the KV version, which a restored store would reuse), the secret written before the descriptor; a connection whose stored secret is older is unusable, the broker sends `ReportSecretOutdated` (sync call token, new scope `connections.report`), Kin shows "re-enter credentials"; covered by the restore drill. |
+| R9-2 (a) old signatures | Done (§12d.6): after reopening, a Kin-signed object with `iat` before the reopening is refused (no leeway) unless it came through `ListCommandsSince`; in-flight message tokens are refused and Kin resends with fresh ones. |
+| R9-2 (b) pending tokens | Done (§12d.6): on opening, restored pending connect tokens older than 10 minutes are deleted and revoked. |

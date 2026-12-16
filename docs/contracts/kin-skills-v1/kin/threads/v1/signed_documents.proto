@@ -472,11 +472,15 @@ message SyncCallTokenClaims {
   ];
   // Act is always {"kind": "runtime", "name": "agent-runtime"}.
   Actor act = 3 [(buf.validate.field).required = true];
-  // Scope is "commands.sync".
+  // Scope is "commands.sync" (ListCommandsSince) or "connections.report"
+  // (ReportSecretOutdated).
   string scope = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
-      in: ["commands.sync"]
+      in: [
+        "commands.sync",
+        "connections.report"
+      ]
     }
   ];
   // Jti is unique per token, for audit only.
