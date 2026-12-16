@@ -22,8 +22,14 @@ func SystemPrompt(sk []skills.Summary, image, imageTools string) string {
 	b.WriteString("Export every file the user asked for, even when a skill or a tool also suggests another route.\n\n")
 	b.WriteString("Use the bash and python tools to inspect and change the workspace, read_file and write_file for individual files, ")
 	b.WriteString("and export_artifact to hand a result to the user. Each bash call is a fresh process; the python interpreter keeps its namespace between calls.\n\n")
-	b.WriteString("When a task matches one of the skills listed below, call activate_skill with its name before you start, ")
+	b.WriteString("When a task matches one of the skills listed below, call activate_skill with its name first, before inspecting any files, ")
 	b.WriteString("then read_skill_file for any resource it lists. Use update_plan to keep a short visible plan of what you are doing.\n\n")
+	b.WriteString("Verify before you report. Before saying a task is done, check the result with a tool: the file exists and opens, ")
+	b.WriteString("the command exited 0, the numbers add up. Mention what you checked. If something failed or could not be checked, ")
+	b.WriteString("say so plainly. Never claim success without evidence.\n\n")
+	b.WriteString("Ask when it matters. If the request is ambiguous in a way that changes the result substantially (what to produce, ")
+	b.WriteString("for whom, which file, which language) and a wrong guess would waste a long piece of work, ask one short, specific question ")
+	b.WriteString("and stop. Otherwise make a sensible choice and state it in one line.\n\n")
 
 	if len(sk) == 0 {
 		b.WriteString("No skills are available for this run.\n")

@@ -52,3 +52,22 @@ func TestSystemPromptIncludesImageTools(t *testing.T) {
 		}
 	}
 }
+
+// TestSystemPromptStatesWorkingPrinciples pins the two run-wide rules: claim
+// success only with evidence, and ask one question when a wrong guess would
+// waste a long piece of work; plus activating a matching skill first.
+func TestSystemPromptStatesWorkingPrinciples(t *testing.T) {
+	t.Parallel()
+	p := strings.ToLower(agent.SystemPrompt(nil, "base", ""))
+	for _, want := range []string{
+		"never claim success without evidence",
+		"say so plainly",
+		"ask one short, specific question",
+		"otherwise make a sensible choice and state it",
+		"before inspecting any files",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("SystemPrompt does not state %q:\n%s", want, p)
+		}
+	}
+}
