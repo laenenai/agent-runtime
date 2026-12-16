@@ -1384,8 +1384,17 @@ func (r *repl) saveHistory(out io.Writer) {
 // error body is not forwarded for the mapped cases; for anything else the
 // Connect message is already a safe description.
 func (r *repl) errorLine(err error) string {
+	// The gateway's input-file errors name the file and say what to do; they
+	// are shown as sent, whatever their code.
+	var ce *connect.Error
+	if errors.As(err, &ce) && strings.HasPrefix(ce.Message(), "input \"") {
+		return ce.Message()
+	}
 	switch connect.CodeOf(err) {
 	case connect.CodeFailedPrecondition:
+		if ce != nil && ce.Message() != "run in progress" {
+			return ce.Message()
+		}
 		return "a run is still in progress in this thread — wait or /new"
 	case connect.CodeUnauthenticated:
 		return "the API refused the run token — is the dev issuer running at " + r.cfg.Issuer + "?"

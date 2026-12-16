@@ -1142,6 +1142,34 @@ func TestAttachWithInputURLsQueuesLink(t *testing.T) {
 // TestAttachURLCommand proves /attach-url queues a link as an InputFile, with
 // the name taken from the URL path or given explicitly, and refuses a URL with
 // no file name. The URL is never echoed.
+// TestInputErrorsShownAsSent shows the gateway's input-file errors as they
+// are; only the real run-in-progress refusal gets the friendly wording.
+func TestInputErrorsShownAsSent(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{connect.NewError(connect.CodeFailedPrecondition, errors.New(`input "x.pdf": the link was refused or has expired`)),
+			`input "x.pdf": the link was refused or has expired`},
+		{connect.NewError(connect.CodeUnavailable, errors.New(`input "x.pdf": could not be downloaded`)),
+			`input "x.pdf": could not be downloaded`},
+		{connect.NewError(connect.CodeFailedPrecondition, errors.New("run in progress")),
+			"a run is still in progress in this thread"},
+	}
+	for _, c := range cases {
+		threads := &fakeThreads{err: c.err}
+		sc, rc := newClients(t, threads, &fakeRuns{})
+		var out strings.Builder
+		if err := chat.Run(context.Background(), testConfig("http://api.test"),
+			strings.NewReader("hello\n/quit\n"), &out, sc, rc); err != nil {
+			t.Fatalf("chat.Run: %v", err)
+		}
+		if !strings.Contains(out.String(), c.want) {
+			t.Errorf("error %v shown as:\n%s\nwant it to contain %q", c.err, out.String(), c.want)
+		}
+	}
+}
+
 func TestAttachURLCommand(t *testing.T) {
 	tests := []struct {
 		name  string
