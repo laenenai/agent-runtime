@@ -3,7 +3,7 @@ name: pdf-translate
 description: "Translate PDF documents into English and deliver them as one Word document: PDF to markdown, translation section by section, then docx."
 allowed-tools: bash python read_file write_file list_files export_artifact update_plan
 metadata:
-  x-runtime.sandbox.image: base
+  x-runtime.sandbox.image: docs
 ---
 # PDF translate
 
@@ -28,11 +28,17 @@ document, marked `in_progress` while you work on it.
    It writes `/workspace/work/<name>/src-NNN.md` (about 6,000 characters each,
    split at paragraph boundaries, with `<!-- page N -->` markers) and prints a
    JSON summary: `pages`, `chunks`, `chars`, `scanned_pages`.
-   - If `chars` is 0 or `scanned_pages` equals `pages`, the PDF is a scan with
-     no text layer. Stop for that file and tell the user: OCR is not available
-     in this sandbox.
-   - If some pages are scanned, continue and tell the user which pages had no
-     text.
+   - If `scanned_pages` is not empty, the PDF (or part of it) is a scan.
+     Add a text layer and extract again, choosing the source language
+     (`eng`, `nld`, `fra`, `deu`; join several with `+`):
+
+     ```sh
+     ocrmypdf -l nld+fra --skip-text --rotate-pages "/workspace/<file>.pdf" "/workspace/work/<file>-ocr.pdf"
+     python3 /workspace/.skills/pdf-translate/scripts/pdf2md.py "/workspace/work/<file>-ocr.pdf"
+     ```
+
+     Tell the user which pages were OCR'd: recognised text can contain
+     errors.
 
 3. **Translate, one chunk at a time.** For each `src-NNN.md`, in order:
    - `read_file` the chunk;

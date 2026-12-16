@@ -1,9 +1,9 @@
 ---
 name: doc-converter
-description: "Convert documents between docx, pdf, md, html, xlsx and csv with pandoc, LibreOffice headless and Chromium, then export the result."
+description: "Convert documents between docx, pptx, pdf, md, html, xlsx and csv, turn images and photos into PDF, and make scans searchable (OCR), then export the result."
 allowed-tools: bash python read_file write_file list_files export_artifact update_plan
 metadata:
-  x-runtime.sandbox.image: base
+  x-runtime.sandbox.image: docs
 ---
 # Document converter
 
@@ -45,14 +45,46 @@ docx to Markdown (extract embedded media beside the file):
 pandoc /workspace/in.docx -t gfm --extract-media=/workspace/out/media -o /workspace/out/out.md
 ```
 
-Office to PDF (docx, xlsx, pptx), with LibreOffice headless. The explicit
-`-env:UserInstallation` gives this run its own profile, so a second conversion
-cannot find the profile locked:
+Office to PDF (docx, xlsx, pptx, odp, …) at full quality. `office2pdf` runs
+LibreOffice with lossless images, original resolution and embedded fonts, and
+its own profile per call; always use it for PDF output, never plain
+`soffice --convert-to pdf` (that downsamples images). It prints the PDF's path:
 
 ```sh
-soffice --headless -env:UserInstallation=file:///workspace/.lo-profile \
-  --convert-to pdf --outdir /workspace/out /workspace/in.docx
+office2pdf /workspace/deck.pptx /workspace/out
 ```
+
+Fonts: Calibri and Cambria render with the metric-compatible Carlito and
+Caladea, so layouts hold. A deck that uses a font the image lacks gets a
+substitute; check with `pdffonts /workspace/out/deck.pdf` and tell the user
+which fonts were substituted.
+
+Images to PDF. JPEG and PNG go in unchanged (no quality loss) with img2pdf;
+several inputs become one PDF in the order given:
+
+```sh
+img2pdf /workspace/a.jpg /workspace/b.png -o /workspace/out/images.pdf
+img2pdf --pagesize A4 --fit into /workspace/a.jpg -o /workspace/out/a4.pdf
+```
+
+Other formats (HEIC/HEIF iPhone photos, TIFF, WebP, BMP, GIF): convert with
+Pillow first, applying the photo's rotation, then img2pdf:
+
+```python
+from PIL import Image, ImageOps
+import pillow_heif; pillow_heif.register_heif_opener()
+im = ImageOps.exif_transpose(Image.open("/workspace/photo.heic")).convert("RGB")
+im.save("/workspace/out/photo.jpg", quality=95)
+```
+
+Scans to searchable PDF (adds a text layer; languages eng, nld, fra, deu):
+
+```sh
+ocrmypdf -l eng+nld --rotate-pages --deskew /workspace/scan.pdf /workspace/out/scan-ocr.pdf
+```
+
+For images of scans, first `img2pdf`, then `ocrmypdf`. Check the result with
+`pdftotext` and tell the user if little text was recognised.
 
 HTML to PDF with Chromium (the only reliable HTML printer here):
 
