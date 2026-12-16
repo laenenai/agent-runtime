@@ -1,0 +1,170 @@
+syntax = "proto3";
+package kin;
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions { ActorOptions actor = 50501; }
+extend google.protobuf.FieldOptions   { FieldOptions field = 50502; }
+
+message ActorOptions {
+  string category = 1;
+  uint32 snapshot_every = 2;   // 0 means the default, 200
+  string singleton_key = 3;    // a fixed actor key for a singleton actor
+}
+message FieldOptions {
+  Sensitivity sensitivity = 1;
+  repeated Normalise normalise = 2;   // phase 1b
+  Encrypt encrypt = 3;                // phase 2
+  string subject = 4;                 // phase 2
+  bool actor_key = 5;                 // this request field carries the actor key
+}
+enum Sensitivity { SENSITIVITY_UNSPECIFIED = 0; SENSITIVITY_PERSONAL = 1; SENSITIVITY_SECRET = 2; SENSITIVITY_PUBLIC = 3; }
+enum Normalise   { NORMALISE_UNSPECIFIED = 0; NORMALISE_TRIM = 1; NORMALISE_LOWERCASE = 2; NORMALISE_NFC = 3; }
+enum Encrypt     { ENCRYPT_UNSPECIFIED = 0; ENCRYPT_SUBJECT = 1; }
+
+// Documentation and examples for one rpc. The OpenAPI description is built
+// from these; a command must declare the error values it can return.
+extend google.protobuf.MethodOptions { MethodOptions method = 50503; }
+
+// An actor package may mark one enum as its domain-error enum.
+extend google.protobuf.EnumOptions { bool errors = 50505; }
+// A value of that enum says how it reaches a caller.
+extend google.protobuf.EnumValueOptions { ErrorOptions error = 50506; }
+
+message MethodOptions {
+  // Names of values in the actor's error enum that this rpc may return.
+  repeated string errors = 1;
+  reserved 2;
+  repeated NamedExample examples = 3;       // successful calls, in display order
+  repeated ErrorExample error_examples = 4; // rejected calls, tied to an error value
+  // Deprecated: facts the caller must carry; all of them must hold before
+  // decide. Kept while applications migrate; declare `access` instead. An rpc
+  // may not declare both.
+  repeated FactRequirement requires = 5 [deprecated = true];
+  // What the caller may be: a permission on an object, any signed-in caller,
+  // or anyone. Every exposed rpc must declare exactly one.
+  AccessOptions access = 6;
+  // The largest encoded reply this unary rpc may return, in bytes. 0 means the
+  // runtime's 256 KiB default; an override may not exceed 1 MiB. It applies to
+  // public unary rpcs; streaming and hand-written (plain) routes carry no
+  // bound of this kind.
+  uint32 max_response_bytes = 7;
+}
+message AccessOptions {
+  // Exactly one of permission, authenticated_only or public is set.
+  string permission = 1;
+  // The request field that carries the object's id, for example "list_id".
+  string resource = 2;
+  // The object's kind, for example "todo_list". Derived from resource when
+  // empty: "list_id" names the kind "list".
+  string resource_kind = 3;
+  bool authenticated_only = 4;
+  bool public = 5;
+  // The request field that carries the parent object's id, for a create that
+  // has no object id yet.
+  string parent = 6;
+  string parent_kind = 7;
+  // Request fields passed to the policy as typed, bounded context.
+  repeated ContextField context = 8;
+}
+message ContextField {
+  // The request field, for example "amount".
+  string field = 1;
+  // The attribute name the policy sees; defaults to the field name.
+  string name = 2;
+  // Permit a PERSONAL field to be passed. Its name is omitted from the audit.
+  bool personal = 3;
+}
+message FactRequirement {
+  string fact = 1;           // e.g. "role"
+  repeated string any_of = 2; // one of these values, or empty for presence
+}
+// The built-in access refusal a declared value stands for. The variants mirror
+// kin_runtime::facts::AuthError; a test keeps the two lists in step. The enum
+// is named `Access` so the values follow buf's prefix rule.
+enum Access {
+  ACCESS_UNSPECIFIED = 0;
+  ACCESS_UNAUTHENTICATED = 1;
+  ACCESS_SESSION_EXPIRED = 2;
+  ACCESS_TOKEN_INVALID = 3;
+  ACCESS_FORBIDDEN = 4;
+  ACCESS_MEMBERSHIP_ENDED = 5;
+  ACCESS_UNAVAILABLE = 6;
+}
+message ErrorOptions {
+  string connect_code = 1; // one of Connect's sixteen codes
+  string guidance = 2;     // what the caller should do about it
+  string detail = 3;       // fully.qualified.Message, optional
+  // The built-in refusal this value stands for in the generated ingress. A
+  // package that names none gets the runtime's generic reason.
+  Access stands_for = 4;
+}
+message NamedExample {
+  string name = 1;            // the OpenAPI example key, unique within the rpc
+  string summary = 2;         // one line shown beside the example
+  string request_json = 3;    // protobuf JSON for the request message
+  string response_json = 4;   // protobuf JSON for the response message
+}
+message ErrorExample {
+  string name = 1;            // the OpenAPI example key, unique within the rpc
+  string value = 2;           // one of the rpc's declared error values
+  string summary = 3;         // one line shown beside the example
+  string request_json = 4;    // protobuf JSON for the request message
+  string response_json = 5;   // the Connect error body as JSON
+}
+
+// An event message: whether outside consumers may see it, and since when.
+// A published event is a public contract held to the same rules as a command.
+extend google.protobuf.MessageOptions { EventOptions event = 50507; }
+
+message EventOptions {
+  // Publish the event to external subscribers. The default is internal.
+  bool published = 1;
+  // The version or date this event became published. Required when published.
+  string since = 2;
+  // Records that a person reviewed the PERSONAL fields the event carries.
+  bool personal_data_reviewed = 3;
+}
+
+// A read model: a query service fed by a projection over the event log.
+extend google.protobuf.ServiceOptions { ReadModelOptions read_model = 50504; }
+
+// A package whose messages travel between nodes or are stored. Its generated
+// readers ignore a field or enum value a newer node added. The public edge and
+// read models do not carry it: a client's typo stays an error there.
+extend google.protobuf.FileOptions { bool internal_contract = 50508; }
+
+message ReadModelOptions {
+  string subscription = 1;            // the checkpoint's name; permanent
+  ReadModelScope scope = 2;           // chosen at start-up for ONE_TENANT
+  repeated string events = 3;         // the events it folds, by full message name
+  repeated string event_prefixes = 4; // alternatives: every event in a package
+  string key_prefix = 5;              // only actors whose key starts with this
+  OnPoison on_poison = 6;
+  uint32 batch = 7;                   // 0 means the default, 100
+  string schema = 8;                  // its own database schema; required
+  repeated string reads = 9;          // other read models it may select from
+  // Events declared by an actor in another proto root. The actor's category
+  // cannot be read from this root, so the read model names it here. An event
+  // in this root keeps the category its actor declares.
+  repeated EventCategory event_categories = 10;
+}
+
+// The actor category of one event named from another proto root.
+message EventCategory {
+  // The event's full protobuf name.
+  string event = 1;
+  // The actor category the event belongs to, for example "membership".
+  string category = 2;
+}
+
+enum ReadModelScope {
+  READ_MODEL_SCOPE_UNSPECIFIED = 0;
+  READ_MODEL_SCOPE_EACH_TENANT = 1;
+  READ_MODEL_SCOPE_ONE_TENANT = 2;
+}
+
+enum OnPoison {
+  ON_POISON_UNSPECIFIED = 0;
+  ON_POISON_PARK = 1;
+  ON_POISON_HALT = 2;
+}

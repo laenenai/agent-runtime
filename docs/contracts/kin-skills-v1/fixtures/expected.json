@@ -1,0 +1,289 @@
+{
+  "skillhash": "v1",
+  "unicode": "16.0.0",
+  "fixtures": [
+    {
+      "path": "01-minimal/",
+      "expect": {
+        "hash": "sha256:76fa5a5aa2d747e6b47dab38c428eaabc9e4848b647d9e67930f02cb90c2b273"
+      }
+    },
+    {
+      "path": "02-scripts/",
+      "expect": {
+        "hash": "sha256:cfda8bc79283eb1a4f22825de034bbd62bcb5ad33420200cb723f1dcd11b9f88"
+      }
+    },
+    {
+      "path": "03-nested/",
+      "expect": {
+        "hash": "sha256:536e30abde400542c7118d7608205348897b4538d10e0f6bce91384ccdc7ff8d"
+      }
+    },
+    {
+      "path": "accepted/04-dot-prefix.tar.gz",
+      "expect": {
+        "hash": "sha256:cfda8bc79283eb1a4f22825de034bbd62bcb5ad33420200cb723f1dcd11b9f88"
+      }
+    },
+    {
+      "path": "accepted/05-long-path-pax.tar.gz",
+      "expect": {
+        "hash": "sha256:dba3e8a1a780a6b337f290eb6710e44164e7010a45ae466813e528bcbaf20162"
+      }
+    },
+    {
+      "path": "accepted/05-long-path-gnu.tar.gz",
+      "expect": {
+        "hash": "sha256:dba3e8a1a780a6b337f290eb6710e44164e7010a45ae466813e528bcbaf20162"
+      }
+    },
+    {
+      "path": "accepted/05-long-path-ustar.tar.gz",
+      "expect": {
+        "hash": "sha256:dba3e8a1a780a6b337f290eb6710e44164e7010a45ae466813e528bcbaf20162"
+      }
+    },
+    {
+      "path": "accepted/06-simple-folding.tar.gz",
+      "expect": {
+        "hash": "sha256:4142175e50ea5bf6bb257f7840076c0ca34eb6c2e890a63ee2ecef1b5e0395a8"
+      }
+    },
+    {
+      "path": "accepted/07-global-header.tar.gz",
+      "expect": {
+        "hash": "sha256:09a28a4c89631c7ba7b9f6ef547af1eeefc6f34ff520148a29de2ad41211c017"
+      }
+    },
+    {
+      "path": "refused/case-collision.tar.gz",
+      "expect": {
+        "refused": "case_collision"
+      }
+    },
+    {
+      "path": "refused/nfd-name.tar.gz",
+      "expect": {
+        "refused": "not_nfc"
+      }
+    },
+    {
+      "path": "refused/case-collision-dir-prefix.tar.gz",
+      "expect": {
+        "refused": "case_collision"
+      }
+    },
+    {
+      "path": "refused/case-collision-final-sigma.tar.gz",
+      "expect": {
+        "refused": "case_collision"
+      }
+    },
+    {
+      "path": "refused/case-collision-capital-sharp-s.tar.gz",
+      "expect": {
+        "refused": "case_collision"
+      }
+    },
+    {
+      "path": "refused/case-collision-greek-simple.tar.gz",
+      "expect": {
+        "refused": "case_collision"
+      }
+    },
+    {
+      "path": "refused/unassigned-code-point.tar.gz",
+      "expect": {
+        "refused": "unassigned_code_point"
+      }
+    },
+    {
+      "path": "refused/control-tab.tar.gz",
+      "expect": {
+        "refused": "control_or_format_char"
+      }
+    },
+    {
+      "path": "refused/format-bidi-override.tar.gz",
+      "expect": {
+        "refused": "control_or_format_char"
+      }
+    },
+    {
+      "path": "refused/dir-traversal.tar.gz",
+      "expect": {
+        "refused": "bad_segment"
+      }
+    },
+    {
+      "path": "refused/dir-absolute.tar.gz",
+      "expect": {
+        "refused": "absolute_path"
+      }
+    },
+    {
+      "path": "refused/backslash.tar.gz",
+      "expect": {
+        "refused": "backslash"
+      }
+    },
+    {
+      "path": "refused/double-dot-slash.tar.gz",
+      "expect": {
+        "refused": "bad_segment"
+      }
+    },
+    {
+      "path": "refused/path-too-long.tar.gz",
+      "expect": {
+        "refused": "path_too_long"
+      }
+    },
+    {
+      "path": "refused/too-many-segments.tar.gz",
+      "expect": {
+        "refused": "too_many_segments"
+      }
+    },
+    {
+      "path": "refused/file-dir-conflict.tar.gz",
+      "expect": {
+        "refused": "file_dir_conflict"
+      }
+    },
+    {
+      "path": "refused/trailing-slash-file.tar.gz",
+      "expect": {
+        "refused": "trailing_slash"
+      }
+    },
+    {
+      "path": "refused/invalid-utf8.tar.gz",
+      "expect": {
+        "refused": "invalid_utf8"
+      }
+    },
+    {
+      "path": "refused/duplicate-entry.tar.gz",
+      "expect": {
+        "refused": "duplicate_entry"
+      }
+    },
+    {
+      "path": "refused/empty-bundle.tar.gz",
+      "expect": {
+        "refused": "no_skill_md"
+      }
+    },
+    {
+      "path": "refused/root-only.tar.gz",
+      "expect": {
+        "refused": "no_skill_md"
+      }
+    },
+    {
+      "path": "refused/skill-md-nested.tar.gz",
+      "expect": {
+        "refused": "no_skill_md"
+      }
+    },
+    {
+      "path": "refused/skill-md-lowercase.tar.gz",
+      "expect": {
+        "refused": "no_skill_md"
+      }
+    },
+    {
+      "path": "refused/skill-md-directory.tar.gz",
+      "expect": {
+        "refused": "no_skill_md"
+      }
+    },
+    {
+      "path": "refused/symlink.tar.gz",
+      "expect": {
+        "refused": "bad_entry_type"
+      }
+    },
+    {
+      "path": "refused/hardlink.tar.gz",
+      "expect": {
+        "refused": "bad_entry_type"
+      }
+    },
+    {
+      "path": "refused/contiguous.tar.gz",
+      "expect": {
+        "refused": "bad_entry_type"
+      }
+    },
+    {
+      "path": "refused/gnu-sparse.tar.gz",
+      "expect": {
+        "refused": "bad_entry_type"
+      }
+    },
+    {
+      "path": "refused/too-many-entries.tar.gz",
+      "expect": {
+        "refused": "too_many_entries"
+      }
+    },
+    {
+      "path": "refused/pax-header-too-large.tar.gz",
+      "expect": {
+        "refused": "header_too_large"
+      }
+    },
+    {
+      "path": "refused/files-too-large.tar.gz",
+      "expect": {
+        "refused": "files_too_large"
+      }
+    },
+    {
+      "path": "refused/stream-too-large.tar.gz",
+      "expect": {
+        "refused": "stream_too_large"
+      }
+    },
+    {
+      "path": "refused/gzip-trailing-data.tar.gz",
+      "expect": {
+        "refused": "gzip_trailing_data"
+      }
+    },
+    {
+      "path": "refused/gzip-truncated.tar.gz",
+      "expect": {
+        "refused": "bad_gzip"
+      }
+    },
+    {
+      "path": "refused/bad-checksum.tar.gz",
+      "expect": {
+        "refused": "bad_header"
+      }
+    },
+    {
+      "path": "refused/v7-header.tar.gz",
+      "expect": {
+        "refused": "bad_header"
+      }
+    },
+    {
+      "path": "refused/pax-path-and-longname.tar.gz",
+      "expect": {
+        "refused": "bad_header"
+      }
+    },
+    {
+      "path": "generated/compressed-too-large.tar.gz",
+      "generated": true,
+      "expect": {
+        "refused": "compressed_too_large"
+      }
+    }
+  ]
+}
