@@ -94,7 +94,7 @@ description = "Download and verify the pinned guest kernel into build/kernels/."
 run = "images/fetch-kernel.sh"
 
 [tasks.image]
-description = "Build build/images/base-<arch>.ext4 (inside the Lima VM; mkfs.ext4 -d is Linux-only)."
+description = "Build build/images/<variant>-<arch>.ext4 + manifest; args: [variant] [arch], default base (inside the Lima VM; mkfs.ext4 -d is Linux-only)."
 run = "images/build.sh"
 
 [tasks.smoke]
@@ -102,5 +102,5 @@ description = "End-to-end smoke test against a running dev stack (see README)."
 run = "bash scripts/smoke.sh"
 
 [tasks.image-docker]
-description = "Build agent-sandbox-base:dev for the local docker backend."
+description = "Build agent-sandbox-<variant>:dev for the local docker backend; arg: [variant], default base (e.g. docs)."
 run = "bash images/docker-image.sh"

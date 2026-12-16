@@ -1,0 +1,5 @@
+# Pillow came in through matplotlib in base; the docs image depends on it
+# directly (image-to-PDF), so it is pinned here. pillow-heif opens iPhone
+# photos (HEIC/HEIF).
+pillow==13.0.0
+pillow-heif==1.9.0

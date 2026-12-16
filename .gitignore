@@ -25,3 +25,7 @@ spikes/agentgateway/out/*
 
 # gatewayctl's in-flight config write (renamed over config.yaml when complete)
 deploy/dev/agentgateway/.config.yaml.tmp-*
+
+# Licensed fonts for the docs image stay local
+/images/docs/fonts/*
+!/images/docs/fonts/README.md

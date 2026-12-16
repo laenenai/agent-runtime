@@ -186,6 +186,22 @@ runtime starts. Production issues the runtime the scoped policy in
 `deploy/openbao/runtime-policy.hcl`, which can mint, unwrap and rotate keys but
 not delete them — shredding stays an operator action.
 
+### Sandbox images
+
+Images are variants under `images/<variant>/`. `base` holds Python, pandas,
+DuckDB, pandoc, LibreOffice and Chromium; `docs` adds LibreOffice 25.2,
+Office-metric fonts (Carlito, Caladea), `office2pdf` (lossless PDF export),
+`img2pdf`, HEIC support and OCR (`ocrmypdf`, tesseract: eng, nld, fra, deu).
+A skill picks one with `metadata: x-runtime.sandbox.image: docs`.
+
+```bash
+mise run image-docker -- docs        # agent-sandbox-docs:dev (docker backend)
+mise run image -- docs               # build/images/docs-<arch>.ext4 + .json manifest (Lima VM)
+```
+
+Licensed fonts (corporate fonts, Aptos, Calibri) go in `images/docs/fonts/`
+before building; they are git-ignored.
+
 ### Manual
 
 Each piece on its own, for when you are changing one of them:
@@ -193,6 +209,7 @@ Each piece on its own, for when you are changing one of them:
 ```bash
 mise run dev-up                                         # certs + JS key, then Restate + NATS
 mise run image-docker                                   # sandbox image for the docker backend
+mise run image-docker -- docs                           # the docs image (Office, fonts, OCR)
 
 # 1. runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \

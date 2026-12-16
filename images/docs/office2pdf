@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# office2pdf: convert Office documents to PDF at full quality.
+#
+# Usage: office2pdf <input> [<outdir>]   (default outdir: the input's directory)
+#
+# LibreOffice's default PDF export downsamples images and re-encodes them as
+# JPEG at 90%; this keeps the original resolution, compresses losslessly and
+# embeds every font, which is what decks need to look like the original.
+set -euo pipefail
+in="${1:?usage: office2pdf <input> [<outdir>]}"
+out="${2:-$(dirname "$in")}"
+case "${in,,}" in
+  *.ppt | *.pptx | *.pps | *.ppsx | *.odp | *.key) filter=impress_pdf_Export ;;
+  *.xls | *.xlsx | *.ods | *.csv) filter=calc_pdf_Export ;;
+  *) filter=writer_pdf_Export ;;
+esac
+opts='{"ReduceImageResolution":{"type":"boolean","value":"false"},"UseLosslessCompression":{"type":"boolean","value":"true"},"Quality":{"type":"long","value":"100"},"EmbedStandardFonts":{"type":"boolean","value":"true"},"ExportNotes":{"type":"boolean","value":"false"}}'
+mkdir -p "$out"
+# A per-call profile: the root filesystem is read-only and /tmp may be shared.
+profile="$(mktemp -d)"
+trap 'rm -rf "$profile"' EXIT
+soffice -env:UserInstallation="file://$profile" --headless --norestore \
+  --convert-to "pdf:${filter}:${opts}" --outdir "$out" "$in" >/dev/null
+pdf="$out/$(basename "${in%.*}").pdf"
+test -s "$pdf" || { echo "office2pdf: no output for $in" >&2; exit 1; }
+echo "$pdf"
