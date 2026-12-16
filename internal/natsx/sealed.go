@@ -18,9 +18,9 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"github.com/laenenai/keyring"
-	"github.com/laenenai/keyring/keymanager/openbaotransit"
-	"github.com/laenenai/seal"
+	"github.com/laenenai/agent-runtime/internal/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring/keymanager/openbaotransit"
+	"github.com/laenenai/agent-runtime/internal/seal"
 )
 
 // The workspace object store holds uploads, thread archives, full tool outputs
@@ -31,7 +31,7 @@ import (
 //
 // The shape follows the design's three key levels: the tenant's key encryption
 // key lives in OpenBao (never in this process), a data encryption key is minted
-// per thread, and every object is sealed with it by laenenai/seal under an
+// per thread, and every object is sealed with it by internal/seal under an
 // address of tenant/thread/name (the name enters as a digest; see
 // sealedAddress). Seal's additional authenticated data is what makes a
 // relocation fail closed: an object copied to another key, thread or tenant —

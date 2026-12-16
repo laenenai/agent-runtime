@@ -28,7 +28,7 @@ import (
 	restate "github.com/restatedev/sdk-go"
 	"github.com/restatedev/sdk-go/server"
 
-	"github.com/laenenai/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"

@@ -20,7 +20,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go/jetstream"
 
-	"github.com/laenenai/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/laenenai/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 

@@ -25,7 +25,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
-	"github.com/laenenai/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring"
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/agent"

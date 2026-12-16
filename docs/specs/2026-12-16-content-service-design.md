@@ -94,7 +94,7 @@ One **content service** provides these once, with one security model, for the ag
 - **Runtime changes:** tier and label per skill in the token; tier limits on tools (unreviewed: sandbox only; checked: MCP writes need approval; reviewed: as declared); skill cache sealed or memory-only for label ≥ confidential.
 
 ## 5. Repository layout **[OPEN]**
-- **A (recommended): one platform monorepo** — agent-runtime becomes the platform repo: `cmd/runtime`, `cmd/apigw`, `cmd/cas`, `cmd/registry`; `laenenai/keyring` and `laenenai/seal` move into `internal/` (one copy, one gate). kin stays a separate repo using the generated Rust client.
+- **A (recommended): one platform monorepo** — agent-runtime becomes the platform repo: `cmd/runtime`, `cmd/apigw`, `cmd/cas`, `cmd/registry`; `laenenai/keyring` and `laenenai/seal` move into `internal/` (one copy, one gate; now `internal/keyring` and `internal/seal`). kin stays a separate repo using the generated Rust client.
 - **B: separate repos** — keyring and seal stay shared Go modules; the CAS gets its own repo.
 
 ## 6. Kin — decided: kin stays out (kin lead review, 2026-12-16)

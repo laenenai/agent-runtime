@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/laenenai/keyring"
-	"github.com/laenenai/keyring/keymanager/local"
+	"github.com/laenenai/agent-runtime/internal/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring/keymanager/local"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )

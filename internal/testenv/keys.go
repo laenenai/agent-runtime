@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"testing"
 
-	"github.com/laenenai/keyring"
-	"github.com/laenenai/keyring/keymanager/local"
+	"github.com/laenenai/agent-runtime/internal/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring/keymanager/local"
 )
 
 // Keys returns an in-process key manager backed by memory. It is the same

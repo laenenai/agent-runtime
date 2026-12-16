@@ -13,8 +13,8 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"github.com/laenenai/keyring"
-	"github.com/laenenai/keyring/keymanager/local"
+	"github.com/laenenai/agent-runtime/internal/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring/keymanager/local"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"

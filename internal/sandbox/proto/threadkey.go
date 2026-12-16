@@ -7,7 +7,7 @@ import (
 	"io"
 	"log/slog"
 
-	"github.com/laenenai/keyring"
+	"github.com/laenenai/agent-runtime/internal/keyring"
 )
 
 // ThreadKey is one thread's workspace data-encryption key, delivered to the

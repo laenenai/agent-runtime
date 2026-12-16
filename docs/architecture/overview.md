@@ -138,7 +138,7 @@ agent-runtime/
 | **connect-go + buf** | The public API (`ThreadService`, `RunService`) and later the control-plane API. Server streaming (`WatchRun`) works over HTTP/1.1, so browsers use it through connect-es. | 1 |
 | **Postgres + sqlc** | Conversation history, skill registry, tool and model registry, tenants, approvals, usage. Migrations through `laenenai/pgmigrate`. Tests use testcontainers with `pgvector/pgvector:pg18`. | 2+ (first: skill registry / policy data) |
 | **laenenai/audit** | The append-only, hash-chained audit store (spec §18) | 2+ |
-| **laenenai/keyring + seal** | Envelope encryption with OpenBao Transit, for stored secrets and sensitive conversation data | 3+ |
+| **internal/keyring + internal/seal** | Envelope encryption with OpenBao Transit, for stored secrets and sensitive conversation data | 3+ |
 
 ### Authorization: not `laenenai/iam`
 

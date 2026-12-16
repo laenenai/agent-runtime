@@ -195,7 +195,7 @@ tenant, named `agent-runtime-<tenant>` (the keyring adapter prefixes it with
 `kek-` on the server, so the transit path is
 `transit/keys/kek-agent-runtime-*`). The runtime mints a DEK per thread, wraps
 it under that KEK, records the wrapped form in every object's metadata, and
-seals the content with `laenenai/seal` bound to tenant/thread/name. A moved
+seals the content with `internal/seal` bound to tenant/thread/name. A moved
 object fails to decrypt. Deleting the tenant's transit key shreds every DEK
 wrapped under it.
 
