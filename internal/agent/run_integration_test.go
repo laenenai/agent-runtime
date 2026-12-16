@@ -973,6 +973,76 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 	}
 }
 
+// TestUnexportedIgnoresHiddenPaths proves tool caches and profile directories
+// (fontconfig, dconf, LibreOffice, skills) are never named as work the agent
+// left behind, because they are not the user's files.
+func TestUnexportedIgnoresHiddenPaths(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		switch n {
+		case 1:
+			return bashTool("mkdir -p out .cache/x .lo-profile; " +
+				"echo pdf > out/report.pdf; echo cache > .cache/x/y; echo profile > .lo-profile/z")
+		default:
+			return text("done")
+		}
+	})
+	nc, js := testenv.NATS(t)
+	w := &agent.RunWorkflow{
+		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:    "test-model",
+		Models:   []string{"test-model"},
+		Image:    "base",
+		MaxSteps: 5,
+		Registry: tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
+		Pub:      events.NewPublisher(js),
+		Audit:    js,
+	}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+	)
+	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
+	waitForNode(ctx, t, js, "n1")
+	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+
+	var send agent.SendOutput
+	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("work")}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	evCh, err := events.Replay(ctx, js, send.RunID, 0)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	var payload string
+	for e := range evCh {
+		if e.Type == events.RunFinished {
+			payload = string(e.Payload)
+		}
+	}
+	var final struct {
+		Unexported []string `json:"unexported"`
+	}
+	if err := json.Unmarshal([]byte(payload), &final); err != nil {
+		t.Fatalf("decode RUN_FINISHED %q: %v", payload, err)
+	}
+	if want := []string{"out/report.pdf"}; !slices.Equal(final.Unexported, want) {
+		t.Errorf("unexported = %v, want %v", final.Unexported, want)
+	}
+}
+
 // TestRunUploadsExportWithGrant proves the runtime core delivers what
 // export_artifact put in temporary storage: the object lands in the app's
 // bucket under the resolved key, its bytes match, and RUN_FINISHED and the

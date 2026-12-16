@@ -1170,7 +1170,7 @@ func (d *durableRun) unexported() []string {
 			continue
 		}
 		p := exportsPath(f.Path)
-		if p == "" || strings.HasPrefix(p, ".skills/") || d.exported[p] || d.staged[p] {
+		if p == "" || isHiddenPath(p) || d.exported[p] || d.staged[p] {
 			continue
 		}
 		paths = append(paths, p)
@@ -1195,6 +1195,19 @@ func exportsPath(p string) string {
 		return ""
 	}
 	return clean
+}
+
+// isHiddenPath reports whether any segment of a clean workspace path begins
+// with ".". A dot-directory is a tool's cache or profile (fontconfig, dconf,
+// LibreOffice, a skill's .skills/), never a file the user asked the agent for,
+// so it is excluded from the files a run names as left behind.
+func isHiddenPath(p string) bool {
+	for _, segment := range strings.Split(p, "/") {
+		if strings.HasPrefix(segment, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // publishStep journals one step event.

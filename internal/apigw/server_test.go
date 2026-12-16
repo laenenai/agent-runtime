@@ -741,6 +741,95 @@ func TestGetArtifactLatestRunByPath(t *testing.T) {
 	}
 }
 
+// TestGetArtifactByBaseName proves /get finds a run's one export by its bare
+// file name, with and without a run ID, when no export has that exact path.
+func TestGetArtifactByBaseName(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
+	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/deck.pdf", "pdf")
+	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/notes.txt", "notes")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, runID := range []string{"", "r1"} {
+		stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+			ThreadId: "th1",
+			RunId:    runID,
+			Path:     "deck.pdf",
+		}), "t1"))
+		got, err := drainArtifact(stream, err)
+		if err != nil {
+			t.Fatalf("GetArtifact(run %q): %v", runID, err)
+		}
+		if got.data != "pdf" {
+			t.Errorf("GetArtifact(run %q) = %q, want the deck", runID, got.data)
+		}
+		if got.name != "deck.pdf" {
+			t.Errorf("GetArtifact(run %q) name = %q, want deck.pdf", runID, got.name)
+		}
+	}
+}
+
+// TestGetArtifactAmbiguousBaseName proves that when a run exported two files
+// with the same base name, /get names both instead of choosing one.
+func TestGetArtifactAmbiguousBaseName(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/deck.pdf", "first")
+	time.Sleep(10 * time.Millisecond)
+	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/final/deck.pdf", "second")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: "th1",
+		Path:     "deck.pdf",
+	}), "t1"))
+	if err == nil {
+		for stream.Receive() {
+		}
+		err = stream.Err()
+	}
+	if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", code, err)
+	}
+	const want = `several exports are named "deck.pdf": out/deck.pdf, final/deck.pdf — ask for one of them`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
+// TestGetArtifactBaseNameStaysInThread proves a bare-name lookup never leaves
+// the caller's thread, even when another thread of the tenant has that name.
+func TestGetArtifactBaseNameStaysInThread(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/a.txt", "mine")
+	putArtifact(t, js, c.keys, "t1", "artifacts/th2/r1/out/deck.pdf", "secret")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: "th1",
+		Path:     "deck.pdf",
+	}), "t1"))
+	if err == nil {
+		for stream.Receive() {
+		}
+		err = stream.Err()
+	}
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
+	}
+}
+
 // TestGetArtifactRejectsTraversal proves /get never builds a key from a path
 // that could climb out of the thread's artifacts.
 func TestGetArtifactRejectsTraversal(t *testing.T) {

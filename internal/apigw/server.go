@@ -31,6 +31,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -576,8 +577,11 @@ func (a *api) GetArtifact(
 		if tenant != c.tenant {
 			return artifactNotFound()
 		}
-		return a.streamArtifact(ctx, stream, store, c.tenant, threadID,
-			artifactKey(threadID, runID, artifactPath), artifactPath)
+		key, err := a.runArtifact(ctx, store, c.tenant, threadID, runID, artifactPath)
+		if err != nil {
+			return err
+		}
+		return a.streamArtifact(ctx, stream, store, c.tenant, threadID, key, artifactPath)
 	}
 
 	key, err := a.latestArtifact(ctx, store, c.tenant, threadID, artifactPath)
@@ -616,35 +620,138 @@ func (a *api) streamArtifact(
 }
 
 // latestArtifact returns the newest key under artifacts/<thread>/ whose path
-// below its run directory is artifactPath.
+// below its run directory is artifactPath. When no export has that exact path
+// and artifactPath is a bare file name, it looks for that name among the
+// exports of the newest run that has any: a viewer that saw a run export
+// "out/deck.pdf" can ask for "deck.pdf".
 func (a *api) latestArtifact(ctx context.Context, store *natsx.SealedStore, tenant, threadID, artifactPath string) (string, error) {
 	infos, err := store.List(ctx, tenant)
 	if err != nil {
 		return "", connect.NewError(connect.CodeUnavailable, errors.New("list the tenant's artifacts"))
 	}
-	prefix := artifactPrefix(threadID)
+	matches := threadArtifacts(infos, artifactPrefix(threadID))
 	var (
 		best     string
 		bestTime time.Time
 	)
+	for _, m := range matches {
+		if m.sub != artifactPath {
+			continue
+		}
+		if best == "" || m.mod.After(bestTime) {
+			best, bestTime = m.key, m.mod
+		}
+	}
+	if best != "" {
+		return best, nil
+	}
+	if !isBareArtifactName(artifactPath) {
+		return "", artifactNotFound()
+	}
+	run := latestRun(matches)
+	if run == "" {
+		return "", artifactNotFound()
+	}
+	return oneBaseName(matches, run, artifactPath)
+}
+
+// runArtifact resolves artifactPath inside one run. A path with a directory is
+// the run's key for it; a bare file name falls back to the run's export with
+// that base name when no export has the exact path.
+func (a *api) runArtifact(ctx context.Context, store *natsx.SealedStore, tenant, threadID, runID, artifactPath string) (string, error) {
+	if !isBareArtifactName(artifactPath) {
+		return artifactKey(threadID, runID, artifactPath), nil
+	}
+	infos, err := store.List(ctx, tenant)
+	if err != nil {
+		return "", connect.NewError(connect.CodeUnavailable, errors.New("list the tenant's artifacts"))
+	}
+	matches := threadArtifacts(infos, artifactPrefix(threadID))
+	for _, m := range matches {
+		if m.run == runID && m.sub == artifactPath {
+			return m.key, nil
+		}
+	}
+	return oneBaseName(matches, runID, artifactPath)
+}
+
+// artifactMatch is one export under a thread's artifact prefix.
+type artifactMatch struct {
+	key string
+	run string
+	// sub is the path below artifacts/<thread>/<run>/.
+	sub string
+	mod time.Time
+}
+
+// threadArtifacts keeps the objects under the thread's prefix, dropping a key
+// whose run is not an ID. Another thread's or tenant's objects never enter the
+// slice: the prefix is the only source.
+func threadArtifacts(infos []natsx.ObjectInfo, prefix string) []artifactMatch {
+	var matches []artifactMatch
 	for _, info := range infos {
 		name := info.Name
 		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
-		rest := strings.TrimPrefix(name, prefix)
-		run, sub, ok := strings.Cut(rest, "/")
-		if !ok || sub != artifactPath || !natsx.ValidID(run) {
+		run, sub, ok := strings.Cut(strings.TrimPrefix(name, prefix), "/")
+		if !ok || !natsx.ValidID(run) {
 			continue
 		}
-		if best == "" || info.ModTime.After(bestTime) {
-			best, bestTime = name, info.ModTime
+		matches = append(matches, artifactMatch{key: name, run: run, sub: sub, mod: info.ModTime})
+	}
+	return matches
+}
+
+// latestRun is the run of the newest export under the thread's prefix: the run
+// a bare-name request searches when it names none.
+func latestRun(matches []artifactMatch) string {
+	latest := ""
+	var latestTime time.Time
+	for _, m := range matches {
+		if latest == "" || m.mod.After(latestTime) {
+			latest, latestTime = m.run, m.mod
 		}
 	}
-	if best == "" {
-		return "", artifactNotFound()
+	return latest
+}
+
+// oneBaseName returns the one export of run whose base name is name. Several
+// matches are refused with the paths named, so the caller can ask for one
+// rather than have the gateway choose.
+func oneBaseName(matches []artifactMatch, run, name string) (string, error) {
+	var found []artifactMatch
+	for _, m := range matches {
+		if m.run == run && path.Base(m.sub) == name {
+			found = append(found, m)
+		}
 	}
-	return best, nil
+	switch len(found) {
+	case 0:
+		return "", artifactNotFound()
+	case 1:
+		return found[0].key, nil
+	}
+	// Name the exports in the order the run wrote them, which is the order a
+	// viewer saw them announced.
+	sort.Slice(found, func(i, j int) bool {
+		if !found[i].mod.Equal(found[j].mod) {
+			return found[i].mod.Before(found[j].mod)
+		}
+		return found[i].sub < found[j].sub
+	})
+	paths := make([]string, len(found))
+	for i, m := range found {
+		paths[i] = m.sub
+	}
+	return "", connect.NewError(connect.CodeFailedPrecondition,
+		fmt.Errorf("several exports are named %q: %s — ask for one of them", name, strings.Join(paths, ", ")))
+}
+
+// isBareArtifactName reports whether p names a file with no directory part: the
+// form a viewer may ask for without knowing where the run put it.
+func isBareArtifactName(p string) bool {
+	return p != "" && !strings.Contains(p, "/")
 }
 
 // streamSealed sends one decrypted object in fixed-size chunks. The first

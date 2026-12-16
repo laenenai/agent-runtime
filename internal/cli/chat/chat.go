@@ -332,7 +332,7 @@ const help = `commands:
   /model <name>         choose the model for the following messages
   /models               list the allowed models
   /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
-  /get <path> [local]   download an exported file; /get! overwrites
+  /get <name|path> [local]   download an exported file; /get! overwrites
   /cancel               cancel the run whose watch you stopped
   /end                  end this thread (files are kept for 24 h)
   /new                  start a new thread
