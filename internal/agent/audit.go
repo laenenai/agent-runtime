@@ -24,6 +24,7 @@ type auditState struct {
 	skills           []audit.SkillUse
 	tools            []audit.ToolUse
 	sandbox          *audit.SandboxUse
+	sandboxImage     string
 	promptTokens     int
 	completionTokens int
 }
@@ -70,6 +71,9 @@ func (d *durableRun) noteSandbox(sb tools.Sandbox) {
 	if d.audit.sandbox == nil {
 		d.audit.sandbox = &audit.SandboxUse{SandboxID: d.sandboxID}
 	}
+	if d.image != "" {
+		d.audit.sandboxImage = d.image
+	}
 	if assigned, ok := sb.(interface{ NodeID() string }); ok {
 		d.audit.sandbox.Node = assigned.NodeID()
 	}
@@ -96,6 +100,7 @@ func (d *durableRun) auditRecord(outcome string, finishedAt time.Time) audit.Run
 		PromptTokens:     d.audit.promptTokens,
 		CompletionTokens: d.audit.completionTokens,
 		OutputsEncrypted: d.outputGrant != nil && d.outputs != nil && d.outputs.Encrypts(*d.outputGrant, d.tenant),
+		Image:            d.audit.sandboxImage,
 	}
 	if d.audit.sandbox != nil {
 		sandbox := *d.audit.sandbox

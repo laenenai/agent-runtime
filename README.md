@@ -52,11 +52,18 @@ mise run chat     # in a second terminal
 opencode (`~/.config/opencode/opencode.json`; point `OPENCODE_CONFIG_FILE` at
 another file). `LITELLM_URL`, `LITELLM_API_KEY` and `MODEL` override what it
 finds there. The key is passed only in the runtime process's environment and is
-never printed or logged. The launcher builds `build/bin/`, builds the sandbox
-image on first run, writes one log per process to `build/dev/logs/`, and if any
-process dies it names the log, stops the rest and exits non-zero. It also
-generates the dev TLS certificates and the JetStream encryption key under
+never printed or logged. The launcher builds `build/bin/`, builds the missing
+sandbox images on first run, writes one log per process to `build/dev/logs/`,
+and if any process dies it names the log, stops the rest and exits non-zero. It
+also generates the dev TLS certificates and the JetStream encryption key under
 `build/dev/` before starting the containers (see "NATS TLS and credentials").
+
+The runtime's sandbox-image settings:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SANDBOX_IMAGE` | `base` | The deployment's default sandbox image. |
+| `SANDBOX_IMAGES` | the value of `SANDBOX_IMAGE` | Comma-separated allowlist of sandbox images. It must contain `SANDBOX_IMAGE`; a skill's `x-runtime.sandbox.image` is enforced against it. The dev stack sets `base,docs` and builds both images. |
 
 Ctrl+C stops the Go processes and leaves Restate and NATS running;
 `mise run dev-down` stops those too. The stack uses offset ports (NATS 14222,

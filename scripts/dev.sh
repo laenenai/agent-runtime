@@ -265,6 +265,10 @@ if ! docker image inspect agent-sandbox-base:dev >/dev/null 2>&1; then
   echo "image: agent-sandbox-base:dev missing, building it"
   bash images/docker-image.sh
 fi
+if ! docker image inspect agent-sandbox-docs:dev >/dev/null 2>&1; then
+  echo "image: agent-sandbox-docs:dev missing, building it"
+  bash images/docker-image.sh docs
+fi
 
 # --- build -----------------------------------------------------------------
 
@@ -294,6 +298,7 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     LITELLM_API_KEY="$litellm_key" \
     MODEL="$model" \
     MODELS="$models_csv" \
+    SANDBOX_IMAGES=base,docs \
     SEARXNG_URL="$searxng_url" \
     MCP_GATEWAY_URL="$gateway_url" \
     OPENBAO_ADDR="$openbao_url" \

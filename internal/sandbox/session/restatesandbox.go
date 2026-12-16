@@ -163,6 +163,20 @@ func Interrupt(ctx restate.Context, sid string) error {
 	return nil
 }
 
+// CurrentImage reports the image of the session's active sandbox. ok is false
+// when no sandbox is active. It is a read: a caller uses it to tell the model
+// whether the next sandbox tool will switch images, without creating one.
+func CurrentImage(ctx restate.Context, sid string) (image string, ok bool, err error) {
+	if !natsx.ValidID(sid) {
+		return "", false, fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
+	}
+	a, err := restate.Object[Assignment](ctx, "SandboxSession", sid, "GetAssignment").Request(restate.Void{})
+	if err != nil {
+		return "", false, fmt.Errorf("session: read sandbox assignment: %w", err)
+	}
+	return a.Image, a.Status == StatusActive, nil
+}
+
 // SetIdleTimeout changes the sandbox's idle timeout from now on.
 func SetIdleTimeout(ctx restate.Context, sid string, d time.Duration) error {
 	if !natsx.ValidID(sid) {

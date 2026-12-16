@@ -310,6 +310,13 @@ func (d *durableRun) checkToolCall(call llm.ToolCall) (string, bool, error) {
 			} else if stopped {
 				return "skill stopped by an operator: " + sw.Reason, true, nil
 			}
+			if d.skills != nil {
+				if skill, ok := d.skills.Get(in.Name); ok {
+					if image := skillSandboxImage(skill); image != "" && !d.imageAllowed(image) {
+						return fmt.Sprintf("skill %q needs sandbox image %q, which this deployment does not provide", skill.Name, image), true, nil
+					}
+				}
+			}
 		}
 	}
 	if sw, stopped, err := d.stopped(controls.KindTool, call.Name); err != nil {

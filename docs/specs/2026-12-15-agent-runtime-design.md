@@ -223,7 +223,7 @@ metadata:
 | `x-runtime.tool-access` | Access level per MCP server/tool family: `read`, `write`, `destructive` |
 | `x-runtime.data.max-classification` | Highest classification this skill may work with |
 | `x-runtime.model.requires` | `local` or `any` |
-| `x-runtime.sandbox.image` | Sandbox image variant |
+| `x-runtime.sandbox.image` | Sandbox image variant; enforced against the runtime's `SANDBOX_IMAGES` allowlist |
 | `x-runtime.egress` | Comma-separated domains the sandbox may reach (empty = none) |
 
 All of these are **requests**. They take effect only when a tenant admin approves them.

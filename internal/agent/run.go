@@ -53,6 +53,7 @@ const (
 	maxUnexportedPaths      = 20
 	restorePrefix           = "[sandbox restored: files kept, Python variables reset]\n"
 	skillIdleTimeoutMetaKey = "x-runtime.sandbox.idle-timeout"
+	skillImageMetaKey       = "x-runtime.sandbox.image"
 )
 
 // errCancelled ends a run the user cancelled. It is terminal, so Restate does
@@ -123,7 +124,10 @@ type RunWorkflow struct {
 	// defaultIdleTimeoutMax.
 	IdleTimeoutMax time.Duration
 	Image          string
-	MaxSteps       int
+	// SandboxImages is the deployment's image allowlist. A skill may request an
+	// image only when it is on this list; the deployment Image must be on it.
+	SandboxImages []string
+	MaxSteps      int
 	// Registry is the tools a model may call.
 	Registry *tools.Registry
 	// DestructiveTools lists runtime tool names that always need a typed
@@ -240,6 +244,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		claims:         tokenClaimsOf(in),
 		sandboxID:      sandboxID,
 		image:          image,
+		defaultImage:   image,
 		files:          in.Files,
 		idleTimeout:    w.effectiveIdleTimeout(in.IdleTimeout, 0),
 		maxLifetime:    maxLifetime,
@@ -558,7 +563,10 @@ type durableRun struct {
 	runID     string
 	sandboxID string
 	image     string
-	files     []proto.StageFile
+	// defaultImage is the deployment's image, used when no activated skill
+	// declares one.
+	defaultImage string
+	files        []proto.StageFile
 
 	// model is fixed for the run; label is the data classification its tools
 	// receive. tokensUsed is the last completion's prompt plus completion
@@ -810,7 +818,8 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		kind = string(tool.Kind())
 	}
 	d.recordToolUse(call.Name, kind, result.IsError, approval, string(level), level == tools.ApprovalDouble && approval == approvalOutcomeApproved)
-	if err := d.recordTool(call, result); err != nil {
+	result, err = d.recordTool(call, result)
+	if err != nil {
 		return tools.Result{}, err
 	}
 	// A cancelled run does not report the interrupted call as the tool's
@@ -860,7 +869,8 @@ func (d *durableRun) stoppedToolResult(stepID string, call llm.ToolCall, content
 		level, _ = d.approvalPolicy(call.Name, tool)
 	}
 	d.recordToolUse(call.Name, kind, true, approvalOutcomeNone, string(level), false)
-	if err := d.recordTool(call, result); err != nil {
+	result, err := d.recordTool(call, result)
+	if err != nil {
 		return tools.Result{}, err
 	}
 	if err := d.publishStep(stepID, events.ToolCallEnd, toolEnd{ToolCallID: call.ID}); err != nil {
@@ -890,10 +900,12 @@ func (d *durableRun) newSandbox() tools.Sandbox {
 }
 
 // recordTool records the run-level effects a tool result has: an exported path,
-// or a skill's sandbox-timeout suggestion.
-func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) error {
+// a skill's sandbox-timeout suggestion, or the sandbox image an activated skill
+// requests. It returns the result with the one-time image-switch notice the
+// model reads when an active sandbox has to be replaced.
+func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.Result, error) {
 	if result.IsError {
-		return nil
+		return result, nil
 	}
 	switch call.Name {
 	case "export_artifact":
@@ -910,30 +922,73 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) error {
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(call.Arguments, &in) != nil {
-			return nil
+			return result, nil
 		}
 		if d.skills != nil {
 			if skill, ok := d.skills.Get(in.Name); ok {
 				d.recordSkill(skill)
 				d.markSkillActive(skill.Name)
+				notice, err := d.applySkillImage(skill)
+				if err != nil {
+					return tools.Result{}, err
+				}
+				if notice {
+					result.Content = strings.TrimRight(result.Content, "\n") + "\n\n" +
+						fmt.Sprintf("The sandbox switches to image %q: files are kept, Python variables are reset.", d.image)
+				}
 			}
 		}
 		if d.requested {
-			return nil
+			return result, nil
 		}
 		duration, ok := d.skillIdleTimeout(in.Name)
 		if !ok {
-			return nil
+			return result, nil
 		}
 		if err := session.SetIdleTimeout(d.ctx, d.sandboxID, duration); err != nil {
-			return err
+			return tools.Result{}, err
 		}
 		d.idleTimeout = duration
 		if _, err := restate.Object[restate.Void](d.ctx, "Thread", d.tenant+"/"+d.threadID, "SetIdleTimeout").Request(duration); err != nil {
-			return fmt.Errorf("agent: store skill idle timeout: %w", err)
+			return tools.Result{}, fmt.Errorf("agent: store skill idle timeout: %w", err)
 		}
 	}
-	return nil
+	return result, nil
+}
+
+// applySkillImage makes the most recently activated skill that declares an
+// image the run's requested image. It reports whether the thread's sandbox is
+// active with a different image, so the caller can tell the model its next
+// sandbox tool will switch (Ensure archives, destroys and recreates).
+func (d *durableRun) applySkillImage(skill skills.Skill) (bool, error) {
+	image := skillSandboxImage(skill)
+	if image == "" || image == d.image || !d.imageAllowed(image) {
+		return false, nil
+	}
+	d.image = image
+	current, active, err := session.CurrentImage(d.ctx, d.sandboxID)
+	if err != nil {
+		return false, err
+	}
+	return active && current != image, nil
+}
+
+// skillSandboxImage is the image a skill requests, or "" when it declares none.
+func skillSandboxImage(skill skills.Skill) string {
+	return strings.TrimSpace(skill.Metadata[skillImageMetaKey])
+}
+
+// imageAllowed reports whether a skill may request image. With no configured
+// allowlist (the test and in-process construction path), only the deployment
+// image is allowed, which is what SANDBOX_IMAGES defaults to.
+func (d *durableRun) imageAllowed(image string) bool {
+	if !natsx.ValidID(image) {
+		return false
+	}
+	if len(d.w.SandboxImages) == 0 {
+		return image == d.defaultImage
+	}
+	return containsString(d.w.SandboxImages, image)
 }
 
 // skillIdleTimeout parses an activated skill's suggested sandbox idle timeout.

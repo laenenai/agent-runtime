@@ -64,7 +64,9 @@ type RunRecord struct {
 	Tools []ToolUse `json:"tools,omitempty"`
 	// Sandbox is the sandbox the run used, or nil when it used none.
 	Sandbox *SandboxUse `json:"sandbox,omitempty"`
-	Label   string      `json:"label,omitempty"`
+	// Image is the sandbox image the run last executed tools in.
+	Image string `json:"image,omitempty"`
+	Label string `json:"label,omitempty"`
 	// Space is the verified run token's space. Roles are the roles that token
 	// carried: they are claims the runtime enforced, not job titles.
 	Space string   `json:"space,omitempty"`

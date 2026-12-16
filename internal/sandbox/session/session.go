@@ -133,10 +133,13 @@ func Lifecycle() (idle, maximum time.Duration) { return idleTimeout, maxLifetime
 // Expire for that generation, so a superseded timer does nothing. CreatedAt
 // starts the maximum-lifetime clock. Restored records that this sandbox was
 // created from the thread's workspace archive; Ensure returns it once, and the
-// run prefixes its first tool result with the restore notice.
+// run prefixes its first tool result with the restore notice. Image is the
+// image the active sandbox was created with, so Ensure can refuse to keep
+// serving an assignment the caller did not ask for.
 type Assignment struct {
 	Tenant           string        `json:"tenant"`
 	Thread           string        `json:"thread,omitempty"`
+	Image            string        `json:"image,omitempty"`
 	NodeID           string        `json:"node_id"`
 	Status           string        `json:"status"`
 	Gen              int           `json:"gen,omitempty"`
@@ -211,8 +214,10 @@ func workspaceArchiveKey(thread string) string {
 
 // Ensure returns the session's assignment, creating the sandbox on first call
 // and restoring the thread's archive when one exists. It is idempotent: an
-// active session is returned as it is, so a retried Ensure cannot start a
-// second VM.
+// active session for the same image is returned as it is, so a retried Ensure
+// cannot start a second VM. When the request names another image, the active
+// sandbox's workspace is archived, the sandbox destroyed and a new one created
+// with the requested image; the archive is restored through the normal path.
 func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignment, error) {
 	sid := restate.Key(ctx)
 	if err := o.validateSession(sid, req); err != nil {
@@ -227,7 +232,23 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		return Assignment{}, restate.TerminalErrorf("sandbox session %s belongs to another tenant", sid)
 	}
 	if a.Status == StatusActive {
-		return o.touch(ctx, a)
+		if a.Image == req.Image {
+			return o.touch(ctx, a)
+		}
+		// The thread's sandbox runs another image. Archive before destroying:
+		// the workspace is the only thing that survives the switch, and the
+		// create below restores it into the new image.
+		if _, err := o.archive(ctx, sid, a); err != nil {
+			return Assignment{}, err
+		}
+		if err := o.destroyActive(ctx, sid, a); err != nil {
+			return Assignment{}, err
+		}
+		a.Status = StatusExpired
+		a.Restored = false
+		a.PendingAwakeable = ""
+		a.CancelAwakeable = ""
+		setAssignment(ctx, a)
 	}
 
 	idle := req.IdleTimeout
@@ -253,6 +274,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	a = Assignment{
 		Tenant:           req.Tenant,
 		Thread:           req.Thread,
+		Image:            req.Image,
 		Status:           StatusPending,
 		Gen:              1,
 		CreatedAt:        createdAt,

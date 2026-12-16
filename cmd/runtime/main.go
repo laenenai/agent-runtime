@@ -60,6 +60,10 @@ func run() error {
 	listen := envOr("LISTEN", ":9080")
 	models := agent.ParseModels(os.Getenv("MODELS"), os.Getenv("MODEL"))
 	image := envOr("SANDBOX_IMAGE", agent.DefaultSandboxImage)
+	sandboxImages, err := parseSandboxImages(os.Getenv("SANDBOX_IMAGES"), image)
+	if err != nil {
+		return err
+	}
 	// The tenant's approval overrides. A malformed list is a startup error
 	// rather than a silent fallback to a weaker acknowledgement.
 	destructiveTools, err := agent.ParseDestructiveTools(os.Getenv("DESTRUCTIVE_TOOLS"))
@@ -234,6 +238,7 @@ func run() error {
 		DefaultLabel:     envOr("DEFAULT_LABEL", "internal"),
 		IdleTimeoutMax:   idleMax,
 		Image:            image,
+		SandboxImages:    sandboxImages,
 		Registry:         registry,
 		DestructiveTools: destructiveTools,
 		TargetArgs:       targetArgs,
@@ -375,6 +380,40 @@ func envList(key string) []string {
 		}
 	}
 	return out
+}
+
+// parseSandboxImages reads the deployment's sandbox-image allowlist. Unset
+// means the single deployment image, so existing deployments keep exactly one
+// choice. The deployment default must be on the list, and every name has to be
+// safe to use as an object key or VM image file name.
+func parseSandboxImages(raw, defaultImage string) ([]string, error) {
+	if !natsx.ValidID(defaultImage) {
+		return nil, fmt.Errorf("runtime: SANDBOX_IMAGE: %w", natsx.ErrInvalidID)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return []string{defaultImage}, nil
+	}
+
+	seen := make(map[string]bool)
+	images := make([]string, 0)
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if !natsx.ValidID(name) {
+			return nil, fmt.Errorf("runtime: SANDBOX_IMAGES: %q: %w", name, natsx.ErrInvalidID)
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		images = append(images, name)
+	}
+	if !seen[defaultImage] {
+		return nil, fmt.Errorf("runtime: SANDBOX_IMAGES must contain SANDBOX_IMAGE %q", defaultImage)
+	}
+	return images, nil
 }
 
 // controlStaleInterval is how often a disconnected watch is reported.
