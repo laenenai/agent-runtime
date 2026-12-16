@@ -332,7 +332,7 @@ const help = `commands:
   /model <name>         choose the model for the following messages
   /models               list the allowed models
   /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
-  /get <name|path> [local]   download an exported file; /get! overwrites
+  /get <name|path> [local]  (quote names with spaces)   download an exported file; /get! overwrites
   /cancel               cancel the run whose watch you stopped
   /end                  end this thread (files are kept for 24 h)
   /new                  start a new thread
@@ -435,8 +435,8 @@ func (r *repl) cancelRun(ctx context.Context, runID string, out io.Writer) {
 // "<run>/<path>", optionally followed by a local path. force overwrites an
 // existing local file; without it the command refuses.
 func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.Writer) {
-	fields := strings.Fields(arg)
-	if len(fields) == 0 || len(fields) > 2 {
+	fields, ok := splitQuoted(arg)
+	if !ok || len(fields) == 0 || len(fields) > 2 {
 		writef(out, "usage: /get <path> [local-path] (or /get! to overwrite)\n")
 		return
 	}
@@ -618,6 +618,41 @@ func (r *repl) savePossiblyEncrypted(stream *connect.ServerStreamForClient[v1.Ar
 
 // splitArtifactArg separates an optional "<run>/" prefix from the workspace// path. A run ID is the 32-hex identifier Send produced, which no ordinary
 // first path segment looks like.
+// splitQuoted splits a command argument on spaces, keeping text inside double
+// or single quotes together, so file names with spaces can be named. ok is
+// false for an unterminated quote.
+func splitQuoted(arg string) (fields []string, ok bool) {
+	var cur strings.Builder
+	var quote rune
+	inField := false
+	for _, r := range arg {
+		switch {
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote != 0:
+			cur.WriteRune(r)
+		case r == '"' || r == '\'':
+			quote, inField = r, true
+		case r == ' ' || r == '\t':
+			if inField {
+				fields = append(fields, cur.String())
+				cur.Reset()
+				inField = false
+			}
+		default:
+			cur.WriteRune(r)
+			inField = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if inField {
+		fields = append(fields, cur.String())
+	}
+	return fields, true
+}
+
 func splitArtifactArg(arg string) (path, runID string) {
 	first, rest, ok := strings.Cut(arg, "/")
 	if !ok || !isRunID(first) {

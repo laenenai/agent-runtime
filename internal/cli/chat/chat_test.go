@@ -813,6 +813,35 @@ func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
 	}
 }
 
+// TestGetQuotedNameWithSpaces downloads an export whose name has spaces when
+// it is quoted, to the same name locally, and also with a quoted local path.
+func TestGetQuotedNameWithSpaces(t *testing.T) {
+	t.Chdir(t.TempDir())
+	threads := &fakeThreads{artifacts: map[string][]byte{
+		"s-test//04 - Deck vF7.pdf": []byte("pdf"),
+	}}
+	sc, rc := newClients(t, threads, &fakeRuns{})
+	var out strings.Builder
+	in := "/get \"04 - Deck vF7.pdf\"\n/get '04 - Deck vF7.pdf' 'my copy.pdf'\n/quit\n"
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader(in), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	for _, name := range []string{"04 - Deck vF7.pdf", "my copy.pdf"} {
+		if got, err := os.ReadFile(name); err != nil /* #nosec G304 -- fixed test names */ || string(got) != "pdf" {
+			t.Errorf("%s = %q (err %v), want the export", name, got, err)
+		}
+	}
+	out.Reset()
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("/get \"unterminated\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "usage: /get") {
+		t.Errorf("an unterminated quote is not refused:\n%s", out.String())
+	}
+}
+
 // TestEndCommand ends the current thread and says the files are kept.
 func TestEndCommand(t *testing.T) {
 	threads := &fakeThreads{}
