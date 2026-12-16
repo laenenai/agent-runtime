@@ -169,6 +169,32 @@ message ThreadSettings {
     (buf.validate.field).required = true,
     (buf.validate.field).uint32 = {lte: 604800}
   ];
+  // Ctx is per-thread context for tools (README §12e): at most 16 entries,
+  // keys unique. In the JWS payload it is a JSON object {key: value}; this
+  // view lists the entries because Kin's generator has no map rules. Opaque
+  // ids only, never personal data. Changes apply from the next run.
+  repeated ContextEntry ctx = 14 [(buf.validate.field).repeated = {max_items: 16}];
+}
+
+// ContextEntry is one context value for tools (README §12e). Kin derives it;
+// the model never sees or sets it.
+message ContextEntry {
+  // Key names the value.
+  string key = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 32
+      pattern: "^[a-z][a-z0-9_]{0,31}$"
+    }
+  ];
+  // Value is an opaque id.
+  string value = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]{1,128}$"
+    }
+  ];
 }
 
 // SensitivityLabel is a level plus need-to-know compartments (README §3.1).

@@ -1,0 +1,31 @@
+// kin-skills-v1: the runtime's connection API that Kin calls (README §12d).
+// The agent runtime owns this package; its credential broker implements it.
+// POST only, with Kin's service credential (mTLS) as defence in depth; the
+// signature is the authority.
+syntax = "proto3";
+
+package laenenai.agentruntime.connections.v1;
+
+// ConnectionService receives Kin's connection descriptors.
+service ConnectionService {
+  // PutConnection stores a Kin-signed connection descriptor (typ
+  // "kin-connection+jwt", ES256, aud = this deployment). A version at or
+  // below the stored one is answered stale and changes nothing. Kin's outbox
+  // re-signs until it gets applied or stale.
+  rpc PutConnection(PutConnectionRequest) returns (PutConnectionResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+// PutConnectionRequest carries one descriptor.
+message PutConnectionRequest {
+  // Descriptor is the compact JWS whose payload is a
+  // kin.connections.v1.ConnectionDescriptorClaims document; at most 8 KiB.
+  string descriptor = 1;
+}
+
+// PutConnectionResponse says what happened.
+message PutConnectionResponse {
+  // State is "applied" or "stale".
+  string state = 1;
+}

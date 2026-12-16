@@ -1,15 +1,19 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT 6, on branch `docs/kin-v1-additions` for the Kin lead's
-  review. Draft 6 applies Kin's round 5 review of draft 5 (3c0e813): R5-1 to
+- **Status:** DRAFT 7, on branch `docs/kin-v1-additions` for the Kin lead's
+  review. Draft 7 records the product owner's first-hand decisions of
+  2026-12-16 (§8 items 4 and 5; context per thread and per message) and
+  Kin's conditions on them: §12d rewritten (the person's own access first),
+  §12e new (context for tools), `erase_subject`, and token caps raised to
+  2 KiB (§2.1) (Appendix A, Round 6). Draft 6 applied Kin's round 5 review of draft 5 (3c0e813): R5-1 to
   R5-6 and the conditions on D1 to D11 (Appendix A, Round 5). The base (draft 4) was accepted by both leads on 2026-12-16 at
   commit 69ea774. Draft 5 adds §9a (approval continuation), §12 (memory and
   conversation), §12a (Kin files for runs), §12b (jobs), §12c (qualified
   names), §12d (tool-connection credentials) and a `space` on control
   targets (§10). The Kin lead accepted these points in review round 4
   (Appendix A), under the product owner's delegation; the text here waits for
-  the Kin lead's review of the wording. Two decisions in §8 (items 4 and 5)
-  are PENDING the product owner's first-hand confirmation.
+  the Kin lead's review of the wording. Every decision in §8 is now decided
+  by the product owner first-hand.
   History of the base: DRAFT 4. Agreed between the agent-runtime lead and the Kin lead
   on 2026-12-16. Draft 2 applied Kin's first review (32 comments) and the
   context-only token model agreed by the product owner and the Kin lead.
@@ -28,23 +32,28 @@
 - **Versioning:**
   - A breaking change means `kin-skills-v2`, with a new path, packages and
     hash version.
-  - Additive proto fields are allowed within v1, except in the **eight signed
-    objects**: the settings document, message token, call token, job call
-    token, approval command, control command, job document and input
-    manifest. Their receivers refuse unknown members, so adding a claim later
+  - Additive proto fields are allowed within v1, except in the **twelve
+    signed objects**: the settings document, message token, call token, job
+    call token, connect call token, tool context token, approval command,
+    control command, job document, connect intent, connection descriptor and
+    input manifest. Their receivers refuse unknown members, so adding a claim later
     needs every verifier updated first, then the signer. Draft 5 adds members
     to the settings document (`approval_hold_seconds`), the message and call
     tokens (`agent`, `grant`) and the control command (`target.space`,
     `target.mjti`, the actions `cancel_run` and `shred`), and draft 6 renames
     the control command's `decided_at` to `decided`; nothing is deployed yet,
-    and the rule applies from the first deployment.
+    and the rule applies from the first deployment. Draft 7 adds `ctx` to
+    the settings document and the message token, `target.person` and the
+    action `erase_subject` to the control command, and four new signed
+    objects.
 - **Files:**
   - [`kin/skills/v1/skills.proto`](kin/skills/v1/skills.proto): `SkillDelivery`.
   - [`kin/threads/v1/thread_settings.proto`](kin/threads/v1/thread_settings.proto):
     the settings document, `SensitivityLabel`, `RunState`, `GetThreadSettings`.
   - [`kin/threads/v1/signed_documents.proto`](kin/threads/v1/signed_documents.proto):
-    the claims of the message token, call token, job call token, approval
-    command, control command and input manifest.
+    the claims of the message token, call token, job call token, connect
+    call token, tool context token, approval command, control command and
+    input manifest.
   - [`kin/agents/v1/agents.proto`](kin/agents/v1/agents.proto): `GetRunContext`,
     `LandRun`, `GetTranscriptGrant` (§12).
   - [`kin/memory/v1/memory.proto`](kin/memory/v1/memory.proto): the memory and
@@ -57,6 +66,11 @@
     `ShredRun` and the continuation (§9a, §12.7).
   - [`laenenai/agentruntime/jobs/v1/jobs.proto`](laenenai/agentruntime/jobs/v1/jobs.proto):
     the runtime's `RunJob` and `ListJobTools` (§12b).
+  - [`kin/connections/v1/connections.proto`](kin/connections/v1/connections.proto):
+    the connect intent, the connection descriptor and `ReportConnectCompleted`
+    (§12d).
+  - [`laenenai/agentruntime/connections/v1/connections.proto`](laenenai/agentruntime/connections/v1/connections.proto):
+    the runtime's `PutConnection` (§12d.3).
   - [`reference/`](reference/): skill hash v1 reference, fixture generator and checker.
   - [`buf.yaml`](buf.yaml), [`VENDORED.md`](VENDORED.md): lint settings and vendored files.
 
@@ -93,8 +107,22 @@
   `UpdateThreadSettings` (§2.8).
 - **Tokens carry context only:** who (person), where (tenant, space, thread),
   which run (`mjti`) and, for call tokens, through what (`act`). No
-  permissions, roles, skills or limits. Target size: about 300 to 400 bytes;
-  a token over 1 KiB encoded is refused.
+  permissions, roles, skills or limits. **A token over 2 KiB encoded is
+  refused** (the settings document's own limit is 8 KiB).
+- **Why 2 KiB, not 1 KiB** (draft 7). A realistic message token with six
+  `ctx` keys (§12e) was computed: header
+  `{"alg":"ES256","typ":"kin-message+jwt","kid":"kin-sig-2026-12-01"}`;
+  payload with `iss` `https://kin.example.eu`, `aud` `agent-runtime:prod-eu-1`,
+  Kin ULID-style ids (`idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3` for `sub`, and the same
+  shape for `tenant`, `jti`, `agent`, `grant` and the six `ctx` values), a
+  68-character `thread` (`thr_` + 64 hex), `settings_version` 12, an
+  `inputs` digest (`sha256:` + 64 hex), `iat` and `exp`. Encoded: header 88
+  bytes, payload 996, signature 86 (ES256, 64 bytes), plus two dots:
+  **1,172 bytes**. Without `ctx` it is 823 bytes. A realistic call token
+  acting as a space skill (qualified name and hash) with `agent` and
+  `grant` is **1,052 bytes**, and a tool context token with six `ctx` keys
+  **1,279 bytes**. So 1 KiB no longer fits; 2 KiB leaves room, and the
+  768-byte `ctx` bound keeps a realistic token with 16 keys within it.
 - **Kin decides every call live** (§2.10), and binds each call to the message
   that started its run (§2.9).
 
@@ -143,6 +171,7 @@
   | `limits` | per run, all required: `model_calls` (1 to 1,000), `seconds` (1 to 7,200, approval waits excluded), `max_approvals_per_run` (0 to 100, e.g. 10), `max_run_seconds` (60 to 604,800, ≥ `seconds`; the run's maximum age from the message token's `iat`, approval waits included). No cost limit until the runtime meters cost; a document carrying one is refused |
   | `approval_wait_seconds` | 0 to 86,400 per approval; 0 refuses approvals at once |
   | `approval_hold_seconds` | 0 to 604,800 (7 days): how long the runtime keeps a run that ended awaiting approval (§9a); at least as long as Kin holds the approval card; 0 means no hold. Required |
+  | `ctx` | optional: per-thread context for tools, a JSON object of ≤ 16 opaque ids (§12e); applies from the next run |
   | `model_policy` | `allowed_classes` (`MODEL_CLASS_LOCAL`, `MODEL_CLASS_PUBLIC`; at least one; `UNSPECIFIED` refused) and optional `allowed_models` (aliases; empty means every alias of those classes) |
 
   The bounds are initial values. Kin should set `max_run_seconds` to at least
@@ -182,6 +211,7 @@ Kin signs it; the runtime verifies it at `SendMessage`. Claims
 | `iat`, `exp` | `exp − iat` ≤ 15 minutes |
 | `agent` | optional: Kin's id of the agent that answers (`^[a-z]{2,4}_` + 26 Crockford base32 characters) |
 | `grant` | optional, only with `agent`: Kin's id of the standing grant the agent acts under; `sub` is then the person who granted it |
+| `ctx` | optional: per-run context for tools, a JSON object of ≤ 16 opaque ids derived from the run's focus refs; overrides the thread's `ctx` key by key (§12e) |
 
 **The runtime checks, in full:**
 
@@ -214,7 +244,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `space` | copied from the thread settings |
 | `mjti` | the `jti` of the message token that started the run |
 | `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
-| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a) |
+| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b) and `connect.report` (§12d) |
 | `agent`, `grant` | copied unchanged from the run's message token; absent when it has none |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
@@ -245,7 +275,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `kin-skills` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
 | `kin-agents` (§12) | `runtime` only, for `run.context`, `run.land` and `run.transcript_grant` only | the run's own calls, made before or after any skill or tool |
 | `kin-memory` (§12.4) | `skill` or `tool`, never `runtime` | see below |
-| `kin-files` (§12a, §12b) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` only, with the job call token | |
+| `kin-files` (§12a, §12b, §12d) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` (job call token) and `connect.report` (connect call token) only | the audience for run-less runtime reports bound to a Kin-issued object (§12d.4) |
 
 - **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
   Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
@@ -456,6 +486,7 @@ whole budget.
 | `files.read` | 120/min | 240/min | 3,000/min | 12,000/min |
 | `files.write` | 30/min | 60/min | 600/min | 2,400/min |
 | `jobs.report` | n/a (per job: 10/min) | n/a | 3,000/min | 12,000/min |
+| `connect.report` | n/a (per intent: 10/min) | n/a | 600/min | 2,400/min |
 
 An excess answers `resource_exhausted` / 429 with `Retry-After`.
 
@@ -717,14 +748,17 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
    product owner first-hand on 2026-12-16. Kin only for now; other apps may
    follow later. The generic sources stay for development, and the
    per-issuer model (§2.2) keeps other apps possible.
-4. **Tool-connection credentials in the runtime's OpenBao** (§12d): decided
-   by the Kin lead under the product owner's delegation and accepted by the
-   runtime lead. **PENDING the product owner's first-hand confirmation.**
-5. **Approval hold up to 7 days** (§9a): the runtime keeps a paused run's
-   sealed working state for up to `approval_hold_seconds` (at most 604,800
-   s). Decided by the Kin lead under the product owner's delegation and
-   accepted by the runtime lead. **PENDING the product owner's first-hand
-   confirmation.**
+4. **Tool connections: the person's own access first** (§12d): **DECIDED** by
+   the product owner first-hand on 2026-12-16, in a changed form. Each
+   person's refresh token, for outside **and** inside services, is stored
+   in the runtime's OpenBao; modes in the order token exchange, per-person
+   consent, ID-JAG, and a static key only as a labelled shared-identity
+   fallback. (It replaces draft 5's "static secrets first, OAuth later".)
+5. **Approval hold up to 7 days** (§9a): **CONFIRMED** by the product owner
+   first-hand on 2026-12-16. The runtime keeps a paused run's sealed
+   working state for up to `approval_hold_seconds` (at most 604,800 s).
+6. **Context to tools per thread and per message** (§12e): **DECIDED** by the
+   product owner first-hand on 2026-12-16.
 
 ## 9. Approvals
 
@@ -905,8 +939,8 @@ Additive to §9. A run may wait for an approval longer than it may live.
   | header `typ` | `kin-control+jwt`, `alg` `ES256` |
   | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
   | `tenant` | confines the command to that tenant's threads and runs |
-  | `action` | `stop` or `resume` |
-  | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
+  | `action` | `stop` or `resume` (here); `cancel_run` (§10a); `shred` (§12.7); `erase_subject` (§12d.5) |
+  | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone; `person` by `person`, for `erase_subject` only. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
   | `reason` | required for `stop`, ≤ 200 chars, shown to the person, and to the model only as untrusted text inside a delimited system notice, never mixed into instructions |
   | `seq` | strictly increasing per `(tenant, target)`; Kin allocates it when the decision is made |
   | `decided` | when Kin made the decision |
@@ -1360,31 +1394,184 @@ characters.
 - **Model-facing aliases** are the runtime's concern (§12.3); the contract
   carries only qualified names.
 
-## 12d. Tool-connection credentials
+## 12d. Tool connections: the person's own access first
 
-Credentials for connected tools (`mcp/<con id>/…`) live in the **runtime's
-OpenBao**.
+Decided by the product owner first-hand (2026-12-16, §8 item 4): a tool acts
+with **the person's own access** wherever the service allows it. Each
+person's tokens, for outside and inside services, are kept in the
+runtime's OpenBao. A static key is the last resort.
 
-- **Layout:** one KV v2 mount per tenant; each connection at
-  `kin-conn/<tenant>/<connection_id>`.
-- **Kin writes, never reads.** Kin's OpenBao identity (cert auth, one per
-  runtime deployment) has `create`, `update` and `delete` on its tenants'
-  paths, and no `read` or `list`. Kin never holds a secret after the request
-  that stores it. Kin's events hold only the path and the KV version.
-- **The runtime reads only at egress.** The tool gateway reads the
-  credential when it calls the connected tool and injects it there. It never
-  reaches a model's context, a sandbox, a log, an event or a durable journal.
-- **v1 holds static secrets** (API keys and the like). OAuth with refresh
-  needs a writer that can also read; it is deferred to a later version.
-- **Unavailable.** If OpenBao is unreachable, connected tools answer
-  `unavailable` as a tool result; nothing falls back to another credential.
+### 12d.1 Modes
+
+Each connection has one `auth_mode`: the **first** of these that the service
+supports.
+
+| Order | `auth_mode` | How the broker gets a credential for a call |
+|---|---|---|
+| (a) | `token_exchange` | RFC 8693 token exchange (on-behalf-of) at the IdP, from the person's IdP token |
+| (b) | `person_consent` | the person consents once; the broker keeps their refresh token in the vault and refreshes it |
+| (c) | `id_jag` | Identity Assertion JWT Authorization Grant (Cross-App Access), when the IdP supports it, from the person's IdP token |
+| (d) | `static_key` | one key for everyone: a **shared identity** fallback, labelled as such on the connection, in run details, on approval cards and in audit |
+
+- **The inbound token is never passed through** to a tool (MCP
+  authorization specification). A tool gets a token minted for it.
+- **The person** is the run's `sub`; under a standing grant, the person who
+  granted it (§12.8).
+- **Inside services** (the organisation's own APIs behind the IdP) use the
+  same consent flow (§12d.4) to capture the person's IdP refresh token with
+  `offline_access`, stored under the tenant's **IdP connection** (a
+  connection of its own, named by `idp_connection_id` on the connections
+  that use it). `token_exchange` and `id_jag` start from it. Kin does not
+  keep the sign-in IdP token.
+
+### 12d.2 Where credentials live
+
+- **The broker** is the runtime's credential service, an `ext_authz`
+  service beside agentgateway. It is the only reader of the vault, and it
+  writes too (it refreshes tokens).
+- **Layout:** one KV v2 mount per tenant, `kin-conn/<tenant>`.
+  - `kin-conn/<tenant>/<connection_id>`: the connection's own secret: the
+    static key (`static_key`), or the broker's OAuth client secret at the
+    provider (other modes). **Kin is write-only here** (`create`, `update`,
+    `delete`; no `read`, no `list`; cert auth per runtime deployment; the
+    policy matches one path segment, so it never reaches a person's entry).
+    Kin's events hold only the path and the KV version.
+  - `kin-conn/<tenant>/<connection_id>/<person>`: the person's token
+    (refresh token and current access token). **Kin never touches these.**
+- **Encrypted per person.** Each person's entries are encrypted with a
+  **per-person transit key** (`kin-conn-<tenant>-<person>`) before they are
+  written. Destroying that key makes all of the person's tokens unreadable,
+  not only one KV entry.
+- **Minimal scopes per connection**, from the descriptor; the administrator
+  sees them when connecting.
+- **Maximum lifetime.** A person's token not used for `max_idle_days`
+  (default 90) is revoked and deleted; the person reconnects.
+- **Every mint is audited**: each time the broker obtains or injects a
+  credential for a call, with Kin's opaque person id, the connection, the
+  tool and the run; never token material.
+- **The runtime reads only at egress.** A credential never reaches a model's
+  context, a sandbox, a log, an event or a durable journal.
+
+### 12d.3 Connection descriptors
+
+How the runtime learns a connection (proposed in draft 7, for Kin's review):
+Kin pushes a **connection descriptor** (`typ: kin-connection+jwt`, ES256,
+`kin.connections.v1.ConnectionDescriptorClaims`) to the runtime's
+`ConnectionService.PutConnection` (mTLS as defence in depth), through an
+outbox that re-signs until it gets `applied` or `stale`. It carries
+`tenant`, `connection_id`, a strictly increasing `version`, `state`
+(`active` | `removed`), the MCP `endpoint`, `auth_mode`, `scopes`,
+`context_keys` (§12e), `max_idle_days`, `idp_connection_id`, the provider's
+authorization, token and revocation endpoints, the broker's `client_id`,
+`shared` (true for `static_key`), and `jti`, `iat`, `exp` (≤ 300 s). A
+version at or below the stored one is `stale`. `removed` deletes and
+revokes every person's token of the connection.
+
+### 12d.4 Consent flow
+
+1. **Intent.** Kin's UI starts the flow for the signed-in person by sending
+   the browser, with a form POST (never a URL query), to the broker's
+   `/connect/start` with a Kin-signed **connect intent** (`typ:
+   kin-connect+jwt`, ES256, `kin.connections.v1.ConnectIntentClaims`):
+   `iss`, `aud` (the deployment), `tenant`, `person`, `connection_id`,
+   requested `scopes` (⊆ the descriptor's), a `nonce` (128 to 256 random
+   bits), a single-use `jti`, `iat` and `exp` (≤ 10 minutes).
+2. **PKCE and state at the broker.** The broker verifies the intent (§2.7
+   rules, signature, `typ`, `aud`, `jti` unused), then **generates the PKCE
+   pair itself**, keeps the verifier bound to the intent, sets a host-only,
+   `Secure`, `HttpOnly`, `SameSite=Lax` cookie bound to the nonce, and sends
+   the browser to the provider's authorization endpoint with the
+   `code_challenge` (S256), the scopes and `state = nonce`. The intent
+   carries no challenge.
+3. **Callback.** The broker's `/callback` accepts a code only with a `state`
+   that names a verified, unused, unexpired intent and the matching cookie
+   from the same browser. The intent is then spent.
+4. **Token.** The broker redeems the code with the verifier it holds, and
+   stores the token at `kin-conn/<tenant>/<connection_id>/<person>`,
+   encrypted under the person's transit key.
+5. **Report.** The broker reports `ReportConnectCompleted{person,
+   connection_id, scopes_granted, expires_at}` to Kin
+   (`kin.connections.v1.ConnectReports`) with a **connect call token**
+   (`typ: runtime-connect-call+jwt`: `iss`, `aud` `kin-files`, `tenant`,
+   `intent` = the intent's `jti`, `act` runtime, `scope` `connect.report`,
+   `jti`, `iat`, `exp` ≤ 60 s), from its outbox until Kin answers. Kin checks
+   that the intent is one it signed for that tenant and deployment, that
+   person and connection match, and that the report is within the intent's
+   `exp` plus 24 hours.
+6. **Return.** The broker sends the browser back to Kin's return URL, fixed
+   per issuer in the broker's configuration (never taken from the request).
+   A refused or failed consent stores nothing and returns an error code.
+
+**Kin never sees an authorization code or a token.**
+
+**Why `kin-files` for `connect.report`:** it is already the one Kin audience
+that accepts a **run-less** `runtime` token bound to a Kin-issued object
+(the job, §12b), with the checks "issued by Kin to this tenant and
+deployment, still open, within its window". A connect flow is the same
+shape: no thread and no `mjti`, bound to a Kin-issued intent. `kin-agents`
+is bound to runs through the `mjti` (§2.9), so a run-less scope there would
+mix two binding models in one verifier.
+
+### 12d.5 Disconnect, erasure and offboarding
+
+- **Disconnect** (the person, or a `removed` descriptor): the broker deletes
+  the entry **and** revokes the token at the provider (RFC 7009 where
+  supported), retrying the revocation best-effort for up to 24 hours from a
+  sealed queue. Every attempt is audited.
+- **Erasure of a person:** a Kin-signed `kin-control+jwt` with `action:
+  erase_subject` and `target: {kind: "person", person}` in the command's
+  `tenant`, under the §10 rules (`seq` per target, outbox, 300 s life,
+  `applied | stale`). The broker revokes the person's tokens at the
+  providers (best-effort, for at most 5 minutes), deletes the entries, and
+  **destroys the person's transit key**. It answers `applied` only once the
+  key is destroyed. Nothing lifts an erasure. Runs and threads of the person
+  are Kin's to shred (§12.7).
+- **Unavailable.** If OpenBao or the provider is unreachable, the tool
+  answers `unavailable` as a tool result; nothing falls back to another
+  credential or mode.
 - **Operations.** The runtime side owns HA, backup and restore for this
-  OpenBao, which becomes stateful and critical.
+  OpenBao, which is stateful and critical.
 - **Offboarding a tenant:** Kin deletes its connections; the runtime's
-  operator removes the tenant's `kin-conn` mount and **destroys the tenant
+  operator removes the `kin-conn/<tenant>` mount and **destroys the tenant
   key** (transit), which makes every thread and run key of the tenant
-  unreadable in one step (§12.7).
-- **Pending** the product owner's first-hand confirmation (§8 item 4).
+  unreadable in one step (§12.7); the tenant's per-person transit keys are
+  destroyed with it.
+
+## 12e. Context for tools
+
+Decided by the product owner first-hand (2026-12-16): context reaches tools
+both per thread and per message.
+
+- **Two sources, both derived by Kin:**
+  - `ctx` in the **thread settings** (§2.3): per-thread values, for example
+    the space's project or matter id. A change applies from the next run.
+  - `ctx` in the **message token** (§2.4): per-run values, derived **only
+    from the run's focus refs** (the document, section or file the person is
+    working on), never from free input in the UI.
+  - When both set a key, **the message value wins**.
+- **Bounds:** at most 16 keys; key `^[a-z][a-z0-9_]{0,31}$`; value
+  `^[A-Za-z0-9._:-]{1,128}$`; at most 768 bytes as compact JSON. **Opaque
+  ids only**, never personal data (no names, emails or free text). In the
+  JSON payload `ctx` is an object `{key: value}`; the typed views list
+  `ContextEntry {key, value}` because Kin's generator has no map rules.
+- **The tool context token.** For each call to a connected tool, the runtime
+  mints a `runtime-tool-context+jwt` (EdDSA, ≤ 60 s;
+  `kin.threads.v1.ToolContextClaims`): `iss` the deployment id, `aud` the
+  connection's qualified name (`mcp/con_<id>`), `sub`, `tenant`, `space`,
+  `thread`, `mjti`, `act {kind: "tool", name}`, `agent` and `grant` when
+  set, `ctx` **filtered by the connection's `context_keys`** allow-list,
+  `jti`, `iat`, `exp`. agentgateway sends it as the **`Agent-Context`**
+  header beside `Authorization`. For the runtime's and Kin's own tools it
+  may be the only credential.
+- **The model never sees or sets `ctx`**: it is not in the prompt or in tool
+  arguments, and a tool argument cannot change it.
+- **Outside services get no context token by default.** The administrator
+  opts in by listing `context_keys` on the connection, and sees those keys.
+- **Kin's data tools treat `ctx` as a hint, never as authorisation**: Kin's
+  live decision (§2.10) is unchanged by it.
+- **Tools must not log `ctx` values together with person identifiers.**
+- **Token size.** See §2.1: a realistic message token with 6 `ctx` keys is
+  1,172 bytes, so the cap is 2 KiB.
 
 ## 13. Kin obligations
 
@@ -1461,6 +1648,25 @@ OpenBao**.
     data tools, `GetFileLink`, `GetOutputGrant` and `GetTranscriptGrant`
     decide per call; `LandRun` checks the binding and the blobs; job reports
     are checked against the job record.
+
+- **Draft 7 additions:**
+  - **connections:** signing connection descriptors with a strictly
+    increasing `version` and an outbox until `applied` or `stale`; listing
+    the minimal scopes to the administrator at connect time; `shared`
+    labelled on runs, cards and audit for `static_key`;
+  - **write-only static secrets:** Kin's OpenBao policy matches only
+    `kin-conn/<tenant>/<connection_id>` (one segment), never a person's
+    entry; Kin never holds the sign-in IdP token;
+  - **connect intents:** signed for the signed-in person only, single use,
+    `exp` ≤ 10 minutes, requested scopes ⊆ the descriptor's, delivered by a
+    form POST; checking `ReportConnectCompleted` against the intent
+    (tenant, deployment, person, connection, window);
+  - **erasure:** an `erase_subject` command with its own `seq` per person,
+    through the controls outbox, and shredding the person's threads and runs
+    separately (§12.7);
+  - **context:** run `ctx` derived only from the run's focus refs, never from
+    free UI input; opaque ids only; `ctx` treated as a hint by the data tools,
+    never as authorisation; `ctx` values never logged with person ids.
 
 ## 14. Conformance tests
 
@@ -1563,6 +1769,29 @@ Kin's.
   tenant, for a cancelled job, or after the reporting window is refused.
 - **Embed clearance (runtime, §12b):** an embed job whose `model_class` does
   not clear the join of its inputs' labels is refused.
+- **Token size (both):** a 2,049-byte token is refused and a 2,048-byte one
+  accepted, for every signed object but the settings document; a `ctx` over
+  16 keys, over 768 bytes, or with a key or value outside its pattern is
+  refused.
+- **Context (runtime, §12e):** a message `ctx` key overrides the thread's;
+  the tool context token carries only `context_keys`; an outside connection
+  without `context_keys` gets no `Agent-Context` header; `ctx` never appears
+  in the model's context, the transcript or tool arguments, and a tool
+  argument named `ctx` changes nothing.
+- **Consent (runtime, §12d.4):** a callback without a matching unused
+  intent, with another browser's cookie, or with a spent or expired intent is
+  refused; a replayed intent is refused; the broker redeems with its own
+  verifier; Kin's test client sees no code or token at any point.
+- **Vault (runtime, §12d.2):** Kin's identity cannot read, list or write a
+  person's entry; a token idle for `max_idle_days` is revoked and deleted;
+  every mint writes an audit record with no token material.
+- **Erasure (runtime, §12d.5):** after `erase_subject` answers `applied`, the
+  person's transit key is gone and their entries cannot be decrypted;
+  revocation was attempted at a provider with an RFC 7009 endpoint; a
+  re-signed copy answers `stale`.
+- **Modes (runtime, §12d.1):** the inbound token never reaches a tool (a
+  canary in the caller's token never appears upstream); a `static_key`
+  connection's tool results and cards show the shared identity.
 - **Credentials (runtime, §12d):** Kin's OpenBao identity can write but not
   read or list; a canary credential never appears in a log, event, journal,
   model context or sandbox.
@@ -1728,3 +1957,41 @@ suffix stays within 512 bytes.
 **Round 5 acceptance:** Kin accepted draft 6 (25a58ca) and asked for one
 defence-in-depth line in §13: resume mode is served only for the previous
 run recorded at the continuation's token issue. Added.
+
+### Round 6 (the owner's decisions of 2026-12-16 and Kin's conditions; draft 7)
+
+The product owner decided first-hand (relayed by the coordinator, 2026-12-16):
+§8 item 5 confirmed; §8 item 4 changed to "the person's own access first";
+context to tools both per thread and per message. Kin accepted these with
+conditions; draft 7 writes them.
+
+| Item | Disposition |
+|---|---|
+| §8 item 5 | Confirmed: approval hold up to 7 days (§8, §9a). |
+| §8 item 4 | Decided in the new form (§8, §12d): per-person refresh tokens for outside and inside services in the runtime's OpenBao. |
+| `auth_mode` order | Done (§12d.1): `token_exchange`, `person_consent`, `id_jag`, `static_key` (labelled shared identity); the inbound token never passes through. |
+| Vault paths and rules | Done (§12d.2): `kin-conn/<tenant>/<connection_id>/<person>` and the static path; per-person transit key; minimal scopes shown to the administrator; 90-day idle default; every mint audited without token material; the broker reads and writes, Kin is write-only for static secrets and never touches per-person tokens. |
+| Disconnect and erasure | Done (§12d.5): delete and revoke (RFC 7009), retried best-effort and audited; `erase_subject` (`kin-control+jwt`, target `{kind: person, person}`, §10 rules) answered `applied` only once the person's key is destroyed; added to the action list. |
+| Consent flow | Done (§12d.4) as a numbered sequence; `kin-connect+jwt` with `nonce`, single-use `jti`, `exp` ≤ 10 minutes; `/callback` only with a valid unused intent whose nonce is the OAuth `state`; the broker redeems with its verifier; `ReportConnectCompleted` with `act` runtime and scope `connect.report`. Kin never sees a code or a token. |
+| `connect.report` audience | `kin-files` (§2.6, §12d.4): the audience that already accepts run-less `runtime` tokens bound to a Kin-issued object; `kin-agents` binds through the `mjti`. |
+| Inside services | Done (§12d.1): the same consent flow captures the person's IdP refresh token (`offline_access`); Kin keeps no sign-in IdP token. |
+| Context (§12e) | Done: `ctx` in the settings document and the message token, both from Kin, run values from focus refs only, message wins; bounds; `runtime-tool-context+jwt` with `aud` the connection's qualified name and `ctx` filtered by `context_keys`, sent as `Agent-Context`; never seen or set by the model; outside services opt in; a hint, never authorisation; not logged with person ids. |
+| Token cap | Raised to 2 KiB (§2.1), with the computation: a realistic message token with six `ctx` keys is 1,172 bytes. |
+| Protos | `ThreadSettings.ctx`, `ContextEntry`, `MessageTokenClaims.ctx`, `ToolContextClaims`, `ConnectCallTokenClaims`, `ControlTarget.person` and kind `person`, action `erase_subject`, `kin.connections.v1` (intent, descriptor, `ReportConnectCompleted`), `laenenai.agentruntime.connections.v1.PutConnection`. |
+| §13, §14 | Obligations and tests added for each point. |
+
+**Choices made in drafting round 6** (for the Kin lead's review):
+
+| # | Choice |
+|---|---|
+| E1 | **PKCE.** The broker generates the pair at `/connect/start` and keeps the verifier; the intent carries **no** `code_challenge`, and the broker binds its pair to the intent's `nonce` (used as OAuth `state`). This differs from Kin's wording, where the intent carried the challenge. That would need Kin to fetch a challenge from the broker before signing, so the broker would hold a verifier for an intent that does not exist yet. |
+| E2 | **Same-browser binding.** The broker sets a host-only `Secure` `HttpOnly` `SameSite=Lax` cookie at `/connect/start` and requires it at `/callback`, so an attacker cannot complete their own intent with a victim's consent. The intent reaches the broker by form POST, never in a URL. The return URL is fixed per issuer in configuration. |
+| E3 | **Connection descriptors** (§12d.3): a new signed object `kin-connection+jwt` and the runtime's `PutConnection`. The broker needs `auth_mode`, endpoints, scopes, `context_keys` and `max_idle_days`, and nothing in the contract delivered them. |
+| E4 | **The static path holds the connection's own secret**: the static key for `static_key`, or the broker's OAuth client secret at the provider for the other modes. |
+| E5 | **The IdP refresh token** is stored under the tenant's IdP connection (`idp_connection_id`), as a person entry like any other. |
+| E6 | **Erasure order:** revoke at the providers best-effort for at most 5 minutes, then delete the entries and destroy the key, then answer `applied`. Revocation needs the token, so it cannot run after the key is gone. Disconnect retries revocation for up to 24 hours from a sealed queue. |
+| E7 | **`ReportConnectCompleted`** is sent only on success; a refused or failed consent stores nothing and returns to Kin with an error code. `expires_at` is the sooner of the provider's refresh-token expiry and the idle horizon. |
+| E8 | **The connect call token** (`runtime-connect-call+jwt`), with `intent` = the intent's `jti`, mirrors the job call token. Kin accepts it until the intent's `exp` plus 24 hours. |
+| E9 | **`ToolContextClaims`** also carries `agent` and `grant` when set, beside the claims Kin listed. |
+| E10 | **`ctx` ≤ 768 bytes** as compact JSON, and the **2 KiB cap for every token** (the call token was already 1,052 bytes). The settings document stays at 8 KiB. |
+| E11 | A `ctx` change in the settings applies from the next run (it is not a restriction). |

@@ -3,9 +3,10 @@
 // a compact JWS whose payload is a JSON object with these fields' proto names
 // (snake_case), integers as JSON numbers and enums as the lowercase names
 // given in the comments. The README tables are normative; these messages give
-// the types and bounds. A receiver refuses any unknown member in all eight
+// the types and bounds. A receiver refuses any unknown member in all twelve
 // signed objects (README, Versioning); the job document is in
-// kin/files/v1/files.proto.
+// kin/files/v1/files.proto, and the connect intent and connection descriptor
+// are in kin/connections/v1/connections.proto.
 syntax = "proto3";
 
 package kin.threads.v1;
@@ -110,6 +111,10 @@ message MessageTokenClaims {
       pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
     }
   ];
+  // Ctx is per-run context for tools (README §12e), derived by Kin from the
+  // run's focus refs; it overrides the thread's ctx key by key. A JSON object
+  // in the payload; at most 16 entries, at most 768 bytes as compact JSON.
+  repeated ContextEntry ctx = 13 [(buf.validate.field).repeated = {max_items: 16}];
 }
 
 // Actor is the party a call token acts through (README §2.6).
@@ -260,6 +265,184 @@ message CallTokenClaims {
       max_len: 31
       pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
     }
+  ];
+}
+
+// ToolContextClaims: typ "runtime-tool-context+jwt", EdDSA, the runtime signs.
+// Minted per tool call and sent by the tool gateway as the Agent-Context
+// header beside Authorization (README §12e). Never shown to the model.
+message ToolContextClaims {
+  // Iss is the runtime deployment id.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is the connection's qualified name, "mcp/con_<id>".
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 34
+      pattern: "^mcp/con_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // Sub is the run's person, from the message token.
+  string sub = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tenant is the run's tenant.
+  string tenant = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Space is the thread's space.
+  string space = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Thread is the thread id.
+  string thread = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Mjti is the run's message token jti.
+  string mjti = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Act is {"kind": "tool", "name": <qualified tool name>}.
+  Actor act = 8 [(buf.validate.field).required = true];
+  // Agent is copied from the message token; empty when it has none.
+  string agent = 9 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
+  ];
+  // Grant is copied from the message token; empty when it has none.
+  string grant = 10 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
+  ];
+  // Ctx is the merged thread and run context, filtered by the connection's
+  // context_keys allow-list. A JSON object in the payload.
+  repeated ContextEntry ctx = 11 [(buf.validate.field).repeated = {max_items: 16}];
+  // Jti is unique per token, for audit only.
+  string jti = 12 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when the runtime minted the token.
+  int64 iat = 13 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 60 seconds after iat.
+  int64 exp = 14 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
+// ConnectCallTokenClaims: typ "runtime-connect-call+jwt", EdDSA, the runtime
+// signs. It authenticates the broker's ReportConnectCompleted to Kin for one
+// connect intent (README §12d). Like a job, a connect flow has no thread or
+// run, so it names the intent instead.
+message ConnectCallTokenClaims {
+  // Iss is the runtime deployment id.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is "kin-files".
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: ["kin-files"]
+    }
+  ];
+  // Tenant is copied from the connect intent.
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Intent is the connect intent's jti.
+  string intent = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Act is always {"kind": "runtime", "name": "agent-runtime"}.
+  Actor act = 5 [(buf.validate.field).required = true];
+  // Scope is "connect.report".
+  string scope = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: ["connect.report"]
+    }
+  ];
+  // Jti is unique per token, for audit only.
+  string jti = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when the runtime minted the token.
+  int64 iat = 8 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 60 seconds after iat.
+  int64 exp = 9 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
   ];
 }
 
@@ -455,7 +638,8 @@ message ApprovalCommand {
 // ControlTarget is what a control command stops or resumes, always inside
 // the command's tenant.
 message ControlTarget {
-  // Kind is "thread", "run", "skill", "tool", "space" or "tenant".
+  // Kind is "thread", "run", "skill", "tool", "space", "tenant" or
+  // "person" (erase_subject only).
   string kind = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -465,7 +649,8 @@ message ControlTarget {
         "skill",
         "tool",
         "space",
-        "tenant"
+        "tenant",
+        "person"
       ]
     }
   ];
@@ -514,6 +699,15 @@ message ControlTarget {
       pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
+  // Person is Kin's opaque person id, for kind person (action erase_subject,
+  // README §12d); empty otherwise.
+  string person = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^([A-Za-z0-9._:-]+)?$"
+    }
+  ];
 }
 
 // ControlCommand: typ "kin-control+jwt", ES256, Kin signs. It stops or
@@ -548,9 +742,10 @@ message ControlCommand {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Action is "stop" or "resume" (README §10), "cancel_run" (§10a), or
-  // "shred" (§12.7, through ShredThread and ShredRun only). Resume lifts only
-  // Kin's own stop.
+  // Action is "stop" or "resume" (README §10), "cancel_run" (§10a),
+  // "shred" (§12.7, through ShredThread and ShredRun only), or
+  // "erase_subject" (§12d, target kind person). Resume lifts only Kin's own
+  // stop; nothing lifts a shred or an erasure.
   string action = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -558,7 +753,8 @@ message ControlCommand {
         "stop",
         "resume",
         "cancel_run",
-        "shred"
+        "shred",
+        "erase_subject"
       ]
     }
   ];
