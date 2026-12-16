@@ -1,10 +1,15 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** AGREED BASE, accepted by both leads on 2026-12-16 at commit
-  0fc4ad8 (plus the `seq`-source note in §13). §12 (memory) is PENDING the
-  product owner. §8.2 (fail behaviour) and §10a (run cancel) were decided by
-  the product owner on 2026-12-16.
-  History: DRAFT 4. Agreed between the agent-runtime lead and the Kin lead
+- **Status:** DRAFT 5, on branch `docs/kin-v1-additions` for the Kin lead's
+  review. The base (draft 4) was accepted by both leads on 2026-12-16 at
+  commit 69ea774. Draft 5 adds §9a (approval continuation), §12 (memory and
+  conversation), §12a (Kin files for runs), §12b (jobs), §12c (qualified
+  names), §12d (tool-connection credentials) and a `space` on control
+  targets (§10). The Kin lead accepted these points in review round 4
+  (Appendix A), under the product owner's delegation; the text here waits for
+  the Kin lead's review of the wording. Two decisions in §8 (items 4 and 5)
+  are PENDING the product owner's first-hand confirmation.
+  History of the base: DRAFT 4. Agreed between the agent-runtime lead and the Kin lead
   on 2026-12-16. Draft 2 applied Kin's first review (32 comments) and the
   context-only token model agreed by the product owner and the Kin lead.
   Draft 3 applied Kin's second review (R2-1 to R2-8) and turned Kin's answers
@@ -15,25 +20,41 @@
   0021 references it pinned by commit.
 - **Owners:**
   - This document, the reference implementation and the fixtures: agent-runtime.
-  - `kin.skills.v1` and `kin.threads.v1` (Kin is the server or the signer): Kin.
-  - `laenenai.agentruntime.threads.v1` (the runtime is the server): agent-runtime.
+  - `kin.skills.v1`, `kin.threads.v1`, `kin.agents.v1`, `kin.memory.v1` and
+    `kin.files.v1` (Kin is the server or the signer): Kin.
+  - `laenenai.agentruntime.threads.v1` and `laenenai.agentruntime.jobs.v1`
+    (the runtime is the server): agent-runtime.
 - **Versioning:**
   - A breaking change means `kin-skills-v2`, with a new path, packages and
     hash version.
-  - Additive proto fields are allowed within v1, except in the **six signed
-    objects**: the settings document, message token, call token, approval
-    command, control command and input manifest. Their receivers refuse
-    unknown members, so adding a claim later needs every verifier updated
-    first, then the signer.
+  - Additive proto fields are allowed within v1, except in the **eight signed
+    objects**: the settings document, message token, call token, job call
+    token, approval command, control command, job document and input
+    manifest. Their receivers refuse unknown members, so adding a claim later
+    needs every verifier updated first, then the signer. Draft 5 adds members
+    to the settings document (`approval_hold_seconds`), the message and call
+    tokens (`agent`, `grant`) and the control command (`target.space`,
+    `target.mjti`, the actions `cancel_run` and `shred`); nothing is deployed
+    yet, and the rule applies from the first deployment.
 - **Files:**
   - [`kin/skills/v1/skills.proto`](kin/skills/v1/skills.proto): `SkillDelivery`.
   - [`kin/threads/v1/thread_settings.proto`](kin/threads/v1/thread_settings.proto):
     the settings document, `SensitivityLabel`, `RunState`, `GetThreadSettings`.
   - [`kin/threads/v1/signed_documents.proto`](kin/threads/v1/signed_documents.proto):
-    the claims of the message token, call token, approval command, control
-    command and input manifest.
+    the claims of the message token, call token, job call token, approval
+    command, control command and input manifest.
+  - [`kin/agents/v1/agents.proto`](kin/agents/v1/agents.proto): `GetRunContext`,
+    `LandRun`, `GetTranscriptGrant` (§12).
+  - [`kin/memory/v1/memory.proto`](kin/memory/v1/memory.proto): the memory and
+    Kin data tools (§12.4).
+  - [`kin/files/v1/files.proto`](kin/files/v1/files.proto): `GetFileLink`,
+    `CreateOutputGrant`, the upload grant, the job document and
+    `ReportJobResult` (§12a, §12b).
   - [`laenenai/agentruntime/threads/v1/threads.proto`](laenenai/agentruntime/threads/v1/threads.proto):
-    the runtime's `CreateThread` and `UpdateThreadSettings`.
+    the runtime's `CreateThread`, `UpdateThreadSettings`, `ShredThread`,
+    `ShredRun` and the continuation (§9a, §12.7).
+  - [`laenenai/agentruntime/jobs/v1/jobs.proto`](laenenai/agentruntime/jobs/v1/jobs.proto):
+    the runtime's `RunJob` and `ListJobTools` (§12b).
   - [`reference/`](reference/): skill hash v1 reference, fixture generator and checker.
   - [`buf.yaml`](buf.yaml), [`VENDORED.md`](VENDORED.md): lint settings and vendored files.
 
@@ -119,6 +140,7 @@
   | `ceiling` | `{level, compartments}`: the highest label any run in the thread may reach (§3.1) |
   | `limits` | per run, all required: `model_calls` (1 to 1,000), `seconds` (1 to 7,200, approval waits excluded), `max_approvals_per_run` (0 to 100, e.g. 10), `max_run_seconds` (60 to 604,800, ≥ `seconds`; the run's maximum age from the message token's `iat`, approval waits included). No cost limit until the runtime meters cost; a document carrying one is refused |
   | `approval_wait_seconds` | 0 to 86,400 per approval; 0 refuses approvals at once |
+  | `approval_hold_seconds` | 0 to 604,800 (7 days): how long the runtime keeps a run that ended awaiting approval (§9a); at least as long as Kin holds the approval card; 0 means no hold. Required |
   | `model_policy` | `allowed_classes` (`MODEL_CLASS_LOCAL`, `MODEL_CLASS_PUBLIC`; at least one; `UNSPECIFIED` refused) and optional `allowed_models` (aliases; empty means every alias of those classes) |
 
   The bounds are initial values. Kin should set `max_run_seconds` to at least
@@ -156,6 +178,8 @@ Kin signs it; the runtime verifies it at `SendMessage`. Claims
 | `inputs` | `sha256:<hex>` of the canonical input manifest (§11.1); present exactly when the message carries input or dev files |
 | `jti` | one-time; it becomes the run's `mjti` |
 | `iat`, `exp` | `exp − iat` ≤ 15 minutes |
+| `agent` | optional: Kin's id of the agent that answers (`^[a-z]{2,4}_` + 26 Crockford base32 characters) |
+| `grant` | optional, only with `agent`: Kin's id of the standing grant the agent acts under; `sub` is then the person who granted it |
 
 **The runtime checks, in full:**
 
@@ -169,6 +193,7 @@ Kin signs it; the runtime verifies it at `SendMessage`. Claims
 - `thread` equals `SendMessage.thread_id`, the thread exists here, and its
   stored `tenant` equals `tenant`;
 - `sub` is present and `settings_version` ≥ 1 (§2.8 for a newer version);
+- `grant` is absent unless `agent` is present;
 - `inputs` matches the message's input manifest (§11.1).
 
 **No names, emails, titles, roles, skills, labels or limits** go in the token.
@@ -182,12 +207,13 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 |---|---|
 | header `typ` | `runtime-call+jwt` |
 | `iss` | the runtime's deployment id |
-| `aud` | `kin-skills` for this contract; a Kin data API uses its own audience (§2.6) |
+| `aud` | `kin-skills`, `kin-agents`, `kin-memory` or `kin-files` (§2.6) |
 | `sub`, `tenant`, `thread` | copied from the run's message token |
 | `space` | copied from the thread settings |
 | `mjti` | the `jti` of the message token that started the run |
 | `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
-| `scope` | `skills.fetch`, `skills.status`, `skills.search` or `threads.settings`, matching the endpoint |
+| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a) |
+| `agent`, `grant` | copied unchanged from the run's message token; absent when it has none |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
 
@@ -202,13 +228,22 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
   run, scope and actor.
 - **The same call token shape** serves skills and tools that work with Kin
   data; only `aud`, `scope` and `act` differ.
+- **The job call token** (`typ: runtime-job-call+jwt`, `JobCallTokenClaims`)
+  is the one exception: a job (§12b) has no person, thread or run, so it
+  carries `iss`, `aud` (`kin-files`), `tenant`, `job`, `act` (`runtime`),
+  `scope` (`jobs.report`), `jti`, `iat` and `exp` (≤ 60 s), and nothing else.
+- **Verifiers before signers:** Kin's verifiers accept `agent` and `grant`
+  before the runtime copies them, and the runtime's verifier accepts them
+  before Kin signs them.
 
 ### 2.6 What `act` may claim
 
 | Audience | Accepted `act.kind` | Notes |
 |---|---|---|
-| `kin-skills` (this contract) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
-| Kin data APIs (e.g. `kin-memory`) | `skill` or `tool`, never `runtime` | see below |
+| `kin-skills` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
+| `kin-agents` (§12) | `runtime` only, for `run.context`, `run.land` and `run.transcript_grant` only | the run's own calls, made before or after any skill or tool |
+| `kin-memory` (§12.4) | `skill` or `tool`, never `runtime` | see below |
+| `kin-files` (§12a, §12b) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` only, with the job call token | |
 
 - **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
   Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
@@ -217,6 +252,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 - **`act.kind = tool`** carries `name` and no hash: tools have no version.
   Tool names come from Kin's closed tool registry, and a tool's approval for
   Kin data lives there, per space.
+- **Names in `act`** are qualified names (§12c), for skills and tools alike.
 - **`act = runtime` tokens stay inside the runtime.** They never enter a skill
   or tool sandbox. Each sandboxed actor receives only tokens minted with its
   own `act`.
@@ -244,7 +280,8 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 - **Tightening applies from the next step**, even in a running run;
   **loosening applies from the next run.** Each member is judged on its own:
   - `ceiling`: tighter when the new ceiling is covered by the old one;
-  - each `limits` member and `approval_wait_seconds`: tighter when smaller;
+  - each `limits` member, `approval_wait_seconds` and
+    `approval_hold_seconds`: tighter when smaller;
   - `model_policy`: tighter when it allows a subset.
 
   So a running run uses, member by member, the stricter of the settings it
@@ -321,8 +358,12 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 `GET {KIN_SKILLS_ENDPOINT}/skills/v1/bundles/{name}/{hash}` with
 `Authorization: Bearer <runtime call token, scope skills.fetch>`.
 
+- `{name}` is the qualified name (§12c) as **one path segment**, with each
+  `/` written as `%2F` (for example `org%2Finvoice-reader`). Kin routes on the
+  raw path and percent-decodes the segment once after matching; a literal `/`
+  in the name, or a double-encoded `%252F`, does not match and answers 400.
 - `{hash}` appears literally as `sha256:<64 hex>`. `%3A` for the colon is also
-  accepted, because the path is percent-decoded before matching.
+  accepted, because the segment is percent-decoded before matching.
 - This is the one GET Kin's service-caller listener accepts; it carries no
   user content.
 
@@ -396,6 +437,13 @@ whole budget.
 | `skills.search` | 15/min | 30/min (each search costs a gateway call) | 300/min | 1,200/min |
 | `skills.fetch` | 60/min | 120/min | 1,500/min | 6,000/min |
 | `threads.settings` | n/a | 30/min | 150/min | 600/min |
+| `run.context` | 6/min | 30/min | 1,500/min | 6,000/min |
+| `run.land`, `run.transcript_grant` | 12/min | 30/min | 1,500/min | 6,000/min |
+| `memory.search`, `data.*` | 30/min | 60/min | 1,500/min | 6,000/min |
+| `memory.write`, `memory.forget` | 10/min | 20/min | 300/min | 1,200/min |
+| `files.read` | 120/min | 240/min | 3,000/min | 12,000/min |
+| `files.write` | 30/min | 60/min | 600/min | 2,400/min |
+| `jobs.report` | n/a (per job: 10/min) | n/a | 3,000/min | 12,000/min |
 
 An excess answers `resource_exhausted` / 429 with `Retry-After`.
 
@@ -600,7 +648,9 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 
 ## 6. Runtime behaviour
 
-- **Run start:** the runtime calls `GetSuggestedSkills` with the run state and
+- **Run start, on a Kin thread:** after the message checks (§2.4, §11.1) the
+  runtime calls `GetRunContext` (§12.2) and joins the items' labels into the
+  run's label; then it calls `GetSuggestedSkills` with that run state and
   lists the suggestions in the system prompt. When `total_available` exceeds
   the suggestions, it adds "N more available — use `search_skills`", and only
   then does the `search_skills` tool exist.
@@ -626,7 +676,9 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   leads recommend last-known state for at most 5 minutes, then fail closed):
   - a last-known state applies only to a ref that was `STATE_ACTIVE` earlier
     in **the same run**;
-  - first activations and every Kin-data call fail closed;
+  - first activations and every Kin-data call fail closed, including
+    `GetRunContext` (the run does not start), the memory and data tools and
+    `GetFileLink`;
   - a message that needs newer settings is refused (§2.8);
   - the runtime emits a metric and raises an alert.
 
@@ -640,15 +692,27 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 
 ## 8. Decisions pending the product owner (first-hand)
 
-1. The skill registry lives in Kin, as relayed by the Kin lead.
+1. The skill registry lives in Kin: **DECIDED**, confirmed by the product
+   owner first-hand on 2026-12-16, together with: memory and conversation
+   history live in Kin (§12); context-only tokens with Kin-signed thread
+   settings (§2); run cancel as written (§10a).
 2. **Fail behaviour** when Kin is unreachable: **DECIDED** by the product
    owner (relayed by the Kin lead, 2026-12-16). The runtime uses the last
    known answer for at most 5 minutes, then fails closed, with the limits in
    §6. The runtime operators' own `artctl` stop always works immediately,
    whatever Kin's reachability.
-3. Whether the runtime serves only Kin, or other apps too. This decides
-   whether the generic sources stay supported in production. The per-issuer
-   model (§2.2) supports other apps either way.
+3. Whether the runtime serves only Kin, or other apps too: **DECIDED** by the
+   product owner first-hand on 2026-12-16. Kin only for now; other apps may
+   follow later. The generic sources stay for development, and the
+   per-issuer model (§2.2) keeps other apps possible.
+4. **Tool-connection credentials in the runtime's OpenBao** (§12d): decided
+   by the Kin lead under the product owner's delegation and accepted by the
+   runtime lead. **PENDING the product owner's first-hand confirmation.**
+5. **Approval hold up to 7 days** (§9a): the runtime keeps a paused run's
+   sealed working state for up to `approval_hold_seconds` (at most 604,800
+   s). Decided by the Kin lead under the product owner's delegation and
+   accepted by the runtime lead. **PENDING the product owner's first-hand
+   confirmation.**
 
 ## 9. Approvals
 
@@ -737,6 +801,59 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
   whose hash is
   `sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843`.
 
+## 9a. Approval continuation
+
+Additive to §9. A run may wait for an approval longer than it may live.
+
+1. **In-run wait.** The run waits for a decision for at most
+   `approval_wait_seconds`, as in §9.
+2. **Landing awaiting approval.** If no decision arrives in time and the
+   thread's `approval_hold_seconds` is above 0, the runtime:
+   - ends the run with `RUN_FINISHED` outcome `awaiting_approval` (a new
+     value of the outcome in the run's event stream);
+   - keeps the run's working state (the conversation so far, tool calls and
+     results, the pending action with its exact arguments and the run's
+     label), sealed under the run's key (§12.7), until
+     `held_until = landing time + approval_hold_seconds`;
+   - lands the run with `LandRun` outcome `RUN_OUTCOME_AWAITING_APPROVAL`,
+     `pending = {approval_id, tool, action_hash, label, held_until}` and the
+     transcript (§12.5).
+
+   With `approval_hold_seconds` 0 the approval expires at the end of the
+   wait, as before.
+3. **Continuation.** Kin continues the run with a new `SendMessage`:
+   - a fresh message token (new `jti`, so the continuation is a new run with
+     its own `mjti`), with no new message;
+   - `continuation = {prev_run_id, kin_approval}`
+     (`SendMessageRequest.continuation = 9`, a runtime proto change;
+     `laenenai.agentruntime.threads.v1.Continuation`).
+   The `kin_approval` is the §9 approval command; its `run` and `mjti` name
+   the previous run, and its `approval` the held approval.
+4. **The runtime checks** the message token (§2.4) and the approval command
+   (§9, with "pending" meaning held), then:
+   - the held state is gone, or `held_until` has passed →
+     `failed_precondition` `continuation_expired` (Kin offers Try again);
+   - the command's `action_hash` differs from the held action's →
+     `failed_precondition` `approval_mismatch`;
+   - the held run's label is no longer covered by the thread's ceiling →
+     `failed_precondition` `label_above_ceiling`.
+5. **What runs.** On `approve`, the continuation first executes the held
+   action **exactly as hashed**, with the stored arguments; the model is not
+   asked to produce it again. Then the model carries on from the held state
+   with the result. On `reject`, the model is told the action was rejected
+   and carries on. The continuation does not call `GetRunContext`: it
+   resumes from the held state, whose label is its starting label. Kin
+   links the continuation's `mjti` to the previous one, so the read set
+   carries over.
+6. **Limits.** `model_calls`, `seconds` and `max_run_seconds` apply to each
+   run of the chain from its own message token. `max_approvals_per_run`
+   counts across the whole chain.
+7. **Once.** A held run continues at most once; afterwards its state is
+   dropped. A cancel (§10a) of a run that has already landed is `stale`; Kin
+   withdraws a held approval by not continuing it, or with `ShredRun`.
+8. **Kin's hold.** Kin sets `approval_hold_seconds` at least as long as it
+   keeps the approval card open for that thread.
+
 ## 10. Controls and the kill switch
 
 - **Two switches by design, and the most restrictive wins:** a thing is
@@ -761,7 +878,7 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
   | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
   | `tenant` | confines the command to that tenant's threads and runs |
   | `action` | `stop` or `resume` |
-  | `target` | `{kind, id, name, hash}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone |
+  | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
   | `reason` | required for `stop`, ≤ 200 chars, shown to the person, and to the model only as untrusted text inside a delimited system notice, never mixed into instructions |
   | `seq` | strictly increasing per `(tenant, target)`; Kin allocates it when the decision is made |
   | `decided_at` | when Kin made the decision |
@@ -771,6 +888,12 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
 
 - **The runtime checks** the §2.7 rules, the signature, `typ`, `aud`, `jti`,
   and that a `thread`, `run` or `space` target belongs to `tenant`.
+- **Space-scoped stops.** A `skill` or `tool` target with `space` applies only
+  to runs of threads whose settings name that `space`; it reaches no other
+  space. On a `thread` or `run` target, `space`, when set, must equal that
+  thread's space, or the command is refused. A space-scoped stop and a
+  tenant-wide stop of the same skill are different targets, each with its
+  own `seq`; the resume rule above applies to each.
 - **Ordering:** the runtime applies a command only when its `seq` is greater
   than the last `seq` it applied to that exact target. Any other command,
   including the same `seq` with a different `jti`, is **not applied** and is
@@ -806,7 +929,7 @@ to §10.
 1. **Run ids.** `SendMessage`'s response returns the runtime's `run_id` (it
    does today). Kin records `(message jti ↔ run_id)` for audit and display.
 2. **The command** is a Kin-signed `kin-control+jwt` (§10) with
-   `action: cancel_run` and `target: {thread, mjti}`, under the same `seq`,
+   `action: cancel_run` and `target: {kind: "thread", id: <thread>, mjti}`, under the same `seq`,
    `decided_at`, 300 s life and outbox re-signing rules. `ApplyKinControl`
    answers `applied | stale`. Kin's door decides who may cancel (the asker or
    a space manager); the runtime performs no role check.
@@ -856,19 +979,318 @@ to §10.
 
 ### 11.2 Labels on Kin data
 
-- Every item Kin returns to a run (a conversation summary, a file, a memory)
-  carries a `SensitivityLabel`.
+- Every item Kin returns to a run carries a `SensitivityLabel`:
+  `GetRunContext` items, memory hits, data-tool hits and reads, and file
+  links (`GetFileLink`).
 - **The runtime raises the run's label** by the join (§3.1) as it reads each
   item, before the item reaches a model. An item the ceiling does not cover is
   not read, and the call is reported as `label_above_ceiling`. Kin should
   already filter by the `RunState` it receives.
 
-## 12. Memory and conversation (pending owner approval of Kin's design)
+## 12. Memory and conversation
 
-Coming, not designed here: `GetConversationSummary`, `SearchMemory`,
-`WriteMemory`, `ForgetMemory` and `LandRun`. They will use the call token of
-§2.5 with their own audience and `act.kind` `skill` or `tool` (§2.6), and the
-labels of §11.2.
+Kin holds the conversation, its summaries and memory. The runtime holds no
+history of a Kin thread: it fetches what a run starts with, gives the model
+tools that reach Kin's memory and data, and hands back what the run produced.
+Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
+
+### 12.1 Calls and audiences
+
+| Call | Package | Audience | `act` | Scope |
+|---|---|---|---|---|
+| `GetRunContext` | `kin.agents.v1.AgentContext` | `kin-agents` | `runtime` | `run.context` |
+| `LandRun` | `kin.agents.v1.RunLanding` | `kin-agents` | `runtime` | `run.land` |
+| `GetTranscriptGrant` | `kin.agents.v1.RunLanding` | `kin-agents` | `runtime` | `run.transcript_grant` |
+| `SearchMemory`, `WriteMemory`, `ForgetMemory` | `kin.memory.v1.MemoryTools` | `kin-memory` | `skill` or `tool` | `memory.search`, `memory.write`, `memory.forget` |
+| `DocumentSearch`, `DocumentRead`, `SpaceSearch` | `kin.memory.v1.DataTools` | `kin-memory` | `skill` or `tool` | `data.document_search`, `data.document_read`, `data.space_search` |
+
+- All use the call token of §2.5, Kin's live decision (§2.10) and the run
+  binding (§2.9). A cancelled run (§10a) and an ended grant answer 401.
+- **Idempotency levels.** `GetRunContext` and the searches and reads record
+  what they serve in the run's **read set** (§12.4). That is an audit side
+  effect the caller cannot observe, so they are `NO_SIDE_EFFECTS`; Kin's
+  listener is POST only (§3.4), so nothing travels in a URL. (Kin confirms
+  this against its generator.) `WriteMemory` and `ForgetMemory` are
+  `IDEMPOTENT`.
+- **Errors** are declared as `AgentsError` and `MemoryError`, with the same
+  rules as §3.3. Hidden, absent and another tenant's item answer
+  byte-identically.
+
+### 12.2 What a run starts with: `GetRunContext`
+
+- The runtime calls it once at the start of a run on a Kin thread, before
+  the first model call (§6), with the thread id, a token budget
+  (`max_tokens`, 256 to 64,000) and the run's starting state (§11.1).
+- **The focus is Kin's record** for the `mjti`; the runtime never sends it.
+- **Items** come in budget order: the focus, then pinned entries, then the
+  conversation (summaries of older parts, then recent messages, oldest
+  first). Kin estimates tokens as UTF-8 bytes ÷ 3.
+- **Labels.** The runtime joins every item's label into the run's label
+  before the first model call (§11.2). An item the thread's ceiling does not
+  cover is dropped and counted in a metric, never shown. An item of kind
+  `CONTEXT_KIND_UNSPECIFIED` or an unknown kind is dropped.
+- **Untrusted content.** Item text reaches the model as data in a delimited
+  block, never as instructions.
+- **The response also carries** the run's `allowed_tools` (§12.3) and a
+  `transcript_grant` (§12.5).
+- **Failure.** `unavailable` or a network failure fails the run start closed
+  (§6); `not_yet_consistent` is retried with backoff for up to 10 s.
+
+### 12.3 Allowed tools
+
+- `GetRunContext.allowed_tools` is the **run-level** set of qualified tool
+  names (§12c), at most 64: the person's tools ∩ the space's ∩ the
+  organisation's, minus stopped tools, tools whose maximum sensitivity does
+  not cover the run's label, and, with `only_focus`, the broadening tools.
+  It travels in the run context, never in a token.
+- **The runtime offers the model only these tools**, plus its mechanics
+  below. A tool not in the set does not exist for the run.
+- **∩ skill, at activation.** No skill is active when the run starts. When
+  the model activates a skill, the runtime narrows the tools the skill may
+  use to `allowed_tools` ∩ that skill's `SkillPolicy.tools` from `GetStatus`
+  (§6) ∩ the bundle's `allowed-tools`. The bundle's bare names (`bash`) mean
+  the `builtin/` tool of that name.
+- **Runtime mechanics**, always present, outside `allowed_tools` and not in
+  Kin's catalogue, because they touch no data outside the run:
+  `activate_skill`, `search_skills` (§6) and `update_plan`.
+- **Built-in tools**, in Kin's catalogue and gated by `allowed_tools`:
+
+  | Qualified name | What it does |
+  |---|---|
+  | `builtin/bash` | runs a shell command in the run's sandbox (no network) |
+  | `builtin/python` | runs Python in the run's sandbox (no network) |
+  | `builtin/read_file` | reads a workspace file into the model's context |
+  | `builtin/write_file` | writes a workspace file |
+  | `builtin/list_files` | lists workspace files |
+  | `builtin/export_artifact` | exports a workspace file through an output grant (§12a) |
+
+- **Kin tools**, in Kin's catalogue, gated by `allowed_tools` and decided
+  live by Kin: `kin/memory_search`, `kin/memory_write`, `kin/memory_forget`,
+  `kin/document_search`, `kin/document_read`, `kin/space_search` (§12.4) and
+  `kin/file_get` (§12a).
+- **Connected tools** are `mcp/<con id>/<tool>` (§12c), reached through the
+  runtime's tool gateway with credentials from §12d.
+- **Model-facing names** are runtime-internal aliases: model function names
+  cannot contain `/`. The contract, events, approvals, controls and audit use
+  only qualified names.
+- The runtime caches nothing from the Kin tools beyond the run (§12.7).
+
+### 12.4 Memory and data tools
+
+- The scope is always the thread's space; no request names a space.
+- **Kin records a read set** for each run, keyed by `mjti`, before it returns
+  anything: every item `GetRunContext`, a search or a read served. If
+  recording fails, nothing is served. A memory's read set is the whole read
+  set of the run that wrote it; citations may only add to it.
+- **`WriteMemory`:** text ≤ 1,000 characters (≤ 500 with `suggest_pinned`),
+  a label (Kin stores the join of it, the read set's labels and the run's
+  label), at most 32 citations, and an `idempotency_key` field of the form
+  `<run_id>/<step_id>` (≤ 128). The same key with the same request returns
+  the first answer; with another request it is refused
+  (`idempotency_key_reused`). `suggest_pinned` writes a suggestion a person
+  must accept.
+- **`ForgetMemory`** retires a memory; it never deletes.
+- **Results** carry labels the runtime joins (§11.2). Searches return no
+  totals.
+- **Queries** (≤ 500 characters) are untrusted user content: never logged,
+  audited or put in a URL, as in §5.
+
+### 12.5 Landing: `LandRun`
+
+- **When.** The runtime lands every run that finishes, with any outcome but
+  `cancelled` (§10a: a cancelled run does not land).
+- **What.** `run_id`; `outcome` (`ANSWERED`, `STOPPED`, `LIMIT_STEPS`,
+  `LIMIT_TIME`, `MODEL_FAILED`, `MODEL_MISBEHAVED`, `OUTCOME_UNKNOWN`,
+  `AWAITING_APPROVAL`, `FAILED`); the answers (≤ 16, each ≤ 16,000
+  characters, with the run's label when written and ≤ 32 citations from the
+  read set); usage; the transcript's blob id; `pending` for
+  `AWAITING_APPROVAL` (§9a); the skills used (≤ 16); the **artifacts** (≤ 16:
+  `{name, blob_id, sha256, size, label}`, base name ≤ 255, sha256 and size of
+  the plaintext, the run's label at export); and the run's final label.
+- **Idempotent by `run_id`.** Kin answers `completed`, or `pending` when its
+  landing has not finished within 10 s; the runtime then retries the same
+  request from its outbox until `completed`. `already_landed_differently`
+  and `run_not_found` stop the retries and raise an alert;
+  `blob_not_found` makes the runtime upload the blob again, then retry.
+- **The transcript** is JSON, `{"v": 1, ...}`, with the run's messages, tool
+  calls, tool results and runtime notices, at most 25 MiB before
+  encryption. It never holds secrets, links, grants or tokens: the runtime
+  already keeps them out of the model's context, and the transcript is
+  written from that context. The runtime encrypts it to the grant's `age`
+  recipient and uploads it through `transcript_grant` from `GetRunContext`;
+  if that grant has expired, it calls `GetTranscriptGrant` for a fresh one.
+  So no runtime `act` is needed on `kin-files`.
+- **Upload grants** (`kin.files.v1.UploadGrant`, used here and in §12a and
+  §12b) are S3-POST compatible: `url`, `fields`, `key_prefix`,
+  `age_recipient`, `max_bytes` and `expires_at` (≤ 1 hour). The runtime
+  chooses the rest of the object key after `key_prefix`; the full key is the
+  `blob_id` it reports. Kin's edge decrypts the `age` layer and reseals the
+  content under a new item key. Grants are bearer secrets: never logged,
+  evented, journaled or shown to a model.
+
+### 12.6 `SendMessage` on a Kin thread
+
+- `SendMessage` carries **only the new message**: exactly one user message,
+  or none with a `continuation` (§9a). A request carrying earlier messages
+  (a history) on a Kin thread is refused (`invalid_argument`).
+- The runtime returns the `run_id` as today; Kin records `(mjti ↔ run_id)`.
+
+### 12.7 Shredding
+
+- **Keys.** Everything the runtime holds about a Kin thread is sealed under
+  a **per-thread key** (a DEK from the runtime's keyring, wrapped by the
+  tenant's key in OpenBao): the thread's state, the payloads of its durable
+  journal (model output, tool arguments and results), its workspace in the
+  object store, the transcript before upload, and held runs (§9a). Each run
+  has its own **run key**, a random DEK wrapped by the thread key.
+- **`ShredThread`** and **`ShredRun`** (runtime API,
+  `laenenai.agentruntime.threads.v1`) carry a Kin-signed `kin-control+jwt`
+  with `action: shred` and a `thread` or `run` target, under the §10 rules
+  (signature, `aud`, `jti`, tenant, `seq` per target, mTLS as defence in
+  depth). `ShredThread` destroys the thread key and ends the thread;
+  `ShredRun` destroys one run key and cancels the run first if it is
+  running.
+- **Deadlines.** The answer is `shredded` once the key is destroyed: from
+  then on, nothing the runtime held can be read. Physical removal of the
+  ciphertext (journal entries, object-store objects, sandbox disks) follows
+  within **24 hours**. Repeating a shred is a no-op that answers `shredded`.
+- **What stays.** Opaque ids, outcomes and timings in the runtime's audit
+  and metrics, which never hold content. What already landed in Kin is
+  Kin's to erase.
+
+### 12.8 Agents and grants
+
+- A Kin thread is one asker's (or one grant's) working copy of a Kin
+  conversation; Kin keeps one runtime thread per asker or grant.
+- Under a standing grant, the message token's `sub` is the person who
+  granted it, with `agent` and `grant` set (§2.4). Call tokens copy both
+  (§2.5); `act` stays the skill or tool. Kin decides each call against the
+  grant's scope and the person's live rights (§2.10).
+
+## 12a. Kin files for runs
+
+`kin.files.v1.FileAccess` (audience `kin-files`, `act` `skill` or `tool`).
+
+- **`GetFileLink`** (scope `files.read`): a link to one file version or copy,
+  valid for at most **5 minutes**, bound to the call token's `mjti`, issued
+  only after Kin's door allows the read. The response carries the
+  plaintext's `sha256` and `size`, the file's `label` and `expires_at`.
+  The runtime's rules:
+  - **The runtime's fetcher** (the same code as `input_files`) fetches the
+    link. The sandbox never sees a link and has no network.
+  - The 5 minutes apply at **request start**; the stream may outlast them.
+    Kin's edge re-checks the `mjti` at request start, so a cancelled run's
+    link dies.
+  - The runtime refuses a `size` above its per-deployment maximum (200 MiB
+    today) **before** fetching, and checks `sha256` and `size` after.
+  - The label is joined into the run's label (§11.2) **before** the file
+    enters the workspace; a label the ceiling does not cover is not fetched.
+  - The edge host is in the runtime's `INPUT_URL_HOSTS`.
+  - The model reaches this through the `kin/file_get` tool, with a file id
+    from a context item or a hit.
+- **`CreateOutputGrant`** (scope `files.write`): an upload grant (§12.5) for
+  files the run exports, in the call token's space and bound to its `mjti`.
+  The request names only `max_bytes`; the space comes from the token. The
+  runtime's `export_artifact` uses it, and reports each file in `LandRun`'s
+  artifacts.
+- **Errors:** `FilesError`; `not_found` is identical for absent, hidden and
+  another tenant's file; `not_yet_checked` covers files being checked or
+  quarantined; `unavailable` fails closed at once (§6).
+
+## 12b. Jobs
+
+A job runs one tool from a closed list on Kin files, with no model
+conversation and no person's run: malware scans, conversions and
+embeddings.
+
+- **The job document** (`typ: kin-job+jwt`, ES256, Kin signs;
+  `kin.files.v1.JobClaims`):
+
+  | Claim | Meaning |
+  |---|---|
+  | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
+  | `tenant` | Kin's opaque organisation id |
+  | `job_id` | Kin's id for the job; the runtime deduplicates by it |
+  | `kind` | `scan`, `convert` or `embed` |
+  | `tool` | `{name, version}` from the runtime's job-tool list |
+  | `params` | ≤ 16 tool parameters, as the list declares them |
+  | `inputs` | 1 to 64 `{url, sha256, size, label}`; edge links bound to the `job_id` |
+  | `output` | an upload grant (§12.5); absent for a scan |
+  | `model_class` | for `embed` only |
+  | `time_limit_seconds` | 1 to 3,600 |
+  | `jti` | one-time; a re-signed job keeps `job_id` |
+  | `iat`, `exp` | `exp − iat` ≤ 300 s |
+
+  It carries links, so the whole document is a bearer secret: never logged,
+  evented or journaled. At most 32 KiB.
+- **`RunJob`** (runtime API, `laenenai.agentruntime.jobs.v1.JobService`,
+  mTLS as defence in depth): the runtime checks the §2.7 rules, the
+  signature, `typ`, `aud`, `jti`, and that `tool` is on its list at that
+  version with only declared `params`. It then **fetches the inputs at
+  once**, with the §12a fetcher rules (sha256, size, per-tool maximum), and
+  answers `accepted`, or `duplicate` when it already accepted that `job_id`.
+  Kin's outbox re-signs (fresh links, new `jti`) until it gets either answer.
+- **The job-tool list** is closed and published by the runtime
+  (`ListJobTools`): name, version, kind, parameter names, maximum input
+  size. A job naming anything else is refused. Initial tools:
+  `scan.malware`, `convert.document` and `embed.chunks`.
+- **Isolation.** Jobs run in a **separate job pool** with its own capacity,
+  so jobs never take interactive capacity. Each job gets a fresh sandbox with
+  no network. An embed tool's model calls go from the runtime to LiteLLM
+  under the job's `model_class`, never from the sandbox, and the runtime's
+  own clearance rules still apply.
+- **The result** goes back through Kin's `kin.files.v1.JobReports.
+  ReportJobResult` (audience `kin-files`, `act` `runtime`, scope
+  `jobs.report`, with the job call token of §2.5), sent from the runtime's
+  outbox until Kin answers: `{job_id, outcome (succeeded | failed |
+  timed_out | refused), reason code, verdict (clean | infected, for a scan),
+  outputs [{blob_id, name, sha256, size}]}`. Kin is idempotent by `job_id`;
+  a second report with other content is `already_reported_differently`.
+- **Labels.** Outputs carry the join of the inputs' labels; Kin records them.
+
+## 12c. Qualified names
+
+Skill and tool names are qualified by where they live. At most 128
+characters.
+
+- **Skills:**
+  `^(platform|org|space/spc_<id>|personal/idn_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
+- **Tools:**
+  `^(builtin|kin|mcp/con_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
+- **Kin ids** (`<id>` above, and in `agent`, `grant`, citations and file
+  ids) are a prefix of 2 to 4 lowercase letters, `_`, then a 26-character
+  uppercase Crockford base32 ULID (`[0-9A-HJKMNP-TV-Z]{26}`), for example
+  `spc_01ARZ3NDEKTSV4RRFFQ69G5FAV`.
+- **Where:** `SkillRef.name`, `SkillPolicy.tools`, `act.name`, control
+  targets, `allowed_tools`, `PendingAction.tool`, and the bundle path (one
+  segment, `/` as `%2F`, §3.2).
+- **The name is not part of skill hash v1** (§4.5 hashes only the manifest),
+  so the fixtures are unchanged.
+- **Model-facing aliases** are the runtime's concern (§12.3); the contract
+  carries only qualified names.
+
+## 12d. Tool-connection credentials
+
+Credentials for connected tools (`mcp/<con id>/…`) live in the **runtime's
+OpenBao**.
+
+- **Layout:** one KV v2 mount per tenant; each connection at
+  `kin-conn/<tenant>/<connection_id>`.
+- **Kin writes, never reads.** Kin's OpenBao identity (cert auth, one per
+  runtime deployment) has `create`, `update` and `delete` on its tenants'
+  paths, and no `read` or `list`. Kin never holds a secret after the request
+  that stores it. Kin's events hold only the path and the KV version.
+- **The runtime reads only at egress.** The tool gateway reads the
+  credential when it calls the connected tool and injects it there. It never
+  reaches a model's context, a sandbox, a log, an event or a durable journal.
+- **v1 holds static secrets** (API keys and the like). OAuth with refresh
+  needs a writer that can also read; it is deferred to a later version.
+- **Unavailable.** If OpenBao is unreachable, connected tools answer
+  `unavailable` as a tool result; nothing falls back to another credential.
+- **Operations.** The runtime side owns HA, backup and restore for this
+  OpenBao, which becomes stateful and critical. Offboarding a tenant: Kin
+  deletes its connections; the runtime's operator removes the mount.
+- **Pending** the product owner's first-hand confirmation (§8 item 4).
 
 ## 13. Kin obligations
 
@@ -903,6 +1325,21 @@ labels of §11.2.
   `CaseFolding-16.0.0.txt` (C + S), checked in and covered by the drift check;
   a test asserting each Unicode crate's `UNICODE_VERSION`; and
   `fixtures/expected.json` with all fixtures in Kin's test suite.
+
+- **Draft 5 additions:**
+  - the `kin-agents`, `kin-memory` and `kin-files` audiences with the `act`
+    table (§2.6), and the job call token (§2.5);
+  - the read set, recorded before anything is served (§12.4), and the
+    continuation's `mjti` linked to the previous run's (§9a);
+  - `LandRun` idempotent by `run_id`, with `pending` after 10 s (§12.5);
+  - signing `kin-job+jwt`, edge links bound to the `job_id`, the job outbox,
+    and `ReportJobResult` idempotent by `job_id` (§12b);
+  - routing the bundle path on the raw segment, so `%2F` is never turned into
+    a path separator before matching (§3.2);
+  - `approval_hold_seconds` at least as long as Kin holds the approval card
+    (§9a);
+  - `ShredThread` and `ShredRun` through the control-command rules (§12.7);
+  - write-only credentials in the runtime's OpenBao (§12d).
 
 ## 14. Conformance tests
 
@@ -950,6 +1387,45 @@ Kin's.
 - **Fail behaviour (§8.2):** with Kin unreachable, an activation within 5
   minutes of the last known answer uses it; after 5 minutes it fails closed;
   `artctl` stops apply immediately in both cases.
+- **Audiences (Kin, draft 5):** `kin-memory` refuses `act = runtime`;
+  `kin-agents` refuses `skill` and `tool`, and refuses `runtime` for any scope
+  but `run.context`, `run.land` and `run.transcript_grant`; `kin-files`
+  refuses `runtime` for any scope but `jobs.report`.
+- **Memory (Kin):** a cancelled `mjti` and an ended grant each get 401;
+  hidden, absent and foreign answers are byte-identical; `only_focus` refuses
+  the broadening tools; a reused `idempotency_key` with another request is
+  refused.
+- **Run context (runtime):** an item above the ceiling is dropped and never
+  reaches the model; the run's label after `GetRunContext` is the join of
+  the items' labels; only `allowed_tools` and the mechanics are offered; a
+  skill activation narrows its tools to `allowed_tools` ∩ `policy.tools` ∩
+  `allowed-tools`.
+- **`SendMessage` (runtime):** a history on a Kin thread is refused.
+- **Landing (runtime):** `LandRun` is retried until `completed`; a cancelled
+  run does not land; the transcript holds no link, grant or token (a canary
+  URL and token placed in a tool result never appear in it).
+- **Continuation (runtime, §9a):** a continuation after `held_until` answers
+  `continuation_expired`; a command with another `action_hash` answers
+  `approval_mismatch`; an approved continuation runs the held action with the
+  stored arguments before any model call; `max_approvals_per_run` counts
+  across the chain; a second continuation of the same run is refused.
+- **Shred (runtime, §12.7):** after `ShredThread` or `ShredRun` answers
+  `shredded`, reading the thread's or run's journal payloads, workspace or
+  held state back fails; a repeat answers `shredded`.
+- **Files (runtime, §12a):** a link is fetched by the runtime, never inside
+  the sandbox; a `size` above the deployment maximum is refused before
+  fetching; a `sha256` mismatch is refused; the label is joined before the
+  file is staged.
+- **Jobs (runtime, §12b):** an unknown tool or version and an undeclared
+  parameter are refused; a repeated `job_id` answers `duplicate`; a job
+  sandbox has no network; the result is reported until Kin answers.
+- **Space-scoped stops (runtime, §10):** a skill stop with `space` stops runs
+  in that space and no other.
+- **Qualified names:** the bundle GET with `org%2F<name>` matches; a literal
+  `/` or `%252F` answers 400; the skill-hash fixtures are unchanged.
+- **Credentials (runtime, §12d):** Kin's OpenBao identity can write but not
+  read or list; a canary credential never appears in a log, event, journal,
+  model context or sandbox.
 
 ## Appendix A. Disposition of Kin's reviews
 
@@ -1034,3 +1510,49 @@ about.
 | Typed views | Confirmed by Kin. Every id member of the views has `required`, `max_len: 128` and the id pattern; `iat`, `exp` and `decided_at` are `required` with `gt: 0`; "unknown members refused" covers all six signed objects (Versioning). |
 | `GetSuggestedSkills` | Name kept. |
 | §8.2, §12 | Still pending, unchanged. |
+
+### Round 4 (Kin's proposals for §12 and C1 to C7; draft 5)
+
+Kin proposed §12 and the additions C1 to C7 (rust-actor `docs/agent-memory` at
+b7407c88: `agent-memory-design.md` §10.2–10.3,
+`skills-tools-files-design.md` §10.1). The runtime lead reviewed them; the
+Kin lead accepted the review under the product owner's delegation.
+
+| Item | Disposition |
+|---|---|
+| B1 `GetRunContext` audience | Done (§2.6, §12.1): on `kin-agents` with `act = runtime`, scope `run.context`. `kin-agents` accepts `runtime` for `run.context`, `run.land` and `run.transcript_grant` only; `kin-memory` and `kin-files` stay `skill`/`tool` (plus §12b's `jobs.report`). |
+| B2 approval continuation | Done (§9a): in-run wait, then landing as `AWAITING_APPROVAL` with `pending`; continuation by a new `SendMessage` with a fresh message token and `{prev_run_id, kin_approval}`; held state sealed for `approval_hold_seconds` (new required setting, ≤ 7 days, ≥ Kin's hold, Kin sets both); `continuation_expired`; `approval_mismatch` (Kin's addition); the held action runs first, exactly as hashed; `max_approvals_per_run` across the chain. |
+| B3 shred | Done (§12.7): per-thread key and per-run keys over everything the runtime holds, journal payloads included; `ShredThread`/`ShredRun` answer `shredded` when unreadable, physical removal ≤ 24 h; read-back conformance test (§14). |
+| B4 outputs and transcript | Done (§12.5): `LandedArtifact` (≤ 16); the transcript grant comes from `GetRunContext` (and `GetTranscriptGrant` when it expires), so no runtime `act` on `kin-files`; transcript JSON `v: 1`, ≤ 25 MiB (Kin's figure), never secrets, links or tokens. |
+| S1 idempotency levels | Done (§12.1): `NO_SIDE_EFFECTS` for `GetRunContext`, the searches and reads, consistently, since the read set is an audit side effect; POST-only listener. Kin confirms against its generator when reviewing this draft. |
+| S2 idempotency key | Done (§12.4): a request field `idempotency_key` (`<run_id>/<step_id>`, ≤ 128), not a header. |
+| S3 ∩ skill | Done (§12.3): `allowed_tools` is the run-level set; the runtime intersects with `SkillPolicy.tools` at activation. |
+| S4 builtins | Done (§12.3): mechanics `activate_skill`, `search_skills`, `update_plan` outside the catalogue; `builtin/bash`, `builtin/python`, `builtin/read_file`, `builtin/write_file`, `builtin/list_files`, `builtin/export_artifact` gated; Kin tools listed. |
+| S5 labels | Done (§11.2, §12.2). |
+| S6 `agent`, `grant` | Done (§2.4, §2.5, §12.8): verifiers before signers; the 1 KiB cap holds. |
+| S7 `SendMessage` | Done (§12.6): only the new message, or a continuation; a history is refused. |
+| C1 `GetFileLink` | Done (§12a) with the runtime's rules: the runtime's fetcher, never the sandbox; 5 minutes at request start; sha256 and size; 200 MiB deployment maximum checked first; label joined first; edge host in `INPUT_URL_HOSTS`. |
+| C2 `CreateOutputGrant` | Done (§12a): no `space_id` (from the token); bound to the `mjti`. |
+| C3 jobs | Done (§12b): `kin-job+jwt`; `RunJob` answers `accepted`/`duplicate` by `job_id`; closed job-tool list (`ListJobTools`); inputs fetched at acceptance; separate job pool; `ReportJobResult` with the job call token; embeddings through LiteLLM under `model_class`. |
+| C4 `allowed_tools` | Done (§12.3), with S3 and S4. |
+| C5 memory and conversation | Done (§12), with B1 to B4, S1 and S2. |
+| C6 space on control targets | Done (§10): optional `target.space`, matched against the thread settings' space. |
+| C7 qualified names | Done (§12c): Kin's patterns (≤ 128); the name is not in skill hash v1 (fixtures unchanged, confirmed by Kin); the bundle path as one segment with `%2F`; model-facing aliases runtime-internal. |
+| OpenBao credentials | Done (§12d) with all conditions: KV v2 mount per tenant, `kin-conn/<tenant>/<connection_id>`; Kin create/update/delete only, cert auth per deployment; path and version in events; egress-only reads; static secrets in v1; runtime-side HA and backup; offboarding. Pending the owner (§8 item 4). |
+
+**Choices made in drafting** (not discussed in round 4; for the Kin lead's
+review):
+
+| # | Choice |
+|---|---|
+| D1 | `RunLanding.GetTranscriptGrant` (scope `run.transcript_grant`) for when the grant from `GetRunContext` expires during a long run. |
+| D2 | A separate job call token (`runtime-job-call+jwt`) for `ReportJobResult`, since a job has no `sub`, `thread` or `mjti`. The signed objects become eight. |
+| D3 | `ControlCommand.action` gains `cancel_run` (it was in §10a but missing from the proto) and `shred`; the cancel target is `{kind: "thread", id, mjti}` (new `target.mjti`). `ShredThread` and `ShredRun` carry a `shred` control command rather than a new signed type. |
+| D4 | `UploadGrant.key_prefix`: the runtime picks the rest of the key, and the full key is the `blob_id` it reports. Grants live ≤ 1 hour. |
+| D5 | `kin/file_get` as the tool that stages a Kin file through `GetFileLink`; `builtin/write_file` in the built-in list. |
+| D6 | Initial job tools `scan.malware`, `convert.document`, `embed.chunks`; `params` ≤ 16; inputs ≤ 64; `time_limit_seconds` ≤ 3,600; job document ≤ 32 KiB; outcomes `succeeded`, `failed`, `timed_out`, `refused` with a fixed reason code. |
+| D7 | Rate limits for the new scopes (§3.5). |
+| D8 | Request fields named `run_state` (as in `kin.skills.v1`), not `run`. Shapes of `DataTools` messages (`DataHit`, `DocumentReadResponse`), default limits (10 hits, 4,000 tokens). |
+| D9 | `LandRunRequest.label` (the final run label) and `PendingAction.held_until`. |
+| D10 | Extra error values: `label_above_ceiling` on `GetRunContext`, the memory and data tools; `rate_limited` on every new RPC; `already_reported_differently` on `ReportJobResult`. |
+| D11 | §9a: a `reject` also travels as a continuation and the model carries on; the continuation does not call `GetRunContext`; a held run continues at most once; the held label must still be under the ceiling. |

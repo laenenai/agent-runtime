@@ -159,6 +159,16 @@ message ThreadSettings {
   uint32 approval_wait_seconds = 11 [(buf.validate.field).uint32 = {lte: 86400}];
   // ModelPolicy says which models the runs may use.
   ModelPolicy model_policy = 12 [(buf.validate.field).required = true];
+  // ApprovalHoldSeconds is how long the runtime keeps a run that ended
+  // awaiting approval, so that an approval can still continue it (README
+  // §9a). It must be at least as long as Kin holds the approval card; Kin sets
+  // both. 0 means no hold: an approval not decided within
+  // approval_wait_seconds expires, as before §9a. The member is required in
+  // the document; a document without it is refused. Smaller is tighter.
+  optional uint32 approval_hold_seconds = 13 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).uint32 = {lte: 604800}
+  ];
 }
 
 // SensitivityLabel is a level plus need-to-know compartments (README §3.1).
@@ -263,7 +273,8 @@ message ModelPolicy {
 }
 
 // RunState is the run's state at the moment of a call. The runtime sends it
-// with SearchSkills, GetStatus and GetSuggestedSkills; Kin filters on it.
+// with every call that reads Kin data or skills (SkillDelivery, AgentContext,
+// MemoryTools, DataTools, FileAccess); Kin filters on it.
 message RunState {
   // Label is the run's current label.
   SensitivityLabel label = 1 [(buf.validate.field).required = true];

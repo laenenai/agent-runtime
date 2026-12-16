@@ -3,8 +3,9 @@
 // a compact JWS whose payload is a JSON object with these fields' proto names
 // (snake_case), integers as JSON numbers and enums as the lowercase names
 // given in the comments. The README tables are normative; these messages give
-// the types and bounds. A receiver refuses any unknown member in all six
-// signed objects (README, Versioning).
+// the types and bounds. A receiver refuses any unknown member in all eight
+// signed objects (README, Versioning); the job document is in
+// kin/files/v1/files.proto.
 syntax = "proto3";
 
 package kin.threads.v1;
@@ -91,6 +92,24 @@ message MessageTokenClaims {
     (buf.validate.field).required = true,
     (buf.validate.field).int64 = {gt: 0}
   ];
+  // Agent is Kin's id of the agent that answers in the thread, when Kin names
+  // one (README §2.4); empty otherwise.
+  string agent = 11 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
+  ];
+  // Grant is Kin's id of the standing grant the agent acts under; sub is then
+  // the person who granted it. Set only together with agent.
+  string grant = 12 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
+  ];
 }
 
 // Actor is the party a call token acts through (README §2.6).
@@ -107,14 +126,14 @@ message Actor {
       ]
     }
   ];
-  // Name is the skill name, the tool name from Kin's tool registry, or
-  // "agent-runtime" for kind runtime.
+  // Name is the qualified skill name, the qualified tool name from Kin's
+  // tool registry (README §12c), or "agent-runtime" for kind runtime.
   string name = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
-      max_len: 64
-      pattern: "^[A-Za-z0-9_.-]+$"
+      max_len: 128
+      pattern: "^(agent-runtime|(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})$"
     }
   ];
   // Hash is the skill hash v1 for kind skill, and empty otherwise.
@@ -139,7 +158,8 @@ message CallTokenClaims {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Aud is the Kin API: "kin-skills" for this contract.
+  // Aud is the Kin API: "kin-skills", "kin-agents", "kin-memory" or
+  // "kin-files" (README §2.6).
   string aud = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).required = true,
@@ -220,6 +240,92 @@ message CallTokenClaims {
   ];
   // Exp is at most 60 seconds after iat.
   int64 exp = 12 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Agent is copied unchanged from the run's message token; empty when that
+  // token has none.
+  string agent = 13 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
+  ];
+  // Grant is copied unchanged from the run's message token; empty when that
+  // token has none.
+  string grant = 14 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
+  ];
+}
+
+// JobCallTokenClaims: typ "runtime-job-call+jwt", EdDSA, the runtime signs.
+// It authenticates the runtime's ReportJobResult to Kin for one job (README
+// §12b). A job has no person, thread or run, so it names the job instead.
+message JobCallTokenClaims {
+  // Iss is the runtime deployment id; Kin pins its JWKS from configuration.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is "kin-files".
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: ["kin-files"]
+    }
+  ];
+  // Tenant is copied from the job document.
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Job is the job_id from the job document.
+  string job = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Act is always {"kind": "runtime", "name": "agent-runtime"}.
+  Actor act = 5 [(buf.validate.field).required = true];
+  // Scope is "jobs.report".
+  string scope = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: ["jobs.report"]
+    }
+  ];
+  // Jti is unique per token, for audit only.
+  string jti = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when the runtime minted the token.
+  int64 iat = 8 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 60 seconds after iat.
+  int64 exp = 9 [
     (buf.validate.field).required = true,
     (buf.validate.field).int64 = {gt: 0}
   ];
@@ -363,7 +469,8 @@ message ControlTarget {
       ]
     }
   ];
-  // Id is the thread, run or space id; empty for skill, tool and tenant.
+  // Id is the thread, run or space id; empty for skill, tool and tenant. For
+  // action cancel_run it is the thread id (README §10a).
   string id = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -371,12 +478,12 @@ message ControlTarget {
       pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
-  // Name is the skill or tool name; empty otherwise.
+  // Name is the qualified skill or tool name (README §12c); empty otherwise.
   string name = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
-      max_len: 64
-      pattern: "^([A-Za-z0-9_.-]+)?$"
+      max_len: 128
+      pattern: "^((platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})?$"
     }
   ];
   // Hash narrows a skill target to one version; empty means every version.
@@ -385,6 +492,26 @@ message ControlTarget {
     (buf.validate.field).string = {
       max_len: 71
       pattern: "^(sha256:[0-9a-f]{64})?$"
+    }
+  ];
+  // Space, when set, narrows a skill or tool target to runs of threads in
+  // that space, matched against the thread settings' space; for a thread or
+  // run target it must equal that thread's space (README §10). Empty means
+  // the whole tenant.
+  string space = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^([A-Za-z0-9._:-]+)?$"
+    }
+  ];
+  // Mjti names the run by its message token's jti, for action cancel_run
+  // only (README §10a); empty otherwise.
+  string mjti = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
 }
@@ -421,13 +548,17 @@ message ControlCommand {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Action is "stop" or "resume". Resume lifts only Kin's own stop.
+  // Action is "stop" or "resume" (README §10), "cancel_run" (§10a), or
+  // "shred" (§12.7, through ShredThread and ShredRun only). Resume lifts only
+  // Kin's own stop.
   string action = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
       in: [
         "stop",
-        "resume"
+        "resume",
+        "cancel_run",
+        "shred"
       ]
     }
   ];

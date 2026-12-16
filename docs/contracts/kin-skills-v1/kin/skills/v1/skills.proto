@@ -107,14 +107,16 @@ enum SkillDeliveryError {
 
 // SkillRef identifies one approved skill version.
 message SkillRef {
-  // Name is the skill's name: lowercase letters and digits in groups joined by
-  // single hyphens, so no leading, trailing or double hyphen; 1 to 64 chars.
+  // Name is the skill's qualified name (README §12c): a level prefix
+  // ("platform", "org", "space/<spc id>" or "personal/<idn id>"), then "/" and
+  // a local name of 1 to 63 characters; at most 128 characters in all. The
+  // name is not part of the skill hash (README §4.5).
   string name = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
-      max_len: 64
-      pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+      max_len: 128
+      pattern: "^(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
     }
   ];
   // Hash is the skill hash v1, "sha256:" and 64 lowercase hex digits
@@ -135,9 +137,10 @@ message SkillPolicy {
   // MaxClassification is the highest run label the skill may run under: the
   // skill is usable only while this label covers the run's label (README §3.1).
   kin.threads.v1.SensitivityLabel max_classification = 1 [(buf.validate.field).required = true];
-  // Tools are the tools the skill may use. Empty means NO tools, never all.
-  // The runtime intersects them with the bundle's allowed-tools, so it can
-  // only narrow them.
+  // Tools are the tools the skill may use, as qualified tool names (README
+  // §12c). Empty means NO tools, never all. The runtime intersects them with
+  // the bundle's allowed-tools and with the run's allowed_tools (README
+  // §12.3), so it can only narrow them.
   repeated string tools = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).repeated = {
@@ -145,8 +148,8 @@ message SkillPolicy {
       unique: true
       items: {
         string: {
-          max_len: 64
-          pattern: "^[A-Za-z0-9_.-]+$"
+          max_len: 128
+          pattern: "^(builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
         }
       }
     }
