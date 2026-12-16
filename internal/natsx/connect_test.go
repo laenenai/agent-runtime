@@ -1,6 +1,7 @@
 package natsx_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -300,6 +301,32 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	if err := nc.FlushTimeout(2 * time.Second); err != nil || nc.LastError() != nil {
 		t.Fatalf("node-a object-store housekeeping: flush=%v last=%v", err, nc.LastError())
 	}
+
+	// A large object makes JetStream flow-control the reader's ordered
+	// consumer; the node must be allowed to answer on $JS.FC, or staging a
+	// big upload stalls until the claim times out (found live with a 10 MB
+	// deck).
+	big := bytes.Repeat([]byte("0123456789abcdef"), 1<<20) // 16 MiB
+	if _, err := rjsStore(ctx, t, rjs).PutBytes(ctx, "uploads/s1/big.bin", big); err != nil {
+		t.Fatalf("runtime stores a large object: %v", err)
+	}
+	gotBig, err := store.GetBytes(ctx, "uploads/s1/big.bin")
+	if err != nil || !bytes.Equal(gotBig, big) {
+		t.Fatalf("node-a reading a 16 MiB object: %d bytes, %v", len(gotBig), err)
+	}
+	if err := nc.FlushTimeout(2 * time.Second); err != nil || nc.LastError() != nil {
+		t.Fatalf("node-a large read: flush=%v last=%v", err, nc.LastError())
+	}
+}
+
+// rjsStore opens ws-t1 as the runtime, to write test objects the node reads.
+func rjsStore(ctx context.Context, t *testing.T, js jetstream.JetStream) jetstream.ObjectStore {
+	t.Helper()
+	os, err := js.ObjectStore(ctx, "ws-t1")
+	if err != nil {
+		t.Fatalf("runtime opens ws-t1: %v", err)
+	}
+	return os
 }
 
 // TestNodeDeniedOnEveryNonObjectStream guards future streams too: every
