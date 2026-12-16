@@ -1,0 +1,101 @@
+// kin-skills-v1 — skill delivery from Kin's skill registry to the agent runtime.
+// Contract: docs/contracts/kin-skills-v1/README.md. DRAFT until both leads and
+// the product owner approve. Kin owns this package and implements the server;
+// the agent runtime generates its Go client from this file.
+syntax = "proto3";
+
+package kin.skills.v1;
+
+// SkillDelivery answers the runtime during a run. Every call carries a
+// runtime-minted, run-bound bearer token (README §2.2) with the scope named
+// on the method.
+service SkillDelivery {
+  // GetSkillSet describes the run's own frozen skill set. Scope: skills.status.
+  rpc GetSkillSet(GetSkillSetRequest) returns (GetSkillSetResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // GetStatus says whether each skill may still be used in this run. A ref
+  // outside the run's set answers as absent (omitted), never as stopped.
+  // Scope: skills.status.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // SearchSkills finds skills within the run's own set (README §5). Scope:
+  // skills.search.
+  rpc SearchSkills(SearchSkillsRequest) returns (SearchSkillsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// SkillRef identifies one approved skill version.
+message SkillRef {
+  // Name is the skill's name (lowercase letters, digits, hyphens; 1..64).
+  string name = 1;
+  // Hash is the skill hash v1, "sha256:<64 hex>" (README §4).
+  string hash = 2;
+}
+
+// SkillPolicy is the enforcement data Kin holds for an approved version.
+message SkillPolicy {
+  // MaxClassification is the highest run label the skill may run under.
+  string max_classification = 1;
+  // Tools are the tools the skill may use; the runtime intersects them with
+  // the skill's own allowed-tools.
+  repeated string tools = 2;
+}
+
+message GetSkillSetRequest {}
+
+message GetSkillSetResponse {
+  // TotalAllowed is the number of skills in the run's frozen set.
+  uint32 total_allowed = 1;
+  // SkillSet echoes the token's skill_set digest.
+  string skill_set = 2;
+}
+
+message GetStatusRequest {
+  // Skills to check; at most 64.
+  repeated SkillRef skills = 1;
+}
+
+message SkillState {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    ACTIVE = 1;
+    STOPPED = 2;
+  }
+  SkillRef skill = 1;
+  State state = 2;
+  // Policy is set for ACTIVE skills.
+  SkillPolicy policy = 3;
+}
+
+message GetStatusResponse {
+  // Skills holds one entry per requested ref that is in the run's set.
+  repeated SkillState skills = 1;
+}
+
+message SearchSkillsRequest {
+  // Query is plain text, 1..200 characters; no query language.
+  string query = 1;
+  // PageSize defaults to 20 when 0; at most 50.
+  uint32 page_size = 2;
+  // PageToken is opaque and bound to (rjti, query).
+  string page_token = 3;
+}
+
+message SkillHit {
+  SkillRef skill = 1;
+  // Description is from the approved version's record, at most 1024 chars.
+  string description = 2;
+  // Score is relative within one response only.
+  float score = 3;
+  // Tags are for display only.
+  repeated string tags = 4;
+  SkillPolicy policy = 5;
+}
+
+message SearchSkillsResponse {
+  repeated SkillHit hits = 1;
+  string next_page_token = 2;
+}

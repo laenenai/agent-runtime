@@ -1,0 +1,2 @@
+skillhash v1
+644 66 c8e2a0ee398c53ad9b819f233e74b005baf83edbd436adc1997f18e4dc168cef SKILL.md

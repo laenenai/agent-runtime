@@ -1,0 +1,4 @@
+skillhash v1
+644 100 2b2d4a45e62304776b8539d1986a3eba1fc80bf5e5dfcbba6be7240ccef74eba SKILL.md
+644 2 73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac references/a.md
+644 21 c2f0d8790b77abf73afb7fa6df16bf549f2e62fd25de308f361e4846ac7a36e5 references/deep/deeper/résumé-ملف.md
