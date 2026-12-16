@@ -106,18 +106,12 @@ func activateSkill(ctx context.Context, env Env, args json.RawMessage) (Result, 
 	// Stage the skill's files so its scripts can run in the sandbox. Without a
 	// sandbox (a run that has none) the instructions are still returned.
 	if env.Sandbox != nil {
-		for _, file := range files {
-			data, err := env.Skills.ReadFile(skill.Name, file)
-			if err != nil {
-				return Result{}, fmt.Errorf("tools: activate_skill: read %s: %w", file, err)
+		if err := StageSkill(ctx, env.Sandbox, env.Skills, skill.Name); err != nil {
+			var refusal *SandboxRefusal
+			if errors.As(err, &refusal) {
+				return Result{IsError: true, Content: refusal.Msg}, nil
 			}
-			if err := env.Sandbox.WriteFile(ctx, skillsDir+skill.Name+"/"+file, data); err != nil {
-				var refusal *SandboxRefusal
-				if errors.As(err, &refusal) {
-					return Result{IsError: true, Content: refusal.Msg}, nil
-				}
-				return Result{}, fmt.Errorf("tools: activate_skill: stage %s: %w", file, err)
-			}
+			return Result{}, fmt.Errorf("tools: activate_skill: %w", err)
 		}
 	}
 
@@ -131,6 +125,32 @@ func activateSkill(ctx context.Context, env Env, args json.RawMessage) (Result, 
 	}
 	b.WriteString("</skill>")
 	return Result{Content: b.String()}, nil
+}
+
+// StageSkill copies every file a skill ships to /workspace/.skills/<name>/ in
+// sb. activate_skill calls it, and the run calls it again for each active
+// skill whenever its sandbox is recreated, because archives never carry the
+// staging directory. A refusal from the sandbox is returned as the
+// *SandboxRefusal it is.
+func StageSkill(ctx context.Context, sb Sandbox, catalog *skills.Catalog, name string) error {
+	files, err := catalog.Files(name)
+	if err != nil {
+		return fmt.Errorf("stage skill %s: %w", name, err)
+	}
+	for _, file := range files {
+		data, err := catalog.ReadFile(name, file)
+		if err != nil {
+			return fmt.Errorf("stage skill %s: read %s: %w", name, file, err)
+		}
+		if err := sb.WriteFile(ctx, skillsDir+name+"/"+file, data); err != nil {
+			var refusal *SandboxRefusal
+			if errors.As(err, &refusal) {
+				return err
+			}
+			return fmt.Errorf("stage skill %s: write %s: %w", name, file, err)
+		}
+	}
+	return nil
 }
 
 // readSkillFile returns one resource of a skill. Every path refusal is the

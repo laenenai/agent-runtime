@@ -623,6 +623,20 @@ type durableRun struct {
 	// active records the skills this run activated, so a call to one of their
 	// tools inherits the skill's stop.
 	active map[string]bool
+	// stagedGen is the sandbox generation every active skill's files were
+	// staged into. A sandbox tool call that finds a different generation (a
+	// new, restored or switched sandbox) stages them again first.
+	stagedGen int
+	// activation is the image change an activate_skill call made before it
+	// staged its files, read back by recordTool.
+	activation *skillActivation
+}
+
+// skillActivation is what choosing an activated skill's image changed: the
+// image before it, and whether an active sandbox of another image is replaced.
+type skillActivation struct {
+	previous string
+	notice   bool
 }
 
 // Model journals one model completion and its event stream. The retry budget
@@ -766,17 +780,39 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 			// result event, so a viewer shows what the model tried.
 			result, err = d.w.Registry.Invoke(d.ctx, env, call)
 		case tool.Kind() == tools.KindSandbox:
+			// An activated skill's image is chosen before its files are
+			// staged, so they land in the sandbox of that image rather than in
+			// one the next call replaces.
+			if call.Name == "activate_skill" {
+				if err := d.chooseActivationImage(call); err != nil {
+					return tools.Result{}, err
+				}
+			}
 			sb := d.newSandbox()
 			env.Sandbox = sb
 			d.sandboxUsed = true
 			d.noteSandbox(sb)
-			// A sandbox call is aborted by the session's OpInterrupt handler,
-			// sent from outside the run; cancelling the local context would
-			// only abandon the client side of a durable request.
-			done := processInflight.Track(d.tenant, call.Name, d.runID, d.sandboxID, nil)
-			result, err = d.w.Registry.Invoke(d.ctx, env, call)
-			done()
+			var refused bool
+			result, refused, err = d.restageSkills(sb)
+			if err != nil {
+				return tools.Result{}, err
+			}
+			if !refused {
+				// A sandbox call is aborted by the session's OpInterrupt handler,
+				// sent from outside the run; cancelling the local context would
+				// only abandon the client side of a durable request.
+				done := processInflight.Track(d.tenant, call.Name, d.runID, d.sandboxID, nil)
+				result, err = d.w.Registry.Invoke(d.ctx, env, call)
+				done()
+			}
 			d.noteSandbox(sb)
+			if err == nil && !result.IsError && call.Name == "activate_skill" {
+				// The activated skill is staged in this sandbox, and so is
+				// every skill active before it.
+				if g, ok := sandboxGen(sb); ok && g > 0 {
+					d.stagedGen = g
+				}
+			}
 			if err == nil {
 				if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
 					result.Content = restorePrefix + result.Content
@@ -908,7 +944,13 @@ func (d *durableRun) newSandbox() tools.Sandbox {
 // requests. It returns the result with the one-time image-switch notice the
 // model reads when an active sandbox has to be replaced.
 func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.Result, error) {
+	activation := d.activation
+	d.activation = nil
 	if result.IsError {
+		// A failed activation does not keep the image it chose.
+		if activation != nil {
+			d.image = activation.previous
+		}
 		return result, nil
 	}
 	switch call.Name {
@@ -932,10 +974,10 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.R
 			if skill, ok := d.skills.Get(in.Name); ok {
 				d.recordSkill(skill)
 				d.markSkillActive(skill.Name)
-				previous := d.image
-				notice, err := d.applySkillImage(skill)
-				if err != nil {
-					return tools.Result{}, err
+				// The image was chosen before the tool staged the skill's files.
+				previous, notice := d.image, false
+				if activation != nil {
+					previous, notice = activation.previous, activation.notice
 				}
 				if notice {
 					result.Content = strings.TrimRight(result.Content, "\n") + "\n\n" +
@@ -968,6 +1010,83 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.R
 		}
 	}
 	return result, nil
+}
+
+// chooseActivationImage applies the image of the skill an activate_skill call
+// names before the call stages the skill's files. recordTool reads what it
+// changed. A call that names no known skill changes nothing.
+func (d *durableRun) chooseActivationImage(call llm.ToolCall) error {
+	var in struct {
+		Name string `json:"name"`
+	}
+	if d.skills == nil || json.Unmarshal(call.Arguments, &in) != nil {
+		return nil
+	}
+	skill, ok := d.skills.Get(in.Name)
+	if !ok {
+		return nil
+	}
+	previous := d.image
+	notice, err := d.applySkillImage(skill)
+	if err != nil {
+		return err
+	}
+	d.activation = &skillActivation{previous: previous, notice: notice}
+	return nil
+}
+
+// generational is the part of the run's sandbox that reports which sandbox of
+// the session it reached.
+type generational interface {
+	Ensure() error
+	Gen() int
+}
+
+// sandboxGen is the generation sb reached, if it reports one.
+func sandboxGen(sb tools.Sandbox) (int, bool) {
+	g, ok := sb.(generational)
+	if !ok {
+		return 0, false
+	}
+	return g.Gen(), true
+}
+
+// restageSkills stages the files of every skill active in this run when sb is
+// a sandbox they were not staged into: a new, restored or switched one, whose
+// archive never carries the staging directory. It runs once per sandbox
+// generation, before the tool call. A refusal from the sandbox becomes the
+// call's error result, and refused is true. Skills are staged in name order so
+// a replay sends the same commands.
+func (d *durableRun) restageSkills(sb tools.Sandbox) (tools.Result, bool, error) {
+	if d.skills == nil || len(d.active) == 0 {
+		return tools.Result{}, false, nil
+	}
+	g, ok := sb.(generational)
+	if !ok {
+		return tools.Result{}, false, nil
+	}
+	if err := g.Ensure(); err != nil {
+		return tools.Result{}, false, err
+	}
+	if g.Gen() == d.stagedGen {
+		return tools.Result{}, false, nil
+	}
+	names := make([]string, 0, len(d.active))
+	for name := range d.active {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := tools.StageSkill(d.ctx, sb, d.skills, name); err != nil {
+			var refusal *tools.SandboxRefusal
+			if errors.As(err, &refusal) {
+				return tools.Result{IsError: true, Content: refusal.Msg}, true, nil
+			}
+			return tools.Result{}, false, fmt.Errorf("agent: restage skills: %w", err)
+		}
+	}
+	d.stagedGen = g.Gen()
+	return tools.Result{}, false, nil
 }
 
 // applySkillImage makes the most recently activated skill that declares an

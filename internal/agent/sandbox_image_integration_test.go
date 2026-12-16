@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -60,17 +61,25 @@ func startImageRun(
 	response func(n int32) []string,
 ) *imageRun {
 	t.Helper()
-	return startImageRunWithTools(t, catalog, images, image, nil, in, response)
+	return startImageRunOpts(t, catalog, images, image, imageRunOpts{}, in, response)
 }
 
-// startImageRunWithTools is startImageRun with the deployment's per-image tool
-// descriptions configured.
-func startImageRunWithTools(
+// imageRunOpts are the optional settings of an image run.
+type imageRunOpts struct {
+	// imageTools is the deployment's per-image tool descriptions.
+	imageTools map[string]string
+	// onIngress receives the ingress before the run starts, so a scripted
+	// model response can act on the sandbox session between tool calls.
+	onIngress func(ing *restatex.Ingress)
+}
+
+// startImageRunOpts is startImageRun with optional settings.
+func startImageRunOpts(
 	t *testing.T,
 	catalog *skills.Catalog,
 	images []string,
 	image string,
-	imageTools map[string]string,
+	opts imageRunOpts,
 	in agent.SendInput,
 	response func(n int32) []string,
 ) *imageRun {
@@ -86,7 +95,7 @@ func startImageRunWithTools(
 		Models:        []string{"test-model"},
 		Image:         image,
 		SandboxImages: images,
-		ImageTools:    imageTools,
+		ImageTools:    opts.imageTools,
 		MaxSteps:      5,
 		Registry:      tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Skills:        catalog,
@@ -98,6 +107,9 @@ func startImageRunWithTools(
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
+	if opts.onIngress != nil {
+		opts.onIngress(&ing)
+	}
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
@@ -141,8 +153,12 @@ func TestSkillChoosesSandboxImage(t *testing.T) {
 		}, func(n int32) []string {
 			switch n {
 			case 1:
-				return toolCall("activate_skill", `{"name":"docs-skill"}`)
+				// A sandbox on the default image exists before the skill
+				// switches it; without one there is nothing to switch.
+				return toolCall("bash", `{"code":"echo warm"}`)
 			case 2:
+				return toolCall("activate_skill", `{"name":"docs-skill"}`)
+			case 3:
 				return toolCall("list_files", `{}`)
 			default:
 				return text("done")
@@ -267,7 +283,7 @@ func TestActivateSkillShowsImageTools(t *testing.T) {
 	}
 
 	t.Run("other image", func(t *testing.T) {
-		r := startImageRunWithTools(t, imageCatalog(t, "docs"), []string{"base", "docs"}, "base", descs, in, activate)
+		r := startImageRunOpts(t, imageCatalog(t, "docs"), []string{"base", "docs"}, "base", imageRunOpts{imageTools: descs}, in, activate)
 		out := r.output()
 		want := "\n\nSandbox image \"docs\" provides:\n" + descs["docs"]
 		if !messagesContain(out.Messages, want) {
@@ -276,7 +292,7 @@ func TestActivateSkillShowsImageTools(t *testing.T) {
 	})
 
 	t.Run("same image", func(t *testing.T) {
-		r := startImageRunWithTools(t, imageCatalog(t, "base"), []string{"base", "docs"}, "base", descs, in, activate)
+		r := startImageRunOpts(t, imageCatalog(t, "base"), []string{"base", "docs"}, "base", imageRunOpts{imageTools: descs}, in, activate)
 		out := r.output()
 		if !messagesContain(out.Messages, "DOCS-SKILL-BODY") {
 			t.Fatalf("the skill was not activated: %+v", out.Messages)
@@ -287,4 +303,130 @@ func TestActivateSkillShowsImageTools(t *testing.T) {
 			}
 		}
 	})
+}
+
+// scriptCatalog is one skill on image that ships scripts/x.sh.
+func scriptCatalog(t *testing.T, image string) *skills.Catalog {
+	t.Helper()
+	doc := "---\nname: script-skill\ndescription: Runs a script.\nmetadata:\n  x-runtime.sandbox.image: " + image + "\n---\nSCRIPT-SKILL-BODY\n"
+	catalog, err := skills.LoadCatalog(fstest.MapFS{
+		"script-skill/SKILL.md":     &fstest.MapFile{Data: []byte(doc)},
+		"script-skill/scripts/x.sh": &fstest.MapFile{Data: []byte("echo x\n")},
+	})
+	if err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	return catalog
+}
+
+// skillFileCheck is a bash call that reports whether the skill's script is
+// staged in the current sandbox.
+var skillFileCheck = toolCall("bash", `{"code":`+strconv.Quote(
+	"test -f .skills/script-skill/scripts/x.sh && echo SKILL-FILE-PRESENT || echo SKILL-FILE-MISSING")+`}`)
+
+// toolContents is every tool message's content, in order.
+func toolContents(messages []llm.Message) []string {
+	var out []string
+	for _, m := range messages {
+		if m.Role == "tool" {
+			out = append(out, m.Content)
+		}
+	}
+	return out
+}
+
+var scriptSkillInput = agent.SendInput{
+	User:   "u1",
+	Space:  "sp1",
+	Roles:  []string{"member"},
+	Skills: []authn.SkillRef{{Name: "script-skill", Hash: "sha256:script"}},
+}
+
+// TestSkillFilesPresentAfterImageSwitch proves a skill on another image has
+// its files in the sandbox of that image: activation stages them after the
+// image is chosen, so the switch does not leave them behind.
+func TestSkillFilesPresentAfterImageSwitch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+
+	r := startImageRun(t, scriptCatalog(t, "docs"), []string{"base", "docs"}, "base", scriptSkillInput,
+		func(n int32) []string {
+			switch n {
+			case 1:
+				// A sandbox on the default image exists before the skill
+				// switches it.
+				return toolCall("bash", `{"code":"echo warm"}`)
+			case 2:
+				return toolCall("activate_skill", `{"name":"script-skill"}`)
+			case 3:
+				return skillFileCheck
+			default:
+				return text("done")
+			}
+		})
+
+	out := r.output()
+	contents := toolContents(out.Messages)
+	if len(contents) != 3 || !strings.Contains(contents[2], "SKILL-FILE-PRESENT") {
+		t.Errorf("the skill's script is not in the switched sandbox: %q", contents)
+	}
+
+	var a session.Assignment
+	if err := r.ing.Call(r.ctx, "SandboxSession", session.SandboxID("t1", "s1"), "GetAssignment", nil, &a); err != nil {
+		t.Fatalf("GetAssignment: %v", err)
+	}
+	if a.Image != "docs" {
+		t.Errorf("assignment image = %q, want docs", a.Image)
+	}
+}
+
+// TestSkillFilesRestagedAfterRecreate proves a skill active in a run has its
+// files staged again when the run's sandbox is destroyed and recreated between
+// two tool calls of the same run.
+func TestSkillFilesRestagedAfterRecreate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+
+	var ing *restatex.Ingress
+	sid := session.SandboxID("t1", "s1")
+	r := startImageRunOpts(t, scriptCatalog(t, "base"), []string{"base", "docs"}, "base",
+		imageRunOpts{onIngress: func(i *restatex.Ingress) { ing = i }}, scriptSkillInput,
+		func(n int32) []string {
+			switch n {
+			case 1:
+				return toolCall("activate_skill", `{"name":"script-skill"}`)
+			case 2:
+				return skillFileCheck
+			case 3:
+				// The sandbox goes away between two tool calls of the run.
+				if err := ing.Call(context.Background(), "SandboxSession", sid, "Destroy", nil, nil); err != nil {
+					t.Errorf("Destroy: %v", err)
+				}
+				return skillFileCheck
+			default:
+				return text("done")
+			}
+		})
+
+	out := r.output()
+	contents := toolContents(out.Messages)
+	if len(contents) != 3 {
+		t.Fatalf("tool results = %q, want 3", contents)
+	}
+	if !strings.Contains(contents[1], "SKILL-FILE-PRESENT") {
+		t.Errorf("the skill's script is missing before the recreate: %q", contents[1])
+	}
+	if !strings.Contains(contents[2], "SKILL-FILE-PRESENT") {
+		t.Errorf("the skill's script is missing after the sandbox was recreated: %q", contents[2])
+	}
+
+	var a session.Assignment
+	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
+		t.Fatalf("GetAssignment: %v", err)
+	}
+	if a.Gen < 2 {
+		t.Errorf("assignment gen = %d, want a recreated sandbox (gen >= 2)", a.Gen)
+	}
 }

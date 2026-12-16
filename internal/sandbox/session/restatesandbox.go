@@ -25,6 +25,7 @@ type restateSandbox struct {
 	done    bool
 	restore bool
 	node    string
+	gen     int
 }
 
 // NewRestateSandbox returns a tools.Sandbox backed by the named
@@ -44,6 +45,14 @@ func NewRestateSandbox(ctx restate.Context, sid, runID, thread string, req Ensur
 // The run prefixes its first tool result with the restore notice when it is
 // true.
 func (s *restateSandbox) Restored() bool { return s.restore }
+
+// Ensure makes the sandbox exist now rather than on the first operation, so a
+// caller can learn its generation before it sends a command.
+func (s *restateSandbox) Ensure() error { return s.ensure() }
+
+// Gen is the generation of the sandbox Ensure returned: every new, restored or
+// switched sandbox of a session gets a higher one. It is zero before Ensure.
+func (s *restateSandbox) Gen() int { return s.gen }
 
 // NodeID is the node the session runs on, once Ensure has assigned one. It is
 // empty before the first operation.
@@ -121,6 +130,7 @@ func (s *restateSandbox) ensure() error {
 	}
 	s.restore = a.Restored
 	s.node = a.NodeID
+	s.gen = a.Gen
 	s.done = true
 	return nil
 }
