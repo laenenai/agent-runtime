@@ -1,0 +1,217 @@
+# Language-neutral conformance list for kin-skills-v1 §14.
+# Format: see README.md beside this file. One entry per assertion.
+tests:
+  - {id: DEP-1, section: "2.2", side: both, phase: R1, status: specified, given: "a settings document signed for deployment A is presented to deployment B at CreateThread", when: "CreateThread verifies the document", then: "refused"}
+  - {id: DEP-2, section: "2.2", side: both, phase: R1, status: specified, given: "a settings document signed for deployment A is presented to deployment B at UpdateThreadSettings", when: "UpdateThreadSettings verifies the document", then: "refused"}
+  - {id: DEP-3, section: "2.2", side: both, phase: R1, status: specified, given: "a message token with aud = A is presented to deployment B at SendMessage", when: "SendMessage verifies the message token", then: "refused"}
+  - {id: DEP-4, section: "2.2", side: both, phase: R1, status: specified, given: "an approval or control command issued for deployment A is presented to deployment B", when: "the command is verified", then: "refused"}
+  - {id: TYP-1, section: "2.7", side: both, phase: R1, status: specified, given: "a kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt or kin-control+jwt presented where another typ is expected", when: "the typ header is checked", then: "refused"}
+  - {id: ALG-1, section: "2.2", side: both, phase: R1, status: specified, given: "a token signed with alg none, HS256 or RS256", when: "any Kin-signed object is verified", then: "refused everywhere"}
+  - {id: ALG-2, section: "2.2", side: both, phase: R1, status: specified, given: "a token carrying jku, x5u, x5c or jwk headers", when: "any Kin-signed object is verified", then: "the headers have no effect and the pinned JWKS key is used"}
+  - {id: REP-1, section: "2.7", side: both, phase: R1, status: specified, given: "a message token's jti replayed on a second node of the same deployment, and an approval or control command's jti likewise", when: "the object is verified", then: "refused"}
+  - {id: LIF-1, section: "2.7", side: both, phase: R1, status: specified, given: "a message token with exp - iat = 900 s, one with 901 s, one with iat = now+60 s and one with iat = now+61 s", when: "the lifetime is checked from iat", then: "900 s accepted and 901 s refused; iat = now+60 s accepted and iat = now+61 s refused"}
+  - {id: LIF-2, section: "2.7", side: both, phase: R1, status: specified, given: "a call token with exp - iat = 60 s and one with 61 s", when: "the lifetime is checked from iat", then: "60 s accepted and 61 s refused"}
+  - {id: LIF-3, section: "2.7", side: both, phase: R1, status: specified, given: "an approval command with exp - iat = 300 s and one with 301 s", when: "the lifetime is checked from iat", then: "300 s accepted and 301 s refused"}
+  - {id: LIF-4, section: "2.7", side: both, phase: R1, status: specified, given: "a control command with exp - iat = 300 s and one with 301 s", when: "the lifetime is checked from iat", then: "300 s accepted and 301 s refused"}
+  - {id: SET-1, section: "2.8", side: runtime, phase: R1, status: specified, given: "a settings document whose settings_version equals or is lower than the stored one", when: "UpdateThreadSettings applies it", then: "refused"}
+  - {id: SET-2, section: "2.8", side: runtime, phase: R1, status: specified, given: "a settings document with an unknown member at the top level or at any depth", when: "the document is decoded", then: "refused"}
+  - {id: SET-3, section: "2.8", side: runtime, phase: R1, status: specified, given: "a settings document whose limits.max_run_seconds is less than limits.seconds", when: "the document is validated", then: "refused"}
+  - {id: INP-1, section: "11.1", side: runtime, phase: R1, status: specified, given: "a message whose input manifest does not hash to the token's inputs claim", when: "SendMessage recomputes the digest", then: "refused"}
+  - {id: INP-2, section: "11.1", side: runtime, phase: R1, status: specified, given: "a message token carrying inputs while the message carries no input or dev files", when: "SendMessage compares claim and inputs", then: "refused"}
+  - {id: INP-3, section: "11.1", side: runtime, phase: R1, status: specified, given: "a message carrying input or dev files while its token has no inputs claim", when: "SendMessage compares claim and inputs", then: "refused"}
+  - {id: INP-4, section: "11.1", side: runtime, phase: R1, status: specified, given: "the §11.1 vector: brief.pdf (content brief, internal) and salaries.xlsx (content salaries, confidential {hr})", when: "the canonical input manifest is encoded with JCS and hashed", then: "manifest is {\"inputs\":[{\"label\":{\"compartments\":[],\"level\":\"internal\"},\"name\":\"brief.pdf\",\"set\":\"input\",\"sha256\":\"29a8825bd242f14386ee528d76e0e8f1e38f3c8c4047d7b2d6df7493368a17d0\"},{\"label\":{\"compartments\":[\"hr\"],\"level\":\"confidential\"},\"name\":\"salaries.xlsx\",\"set\":\"input\",\"sha256\":\"e54207260c3c9f22df95e55553a1cd8174d778d3570866fa92aff4a20edf2181\"}],\"v\":1} and digest is sha256:dcf5ceff46d42a0b57f5f7c6631f5c0024b65f93ba772e68342381b95d9e71a5"}
+  - {id: SIZE-1, section: "2.7", side: both, phase: R1, status: specified, given: "an encoded token of 2,049 bytes", when: "any Kin-signed object but the settings document is verified", then: "refused"}
+  - {id: SIZE-2, section: "2.7", side: both, phase: R1, status: specified, given: "an encoded token of 2,048 bytes", when: "any Kin-signed object but the settings document is verified", then: "accepted"}
+  - {id: CTX-1, section: "12e", side: both, phase: R1, status: specified, given: "a message ctx with 17 keys, with more than 768 bytes as compact JSON, or with a key or value outside its pattern", when: "the message token is verified", then: "refused"}
+  - {id: SH-1, section: "4.7", side: both, phase: R1, status: specified, given: "fixture 01-minimal/", when: "skill hash v1 is computed", then: "hash is sha256:76fa5a5aa2d747e6b47dab38c428eaabc9e4848b647d9e67930f02cb90c2b273"}
+  - {id: SH-2, section: "4.7", side: both, phase: R1, status: specified, given: "fixture 02-scripts/", when: "skill hash v1 is computed", then: "hash is sha256:cfda8bc79283eb1a4f22825de034bbd62bcb5ad33420200cb723f1dcd11b9f88"}
+  - {id: SH-3, section: "4.7", side: both, phase: R1, status: specified, given: "fixture 03-nested/", when: "skill hash v1 is computed", then: "hash is sha256:536e30abde400542c7118d7608205348897b4538d10e0f6bce91384ccdc7ff8d"}
+  - {id: SH-4, section: "4.7", side: both, phase: R1, status: specified, given: "fixture accepted/04-dot-prefix.tar.gz", when: "skill hash v1 is computed", then: "hash is sha256:cfda8bc79283eb1a4f22825de034bbd62bcb5ad33420200cb723f1dcd11b9f88"}
+  - {id: SH-5, section: "4.7", side: both, phase: R1, status: specified, given: "fixture accepted/05-long-path-pax.tar.gz", when: "skill hash v1 is computed", then: "hash is sha256:dba3e8a1a780a6b337f290eb6710e44164e7010a45ae466813e528bcbaf20162"}
+  - {id: SH-6, section: "4.7", side: both, phase: R1, status: specified, given: "fixture accepted/05-long-path-gnu.tar.gz", when: "skill hash v1 is computed", then: "hash is sha256:dba3e8a1a780a6b337f290eb6710e44164e7010a45ae466813e528bcbaf20162"}
+  - {id: SH-7, section: "4.7", side: both, phase: R1, status: specified, given: "fixture accepted/05-long-path-ustar.tar.gz", when: "skill hash v1 is computed", then: "hash is sha256:dba3e8a1a780a6b337f290eb6710e44164e7010a45ae466813e528bcbaf20162"}
+  - {id: SH-8, section: "4.7", side: both, phase: R1, status: specified, given: "fixture accepted/06-simple-folding.tar.gz", when: "skill hash v1 is computed", then: "hash is sha256:4142175e50ea5bf6bb257f7840076c0ca34eb6c2e890a63ee2ecef1b5e0395a8"}
+  - {id: SH-9, section: "4.7", side: both, phase: R1, status: specified, given: "fixture accepted/07-global-header.tar.gz", when: "skill hash v1 is computed", then: "hash is sha256:09a28a4c89631c7ba7b9f6ef547af1eeefc6f34ff520148a29de2ad41211c017"}
+  - {id: SH-10, section: "4.7", side: both, phase: R1, status: specified, given: "fixture accepted/08-entry-limit-with-root.tar.gz", when: "skill hash v1 is computed", then: "hash is sha256:09a28a4c89631c7ba7b9f6ef547af1eeefc6f34ff520148a29de2ad41211c017"}
+  - {id: SH-11, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/case-collision.tar.gz", when: "skill hash v1 is computed", then: "refused with case_collision"}
+  - {id: SH-12, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/nfd-name.tar.gz", when: "skill hash v1 is computed", then: "refused with not_nfc"}
+  - {id: SH-13, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/case-collision-dir-prefix.tar.gz", when: "skill hash v1 is computed", then: "refused with case_collision"}
+  - {id: SH-14, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/case-collision-final-sigma.tar.gz", when: "skill hash v1 is computed", then: "refused with case_collision"}
+  - {id: SH-15, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/case-collision-capital-sharp-s.tar.gz", when: "skill hash v1 is computed", then: "refused with case_collision"}
+  - {id: SH-16, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/case-collision-greek-simple.tar.gz", when: "skill hash v1 is computed", then: "refused with case_collision"}
+  - {id: SH-17, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/unassigned-code-point.tar.gz", when: "skill hash v1 is computed", then: "refused with unassigned_code_point"}
+  - {id: SH-18, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/control-tab.tar.gz", when: "skill hash v1 is computed", then: "refused with control_or_format_char"}
+  - {id: SH-19, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/format-bidi-override.tar.gz", when: "skill hash v1 is computed", then: "refused with control_or_format_char"}
+  - {id: SH-20, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/dir-traversal.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_segment"}
+  - {id: SH-21, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/dir-absolute.tar.gz", when: "skill hash v1 is computed", then: "refused with absolute_path"}
+  - {id: SH-22, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/backslash.tar.gz", when: "skill hash v1 is computed", then: "refused with backslash"}
+  - {id: SH-23, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/double-dot-slash.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_segment"}
+  - {id: SH-24, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/path-too-long.tar.gz", when: "skill hash v1 is computed", then: "refused with path_too_long"}
+  - {id: SH-25, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/too-many-segments.tar.gz", when: "skill hash v1 is computed", then: "refused with too_many_segments"}
+  - {id: SH-26, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/file-dir-conflict.tar.gz", when: "skill hash v1 is computed", then: "refused with file_dir_conflict"}
+  - {id: SH-27, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/trailing-slash-file.tar.gz", when: "skill hash v1 is computed", then: "refused with trailing_slash"}
+  - {id: SH-28, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/invalid-utf8.tar.gz", when: "skill hash v1 is computed", then: "refused with invalid_utf8"}
+  - {id: SH-29, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/duplicate-entry.tar.gz", when: "skill hash v1 is computed", then: "refused with duplicate_entry"}
+  - {id: SH-30, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/empty-bundle.tar.gz", when: "skill hash v1 is computed", then: "refused with no_skill_md"}
+  - {id: SH-31, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/root-only.tar.gz", when: "skill hash v1 is computed", then: "refused with no_skill_md"}
+  - {id: SH-32, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/skill-md-nested.tar.gz", when: "skill hash v1 is computed", then: "refused with no_skill_md"}
+  - {id: SH-33, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/skill-md-lowercase.tar.gz", when: "skill hash v1 is computed", then: "refused with no_skill_md"}
+  - {id: SH-34, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/skill-md-directory.tar.gz", when: "skill hash v1 is computed", then: "refused with no_skill_md"}
+  - {id: SH-35, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/symlink.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_entry_type"}
+  - {id: SH-36, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/hardlink.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_entry_type"}
+  - {id: SH-37, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/contiguous.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_entry_type"}
+  - {id: SH-38, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/gnu-sparse.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_entry_type"}
+  - {id: SH-39, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/root-twice.tar.gz", when: "skill hash v1 is computed", then: "refused with duplicate_entry"}
+  - {id: SH-40, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/pax-size-overflow.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_header"}
+  - {id: SH-41, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/too-many-entries.tar.gz", when: "skill hash v1 is computed", then: "refused with too_many_entries"}
+  - {id: SH-42, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/pax-header-too-large.tar.gz", when: "skill hash v1 is computed", then: "refused with header_too_large"}
+  - {id: SH-43, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/files-too-large.tar.gz", when: "skill hash v1 is computed", then: "refused with files_too_large"}
+  - {id: SH-44, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/stream-too-large.tar.gz", when: "skill hash v1 is computed", then: "refused with stream_too_large"}
+  - {id: SH-45, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/gzip-trailing-data.tar.gz", when: "skill hash v1 is computed", then: "refused with gzip_trailing_data"}
+  - {id: SH-46, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/gzip-truncated.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_gzip"}
+  - {id: SH-47, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/bad-checksum.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_header"}
+  - {id: SH-48, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/v7-header.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_header"}
+  - {id: SH-49, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/pax-path-and-longname.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_header"}
+  - {id: SH-50, section: "4.7", side: both, phase: R1, status: specified, given: "fixture generated/compressed-too-large.tar.gz", when: "skill hash v1 is computed", then: "refused with compressed_too_large"}
+  - {id: RUN-1, section: "2.9", side: kin, phase: R3, status: stub, then: "a call token with an unknown mjti is refused (401)"}
+  - {id: RUN-2, section: "2.9", side: kin, phase: R3, status: stub, then: "a call token with an mjti of another thread or sub is refused (401)"}
+  - {id: RUN-3, section: "2.9", side: kin, phase: R3, status: stub, then: "a call token past the run's maximum life is refused (401)"}
+  - {id: ACT-1, section: "2.6", side: kin, phase: R2, status: stub, then: "kin-skills refuses act.kind skill and act.kind tool"}
+  - {id: ACT-2, section: "2.6", side: kin, phase: R2, status: stub, then: "a Kin data API refuses act.kind runtime"}
+  - {id: ACT-3, section: "2.6", side: kin, phase: R2, status: stub, then: "a Kin data API refuses a skill Kin did not answer STATE_ACTIVE for in that run"}
+  - {id: LSN-1, section: "3.4", side: kin, phase: R2, status: stub, then: "a Connect GET to any method is refused"}
+  - {id: APR-1, section: "9", side: both, phase: R3, status: stub, then: "every vector in fixtures/jcs-vectors.json reproduces"}
+  - {id: APR-2, section: "9", side: runtime, phase: R3, status: stub, then: "a command whose action_hash differs from the pending action is refused"}
+  - {id: APR-3, section: "9", side: runtime, phase: R3, status: stub, then: "on a Kin thread, an Approve without kin_approval is refused, even from a caller with the approver role"}
+  - {id: CTL-1, section: "10", side: runtime, phase: R3, status: stub, then: "an old stop (lower seq) arriving after a newer resume for the same target is answered stale and changes nothing"}
+  - {id: CTL-2, section: "10", side: runtime, phase: R3, status: stub, then: "a re-signed copy of an applied command (same seq, new jti) is stale"}
+  - {id: CTL-3, section: "10", side: runtime, phase: R3, status: stub, then: "after a runtime restart, Kin's stops are still in force"}
+  - {id: CTL-4, section: "10", side: runtime, phase: R3, status: stub, then: "a timed stop still ends at decided + duration_seconds"}
+  - {id: CTL-5, section: "10", side: runtime, phase: R3, status: stub, then: "resuming a skill leaves a tenant-level stop in force"}
+  - {id: CTL-6, section: "10", side: runtime, phase: R3, status: stub, then: "resuming the tenant leaves the skill stop in force"}
+  - {id: CAN-1, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel during a step stops the run at the next step boundary"}
+  - {id: CAN-2, section: "10a", side: kin, phase: R3, status: stub, then: "a call token after the cancel is refused by Kin"}
+  - {id: CAN-3, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel while awaiting approval ends the run and the approval"}
+  - {id: CAN-4, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel after the run finished answers stale"}
+  - {id: CAN-5, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel before the run starts prevents it"}
+  - {id: CAN-6, section: "10a", side: runtime, phase: R3, status: stub, then: "a duplicate re-signed cancel answers stale"}
+  - {id: FAIL-1, section: "8", side: runtime, phase: R2, status: stub, then: "with Kin unreachable, an activation within 5 minutes of the last known answer uses it"}
+  - {id: FAIL-2, section: "8", side: runtime, phase: R2, status: stub, then: "with Kin unreachable, an activation after 5 minutes fails closed"}
+  - {id: FAIL-3, section: "8", side: runtime, phase: R2, status: stub, then: "artctl stops apply immediately whether or not Kin is reachable"}
+  - {id: AUD-1, section: "12.1", side: kin, phase: R4, status: stub, then: "kin-memory refuses act = runtime"}
+  - {id: AUD-2, section: "12.1", side: kin, phase: R2, status: stub, then: "kin-agents refuses act.kind skill and act.kind tool"}
+  - {id: AUD-3, section: "12.1", side: kin, phase: R4, status: stub, then: "kin-agents refuses act.kind runtime for any scope but run.context, run.land and run.transcript_grant"}
+  - {id: AUD-4, section: "12.1", side: kin, phase: R6, status: stub, then: "kin-files refuses act.kind runtime for any scope but jobs.report"}
+  - {id: MEM-1, section: "12.4", side: kin, phase: R4, status: stub, then: "a cancelled mjti gets 401"}
+  - {id: MEM-2, section: "12.4", side: kin, phase: R4, status: stub, then: "an ended grant gets 401"}
+  - {id: MEM-3, section: "12.4", side: kin, phase: R4, status: stub, then: "hidden, absent and foreign answers are byte-identical"}
+  - {id: MEM-4, section: "12.4", side: kin, phase: R4, status: stub, then: "only_focus refuses the broadening tools"}
+  - {id: MEM-5, section: "12.4", side: kin, phase: R4, status: stub, then: "a reused idempotency_key with another request is refused"}
+  - {id: RCX-1, section: "12.2", side: runtime, phase: R4, status: stub, then: "an item above the ceiling is dropped and never reaches the model"}
+  - {id: RCX-2, section: "12.2", side: runtime, phase: R4, status: stub, then: "the run's label after GetRunContext is the join of the items' labels"}
+  - {id: RCX-3, section: "12.2", side: runtime, phase: R4, status: stub, then: "only allowed_tools and the mechanics are offered"}
+  - {id: RCX-4, section: "12.2", side: runtime, phase: R4, status: stub, then: "a skill activation narrows its tools to allowed_tools ∩ policy.tools ∩ allowed-tools"}
+  - {id: SND-1, section: "12.6", side: runtime, phase: R4, status: stub, then: "a history on a Kin thread is refused"}
+  - {id: LND-1, section: "12.5", side: runtime, phase: R4, status: stub, then: "LandRun is retried until completed"}
+  - {id: LND-2, section: "12.5", side: runtime, phase: R4, status: stub, then: "a cancelled run does not land"}
+  - {id: LND-3, section: "12.5", side: runtime, phase: R4, status: stub, then: "the transcript holds no link, grant or token (a canary URL and token placed in a tool result never appear in it)"}
+  - {id: CON-1, section: "9a", side: runtime, phase: R3, status: stub, then: "a continuation after held_until answers continuation_expired"}
+  - {id: CON-2, section: "9a", side: runtime, phase: R3, status: stub, then: "a command with another action_hash answers approval_mismatch"}
+  - {id: CON-3, section: "9a", side: runtime, phase: R3, status: stub, then: "an approved continuation runs the held action with the stored arguments before any model call"}
+  - {id: CON-4, section: "9a", side: runtime, phase: R3, status: stub, then: "max_approvals_per_run counts across the chain"}
+  - {id: CON-5, section: "9a", side: runtime, phase: R3, status: stub, then: "a second continuation of the same run is refused"}
+  - {id: SPC-1, section: "10", side: runtime, phase: R3, status: stub, then: "a skill stop with space stops runs in that space and no other"}
+  - {id: SHR-1, section: "12.7", side: runtime, phase: R5, status: stub, then: "after ShredThread answers shredded, reading the thread's journal payloads, workspace or held state back fails"}
+  - {id: SHR-2, section: "12.7", side: runtime, phase: R5, status: stub, then: "after ShredRun answers shredded, reading the run's journal payloads, workspace or held state back fails"}
+  - {id: SHR-3, section: "12.7", side: runtime, phase: R5, status: stub, then: "a repeat ShredThread or ShredRun answers shredded"}
+  - {id: FIL-1, section: "12a", side: runtime, phase: R6, status: stub, then: "a link is fetched by the runtime, never inside the sandbox"}
+  - {id: FIL-2, section: "12a", side: runtime, phase: R6, status: stub, then: "a size above the deployment maximum is refused before fetching"}
+  - {id: FIL-3, section: "12a", side: runtime, phase: R6, status: stub, then: "a sha256 mismatch is refused"}
+  - {id: FIL-4, section: "12a", side: runtime, phase: R6, status: stub, then: "the label is joined before the file is staged"}
+  - {id: JOB-1, section: "12b", side: runtime, phase: R6, status: stub, then: "an unknown tool or version is refused"}
+  - {id: JOB-2, section: "12b", side: runtime, phase: R6, status: stub, then: "an undeclared parameter is refused"}
+  - {id: JOB-3, section: "12b", side: runtime, phase: R6, status: stub, then: "a repeated job_id answers duplicate"}
+  - {id: JOB-4, section: "12b", side: runtime, phase: R6, status: stub, then: "a job sandbox has no network"}
+  - {id: JOB-5, section: "12b", side: runtime, phase: R6, status: stub, then: "the result is reported until Kin answers"}
+  - {id: QN-1, section: "12c", side: both, phase: R2, status: stub, then: "the bundle GET with org%2F<name> matches"}
+  - {id: QN-2, section: "12c", side: both, phase: R2, status: stub, then: "a literal / or %252F answers 400"}
+  - {id: QN-3, section: "12c", side: both, phase: R2, status: stub, then: "the skill-hash fixtures are unchanged"}
+  - {id: LWD-1, section: "12.5", side: kin, phase: R4, status: stub, then: "LandRun is accepted between the run's maximum life plus 60 s and plus 24 hours"}
+  - {id: LWD-2, section: "12.5", side: kin, phase: R4, status: stub, then: "GetTranscriptGrant is accepted between the run's maximum life plus 60 s and plus 24 hours"}
+  - {id: LWD-3, section: "12.5", side: kin, phase: R4, status: stub, then: "every other scope is refused between the run's maximum life plus 60 s and plus 24 hours"}
+  - {id: LWD-4, section: "12.5", side: kin, phase: R4, status: stub, then: "a cancelled or shredded run is refused in the landing window"}
+  - {id: GRT-1, section: "12.5", side: kin, phase: R6, status: stub, then: "an upload to an existing key answers 409"}
+  - {id: GRT-2, section: "12.5", side: kin, phase: R6, status: stub, then: "a suffix with /, . or .., or over 128 characters, is refused"}
+  - {id: GRT-3, section: "12.5", side: kin, phase: R6, status: stub, then: "a 17th object on an output grant is refused"}
+  - {id: GRT-4, section: "12.5", side: kin, phase: R6, status: stub, then: "a 2nd object on a transcript grant is refused"}
+  - {id: GRT-5, section: "12.5", side: kin, phase: R6, status: stub, then: "a LandRun naming a blob under another run's grant answers blob_not_found, byte-identical to an absent blob"}
+  - {id: RES-1, section: "9a", side: both, phase: R4, status: stub, then: "with the asker removed from the space, resume mode answers context_revoked and the held action does not run"}
+  - {id: RES-2, section: "9a", side: both, phase: R4, status: stub, then: "with an item of the read set erased, resume mode answers context_revoked and the held action does not run"}
+  - {id: RES-3, section: "9a", side: both, phase: R4, status: stub, then: "with the held tool gone from allowed_tools, the continuation ends with tool_not_allowed"}
+  - {id: SHC-1, section: "12.7", side: runtime, phase: R5, status: stub, then: "after ShredRun, the run's pending landing cannot be read back"}
+  - {id: SHC-2, section: "12.7", side: runtime, phase: R5, status: stub, then: "after ShredRun, its event payloads including approval.requested arguments cannot be read back"}
+  - {id: SHC-3, section: "12.7", side: runtime, phase: R5, status: stub, then: "after ShredRun, its outbox entries cannot be read back"}
+  - {id: SHC-4, section: "12.7", side: runtime, phase: R5, status: stub, then: "a shred cannot be resumed"}
+  - {id: JBK-1, section: "12b", side: kin, phase: R6, status: stub, then: "a report for a job issued to another deployment is refused"}
+  - {id: JBK-2, section: "12b", side: kin, phase: R6, status: stub, then: "a report for a job issued to another tenant is refused"}
+  - {id: JBK-3, section: "12b", side: kin, phase: R6, status: stub, then: "a report for a cancelled job is refused"}
+  - {id: JBK-4, section: "12b", side: kin, phase: R6, status: stub, then: "a report after the reporting window is refused"}
+  - {id: EMB-1, section: "12b", side: runtime, phase: R6, status: stub, then: "an embed job whose model_class does not clear the join of its inputs' labels is refused"}
+  - {id: CTX-2, section: "12e", side: runtime, phase: R7, status: stub, then: "a message ctx key overrides the thread's key"}
+  - {id: CTX-3, section: "12e", side: runtime, phase: R7, status: stub, then: "the tool context token carries only context_keys"}
+  - {id: CTX-4, section: "12e", side: runtime, phase: R7, status: stub, then: "an outside connection without context_keys gets no Agent-Context header"}
+  - {id: CTX-5, section: "12e", side: runtime, phase: R7, status: stub, then: "ctx never appears in the model's context, the transcript or tool arguments, and a tool argument named ctx changes nothing"}
+  - {id: CNS-1, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a callback without a matching unused intent is refused"}
+  - {id: CNS-2, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a callback with another browser's cookie is refused"}
+  - {id: CNS-3, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a callback with a spent intent is refused"}
+  - {id: CNS-4, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a callback with an expired intent is refused"}
+  - {id: CNS-5, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a replayed intent is refused"}
+  - {id: CNS-6, section: "12d.4", side: runtime, phase: R7, status: stub, then: "the broker redeems with its own verifier"}
+  - {id: CNS-7, section: "12d.4", side: runtime, phase: R7, status: stub, then: "Kin's test client sees no code or token at any point"}
+  - {id: VLT-1, section: "12d.2", side: runtime, phase: R7, status: stub, then: "Kin's identity cannot read, list or write a person's entry"}
+  - {id: VLT-2, section: "12d.2", side: runtime, phase: R7, status: stub, then: "a token idle for max_idle_days is revoked and deleted"}
+  - {id: VLT-3, section: "12d.2", side: runtime, phase: R7, status: stub, then: "every mint writes an audit record with no token material"}
+  - {id: ERS-1, section: "12d.5", side: runtime, phase: R7, status: stub, then: "after erase_subject answers applied, the person's transit key is gone and their entries cannot be decrypted"}
+  - {id: ERS-2, section: "12d.5", side: runtime, phase: R7, status: stub, then: "revocation was attempted at a provider with an RFC 7009 endpoint"}
+  - {id: ERS-3, section: "12d.5", side: runtime, phase: R7, status: stub, then: "a re-signed erase_subject copy answers stale"}
+  - {id: MOD-1, section: "12d.1", side: runtime, phase: R7, status: stub, then: "the inbound token never reaches a tool (a canary in the caller's token never appears upstream)"}
+  - {id: MOD-2, section: "12d.1", side: runtime, phase: R7, status: stub, then: "a static_key connection's tool results and cards show the shared identity"}
+  - {id: CSRF-1, section: "12d.4", side: both, phase: R7, status: stub, then: "a cross-origin POST to /connect/start answers 403"}
+  - {id: CSRF-2, section: "12d.4", side: both, phase: R7, status: stub, then: "a token from a flow whose Kin session does not match the intent's person is never usable, is discarded and revoked"}
+  - {id: CSRF-3, section: "12d.4", side: both, phase: R7, status: stub, then: "an unconfirmed pending token is gone after 10 minutes"}
+  - {id: CSRF-4, section: "12d.4", side: both, phase: R7, status: stub, then: "a form_post callback is refused"}
+  - {id: CSRF-5, section: "12d.4", side: both, phase: R7, status: stub, then: "a callback on another connection's redirect URI is refused"}
+  - {id: CSRF-6, section: "12d.4", side: both, phase: R7, status: stub, then: "a mismatched RFC 9207 iss is refused"}
+  - {id: CSRF-7, section: "12d.4", side: both, phase: R7, status: stub, then: "a non-S256 flow cannot start"}
+  - {id: DSC-1, section: "12d.3", side: runtime, phase: R7, status: stub, then: "a version changing an immutable field answers invalid_argument"}
+  - {id: DSC-2, section: "12d.3", side: runtime, phase: R7, status: stub, then: "a version widening scopes answers invalid_argument"}
+  - {id: DSC-3, section: "12d.3", side: runtime, phase: R7, status: stub, then: "an endpoint that resolves to a private, loopback or link-local address (IPv4, IPv6 and mapped) is refused at PutConnection"}
+  - {id: DSC-4, section: "12d.3", side: runtime, phase: R7, status: stub, then: "after a DNS change, such an endpoint is refused at use"}
+  - {id: EXG-1, section: "12d.1", side: runtime, phase: R7, status: stub, then: "against an IdP that auto-creates or links an unknown subject, the probe refuses the connection with idp_links_unknown_subjects"}
+  - {id: EXG-2, section: "12d.1", side: runtime, phase: R7, status: stub, then: "against an IdP that refuses the unknown subject, the connection becomes usable"}
+  - {id: EXG-3, section: "12d.1", side: runtime, phase: R7, status: stub, then: "jwt_bearer is used when exchange_grant is unset for a new connection"}
+  - {id: EXG-4, section: "12d.1", side: runtime, phase: R7, status: stub, then: "a changed exchange_grant answers invalid_argument"}
+  - {id: EXG-5, section: "12d.1", side: runtime, phase: R7, status: stub, then: "an exchanged call carries only the IdP's token upstream, never the broker's assertion or a runtime token"}
+  - {id: RST-1, section: "12d.6", side: both, phase: R8, status: stub, then: "the restored runtime serves nothing until the sweep has run"}
+  - {id: RST-2, section: "12d.6", side: both, phase: R8, status: stub, then: "none of the destroyed keys, tokens or contents can be read after the restore"}
+  - {id: RST-3, section: "12d.6", side: both, phase: R8, status: stub, then: "the disconnected person's and the removed connection's tokens are gone and were revoked"}
+  - {id: RST-4, section: "12d.6", side: both, phase: R8, status: stub, then: "the shrunk scopes and the tightened ceiling apply after the restore"}
+  - {id: RST-5, section: "12d.6", side: both, phase: R8, status: stub, then: "the stopped skill is resumed (the newest decision wins)"}
+  - {id: RST-6, section: "12d.6", side: both, phase: R8, status: stub, then: "with Kin unreachable the restored runtime stays closed"}
+  - {id: RST-7, section: "12d.6", side: both, phase: R8, status: stub, then: "after the restore, a connection whose static key was re-entered before the backup is unusable, Kin receives ReportSecretOutdated, and after re-entry it works again"}
+  - {id: RST-8, section: "12d.6", side: both, phase: R8, status: stub, then: "a message token signed before the reopening is refused, and its jti is never accepted twice"}
+  - {id: RST-9, section: "12d.6", side: both, phase: R8, status: stub, then: "a restored pending connect token older than 10 minutes is gone"}
+  - {id: CLS-1, section: "12d.6", side: kin, phase: R8, status: stub, then: "ListCommandsSince returns nothing addressed to another deployment"}
+  - {id: CLS-2, section: "12d.6", side: kin, phase: R8, status: stub, then: "every reason in ListCommandsSince is empty"}
+  - {id: OPC-1, section: "12d.3", side: runtime, phase: R7, status: stub, then: "operator: runtime for a host not on the runtime's list answers invalid_argument"}
+  - {id: OPC-2, section: "12d.3", side: runtime, phase: R7, status: stub, then: "a host removed from the list later gets the outside claim set"}
+  - {id: CFR-1, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a second ConfirmConnect for an intent answers stale and changes nothing"}
+  - {id: PW-1, section: "12e", side: runtime, phase: R7, status: stub, then: "an outside connection receives the pairwise sub and none of tenant, space, thread, mjti, agent, grant unless listed"}
+  - {id: PW-2, section: "12e", side: runtime, phase: R7, status: stub, then: "two connections receive different sub values for one person"}
+  - {id: PW-3, section: "12e", side: runtime, phase: R7, status: stub, then: "a runtime-operated connection receives the full set"}
+  - {id: PW-4, section: "12e", side: runtime, phase: R7, status: stub, then: "ctx with a reserved key is refused"}
+  - {id: TCT-1, section: "12e", side: kin, phase: R7, status: stub, then: "every Kin API refuses a runtime-tool-context+jwt"}
+  - {id: IDP-1, section: "12d.1", side: runtime, phase: R7, status: stub, then: "where the IdP supports DPoP or mTLS binding, the stored IdP refresh token is sender-constrained"}
+  - {id: IDP-2, section: "12d.1", side: runtime, phase: R7, status: stub, then: "an IdP connection's token idle for 30 days is revoked and deleted"}
+  - {id: CRD-1, section: "12d", side: runtime, phase: R7, status: stub, then: "Kin's OpenBao identity can write but not read or list"}
+  - {id: CRD-2, section: "12d", side: runtime, phase: R7, status: stub, then: "a canary credential never appears in a log, event, journal, model context or sandbox"}
