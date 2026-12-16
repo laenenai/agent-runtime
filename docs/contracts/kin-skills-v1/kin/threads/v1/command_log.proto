@@ -1,4 +1,4 @@
-// kin-skills-v1: the destruction log the runtime replays after a restore
+// kin-skills-v1: the command log the runtime replays after a restore
 // (README §12d.6). Kin owns this package and implements the server; the agent
 // runtime generates its Go client from this file.
 syntax = "proto3";
@@ -9,58 +9,60 @@ import "buf/validate/validate.proto";
 import "google/protobuf/timestamp.proto";
 import "kin/options.proto";
 
-// DestructionLog lists the destructions Kin decided for one runtime
-// deployment. Every call carries a sync call token (typ
-// runtime-sync-call+jwt) with audience kin-files, act runtime and scope
-// erase.sync. POST only.
-service DestructionLog {
-  // ListDestructions returns, oldest decision first, every erase_subject,
-  // shred and offboard_tenant command Kin decided since the given time for
-  // threads, runs, persons and tenants it holds at the calling deployment,
-  // each freshly re-signed (same seq and decided, new jti, iat and exp).
-  rpc ListDestructions(ListDestructionsRequest) returns (ListDestructionsResponse) {
+// CommandLog lists the commands Kin addressed to one runtime deployment.
+// Every call carries a sync call token (typ runtime-sync-call+jwt) with
+// audience kin-files, act runtime and scope commands.sync. POST only.
+service CommandLog {
+  // ListCommandsSince returns, oldest decision first, exactly the commands
+  // Kin originally signed with aud = the calling deployment (the token's
+  // iss) since the given time: every control command (stop, resume,
+  // cancel_run, shred, erase_subject, offboard_tenant, disconnect), the
+  // latest connection descriptor per connection, and the latest settings
+  // document per thread. Each is freshly re-signed (same seq, decided or
+  // version; new jti, iat and exp), with an empty reason (README §12d.6).
+  rpc ListCommandsSince(ListCommandsSinceRequest) returns (ListCommandsSinceResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
     option (kin.method) = {
-      errors: "DESTRUCTIONS_ERROR_UNAUTHENTICATED"
-      errors: "DESTRUCTIONS_ERROR_INVALID_ARGUMENT"
-      errors: "DESTRUCTIONS_ERROR_RATE_LIMITED"
-      errors: "DESTRUCTIONS_ERROR_UNAVAILABLE"
+      errors: "COMMAND_LOG_ERROR_UNAUTHENTICATED"
+      errors: "COMMAND_LOG_ERROR_INVALID_ARGUMENT"
+      errors: "COMMAND_LOG_ERROR_RATE_LIMITED"
+      errors: "COMMAND_LOG_ERROR_UNAVAILABLE"
     };
   }
 }
 
-// DestructionsError lists every documented refusal of DestructionLog.
-enum DestructionsError {
+// CommandLogError lists every documented refusal of CommandLog.
+enum CommandLogError {
   option (kin.errors) = true;
 
   // No refusal.
-  DESTRUCTIONS_ERROR_UNSPECIFIED = 0;
+  COMMAND_LOG_ERROR_UNSPECIFIED = 0;
   // The sync call token is missing, malformed, expired or wrongly signed.
-  DESTRUCTIONS_ERROR_UNAUTHENTICATED = 1 [(kin.error) = {
+  COMMAND_LOG_ERROR_UNAUTHENTICATED = 1 [(kin.error) = {
     connect_code: "unauthenticated"
     guidance: "Mint a fresh sync call token."
   }];
   // The request breaks a declared bound, or since is older than 30 days
   // plus one day.
-  DESTRUCTIONS_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
+  COMMAND_LOG_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
     connect_code: "invalid_argument"
     guidance: "Fix the field named in the detail; the value is never echoed."
     detail: "kin.v1.ValidationError"
   }];
   // The caller exceeded a rate limit.
-  DESTRUCTIONS_ERROR_RATE_LIMITED = 3 [(kin.error) = {
+  COMMAND_LOG_ERROR_RATE_LIMITED = 3 [(kin.error) = {
     connect_code: "resource_exhausted"
     guidance: "Retry after the delay in the Retry-After header."
   }];
   // Kin cannot answer now. The restored runtime keeps serving nothing.
-  DESTRUCTIONS_ERROR_UNAVAILABLE = 4 [(kin.error) = {
+  COMMAND_LOG_ERROR_UNAVAILABLE = 4 [(kin.error) = {
     connect_code: "unavailable"
     guidance: "Retry with backoff; do not serve until the sweep completes."
   }];
 }
 
-// ListDestructionsRequest asks for one page of destructions.
-message ListDestructionsRequest {
+// ListCommandsSinceRequest asks for one page of commands.
+message ListCommandsSinceRequest {
   // Since is the time the restored backup was taken, minus one hour.
   google.protobuf.Timestamp since = 1 [(buf.validate.field).required = true];
   // PageSize is 0 for the default of 200, otherwise 1 to 1,000.
@@ -75,16 +77,17 @@ message ListDestructionsRequest {
   ];
 }
 
-// ListDestructionsResponse is one page.
-message ListDestructionsResponse {
-  // Commands are compact JWS control commands (typ kin-control+jwt), oldest
-  // decision first.
+// ListCommandsSinceResponse is one page.
+message ListCommandsSinceResponse {
+  // Commands are compact JWS: kin-control+jwt, kin-connection+jwt or
+  // kin-thread-settings+jwt, told apart by typ, oldest decision first. They
+  // hold opaque ids only; every reason is empty.
   repeated string commands = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).repeated = {
       max_items: 1000
       items: {
-        string: {max_len: 2048}
+        string: {max_len: 8192}
       }
     }
   ];

@@ -408,6 +408,8 @@ message ConnectionDescriptorClaims {
   ];
   // Operator is who runs the service: "outside" (a third party), "runtime"
   // or "kin". It decides the tool context token's claims (README §12e).
+  // "runtime" and "kin" are accepted only for an endpoint host on the
+  // runtime's configured host list for that operator (README §12d.3).
   // Immutable.
   string operator = 22 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},

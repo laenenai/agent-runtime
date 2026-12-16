@@ -450,9 +450,9 @@ message ConnectCallTokenClaims {
 }
 
 // SyncCallTokenClaims: typ "runtime-sync-call+jwt", EdDSA, the runtime signs.
-// It authenticates ListDestructions after a restore (README §12d.6). It names
-// no tenant, thread or run: Kin answers for every tenant it holds at the
-// deployment named by iss.
+// It authenticates ListCommandsSince after a restore (README §12d.6). It
+// names no tenant, thread or run: Kin answers with exactly the commands it
+// addressed to the deployment named by iss.
 message SyncCallTokenClaims {
   // Iss is the runtime deployment id; Kin pins its JWKS from configuration.
   string iss = 1 [
@@ -472,11 +472,11 @@ message SyncCallTokenClaims {
   ];
   // Act is always {"kind": "runtime", "name": "agent-runtime"}.
   Actor act = 3 [(buf.validate.field).required = true];
-  // Scope is "erase.sync".
+  // Scope is "commands.sync".
   string scope = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
-      in: ["erase.sync"]
+      in: ["commands.sync"]
     }
   ];
   // Jti is unique per token, for audit only.
@@ -693,7 +693,7 @@ message ApprovalCommand {
 // the command's tenant.
 message ControlTarget {
   // Kind is "thread", "run", "skill", "tool", "space", "tenant" or
-  // "person" (erase_subject only).
+  // "person" (erase_subject and disconnect only).
   string kind = 1 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -753,13 +753,22 @@ message ControlTarget {
       pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
-  // Person is Kin's opaque person id, for kind person (action erase_subject,
-  // README §12d); empty otherwise.
+  // Person is Kin's opaque person id, for kind person (actions
+  // erase_subject and disconnect, README §12d.5); empty otherwise.
   string person = 7 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
       max_len: 128
       pattern: "^([A-Za-z0-9._:-]+)?$"
+    }
+  ];
+  // ConnectionId names the connection, for action disconnect only; empty
+  // otherwise.
+  string connection_id = 8 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^(con_[0-9A-HJKMNP-TV-Z]{26})?$"
     }
   ];
 }
@@ -798,9 +807,10 @@ message ControlCommand {
   ];
   // Action is "stop" or "resume" (README §10), "cancel_run" (§10a),
   // "shred" (§12.7, through ShredThread and ShredRun only),
-  // "erase_subject" (§12d.5, target kind person) or "offboard_tenant"
-  // (§12d.5, target kind tenant). Resume lifts only Kin's own stop; nothing
-  // lifts a shred, an erasure or an offboarding.
+  // "erase_subject" or "disconnect" (§12d.5, target kind person) or
+  // "offboard_tenant" (§12d.5, target kind tenant). Resume lifts only Kin's
+  // own stop; nothing lifts a shred, an erasure, a disconnect or an
+  // offboarding.
   string action = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -810,7 +820,8 @@ message ControlCommand {
         "cancel_run",
         "shred",
         "erase_subject",
-        "offboard_tenant"
+        "offboard_tenant",
+        "disconnect"
       ]
     }
   ];

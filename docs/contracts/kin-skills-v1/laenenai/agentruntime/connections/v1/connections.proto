@@ -34,8 +34,10 @@ message ConfirmConnectRequest {
 
 // ConfirmConnectResponse says what happened.
 message ConfirmConnectResponse {
-  // State is "confirmed", "discarded", or "expired" when the pending token's
-  // 10 minutes have passed (it was already discarded and revoked).
+  // State is "confirmed", "discarded", "expired" when the pending token's
+  // 10 minutes have passed (it was already discarded and revoked), or
+  // "stale" for any later command on an intent already confirmed or
+  // discarded, which changes nothing.
   string state = 1;
 }
 

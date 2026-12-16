@@ -1,7 +1,10 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT 8, on branch `docs/kin-v1-additions` for the Kin lead's
-  review. Draft 8 applies Kin's round 7 review of draft 7 (cd44318): the
+- **Status:** DRAFT 9, on branch `docs/kin-v1-additions` for the Kin lead's
+  review. Draft 9 applies Kin's round 8 review of draft 8 (d37707b): the
+  post-restore sweep replays every Kin command, a disconnect is a Kin-signed
+  command, and the conditions on F3, F4 and F6 (Appendix A, Round 8).
+  Draft 8 applied Kin's round 7 review of draft 7 (cd44318): the
   consent flow binds the token to the Kin session (R7-1), descriptors cannot
   move tokens (R7-2), erasure survives a restore (R7-3), and the tool
   context token is pairwise for outside services (R7-4) (Appendix A,
@@ -51,7 +54,8 @@
     action `erase_subject` to the control command, and four new signed
     objects. Draft 8 adds the action `offboard_tenant`, the descriptor's
     `issuer` and `operator`, and two new signed objects (connect confirm,
-    sync call token).
+    sync call token). Draft 9 adds the action `disconnect` and
+    `target.connection_id`.
 - **Files:**
   - [`kin/skills/v1/skills.proto`](kin/skills/v1/skills.proto): `SkillDelivery`.
   - [`kin/threads/v1/thread_settings.proto`](kin/threads/v1/thread_settings.proto):
@@ -75,8 +79,8 @@
   - [`kin/connections/v1/connections.proto`](kin/connections/v1/connections.proto):
     the connect intent, the connect confirm, the connection descriptor and
     `ReportConnectCompleted` (§12d).
-  - [`kin/threads/v1/destructions.proto`](kin/threads/v1/destructions.proto):
-    `ListDestructions` (§12d.6).
+  - [`kin/threads/v1/command_log.proto`](kin/threads/v1/command_log.proto):
+    `ListCommandsSince` (§12d.6).
   - [`laenenai/agentruntime/connections/v1/connections.proto`](laenenai/agentruntime/connections/v1/connections.proto):
     the runtime's `PutConnection` and `ConfirmConnect` (§12d.3, §12d.4).
   - [`reference/`](reference/): skill hash v1 reference, fixture generator and checker.
@@ -252,7 +256,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `space` | copied from the thread settings |
 | `mjti` | the `jti` of the message token that started the run |
 | `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
-| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b), `connect.report` (§12d.4) and `erase.sync` (§12d.6) |
+| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b), `connect.report` (§12d.4) and `commands.sync` (§12d.6) |
 | `agent`, `grant` | copied unchanged from the run's message token; absent when it has none |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
@@ -283,7 +287,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `kin-skills` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
 | `kin-agents` (§12) | `runtime` only, for `run.context`, `run.land` and `run.transcript_grant` only | the run's own calls, made before or after any skill or tool |
 | `kin-memory` (§12.4) | `skill` or `tool`, never `runtime` | see below |
-| `kin-files` (§12a, §12b, §12d) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` (job call token), `connect.report` (connect call token) and `erase.sync` (sync call token) only | the audience for run-less runtime reports bound to a Kin-issued object (§12d.4) |
+| `kin-files` (§12a, §12b, §12d) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` (job call token), `connect.report` (connect call token) and `commands.sync` (sync call token) only | the audience for run-less runtime reports bound to a Kin-issued object (§12d.4) |
 
 - **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
   Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
@@ -495,7 +499,7 @@ whole budget.
 | `files.write` | 30/min | 60/min | 600/min | 2,400/min |
 | `jobs.report` | n/a (per job: 10/min) | n/a | 3,000/min | 12,000/min |
 | `connect.report` | n/a (per intent: 10/min) | n/a | 600/min | 2,400/min |
-| `erase.sync` | n/a | n/a | n/a | 60/min |
+| `commands.sync` | n/a | n/a | n/a | 60/min |
 
 An excess answers `resource_exhausted` / 429 with `Retry-After`.
 
@@ -948,8 +952,8 @@ Additive to §9. A run may wait for an approval longer than it may live.
   | header `typ` | `kin-control+jwt`, `alg` `ES256` |
   | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
   | `tenant` | confines the command to that tenant's threads and runs |
-  | `action` | `stop` or `resume` (here); `cancel_run` (§10a); `shred` (§12.7); `erase_subject` and `offboard_tenant` (§12d.5) |
-  | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone; `person` by `person`, for `erase_subject` only; `tenant` alone also for `offboard_tenant`. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
+  | `action` | `stop` or `resume` (here); `cancel_run` (§10a); `shred` (§12.7); `erase_subject`, `disconnect` and `offboard_tenant` (§12d.5) |
+  | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone; `person` by `person`, for `erase_subject`, and by `person` and `connection_id` for `disconnect`; `tenant` alone also for `offboard_tenant`. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
   | `reason` | required for `stop`, ≤ 200 chars, shown to the person, and to the model only as untrusted text inside a delimited system notice, never mixed into instructions |
   | `seq` | strictly increasing per `(tenant, target)`; Kin allocates it when the decision is made |
   | `decided` | when Kin made the decision |
@@ -1504,6 +1508,14 @@ The descriptor decides where tokens go, so it may not move them:
   Changing provider means a new connection and new consent.
 - **`scopes` may only shrink** on update. Widening them needs a new
   connection, or new consent by each person.
+- **`operator` is checked against the deployment.** The broker accepts
+  `operator: runtime` only for an `endpoint` host on the runtime's
+  configured list of runtime-operated MCP hosts, and `operator: kin` only for
+  a host on its configured list of Kin-operated hosts. Otherwise
+  `PutConnection` answers `invalid_argument`. If a host later leaves that
+  list, the broker treats the connection as `outside` from then on (pairwise
+  `sub`, trimmed claims, §12e). So a mislabelled outside service never gets
+  full ids.
 - **No private addresses.** Every endpoint is `https`. The broker refuses
   private, loopback, link-local and unspecified addresses (IPv4 and IPv6,
   including mapped forms) **at `PutConnection`** (for IP literals and for
@@ -1547,7 +1559,8 @@ The descriptor decides where tokens go, so it may not move them:
    minutes** if not confirmed.
 6. **Return and session check at Kin.** The broker sends the browser back to
    Kin's return URL, fixed per issuer in the broker's configuration (never
-   taken from the request), with the intent's `jti`. Kin's return page
+   taken from the request), with the intent's `jti` (never the `nonce`).
+   Kin's return page
    checks, on its own site, that the browser's Kin session is the one that
    asked for that intent (step 1) and belongs to the intent's `person`.
 7. **Confirm.** Kin then calls the broker's
@@ -1559,7 +1572,9 @@ The descriptor decides where tokens go, so it may not move them:
    like every other Kin-to-runtime command. The broker checks that `person`
    equals the intent's person. On `confirm` it activates the token; on
    `discard`, or a mismatch, it deletes and revokes it. Kin sends `discard`
-   whenever its session check fails.
+   whenever its session check fails. A second confirm or discard for the
+   same intent finds no pending token and is answered `stale`; it changes
+   nothing.
 8. **Report.** After `confirm`, the broker reports
    `ReportConnectCompleted{person, connection_id, scopes_granted,
    expires_at}` to Kin (`kin.connections.v1.ConnectReports`) with a
@@ -1585,11 +1600,17 @@ bound to runs through the `mjti` (§2.9).
 
 ### 12d.5 Disconnect, erasure and offboarding
 
-- **Disconnect** (the person, or a `removed` descriptor): the broker deletes
-  the entry **and** revokes the token at the provider (RFC 7009 where
-  supported), retrying the revocation best-effort for up to 24 hours from a
-  queue sealed under the person's key. Every attempt is audited.
-  Disconnecting the IdP connection also revokes the IdP refresh token.
+- **Disconnect** is a Kin-signed command, so it is in Kin's command log
+  (§12d.6): a `kin-control+jwt` with `action: disconnect` and `target:
+  {kind: "person", person, connection_id}`, under the §10 rules (`seq` per
+  target, outbox, 300 s life, `applied | stale`). A whole connection is
+  disconnected by a `removed` descriptor (§12d.3). Either way the broker
+  deletes the entry **and** revokes the token at the provider (RFC 7009
+  where supported), retrying the revocation best-effort for up to 24 hours
+  from a queue sealed under the person's key. Every attempt is audited.
+  Disconnecting the IdP connection also revokes the IdP refresh token. A
+  later consent for the same person and connection is a new connect flow;
+  no command lifts a disconnect.
 - **Erasure of a person:** a Kin-signed `kin-control+jwt` with `action:
   erase_subject` and `target: {kind: "person", person}` in the command's
   `tenant`, under the §10 rules (`seq` per target, outbox, 300 s life,
@@ -1619,30 +1640,55 @@ bound to runs through the `mjti` (§2.9).
 
 ### 12d.6 Backups and the post-restore sweep
 
-A restore must not bring back a destroyed key.
+A restore must not bring back anything Kin has destroyed or revoked.
 
 - **Retention.** The runtime's OpenBao backups (raft snapshots), and the
   backups of the object store and journal holding sealed content, are kept
   for at most **30 days**.
-- **The sweep.** After a restore, before the restored runtime serves
-  anything (no run, no tool call, no broker request), it calls Kin's
-  `kin.threads.v1.DestructionLog.ListDestructions(since)` with `since` =
-  the backup's time minus one hour. Kin returns every `erase_subject`,
-  `shred` and `offboard_tenant` command it decided since then for this
-  deployment, oldest first, freshly re-signed (same `seq` and `decided`; new
-  `jti`, `iat` and `exp`). The runtime applies each as on first delivery.
-  `seq` makes the replay safe: the restored store's last applied `seq` is
-  older, so each destruction applies once, and a repeat answers `stale`.
+- **The sweep replays every Kin command.** After a restore, before the
+  restored runtime serves anything (no run, no tool call, no broker request,
+  no answer to Kin other than to the sweep), it calls Kin's
+  `kin.threads.v1.CommandLog.ListCommandsSince(since)` with `since` = the
+  backup's time minus one hour, page by page. Kin returns, oldest decision
+  first:
+  - every **control command**: `stop`, `resume`, `cancel_run`, `shred`,
+    `erase_subject`, `disconnect`, `offboard_tenant`;
+  - the **latest connection descriptor** of each connection (so a `removed`
+    connection or a scope shrink is back in force);
+  - the **latest settings document** of each thread (so a tightening is
+    back in force; a thread the restored runtime does not hold is skipped,
+    and Kin re-creates it on its next message, as today).
+- **Exactly what was addressed here.** Kin returns exactly the commands it
+  originally signed with `aud` = this deployment, the one named by the sync
+  call token's `iss` (authenticated through Kin's pinned JWKS for that
+  deployment), and nothing for tenants, threads, persons or connections at
+  another deployment. A deployment learns only opaque ids it already held.
+- **Re-signed, without reasons.** Each command is freshly re-signed (same
+  `seq`, `decided` or `version`; new `jti`, `iat` and `exp`). In this list
+  every control command carries an **empty `reason`**: free text could name
+  a person or a request, and the list is public-sensitivity. A replayed stop
+  shows the person a generic "stopped by Kin".
+- **Idempotent.** The runtime applies each command by the usual rules:
+  `seq` per target for controls (§10), `version` per connection for
+  descriptors (§12d.3), `settings_version` per thread (§2.8). A command the
+  restored store already has, or one older than what it holds, is `stale`
+  and changes nothing; the newest decision per target wins.
+- **Not replayed**, because the restore lost the state they act on, and
+  each heals on its own: approval commands (a held run lost in the restore
+  answers `continuation_expired`); connect confirms (a pending or new token
+  lost in the restore means the person connects again); job documents
+  (Kin's job record retries or ends the job, §12b).
 - **Its token** is a **sync call token** (`typ: runtime-sync-call+jwt`:
-  `iss`, `aud` `kin-files`, `act` runtime, `scope` `erase.sync`, `jti`,
-  `iat`, `exp` ≤ 60 s). It names no tenant: Kin answers for every tenant it
-  holds at the deployment named by `iss`. `kin-files` for the same reason
-  as `connect.report` (§12d.4): it is the audience for run-less `runtime`
-  calls, and this one is bound to the deployment itself.
-- **If Kin is unreachable**, the restored runtime keeps serving nothing and
-  retries (fail closed).
-- **The runtime's own destructions** (operator `artctl` actions) are
-  re-applied from the runtime's audit log, which is kept outside the
+  `iss`, `aud` `kin-files`, `act` runtime, `scope` **`commands.sync`**,
+  `jti`, `iat`, `exp` ≤ 60 s). It names no tenant. `kin-files` for the same
+  reason as `connect.report` (§12d.4): it is the audience for run-less
+  `runtime` calls, and this one is bound to the deployment itself.
+- **Closed until done.** If Kin is unreachable, or a page fails, the
+  restored runtime keeps serving nothing and retries (fail closed). It opens
+  only after the last page has been applied.
+- **Kin keeps the command log** for at least **31 days** (backups ≤ 30).
+- **The runtime's own commands** (operator `artctl` stops and destructions)
+  are replayed from the runtime's audit log, which is kept outside the
   restored stores.
 
 ## 12e. Context for tools
@@ -1686,6 +1732,20 @@ both per thread and per message.
   never exported), destroyed with the tenant key. The same person gets a
   different, stable id at each connection, and two connections cannot join
   their ids.
+- **`K_tenant` is never rotated.** The HMAC always uses key version 1;
+  rotating would change every outside id and break the outside services'
+  records.
+- **If `K_tenant` is compromised**, that is a **tenant re-key event**:
+  1. the runtime's operator creates a new HMAC key for the tenant under a new
+     name, and destroys the old one;
+  2. Kin removes each outside connection of the tenant (a `removed`
+     descriptor, which revokes every person's token) and creates it again
+     under a new `connection_id`;
+  3. each person reconsents;
+  4. the administrator tells each outside service that the tenant's ids
+     have changed.
+
+  The old ids then point at no one.
 - **Not a credential for Kin.** **Kin never accepts a
   `runtime-tool-context+jwt` as authorisation**: Kin APIs take only the call
   tokens of §2.5, and `typ` keeps the two apart. The tool context token is a
@@ -1800,6 +1860,16 @@ both per thread and per message.
   - **context:** run `ctx` derived only from the run's focus refs, never from
     free UI input; opaque ids only; `ctx` treated as a hint by the data tools,
     never as authorisation; `ctx` values never logged with person ids.
+- **Draft 9 additions:**
+  - **disconnect as a command** (§12d.5): a person's disconnect signed as
+    `action: disconnect` with its own `seq` per `(tenant, person,
+    connection_id)`, through the controls outbox;
+  - **the return URL** carries the intent's `jti`, never the `nonce`
+    (§12d.4);
+  - **Kin's session cookie stays `SameSite=Lax`** (or Kin adds an
+    interstitial step on its own site), so the return page's session check
+    works on the top-level GET from the broker (§12d.4);
+  - **the re-key procedure** for a compromised `K_tenant` (§12e).
 - **Draft 8 additions:**
   - **session binding** (§12d.4): recording each intent's `jti` against the
     Kin session that asked for it; the return page's session check; signing
@@ -1809,9 +1879,10 @@ both per thread and per message.
     the provider endpoints, `issuer`, `idp_connection_id`, `operator` or the
     endpoint host, or widens `scopes`;
   - **no transit policy** for Kin's OpenBao identity (§12d.2);
-  - **the destruction log** (§12d.6): every `erase_subject`, `shred` and
-    `offboard_tenant` kept for at least 31 days and served by
-    `ListDestructions`, re-signed with the same `seq` and `decided`;
+  - **the command log** (§12d.6): every command signed for a deployment
+    (controls, descriptors, settings documents) kept for at least 31 days and
+    served by `ListCommandsSince` to that deployment only, re-signed with the
+    same `seq`, `decided` or `version`, with an empty `reason`;
     `offboard_tenant` signed when a tenant leaves;
   - **never accepting `runtime-tool-context+jwt`** as authorisation on any
     Kin API (§12e).
@@ -1950,11 +2021,23 @@ Kin's.
   or widening `scopes` answers `invalid_argument`; an endpoint that resolves
   to a private, loopback or link-local address (IPv4, IPv6 and mapped) is
   refused at `PutConnection` and, after a DNS change, at use.
-- **Restore drill (runtime, §12d.6):** erase a person, shred a run and
-  offboard a tenant; restore a backup taken before them; the restored runtime
-  serves nothing until the sweep has run, and afterwards none of the
-  destroyed keys, tokens or contents can be read; with Kin unreachable it
-  stays closed.
+- **Restore drill (runtime and Kin, §12d.6):** after a backup, erase a
+  person, shred a run, offboard a tenant, disconnect a person from a
+  connection, remove a connection, shrink a connection's scopes, stop a
+  skill and later resume it, and tighten a thread's ceiling; restore the
+  backup. The restored runtime serves nothing until the sweep has run.
+  Afterwards: none of the destroyed keys, tokens or contents can be read;
+  the disconnected person's and the removed connection's tokens are gone and
+  were revoked; the shrunk scopes and the tightened ceiling apply; the skill
+  is resumed (the newest decision wins). With Kin unreachable it stays
+  closed.
+- **Command log scope (Kin, §12d.6):** `ListCommandsSince` returns nothing
+  addressed to another deployment, and every `reason` in it is empty.
+- **Operator check (runtime, §12d.3):** `operator: runtime` for a host not on
+  the runtime's list answers `invalid_argument`; a host removed from the list
+  later gets the outside claim set.
+- **Confirm replay (runtime, §12d.4):** a second `ConfirmConnect` for an
+  intent answers `stale` and changes nothing.
 - **Pairwise (runtime, §12e):** an outside connection receives the pairwise
   `sub` and none of `tenant`, `space`, `thread`, `mjti`, `agent`, `grant`
   unless listed; two connections receive different `sub` values for one
@@ -2201,3 +2284,28 @@ some with conditions. All applied.
 | F7 | **`offboard_tenant`** as a Kin-signed control action, so tenant destruction is in Kin's destruction log and replayed by the sweep. The runtime's own operator destructions are replayed from its audit log kept outside the restored stores. |
 | F8 | **The return to Kin** carries the intent's `jti` (not a separate pending id); the pending token lives 10 minutes. |
 | F9 | `ListDestructions` is a `List*` RPC with `page_size` and `page_token`, `NO_SIDE_EFFECTS`; Kin confirms it against its generator's rules for `List*` methods. |
+
+### Round 8 (Kin's review of draft 8 at d37707b; draft 9)
+
+Verdict CHANGES, one point; R7-1 to R7-4 closed; F1, F2, F5, F7, F8 and F9
+accepted, F3, F4 and F6 accepted with conditions. All applied.
+
+| Item | Disposition |
+|---|---|
+| R8-1 sweep scope | Done (§12d.6): `ListDestructions` becomes `kin.threads.v1.CommandLog.ListCommandsSince(since)` (file `command_log.proto`), returning every control command (`stop`, `resume`, `cancel_run`, `shred`, `erase_subject`, `disconnect`, `offboard_tenant`), the latest descriptor per connection and the latest settings document per thread, re-signed, oldest first; applied by the usual `seq`, `version` and `settings_version` rules (idempotent, older ignored); the runtime stays closed until the last page is applied; scope renamed `erase.sync` → `commands.sync`; the §14 drill covers a disconnect, a removed connection, a scope shrink, a stop and resume, and a tightened ceiling. |
+| Disconnect as a command | Done (§12d.5, §10): `kin-control+jwt` `action: disconnect`, `target: {kind: "person", person, connection_id}` (new `target.connection_id`); a whole connection is removed by a `removed` descriptor. |
+| R7-1 note | Done (§12d.4): a second confirm or discard for an intent answers `stale` (new `ConfirmConnect` state); the return URL never carries the `nonce`; Kin keeps its session cookie `SameSite=Lax` (§13). |
+| F3 condition | Done (§12d.3): `operator: runtime` or `kin` only for hosts on the runtime's configured lists, else `invalid_argument` at `PutConnection`; a host later removed from the list gets the outside claim set. |
+| F4 condition | Done (§12e): `K_tenant` is never rotated (key version 1 for good); a compromise is a tenant re-key event (new key, outside connections recreated under new ids, reconsent, services told). |
+| F6 conditions | Done (§12d.6): exactly the commands Kin originally signed with `aud` = the deployment named by `iss`, nothing for other deployments; every `reason` in the list is empty. |
+
+**Choices made in drafting round 8** (for the Kin lead's review):
+
+| # | Choice |
+|---|---|
+| G1 | The RPC is named `ListCommandsSince` and the service `CommandLog`; the file is renamed `command_log.proto`. It keeps the `List*` shape Kin confirmed for F9; items are up to 8 KiB, so a descriptor or a settings document fits. |
+| G2 | **Settings documents are replayed too** (latest per thread), since a ceiling or limit tightened after the backup is a revocation as well; a thread the restored runtime does not hold is skipped. Approval commands, connect confirms and job documents are **not** replayed: the restore lost the state they act on, and each heals on its own (`continuation_expired`, reconnect, Kin's job retries). |
+| G3 | **Every** `reason` in the list is empty, not only those of destructive actions: a `stop`'s reason is free text too, and the list is public-sensitivity. A replayed stop shows a generic "stopped by Kin". |
+| G4 | **Disconnect as a control action** rather than a descriptor state, because it is per person, while the descriptor is per connection; a whole connection still goes through `removed`. No command lifts a disconnect; reconnecting is a new consent flow. |
+| G5 | **F3, both behaviours.** A wrong `operator` is refused at `PutConnection` (Kin's wording), and a host that later leaves the configured list is treated as `outside` at use (the coordinator's wording). Either way, full ids reach only configured hosts. |
+| G6 | **The F4 re-key procedure** gives outside connections new `connection_id`s and makes persons reconsent, so no old token or old id survives. |
