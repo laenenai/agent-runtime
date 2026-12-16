@@ -33,6 +33,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,8 +54,14 @@ const (
 
 const (
 	jwksRefreshMin = time.Minute
-	jwksMaxBytes   = 1 << 20
-	jwksTimeout    = 10 * time.Second
+	// jwksRefreshTTL is how long a cached key set is trusted before it is
+	// refetched, so a key Kin removed stops verifying.
+	jwksRefreshTTL = 10 * time.Minute
+	// jwksMaxAge is the hard limit: a set this old is never served, even when
+	// the refetch fails. This bounds how long a removed key can survive.
+	jwksMaxAge   = 60 * time.Minute
+	jwksMaxBytes = 1 << 20
+	jwksTimeout  = 10 * time.Second
 )
 
 // ErrRefused is returned for every object this package refuses. It never names
@@ -90,9 +97,12 @@ type issuerEntry struct {
 	// cached is the last key set the issuer published. Nil means no fetch has
 	// happened yet.
 	cached *jose.JSONWebKeySet
-	// lastRefresh is when an unknown kid last caused a fetch. The initial load
-	// is not a refresh, so a key rotated right after start-up is still picked
-	// up; after that, at most one refresh a minute.
+	// fetchedAt is when cached was fetched. It drives the ten-minute refresh
+	// and the one-hour hard limit.
+	fetchedAt time.Time
+	// lastRefresh is when a fetch was last attempted after the initial load.
+	// The initial load is not a refresh, so a key rotated right after start-up
+	// is still picked up; after that, at most one refresh a minute.
 	lastRefresh time.Time
 	client      *http.Client
 }
@@ -182,9 +192,8 @@ func (c issuersConfig) validate(production bool) error {
 		}
 		seen[ic.Iss] = struct{}{}
 
-		u, err := url.Parse(ic.JWKSURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("kinauth: issuers[%d]: jwks_url must be http or https: %w", i, ErrRefused)
+		if !validJWKSURL(ic.JWKSURL) {
+			return fmt.Errorf("kinauth: issuers[%d]: jwks_url must be https, or http to a loopback host: %w", i, ErrRefused)
 		}
 		if len(ic.Typs) == 0 {
 			return fmt.Errorf("kinauth: issuers[%d]: typs is empty: %w", i, ErrRefused)
@@ -218,34 +227,89 @@ func newJWKSClient() *http.Client {
 	}
 }
 
-// keys returns the cached set, fetching it when there is none. An unknown kid
-// triggers at most one refresh a minute; a refresh that is too soon leaves the
-// cached set in place, so the caller's lookup simply fails.
+// validJWKSURL requires https, or plain http only to a loopback host so tests
+// and the dev issuer can run without TLS. A public http JWKS would let anyone on
+// the path replace Kin's keys.
+func validJWKSURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	return u.Scheme == "http" && isLoopbackHost(u.Hostname())
+}
+
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	default:
+		return false
+	}
+}
+
+// keys returns a key set that is safe to serve at now. A set is refetched once
+// it is ten minutes old, and a failed refresh keeps serving the cached set only
+// until it is an hour old; after that the verifier fails closed. An unknown kid
+// is also a reason to refetch, but no more than once a minute either way.
 func (e *issuerEntry) keys(ctx context.Context, kid string, now time.Time) (jose.JSONWebKeySet, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	hadCache := e.cached != nil
-	known := hadCache && len(e.cached.Key(kid)) > 0
-	if hadCache && (known || !e.refreshAllowed(now)) {
+	if e.cached == nil {
+		set, err := e.fetch(ctx)
+		if err != nil {
+			return jose.JSONWebKeySet{}, err
+		}
+		e.cached = &set
+		e.fetchedAt = now
+		return set, nil
+	}
+
+	age := now.Sub(e.fetchedAt)
+	known := len(e.cached.Key(kid)) > 0
+
+	if age >= jwksMaxAge {
+		// Never serve a set this old. Try one refresh, rate-limited like any
+		// other, then refuse if it fails.
+		if !e.refreshAllowed(now) {
+			return jose.JSONWebKeySet{}, errors.New("kinauth: jwks cache is too old")
+		}
+		set, err := e.fetch(ctx)
+		e.lastRefresh = now
+		if err != nil {
+			return jose.JSONWebKeySet{}, err
+		}
+		e.cached = &set
+		e.fetchedAt = now
+		return set, nil
+	}
+
+	if known && age < jwksRefreshTTL {
 		return *e.cached, nil
 	}
 
+	// The set is due for its TTL refresh, or the kid is unknown. At most one
+	// fetch a minute; until then serve what is cached, and an unknown kid
+	// simply fails the lookup.
+	if !e.refreshAllowed(now) {
+		return *e.cached, nil
+	}
 	set, err := e.fetch(ctx)
+	e.lastRefresh = now
 	if err != nil {
-		return jose.JSONWebKeySet{}, err
+		// Still inside the hard limit, so the cached set may stand in.
+		return *e.cached, nil
 	}
 	e.cached = &set
-	// Only an unknown kid's refresh is rate-limited; the initial load is not,
-	// so a key rotated right after start-up is still picked up at once.
-	if hadCache {
-		e.lastRefresh = now
-	}
+	e.fetchedAt = now
 	return set, nil
 }
 
-// refreshAllowed reports whether an unknown kid may cause a fetch now. It is
-// called with e.mu held.
+// refreshAllowed reports whether a fetch may happen now. It is called with
+// e.mu held.
 func (e *issuerEntry) refreshAllowed(now time.Time) bool {
 	return e.lastRefresh.IsZero() || now.Sub(e.lastRefresh) >= jwksRefreshMin
 }
@@ -253,8 +317,7 @@ func (e *issuerEntry) refreshAllowed(now time.Time) bool {
 // fetch downloads and decodes the issuer's key set. Errors here carry no token
 // or payload material; Verify collapses them to ErrRefused.
 func (e *issuerEntry) fetch(ctx context.Context) (jose.JSONWebKeySet, error) {
-	u, err := url.Parse(e.JWKSURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if !validJWKSURL(e.JWKSURL) {
 		return jose.JSONWebKeySet{}, errors.New("kinauth: jwks url is invalid")
 	}
 	ctx, cancel := context.WithTimeout(ctx, jwksTimeout)

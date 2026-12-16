@@ -172,24 +172,14 @@ func numericDate(raw *json.RawMessage) (int64, bool) {
 	return v, true
 }
 
-// audienceMatches accepts aud as either an RFC 7519 string or an array of them.
+// audienceMatches requires aud to be a JSON string exactly equal to want: the
+// contract makes aud the deployment id, not a set that contains it.
 func audienceMatches(raw json.RawMessage, want string) bool {
-	if len(raw) == 0 {
+	var aud string
+	if err := json.Unmarshal(raw, &aud); err != nil {
 		return false
 	}
-	var one string
-	if err := json.Unmarshal(raw, &one); err == nil {
-		return one == want
-	}
-	var many []string
-	if err := json.Unmarshal(raw, &many); err == nil {
-		for _, aud := range many {
-			if aud == want {
-				return true
-			}
-		}
-	}
-	return false
+	return aud == want
 }
 
 // allowsTyp reports whether the issuer's configuration accepts typ.

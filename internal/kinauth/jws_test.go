@@ -124,25 +124,37 @@ func (i *testIssuer) es256(t *testing.T, input []byte) []byte {
 	return sig
 }
 
-// jwksServer publishes one key set and counts every request.
+// jwksServer publishes one key set, which a test can replace, and counts every
+// request. down makes it answer 500 so a test can exercise a refresh failure.
 type jwksServer struct {
-	srv  *httptest.Server
-	hits atomic.Int64
+	srv    *httptest.Server
+	hits   atomic.Int64
+	status atomic.Int64
+	data   atomic.Value // []byte
 }
 
 func newJWKS(t *testing.T, data []byte) *jwksServer {
 	t.Helper()
 	s := &jwksServer{}
+	s.data.Store(data)
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		s.hits.Add(1)
+		if code := s.status.Load(); code != 0 {
+			w.WriteHeader(int(code))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(data)
+		_, _ = w.Write(s.data.Load().([]byte))
 	}))
 	t.Cleanup(s.srv.Close)
 	return s
 }
 
 func (s *jwksServer) URL() string { return s.srv.URL }
+
+func (s *jwksServer) set(data []byte) { s.data.Store(data) }
+
+func (s *jwksServer) down() { s.status.Store(http.StatusInternalServerError) }
 
 type issuerConfig struct {
 	Iss              string   `yaml:"iss"`
@@ -413,6 +425,22 @@ func TestAudMustBeDeployment(t *testing.T) {
 	}
 }
 
+func TestAudArrayRefused(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// The contract makes aud exactly the deployment id, so an array containing
+	// it is not the same claim and is refused.
+	claims := claimsFor(issuerID, deploymentID, now, 900*time.Second)
+	claims["aud"] = []string{deploymentID}
+	raw := iss.mint(t, typMessage, iss.kid, claims)
+	_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+	requireRefused(t, err)
+}
+
 func TestLifetimeEdges(t *testing.T) {
 	t.Parallel()
 	iss := newTestIssuer(t)
@@ -587,6 +615,66 @@ func TestUnknownKidRefetchBounded(t *testing.T) {
 	}
 }
 
+func TestJWKSRefreshAfterTTL(t *testing.T) {
+	t.Parallel()
+	oldKey := newTestIssuer(t)
+	newKey := newTestIssuer(t)
+	srv := newJWKS(t, oldKey.jwks(t))
+	r := newRegistry(t, srv.URL())
+	base := time.Now().UTC().Truncate(time.Second)
+
+	verify := func(iss *testIssuer, now time.Time) error {
+		claims := claimsFor(issuerID, deploymentID, now, 900*time.Second)
+		raw := iss.mint(t, typMessage, iss.kid, claims)
+		_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+		return err
+	}
+
+	if err := verify(oldKey, base); err != nil {
+		t.Fatalf("initial verify: %v, want success", err)
+	}
+	if err := verify(oldKey, base.Add(9*time.Minute)); err != nil {
+		t.Fatalf("old key at 9 minutes: %v, want success", err)
+	}
+
+	// The issuer rotates its key set and removes the old key. Once the cache is
+	// older than ten minutes it must be refetched, so the removed key stops
+	// verifying.
+	srv.set(newKey.jwks(t))
+	requireRefused(t, verify(oldKey, base.Add(11*time.Minute)))
+
+	if err := verify(newKey, base.Add(11*time.Minute)); err != nil {
+		t.Fatalf("new key at 11 minutes: %v, want success", err)
+	}
+}
+
+func TestJWKSStaleLimit(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	base := time.Now().UTC().Truncate(time.Second)
+
+	verify := func(now time.Time) error {
+		claims := claimsFor(issuerID, deploymentID, now, 900*time.Second)
+		raw := iss.mint(t, typMessage, iss.kid, claims)
+		_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+		return err
+	}
+
+	if err := verify(base); err != nil {
+		t.Fatalf("initial verify: %v, want success", err)
+	}
+
+	// The endpoint is down. A failed refresh still serves the cached set until
+	// it is an hour old; after that the verifier fails closed.
+	srv.down()
+	if err := verify(base.Add(59 * time.Minute)); err != nil {
+		t.Fatalf("stale cache at 59 minutes: %v, want success", err)
+	}
+	requireRefused(t, verify(base.Add(61*time.Minute)))
+}
+
 func TestProductionRefusesDev(t *testing.T) {
 	t.Parallel()
 	path := writeRegistryFile(t, registryConfig{
@@ -624,5 +712,43 @@ func TestProductionRequiresPin(t *testing.T) {
 	}
 	if _, err := kinauth.LoadIssuers(path, false); err != nil {
 		t.Fatalf("LoadIssuers(development) without a pin: %v, want success", err)
+	}
+}
+
+func TestHTTPJWKSRefused(t *testing.T) {
+	t.Parallel()
+	table := []struct {
+		name    string
+		jwksURL string
+		refused bool
+	}{
+		{name: "https", jwksURL: "https://kin.example/jwks.json"},
+		{name: "http_public", jwksURL: "http://kin.example/jwks.json", refused: true},
+		{name: "http_public_subdomain", jwksURL: "http://localhost.evil.example/jwks.json", refused: true},
+		{name: "http_loopback_v4", jwksURL: "http://127.0.0.1:8080/jwks.json"},
+		{name: "http_loopback_v6", jwksURL: "http://[::1]:8080/jwks.json"},
+		{name: "http_loopback_name", jwksURL: "http://localhost:8080/jwks.json"},
+	}
+
+	for _, tc := range table {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := writeRegistryFile(t, registryConfig{
+				DeploymentID: deploymentID,
+				Issuers: []issuerConfig{{
+					Iss:     issuerID,
+					JWKSURL: tc.jwksURL,
+					Typs:    allTyps,
+				}},
+			})
+			_, err := kinauth.LoadIssuers(path, false)
+			if tc.refused {
+				requireRefused(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadIssuers with %s: %v, want success", tc.jwksURL, err)
+			}
+		})
 	}
 }
