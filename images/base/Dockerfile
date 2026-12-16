@@ -66,6 +66,8 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages -r /tmp/requir
 
 COPY ${ENVD} /usr/local/bin/envd
 COPY envd-init /sbin/envd-init
+# What this image offers, for the model (the runtime reads images/<variant>/tools.md).
+COPY tools.md /etc/sandbox/tools.md
 # The Docker backend runs the container as uid 1000, which Debian ships no
 # account for. LibreOffice resolves its default user profile from the passwd
 # database and fails with "User installation could not be completed" when the

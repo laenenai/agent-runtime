@@ -48,4 +48,5 @@ COPY fonts.conf /etc/fonts/conf.d/60-agent-runtime-substitutes.conf
 RUN rm -f /usr/local/share/fonts/local/README.md && fc-cache -f
 
 COPY office2pdf /usr/local/bin/office2pdf
+COPY tools.md /etc/sandbox/tools.md
 RUN chmod 0755 /usr/local/bin/office2pdf

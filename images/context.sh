@@ -9,7 +9,7 @@ set -euo pipefail
 variant="$1" ctx="$2" envd="$3"
 case "$variant" in
   base)
-    cp images/base/Dockerfile images/base/requirements.txt images/base/envd-init "$ctx/"
+    cp images/base/Dockerfile images/base/requirements.txt images/base/envd-init images/base/tools.md "$ctx/"
     cp "$envd" "$ctx/envd"
     ;;
   *)
