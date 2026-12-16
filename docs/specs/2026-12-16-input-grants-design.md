@@ -1,7 +1,7 @@
 # Input files from presigned URLs — design
 
 - **Date:** 2026-12-16
-- **Status:** draft, for approval
+- **Status:** approved by the user, 2026-12-16 · plan: `docs/superpowers/plans/2026-12-16-input-files.md`
 - **Builds on:** design §13a (file inputs), the output grant (security Task 6), sealed temporary storage (security Task 7)
 
 ## 1. Why
