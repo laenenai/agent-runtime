@@ -1149,12 +1149,18 @@ func TestInputErrorsShownAsSent(t *testing.T) {
 		err  error
 		want string
 	}{
-		{connect.NewError(connect.CodeFailedPrecondition, errors.New(`input "x.pdf": the link was refused or has expired`)),
-			`input "x.pdf": the link was refused or has expired`},
-		{connect.NewError(connect.CodeUnavailable, errors.New(`input "x.pdf": could not be downloaded`)),
-			`input "x.pdf": could not be downloaded`},
-		{connect.NewError(connect.CodeFailedPrecondition, errors.New("run in progress")),
-			"a run is still in progress in this thread"},
+		{
+			connect.NewError(connect.CodeFailedPrecondition, errors.New(`input "x.pdf": the link was refused or has expired`)),
+			`input "x.pdf": the link was refused or has expired`,
+		},
+		{
+			connect.NewError(connect.CodeUnavailable, errors.New(`input "x.pdf": could not be downloaded`)),
+			`input "x.pdf": could not be downloaded`,
+		},
+		{
+			connect.NewError(connect.CodeFailedPrecondition, errors.New("run in progress")),
+			"a run is still in progress in this thread",
+		},
 	}
 	for _, c := range cases {
 		threads := &fakeThreads{err: c.err}
