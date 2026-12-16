@@ -1,8 +1,9 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
 - **Status:** AGREED BASE, accepted by both leads on 2026-12-16 at commit
-  0fc4ad8 (plus the `seq`-source note in §13). §8.2 (fail behaviour) and §12
-  (memory) are PENDING the product owner; a run-cancel command is proposed.
+  0fc4ad8 (plus the `seq`-source note in §13). §12 (memory) is PENDING the
+  product owner. §8.2 (fail behaviour) and §10a (run cancel) were decided by
+  the product owner on 2026-12-16.
   History: DRAFT 4. Agreed between the agent-runtime lead and the Kin lead
   on 2026-12-16. Draft 2 applied Kin's first review (32 comments) and the
   context-only token model agreed by the product owner and the Kin lead.
@@ -640,9 +641,11 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 ## 8. Decisions pending the product owner (first-hand)
 
 1. The skill registry lives in Kin, as relayed by the Kin lead.
-2. **Fail behaviour** when Kin is unreachable. **Still pending.** Both leads
-   recommend: last-known state for at most 5 minutes, then fail closed, with
-   the limits in §6. The alternative is fail closed after 30 s.
+2. **Fail behaviour** when Kin is unreachable: **DECIDED** by the product
+   owner (relayed by the Kin lead, 2026-12-16). The runtime uses the last
+   known answer for at most 5 minutes, then fails closed, with the limits in
+   §6. The runtime operators' own `artctl` stop always works immediately,
+   whatever Kin's reachability.
 3. Whether the runtime serves only Kin, or other apps too. This decides
    whether the generic sources stay supported in production. The per-issuer
    model (§2.2) supports other apps either way.
@@ -795,6 +798,30 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
   403 on the bundle GET; a `skill` control command only cuts the 30 s status
   cache.
 
+## 10a. Run cancel
+
+Decided by the product owner (relayed by the Kin lead, 2026-12-16). Additive
+to §10.
+
+1. **Run ids.** `SendMessage`'s response returns the runtime's `run_id` (it
+   does today). Kin records `(message jti ↔ run_id)` for audit and display.
+2. **The command** is a Kin-signed `kin-control+jwt` (§10) with
+   `action: cancel_run` and `target: {thread, mjti}`, under the same `seq`,
+   `decided_at`, 300 s life and outbox re-signing rules. `ApplyKinControl`
+   answers `applied | stale`. Kin's door decides who may cancel (the asker or
+   a space manager); the runtime performs no role check.
+3. **Kin cuts first.** From the decision on, Kin refuses every call token
+   carrying that `mjti` (401, recorded as `run_cancelled` in Kin's audit), so
+   the run is cut off from Kin data before the runtime acts.
+4. **The runtime stops the run** at the next step boundary, cancels a pending
+   approval (Kin withdraws its inbox card), and ends the run with status
+   `cancelled {by: kin}` and no partial `LandRun` (§12). Content already
+   landed stays.
+5. **Edge cases:** a cancel for a finished run is answered `stale`; a cancel
+   that arrives before the run starts makes the runtime refuse to start it
+   (it keeps the cancelled `mjti` until that message token's maximum life
+   has passed).
+
 ## 11. Input and data labels
 
 ### 11.1 Input manifest digest
@@ -915,6 +942,14 @@ Kin's.
   force, and a timed stop still ends at `decided_at + duration_seconds`.
 - **Control precedence:** resuming a skill leaves a tenant-level stop in force,
   and resuming the tenant leaves the skill stop in force.
+- **Run cancel (§10a):** a cancel during a step stops the run at the next step
+  boundary; a call token after the cancel is refused by Kin; a cancel while
+  awaiting approval ends the run and the approval; a cancel after the run
+  finished answers `stale`; a cancel before the run starts prevents it; a
+  duplicate re-signed cancel answers `stale`.
+- **Fail behaviour (§8.2):** with Kin unreachable, an activation within 5
+  minutes of the last known answer uses it; after 5 minutes it fails closed;
+  `artctl` stops apply immediately in both cases.
 
 ## Appendix A. Disposition of Kin's reviews
 
