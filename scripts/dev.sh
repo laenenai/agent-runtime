@@ -263,11 +263,16 @@ fi
 
 if ! docker image inspect agent-sandbox-base:dev >/dev/null 2>&1; then
   echo "image: agent-sandbox-base:dev missing, building it"
-  bash images/docker-image.sh
+  IMAGE_TAG=dev bash images/docker-image.sh
 fi
 if ! docker image inspect agent-sandbox-docs:dev >/dev/null 2>&1; then
   echo "image: agent-sandbox-docs:dev missing, building it"
-  bash images/docker-image.sh docs
+  IMAGE_TAG=dev bash images/docker-image.sh docs
+elif ! grep -q '^NODE_PATH=' <<<"$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' agent-sandbox-docs:dev)"; then
+  # Built before the vendored skills' tools (Node, pnpm, the web-artifact
+  # template) were added: those skills would fail in it. Rebuilding takes
+  # minutes, so it is the developer's call.
+  echo "image: agent-sandbox-docs:dev predates images/docs/Dockerfile's Node tooling; skills/vendor/anthropic needs it — rebuild with: mise run image-docker -- docs" >&2
 fi
 
 # --- build -----------------------------------------------------------------
@@ -308,7 +313,7 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     MCP_TARGETS=notes,tools \
     BASELINE_TOOLS=fx_convert,fx_rates,time_now,time_convert,time_add_business_days,holidays_list,weather_forecast,units_convert,notes.list,notes.get \
     SKILL_SOURCE=dir \
-    SKILLS_DIR=skills/examples \
+    SKILLS_DIR=skills/examples,skills/vendor/anthropic \
     SKILL_URL_HOSTS=file \
     OUTPUT_URL_HOSTS=127.0.0.1 \
     OUTPUT_ALLOW_PRIVATE=true \
@@ -336,7 +341,7 @@ spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user node-dev-1 --nats-password "$nats_node_password" \
   --backend docker --allow-dev-backends
 spawn devissuer build/bin/devissuer --addr "$devissuer_addr" --issuer "$issuer_url" \
-  --skills-from skills/examples \
+  --skills-from skills/examples,skills/vendor/anthropic \
   --s3-url "http://127.0.0.1:${AR_SEAWEEDFS_S3_PORT:-18333}"
 if ! await_port "${devissuer_addr##*:}" 30 devissuer; then
   echo "dev: the dev issuer did not listen on ${devissuer_addr} within 30s — see $logs/devissuer.log" >&2

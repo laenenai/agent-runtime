@@ -191,12 +191,9 @@ func run() error {
 			"recipient", agex.Recipient(inputIdentity))
 	}
 
-	var catalog *skills.Catalog
-	if dir := os.Getenv("SKILLS_DIR"); dir != "" {
-		catalog, err = skills.LoadCatalog(os.DirFS(dir))
-		if err != nil {
-			return fmt.Errorf("runtime: load skills: %w", err)
-		}
+	catalog, err := loadSkillCatalog(os.Getenv("SKILLS_DIR"))
+	if err != nil {
+		return err
 	}
 	skillSource, err := newSkillSource(func(data []byte) ([]byte, error) {
 		return agex.DecryptIfEncrypted(data, inputIdentity)
@@ -556,6 +553,21 @@ func logURL(raw string) string {
 	return u.String()
 }
 
+// loadSkillCatalog loads SKILLS_DIR, a comma-separated list of directories of
+// skill folders, into one catalog. Unset means no catalog; a skill name found
+// in two directories is a startup error naming both paths.
+func loadSkillCatalog(raw string) (*skills.Catalog, error) {
+	dirs := skills.ParseDirList(raw)
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	catalog, err := skills.LoadCatalogDirs(dirs)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: load skills: %w", err)
+	}
+	return catalog, nil
+}
+
 // newSkillSource builds the run token's skill source from configuration.
 // signed-url is the production default: the app's run token carries one URL
 // per skill, and the runtime holds no credential for the bundle store. dir is
@@ -564,12 +576,12 @@ func newSkillSource(decrypt func([]byte) ([]byte, error)) (skills.Source, error)
 	name := envOr("SKILL_SOURCE", "signed-url")
 	switch name {
 	case "dir":
-		dir := os.Getenv("SKILLS_DIR")
-		if dir == "" {
+		dirs := skills.ParseDirList(os.Getenv("SKILLS_DIR"))
+		if len(dirs) == 0 {
 			return nil, errors.New("runtime: SKILLS_DIR is required when SKILL_SOURCE=dir")
 		}
-		slog.Info("runtime: skill source", "source", name)
-		return skills.NewDirSource(dir), nil
+		slog.Info("runtime: skill source", "source", name, "dirs", len(dirs))
+		return skills.NewDirSource(dirs...), nil
 	case "signed-url":
 		cache, err := skillCache()
 		if err != nil {

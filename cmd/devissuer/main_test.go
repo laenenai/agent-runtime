@@ -361,6 +361,46 @@ func TestDevIssuerAdvertisesSkillsFromDirectory(t *testing.T) {
 	}
 }
 
+// TestDevIssuerSkillsFromSeveralDirectories proves --skills-from takes a
+// comma-separated list: every directory's skills are advertised, and a skill
+// name in two directories is refused with both paths.
+func TestDevIssuerSkillsFromSeveralDirectories(t *testing.T) {
+	t.Parallel()
+
+	write := func(dir, name string) string {
+		skillDir := filepath.Join(dir, name)
+		if err := os.MkdirAll(skillDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		document := "---\nname: " + name + "\ndescription: Demonstrate.\n---\nDo it.\n"
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(document), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return skillDir
+	}
+	first, second := t.TempDir(), t.TempDir()
+	alpha := write(first, "alpha")
+	write(second, "beta")
+
+	refs, cleanup, err := loadAdvertisedSkills(first + "," + second)
+	if err != nil {
+		t.Fatalf("loadAdvertisedSkills: %v", err)
+	}
+	t.Cleanup(cleanup)
+	if len(refs) != 2 || refs[0].Name != "alpha" || refs[1].Name != "beta" {
+		t.Fatalf("advertised = %v, want alpha and beta", refs)
+	}
+
+	duplicate := write(t.TempDir(), "alpha")
+	_, cleanup, err = loadAdvertisedSkills(first + "," + filepath.Dir(duplicate))
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil || !strings.Contains(err.Error(), alpha) || !strings.Contains(err.Error(), duplicate) {
+		t.Fatalf("duplicate error = %v, want both %s and %s", err, alpha, duplicate)
+	}
+}
+
 // TestTokenResponseHasNoPrivateKey proves the HTTP surface never returns key
 // material: only the token and its lifetime.
 func TestTokenResponseHasNoPrivateKey(t *testing.T) {

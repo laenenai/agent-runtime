@@ -104,7 +104,8 @@ type config struct {
 	// does not exist and reused otherwise, so a restart does not invalidate
 	// tokens the gateway has already cached keys for.
 	KeyFile string
-	// SkillsFrom is a directory of skill folders. When set, the issuer
+	// SkillsFrom is a comma-separated list of directories of skill folders.
+	// When set, the issuer
 	// advertises every skill in it with its canonical hash and a file:// URL,
 	// so a development run exercises the signed-URL source without an app.
 	SkillsFrom string
@@ -126,7 +127,7 @@ func configFromFlags(args []string) config {
 	fs.StringVar(&cfg.KeyFile, "key-file", filepath.Join("build", "dev", "secrets", "devissuer.key"),
 		"Ed25519 private key file (created 0600 when absent)")
 	fs.StringVar(&cfg.SkillsFrom, "skills-from", "",
-		"directory of skill folders to advertise (name, canonical hash and file:// URL)")
+		"comma-separated directories of skill folders to advertise (name, canonical hash and file:// URL)")
 	fs.StringVar(&cfg.S3URL, "s3-url", "http://127.0.0.1:18333",
 		"S3 endpoint POST /grant signs uploads for (development SeaweedFS)")
 	fs.StringVar(&cfg.S3Bucket, "s3-bucket", "app-artifacts", "bucket POST /grant uploads into")
@@ -602,16 +603,18 @@ func (d *devIssuer) advertisedFor(requested []authn.SkillRef) ([]authn.SkillRef,
 	return out, nil
 }
 
-// loadAdvertisedSkills packages every skill folder below dir and returns the
-// reference a run token should carry. The URL is a file:// URL, which the
-// runtime only accepts when SKILL_URL_HOSTS contains "file"; development sets
-// it. The temporary bundle directory is the returned cleanup function's to
-// remove.
-func loadAdvertisedSkills(dir string) (refs []authn.SkillRef, cleanup func(), err error) {
-	if dir == "" {
+// loadAdvertisedSkills packages every skill folder below the comma-separated
+// directories in dirList and returns the reference a run token should carry.
+// A skill name in two of the directories is an error naming both paths. The
+// URL is a file:// URL, which the runtime only accepts when SKILL_URL_HOSTS
+// contains "file"; development sets it. The temporary bundle directory is the
+// returned cleanup function's to remove.
+func loadAdvertisedSkills(dirList string) (refs []authn.SkillRef, cleanup func(), err error) {
+	dirs := skills.ParseDirList(dirList)
+	if len(dirs) == 0 {
 		return nil, nil, nil
 	}
-	entries, err := os.ReadDir(dir)
+	located, err := skills.FindSkillDirs(dirs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("devissuer: read --skills-from: %w", err)
 	}
@@ -621,16 +624,9 @@ func loadAdvertisedSkills(dir string) (refs []authn.SkillRef, cleanup func(), er
 	}
 	cleanup = func() { _ = os.RemoveAll(tmp) }
 
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		skillDir := filepath.Join(dir, name)
+	for _, found := range located {
+		name, skillDir := found.Name, found.Path
 		document, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md")) // #nosec G304 -- the developer named the directory.
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
 		if err != nil {
 			cleanup()
 			return nil, nil, fmt.Errorf("devissuer: read %s/SKILL.md: %w", name, err)

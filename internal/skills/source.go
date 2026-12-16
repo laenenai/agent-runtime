@@ -266,25 +266,37 @@ func readFileURL(u *url.URL) ([]byte, error) {
 	return data, nil
 }
 
-// DirSource reads skills from a local directory. It is the development and
+// DirSource reads skills from local directories. It is the development and
 // test source: it still computes and verifies the canonical hash, so a run
 // exercised with it takes the same verification path.
 type DirSource struct {
-	root string
+	roots []string
 }
 
-// NewDirSource returns a source rooted at a directory whose children are skill
-// folders.
-func NewDirSource(root string) *DirSource { return &DirSource{root: root} }
+// NewDirSource returns a source rooted at one or more directories whose
+// children are skill folders (SKILLS_DIR's comma-separated list).
+func NewDirSource(roots ...string) *DirSource { return &DirSource{roots: roots} }
 
-// Fetch reads root/<name>, verifies its canonical hash and returns it.
+// Fetch reads <root>/<name> from the one root that holds it, verifies its
+// canonical hash and returns it. A name present in two roots is refused, as
+// LoadCatalogDirs refuses it.
 func (s *DirSource) Fetch(_ context.Context, ref authn.SkillRef) (fs.FS, error) {
 	if err := validateNameHash(ref); err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(s.root, ref.Name)
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
+	dir := ""
+	for _, root := range s.roots {
+		candidate := filepath.Join(root, ref.Name)
+		info, err := os.Stat(candidate)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if dir != "" {
+			return nil, fmt.Errorf("%w: skill %q is in two SKILLS_DIR directories: %s and %s", ErrFetchFailed, ref.Name, dir, candidate)
+		}
+		dir = candidate
+	}
+	if dir == "" {
 		return nil, fmt.Errorf("%w: skill %q is not in SKILLS_DIR", ErrFetchFailed, ref.Name)
 	}
 	fsys := os.DirFS(dir)
