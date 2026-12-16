@@ -238,8 +238,15 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		// The thread's sandbox runs another image. Archive before destroying:
 		// the workspace is the only thing that survives the switch, and the
 		// create below restores it into the new image.
-		if _, err := o.archive(ctx, sid, a); err != nil {
+		res, err := o.archive(ctx, sid, a)
+		if err != nil {
 			return Assignment{}, err
+		}
+		if res.TooLarge {
+			// Destroying now would lose the files: refuse the switch and keep
+			// the sandbox the thread has.
+			return Assignment{}, restate.TerminalErrorf(
+				"the workspace is too large to move to sandbox image %q; remove files first", req.Image)
 		}
 		if err := o.destroyActive(ctx, sid, a); err != nil {
 			return Assignment{}, err
@@ -270,13 +277,16 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		return Assignment{}, err
 	}
 
+	// A recreated sandbox continues the previous generation, so an Expire
+	// timer armed for an earlier sandbox of this session never matches it.
+	prevGen := a.Gen
 	aw := restate.Awakeable[proto.Result](ctx)
 	a = Assignment{
 		Tenant:           req.Tenant,
 		Thread:           req.Thread,
 		Image:            req.Image,
 		Status:           StatusPending,
-		Gen:              1,
+		Gen:              prevGen + 1,
 		CreatedAt:        createdAt,
 		IdleTimeout:      idle,
 		MaxLifetime:      maximum,

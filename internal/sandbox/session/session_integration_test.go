@@ -146,7 +146,13 @@ func TestEnsureSwitchesImage(t *testing.T) {
 		t.Fatalf("python stdout = %q, want the ready line", out)
 	}
 
+	beforeSwitch := assignment()
 	switched := ensure("docs")
+	// The new sandbox continues the generation count: a timer armed for the
+	// old sandbox must never match the new one and expire it early.
+	if switched.Gen <= beforeSwitch.Gen {
+		t.Errorf("switched generation = %d, want it after the old sandbox's %d", switched.Gen, beforeSwitch.Gen)
+	}
 	if switched.Status != session.StatusActive {
 		t.Fatalf("switched status = %q, want active", switched.Status)
 	}
