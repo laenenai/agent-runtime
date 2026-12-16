@@ -1,0 +1,12 @@
+# Settings for regenerating pnpm-lock.yaml (pnpm install --lockfile-only):
+# resolve only releases at least 14 days old. The image installs with
+# --frozen-lockfile and skips dependency build scripts: every native package
+# here ships a prebuilt binary for linux.
+minimumReleaseAge: 20160
+strictDepBuilds: false
+overrides:
+  # 1.16.12 and later ship a self-extracting native addon that must write and
+  # execute a copy under a writable, exec-mounted cache directory at first
+  # load; the sandbox's root is read-only and its /tmp is noexec. 1.16.2 is the
+  # last release with a plain addon.
+  "@swc/core": "1.16.2"

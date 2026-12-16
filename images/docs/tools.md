@@ -3,5 +3,9 @@ Tools in this sandbox (no network; work in /workspace, results in /workspace/out
 - img2pdf (JPEG/PNG to PDF without re-encoding); Pillow + pillow-heif for HEIC/TIFF/WebP
 - ocrmypdf + tesseract (eng, nld, fra, deu): searchable PDFs from scans
 - pandoc, poppler-utils (pdftotext, pdfinfo, pdffonts, pdftoppm), chromium (HTML to PDF), LibreOffice 25.2
-- python3 with pandas, polars, duckdb, pyarrow, matplotlib, openpyxl, python-docx, pypdf
+- python3 with pandas, polars, duckdb, pyarrow, matplotlib, openpyxl, python-docx, python-pptx, pypdf, pdfplumber, pypdfium2, reportlab, pdf2image, pytesseract, markitdown, defusedxml, lxml
+- node 18 with docx, pptxgenjs, jszip, pdf-lib, pdfjs-dist, react, react-dom, react-icons, sharp (require/import from any directory); pnpm
+- qpdf (merge, split, rotate, decrypt PDFs), ImageMagick, zip/unzip
+- /opt/web-artifact-template: a ready React + Tailwind + shadcn/ui project (web-artifacts-builder copies it)
+- Nothing can be installed (no network): every package above is already there
 - Fonts: Calibri→Carlito, Cambria→Caladea, Arabic (Sakkal Majalla, Traditional Arabic)→Noto Naskh Arabic, Book Antiqua→P052; Aptos and other licensed fonts are substituted

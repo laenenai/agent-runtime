@@ -3,3 +3,34 @@
 # photos (HEIC/HEIF).
 pillow==13.0.0
 pillow-heif==1.9.0
+# The vendored document skills (skills/vendor/anthropic). Every version was
+# released at least 14 days before the 2026-12-16 review; numpy is
+# already pinned by base's stack.
+defusedxml==0.7.1
+lxml==6.2.1
+python-pptx==1.0.2
+pyyaml==6.0.4
+pdf2image==1.17.1
+pdfplumber==0.11.11
+pypdfium2==5.15.2
+pytesseract==0.3.13
+reportlab==5.1.3
+markitdown[docx,pptx,xlsx,pdf]==0.1.9
+# What those pull in, pinned so a rebuild resolves the same tree (each also
+# released at least 14 days before the review).
+beautifulsoup4==4.15.0
+certifi==2026.11.20
+click==8.5.1
+cobble==0.1.4
+flatbuffers==25.12.19
+idna==3.20
+magika==1.0.3
+mammoth==1.13.0
+markdownify==1.2.4
+onnxruntime==1.32.0
+pdfminer.six==20260107
+protobuf==7.36.2
+requests==2.34.2
+soupsieve==2.10
+urllib3==2.8.0
+xlsxwriter==3.3.5

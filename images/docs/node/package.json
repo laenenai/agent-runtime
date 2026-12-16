@@ -1,0 +1,17 @@
+{
+  "name": "sandbox-node-packages",
+  "private": true,
+  "description": "Node packages the docx, pptx and pdf skills require; installed with npm ci into /usr/local/lib/node_modules. Versions are exact; package-lock.json pins the rest (resolved with npm --before=2026-12-02).",
+  "dependencies": {
+    "docx": "9.16.2",
+    "jszip": "3.10.2",
+    "pdf-lib": "1.17.1",
+    "pdfjs-dist": "4.8.69",
+    "pptxgenjs": "4.0.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-icons": "5.7.0",
+    "sharp": "0.34.5",
+    "pnpm": "10.34.9"
+  }
+}

@@ -217,11 +217,17 @@ not delete them — shredding stays an operator action.
 Images are variants under `images/<variant>/`. `base` holds Python, pandas,
 DuckDB, pandoc, LibreOffice and Chromium; `docs` adds LibreOffice 25.2,
 Office-metric fonts (Carlito, Caladea), `office2pdf` (lossless PDF export),
-`img2pdf`, HEIC support and OCR (`ocrmypdf`, tesseract: eng, nld, fra, deu).
+`img2pdf`, HEIC support and OCR (`ocrmypdf`, tesseract: eng, nld, fra, deu),
+plus what the vendored document skills (`skills/vendor/anthropic`) use: Node 18
+with docx-js, pptxgenjs, pdf-lib and sharp, python-pptx, pdfplumber,
+reportlab, markitdown, qpdf, ImageMagick, and a prebuilt React/Tailwind/shadcn
+project for web artifacts. Every version is pinned (`images/docs/requirements.txt`,
+`images/docs/node/package-lock.json`, `images/docs/web-artifact-template/pnpm-lock.yaml`).
 A skill picks one with `metadata: x-runtime.sandbox.image: docs`.
 
 ```bash
 mise run image-docker -- docs        # agent-sandbox-docs:dev (docker backend)
+IMAGE_TAG=try mise run image-docker -- docs   # agent-sandbox-docs:try, leaves :dev alone
 mise run image -- docs               # build/images/docs-<arch>.ext4 + .json manifest (Lima VM)
 ```
 
