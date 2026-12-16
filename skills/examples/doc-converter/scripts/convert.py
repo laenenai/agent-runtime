@@ -172,9 +172,11 @@ def requested_fonts(src: Path) -> Counter:
 def substitutions(fonts: Counter) -> list[dict]:
     subs = []
     for face, uses in fonts.most_common():
-        got = run(["fc-match", "-f", "%{family[0]}", face]).stdout.strip()
-        if got.lower() != face.lower():
-            subs.append({"requested": face, "used": got, "uses": uses})
+        # fontconfig lists every family name of the match ("Calibri,Calibri
+        # Light"); the request is met when any of them is the requested one.
+        names = [n.strip() for n in run(["fc-match", "-f", "%{family}", face]).stdout.split(",")]
+        if face.lower() not in (n.lower() for n in names):
+            subs.append({"requested": face, "used": names[0], "uses": uses})
     return subs[:15]
 
 
