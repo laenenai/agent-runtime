@@ -3,7 +3,8 @@
 // a compact JWS whose payload is a JSON object with these fields' proto names
 // (snake_case), integers as JSON numbers and enums as the lowercase names
 // given in the comments. The README tables are normative; these messages give
-// the types and bounds.
+// the types and bounds. A receiver refuses any unknown member in all six
+// signed objects (README, Versioning).
 syntax = "proto3";
 
 package kin.threads.v1;
@@ -16,15 +17,50 @@ import "kin/threads/v1/thread_settings.proto";
 // verifies it at SendMessage (README §2.4).
 message MessageTokenClaims {
   // Iss is Kin's issuer id.
-  string iss = 1 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Aud is the runtime deployment id that holds the thread.
-  string aud = 2 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Sub is the opaque id of the person sending the message.
-  string sub = 3 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string sub = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Tenant is Kin's opaque organisation id.
-  string tenant = 4 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string tenant = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Thread is the thread id; it equals SendMessage's thread_id.
-  string thread = 5 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string thread = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // SettingsVersion is the thread's settings version at issue; at least 1.
   uint64 settings_version = 6 [(buf.validate.field).uint64 = {gte: 1}];
   // Inputs is "sha256:<hex>" of the canonical input manifest (README §11.1),
@@ -37,11 +73,24 @@ message MessageTokenClaims {
     }
   ];
   // Jti is one-time; it becomes the run's mjti.
-  string jti = 8 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string jti = 8 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Iat is when Kin signed the token, in seconds since the Unix epoch.
-  int64 iat = 9;
+  int64 iat = 9 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
   // Exp is at most 900 seconds after iat.
-  int64 exp = 10;
+  int64 exp = 10 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
 }
 
 // Actor is the party a call token acts through (README §2.6).
@@ -82,29 +131,98 @@ message Actor {
 // verifies it on every call (README §2.5).
 message CallTokenClaims {
   // Iss is the runtime deployment id; Kin pins its JWKS from configuration.
-  string iss = 1 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Aud is the Kin API: "kin-skills" for this contract.
-  string aud = 2 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Sub is the person, copied from the message token.
-  string sub = 3 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string sub = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Tenant is copied from the message token.
-  string tenant = 4 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string tenant = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Space is copied from the thread settings.
-  string space = 5 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string space = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Thread is copied from the message token.
-  string thread = 6 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string thread = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Mjti is the jti of the message token that started the run.
-  string mjti = 7 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string mjti = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Act is the acting party.
   Actor act = 8 [(buf.validate.field).required = true];
   // Scope names the endpoint family, e.g. "skills.status".
-  string scope = 9 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string scope = 9 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Jti is unique per token, for audit only.
-  string jti = 10 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string jti = 10 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Iat is when the runtime minted the token.
-  int64 iat = 11;
+  int64 iat = 11 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
   // Exp is at most 60 seconds after iat.
-  int64 exp = 12;
+  int64 exp = 12 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
 }
 
 // ApprovalCommand: typ "kin-approval+jwt", ES256, Kin signs. It carries one
@@ -112,19 +230,68 @@ message CallTokenClaims {
 // (README §9).
 message ApprovalCommand {
   // Iss is Kin's issuer id.
-  string iss = 1 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Aud is the runtime deployment id that holds the thread.
-  string aud = 2 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Tenant is Kin's opaque organisation id.
-  string tenant = 3 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Thread is the thread id.
-  string thread = 4 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string thread = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Mjti is the jti of the message token that started the run.
-  string mjti = 5 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string mjti = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Run is the runtime's run id, from the approval.requested event.
-  string run = 6 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string run = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Approval is the pending approval id, from the approval.requested event.
-  string approval = 7 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string approval = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // ActionHash is the action hash v1 of the pending action (README §9.1).
   string action_hash = 8 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
@@ -134,7 +301,14 @@ message ApprovalCommand {
     }
   ];
   // Approver is the opaque id of the person who decided.
-  string approver = 9 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string approver = 9 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Decision is "approve" or "reject".
   string decision = 10 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
@@ -152,11 +326,24 @@ message ApprovalCommand {
     (buf.validate.field).string = {max_len: 200}
   ];
   // Jti is one-time.
-  string jti = 12 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string jti = 12 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Iat is when Kin signed the command.
-  int64 iat = 13;
+  int64 iat = 13 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
   // Exp is at most 300 seconds after iat.
-  int64 exp = 14;
+  int64 exp = 14 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
 }
 
 // ControlTarget is what a control command stops or resumes, always inside
@@ -179,12 +366,18 @@ message ControlTarget {
   // Id is the thread, run or space id; empty for skill, tool and tenant.
   string id = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {max_len: 128}
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^([A-Za-z0-9._:-]+)?$"
+    }
   ];
   // Name is the skill or tool name; empty otherwise.
   string name = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {max_len: 64}
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^([A-Za-z0-9_.-]+)?$"
+    }
   ];
   // Hash narrows a skill target to one version; empty means every version.
   string hash = 4 [
@@ -198,13 +391,36 @@ message ControlTarget {
 
 // ControlCommand: typ "kin-control+jwt", ES256, Kin signs. It stops or
 // resumes Kin-owned things through the runtime's ControlService (README §10).
+// The runtime applies it only when seq is above the last seq it applied to
+// the same target.
 message ControlCommand {
   // Iss is Kin's issuer id.
-  string iss = 1 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Aud is the runtime deployment id.
-  string aud = 2 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Tenant confines the command: it never reaches another tenant's runs.
-  string tenant = 3 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Action is "stop" or "resume". Resume lifts only Kin's own stop.
   string action = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
@@ -222,14 +438,41 @@ message ControlCommand {
     (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
     (buf.validate.field).string = {max_len: 200}
   ];
-  // DurationSeconds expires a stop; 0 means until resumed. At most 30 days.
+  // DurationSeconds expires a stop at decided_at + duration_seconds; 0 means
+  // until resumed. At most 30 days.
   uint32 duration_seconds = 7 [(buf.validate.field).uint32 = {lte: 2592000}];
-  // Jti is one-time.
-  string jti = 8 [(kin.field) = {sensitivity: SENSITIVITY_PUBLIC}];
+  // Seq orders Kin's decisions on one target: strictly increasing per
+  // (tenant, target), allocated by Kin when the decision is made, and kept
+  // when the command is re-signed. At most 2^53 - 1.
+  uint64 seq = 11 [(buf.validate.field).uint64 = {
+    gte: 1
+    lte: 9007199254740991
+  }];
+  // DecidedAt is when Kin made the decision; a stop's duration runs from it.
+  // Kept when the command is re-signed.
+  int64 decided_at = 12 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Jti is one-time; a re-signed command gets a new one.
+  string jti = 8 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
   // Iat is when Kin signed the command.
-  int64 iat = 9;
+  int64 iat = 9 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
   // Exp is at most 300 seconds after iat.
-  int64 exp = 10;
+  int64 exp = 10 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
 }
 
 // InputManifestEntry is one input of a message, in the canonical input

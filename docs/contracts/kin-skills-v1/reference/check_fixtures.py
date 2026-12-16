@@ -5,7 +5,8 @@
 
 Each fixture goes through the command line (`python3 -I skillhash.py hash`),
 the same way a person would check one by hand. Exits non-zero on any mismatch,
-including a refused fixture refused for a different reason code.
+including a refused fixture refused for a different reason code. It also
+runs check_jcs.py for the JCS vectors.
 """
 import importlib.util
 import json
@@ -65,7 +66,10 @@ def main():
         print(f"{'ok  ' if ok else 'FAIL'} {d}.manifest.txt")
     total = len(expected["fixtures"]) + 3
     print(f"{total - failures}/{total} passed")
-    return 1 if failures else 0
+    # The JCS vectors (README §9.1) are checked by their own script.
+    sys.stdout.flush()
+    jcs = subprocess.run([sys.executable, "-I", os.path.join(HERE, "check_jcs.py")])
+    return 1 if failures or jcs.returncode else 0
 
 
 if __name__ == "__main__":

@@ -1,10 +1,11 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT 3. Agreed between the agent-runtime lead and the Kin lead
+- **Status:** DRAFT 4. Agreed between the agent-runtime lead and the Kin lead
   on 2026-12-16. Draft 2 applied Kin's first review (32 comments) and the
   context-only token model agreed by the product owner and the Kin lead.
-  Draft 3 applies Kin's second review (R2-1 to R2-8) and turns Kin's answers
-  to the former open points into contract text (§9 to §11). Dispositions are
+  Draft 3 applied Kin's second review (R2-1 to R2-8) and turned Kin's answers
+  to the former open points into contract text (§9 to §11). Draft 4 applies
+  Kin's third review (R3-1 to R3-6). Dispositions are
   in Appendix A. It becomes binding when the product owner confirms the
   decisions in §8 first-hand and both leads approve this document. Kin's ADR
   0021 references it pinned by commit.
@@ -15,8 +16,11 @@
 - **Versioning:**
   - A breaking change means `kin-skills-v2`, with a new path, packages and
     hash version.
-  - Additive proto fields are allowed within v1, except in the signed
-    documents (§2), whose unknown members the receiver refuses.
+  - Additive proto fields are allowed within v1, except in the **six signed
+    objects**: the settings document, message token, call token, approval
+    command, control command and input manifest. Their receivers refuse
+    unknown members, so adding a claim later needs every verifier updated
+    first, then the signer.
 - **Files:**
   - [`kin/skills/v1/skills.proto`](kin/skills/v1/skills.proto): `SkillDelivery`.
   - [`kin/threads/v1/thread_settings.proto`](kin/threads/v1/thread_settings.proto):
@@ -255,7 +259,10 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
   `iat` and `settings_version`. The record lives until the run's maximum life
   ends.
 - **A run's maximum life** is `iat + limits.max_run_seconds` of that message
-  token, using Kin's current settings for the thread. The runtime stops a run
+  token, where Kin takes the **smaller** of `max_run_seconds` in the settings
+  version recorded at issue and in the current settings. The runtime uses the
+  stricter of the two as well (§2.8), so a loosening mid-run never lets Kin
+  accept call tokens for longer than the run may live. The runtime stops a run
   at that age; Kin's checks add the 60 s leeway.
 - **Kin refuses (401) a call token** whose `mjti`:
   - is unknown;
@@ -643,8 +650,11 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   `agents.approve`). Approvals appear as cards in the person's Kin inbox.
 - **Kin learns of a pending approval** from the run's `approval.requested`
   event (`WatchRun`), which carries the run id, the approval id, the tool
-  name, the arguments, the action hash and, for a destructive tool, the
-  confirmation phrase.
+  name, the arguments, the action hash, the **run's current label** and, for
+  a destructive tool, the confirmation phrase.
+- **Kin shows the card only to approvers cleared for that label**: the
+  arguments may carry data at the run's label, so a person whose access does
+  not cover it never sees them.
 - **The decision reaches the runtime as a Kin-signed approval command**
   through the runtime's `Approve` RPC (a new field
   `ApproveRequest.kin_approval = 5`, the compact JWS; `run_id`, `approval_id`
@@ -669,6 +679,15 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   in that tenant, that `action_hash` equals the pending action's, and the
   confirmation phrase for a destructive tool. It then **drops its own
   approver-role check** for Kin threads: the signature is the authority.
+- **On a Kin thread, an `Approve` without `kin_approval` is refused**, whatever
+  role the caller has, so the role-based path cannot go around Kin's live
+  decision. The runtime records the approver from Kin's signature.
+- **Lifetime and retries:** 300 s is confirmed by Kin. The command is also
+  bounded by the pending approval's `approval_wait_seconds`. Kin's outbox
+  re-signs the same decision (new `jti`, `iat`, `exp`) until the runtime
+  acknowledges it, and **checks the approver's permission again** before each
+  re-signing. After the first decision the approval is no longer pending, so
+  a later copy is refused.
 - **Limits:** each approval waits at most `approval_wait_seconds`; a run may
   request at most `max_approvals_per_run`, and the next request ends the run.
 
@@ -684,10 +703,30 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
 - `arguments` is the object exactly as the `approval.requested` event carries
   it; numbers follow RFC 8785 (IEEE 754 double), so both sides parse them as
   doubles before canonicalising.
+- **This contract's JCS profile** (also used by §11.1), on top of RFC 8785:
+  - the input is UTF-8 I-JSON: a duplicate key is `duplicate_key`, a lone
+    surrogate is `lone_surrogate`, and anything that is not JSON (`NaN`,
+    `Infinity`) is `invalid_json`;
+  - **a number whose written value has a magnitude above 2^53, or that is not
+    finite as a double, is refused (`unsafe_number`)**, because two such
+    values can hash the same after parsing. This includes `1e21` and
+    `9007199254740992.5`; `9007199254740992` (2^53) itself is accepted;
+  - keys sort by UTF-16 code units (so U+1F600 sorts before U+FB33), strings
+    keep every character literally except `"`, `\`, `\b`, `\f`, `\n`, `\r`,
+    `\t` and `\u00xx` below U+0020, and numbers use ECMAScript's form
+    (`1.0` → `1`, `1e3` → `1000`, `-0` → `0`, `1e-7` → `1e-7`).
+- An action that the profile refuses cannot be approved: the runtime refuses
+  the approval request itself and ends the tool call with that reason code.
 - The runtime puts its own `action_hash` in the event, and Kin recomputes it
   before showing the card; a mismatch is not shown.
-- **Test vector:** tool `write_file`, arguments
-  `{"path":"report.md","overwrite":true,"lines":3}` canonicalise to
+- **Test vectors** are in [`fixtures/jcs-vectors.json`](fixtures/jcs-vectors.json):
+  RFC 8785's key-order example, nested and non-ASCII keys, string escapes and
+  non-BMP characters, number forms, each refusal, and action hashes. The
+  expected strings were written by hand from RFC 8785;
+  `python3 -I reference/check_jcs.py` checks the reference profile
+  ([`reference/jcs.py`](reference/jcs.py)) against them, and
+  `check_fixtures.py` runs it too. The simplest one: tool `write_file`,
+  arguments `{"path":"report.md","overwrite":true,"lines":3}` canonicalise to
   `{"arguments":{"lines":3,"overwrite":true,"path":"report.md"},"tool":"write_file","v":1}`,
   whose hash is
   `sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843`.
@@ -703,6 +742,9 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
     runtime-local and independent.
   - A Kin `resume` lifts only Kin's own stop; it never lifts an operator stop,
     and an operator resume never lifts Kin's.
+  - **A resume lifts the stop on exactly the target it names.** Resuming a
+    skill does not lift a space-level or tenant-level stop, and resuming a
+    tenant does not lift a skill, tool, space, thread or run stop.
 - **Delivery:** a new `ControlService.ApplyKinControl` RPC carrying the
   compact JWS (`ApplyKinControlRequest.command`), POST only, with Kin's
   service credential (§2.2). Claims (`ControlCommand`):
@@ -714,14 +756,38 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
   | `tenant` | confines the command to that tenant's threads and runs |
   | `action` | `stop` or `resume` |
   | `target` | `{kind, id, name, hash}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone |
-  | `reason` | required for `stop`, ≤ 200 chars, shown to the model and the person |
-  | `duration_seconds` | 0 (until resumed) to 30 days |
+  | `reason` | required for `stop`, ≤ 200 chars, shown to the person, and to the model only as untrusted text inside a delimited system notice, never mixed into instructions |
+  | `seq` | strictly increasing per `(tenant, target)`; Kin allocates it when the decision is made |
+  | `decided_at` | when Kin made the decision |
+  | `duration_seconds` | 0 (until resumed) to 30 days, counted from `decided_at` |
   | `jti` | one-time |
   | `iat`, `exp` | `exp − iat` ≤ 300 s |
 
 - **The runtime checks** the §2.7 rules, the signature, `typ`, `aud`, `jti`,
-  and that a `thread`, `run` or `space` target belongs to `tenant`. A stop
-  applies from the next step of every affected run.
+  and that a `thread`, `run` or `space` target belongs to `tenant`.
+- **Ordering:** the runtime applies a command only when its `seq` is greater
+  than the last `seq` it applied to that exact target. Any other command,
+  including the same `seq` with a different `jti`, is **not applied** and is
+  answered `stale`, so Kin's outbox stops retrying it. `ApplyKinControl`
+  answers `applied` or `stale`. A late or re-signed old stop can therefore
+  never undo a newer resume.
+- **Durability:** Kin's stops, with the last applied `seq` per target, are
+  stored in the runtime's NATS KV bucket **`controls`** (file storage,
+  replicated; the kill-switch design §4) under a key space of their own,
+  separate from operator switches. They survive restarts, and every runtime
+  process sees them through its controls watcher.
+- **Timed stops** end at `decided_at + duration_seconds`, whatever the delivery
+  delay, so a late delivery cannot lengthen a stop. A stop that has already
+  ended on arrival still records its `seq`.
+- A stop applies from the next step of every affected run.
+- **Lifetime and retries:** 300 s is confirmed by Kin. Kin's outbox re-signs
+  the same decision (same `seq` and `decided_at`; new `jti`, `iat` and `exp`)
+  until the runtime acknowledges it; an expired command is never resent
+  unchanged.
+- **Kin enforces its own stops at once**, whatever the delivery: a stopped
+  thread, run, space or tenant answers 401 to every call token, and a stopped
+  skill answers `STATE_STOPPED` and 403. So Kin data is cut even while the
+  push lags.
 - **Kin's skill kill switch** also keeps acting through `GetStatus` and the
   403 on the bundle GET; a `skill` control command only cuts the 30 s status
   cache.
@@ -786,11 +852,17 @@ labels of §11.2.
   thread check and the run binding (§2.9); refusals mapped to the declared
   `unauthenticated` value; the audit line of §2.10.
 - **POST only** on that listener, asserted by a test.
-- **The message-token record and the per-run ACTIVE record** (§2.9).
+- **The message-token record and the per-run ACTIVE record** (§2.9), with
+  the run's maximum life taken as the smaller of the value at issue and the
+  current one.
 - **The settings outbox** with retry until acknowledged (§2.8).
 - **Signing** of settings documents, message tokens, approval and control
-  commands with deployment-bound `aud` (§2.2); the approval inbox and the live
-  approver decision (§9).
+  commands with deployment-bound `aud` (§2.2); the approval inbox, shown only
+  to approvers cleared for the run's label, and the live approver decision,
+  checked again before every re-signing (§9).
+- **Controls** (§10): a `seq` per `(tenant, target)` allocated at decision
+  time, `decided_at`, an outbox that re-signs until acknowledged, and Kin's
+  own stops enforced at once on its side.
 - **Unicode** (§4.1): a 16.0.0 general-category table (for example
   `unicode-general-category = "=1.1.0"` as a named, audited dependency, or a
   generated table); a simple-fold table generated from the vendored
@@ -825,8 +897,17 @@ Kin's.
   with an unknown member is refused; `max_run_seconds < seconds` is refused.
 - **Inputs:** a manifest digest mismatch, a missing claim with inputs, and a
   claim without inputs are each refused; the §11.1 test vector reproduces.
-- **Approvals:** the §9.1 test vector reproduces; a command whose
-  `action_hash` differs from the pending action is refused.
+- **Approvals:** every vector in `fixtures/jcs-vectors.json` reproduces; a
+  command whose `action_hash` differs from the pending action is refused; **on
+  a Kin thread, an `Approve` without `kin_approval` is refused**, even from a
+  caller with the approver role.
+- **Control ordering:** an old `stop` (lower `seq`) arriving after a newer
+  `resume` for the same target is answered `stale` and changes nothing; a
+  re-signed copy of an applied command (same `seq`, new `jti`) is `stale`.
+- **Control durability:** after a runtime restart, Kin's stops are still in
+  force, and a timed stop still ends at `decided_at + duration_seconds`.
+- **Control precedence:** resuming a skill leaves a tenant-level stop in force,
+  and resuming the tenant leaves the skill stop in force.
 
 ## Appendix A. Disposition of Kin's reviews
 
@@ -897,3 +978,17 @@ about.
 | §9 (c) availability | Kept pending the owner (§8.2), with Kin's limits (§6). |
 | §9 (d) other apps | Done (§2.2): per-issuer configuration; dev issuer refused in production. |
 | §9 (e) input labels | Done (§11): `inputs` digest over a JCS manifest with a test vector; labels on Kin data raise the run's label by join. |
+
+### Round 3 (draft 3)
+
+| Item | Disposition |
+|---|---|
+| R3-1 control ordering | Done (§10): `seq` per `(tenant, target)` allocated by Kin at decision time; not greater than the last applied (including the same `seq` with a new `jti`) → not applied, answered `stale`; Kin's stops stored durably in the runtime's NATS KV bucket `controls`; `duration_seconds` from `decided_at`; 300 s confirmed with the outbox re-signing; Kin cuts its own data at once. Conformance tests added (§14). |
+| R3-2 approvals | Done (§9): on a Kin thread an `Approve` without `kin_approval` is refused, whatever the caller's role; conformance test added (§14). |
+| R3-3 approval command | Done (§9): 300 s confirmed and bounded by `approval_wait_seconds`; the approver re-checked before each re-signing; `approval.requested` carries the run's current label and Kin shows the card only to approvers cleared for it. |
+| R3-4 precedence | Done (§10): a resume lifts exactly the target it names; `reason` reaches the model only as untrusted text in a delimited system notice. |
+| R3-5 run life | Done (§2.9, §13): the smaller of `max_run_seconds` at issue and now. |
+| R3-6 JCS | Done (§9.1): the profile written out; vectors in `fixtures/jcs-vectors.json` (RFC 8785 key-order example with non-BMP and UTF-16 ordering, nested non-ASCII keys, escapes, number forms `1.0`, `1e3`, `-0`, `0.30000000000000004`, `1.5`, `1e-7`) checked by `reference/check_jcs.py`. **One deviation:** Kin asked for a `1e21` formatting vector, but the lead's rule refuses every number with a magnitude above 2^53, so `1e21` is a refusal vector (`unsafe_number`) and the exponent form is shown with `1e-7` and `1.5e-7`. |
+| Typed views | Confirmed by Kin. Every id member of the views has `required`, `max_len: 128` and the id pattern; `iat`, `exp` and `decided_at` are `required` with `gt: 0`; "unknown members refused" covers all six signed objects (Versioning). |
+| `GetSuggestedSkills` | Name kept. |
+| §8.2, §12 | Still pending, unchanged. |
