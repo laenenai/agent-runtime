@@ -143,6 +143,9 @@ func runExec(ctx context.Context, env Env, args json.RawMessage, lang string) (R
 	if res, ok := decode(args, &in); !ok {
 		return res, nil
 	}
+	if strings.TrimSpace(in.Code) == "" {
+		return invalidArguments(errors.New(`"code" is required: the script to run`)), nil
+	}
 	if env.Sandbox == nil {
 		return Result{}, fmt.Errorf("tools: %s: %w", lang, errNoSandbox)
 	}

@@ -344,3 +344,28 @@ func (s *fakeSandbox) Export(_ context.Context, path string) (string, error) {
 	s.exportPath = path
 	return s.exportKey, s.exportErr
 }
+
+// TestExecRejectsWrongArguments pins the live bug where a model sent
+// {"command": ...} to bash: the unknown field was ignored, an empty script ran
+// and "exit 0" with no output made the model believe output was suppressed.
+// Unknown fields and a missing script are refused, naming the right field,
+// and nothing runs.
+func TestExecRejectsWrongArguments(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ tool, args, want string }{
+		{"bash", `{"command":"echo hi"}`, `unknown field "command"`},
+		{"bash", `{"command":"echo hi"}`, `"code"`},
+		{"python", `{"script":"print(1)"}`, `unknown field "script"`},
+		{"bash", `{}`, `"code" is required`},
+		{"bash", `{"code":"   "}`, `"code" is required`},
+	} {
+		sb := &fakeSandbox{exec: proto.Result{Exit: &proto.ExitInfo{Code: 0}}}
+		res := invoke(t, tc.tool, tc.args, withSandbox(sb))
+		if !res.IsError || !strings.Contains(res.Content, tc.want) {
+			t.Errorf("%s %s: result = %q (error %v), want an error containing %q", tc.tool, tc.args, res.Content, res.IsError, tc.want)
+		}
+		if sb.lastLang != "" {
+			t.Errorf("%s %s: ran %q although the arguments were wrong", tc.tool, tc.args, sb.lastCode)
+		}
+	}
+}

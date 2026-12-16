@@ -17,9 +17,14 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -173,12 +178,39 @@ func invalidArguments(err error) Result {
 }
 
 // decode unmarshals args into v, returning the model-visible result and false
-// when the arguments do not fit.
+// when the arguments do not fit. Unknown fields are refused: a model that
+// sends {"command": ...} where the tool takes "code" must hear so, not have
+// an empty call succeed silently. The error names the fields the tool takes.
 func decode(args json.RawMessage, v any) (Result, bool) {
-	if err := json.Unmarshal(args, v); err != nil {
-		return invalidArguments(err), false
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		msg := strings.TrimPrefix(err.Error(), "json: ")
+		if fields := jsonFields(v); len(fields) > 0 {
+			msg += "; this tool takes: " + strings.Join(fields, ", ")
+		}
+		return invalidArguments(errors.New(msg)), false
 	}
 	return Result{}, true
+}
+
+// jsonFields lists the JSON names of v's struct fields, quoted, in order.
+func jsonFields(v any) []string {
+	t := reflect.TypeOf(v)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	var names []string
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			names = append(names, strconv.Quote(name))
+		}
+	}
+	return names
 }
 
 // funcTool adapts one spec and invoke function to the Tool interface. Every
