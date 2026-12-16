@@ -1,7 +1,11 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
-- **Status:** DRAFT 7, on branch `docs/kin-v1-additions` for the Kin lead's
-  review. Draft 7 records the product owner's first-hand decisions of
+- **Status:** DRAFT 8, on branch `docs/kin-v1-additions` for the Kin lead's
+  review. Draft 8 applies Kin's round 7 review of draft 7 (cd44318): the
+  consent flow binds the token to the Kin session (R7-1), descriptors cannot
+  move tokens (R7-2), erasure survives a restore (R7-3), and the tool
+  context token is pairwise for outside services (R7-4) (Appendix A,
+  Round 7). Draft 7 recorded the product owner's first-hand decisions of
   2026-12-16 (§8 items 4 and 5; context per thread and per message) and
   Kin's conditions on them: §12d rewritten (the person's own access first),
   §12e new (context for tools), `erase_subject`, and token caps raised to
@@ -32,11 +36,11 @@
 - **Versioning:**
   - A breaking change means `kin-skills-v2`, with a new path, packages and
     hash version.
-  - Additive proto fields are allowed within v1, except in the **twelve
+  - Additive proto fields are allowed within v1, except in the **fourteen
     signed objects**: the settings document, message token, call token, job
-    call token, connect call token, tool context token, approval command,
-    control command, job document, connect intent, connection descriptor and
-    input manifest. Their receivers refuse unknown members, so adding a claim later
+    call token, connect call token, sync call token, tool context token,
+    approval command, control command, job document, connect intent,
+    connect confirm, connection descriptor and input manifest. Their receivers refuse unknown members, so adding a claim later
     needs every verifier updated first, then the signer. Draft 5 adds members
     to the settings document (`approval_hold_seconds`), the message and call
     tokens (`agent`, `grant`) and the control command (`target.space`,
@@ -45,15 +49,17 @@
     and the rule applies from the first deployment. Draft 7 adds `ctx` to
     the settings document and the message token, `target.person` and the
     action `erase_subject` to the control command, and four new signed
-    objects.
+    objects. Draft 8 adds the action `offboard_tenant`, the descriptor's
+    `issuer` and `operator`, and two new signed objects (connect confirm,
+    sync call token).
 - **Files:**
   - [`kin/skills/v1/skills.proto`](kin/skills/v1/skills.proto): `SkillDelivery`.
   - [`kin/threads/v1/thread_settings.proto`](kin/threads/v1/thread_settings.proto):
     the settings document, `SensitivityLabel`, `RunState`, `GetThreadSettings`.
   - [`kin/threads/v1/signed_documents.proto`](kin/threads/v1/signed_documents.proto):
     the claims of the message token, call token, job call token, connect
-    call token, tool context token, approval command, control command and
-    input manifest.
+    call token, sync call token, tool context token, approval command,
+    control command and input manifest.
   - [`kin/agents/v1/agents.proto`](kin/agents/v1/agents.proto): `GetRunContext`,
     `LandRun`, `GetTranscriptGrant` (§12).
   - [`kin/memory/v1/memory.proto`](kin/memory/v1/memory.proto): the memory and
@@ -67,10 +73,12 @@
   - [`laenenai/agentruntime/jobs/v1/jobs.proto`](laenenai/agentruntime/jobs/v1/jobs.proto):
     the runtime's `RunJob` and `ListJobTools` (§12b).
   - [`kin/connections/v1/connections.proto`](kin/connections/v1/connections.proto):
-    the connect intent, the connection descriptor and `ReportConnectCompleted`
-    (§12d).
+    the connect intent, the connect confirm, the connection descriptor and
+    `ReportConnectCompleted` (§12d).
+  - [`kin/threads/v1/destructions.proto`](kin/threads/v1/destructions.proto):
+    `ListDestructions` (§12d.6).
   - [`laenenai/agentruntime/connections/v1/connections.proto`](laenenai/agentruntime/connections/v1/connections.proto):
-    the runtime's `PutConnection` (§12d.3).
+    the runtime's `PutConnection` and `ConfirmConnect` (§12d.3, §12d.4).
   - [`reference/`](reference/): skill hash v1 reference, fixture generator and checker.
   - [`buf.yaml`](buf.yaml), [`VENDORED.md`](VENDORED.md): lint settings and vendored files.
 
@@ -244,7 +252,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `space` | copied from the thread settings |
 | `mjti` | the `jti` of the message token that started the run |
 | `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
-| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b) and `connect.report` (§12d) |
+| `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b), `connect.report` (§12d.4) and `erase.sync` (§12d.6) |
 | `agent`, `grant` | copied unchanged from the run's message token; absent when it has none |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
@@ -275,7 +283,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
 | `kin-skills` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
 | `kin-agents` (§12) | `runtime` only, for `run.context`, `run.land` and `run.transcript_grant` only | the run's own calls, made before or after any skill or tool |
 | `kin-memory` (§12.4) | `skill` or `tool`, never `runtime` | see below |
-| `kin-files` (§12a, §12b, §12d) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` (job call token) and `connect.report` (connect call token) only | the audience for run-less runtime reports bound to a Kin-issued object (§12d.4) |
+| `kin-files` (§12a, §12b, §12d) | `skill` or `tool` for `files.read` and `files.write`; `runtime` for `jobs.report` (job call token), `connect.report` (connect call token) and `erase.sync` (sync call token) only | the audience for run-less runtime reports bound to a Kin-issued object (§12d.4) |
 
 - **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
   Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
@@ -487,6 +495,7 @@ whole budget.
 | `files.write` | 30/min | 60/min | 600/min | 2,400/min |
 | `jobs.report` | n/a (per job: 10/min) | n/a | 3,000/min | 12,000/min |
 | `connect.report` | n/a (per intent: 10/min) | n/a | 600/min | 2,400/min |
+| `erase.sync` | n/a | n/a | n/a | 60/min |
 
 An excess answers `resource_exhausted` / 429 with `Retry-After`.
 
@@ -939,8 +948,8 @@ Additive to §9. A run may wait for an approval longer than it may live.
   | header `typ` | `kin-control+jwt`, `alg` `ES256` |
   | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
   | `tenant` | confines the command to that tenant's threads and runs |
-  | `action` | `stop` or `resume` (here); `cancel_run` (§10a); `shred` (§12.7); `erase_subject` (§12d.5) |
-  | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone; `person` by `person`, for `erase_subject` only. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
+  | `action` | `stop` or `resume` (here); `cancel_run` (§10a); `shred` (§12.7); `erase_subject` and `offboard_tenant` (§12d.5) |
+  | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone; `person` by `person`, for `erase_subject` only; `tenant` alone also for `offboard_tenant`. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
   | `reason` | required for `stop`, ≤ 200 chars, shown to the person, and to the model only as untrusted text inside a delimited system notice, never mixed into instructions |
   | `seq` | strictly increasing per `(tenant, target)`; Kin allocates it when the decision is made |
   | `decided` | when Kin made the decision |
@@ -1417,12 +1426,24 @@ supports.
   authorization specification). A tool gets a token minted for it.
 - **The person** is the run's `sub`; under a standing grant, the person who
   granted it (§12.8).
+- **PKCE is required** for every flow through §12d.4 (S256 only). A provider
+  without PKCE cannot be used for `person_consent`, nor as the IdP behind
+  `token_exchange` or `id_jag`.
+- **Client authentication** at the provider: `private_key_jwt` (RFC 7523)
+  where the provider supports it, so no shared secret exists; otherwise a
+  client secret at the static path (§12d.2).
 - **Inside services** (the organisation's own APIs behind the IdP) use the
   same consent flow (§12d.4) to capture the person's IdP refresh token with
   `offline_access`, stored under the tenant's **IdP connection** (a
   connection of its own, named by `idp_connection_id` on the connections
   that use it). `token_exchange` and `id_jag` start from it. Kin does not
-  keep the sign-in IdP token.
+  keep the sign-in IdP token. Because this is the most powerful token
+  stored (it can mint for every inside service):
+  - its scopes are only `offline_access` plus what the exchange needs;
+  - it is **sender-constrained** (DPoP, RFC 9449, or mTLS-bound, RFC 8705)
+    where the IdP supports it;
+  - the IdP connection's `max_idle_days` defaults to **30**;
+  - revoking it at the IdP is part of disconnect and erasure (§12d.5).
 
 ### 12d.2 Where credentials live
 
@@ -1432,20 +1453,27 @@ supports.
 - **Layout:** one KV v2 mount per tenant, `kin-conn/<tenant>`.
   - `kin-conn/<tenant>/<connection_id>`: the connection's own secret: the
     static key (`static_key`), or the broker's OAuth client secret at the
-    provider (other modes). **Kin is write-only here** (`create`, `update`,
-    `delete`; no `read`, no `list`; cert auth per runtime deployment; the
-    policy matches one path segment, so it never reaches a person's entry).
-    Kin's events hold only the path and the KV version.
+    provider when `private_key_jwt` is not available. **Kin is write-only
+    here** (`create`, `update`, `delete`; no `read`, no `list`; cert auth per
+    runtime deployment; the policy matches one path segment, so it never
+    reaches a person's entry). Kin's events hold only the path and the KV
+    version.
   - `kin-conn/<tenant>/<connection_id>/<person>`: the person's token
-    (refresh token and current access token). **Kin never touches these.**
+    (refresh token and current access token), active or pending (§12d.4).
+    **Kin never touches these.**
 - **Encrypted per person.** Each person's entries are encrypted with a
   **per-person transit key** (`kin-conn-<tenant>-<person>`) before they are
   written. Destroying that key makes all of the person's tokens unreadable,
-  not only one KV entry.
+  not only one KV entry. **Kin's OpenBao identity has no transit policy at
+  all**, so it can neither decrypt nor use these keys.
+- **Live copies** of a person's tokens (the sealed revocation queue, any
+  in-memory access-token cache) are sealed under, or flushed with, that
+  person's key, so destroying the key reaches them too.
 - **Minimal scopes per connection**, from the descriptor; the administrator
   sees them when connecting.
 - **Maximum lifetime.** A person's token not used for `max_idle_days`
-  (default 90) is revoked and deleted; the person reconnects.
+  (default 90; 30 for an IdP connection) is revoked and deleted; the person
+  reconnects.
 - **Every mint is audited**: each time the broker obtains or injects a
   credential for a call, with Kin's opaque person id, the connection, the
   tool and the run; never token material.
@@ -1454,7 +1482,6 @@ supports.
 
 ### 12d.3 Connection descriptors
 
-How the runtime learns a connection (proposed in draft 7, for Kin's review):
 Kin pushes a **connection descriptor** (`typ: kin-connection+jwt`, ES256,
 `kin.connections.v1.ConnectionDescriptorClaims`) to the runtime's
 `ConnectionService.PutConnection` (mTLS as defence in depth), through an
@@ -1462,10 +1489,28 @@ outbox that re-signs until it gets `applied` or `stale`. It carries
 `tenant`, `connection_id`, a strictly increasing `version`, `state`
 (`active` | `removed`), the MCP `endpoint`, `auth_mode`, `scopes`,
 `context_keys` (§12e), `max_idle_days`, `idp_connection_id`, the provider's
-authorization, token and revocation endpoints, the broker's `client_id`,
-`shared` (true for `static_key`), and `jti`, `iat`, `exp` (≤ 300 s). A
+`issuer` and its authorization, token and revocation endpoints, the
+broker's `client_id`, `shared` (true for `static_key`), `operator`
+(`outside` | `runtime` | `kin`, §12e), and `jti`, `iat`, `exp` (≤ 300 s). A
 version at or below the stored one is `stale`. `removed` deletes and
 revokes every person's token of the connection.
+
+The descriptor decides where tokens go, so it may not move them:
+
+- **Immutable** for a `connection_id`: `authorization_endpoint`,
+  `token_endpoint`, `revocation_endpoint`, `issuer`, `idp_connection_id`,
+  `operator`, and the **host** of `endpoint` (its path may change). A
+  version that changes any of them is refused (`invalid_argument`).
+  Changing provider means a new connection and new consent.
+- **`scopes` may only shrink** on update. Widening them needs a new
+  connection, or new consent by each person.
+- **No private addresses.** Every endpoint is `https`. The broker refuses
+  private, loopback, link-local and unspecified addresses (IPv4 and IPv6,
+  including mapped forms) **at `PutConnection`** (for IP literals and for
+  each address the host resolves to then) and **again at every use** (the
+  start of a consent flow, every token, revocation and MCP call), after DNS
+  resolution, connecting to the address it checked (no re-resolution in
+  between).
 
 ### 12d.4 Consent flow
 
@@ -1475,67 +1520,130 @@ revokes every person's token of the connection.
    kin-connect+jwt`, ES256, `kin.connections.v1.ConnectIntentClaims`):
    `iss`, `aud` (the deployment), `tenant`, `person`, `connection_id`,
    requested `scopes` (⊆ the descriptor's), a `nonce` (128 to 256 random
-   bits), a single-use `jti`, `iat` and `exp` (≤ 10 minutes).
-2. **PKCE and state at the broker.** The broker verifies the intent (§2.7
+   bits), a single-use `jti`, `iat` and `exp` (≤ 10 minutes). Kin records the
+   intent's `jti` against the Kin session that asked for it.
+2. **Origin check.** The broker accepts the POST only when `Origin` equals
+   Kin's origin, configured per issuer (and, where sent, `Sec-Fetch-Site`
+   is `same-site` or `same-origin`). Otherwise it answers 403. This stops a
+   cross-site auto-submit of someone else's intent.
+3. **PKCE and state at the broker.** The broker verifies the intent (§2.7
    rules, signature, `typ`, `aud`, `jti` unused), then **generates the PKCE
-   pair itself**, keeps the verifier bound to the intent, sets a host-only,
-   `Secure`, `HttpOnly`, `SameSite=Lax` cookie bound to the nonce, and sends
-   the browser to the provider's authorization endpoint with the
-   `code_challenge` (S256), the scopes and `state = nonce`. The intent
-   carries no challenge.
-3. **Callback.** The broker's `/callback` accepts a code only with a `state`
-   that names a verified, unused, unexpired intent and the matching cookie
-   from the same browser. The intent is then spent.
-4. **Token.** The broker redeems the code with the verifier it holds, and
-   stores the token at `kin-conn/<tenant>/<connection_id>/<person>`,
-   encrypted under the person's transit key.
-5. **Report.** The broker reports `ReportConnectCompleted{person,
-   connection_id, scopes_granted, expires_at}` to Kin
-   (`kin.connections.v1.ConnectReports`) with a **connect call token**
-   (`typ: runtime-connect-call+jwt`: `iss`, `aud` `kin-files`, `tenant`,
-   `intent` = the intent's `jti`, `act` runtime, `scope` `connect.report`,
-   `jti`, `iat`, `exp` ≤ 60 s), from its outbox until Kin answers. Kin checks
-   that the intent is one it signed for that tenant and deployment, that
-   person and connection match, and that the report is within the intent's
-   `exp` plus 24 hours.
-6. **Return.** The broker sends the browser back to Kin's return URL, fixed
-   per issuer in the broker's configuration (never taken from the request).
-   A refused or failed consent stores nothing and returns an error code.
+   pair itself** (S256 only), keeps the verifier bound to the intent, sets a
+   host-only, `Secure`, `HttpOnly`, `SameSite=Lax` cookie bound to the
+   nonce, and sends the browser to the provider's authorization endpoint
+   with the `code_challenge`, the scopes, `state = nonce`,
+   **`response_mode=query`**, and the connection's own redirect URI
+   **`/callback/<connection_id>`**. The intent carries no challenge.
+4. **Callback.** `/callback/<connection_id>` accepts a code only by a
+   top-level GET (`response_mode=query`; a `form_post` response is
+   refused), with a `state` that names a verified, unused, unexpired intent
+   **for that connection**, and the matching cookie. Where the provider
+   sends the RFC 9207 `iss` parameter, it must equal the descriptor's
+   `issuer`. The redirect URI per connection and the `iss` check defend
+   against mix-up attacks. The intent is then spent.
+5. **Pending token.** The broker redeems the code with its verifier, deletes
+   the verifier, and stores the token as **pending**: sealed under the
+   person's key, not usable by any call, and deleted and revoked after **10
+   minutes** if not confirmed.
+6. **Return and session check at Kin.** The broker sends the browser back to
+   Kin's return URL, fixed per issuer in the broker's configuration (never
+   taken from the request), with the intent's `jti`. Kin's return page
+   checks, on its own site, that the browser's Kin session is the one that
+   asked for that intent (step 1) and belongs to the intent's `person`.
+7. **Confirm.** Kin then calls the broker's
+   `ConnectionService.ConfirmConnect` with a Kin-signed **connect confirm**
+   (`typ: kin-connect-confirm+jwt`, ES256,
+   `kin.connections.v1.ConnectConfirmClaims`: `iss`, `aud`, `tenant`,
+   `intent` = the intent's `jti`, `person` = Kin's session person,
+   `decision` `confirm` or `discard`, `jti`, `iat`, `exp` ≤ 300 s), over mTLS
+   like every other Kin-to-runtime command. The broker checks that `person`
+   equals the intent's person. On `confirm` it activates the token; on
+   `discard`, or a mismatch, it deletes and revokes it. Kin sends `discard`
+   whenever its session check fails.
+8. **Report.** After `confirm`, the broker reports
+   `ReportConnectCompleted{person, connection_id, scopes_granted,
+   expires_at}` to Kin (`kin.connections.v1.ConnectReports`) with a
+   **connect call token** (`typ: runtime-connect-call+jwt`: `iss`, `aud`
+   `kin-files`, `tenant`, `intent` = the intent's `jti`, `act` runtime,
+   `scope` `connect.report`, `jti`, `iat`, `exp` ≤ 60 s), from its outbox
+   until Kin answers. Kin checks that the intent is one it signed for that
+   tenant and deployment, that person and connection match, and that the
+   report is within the intent's `exp` plus 24 hours. Kin is idempotent by
+   the intent's `jti`; other content answers `already_reported_differently`.
+   A refused or failed consent stores nothing and returns to Kin with an
+   error code.
 
-**Kin never sees an authorization code or a token.**
+**Kin never sees an authorization code or a token.** Steps 2, 6 and 7 bind
+the token to the person whose Kin session started the flow (RFC 9700 §4.7,
+CSRF on account linking): a valid intent alone is not enough.
 
-**Why `kin-files` for `connect.report`:** it is already the one Kin audience
-that accepts a **run-less** `runtime` token bound to a Kin-issued object
-(the job, §12b), with the checks "issued by Kin to this tenant and
-deployment, still open, within its window". A connect flow is the same
-shape: no thread and no `mjti`, bound to a Kin-issued intent. `kin-agents`
-is bound to runs through the `mjti` (§2.9), so a run-less scope there would
-mix two binding models in one verifier.
+**Why `kin-files` for `connect.report`:** it is the Kin audience that
+accepts **run-less** `runtime` tokens bound to a Kin-issued object (the job,
+§12b), with the checks "issued by Kin to this tenant and deployment, still
+open, within its window". A connect flow is the same shape. `kin-agents` is
+bound to runs through the `mjti` (§2.9).
 
 ### 12d.5 Disconnect, erasure and offboarding
 
 - **Disconnect** (the person, or a `removed` descriptor): the broker deletes
   the entry **and** revokes the token at the provider (RFC 7009 where
   supported), retrying the revocation best-effort for up to 24 hours from a
-  sealed queue. Every attempt is audited.
+  queue sealed under the person's key. Every attempt is audited.
+  Disconnecting the IdP connection also revokes the IdP refresh token.
 - **Erasure of a person:** a Kin-signed `kin-control+jwt` with `action:
   erase_subject` and `target: {kind: "person", person}` in the command's
   `tenant`, under the §10 rules (`seq` per target, outbox, 300 s life,
-  `applied | stale`). The broker revokes the person's tokens at the
-  providers (best-effort, for at most 5 minutes), deletes the entries, and
-  **destroys the person's transit key**. It answers `applied` only once the
-  key is destroyed. Nothing lifts an erasure. Runs and threads of the person
-  are Kin's to shred (§12.7).
+  `applied | stale`). The broker:
+  1. revokes the person's tokens at the providers, the IdP refresh token
+     included, best-effort for **at most 5 minutes**; a revocation still
+     failing then is **abandoned and audited**, and never retried after the
+     key is gone;
+  2. deletes the entries and flushes live copies;
+  3. **destroys the person's transit key**;
+  4. answers `applied`, only now. The answer is asynchronous to delivery, so
+     the command's 300 s life does not limit the 5 minutes.
+
+  Nothing lifts an erasure. Runs and threads of the person are Kin's to
+  shred (§12.7).
+- **Offboarding a tenant:** Kin deletes its connections and sends a
+  Kin-signed `kin-control+jwt` with `action: offboard_tenant` and `target:
+  {kind: "tenant"}`. The runtime removes the `kin-conn/<tenant>` mount and
+  **destroys the tenant key** (transit) and the tenant's per-person transit
+  keys, which makes every thread, run and person key of the tenant
+  unreadable in one step (§12.7), then answers `applied`.
 - **Unavailable.** If OpenBao or the provider is unreachable, the tool
   answers `unavailable` as a tool result; nothing falls back to another
   credential or mode.
 - **Operations.** The runtime side owns HA, backup and restore for this
-  OpenBao, which is stateful and critical.
-- **Offboarding a tenant:** Kin deletes its connections; the runtime's
-  operator removes the `kin-conn/<tenant>` mount and **destroys the tenant
-  key** (transit), which makes every thread and run key of the tenant
-  unreadable in one step (§12.7); the tenant's per-person transit keys are
-  destroyed with it.
+  OpenBao, which is stateful and critical (§12d.6).
+
+### 12d.6 Backups and the post-restore sweep
+
+A restore must not bring back a destroyed key.
+
+- **Retention.** The runtime's OpenBao backups (raft snapshots), and the
+  backups of the object store and journal holding sealed content, are kept
+  for at most **30 days**.
+- **The sweep.** After a restore, before the restored runtime serves
+  anything (no run, no tool call, no broker request), it calls Kin's
+  `kin.threads.v1.DestructionLog.ListDestructions(since)` with `since` =
+  the backup's time minus one hour. Kin returns every `erase_subject`,
+  `shred` and `offboard_tenant` command it decided since then for this
+  deployment, oldest first, freshly re-signed (same `seq` and `decided`; new
+  `jti`, `iat` and `exp`). The runtime applies each as on first delivery.
+  `seq` makes the replay safe: the restored store's last applied `seq` is
+  older, so each destruction applies once, and a repeat answers `stale`.
+- **Its token** is a **sync call token** (`typ: runtime-sync-call+jwt`:
+  `iss`, `aud` `kin-files`, `act` runtime, `scope` `erase.sync`, `jti`,
+  `iat`, `exp` ≤ 60 s). It names no tenant: Kin answers for every tenant it
+  holds at the deployment named by `iss`. `kin-files` for the same reason
+  as `connect.report` (§12d.4): it is the audience for run-less `runtime`
+  calls, and this one is bound to the deployment itself.
+- **If Kin is unreachable**, the restored runtime keeps serving nothing and
+  retries (fail closed).
+- **The runtime's own destructions** (operator `artctl` actions) are
+  re-applied from the runtime's audit log, which is kept outside the
+  restored stores.
 
 ## 12e. Context for tools
 
@@ -1553,16 +1661,36 @@ both per thread and per message.
   `^[A-Za-z0-9._:-]{1,128}$`; at most 768 bytes as compact JSON. **Opaque
   ids only**, never personal data (no names, emails or free text). In the
   JSON payload `ctx` is an object `{key: value}`; the typed views list
-  `ContextEntry {key, value}` because Kin's generator has no map rules.
+  `ContextEntry {key, value}` because Kin's generator has no map rules. The
+  keys `tenant`, `space`, `thread`, `mjti`, `agent` and `grant` are
+  **reserved** for the claims below: `ctx` may not use them, and
+  `context_keys` may list them.
 - **The tool context token.** For each call to a connected tool, the runtime
   mints a `runtime-tool-context+jwt` (EdDSA, ≤ 60 s;
-  `kin.threads.v1.ToolContextClaims`): `iss` the deployment id, `aud` the
-  connection's qualified name (`mcp/con_<id>`), `sub`, `tenant`, `space`,
-  `thread`, `mjti`, `act {kind: "tool", name}`, `agent` and `grant` when
-  set, `ctx` **filtered by the connection's `context_keys`** allow-list,
-  `jti`, `iat`, `exp`. agentgateway sends it as the **`Agent-Context`**
-  header beside `Authorization`. For the runtime's and Kin's own tools it
-  may be the only credential.
+  `kin.threads.v1.ToolContextClaims`), with `iss` the deployment id, `aud`
+  the connection's qualified name (`mcp/con_<id>`), `act {kind: "tool",
+  name}`, `jti`, `iat`, `exp`, and, by the descriptor's `operator`:
+
+  | Claim | `operator` `runtime` or `kin` | `operator` `outside` |
+  |---|---|---|
+  | `sub` | the run's person | a **pairwise** id (below) |
+  | `tenant`, `space`, `thread`, `mjti`, `agent`, `grant` | all, when set | only those listed in `context_keys` |
+  | `ctx` | filtered by `context_keys` | filtered by `context_keys` |
+
+  agentgateway sends it as the **`Agent-Context`** header beside
+  `Authorization`.
+- **The pairwise `sub`** for an outside service, as in OIDC pairwise
+  subjects: `"pw_" + base64url-without-padding(HMAC-SHA256(K_tenant,
+  UTF-8(connection_id) ‖ 0x00 ‖ UTF-8(person)))`, 46 characters. `K_tenant`
+  is a per-tenant HMAC key in the runtime's OpenBao (transit, `hmac` only,
+  never exported), destroyed with the tenant key. The same person gets a
+  different, stable id at each connection, and two connections cannot join
+  their ids.
+- **Not a credential for Kin.** **Kin never accepts a
+  `runtime-tool-context+jwt` as authorisation**: Kin APIs take only the call
+  tokens of §2.5, and `typ` keeps the two apart. The tool context token is a
+  hint for outside and runtime tools; a runtime-operated tool may use it to
+  know who it serves, behind the gateway's own authentication.
 - **The model never sees or sets `ctx`**: it is not in the prompt or in tool
   arguments, and a tool argument cannot change it.
 - **Outside services get no context token by default.** The administrator
@@ -1571,7 +1699,12 @@ both per thread and per message.
   live decision (§2.10) is unchanged by it.
 - **Tools must not log `ctx` values together with person identifiers.**
 - **Token size.** See §2.1: a realistic message token with 6 `ctx` keys is
-  1,172 bytes, so the cap is 2 KiB.
+  1,172 bytes, so the cap is 2 KiB. It fits common header limits: nginx
+  allows 8 KiB per header line by default (`large_client_header_buffers`),
+  Node.js 16 KiB of headers in total (`--max-http-header-size`; many MCP
+  servers run on Node), and Envoy 60 KiB (`max_request_headers_kb`). So
+  `Agent-Context` (≤ 2 KiB) plus a provider's `Authorization` token (often 1
+  to 4 KiB) fits all three. The cap is not raised further.
 
 ## 13. Kin obligations
 
@@ -1667,6 +1800,21 @@ both per thread and per message.
   - **context:** run `ctx` derived only from the run's focus refs, never from
     free UI input; opaque ids only; `ctx` treated as a hint by the data tools,
     never as authorisation; `ctx` values never logged with person ids.
+- **Draft 8 additions:**
+  - **session binding** (§12d.4): recording each intent's `jti` against the
+    Kin session that asked for it; the return page's session check; signing
+    `kin-connect-confirm+jwt` only for a matching session, and `discard`
+    otherwise; Kin's origin configured at the broker;
+  - **immutable descriptors** (§12d.3): never signing a version that changes
+    the provider endpoints, `issuer`, `idp_connection_id`, `operator` or the
+    endpoint host, or widens `scopes`;
+  - **no transit policy** for Kin's OpenBao identity (§12d.2);
+  - **the destruction log** (§12d.6): every `erase_subject`, `shred` and
+    `offboard_tenant` kept for at least 31 days and served by
+    `ListDestructions`, re-signed with the same `seq` and `decided`;
+    `offboard_tenant` signed when a tenant leaves;
+  - **never accepting `runtime-tool-context+jwt`** as authorisation on any
+    Kin API (§12e).
 
 ## 14. Conformance tests
 
@@ -1792,6 +1940,31 @@ Kin's.
 - **Modes (runtime, §12d.1):** the inbound token never reaches a tool (a
   canary in the caller's token never appears upstream); a `static_key`
   connection's tool results and cards show the shared identity.
+- **Consent CSRF (runtime and Kin, §12d.4):** a cross-origin POST to
+  `/connect/start` answers 403; a token from a flow whose Kin session does
+  not match the intent's person is never usable, is discarded and revoked;
+  an unconfirmed pending token is gone after 10 minutes; a `form_post`
+  callback and a callback on another connection's redirect URI are refused;
+  a mismatched RFC 9207 `iss` is refused; a non-S256 flow cannot start.
+- **Descriptors (runtime, §12d.3):** a version changing an immutable field
+  or widening `scopes` answers `invalid_argument`; an endpoint that resolves
+  to a private, loopback or link-local address (IPv4, IPv6 and mapped) is
+  refused at `PutConnection` and, after a DNS change, at use.
+- **Restore drill (runtime, §12d.6):** erase a person, shred a run and
+  offboard a tenant; restore a backup taken before them; the restored runtime
+  serves nothing until the sweep has run, and afterwards none of the
+  destroyed keys, tokens or contents can be read; with Kin unreachable it
+  stays closed.
+- **Pairwise (runtime, §12e):** an outside connection receives the pairwise
+  `sub` and none of `tenant`, `space`, `thread`, `mjti`, `agent`, `grant`
+  unless listed; two connections receive different `sub` values for one
+  person; a runtime-operated connection receives the full set; `ctx` with a
+  reserved key is refused.
+- **Tool context token (Kin):** every Kin API refuses a
+  `runtime-tool-context+jwt`.
+- **IdP token (runtime, §12d.1):** where the IdP supports DPoP or mTLS
+  binding, the stored IdP refresh token is sender-constrained; an IdP
+  connection's token idle for 30 days is revoked and deleted.
 - **Credentials (runtime, §12d):** Kin's OpenBao identity can write but not
   read or list; a canary credential never appears in a log, event, journal,
   model context or sandbox.
@@ -1995,3 +2168,36 @@ conditions; draft 7 writes them.
 | E9 | **`ToolContextClaims`** also carries `agent` and `grant` when set, beside the claims Kin listed. |
 | E10 | **`ctx` ≤ 768 bytes** as compact JSON, and the **2 KiB cap for every token** (the call token was already 1,052 bytes). The settings document stays at 8 KiB. |
 | E11 | A `ctx` change in the settings applies from the next run (it is not a restriction). |
+
+### Round 7 (Kin's review of draft 7 at cd44318; draft 8)
+
+Verdict CHANGES, four blocking points; E1, E4 to E8, E10 and E11 accepted,
+some with conditions. All applied.
+
+| Item | Disposition |
+|---|---|
+| R7-1 connect CSRF | Done (§12d.4): `Origin` check at `/connect/start` (403 otherwise); the token stays **pending** (sealed, unusable, deleted and revoked after 10 minutes) until Kin's return page confirms its session is the one that asked for the intent and belongs to `person`, then `ConfirmConnect` with a Kin-signed `kin-connect-confirm+jwt` (`confirm` or `discard`) over mTLS; `response_mode=query` required, `form_post` refused; mix-up defence by both a redirect URI per connection (`/callback/<connection_id>`) and the RFC 9207 `iss` check against the new descriptor field `issuer`. |
+| E1 PKCE | Accepted with conditions (§12d.1, §12d.4): S256 only; providers without PKCE cannot use the flow; the verifier is deleted when the code is redeemed. |
+| R7-2 descriptors | Done (§12d.3): provider endpoints, `issuer`, `idp_connection_id` (and `operator`) and the `endpoint` host are immutable, a change is `invalid_argument`; `scopes` only shrink; private, loopback, link-local and unspecified addresses refused at `PutConnection` and at every use after DNS resolution, connecting to the checked address. |
+| R7-3 erasure vs backups | Done (§12d.6, §12d.2): backups ≤ 30 days; the post-restore sweep through `kin.threads.v1.DestructionLog.ListDestructions(since)` with a sync call token (`aud` `kin-files`, `act` runtime, scope `erase.sync`), before serving anything; `seq` makes the replay safe; live copies sealed under or flushed with the person's key; Kin's OpenBao identity has no transit policy; restore drill in §14. |
+| R7-4 tool context token | Done (§12e): pairwise `sub` for outside services, `"pw_" + base64url(HMAC-SHA256(K_tenant, connection_id ‖ 0x00 ‖ person))`; `tenant`, `space`, `thread`, `mjti`, `agent`, `grant` omitted for outside services unless listed in `context_keys`; full set for runtime- and Kin-operated tools; Kin never accepts the token as authorisation. |
+| E4 | Accepted; `private_key_jwt` (RFC 7523) preferred where the provider supports it (§12d.1, §12d.2). |
+| E5 | Accepted with care (§12d.1): minimal IdP scopes; sender-constrained (DPoP or mTLS) where supported; IdP connection idle default 30 days; revoked at the IdP on disconnect and erasure. |
+| E6 | Accepted (§12d.5): a revocation still failing at 5 minutes is abandoned and audited, never retried after the key is gone; the answer is asynchronous to the command's 300 s life. |
+| E7, E8 | Accepted; the report follows `ConfirmConnect`; idempotent by the intent's `jti` (§12d.4). |
+| E10 | Accepted, with the header-limit rationale (nginx 8 KiB per line, Node.js 16 KiB total, Envoy 60 KiB) (§12e). |
+| E11 | Accepted. |
+
+**Choices made in drafting round 7** (for the Kin lead's review):
+
+| # | Choice |
+|---|---|
+| F1 | **`ConfirmConnect` form:** a Kin-signed `kin-connect-confirm+jwt` carried on the runtime's `ConnectionService.ConfirmConnect` over mTLS, the same form as every other Kin-to-runtime command (settings, approvals, controls, descriptors). One object carries both `confirm` and `discard` (no separate `DiscardConnect`), with `person` = Kin's session person, checked by the broker against the intent. |
+| F2 | **Mix-up defence: both**, a redirect URI per connection and the RFC 9207 `iss` check where the provider sends it, because many providers do not send `iss` yet. |
+| F3 | **`operator`** (`outside` / `runtime` / `kin`, immutable) on the descriptor decides the tool context token's claims. The full claim set stays for runtime- and Kin-operated tools, as Kin's review allowed. |
+| F4 | **Pairwise encoding:** HMAC-SHA256 with a per-tenant transit HMAC key (never exported, destroyed with the tenant), message `UTF-8(connection_id) ‖ 0x00 ‖ UTF-8(person)`, encoded as `pw_` + 43 base64url characters. |
+| F5 | **Reserved `ctx` keys:** `tenant`, `space`, `thread`, `mjti`, `agent`, `grant` cannot be `ctx` keys, so `context_keys` can name them without ambiguity. |
+| F6 | **`erase.sync` on `kin-files`**, consistent with E8, through a new **sync call token** (`runtime-sync-call+jwt`) that names no tenant: Kin answers for every tenant it holds at the deployment named by `iss`. `since` = the backup's time minus one hour. Kin keeps destructions for at least 31 days (backups ≤ 30). |
+| F7 | **`offboard_tenant`** as a Kin-signed control action, so tenant destruction is in Kin's destruction log and replayed by the sweep. The runtime's own operator destructions are replayed from its audit log kept outside the restored stores. |
+| F8 | **The return to Kin** carries the intent's `jti` (not a separate pending id); the pending token lives 10 minutes. |
+| F9 | `ListDestructions` is a `List*` RPC with `page_size` and `page_token`, `NO_SIDE_EFFECTS`; Kin confirms it against its generator's rules for `List*` methods. |

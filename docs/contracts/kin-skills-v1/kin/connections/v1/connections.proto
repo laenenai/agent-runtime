@@ -167,9 +167,93 @@ message ConnectIntentClaims {
   ];
 }
 
+// ConnectConfirmClaims: typ "kin-connect-confirm+jwt", ES256, Kin signs. Kin
+// sends it to the broker's ConfirmConnect after its own return page checked
+// that the browser's Kin session is the one that asked for the intent and
+// belongs to the intent's person (README §12d.4). Only then is a pending token
+// activated; "discard" deletes and revokes it.
+message ConnectConfirmClaims {
+  // Iss is Kin's issuer id.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is the runtime deployment id whose broker holds the pending token.
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tenant is Kin's opaque organisation id.
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Intent is the connect intent's jti; it names the pending token.
+  string intent = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Person is the person of Kin's session; it must equal the intent's person.
+  string person = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Decision is "confirm" or "discard".
+  string decision = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "confirm",
+        "discard"
+      ]
+    }
+  ];
+  // Jti is one-time.
+  string jti = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when Kin signed it.
+  int64 iat = 8 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 300 seconds after iat.
+  int64 exp = 9 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
 // ConnectionDescriptorClaims: typ "kin-connection+jwt", ES256, Kin signs. It
 // tells the runtime how to reach and authenticate to one connection
-// (README §12d). A higher version replaces a lower one.
+// (README §12d.3). A higher version replaces a lower one. The provider
+// endpoints, issuer, idp_connection_id, operator and the endpoint's host are
+// immutable for a connection_id; scopes may only shrink.
 message ConnectionDescriptorClaims {
   // Iss is Kin's issuer id.
   string iss = 1 [
@@ -265,7 +349,7 @@ message ConnectionDescriptorClaims {
     }
   ];
   // MaxIdleDays deletes a person's token after this many days without use;
-  // 1 to 365, Kin's default 90.
+  // 1 to 365. Kin's default is 90, and 30 for an IdP connection.
   uint32 max_idle_days = 11 [(buf.validate.field).uint32 = {
     gte: 1
     lte: 365
@@ -312,6 +396,29 @@ message ConnectionDescriptorClaims {
   // Shared says the connection acts as one shared identity (static_key);
   // runs, cards and audit show it.
   bool shared = 17;
+  // Issuer is the provider's issuer identifier, checked against the RFC 9207
+  // "iss" authorization response parameter where the provider sends it.
+  // Immutable.
+  string issuer = 21 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^(https://[^\\s]+)?$"
+    }
+  ];
+  // Operator is who runs the service: "outside" (a third party), "runtime"
+  // or "kin". It decides the tool context token's claims (README §12e).
+  // Immutable.
+  string operator = 22 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "outside",
+        "runtime",
+        "kin"
+      ]
+    }
+  ];
   // Jti is one-time.
   string jti = 18 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},

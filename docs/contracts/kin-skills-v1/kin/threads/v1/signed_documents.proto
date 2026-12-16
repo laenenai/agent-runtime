@@ -3,10 +3,10 @@
 // a compact JWS whose payload is a JSON object with these fields' proto names
 // (snake_case), integers as JSON numbers and enums as the lowercase names
 // given in the comments. The README tables are normative; these messages give
-// the types and bounds. A receiver refuses any unknown member in all twelve
+// the types and bounds. A receiver refuses any unknown member in all fourteen
 // signed objects (README, Versioning); the job document is in
-// kin/files/v1/files.proto, and the connect intent and connection descriptor
-// are in kin/connections/v1/connections.proto.
+// kin/files/v1/files.proto, and the connect intent, connect confirm and
+// connection descriptor are in kin/connections/v1/connections.proto.
 syntax = "proto3";
 
 package kin.threads.v1;
@@ -290,7 +290,8 @@ message ToolContextClaims {
       pattern: "^mcp/con_[0-9A-HJKMNP-TV-Z]{26}$"
     }
   ];
-  // Sub is the run's person, from the message token.
+  // Sub is the run's person from the message token for a runtime or Kin
+  // service; for an outside service it is the pairwise id of README §12e.
   string sub = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).required = true,
@@ -299,45 +300,46 @@ message ToolContextClaims {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Tenant is the run's tenant.
+  // Tenant is the run's tenant; for an outside service only when listed in
+  // context_keys.
   string tenant = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^[A-Za-z0-9._:-]+$"
+      pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
-  // Space is the thread's space.
+  // Space is the thread's space; for an outside service only when listed in
+  // context_keys.
   string space = 5 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^[A-Za-z0-9._:-]+$"
+      pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
-  // Thread is the thread id.
+  // Thread is the thread id; for an outside service only when listed in
+  // context_keys.
   string thread = 6 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^[A-Za-z0-9._:-]+$"
+      pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
-  // Mjti is the run's message token jti.
+  // Mjti is the run's message token jti; for an outside service only when
+  // listed in context_keys.
   string mjti = 7 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^[A-Za-z0-9._:-]+$"
+      pattern: "^([A-Za-z0-9._:-]+)?$"
     }
   ];
   // Act is {"kind": "tool", "name": <qualified tool name>}.
   Actor act = 8 [(buf.validate.field).required = true];
-  // Agent is copied from the message token; empty when it has none.
+  // Agent is copied from the message token; empty when it has none, and for
+  // an outside service unless listed in context_keys.
   string agent = 9 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -345,7 +347,8 @@ message ToolContextClaims {
       pattern: "^([a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26})?$"
     }
   ];
-  // Grant is copied from the message token; empty when it has none.
+  // Grant is copied from the message token; empty when it has none, and for
+  // an outside service unless listed in context_keys.
   string grant = 10 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -441,6 +444,57 @@ message ConnectCallTokenClaims {
   ];
   // Exp is at most 60 seconds after iat.
   int64 exp = 9 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
+// SyncCallTokenClaims: typ "runtime-sync-call+jwt", EdDSA, the runtime signs.
+// It authenticates ListDestructions after a restore (README §12d.6). It names
+// no tenant, thread or run: Kin answers for every tenant it holds at the
+// deployment named by iss.
+message SyncCallTokenClaims {
+  // Iss is the runtime deployment id; Kin pins its JWKS from configuration.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is "kin-files".
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: ["kin-files"]
+    }
+  ];
+  // Act is always {"kind": "runtime", "name": "agent-runtime"}.
+  Actor act = 3 [(buf.validate.field).required = true];
+  // Scope is "erase.sync".
+  string scope = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: ["erase.sync"]
+    }
+  ];
+  // Jti is unique per token, for audit only.
+  string jti = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when the runtime minted the token.
+  int64 iat = 6 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 60 seconds after iat.
+  int64 exp = 7 [
     (buf.validate.field).required = true,
     (buf.validate.field).int64 = {gt: 0}
   ];
@@ -743,9 +797,10 @@ message ControlCommand {
     }
   ];
   // Action is "stop" or "resume" (README §10), "cancel_run" (§10a),
-  // "shred" (§12.7, through ShredThread and ShredRun only), or
-  // "erase_subject" (§12d, target kind person). Resume lifts only Kin's own
-  // stop; nothing lifts a shred or an erasure.
+  // "shred" (§12.7, through ShredThread and ShredRun only),
+  // "erase_subject" (§12d.5, target kind person) or "offboard_tenant"
+  // (§12d.5, target kind tenant). Resume lifts only Kin's own stop; nothing
+  // lifts a shred, an erasure or an offboarding.
   string action = 4 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
@@ -754,7 +809,8 @@ message ControlCommand {
         "resume",
         "cancel_run",
         "shred",
-        "erase_subject"
+        "erase_subject",
+        "offboard_tenant"
       ]
     }
   ];
