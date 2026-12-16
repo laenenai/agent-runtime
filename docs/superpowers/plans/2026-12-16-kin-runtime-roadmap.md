@@ -1,0 +1,212 @@
+# kin-skills-v1 runtime roadmap
+
+**Contract:** `docs/contracts/kin-skills-v1/README.md` at main `6b5bb4f`
+(ACCEPTED by both leads, erratum E-1 included). Kin's side is
+`rust-actor` `docs/plans/agent-platform-roadmap.md` at `9ca0eeb4` (P1–P12,
+M1–M7, SF1–SF6). ADR 0021 pins `6b5bb4f`.
+
+**Order.** Kin asked for R3 before R2: Kin's first provable slice is M1
+(threads, runs, cancel, approvals), and nothing on Kin's side exercises
+skills before SF4. So the order is **R1 → R3 → R4 → R6 → R2 → R5 → R7 →
+R8**. Cheap parts of R2 (the qualified-name aliases, the `%2F` bundle path)
+may land early inside other phases; R2 is proven only against SF4.
+
+Each phase gets its own detailed plan when it starts. Only R1's is written
+(`2026-12-16-kin-r1-foundations.md`).
+
+## Kin's needs, in order (Kin's message, 2026-12-16)
+
+| Kin need | What | Runtime phase |
+|---|---|---|
+| (a) early | the runtime JWKS, the dev issuer config, and a reference for Kin's fake runtime (P5) | R1, task 12; sent before R1 ends |
+| (b) | thread settings, message token, call-token minter, then `ApplyKinControl` and approvals, before M1 is proven end to end | R1, then R3 |
+| (c) | `GetRunContext` and `LandRun` when M2 lands | R4 |
+| (d) | `RunJob` before SF2 | R6 |
+| (e) | skills from Kin when SF4 lands | R2 |
+| (f) | credentials alongside SF3 and connections; restore at the end | R7, R8 |
+
+## Phases
+
+### R1 Foundations
+- **Delivers:**
+  - the issuer registry, Kin-signed object verification (§2.2–§2.7), and the 2 KiB token cap;
+  - context-only message tokens with `agent`, `grant` and `ctx` (§2.4, §12e bounds);
+  - the input manifest digest and the starting label (§11.1);
+  - `CreateThread`, `UpdateThreadSettings` and the stricter-of rule (§2.3, §2.8);
+  - `GetThreadSettings` against Kin;
+  - the EdDSA call-token minter on the runtime JWKS (§2.5);
+  - the shared replay store for Kin objects;
+  - skill hash v1 replacing `CanonicalHash` (§4);
+  - JCS (RFC 8785, the contract profile);
+  - the dev issuer in Kin's shape;
+  - the fake Kin;
+  - the language-neutral conformance list.
+- **Unblocks:** (a); the token half of (b); Kin's P5 confirms its fake
+  runtime against R1's shapes.
+- **Depends on:** nothing new.
+- **Proof (§14):** skill hash, deployment binding, `typ` confusion,
+  algorithms, replay, lifetimes, settings, inputs, token size; plus an
+  end-to-end run against the fake Kin.
+
+### R3 Controls and approvals (before R2, at Kin's request)
+- **Delivers:**
+  - `ApplyKinControl` (§10): `seq` per target, `stale`, durable stops in the
+    `controls` KV under Kin's own key space, timed stops from `decided`, and
+    precedence against operator stops;
+  - `cancel_run` (§10a), including a cancel before the run starts;
+  - the optional `space` on targets;
+  - Kin approvals (§9): `ApproveRequest.kin_approval`, the action hash v1 on
+    JCS, approval waits of `approval_wait_seconds` replacing the fixed
+    10 minutes, and `approval.requested` carrying the label, arguments,
+    action hash and confirmation phrase;
+  - on a Kin thread, an `Approve` without a Kin command is refused;
+  - approval continuation (§9a): landing as `AWAITING_APPROVAL`, the held
+    state for `approval_hold_seconds`, `Continuation`, resume mode, and
+    `continuation_expired`, `approval_mismatch` and `tool_not_allowed`.
+- **Key hierarchy pulled forward from R5:** the held state must be sealed
+  under the run key (§9a, §12.7). So R3 creates the tenant, thread and run
+  key hierarchy (keyring with OpenBao transit) and seals the held state with
+  it. R5 extends sealing to everything else.
+- **Unblocks:** the rest of (b), so M1 can be proven end to end.
+- **Depends on:** R1.
+- **Proof (§14):** approvals, control ordering, durability, precedence, run
+  cancel, continuation, and space-scoped stops.
+
+### R4 Conversation and memory
+- **Delivers:**
+  - `GetRunContext` at run start (§12.2), in both normal and resume mode;
+  - `allowed_tools` and the always-on mechanics;
+  - the label join, with items above the ceiling dropped (§11.2);
+  - history on a Kin thread refused (§12.6);
+  - the memory and data tools (§12.4), with the read set left to Kin;
+  - `LandRun` with artifacts, the final label, the transcript JSON v1
+    (≤ 25 MiB, no links or tokens), `GetTranscriptGrant`, retries until
+    `completed`, and the 24 h landing window (§12.5).
+- **Unblocks:** (c), Kin's M2.
+- **Depends on:** R1, R3 (continuation uses resume mode).
+- **Proof (§14):** run context, `SendMessage`, landing, resume.
+
+### R6 Files and jobs
+- **Delivers:**
+  - `GetFileLink` fetched by the runtime's fetcher, never the sandbox, with
+    the size, sha256 and label checks first (§12a);
+  - output and transcript grants with `max_objects` and no overwrite;
+  - `RunJob` with `ListJobTools` and a separate job pool (§12b), the job
+    tools `scan.malware`, `convert.document` and `embed.chunks`, and
+    embed-class clearance;
+  - the job call token and the `ReportJobResult` outbox;
+  - deletion of job sandboxes and staged inputs at job end.
+- **Unblocks:** (d), Kin's SF2.
+- **Depends on:** R1; R4 for output grants on runs.
+- **Proof (§14):** files, jobs, embed clearance, grants (runtime part).
+
+### R2 Skills from Kin
+- **Delivers:**
+  - `GetSuggestedSkills` in the system prompt, and `search_skills` when
+    `total_available` exceeds the suggestions (§5);
+  - `GetStatus`, with the 30 s cache and the 5-minute last-known rule (§8.2);
+  - the bundle GET with the qualified name as one segment (`%2F`), the
+    20 MiB cap and the hash recheck (§3.2, §4.6);
+  - qualified names with model-safe aliases (§12c);
+  - skill activation narrowed to `allowed_tools` ∩ `policy.tools` ∩
+    `allowed-tools`;
+  - `act.kind = skill` call tokens.
+- **Then:** the legacy run-token path (skills and roles in the token) is
+  removed. The dev issuer serves `SkillDelivery` from `SKILLS_DIR`.
+- **Unblocks:** (e), Kin's SF4.
+- **Depends on:** R1, R4 (`allowed_tools`).
+- **Proof (§14):** skill hash (bundle side), fail behaviour, qualified names.
+
+### R5 Encryption and shred
+- **Delivers:**
+  - sealing under the run key (thread-level state under the thread key) for
+    everything else the runtime holds about a Kin thread: Restate state,
+    journal payloads (`RUN_EVENTS`, tool results, model output), the
+    workspace in NATS, the transcript before upload, and the landing and job
+    outboxes;
+  - `ShredThread` and `ShredRun` as `kin-control` `shred`: unreadable at once,
+    physically removed within 24 h, irreversible;
+  - `offboard_tenant`, which destroys the tenant key.
+- **Unblocks:** Kin's M5 (erasure), and what P12 relies on.
+- **Depends on:** R3's key hierarchy, R4, R6.
+- **Proof (§14):** shred, shred coverage, and the restore drill's shred part.
+
+### R7 Credentials and context
+- **Delivers:**
+  - the credential broker: ext_authz beside agentgateway plus OpenBao, built
+    on the four spike rules (`docs/spikes/2026-12-agentgateway-creds.md`,
+    branch `spike/agw-creds` 47f9863):
+    1. on allow, always return every header named in
+       `includeResponseHeaders`;
+    2. `requestHeaderModifier` strips only the `x-kin-*` inputs (it runs
+       after ext_authz);
+    3. `config.sensitiveHeaders` lists the credential header;
+    4. client headers are stripped by allow-list;
+  - auth modes in order (§12d.1);
+  - `exchange_grant` with `jwt_bearer` by default and the connect-time probe
+    (§12d.1a);
+  - `PutConnection` descriptors: immutable fields, the operator check,
+    `secret_version`, no private addresses (§12d.3);
+  - the consent flow with the connect intent, PKCE (S256), the pending
+    token, `ConfirmConnect` and `ReportConnectCompleted` (§12d.4);
+  - the per-person vault with a transit key per person, `disconnect`,
+    `erase_subject` with revocation, and the 90-day and 30-day idle limits
+    (§12d.2, §12d.5);
+  - the context token as `Agent-Context`, with a pairwise `sub` for outside
+    tools and the `context_keys` allow-list (§12e).
+- **Unblocks:** (f), Kin's SF3 and connections.
+- **Depends on:** R1 (ctx), R4 (`allowed_tools`), R5 (person keys).
+- **Proof (§14):** modes, consent, consent CSRF, descriptors, exchange
+  grant, vault, erasure, context, pairwise, confirm replay, operator check,
+  IdP token, credentials.
+
+### R8 Restore
+- **Delivers:**
+  - OpenBao backups kept ≤ 30 days;
+  - the post-restore sweep: `ListCommandsSince` replays every control
+    command, the latest descriptor per connection and the latest settings
+    per thread;
+  - the store stays closed until the sweep completes, and while Kin is
+    unreachable;
+  - the `secret_version` gate with `ReportSecretOutdated`;
+  - the post-reopen `iat` cut-off, with no leeway;
+  - pending connect tokens older than 10 minutes purged;
+  - operator destructions replayed from the runtime's audit log.
+- **Unblocks:** Kin's P11 and M5 drill (both sides).
+- **Depends on:** R3, R5, R7.
+- **Proof (§14):** the restore drill, the command log scope (Kin's part),
+  and the post-restore tests.
+
+## Conformance harness (agreed with Kin, 2026-12-16)
+
+- **One test list:** §14 lives once, as a language-neutral list in the
+  contract (`docs/contracts/kin-skills-v1/conformance/tests.yaml`). Each test
+  has an ID, a section, a side (runtime, Kin or both), a phase, inputs and
+  expected answers. Each side implements a runner. R1 converts §14 into the
+  list: R1's tests in full, the rest as stubs by ID, each filled in when its
+  phase starts.
+- **Fakes:** the runtime ships a **fake Kin** (`internal/kinfake`: JWKS,
+  signed settings, message tokens, controls and approvals, and
+  `GetThreadSettings`, growing per phase). Kin ships a **fake runtime** (P5).
+  Each side runs the list against the other's fake.
+- **Real-to-real:** once both real sides exist, a nightly real-to-real run on
+  the shared machine, under
+  `/Users/plaenen/.claude/projects/-Users-plaenen-Documents-github-rust-actor/lead/heavy.lock`,
+  on non-reserved ports.
+- **Fixtures:** the skill hash and JCS fixtures stay vendored in the contract
+  (`fixtures/`, `reference/`), unchanged.
+
+## Early deliverable (a) for Kin
+
+Before R1 ends (R1 task 12), the runtime sends Kin:
+- **Runtime JWKS URL:** `{RUNTIME}/.well-known/jwks.json`. EdDSA (Ed25519),
+  the same signer as tool tokens, told apart by `typ`. In dev:
+  `http://127.0.0.1:<runtime port>/.well-known/jwks.json`.
+- **Dev deployment id:** `agent-runtime:dev`.
+- **The dev issuer config:** the runtime's `KIN_ISSUERS_FILE` entry for Kin's
+  dev issuer: `iss`, pinned JWKS URL, allowed `typ`s, the `aud` deployment
+  id, `dev: true` (refused in production), and the mTLS client-cert pin.
+- **A reference for Kin's fake runtime:** `internal/kinfake`'s mirror image,
+  meaning the exact JSON of a minted call token, a `CreateThread` and
+  `SendMessage` exchange, and the conformance list's R1 entries, in
+  `docs/contracts/kin-skills-v1/conformance/runtime-reference.md`.
