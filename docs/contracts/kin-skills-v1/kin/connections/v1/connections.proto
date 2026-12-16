@@ -79,7 +79,8 @@ enum ConnectionsError {
 enum AuthMode {
   // Not set; refused.
   AUTH_MODE_UNSPECIFIED = 0;
-  // RFC 8693 token exchange (on-behalf-of) from the person's IdP token.
+  // An exchange at the IdP from the person's IdP token, with the grant in
+  // ConnectionDescriptorClaims.exchange_grant (README §12d.1a).
   AUTH_MODE_TOKEN_EXCHANGE = 1;
   // The person's own consent, with the token kept in the broker's vault.
   AUTH_MODE_PERSON_CONSENT = 2;
@@ -88,6 +89,17 @@ enum AuthMode {
   AUTH_MODE_ID_JAG = 3;
   // A static key: a shared identity, labelled as such everywhere.
   AUTH_MODE_STATIC_KEY = 4;
+}
+
+// ExchangeGrant is the grant the broker uses at the IdP for token_exchange
+// and id_jag (README §12d.1a). Immutable per connection.
+enum ExchangeGrant {
+  // Not set: jwt_bearer for a new connection.
+  EXCHANGE_GRANT_UNSPECIFIED = 0;
+  // RFC 7523 JWT authorization grant; the default and recommended grant.
+  EXCHANGE_GRANT_JWT_BEARER = 1;
+  // RFC 8693 token exchange; only for an IdP that refuses unlinked subjects.
+  EXCHANGE_GRANT_TOKEN_EXCHANGE = 2;
 }
 
 // ConnectIntentClaims: typ "kin-connect+jwt", ES256, Kin signs. It starts a
@@ -333,6 +345,9 @@ message ConnectionDescriptorClaims {
     (buf.validate.field).required = true,
     (buf.validate.field).enum = {defined_only: true}
   ];
+  // ExchangeGrant is the IdP grant for token_exchange and id_jag
+  // (README §12d.1a); immutable. Unset means jwt_bearer.
+  ExchangeGrant exchange_grant = 24 [(buf.validate.field).enum = {defined_only: true}];
   // Scopes are the minimal scopes, shown to the administrator at connect time.
   repeated string scopes = 9 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},

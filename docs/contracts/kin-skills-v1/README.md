@@ -1,7 +1,9 @@
 # Contract kin-skills-v1: threads, context tokens and skill delivery between Kin and the agent runtime
 
 - **Status:** **ACCEPTED by both leads; product owner decisions recorded in
-  §8.** Draft 9 (a6a5b6e) was accepted by the Kin lead with two last items
+  §8.** Erratum E-1 (after acceptance, accepted by Kin): `exchange_grant`
+  with RFC 7523 as the default, a connect-time probe and no IdP preview
+  features (§12d.1a; Appendix A, Erratum E-1). Draft 9 (a6a5b6e) was accepted by the Kin lead with two last items
   (R9-1, R9-2), added here without a further review round (Appendix A,
   Round 9). On branch `docs/kin-v1-additions`. Draft 9 applied Kin's round 8 review of draft 8 (d37707b): the
   post-restore sweep replays every Kin command, a disconnect is a Kin-signed
@@ -1424,11 +1426,33 @@ supports.
 
 | Order | `auth_mode` | How the broker gets a credential for a call |
 |---|---|---|
-| (a) | `token_exchange` | RFC 8693 token exchange (on-behalf-of) at the IdP, from the person's IdP token |
+| (a) | `token_exchange` | an exchange at the IdP from the person's IdP token, with the grant named by `exchange_grant` (§12d.1a) |
 | (b) | `person_consent` | the person consents once; the broker keeps their refresh token in the vault and refreshes it |
 | (c) | `id_jag` | Identity Assertion JWT Authorization Grant (Cross-App Access), when the IdP supports it, from the person's IdP token |
 | (d) | `static_key` | one key for everyone: a **shared identity** fallback, labelled as such on the connection, in run details, on approval cards and in audit |
 
+- **Exchange grants (§12d.1a, erratum E-1).** `token_exchange` and
+  `id_jag` use the grant named in the descriptor's `exchange_grant`, which
+  is immutable like the other provider fields (§12d.3):
+  - `jwt_bearer` (RFC 7523 JWT authorization grant): the **default and
+    recommended** grant. The broker sends a signed assertion for the
+    person; the IdP answers with its own token for that person. Constraints:
+    the assertion's `iss` is a URL, it carries a `jti`, its `aud` is exactly
+    the IdP's token endpoint or issuer, and each assertion is single-use, so
+    the broker mints one per exchange.
+  - `token_exchange` (RFC 8693): only for an IdP that refuses unlinked
+    subjects (the probe below).
+  - **Connect-time probe.** Before a connection with either grant becomes
+    usable, and again on every new descriptor version for it, the broker
+    sends an assertion for a deliberately **unlinked**, random opaque `sub`.
+    The IdP must **refuse** it. If the IdP accepts it (by creating or
+    linking a user), the connection is refused with
+    `idp_links_unknown_subjects` and stays unusable. The probe's `sub` is
+    never reused and never names a real person.
+  - **No preview features.** Kin and the runtime never require an IdP's
+    preview, experimental or deprecated features (for example Keycloak's
+    token-exchange V1 or `admin-fine-grained-authz:v1`). An IdP that needs
+    them for a grant is unsupported for that grant.
 - **The inbound token is never passed through** to a tool (MCP
   authorization specification). A tool gets a token minted for it.
 - **The person** is the run's `sub`; under a standing grant, the person who
@@ -1519,7 +1543,7 @@ The descriptor decides where tokens go, so it may not move them:
 
 - **Immutable** for a `connection_id`: `authorization_endpoint`,
   `token_endpoint`, `revocation_endpoint`, `issuer`, `idp_connection_id`,
-  `operator`, and the **host** of `endpoint` (its path may change). A
+  `operator`, `exchange_grant`, and the **host** of `endpoint` (its path may change). A
   version that changes any of them is refused (`invalid_argument`).
   Changing provider means a new connection and new consent.
 - **`scopes` may only shrink** on update. Widening them needs a new
@@ -2064,6 +2088,13 @@ Kin's.
   or widening `scopes` answers `invalid_argument`; an endpoint that resolves
   to a private, loopback or link-local address (IPv4, IPv6 and mapped) is
   refused at `PutConnection` and, after a DNS change, at use.
+- **Exchange grant (runtime, §12d.1a):** against an IdP that auto-creates or
+  links an unknown subject, the probe refuses the connection with
+  `idp_links_unknown_subjects`; against one that refuses it, the connection
+  becomes usable; `jwt_bearer` is used when `exchange_grant` is unset for a
+  new connection; a changed `exchange_grant` answers `invalid_argument`;
+  an exchanged call carries only the IdP's token upstream, never the
+  broker's assertion or a runtime token.
 - **Restore drill (runtime and Kin, §12d.6):** after a backup, erase a
   person, shred a run, offboard a tenant, disconnect a person from a
   connection, remove a connection, shrink a connection's scopes, stop a
@@ -2369,3 +2400,18 @@ leads**, and the product owner's decisions are recorded in §8.
 | R9-1 secrets and restore | Done (§12d.3, §12d.6, §13, §14): `secret_version` in the **connection descriptor** (the Kin-signed object the sweep replays), a counter of Kin's own written inside the entry (not the KV version, which a restored store would reuse), the secret written before the descriptor; a connection whose stored secret is older is unusable, the broker sends `ReportSecretOutdated` (sync call token, new scope `connections.report`), Kin shows "re-enter credentials"; covered by the restore drill. |
 | R9-2 (a) old signatures | Done (§12d.6): after reopening, a Kin-signed object with `iat` before the reopening is refused (no leeway) unless it came through `ListCommandsSince`; in-flight message tokens are refused and Kin resends with fresh ones. |
 | R9-2 (b) pending tokens | Done (§12d.6): on opening, restored pending connect tokens older than 10 minutes are deleted and revoked. |
+
+### Erratum E-1 (after acceptance; from the credentials spike)
+
+The credentials spike (agentgateway OSS v1.8.1, Keycloak 26.8.1) showed that
+RFC 8693 with an externally issued subject token needs Keycloak preview and
+deprecated features, and that Keycloak then created a user for an unlinked
+subject. RFC 7523 worked with default features and refused unlinked
+subjects. Kin accepted this erratum with two additions.
+
+| Item | Disposition |
+|---|---|
+| `exchange_grant` | Done (§12d.1a, proto `ExchangeGrant`, descriptor field 24): `jwt_bearer` (RFC 7523, default and recommended) or `token_exchange` (RFC 8693, only where the IdP refuses unlinked subjects); immutable (§12d.3). |
+| Connect-time probe (Kin) | Done (§12d.1a, §14): an assertion for a random unlinked `sub` must be refused, else `idp_links_unknown_subjects`. |
+| No preview features (Kin) | Done (§12d.1a): an IdP needing preview or deprecated features is unsupported for that grant. |
+
