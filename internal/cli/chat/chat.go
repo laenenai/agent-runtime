@@ -88,12 +88,19 @@ type Config struct {
 	// so exports go to the development app's storage encrypted to a key the
 	// CLI keeps for /get.
 	OutputGrant bool
+	// InputURLs makes /attach upload the file to the dev issuer's storage and
+	// send the presigned link it returns as an InputFile, instead of sending
+	// the content inline as a DevFile.
+	InputURLs bool
 }
 
-// attachment is one file waiting for the next message.
+// attachment is one file waiting for the next message: inline content, or a
+// link the gateway fetches. A link is a bearer credential and is never
+// printed.
 type attachment struct {
 	name    string
 	content []byte
+	link    *v1.InputFile
 }
 
 // storedMessage is one item of the caller-held conversation as it is saved on
@@ -301,7 +308,13 @@ func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, e
 			writef(out, "usage: /attach <path>\n")
 			break
 		}
+		if r.cfg.InputURLs {
+			r.attachLink(ctx, arg, out)
+			break
+		}
 		r.attach(arg, out)
+	case "/attach-url":
+		r.attachURL(arg, out)
 	default:
 		writef(out, "unknown command %s — try /help\n", cmd)
 	}
@@ -329,6 +342,7 @@ func (r *repl) resumeThread(id string, out io.Writer) {
 // help lists the commands.
 const help = `commands:
   /attach <path>        attach a local file to the next message
+  /attach-url <url> [name]  attach a presigned link the API fetches
   /model <name>         choose the model for the following messages
   /models               list the allowed models
   /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
@@ -716,6 +730,116 @@ func (r *repl) attach(path string, out io.Writer) {
 	writef(out, "attached %s (%s)\n", name, formatBytes(len(data)))
 }
 
+// attachURL queues a presigned link the gateway fetches at intake. The name
+// defaults to the last segment of the URL's path. The URL is never printed: it
+// is a bearer credential.
+func (r *repl) attachURL(arg string, out io.Writer) {
+	const usage = "usage: /attach-url <url> [name]\n"
+	fields := strings.Fields(arg)
+	if len(fields) == 0 || len(fields) > 2 {
+		writef(out, usage)
+		return
+	}
+	u, err := url.Parse(fields[0])
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		writef(out, "  ✗ not an http(s) URL\n"+usage)
+		return
+	}
+	name := path.Base(u.Path)
+	if len(fields) == 2 {
+		name = fields[1]
+	}
+	if !validInputName(name) {
+		writef(out, "  ✗ the link names no plain file name\n"+usage)
+		return
+	}
+	r.pending = append(r.pending, attachment{name: name, link: &v1.InputFile{Name: name, Url: fields[0]}})
+	writef(out, "attached %s (link)\n", name)
+}
+
+// attachLink uploads a local file to the dev issuer's storage and queues the
+// presigned link it returns. Neither the link nor the issuer's answer is
+// printed.
+func (r *repl) attachLink(ctx context.Context, localPath string, out io.Writer) {
+	name := filepath.Base(localPath)
+	if !validInputName(name) {
+		writef(out, "  ✗ cannot attach %q: not a file\n", localPath)
+		return
+	}
+	// #nosec G304 -- the path is the local file the user asked to attach.
+	f, err := os.Open(localPath)
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		writef(out, "  ✗ cannot attach %q: not a file\n", localPath)
+		return
+	}
+	link, err := r.uploadInput(ctx, name, f)
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	r.pending = append(r.pending, attachment{name: name, link: link})
+	writef(out, "attached %s (link)\n", name)
+}
+
+// uploadInput posts one file to the dev issuer's POST /input. Errors name the
+// issuer and the status only; the answer carries a bearer link.
+func (r *repl) uploadInput(ctx context.Context, name string, body io.Reader) (*v1.InputFile, error) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
+		strings.TrimRight(r.cfg.Issuer, "/")+"/input?name="+url.QueryEscape(name), body)
+	if err != nil {
+		return nil, errors.New("chat: build the input upload")
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	// The shared client's 10 s limit suits a token request; an upload of up to
+	// 100 MiB is bounded by cctx instead.
+	client := *r.http
+	client.Timeout = 0
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("chat: upload %s to the issuer at %s: %w", name, r.cfg.Issuer, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("chat: the issuer at %s refused %s (%d)", r.cfg.Issuer, name, res.StatusCode)
+	}
+	var got struct {
+		Name   string `json:"name"`
+		URL    string `json:"url"`
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&got); err != nil {
+		return nil, errors.New("chat: the issuer's input answer is not JSON")
+	}
+	if got.URL == "" {
+		return nil, errors.New("chat: the issuer returned no input link")
+	}
+	return &v1.InputFile{Name: name, Url: got.URL, Sha256: got.SHA256}, nil
+}
+
+// validInputName accepts one plain path segment, the rule the gateway applies
+// to an input's name.
+func validInputName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 255 {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // send starts one run and streams it through the renderer.
 func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	user := storedMessage{ID: newMessageID(), Role: "user", Content: text}
@@ -737,6 +861,7 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		Messages:              toProtoMessages(conversation),
 		Model:                 r.model,
 		DevFiles:              r.devFiles(),
+		InputFiles:            r.inputFiles(),
 		SandboxIdleTimeoutSec: int64((r.timeout + time.Second - 1) / time.Second),
 		OutputGrant:           grant,
 	})
@@ -1123,14 +1248,24 @@ func (r *repl) fetchGrant(ctx context.Context) (*v1.OutputGrant, string, error) 
 	}, out.Identity, nil
 }
 
-// devFiles converts the pending attachments to the wire type.
+// devFiles converts the pending inline attachments to the wire type.
 func (r *repl) devFiles() []*v1.DevFile {
-	if len(r.pending) == 0 {
-		return nil
+	var files []*v1.DevFile
+	for _, a := range r.pending {
+		if a.link == nil {
+			files = append(files, &v1.DevFile{Name: a.name, Content: a.content})
+		}
 	}
-	files := make([]*v1.DevFile, len(r.pending))
-	for i, a := range r.pending {
-		files[i] = &v1.DevFile{Name: a.name, Content: a.content}
+	return files
+}
+
+// inputFiles returns the pending link attachments.
+func (r *repl) inputFiles() []*v1.InputFile {
+	var files []*v1.InputFile
+	for _, a := range r.pending {
+		if a.link != nil {
+			files = append(files, a.link)
+		}
 	}
 	return files
 }

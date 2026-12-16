@@ -112,6 +112,7 @@ func chatCmd(args []string) error {
 	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
 	yesDestructive := fs.Bool("yes-destructive", false, "with --yes, also approve destructive tools by repeating their phrase")
 	outputGrant := fs.Bool("output-grant", false, "send exports to the dev app's storage through a presigned POST grant")
+	inputURLs := fs.Bool("input-urls", false, "/attach uploads to the dev app's storage and sends a presigned link instead of the file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -139,6 +140,7 @@ func chatCmd(args []string) error {
 			Yes:            *yes,
 			YesDestructive: *yesDestructive,
 			OutputGrant:    *outputGrant,
+			InputURLs:      *inputURLs,
 			Color:          colorEnabled(os.Stdout),
 		},
 		os.Stdin,

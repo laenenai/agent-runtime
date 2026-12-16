@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
 // startDevIssuer builds the dev issuer on a temporary key and serves it.
@@ -370,6 +374,101 @@ func TestTokenResponseHasNoPrivateKey(t *testing.T) {
 	for _, forbidden := range []string{"private", "seed", "PRIVATE"} {
 		if bytes.Contains(encoded, []byte(forbidden)) {
 			t.Errorf("token response contains %q: %s", forbidden, encoded)
+		}
+	}
+}
+
+// TestIssuerInputPresigns proves the development stand-in for the app's input
+// side: POST /input stores the body in the dev bucket and answers with the
+// name, the plaintext SHA-256 and a presigned GET URL that returns the bytes.
+// A name that is not one plain path segment is refused before anything is
+// stored.
+func TestIssuerInputPresigns(t *testing.T) {
+	sw := testenv.StartSeaweedFS(t)
+	dev, err := newDevIssuer(config{
+		Addr:        "127.0.0.1:0",
+		Issuer:      "https://dev.example",
+		KeyFile:     filepath.Join(t.TempDir(), "devissuer.pem"),
+		S3URL:       sw.S3URL,
+		S3Bucket:    sw.Bucket,
+		S3AccessKey: sw.AccessKey,
+		S3SecretKey: sw.SecretKey,
+	})
+	if err != nil {
+		t.Fatalf("newDevIssuer: %v", err)
+	}
+	srv := httptest.NewServer(dev.handler())
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	body := []byte("%PDF-1.7 not really a pdf\n")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		srv.URL+"/input?name="+url.QueryEscape("my report.pdf"), bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build POST /input: %v", err)
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /input: %v", err)
+	}
+	raw, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if err != nil {
+		t.Fatalf("read POST /input: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /input status = %d: %s", res.StatusCode, raw)
+	}
+	var got struct {
+		Name   string `json:"name"`
+		URL    string `json:"url"`
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode POST /input: %v", err)
+	}
+	sum := sha256.Sum256(body)
+	if got.Name != "my report.pdf" || got.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("answer = name %q sha256 %q, want %q and %x", got.Name, got.SHA256, "my report.pdf", sum)
+	}
+	if !strings.HasPrefix(got.URL, sw.S3URL+"/") || !strings.Contains(got.URL, "/inputs/") {
+		t.Errorf("url does not name the dev bucket's inputs/ prefix")
+	}
+	if strings.Contains(string(raw), sw.SecretKey) {
+		t.Error("the answer contains the S3 secret key")
+	}
+
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, got.URL, nil)
+	if err != nil {
+		t.Fatalf("build GET: %v", err)
+	}
+	getRes, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal("GET the presigned URL failed")
+	}
+	fetched, err := io.ReadAll(getRes.Body)
+	_ = getRes.Body.Close()
+	if err != nil {
+		t.Fatalf("read the presigned GET: %v", err)
+	}
+	if getRes.StatusCode != http.StatusOK || !bytes.Equal(fetched, body) {
+		t.Fatalf("presigned GET = %d %q, want 200 %q", getRes.StatusCode, fetched, body)
+	}
+
+	for _, bad := range []string{"", "../x", "a/b", `a\b`, ".."} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			srv.URL+"/input?name="+url.QueryEscape(bad), bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("build bad POST /input: %v", err)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("bad POST /input: %v", err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Errorf("name %q: status = %d, want 400", bad, res.StatusCode)
 		}
 	}
 }

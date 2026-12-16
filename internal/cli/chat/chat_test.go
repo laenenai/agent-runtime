@@ -1037,3 +1037,160 @@ func TestChatRejectsInvalidThreadID(t *testing.T) {
 		t.Fatalf("chat.Run error = %v, want %v", err, natsx.ErrInvalidID)
 	}
 }
+
+// inputIssuer is a dev issuer that also answers POST /input with a presigned
+// link carrying a marker, so a test can prove the CLI never prints it.
+type inputIssuer struct {
+	mu     sync.Mutex
+	names  []string
+	bodies [][]byte
+}
+
+const linkMarker = "SECRETMARKER-cli"
+
+func (f *inputIssuer) start(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/input":
+			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			if err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			name := r.URL.Query().Get("name")
+			f.mu.Lock()
+			f.names = append(f.names, name)
+			f.bodies = append(f.bodies, body)
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"name":   name,
+				"url":    "http://127.0.0.1:18333/app-artifacts/inputs/x/" + name + "?X-Amz-Signature=" + linkMarker,
+				"sha256": strings.Repeat("ab", 32),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// TestAttachWithInputURLsQueuesLink proves --input-urls turns /attach into an
+// upload to the dev issuer: the next message carries one InputFile with the
+// issuer's link and hash and no inline DevFile, and the REPL never prints the
+// link.
+func TestAttachWithInputURLsQueuesLink(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const pdf = "%PDF-1.7 fake\n"
+	if err := os.WriteFile("f.pdf", []byte(pdf), 0o600); err != nil {
+		t.Fatalf("write attachment: %v", err)
+	}
+	issuer := &inputIssuer{}
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: runEvents()}
+	sc, rc := newClients(t, threads, runs)
+
+	cfg := testConfig("http://api.test")
+	cfg.Issuer = issuer.start(t)
+	cfg.InputURLs = true
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("/attach f.pdf\nconvert it\n/quit\n"), &out, sc, rc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+
+	got, _ := threads.snapshot()
+	if got == nil {
+		t.Fatal("SendMessage was not called")
+	}
+	if n := len(got.GetDevFiles()); n != 0 {
+		t.Errorf("dev files = %d, want none: --input-urls sends links", n)
+	}
+	inputs := got.GetInputFiles()
+	if len(inputs) != 1 {
+		t.Fatalf("input files = %d, want 1", len(inputs))
+	}
+	if inputs[0].GetName() != "f.pdf" ||
+		!strings.Contains(inputs[0].GetUrl(), linkMarker) ||
+		inputs[0].GetSha256() != strings.Repeat("ab", 32) {
+		t.Errorf("input file = name %q sha256 %q, want f.pdf with the issuer's link and hash",
+			inputs[0].GetName(), inputs[0].GetSha256())
+	}
+	issuer.mu.Lock()
+	uploaded := slices.Clone(issuer.names)
+	body := ""
+	if len(issuer.bodies) > 0 {
+		body = string(issuer.bodies[0])
+	}
+	issuer.mu.Unlock()
+	if !slices.Equal(uploaded, []string{"f.pdf"}) || body != pdf {
+		t.Errorf("issuer received %v with body %q, want f.pdf with the file", uploaded, body)
+	}
+	if strings.Contains(out.String(), linkMarker) || strings.Contains(out.String(), "X-Amz") {
+		t.Errorf("the REPL printed the link:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "attached f.pdf (link)") {
+		t.Errorf("output lacks %q:\n%s", "attached f.pdf (link)", out.String())
+	}
+}
+
+// TestAttachURLCommand proves /attach-url queues a link as an InputFile, with
+// the name taken from the URL path or given explicitly, and refuses a URL with
+// no file name. The URL is never echoed.
+func TestAttachURLCommand(t *testing.T) {
+	tests := []struct {
+		name  string
+		line  string
+		want  string
+		usage bool
+	}{
+		{name: "name from path", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker, want: "a.pdf"},
+		{name: "explicit name", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker + " b.pdf", want: "b.pdf"},
+		{name: "no file name", line: "/attach-url https://h/", usage: true},
+		{name: "no url", line: "/attach-url", usage: true},
+		{name: "bad explicit name", line: "/attach-url https://h/p/a.pdf ../x", usage: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			threads := &fakeThreads{}
+			runs := &fakeRuns{events: runEvents()}
+			sc, rc := newClients(t, threads, runs)
+			var out strings.Builder
+			if err := chat.Run(context.Background(), testConfig("http://api.test"),
+				strings.NewReader(tt.line+"\nhi\n/quit\n"), &out, sc, rc); err != nil {
+				t.Fatalf("chat.Run: %v", err)
+			}
+			got, _ := threads.snapshot()
+			if got == nil {
+				t.Fatal("SendMessage was not called")
+			}
+			if strings.Contains(out.String(), linkMarker) {
+				t.Errorf("the REPL printed the link:\n%s", out.String())
+			}
+			if tt.usage {
+				if !strings.Contains(out.String(), "usage: /attach-url") {
+					t.Errorf("output lacks the usage line:\n%s", out.String())
+				}
+				if n := len(got.GetInputFiles()); n != 0 {
+					t.Errorf("input files = %d, want none after a refused /attach-url", n)
+				}
+				return
+			}
+			inputs := got.GetInputFiles()
+			if len(inputs) != 1 || inputs[0].GetName() != tt.want {
+				t.Fatalf("input files = %v, want one named %q", len(inputs), tt.want)
+			}
+			if !strings.Contains(inputs[0].GetUrl(), linkMarker) {
+				t.Error("the queued input does not carry the URL as given")
+			}
+			if !strings.Contains(out.String(), "attached "+tt.want+" (link)") {
+				t.Errorf("output lacks %q:\n%s", "attached "+tt.want+" (link)", out.String())
+			}
+		})
+	}
+}

@@ -353,6 +353,8 @@ fi
     OUTPUT_URL_HOSTS=127.0.0.1 \
     OUTPUT_ALLOW_PRIVATE=true \
     MAX_DEV_FILE_BYTES=$((200 << 20)) \
+    INPUT_URL_HOSTS=127.0.0.1 \
+    INPUT_ALLOW_PRIVATE=true \
     NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=apigw \

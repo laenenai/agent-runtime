@@ -77,6 +77,12 @@ GET URLs the gateway fetches at intake and seals into temporary storage):
 | `INPUT_MAX_TOTAL_BYTES` | `524288000` (500 MiB) | All input files of one request together. |
 | `INPUT_FETCH_TIMEOUT` | `2m` | Per file download. |
 
+The dev stack sets `INPUT_URL_HOSTS=127.0.0.1` and `INPUT_ALLOW_PRIVATE=true`,
+and `artctl chat --input-urls` sends `/attach` files as links: the dev issuer
+stores each one (`POST /input`) and returns a 15-minute presigned GET URL.
+`/attach-url <url> [name]` sends a link you already have. The CLI never prints
+a link.
+
 Ctrl+C stops the Go processes and leaves Restate and NATS running;
 `mise run dev-down` stops those too. The stack uses offset ports (NATS 14222,
 Restate ingress 18080, admin 19070, runtime 9080, apigw 8088, gatewayctl

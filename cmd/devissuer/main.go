@@ -14,10 +14,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -26,13 +28,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -62,6 +67,16 @@ const (
 	maxSkillFieldBytes = 4096
 	// requestTimeout bounds how long one request may take to arrive.
 	requestTimeout = 10 * time.Second
+	// maxInputBytes bounds one file POST /input accepts; it matches the
+	// runtime's default INPUT_MAX_BYTES.
+	maxInputBytes int64 = 100 << 20
+	// inputTTL is the lifetime of the presigned GET link POST /input returns.
+	inputTTL = 15 * time.Minute
+	// inputTimeout bounds one POST /input: the upload from the CLI and the
+	// copy into the dev bucket together.
+	inputTimeout = 5 * time.Minute
+	// maxInputNameBytes bounds an input's file name, as the runtime does.
+	maxInputNameBytes = 255
 )
 
 func main() {
@@ -256,13 +271,15 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 }
 
 // handler is the HTTP surface: the JWKS the gateway fetches, the token
-// endpoint the CLI calls, and the output grant that points a run at the
-// development app's storage.
+// endpoint the CLI calls, the output grant that points a run at the
+// development app's storage, and the input upload that returns a presigned
+// link to a file in that storage.
 func (d *devIssuer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/jwks.json", d.serveJWKS)
 	mux.HandleFunc("POST /token", d.serveToken)
 	mux.HandleFunc("POST /grant", d.serveGrant)
+	mux.HandleFunc("POST /input", d.serveInput)
 	return mux
 }
 
@@ -331,6 +348,147 @@ func (d *devIssuer) serveGrant(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		return
 	}
+}
+
+// inputResponse is POST /input's answer. URL is a presigned GET link: a bearer
+// credential the caller passes to SendMessage and never prints.
+type inputResponse struct {
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+}
+
+// serveInput is the development app's side of an input file: it stores the
+// request body in the dev bucket under inputs/<random>/<name> and answers with
+// a presigned GET link valid for inputTTL and the body's SHA-256. The link is
+// never logged.
+func (d *devIssuer) serveInput(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	if !validInputName(name) {
+		badRequest(w, "name must be one plain file name")
+		return
+	}
+	// The server's 10 s timeouts suit a token request, not a 100 MiB upload.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(inputTimeout))
+	_ = rc.SetWriteDeadline(time.Now().Add(inputTimeout))
+	ctx, cancel := context.WithTimeout(r.Context(), inputTimeout)
+	defer cancel()
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxInputBytes)
+	spool, err := os.CreateTemp("", "devissuer-input-")
+	if err != nil {
+		http.Error(w, "cannot store the input", http.StatusInternalServerError)
+		return
+	}
+	defer func() {
+		_ = spool.Close()
+		_ = os.Remove(spool.Name())
+	}()
+	hash := sha256.New()
+	size, err := io.Copy(io.MultiWriter(spool, hash), r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "input is larger than 100 MiB", http.StatusRequestEntityTooLarge)
+			return
+		}
+		badRequest(w, "cannot read the input")
+		return
+	}
+
+	dirBytes := make([]byte, 8)
+	if _, err := rand.Read(dirBytes); err != nil {
+		http.Error(w, "cannot store the input", http.StatusInternalServerError)
+		return
+	}
+	prefix := "inputs/" + hex.EncodeToString(dirBytes) + "/"
+	key := prefix + name
+	if err := d.putObject(ctx, prefix, key, name, spool, size); err != nil {
+		http.Error(w, "cannot store the input in the dev bucket", http.StatusBadGateway)
+		return
+	}
+	link, err := s3post.PresignGet(d.storage, key, inputTTL, time.Now())
+	if err != nil {
+		http.Error(w, "cannot presign the input", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(inputResponse{
+		Name:   name,
+		URL:    link,
+		SHA256: hex.EncodeToString(hash.Sum(nil)),
+	}); err != nil {
+		return
+	}
+}
+
+// putObject uploads size bytes of payload to key through a short-lived POST
+// policy for prefix. The form streams: field headers, the payload and the
+// closing boundary, with a computed Content-Length.
+func (d *devIssuer) putObject(ctx context.Context, prefix, key, name string, payload *os.File, size int64) error {
+	policy, err := s3post.Sign(d.storage, prefix+"${filename}", maxInputBytes, inputTimeout, time.Now())
+	if err != nil {
+		return fmt.Errorf("devissuer: sign the upload: %w", err)
+	}
+	var head bytes.Buffer
+	form := multipart.NewWriter(&head)
+	for field, value := range policy.Fields {
+		if field == "key" {
+			value = key
+		}
+		if err := form.WriteField(field, value); err != nil {
+			return fmt.Errorf("devissuer: encode the form: %w", err)
+		}
+	}
+	if _, err := form.CreateFormFile("file", name); err != nil {
+		return fmt.Errorf("devissuer: encode the file part: %w", err)
+	}
+	tail := []byte("\r\n--" + form.Boundary() + "--\r\n")
+	body := io.MultiReader(
+		bytes.NewReader(head.Bytes()),
+		io.NewSectionReader(payload, 0, size),
+		bytes.NewReader(tail),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, policy.URL, body)
+	if err != nil {
+		return errors.New("devissuer: build the upload")
+	}
+	req.ContentLength = int64(head.Len()) + size + int64(len(tail))
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	res, err := client.Do(req)
+	if err != nil {
+		// Not wrapped: *url.Error carries the URL.
+		return errors.New("devissuer: the dev bucket is unreachable")
+	}
+	defer func() { _ = res.Body.Close() }()
+	_, _ = io.CopyN(io.Discard, res.Body, 4<<10)
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return fmt.Errorf("devissuer: the dev bucket answered %d", res.StatusCode)
+	}
+	return nil
+}
+
+// validInputName accepts one plain path segment, the rule the runtime applies
+// to an input's name.
+func validInputName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > maxInputNameBytes {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // serveJWKS publishes the public key.
