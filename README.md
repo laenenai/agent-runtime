@@ -64,6 +64,7 @@ The runtime's sandbox-image settings:
 |---|---|---|
 | `SANDBOX_IMAGE` | `base` | The deployment's default sandbox image. |
 | `SANDBOX_IMAGES` | the value of `SANDBOX_IMAGE` | Comma-separated allowlist of sandbox images. It must contain `SANDBOX_IMAGE`; a skill's `x-runtime.sandbox.image` is enforced against it. The dev stack sets `base,docs` and builds both images. |
+| `SANDBOX_TOOLS_DIR` | unset (off) | Directory holding `<image>/tools.md` for each allowed image (at most 4 KiB each; a missing file is a warning). The model sees the default image's description in the system prompt and another image's when a skill switches to it. The dev stack sets `$PWD/images`. |
 
 The gateway's input-file settings (`input_files` on `SendMessage`: presigned
 GET URLs the gateway fetches at intake and seals into temporary storage):

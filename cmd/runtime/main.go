@@ -64,6 +64,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	imageTools, err := loadImageTools(os.Getenv("SANDBOX_TOOLS_DIR"), sandboxImages)
+	if err != nil {
+		return err
+	}
 	// The tenant's approval overrides. A malformed list is a startup error
 	// rather than a silent fallback to a weaker acknowledgement.
 	destructiveTools, err := agent.ParseDestructiveTools(os.Getenv("DESTRUCTIVE_TOOLS"))
@@ -239,6 +243,7 @@ func run() error {
 		IdleTimeoutMax:   idleMax,
 		Image:            image,
 		SandboxImages:    sandboxImages,
+		ImageTools:       imageTools,
 		Registry:         registry,
 		DestructiveTools: destructiveTools,
 		TargetArgs:       targetArgs,

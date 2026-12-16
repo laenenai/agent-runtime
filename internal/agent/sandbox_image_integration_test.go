@@ -60,6 +60,21 @@ func startImageRun(
 	response func(n int32) []string,
 ) *imageRun {
 	t.Helper()
+	return startImageRunWithTools(t, catalog, images, image, nil, in, response)
+}
+
+// startImageRunWithTools is startImageRun with the deployment's per-image tool
+// descriptions configured.
+func startImageRunWithTools(
+	t *testing.T,
+	catalog *skills.Catalog,
+	images []string,
+	image string,
+	imageTools map[string]string,
+	in agent.SendInput,
+	response func(n int32) []string,
+) *imageRun {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
 
@@ -71,6 +86,7 @@ func startImageRun(
 		Models:        []string{"test-model"},
 		Image:         image,
 		SandboxImages: images,
+		ImageTools:    imageTools,
 		MaxSteps:      5,
 		Registry:      tools.NewRegistry(append(tools.Builtins(), tools.SandboxTools()...)...),
 		Skills:        catalog,
@@ -224,4 +240,51 @@ func TestDefaultImageWithoutSkill(t *testing.T) {
 	if a.Image != "docs" {
 		t.Errorf("assignment image = %q, want the deployment default docs", a.Image)
 	}
+}
+
+// TestActivateSkillShowsImageTools proves activating a skill that switches the
+// run to another image shows the model that image's tool description, and that
+// a skill on the run's own image appends nothing.
+func TestActivateSkillShowsImageTools(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	descs := map[string]string{
+		"base": "BASE-TOOLS: python3, git",
+		"docs": "DOCS-TOOLS: office2pdf, pandoc",
+	}
+	activate := func(n int32) []string {
+		if n == 1 {
+			return toolCall("activate_skill", `{"name":"docs-skill"}`)
+		}
+		return text("done")
+	}
+	in := agent.SendInput{
+		User:   "u1",
+		Space:  "sp1",
+		Roles:  []string{"member"},
+		Skills: []authn.SkillRef{{Name: "docs-skill", Hash: "sha256:docs"}},
+	}
+
+	t.Run("other image", func(t *testing.T) {
+		r := startImageRunWithTools(t, imageCatalog(t, "docs"), []string{"base", "docs"}, "base", descs, in, activate)
+		out := r.output()
+		want := "\n\nSandbox image \"docs\" provides:\n" + descs["docs"]
+		if !messagesContain(out.Messages, want) {
+			t.Errorf("the activation result does not contain %q: %+v", want, out.Messages)
+		}
+	})
+
+	t.Run("same image", func(t *testing.T) {
+		r := startImageRunWithTools(t, imageCatalog(t, "base"), []string{"base", "docs"}, "base", descs, in, activate)
+		out := r.output()
+		if !messagesContain(out.Messages, "DOCS-SKILL-BODY") {
+			t.Fatalf("the skill was not activated: %+v", out.Messages)
+		}
+		for _, absent := range []string{"provides:", descs["base"]} {
+			if messagesContain(out.Messages, absent) {
+				t.Errorf("the activation result on the run's own image contains %q: %+v", absent, out.Messages)
+			}
+		}
+	})
 }

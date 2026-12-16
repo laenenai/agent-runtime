@@ -127,7 +127,11 @@ type RunWorkflow struct {
 	// SandboxImages is the deployment's image allowlist. A skill may request an
 	// image only when it is on this list; the deployment Image must be on it.
 	SandboxImages []string
-	MaxSteps      int
+	// ImageTools maps an image name to the operator's description of the tools
+	// it provides. The model sees the default image's in the system prompt and
+	// another image's when a skill switches to it. Missing means no description.
+	ImageTools map[string]string
+	MaxSteps   int
 	// Registry is the tools a model may call.
 	Registry *tools.Registry
 	// DestructiveTools lists runtime tool names that always need a typed
@@ -267,7 +271,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	err = d.checkRunStart()
 	if err == nil {
 		out, err = Loop(d, LoopInput{
-			System:   SystemPrompt(catalogList(runSkills)),
+			System:   SystemPrompt(catalogList(runSkills), image, w.ImageTools[image]),
 			Model:    d.model,
 			Window:   w.contextWindow(d.model),
 			History:  withFileNote(in, untrustedHistory(in.History)),
@@ -928,6 +932,7 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.R
 			if skill, ok := d.skills.Get(in.Name); ok {
 				d.recordSkill(skill)
 				d.markSkillActive(skill.Name)
+				previous := d.image
 				notice, err := d.applySkillImage(skill)
 				if err != nil {
 					return tools.Result{}, err
@@ -935,6 +940,15 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.R
 				if notice {
 					result.Content = strings.TrimRight(result.Content, "\n") + "\n\n" +
 						fmt.Sprintf("The sandbox switches to image %q: files are kept, Python variables are reset.", d.image)
+				}
+				// The description comes from the workflow's static config and
+				// d.image, which applySkillImage set only after the allowlist
+				// check, so replay appends the same text.
+				if d.image != previous {
+					if desc := d.w.ImageTools[d.image]; desc != "" {
+						result.Content = strings.TrimRight(result.Content, "\n") +
+							fmt.Sprintf("\n\nSandbox image %q provides:\n%s", d.image, desc)
+					}
 				}
 			}
 		}

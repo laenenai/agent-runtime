@@ -299,6 +299,7 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     MODEL="$model" \
     MODELS="$models_csv" \
     SANDBOX_IMAGES=base,docs \
+    SANDBOX_TOOLS_DIR="$PWD/images" \
     SEARXNG_URL="$searxng_url" \
     MCP_GATEWAY_URL="$gateway_url" \
     OPENBAO_ADDR="$openbao_url" \
