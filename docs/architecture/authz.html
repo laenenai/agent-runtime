@@ -46,7 +46,7 @@ button:focus-visible, .step:focus-visible, .card:focus-visible { outline: 2px so
 code { font-family: var(--font-mono); font-size: 12.5px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; overflow-wrap: anywhere }
 .chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font-body); padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor }
 .chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
-.chip.built { color: var(--ok) } .chip.planned { color: var(--planned) } .chip.standin { color: var(--tok) }
+.chip.built { color: var(--ok) } .chip.planned { color: var(--planned) } .chip.standin { color: var(--tok) } .chip.partial { color: var(--tok) }
 .controls { display: flex; gap: 8px; flex-wrap: wrap }
 .btn { font: 500 13px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer }
 .btn.primary { background: var(--core); color: var(--panel); border-color: var(--core) }
@@ -112,7 +112,7 @@ footer { color: var(--muted); font-size: 12.5px }
   </div>
   <div class="panel" id="altView" hidden></div>
 
-  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Status as of 15 Dec 2026: the identity flow is <b>planned</b>; today the runtime passes the same identity as <code>X-AR-*</code> headers (the stand-in).</footer>
+  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Status as of 16 Dec 2026: the token flow is <b>built</b> end to end in the dev stack, with <code>cmd/devissuer</code> standing in for your app. Still to do: Dex/Entra sign-in in your app, and per-user credentials for downstream systems.</footer>
 </div>
 
 <script>
@@ -141,24 +141,24 @@ const TOK = {
 const STEPS = [
   { t: "Alice signs in to your app. Dex federates to Entra ID and returns an ID token: who she is, nothing else.", m: [["app", "dex", "sign in (OIDC)"], ["dex", "app", "ID token: sub, email"]], tok: "dex", st: "planned",
     checks: ["Entra authenticates Alice; Dex signs the ID token", "No groups or memberships come from Entra"] },
-  { t: "Your app looks up Alice's membership and the skills approved for the space, then signs a run token with its own key.", m: [["app", "app", "membership + skills → sign run token"]], tok: "run", st: "planned",
-    checks: ["Your app is the system of record for tenants, spaces, roles and skill approvals", "Only your app's key can sign a run token the runtime accepts", "Skills are pinned by content hash, with a presigned URL each"] },
-  { t: "Your app calls SendMessage with the conversation and the run token.", m: [["app", "gw", "SendMessage + run token"]], tok: "run", st: "planned",
+  { t: "Your app looks up Alice's membership and the skills approved for the space, then signs a run token with its own key.", m: [["app", "app", "membership + skills → sign run token"]], tok: "run", st: "standin",
+    checks: ["Your app is the system of record for tenants, spaces, roles and skill approvals", "Only your app's key can sign a run token the runtime accepts", "Skills are pinned by content hash, with a presigned URL each", "Dev: cmd/devissuer signs exactly this token; your app does it in production"] },
+  { t: "Your app calls SendMessage with the conversation and the run token.", m: [["app", "gw", "SendMessage + run token"]], tok: "run", st: "built",
     checks: ["One token, no exchange step, no extra service"] },
-  { t: "The API gateway verifies the run token against your app's public keys: signature, issuer, audience, expiry, and a token ID it hasn't seen before.", m: [["gw", "gw", "verify (app JWKS)"]], tok: "run", st: "planned",
+  { t: "The API gateway verifies the run token against your app's public keys: signature, issuer, audience, expiry, and a token ID it hasn't seen before.", m: [["gw", "gw", "verify (app JWKS)"]], tok: "run", st: "built",
     checks: ["Signature against APP_JWKS_URL", "iss = your app, aud = agent-runtime, not expired", "jti not seen before (no replay)"] },
-  { t: "The runtime starts the run. It reads the tenant for audit, files, sandbox scope and the model allowlist. Space, user and label it only carries.", m: [["gw", "rt", "start run (run token)"]], tok: "run", st: "standin",
-    checks: ["Enforced by the runtime: tenant, skills, approver role, kill switches", "Carried untouched: space, sub, label", "Today: the same values travel as X-AR-* headers"] },
-  { t: "The model activates invoice-intake. The runtime checks it is in the run token, fetches the bundle by its presigned URL and verifies the hash.", m: [["rt", "rt", "activate_skill: in token? hash ok?"]], tok: "run", st: "planned",
+  { t: "The runtime starts the run. It reads the tenant for audit, files, sandbox scope and the model allowlist. Space, user and label it only carries.", m: [["gw", "rt", "start run (run token)"]], tok: "run", st: "built",
+    checks: ["Enforced by the runtime: tenant, skills, approver role, kill switches", "Carried untouched: space, sub, label", "Restate requests to the runtime are signed, so nothing else can start a run"] },
+  { t: "The model activates invoice-intake. The runtime checks it is in the run token, fetches the bundle by its presigned URL and verifies the hash.", m: [["rt", "rt", "activate_skill: in token? hash ok?"]], tok: "run", st: "built",
     checks: ["A skill not in the token is refused with an error result", "A bundle whose hash differs is refused and logged"] },
   { t: "The model calls erp_book_invoice. The runtime only offered tools of the active skill, and it is a write: it asks for approval first.", m: [["rt", "gw", "approval.requested"], ["gw", "rt", "approved by an approver"]], tok: "run", st: "built",
     checks: ["Only tools in the active skill (plus the baseline) are offered and accepted", "Write tools wait for an approval; only a user with the approver role may answer"] },
-  { t: "For this one call, the runtime mints a tool token locally: same identity, audience = the ERP MCP server, scope = this tool, 60 seconds.", m: [["rt", "rt", "mint tool token (no network)"]], tok: "tool", st: "planned",
+  { t: "For this one call, the runtime mints a tool token locally: same identity, audience = the ERP MCP server, scope = this tool, 60 seconds.", m: [["rt", "rt", "mint tool token (no network)"]], tok: "tool", st: "built",
     checks: ["Never the run token itself (no token passthrough)", "Only narrower than the run token: never another tool, tenant, space or user", "No token for a tool that is stopped by the kill switch"] },
-  { t: "agentgateway validates the tool token against the runtime's public keys and checks with CEL that audience and scope match the target and the tool.", m: [["rt", "agw", "tools/call + tool token"], ["agw", "tool", "forward"]], tok: "tool", st: "planned",
-    checks: ["Signature against the runtime's JWKS, expiry, aud == target", "CEL: jwt.scope == mcp.tool.name", "Discovery (tools/list) needs no user token"] },
-  { t: "The MCP server checks the token is for it, applies tenant + space to its own data, and gets the ERP's own credential for Alice to act as her.", m: [["tool", "down", "ERP call as Alice"]], tok: "down", st: "planned",
-    checks: ["aud must be this server", "tenant + space limit what it reads and writes (e.g. RLS)", "The ERP decides about its own data with Alice's own permissions"] },
+  { t: "agentgateway validates the tool token against the runtime's public keys and checks with CEL that audience and scope match the target and the tool.", m: [["rt", "agw", "tools/call + tool token"], ["agw", "tool", "forward"]], tok: "tool", st: "built",
+    checks: ["Signature against the runtime's JWKS, expiry, aud == target", "CEL: jwt.scope == mcp.tool.name", "Discovery (tools/list) needs no user token", "Verified live: no token or a forged alg:none token → 401"] },
+  { t: "The MCP server checks the token is for it, applies tenant + space to its own data, and gets the ERP's own credential for Alice to act as her.", m: [["tool", "down", "ERP call as Alice"]], tok: "down", st: "partial",
+    checks: ["Built in toolsd: verifies the tool token itself (aud, scope, expiry)", "aud must be this server", "tenant + space limit what it reads and writes (e.g. RLS)", "Planned: per-user credentials for downstream systems (from OpenBao)", "The ERP decides about its own data with Alice's own permissions"] },
   { t: "Sandbox tools (python, bash) get no token at all. LLM-written code never sees a credential, and the VM has no network.", m: [["rt", "sbx", "exec (no token)"]], tok: "none", st: "built",
     checks: ["No credential enters the sandbox", "No network device; vsock to the node only"] },
   { t: "When the run ends, the runtime publishes one audit record to audit.finance.run: who, space, skills, tools, approvals, label. No content.", m: [["rt", "audit", "audit.finance.run"]], tok: "none", st: "built",
@@ -185,11 +185,11 @@ const ATTACKS = [
 ];
 
 const CHECKS = [
-  ["Your app", "Membership, roles and skill approvals; signs the run token", "No run token is issued", "planned"],
-  ["API gateway", "Run token signature (app JWKS), iss, aud, exp, jti not reused", "Unauthenticated", "planned"],
-  ["Runtime", "tenant (audit, files, sandbox, models); skill ∈ token and hash matches; tool ∈ active skill; approver role; kill switches; mints only narrower tool tokens", "Error result to the model / approval refused / no tool token", "standin"],
-  ["agentgateway", "Tool token signature (runtime JWKS), expiry, aud == target, CEL scope == tool, kill-switch deny list", "403, nothing reaches the server", "planned"],
-  ["MCP tool server", "aud == itself; tenant + space on its own data", "Error result", "planned"],
+  ["Your app", "Membership, roles and skill approvals; signs the run token", "No run token is issued", "standin"],
+  ["API gateway", "Run token signature (app JWKS), iss, aud, exp, jti not reused", "Unauthenticated", "built"],
+  ["Runtime", "tenant (audit, files, sandbox, models); skill ∈ token and hash matches; tool ∈ active skill; approver role; kill switches; mints only narrower tool tokens", "Error result to the model / approval refused / no tool token", "built"],
+  ["agentgateway", "Tool token signature (runtime JWKS), expiry, aud == target, CEL scope == tool, kill-switch deny list", "401/403, nothing reaches the server", "built"],
+  ["MCP tool server", "aud == itself; tenant + space on its own data", "Error result", "partial"],
   ["Downstream system", "Alice's own permissions, through its own credential", "Its own refusal", "planned"],
   ["Sandbox", "No credentials inside, no network", "Nothing to steal, nowhere to send", "built"],
   ["Audit", "One record per run on audit.<tenant>.run, plus control actions on audit.<tenant>.control; no content", "—", "built"],
@@ -258,7 +258,7 @@ function lightStep(i) {
   const lanes = i == null ? [] : STEPS[i].m.flatMap(([a, b]) => [a, b]);
   for (const id in laneEls) laneEls[id].classList.toggle("lit", lanes.includes(id));
 }
-const chip = (st) => `<span class="chip ${st}">${{ built: "Built", planned: "Planned", standin: "Built as headers today" }[st]}</span>`;
+const chip = (st) => `<span class="chip ${st}">${{ built: "Built", planned: "Planned", standin: "Dev stand-in built", partial: "Partly built" }[st]}</span>`;
 function tokenHTML(key) {
   const t = TOK[key];
   if (!t) return `<div class="check">No token at this hop.</div>`;
