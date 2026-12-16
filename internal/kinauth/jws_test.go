@@ -1,0 +1,628 @@
+package kinauth_test
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+	"gopkg.in/yaml.v3"
+
+	"github.com/laenenai/agent-runtime/internal/kinauth"
+)
+
+const (
+	typSettings = "kin-thread-settings+jwt"
+	typMessage  = "kin-message+jwt"
+	typApproval = "kin-approval+jwt"
+	typControl  = "kin-control+jwt"
+
+	deploymentID = "agent-runtime:test"
+	issuerID     = "https://kin.example"
+)
+
+var allTyps = []string{typSettings, typMessage, typApproval, typControl}
+
+// testIssuer is one ES256 key and the kid its JWKS publishes.
+type testIssuer struct {
+	key *ecdsa.PrivateKey
+	kid string
+}
+
+func newTestIssuer(t *testing.T) *testIssuer {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ES256 key: %v", err)
+	}
+	thumb, err := (&jose.JSONWebKey{Key: &key.PublicKey}).Thumbprint(crypto.SHA256)
+	if err != nil {
+		t.Fatalf("thumbprint: %v", err)
+	}
+	return &testIssuer{key: key, kid: base64.RawURLEncoding.EncodeToString(thumb)}
+}
+
+func (i *testIssuer) jwks(t *testing.T) []byte {
+	t.Helper()
+	data, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+		Key:       &i.key.PublicKey,
+		KeyID:     i.kid,
+		Algorithm: string(jose.ES256),
+		Use:       "sig",
+	}}})
+	if err != nil {
+		t.Fatalf("marshal jwks: %v", err)
+	}
+	return data
+}
+
+// mint signs claims with this issuer's key, using kid and typ in the header.
+func (i *testIssuer) mint(t *testing.T, typ, kid string, claims map[string]any) string {
+	t.Helper()
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	opts := (&jose.SignerOptions{}).WithType(jose.ContentType(typ)).WithHeader("kid", kid)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: i.key}, opts)
+	if err != nil {
+		t.Fatalf("new signer: %v", err)
+	}
+	obj, err := signer.Sign(payload)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	raw, err := obj.CompactSerialize()
+	if err != nil {
+		t.Fatalf("serialize: %v", err)
+	}
+	return raw
+}
+
+// signHeader signs a token whose protected header and payload are given as raw
+// JSON, so a test can put duplicate members or an arbitrary alg in it.
+func (i *testIssuer) signHeader(t *testing.T, header, payload string, sig []byte) string {
+	t.Helper()
+	h := base64.RawURLEncoding.EncodeToString([]byte(header))
+	p := base64.RawURLEncoding.EncodeToString([]byte(payload))
+	input := h + "." + p
+	if sig == nil {
+		sig = i.es256(t, []byte(input))
+	}
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func (i *testIssuer) es256(t *testing.T, input []byte) []byte {
+	t.Helper()
+	digest := sha256.Sum256(input)
+	r, s, err := ecdsa.Sign(rand.Reader, i.key, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa sign: %v", err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return sig
+}
+
+// jwksServer publishes one key set and counts every request.
+type jwksServer struct {
+	srv  *httptest.Server
+	hits atomic.Int64
+}
+
+func newJWKS(t *testing.T, data []byte) *jwksServer {
+	t.Helper()
+	s := &jwksServer{}
+	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		s.hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(s.srv.Close)
+	return s
+}
+
+func (s *jwksServer) URL() string { return s.srv.URL }
+
+type issuerConfig struct {
+	Iss              string   `yaml:"iss"`
+	JWKSURL          string   `yaml:"jwks_url"`
+	Typs             []string `yaml:"typs"`
+	ClientCertSHA256 string   `yaml:"client_cert_sha256,omitempty"`
+	Dev              bool     `yaml:"dev,omitempty"`
+}
+
+type registryConfig struct {
+	DeploymentID string         `yaml:"deployment_id"`
+	Issuers      []issuerConfig `yaml:"issuers"`
+}
+
+func writeRegistryFile(t *testing.T, cfg registryConfig) string {
+	t.Helper()
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+// newRegistry builds a non-production registry pinned to serverURL.
+func newRegistry(t *testing.T, serverURL string) *kinauth.Registry {
+	t.Helper()
+	path := writeRegistryFile(t, registryConfig{
+		DeploymentID: deploymentID,
+		Issuers:      []issuerConfig{{Iss: issuerID, JWKSURL: serverURL, Typs: allTyps}},
+	})
+	r, err := kinauth.LoadIssuers(path, false)
+	if err != nil {
+		t.Fatalf("LoadIssuers: %v", err)
+	}
+	return r
+}
+
+// claimsFor builds the claims every Kin-signed object carries, with an exp only
+// when life is positive.
+func claimsFor(iss, aud string, iat time.Time, life time.Duration) map[string]any {
+	c := map[string]any{"iss": iss, "aud": aud, "iat": iat.Unix()}
+	if life > 0 {
+		c["exp"] = iat.Add(life).Unix()
+	}
+	return c
+}
+
+func requireRefused(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, kinauth.ErrRefused) {
+		t.Fatalf("error = %v, want errors.Is(err, ErrRefused)", err)
+	}
+}
+
+// randomKid returns a kid the issuer's JWKS cannot contain.
+func randomKid(t *testing.T) string {
+	t.Helper()
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("random kid: %v", err)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func jsonHeader(t *testing.T, header map[string]any) string {
+	t.Helper()
+	data, err := json.Marshal(header)
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	return string(data)
+}
+
+func jsonPayload(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	data, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	return string(data)
+}
+
+func TestAlgRefused(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	edPub, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate Ed25519 key: %v", err)
+	}
+	// The pinned JWKS deliberately publishes an RSA and an Ed25519 key under
+	// the token's kid as well. A verifier that trusts the header's alg instead
+	// of an ES256 allowlist would accept them; only the allowlist refuses.
+	keys := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+		{Key: &iss.key.PublicKey, KeyID: iss.kid, Algorithm: string(jose.ES256), Use: "sig"},
+		{Key: &rsaKey.PublicKey, KeyID: iss.kid, Algorithm: string(jose.RS256), Use: "sig"},
+		{Key: edPub, KeyID: iss.kid, Algorithm: string(jose.EdDSA), Use: "sig"},
+	}}
+	jwks, err := json.Marshal(keys)
+	if err != nil {
+		t.Fatalf("marshal jwks: %v", err)
+	}
+	srv := newJWKS(t, jwks)
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+	payload := jsonPayload(t, claimsFor(issuerID, deploymentID, now, 900*time.Second))
+
+	hmacKey := []byte("a symmetric key the verifier must never accept")
+
+	table := []struct {
+		name string
+		alg  string
+		sign func(input []byte) []byte
+	}{
+		{
+			name: "none",
+			alg:  "none",
+			sign: func([]byte) []byte { return []byte{} },
+		},
+		{
+			name: "HS256",
+			alg:  "HS256",
+			sign: func(input []byte) []byte {
+				mac := hmac.New(sha256.New, hmacKey)
+				mac.Write(input)
+				return mac.Sum(nil)
+			},
+		},
+		{
+			name: "RS256",
+			alg:  "RS256",
+			sign: func(input []byte) []byte {
+				digest := sha256.Sum256(input)
+				sig, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, digest[:])
+				if err != nil {
+					t.Fatalf("rsa sign: %v", err)
+				}
+				return sig
+			},
+		},
+		{
+			name: "EdDSA",
+			alg:  "EdDSA",
+			sign: func(input []byte) []byte { return ed25519.Sign(edKey, input) },
+		},
+	}
+
+	for _, tc := range table {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			header := jsonHeader(t, map[string]any{"alg": tc.alg, "typ": typMessage, "kid": iss.kid})
+			input := base64.RawURLEncoding.EncodeToString([]byte(header)) + "." +
+				base64.RawURLEncoding.EncodeToString([]byte(payload))
+			raw := input + "." + base64.RawURLEncoding.EncodeToString(tc.sign([]byte(input)))
+			_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+			requireRefused(t, err)
+		})
+	}
+}
+
+func TestHeaderKeysIgnored(t *testing.T) {
+	t.Parallel()
+	pinned := newTestIssuer(t)
+	attacker := newTestIssuer(t)
+	pinnedJWKS := newJWKS(t, pinned.jwks(t))
+	attackerJWKS := newJWKS(t, attacker.jwks(t))
+	r := newRegistry(t, pinnedJWKS.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+	payload := jsonPayload(t, claimsFor(issuerID, deploymentID, now, 900*time.Second))
+
+	// A token the pinned key signed is accepted even when its header names an
+	// attacker-controlled jku: the header is ignored, not followed.
+	header := jsonHeader(t, map[string]any{
+		"alg": "ES256", "typ": typMessage, "kid": pinned.kid, "jku": attackerJWKS.URL(),
+	})
+	raw := pinned.signHeader(t, header, payload, nil)
+	if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); err != nil {
+		t.Fatalf("Verify with an ignored jku: %v, want success", err)
+	}
+
+	// A token the attacker signed is refused: naming their JWKS in jku does not
+	// make it a source of trust.
+	header = jsonHeader(t, map[string]any{
+		"alg": "ES256", "typ": typMessage, "kid": attacker.kid, "jku": attackerJWKS.URL(),
+	})
+	raw = attacker.signHeader(t, header, payload, nil)
+	if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); !errors.Is(err, kinauth.ErrRefused) {
+		t.Fatalf("Verify with an attacker jku: %v, want ErrRefused", err)
+	}
+	if attackerJWKS.hits.Load() != 0 {
+		t.Fatalf("attacker JWKS was fetched %d times, want 0", attackerJWKS.hits.Load())
+	}
+}
+
+func TestCritRefused(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+	payload := jsonPayload(t, claimsFor(issuerID, deploymentID, now, 900*time.Second))
+
+	header := jsonHeader(t, map[string]any{
+		"alg": "ES256", "typ": typMessage, "kid": iss.kid,
+		"crit": []string{"b64"}, "b64": true,
+	})
+	raw := iss.signHeader(t, header, payload, nil)
+	_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+	requireRefused(t, err)
+}
+
+func TestTypConfusion(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	maxLife := map[string]time.Duration{
+		typSettings: 0,
+		typMessage:  900 * time.Second,
+		typApproval: 300 * time.Second,
+		typControl:  300 * time.Second,
+	}
+
+	for _, expected := range allTyps {
+		for _, actual := range allTyps {
+			if expected == actual {
+				continue
+			}
+			t.Run(expected+"_as_"+actual, func(t *testing.T) {
+				t.Parallel()
+				claims := claimsFor(issuerID, deploymentID, now, maxLife[expected])
+				raw := iss.mint(t, actual, iss.kid, claims)
+				_, _, err := r.Verify(context.Background(), raw, expected, maxLife[expected], now)
+				requireRefused(t, err)
+			})
+		}
+	}
+}
+
+func TestAudMustBeDeployment(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	other := iss.mint(t, typMessage, iss.kid,
+		claimsFor(issuerID, "agent-runtime:other", now, 900*time.Second))
+	if _, _, err := r.Verify(context.Background(), other, typMessage, 900*time.Second, now); !errors.Is(err, kinauth.ErrRefused) {
+		t.Fatalf("Verify with another deployment's aud: %v, want ErrRefused", err)
+	}
+
+	own := iss.mint(t, typMessage, iss.kid,
+		claimsFor(issuerID, deploymentID, now, 900*time.Second))
+	if _, gotIss, err := r.Verify(context.Background(), own, typMessage, 900*time.Second, now); err != nil {
+		t.Fatalf("Verify with this deployment's aud: %v, want success", err)
+	} else if gotIss.Iss != issuerID {
+		t.Fatalf("issuer = %q, want %q", gotIss.Iss, issuerID)
+	}
+}
+
+func TestLifetimeEdges(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	table := []struct {
+		name     string
+		iatShift time.Duration
+		life     time.Duration
+		refused  bool
+	}{
+		{name: "iat_at_leeway", iatShift: kinauth.Leeway, life: 60 * time.Second},
+		{name: "iat_past_leeway", iatShift: kinauth.Leeway + time.Second, life: 60 * time.Second, refused: true},
+		{name: "life_at_max", life: 900 * time.Second},
+		{name: "life_past_max", life: 901 * time.Second, refused: true},
+	}
+
+	for _, tc := range table {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			claims := claimsFor(issuerID, deploymentID, now.Add(tc.iatShift), tc.life)
+			raw := iss.mint(t, typMessage, iss.kid, claims)
+			_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+			if tc.refused {
+				requireRefused(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Verify: %v, want success", err)
+			}
+		})
+	}
+}
+
+func TestNoExpForSettings(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	claims := claimsFor(issuerID, deploymentID, now, 0)
+	raw := iss.mint(t, typSettings, iss.kid, claims)
+	if _, _, err := r.Verify(context.Background(), raw, typSettings, 0, now); err != nil {
+		t.Fatalf("Verify a settings document without exp: %v, want success", err)
+	}
+
+	claims["exp"] = now.Add(300 * time.Second).Unix()
+	raw = iss.mint(t, typSettings, iss.kid, claims)
+	_, _, err := r.Verify(context.Background(), raw, typSettings, 0, now)
+	requireRefused(t, err)
+}
+
+// tokenOfSize mints a token whose compact encoding is exactly size bytes, by
+// padding the payload with a member this verifier ignores. The ES256 signature
+// is a fixed 64 bytes, so the encoded length moves predictably with the pad.
+func tokenOfSize(t *testing.T, iss *testIssuer, typ string, life time.Duration, size int) string {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	build := func(pad int) string {
+		claims := claimsFor(issuerID, deploymentID, now, life)
+		claims["pad"] = strings.Repeat("x", pad)
+		return iss.mint(t, typ, iss.kid, claims)
+	}
+	// Encoded length never decreases as the pad grows, so binary search for the
+	// smallest pad that reaches size instead of signing size times.
+	lo, hi := 0, size
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if len(build(mid)) < size {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	raw := build(lo)
+	if len(raw) != size {
+		t.Fatalf("could not build a %s token of %d bytes; nearest is %d", typ, size, len(raw))
+	}
+	return raw
+}
+
+func TestSizeCap(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("token_at_cap", func(t *testing.T) {
+		t.Parallel()
+		raw := tokenOfSize(t, iss, typMessage, 900*time.Second, kinauth.MaxTokenBytes)
+		if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); err != nil {
+			t.Fatalf("Verify a %d-byte token: %v, want success", kinauth.MaxTokenBytes, err)
+		}
+	})
+
+	t.Run("token_over_cap", func(t *testing.T) {
+		t.Parallel()
+		raw := tokenOfSize(t, iss, typMessage, 900*time.Second, kinauth.MaxTokenBytes+1)
+		_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+		requireRefused(t, err)
+	})
+
+	t.Run("settings_at_cap", func(t *testing.T) {
+		t.Parallel()
+		raw := tokenOfSize(t, iss, typSettings, 0, kinauth.MaxSettingsBytes)
+		if _, _, err := r.Verify(context.Background(), raw, typSettings, 0, now); err != nil {
+			t.Fatalf("Verify a %d-byte settings document: %v, want success", kinauth.MaxSettingsBytes, err)
+		}
+	})
+
+	t.Run("settings_over_cap", func(t *testing.T) {
+		t.Parallel()
+		// Base64 moves in 4-byte steps, so the first length above an attainable
+		// cap may be cap+4 rather than cap+1. That is still over the cap.
+		raw := tokenOfSize(t, iss, typSettings, 0, kinauth.MaxSettingsBytes+4)
+		_, _, err := r.Verify(context.Background(), raw, typSettings, 0, now)
+		requireRefused(t, err)
+	})
+}
+
+func TestDuplicateMembers(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+	goodHeader := jsonHeader(t, map[string]any{"alg": "ES256", "typ": typMessage, "kid": iss.kid})
+	goodPayload := jsonPayload(t, claimsFor(issuerID, deploymentID, now, 900*time.Second))
+
+	t.Run("header", func(t *testing.T) {
+		t.Parallel()
+		header := `{"alg":"ES256","typ":"` + typMessage + `","kid":"` + iss.kid + `","kid":"` + iss.kid + `"}`
+		raw := iss.signHeader(t, header, goodPayload, nil)
+		_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+		requireRefused(t, err)
+	})
+
+	t.Run("payload", func(t *testing.T) {
+		t.Parallel()
+		// Both iss values are the same, so a last-wins decoder would accept the
+		// token: only duplicate detection can refuse it.
+		payload := fmt.Sprintf(
+			`{"iss":"%s","iss":"%s","aud":"%s","iat":%d,"exp":%d}`,
+			issuerID, issuerID, deploymentID, now.Unix(), now.Add(900*time.Second).Unix())
+		raw := iss.signHeader(t, goodHeader, payload, nil)
+		_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+		requireRefused(t, err)
+	})
+}
+
+func TestUnknownKidRefetchBounded(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	for range 100 {
+		claims := claimsFor(issuerID, deploymentID, now, 900*time.Second)
+		raw := iss.mint(t, typMessage, randomKid(t), claims)
+		_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
+		requireRefused(t, err)
+	}
+
+	// One initial load plus at most one refresh in the 60 s window.
+	if hits := srv.hits.Load(); hits > 2 {
+		t.Fatalf("JWKS fetched %d times for 100 unknown kids, want at most 2", hits)
+	}
+}
+
+func TestProductionRefusesDev(t *testing.T) {
+	t.Parallel()
+	path := writeRegistryFile(t, registryConfig{
+		DeploymentID: deploymentID,
+		Issuers: []issuerConfig{{
+			Iss:              issuerID,
+			JWKSURL:          "https://kin.example/jwks.json",
+			Typs:             allTyps,
+			ClientCertSHA256: strings.Repeat("a", 64),
+			Dev:              true,
+		}},
+	})
+
+	if _, err := kinauth.LoadIssuers(path, true); !errors.Is(err, kinauth.ErrRefused) {
+		t.Fatalf("LoadIssuers(production) with a dev issuer = %v, want ErrRefused", err)
+	}
+	if _, err := kinauth.LoadIssuers(path, false); err != nil {
+		t.Fatalf("LoadIssuers(development) with a dev issuer: %v, want success", err)
+	}
+}
+
+func TestProductionRequiresPin(t *testing.T) {
+	t.Parallel()
+	path := writeRegistryFile(t, registryConfig{
+		DeploymentID: deploymentID,
+		Issuers: []issuerConfig{{
+			Iss:     issuerID,
+			JWKSURL: "https://kin.example/jwks.json",
+			Typs:    allTyps,
+		}},
+	})
+
+	if _, err := kinauth.LoadIssuers(path, true); !errors.Is(err, kinauth.ErrRefused) {
+		t.Fatalf("LoadIssuers(production) without a client-cert pin = %v, want ErrRefused", err)
+	}
+	if _, err := kinauth.LoadIssuers(path, false); err != nil {
+		t.Fatalf("LoadIssuers(development) without a pin: %v, want success", err)
+	}
+}
