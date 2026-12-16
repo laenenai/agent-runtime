@@ -8,14 +8,17 @@ LLM-generated code running in network-isolated sandboxes.
 |---|---|
 | `docs/specs/2026-12-15-agent-runtime-design.md` | The design (start here) |
 | `docs/architecture/map.html` | **Interactive architecture map**: open it in a browser (`open docs/architecture/map.html`). Click components, follow a run step by step, see trust boundaries, thread/sandbox lifecycle and build status |
-| `docs/architecture/authz.html` | **Interactive authorization flow**: tenant, space, user and skill checks as tokens travel from your app to the tools; attack scenarios; token anatomy |
+| `docs/architecture/authz.html` | **Interactive authorization flow**: what Kin signs, the tokens the runtime mints per call, how tools get the person's own access ("Connect your account"), attack scenarios, token anatomy |
+| `docs/contracts/kin-skills-v1/` | **The contract with Kin**, our first caller: threads and tokens, skill delivery, approvals, controls, memory and conversation, files, jobs, tool credentials, signed context |
 | `docs/architecture/overview.md` | Diagrams, monorepo layout, how the build is coordinated |
 | `docs/superpowers/plans/` | Implementation plans |
 | `docs/spikes/` | Spike findings (e.g. agentgateway authorization) |
 | `AGENTS.md` | Rules for coding agents working in this repo |
 | `CONVENTIONS.md` | laenen-ai Go conventions (binding) |
 
-**Status: walking skeleton.** One tenant, dev-only auth, no policy, classification, HITL, RAG or skill registry yet (see the design's build order).
+**Architecture in one paragraph.** Kin, the first app the runtime serves, decides who may do what and signs what it sends: thread settings, a message token per message, approvals and controls. Each message becomes a durable run (Restate) in a thread. The run fetches its context, skills and memory from Kin with short call tokens, talks to models through LiteLLM and to tools through agentgateway, where a credential broker adds the person's own credential. LLM-written code runs in Firecracker microVMs with no network. Everything a run holds is sealed under keys that can be destroyed. The interactive map marks what is built and what is agreed in the Kin contract but not built yet.
+
+**Status:** the dev stack runs end to end with a dev issuer standing in for Kin (run tokens, skills from directories, approvals, kill switch, encrypted files and exports, sandbox images). The Kin integration is agreed in the contract and not built yet; see the map's "What's built" tab and the design's build order.
 
 ## Pieces
 

@@ -42,6 +42,30 @@ What the runtime owns instead:
 
 This supersedes the earlier persistence decision in §16a for history and artifacts (callers and external services own them) and makes Postgres + pgvector (§13b) a concern of external memory and retrieval services, not of the runtime.
 
+*Amended 2026-12-16 by the Kin contract (§1b).* For Kin threads the caller still owns history and memory, but the runtime **fetches** them instead of receiving them: `SendMessage` carries only the new message, and each run starts with `GetRunContext` ([contract §12.2, §12.6](../contracts/kin-skills-v1/README.md)). Memory is reached through Kin's memory and data tools (§12.4), not an MCP memory service. Whatever a Kin run holds (journal payloads, events, held state, workspace) is sealed under a run key that Kin can have destroyed (§12.7).
+
+## 1b. Kin as the first caller *(decided with the user, 2026-12-16)*
+
+The runtime serves **Kin** first; other apps may follow. The interface between them is the contract [`docs/contracts/kin-skills-v1`](../contracts/kin-skills-v1/README.md), agreed by both leads; this design links to it instead of repeating it. Kin-specific details stay behind one interface in the runtime (issuer, skill source, memory tools, approvals and controls), so a second app can be added later without reworking the runtime.
+
+| Concern | Who owns it | Contract |
+|---|---|---|
+| People, spaces, roles, live access decisions | Kin ("the door") | §1, §2.10 |
+| Thread settings: ceiling, limits, model policy, approval hold, thread context | Kin signs (`kin-thread-settings+jwt`); the runtime stores and enforces | §2.3, §2.8 |
+| Who sent a message and which run it starts | Kin signs a message token (`kin-message+jwt`, ≤ 15 min, `jti` = the run's `mjti`, `ctx`) | §2.4, §2.9 |
+| Calls back into Kin | The runtime signs a call token (`runtime-call+jwt`, ≤ 60 s, `mjti`, `act`); Kin decides each call live | §2.5, §2.6 |
+| Skill registry, search, review, stops | Kin (`SkillDelivery`, bundle GET, skill hash v1) | §3–§6, §12c |
+| Conversation, summaries, memory | Kin (`GetRunContext`, memory and data tools, `LandRun`) | §12 |
+| Approvals | Kin decides and signs (`kin-approval+jwt`); the runtime holds a waiting run up to 7 days | §9, §9a |
+| Stops, cancel, shred, erasure | Kin signs `kin-control+jwt`; the operator's switch stays independent; most restrictive wins | §10, §10a, §12.7 |
+| Labels | Kin labels inputs and data; the runtime joins them and enforces the thread's ceiling | §11 |
+| Files and outputs | Kin's edge issues short links and upload grants; the runtime fetches, never the sandbox | §12a, §12.5 |
+| System jobs (scan, convert, embed) | Kin signs `kin-job+jwt`; the runtime runs them in a separate pool | §12b |
+| Tool-connection credentials | The runtime's credential broker and OpenBao; Kin writes static keys, never reads | §12d |
+| Context for tools (tenant, space, app ids) | Kin signs `ctx`; the runtime passes it in a per-call context token | §12e |
+
+If Kin is unreachable, the runtime uses the last known skill status for at most 5 minutes, then fails closed; memory, data and file calls fail closed at once (§6). The dev issuer (`cmd/devissuer`) and the run token of §17a remain the built path until the Kin integration lands.
+
 ## 2. Goals, non-goals, anti-goals
 
 ### Goals
@@ -191,6 +215,8 @@ Triggers:
 
 Mechanism: the run creates a Restate awakeable, emits an approval-request event, and suspends. The API Gateway resolves the awakeable when an authorised approver (run owner or tenant admin, per policy) answers. Every approval has a timeout; timeout means **deny**. While waiting, the run's sandbox VM is paused to a snapshot (§14).
 
+*Kin threads (amended 2026-12-16):* Kin decides who may approve and sends a signed `kin-approval+jwt` bound to the pending action's hash; the runtime drops its own role check for those threads ([contract §9](../contracts/kin-skills-v1/README.md)). A run that is not answered within `approval_wait_seconds` lands as `AWAITING_APPROVAL`, its state sealed under its run key for up to `approval_hold_seconds` (at most 7 days). Kin's decision then starts a **continuation**, which re-checks access with Kin (`GetRunContext` resume mode) before the held action runs, exactly as hashed (§9a).
+
 ### HOTL (the run continues while a person watches)
 Shared handlers on the `Thread` Virtual Object:
 - `pause` / `resume` — honoured at the next loop iteration
@@ -227,6 +253,8 @@ metadata:
 | `x-runtime.egress` | Comma-separated domains the sandbox may reach (empty = none) |
 
 All of these are **requests**. They take effect only when a tenant admin approves them.
+
+*Kin threads (amended 2026-12-16):* Kin owns the skill registry. A run names up to 16 suggested skills from `GetSuggestedSkills`, finds others with `search_skills`, checks `GetStatus` before activation and downloads bundles by qualified name and hash; skill hash v1 (a manifest hash, with fixtures) replaces the tar hash below ([contract §3–§5, §12c](../contracts/kin-skills-v1/README.md)). The skill's approved `SkillPolicy.tools` narrows the run's allowed tools. The sources below remain for development and non-Kin callers.
 
 ### Lifecycle and ownership *(updated 2026-12-15: the runtime does not own a skill registry)*
 `draft → submitted → automated checks → approval for a space → published → deprecated`
@@ -462,7 +490,8 @@ The app owns document storage and its permissions, and hands the runtime **presi
    - the runtime never keeps files beyond that window;
    - **a thread resumed after `WORKSPACE_TTL` starts with an empty workspace**: anything that must last belongs in the app's storage, through the output grant;
    - `WORKSPACE_TTL` must be at least the sandbox maximum lifetime (8 h) so an archive outlives the sandbox it came from.
-8. **Knowledge collections fed by the app:** the app also sends events for document deletions and permission/label changes, so ingestion can update or remove chunks in pgvector.
+8. **Kin files** *(amended 2026-12-16)*: Kin's edge issues links of at most 5 minutes (`GetFileLink`) and upload grants (`GetOutputGrant`, unique prefix, no overwrite, an object limit); the same rules apply: the runtime fetches, never the sandbox, and checks hash and size ([contract §12a, §12.5](../contracts/kin-skills-v1/README.md)). Each input carries a label; the run starts at their join (§11.1).
+9. **Knowledge collections fed by the app:** the app also sends events for document deletions and permission/label changes, so ingestion can update or remove chunks in pgvector.
 
 ## 14. Sandbox fleet
 
@@ -590,6 +619,10 @@ The Preview Origin serves generated HTML from the app's storage.
 - **Skill approvals per space:** reviewed config for now; may move into the app later.
 - **Alpha stand-in:** grants YAML listing user IDs and the `X-AR-*` context headers, shaped so that the run token replaces both without changing what tools receive.
 
+*Kin threads (amended 2026-12-16):* the run token above stays the built path for the dev issuer. With Kin, tokens carry **context only** (no roles, skills or limits): Kin signs the thread settings once and a message token per message; the runtime signs call tokens back to Kin and, per tool call, a tool token plus a **context token** (`runtime-tool-context+jwt`, sent as `Agent-Context`) carrying only the `ctx` keys that connection may see ([contract §2, §12e](../contracts/kin-skills-v1/README.md)). The model never sees or sets `ctx`.
+
+**Tool credentials** *(decided with the user, 2026-12-16)*: tools act with the person's own access. A credential broker beside agentgateway (its `ext_authz` hook) adds it to each outgoing call, in this order: token exchange (RFC 8693) where the IdP trusts our issuer, a per-person token vault filled by a one-time "Connect your account" consent (`kin-connect+jwt`, PKCE), ID-JAG when supported, and a static key only as a labelled shared-identity fallback. Refresh tokens live in the runtime's OpenBao under `kin-conn/<tenant>/<connection>/<person>`, each person under their own key; Kin can write static keys but never read; disconnect and erasure revoke at the provider ([contract §12d](../contracts/kin-skills-v1/README.md)).
+
 ## 18. Security model (summary)
 
 | Threat | Mitigations |
@@ -600,7 +633,7 @@ The Preview Origin serves generated HTML from the app's storage.
 | VM escape | Firecracker + jailer + seccomp; dedicated hosts; SMT off; hosts hold no secrets or durable state; per-node NATS credentials |
 | Compromised sandbox node | Outbound-only; subject permissions limited to own sessions; Bridge verifies the result's origin; no Restate or corporate network access |
 | Cross-tenant leakage | Tenant scoping in every store; VM never reused across runs; per-tenant collections and buckets |
-| Secret leakage | Secrets never enter VMs; egress proxy injects credentials; per-user OAuth for MCP |
+| Secret leakage | Secrets never enter VMs; the credential broker injects the person's own credential at agentgateway (token exchange or per-person vault, §17a); credentials never reach the runtime, the model, the sandbox or logs |
 | Generated HTML attacking users | Served only from the separate preview origin with strict CSP and sandboxed iframes |
 | Supply chain (images, skills) | Versioned, scanned images; local PyPI mirror; immutable, hashed, signed skill versions |
 | Lack of accountability | Audit record per run: user, tenant, skill versions, tools, models, classification levels, approvals |

@@ -3,7 +3,8 @@
 - **Date:** 2026-12-15
 - **Design:** [`docs/specs/2026-12-15-agent-runtime-design.md`](../specs/2026-12-15-agent-runtime-design.md)
 - **Interactive map:** [`map.html`](map.html): open it in a browser for the clickable system diagram, a step-by-step run, trust boundaries, thread and sandbox lifecycle, and build status. Keep it in step with the code: it is the first thing new team members should read.
-- **Authorization flow:** [`authz.html`](authz.html): how identity, tenant, space and skill permissions travel as tokens, where each check happens, and which attacks stop where.
+- **Authorization flow:** [`authz.html`](authz.html): what Kin signs, the tokens the runtime mints per call, how tools get the person's own access, where each check happens, and which attacks stop where.
+- **Contract with Kin:** [`../contracts/kin-skills-v1/README.md`](../contracts/kin-skills-v1/README.md): the agreed interface with our first caller. Where this overview and the diagrams below disagree with it, the contract and the interactive pages are current; the diagrams below predate it (2026-12-15).
 - **First plan:** [`docs/superpowers/plans/2026-12-15-walking-skeleton.md`](../superpowers/plans/2026-12-15-walking-skeleton.md)
 
 ## 1. System context

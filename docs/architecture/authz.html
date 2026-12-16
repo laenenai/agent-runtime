@@ -46,7 +46,7 @@ button:focus-visible, .step:focus-visible, .card:focus-visible { outline: 2px so
 code { font-family: var(--font-mono); font-size: 12.5px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; overflow-wrap: anywhere }
 .chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font-body); padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor }
 .chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
-.chip.built { color: var(--ok) } .chip.planned { color: var(--planned) } .chip.standin { color: var(--tok) } .chip.partial { color: var(--tok) }
+.chip.built { color: var(--ok) } .chip.planned { color: var(--planned) } .chip.standin { color: var(--tok) } .chip.partial { color: var(--tok) } .chip.agreed { color: var(--tool) }
 .controls { display: flex; gap: 8px; flex-wrap: wrap }
 .btn { font: 500 13px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer }
 .btn.primary { background: var(--core); color: var(--panel); border-color: var(--core) }
@@ -94,105 +94,132 @@ footer { color: var(--muted); font-size: 12.5px }
   <header>
     <div>
       <h1>Agent Runtime Authorization</h1>
-      <p class="sub">Who the user is, which tenant and space they act in, which skills they may run, and how that travels as tokens: your app issues one run token, the runtime derives a token per tool call. Step through a call, or try an attack and see where it stops.</p>
+      <p class="sub">Who the person is, which tenant and space they act in, what the agent may do for them, and how that travels: Kin signs what it sends, the runtime signs short tokens for each call, and tools get the person's own access. Step through a call, connect an account, or try an attack and see where it stops.</p>
     </div>
-    <div class="meta">design §17a · Dex (Entra) · app-issued run token · runtime-issued tool tokens · agentgateway CEL</div>
+    <div class="meta">contract kin-skills-v1 · Kin-signed settings &amp; message tokens · runtime call, tool &amp; context tokens · agentgateway + credential broker</div>
   </header>
 
   <nav class="tabs" role="tablist" aria-label="Views">
     <button role="tab" aria-selected="true" data-view="flow">Call &amp; token flow</button>
+    <button role="tab" aria-selected="false" data-view="connect">Connect an account</button>
     <button role="tab" aria-selected="false" data-view="checks">Where each check happens</button>
     <button role="tab" aria-selected="false" data-view="attacks">Attacks</button>
     <button role="tab" aria-selected="false" data-view="tokens">Token anatomy</button>
   </nav>
 
   <div class="main" id="mainView">
-    <div class="panel diagram"><svg id="svg" viewBox="0 0 1120 760" role="img" aria-label="Authorization sequence diagram"></svg></div>
+    <div class="panel diagram"><svg id="svg" viewBox="0 0 1170 760" role="img" aria-label="Authorization sequence diagram"></svg></div>
     <aside class="panel side" id="side" aria-live="polite"></aside>
   </div>
   <div class="panel" id="altView" hidden></div>
 
-  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Status as of 16 Dec 2026: the token flow is <b>built</b> end to end in the dev stack, with <code>cmd/devissuer</code> standing in for your app. Still to do: Dex/Entra sign-in in your app, and per-user credentials for downstream systems.</footer>
+  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Contract: <code>docs/contracts/kin-skills-v1/README.md</code>. Status as of 16 Dec 2026: the run token → tool token flow is <b>built</b> in the dev stack, with <code>cmd/devissuer</code> standing in for Kin. Everything marked <b>Contract agreed</b> is agreed with Kin and not built yet.</footer>
 </div>
 
 <script>
 const LANES = [
-  { id: "app", l: "Your app", s: "spaces · issues run token", c: "id" },
-  { id: "dex", l: "Dex", s: "Entra ID behind", c: "id" },
-  { id: "gw", l: "API gateway", s: "verifies run token", c: "core" },
-  { id: "rt", l: "Runtime", s: "issues tool tokens", c: "core" },
+  { id: "kin", l: "Kin", s: "door · signs", c: "id" },
+  { id: "gw", l: "API gateway", s: "verifies Kin", c: "core" },
+  { id: "rt", l: "Runtime", s: "call · tool · ctx tokens", c: "core" },
+  { id: "kapi", l: "Kin APIs", s: "skills · agents · memory", c: "id" },
   { id: "agw", l: "agentgateway", s: "JWT + CEL", c: "tool" },
-  { id: "tool", l: "MCP tool server", s: "toolsd · CRM MCP", c: "tool" },
-  { id: "down", l: "Downstream", s: "CRM · ERP", c: "tool" },
+  { id: "broker", l: "Cred. broker", s: "ext_authz · OpenBao", c: "tool" },
+  { id: "idp", l: "Login provider", s: "IdP · OAuth", c: "tool" },
+  { id: "tool", l: "MCP tool", s: "yours · outside", c: "tool" },
   { id: "sbx", l: "Sandbox", s: "no network", c: "sbx" },
-  { id: "audit", l: "Audit", s: "NATS audit.<tenant>", c: "core" },
 ];
 const X0 = 60, DX = 123, Y0 = 92, DY = 50;
 const lx = (id) => X0 + LANES.findIndex((l) => l.id === id) * DX + 46;
 
 const TOK = {
-  dex: { name: "Dex ID token", by: "Dex", body: { iss: "https://dex.example", sub: "CgVhbGljZRIFZW50cmE", email: "alice@corp.example", aud: "your-app", exp: "+1h" } },
-  run: { name: "Run token", by: "your app (its own key, JWKS published)", body: { iss: "your-app", sub: "CgVhbGljZRIFZW50cmE", tenant: "finance", space: "q4-close", roles: ["member", "approver"], skills: [{ name: "invoice-intake", hash: "abc123", url: "<presigned>" }, { name: "data-analyst", hash: "9f1e", url: "<presigned>" }], label: "confidential", thread: "t-41", aud: "agent-runtime", jti: "6f2c…", exp: "+15m" } },
-  tool: { name: "Tool token", by: "runtime (minted locally per call)", body: { iss: "agent-runtime", sub: "CgVhbGljZRIFZW50cmE", tenant: "finance", space: "q4-close", roles: ["member", "approver"], label: "confidential", act: { sub: "agent-runtime", run: "r-7c2", thread: "t-41" }, aud: "erp-mcp", scope: "erp_book_invoice", exp: "+60s" } },
-  down: { name: "Downstream credential", by: "OpenBao / ERP token exchange", body: { note: "the ERP's own token for alice (per-user OAuth from OpenBao, or ERP token exchange) — never our token" } },
+  settings: { name: "Thread settings document (kin-thread-settings+jwt)", by: "Kin, ES256 (§2.3)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", thread: "thr_01JF…", tenant: "org_01JF…", space: "spc_01JF…", owner: "idn_01JF…", settings_version: 3, ceiling: { level: "confidential", compartments: ["finance"] }, limits: { model_calls: 12, seconds: 300, max_approvals_per_run: 3, max_run_seconds: 3000 }, approval_wait_seconds: 600, approval_hold_seconds: 604800, model_policy: { allowed_classes: ["MODEL_CLASS_LOCAL"] }, ctx: { project: "prj_01JF…" } } },
+  message: { name: "Message token (kin-message+jwt)", by: "Kin, ES256, ≤ 15 min (§2.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", sub: "idn_01JF…", tenant: "org_01JF…", thread: "thr_01JF…", settings_version: 3, inputs: "sha256:dcf5…", agent: "agt_01JF…", ctx: { flowdoc: "fdc_01JF…" }, jti: "→ the run's mjti", exp: "+15m" } },
+  call: { name: "Runtime call token (runtime-call+jwt)", by: "runtime, EdDSA, ≤ 60 s (§2.5)", body: { iss: "agent-runtime:prod-eu-1", aud: "kin-memory", sub: "idn_01JF…", tenant: "org_01JF…", space: "spc_01JF…", thread: "thr_01JF…", mjti: "6f2c…", act: { kind: "skill", name: "org/invoice-intake", hash: "sha256:9f1e…" }, scope: "memory.search", exp: "+60s" } },
+  tool: { name: "Tool token", by: "runtime (minted locally per call)", body: { iss: "agent-runtime", sub: "idn_01JF…", tenant: "org_01JF…", space: "spc_01JF…", aud: "mcp/con_01JF…", scope: "create_invoice", exp: "+60s" } },
+  context: { name: "Context token (runtime-tool-context+jwt)", by: "runtime, EdDSA, ≤ 60 s (§12e)", body: { iss: "agent-runtime:prod-eu-1", aud: "mcp/con_01JF…", sub: "idn_01JF…", tenant: "org_01JF…", space: "spc_01JF…", thread: "thr_01JF…", mjti: "6f2c…", act: { kind: "tool", name: "mcp/con_01JF…/create_invoice" }, ctx: { flowdoc: "fdc_01JF…" }, exp: "+60s" } },
+  down: { name: "Downstream credential", by: "the credential broker (§12d)", body: { note: "the person's own access token for that system: token exchange (RFC 8693) first, then the per-person vault, ID-JAG, or a labelled shared static key. Never our token." } },
+  approval: { name: "Approval command (kin-approval+jwt)", by: "Kin, ES256, ≤ 300 s (§9)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", thread: "thr_01JF…", mjti: "6f2c…", run: "run_…", approval: "apr_…", action_hash: "sha256:…", approver: "idn_01JF…", decision: "approve", jti: "…", exp: "+5m" } },
+  connect: { name: "Connect intent (kin-connect+jwt)", by: "Kin, ES256, ≤ 10 min (§12d)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", person: "idn_01JF…", connection_id: "con_01JF…", scopes: ["invoices.write"], nonce: "= OAuth state", jti: "single use", exp: "+10m" } },
   none: null,
 };
 
-const STEPS = [
-  { t: "Alice signs in to your app. Dex federates to Entra ID and returns an ID token: who she is, nothing else.", m: [["app", "dex", "sign in (OIDC)"], ["dex", "app", "ID token: sub, email"]], tok: "dex", st: "planned",
-    checks: ["Entra authenticates Alice; Dex signs the ID token", "No groups or memberships come from Entra"] },
-  { t: "Your app looks up Alice's membership and the skills approved for the space, then signs a run token with its own key.", m: [["app", "app", "membership + skills → sign run token"]], tok: "run", st: "standin",
-    checks: ["Your app is the system of record for tenants, spaces, roles and skill approvals", "Only your app's key can sign a run token the runtime accepts", "Skills are pinned by content hash, with a presigned URL each", "Dev: cmd/devissuer signs exactly this token; your app does it in production"] },
-  { t: "Your app calls SendMessage with the conversation and the run token.", m: [["app", "gw", "SendMessage + run token"]], tok: "run", st: "built",
-    checks: ["One token, no exchange step, no extra service"] },
-  { t: "The API gateway verifies the run token against your app's public keys: signature, issuer, audience, expiry, and a token ID it hasn't seen before.", m: [["gw", "gw", "verify (app JWKS)"]], tok: "run", st: "built",
-    checks: ["Signature against APP_JWKS_URL", "iss = your app, aud = agent-runtime, not expired", "jti not seen before (no replay)"] },
-  { t: "The runtime starts the run. It reads the tenant for audit, files, sandbox scope and the model allowlist. Space, user and label it only carries.", m: [["gw", "rt", "start run (run token)"]], tok: "run", st: "built",
-    checks: ["Enforced by the runtime: tenant, skills, approver role, kill switches", "Carried untouched: space, sub, label", "Restate requests to the runtime are signed, so nothing else can start a run"] },
-  { t: "The model activates invoice-intake. The runtime checks it is in the run token, fetches the bundle by its presigned URL and verifies the hash.", m: [["rt", "rt", "activate_skill: in token? hash ok?"]], tok: "run", st: "built",
-    checks: ["A skill not in the token is refused with an error result", "A bundle whose hash differs is refused and logged"] },
-  { t: "The model calls erp_book_invoice. The runtime only offered tools of the active skill, and it is a write: it asks for approval first.", m: [["rt", "gw", "approval.requested"], ["gw", "rt", "approved by an approver"]], tok: "run", st: "built",
-    checks: ["Only tools in the active skill (plus the baseline) are offered and accepted", "Write tools wait for an approval; only a user with the approver role may answer"] },
-  { t: "For this one call, the runtime mints a tool token locally: same identity, audience = the ERP MCP server, scope = this tool, 60 seconds.", m: [["rt", "rt", "mint tool token (no network)"]], tok: "tool", st: "built",
-    checks: ["Never the run token itself (no token passthrough)", "Only narrower than the run token: never another tool, tenant, space or user", "No token for a tool that is stopped by the kill switch"] },
-  { t: "agentgateway validates the tool token against the runtime's public keys and checks with CEL that audience and scope match the target and the tool.", m: [["rt", "agw", "tools/call + tool token"], ["agw", "tool", "forward"]], tok: "tool", st: "built",
-    checks: ["Signature against the runtime's JWKS, expiry, aud == target", "CEL: jwt.scope == mcp.tool.name", "Discovery (tools/list) needs no user token", "Verified live: no token or a forged alg:none token → 401"] },
-  { t: "The MCP server checks the token is for it, applies tenant + space to its own data, and gets the ERP's own credential for Alice to act as her.", m: [["tool", "down", "ERP call as Alice"]], tok: "down", st: "partial",
-    checks: ["Built in toolsd: verifies the tool token itself (aud, scope, expiry)", "aud must be this server", "tenant + space limit what it reads and writes (e.g. RLS)", "Planned: per-user credentials for downstream systems (from OpenBao)", "The ERP decides about its own data with Alice's own permissions"] },
-  { t: "Sandbox tools (python, bash) get no token at all. LLM-written code never sees a credential, and the VM has no network.", m: [["rt", "sbx", "exec (no token)"]], tok: "none", st: "built",
-    checks: ["No credential enters the sandbox", "No network device; vsock to the node only"] },
-  { t: "When the run ends, the runtime publishes one audit record to audit.finance.run: who, space, skills, tools, approvals, label. No content.", m: [["rt", "audit", "audit.finance.run"]], tok: "none", st: "built",
-    checks: ["Exactly once per run (de-duplicated by run ID)", "No message text, tool arguments or output"] },
+const FLOW = [
+  { t: "Kin creates the thread and sends its signed settings: ceiling, limits, model policy, approval hold and thread context.", m: [["kin", "gw", "CreateThread + settings document"]], tok: "settings", st: "agreed",
+    checks: ["ES256 against Kin's JWKS, pinned per issuer; jku/x5u headers ignored", "aud = this deployment's id, so a document for another deployment is refused", "Unknown members refused: a setting the runtime doesn't understand may be a restriction", "Kin's client certificate (mTLS) as defence in depth"] },
+  { t: "Alice sends a message. Kin decides she may, and signs a message token. SendMessage carries only the new message.", m: [["kin", "gw", "SendMessage + message token"]], tok: "message", st: "agreed",
+    checks: ["No names, roles, skills or limits in the token: context only", "Its one-time ID becomes the run's mjti, which binds every later call", "The inputs claim is the digest of the input files and their labels", "Built today: the dev issuer's run token, verified the same way"] },
+  { t: "The API gateway verifies the message token, checks the inputs digest and the starting label, then starts the run.", m: [["gw", "gw", "verify (Kin JWKS, jti once)"], ["gw", "rt", "start run"]], tok: "message", st: "agreed",
+    checks: ["Signature, typ, aud = deployment id, lifetime from iat", "jti unused across every node of the deployment", "thread exists here and belongs to the token's tenant", "Starting label = join of input labels, refused above the thread's ceiling"] },
+  { t: "The run asks Kin for its context with a call token acting as the runtime: focus, pinned entries, conversation, allowed tools.", m: [["rt", "kapi", "GetRunContext (act=runtime)"], ["kapi", "rt", "items + allowed_tools"]], tok: "call", st: "agreed",
+    checks: ["Kin: signature, scope run.context, mjti belongs to this thread and person, run not past its life", "Every item carries a label; the runtime joins them into the run's label first", "Items above the ceiling are dropped, never shown"] },
+  { t: "The model activates a skill. The runtime asks Kin for its status, downloads the bundle and verifies skill hash v1.", m: [["rt", "kapi", "GetStatus · bundle GET"], ["rt", "rt", "skill hash v1 ok?"]], tok: "call", st: "agreed",
+    checks: ["Only STATE_ACTIVE skills activate; a stopped skill answers 403", "The bundle's hash must match the ref Kin answered", "Tools narrow to the skill's approved SkillPolicy.tools, never widen", "Kin unreachable: last known status for 5 minutes, then fail closed"] },
+  { t: "The skill searches memory. The call token now acts as the skill, so Kin checks what that skill may read for Alice in this space.", m: [["rt", "kapi", "SearchMemory (act=skill)"]], tok: "call", st: "agreed",
+    checks: ["act = skill is accepted only after Kin itself answered STATE_ACTIVE for it in this run", "Kin decides live: Alice's rights ∩ the space ∩ the skill", "Every hit enters the run's read set; its label is joined into the run"] },
+  { t: "The model wants to book an invoice. It is a write: the runtime asks for approval, and Kin returns a signed decision.", m: [["rt", "kin", "approval.requested (label, action_hash)"], ["kin", "gw", "Approve + kin-approval"]], tok: "approval", st: "agreed",
+    checks: ["Kin shows the card only to approvers cleared for the run's label", "action_hash must match the pending action exactly", "No answer in time: the run lands as AWAITING_APPROVAL, sealed, held up to 7 days", "A continuation re-checks access with Kin (resume mode) before the held action runs"] },
+  { t: "For this one call the runtime mints a tool token and a context token, locally.", m: [["rt", "rt", "mint tool token + Agent-Context"]], tok: "context", st: "partial",
+    checks: ["Built: the tool token, 60 s, one target, one tool, never the run's own token", "Agreed: the context token carries only the ctx keys this connection allows", "The model never sees or sets ctx: it is not a tool argument"] },
+  { t: "agentgateway verifies the tool token, then asks the credential broker which credential to attach.", m: [["rt", "agw", "tools/call + tokens"], ["agw", "broker", "ext_authz"]], tok: "tool", st: "partial",
+    checks: ["Built: signature against the runtime's JWKS, aud == target, CEL scope == tool, deny list", "Agreed: ext_authz with the connection from the route and the tenant and person from the verified token"] },
+  { t: "The broker gets Alice's own access: a token exchange at her company's IdP, or a fresh token from her stored refresh token.", m: [["broker", "idp", "exchange / refresh"], ["broker", "agw", "Authorization header"]], tok: "down", st: "agreed",
+    checks: ["Order: token exchange, per-person vault, ID-JAG, static key as a labelled fallback", "Refresh tokens live in OpenBao under Alice's own key; Kin can never read them", "Never logged; cached in memory for at most 60 s; OpenBao down → the call fails", "Every mint is audited without token material"] },
+  { t: "agentgateway forwards the call with Alice's access token and the context token. The tool decides with her own permissions.", m: [["agw", "tool", "Authorization: Alice · Agent-Context"]], tok: "down", st: "agreed",
+    checks: ["The inbound tool token is dropped (no passthrough)", "The tool verifies the context token's signature and audience", "ctx is a hint, never authorisation; not logged with person ids", "Outside services get no context token unless the admin opts in"] },
+  { t: "Sandbox tools (python, bash) get no token at all. Links and grants stay outside the VM, and it has no network.", m: [["rt", "sbx", "exec (no token)"]], tok: "none", st: "built",
+    checks: ["No credential, link or grant enters the sandbox", "No network device; vsock to the node only"] },
+  { t: "The run lands: answers, artifacts and transcript go back to Kin, and one audit record with no content.", m: [["rt", "kapi", "LandRun (act=runtime)"], ["rt", "rt", "audit.<tenant>.run"]], tok: "call", st: "partial",
+    checks: ["Built: one audit record per run, no content", "Agreed: LandRun idempotent by run_id; artifacts must lie under this run's grants", "Agreed: everything the run held is sealed under its run key, which Kin can have destroyed"] },
+];
+
+const CONNECT = [
+  { t: "An admin connects a tool in Kin: endpoint, auth mode, the minimal scopes, the context keys it may receive.", m: [["kin", "kin", "ToolConnection: auth_mode, scopes, context_keys"]], tok: "none", st: "agreed",
+    checks: ["A static key (fallback only) is written to OpenBao by Kin, which can create and delete but never read", "The admin sees the scopes and the context keys before enabling the connection"] },
+  { t: "Alice clicks “Connect your account”. Kin signs a single-use connect intent and sends her browser to the broker.", m: [["kin", "kin", "sign connect intent"], ["kin", "broker", "redirect + intent"]], tok: "connect", st: "agreed",
+    checks: ["Intent: tenant, person, connection, scopes, nonce, single-use jti, ≤ 10 min", "Kin never handles a code or a token in this flow"] },
+  { t: "The broker checks the intent and starts the provider's login with PKCE, using the intent's nonce as the OAuth state.", m: [["broker", "idp", "authorize (PKCE, state = nonce)"]], tok: "connect", st: "agreed",
+    checks: ["Signature, audience, unused jti, not expired", "The broker holds the PKCE verifier"] },
+  { t: "Alice signs in at the provider and approves the listed scopes. The provider redirects back with a code.", m: [["idp", "broker", "/callback?code&state"]], tok: "none", st: "agreed",
+    checks: ["For inside services this also asks for offline_access, so token exchange works later"] },
+  { t: "The broker matches the state to an unused intent, redeems the code with its verifier, and stores the refresh token under Alice's own key.", m: [["broker", "idp", "token (code + verifier)"], ["broker", "broker", "seal → OpenBao kin-conn/…/idn_…"]], tok: "none", st: "agreed",
+    checks: ["A code without a matching, unused intent is refused (account-linking CSRF)", "Path kin-conn/<tenant>/<connection>/<person>, encrypted per person"] },
+  { t: "The broker tells Kin the account is connected. Kin's page shows it; Kin never saw a code or a token.", m: [["broker", "kapi", "ConnectCompleted (act=runtime)"]], tok: "none", st: "agreed",
+    checks: ["Reports tenant, person, connection, granted scopes and expiry only"] },
+  { t: "Disconnect, 90 days unused, or erasure: the token is deleted and revoked at the provider, and the person's key destroyed.", m: [["kin", "gw", "kin-control erase_subject"], ["broker", "idp", "revoke (RFC 7009)"]], tok: "none", st: "agreed",
+    checks: ["erase_subject is acknowledged only once the person's key is destroyed", "Revocation retried best effort, with an audit record"] },
 ];
 
 const ATTACKS = [
-  { h: "Prompt injection asks for a tool outside the skill", p: "A web page tells the model to call erp_delete_vendor.", stop: 6,
-    where: "Runtime: the tool is not offered, the call is refused and no tool token is minted. Even with a token for another tool, agentgateway refuses: the scope names one tool.", m: [["rt", "agw", "erp_delete_vendor"]] },
-  { h: "A tool replays its token against another tool", p: "A compromised MCP server sends the tool token it received to the CRM's MCP server.", stop: 8,
-    where: "agentgateway: aud is erp-mcp, not crm-mcp, and the scope names one ERP tool. The token is also expired after 60 s.", m: [["tool", "agw", "replay to crm-mcp"]] },
-  { h: "Another client claims a space", p: "A script calls the API with a run token it signed itself, claiming space 'board'.", stop: 3,
-    where: "API gateway: the token is not signed by your app's key (checked against your app's JWKS), so no run starts.", m: [["gw", "gw", "forged run token"]] },
-  { h: "A run token is replayed", p: "Someone captures a valid run token and sends it again.", stop: 3,
-    where: "API gateway: the token ID (jti) was already used, and the token expires within minutes.", m: [["gw", "gw", "replayed jti"]] },
-  { h: "A non-member tries a skill", p: "Bob, member of q4-close but not approved for invoice-intake, asks the agent to use it.", stop: 5,
-    where: "Runtime: invoice-intake is not in Bob's run token, so activation is refused.", m: [["rt", "rt", "activate invoice-intake"]] },
-  { h: "A skill bundle is swapped", p: "Someone replaces the file behind a skill's presigned URL with a modified version.", stop: 5,
-    where: "Runtime: the bundle's hash doesn't match the hash in the app-signed token, so the skill is refused and the event is logged.", m: [["rt", "rt", "bundle hash mismatch"]] },
-  { h: "LLM-written code tries to steal credentials", p: "The model writes Python that reads environment variables and posts them out.", stop: 10,
-    where: "Sandbox: no token or secret is ever inside it, and it has no network to send anything to.", m: [["sbx", "down", "exfiltrate"]] },
-  { h: "An incident: stop a tool now", p: "Duplicate bookings appear; an operator runs artctl kill tool erp_book_invoice.", stop: 7,
-    where: "Runtime: the tool is hidden, in-flight calls are interrupted and no tool token is minted (within ~1 s). agentgateway's deny list refuses it independently.", m: [["rt", "agw", "erp_book_invoice (stopped)"]] },
+  { h: "Prompt injection asks for a tool it may not use", p: "A web page tells the model to call erp_delete_vendor.", stop: 7,
+    where: "Runtime: the tool is not in GetRunContext's allowed_tools or the skill's policy, so it is not offered and no tool token is minted. agentgateway would refuse anyway: the scope names one tool.", m: [["rt", "agw", "erp_delete_vendor"]] },
+  { h: "The model tries to switch documents", p: "Injected text asks the tool to act on flowdoc fdc_OTHER.", stop: 7,
+    where: "Runtime: ctx is not a tool argument. The context token carries the flowdoc Kin signed for this run, so the model cannot change it.", m: [["rt", "rt", "ctx from the model"]] },
+  { h: "A forged or foreign message token", p: "A script signs its own token, or replays one from another deployment.", stop: 2,
+    where: "API gateway: the signature does not match Kin's pinned keys, or aud is another deployment's id. No run starts.", m: [["gw", "gw", "forged message token"]] },
+  { h: "A message token is replayed", p: "Someone captures a valid message token and sends it again.", stop: 2,
+    where: "API gateway: the jti was already used on this deployment, and the token expires within 15 minutes.", m: [["gw", "gw", "replayed jti"]] },
+  { h: "A skill bundle is swapped", p: "Someone changes a file inside an approved skill.", stop: 4,
+    where: "Runtime: skill hash v1 no longer matches the ref Kin answered, so the skill is refused.", m: [["rt", "rt", "bundle hash mismatch"]] },
+  { h: "A cancelled run keeps reading", p: "Alice cancels; the run is mid-step and calls memory_search.", stop: 5,
+    where: "Kin: from the cancel decision, every call token with that mjti gets 401. The runtime stops at its next step.", m: [["rt", "kapi", "SearchMemory (cancelled mjti)"]] },
+  { h: "An approval lands after access was removed", p: "Bob approves a held action four days later; Alice has left the space since.", stop: 6,
+    where: "Kin and runtime: the continuation's resume check fails (context_revoked); the held action never runs and Alice is told.", m: [["rt", "kapi", "resume (access changed)"]] },
+  { h: "A tool replays its token against another tool", p: "A compromised MCP server sends the tokens it received to the CRM.", stop: 8,
+    where: "agentgateway: aud is this connection, not the CRM's, and the scope names one tool. Both tokens expire after 60 s.", m: [["tool", "agw", "replay to crm"]] },
+  { h: "LLM-written code tries to steal credentials", p: "The model writes Python that reads environment variables and posts them out.", stop: 11,
+    where: "Sandbox: no token, link or secret is ever inside it, and it has no network to send anything to.", m: [["sbx", "tool", "exfiltrate"]] },
 ];
 
 const CHECKS = [
-  ["Your app", "Membership, roles and skill approvals; signs the run token", "No run token is issued", "standin"],
-  ["API gateway", "Run token signature (app JWKS), iss, aud, exp, jti not reused", "Unauthenticated", "built"],
-  ["Runtime", "tenant (audit, files, sandbox, models); skill ∈ token and hash matches; tool ∈ active skill; approver role; kill switches; mints only narrower tool tokens", "Error result to the model / approval refused / no tool token", "built"],
+  ["Kin", "Who may use the agent, which skills and tools, who may approve or cancel; signs settings, message tokens, approvals, controls, jobs and connect intents", "Nothing is signed; the runtime has nothing to accept", "agreed"],
+  ["API gateway", "Kin's signatures (ES256, pinned JWKS), typ, aud = deployment id, jti once per deployment, inputs digest, starting label ≤ ceiling; mTLS for Kin's commands", "Unauthenticated / refused", "partial"],
+  ["Runtime", "Settings and tightening; allowed tools ∩ skill policy; label joins; operator and Kin stops; approval action_hash; mints only narrower call, tool and context tokens; run keys", "Error result to the model / run stopped / no token", "partial"],
+  ["Kin APIs", "Call token signature, scope, act rules, mjti run binding, live decision for person, space and skill or tool; read set", "401 / identical not-found / label_above_ceiling", "agreed"],
   ["agentgateway", "Tool token signature (runtime JWKS), expiry, aud == target, CEL scope == tool, kill-switch deny list", "401/403, nothing reaches the server", "built"],
-  ["MCP tool server", "aud == itself; tenant + space on its own data", "Error result", "partial"],
-  ["Downstream system", "Alice's own permissions, through its own credential", "Its own refusal", "planned"],
-  ["Sandbox", "No credentials inside, no network", "Nothing to steal, nowhere to send", "built"],
-  ["Audit", "One record per run on audit.<tenant>.run, plus control actions on audit.<tenant>.control; no content", "—", "built"],
+  ["Credential broker", "Connection from the route, tenant and person from the verified token; credential by auth mode; connect intents and PKCE", "No credential; the call fails closed", "agreed"],
+  ["MCP tool", "aud == itself; verifies the context token; ctx only as a hint; the person's own permissions downstream", "Its own refusal", "partial"],
+  ["Sandbox", "No credentials, links or grants inside, no network", "Nothing to steal, nowhere to send", "built"],
+  ["Audit", "One record per run, control action and credential mint; no content, no token material", "—", "built"],
 ];
 
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
@@ -200,7 +227,7 @@ const NS = "http://www.w3.org/2000/svg";
 const svg = document.getElementById("svg");
 const el = (tag, a, p) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); (p || svg).appendChild(e); return e; };
 const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
-let msgEls = [], laneEls = {};
+let msgEls = [], laneEls = {}, CUR = FLOW;
 
 function draw(steps, blocked) {
   svg.innerHTML = ""; msgEls = []; laneEls = {};
@@ -210,7 +237,7 @@ function draw(steps, blocked) {
     el("path", { d: "M0,0 L10,5 L0,10 z", fill: col }, m);
   }
   const H = Y0 + steps.length * DY + 30;
-  svg.setAttribute("viewBox", `0 0 1120 ${H}`);
+  svg.setAttribute("viewBox", `0 0 1170 ${H}`);
   LANES.forEach((L, i) => {
     const x = X0 + i * DX;
     const g = el("g", { class: "lane-head" });
@@ -252,13 +279,14 @@ function draw(steps, blocked) {
   }
 }
 
+
 function lightStep(i) {
   svg.classList.toggle("dim", i != null);
   msgEls.forEach((group, k) => group.forEach((g) => g.classList.toggle("lit", k === i)));
-  const lanes = i == null ? [] : STEPS[i].m.flatMap(([a, b]) => [a, b]);
+  const lanes = i == null ? [] : CUR[i].m.flatMap(([a, b]) => [a, b]);
   for (const id in laneEls) laneEls[id].classList.toggle("lit", lanes.includes(id));
 }
-const chip = (st) => `<span class="chip ${st}">${{ built: "Built", planned: "Planned", standin: "Dev stand-in built", partial: "Partly built" }[st]}</span>`;
+const chip = (st) => `<span class="chip ${st}">${{ built: "Built", planned: "Planned", standin: "Dev stand-in built", partial: "Partly built", agreed: "Contract agreed" }[st]}</span>`;
 function tokenHTML(key) {
   const t = TOK[key];
   if (!t) return `<div class="check">No token at this hop.</div>`;
@@ -269,26 +297,27 @@ function tokenHTML(key) {
 const side = document.getElementById("side");
 let view = "flow", step = 0, timer = null;
 function stop() { clearInterval(timer); timer = null; const b = document.getElementById("play"); if (b) b.textContent = "Play"; }
-function renderFlow() {
-  draw(STEPS);
-  side.innerHTML = `<h2>Follow one call</h2><div class="controls"><button class="btn primary" id="play">Play</button><button class="btn" id="prev">Back</button><button class="btn" id="next">Next</button></div>
-    <div class="steps">${STEPS.map((s, i) => `<button class="step" data-i="${i}"><b>${String(i + 1).padStart(2, "0")}</b><span>${esc(s.t)}</span></button>`).join("")}</div><div id="detail"></div>`;
+function renderFlow(list, title) {
+  if (CUR !== list) step = 0;
+  CUR = list; draw(list);
+  side.innerHTML = `<h2>${esc(title)}</h2><div class="controls"><button class="btn primary" id="play">Play</button><button class="btn" id="prev">Back</button><button class="btn" id="next">Next</button></div>
+    <div class="steps">${list.map((s, i) => `<button class="step" data-i="${i}"><b>${String(i + 1).padStart(2, "0")}</b><span>${esc(s.t)}</span></button>`).join("")}</div><div id="detail"></div>`;
   side.querySelectorAll(".step").forEach((b) => b.onclick = () => { stop(); go(+b.dataset.i); });
   document.getElementById("prev").onclick = () => { stop(); go(Math.max(0, step - 1)); };
-  document.getElementById("next").onclick = () => { stop(); go(Math.min(STEPS.length - 1, step + 1)); };
-  document.getElementById("play").onclick = () => { if (timer) return stop(); document.getElementById("play").textContent = "Pause"; timer = setInterval(() => go((step + 1) % STEPS.length), 3600); };
-  go(step);
+  document.getElementById("next").onclick = () => { stop(); go(Math.min(CUR.length - 1, step + 1)); };
+  document.getElementById("play").onclick = () => { if (timer) return stop(); document.getElementById("play").textContent = "Pause"; timer = setInterval(() => go((step + 1) % CUR.length), 3600); };
+  go(Math.min(step, list.length - 1));
 }
 function go(i) {
   step = i; lightStep(i);
   side.querySelectorAll(".step").forEach((b) => b.setAttribute("aria-current", String(+b.dataset.i === i)));
   side.querySelector(`.step[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" });
-  const s = STEPS[i];
+  const s = CUR[i];
   document.getElementById("detail").innerHTML = `<div>${chip(s.st)}</div><h3>Checked here</h3>${s.checks.map((c) => `<div class="check">${esc(c)}</div>`).join("")}${tokenHTML(s.tok)}`;
 }
 function renderAttacks(sel = 0) {
   const a = ATTACKS[sel];
-  draw(STEPS, { at: a.stop, m: a.m });
+  CUR = FLOW; draw(FLOW, { at: a.stop, m: a.m });
   lightStep(null);
   svg.classList.add("dim");
   side.innerHTML = `<h2>Try an attack</h2><div class="cards">${ATTACKS.map((x, i) => `<button class="card" aria-pressed="${i === sel}" data-i="${i}"><h4>${esc(x.h)}</h4><p>${esc(x.p)}</p></button>`).join("")}</div>
@@ -297,25 +326,32 @@ function renderAttacks(sel = 0) {
 }
 
 const mainView = document.getElementById("mainView"), alt = document.getElementById("altView");
+const TOKEN_NOTES = [
+  ["settings", "Sent once per thread with CreateThread, and again on each change. Tightening applies from the next step, loosening from the next run."],
+  ["message", "One per message. Context only: who, where, which run. Its one-time ID binds every later call of the run."],
+  ["call", "Minted by the runtime for each call to Kin. act names the runtime, the skill or the tool acting; Kin decides live."],
+  ["approval", "Kin's decision on a pending action, bound to its action hash. Also carried by a continuation after a held approval."],
+  ["tool", "Minted per MCP call, bound to one connection and one tool, 60 seconds. agentgateway checks it; it never reaches the tool's downstream."],
+  ["context", "Beside the tool token, as the Agent-Context header: Kin-signed context, filtered to the keys the connection may see."],
+  ["connect", "Starts “Connect your account”. The broker accepts the provider's code only with a matching, unused intent."],
+  ["down", "What the outside system finally sees: Alice's own access, never a runtime or Kin token."],
+];
 function setView(v) {
   stop(); view = v;
   document.querySelectorAll("nav.tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === v)));
-  const diagramViews = v === "flow" || v === "attacks";
+  const diagramViews = v === "flow" || v === "connect" || v === "attacks";
   mainView.hidden = !diagramViews; alt.hidden = diagramViews;
-  if (v === "flow") renderFlow();
+  if (v === "flow") renderFlow(FLOW, "Follow one call");
+  else if (v === "connect") renderFlow(CONNECT, "Connect your account");
   else if (v === "attacks") renderAttacks();
   else if (v === "checks") alt.innerHTML = `<div class="tablewrap"><table><thead><tr><th>Where</th><th>What is checked</th><th>If it fails</th><th>Status</th></tr></thead><tbody>${CHECKS.map(([w, c, f, st]) => `<tr><td><b>${esc(w)}</b></td><td>${esc(c)}</td><td>${esc(f)}</td><td>${chip(st)}</td></tr>`).join("")}</tbody></table></div>
-    <p style="padding:0 16px 14px;color:var(--muted);margin:0">One idea, several independent checks: <b>the skill asks, your app and the grants approve, the runtime filters, the gateway enforces, and the target system decides about its own data.</b></p>`;
-  else if (v === "tokens") alt.innerHTML = `<div class="tokens">
-      <div><h3>1 · Dex ID token</h3>${tokenHTML("dex")}<p>Proves who Alice is. Used by your app only; it never reaches the runtime.</p></div>
-      <div><h3>2 · Run token</h3>${tokenHTML("run")}<p>Signed by your app for one run. The runtime verifies it against your app's JWKS, enforces tenant, skills and roles, and carries space, user and label untouched. Never sent to a tool.</p></div>
-      <div><h3>3 · Tool token</h3>${tokenHTML("tool")}<p>Minted by the runtime per tool call, with no network hop. Same identity, bound to one target and one tool, 60 seconds. agentgateway checks it against the runtime's JWKS; the server checks aud.</p></div>
-    </div>`;
+    <p style="padding:0 16px 14px;color:var(--muted);margin:0">One idea, several independent checks: <b>Kin decides and signs, the gateway verifies, the runtime narrows, Kin decides again on every call, agentgateway and the broker enforce at the edge, and the target system decides about its own data.</b></p>`;
+  else if (v === "tokens") alt.innerHTML = `<div class="tokens">${TOKEN_NOTES.map(([k, note], i) => `<div><h3>${i + 1} · ${esc(TOK[k].name)}</h3>${tokenHTML(k)}<p>${esc(note)}</p></div>`).join("")}</div>`;
   try { location.hash = v === "flow" ? "" : v; } catch (e) {}
 }
 document.querySelectorAll("nav.tabs button").forEach((b) => b.onclick = () => setView(b.dataset.view));
 const start = (location.hash || "").replace("#", "");
-setView(["checks", "attacks", "tokens"].includes(start) ? start : "flow");
+setView(["connect", "checks", "attacks", "tokens"].includes(start) ? start : "flow");
 const redraw = () => setView(view);
 matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", redraw);
 new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });

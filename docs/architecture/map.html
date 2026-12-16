@@ -10,7 +10,7 @@
   --bg: #f3f5f7; --panel: #ffffff; --ink: #18212b; --muted: #5b6876; --line: #cdd5de;
   --core: #1f6f8b; --core-soft: #e1eef3; --ext: #6a4c93; --ext-soft: #eee8f6;
   --sbx: #b0601b; --sbx-soft: #f8ecdf; --client: #2f7a4f; --client-soft: #e3f1e8;
-  --hot: #d23f31; --planned: #8a96a3; --ok: #2f7a4f; --wip: #b0601b;
+  --hot: #d23f31; --planned: #8a96a3; --ok: #2f7a4f; --wip: #b0601b; --agreed: #8a5a00;
   --font-display: "Archivo", "IBM Plex Sans", system-ui, sans-serif;
   --font-body: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -19,12 +19,12 @@
   --bg: #0f151b; --panel: #161e26; --ink: #e3e9ef; --muted: #93a1af; --line: #2b3742;
   --core: #5fb3d1; --core-soft: #15303b; --ext: #b49ae0; --ext-soft: #2a2238;
   --sbx: #e39a5a; --sbx-soft: #3a2817; --client: #6fc494; --client-soft: #17321f;
-  --hot: #ff6b5e; --planned: #6b7886; --ok: #6fc494; --wip: #e39a5a; color-scheme: dark } }
+  --hot: #ff6b5e; --planned: #6b7886; --ok: #6fc494; --wip: #e39a5a; --agreed: #e6b85c; color-scheme: dark } }
 :root[data-theme="dark"] {
   --bg: #0f151b; --panel: #161e26; --ink: #e3e9ef; --muted: #93a1af; --line: #2b3742;
   --core: #5fb3d1; --core-soft: #15303b; --ext: #b49ae0; --ext-soft: #2a2238;
   --sbx: #e39a5a; --sbx-soft: #3a2817; --client: #6fc494; --client-soft: #17321f;
-  --hot: #ff6b5e; --planned: #6b7886; --ok: #6fc494; --wip: #e39a5a; color-scheme: dark }
+  --hot: #ff6b5e; --planned: #6b7886; --ok: #6fc494; --wip: #e39a5a; --agreed: #e6b85c; color-scheme: dark }
 
 * { box-sizing: border-box }
 body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.5;
@@ -51,7 +51,7 @@ nav.tabs button:focus-visible, .btn:focus-visible, .node:focus-visible { outline
 code, .mono { font-family: var(--font-mono); font-size: 12.5px }
 code { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; overflow-wrap: anywhere }
 .chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font-body); padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor }
-.chip.built { color: var(--ok) } .chip.wip { color: var(--wip) } .chip.planned { color: var(--planned) }
+.chip.built { color: var(--ok) } .chip.wip { color: var(--wip) } .chip.agreed { color: var(--agreed) } .chip.planned { color: var(--planned) }
 .chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12.5px; color: var(--muted) }
 .legend span { display: inline-flex; align-items: center; gap: 6px }
@@ -65,6 +65,7 @@ code { background: var(--bg); border: 1px solid var(--line); border-radius: 4px;
 .node text { font: 500 12.5px var(--font-body); fill: var(--ink); pointer-events: none }
 .node text.small { font: 400 10.5px var(--font-mono); fill: var(--muted) }
 .node.planned rect { stroke-dasharray: 4 3 }
+.node.agreed rect { stroke-dasharray: 9 3 }
 .node.selected rect { stroke-width: 3 }
 .edge { fill: none; stroke: var(--line); stroke-width: 1.6; transition: stroke .2s, opacity .2s }
 .edge-label { font: 400 10px var(--font-mono); fill: var(--muted) }
@@ -106,9 +107,9 @@ footer { color: var(--muted); font-size: 12.5px }
   <header>
     <div>
       <h1>Agent Runtime Map</h1>
-      <p class="sub">How a message to the agent travels through the durable core, the model gateway, the tools and the network-isolated sandboxes, and back. Click any component, or follow a run step by step.</p>
+      <p class="sub">How a message from Kin travels through the durable core, the model gateway, the tools and the network-isolated sandboxes, and back. Built parts run today; parts marked “contract agreed” follow the Kin contract and are not built yet. Click any component, or follow a run step by step.</p>
     </div>
-    <div class="meta">laenenai/agent-runtime · main · Restate 1.8.1 · NATS 2.12 · Firecracker 1.15</div>
+    <div class="meta">laenenai/agent-runtime · main · contract kin-skills-v1 · Restate 1.8.1 · NATS 2.12 · Firecracker 1.15</div>
   </header>
 
   <nav class="tabs" role="tablist" aria-label="Views">
@@ -124,6 +125,7 @@ footer { color: var(--muted); font-size: 12.5px }
     <span><i class="sw" style="border-color:var(--core);background:var(--core-soft)"></i>Core zone</span>
     <span><i class="sw" style="border-color:var(--ext);background:var(--ext-soft)"></i>Models &amp; tools</span>
     <span><i class="sw" style="border-color:var(--sbx);background:var(--sbx-soft)"></i>Sandbox zone (own VLAN)</span>
+    <span><i class="sw" style="border-color:var(--agreed);border-style:dashed"></i>Contract agreed with Kin, not built yet</span>
     <span><i class="sw" style="border-color:var(--planned);border-style:dashed"></i>Planned, not built yet</span>
     <span><i class="sw" style="border-color:var(--wip)"></i>In progress</span>
   </div>
@@ -133,11 +135,11 @@ footer { color: var(--muted); font-size: 12.5px }
     <aside class="side" id="side" aria-live="polite"></aside>
   </div>
 
-  <footer>Source: <code>docs/architecture/map.html</code> in the repo. Design: <code>docs/specs/2026-12-15-agent-runtime-design.md</code>. Status as of 16 Dec 2026.</footer>
+  <footer>Source: <code>docs/architecture/map.html</code> in the repo. Design: <code>docs/specs/2026-12-15-agent-runtime-design.md</code>. Contract with Kin: <code>docs/contracts/kin-skills-v1/README.md</code> (section numbers in the details). Status as of 16 Dec 2026.</footer>
 </div>
 
 <script>
-const S = { built: "built", wip: "wip", planned: "planned" };
+const S = { built: "built", wip: "wip", agreed: "agreed", planned: "planned" };
 const ZONES = [
   { id: "clients", label: "Clients", x: 14, y: 40, w: 172, h: 300, c: "client" },
   { id: "core", label: "Core zone", x: 200, y: 20, w: 540, h: 606, c: "core" },
@@ -147,152 +149,173 @@ const ZONES = [
 ];
 const N = [
   { id: "cli", z: "client", x: 30, y: 80, l: "artctl chat", s: "CLI", st: S.built,
-    what: "The test client. Gets a run token from the issuer, sends messages, attaches files, streams the run, downloads and decrypts exports.",
-    how: ["Connect client of the API gateway", "Commands: /attach /get /new /thread /end /model /models /cancel /timeout /verbose", "--output-grant: exports go to the app's storage, encrypted to the app's age key", "artctl kill tool|skill|model|runs (needs the admin role)"],
-    code: "cmd/artctl, internal/cli" },
-  { id: "app", z: "client", x: 30, y: 160, l: "Your app", s: "run tokens · grants", st: S.wip,
-    what: "Owns tenants, spaces, memberships and roles. Signs a short-lived run token per message, sends the history (AG-UI style), skill URLs and an output grant. In dev, cmd/devissuer plays this part.",
-    how: ["Run token: sub, tenant, space, roles, skills{name, hash, url}, label, thread, jti; at most 15 min; JWKS", "Output grant: presigned POST to a prefix in its storage + its age public key", "Dev stand-in built (cmd/devissuer); the real app is yours to wire up"],
-    code: "cmd/devissuer (reference)" },
-  { id: "console", z: "client", x: 30, y: 240, l: "Control console", s: "admins", st: S.planned,
-    what: "Tenants, skills review, tools, classification, runs, audit, kill switch.", how: ["API-first; the ControlService already exists", "See design §19a"], code: "web/console" },
-  { id: "apigw", z: "core", x: 220, y: 120, l: "API gateway", s: "Connect · run tokens", st: S.built,
-    what: "The only door in. Verifies the run token, decrypts age-encrypted inputs, seals files into temporary storage, validates output grants, starts runs, streams events.",
-    how: ["Run token: signature from your app's JWKS, issuer, expiry ≤ 15 min, one-time jti (NATS KV)", "ThreadService: SendMessage, ListModels, EndThread", "RunService: WatchRun (stream), CancelRun, GetArtifact · ControlService: kill switch", "Tenant always from the token, never from the request"],
-    code: "cmd/apigw, internal/apigw, internal/authn, proto/laenenai/agentruntime/v1" },
+    what: "The test client. Gets a run token from the dev issuer, sends messages, attaches files, streams the run, downloads and decrypts exports.",
+    how: ["Connect client of the API gateway", "Commands: /attach /attach-url /get /new /thread /end /model /models /cancel /timeout /verbose", "--input-urls: files the gateway fetches at intake; --output-grant: exports encrypted to the app's age key", "artctl kill tool|skill|model|runs (needs the admin role)"],
+    code: "cmd/artctl, internal/cli, cmd/devissuer" },
+  { id: "kin", z: "client", x: 30, y: 160, l: "Kin", s: "door · signs everything", st: S.agreed,
+    what: "The app the runtime serves. Kin owns people, spaces, the skill registry, memory and the conversation. It decides every access live and signs what it sends: thread settings, message tokens, approvals, controls, jobs and connect intents (contract kin-skills-v1).",
+    how: ["Settings document (kin-thread-settings+jwt): ceiling, limits, model policy, approval_hold_seconds, ctx (§2.3)", "Message token (kin-message+jwt, ≤ 15 min): sub, tenant, thread, inputs digest, ctx, agent/grant; its jti is the run's mjti (§2.4)", "kin-approval+jwt (§9) and kin-control+jwt: stop, resume, cancel_run, shred, erase_subject (§10, §10a, §12.7)", "kin-job+jwt (§12b) and kin-connect+jwt (§12d)", "Signed with ES256 against Kin's JWKS, pinned per issuer; aud = this deployment's id", "Dev today: cmd/devissuer signs the older run token instead"],
+    code: "docs/contracts/kin-skills-v1 · cmd/devissuer (dev stand-in)" },
+  { id: "console", z: "client", x: 30, y: 240, l: "Control console", s: "operators", st: S.planned,
+    what: "Operator console for the runtime itself: models, tools, runs, audit, the operator kill switch. People, spaces and skill review live in Kin.", how: ["API-first; the ControlService already exists", "Operator stops stay independent of Kin's stops; the most restrictive wins"], code: "web/console" },
+  { id: "apigw", z: "core", x: 220, y: 120, l: "API gateway", s: "Connect · signed input", st: S.built,
+    what: "The only door in. Verifies who is calling and what they signed, fetches and seals input files, validates output grants, starts runs, streams events.",
+    how: ["Built: run token from the dev issuer (JWKS, ≤ 15 min, one-time jti in NATS KV)", "Agreed: CreateThread / UpdateThreadSettings with Kin's settings document; SendMessage with Kin's message token (jti once per deployment, inputs digest, label ≤ ceiling)", "Agreed: Approve with kin_approval, ApplyKinControl, ShredThread / ShredRun, RunJob, all Kin-signed plus mTLS", "Input files: fetched from short links at intake (SSRF-safe, sha256 and size checked), never by the sandbox", "Serves the API docs at /docs (Scalar, embedded)"],
+    code: "cmd/apigw, internal/apigw, internal/authn, internal/inputfetch, proto/laenenai/agentruntime" },
   { id: "restate", z: "core", x: 220, y: 250, l: "Restate", s: "durable execution", st: S.built,
     what: "Journals every step of every run, so a crash or deploy resumes exactly where it stopped. Holds per-thread state and durable timers.",
-    how: ["Dev: one container, 1.8.1, UI on :19070", "Requests to the runtime are signed (request identity)", "Prod: 3-node cluster, core zone only, never on sandbox nodes"],
+    how: ["Dev: one container, 1.8.1, UI on :19070", "Requests to the runtime are signed (request identity)", "Agreed: journal payloads of a Kin run sealed under its run key, so a shred makes them unreadable (§12.7)", "Prod: 3-node cluster, core zone only, never on sandbox nodes"],
     code: "deploy/dev/compose.yaml" },
   { id: "thread", z: "core", x: 428, y: 92, l: "Thread", s: "Virtual Object", st: S.built,
-    what: "Serialises a conversation: at most one active run per thread, its settings and its sandbox. It keeps no transcript: your app sends the history with each message.",
-    how: ["Key: <tenant>/<thread>", "Released before RUN_FINISHED is published", "Stateless runtime (design §1a): memory and RAG are external tools"],
-    code: "internal/agent/session.go" },
+    what: "Serialises a conversation: at most one active run per thread, its settings and its sandbox. It keeps no transcript.",
+    how: ["Key: <tenant>/<thread>", "Today: the caller sends the history with each message", "Agreed for Kin threads: Kin-signed settings stored here; SendMessage carries only the new message, and history comes from GetRunContext (§12.6)", "Settings changes: tighter applies from the next step, looser from the next run (§2.8)"],
+    code: "internal/agent/thread.go, internal/agent/session.go" },
   { id: "run", z: "core", x: 428, y: 182, l: "Run", s: "Workflow · one turn", st: S.built,
     what: "The agent loop for one message: model step, tool steps, repeat. Each step, and every kill-switch decision, is journaled.",
-    how: ["Enforces the token: only its skills, approvals need the approver role", "Mints a 60 s Ed25519 token per MCP call (aud = target, scope = tool)", "Bounded model retries; 4xx errors end the run; cancel between steps", "Archives the workspace at the end of every run"],
+    how: ["Built: step budget with a wrap-up notice, bounded model retries, cancel between steps, workspace archived at the end", "Mints a 60 s Ed25519 tool token per MCP call (aud = target, scope = tool)", "Agreed: runtime call tokens to Kin (runtime-call+jwt, ≤ 60 s, mjti, act) (§2.5)", "Agreed: GetRunContext at start, LandRun at the end with answers, artifacts and transcript (§12.2, §12.5)", "Agreed: approval continuation, held up to 7 days, resumed after a live re-check (§9a)"],
     code: "internal/agent, internal/toolauth" },
   { id: "sbxs", z: "core", x: 428, y: 272, l: "SandboxSession", s: "Virtual Object", st: S.built,
-    what: "The thread's sandbox: claim, commands, archive, restore, expiry.",
-    how: ["One sandbox per thread; ID = sha256(tenant/thread)[:32]", "Idle 15 min (requester-settable, clamped), max 8 h", "Hands the node only this thread's data key", "Expiry is a durable timer; sandboxd is the backstop"],
+    what: "The thread's sandbox: claim, commands, archive, restore, expiry, and the sandbox image a skill needs.",
+    how: ["One sandbox per thread; ID = sha256(tenant/thread)[:32]", "Image per skill (base, docs); switching archives and restores the workspace", "Idle 15 min (requester-settable, clamped), max 8 h", "Hands the node only this thread's data key"],
     code: "internal/sandbox/session" },
   { id: "mgw", z: "core", x: 580, y: 92, l: "Model gateway", s: "allowlist · routing", st: S.built,
     what: "Picks the model a run may use and streams tokens out as events.",
-    how: ["Allowlist from MODELS (the opencode LiteLLM provider in dev)", "Kill switch can stop a model", "Classification-based routing local vs public: planned"],
+    how: ["Allowlist from MODELS (the opencode LiteLLM provider in dev)", "Kill switch can stop a model", "Agreed: the thread's model_policy (local / public classes) and a skill's requires_local_model (§2.3, §3.1)"],
     code: "internal/llm, internal/agent/modelstep.go" },
-  { id: "router", z: "core", x: 580, y: 182, l: "Tool router", s: "registry · approvals", st: S.built,
-    what: "Resolves each tool call: built-ins, web, MCP, sandbox. Wraps outside content as untrusted. Asks for approval where a tool needs it.",
-    how: ["Built-ins: activate_skill, read_skill_file, update_plan", "Web: web_search, fetch_url (SSRF-safe)", "MCP: mcp_<target>_<tool> via agentgateway, with a per-call tool token", "Sandbox: bash, python, read/write/list files, export_artifact", "Approval levels: none, single, double (type a runtime-generated phrase)"],
+  { id: "router", z: "core", x: 580, y: 182, l: "Tool router", s: "allowed tools · approvals", st: S.built,
+    what: "Resolves each tool call: built-ins, web, MCP, Kin data tools, sandbox. Wraps outside content as untrusted. Asks for approval where a tool needs it.",
+    how: ["Strict argument decoding: unknown fields are refused", "Built-ins: activate_skill, read_skill_file, update_plan; sandbox: bash, python, read/write/list files, export_artifact", "Agreed: offers only GetRunContext's allowed_tools, narrowed again by the active skill's SkillPolicy.tools (§12.3)", "Agreed: memory_search, document_read … with a call token whose act is the skill or tool (§12.4)", "Agreed: a context token (Agent-Context) beside each MCP call (§12e)"],
     code: "internal/tools, internal/netguard" },
   { id: "skills", z: "core", x: 580, y: 272, l: "Skills", s: "agentskills.io", st: S.built,
-    what: "SKILL.md bundles. The run token lists the skills a run may use, each with a URL and a content hash; the runtime fetches, verifies and caches by hash.",
-    how: ["Sources: signed-url (default), endpoint, dir (dev)", "A bundle whose hash differs from the token's is refused", "Authoring and review live in your app: planned"],
-    code: "internal/skills, cmd/skillbundle, skills/examples" },
+    what: "SKILL.md bundles. Today they come from directories or signed URLs named in the run token. Agreed: Kin's registry delivers them.",
+    how: ["Built: dir and signed-url sources, hash check, per-skill image and max-steps", "Agreed: GetSuggestedSkills (≤ 16 in the prompt), search_skills, GetStatus before activation (§3.3, §5)", "Agreed: bundle GET by qualified name and hash, verified with skill hash v1 (§3.2, §4, §12c)", "Kin unreachable: last known status for at most 5 minutes, then fail closed (§6)"],
+    code: "internal/skills, skills/examples, skills/vendor/anthropic" },
   { id: "nats", z: "core", x: 410, y: 400, l: "NATS JetStream", s: "bus · KV · objects", st: S.built,
     what: "Carries run events, sandbox work and results, audit, controls and temporary files. TLS, one least-privilege user per service and node, encrypted at rest.",
-    how: ["RUN_EVENTS, SANDBOX_SESSIONS (work queue), SANDBOX_RESULTS, AUDIT_EVENTS", "KV: sandbox_nodes, controls, token_jti", "Object store ws-<tenant>: sealed per thread, with a TTL", "Nodes are denied every stream except workspace objects"],
+    how: ["RUN_EVENTS, SANDBOX_SESSIONS (work queue), SANDBOX_RESULTS, AUDIT_EVENTS", "KV: sandbox_nodes, controls, token_jti", "Object store ws-<tenant>: sealed per thread, with a TTL", "Agreed: content in a Kin run's events sealed under its run key (§12.7)"],
     code: "internal/natsx, internal/events, deploy/dev/nats/nats.conf" },
   { id: "bridge", z: "core", x: 580, y: 400, l: "Bridge", s: "verifies results", st: S.built,
     what: "The only path from sandbox nodes back into Restate. Checks every result came from the node assigned to that sandbox, then completes the waiting awakeable.",
     how: ["Relays sandbox stdout into the run's events", "Rejects and logs anything from the wrong node"],
     code: "cmd/bridge, internal/sandbox/bridge" },
   { id: "ctl", z: "core", x: 220, y: 500, l: "Kill switch", s: "controls · KV", st: S.built,
-    what: "Stops a tool, skill, model or every run of a tenant at once. Most restrictive wins; decisions are journaled; in-flight calls are cancelled within about a second.",
-    how: ["artctl kill / ControlService (admin role) → NATS KV controls", "The runtime stops minting tool tokens for killed tools", "gatewayctl adds a deny rule at agentgateway", "Store unreachable → keep the last known state"],
+    what: "Stops a tool, skill, model or every run of a tenant at once. Two switches by design: the operator's and Kin's. The most restrictive wins.",
+    how: ["Built: artctl kill / ControlService (admin role) → NATS KV controls; gatewayctl deny rule at agentgateway", "Agreed: Kin's kin-control+jwt via ApplyKinControl, with seq per target, stored in its own key space (§10)", "Agreed: cancel_run (§10a), shred (§12.7), erase_subject (§12d)", "Store unreachable → keep the last known state"],
     code: "internal/controls, cmd/gatewayctl" },
   { id: "audit", z: "core", x: 410, y: 500, l: "Audit", s: "audit.<tenant>.<kind>", st: S.built,
     what: "Every run, tool call, approval and control change is published to the tenant's audit subject. No content, no secrets.",
-    how: ["JetStream AUDIT_EVENTS, subject audit.<tenant>.<kind>", "Hash-chained long-term store (laenenai/audit): planned"],
+    how: ["JetStream AUDIT_EVENTS, subject audit.<tenant>.<kind>", "Agreed: every credential mint audited (person, connection, tool, run), never token material (§12d)", "Hash-chained long-term store (laenenai/audit): planned"],
     code: "internal/audit" },
-  { id: "bao", z: "core", x: 580, y: 500, l: "OpenBao", s: "transit · per tenant", st: S.built,
-    what: "Wraps each thread's data key with the tenant's key (transit). Destroying a tenant key crypto-shreds its temporary data.",
-    how: ["laenenai/keyring + laenenai/seal; objects bound to tenant, thread and name", "Dev: in compose on :18210", "Tool-token signing key: a file in dev, OpenBao in prod (planned)"],
-    code: "internal/natsx (SealedStore)" },
-  { id: "litellm", z: "ext", x: 780, y: 60, l: "LiteLLM", s: "existing", st: S.built,
+  { id: "bao", z: "core", x: 580, y: 500, l: "OpenBao", s: "keys · credentials", st: S.built,
+    what: "Holds the tenant keys that wrap every data key, and (agreed) the tool-connection credentials. Destroying a key crypto-shreds what it protected.",
+    how: ["Built: transit key per tenant wraps each thread's data key (keyring + seal), on :18210 in dev", "Agreed: key levels tenant → thread → run for Kin threads; ShredRun destroys a run key, offboarding the tenant key (§12.7)", "Agreed: kin-conn/<tenant>/<connection>/<person>, each person's tokens under their own key; Kin may write static keys, never read (§12d)", "Backup and HA for this store are the runtime's job"],
+    code: "internal/natsx (SealedStore), laenenai/keyring, laenenai/seal" },
+  { id: "litellm", z: "ext", x: 780, y: 50, l: "LiteLLM", s: "existing", st: S.built,
     what: "Your existing gateway to local and public models (the same one opencode uses).",
-    how: ["DeepSeek V4.1 Flash default; GLM, Qwen, Kimi via /model", "Only the model gateway may call it"], code: "scripts/dev.sh reads the opencode config" },
-  { id: "mem", z: "ext", x: 925, y: 60, l: "Memory · RAG", s: "MCP · pgvector + RLS", st: S.planned,
-    what: "External services the agent calls as tools. They own their storage (pgvector with row-level security), not the runtime.",
-    how: ["Reached through agentgateway like any MCP tool", "Scoped by the tool token's tenant and space"], code: "—" },
-  { id: "agw", z: "ext", x: 780, y: 140, l: "agentgateway", s: "MCP gateway", st: S.built,
+    how: ["DeepSeek V4.1 Flash default; GLM, Qwen, Kimi via /model", "Only the model gateway may call it; embedding jobs too (§12b)"], code: "scripts/dev.sh reads the opencode config" },
+  { id: "kinapi", z: "ext", x: 925, y: 50, l: "Kin APIs", s: "skills · agents · memory · files", st: S.agreed,
+    what: "Kin's service-caller listener (POST only). The runtime calls it with a 60-second call token; Kin decides each call live for the person, the space and the acting skill or tool.",
+    how: ["kin-skills: GetSuggestedSkills, GetStatus, SearchSkills, bundle GET (act = runtime)", "kin-agents: GetRunContext, LandRun, GetTranscriptGrant (act = runtime)", "kin-memory: memory and data tools (act = skill or tool); every result enters the run's read set", "kin-files: GetFileLink, GetOutputGrant (skill or tool); ReportJobResult (runtime, job token)", "A cancelled run's mjti gets 401 at once"],
+    code: "docs/contracts/kin-skills-v1 §3, §12, §12a, §12b" },
+  { id: "agw", z: "ext", x: 780, y: 115, l: "agentgateway", s: "MCP gateway", st: S.built,
     what: "All MCP tool traffic goes through it. Verifies the runtime's per-call token (JWKS) and checks with CEL that its scope names the tool being called.",
-    how: ["v1.8.1 in dev compose", "No token or a forged token → 401", "Deny list for the kill switch (gatewayctl)"], code: "deploy/dev/agentgateway.yaml" },
-  { id: "mcp", z: "ext", x: 925, y: 140, l: "MCP servers", s: "notes · toolsd", st: S.built,
-    what: "Your systems as tools. toolsd is proto-first: one definition serves Connect and MCP, and it verifies the tool token itself too.",
-    how: ["notes: stand-in for your systems", "toolsd: fx, time, holidays, weather, units", "Tools get a per-tool token, never the run token", "The runtime re-lists tools every minute"], code: "deploy/dev/mcp/notes, cmd/toolsd, proto/laenenai/tools/v1" },
-  { id: "searx", z: "ext", x: 780, y: 250, l: "SearXNG", s: "web search", st: S.built,
+    how: ["v1.8.1 in dev compose", "No token or a forged token → 401", "Deny list for the kill switch (gatewayctl)", "Agreed: asks the credential broker (ext_authz) before forwarding, and drops the inbound token"], code: "deploy/dev/agentgateway" },
+  { id: "mcp", z: "ext", x: 925, y: 115, l: "MCP servers", s: "yours · outside", st: S.built,
+    what: "Your systems and outside services as tools. toolsd is proto-first and verifies the tool token itself.",
+    how: ["Dev: notes and toolsd (fx, time, holidays, weather, units)", "Agreed: each call carries the person's own access token and, if the connection allows it, an Agent-Context token", "ctx is a hint, never authorisation; never logged together with person ids"], code: "deploy/dev/mcp/notes, cmd/toolsd, proto/laenenai/tools/v1" },
+  { id: "broker", z: "ext", x: 780, y: 195, l: "Credential broker", s: "ext_authz · OpenBao", st: S.agreed,
+    what: "Adds the right credential to each outgoing tool call, at the gateway. The credential never reaches the runtime, the model, the sandbox or a log.",
+    how: ["Connection from the route, tenant and person from the verified tool token", "Auth modes in order: token exchange (RFC 8693), per-person consent with a token vault, ID-JAG, static key as a labelled shared-identity fallback", "Refreshes tokens; caches in memory for at most 60 s; fails closed", "Runs the Connect-your-account callback (kin-connect+jwt, PKCE) and reports ConnectCompleted", "A spike is testing the ext_authz header injection and an RFC 8693 exchange"], code: "docs/contracts/kin-skills-v1 §12d · spikes (in progress)" },
+  { id: "idp", z: "ext", x: 925, y: 195, l: "Login providers", s: "exchange · consent", st: S.agreed,
+    what: "The identity providers of the systems the agent acts in: your company's IdP for inside services, each outside service's OAuth server.",
+    how: ["Token exchange where the IdP trusts our issuer and links identities", "Otherwise the person connects once (offline_access); the refresh token is kept in the vault", "Disconnect and erasure revoke at the provider (RFC 7009)"], code: "—" },
+  { id: "searx", z: "ext", x: 780, y: 280, l: "SearXNG", s: "web search", st: S.built,
     what: "Self-hosted metasearch behind web_search. fetch_url reads pages directly through an SSRF-safe dialer.",
     how: ["Refuses loopback, private, link-local, metadata IPs, also after redirects"], code: "deploy/dev/searxng" },
-  { id: "s3", z: "ext", x: 925, y: 250, l: "App storage", s: "SeaweedFS · S3", st: S.built,
-    what: "Where exports land. Your app grants a presigned POST to one prefix; the runtime encrypts each file to your app's age key in one pass and uploads it. SeaweedFS also encrypts at rest.",
-    how: ["Grant: prefix, max size, expiry — enforced by SeaweedFS (tested)", "End-to-end encryption on by default; opt-out per tenant", "No plaintext ever written to the runtime's disk"], code: "internal/outputgrant, internal/s3post" },
+  { id: "s3", z: "ext", x: 925, y: 280, l: "File storage", s: "Kin edge · S3 POST", st: S.built,
+    what: "Where input files come from and exports land. Built: presigned GET for inputs and presigned POST plus age for exports. Agreed: Kin's edge issues the links and grants.",
+    how: ["Built: inputs fetched by the gateway at intake; exports encrypted to the app's age key in one pass", "Agreed: GetFileLink, at most 5 minutes, bound to the run, fetched by the runtime, never the sandbox (§12a)", "Agreed: upload grants with a unique prefix, no overwrite and an object limit (§12.5)"], code: "internal/inputfetch, internal/outputgrant, internal/s3post" },
   { id: "sandboxd", z: "sbx", x: 780, y: 420, l: "sandboxd ×12", s: "node daemon", st: S.built,
     what: "Claims sandboxes when it has capacity, runs commands, streams output, archives, and expires idle sandboxes as a backstop.",
     how: ["Outbound-only to NATS, own NATS user, no listening ports", "Gets only its threads' data keys", "Backends: firecracker (prod), docker (dev), local (tests)"], code: "cmd/sandboxd, internal/sandbox/node" },
+  { id: "jobs", z: "sbx", x: 925, y: 420, l: "Job pool", s: "scan · convert · embed", st: S.agreed,
+    what: "Kin's system jobs: malware scans, conversions and embeddings on Kin files, with no person's run and no model conversation. A separate pool, so jobs never take interactive capacity.",
+    how: ["RunJob with a Kin-signed kin-job+jwt, answered accepted or duplicate by job_id", "A closed job-tool list published by the runtime: scan.malware, convert.document, embed.chunks", "Inputs fetched at acceptance; sandbox and inputs deleted when the job ends", "Result via ReportJobResult from the runtime's outbox (§12b)"], code: "docs/contracts/kin-skills-v1 §12b" },
   { id: "vm", z: "sbx", x: 780, y: 520, l: "microVM · envd", s: "no network device", st: S.built,
     what: "Where LLM-written code runs. Firecracker + jailer, read-only root, a workspace disk, vsock to sandboxd only.",
-    how: ["Python (persistent kernel), bash, pandas, DuckDB", "pandoc, LibreOffice, headless Chromium", "Docker in dev: --network none, read-only, caps dropped"], code: "cmd/envd, images/base" },
+    how: ["Images: base (Python, pandas, DuckDB) and docs (LibreOffice 25.2, fonts, OCR, Node document libraries)", "Each image lists its tools in tools.md, shown in the system prompt", "Docker in dev: --network none, read-only, caps dropped"], code: "cmd/envd, images/base, images/docs" },
 ];
 const E = [
-  ["cli", "apigw", "Connect"], ["app", "apigw", "run token"], ["console", "apigw", ""], ["cli", "app", "token"],
+  ["cli", "apigw", "Connect"], ["kin", "apigw", "signed settings · message token"], ["console", "apigw", ""],
   ["apigw", "restate", "ingress"], ["restate", "thread", ""], ["thread", "run", "starts"],
   ["run", "mgw", ""], ["mgw", "litellm", "chat stream"], ["run", "router", ""], ["router", "skills", ""],
-  ["router", "agw", "MCP + tool token"], ["agw", "mcp", ""], ["agw", "mem", ""], ["router", "searx", "search"],
+  ["skills", "kinapi", "SkillDelivery · bundle GET"], ["run", "kinapi", "GetRunContext · LandRun"], ["router", "kinapi", "memory · data tools"],
+  ["router", "agw", "tool token + Agent-Context"], ["agw", "broker", "ext_authz"], ["broker", "bao", "kin-conn/…"], ["broker", "idp", "exchange · refresh"],
+  ["agw", "mcp", "person's token"], ["router", "searx", "search"],
   ["router", "sbxs", "sandbox tools"], ["sbxs", "nats", "cmd"], ["nats", "sandboxd", "claim · cmd"],
   ["sandboxd", "vm", "vsock"], ["sandboxd", "nats", "results"], ["nats", "bridge", ""], ["bridge", "restate", "awakeable"],
-  ["run", "nats", "events"], ["nats", "apigw", "WatchRun"], ["apigw", "nats", "sealed files"],
-  ["ctl", "nats", "controls"], ["nats", "audit", ""], ["apigw", "bao", "wrap keys"], ["run", "s3", "encrypted exports"],
+  ["run", "nats", "events"], ["nats", "apigw", "WatchRun"], ["apigw", "nats", "sealed files"], ["apigw", "ctl", "ApplyKinControl"],
+  ["ctl", "nats", "controls"], ["nats", "audit", ""], ["apigw", "bao", "wrap keys"], ["run", "s3", "encrypted exports"], ["apigw", "s3", "input links"],
+  ["nats", "jobs", "RunJob"], ["jobs", "kinapi", "ReportJobResult"],
 ];
 const STEPS = [
-  { t: "Your app (the dev issuer here) signs a run token: tenant, space, user, roles, approved skills with their hashes, at most 15 minutes, a one-time ID.", n: ["cli", "app"], e: [["cli", "app"]] },
-  { t: "The CLI calls SendMessage with the token, the history and any files. The gateway verifies the token against your app's JWKS and burns its one-time ID.", n: ["cli", "apigw", "app"], e: [["cli", "apigw"], ["app", "apigw"]] },
-  { t: "Attached files are sealed with this thread's data key (wrapped by the tenant's key in OpenBao) and stored in the tenant's object store. Then Thread.Send goes through Restate's ingress.", n: ["apigw", "bao", "nats", "restate", "thread"], e: [["apigw", "bao"], ["apigw", "nats"], ["apigw", "restate"], ["restate", "thread"]] },
-  { t: "The Thread object allows one run at a time and starts a Run workflow: one turn. The run only sees the skills named in the token, each verified by hash.", n: ["thread", "run", "router", "skills"], e: [["thread", "run"], ["router", "skills"]] },
-  { t: "Model step (journaled): the model gateway checks the model is allowed and not killed, then streams from LiteLLM. Tokens go out as AG-UI events on NATS.", n: ["run", "mgw", "litellm", "nats"], e: [["run", "mgw"], ["mgw", "litellm"], ["run", "nats"]] },
-  { t: "The model asks for an MCP tool. The run checks the kill switch, asks for approval if the tool needs it, and mints a 60-second token scoped to that one tool. agentgateway verifies it with CEL.", n: ["run", "router", "agw", "mcp", "ctl"], e: [["run", "router"], ["router", "agw"], ["agw", "mcp"]] },
+  { t: "Kin creates the thread: CreateThread with its signed settings document (ceiling, limits, model policy, approval hold, ctx). The runtime verifies it against Kin's pinned keys and stores it with the thread.", n: ["kin", "apigw", "restate", "thread"], e: [["kin", "apigw"], ["apigw", "restate"], ["restate", "thread"]] },
+  { t: "A person sends a message. Kin signs a message token (at most 15 minutes, a one-time ID that becomes the run's mjti, the inputs digest, ctx). SendMessage carries only the new message. The gateway checks the signature, audience and one-time ID.", n: ["kin", "apigw"], e: [["kin", "apigw"]] },
+  { t: "Input files: the gateway fetches Kin's short links at intake, checks hash and size, and seals each file with the thread's key, wrapped by the tenant's key in OpenBao. The run starts at the highest label of its inputs.", n: ["apigw", "s3", "bao", "nats"], e: [["apigw", "s3"], ["apigw", "bao"], ["apigw", "nats"]] },
+  { t: "The thread starts a run. The run asks Kin for its context with GetRunContext: focus, pinned entries, the conversation and the allowed tools. Every item's label is joined into the run's label before the first model call.", n: ["thread", "run", "kinapi"], e: [["thread", "run"], ["run", "kinapi"]] },
+  { t: "Skills come from Kin: up to 16 suggestions in the prompt, search_skills for the rest. Activating one checks its status, downloads the bundle and verifies skill hash v1. Its policy narrows the tools.", n: ["router", "skills", "kinapi"], e: [["router", "skills"], ["skills", "kinapi"]] },
+  { t: "Model step (journaled): the model gateway checks the model is allowed by the thread's policy and not stopped, then streams from LiteLLM. Tokens go out as events on NATS.", n: ["run", "mgw", "litellm", "nats"], e: [["run", "mgw"], ["mgw", "litellm"], ["run", "nats"]] },
+  { t: "A Kin data tool (memory_search, document_read): the runtime calls Kin with a call token naming the acting skill or tool. Kin decides live and records what it served in the run's read set.", n: ["router", "kinapi"], e: [["router", "kinapi"]] },
+  { t: "An MCP tool: kill switch, approval if needed, then a tool token for that one tool plus a context token. agentgateway verifies the token; the credential broker adds the person's own credential from OpenBao or by token exchange.", n: ["router", "agw", "broker", "bao", "idp", "mcp", "ctl"], e: [["router", "agw"], ["agw", "broker"], ["broker", "bao"], ["broker", "idp"], ["agw", "mcp"]] },
   { t: "A sandbox tool goes to the thread's SandboxSession. If the thread has no sandbox yet, a create goes on the NATS work queue with this thread's data key, and a sandboxd with capacity claims it.", n: ["router", "sbxs", "nats", "sandboxd"], e: [["router", "sbxs"], ["sbxs", "nats"], ["nats", "sandboxd"]] },
   { t: "sandboxd restores and decrypts the workspace, starts the microVM and sends the command to envd over vsock. Output streams back live. The VM has no network device.", n: ["sandboxd", "vm", "nats"], e: [["sandboxd", "vm"], ["sandboxd", "nats"]] },
   { t: "The bridge checks the result came from the node assigned to this sandbox, then completes the awakeable the run is waiting on.", n: ["nats", "bridge", "restate", "run"], e: [["nats", "bridge"], ["bridge", "restate"]] },
-  { t: "export_artifact: with an output grant, the file is encrypted to your app's age key in one pass and posted to its storage. Without one, it stays sealed in the object store until its TTL.", n: ["run", "s3", "nats"], e: [["run", "s3"]] },
-  { t: "The loop repeats until the model answers. The run archives the workspace (sealed), releases the thread, writes audit records, then publishes RUN_FINISHED.", n: ["run", "thread", "nats", "audit"], e: [["thread", "run"], ["run", "nats"], ["nats", "audit"]] },
-  { t: "WatchRun streams every event to the CLI as it happens. /get downloads an export and decrypts it locally.", n: ["nats", "apigw", "cli"], e: [["nats", "apigw"], ["cli", "apigw"]] },
+  { t: "An approval nobody answers in time: the run lands as AWAITING_APPROVAL and its state stays sealed under its run key, for up to 7 days. Kin's signed approval starts a continuation, which re-checks access with Kin before the held action runs.", n: ["run", "kinapi", "kin", "apigw"], e: [["run", "kinapi"], ["kin", "apigw"]] },
+  { t: "export_artifact: the file is encrypted to Kin's age key in one pass and posted under an upload grant (unique prefix, no overwrite). The sandbox never sees the grant.", n: ["run", "s3"], e: [["run", "s3"]] },
+  { t: "The run lands: LandRun sends Kin the answers, the artifacts and the transcript. RUN_FINISHED goes out on NATS, and one audit record with no content.", n: ["run", "kinapi", "nats", "audit"], e: [["run", "kinapi"], ["run", "nats"], ["nats", "audit"]] },
+  { t: "Stop, cancel, shred: Kin's signed controls arrive through ApplyKinControl and land in the controls store. Kin also refuses the run's call tokens at once, so Kin data is cut even before the runtime acts.", n: ["kin", "apigw", "ctl", "nats"], e: [["kin", "apigw"], ["apigw", "ctl"], ["ctl", "nats"]] },
   { t: "After 15 idle minutes (or your /timeout), SandboxSession's durable timer archives and destroys the sandbox. sandboxd enforces the same deadline as a backstop. The next run restores the files.", n: ["sbxs", "sandboxd", "vm", "nats"], e: [["sbxs", "nats"], ["nats", "sandboxd"], ["sandboxd", "vm"]] },
 ];
 const TRUST = [
-  { h: "Your app → core", p: "Everything enters through the API gateway with a run token your app signed: at most 15 minutes, one-time ID, verified against your JWKS. The tenant comes from the token, never the request.", n: ["cli", "app", "console", "apigw"] },
-  { h: "Core → tools", p: "agentgateway is the only path to MCP servers. Each call carries a 60-second token minted by the runtime, scoped to one tool and checked with CEL. Tools never see the run token.", n: ["run", "router", "agw", "mcp", "mem"] },
+  { h: "Kin → core", p: "Everything Kin sends is signed (settings, message tokens, approvals, controls, jobs, connect intents): ES256 against Kin's pinned keys, audience = this deployment, one-time IDs, plus Kin's client certificate. The tenant comes from the signed object, never the request.", n: ["kin", "apigw", "ctl"] },
+  { h: "Core → Kin", p: "Every call to Kin carries a 60-second call token bound to the run (mjti) and to the acting party (act). Kin decides each call live; a cancelled run is refused at once. Kin unreachable: last known skill status for 5 minutes, then fail closed.", n: ["run", "router", "skills", "kinapi"] },
+  { h: "Core → tools", p: "agentgateway is the only path to MCP servers. Each call carries a 60-second token scoped to one tool and a context token with only the keys that connection may see. The model never sees or sets the context.", n: ["run", "router", "agw", "mcp"] },
+  { h: "Tool credentials", p: "The credential broker adds the person's own credential at the gateway: token exchange first, then a per-person token vault in OpenBao. Kin can write but never read; the runtime, the model and the sandbox never hold a credential.", n: ["agw", "broker", "bao", "idp", "mcp"] },
   { h: "Core ↔ NATS", p: "TLS, one user per service and per node, least-privilege subjects, JetStream encrypted at rest. Nodes can touch workspace objects only; every other stream is explicitly denied.", n: ["apigw", "run", "nats", "bridge", "sandboxd", "audit", "ctl"] },
-  { h: "Core → sandbox zone", p: "Separate VLAN. Nodes only connect out to NATS. The bridge verifies every result's sender. Sandbox nodes never talk to Restate and only get their own threads' data keys.", n: ["nats", "bridge", "sandboxd", "sbxs"] },
-  { h: "microVM → node", p: "Firecracker + jailer (never as root), read-only root, no network device, vsock to sandboxd only. Minimal environment for every process.", n: ["sandboxd", "vm"] },
-  { h: "Data at rest", p: "Temporary files are sealed per thread (key wrapped per tenant in OpenBao). Exports are encrypted end to end to your app's age key; SeaweedFS encrypts again at rest.", n: ["apigw", "bao", "nats", "s3", "run"] },
-  { h: "Outside content → model", p: "Web pages, search results and MCP output reach the model inside <untrusted_content>; the system prompt says to treat it as data.", n: ["router", "searx", "agw", "mcp"] },
-  { h: "Run → models", p: "Only allow-listed models, each killable. Next: route by the run's data label (level + compartments) so sensitive data only reaches local models.", n: ["mgw", "litellm"] },
+  { h: "Core → sandbox zone", p: "Separate VLAN. Nodes only connect out to NATS. The bridge verifies every result's sender. Jobs run in their own pool. Sandbox nodes never talk to Restate and only get their own threads' data keys.", n: ["nats", "bridge", "sandboxd", "sbxs", "jobs"] },
+  { h: "microVM → node", p: "Firecracker + jailer (never as root), read-only root, no network device, vsock to sandboxd only. Links and grants stay outside the VM.", n: ["sandboxd", "vm"] },
+  { h: "Data at rest and erasure", p: "Tenant key → thread key → run key; each person's credentials under their own key. A shred destroys the key at once; ciphertext is removed within 24 hours. Exports are encrypted end to end to Kin's age key.", n: ["apigw", "bao", "nats", "s3", "run", "restate"] },
+  { h: "Outside content → model", p: "Web pages, search results, MCP output and Kin data reach the model as untrusted content; the system prompt says to treat it as data.", n: ["router", "searx", "agw", "mcp", "kinapi"] },
+  { h: "Run → models", p: "The thread's model policy allows local or public model classes; a skill may require a local model. The run's label rises with every input and Kin item it reads, never above the thread's ceiling.", n: ["mgw", "litellm", "run"] },
 ];
 const STATUS = [
-  ["Durable agent loop (Restate)", "built", "Run workflow, Thread object, cancel, bounded retries, signed requests"],
+  ["Durable agent loop (Restate)", "built", "Run workflow, Thread object, cancel, bounded retries, step budget, signed requests"],
   ["Streaming events and CLI", "built", "AG-UI events over NATS, WatchRun, artctl chat"],
-  ["Stateless runtime", "built", "Your app sends the history; no transcript kept"],
-  ["Sandboxes", "built", "Firecracker (Lima on Mac, prod nodes), Docker for dev"],
+  ["Sandboxes and images", "built", "Firecracker and Docker; base and docs images with tool lists; image per skill"],
   ["Thread-scoped sandbox", "built", "Files and Python persist; 15 min idle, 8 h max, backstop"],
-  ["Skills from signed URLs", "built", "Named in the run token, verified by hash, cached by hash"],
-  ["Web tools", "built", "SearXNG search, SSRF-safe fetch"],
-  ["MCP via agentgateway", "built", "notes + toolsd (fx, time, holidays, weather, units)"],
-  ["Approvals (HITL)", "built", "none / single / double with a typed phrase; approver role"],
-  ["Kill switch", "built", "tool, skill, model, runs; in-flight stopped in ~1 s; gateway deny list"],
-  ["Audit on JetStream", "built", "audit.<tenant>.<kind>, no content"],
-  ["Run tokens from your app", "built", "JWKS, ≤ 15 min, one-time ID; dev issuer as reference"],
-  ["Per-tool tokens", "built", "60 s, scoped to one tool; agentgateway CEL + toolsd verify"],
-  ["Hardened NATS", "built", "TLS, per-identity users, least privilege, encrypted at rest"],
+  ["Input files and encrypted exports", "built", "Presigned GET at intake; presigned POST + age"],
+  ["Skills from directories and signed URLs", "built", "Hash-checked; vendored Anthropic skills"],
+  ["Web tools, MCP via agentgateway", "built", "SearXNG, SSRF-safe fetch; notes + toolsd"],
+  ["Approvals (in-run)", "built", "none / single / double with a typed phrase; approver role"],
+  ["Kill switch, audit, hardened NATS", "built", "Operator stops; audit.<tenant>.<kind>; TLS and least privilege"],
   ["Encrypted temporary storage", "built", "Per-thread keys, wrapped per tenant in OpenBao"],
-  ["Encrypted exports", "built", "Presigned POST to SeaweedFS, age end to end by default"],
-  ["Your app's integration", "wip", "Issue run tokens, send grants and skill URLs (devissuer shows how)"],
-  ["Classification and model routing", "planned", "Levels + compartments; local vs public models"],
+  ["Run tokens from the dev issuer", "built", "Stand-in for Kin's message token"],
+  ["Kin settings and message tokens", "agreed", "§2.2–2.4, §2.8: signed settings, CreateThread, SendMessage with only the new message"],
+  ["Call tokens to Kin", "agreed", "§2.5–2.10: mjti, act, scopes, live decisions"],
+  ["Skills from Kin's registry", "agreed", "§3–5: SkillDelivery, bundle GET, skill hash v1, search_skills"],
+  ["Run context and landing", "agreed", "§12.2, §12.5: GetRunContext, LandRun, transcript"],
+  ["Memory and data tools", "agreed", "§12.4: Kin decides each call; read set"],
+  ["Kin approvals and continuation", "agreed", "§9, §9a: kin-approval, held up to 7 days, resume re-check"],
+  ["Kin controls, cancel, shred, erase", "agreed", "§10, §10a, §12.7: seq per target; key levels"],
+  ["Labels and ceilings", "agreed", "§11: input labels, label joins, model policy"],
+  ["Kin files and upload grants", "agreed", "§12a, §12.5"],
+  ["Jobs", "agreed", "§12b: RunJob, job pool, ReportJobResult"],
+  ["Tool credentials", "agreed", "§12d: broker, token exchange, per-person vault, consent; spike in progress"],
+  ["Signed context to tools", "agreed", "§12e: ctx claim, Agent-Context token"],
   ["Egress proxy", "planned", "Controlled outbound for public models and fetch_url"],
-  ["Memory and RAG (external tools)", "planned", "Own services over MCP; pgvector + RLS there"],
   ["Hash-chained audit store", "planned", "laenenai/audit as the long-term sink"],
   ["Firecracker fleet hardening", "planned", "12 nodes: snapshots, warm pools, NixOS hosts"],
-  ["Workflows DSL", "planned", "Ordered tool steps with CEL decisions"],
-  ["Web app and console", "planned", "connect-es clients"],
+  ["Operator console", "planned", "connect-es clients"],
 ];
 
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
@@ -325,7 +348,7 @@ function draw() {
     const A = byId[a], B = byId[b];
     const p1 = anchor(A, B), p2 = anchor(B, A);
     const path = el("path", { class: "edge", d: `M${p1.x},${p1.y} L${p2.x},${p2.y}`, "marker-end": "url(#arr)" });
-    if (A.st === S.planned || B.st === S.planned) path.setAttribute("stroke-dasharray", "3 4");
+    if ([A.st, B.st].some((x) => x === S.planned || x === S.agreed)) path.setAttribute("stroke-dasharray", "3 4");
     const key = edgeKey(a, b);
     (edgeEls[key] = edgeEls[key] || []).push(path);
     if (label) {
@@ -335,11 +358,11 @@ function draw() {
   }
   for (const n of N) {
     const zc = { client: "client", core: "core", ext: "ext", sbx: "sbx" }[n.z];
-    const g = el("g", { class: `node ${n.st === S.planned ? "planned" : ""}`, tabindex: "0", role: "button", "aria-label": n.l, "data-id": n.id });
+    const g = el("g", { class: `node ${n.st === S.planned ? "planned" : n.st === S.agreed ? "agreed" : ""}`, tabindex: "0", role: "button", "aria-label": n.l, "data-id": n.id });
     el("rect", { x: n.x, y: n.y, width: W, height: H, rx: 8, fill: css("--panel"), stroke: n.st === S.planned ? css("--planned") : css(`--${zc}`) }, g);
     el("text", { x: n.x + 10, y: n.y + 21 }, g).textContent = n.l;
     el("text", { class: "small", x: n.x + 10, y: n.y + 38 }, g).textContent = n.s;
-    if (n.st === S.wip) el("circle", { cx: n.x + W - 11, cy: n.y + 11, r: 4.5, fill: css("--wip") }, g);
+    if (n.st === S.wip || n.st === S.agreed) el("circle", { cx: n.x + W - 11, cy: n.y + 11, r: 4.5, fill: css(n.st === S.wip ? "--wip" : "--agreed") }, g);
     g.addEventListener("click", () => selectNode(n.id));
     g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectNode(n.id); } });
     nodeEls[n.id] = g;
@@ -358,7 +381,7 @@ function boundaries(on) { for (const id of ["vlan", "door"]) svg.querySelector("
 
 const side = document.getElementById("side");
 let view = "map", selected = null, step = 0, timer = null;
-const chip = (st) => `<span class="chip ${st}">${{ built: "Built", wip: "In progress", planned: "Planned" }[st]}</span>`;
+const chip = (st) => `<span class="chip ${st}">${{ built: "Built", wip: "In progress", agreed: "Contract agreed", planned: "Planned" }[st]}</span>`;
 const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 
 function selectNode(id) {
@@ -381,10 +404,10 @@ function renderSide() {
   if (view === "map") {
     light(null);
     side.innerHTML = `<h2>The system at a glance</h2>
-      <p>Your app signs a run token and sends a message with its history; it becomes a <b>run</b> inside a <b>thread</b>. Restate makes every run durable. The run talks to models through LiteLLM and to tools through the tool router. Code runs in a microVM with no network, on separate machines. Temporary files are encrypted per thread; exports are encrypted to your app's key.</p>
-      <h3>Try</h3><ul><li>Click <b>SandboxSession</b> or <b>Bridge</b> to see how sandbox results are trusted.</li><li>Click <b>Your app</b> and <b>agentgateway</b> to see how tokens flow (full story in <code>authz.html</code>).</li>
+      <p><b>Kin</b> decides who may do what and signs everything it sends. A message becomes a <b>run</b> inside a <b>thread</b>; Restate makes every run durable. The run gets its context, skills and memory from Kin, talks to models through LiteLLM and to tools through agentgateway, where the credential broker adds the person's own credential. Code runs in a microVM with no network, on separate machines. Everything a run holds is sealed under keys Kin can have destroyed.</p>
+      <h3>Try</h3><ul><li>Click <b>Kin</b> and <b>Kin APIs</b> to see what is signed in each direction (full story in <code>authz.html</code>).</li><li>Click <b>Credential broker</b> to see how tools get the person's own access.</li>
       <li>Open <b>Follow a run</b> and press Play.</li></ul>
-      <h3>Zones</h3><ul><li><b>Core</b>: API, Restate, runtime services, NATS, bridge.</li><li><b>Models &amp; tools</b>: LiteLLM, agentgateway, MCP servers, SearXNG, your app's storage.</li><li><b>Sandbox</b>: 12 bare-metal nodes on their own VLAN.</li></ul>`;
+      <h3>Zones</h3><ul><li><b>Clients</b>: Kin, the CLI with the dev issuer, the operator console.</li><li><b>Core</b>: API, Restate, runtime services, NATS, bridge, OpenBao.</li><li><b>Models &amp; tools</b>: LiteLLM, Kin's APIs, agentgateway and the broker, MCP servers, login providers, SearXNG, file storage.</li><li><b>Sandbox</b>: 12 bare-metal nodes on their own VLAN, plus a separate job pool.</li></ul>`;
   } else if (view === "run") {
     side.innerHTML = `<h2>Follow a run</h2><div class="controls"><button class="btn primary" id="play">Play</button><button class="btn" id="prev">Back</button><button class="btn" id="next">Next</button></div>
       <div class="steps" id="steps">${STEPS.map((s, i) => `<button class="step" data-i="${i}"><b>${String(i + 1).padStart(2, "0")}</b><span>${esc(s.t)}</span></button>`).join("")}</div>`;
@@ -410,15 +433,16 @@ function renderSide() {
         <div class="tl"><span class="t">run 2 · 10:06</span><span>Same sandbox: <code>df</code> still loaded, files still there.</span></div>
         <div class="tl"><span class="t">idle · 10:21</span><span>15 min without a command: workspace archived, sandbox destroyed. sandboxd would do the same 5 min later if Restate's timer were missed.</span></div>
         <div class="tl"><span class="t">run 3 · 11:30</span><span>New sandbox; files restored and decrypted from the sealed archive. The agent is told Python variables were reset.</span></div>
+        <div class="tl"><span class="t">held · up to 7 d</span><span>A run waiting for an approval ends, sealed under its run key. Kin's signed approval starts a continuation that re-checks access first (contract agreed, §9a).</span></div>
         <div class="tl"><span class="t">8 h max</span><span>A sandbox never lives longer, whatever the activity.</span></div>
       </div>
       <h3>Who sets the timeout</h3><ul><li>Request (<code>/timeout 45m</code>) &gt; skill metadata &gt; platform default (15 min)</li><li>Always clamped: 1 min to 2 h idle, 8 h total</li></ul>
       <h3>Why a workflow per run, not per thread</h3><ul><li>Bounded journals: fast recovery</li><li>New code applies from the next run</li><li>A failed turn never poisons the thread</li></ul>
       <h3>Later</h3><p>Idle sandboxes pause to a Firecracker snapshot (RAM freed, Python state kept) after about 5 min.</p>`;
   } else if (view === "status") {
-    const lit = N.filter((n) => n.st !== S.planned).map((n) => n.id);
+    const lit = N.filter((n) => n.st === S.built || n.st === S.wip).map((n) => n.id);
     light(lit, E.filter(([a, b]) => lit.includes(a) && lit.includes(b)).map(([a, b]) => [a, b]));
-    side.innerHTML = `<h2>What's built</h2><p>Lit components run today in the dev stack (<code>mise run dev</code>). Dashed ones are planned.</p>
+    side.innerHTML = `<h2>What's built</h2><p>Lit components run today in the dev stack (<code>mise run dev</code>). Long dashes: agreed in the Kin contract, not built. Short dashes: planned.</p>
       <div class="tablewrap"><table><thead><tr><th>Capability</th><th>Status</th></tr></thead><tbody>
       ${STATUS.map(([c, st, d]) => `<tr><td><b>${esc(c)}</b><br><span style="color:var(--muted)">${esc(d)}</span></td><td>${chip(st)}</td></tr>`).join("")}
       </tbody></table></div>`;
