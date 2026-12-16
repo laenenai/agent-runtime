@@ -88,8 +88,11 @@ type Config struct {
 	// AllowedHosts is OUTPUT_URL_HOSTS: exact host names, with or without a
 	// port. It is compared case-insensitively.
 	AllowedHosts []string
-	// AllowPrivate lets the dialer reach a loopback or private address. Only a
-	// development stack with SeaweedFS on localhost sets it.
+	// AllowPrivate is OUTPUT_ALLOW_PRIVATE, the development escape hatch.
+	// False (the default) still allows private RFC1918/ULA storage — the
+	// allowlisted on-prem endpoint — while refusing loopback, link-local,
+	// unspecified and multicast answers. True permits any address, for a
+	// development stack with SeaweedFS on localhost.
 	AllowPrivate bool
 	// Client overrides the HTTP client. Nil uses the netguard client.
 	Client *http.Client
@@ -107,8 +110,9 @@ type Uploader struct {
 }
 
 // NewUploader builds an uploader. A nil client becomes a redirect-refusing
-// netguard client: the grant's host was allowlisted, and netguard additionally
-// refuses a DNS answer that points somewhere the runtime must not reach.
+// netguard client with the NotLocal policy: the grant's host was allowlisted,
+// so its private on-prem address is reachable, while a DNS answer that points
+// at loopback, the link, the metadata service or multicast is refused.
 func NewUploader(cfg Config) *Uploader {
 	hosts := make([]string, 0, len(cfg.AllowedHosts))
 	for _, host := range cfg.AllowedHosts {
@@ -124,12 +128,11 @@ func NewUploader(cfg Config) *Uploader {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = netguard.Client(defaultTimeout)
+		allow := netguard.NotLocal
 		if cfg.AllowPrivate {
-			client = netguard.ClientWithPolicy(defaultTimeout, func(addr netip.Addr) bool {
-				return netguard.PublicOnly(addr) || addr.IsLoopback() || addr.IsPrivate()
-			})
+			allow = func(netip.Addr) bool { return true }
 		}
+		client = netguard.ClientWithPolicy(defaultTimeout, allow)
 	}
 	now := cfg.Now
 	if now == nil {

@@ -54,8 +54,12 @@ const (
 // Config is the input intake policy. New applies the documented defaults to
 // the zero values.
 type Config struct {
-	AllowedHosts  []string            // INPUT_URL_HOSTS, exact host names
-	AllowPrivate  bool                // INPUT_ALLOW_PRIVATE
+	AllowedHosts []string // INPUT_URL_HOSTS, exact host names
+	// AllowPrivate is INPUT_ALLOW_PRIVATE, the development escape hatch.
+	// False (the default) requires https and refuses loopback, link-local,
+	// unspecified and multicast answers, while allowing private RFC1918/ULA
+	// storage reachable over https. True permits any address and plain http.
+	AllowPrivate  bool
 	MaxFiles      int                 // default 20
 	MaxBytes      int64               // per file, default 100 MiB
 	MaxTotalBytes int64               // per request, default 500 MiB
@@ -99,7 +103,7 @@ func New(cfg Config) *Fetcher {
 		cfg.Timeout = defaultTimeout
 	}
 
-	allow := netguard.PublicOnly
+	allow := netguard.NotLocal
 	if cfg.AllowPrivate {
 		allow = func(netip.Addr) bool { return true }
 	}

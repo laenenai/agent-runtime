@@ -63,6 +63,53 @@ func TestPublicOnly(t *testing.T) {
 	}
 }
 
+// TestNotLocal is the on-prem storage policy: an allowlisted endpoint's private
+// address is reachable, while the host's own loopback, the metadata service,
+// the link and multicast addresses are not.
+func TestNotLocal(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		addr string
+		want bool
+	}{
+		// Private RFC1918 and IPv6 ULA: the on-prem deployment's storage.
+		{"10.1.2.3", true},
+		{"192.168.0.1", true},
+		{"172.16.0.1", true},
+		{"fd00::1", true},
+
+		// Public addresses stay reachable too.
+		{"8.8.8.8", true},
+		{"2606:4700:4700::1111", true},
+		{"::ffff:8.8.8.8", true},
+
+		// Loopback, including its IPv4-mapped form.
+		{"127.0.0.1", false},
+		{"::1", false},
+		{"::ffff:127.0.0.1", false},
+
+		// Link-local, including the metadata address and fe80::/10.
+		{"169.254.169.254", false},
+		{"fe80::1", false},
+
+		// Unspecified, 0.0.0.0/8 and multicast.
+		{"0.0.0.0", false},
+		{"0.1.2.3", false},
+		{"::", false},
+		{"224.0.0.1", false},
+		{"ff02::1", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			t.Parallel()
+			if got := netguard.NotLocal(netip.MustParseAddr(tt.addr)); got != tt.want {
+				t.Errorf("NotLocal(%s) = %v, want %v", tt.addr, got, tt.want)
+			}
+		})
+	}
+}
+
 // mappingResolver is the custom resolver the plan calls for: it maps a name
 // to an address without touching DNS, and counts how often it was asked.
 type mappingResolver struct {

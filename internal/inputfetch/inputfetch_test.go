@@ -189,6 +189,33 @@ func manyFiles() []inputfetch.File {
 	return files
 }
 
+// TestFetchRefusesLoopbackWithoutDevMode pins the non-development policy: an
+// allowlisted loopback host is still refused by the dialer, so the allowlist
+// alone can never turn production into an SSRF path to the runtime's own
+// process. Zero requests reach the server.
+func TestFetchRefusesLoopbackWithoutDevMode(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ctx, store := testWorkspace(t)
+	f := inputfetch.New(inputfetch.Config{AllowedHosts: []string{"127.0.0.1"}})
+	file := inputfetch.File{Name: "a.pdf", URL: server.URL + "/a.pdf?SECRETMARKER=loopback"}
+	_, err := f.Fetch(ctx, store, testTenant, testThread, testPrefix, []inputfetch.File{file})
+	_ = wantKindAny(t, err, inputfetch.KindUnavailable, inputfetch.KindHostNotAllowed)
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("the loopback server received %d requests, want 0", got)
+	}
+	if got := objectsUnder(ctx, t, store, testPrefix); len(got) != 0 {
+		t.Fatalf("objects = %v, want none", got)
+	}
+}
+
 // TestInputRedirectRefused pins the no-redirect rule: a 302 is a refusal, and
 // the target is never contacted.
 func TestInputRedirectRefused(t *testing.T) {

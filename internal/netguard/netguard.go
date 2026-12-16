@@ -7,9 +7,16 @@
 // lookup return a different address (DNS rebinding), which is why the checked
 // IP is dialled directly.
 //
-// PublicOnly is the default policy. It rejects loopback, private, link-local,
-// carrier-grade NAT, multicast, unspecified and 0.0.0.0/8 addresses, including
-// their IPv4-mapped IPv6 forms.
+// PublicOnly is the default policy for model-supplied URLs. It rejects
+// loopback, private, link-local, carrier-grade NAT, multicast, unspecified and
+// 0.0.0.0/8 addresses, including their IPv4-mapped IPv6 forms.
+//
+// NotLocal is the policy for an allowlisted storage endpoint on an on-prem
+// network: it refuses only the addresses that are local to the host or the
+// link (loopback, link-local, unspecified, multicast and 0.0.0.0/8), and
+// permits private RFC1918 and IPv6 ULA addresses. The exact-host allowlist is
+// the primary control there; this policy keeps a DNS answer from turning an
+// allowlisted name into the metadata service or the runtime's own loopback.
 package netguard
 
 import (
@@ -111,6 +118,31 @@ func PublicOnly(addr netip.Addr) bool {
 	return !cgnat.Contains(addr) && !thisNetwork.Contains(addr)
 }
 
+// NotLocal reports whether addr is outside the host and the local link, while
+// allowing private RFC1918 and IPv6 ULA addresses. It is for an endpoint the
+// operator named explicitly in an allowlist — an on-prem S3 or SeaweedFS —
+// where refusing the private answer would refuse the deployment's own storage.
+//
+// Loopback, link-local (including 169.254.169.254 and fe80::/10), unspecified
+// and multicast addresses are refused, as is 0.0.0.0/8, including their
+// IPv4-mapped IPv6 forms. PublicOnly remains the policy for untrusted URLs.
+func NotLocal(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	// Unmap first so ::ffff:127.0.0.1 is judged as 127.0.0.1.
+	addr = addr.Unmap()
+	switch {
+	case addr.IsLoopback(),
+		addr.IsLinkLocalUnicast(),
+		addr.IsLinkLocalMulticast(),
+		addr.IsMulticast(),
+		addr.IsUnspecified():
+		return false
+	}
+	return !thisNetwork.Contains(addr)
+}
+
 var (
 	cgnat       = netip.MustParsePrefix("100.64.0.0/10")
 	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
@@ -126,9 +158,10 @@ func Client(timeout time.Duration) *http.Client {
 }
 
 // ClientWithPolicy is Client with a caller-chosen address policy. A nil policy
-// means PublicOnly. It exists for an operator who explicitly allows one
-// private endpoint (a development S3 on localhost); the host allowlist is
-// still checked before the client is used.
+// means PublicOnly. It exists for endpoints the operator names in an exact-host
+// allowlist: NotLocal for on-prem storage on a private network, and an
+// allow-everything policy for a development stack on loopback. The host
+// allowlist is still checked before the client is used.
 func ClientWithPolicy(timeout time.Duration, allow func(netip.Addr) bool) *http.Client {
 	d := &Dialer{Allow: allow}
 	tr := &http.Transport{
