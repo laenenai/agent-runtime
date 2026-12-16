@@ -1424,7 +1424,10 @@ OpenBao**.
   - the `kin-agents`, `kin-memory` and `kin-files` audiences with the `act`
     table (§2.6), and the job call token (§2.5);
   - the read set, recorded before anything is served (§12.4), and the
-    continuation's `mjti` linked to the previous run's (§9a);
+    continuation's `mjti` linked to the previous run's (§9a): when Kin
+    issues a continuation's message token it records the link to the
+    previous run, and serves `GetRunContext` resume mode only for a request
+    whose `resume.prev_run_id` matches that recorded link (defence in depth);
   - `LandRun` idempotent by `run_id`, with `pending` after 10 s (§12.5);
   - signing `kin-job+jwt`, edge links bound to the `job_id`, the job outbox,
     and `ReportJobResult` idempotent by `job_id` (§12b);
@@ -1721,3 +1724,7 @@ conditions. All applied.
 job outbox; `model_class_not_cleared` as the refusal reason; `FormField`
 values ≤ 8,192 characters; `key_prefix` ≤ 383 characters, so a 128-character
 suffix stays within 512 bytes.
+
+**Round 5 acceptance:** Kin accepted draft 6 (25a58ca) and asked for one
+defence-in-depth line in §13: resume mode is served only for the previous
+run recorded at the continuation's token issue. Added.
