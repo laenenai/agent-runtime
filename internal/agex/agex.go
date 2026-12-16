@@ -7,6 +7,7 @@
 package agex
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -85,6 +86,35 @@ func Recipient(identity *age.X25519Identity) string {
 		return ""
 	}
 	return identity.Recipient().String()
+}
+
+// DecryptReader returns a reader for a stream that may or may not be age
+// ciphertext. It peeks the first bytes without buffering the body: the age
+// header makes it decrypt as it is read, and anything else is passed through
+// unchanged. The runtime's input path uses this so a 100 MiB file is decrypted
+// in one pass and never held in memory.
+//
+// Encrypted input with no identity is ErrNoIdentity, and ciphertext for
+// another recipient is an error, never a plaintext pass-through.
+func DecryptReader(r io.Reader, identity *age.X25519Identity) (io.Reader, error) {
+	br := bufio.NewReader(r)
+	head, err := br.Peek(len(Header))
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
+		// The stream itself is failing; let the caller's first Read surface
+		// it rather than calling an unreadable stream undecryptable.
+		return br, nil
+	}
+	if !IsEncrypted(head) {
+		return br, nil
+	}
+	if identity == nil {
+		return nil, ErrNoIdentity
+	}
+	reader, err := age.Decrypt(br, identity)
+	if err != nil {
+		return nil, errors.New("agex: input is not decryptable with the runtime's identity")
+	}
+	return reader, nil
 }
 
 // DecryptIfEncrypted opens data when it is age ciphertext and returns it

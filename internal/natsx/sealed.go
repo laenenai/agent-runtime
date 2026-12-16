@@ -311,6 +311,19 @@ func (s *SealedStore) Put(ctx context.Context, tenant, thread, name string, r io
 	return out, nil
 }
 
+// Delete removes the named object from the tenant's workspace. It validates
+// like Put, and deleting an object that is already gone is not an error: the
+// intake cleanup path deletes objects it stored, and a retry must be safe.
+func (s *SealedStore) Delete(ctx context.Context, tenant, thread, name string) error {
+	if err := s.checkTarget(tenant, thread, name); err != nil {
+		return err
+	}
+	if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+		return fmt.Errorf("natsx: delete workspace object: %w", err)
+	}
+	return nil
+}
+
 // Get returns a reader that decrypts the named object. The caller must close
 // it: seal authenticates every unread frame on Close, which is what stops a
 // short read from suppressing a later authentication failure.

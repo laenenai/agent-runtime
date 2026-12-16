@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -118,6 +120,138 @@ func Sign(cfg Config, keyTemplate string, maxBytes int64, ttl time.Duration, now
 		},
 		Expires: expires,
 	}, nil
+}
+
+// maxPresignTTL is SigV4's ceiling on X-Amz-Expires: seven days.
+const maxPresignTTL = 7 * 24 * time.Hour
+
+// PresignGet returns a path-style presigned GET URL for key, valid for ttl
+// from now. It uses the AWS SigV4 query form, which needs no request body and
+// no SDK. The credential covers only this key and this host; the caller keeps
+// the returned URL out of logs, errors and events.
+//
+// now is the signing instant, as in Sign: a caller may presign in the past to
+// test that the storage refuses it.
+func PresignGet(cfg Config, key string, ttl time.Duration, now time.Time) (string, error) {
+	if cfg.Endpoint == "" || cfg.Bucket == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
+		return "", errors.New("s3post: endpoint, bucket, access key and secret key are required")
+	}
+	if key == "" || strings.HasPrefix(key, "/") {
+		return "", errors.New("s3post: key must be a relative object key")
+	}
+	if ttl <= 0 || ttl > maxPresignTTL {
+		return "", errors.New("s3post: presign ttl must be positive and at most 7 days")
+	}
+	seconds := int64(ttl / time.Second)
+	if seconds == 0 {
+		return "", errors.New("s3post: presign ttl must be at least one second")
+	}
+	endpoint, err := url.Parse(cfg.Endpoint)
+	if err != nil || endpoint.Scheme == "" || endpoint.Host == "" {
+		return "", errors.New("s3post: endpoint must be an absolute URL")
+	}
+	if endpoint.User != nil {
+		return "", errors.New("s3post: endpoint must not carry userinfo")
+	}
+	if endpoint.Path != "" && endpoint.Path != "/" {
+		return "", errors.New("s3post: endpoint must not carry a path")
+	}
+	if endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return "", errors.New("s3post: endpoint must not carry a query or fragment")
+	}
+	region := cfg.Region
+	if region == "" {
+		region = DefaultRegion
+	}
+
+	now = now.UTC()
+	date := now.Format("20060102")
+	amzDate := now.Format("20060102T150405Z")
+	scope := fmt.Sprintf("%s/%s/s3/aws4_request", date, region)
+	credential := cfg.AccessKey + "/" + scope
+
+	canonicalURI := "/" + awsEncode(cfg.Bucket) + "/" + encodePath(key)
+	params := map[string]string{
+		"X-Amz-Algorithm":     "AWS4-HMAC-SHA256",
+		"X-Amz-Credential":    credential,
+		"X-Amz-Date":          amzDate,
+		"X-Amz-Expires":       strconv.FormatInt(seconds, 10),
+		"X-Amz-SignedHeaders": "host",
+	}
+	canonicalQuery := canonicalQuery(params)
+
+	// The canonical request signs the host header exactly as it is sent: a
+	// non-default port is part of it.
+	canonicalRequest := strings.Join([]string{
+		httpMethodGet,
+		canonicalURI,
+		canonicalQuery,
+		"host:" + endpoint.Host + "\n",
+		"host",
+		unsignedPayload,
+	}, "\n")
+	hashed := sha256.Sum256([]byte(canonicalRequest))
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		hex.EncodeToString(hashed[:]),
+	}, "\n")
+
+	signingKey := hmacSHA256([]byte("AWS4"+cfg.SecretKey), date)
+	signingKey = hmacSHA256(signingKey, region)
+	signingKey = hmacSHA256(signingKey, "s3")
+	signingKey = hmacSHA256(signingKey, "aws4_request")
+	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
+
+	return endpoint.Scheme + "://" + endpoint.Host + canonicalURI + "?" + canonicalQuery + "&X-Amz-Signature=" + signature, nil
+}
+
+const (
+	httpMethodGet   = "GET"
+	unsignedPayload = "UNSIGNED-PAYLOAD"
+)
+
+// canonicalQuery renders AWS's required form: parameters sorted by name, each
+// name and value URI-encoded with the SigV4 unreserved set.
+func canonicalQuery(params map[string]string) string {
+	names := make([]string, 0, len(params))
+	for name := range params {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, awsEncode(name)+"="+awsEncode(params[name]))
+	}
+	return strings.Join(parts, "&")
+}
+
+// encodePath encodes each segment of an object key, preserving the separators.
+func encodePath(key string) string {
+	parts := strings.Split(key, "/")
+	for i, part := range parts {
+		parts[i] = awsEncode(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+// awsEncode is SigV4's URI encoding: everything except the unreserved
+// characters is percent-encoded, with uppercase hex.
+func awsEncode(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteString("%")
+		b.WriteString(strings.ToUpper(hex.EncodeToString([]byte{c})))
+	}
+	return b.String()
 }
 
 // signature derives the SigV4 signing key and signs the base64 policy.

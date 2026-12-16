@@ -176,6 +176,38 @@ func TestSealedRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSealedDelete pins the cleanup contract: a stored object is gone after
+// Delete, deleting a name that was never stored is not an error, and Delete
+// validates its target exactly like Put.
+func TestSealedDelete(t *testing.T) {
+	t.Parallel()
+	ctx, _, store, _ := sealedWorkspace(t, "t1")
+
+	const (
+		thread string = "th1"
+		name   string = "uploads/th1/x/a.txt"
+	)
+	if _, err := store.Put(ctx, "t1", thread, name, strings.NewReader("temporary")); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if err := store.Delete(ctx, "t1", thread, name); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := store.Stat(ctx, "t1", thread, name); !errors.Is(err, jetstream.ErrObjectNotFound) {
+		t.Fatalf("stat after delete = %v, want jetstream.ErrObjectNotFound", err)
+	}
+
+	if err := store.Delete(ctx, "t1", thread, "uploads/th1/x/missing.txt"); err != nil {
+		t.Fatalf("delete of a missing object = %v, want nil", err)
+	}
+	if err := store.Delete(ctx, "t2", thread, name); err == nil {
+		t.Fatal("delete through a store opened for t1 accepted tenant t2")
+	}
+	if err := store.Delete(ctx, "t1", thread, "../escape"); err == nil {
+		t.Fatal("delete accepted a traversal object name")
+	}
+}
+
 // TestRelocatedObjectFailsToDecrypt is the placement binding: copying the
 // ciphertext and its metadata under another name, thread or tenant must not
 // yield a readable object.
