@@ -46,23 +46,24 @@ This supersedes the earlier persistence decision in §16a for history and artifa
 
 ## 1b. Kin as the first caller *(decided with the user, 2026-12-16)*
 
-The runtime serves **Kin** first; other apps may follow. The interface between them is the contract [`docs/contracts/kin-skills-v1`](../contracts/kin-skills-v1/README.md), agreed by both leads; this design links to it instead of repeating it. Kin-specific details stay behind one interface in the runtime (issuer, skill source, memory tools, approvals and controls), so a second app can be added later without reworking the runtime.
+The runtime serves **Kin** first; other apps may follow. The interface between them is the contract [`docs/contracts/kin-skills-v1`](../contracts/kin-skills-v1/README.md), accepted by both leads (main `f517ca2`); this design links to it instead of repeating it. Kin-specific details stay behind one interface in the runtime (issuer, skill source, memory tools, approvals and controls), so a second app can be added later without reworking the runtime.
 
 | Concern | Who owns it | Contract |
 |---|---|---|
 | People, spaces, roles, live access decisions | Kin ("the door") | §1, §2.10 |
-| Thread settings: ceiling, limits, model policy, approval hold, thread context | Kin signs (`kin-thread-settings+jwt`); the runtime stores and enforces | §2.3, §2.8 |
-| Who sent a message and which run it starts | Kin signs a message token (`kin-message+jwt`, ≤ 15 min, `jti` = the run's `mjti`, `ctx`) | §2.4, §2.9 |
-| Calls back into Kin | The runtime signs a call token (`runtime-call+jwt`, ≤ 60 s, `mjti`, `act`); Kin decides each call live | §2.5, §2.6 |
+| **Thread settings**: ceiling, limits, model policy, approval hold, thread context | Kin signs (`kin-thread-settings+jwt`); the runtime stores and enforces | §2.3, §2.8 |
+| Who sent a message and which run it starts | Kin signs a **message token** (`kin-message+jwt`, ≤ 15 min, ≤ 2 KiB, `jti` = the run's `mjti`, `ctx`) | §2.1, §2.4, §2.9 |
+| Calls back into Kin | The runtime signs a **call token** (`runtime-call+jwt`, ≤ 60 s, `mjti`, `act`); Kin decides each call live | §2.5, §2.6 |
 | Skill registry, search, review, stops | Kin (`SkillDelivery`, bundle GET, skill hash v1) | §3–§6, §12c |
-| Conversation, summaries, memory | Kin (`GetRunContext`, memory and data tools, `LandRun`) | §12 |
-| Approvals | Kin decides and signs (`kin-approval+jwt`); the runtime holds a waiting run up to 7 days | §9, §9a |
-| Stops, cancel, shred, erasure | Kin signs `kin-control+jwt`; the operator's switch stays independent; most restrictive wins | §10, §10a, §12.7 |
+| Conversation, summaries, memory | Kin (**GetRunContext**, memory and data tools, **LandRun**) | §12 |
+| Approvals | Kin decides and signs (`kin-approval+jwt`); the runtime holds a waiting run up to 7 days for the **approval continuation** | §9, §9a |
+| Stops, cancel, shred, erasure, disconnect, offboarding | Kin signs **kin-control** (`stop`, `resume`, `cancel_run`, `shred`, `erase_subject`, `disconnect`, `offboard_tenant`); the operator's switch stays independent; most restrictive wins | §10, §10a, §12.7, §12d.5 |
 | Labels | Kin labels inputs and data; the runtime joins them and enforces the thread's ceiling | §11 |
 | Files and outputs | Kin's edge issues short links and upload grants; the runtime fetches, never the sandbox | §12a, §12.5 |
 | System jobs (scan, convert, embed) | Kin signs `kin-job+jwt`; the runtime runs them in a separate pool | §12b |
-| Tool-connection credentials | The runtime's credential broker and OpenBao; Kin writes static keys, never reads | §12d |
-| Context for tools (tenant, space, app ids) | Kin signs `ctx`; the runtime passes it in a per-call context token | §12e |
+| Tool connections and credentials | Kin pushes signed connection descriptors; the runtime's credential broker and OpenBao hold each person's tokens; Kin writes only connection secrets, never reads | §12d.1–12d.5 |
+| Restore from backup | The restored runtime replays Kin's command log (`ListCommandsSince`) before serving, then refuses older Kin signatures | §12d.6 |
+| Context for tools (tenant, space, app ids) | Kin signs `ctx`; the runtime passes it in a per-call **context token**, with a pairwise person id for outside tools | §12e |
 
 If Kin is unreachable, the runtime uses the last known skill status for at most 5 minutes, then fails closed; memory, data and file calls fail closed at once (§6). The dev issuer (`cmd/devissuer`) and the run token of §17a remain the built path until the Kin integration lands.
 
@@ -619,9 +620,9 @@ The Preview Origin serves generated HTML from the app's storage.
 - **Skill approvals per space:** reviewed config for now; may move into the app later.
 - **Alpha stand-in:** grants YAML listing user IDs and the `X-AR-*` context headers, shaped so that the run token replaces both without changing what tools receive.
 
-*Kin threads (amended 2026-12-16):* the run token above stays the built path for the dev issuer. With Kin, tokens carry **context only** (no roles, skills or limits): Kin signs the thread settings once and a message token per message; the runtime signs call tokens back to Kin and, per tool call, a tool token plus a **context token** (`runtime-tool-context+jwt`, sent as `Agent-Context`) carrying only the `ctx` keys that connection may see ([contract §2, §12e](../contracts/kin-skills-v1/README.md)). The model never sees or sets `ctx`.
+*Kin threads (amended 2026-12-16):* the run token above stays the built path for the dev issuer. With Kin, tokens carry **context only** (no roles, skills or limits): Kin signs the thread settings once and a message token per message; the runtime signs call tokens back to Kin and, per tool call, a tool token plus a **context token** (`runtime-tool-context+jwt`, sent as `Agent-Context`) carrying only the `ctx` keys the connection's `context_keys` allow; outside services get a pairwise person id instead of Kin's ([contract §2, §12e](../contracts/kin-skills-v1/README.md)). Tokens are capped at 2 KiB. The model never sees or sets `ctx`, and Kin never accepts a context token as authorisation.
 
-**Tool credentials** *(decided with the user, 2026-12-16)*: tools act with the person's own access. A credential broker beside agentgateway (its `ext_authz` hook) adds it to each outgoing call, in this order: token exchange (RFC 8693) where the IdP trusts our issuer, a per-person token vault filled by a one-time "Connect your account" consent (`kin-connect+jwt`, PKCE), ID-JAG when supported, and a static key only as a labelled shared-identity fallback. Refresh tokens live in the runtime's OpenBao under `kin-conn/<tenant>/<connection>/<person>`, each person under their own key; Kin can write static keys but never read; disconnect and erasure revoke at the provider ([contract §12d](../contracts/kin-skills-v1/README.md)).
+**Tool credentials** *(decided with the user, 2026-12-16)*: tools act with the person's own access. A credential broker beside agentgateway (its `ext_authz` hook) adds it to each outgoing call. Each connection's `auth_mode` is the first the service supports: `token_exchange` (RFC 8693), `person_consent` (a per-person token vault), `id_jag`, then `static_key` as a labelled shared identity ([contract §12d.1](../contracts/kin-skills-v1/README.md)). Kin describes each connection in a signed **connection descriptor** whose issuer, endpoints, `operator` and endpoint host can never change, and whose `secret_version` gates the stored secret (§12d.3). "Connect your account" runs a **connect intent** through the broker (PKCE at the broker, a pending token for 10 minutes), and the token is activated only by Kin's signed connect confirm (`ConfirmConnect`) after Kin checks the browser session (§12d.4). Tokens live in the runtime's OpenBao (`kin-conn/<tenant>/<connection>/<person>`, a per-person transit key); Kin writes only connection secrets and never reads. `disconnect`, `erase_subject` and `offboard_tenant` revoke and destroy keys (§12d.5). **After a restore**, the runtime replays Kin's command log (`ListCommandsSince`) before serving anything, then refuses every Kin-signed object older than its reopening (§12d.6).
 
 ## 18. Security model (summary)
 
