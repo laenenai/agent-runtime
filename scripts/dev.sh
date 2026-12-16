@@ -352,6 +352,7 @@ fi
     MODELS="$models_csv" \
     OUTPUT_URL_HOSTS=127.0.0.1 \
     OUTPUT_ALLOW_PRIVATE=true \
+    MAX_DEV_FILE_BYTES=$((200 << 20)) \
     NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=apigw \

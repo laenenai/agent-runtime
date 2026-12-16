@@ -53,7 +53,7 @@ const (
 	// maxPendingBytes caps the total size of files attached to one message. It
 	// matches the gateway's DefaultMaxDevFileBytes, so the CLI refuses locally
 	// instead of uploading and being rejected after the fact.
-	maxPendingBytes = 10 << 20
+	maxPendingBytes = 200 << 20
 	// maxLineBytes bounds one pasted message.
 	maxLineBytes = 1 << 20
 	// prompt is written before every input line.

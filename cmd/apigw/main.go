@@ -138,6 +138,11 @@ func run() error {
 			Keys:          keys,
 			InputIdentity: inputIdentity,
 			OutputGrants:  grants,
+			// MAX_DEV_FILE_BYTES raises the inline attachment cap (default
+			// 10 MiB). Inline files are held in memory while they are sealed,
+			// so this is a development convenience; large production inputs
+			// come as presigned URLs.
+			MaxDevFileBytes: int64Env("MAX_DEV_FILE_BYTES", 0),
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},
@@ -203,6 +208,20 @@ func boolEnv(key string, fallback bool) bool {
 	v, err := strconv.ParseBool(raw)
 	if err != nil {
 		slog.Warn("apigw: ignoring malformed boolean", "key", key)
+		return fallback
+	}
+	return v
+}
+
+// int64Env reads a positive integer; unset or malformed returns fallback.
+func int64Env(key string, fallback int64) int64 {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		slog.Warn("apigw: ignoring malformed size", "key", key)
 		return fallback
 	}
 	return v
