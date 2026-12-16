@@ -527,6 +527,14 @@ The context-only model does not cover these yet. They are listed, not resolved.
   recommend last-known state for at most 5 minutes, then fail closed.
 - **(d) Other apps.** `CreateThread` and the settings document as a generic,
   app-signed mechanism, so non-Kin apps (and the dev issuer) use the same flow.
+- **(e) Input classification labels.** The agent-runtime design spec has the
+  app put the classification of input files in the run token; tokens no longer
+  carry labels. Where an input's label comes from is undefined: options are a
+  label per entry in `SendMessage.input_files` signed by Kin (e.g. inside the
+  message token as a digest of the input list, or a Kin-signed input manifest),
+  or Kin raising the thread's label with `UpdateThreadSettings` before the
+  message. Until decided, the runtime treats every input as the thread's
+  ceiling.
 
 ## Appendix A. Disposition of Kin's review
 
