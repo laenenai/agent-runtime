@@ -231,8 +231,15 @@ IMAGE_TAG=try mise run image-docker -- docs   # agent-sandbox-docs:try, leaves :
 mise run image -- docs               # build/images/docs-<arch>.ext4 + .json manifest (Lima VM)
 ```
 
-Licensed fonts (corporate fonts, Aptos, Calibri) go in `images/docs/fonts/`
-before building; they are git-ignored.
+Extra fonts (corporate fonts, Aptos, Calibri, Sakkal Majalla) go in
+`images/docs/fonts/` before building; they are git-ignored.
+
+> **Font licences:** only add fonts you are licensed to use **on a server, in
+> this image**. Microsoft fonts from Windows or Office are licensed for use on
+> a user's device, which generally does not cover a conversion server. See
+> [`images/docs/fonts/README.md`](images/docs/fonts/README.md). An image built
+> with local fonts must not be pushed to a shared registry unless the licence
+> allows it.
 
 ### Manual
 

@@ -18,5 +18,14 @@ case "$variant" in
       exit 1
     fi
     cp -R "images/$variant/." "$ctx/"
+    # Local fonts are licensed software: say which ones go into this image.
+    if [ "$variant" = docs ]; then
+      local_fonts="$(find images/docs/fonts -maxdepth 1 -type f \( -iname '*.ttf' -o -iname '*.otf' -o -iname '*.ttc' \) | sort)"
+      if [ -n "$local_fonts" ]; then
+        echo "image: including $(echo "$local_fonts" | wc -l | tr -d ' ') local font file(s) from images/docs/fonts/:" >&2
+        echo "$local_fonts" | sed 's|.*/|  - |' >&2
+        echo "image: make sure your licence covers server-side use of these fonts; do not push this image to a shared registry unless it allows that too (images/docs/fonts/README.md)." >&2
+      fi
+    fi
     ;;
 esac
