@@ -1846,6 +1846,11 @@ both per thread and per message.
   commands with deployment-bound `aud` (§2.2); the approval inbox, shown only
   to approvers cleared for the run's label, and the live approver decision,
   checked again before every re-signing (§9).
+- **One `jti` space per issuer.** Every Kin-signed object carries a random
+  128-bit `jti`, unique across **all** object types from one issuer, so the
+  runtime's replay store can key them as `kin:<iss>:<jti>` without the type,
+  and a `jti` used by one object type is refused for any other (erratum
+  E-2).
 - **Controls** (§10): a `seq` per `(tenant, target)` allocated at decision
   time, `decided`, an outbox that re-signs until acknowledged, and Kin's
   own stops enforced at once on its side. `seq` comes from a database
@@ -2414,4 +2419,10 @@ subjects. Kin accepted this erratum with two additions.
 | `exchange_grant` | Done (§12d.1a, proto `ExchangeGrant`, descriptor field 24): `jwt_bearer` (RFC 7523, default and recommended) or `token_exchange` (RFC 8693, only where the IdP refuses unlinked subjects); immutable (§12d.3). |
 | Connect-time probe (Kin) | Done (§12d.1a, §14): an assertion for a random unlinked `sub` must be refused, else `idp_links_unknown_subjects`. |
 | No preview features (Kin) | Done (§12d.1a): an IdP needing preview or deprecated features is unsupported for that grant. |
+
+### Erratum E-2 (after acceptance; from runtime R1 planning)
+
+| Item | Disposition |
+|---|---|
+| Replay key space | Done (§13): the runtime keys Kin-signed objects' `jti`s as `kin:<iss>:<jti>`, across all object types; Kin's signer uses random 128-bit `jti`s, unique across all types from one issuer, with a test in Kin's P4 suite. Accepted by the Kin lead. |
 
