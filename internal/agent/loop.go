@@ -14,6 +14,9 @@
 //     both counting from one. The names are the durable journal's keys.
 //   - A model step is fitted into the model's window before it runs; the trim
 //     drops whole tool-call pairs and always keeps the newest user message.
+//   - Two steps before the limit the model reads one wrap-up notice. It is a
+//     runtime message in the requests only: it is never part of the messages
+//     the loop returns, so it never reaches the caller's history.
 package agent
 
 import (
@@ -25,6 +28,24 @@ import (
 
 // DefaultMaxSteps bounds a run whose LoopInput does not set MaxSteps.
 const DefaultMaxSteps = 25
+
+// wrapUpNotice is what the model reads from the step two before the limit on.
+// Without it a model spends its last steps checking and ends the run without
+// handing over the file it already made.
+const wrapUpNotice = "[runtime] 2 steps left in this run. Stop checking or exploring now: " +
+	"export_artifact every file the user asked for, then answer with the result. If something is unfinished, say what."
+
+// wrapUpMinSteps is the smallest limit that gets a wrap-up notice: a shorter
+// run has no room to act on it.
+const wrapUpMinSteps = 4
+
+// StepBudget is an optional extension of Durable. After every step the loop
+// asks it for the run's step limit, given the current one; it may only raise
+// it. It must derive the answer from journaled results alone, so a replay
+// runs the same number of steps.
+type StepBudget interface {
+	StepBudget(current int) int
+}
 
 // Durable is the loop's only dependency. Each method is one durable step: the
 // Run workflow journals it, so a retry returns the recorded result rather than
@@ -84,9 +105,19 @@ func Loop(d Durable, in LoopInput) (LoopOutput, error) {
 	base = append(base, in.History...)
 
 	var out LoopOutput
+	// wrapUpAt is the index in out.Messages the wrap-up notice sits before,
+	// or -1 until the run is two steps from its limit. It depends only on the
+	// step counter and the budget, so a replay places it identically.
+	wrapUpAt := -1
 	for i := 1; i <= maxSteps; i++ {
 		stepID := fmt.Sprintf("m%d", i)
+		if wrapUpAt < 0 && maxSteps >= wrapUpMinSteps && i >= maxSteps-1 {
+			wrapUpAt = len(out.Messages)
+		}
 		msgs, dropped := FitWindow(append(append([]llm.Message(nil), base...), out.Messages...), window, outputReserve, EstimateTokens)
+		if wrapUpAt >= 0 {
+			msgs = withWrapUp(msgs, len(out.Messages)-wrapUpAt)
+		}
 		if dropped > 0 {
 			if err := d.Compact(stepID, ContextCompacted{
 				Name:    contextCompactedName,
@@ -132,7 +163,33 @@ func Loop(d Durable, in LoopInput) (LoopOutput, error) {
 				Content:    content,
 			})
 		}
+		// A budget raised by this step's results applies from the next step.
+		if b, ok := d.(StepBudget); ok {
+			if raised := b.StepBudget(maxSteps); raised > maxSteps {
+				maxSteps = raised
+			}
+		}
 	}
 	out.StopReason = "max_steps"
 	return out, nil
+}
+
+// withWrapUp returns msgs with the wrap-up notice inserted before the last
+// after messages. It is added after the window fit, which only drops messages
+// older than the newest user message, so the messages after the notice (this
+// run's own) are still the last ones; a fit that dropped into them puts the
+// notice right after the system message.
+func withWrapUp(msgs []llm.Message, after int) []llm.Message {
+	at := len(msgs) - after
+	head := 0
+	if len(msgs) > 0 && msgs[0].Role == "system" {
+		head = 1
+	}
+	if at < head {
+		at = head
+	}
+	out := make([]llm.Message, 0, len(msgs)+1)
+	out = append(out, msgs[:at]...)
+	out = append(out, llm.Message{Role: "user", Content: wrapUpNotice})
+	return append(out, msgs[at:]...)
 }

@@ -132,6 +132,9 @@ type RunWorkflow struct {
 	// another image's when a skill switches to it. Missing means no description.
 	ImageTools map[string]string
 	MaxSteps   int
+	// MaxStepsCeiling caps the step budget an activated skill may raise a run
+	// to (x-runtime.max-steps). Zero means DefaultMaxStepsCeiling.
+	MaxStepsCeiling int
 	// Registry is the tools a model may call.
 	Registry *tools.Registry
 	// DestructiveTools lists runtime tool names that always need a typed
@@ -261,6 +264,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		restoredSeen:   false,
 		applied:        make(map[string]bool),
 		active:         make(map[string]bool),
+		maxSteps:       maxSteps,
 	}
 	// Runs are tracked under the empty tool name so a `runs` switch can reach
 	// this invocation through its existing Cancel handler.
@@ -630,6 +634,10 @@ type durableRun struct {
 	// activation is the image change an activate_skill call made before it
 	// staged its files, read back by recordTool.
 	activation *skillActivation
+	// maxSteps is the run's step limit: the deployment's, raised by an
+	// activated skill's x-runtime.max-steps. The loop reads it through
+	// StepBudget after every step.
+	maxSteps int
 }
 
 // skillActivation is what choosing an activated skill's image changed: the
@@ -974,6 +982,7 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.R
 			if skill, ok := d.skills.Get(in.Name); ok {
 				d.recordSkill(skill)
 				d.markSkillActive(skill.Name)
+				d.raiseStepBudget(skill)
 				// The image was chosen before the tool staged the skill's files.
 				previous, notice := d.image, false
 				if activation != nil {

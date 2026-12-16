@@ -88,6 +88,10 @@ type RunRecord struct {
 	// exports to the app's recipient. A plaintext delivery is only possible
 	// for a tenant in OUTPUT_PLAINTEXT_TENANTS, and the record says so.
 	OutputsEncrypted bool `json:"outputs_encrypted"`
+	// MaxSteps is the run's step limit at its end: the deployment's default,
+	// or the higher budget an activated skill declared (x-runtime.max-steps),
+	// capped by MAX_STEPS_CEILING.
+	MaxSteps int `json:"max_steps,omitempty"`
 }
 
 // SkillUse names an activated skill and the hash of the content the run used,

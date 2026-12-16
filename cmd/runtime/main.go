@@ -114,6 +114,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	maxStepsCeiling, err := parseMaxStepsCeiling(os.Getenv("MAX_STEPS_CEILING"))
+	if err != nil {
+		return err
+	}
 	// An archive must outlive the sandbox it came from. A WORKSPACE_TTL below
 	// SANDBOX_MAX_LIFETIME loses users' files, so it is a startup error.
 	workspaceTTL, err := natsx.WorkspaceTTLFromEnv()
@@ -238,6 +242,7 @@ func run() error {
 		ModelWindows:     windows,
 		DefaultLabel:     envOr("DEFAULT_LABEL", "internal"),
 		IdleTimeoutMax:   idleMax,
+		MaxStepsCeiling:  maxStepsCeiling,
 		Image:            image,
 		SandboxImages:    sandboxImages,
 		ImageTools:       imageTools,
@@ -472,6 +477,24 @@ func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("runtime: %s must be positive", key)
 	}
 	return d, nil
+}
+
+// parseMaxStepsCeiling reads MAX_STEPS_CEILING, the most steps a skill's
+// x-runtime.max-steps may raise a run to. Unset is agent.DefaultMaxStepsCeiling.
+// A value that is not a number, or one below the default step budget, is a
+// startup error: it would silently lower every run's limit.
+func parseMaxStepsCeiling(raw string) (int, error) {
+	if raw == "" {
+		return agent.DefaultMaxStepsCeiling, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("runtime: MAX_STEPS_CEILING: %w", err)
+	}
+	if n < agent.DefaultMaxSteps {
+		return 0, fmt.Errorf("runtime: MAX_STEPS_CEILING must be at least %d", agent.DefaultMaxSteps)
+	}
+	return n, nil
 }
 
 // mcpRetryInterval is how long discovery waits before retrying a gateway that

@@ -56,6 +56,12 @@ Changes made for every skill:
   slides "and look at them" now say so and check the render as text
   (`pdftotext`, `pdfinfo`) or design against the defects instead.
 
+- Step budget: docx, pptx, xlsx and web-artifacts-builder declare
+  `x-runtime.max-steps: "60"` and pdf `"40"` in their metadata. Building a
+  file and checking it takes more than the runtime's default 25 steps; the
+  runtime raises the run's limit to this value (up to `MAX_STEPS_CEILING`)
+  once the skill is activated.
+
 Per skill:
 
 - **docx**: description ends with "to convert a file to or from .docx

@@ -23,6 +23,17 @@ const vendorDir = "../../skills/vendor/anthropic"
 // something cannot work; its packages are baked into the sandbox image.
 var runtimeInstall = regexp.MustCompile(`\b(npm|pnpm|pip3?)\s+install\b|\bpnpm\s+add\b|\bpython3?\s+-m\s+pip\s+install\b`)
 
+// vendorMaxSteps is the step budget each vendored skill declares: the ones
+// that build a file and check it need more than the default 25 steps. A skill
+// missing here declares none.
+var vendorMaxSteps = map[string]string{
+	"docx":                  "60",
+	"pptx":                  "60",
+	"xlsx":                  "60",
+	"web-artifacts-builder": "60",
+	"pdf":                   "40",
+}
+
 // TestVendoredSkillsParse proves every vendored skill is one the runtime
 // loads and runs: it parses, names the tools it may use and the sandbox image
 // it needs, fits in a skill bundle, and installs nothing at run time.
@@ -56,6 +67,9 @@ func TestVendoredSkillsParse(t *testing.T) {
 			}
 			if skill.Metadata["x-runtime.sandbox.image"] == "" {
 				t.Error("metadata x-runtime.sandbox.image is missing")
+			}
+			if got := skill.Metadata["x-runtime.max-steps"]; got != vendorMaxSteps[name] {
+				t.Errorf("metadata x-runtime.max-steps = %q, want %q", got, vendorMaxSteps[name])
 			}
 			if _, err := os.Stat(filepath.Join(dir, "LICENSE.txt")); err != nil {
 				t.Errorf("LICENSE.txt: %v", err)

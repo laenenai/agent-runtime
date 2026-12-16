@@ -5,6 +5,7 @@ license: Complete terms in LICENSE.txt
 allowed-tools: bash python read_file write_file list_files export_artifact update_plan read_skill_file
 metadata:
   x-runtime.sandbox.image: docs
+  x-runtime.max-steps: "40"
 ---
 
 # PDF Processing Guide
