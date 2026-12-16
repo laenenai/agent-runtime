@@ -47,6 +47,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/s3post"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
@@ -637,7 +638,7 @@ func loadAdvertisedSkills(dirList string) (refs []authn.SkillRef, cleanup func()
 		}
 
 		fsys := os.DirFS(skillDir)
-		hash, err := skills.CanonicalHash(fsys)
+		hashed, err := skillhash.FromDir(fsys)
 		if err != nil {
 			cleanup()
 			return nil, nil, err
@@ -660,7 +661,7 @@ func loadAdvertisedSkills(dirList string) (refs []authn.SkillRef, cleanup func()
 		}
 		refs = append(refs, authn.SkillRef{
 			Name: name,
-			Hash: hash,
+			Hash: hashed.Hash,
 			URL:  (&url.URL{Scheme: "file", Path: bundle}).String(),
 		})
 	}

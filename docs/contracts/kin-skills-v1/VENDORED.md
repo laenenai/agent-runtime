@@ -9,6 +9,7 @@ version, check the checksum and record it here.
 | `kin/options.proto` | Kin (rust-actor) `crates/kin-build/proto/kin/options.proto` @ `4adc2da65b2f` | `d6daa7d43a3b4629b683d18481e69d7306fb8c5a10f6f049d84b758cf4e2e791` |
 | `kin/v1/errors.proto` | Kin (rust-actor) `crates/kin-build/proto/kin/v1/errors.proto` @ `4adc2da65b2f` | `4aeea8b3de16afb2b4c3ded1f9d29e69e8ed8fe1f9cfcc6828a4aa0936105fe6` |
 | `reference/ucd/CaseFolding-16.0.0.txt` | <https://www.unicode.org/Public/16.0.0/ucd/CaseFolding.txt>, downloaded 2026-12-16 (header: `CaseFolding-16.0.0.txt`, 2024-04-30) | `6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb` |
+| `reference/ucd/DerivedGeneralCategory-16.0.0.txt` | <https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedGeneralCategory.txt>, downloaded 2026-12-16 (header: `DerivedGeneralCategory-16.0.0.txt`, 2024-04-30) | `7676ab755a41ef82108460238569e60ad65c191ddafe61b36c6765ec1353f293` |
 | `reference/ucd/LICENSE-Unicode-v3.txt` | <https://www.unicode.org/license.txt>, downloaded 2026-12-16 | `e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96` |
 
 - **Unicode data licence:** the Unicode License v3 (in `reference/ucd/`) permits

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 )
 
 func writeRuntimeSkill(t *testing.T, dir, name string) string {
@@ -49,11 +49,11 @@ func TestRuntimeSkillsDirList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSkillSource: %v", err)
 	}
-	hash, err := skills.CanonicalHash(os.DirFS(betaDir))
+	hashed, err := skillhash.FromDir(os.DirFS(betaDir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := source.Fetch(context.Background(), authn.SkillRef{Name: "beta", Hash: hash}); err != nil {
+	if _, err := source.Fetch(context.Background(), authn.SkillRef{Name: "beta", Hash: hashed.Hash}); err != nil {
 		t.Fatalf("dir source did not fetch beta from the second directory: %v", err)
 	}
 

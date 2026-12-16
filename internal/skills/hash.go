@@ -3,8 +3,6 @@ package skills
 import (
 	"archive/tar"
 	"compress/gzip"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,41 +17,13 @@ import (
 // archive escapes the directory it is extracted into.
 var ErrUnsupportedFile = errors.New("skills: bundle contains an unsupported file type")
 
-// CanonicalHash returns "sha256:<hex>", the SHA-256 of a canonical tar of
-// fsys. The tar is deterministic so that the same skill content hashes the
-// same wherever and whenever it is packaged:
-//
-//   - entries are visited in lexical path order;
-//   - a file's mode is 0755 when any execute bit is set and 0644 otherwise; a
-//     directory's is 0755;
-//   - every mtime is zero, and uid, gid, owner and group names are empty.
-//
-// It is the content address the app approves and the run token carries. A
-// bundle whose computed hash differs from that value is refused before any of
-// its files are served.
-func CanonicalHash(fsys fs.FS) (string, error) {
-	sum := sha256.New()
-	if err := writeCanonicalTar(sum, fsys); err != nil {
-		return "", err
-	}
-	return "sha256:" + hex.EncodeToString(sum.Sum(nil)), nil
-}
-
-// WriteBundle writes fsys as a gzip-compressed canonical tar, the form a skill
-// source downloads. The hash is over the uncompressed tar, so it does not
-// depend on the compressor.
+// WriteBundle writes fsys as a gzip-compressed tar, the form a skill source
+// downloads. The bundle's identity is the skill hash v1 manifest
+// (internal/skillhash), which hashes file names and contents rather than the
+// tar encoding.
 func WriteBundle(w io.Writer, fsys fs.FS) error {
 	gz := gzip.NewWriter(w)
-	if err := writeCanonicalTar(gz, fsys); err != nil {
-		_ = gz.Close()
-		return err
-	}
-	return gz.Close()
-}
-
-// writeCanonicalTar is CanonicalHash's and WriteBundle's one encoding.
-func writeCanonicalTar(w io.Writer, fsys fs.FS) error {
-	tw := tar.NewWriter(w)
+	tw := tar.NewWriter(gz)
 	err := fs.WalkDir(fsys, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -106,10 +76,15 @@ func writeCanonicalTar(w io.Writer, fsys fs.FS) error {
 		return nil
 	})
 	if err != nil {
+		_ = gz.Close()
 		return err
 	}
 	if err := tw.Close(); err != nil {
-		return fmt.Errorf("skills: close canonical tar: %w", err)
+		_ = gz.Close()
+		return fmt.Errorf("skills: close tar: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("skills: close gzip: %w", err)
 	}
 	return nil
 }

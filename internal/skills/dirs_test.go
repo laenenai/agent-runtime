@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
@@ -107,11 +108,11 @@ func TestSkillsDirList(t *testing.T) {
 		// The dir source fetches each skill from the directory that holds it.
 		source := skills.NewDirSource(first, second)
 		for _, dir := range want {
-			hash, err := skills.CanonicalHash(os.DirFS(dir.Path))
+			hashed, err := skillhash.FromDir(os.DirFS(dir.Path))
 			if err != nil {
 				t.Fatal(err)
 			}
-			fsys, err := source.Fetch(context.Background(), authn.SkillRef{Name: dir.Name, Hash: hash})
+			fsys, err := source.Fetch(context.Background(), authn.SkillRef{Name: dir.Name, Hash: hashed.Hash})
 			if err != nil {
 				t.Fatalf("DirSource.Fetch(%s): %v", dir.Name, err)
 			}
@@ -148,11 +149,11 @@ func TestSkillsDirList(t *testing.T) {
 			}
 		}
 
-		hash, err := skills.CanonicalHash(os.DirFS(filepath.Join(first, "alpha")))
+		hashed, err := skillhash.FromDir(os.DirFS(filepath.Join(first, "alpha")))
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = skills.NewDirSource(first, second).Fetch(context.Background(), authn.SkillRef{Name: "alpha", Hash: hash})
+		_, err = skills.NewDirSource(first, second).Fetch(context.Background(), authn.SkillRef{Name: "alpha", Hash: hashed.Hash})
 		if err == nil {
 			t.Fatal("DirSource fetched a skill name present in two directories")
 		}
@@ -176,11 +177,11 @@ func TestSkillsDirList(t *testing.T) {
 			t.Fatalf("one-dir list = %v, LoadCatalog = %v", viaList.List(), direct.List())
 		}
 
-		hash, err := skills.CanonicalHash(os.DirFS(filepath.Join(root, "beta")))
+		hashed, err := skillhash.FromDir(os.DirFS(filepath.Join(root, "beta")))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := skills.NewDirSource(root).Fetch(context.Background(), authn.SkillRef{Name: "beta", Hash: hash}); err != nil {
+		if _, err := skills.NewDirSource(root).Fetch(context.Background(), authn.SkillRef{Name: "beta", Hash: hashed.Hash}); err != nil {
 			t.Fatalf("single-root DirSource.Fetch: %v", err)
 		}
 	})

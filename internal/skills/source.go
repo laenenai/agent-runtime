@@ -20,6 +20,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 )
 
 // maxBundleBytes is the largest skill bundle a source accepts, both compressed
@@ -62,7 +63,7 @@ var (
 // FS is rooted at the skill's own directory: it contains SKILL.md and the
 // skill's resources, and nothing above it.
 //
-// Every implementation verifies the bundle's CanonicalHash against ref.Hash
+// Every implementation verifies the bundle's skill hash against ref.Hash
 // before returning it. A source that cannot check the hash has no business
 // returning a bundle: the token's hash is what makes a version approved.
 type Source interface {
@@ -300,13 +301,13 @@ func (s *DirSource) Fetch(_ context.Context, ref authn.SkillRef) (fs.FS, error) 
 		return nil, fmt.Errorf("%w: skill %q is not in SKILLS_DIR", ErrFetchFailed, ref.Name)
 	}
 	fsys := os.DirFS(dir)
-	got, err := CanonicalHash(fsys)
+	hashed, err := skillhash.FromDir(fsys)
 	if err != nil {
 		return nil, fmt.Errorf("skills: hash %q: %w", ref.Name, err)
 	}
-	if got != ref.Hash {
+	if hashed.Hash != ref.Hash {
 		slog.Warn("skills: bundle does not match its approved version",
-			"skill", ref.Name, "want", ref.Hash, "got", got)
+			"skill", ref.Name, "want", ref.Hash, "got", hashed.Hash)
 		return nil, ErrHashMismatch
 	}
 	return fsys, nil
@@ -418,16 +419,16 @@ func installBundle(ref authn.SkillRef, data []byte, cache *Cache, logger *slog.L
 	if err := extractTarGz(data, dir); err != nil {
 		return nil, err
 	}
-	got, err := CanonicalHash(os.DirFS(dir))
+	hashed, err := skillhash.FromDir(os.DirFS(dir))
 	if err != nil {
 		return nil, fmt.Errorf("skills: hash downloaded bundle: %w", err)
 	}
-	if got != ref.Hash {
+	if hashed.Hash != ref.Hash {
 		if logger == nil {
 			logger = slog.Default()
 		}
 		logger.Warn("skills: bundle does not match its approved version",
-			"skill", ref.Name, "want", ref.Hash, "got", got)
+			"skill", ref.Name, "want", ref.Hash, "got", hashed.Hash)
 		return nil, ErrHashMismatch
 	}
 

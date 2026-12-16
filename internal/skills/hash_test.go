@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 )
 
 // writeTree writes files under dir in the given order with the given mode and
@@ -33,10 +33,20 @@ func writeTree(t *testing.T, dir string, order []string, contents map[string]str
 	}
 }
 
-// TestCanonicalHashStable proves two trees with the same content hash the same
+// skillHash returns the skill hash v1 of a directory tree.
+func skillHash(t *testing.T, dir string) string {
+	t.Helper()
+	result, err := skillhash.FromDir(os.DirFS(dir))
+	if err != nil {
+		t.Fatalf("FromDir: %v", err)
+	}
+	return result.Hash
+}
+
+// TestSkillHashStable proves two trees with the same content hash the same
 // even when their files were written in a different order, with different
 // timestamps and with different unnormalised modes.
-func TestCanonicalHashStable(t *testing.T) {
+func TestSkillHashStable(t *testing.T) {
 	t.Parallel()
 
 	files := map[string]string{
@@ -54,14 +64,8 @@ func TestCanonicalHashStable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	firstHash, err := skills.CanonicalHash(os.DirFS(first))
-	if err != nil {
-		t.Fatalf("CanonicalHash(first): %v", err)
-	}
-	secondHash, err := skills.CanonicalHash(os.DirFS(second))
-	if err != nil {
-		t.Fatalf("CanonicalHash(second): %v", err)
-	}
+	firstHash := skillHash(t, first)
+	secondHash := skillHash(t, second)
 	if firstHash != secondHash {
 		t.Fatalf("hashes differ for identical content:\n first  %s\n second %s", firstHash, secondHash)
 	}
@@ -72,19 +76,16 @@ func TestCanonicalHashStable(t *testing.T) {
 	files["references/notes.txt"] = "different\n"
 	third := t.TempDir()
 	writeTree(t, third, []string{"SKILL.md", "scripts/run.sh", "references/notes.txt"}, files, 0o644, time.Unix(1_000_000, 0))
-	thirdHash, err := skills.CanonicalHash(os.DirFS(third))
-	if err != nil {
-		t.Fatalf("CanonicalHash(third): %v", err)
-	}
+	thirdHash := skillHash(t, third)
 	if thirdHash == firstHash {
 		t.Fatal("a different file content produced the same hash")
 	}
 }
 
-// TestCanonicalHashRejectsLinks proves a bundle tree containing a symlink is
+// TestSkillHashRejectsLinks proves a bundle tree containing a symlink is
 // refused rather than hashed: resolving it could hash a file outside the
 // bundle, and an executable link is an escape vector.
-func TestCanonicalHashRejectsLinks(t *testing.T) {
+func TestSkillHashRejectsLinks(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -94,7 +95,7 @@ func TestCanonicalHashRejectsLinks(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", filepath.Join(dir, "link")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if _, err := skills.CanonicalHash(os.DirFS(dir)); err == nil {
-		t.Fatal("CanonicalHash accepted a symlink")
+	if _, err := skillhash.FromDir(os.DirFS(dir)); err == nil {
+		t.Fatal("FromDir accepted a symlink")
 	}
 }

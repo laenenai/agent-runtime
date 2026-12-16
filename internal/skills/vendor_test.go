@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
@@ -78,9 +79,9 @@ func TestVendoredSkillsParse(t *testing.T) {
 			// The bundle goes through the real source, which refuses one
 			// above the limit with ErrBundleTooLarge and checks the hash.
 			fsys := os.DirFS(dir)
-			hash, err := skills.CanonicalHash(fsys)
+			hashed, err := skillhash.FromDir(fsys)
 			if err != nil {
-				t.Fatalf("CanonicalHash: %v", err)
+				t.Fatalf("FromDir: %v", err)
 			}
 			bundle := filepath.Join(t.TempDir(), name+".tar.gz")
 			file, err := os.Create(bundle) // #nosec G304 -- a test temp dir.
@@ -99,7 +100,7 @@ func TestVendoredSkillsParse(t *testing.T) {
 				t.Fatal(err)
 			}
 			source := skills.NewSignedURLSource(skills.SourceConfig{AllowedHosts: []string{"file"}, Cache: cache})
-			ref := authn.SkillRef{Name: name, Hash: hash, URL: (&url.URL{Scheme: "file", Path: bundle}).String()}
+			ref := authn.SkillRef{Name: name, Hash: hashed.Hash, URL: (&url.URL{Scheme: "file", Path: bundle}).String()}
 			if _, err := source.Fetch(context.Background(), ref); err != nil {
 				if errors.Is(err, skills.ErrBundleTooLarge) {
 					t.Fatalf("bundle exceeds the size limit: %v", err)

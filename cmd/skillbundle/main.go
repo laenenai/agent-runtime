@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
@@ -41,7 +42,7 @@ func run(args []string) error {
 	}
 
 	fsys := os.DirFS(dir)
-	hash, err := skills.CanonicalHash(fsys)
+	hashed, err := skillhash.FromDir(fsys)
 	if err != nil {
 		return fmt.Errorf("skillbundle: hash %s: %w", dir, err)
 	}
@@ -62,7 +63,7 @@ func run(args []string) error {
 	if closeErr != nil {
 		return fmt.Errorf("skillbundle: close bundle: %w", closeErr)
 	}
-	if _, err := os.Stdout.WriteString(hash + "\n"); err != nil {
+	if _, err := os.Stdout.WriteString(hashed.Hash + "\n"); err != nil {
 		return fmt.Errorf("skillbundle: print hash: %w", err)
 	}
 	return nil

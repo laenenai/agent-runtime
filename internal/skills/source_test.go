@@ -21,6 +21,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 )
 
@@ -38,15 +39,15 @@ func testBundle(t *testing.T, files map[string]string) (bundle []byte, hash stri
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
-	hash, err := skills.CanonicalHash(os.DirFS(dir))
+	hashed, err := skillhash.FromDir(os.DirFS(dir))
 	if err != nil {
-		t.Fatalf("CanonicalHash: %v", err)
+		t.Fatalf("FromDir: %v", err)
 	}
 	var buf bytes.Buffer
 	if err := skills.WriteBundle(&buf, os.DirFS(dir)); err != nil {
 		t.Fatalf("WriteBundle: %v", err)
 	}
-	return buf.Bytes(), hash
+	return buf.Bytes(), hashed.Hash
 }
 
 func skillFiles(name string) map[string]string {
