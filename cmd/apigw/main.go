@@ -68,6 +68,10 @@ func run() error {
 	if err := checkTokenAuth(jwksURL, issuer, devAuth); err != nil {
 		return err
 	}
+	docs, err := docsEnabled()
+	if err != nil {
+		return err
+	}
 	// The allowlist the gateway enforces is the runtime's, read from the same
 	// environment. When neither value is set the list is empty: a message may
 	// not choose a model, and the runtime's own default still applies.
@@ -154,6 +158,9 @@ func run() error {
 			// come as presigned URLs.
 			MaxDevFileBytes: int64Env("MAX_DEV_FILE_BYTES", 0),
 			Inputs:          inputs,
+			// DOCS_ENABLED (default true) serves the API reference at /docs
+			// without a run token; false leaves the routes unregistered.
+			Docs: docs,
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},
@@ -165,7 +172,7 @@ func run() error {
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
-	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models))
+	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models), "docs", docs)
 
 	select {
 	case err := <-errCh:
@@ -185,6 +192,20 @@ func run() error {
 		}
 		return nil
 	}
+}
+
+// docsEnabled reads DOCS_ENABLED: unset means true, a value that is not a
+// boolean is a start-up error rather than a silent choice.
+func docsEnabled() (bool, error) {
+	raw := os.Getenv("DOCS_ENABLED")
+	if raw == "" {
+		return true, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("apigw: DOCS_ENABLED: %w", err)
+	}
+	return v, nil
 }
 
 func envOr(key, fallback string) string {

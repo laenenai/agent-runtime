@@ -140,6 +140,10 @@ type Config struct {
 	// input_files request: without the policy the gateway cannot decide which
 	// hosts are acceptable.
 	Inputs *inputfetch.Fetcher
+	// Docs serves the API reference: GET /docs (Scalar), /docs/scalar.js,
+	// /openapi.yaml and /openapi.json. They need no run token; every RPC
+	// keeps its authentication. False registers none of them.
+	Docs bool
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -175,6 +179,9 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	// token, never from a request header.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
 	mux.Handle(controlPath, controlHandler)
+	if cfg.Docs {
+		registerDocs(mux)
+	}
 	return mux
 }
 

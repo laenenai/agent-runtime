@@ -299,3 +299,28 @@ a token per `POST /token`. `DEV_AUTH=true` only lets apigw accept that issuer's
 plaintext-http JWKS URL; it never turns authentication off. Never enable it
 outside local development, and never let the dev issuer listen beyond
 127.0.0.1.
+
+## API docs
+
+apigw serves an API reference at **`/docs`** (the dev stack:
+<http://127.0.0.1:8088/docs>): Scalar, embedded in the binary, over an OpenAPI
+3.1 document generated from `proto/laenenai/agentruntime/v1/runtime.proto`,
+with the integration guide (`docs/api/guide.md`) as its introduction. The raw
+document is at `/openapi.yaml` and `/openapi.json`. These routes need no run
+token and load nothing from the internet; every RPC still needs one.
+`DOCS_ENABLED=false` removes them. `mise run generate` rebuilds the document,
+`mise run docs-vendor` re-downloads the pinned Scalar bundle
+(`internal/apigw/docs/README.md`).
+
+To try calls, mint a token from the dev issuer and paste it into the page's
+Bearer field, or use curl. A token is accepted once and lives 15 minutes, so
+mint one per call:
+
+```bash
+TOKEN=$(curl -s -XPOST http://127.0.0.1:18090/token -H 'Content-Type: application/json' \
+  -d '{"user":"u1","tenant":"t1","space":"sp1","thread":"th1"}' | jq -r .token)
+curl -s -XPOST http://127.0.0.1:8088/laenenai.agentruntime.v1.ThreadService/ListModels \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{}'
+```
+
+`POST /token` also takes `roles` (for example `["approver"]`) and `skills`.

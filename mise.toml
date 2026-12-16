@@ -17,6 +17,10 @@ buf = "1.65.0"
 "go:connectrpc.com/connect/cmd/protoc-gen-connect-go"    = "1.21.1"
 # No tagged releases: pin the exact pseudo-version whose output is committed.
 "go:github.com/redpanda-data/protoc-gen-go-mcp/cmd/protoc-gen-go-mcp" = "v0.0.0-20261209153838-dd4986c2dab6"
+# The OpenAPI document behind /docs. The project moved from
+# github.com/sudorandom to connectrpc.com; v0.30.0 is its module path's release
+# of 2026-11-06.
+"go:connectrpc.com/protoc-gen-connect-openapi" = "0.30.0"
 
 [env]
 CGO_ENABLED = "0"
@@ -36,16 +40,26 @@ golangci-lint run
 buf lint
 """
 
+# specmerge merges docs/api/guide.md into the generated OpenAPI document as
+# its info.description and writes the YAML and JSON apigw embeds for /docs.
 [tasks.generate]
-description = "Regenerate the Connect API from proto/ into gen/. Output is committed."
-run = "buf generate"
+description = "Regenerate the Connect API and its OpenAPI document from proto/ into gen/ and internal/apigw/docs/. Output is committed."
+run = """
+buf generate
+go run ./internal/apigw/docs/specmerge gen/openapi/agentruntime.openapi.yaml docs/api/guide.md internal/apigw/docs
+"""
 
 [tasks.generate-check]
 description = "Fail when the committed generated code is stale."
 run = """
-buf generate
-git diff --exit-code gen/
+mise run generate
+git diff --exit-code gen/ internal/apigw/docs/
+test -z "$(git status --porcelain --untracked-files=all gen/ internal/apigw/docs/)"
 """
+
+[tasks.docs-vendor]
+description = "Re-download the pinned Scalar bundle for /docs, verify its checksums and scrub external origins (see internal/apigw/docs/README.md)."
+run = "bash scripts/docs-vendor.sh"
 
 [tasks.test]
 description = "Inner loop: no containers. Tests needing Docker, KVM or root skip at run time, never behind a build tag."

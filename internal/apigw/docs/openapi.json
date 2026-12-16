@@ -1,0 +1,1524 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Agent Runtime API",
+    "version": "v1",
+    "description": "The runtime's public API: start a run for one user turn, watch its events,\nanswer its approvals, fetch what it exported. Every call needs a run token your\napp signs. This guide is the `info.description` of the OpenAPI document; the\noperations below it are generated from `proto/laenenai/agentruntime/v1/runtime.proto`.\n\n## Calling the API\n\nThe gateway (`cmd/apigw`) listens on `LISTEN` (default `:8088`; the dev stack\nuses `http://127.0.0.1:8088`). It speaks the Connect protocol, so every\noperation is a plain HTTP `POST` to `/\u003cpackage\u003e.\u003cService\u003e/\u003cMethod\u003e`:\n\n```bash\ncurl -s -X POST http://127.0.0.1:8088/laenenai.agentruntime.v1.ThreadService/ListModels \\\n  -H 'Content-Type: application/json' \\\n  -H 'Connect-Protocol-Version: 1' \\\n  -H \"Authorization: Bearer $TOKEN\" \\\n  -d '{}'\n```\n\n- **Unary calls** (SendMessage, ListModels, EndThread, CancelRun, Approve, and\n  the ControlService calls): `Content-Type: application/json`, the request\n  message as the body, the response message as the body.\n- **Server-streaming calls** (WatchRun, GetArtifact): `Content-Type:\n  application/connect+json`. Request and response bodies are *enveloped*: each\n  message is a 5-byte prefix (one flags byte, then the JSON length as a\n  big-endian uint32) followed by the JSON. The stream ends with an envelope\n  whose flags byte is `0x02`; its JSON is `{}` on success or\n  `{\"error\": {\"code\": \"...\", \"message\": \"...\"}}`. Any Connect client library\n  does this framing for you.\n- JSON follows the protobuf JSON mapping: field names are lowerCamelCase\n  (`threadId`; the proto names such as `thread_id` are accepted too), 64-bit\n  integers (`seq`, `maxBytes`, `totalSize`) are strings, `bytes` fields are\n  base64, timestamps are RFC 3339 strings.\n- The interactive reference on this page sends requests straight to this\n  gateway; paste a run token into its Bearer authentication.\n\n## Run tokens\n\nEvery call carries `Authorization: Bearer \u003crun token\u003e`. The run token is the\nonly thing that says who the caller is: tenant, user, space, thread and roles\nnever come from the request body or another header. Your app authenticates its\nuser and signs a JWT; the gateway verifies it against your app's key set.\n\n- **Issuer and keys.** The gateway is configured with `APP_ISSUER` (the `iss`\n  every token must carry) and `APP_JWKS_URL` (your published JWKS, `https`\n  outside development). The token header must name a `kid` from that set.\n  Allowed algorithms: `EdDSA`, `ES256`, `RS256`; `none` and HMAC are refused.\n- **Audience.** `aud` must be `agent-runtime` (a string or an array containing\n  it).\n- **Lifetime.** `exp` and `iat` are required, `nbf` is optional; all are\n  checked with 30 seconds of clock skew, and `exp - iat` may not exceed\n  **15 minutes**.\n- **One use.** `jti` is recorded when a token is accepted and every later use\n  of the same token is refused, also at another gateway replica. Mint a fresh\n  token for **every call**: SendMessage, then WatchRun, then Approve each need\n  their own.\n- **Claims.**\n\n  | Claim | Meaning |\n  |---|---|\n  | `sub` | The user. A run remembers it; that user may answer the run's approvals. |\n  | `tenant` | The tenant. Every run, thread, artifact and event is scoped to it. |\n  | `space` | The user's space within the tenant; scopes the `approver` role. |\n  | `thread` | The conversation this token is for. SendMessage runs in this thread. |\n  | `jti` | Unique token ID, accepted once. |\n  | `roles` | Optional. `approver` answers other users' approvals in the same space; `admin` (own tenant) and `platform_admin` (global) may use ControlService. |\n  | `skills` | Optional. The skills the run may load: `{\"name\", \"hash\", \"url\"}` per skill, where `url` is a signed download link and `hash` the approved bundle's hash. |\n  | `label` | Optional. The caller's data-classification level, passed to the run with the other claims. |\n\n  `sub`, `tenant`, `space`, `thread` and `jti` must each be 1 to 64 characters\n  of `A-Z a-z 0-9 _ -`.\n- **Refusals.** A missing, malformed, expired, replayed or otherwise invalid\n  token is `unauthenticated` with one generic message; the gateway does not say\n  which check failed. When the key set or the replay store cannot be reached\n  the answer is `unavailable`, and the call may be retried with a new token.\n\n## Sending a message\n\n`ThreadService/SendMessage` starts a run for one user turn and returns its\n`runId`. The runtime keeps **no transcript**: your app holds the conversation\nand sends all of it every time.\n\n```json\n{\n  \"threadId\": \"th-42\",\n  \"messages\": [\n    {\"id\": \"m1\", \"role\": \"user\", \"content\": \"Summarise the attached report.\"},\n    {\"id\": \"m2\", \"role\": \"assistant\", \"content\": \"Which section?\"},\n    {\"id\": \"m3\", \"role\": \"user\", \"content\": \"All of it.\", \"label\": \"internal\"}\n  ],\n  \"model\": \"\",\n  \"sandboxIdleTimeoutSec\": 0\n}\n```\n\n- `threadId` may be empty; if set it must equal the token's `thread` claim, or\n  the call is `permission_denied`. One run at a time per thread: a second\n  message while a run is active is `failed_precondition` (\"run in progress\").\n- `messages` is the whole conversation, oldest first: 1 to 500 messages, at\n  most 2 MiB of content and tool arguments together. Roles are `user`,\n  `assistant` and `tool`; `system` is refused because the runtime owns the\n  system prompt. The last message must be a non-empty `user` message. A `tool`\n  message must answer (`toolCallId`) a tool call of an earlier `assistant`\n  message, at most once, and every tool call's `argumentsJson` must be valid\n  JSON.\n- `label` per message is its classification (`public`, `internal`,\n  `confidential`, `restricted`). The run starts at the highest label in the\n  history; an unlabelled message counts at the tenant's default.\n- `model` empty means the default; otherwise it must be one of\n  `ThreadService/ListModels`' `models`, or the call is `invalid_argument`.\n- `sandboxIdleTimeoutSec` sets how long the thread's sandbox may stay idle for\n  this and later messages; 0 means the platform default, and the server clamps\n  every value.\n- **Next turn.** `RUN_FINISHED` carries `new_messages`: the assistant and tool\n  messages the run produced, with ids and the run's label. Append them to your\n  history (a `toolCalls[].arguments` there becomes `toolCalls[].argumentsJson`\n  in the request) and send the next user message after them.\n- `devFiles` (inline file bytes) is a development convenience; production\n  input files come as `inputFiles`.\n\n## Input files\n\n`inputFiles` hands the run files from your own storage as presigned `GET`\nURLs. The gateway downloads them while handling SendMessage, before the run\nstarts, and stages them into the thread's workspace under `name`.\n\n```json\n\"inputFiles\": [\n  {\"name\": \"report.pdf\", \"url\": \"https://s3.example/app/report.pdf?X-Amz-...\", \"sha256\": \"9f86d0...\"}\n]\n```\n\n- `name` is one plain file name, unique across `inputFiles` and `devFiles`.\n- `url` must be `https` (plain `http` only when the operator allows private\n  addresses, in development), on a host in the operator's `INPUT_URL_HOSTS`\n  (an empty list refuses every input), with no user info. Redirects are not\n  followed; private, loopback and link-local addresses are refused.\n- `sha256` is optional; when set the content must match it (checked after\n  decryption).\n- A file may be age-encrypted to the runtime's input recipient; it is\n  decrypted while it is fetched.\n- Limits (operator settings, defaults): `INPUT_MAX_FILES` 20 files,\n  `INPUT_MAX_BYTES` 100 MiB per file, `INPUT_MAX_TOTAL_BYTES` 500 MiB per\n  request, `INPUT_FETCH_TIMEOUT` 2 minutes per file.\n- Every URL is a bearer credential: the runtime never logs it, puts it in an\n  event or shows it to the model. Errors name the file, never the URL.\n- All files are validated before any is fetched; a failure part-way removes\n  what this request already stored, and no run starts.\n\n| Case | Code | Message |\n|---|---|---|\n| Bad name, host not allowed, malformed URL | `InvalidArgument` | `input \"a.pdf\": host not allowed` |\n| S3 answers 403 / 404 / 400 | `FailedPrecondition` | `input \"a.pdf\": the link was refused or has expired` |\n| Too large | `ResourceExhausted` | `input \"a.pdf\": larger than 100 MiB` |\n| Hash mismatch | `InvalidArgument` | `input \"a.pdf\": content does not match sha256` |\n| Timeout, 5xx, network | `Unavailable` | `input \"a.pdf\": could not be downloaded` |\n| Encrypted to us but undecryptable | `InvalidArgument` | `input \"a.pdf\": cannot be decrypted` |\n\nA gateway with no input policy configured answers any `inputFiles` with\n`FailedPrecondition` (\"input files are not configured\").\n\n## Output grant\n\n`outputGrant` is an S3 presigned `POST` policy for your bucket. When it is\npresent, every file the run exports is uploaded there while the run is still\nlive, and announced with an `artifact.exported` event.\n\n```json\n\"outputGrant\": {\n  \"url\": \"https://s3.example/app-artifacts\",\n  \"fields\": {\"key\": \"runs/th-42/${filename}\", \"policy\": \"...\", \"x-amz-signature\": \"...\"},\n  \"maxBytes\": \"104857600\",\n  \"expires\": \"2026-12-16T18:00:00Z\",\n  \"recipient\": \"age1...\"\n}\n```\n\n- `url`: absolute `http`/`https`, no user info, host in the operator's\n  `OUTPUT_URL_HOSTS`.\n- `fields` are the signed form fields; `fields[\"key\"]` must contain the literal\n  `${filename}`, which the runtime replaces with each export's base name.\n- `maxBytes` must be positive; `expires` must be in the future. The policy\n  must outlive the run: the agent decides when to export.\n- `recipient` is your age X25519 public key. Every export is encrypted to it\n  while it is uploaded, so your bucket only ever holds ciphertext. An empty\n  recipient is refused unless the operator exempted the tenant from output\n  encryption.\n- The grant is a bearer credential: it is never logged, evented or shown to\n  the model.\n- An invalid grant is `invalid_argument` and no run starts.\n\nWithout a grant, exports stay in the runtime's temporary storage only; fetch\nthem with GetArtifact.\n\n## Watching a run\n\n`RunService/WatchRun` (server-streaming) sends the run's events from\n`afterSeq` (0 = from the start), then follows them live, and ends after the\nterminal event (`RUN_FINISHED` or `RUN_ERROR`). To resume after a dropped\nconnection, call it again (with a new token) with the last `seq` you\nprocessed. A run of another tenant is `not_found`, the same as a run that does\nnot exist.\n\nEach `RunEvent` carries `seq`, `type`, `stepId`, `attempt`, `ts` and\n`payloadJson`, the AG-UI payload as a JSON string. A step that is retried\nafter a crash publishes again under a new `attempt`: when you see a new\n`attempt` for a `stepId`, discard the partial output of the earlier one.\n\n| `type` | Payload | Render |\n|---|---|---|\n| `RUN_STARTED` | `{\"label\", \"user\", \"space\"}` | Run begins at this classification label. |\n| `STEP_STARTED` / `STEP_FINISHED` | none | One model step. |\n| `TEXT_MESSAGE_START` / `TEXT_MESSAGE_END` | none | Open / close an assistant message bubble. |\n| `TEXT_MESSAGE_CONTENT` | `{\"delta\"}` | Append `delta` to the open message. |\n| `TOOL_CALL_ARGS` | `{\"tool_call_id\", \"delta\"}` | Argument fragments while the model writes a call (`tool_call_id` may be empty on early fragments). |\n| `TOOL_CALL_START` | `{\"tool_call_id\", \"name\"}` | A tool begins running. |\n| `TOOL_CALL_END` | `{\"tool_call_id\"}` | The tool finished. |\n| `TOOL_CALL_RESULT` | `{\"tool_call_id\", \"content\", \"is_error\"}` | Show `content` under the call; `is_error` marks a failed call. |\n| `STATE_SNAPSHOT` | `{\"plan\": [{\"title\", \"status\"}]}` | The agent's plan; replace your view with the whole list. |\n| `CUSTOM` | `{\"name\", ...}` | Runtime events, by `name` (below). |\n| `RUN_FINISHED` | `{\"final\", \"unexported\", \"artifacts\", \"new_messages\"}` | `final` is the answer; `unexported` lists workspace files changed but not exported; `artifacts` what reached your bucket; `new_messages` go into your history. |\n| `RUN_ERROR` | `{\"message\"}` | The run failed; show `message`. |\n\n`CUSTOM` events, by `payload.name`:\n\n| `name` | Payload | Meaning |\n|---|---|---|\n| `approval.requested` | `approval_id`, `tool`, `level`, `phrase`, `arguments`, `args`, `args_sha256`, `timeout_sec` | A tool call waits for a person. See *Approvals*. |\n| `approval.resolved` | `approval_id`, `approved`, `reason` | The approval was answered or timed out. |\n| `approval.mismatch` | `approval_id` | A typed confirmation did not match. |\n| `artifact.exported` | `artifacts`: `[{\"name\", \"key\", \"size\", \"sha256\"}]` | Exports uploaded through the output grant: `key` in your bucket, `size` and `sha256` of the plaintext. |\n| `workspace.not_saved` | `reason` | The thread's workspace was too large to archive. |\n| `control.applied` | `kind`, `target`, `scope`, `reason` | An operator's switch stopped a tool, skill, model or runs; show `reason`. |\n| `context.compacted` | `dropped`, `kept`, `window` | Older messages were left out of a model step to fit its window. |\n| `sandbox.output` | `job_id`, `stream`, `data` | Live output of code running in the sandbox. |\n\nIgnore event types and names you do not know; new ones may be added.\n\n## Approvals\n\nSome tools need a person's consent. The run then emits `CUSTOM`\n`approval.requested` and waits, at most `timeout_sec` seconds; no answer is a\ndenial.\n\n- Show `tool` and `arguments` (the model's raw arguments) to the user.\n- `level` is `single` (a yes or no) or `double` (a destructive action). For\n  `double`, show `phrase` and have the user type it; it is generated by the\n  runtime, never by the model.\n- Answer with `RunService/Approve`: `runId`, `approvalId`, `approved`, and for a\n  `double` approval with `approved: true`, `confirmation` set to the typed\n  phrase.\n- Who may answer: the run's own user (`sub` of the token that started it), or\n  a token with the `approver` role in the run's space.\n- A wrong confirmation is `invalid_argument` and the approval stays pending;\n  the third wrong confirmation denies it. An approval already answered or timed\n  out is `failed_precondition` (\"approval is no longer pending\").\n- The outcome arrives as `approval.resolved`.\n\n`RunService/CancelRun` asks a run to stop; it returns once the request is\ndelivered and the run then ends with its terminal event.\n\n## Fetching an artifact\n\n`ThreadService/GetArtifact` (server-streaming) streams one exported file:\n\n```json\n{\"threadId\": \"th-42\", \"runId\": \"\", \"path\": \"out/report.pdf\"}\n```\n\n- `path` is the workspace-relative path that was exported; it must be a clean\n  relative path (no `..`, no leading `/`).\n- An empty `runId` means the most recent run in the thread that exported\n  `path`. A bare file name (`report.pdf`) also finds an export of that name in\n  a subdirectory; if several exports share it the call is\n  `failed_precondition` and the message lists their paths.\n- The first `ArtifactChunk` carries `totalSize` and `name`; every chunk carries\n  `data` (base64 in JSON). Files over 100 MiB are `resource_exhausted`.\n- A file of another thread or tenant is `not_found`, the same as a missing one.\n\n`ThreadService/EndThread` archives the thread's workspace and destroys its\nsandbox.\n\n## Errors\n\nErrors are Connect errors: a non-200 status with a JSON body\n`{\"code\": \"...\", \"message\": \"...\"}` (for streams, in the end-of-stream\nenvelope). Messages are safe to show and never contain tokens, URLs or file\ncontents. Act on `code`:\n\n| Code | Meaning here | What to do |\n|---|---|---|\n| `unauthenticated` | No run token, or it was refused (invalid, expired, replayed, wrong issuer or audience). | Mint a new token. |\n| `permission_denied` | The token names another thread; the caller may not answer this approval; a control call without the role. | Fix the token's claims. |\n| `invalid_argument` | A field failed validation: messages, model, an ID, a grant, an input file, a confirmation. | Fix the request; the message says which field. |\n| `not_found` | Run or artifact unknown, or another tenant's. | Check the IDs. |\n| `failed_precondition` | A run is already active in the thread; the approval is no longer pending; an ambiguous artifact name; an input link refused or expired; input files not configured. | Wait, refresh, or pick a path. |\n| `resource_exhausted` | An input or dev file over its limit; an artifact over 100 MiB. | Send less. |\n| `unavailable` | A dependency (key set, replay store, runtime, event stream, input host) could not be reached. | Retry with a new token and backoff. |\n| `internal` | A gateway fault. | Report it. |\n"
+  },
+  "components": {
+    "securitySchemes": {
+      "runToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "A run token: a JWT the app signs (EdDSA, ES256 or RS256) and publishes the key for at its JWKS URL. One token per run, at most 15 minutes long, and each jti is accepted once."
+      }
+    },
+    "schemas": {
+      "connect-protocol-version": {
+        "type": "number",
+        "examples": [
+          1
+        ],
+        "title": "Connect-Protocol-Version",
+        "description": "Define the version of the Connect protocol",
+        "const": 1
+      },
+      "connect-timeout-header": {
+        "type": "number",
+        "examples": [
+          1000
+        ],
+        "title": "Connect-Timeout-Ms",
+        "description": "Define the timeout, in ms"
+      },
+      "connect.error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "examples": [
+              "not_found"
+            ],
+            "enum": [
+              "canceled",
+              "unknown",
+              "invalid_argument",
+              "deadline_exceeded",
+              "not_found",
+              "already_exists",
+              "permission_denied",
+              "resource_exhausted",
+              "failed_precondition",
+              "aborted",
+              "out_of_range",
+              "unimplemented",
+              "internal",
+              "unavailable",
+              "data_loss",
+              "unauthenticated"
+            ],
+            "description": "The status code, which should be an enum value of [google.rpc.Code][google.rpc.Code]."
+          },
+          "message": {
+            "type": "string",
+            "description": "A developer-facing error message, which should be in English. Any user-facing error message should be localized and sent in the [google.rpc.Status.details][google.rpc.Status.details] field, or localized by the client."
+          },
+          "details": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/connect.error_details.Any"
+            },
+            "description": "A list of messages that carry the error details. There is no limit on the number of messages."
+          }
+        },
+        "title": "Connect Error",
+        "additionalProperties": true,
+        "description": "Error type returned by Connect: https://connectrpc.com/docs/go/errors/#http-representation"
+      },
+      "connect.error_details.Any": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "A URL that acts as a globally unique identifier for the type of the serialized message. For example: `type.googleapis.com/google.rpc.ErrorInfo`."
+          },
+          "value": {
+            "type": "string",
+            "format": "byte",
+            "description": "The Protobuf message, serialized as bytes and base64-encoded. The specific message type is identified by the `type` field."
+          },
+          "debug": {
+            "type": "object",
+            "title": "Debug",
+            "additionalProperties": true,
+            "description": "Deserialized error detail payload. The 'type' field indicates the schema. This field is for easier debugging and should not be relied upon for application logic."
+          }
+        },
+        "additionalProperties": true,
+        "description": "Contains an arbitrary serialized message along with a @type that describes the type of the serialized message, with an additional debug field for ConnectRPC error details."
+      },
+      "google.protobuf.Timestamp": {
+        "type": "string",
+        "examples": [
+          "2023-01-15T01:30:15.01Z",
+          "2024-12-25T12:00:00Z"
+        ],
+        "format": "date-time",
+        "description": "A point in time in RFC 3339 format, with up to nanosecond precision. Output uses UTC (`Z`); input may use an offset from UTC."
+      },
+      "laenenai.agentruntime.v1.ApproveRequest": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string",
+            "title": "run_id",
+            "description": "RunId names the run that asked. The server validates it and checks that\n it belongs to the caller's tenant."
+          },
+          "approvalId": {
+            "type": "string",
+            "title": "approval_id",
+            "description": "ApprovalId is the awakeable ID from the run's approval.requested event."
+          },
+          "approved": {
+            "type": "boolean",
+            "title": "approved",
+            "description": "Approved is the answer: true lets the tool run, false denies it."
+          },
+          "confirmation": {
+            "type": "string",
+            "title": "confirmation",
+            "description": "Confirmation is the typed phrase the approval.requested event showed.\n It is required for a destructive tool's approved=true answer and is\n ignored otherwise. The phrase comes from the runtime, never the model."
+          }
+        },
+        "title": "ApproveRequest",
+        "additionalProperties": false,
+        "description": "ApproveRequest answers one pending approval of a run."
+      },
+      "laenenai.agentruntime.v1.ApproveResponse": {
+        "type": "object",
+        "title": "ApproveResponse",
+        "additionalProperties": false,
+        "description": "ApproveResponse is empty: the answer has reached the run."
+      },
+      "laenenai.agentruntime.v1.ArtifactChunk": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "string",
+            "title": "data",
+            "format": "byte",
+            "description": "Data is the next bytes of the file."
+          },
+          "totalSize": {
+            "type": "string",
+            "title": "total_size",
+            "format": "int64",
+            "description": "TotalSize is the file's size in bytes."
+          },
+          "name": {
+            "type": "string",
+            "title": "name",
+            "description": "Name is the file's base name, for a client that wants a default local\n name."
+          }
+        },
+        "title": "ArtifactChunk",
+        "additionalProperties": false,
+        "description": "ArtifactChunk is one piece of an exported file. The first chunk carries the\n file's total size and base name; later chunks carry only data."
+      },
+      "laenenai.agentruntime.v1.CancelRunRequest": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string",
+            "title": "run_id",
+            "description": "RunId names the run. The server validates it and checks that it belongs\n to the caller's tenant."
+          }
+        },
+        "title": "CancelRunRequest",
+        "additionalProperties": false,
+        "description": "CancelRunRequest asks to stop one run."
+      },
+      "laenenai.agentruntime.v1.CancelRunResponse": {
+        "type": "object",
+        "title": "CancelRunResponse",
+        "additionalProperties": false,
+        "description": "CancelRunResponse is empty: delivery is the acknowledgement."
+      },
+      "laenenai.agentruntime.v1.DevFile": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "name",
+            "description": "Name is the client's file name. The server keeps only its base name."
+          },
+          "content": {
+            "type": "string",
+            "title": "content",
+            "format": "byte",
+            "description": "Content is the file body. The server caps the total per request."
+          }
+        },
+        "title": "DevFile",
+        "additionalProperties": false,
+        "description": "DevFile is one file uploaded with a message. DEV ONLY."
+      },
+      "laenenai.agentruntime.v1.EndThreadRequest": {
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "title": "thread_id",
+            "description": "ThreadId names the thread. The server validates it and scopes it to the\n caller's tenant."
+          }
+        },
+        "title": "EndThreadRequest",
+        "additionalProperties": false,
+        "description": "EndThreadRequest ends one thread."
+      },
+      "laenenai.agentruntime.v1.EndThreadResponse": {
+        "type": "object",
+        "title": "EndThreadResponse",
+        "additionalProperties": false,
+        "description": "EndThreadResponse is empty: the archive and destroy have completed."
+      },
+      "laenenai.agentruntime.v1.GetArtifactRequest": {
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "title": "thread_id",
+            "description": "ThreadId names the thread that exported the file."
+          },
+          "runId": {
+            "type": "string",
+            "title": "run_id",
+            "description": "RunId names the run that exported it. Empty means the most recent run in\n the thread that exported path."
+          },
+          "path": {
+            "type": "string",
+            "title": "path",
+            "description": "Path is the workspace-relative path that was exported."
+          }
+        },
+        "title": "GetArtifactRequest",
+        "additionalProperties": false,
+        "description": "GetArtifactRequest asks for one exported artifact."
+      },
+      "laenenai.agentruntime.v1.InputFile": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "name",
+            "description": "Name is the file's name in the workspace: one path segment."
+          },
+          "url": {
+            "type": "string",
+            "title": "url",
+            "description": "Url is a presigned GET URL on an allowed host."
+          },
+          "sha256": {
+            "type": "string",
+            "title": "sha256",
+            "description": "Sha256 is the optional hex SHA-256 of the file's content (after age\n decryption). When set, a mismatch refuses the request."
+          }
+        },
+        "title": "InputFile",
+        "additionalProperties": false,
+        "description": "InputFile is one presigned GET URL for a file the run should receive."
+      },
+      "laenenai.agentruntime.v1.ListModelsRequest": {
+        "type": "object",
+        "title": "ListModelsRequest",
+        "additionalProperties": false,
+        "description": "ListModelsRequest asks for the allowed models."
+      },
+      "laenenai.agentruntime.v1.ListModelsResponse": {
+        "type": "object",
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "title": "models",
+            "description": "Models are the model names a run may use, in configuration order."
+          },
+          "defaultModel": {
+            "type": "string",
+            "title": "default_model",
+            "description": "DefaultModel is the model a request that names none gets."
+          }
+        },
+        "title": "ListModelsResponse",
+        "additionalProperties": false,
+        "description": "ListModelsResponse is the allowlist and the default."
+      },
+      "laenenai.agentruntime.v1.ListRequest": {
+        "type": "object",
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "title": "tenant",
+            "description": "Tenant scopes the answer. Empty means the global scope."
+          }
+        },
+        "title": "ListRequest",
+        "additionalProperties": false,
+        "description": "ListRequest asks for the switches in force."
+      },
+      "laenenai.agentruntime.v1.ListResponse": {
+        "type": "object",
+        "properties": {
+          "switches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/laenenai.agentruntime.v1.Switch"
+            },
+            "title": "switches",
+            "description": "Switches are the global switches plus the requested tenant's, sorted by\n scope, kind and name."
+          }
+        },
+        "title": "ListResponse",
+        "additionalProperties": false,
+        "description": "ListResponse carries the active switches."
+      },
+      "laenenai.agentruntime.v1.Message": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "id",
+            "description": "Id identifies the message within the conversation."
+          },
+          "role": {
+            "type": "string",
+            "title": "role",
+            "description": "Role is the speaker: \"user\", \"assistant\" or \"tool\". The runtime rejects\n \"system\", because it owns the system prompt."
+          },
+          "content": {
+            "type": "string",
+            "title": "content",
+            "description": "Content is the message text."
+          },
+          "toolCalls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/laenenai.agentruntime.v1.ToolCall"
+            },
+            "title": "tool_calls",
+            "description": "ToolCalls are the tool invocations an assistant message requested."
+          },
+          "toolCallId": {
+            "type": "string",
+            "title": "tool_call_id",
+            "description": "ToolCallId answers the call a tool message carries the result of."
+          },
+          "label": {
+            "type": "string",
+            "title": "label",
+            "description": "Label is the message's data-classification level."
+          }
+        },
+        "title": "Message",
+        "additionalProperties": false,
+        "description": "Message is one item of the caller-held conversation, following AG-UI's\n message shape."
+      },
+      "laenenai.agentruntime.v1.OutputGrant": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "url",
+            "description": "Url is the bucket's POST endpoint, e.g. https://s3.example/app-artifacts."
+          },
+          "fields": {
+            "type": "object",
+            "title": "fields",
+            "additionalProperties": {
+              "type": "string",
+              "title": "value"
+            },
+            "description": "Fields are the signed form fields. Fields[\"key\"] contains the literal\n ${filename}, which the runtime replaces with each export's base name."
+          },
+          "maxBytes": {
+            "type": "string",
+            "title": "max_bytes",
+            "format": "int64",
+            "description": "MaxBytes is the largest export the policy accepts."
+          },
+          "expires": {
+            "title": "expires",
+            "description": "Expires is when the policy stops accepting uploads.",
+            "$ref": "#/components/schemas/google.protobuf.Timestamp"
+          },
+          "recipient": {
+            "type": "string",
+            "title": "recipient",
+            "description": "Recipient is the app's age X25519 public key (\"age1...\"). The runtime\n encrypts every export to it while uploading; an empty recipient is\n refused unless the tenant explicitly opts out of output encryption."
+          }
+        },
+        "title": "OutputGrant",
+        "additionalProperties": false,
+        "description": "OutputGrant is one S3 presigned POST policy for a run's exports (spec §13a).\n The app owns the bucket and the policy; S3 enforces the key prefix, the size\n and the expiry."
+      },
+      "laenenai.agentruntime.v1.ResumeRequest": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "kind",
+            "description": "Kind is tool, skill, model or runs."
+          },
+          "name": {
+            "type": "string",
+            "title": "name",
+            "description": "Name is the tool, skill or model name. It is empty for runs."
+          },
+          "tenant": {
+            "type": "string",
+            "title": "tenant",
+            "description": "Tenant scopes the switch. Empty means global."
+          }
+        },
+        "title": "ResumeRequest",
+        "additionalProperties": false,
+        "description": "ResumeRequest removes one switch."
+      },
+      "laenenai.agentruntime.v1.ResumeResponse": {
+        "type": "object",
+        "title": "ResumeResponse",
+        "additionalProperties": false,
+        "description": "ResumeResponse is empty: the switch is gone."
+      },
+      "laenenai.agentruntime.v1.RunEvent": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "string",
+            "title": "seq",
+            "format": "int64",
+            "description": "Seq is the stream sequence, monotonic within a run but not contiguous\n across runs."
+          },
+          "type": {
+            "type": "string",
+            "title": "type",
+            "description": "Type is the AG-UI event type, e.g. \"TEXT_MESSAGE_CONTENT\"."
+          },
+          "stepId": {
+            "type": "string",
+            "title": "step_id",
+            "description": "StepId names the agent step that emitted the event."
+          },
+          "attempt": {
+            "type": "string",
+            "title": "attempt",
+            "description": "Attempt identifies one execution of that step, so a viewer can discard\n partial output from an earlier attempt."
+          },
+          "payloadJson": {
+            "type": "string",
+            "title": "payload_json",
+            "description": "PayloadJson is the AG-UI payload, passed through unchanged."
+          },
+          "ts": {
+            "title": "ts",
+            "description": "Ts is when the event was published.",
+            "$ref": "#/components/schemas/google.protobuf.Timestamp"
+          }
+        },
+        "title": "RunEvent",
+        "additionalProperties": false,
+        "description": "RunEvent is one AG-UI event of a run."
+      },
+      "laenenai.agentruntime.v1.SendMessageRequest": {
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "title": "thread_id",
+            "description": "ThreadId names the conversation. The server validates it."
+          },
+          "devFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/laenenai.agentruntime.v1.DevFile"
+            },
+            "title": "dev_files",
+            "description": "DevFiles are staged into the sandbox workspace before the run starts.\n DEV ONLY: replaced by the app's signed presigned-URL manifest (spec §13a)\n in a later stage."
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/laenenai.agentruntime.v1.Message"
+            },
+            "title": "messages",
+            "description": "Messages is the full conversation, oldest first, including the new user\n message as the last element. The runtime keeps no transcript."
+          },
+          "model": {
+            "type": "string",
+            "title": "model",
+            "description": "Model names the model for this run. Empty means the default; a name\n outside ListModels' list is refused."
+          },
+          "sandboxIdleTimeoutSec": {
+            "type": "string",
+            "title": "sandbox_idle_timeout_sec",
+            "format": "int64",
+            "description": "SandboxIdleTimeoutSec sets the thread's idle timeout for this and later\n messages. Zero means the platform default (or an activated skill's\n suggestion); the server clamps every value to [1 minute, the platform\n maximum]."
+          },
+          "outputGrant": {
+            "title": "output_grant",
+            "description": "OutputGrant, when present, is the app's presigned POST policy that\n receives every file the run exports. It is a bearer credential: the\n runtime never logs it, events it or shows it to the model.",
+            "$ref": "#/components/schemas/laenenai.agentruntime.v1.OutputGrant"
+          },
+          "inputFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/laenenai.agentruntime.v1.InputFile"
+            },
+            "title": "input_files",
+            "description": "InputFiles are fetched by the runtime at intake from the app's storage\n and staged into the sandbox workspace. Each URL is a bearer credential:\n the runtime never logs it, events it, journals it or shows it to the model."
+          }
+        },
+        "title": "SendMessageRequest",
+        "additionalProperties": false,
+        "description": "SendMessageRequest is one user turn, carrying the full conversation the\n caller owns. The last message is the new user message."
+      },
+      "laenenai.agentruntime.v1.SendMessageResponse": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string",
+            "title": "run_id",
+            "description": "RunId is the started run's ID."
+          }
+        },
+        "title": "SendMessageResponse",
+        "additionalProperties": false,
+        "description": "SendMessageResponse names the run the message started."
+      },
+      "laenenai.agentruntime.v1.StopRequest": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "kind",
+            "description": "Kind is tool, skill, model or runs."
+          },
+          "name": {
+            "type": "string",
+            "title": "name",
+            "description": "Name is the tool, skill or model name. It is empty for runs."
+          },
+          "tenant": {
+            "type": "string",
+            "title": "tenant",
+            "description": "Tenant scopes the switch. Empty means global."
+          },
+          "reason": {
+            "type": "string",
+            "title": "reason",
+            "description": "Reason says why the switch was set. It is required and at most 200\n characters."
+          },
+          "durationSec": {
+            "type": "string",
+            "title": "duration_sec",
+            "format": "int64",
+            "description": "DurationSec expires the switch after this many seconds. Zero means no\n expiry; the server caps it at 30 days."
+          }
+        },
+        "title": "StopRequest",
+        "additionalProperties": false,
+        "description": "StopRequest sets one switch."
+      },
+      "laenenai.agentruntime.v1.StopResponse": {
+        "type": "object",
+        "title": "StopResponse",
+        "additionalProperties": false,
+        "description": "StopResponse is empty: the switch is in the control store."
+      },
+      "laenenai.agentruntime.v1.Switch": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "kind",
+            "description": "Kind is tool, skill, model or runs."
+          },
+          "name": {
+            "type": "string",
+            "title": "name",
+            "description": "Name is the tool, skill or model name. It is empty for runs."
+          },
+          "tenant": {
+            "type": "string",
+            "title": "tenant",
+            "description": "Tenant is the scope; empty means global."
+          },
+          "state": {
+            "type": "string",
+            "title": "state",
+            "description": "State is \"stopped\"."
+          },
+          "reason": {
+            "type": "string",
+            "title": "reason",
+            "description": "Reason is why the switch was set."
+          },
+          "by": {
+            "type": "string",
+            "title": "by",
+            "description": "By identifies who set it."
+          },
+          "at": {
+            "title": "at",
+            "description": "At is when it was set.",
+            "$ref": "#/components/schemas/google.protobuf.Timestamp"
+          },
+          "until": {
+            "title": "until",
+            "description": "Until is when it expires. Absent means it does not.",
+            "$ref": "#/components/schemas/google.protobuf.Timestamp"
+          }
+        },
+        "title": "Switch",
+        "additionalProperties": false,
+        "description": "Switch is one switch in force. It mirrors controls.Switch."
+      },
+      "laenenai.agentruntime.v1.ToolCall": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "id",
+            "description": "Id is the provider's tool-call identifier, which a tool result answers."
+          },
+          "name": {
+            "type": "string",
+            "title": "name",
+            "description": "Name is the tool that was called."
+          },
+          "argumentsJson": {
+            "type": "string",
+            "title": "arguments_json",
+            "description": "ArgumentsJson is the call's arguments as a JSON object."
+          }
+        },
+        "title": "ToolCall",
+        "additionalProperties": false,
+        "description": "ToolCall is one tool invocation an assistant message requested."
+      },
+      "laenenai.agentruntime.v1.WatchRunRequest": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string",
+            "title": "run_id",
+            "description": "RunId names the run. The server validates it."
+          },
+          "afterSeq": {
+            "type": "string",
+            "title": "after_seq",
+            "format": "int64",
+            "description": "AfterSeq resumes after a stream sequence the client already has; zero\n replays from the start."
+          }
+        },
+        "title": "WatchRunRequest",
+        "additionalProperties": false,
+        "description": "WatchRunRequest asks for one run's events."
+      }
+    }
+  },
+  "security": [
+    {
+      "runToken": []
+    }
+  ],
+  "paths": {
+    "/laenenai.agentruntime.v1.ControlService/List": {
+      "post": {
+        "tags": [
+          "ControlService"
+        ],
+        "summary": "List",
+        "description": "List returns the active switches for the requested scope.",
+        "operationId": "laenenai.agentruntime.v1.ControlService.List",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.ListRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.ControlService/Resume": {
+      "post": {
+        "tags": [
+          "ControlService"
+        ],
+        "summary": "Resume",
+        "description": "Resume removes a switch.",
+        "operationId": "laenenai.agentruntime.v1.ControlService.Resume",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.ResumeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ResumeResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.ControlService/Stop": {
+      "post": {
+        "tags": [
+          "ControlService"
+        ],
+        "summary": "Stop",
+        "description": "Stop sets a switch. The reason is required and is shown to the model and\n the user.",
+        "operationId": "laenenai.agentruntime.v1.ControlService.Stop",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.StopRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.StopResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.RunService/Approve": {
+      "post": {
+        "tags": [
+          "RunService"
+        ],
+        "summary": "Approve",
+        "description": "Approve answers a run's pending approval request. An approval that is no\n longer pending, because it was already answered or timed out, is refused.",
+        "operationId": "laenenai.agentruntime.v1.RunService.Approve",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApproveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApproveResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.RunService/CancelRun": {
+      "post": {
+        "tags": [
+          "RunService"
+        ],
+        "summary": "CancelRun",
+        "description": "CancelRun asks a running run to stop. It is idempotent and returns once\n the request is delivered, not once the run has ended.",
+        "operationId": "laenenai.agentruntime.v1.RunService.CancelRun",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.CancelRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.CancelRunResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.RunService/WatchRun": {
+      "post": {
+        "tags": [
+          "RunService"
+        ],
+        "summary": "WatchRun",
+        "description": "WatchRun replays the run's events after after_seq, then follows them live\n and ends after the terminal event.",
+        "operationId": "laenenai.agentruntime.v1.RunService.WatchRun",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/connect+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            },
+            "application/connect+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            },
+            "application/grpc": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            },
+            "application/grpc+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            },
+            "application/grpc+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            },
+            "application/grpc-web": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            },
+            "application/grpc-web+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            },
+            "application/grpc-web+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.WatchRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/connect+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/connect+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/connect+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              },
+              "application/connect+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              },
+              "application/grpc": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              },
+              "application/grpc+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              },
+              "application/grpc+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              },
+              "application/grpc-web": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              },
+              "application/grpc-web+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              },
+              "application/grpc-web+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.RunEvent"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.ThreadService/EndThread": {
+      "post": {
+        "tags": [
+          "ThreadService"
+        ],
+        "summary": "EndThread",
+        "description": "EndThread archives the thread's workspace and destroys its sandbox. The\n archive is kept for the tenant's workspace TTL.",
+        "operationId": "laenenai.agentruntime.v1.ThreadService.EndThread",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.EndThreadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.EndThreadResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.ThreadService/GetArtifact": {
+      "post": {
+        "tags": [
+          "ThreadService"
+        ],
+        "summary": "GetArtifact",
+        "description": "GetArtifact streams one exported file from the thread's run. An empty\n run_id means the most recent run that exported path.",
+        "operationId": "laenenai.agentruntime.v1.ThreadService.GetArtifact",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/connect+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/connect+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc-web": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc-web+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc-web+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/connect+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/connect+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/connect+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/connect+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc-web": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc-web+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc-web+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.ThreadService/ListModels": {
+      "post": {
+        "tags": [
+          "ThreadService"
+        ],
+        "summary": "ListModels",
+        "description": "ListModels returns the models a run may use and the one it gets when the\n request names none.",
+        "operationId": "laenenai.agentruntime.v1.ThreadService.ListModels",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.ListModelsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ListModelsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/laenenai.agentruntime.v1.ThreadService/SendMessage": {
+      "post": {
+        "tags": [
+          "ThreadService"
+        ],
+        "summary": "SendMessage",
+        "description": "SendMessage stages any uploaded files and starts a run for one user turn.",
+        "operationId": "laenenai.agentruntime.v1.ThreadService.SendMessage",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.SendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.SendMessageResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "ThreadService",
+      "description": "ThreadService is the client-facing entry point for a conversation."
+    },
+    {
+      "name": "RunService",
+      "description": "RunService streams a run's events to a viewer and stops a run on request."
+    },
+    {
+      "name": "ControlService",
+      "description": "ControlService is the operator's kill switch: it stops and resumes a tool,\n skill, model or every run, globally or for one tenant, and lists the\n switches in force."
+    }
+  ]
+}

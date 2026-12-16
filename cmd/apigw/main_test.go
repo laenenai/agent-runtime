@@ -1,0 +1,68 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/laenenai/agent-runtime/internal/apigw"
+)
+
+// docsStatus mounts the gateway the way run does for the given DOCS_ENABLED
+// and returns the status of GET path.
+func docsStatus(t *testing.T, path string) int {
+	t.Helper()
+	enabled, err := docsEnabled()
+	if err != nil {
+		t.Fatalf("docsEnabled: %v", err)
+	}
+	srv := httptest.NewServer(apigw.New(apigw.Config{Docs: enabled}, nil, nil))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+	if err != nil {
+		t.Fatalf("build GET %s: %v", path, err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+var docsRoutes = []string{"/docs", "/docs/scalar.js", "/openapi.yaml", "/openapi.json"}
+
+// TestDocsDisabled proves DOCS_ENABLED=false removes every docs route.
+func TestDocsDisabled(t *testing.T) {
+	t.Setenv("DOCS_ENABLED", "false")
+	for _, path := range docsRoutes {
+		if got := docsStatus(t, path); got != http.StatusNotFound {
+			t.Errorf("DOCS_ENABLED=false: GET %s = %d, want 404", path, got)
+		}
+	}
+}
+
+// TestDocsEnabledByDefault proves an unset DOCS_ENABLED serves the reference.
+func TestDocsEnabledByDefault(t *testing.T) {
+	t.Setenv("DOCS_ENABLED", "")
+	for _, path := range docsRoutes {
+		if got := docsStatus(t, path); got != http.StatusOK {
+			t.Errorf("DOCS_ENABLED unset: GET %s = %d, want 200", path, got)
+		}
+	}
+}
+
+// TestDocsEnabledMalformed proves a value that is not a boolean stops start-up
+// rather than silently picking one.
+func TestDocsEnabledMalformed(t *testing.T) {
+	t.Setenv("DOCS_ENABLED", "maybe")
+	if _, err := docsEnabled(); err == nil {
+		t.Errorf("DOCS_ENABLED=maybe: no error")
+	}
+}

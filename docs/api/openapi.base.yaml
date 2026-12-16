@@ -1,0 +1,21 @@
+# Fields protoc-gen-connect-openapi does not derive from the protos. buf.gen.yaml
+# passes this file as the generator's `base`; the paths and schemas come from
+# proto/laenenai/agentruntime/v1/runtime.proto. info.description is replaced by
+# docs/api/guide.md when the spec is embedded in the gateway (mise run generate).
+openapi: 3.1.0
+info:
+  title: Agent Runtime API
+  # The proto package's version: laenenai.agentruntime.v1.
+  version: v1
+components:
+  securitySchemes:
+    runToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        A run token: a JWT the app signs (EdDSA, ES256 or RS256) and publishes the
+        key for at its JWKS URL. One token per run, at most 15 minutes long, and
+        each jti is accepted once.
+security:
+  - runToken: []
