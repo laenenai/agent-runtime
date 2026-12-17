@@ -94,7 +94,7 @@ footer { color: var(--muted); font-size: 12.5px }
   <header>
     <div>
       <h1>Agent Runtime Authorization</h1>
-      <p class="sub">Who the person is, which tenant and space they act in, what the agent may do for them, and how that travels: Kin signs what it sends, the runtime signs short tokens for each call, and tools get the person's own access. Step through a call, connect an account, or try an attack and see where it stops.</p>
+      <p class="sub">Who the person is, which tenant and space they act in, what the agent may do for them, and how that travels: Kin signs what it sends, the runtime signs short tokens for each call, and tools get the person's own access. Other platforms use the lite profile: they sign their own run token and are never called back, and their tenants are kept apart from Kin's by the issuer. Step through a call, connect an account, or try an attack and see where it stops.</p>
     </div>
     <div class="meta">contract kin-skills-v1 · Kin-signed settings &amp; message tokens · runtime call, tool &amp; context tokens · agentgateway + credential broker</div>
   </header>
@@ -113,7 +113,7 @@ footer { color: var(--muted); font-size: 12.5px }
   </div>
   <div class="panel" id="altView" hidden></div>
 
-  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Contract: <code>docs/contracts/kin-skills-v1/README.md</code>. Status as of 16 Dec 2026: the run token → tool token flow is <b>built</b> in the dev stack, with <code>cmd/devissuer</code> standing in for Kin. Everything marked <b>Contract agreed</b> is agreed with Kin and not built yet.</footer>
+  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Contract: <code>docs/contracts/kin-skills-v1/README.md</code>. Status as of 17 Dec 2026: built in the dev stack are the run token → tool token flow, Kin's thread settings and message tokens (R1, with <code>cmd/devissuer</code> and the fake Kin standing in for Kin), the call-token minter and tenant separation per issuer. <b>Contract agreed</b> means agreed with Kin and not built yet (R3 waits for the owner's sign-off). The watch token and run signals are <b>drafted</b> (W-1), pending the owner.</footer>
 </div>
 
 <script>
@@ -142,6 +142,9 @@ const TOK = {
   connect: { name: "Connect intent (kin-connect+jwt)", by: "Kin, ES256, ≤ 10 min (§12d.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", person: "idn_01JF…", connection_id: "con_01JF…", scopes: ["invoices.write"], nonce: "128–256 random bits, = OAuth state", jti: "single use", exp: "+10m" } },
   confirm: { name: "Connect confirm (kin-connect-confirm+jwt)", by: "Kin, ES256, ≤ 300 s (§12d.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", intent: "the intent's jti", person: "Kin's session person", decision: "confirm", jti: "…", exp: "+5m" } },
   descriptor: { name: "Connection descriptor (kin-connection+jwt)", by: "Kin, ES256, ≤ 300 s (§12d.3)", body: { tenant: "org_01JF…", connection_id: "con_01JF…", version: 4, state: "active", endpoint: "https://erp.example/mcp", auth_mode: "person_consent", scopes: ["invoices.write"], context_keys: ["space", "flowdoc"], operator: "outside", issuer: "https://login.erp.example", client_id: "…", secret_version: 2, max_idle_days: 90 } },
+  watch: { name: "Watch token (kin-watch+jwt · app-watch+jwt)", by: "Kin, ES256, ≤ 60 s to open (§17, drafted)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", run: "run_…", jti: "used once", exp: "+60s (the open stream continues)" } },
+  signal: { name: "Run signal call (runtime-call+jwt, scope run.signal)", by: "runtime, EdDSA, ≤ 60 s, a fresh token per attempt (§17, drafted)", body: { iss: "agent-runtime:prod-eu-1", aud: "kin-agents", act: { kind: "runtime", name: "agent-runtime" }, scope: "run.signal", mjti: "6f2c…", thread: "thr_01JF…", body: "ReportRunSignal: signal_id, seq, approval_requested | approval_resolved | run_stopped", exp: "+60s" } },
+  lite: { name: "Lite app run token (app-message+jwt)", by: "the app, its own key pinned per issuer, ≤ 15 min (§16)", body: { iss: "https://app.example", aud: "agent-runtime:prod-eu-1", sub: "user_42", tenant: "t1 → tenant key h(issuer, t1)", thread: "conv_9", roles: ["approver"], jti: "used once", exp: "+15m" } },
   none: null,
 };
 
@@ -200,6 +203,12 @@ const ATTACKS = [
     where: "Runtime: ctx is not a tool argument. The context token carries the flowdoc Kin signed for this run, so the model cannot change it.", m: [["rt", "rt", "ctx from the model"]] },
   { h: "A forged or foreign message token", p: "A script signs its own token, or replays one from another deployment.", stop: 2,
     where: "API gateway: the signature does not match Kin's pinned keys, or aud is another deployment's id. No run starts.", m: [["gw", "gw", "forged message token"]] },
+  { h: "A stolen client certificate opens a run's stream", p: "An attacker holds Kin's mTLS certificate and calls WatchRun for a run.", stop: 2,
+    where: "API gateway (drafted, W-1): on Kin threads WatchRun also needs a Kin-signed watch token for that tenant and run, used once and opened within 60 s. The certificate alone reads nothing.", m: [["gw", "gw", "WatchRun without a watch token"]] },
+  { h: "Another app's tenant with the same id", p: "App B has a tenant called t1, like Kin's t1, and asks for Kin's t1 runs.", stop: 2,
+    where: "Runtime (built): every store is keyed by the tenant key, derived from issuer and tenant. B's t1 is a different key, so Kin's runs answer not_found, exactly like a run that does not exist.", m: [["gw", "rt", "WatchRun as (app B, t1)"]] },
+  { h: "Another issuer uses Kin's token names", p: "App B signs a token with typ kin-message+jwt or kin-approval+jwt.", stop: 2,
+    where: "API gateway (§16): kin-… names are accepted only from Kin's own issuer entry, and an endpoint accepts exactly one object type. Refused as unauthenticated.", m: [["gw", "gw", "kin-… typ from app B"]] },
   { h: "A message token is replayed", p: "Someone captures a valid message token and sends it again.", stop: 2,
     where: "API gateway: the jti was already used on this deployment, and the token expires within 15 minutes.", m: [["gw", "gw", "replayed jti"]] },
   { h: "An old signed command after a restore", p: "A backup is restored; someone resends a message token or command signed before the restore.", stop: 2,
@@ -218,7 +227,7 @@ const ATTACKS = [
 
 const CHECKS = [
   ["Kin", "Who may use the agent, which skills and tools, who may approve or cancel; signs settings, message tokens, approvals, controls, jobs and connect intents", "Nothing is signed; the runtime has nothing to accept", "agreed"],
-  ["API gateway", "Kin's signatures (ES256, pinned JWKS), typ, aud = deployment id, jti once per deployment, inputs digest, starting label ≤ ceiling; mTLS for Kin's commands", "Unauthenticated / refused", "partial"],
+  ["API gateway", "Kin's signatures (ES256, pinned JWKS), typ, aud = deployment id, jti once per deployment, inputs digest, starting label ≤ ceiling; mTLS for Kin's commands; kin-… names only from Kin's issuer; tenant key = (issuer, tenant) for every store", "Unauthenticated / refused", "partial"],
   ["Runtime", "Settings and tightening; allowed tools ∩ skill policy; label joins; operator and Kin stops; approval action_hash; mints only narrower call, tool and context tokens; run keys", "Error result to the model / run stopped / no token", "partial"],
   ["Kin APIs", "Call token signature, scope, act rules, mjti run binding, live decision for person, space and skill or tool; read set", "401 / identical not-found / label_above_ceiling", "agreed"],
   ["agentgateway", "Tool token signature (runtime JWKS), expiry, aud == target, CEL scope == tool, kill-switch deny list", "401/403, nothing reaches the server", "built"],
@@ -343,6 +352,9 @@ const TOKEN_NOTES = [
   ["connect", "Starts “Connect your account”. The broker accepts the provider's code only with a matching, unused intent and cookie."],
   ["confirm", "Kin's statement that the browser session that finished the flow is the person who started it. Only then is the token used."],
   ["down", "What the outside system finally sees: Alice's own access, never a runtime or Kin token."],
+  ["watch", "Drafted (W-1). Opens a live view of one run for one tenant on a Kin thread. Checked only when the stream opens; a reused or late token is refused. GetRunStatus needs only mTLS because it returns no content."],
+  ["signal", "Drafted (W-1). The runtime pushes approval requests, resolutions and stops to Kin from a durable outbox, one signal in flight per run. Kin answers accepted, duplicate or stale."],
+  ["lite", "Another platform's own token for a message, with the history in the request. Its tenant becomes a tenant key with the issuer, so it never meets Kin's tenants. Neutral app-… names are agreed (§16); the per-issuer lite profile is planned."],
 ];
 function setView(v) {
   stop(); view = v;
