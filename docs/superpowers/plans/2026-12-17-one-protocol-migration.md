@@ -63,14 +63,15 @@
 - Create: `internal/appauth/registrykv.go` (bucket `issuers`, history 1; entries with a `generation`; a watcher per node), `cmd/artctl` subcommand `issuers apply` (the only writer; reads `ISSUERS_FILE`, validates, writes).
 - Modify: `cmd/apigw/main.go`, `cmd/runtime/main.go` (load from KV and watch), the run step and outbound capability calls (read the entry's generation from the KV before using a capability).
 - Conformance: CAP-7, CAP-10.
-- Tests: `TestRegistryChangeReachesNodesWithin5s` (two nodes), `TestStepChecksGeneration` (a stale watcher still stops using an OFF capability at the next step), `TestEndpointChangeActsAsOff`, `TestIssuerRemovalStopsRunsWithPolicy`.
+- Also: the generation is read before every signed-object verification; KV unreachable → signed objects refused (`unavailable`) and running runs stop (`registry_unavailable`); `artctl issuers apply` prints the diff and refuses any capability or entry removal without `--confirm`.
+- Tests: `TestRegistryChangeReachesNodesWithin5s` (two nodes), `TestStepChecksGeneration`, `TestVerifyChecksGenerationFirst` (a stale node refuses a removed issuer and a replaced JWKS), `TestRegistryUnavailableFailsClosed`, `TestEndpointChangeSuspends` (no calls; held runs wait; credentials kept), `TestIssuerRemovalStopsRunsWithPolicy`, `TestApplyNeedsConfirmForRemoval`.
 
 - [ ] Tests first; implement; run; commit `feat(appauth): issuer registry in NATS KV, watched, with per-step generation check`.
 
 ### Task 2b: Capability behaviour (design §9a, §12.1–§12.4)
 
 **Files:**
-- Modify: `internal/appauth/registry.go` (snapshot of capabilities into the thread record at `CreateThread`; a live lookup of the issuer entry for tightening), `internal/agent/thread.go` (store the snapshot), the settings path (`approval_hold_seconds` treated as 0 unless the thread's app has both `signals` and `landing`), the approval path (`approval_wait_seconds = 0` → `approval_unavailable`); settings with `approval_hold_seconds > 0` for an app lacking `signals` or `landing` refused (`hold_unavailable`); caller-sent history labelled at the ceiling; credentials destroyed when `connections` goes OFF; `CreateThreadResponse` returns the capability snapshot.
+- Modify: `internal/appauth/registry.go` (snapshot of capabilities into the thread record at `CreateThread`; a live lookup of the issuer entry for tightening), `internal/agent/thread.go` (store the snapshot), the settings path (`approval_hold_seconds` treated as 0 unless the thread's app has both `signals` and `landing`), the approval path (`approval_wait_seconds = 0` → `approval_unavailable`); settings with `approval_hold_seconds > 0` for an app lacking `signals` or `landing` refused (`hold_unavailable`); caller-sent history labelled at the ceiling; credentials destroyed only when `connections` is removed (not on suspension); `CreateThreadResponse` returns the capability snapshot.
 - Conformance: CAP-4, CAP-5, CAP-6, CAP-8, CAP-9 (stub until R3), CAP-11 (stub until R3/R5).
 - Tests:
   - `TestHoldRefusedWithoutSignalsAndLanding` (`hold_unavailable` at CreateThread and UpdateThreadSettings);
@@ -98,9 +99,9 @@
 
 **Files:**
 - Modify: `internal/appauth/message.go` (optional claim `history`, `sha256:` + 64 hex), `internal/apigw/app.go` (`kinSend` → `appSend`: without `CapContext`, require `history` equal to `sha256(JCS(messages))` and accept the request history; with it, refuse both a `history` claim and request history), `cmd/devissuer` (sign `history`), `internal/cli/chat` (send history and the matching token), `internal/appfake`.
-- Pinned form and vectors: design §12.8 (JCS profile §9.1 over `{"v":1,"messages":[…]}` with every field present).
+- Pinned form and vectors: design §12.8 (JCS profile §9.1 over `{"v":1,"messages":[…]}` with every field present; five vectors; `label` included as sent, ceiling as floor). Add them to the contract as `conformance/history-vectors.json` and check them with `reference/jcs.py` and the Go implementation.
 - Conformance: HIS-1 … HIS-7.
-- Tests: `TestHistoryDigestMatch`, `TestHistoryDigestMismatch`, `TestHistoryRefusedWithContext`, `TestHistoryMissingWithoutContext`, `TestHistoryVectors` (both pinned vectors), `TestHistoryEmptyAndContinuation`, `TestHistoryTokenWithin2KiB`, `TestHistoryLabelledAtCeiling`.
+- Tests: `TestHistoryDigestMatch`, `TestHistoryDigestMismatch`, `TestHistoryRefusedWithContext`, `TestHistoryMissingWithoutContext`, `TestHistoryVectors` (both pinned vectors), `TestHistoryEmptyAndContinuation`, `TestHistoryTokenWithin2KiB`, `TestHistoryLabelledAtCeiling`, `TestHistoryLabelAboveCeilingRefused`, `TestHistoryUnknownLevelRefused`.
 
 - [ ] Tests first; implement; run; commit `feat(appauth): history digest binds caller-sent history`.
 

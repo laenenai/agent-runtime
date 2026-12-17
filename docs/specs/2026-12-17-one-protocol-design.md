@@ -32,7 +32,7 @@ run token with an approver role) alive.
 | Threads | App-signed thread settings (`app-thread-settings+jwt`): ceiling, limits, model policy, optional space (E-4), ctx. `CreateThread`, `UpdateThreadSettings`. |
 | Messages | App-signed message token (`app-message+jwt`), context only, one use; inputs digest; and, when the app has no `context` capability, a **history digest** (§3.1). |
 | Approvals | App-signed approval commands (`app-approval+jwt`) for **every** app; E-3 idempotency. The role-based approval path is removed. |
-| Controls | App-signed control commands (`app-control+jwt`): stop/resume per target, `cancel_run`, `end_thread` (new action, replaces the unsigned `EndThread`), later `shred`, `erase_subject`, `disconnect`. |
+| Controls | App-signed control commands (`app-control+jwt`): stop/resume per target, `cancel_run`, `end_thread` (new action, replaces the unsigned `EndThread`, §12.6). **Erasure is core for every app, whatever the capabilities:** `shred` (run and thread), `erase_subject`, `disconnect`, `offboard_tenant` (§12.3). |
 | Live view | `WatchRun` with an app-signed watch token (`app-watch+jwt`) for every app. |
 | Status | `GetRunStatus` (client certificate only, no content). |
 | Files | Input links (presigned GET, fetched by the runtime) and output grants (presigned POST + `age`). |
@@ -51,7 +51,7 @@ runtime, and a **built-in default** used when the app does not declare it.
 
 | Capability | When declared (app provides it) | Built-in default |
 |---|---|---|
-| `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) | the app sends history in `SendMessage.messages`, bound by the message token's `history` digest; `allowed_tools` = the skill's tools ∩ the deployment's tools |
+| `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) | the app sends history in `SendMessage.messages`, bound by the message token's `history` digest and counted at the thread's ceiling label; `allowed_tools` = the issuer's `default_tools` (empty by default), ∩ the skill's tools once a skill is active (§12.4) |
 | `skills` | the app's `SkillDelivery` (suggested, status, search, bundle GET) | the runtime's per-app skill directory (`skills_dir`), hash-pinned with skill hash v1 |
 | `memory` | `MemoryTools` and `DataTools` call the app | no memory or data tools are offered |
 | `landing` | `LandRun` and the transcript grant | results stay in run events (`WatchRun`) and output grants; no transcript upload |
@@ -108,8 +108,8 @@ Signed by the app: `app-thread-settings+jwt`, `app-message+jwt`,
 Signed by the runtime (unchanged): `runtime-call+jwt` (and its job, sync and
 connect variants), `runtime-tool-context+jwt`.
 
-There are **no aliases**: no `kin-…` names anywhere in runtime code, config or
-tests. Kin has not built its signer yet (its P4 plan is unwritten), so nothing
+There are **no aliases**: no `kin-…` names in runtime code, constants or tests.
+Values an app chooses for itself (audiences, endpoints) are exempt (§12.5). Kin has not built its signer yet (its P4 plan is unwritten), so nothing
 deployed depends on the old names. Every `typ` check stays strict: one object
 type per endpoint.
 
@@ -213,23 +213,33 @@ digest), approvals, cancel, watch token, and an output grant for `/get`.
 
 **(2) Capability changes while threads are live.** Capabilities are
 snapshotted into the thread record at `CreateThread`.
-- Turning a capability **off** on the issuer entry is a tightening (like
-  §2.8) and applies **at once** to live threads:
-  - `connections`: credentials stop being injected at the next tool call;
-  - `signals`: delivery stops; pending signals are dropped, counted and
-    audited;
-  - held runs of that app expire at their hold end without continuation
-    (`approval_resolved` can no longer be pushed; the app's own deadline
-    handles it); the other capabilities likewise stop being called from the
-    next step.
-- Turning a capability **on** applies to **new threads only**.
+- **Effective capabilities = snapshot ∩ current entry** (§12.2), checked at
+  every step, every outbound call and before verifying any signed object.
+- **Suspended** (the capability's endpoint or audience changed): no calls to
+  it; nothing is destroyed. Held runs keep waiting until their hold end;
+  stored credentials are kept but not injected; pending signals and landings
+  wait (and are dropped, counted and audited only if their cutoff passes).
+- **Removed** (the capability deleted from the entry, confirmed by the
+  operator): applies at once to live threads:
+  - `connections`: no injection from the next tool call; stored credentials
+    destroyed;
+  - `signals` or `landing`: every held approval moves `held → expired` at
+    once through the outbox object (`Transition`, author `capability_off`);
+    pending signals and landings are dropped through the outbox object,
+    counted and audited;
+  - other capabilities stop being called from the next step.
+- Turning a capability **on** applies to **new threads only**. A thread
+  created on a node whose registry view was stale keeps the snapshot it got;
+  the app detects that through the snapshot `CreateThreadResponse` returns.
 - Each case has a test in the migration plan (Task 2b).
 
 **(3) Built-in defaults store no tenant data.** The `context` default is
 caller-sent history (the runtime stores nothing beyond the run as today); the
 `memory` default is none; the `skills` default reads static per-app
-directories configured by the operator (not tenant content). There is nothing
-new to seal or shred.
+directories configured by the operator (not tenant content). The defaults add
+no new store, but without `landing` the run events (8 days) are the only copy
+of a conversation, so `shred` (run and thread) is core for every app from the
+first version (§12.4).
 
 **(4) Cut-over is a hard cut.** Kin is not live and its signer (P4) is not
 built, so there is no drain window. From migration Task 1, old `kin-…` `typ`
@@ -272,35 +282,46 @@ data is reset with `mise run dev:reset`.
 
 ### 12.2 Effective capabilities and propagation
 - **Effective = the thread's snapshot ∩ the current issuer entry.** A changed
-  `endpoint` or `audience` counts as **OFF** for live threads and ON only for
-  new ones. **Removing an issuer entry** turns everything off at once: live
-  runs stop (reason `policy`), and the operator purges that issuer's data with
+  `endpoint` or `audience` **suspends** that capability for live threads (no
+  calls, nothing destroyed; see §9a(2)) and applies to new threads as the new
+  value. Only an explicit **removal** of the capability is destructive.
+  **Removing an issuer entry** stops its live runs at once (reason `policy`)
+  and refuses its signed objects; the operator purges its data with
   `offboard_tenant` per tenant.
 - **Propagation:** the issuer registry lives in a NATS KV bucket
   (`issuers`, written only by the operator command `artctl issuers apply`
   from `ISSUERS_FILE`; history 1). Every node watches it; a change reaches
-  every node within **5 s**. Every run step and every outbound capability call
-  also reads the entry's **generation** from the KV (authoritative) and stops
-  using a capability the moment the generation shows it OFF.
+  every node within **5 s**. Every run step, every outbound capability call
+  **and every verification of a signed object** first reads the entry's
+  **generation** from the KV (authoritative), so a stale node never accepts a
+  removed issuer or a replaced JWKS, and never uses a suspended or removed
+  capability.
+- **KV unreachable → fail closed:** signed objects are refused
+  (`unavailable`), and running runs stop with reason `registry_unavailable`
+  (like `controls_unavailable`).
+- **`artctl issuers apply`** prints the diff (entries, capabilities,
+  endpoints, audiences) and requires an explicit `--confirm` for any
+  capability removal or entry removal; without it, nothing is written.
 - `landing` OFF with landings pending: dropped, counted and audited, like
   signals.
 
 ### 12.3 Turning a capability OFF mid-run
-- **Held runs:** on OFF of `signals` or `landing`, every held approval of that
-  app moves `held → expired` **at once** through the run's outbox object
+- **Held runs:** on **removal** of `signals` or `landing` (not on suspension),
+  every held approval of that app moves `held → expired` **at once** through
+  the run's outbox object
   (W-1's single writer, `Transition`, author `capability_off`). A
   continuation then gets `continuation_expired`; `GetRunStatus` answers
   `ended`.
-- **Signal drops** go through the outbox object: OFF is a flag each delivery
-  attempt reads (like the cutoff), and the exclusive handler drops; no bulk
-  delete.
+- **Signal drops** (on removal) go through the outbox object: removal is a
+  flag each delivery attempt reads (like the cutoff), and the exclusive
+  handler drops; no bulk delete. On suspension, attempts pause and resume.
 - **Connections:** an injected credential lives at most until the current
   step's deadline; the next tool call gets none. `disconnect` and stop are the
   immediate cuts.
 - **Erasure never depends on a capability:** `shred` (run and thread),
   `erase_subject`, `disconnect` and `offboard_tenant` are **core** and accepted
-  whatever the capabilities. Stored per-person credentials are destroyed when
-  `connections` goes OFF.
+  whatever the capabilities. Stored per-person credentials are destroyed only
+  when `connections` is **removed**, never on an endpoint or audience change.
 
 ### 12.4 Defaults
 - **`shred` is core from the first version** for every app, keyed
@@ -336,10 +357,14 @@ data is reset with `mise run dev:reset`.
 ### 12.6 `end_thread`
 - Final: cancels running and held runs in W-1 order
   (`approval_resolved{cancelled}` then `run_stopped`, reason `thread_ended`).
-- Leaves a **tombstone** keyed (issuer, thread): `CreateThread` (including a
-  replayed settings document, which has no `exp` or `jti`),
-  `UpdateThreadSettings` and `SendMessage` answer
-  `failed_precondition thread_ended`.
+- Leaves a **permanent tombstone** keyed (issuer, thread key), holding only
+  that key and the end time (no tenant data). It is never expired and survives
+  `shred` and `offboard_tenant`, because a settings document has no `exp` or
+  `jti` and could otherwise be replayed later. `CreateThread` (including a
+  replay), `UpdateThreadSettings` and `SendMessage` answer
+  `failed_precondition thread_ended`, and **run start checks it atomically**
+  (like an early cancel, §10a.5), so a message accepted just before
+  `end_thread` never starts its run.
 - A later `resume`, whatever its `seq`, never revives the thread.
 - It does not shred; `shred` stays separate.
 
@@ -382,6 +407,30 @@ canonical JSON with **every field present** and default values written out:
 → sha256:f4c58647ca26dc59ce0cd08d2f55ecf9d9cff4cce9b050e98b7f641d3a16b822
 ```
 
+More vectors (round 2), all computed with the contract's
+`reference/jcs.py`:
+
+```
+# assistant tool call, then the tool result (nested key order arguments_json, id, name)
+{"messages":[{"content":"What is the weather in Ghent?","id":"m1","label":"internal","role":"user","tool_call_id":"","tool_calls":[]},{"content":"","id":"m2","label":"internal","role":"assistant","tool_call_id":"","tool_calls":[{"arguments_json":"{\"city\":\"Ghent\"}","id":"call_1","name":"weather"}]},{"content":"12°C, light rain","id":"m3","label":"internal","role":"tool","tool_call_id":"call_1","tool_calls":[]}],"v":1}
+→ sha256:070f274841b601707e95d890347dae0ee6dbe23969fd7da8a40ca5a4e3894a95
+
+# escapes: " \ \n \t U+0000 U+001F and non-ASCII é (raw UTF-8)
+{"messages":[{"content":"Quote \" backslash \\ newline\n tab\t nul\u0000 unit\u001f café","id":"m1","label":"","role":"user","tool_call_id":"","tool_calls":[]}],"v":1}
+→ sha256:36bf2f560a60abedf08b1c7c258cc6c51939b5c4d4bfceb8729caf8337ad6797
+
+# non-BMP: U+1F680 and U+1D400, written as raw UTF-8 (4 bytes each), never as surrogate escapes
+{"messages":[{"content":"Rocket 🚀 and math 𝐀","id":"m1","label":"","role":"user","tool_call_id":"","tool_calls":[]}],"v":1}
+→ sha256:b5e788daf411d2c4544daefb6f02b194362cc0e13541f4de531bd066e20eaefe
+```
+
+**`Message.label` in the digest and the run.** `label` is **included** in the
+canonical form exactly as sent (a level name, or `""`), so a label cannot be
+changed after signing. The thread's ceiling is the **floor**: an empty or lower
+label counts as the ceiling; a label above the ceiling is refused
+(`label_above_ceiling`); an unknown level is refused (`invalid_argument`).
+These vectors become `conformance/history-vectors.json` in the contract.
+
 ## 13. Review response (Kin lead, review of `acd0754`)
 
 | # | Finding | Response |
@@ -397,3 +446,14 @@ canonical JSON with **every field present** and default values written out:
 | 9 | Properties after the rename; lost `context_revoked` without `context` | Accepted: stated, with `default_tools` re-applied (§12.4). |
 | 10 | Kin's P4 changes | Noted (Kin side). Confirmed: `kin.field`, `kin.method`, `kin.errors` stay Kin's generator annotations; `CreateThreadResponse` returns the capability snapshot (§12.7); the client certificate is required on every call. |
 | 11 | Missing conformance cases | Accepted: CAP, HIS (with the pinned vector), END, RM, CUT, TEL (§12.8). |
+
+## 14. Round 2 response (Kin lead, review of `0c3bc88`)
+
+| # | Finding | Response |
+|---|---|---|
+| R2-1 | Stale text in §2, §3, §4, §9a(2), §9a(3) | Fixed in place (§2 Controls row, §3 `context` row, §4, §9a(2), §9a(3)); §12 stays as the changelog. |
+| R2-2 | The 5 s window | Generation checked before every signed-object verification (§12.2); KV unreachable fails closed (`registry_unavailable`); an endpoint or audience change **suspends** (no calls, nothing destroyed, held runs wait to their hold end) and only an explicit removal is destructive (§9a(2), §12.2–§12.3); `artctl issuers apply` shows the diff and needs `--confirm` for any removal; a stale `CreateThread` snapshot is detectable through the returned snapshot. |
+| R2-3 | Tombstone retention | Permanent, keyed (issuer, thread key), no tenant data, survives `shred` and `offboard_tenant`; checked at `CreateThread`, `UpdateThreadSettings`, `SendMessage` and atomically at run start (§12.6). |
+| R2-4 | Thin history vectors; `label` | Three more vectors (tool calls, escapes, non-BMP) from `reference/jcs.py`; `label` included as sent, ceiling is the floor, above the ceiling refused, unknown refused (§12.8). |
+| R2-5 | Kin P4 notes | Recorded for Kin's side: the call-token verifier accepts and checks the `app` claim before the runtime emits it (verifiers before signers); the settings outbox treats `thread_ended` as terminal. |
+
