@@ -198,6 +198,18 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
+	appMessage := []*v1.Message{{Id: "m1", Role: "user", Content: "from app"}}
+	history, err := appauth.HistoryDigest([]appauth.HistoryMessage{{
+		ID:         appMessage[0].GetId(),
+		Role:       appMessage[0].GetRole(),
+		Content:    appMessage[0].GetContent(),
+		ToolCalls:  []appauth.HistoryToolCall{},
+		ToolCallID: appMessage[0].GetToolCallId(),
+		Label:      appMessage[0].GetLabel(),
+	}})
+	if err != nil {
+		t.Fatalf("HistoryDigest: %v", err)
+	}
 	now := time.Now()
 	rawMessage := app.SignMessage(appauth.MessageToken{
 		Iss:             separateAppIssuer,
@@ -205,13 +217,14 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		Tenant:          separateTenant,
 		Thread:          separateThread,
 		SettingsVersion: 1,
+		History:         history,
 		JTI:             fmt.Sprintf("jti_sep_%d", now.UnixNano()),
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
 	})
 	appReq := connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId: separateThread,
-		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "from app"}},
+		Messages: appMessage,
 	})
 	appReq.Header().Set("Authorization", "Bearer "+rawMessage)
 	appSent, err := devClient.SendMessage(ctx, appReq)
