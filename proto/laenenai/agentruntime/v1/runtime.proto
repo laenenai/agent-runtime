@@ -71,6 +71,21 @@ message SendMessageRequest {
   // and staged into the sandbox workspace. Each URL is a bearer credential:
   // the runtime never logs it, events it, journals it or shows it to the model.
   repeated InputFile input_files = 8;
+  // Continuation continues a run that ended awaiting approval (§9a). It
+  // carries no new message. The runtime refuses it as unimplemented until the
+  // continuation path lands.
+  Continuation continuation = 9;
+}
+
+// Continuation continues a run that ended awaiting approval (§9a). It travels
+// as SendMessageRequest.continuation (field 9), with a fresh message token and
+// no new message. Its fields match laenenai.agentruntime.threads.v1.Continuation.
+message Continuation {
+  // PrevRunId is the run id of the run that ended awaiting approval.
+  string prev_run_id = 1;
+  // KinApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+  // on that run's pending approval.
+  string kin_approval = 2;
 }
 
 // InputFile is one presigned GET URL for a file the run should receive.
@@ -82,6 +97,11 @@ message InputFile {
   // Sha256 is the optional hex SHA-256 of the file's content (after age
   // decryption). When set, a mismatch refuses the request.
   string sha256 = 3;
+  // Level is the file's data-classification level (§11.1). The runtime
+  // accepts it now and applies it when the Kin label path lands.
+  string level = 4;
+  // Compartments are the label's compartments (§11.1).
+  repeated string compartments = 5;
 }
 
 // OutputGrant is one S3 presigned POST policy for a run's exports (spec §13a).
@@ -148,6 +168,11 @@ message DevFile {
   string name = 1;
   // Content is the file body. The server caps the total per request.
   bytes content = 2;
+  // Level is the file's data-classification level (§11.1). The runtime
+  // accepts it now and applies it when the Kin label path lands.
+  string level = 3;
+  // Compartments are the label's compartments (§11.1).
+  repeated string compartments = 4;
 }
 
 // SendMessageResponse names the run the message started.
@@ -188,6 +213,10 @@ message ApproveRequest {
   // It is required for a destructive tool's approved=true answer and is
   // ignored otherwise. The phrase comes from the runtime, never the model.
   string confirmation = 4;
+  // KinApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+  // decision (§9). RunId, ApprovalId and Approved must then match it. A
+  // non-empty value is currently refused as unimplemented.
+  string kin_approval = 5;
 }
 
 // ApproveResponse is empty: the answer has reached the run.
@@ -255,6 +284,10 @@ service ControlService {
   rpc Resume(ResumeRequest) returns (ResumeResponse);
   // List returns the active switches for the requested scope.
   rpc List(ListRequest) returns (ListResponse);
+  // ApplyKinControl applies a Kin-signed control command (§10). It answers
+  // applied or stale; a non-empty command is currently refused as
+  // unimplemented.
+  rpc ApplyKinControl(ApplyKinControlRequest) returns (ApplyKinControlResponse);
 }
 
 // StopRequest sets one switch.
@@ -300,6 +333,27 @@ message ListResponse {
   // Switches are the global switches plus the requested tenant's, sorted by
   // scope, kind and name.
   repeated Switch switches = 1;
+}
+
+// ApplyKinControlRequest carries one Kin-signed control command.
+message ApplyKinControlRequest {
+  // Command is the compact JWS (typ "kin-control+jwt") (§10).
+  string command = 1;
+}
+
+// ApplyKinControlResponse reports whether a control command was applied.
+message ApplyKinControlResponse {
+  // Result is the command's disposition.
+  enum Result {
+    // RESULT_UNSPECIFIED is the zero value and is never returned.
+    RESULT_UNSPECIFIED = 0;
+    // RESULT_APPLIED means the command's seq was newer and it was applied.
+    RESULT_APPLIED = 1;
+    // RESULT_STALE means the command's seq was not newer, so nothing changed.
+    RESULT_STALE = 2;
+  }
+  // Result is the command's disposition.
+  Result result = 1;
 }
 
 // Switch is one switch in force. It mirrors controls.Switch.

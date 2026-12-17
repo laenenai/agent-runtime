@@ -272,6 +272,9 @@ func (a *api) SendMessage(
 	if err != nil {
 		return nil, err
 	}
+	if req.Msg.GetContinuation() != nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
+	}
 	threadID := c.claims.Thread
 	if requested := req.Msg.GetThreadId(); requested != "" && requested != threadID {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("the run token names a different thread"))
@@ -418,6 +421,9 @@ func (a *api) Approve(
 	c, err := callerFrom(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if req.Msg.GetKinApproval() != "" {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("kin approval is not implemented"))
 	}
 	runID := req.Msg.GetRunId()
 	if !natsx.ValidID(runID) {

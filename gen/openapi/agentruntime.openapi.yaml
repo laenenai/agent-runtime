@@ -85,6 +85,34 @@ components:
         - "2024-12-25T12:00:00Z"
       format: date-time
       description: A point in time in RFC 3339 format, with up to nanosecond precision. Output uses UTC (`Z`); input may use an offset from UTC.
+    laenenai.agentruntime.v1.ApplyKinControlRequest:
+      type: object
+      properties:
+        command:
+          type: string
+          title: command
+          description: Command is the compact JWS (typ "kin-control+jwt") (§10).
+      title: ApplyKinControlRequest
+      additionalProperties: false
+      description: ApplyKinControlRequest carries one Kin-signed control command.
+    laenenai.agentruntime.v1.ApplyKinControlResponse:
+      type: object
+      properties:
+        result:
+          title: result
+          description: Result is the command's disposition.
+          $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlResponse.Result'
+      title: ApplyKinControlResponse
+      additionalProperties: false
+      description: ApplyKinControlResponse reports whether a control command was applied.
+    laenenai.agentruntime.v1.ApplyKinControlResponse.Result:
+      type: string
+      title: Result
+      enum:
+        - RESULT_UNSPECIFIED
+        - RESULT_APPLIED
+        - RESULT_STALE
+      description: Result is the command's disposition.
     laenenai.agentruntime.v1.ApproveRequest:
       type: object
       properties:
@@ -109,6 +137,13 @@ components:
             Confirmation is the typed phrase the approval.requested event showed.
              It is required for a destructive tool's approved=true answer and is
              ignored otherwise. The phrase comes from the runtime, never the model.
+        kinApproval:
+          type: string
+          title: kin_approval
+          description: |-
+            KinApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+             decision (§9). RunId, ApprovalId and Approved must then match it. A
+             non-empty value is currently refused as unimplemented.
       title: ApproveRequest
       additionalProperties: false
       description: ApproveRequest answers one pending approval of a run.
@@ -158,6 +193,25 @@ components:
       title: CancelRunResponse
       additionalProperties: false
       description: 'CancelRunResponse is empty: delivery is the acknowledgement.'
+    laenenai.agentruntime.v1.Continuation:
+      type: object
+      properties:
+        prevRunId:
+          type: string
+          title: prev_run_id
+          description: PrevRunId is the run id of the run that ended awaiting approval.
+        kinApproval:
+          type: string
+          title: kin_approval
+          description: |-
+            KinApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+             on that run's pending approval.
+      title: Continuation
+      additionalProperties: false
+      description: |-
+        Continuation continues a run that ended awaiting approval (§9a). It travels
+         as SendMessageRequest.continuation (field 9), with a fresh message token and
+         no new message. Its fields match laenenai.agentruntime.threads.v1.Continuation.
     laenenai.agentruntime.v1.DevFile:
       type: object
       properties:
@@ -170,6 +224,18 @@ components:
           title: content
           format: byte
           description: Content is the file body. The server caps the total per request.
+        level:
+          type: string
+          title: level
+          description: |-
+            Level is the file's data-classification level (§11.1). The runtime
+             accepts it now and applies it when the Kin label path lands.
+        compartments:
+          type: array
+          items:
+            type: string
+          title: compartments
+          description: Compartments are the label's compartments (§11.1).
       title: DevFile
       additionalProperties: false
       description: DevFile is one file uploaded with a message. DEV ONLY.
@@ -227,6 +293,18 @@ components:
           description: |-
             Sha256 is the optional hex SHA-256 of the file's content (after age
              decryption). When set, a mismatch refuses the request.
+        level:
+          type: string
+          title: level
+          description: |-
+            Level is the file's data-classification level (§11.1). The runtime
+             accepts it now and applies it when the Kin label path lands.
+        compartments:
+          type: array
+          items:
+            type: string
+          title: compartments
+          description: Compartments are the label's compartments (§11.1).
       title: InputFile
       additionalProperties: false
       description: InputFile is one presigned GET URL for a file the run should receive.
@@ -462,6 +540,13 @@ components:
             InputFiles are fetched by the runtime at intake from the app's storage
              and staged into the sandbox workspace. Each URL is a bearer credential:
              the runtime never logs it, events it, journals it or shows it to the model.
+        continuation:
+          title: continuation
+          description: |-
+            Continuation continues a run that ended awaiting approval (§9a). It
+             carries no new message. The runtime refuses it as unimplemented until the
+             continuation path lands.
+          $ref: '#/components/schemas/laenenai.agentruntime.v1.Continuation'
       title: SendMessageRequest
       additionalProperties: false
       description: |-
@@ -589,6 +674,48 @@ components:
 security:
   - runToken: []
 paths:
+  /laenenai.agentruntime.v1.ControlService/ApplyKinControl:
+    post:
+      tags:
+        - ControlService
+      summary: ApplyKinControl
+      description: |-
+        ApplyKinControl applies a Kin-signed control command (§10). It answers
+         applied or stale; a non-empty command is currently refused as
+         unimplemented.
+      operationId: laenenai.agentruntime.v1.ControlService.ApplyKinControl
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlResponse'
   /laenenai.agentruntime.v1.ControlService/List:
     post:
       tags:

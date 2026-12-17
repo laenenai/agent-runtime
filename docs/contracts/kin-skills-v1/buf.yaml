@@ -14,6 +14,9 @@ lint:
     - COMMENTS
   except:
     - SERVICE_SUFFIX
+    # The runtime's own API streams RunEvent and ArtifactChunk directly, as
+    # its buf.yaml already excepts; the vendored copy carries the same shape.
+    - RPC_RESPONSE_STANDARD_NAME
   ignore:
     # Vendored verbatim; see VENDORED.md.
     - buf/validate/validate.proto

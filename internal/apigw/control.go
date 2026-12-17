@@ -204,6 +204,15 @@ func (a *api) Resume(
 	return connect.NewResponse(&v1.ResumeResponse{}), nil
 }
 
+// ApplyKinControl refuses a Kin-signed control command until the Kin control
+// path lands. It fails closed rather than applying a command it cannot verify.
+func (a *api) ApplyKinControl(
+	_ context.Context,
+	_ *connect.Request[v1.ApplyKinControlRequest],
+) (*connect.Response[v1.ApplyKinControlResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("kin control is not implemented"))
+}
+
 // List returns the active switches for the caller's scope: the global ones plus
 // the requested tenant's, when the caller may see that tenant.
 func (a *api) List(
