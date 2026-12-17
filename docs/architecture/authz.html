@@ -46,7 +46,7 @@ button:focus-visible, .step:focus-visible, .card:focus-visible { outline: 2px so
 code { font-family: var(--font-mono); font-size: 12.5px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; overflow-wrap: anywhere }
 .chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font-body); padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor }
 .chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
-.chip.built { color: var(--ok) } .chip.planned { color: var(--planned) } .chip.standin { color: var(--tok) } .chip.partial { color: var(--tok) } .chip.agreed { color: var(--tool) }
+.chip.built { color: var(--ok) } .chip.planned { color: var(--planned) } .chip.standin { color: var(--tok) } .chip.partial { color: var(--tok) } .chip.agreed { color: var(--tool) } .chip.drafted { color: var(--hot) } .chip.removed { color: var(--hot); text-decoration: line-through }
 .controls { display: flex; gap: 8px; flex-wrap: wrap }
 .btn { font: 500 13px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer }
 .btn.primary { background: var(--core); color: var(--panel); border-color: var(--core) }
@@ -94,7 +94,7 @@ footer { color: var(--muted); font-size: 12.5px }
   <header>
     <div>
       <h1>Agent Runtime Authorization</h1>
-      <p class="sub">Who the person is, which tenant and space they act in, what the agent may do for them, and how that travels: Kin signs what it sends, the runtime signs short tokens for each call, and tools get the person's own access. Other platforms use the lite profile: they sign their own run token and are never called back, and their tenants are kept apart from Kin's by the issuer. Step through a call, connect an account, or try an attack and see where it stops.</p>
+      <p class="sub">Who the person is, which tenant and space they act in, what the agent may do for them, and how that travels: every app signs what it sends (one protocol, neutral app-… names, no aliases), the runtime signs short tokens for each call it makes back to the app's declared capabilities, and tools get the person's own access. The walkthrough uses Kin, an app with every capability on; tenants of different apps are kept apart by the issuer. The one-protocol names and rules are drafted, pending review; today's code still uses kin-… names and a legacy run token. Step through a call, connect an account, or try an attack and see where it stops.</p>
     </div>
     <div class="meta">contract kin-skills-v1 · Kin-signed settings &amp; message tokens · runtime call, tool &amp; context tokens · agentgateway + credential broker</div>
   </header>
@@ -113,15 +113,15 @@ footer { color: var(--muted); font-size: 12.5px }
   </div>
   <div class="panel" id="altView" hidden></div>
 
-  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Contract: <code>docs/contracts/kin-skills-v1/README.md</code>. Status as of 17 Dec 2026: built in the dev stack are the run token → tool token flow, Kin's thread settings and message tokens (R1, with <code>cmd/devissuer</code> and the fake Kin standing in for Kin), the call-token minter and tenant separation per issuer. <b>Contract agreed</b> means agreed with Kin and not built yet (R3 waits for the owner's sign-off). The watch token and run signals are <b>drafted</b> (W-1), pending the owner.</footer>
+  <footer>Source: <code>docs/architecture/authz.html</code>. Companion: <code>docs/architecture/map.html</code>. Contract: <code>docs/contracts/kin-skills-v1/README.md</code> (to be renamed app-runtime-v1). One-protocol design (drafted, pending review): <code>docs/specs/2026-12-17-one-protocol-design.md</code>. Status as of 17 Dec 2026: built in the dev stack are the run token → tool token flow, Kin's thread settings and message tokens (R1, with <code>cmd/devissuer</code> and the fake Kin standing in for Kin), the call-token minter and tenant separation per issuer. <b>Contract agreed</b> means agreed with Kin and not built yet (R3 waits for the owner's sign-off). The watch token and run signals are <b>drafted</b> (W-1), pending the owner.</footer>
 </div>
 
 <script>
 const LANES = [
-  { id: "kin", l: "Kin", s: "door · signs", c: "id" },
-  { id: "gw", l: "API gateway", s: "verifies Kin", c: "core" },
+  { id: "kin", l: "App (Kin)", s: "door · signs", c: "id" },
+  { id: "gw", l: "API gateway", s: "verifies the app", c: "core" },
   { id: "rt", l: "Runtime", s: "call · tool · ctx tokens", c: "core" },
-  { id: "kapi", l: "Kin APIs", s: "skills · agents · memory", c: "id" },
+  { id: "kapi", l: "App APIs", s: "per capability", c: "id" },
   { id: "agw", l: "agentgateway", s: "JWT + CEL", c: "tool" },
   { id: "broker", l: "Cred. broker", s: "ext_authz · OpenBao", c: "tool" },
   { id: "idp", l: "Login provider", s: "IdP · OAuth", c: "tool" },
@@ -132,19 +132,20 @@ const X0 = 60, DX = 123, Y0 = 92, DY = 50;
 const lx = (id) => X0 + LANES.findIndex((l) => l.id === id) * DX + 46;
 
 const TOK = {
-  settings: { name: "Thread settings (kin-thread-settings+jwt)", by: "Kin, ES256 (§2.3)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", thread: "thr_01JF…", tenant: "org_01JF…", space: "spc_01JF…", owner: "idn_01JF…", settings_version: 3, ceiling: { level: "confidential", compartments: ["finance"] }, limits: { model_calls: 12, seconds: 300, max_approvals_per_run: 3, max_run_seconds: 3000 }, approval_wait_seconds: 600, approval_hold_seconds: 604800, model_policy: { allowed_classes: ["MODEL_CLASS_LOCAL"] }, ctx: { project: "prj_01JF…" } } },
-  message: { name: "Message token (kin-message+jwt)", by: "Kin, ES256, ≤ 15 min (§2.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", sub: "idn_01JF…", tenant: "org_01JF…", thread: "thr_01JF…", settings_version: 3, inputs: "sha256:dcf5…", agent: "agt_01JF…", ctx: { flowdoc: "fdc_01JF…" }, jti: "→ the run's mjti", exp: "+15m" } },
-  call: { name: "Call token (runtime-call+jwt)", by: "runtime, EdDSA, ≤ 60 s (§2.5)", body: { iss: "agent-runtime:prod-eu-1", aud: "kin-memory", sub: "idn_01JF…", tenant: "org_01JF…", space: "spc_01JF…", thread: "thr_01JF…", mjti: "6f2c…", act: { kind: "skill", name: "org/invoice-intake", hash: "sha256:9f1e…" }, scope: "memory.search", exp: "+60s" } },
+  settings: { name: "Thread settings (app-thread-settings+jwt)", by: "the app (here Kin), ES256 (§2.3)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", thread: "thr_01JF…", tenant: "org_01JF…", space: "spc_01JF…", owner: "idn_01JF…", settings_version: 3, ceiling: { level: "confidential", compartments: ["finance"] }, limits: { model_calls: 12, seconds: 300, max_approvals_per_run: 3, max_run_seconds: 3000 }, approval_wait_seconds: 600, approval_hold_seconds: 604800, model_policy: { allowed_classes: ["MODEL_CLASS_LOCAL"] }, ctx: { project: "prj_01JF…" } } },
+  message: { name: "Message token (app-message+jwt)", by: "the app (here Kin), ES256, ≤ 15 min (§2.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", sub: "idn_01JF…", tenant: "org_01JF…", thread: "thr_01JF…", settings_version: 3, inputs: "sha256:dcf5…", agent: "agt_01JF…", ctx: { flowdoc: "fdc_01JF…" }, history: "sha256:… (only for an app without the context capability; drafted)", jti: "→ the run's mjti", exp: "+15m" } },
+  call: { name: "Call token (runtime-call+jwt)", by: "runtime, EdDSA, ≤ 60 s (§2.5), only for a capability the app declares", body: { iss: "agent-runtime:prod-eu-1", aud: "the audience configured for memory (Kin: kin-memory)", sub: "idn_01JF…", tenant: "org_01JF…", space: "spc_01JF…", thread: "thr_01JF…", mjti: "6f2c…", act: { kind: "skill", name: "org/invoice-intake", hash: "sha256:9f1e…" }, scope: "memory.search", exp: "+60s" } },
   tool: { name: "Tool token", by: "runtime (minted locally per call)", body: { iss: "agent-runtime", sub: "idn_01JF…", tenant: "org_01JF…", space: "spc_01JF…", aud: "mcp/con_01JF…", scope: "create_invoice", exp: "+60s" } },
   context: { name: "Context token (runtime-tool-context+jwt)", by: "runtime, EdDSA, ≤ 60 s (§12e)", body: { iss: "agent-runtime:prod-eu-1", aud: "mcp/con_01JF…", sub: "pw_3kQ… (pairwise: an outside tool)", act: { kind: "tool", name: "mcp/con_01JF…/create_invoice" }, space: "only if listed in context_keys", ctx: { flowdoc: "fdc_01JF…" }, jti: "…", exp: "+60s" } },
   down: { name: "Downstream credential", by: "the credential broker (§12d)", body: { note: "the person's own access token for that system: token exchange (RFC 8693) first, then the per-person vault, ID-JAG, or a labelled shared static key. Never our token." } },
-  approval: { name: "Approval command (kin-approval+jwt)", by: "Kin, ES256, ≤ 300 s (§9)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", thread: "thr_01JF…", mjti: "6f2c…", run: "run_…", approval: "apr_…", action_hash: "sha256:…", approver: "idn_01JF…", decision: "approve", jti: "…", exp: "+5m" } },
-  connect: { name: "Connect intent (kin-connect+jwt)", by: "Kin, ES256, ≤ 10 min (§12d.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", person: "idn_01JF…", connection_id: "con_01JF…", scopes: ["invoices.write"], nonce: "128–256 random bits, = OAuth state", jti: "single use", exp: "+10m" } },
-  confirm: { name: "Connect confirm (kin-connect-confirm+jwt)", by: "Kin, ES256, ≤ 300 s (§12d.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", intent: "the intent's jti", person: "Kin's session person", decision: "confirm", jti: "…", exp: "+5m" } },
-  descriptor: { name: "Connection descriptor (kin-connection+jwt)", by: "Kin, ES256, ≤ 300 s (§12d.3)", body: { tenant: "org_01JF…", connection_id: "con_01JF…", version: 4, state: "active", endpoint: "https://erp.example/mcp", auth_mode: "person_consent", scopes: ["invoices.write"], context_keys: ["space", "flowdoc"], operator: "outside", issuer: "https://login.erp.example", client_id: "…", secret_version: 2, max_idle_days: 90 } },
-  watch: { name: "Watch token (kin-watch+jwt · app-watch+jwt)", by: "Kin, ES256, ≤ 60 s to open (§17, drafted)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", run: "run_…", jti: "used once", exp: "+60s (the open stream continues)" } },
-  signal: { name: "Run signal call (runtime-call+jwt, scope run.signal)", by: "runtime, EdDSA, ≤ 60 s, a fresh token per attempt (§17, drafted)", body: { iss: "agent-runtime:prod-eu-1", aud: "kin-agents", act: { kind: "runtime", name: "agent-runtime" }, scope: "run.signal", mjti: "6f2c…", thread: "thr_01JF…", body: "ReportRunSignal: signal_id, seq, approval_requested | approval_resolved | run_stopped", exp: "+60s" } },
-  lite: { name: "Lite app run token (app-message+jwt)", by: "the app, its own key pinned per issuer, ≤ 15 min (§16)", body: { iss: "https://app.example", aud: "agent-runtime:prod-eu-1", sub: "user_42", tenant: "t1 → tenant key h(issuer, t1)", thread: "conv_9", roles: ["approver"], jti: "used once", exp: "+15m" } },
+  approval: { name: "Approval command (app-approval+jwt)", by: "the app (every app; here Kin), ES256, ≤ 300 s (§9)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", thread: "thr_01JF…", mjti: "6f2c…", run: "run_…", approval: "apr_…", action_hash: "sha256:…", approver: "idn_01JF…", decision: "approve", jti: "…", exp: "+5m" } },
+  connect: { name: "Connect intent (app-connect+jwt)", by: "the app with connections (here Kin), ES256, ≤ 10 min (§12d.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", person: "idn_01JF…", connection_id: "con_01JF…", scopes: ["invoices.write"], nonce: "128–256 random bits, = OAuth state", jti: "single use", exp: "+10m" } },
+  confirm: { name: "Connect confirm (app-connect-confirm+jwt)", by: "the app with connections (here Kin), ES256, ≤ 300 s (§12d.4)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", intent: "the intent's jti", person: "the app's session person", decision: "confirm", jti: "…", exp: "+5m" } },
+  descriptor: { name: "Connection descriptor (app-connection+jwt)", by: "the app with connections (here Kin), ES256, ≤ 300 s (§12d.3)", body: { tenant: "org_01JF…", connection_id: "con_01JF…", version: 4, state: "active", endpoint: "https://erp.example/mcp", auth_mode: "person_consent", scopes: ["invoices.write"], context_keys: ["space", "flowdoc"], operator: "outside", issuer: "https://login.erp.example", client_id: "…", secret_version: 2, max_idle_days: 90 } },
+  watch: { name: "Watch token (app-watch+jwt)", by: "every app (here Kin), ES256, ≤ 60 s to open (§17, drafted)", body: { iss: "kin:prod", aud: "agent-runtime:prod-eu-1", tenant: "org_01JF…", run: "run_…", jti: "used once", exp: "+60s (the open stream continues)" } },
+  signal: { name: "Run signal call (runtime-call+jwt, scope run.signal)", by: "runtime, EdDSA, ≤ 60 s, a fresh token per attempt, only to apps with signals (§17, drafted)", body: { iss: "agent-runtime:prod-eu-1", aud: "the audience configured for signals (Kin: kin-agents)", act: { kind: "runtime", name: "agent-runtime" }, scope: "run.signal", mjti: "6f2c…", thread: "thr_01JF…", body: "ReportRunSignal: signal_id, seq, approval_requested | approval_resolved | run_stopped", exp: "+60s" } },
+  lite: { name: "Legacy run token (removed in the migration)", by: "today: the app, its own key pinned per issuer, ≤ 15 min", body: { iss: "https://app.example", aud: "agent-runtime", sub: "user_42", tenant: "t1 → tenant key h(issuer, t1)", thread: "conv_9", roles: ["approver"], jti: "used once", exp: "+15m" } },
+  control: { name: "Control command (app-control+jwt)", by: "the app (every app), ES256, ≤ 300 s (§10, §10a; end_thread drafted)", body: { iss: "https://app.example", aud: "agent-runtime:prod-eu-1", tenant: "t1", action: "stop | resume | cancel_run | end_thread | shred | …", target: { kind: "run", thread: "conv_9", mjti: "6f2c…" }, seq: 7, decided: 1797500000, jti: "used once", exp: "+5m" } },
   none: null,
 };
 
@@ -203,16 +204,18 @@ const ATTACKS = [
     where: "Runtime: ctx is not a tool argument. The context token carries the flowdoc Kin signed for this run, so the model cannot change it.", m: [["rt", "rt", "ctx from the model"]] },
   { h: "A forged or foreign message token", p: "A script signs its own token, or replays one from another deployment.", stop: 2,
     where: "API gateway: the signature does not match Kin's pinned keys, or aud is another deployment's id. No run starts.", m: [["gw", "gw", "forged message token"]] },
-  { h: "A stolen client certificate opens a run's stream", p: "An attacker holds Kin's mTLS certificate and calls WatchRun for a run.", stop: 2,
-    where: "API gateway (drafted, W-1): on Kin threads WatchRun also needs a Kin-signed watch token for that tenant and run, used once and opened within 60 s. The certificate alone reads nothing.", m: [["gw", "gw", "WatchRun without a watch token"]] },
+  { h: "A stolen client certificate opens a run's stream", p: "An attacker holds an app's mTLS certificate and calls WatchRun for a run.", stop: 2,
+    where: "API gateway (drafted, W-1 and one protocol): WatchRun needs an app-signed watch token for that tenant and run, for every app, used once and opened within 60 s. The certificate alone reads nothing.", m: [["gw", "gw", "WatchRun without a watch token"]] },
   { h: "Another app's tenant with the same id", p: "App B has a tenant called t1, like Kin's t1, and asks for Kin's t1 runs.", stop: 2,
     where: "Runtime (built): every store is keyed by the tenant key, derived from issuer and tenant. B's t1 is a different key, so Kin's runs answer not_found, exactly like a run that does not exist.", m: [["gw", "rt", "WatchRun as (app B, t1)"]] },
-  { h: "Another issuer uses Kin's token names", p: "App B signs a token with typ kin-message+jwt or kin-approval+jwt.", stop: 2,
-    where: "API gateway (§16): kin-… names are accepted only from Kin's own issuer entry, and an endpoint accepts exactly one object type. Refused as unauthenticated.", m: [["gw", "gw", "kin-… typ from app B"]] },
+  { h: "An old kin-… token name", p: "Anyone, Kin included, signs a token with typ kin-message+jwt or kin-approval+jwt after the migration.", stop: 2,
+    where: "API gateway (one protocol, drafted): there are no aliases. Only the neutral app-… names exist, and an endpoint accepts exactly one object type, so any kin-… typ is refused as unauthenticated, identical to an unknown typ.", m: [["gw", "gw", "kin-… typ (no aliases)"]] },
+  { h: "A missed approval on a small app", p: "An app without the signals and landing capabilities is offline when the run asks for an approval.", stop: 6,
+    where: "Runtime (one protocol, drafted): runs are only ever held for apps with both signals and landing. Here the approval waits in-run, times out and the tool call is refused. A missed approval can only refuse, never run or wait unseen.", m: [["rt", "rt", "approval times out → refused"]] },
   { h: "A message token is replayed", p: "Someone captures a valid message token and sends it again.", stop: 2,
     where: "API gateway: the jti was already used on this deployment, and the token expires within 15 minutes.", m: [["gw", "gw", "replayed jti"]] },
   { h: "An old signed command after a restore", p: "A backup is restored; someone resends a message token or command signed before the restore.", stop: 2,
-    where: "API gateway: the restored runtime refuses every Kin-signed object issued before it reopened. It first replays Kin's command log (ListCommandsSince), so no stop, shred or disconnect is lost.", m: [["gw", "gw", "pre-restore signature"]] },
+    where: "API gateway: the restored runtime refuses every app-signed object issued before it reopened. It first replays the app's command log (ListCommandsSince), so no stop, shred or disconnect is lost.", m: [["gw", "gw", "pre-restore signature"]] },
   { h: "A skill bundle is swapped", p: "Someone changes a file inside an approved skill.", stop: 4,
     where: "Runtime: skill hash v1 no longer matches the ref Kin answered, so the skill is refused.", m: [["rt", "rt", "bundle hash mismatch"]] },
   { h: "A cancelled run keeps reading", p: "Alice cancels; the run is mid-step and calls memory_search.", stop: 5,
@@ -226,10 +229,10 @@ const ATTACKS = [
 ];
 
 const CHECKS = [
-  ["Kin", "Who may use the agent, which skills and tools, who may approve or cancel; signs settings, message tokens, approvals, controls, jobs and connect intents", "Nothing is signed; the runtime has nothing to accept", "agreed"],
-  ["API gateway", "Kin's signatures (ES256, pinned JWKS), typ, aud = deployment id, jti once per deployment, inputs digest, starting label ≤ ceiling; mTLS for Kin's commands; kin-… names only from Kin's issuer; tenant key = (issuer, tenant) for every store", "Unauthenticated / refused", "partial"],
-  ["Runtime", "Settings and tightening; allowed tools ∩ skill policy; label joins; operator and Kin stops; approval action_hash; mints only narrower call, tool and context tokens; run keys", "Error result to the model / run stopped / no token", "partial"],
-  ["Kin APIs", "Call token signature, scope, act rules, mjti run binding, live decision for person, space and skill or tool; read set", "401 / identical not-found / label_above_ceiling", "agreed"],
+  ["The app (e.g. Kin)", "Who may use the agent, which skills and tools, who may approve or cancel; signs settings, message tokens (with the history digest without context), approvals, controls (cancel_run, end_thread), watch tokens, and per capability jobs and connect intents", "Nothing is signed; the runtime has nothing to accept", "agreed"],
+  ["API gateway", "Kin's signatures (ES256, pinned JWKS), typ, aud = deployment id, jti once per deployment, inputs digest, starting label ≤ ceiling; mTLS with the app's pinned certificate; neutral app-… names only, no aliases (drafted); no unsigned path after the migration; tenant key = (issuer, tenant) for every store", "Unauthenticated / refused", "partial"],
+  ["Runtime", "Settings and tightening; capabilities snapshotted per thread; allowed tools ∩ skill policy; label joins; operator and app stops; no hold without signals and landing; approval action_hash; mints only narrower call, tool and context tokens; run keys", "Error result to the model / run stopped / no token", "partial"],
+  ["App APIs", "Only for declared capabilities: call token signature, scope, act rules, mjti run binding, live decision for person, space and skill or tool; read set", "401 / identical not-found / label_above_ceiling", "agreed"],
   ["agentgateway", "Tool token signature (runtime JWKS), expiry, aud == target, CEL scope == tool, kill-switch deny list", "401/403, nothing reaches the server", "built"],
   ["Credential broker", "Connection from the route, tenant and person from the verified token; credential by auth_mode; descriptor rules (immutable issuer, endpoints, operator, host; secret_version); connect intent, origin, PKCE, pending token, ConfirmConnect", "No credential; the call answers unavailable", "agreed"],
   ["MCP tool", "aud == itself; verifies the context token; ctx only as a hint; the person's own permissions downstream", "Its own refusal", "partial"],
@@ -301,7 +304,7 @@ function lightStep(i) {
   const lanes = i == null ? [] : CUR[i].m.flatMap(([a, b]) => [a, b]);
   for (const id in laneEls) laneEls[id].classList.toggle("lit", lanes.includes(id));
 }
-const chip = (st) => `<span class="chip ${st}">${{ built: "Built", planned: "Planned", standin: "Dev stand-in built", partial: "Partly built", agreed: "Contract agreed" }[st]}</span>`;
+const chip = (st) => `<span class="chip ${st}">${{ built: "Built", planned: "Planned", standin: "Dev stand-in built", partial: "Partly built", agreed: "Contract agreed", drafted: "Drafted, pending review", removed: "Removed in migration" }[st]}</span>`;
 function tokenHTML(key) {
   const t = TOK[key];
   if (!t) return `<div class="check">No token at this hop.</div>`;
@@ -344,17 +347,18 @@ const mainView = document.getElementById("mainView"), alt = document.getElementB
 const TOKEN_NOTES = [
   ["settings", "Sent once per thread with CreateThread, and again on each change. Tightening applies from the next step, loosening from the next run."],
   ["message", "One per message. Context only: who, where, which run. Its one-time ID binds every later call of the run."],
-  ["call", "Minted by the runtime for each call to Kin. act names the runtime, the skill or the tool acting; Kin decides live."],
-  ["approval", "Kin's decision on a pending action, bound to its action hash. Also carried by a continuation after a held approval."],
+  ["call", "Minted by the runtime for each call back to the app, only for capabilities the app declares; the audience is the one configured for that capability. act names the runtime, the skill or the tool acting; the app decides live."],
+  ["approval", "The app's decision on a pending action, bound to its action hash. Every app signs its approvals; the role-based path is removed. Also carried by a continuation after a held approval (held runs need both signals and landing)."],
   ["tool", "Minted per MCP call, bound to one connection and one tool, 60 seconds. agentgateway checks it; it never reaches the tool's downstream."],
-  ["context", "Beside the tool token, as the Agent-Context header: Kin-signed context filtered by context_keys; outside tools get a pairwise person id. Never authorisation at Kin."],
-  ["descriptor", "What a connection is: Kin pushes each version; fields that would move tokens elsewhere can never change."],
+  ["context", "Beside the tool token, as the Agent-Context header (connections capability): the app-signed context filtered by context_keys; outside tools get a pairwise person id. Never authorisation at the app."],
+  ["descriptor", "What a connection is: the app pushes each version; fields that would move tokens elsewhere can never change."],
   ["connect", "Starts “Connect your account”. The broker accepts the provider's code only with a matching, unused intent and cookie."],
-  ["confirm", "Kin's statement that the browser session that finished the flow is the person who started it. Only then is the token used."],
-  ["down", "What the outside system finally sees: Alice's own access, never a runtime or Kin token."],
-  ["watch", "Drafted (W-1). Opens a live view of one run for one tenant on a Kin thread. Checked only when the stream opens; a reused or late token is refused. GetRunStatus needs only mTLS because it returns no content."],
-  ["signal", "Drafted (W-1). The runtime pushes approval requests, resolutions and stops to Kin from a durable outbox, one signal in flight per run. Kin answers accepted, duplicate or stale."],
-  ["lite", "Another platform's own token for a message, with the history in the request. Its tenant becomes a tenant key with the issuer, so it never meets Kin's tenants. Neutral app-… names are agreed (§16); the per-issuer lite profile is planned."],
+  ["confirm", "The app's statement that the browser session that finished the flow is the person who started it. Only then is the token used."],
+  ["down", "What the outside system finally sees: Alice's own access, never a runtime or app token."],
+  ["watch", "Drafted (W-1, one protocol). Opens a live view of one run for one tenant, for every app. Checked only when the stream opens; a reused or late token is refused. GetRunStatus needs only mTLS because it returns no content."],
+  ["signal", "Drafted (W-1). The runtime pushes approval requests, resolutions and stops to apps with the signals capability, from a durable outbox, one signal in flight per run. The app answers accepted, duplicate or stale."],
+  ["control", "Drafted names (one protocol). The app's stop, resume, cancel_run and end_thread, ordered by seq per target. They replace the unsigned CancelRun and EndThread; there is no unsigned path."],
+  ["lite", "Built today, removed by the one-protocol migration: an app without signed messages sends this run token with the history, and approves with the approver role. It is replaced by the app-signed message token (with the history digest) and app-signed approvals."],
 ];
 function setView(v) {
   stop(); view = v;
