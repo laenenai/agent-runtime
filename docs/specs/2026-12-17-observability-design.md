@@ -124,7 +124,7 @@ Names in OTel style (dots; the Prometheus exporter renders underscores), **no id
 | `agentruntime.model.calls` | counter | `model` (configured alias set), `model_class`, `outcome` |
 | `agentruntime.model.duration` | histogram, s | `model_class` |
 | `agentruntime.model.tokens` | counter | `model_class`, `direction` (input/output) |
-| `agentruntime.tool.calls` | counter | `tool_kind` (sandbox, mcp, builtin, kin_data), `outcome` |
+| `agentruntime.tool.calls` | counter | `tool_kind` (builtin, kin, mcp, skill_script, other), `outcome`; never a tool name, which can embed a connection id |
 | `agentruntime.sandbox.start.duration` | histogram, s | `backend`, `image` |
 | `agentruntime.approvals` | counter | `decision` (approved, rejected, expired) |
 | `agentruntime.kin.refusals` | counter | `typ`, `reason` (fixed codes) |
