@@ -88,7 +88,7 @@ R3 implementations, marked `// R4:`.
 - 11 (the `KinSignals` outbox) follows Task 7, because it adds an enqueue at each event-publishing site that Tasks 4, 6 and 7 create.
 - 1b (optional space in `kinauth/settings.go`) touches only `internal/kinauth/settings.go` and its tests; **avoid conflicts with 1** (`internal/kinauth/commands.go`, `registry.go`): 1b merges first if both are ready.
 - 2/3 touch only `internal/runkeys`, `internal/heldstate`.
-- 4 touches `internal/runrecord`, `internal/apigw/server.go`, `internal/apigw/kincred.go`, `internal/agent/approval.go`, `internal/agent/run.go` (one write at run start). **Avoid conflicts with 5:** 4 owns `kincred.go`; 5 imports it after 4 merges, so 5 merges after 4.
+- 4 touches `internal/runrecord`, `internal/approvalstate`, `internal/kinsignals` (creates the `KinSignals` object with `Transition`, the single writer of approval records), `internal/apigw/server.go`, `internal/apigw/kincred.go`, `internal/agent/approval.go`, `internal/agent/run.go` (one write at run start), `cmd/runtime/main.go` (binding). **Avoid conflicts with 5:** 4 owns `kincred.go`; 5 imports it after 4 merges, so 5 merges after 4.
 - 5 touches `internal/kincontrols`, `internal/apigw/control.go`, `internal/agent/controls.go`, `internal/controls/watcher.go`.
 - 6 (cancel) needs 4 (run record) and 5 (records). 7 (hold) needs 3, 4, 6. 8 (continuation) needs 7. 9, 10 last.
 
@@ -194,7 +194,7 @@ R3 implementations, marked `// R4:`.
 ### Task 4: Durable run record and Kin approvals
 
 **Files:**
-- Create: `internal/runrecord/runrecord.go`, `runrecord_test.go`, `internal/apigw/kincred.go`, `internal/apigw/kincred_test.go`, `internal/apigw/kin_approve_test.go`
+- Create: `internal/runrecord/runrecord.go`, `runrecord_test.go`, `internal/apigw/kincred.go`, `internal/apigw/kincred_test.go`, `internal/apigw/kin_approve_test.go`, `internal/approvalstate/approvalstate.go` + test, `internal/kinsignals/object.go` (the `KinSignals` virtual object with `Transition` only; Task 11 adds `Enqueue`, `Deliver` and the signals) + `transition_test.go`, binding in `cmd/runtime/main.go`
 - Modify: `internal/agent/run.go` (write the record at start, update state at end), `internal/agent/approval.go` (event fields), `internal/apigw/server.go` (`Approve`)
 - Avoid conflicts with: Task 5 (`internal/agent/controls.go`, `internal/apigw/control.go`).
 
