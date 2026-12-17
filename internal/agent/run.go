@@ -123,6 +123,12 @@ type RunInput struct {
 	StartLabel labels.Label `json:"start_label,omitempty"`
 	// StartedSettings is the verified thread settings the run started from.
 	StartedSettings kinauth.Settings `json:"started_settings,omitempty"`
+
+	// TraceContext is the W3C trace context of the request that started the
+	// run (the gateway's RPC span), carried through the Thread object:
+	// traceparent only, never tracestate. The run span is its child. It is part
+	// of the durable input, so a replay has the same parent.
+	TraceContext map[string]string `json:"trace_context,omitempty"`
 }
 
 // RunOutput is what the Thread object appends to its history when the run
@@ -227,6 +233,9 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	correlation := runCorrelationID(in, runID)
 	ctx = restate.WrapContext(ctx, telemetry.WithCorrelation(ctx, correlation))
 	attempt := invocationAttempt(ctx)
+	// Our own hop is trusted: the request's span is the parent. A missing or
+	// malformed value leaves whatever context Restate supplied.
+	ctx = restate.WrapContext(ctx, telemetry.WithTraceContext(ctx, in.TraceContext))
 	runCtx, runSpan := agentTracer().Start(ctx, "run", trace.WithAttributes(runSpanAttrs(runID, correlation, attempt, in)...))
 	ctx = restate.WrapContext(ctx, runCtx)
 	runStartedAt := time.Now()

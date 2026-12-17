@@ -231,7 +231,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 func withInboundTraceContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var dropped int64
-		if tp := r.Header.Get("traceparent"); tp != "" && !validTraceparent(tp) {
+		if tp := r.Header.Get("traceparent"); tp != "" && !telemetry.ValidTraceparent(tp) {
 			r.Header.Del("traceparent")
 			dropped++
 		}
@@ -248,22 +248,6 @@ func withInboundTraceContext(next http.Handler) http.Handler {
 	})
 }
 
-// validTraceparent accepts exactly W3C traceparent version 00: 55 lowercase
-// hex characters, non-zero trace and parent ids.
-func validTraceparent(v string) bool {
-	if len(v) != 55 || v[2] != '-' || v[35] != '-' || v[52] != '-' {
-		return false
-	}
-	if v[:2] != "00" {
-		return false
-	}
-	traceID, parentID, flags := v[3:35], v[36:52], v[53:55]
-	if !isLowerHex(traceID) || !isLowerHex(parentID) || !isLowerHex(flags) {
-		return false
-	}
-	return strings.Trim(traceID, "0") != "" && strings.Trim(parentID, "0") != ""
-}
-
 // validTracestate accepts at most 512 bytes and 32 non-empty members.
 func validTracestate(v string) bool {
 	if len(v) > 512 {
@@ -275,16 +259,6 @@ func validTracestate(v string) bool {
 	}
 	for _, member := range members {
 		if strings.TrimSpace(member) == "" {
-			return false
-		}
-	}
-	return true
-}
-
-func isLowerHex(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -454,6 +428,9 @@ func (a *api) SendMessage(
 			Label:       c.claims.Label,
 			Skills:      c.claims.Skills,
 			OutputGrant: grant,
+			// The gateway's RPC span becomes the run's parent: Restate does not
+			// carry the trace across its hops on its own in every deployment.
+			TraceContext: telemetry.TraceContext(ctx),
 		},
 		&out,
 	)

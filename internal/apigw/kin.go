@@ -312,6 +312,7 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		MJTI:            token.JTI,
 		StartLabel:      start,
 		StartedSettings: effective,
+		TraceContext:    telemetry.TraceContext(ctx),
 	}, &out)
 	if err != nil {
 		return nil, senderError(err)

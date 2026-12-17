@@ -17,6 +17,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // Thread state keys. They are part of the durable journal's meaning: changing
@@ -68,6 +69,11 @@ type SendInput struct {
 	MJTI            string           `json:"mjti,omitempty"`
 	StartLabel      labels.Label     `json:"start_label,omitempty"`
 	StartedSettings kinauth.Settings `json:"started_settings,omitempty"`
+
+	// TraceContext is the gateway span's W3C trace context: traceparent only,
+	// never tracestate. It is part of the durable input, so every replay sees
+	// the same value; Send forwards it to the run unchanged.
+	TraceContext map[string]string `json:"trace_context,omitempty"`
 }
 
 // SendOutput names the run the message started.
@@ -195,6 +201,9 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		MJTI:            in.MJTI,
 		StartLabel:      in.StartLabel,
 		StartedSettings: in.StartedSettings,
+		// Forwarded from the journaled input, not injected from this handler's
+		// context: a replay must send the same payload.
+		TraceContext: telemetry.SanitizeTraceContext(in.TraceContext),
 	})
 	return SendOutput{RunID: runID}, nil
 }
