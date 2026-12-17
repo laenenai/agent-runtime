@@ -41,15 +41,20 @@ const (
 	jwksPath             = "/.well-known/jwks.json"
 	getThreadSettingsRPC = "/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
 	getThreadSettings    = "GetThreadSettings"
+
+	// callMaxLife is the contract's longest call-token lifetime (§2.5, §2.7).
+	callMaxLife = 60 * time.Second
 )
 
 // Options configures one fake Kin. RuntimeJWKSURL is where the fake fetches the
 // runtime's keys to verify call tokens; when it is empty every
-// GetThreadSettings call is refused.
+// GetThreadSettings call is refused. Clock is the fake's view of now; nil
+// means time.Now.
 type Options struct {
 	Iss            string
 	DeploymentID   string
 	RuntimeJWKSURL string
+	Clock          func() time.Time
 }
 
 // Call is one request the runtime made to the fake: the Kin RPC name and the
@@ -291,6 +296,15 @@ func (k *Kin) isDown() bool {
 	return k.down
 }
 
+// now is the fake's clock, injectable so the tests can exercise the call
+// token's time bounds without sleeping.
+func (k *Kin) now() time.Time {
+	if k.opts.Clock != nil {
+		return k.opts.Clock()
+	}
+	return time.Now()
+}
+
 // record appends one observed GetThreadSettings call.
 func (k *Kin) record(call Call) {
 	k.mu.Lock()
@@ -332,7 +346,7 @@ func (k *Kin) handleGetThreadSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scope, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"))
+	scope, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"), req.ThreadID)
 	k.record(Call{Method: getThreadSettings, Scope: scope})
 	if !ok {
 		http.Error(w, "kinfake: unauthenticated", http.StatusUnauthorized)
@@ -358,10 +372,10 @@ type callHeader struct {
 }
 
 // verifyCall checks a Bearer call token the way Kin does: EdDSA against the
-// runtime's pinned JWKS, typ runtime-call+jwt, aud kin-skills, and scope
-// threads.settings. It returns the scope it read for Calls, and whether the
-// request may proceed.
-func (k *Kin) verifyCall(ctx context.Context, authorization string) (string, bool) {
+// runtime's pinned JWKS, typ runtime-call+jwt, and every §2.5, §2.7 and §2.9
+// claim rule for a kin-skills GetThreadSettings call. It returns the scope it
+// read for Calls, and whether the request may proceed.
+func (k *Kin) verifyCall(ctx context.Context, authorization, thread string) (string, bool) {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(authorization, prefix) {
 		return "", false
@@ -397,17 +411,65 @@ func (k *Kin) verifyCall(ctx context.Context, authorization string) (string, boo
 		return "", false
 	}
 
-	var claims struct {
-		Aud   string `json:"aud"`
-		Scope string `json:"scope"`
-	}
+	var claims callClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return "", false
 	}
-	if claims.Aud != kinSkillsAud || claims.Scope != scopeThreadsSettings {
+	if !callClaimsOK(claims, k.opts.DeploymentID, thread, k.now()) {
 		return claims.Scope, false
 	}
 	return claims.Scope, true
+}
+
+// callClaimsOK applies the call-token claim rules the fake can check without
+// Kin's registry: issuer, audience, scope, run binding, thread binding, the
+// actor for kin-skills, and the §2.7 time bounds.
+func callClaimsOK(claims callClaims, deploymentID, thread string, now time.Time) bool {
+	if claims.Iss != deploymentID {
+		return false
+	}
+	if claims.Aud != kinSkillsAud || claims.Scope != scopeThreadsSettings {
+		return false
+	}
+	if claims.Sub == "" || claims.Tenant == "" || claims.Mjti == "" || claims.Jti == "" {
+		return false
+	}
+	if claims.Thread != thread {
+		return false
+	}
+	// kin-skills accepts only the runtime actor, with no skill hash (§2.6).
+	if claims.Act.Kind != "runtime" || claims.Act.Name != "agent-runtime" || claims.Act.Hash != "" {
+		return false
+	}
+
+	issuedAt := time.Unix(claims.Iat, 0)
+	expiresAt := time.Unix(claims.Exp, 0)
+	if issuedAt.After(now.Add(kinauth.Leeway)) {
+		return false
+	}
+	if expiresAt.Sub(issuedAt) > callMaxLife {
+		return false
+	}
+	return !now.After(expiresAt.Add(kinauth.Leeway))
+}
+
+// callClaims is the verified call token's claim view.
+type callClaims struct {
+	Iss    string `json:"iss"`
+	Aud    string `json:"aud"`
+	Sub    string `json:"sub"`
+	Tenant string `json:"tenant"`
+	Thread string `json:"thread"`
+	Mjti   string `json:"mjti"`
+	Jti    string `json:"jti"`
+	Scope  string `json:"scope"`
+	Iat    int64  `json:"iat"`
+	Exp    int64  `json:"exp"`
+	Act    struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"`
+		Hash string `json:"hash"`
+	} `json:"act"`
 }
 
 // parseCallHeader decodes the compact token's protected header without

@@ -31,6 +31,10 @@ const (
 	testThread       = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
 )
 
+// fixedNow is the clock the call-token tests inject, so none of them depend on
+// wall time or cross the 60 s leeway boundary by accident.
+var fixedNow = time.Unix(1_700_000_000, 0).UTC()
+
 func TestFakeSignsVerifiable(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -107,6 +111,7 @@ func TestFakeRefusesWrongCallToken(t *testing.T) {
 		Iss:            testIss,
 		DeploymentID:   testDeploymentID,
 		RuntimeJWKSURL: runtimeJWKS,
+		Clock:          func() time.Time { return fixedNow },
 	})
 	k.SetSettings(testThread, "settings-doc")
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -160,6 +165,58 @@ func TestFakeDown(t *testing.T) {
 	}
 }
 
+func TestFakeRefusesExpiredCallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["iat"] = fixedNow.Unix() - 121
+		claims["exp"] = fixedNow.Unix() - 61
+	})
+}
+
+func TestFakeRefusesTooLongCallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["iat"] = fixedNow.Unix() - 10
+		claims["exp"] = fixedNow.Unix() + 60
+	})
+}
+
+func TestFakeRefusesFutureIATCallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["iat"] = fixedNow.Unix() + 61
+		claims["exp"] = fixedNow.Unix() + 120
+	})
+}
+
+func TestFakeRefusesWrongThreadCallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["thread"] = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R4"
+	})
+}
+
+func TestFakeRefusesWrongIssCallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["iss"] = "agent-runtime:other"
+	})
+}
+
+func TestFakeRefusesWrongActCallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["act"] = map[string]any{"kind": "skill", "name": "agent-runtime", "hash": ""}
+	})
+}
+
+func TestFakeRefusesMissingMJTICallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		delete(claims, "mjti")
+	})
+}
+
 // registryFor builds the runtime's issuer registry from the fake's published
 // entry, so the tests verify signed objects through the real loader.
 func registryFor(t *testing.T, k *kinfake.Kin) *kinauth.Registry {
@@ -207,16 +264,18 @@ func runtimeSigner(t *testing.T) (ed25519.PrivateKey, *toolauth.Signer, string) 
 	return key, signer, srv.URL
 }
 
-// mintCall signs a runtime call token. Task 10's minter is not available in
-// every worktree, so the fake's tests mint the same shape themselves.
+// mintCall signs a valid runtime call token. Task 10's minter is not available
+// in every worktree, so the fake's tests mint the same shape themselves.
 func mintCall(t *testing.T, key ed25519.PrivateKey, aud, scope string) string {
 	t.Helper()
-	kid, err := toolauth.KeyID(key.Public().(ed25519.PublicKey))
-	if err != nil {
-		t.Fatalf("KeyID: %v", err)
-	}
-	now := time.Now().Unix()
-	payload, err := json.Marshal(map[string]any{
+	return mintCallClaims(t, key, validCallClaims(aud, scope))
+}
+
+// validCallClaims is the call token Kin accepts: the runtime's deployment,
+// the given audience and scope, and every claim §2.5 requires.
+func validCallClaims(aud, scope string) map[string]any {
+	now := fixedNow.Unix()
+	return map[string]any{
 		"iss":    testDeploymentID,
 		"aud":    aud,
 		"sub":    "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -229,7 +288,38 @@ func mintCall(t *testing.T, key ed25519.PrivateKey, aud, scope string) string {
 		"jti":    "call_1",
 		"iat":    now,
 		"exp":    now + 60,
+	}
+}
+
+// refuseCall sends a GetThreadSettings call whose token the mutation has made
+// invalid, and requires Kin to refuse it with 401.
+func refuseCall(t *testing.T, mutate func(claims map[string]any)) {
+	t.Helper()
+	key, _, runtimeJWKS := runtimeSigner(t)
+	k := kinfake.Start(t, kinfake.Options{
+		Iss:            testIss,
+		DeploymentID:   testDeploymentID,
+		RuntimeJWKSURL: runtimeJWKS,
+		Clock:          func() time.Time { return fixedNow },
 	})
+	k.SetSettings(testThread, "settings-doc")
+	claims := validCallClaims("kin-skills", "threads.settings")
+	mutate(claims)
+	client := &http.Client{Timeout: 5 * time.Second}
+	status, _ := postSettings(t, client, k, mintCallClaims(t, key, claims))
+	if status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", status)
+	}
+}
+
+// mintCallClaims signs an arbitrary call-token claim set with the runtime key.
+func mintCallClaims(t *testing.T, key ed25519.PrivateKey, claims map[string]any) string {
+	t.Helper()
+	kid, err := toolauth.KeyID(key.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+	payload, err := json.Marshal(claims)
 	if err != nil {
 		t.Fatalf("marshal call claims: %v", err)
 	}
