@@ -8,7 +8,9 @@ import (
 
 	"connectrpc.com/connect"
 
+	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
 )
 
 // caller is the authenticated identity of one request, taken from the run token
@@ -42,11 +44,12 @@ func callerFrom(ctx context.Context) (caller, error) {
 // would expose every tenant's runs.
 type authInterceptor struct {
 	verifier *authn.Verifier
+	kin      *kinauth.Registry
 }
 
 // newAuthInterceptor returns the interceptor for one gateway.
-func newAuthInterceptor(verifier *authn.Verifier) connect.Interceptor {
-	return &authInterceptor{verifier: verifier}
+func newAuthInterceptor(verifier *authn.Verifier, kin *kinauth.Registry) connect.Interceptor {
+	return &authInterceptor{verifier: verifier, kin: kin}
 }
 
 // authenticate verifies the request's bearer token and stores the caller in
@@ -126,6 +129,16 @@ func unauthenticated(reason string) error {
 // WrapUnary implements connect.Interceptor.
 func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+		// SendMessage has a second, Kin-authenticated form: the bearer is a
+		// message token, and the handler verifies it after picking its issuer
+		// out of the signed payload. The issuer must be one this gateway
+		// already trusts; an unknown issuer falls through to the run-token
+		// verifier and is refused there.
+		if i.kin != nil && req.Spec().Procedure == v1connect.ThreadServiceSendMessageProcedure {
+			if raw, ok := bearerToken(req.Header()); ok && kinIssuer(i.kin, raw) != "" {
+				return next(ctx, req)
+			}
+		}
 		ctx, err := i.authenticate(ctx, req.Header())
 		if err != nil {
 			return nil, err

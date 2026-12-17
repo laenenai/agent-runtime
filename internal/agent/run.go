@@ -17,6 +17,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -96,6 +98,17 @@ type RunInput struct {
 	// OutputGrant is the app's presigned POST policy for this run's exports.
 	// Nil keeps them in temporary storage and reachable through /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
+
+	// KinThread marks a run started by a Kin message token.
+	KinThread bool `json:"kin_thread,omitempty"`
+	// MessageIAT is the iat of that message token, the origin of the run's
+	// maximum life.
+	MessageIAT int64 `json:"message_iat,omitempty"`
+	// StartLabel is the join of the message's input labels; a Kin run's label
+	// may never fall below it.
+	StartLabel labels.Label `json:"start_label,omitempty"`
+	// StartedSettings is the verified thread settings the run started from.
+	StartedSettings kinauth.Settings `json:"started_settings,omitempty"`
 }
 
 // RunOutput is what the Thread object appends to its history when the run

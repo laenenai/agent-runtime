@@ -11,6 +11,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -59,6 +60,13 @@ type SendInput struct {
 	// OutputGrant is the app's presigned POST policy for this run's exports.
 	// Nil keeps them in temporary storage for /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
+
+	// KinThread marks a run started by a Kin message token. The fields below
+	// are the verified message's context; legacy runs leave them zero.
+	KinThread       bool             `json:"kin_thread,omitempty"`
+	MessageIAT      int64            `json:"message_iat,omitempty"`
+	StartLabel      labels.Label     `json:"start_label,omitempty"`
+	StartedSettings kinauth.Settings `json:"started_settings,omitempty"`
 }
 
 // SendOutput names the run the message started.
@@ -158,20 +166,24 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 	}
 
 	restate.WorkflowSend(ctx, "Run", runID, "Run").Send(RunInput{
-		Tenant:         tenant,
-		User:           in.User,
-		ThreadID:       threadID,
-		RunID:          runID,
-		Model:          settings.Model,
-		IdleTimeout:    idle,
-		IdleTimeoutSet: in.IdleTimeout > 0,
-		History:        in.Messages,
-		Files:          in.Files,
-		Space:          in.Space,
-		Roles:          in.Roles,
-		Label:          in.Label,
-		Skills:         in.Skills,
-		OutputGrant:    in.OutputGrant,
+		Tenant:          tenant,
+		User:            in.User,
+		ThreadID:        threadID,
+		RunID:           runID,
+		Model:           settings.Model,
+		IdleTimeout:     idle,
+		IdleTimeoutSet:  in.IdleTimeout > 0,
+		History:         in.Messages,
+		Files:           in.Files,
+		Space:           in.Space,
+		Roles:           in.Roles,
+		Label:           in.Label,
+		Skills:          in.Skills,
+		OutputGrant:     in.OutputGrant,
+		KinThread:       in.KinThread,
+		MessageIAT:      in.MessageIAT,
+		StartLabel:      in.StartLabel,
+		StartedSettings: in.StartedSettings,
 	})
 	return SendOutput{RunID: runID}, nil
 }

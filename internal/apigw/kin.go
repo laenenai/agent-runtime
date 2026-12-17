@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,8 +17,10 @@ import (
 	"connectrpc.com/connect"
 
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
+	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 )
@@ -148,6 +152,220 @@ func (a *api) ShredRun(
 	*connect.Request[threadsv1.ShredRunRequest],
 ) (*connect.Response[threadsv1.ShredRunResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("run shredding is not implemented"))
+}
+
+// settingsHandler is the Thread object's shared handler that returns the
+// newest verified Kin settings. A legacy thread has none and fails closed.
+const settingsHandler = "Settings"
+
+// kinIssuer reads iss from an unverified compact JWS and returns it only when
+// the gateway's registry already trusts that issuer. It exists to route
+// SendMessage between the Kin and legacy authentication paths; nothing in the
+// payload is trusted until VerifyMessage has checked the signature.
+func kinIssuer(reg *kinauth.Registry, raw string) string {
+	if reg == nil || raw == "" || len(raw) > kinauth.MaxTokenBytes {
+		return ""
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var env struct {
+		Iss string `json:"iss"`
+	}
+	if err := json.Unmarshal(payload, &env); err != nil || env.Iss == "" {
+		return ""
+	}
+	if _, ok := reg.Lookup(env.Iss); !ok {
+		return ""
+	}
+	return env.Iss
+}
+
+// kinSend verifies a Kin message token and starts one run on the thread it
+// names. The check order follows README §2.4: token, thread, stored tenant,
+// inputs, then the thread's ceiling. Every refusal is unauthenticated except a
+// malformed request (invalid_argument) and a start label above the ceiling
+// (failed_precondition).
+func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageRequest) (*v1.SendMessageResponse, error) {
+	if req.GetContinuation() != nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
+	}
+	if len(req.GetMessages()) != 1 {
+		return nil, invalidMessage("a Kin message carries exactly one new user message")
+	}
+	if err := validateMessages(req.GetMessages()); err != nil {
+		return nil, err
+	}
+	if a.kin == nil {
+		return nil, unauthenticated("Kin is not configured")
+	}
+	if a.sender == nil {
+		return nil, kinUnavailable()
+	}
+
+	token, err := a.kin.VerifyMessage(ctx, raw, time.Now(), a.replay)
+	if err != nil {
+		return nil, unauthenticated("the message token was refused")
+	}
+	if req.GetThreadId() != token.Thread {
+		return nil, unauthenticated("the message token was refused")
+	}
+	if !natsx.ValidID(token.Tenant) {
+		return nil, unauthenticated("the message token was refused")
+	}
+	if !kinauth.ValidThreadID(token.Thread) {
+		return nil, unauthenticated("the message token was refused")
+	}
+
+	internalID := kinauth.InternalThreadID(token.Iss, token.Thread)
+	key := token.Tenant + "/" + internalID
+	var stored kinauth.Settings
+	if err := a.sender.Call(ctx, threadService, key, settingsHandler, nil, &stored); err != nil {
+		return nil, unauthenticated("the thread was refused")
+	}
+	if stored.Tenant != token.Tenant {
+		return nil, unauthenticated("the thread was refused")
+	}
+
+	effective := stored
+	if token.SettingsVersion > stored.Version {
+		effective, err = a.newerSettings(ctx, token, stored)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	entries, err := kinInputEntries(req)
+	if err != nil {
+		return nil, invalidArgument("input manifest")
+	}
+	if len(entries) == 0 {
+		if token.Inputs != "" {
+			return nil, unauthenticated("the input manifest was refused")
+		}
+	} else {
+		digest, err := kinauth.InputsDigest(entries)
+		if err != nil {
+			return nil, invalidArgument("input manifest")
+		}
+		if token.Inputs != digest {
+			return nil, unauthenticated("the input manifest was refused")
+		}
+	}
+
+	start := kinauth.StartLabel(entries)
+	if !effective.Ceiling.Covers(start) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			errors.New("the message's inputs are above the thread's ceiling"))
+	}
+
+	files, _, err := a.stageFiles(ctx, token.Tenant, internalID, req.GetDevFiles(), req.GetInputFiles())
+	if err != nil {
+		return nil, err
+	}
+
+	out := agent.SendOutput{}
+	err = a.sender.Call(ctx, threadService, key, sendHandler, &agent.SendInput{
+		Messages:        toLLMMessages(req.GetMessages()),
+		User:            token.Sub,
+		Files:           files,
+		Tenant:          token.Tenant,
+		Space:           effective.Space,
+		Label:           start.Level,
+		KinThread:       true,
+		MessageIAT:      token.IAT,
+		StartLabel:      start,
+		StartedSettings: effective,
+	}, &out)
+	if err != nil {
+		return nil, senderError(err)
+	}
+	if !natsx.ValidID(out.RunID) {
+		return nil, connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
+	}
+	return &v1.SendMessageResponse{RunId: out.RunID}, nil
+}
+
+// newerSettings fetches the settings a message token names when they are newer
+// than the stored copy. Kin must answer a version at least as new, for the same
+// thread and identity, or the message is refused (README §2.8).
+func (a *api) newerSettings(ctx context.Context, token kinauth.MessageToken, stored kinauth.Settings) (kinauth.Settings, error) {
+	refused := unauthenticated("the newer settings were refused")
+	if a.kinClient == nil || a.kinSigner == nil || a.kinDeployment == "" {
+		return kinauth.Settings{}, refused
+	}
+	callToken, err := kinauth.MintCall(a.kinSigner, a.kinDeployment, kinauth.RunBinding{
+		Sub:    token.Sub,
+		Tenant: token.Tenant,
+		Thread: token.Thread,
+		Space:  stored.Space,
+		MJTI:   token.JTI,
+		Agent:  token.Agent,
+		Grant:  token.Grant,
+	}, "kin-skills", "threads.settings", kinauth.Act{Kind: "runtime", Name: "agent-runtime"}, time.Now())
+	if err != nil {
+		return kinauth.Settings{}, refused
+	}
+	raw, err := a.kinClient.GetThreadSettings(ctx, callToken, token.Thread)
+	if err != nil {
+		return kinauth.Settings{}, refused
+	}
+	settings, err := a.kin.VerifySettings(ctx, raw, time.Now())
+	if err != nil {
+		return kinauth.Settings{}, refused
+	}
+	if a.kinDeployment != "" && settings.Aud != a.kinDeployment {
+		return kinauth.Settings{}, refused
+	}
+	if settings.Iss != token.Iss ||
+		settings.Thread != token.Thread ||
+		settings.Tenant != stored.Tenant ||
+		settings.Space != stored.Space ||
+		settings.Owner != stored.Owner {
+		return kinauth.Settings{}, refused
+	}
+	if settings.Version < token.SettingsVersion {
+		return kinauth.Settings{}, refused
+	}
+	return settings, nil
+}
+
+// kinInputEntries is the canonical input manifest the message token commits
+// to (README §11.1). An input file must carry its sha256; a dev file's is
+// computed from its content.
+func kinInputEntries(req *v1.SendMessageRequest) ([]kinauth.InputEntry, error) {
+	entries := make([]kinauth.InputEntry, 0, len(req.GetInputFiles())+len(req.GetDevFiles()))
+	for _, f := range req.GetInputFiles() {
+		label, err := labels.Parse(f.GetLevel(), f.GetCompartments())
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, kinauth.InputEntry{
+			Set:    "input",
+			Name:   f.GetName(),
+			SHA256: f.GetSha256(),
+			Label:  label,
+		})
+	}
+	for _, f := range req.GetDevFiles() {
+		label, err := labels.Parse(f.GetLevel(), f.GetCompartments())
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(f.GetContent())
+		entries = append(entries, kinauth.InputEntry{
+			Set:    "dev",
+			Name:   f.GetName(),
+			SHA256: hex.EncodeToString(sum[:]),
+			Label:  label,
+		})
+	}
+	return entries, nil
 }
 
 // verifyKinSettings checks one compact settings document and its caller. Every

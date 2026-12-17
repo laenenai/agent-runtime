@@ -54,11 +54,13 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/kinclient"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
 // DefaultMaxDevFileBytes is the total size of dev files one SendMessage accepts
@@ -154,6 +156,13 @@ type Config struct {
 	// document. It is a second check on the registry's own deployment_id, so a
 	// gateway and its issuer file cannot silently disagree.
 	DeploymentID string
+	// KinClient fetches a thread's newer settings from Kin when a message token
+	// names a version the runtime has not stored. Nil refuses such a message:
+	// the gateway cannot confirm the settings it would run under.
+	KinClient *kinclient.Client
+	// KinSigner mints the call token that fetch needs. Nil refuses a message
+	// that needs newer settings.
+	KinSigner *toolauth.Signer
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -174,12 +183,15 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		inputs:          cfg.Inputs,
 		kin:             cfg.Kin,
 		kinDeployment:   cfg.DeploymentID,
+		kinClient:       cfg.KinClient,
+		kinSigner:       cfg.KinSigner,
+		replay:          cfg.Replay,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
 	}
 	opts := []connect.HandlerOption{
-		connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg))),
+		connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg), cfg.Kin)),
 	}
 
 	mux := http.NewServeMux()
@@ -216,6 +228,9 @@ type api struct {
 	inputs          *inputfetch.Fetcher
 	kin             *kinauth.Registry
 	kinDeployment   string
+	kinClient       *kinclient.Client
+	kinSigner       *toolauth.Signer
+	replay          authn.ReplayCache
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
@@ -288,6 +303,16 @@ func (a *api) SendMessage(
 	ctx context.Context,
 	req *connect.Request[v1.SendMessageRequest],
 ) (*connect.Response[v1.SendMessageResponse], error) {
+	// A bearer whose iss is a configured Kin issuer is a message token; the
+	// interceptor deliberately let it through without a run token. Anything
+	// else keeps the legacy run-token path until R2.
+	if raw, ok := bearerToken(req.Header()); ok && a.kin != nil && kinIssuer(a.kin, raw) != "" {
+		out, err := a.kinSend(ctx, raw, req.Msg)
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(out), nil
+	}
 	c, err := callerFrom(ctx)
 	if err != nil {
 		return nil, err
