@@ -1905,7 +1905,7 @@ both per thread and per message.
   (`app-connect+jwt`), the connect confirm (`app-connect-confirm+jwt`), the
   connection descriptor (`app-connection+jwt`) and the job document
   (`app-job+jwt`). The runtime's replay store can then key them as
-  `kin:<iss>:<jti>` without the type, and a `jti` used by one type is refused
+  `app:<iss>:<jti>` without the type, and a `jti` used by one type is refused
   for any other (erratum E-2). The settings document carries no jti; it is
   ordered by settings_version (§2.8).
 - **Controls** (§10): a `seq` per `(tenant, target)` allocated at decision
