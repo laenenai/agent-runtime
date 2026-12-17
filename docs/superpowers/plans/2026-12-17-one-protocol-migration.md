@@ -30,13 +30,17 @@
 
 ---
 
-### Task 1: Neutral names in the contract and the verifier (WAITS for the Kin lead's agreement)
+### Task 1: Neutral names in the contract and the verifier (the Kin lead agreed with changes; design §12.7)
+
+**First deliverable, merged on its own before anything else and before Kin's P4 S1:** rename the neutral terms in the contract text, including the unmerged W-1 (§17), §10a and §15: `stopped_by_kin` → `stopped_by_app`, `cancelled {by: kin}` → `cancelled {by: app}`, `ApplyKinControl` → `ApplyAppControl`, `kin.agents.v1.RunSignals` → `app.agents.v1.RunSignals`, `kt_` → `at_`, `ApproveRequest.kin_approval = 5` → `app_approval = 5` (wire format unchanged; JSON and Connect field names change: say so in the commit and the contract). Then the rest of this task.
+
 
 **Files:**
 - Move: `docs/contracts/kin-skills-v1/` → `docs/contracts/app-runtime-v1/` (git mv); leave `docs/contracts/kin-skills-v1/README.md` as a one-paragraph redirect.
 - Modify: the moved README (protocol name, every `kin-…+jwt` → `app-…+jwt`, §16 without aliases and without NAM-1, the capability table and the `history` claim from the design §3, `end_thread` action), the protos' package names (`kin.*.v1` → `app.*.v1`), `conformance/tests.yaml|json` (NAM-1 removed), `VENDORED.md`, `internal/conformance` paths, `proto/contract_copy_test.go` paths.
 - Modify: `internal/kinauth` typ constants → `app-…`.
-- Tests: `TestOldTypRefused` (each former `kin-…` typ is refused as unknown); `TestNoKinNamesInRuntime` (no `kin` identifiers or strings in Go code under `internal/` and `cmd/`, excluding the vendored contract's history and comments that cite contract sections).
+- Conformance: CUT-1.
+- Tests: `TestOldTypRefused` (each former `kin-…` typ is refused as unknown, bytes identical to an unknown typ); `TestNoKinNamesInRuntime` (no `kin` identifiers or strings in Go code under `internal/` and `cmd/`, excluding the vendored contract's history and comments that cite contract sections).
 
 - [ ] Write the test; run it (fails: old names accepted).
 - [ ] Rename constants and contract; regenerate (`mise run generate`, `mise run conformance-json`); `buf lint` in the contract dir.
@@ -47,16 +51,30 @@
 **Files:**
 - Modify: `internal/kinauth/registry.go` (`Issuer.Typs` → `Issuer.Capabilities map[Capability]Endpoint{URL, Audience}`, plus `Quotas`, `SkillsDir`; loader reads `ISSUERS_FILE`; validation per Global Constraints), `cmd/apigw/main.go`, `cmd/runtime/main.go`, `deploy/dev/kin-issuers.yaml` → `deploy/dev/issuers.yaml` (dev issuer entry, no capabilities; a second dev entry with all capabilities pointing at `appfake` is test-only), `scripts/dev.sh`, `conformance/runtime-reference.md`.
 - Produces: `type Capability string` with constants `CapContext, CapSkills, CapMemory, CapLanding, CapSignals, CapConnections, CapJobs`; `func (i Issuer) Has(c Capability) bool`; `func (i Issuer) Endpoint(c Capability) (Endpoint, bool)`.
-- Tests: `TestCapabilitiesDefaultOff`, `TestCapabilityNeedsEndpointAndAudience`, `TestProductionIssuerRules`, `TestCapabilityOffNoCallback` (the settings fetch at a newer `settings_version` uses `CapContext`'s endpoint; with it off, the message is refused rather than calling out).
+- Also (design §12.5): refuse duplicate audience, JWKS URL/key thumbprint, client certificate or endpoint origin across entries; each endpoint origin must equal the `iss` origin (dev-only override refused in production); a `default_tools` list per entry, empty by default; the `app` claim in runtime call tokens; the act table keyed by scope.
+- Conformance: CAP-1, CAP-2, CAP-3, CAP-12.
+- Tests: `TestCapabilitiesDefaultOff`, `TestDuplicateAcrossEntriesRefused`, `TestEndpointOriginMustMatchIss`, `TestCallTokenCarriesAppClaim`, `TestActTableByScope`, `TestDefaultToolsEmptyByDefault`, `TestCapabilityNeedsEndpointAndAudience`, `TestProductionIssuerRules`, `TestCapabilityOffNoCallback` (the settings fetch at a newer `settings_version` uses `CapContext`'s endpoint; with it off, the message is refused rather than calling out).
 
 - [ ] Tests first; implement; run; commit `feat(appauth): issuer entries with capability flags (default off)`.
 
-### Task 2b: Capability behaviour (design §9a)
+### Task 2c: Issuer registry in NATS KV with bounded propagation (design §12.2)
 
 **Files:**
-- Modify: `internal/appauth/registry.go` (snapshot of capabilities into the thread record at `CreateThread`; a live lookup of the issuer entry for tightening), `internal/agent/thread.go` (store the snapshot), the settings path (`approval_hold_seconds` treated as 0 unless the thread's app has both `signals` and `landing`), the approval path (`approval_wait_seconds = 0` → `approval_unavailable`).
+- Create: `internal/appauth/registrykv.go` (bucket `issuers`, history 1; entries with a `generation`; a watcher per node), `cmd/artctl` subcommand `issuers apply` (the only writer; reads `ISSUERS_FILE`, validates, writes).
+- Modify: `cmd/apigw/main.go`, `cmd/runtime/main.go` (load from KV and watch), the run step and outbound capability calls (read the entry's generation from the KV before using a capability).
+- Conformance: CAP-7, CAP-10.
+- Tests: `TestRegistryChangeReachesNodesWithin5s` (two nodes), `TestStepChecksGeneration` (a stale watcher still stops using an OFF capability at the next step), `TestEndpointChangeActsAsOff`, `TestIssuerRemovalStopsRunsWithPolicy`.
+
+- [ ] Tests first; implement; run; commit `feat(appauth): issuer registry in NATS KV, watched, with per-step generation check`.
+
+### Task 2b: Capability behaviour (design §9a, §12.1–§12.4)
+
+**Files:**
+- Modify: `internal/appauth/registry.go` (snapshot of capabilities into the thread record at `CreateThread`; a live lookup of the issuer entry for tightening), `internal/agent/thread.go` (store the snapshot), the settings path (`approval_hold_seconds` treated as 0 unless the thread's app has both `signals` and `landing`), the approval path (`approval_wait_seconds = 0` → `approval_unavailable`); settings with `approval_hold_seconds > 0` for an app lacking `signals` or `landing` refused (`hold_unavailable`); caller-sent history labelled at the ceiling; credentials destroyed when `connections` goes OFF; `CreateThreadResponse` returns the capability snapshot.
+- Conformance: CAP-4, CAP-5, CAP-6, CAP-8, CAP-9 (stub until R3), CAP-11 (stub until R3/R5).
 - Tests:
-  - `TestNoHoldWithoutSignalsAndLanding` (unanswered approval times out and the tool is refused; never held);
+  - `TestHoldRefusedWithoutSignalsAndLanding` (`hold_unavailable` at CreateThread and UpdateThreadSettings);
+  - `TestLostCapabilityTreatsHoldAsZero` (a live thread that loses the capability: unanswered approval times out, tool refused, never held);
   - `TestApprovalUnavailableWhenWaitZero`;
   - `TestCapabilityOffAppliesToLiveThreads` (connections stop injecting; signals stop and pending ones are dropped and audited; a held run expires at hold end without continuation);
   - `TestCapabilityOnOnlyNewThreads`.
@@ -69,7 +87,8 @@
 **Files:**
 - Move: `internal/kinauth` → `internal/appauth`, `internal/kinclient` → `internal/appclient`, `internal/kinfake` → `internal/appfake`, `internal/apigw/kin.go` → `internal/apigw/app.go` (and their tests); update imports.
 - Modify: `InternalThreadID` prefix `kt_` → `at_`; `RunInput.KinThread` removed (every thread is an app thread); telemetry allow-list `kt` → `at`, `agentruntime.kin.typ` → `agentruntime.app.typ`, metric `agentruntime.kin.refusals` → `agentruntime.app.refusals`, label value `kin` → `app`; log keys accordingly; docs/runbooks mentioning these.
-- Tests: `TestThreadKeyPrefix` (at_ + 58 hex); a temporary `TestNoKinIdentifiers` that allows only the `typ` constant strings until Task 1.
+- Conformance: TEL-1.
+- Tests: `TestThreadKeyPrefix` (at_ + 58 hex); `TestNoAppNameInMetricLabels`; a temporary `TestNoKinIdentifiers` that allows only the `typ` constant strings until Task 1.
 
 - [ ] Mechanical moves with `git mv`; fix imports; run `go build ./...`.
 - [ ] Rename identifiers; run `go test ./internal/... ./cmd/... -count=1 -timeout 30m`.
@@ -79,7 +98,9 @@
 
 **Files:**
 - Modify: `internal/appauth/message.go` (optional claim `history`, `sha256:` + 64 hex), `internal/apigw/app.go` (`kinSend` → `appSend`: without `CapContext`, require `history` equal to `sha256(JCS(messages))` and accept the request history; with it, refuse both a `history` claim and request history), `cmd/devissuer` (sign `history`), `internal/cli/chat` (send history and the matching token), `internal/appfake`.
-- Tests: `TestHistoryDigestMatch`, `TestHistoryDigestMismatch`, `TestHistoryRefusedWithContext`, `TestHistoryMissingWithoutContext`.
+- Pinned form and vectors: design §12.8 (JCS profile §9.1 over `{"v":1,"messages":[…]}` with every field present).
+- Conformance: HIS-1 … HIS-7.
+- Tests: `TestHistoryDigestMatch`, `TestHistoryDigestMismatch`, `TestHistoryRefusedWithContext`, `TestHistoryMissingWithoutContext`, `TestHistoryVectors` (both pinned vectors), `TestHistoryEmptyAndContinuation`, `TestHistoryTokenWithin2KiB`, `TestHistoryLabelledAtCeiling`.
 
 - [ ] Tests first; implement; run; commit `feat(appauth): history digest binds caller-sent history`.
 
@@ -93,6 +114,4 @@
 
 ## Order
 
-Task 1 waits for the Kin lead. Tasks 2 and 3 can start now, on the current
-`kin-…` constants (Task 1 swaps them later); Task 2b after Task 2; then Task 4, then Task 5. All
-five merge before R3 Task 1 starts.
+Task 1's first deliverable (the contract renames) merges first, before Kin's P4 S1; the rest of Task 1 follows. Tasks 2 and 3 can start now; Task 2c after Task 2; Task 2b after Tasks 2 and 2c; then Task 4, then Task 5. All merge before R3 Task 1 starts. END-1…5 and RM-1…3 belong to R3 (design §9 and §12.8).

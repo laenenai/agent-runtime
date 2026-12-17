@@ -1,7 +1,7 @@
 # One protocol, capabilities per app — design
 
 - **Date:** 2026-12-17
-- **Status:** Approved by the owner 2026-12-17 (direction: one product,
+- **Status:** Approved by the owner 2026-12-17; revised after the Kin lead's review (AGREE-WITH-CHANGES, §12–§13 override earlier text where they differ). Direction: one product,
   app-agnostic; optional capabilities per app; neutral names with **no**
   aliases). The contract rename needs the Kin lead's agreement.
 - **Supersedes:** the "profiles" part (§3, §5, and the lite rows of §6–§8) of
@@ -201,8 +201,9 @@ digest), approvals, cancel, watch token, and an output grant for `/get`.
 - **Holding** (pausing up to `approval_hold_seconds`, §9a of the contract)
   needs **both** `signals` and `landing`: without them the app could never
   learn that the run was held or resolved. For an app missing either, the
-  runtime treats `approval_hold_seconds` as 0: an unanswered approval times
-  out and the tool call is refused (fails closed); the run is never held.
+  runtime refuses a settings document asking for `approval_hold_seconds > 0`
+  (`failed_precondition hold_unavailable`, §12.1). "Treat as 0" applies only
+  when a live thread later loses the capability.
 - An app that wants **no approvals at all** sets `approval_wait_seconds` to 0:
   a tool that needs approval is refused at once with the declared code
   `approval_unavailable`.
@@ -235,6 +236,7 @@ built, so there is no drain window. From migration Task 1, old `kin-…` `typ`
 values are refused (`unauthenticated`, identical to an unknown `typ`). Dev
 data is reset with `mise run dev:reset`.
 
+
 ## 10. Decisions
 
 | Decision | Choice | Why |
@@ -252,3 +254,146 @@ data is reset with `mise run dev:reset`.
 - Exact Go interface names per capability and their default implementations.
 - The `artctl` UX for the new signed flows.
 - Migration order details inside each task.
+
+## 12. Revisions after the Kin lead's review (normative)
+
+### 12.1 Approvals and holds
+- A settings document with `approval_hold_seconds > 0` for an app lacking
+  `signals` or `landing` is **refused** at `CreateThread` and
+  `UpdateThreadSettings` with `failed_precondition`, code `hold_unavailable`.
+  "Treat as 0" applies only to a live thread whose app later loses a
+  capability.
+- Without `signals`, the in-run wait depends on the app watching
+  (`WatchRun`) or polling `GetRunStatus`. That is acceptable only because a
+  missed approval is refused, never run.
+- The `approval.requested` event carries the qualified tool name and
+  `action_hash` exactly as W-1's signal does, so an app without `signals`
+  can recompute the hash.
+
+### 12.2 Effective capabilities and propagation
+- **Effective = the thread's snapshot ∩ the current issuer entry.** A changed
+  `endpoint` or `audience` counts as **OFF** for live threads and ON only for
+  new ones. **Removing an issuer entry** turns everything off at once: live
+  runs stop (reason `policy`), and the operator purges that issuer's data with
+  `offboard_tenant` per tenant.
+- **Propagation:** the issuer registry lives in a NATS KV bucket
+  (`issuers`, written only by the operator command `artctl issuers apply`
+  from `ISSUERS_FILE`; history 1). Every node watches it; a change reaches
+  every node within **5 s**. Every run step and every outbound capability call
+  also reads the entry's **generation** from the KV (authoritative) and stops
+  using a capability the moment the generation shows it OFF.
+- `landing` OFF with landings pending: dropped, counted and audited, like
+  signals.
+
+### 12.3 Turning a capability OFF mid-run
+- **Held runs:** on OFF of `signals` or `landing`, every held approval of that
+  app moves `held → expired` **at once** through the run's outbox object
+  (W-1's single writer, `Transition`, author `capability_off`). A
+  continuation then gets `continuation_expired`; `GetRunStatus` answers
+  `ended`.
+- **Signal drops** go through the outbox object: OFF is a flag each delivery
+  attempt reads (like the cutoff), and the exclusive handler drops; no bulk
+  delete.
+- **Connections:** an injected credential lives at most until the current
+  step's deadline; the next tool call gets none. `disconnect` and stop are the
+  immediate cuts.
+- **Erasure never depends on a capability:** `shred` (run and thread),
+  `erase_subject`, `disconnect` and `offboard_tenant` are **core** and accepted
+  whatever the capabilities. Stored per-person credentials are destroyed when
+  `connections` goes OFF.
+
+### 12.4 Defaults
+- **`shred` is core from the first version** for every app, keyed
+  (issuer, tenant): without `landing` the 8-day run events are the only copy
+  of a conversation.
+- **`default_tools`:** a per-issuer allow-list, **empty by default** (fail
+  closed). Without `context`, `allowed_tools` = `default_tools`; at skill
+  activation it is intersected with the skill's tools. It is re-applied to a
+  held action on continuation.
+- **Caller-sent history counts at the thread's ceiling label:** the run label
+  starts at the join of the inputs' labels and the ceiling (the §11.1 interim
+  rule), never lower.
+- **Skills default:** every tenant of the app sees every skill in its
+  `skills_dir`; there is no per-tenant or per-person visibility.
+- **Continuations without `context`:** contract §9a.5's live re-check
+  (`context_revoked`) is replaced by the app's own re-check before it re-signs
+  the approval; `default_tools` is re-applied to the held action.
+
+### 12.5 Cross-app safety
+- At load, refuse duplicate `audience`, `jwks_url` (and key thumbprint),
+  `client_cert_sha256`, or capability endpoint origin across entries.
+- Each capability endpoint's origin must equal the origin of the entry's
+  `iss` (a dev-only override exists and is refused in production).
+- Runtime call tokens gain an `app` claim (the entry's `iss`), so the
+  receiving app checks the token is meant for it.
+- The §2.6 `act` table is keyed **by scope**, not by audience; one audience
+  may not be shared between a runtime-act capability (`context`, `landing`,
+  `signals`, `skills`) and a skill- or tool-act one (`memory`,
+  `connections`).
+- The "no `kin-…` names" rule applies to runtime code and constants; values an
+  app chooses (audiences, endpoints) are exempt.
+
+### 12.6 `end_thread`
+- Final: cancels running and held runs in W-1 order
+  (`approval_resolved{cancelled}` then `run_stopped`, reason `thread_ended`).
+- Leaves a **tombstone** keyed (issuer, thread): `CreateThread` (including a
+  replayed settings document, which has no `exp` or `jti`),
+  `UpdateThreadSettings` and `SendMessage` answer
+  `failed_precondition thread_ended`.
+- A later `resume`, whatever its `seq`, never revives the thread.
+- It does not shred; `shred` stays separate.
+
+### 12.7 Renames and cut-over
+- W-1 (§17), §10a and §15 are renamed to neutral terms **first**:
+  `stopped_by_app`, `cancelled {by: app}`, `ApplyAppControl`,
+  `app.agents.v1.RunSignals`, `at_`. This is the migration's first
+  deliverable and merges before Kin's P4 S1 vendors the contract.
+- `ApproveRequest.kin_approval = 5` → `app_approval = 5`: the binary wire
+  format is unchanged, but JSON and Connect field names change.
+- Kin's generator annotations (`kin.field`, `kin.method`, `kin.errors`) stay
+  Kin's; they are not part of the runtime's names.
+- `CreateThreadResponse` returns the capability snapshot, so the app can
+  detect a misconfigured entry.
+
+### 12.8 Conformance groups
+
+| Group | Cases | Owner |
+|---|---|---|
+| CAP | CAP-1 a capability without endpoint or audience refused at load; CAP-2 duplicate audience, endpoint origin, JWKS or certificate refused; CAP-3 `app-connect+jwt`/`app-job+jwt` without the capability refused, bytes identical to an unknown typ; CAP-4 no signals pushed without `signals` even when reachable; CAP-5 a hold > 0 refused without `signals`+`landing` (`hold_unavailable`); CAP-6 wait 0 → `approval_unavailable`; CAP-7 OFF mid-run takes effect at the next step or tool call, per capability; CAP-8 ON never reaches an existing thread; CAP-9 after `signals` OFF a held run's continuation gets `continuation_expired` and `GetRunStatus` answers `ended`; CAP-10 an endpoint or audience change acts as OFF; CAP-11 erasure and disconnect accepted after `connections` OFF; CAP-12 a capability endpoint whose origin differs from `iss` refused | migration Tasks 2, 2b, 2c; CAP-9 and CAP-11 complete in R3/R5 |
+| HIS | HIS-1 `history` required without `context`; HIS-2 refused with `context`; HIS-3 a digest mismatch refused; HIS-4 the pinned vector (below); HIS-5 empty history and a continuation (no new message); HIS-6 the token stays ≤ 2 KiB; HIS-7 caller-sent history is labelled at the ceiling | migration Task 4 |
+| END | END-1 running and held runs cancelled with signals in order; END-2 tombstone: `CreateThread` replay, `UpdateThreadSettings`, `SendMessage` refused; END-3 a later `resume` never revives; END-4 another tenant's thread refused; END-5 a re-signed `end_thread` answers `applied` or `stale` | R3 (control task) |
+| RM | RM-1 unsigned `CancelRun`, `EndThread`, `GetArtifact` not served; RM-2 `Approve` without `app_approval` → `unauthenticated` for every app; RM-3 every legacy run token refused | R3 delta 7 (last R3 task) |
+| CUT | CUT-1 every `kin-*` typ refused, bytes identical to an unknown typ | migration Task 1 |
+| TEL | TEL-1 `at` is an allowed key; no app or issuer name appears in metric labels | migration Task 3 |
+
+**Pinned history form (HIS-4).** `history` = `"sha256:"` + lowercase hex of
+SHA-256 over the contract's JCS profile (§9.1) of
+`{"v":1,"messages":[...]}`, where each message is the proto `Message` in its
+canonical JSON with **every field present** and default values written out:
+`{"id", "role", "content", "tool_calls":[{"id","name","arguments_json"}],
+"tool_call_id", "label"}`; strings are UTF-8, `arguments_json` stays a string
+(not parsed), and messages keep request order. Vectors:
+
+```
+{"messages":[{"content":"Summarise the attached brief.","id":"m1","label":"","role":"user","tool_call_id":"","tool_calls":[]},{"content":"Here is the summary.","id":"m2","label":"","role":"assistant","tool_call_id":"","tool_calls":[]}],"v":1}
+→ sha256:eb764f90119f9c901bf795cac9871f1bb0baf1d27f0c91bb6762964239db107b
+
+{"messages":[],"v":1}
+→ sha256:f4c58647ca26dc59ce0cd08d2f55ecf9d9cff4cce9b050e98b7f641d3a16b822
+```
+
+## 13. Review response (Kin lead, review of `acd0754`)
+
+| # | Finding | Response |
+|---|---|---|
+| 1 | Hold silently treated as 0; WatchRun dependence; event fields | Accepted: `hold_unavailable` at settings time (§12.1); dependence stated; `approval.requested` carries the qualified tool and `action_hash` as W-1 defines them. |
+| 2 | Effective set, endpoint/audience change, entry removal, propagation, `landing` OFF | Accepted: snapshot ∩ current; a change acts as OFF; removal stops runs (`policy`) and is followed by `offboard_tenant`; NATS KV registry with a 5 s bound plus a per-step generation check; pending landings dropped and audited (§12.2). |
+| 3 | OFF races: held runs, signal drops, credentials, stranded erasure | Accepted: `held → expired` at once via `Transition` (author `capability_off`); drops through the outbox object; credential lifetime ≤ step deadline; erasure is core and credentials are destroyed on OFF (§12.3). |
+| 4 | Defaults: shred, `allowed_tools`, history label, skill visibility | Accepted: `shred` core from v1; `default_tools` empty by default; history at the ceiling; skill visibility stated (§12.4). |
+| 5 | Audience confusion and cross-app endpoints | Accepted: uniqueness at load, endpoint origin = `iss` origin, `app` claim in call tokens, act table by scope (§12.5). |
+| 6 | No-`kin` rule vs. app-chosen audiences | Accepted: app-chosen values exempt (§12.5). |
+| 7 | `end_thread` semantics | Accepted: final, tombstone, W-1 order with `thread_ended`, no revival, no shred (§12.6). |
+| 8 | Names pinned in W-1, §10a, §15; `kin_approval` JSON break | Accepted: renamed first as migration Task 1's first deliverable, before Kin's P4 S1; the JSON/Connect break called out (§12.7). |
+| 9 | Properties after the rename; lost `context_revoked` without `context` | Accepted: stated, with `default_tools` re-applied (§12.4). |
+| 10 | Kin's P4 changes | Noted (Kin side). Confirmed: `kin.field`, `kin.method`, `kin.errors` stay Kin's generator annotations; `CreateThreadResponse` returns the capability snapshot (§12.7); the client certificate is required on every call. |
+| 11 | Missing conformance cases | Accepted: CAP, HIS (with the pinned vector), END, RM, CUT, TEL (§12.8). |
