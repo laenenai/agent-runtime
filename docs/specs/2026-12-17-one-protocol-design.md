@@ -1,7 +1,7 @@
 # One protocol, capabilities per app — design
 
 - **Date:** 2026-12-17
-- **Status:** Approved by the owner 2026-12-17; revised after the Kin lead's review (AGREE-WITH-CHANGES, §12–§13 override earlier text where they differ). Direction: one product,
+- **Status:** **Approved by the owner 2026-12-17 (final, after Kin's review rounds 1–2 and R2-6); agreed by the Kin lead.** §12–§13 override earlier text where they differ.
   app-agnostic; optional capabilities per app; neutral names with **no**
   aliases). The contract rename needs the Kin lead's agreement.
 - **Supersedes:** the "profiles" part (§3, §5, and the lite rows of §6–§8) of
