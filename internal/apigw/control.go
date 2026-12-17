@@ -86,6 +86,52 @@ func (c controlCaller) authorize(tenant string) error {
 	}
 }
 
+// authorizeIssuer keeps a tenant admin inside its own app: the same tenant id
+// under another issuer is another tenant, so naming that issuer must not widen
+// the admin's scope.
+func (c controlCaller) authorizeIssuer(issuer string) error {
+	if c.role == controlRoleTenant && issuer != c.issuer {
+		return permissionDenied("admin may only manage its own issuer's switches")
+	}
+	return nil
+}
+
+// issuerKnown reports whether iss names an app this gateway trusts: the
+// run-token verifier's issuer (the dev/lite app) or one in the Kin registry.
+func (a *api) issuerKnown(iss string) bool {
+	if iss == "" {
+		return false
+	}
+	if a.liteIssuer != "" && iss == a.liteIssuer {
+		return true
+	}
+	if a.kin == nil {
+		return false
+	}
+	_, ok := a.kin.Lookup(iss)
+	return ok
+}
+
+// tenantKeyFor resolves a tenant scope to the key the switch is stored under.
+// A tenant target must name the issuer it belongs to, and that issuer must be
+// one this gateway trusts; deriving an address from a guess would make an
+// operator's stop silently miss.
+func (a *api) tenantKeyFor(tenant, issuer string) (tenancy.Key, error) {
+	if tenant == "" {
+		return tenancy.Key{}, nil
+	}
+	if !natsx.ValidID(tenant) {
+		return tenancy.Key{}, invalidArgument("tenant")
+	}
+	if issuer == "" {
+		return tenancy.Key{}, controlInvalid("issuer is required for a tenant target")
+	}
+	if !a.issuerKnown(issuer) {
+		return tenancy.Key{}, controlInvalid("unknown issuer")
+	}
+	return tenancy.KeyFor(issuer, tenant), nil
+}
+
 // Stop sets a switch, then publishes its audit record.
 func (a *api) Stop(
 	ctx context.Context,
@@ -95,11 +141,15 @@ func (a *api) Stop(
 	if err != nil {
 		return nil, err
 	}
-	kind, name, tenant, key, err := controlTarget(req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), c.issuer)
-	if err != nil {
+	tenant := req.Msg.GetTenant()
+	if err := c.authorize(tenant); err != nil {
 		return nil, err
 	}
-	if err := c.authorize(tenant); err != nil {
+	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
+		return nil, err
+	}
+	kind, name, tenant, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
+	if err != nil {
 		return nil, err
 	}
 	reason := req.Msg.GetReason()
@@ -167,11 +217,15 @@ func (a *api) Resume(
 	if err != nil {
 		return nil, err
 	}
-	kind, name, tenant, key, err := controlTarget(req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), c.issuer)
-	if err != nil {
+	tenant := req.Msg.GetTenant()
+	if err := c.authorize(tenant); err != nil {
 		return nil, err
 	}
-	if err := c.authorize(tenant); err != nil {
+	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
+		return nil, err
+	}
+	kind, name, tenant, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
+	if err != nil {
 		return nil, err
 	}
 
@@ -232,9 +286,12 @@ func (a *api) List(
 	if err := c.authorize(tenant); err != nil {
 		return nil, err
 	}
-	tenantKey := tenancy.Key{}
-	if tenant != "" {
-		tenantKey = tenancy.KeyFor(c.issuer, tenant)
+	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
+		return nil, err
+	}
+	tenantKey, err := a.tenantKeyFor(tenant, req.Msg.GetIssuer())
+	if err != nil {
+		return nil, err
 	}
 
 	kv, err := a.controlKV(ctx)
@@ -293,9 +350,9 @@ func (a *api) List(
 
 // controlTarget validates a kind, name and tenant and builds the switch key
 // through controls.Key. The tenant scope is resolved to a tenant key from the
-// verified issuer, so a raw tenant id never becomes a key. Every value here
-// comes from the request except issuer, which comes from the verified token.
-func controlTarget(rawKind, rawName, tenant, issuer string) (controls.Kind, string, string, string, error) {
+// issuer the request names, so a raw tenant id never becomes a key. Every value
+// here comes from the request.
+func (a *api) controlTarget(rawKind, rawName, tenant, issuer string) (controls.Kind, string, string, string, error) {
 	kind := controls.Kind(rawKind)
 	switch kind {
 	case controls.KindTool, controls.KindSkill, controls.KindModel, controls.KindRuns:
@@ -309,15 +366,9 @@ func controlTarget(rawKind, rawName, tenant, issuer string) (controls.Kind, stri
 	} else if rawName == "" {
 		return "", "", "", "", controlInvalid("name is required")
 	}
-	k := tenancy.Key{}
-	if tenant != "" {
-		if !natsx.ValidID(tenant) {
-			return "", "", "", "", invalidArgument("tenant")
-		}
-		if issuer == "" {
-			return "", "", "", "", controlInvalid("tenant requires a verified issuer")
-		}
-		k = tenancy.KeyFor(issuer, tenant)
+	k, err := a.tenantKeyFor(tenant, issuer)
+	if err != nil {
+		return "", "", "", "", err
 	}
 	key, err := controls.Key(kind, rawName, k)
 	if err != nil {

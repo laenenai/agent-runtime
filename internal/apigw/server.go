@@ -188,6 +188,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		kinClient:       cfg.KinClient,
 		kinSigner:       cfg.KinSigner,
 		replay:          cfg.Replay,
+		liteIssuer:      cfg.Issuer,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
@@ -281,6 +282,10 @@ type api struct {
 	kinClient       *kinclient.Client
 	kinSigner       *toolauth.Signer
 	replay          authn.ReplayCache
+	// liteIssuer is the iss the run-token verifier accepts (the dev/lite app).
+	// It is a known issuer for an operator tenant target even though it has no
+	// Kin registry entry.
+	liteIssuer string
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway

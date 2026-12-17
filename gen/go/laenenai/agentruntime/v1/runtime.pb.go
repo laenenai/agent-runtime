@@ -1389,7 +1389,11 @@ type StopRequest struct {
 	Reason string `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
 	// DurationSec expires the switch after this many seconds. Zero means no
 	// expiry; the server caps it at 30 days.
-	DurationSec   int64 `protobuf:"varint,5,opt,name=duration_sec,json=durationSec,proto3" json:"duration_sec,omitempty"`
+	DurationSec int64 `protobuf:"varint,5,opt,name=duration_sec,json=durationSec,proto3" json:"duration_sec,omitempty"`
+	// Issuer is the verified issuer the tenant belongs to. Required when Tenant
+	// is non-empty: the switch is keyed by (issuer, tenant), never the raw tenant
+	// alone. It must name an issuer the gateway trusts.
+	Issuer        string `protobuf:"bytes,6,opt,name=issuer,proto3" json:"issuer,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1459,6 +1463,13 @@ func (x *StopRequest) GetDurationSec() int64 {
 	return 0
 }
 
+func (x *StopRequest) GetIssuer() string {
+	if x != nil {
+		return x.Issuer
+	}
+	return ""
+}
+
 // StopResponse is empty: the switch is in the control store.
 type StopResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1504,7 +1515,11 @@ type ResumeRequest struct {
 	// Name is the tool, skill or model name. It is empty for runs.
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// Tenant scopes the switch. Empty means global.
-	Tenant        string `protobuf:"bytes,3,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Tenant string `protobuf:"bytes,3,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	// Issuer is the verified issuer the tenant belongs to. Required when Tenant
+	// is non-empty: the switch is keyed by (issuer, tenant), never the raw tenant
+	// alone. It must name an issuer the gateway trusts.
+	Issuer        string `protobuf:"bytes,4,opt,name=issuer,proto3" json:"issuer,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1560,6 +1575,13 @@ func (x *ResumeRequest) GetTenant() string {
 	return ""
 }
 
+func (x *ResumeRequest) GetIssuer() string {
+	if x != nil {
+		return x.Issuer
+	}
+	return ""
+}
+
 // ResumeResponse is empty: the switch is gone.
 type ResumeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1601,7 +1623,10 @@ func (*ResumeResponse) Descriptor() ([]byte, []int) {
 type ListRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tenant scopes the answer. Empty means the global scope.
-	Tenant        string `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Tenant string `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	// Issuer is the verified issuer the tenant belongs to. Required when Tenant
+	// is non-empty, for the same reason a stop needs it.
+	Issuer        string `protobuf:"bytes,2,opt,name=issuer,proto3" json:"issuer,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1639,6 +1664,13 @@ func (*ListRequest) Descriptor() ([]byte, []int) {
 func (x *ListRequest) GetTenant() string {
 	if x != nil {
 		return x.Tenant
+	}
+	return ""
+}
+
+func (x *ListRequest) GetIssuer() string {
+	if x != nil {
+		return x.Issuer
 	}
 	return ""
 }
@@ -1980,21 +2012,24 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\astep_id\x18\x03 \x01(\tR\x06stepId\x12\x18\n" +
 	"\aattempt\x18\x04 \x01(\tR\aattempt\x12!\n" +
 	"\fpayload_json\x18\x05 \x01(\tR\vpayloadJson\x12*\n" +
-	"\x02ts\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x02ts\"\x88\x01\n" +
+	"\x02ts\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x02ts\"\xa0\x01\n" +
 	"\vStopRequest\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +
 	"\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12!\n" +
-	"\fduration_sec\x18\x05 \x01(\x03R\vdurationSec\"\x0e\n" +
-	"\fStopResponse\"O\n" +
+	"\fduration_sec\x18\x05 \x01(\x03R\vdurationSec\x12\x16\n" +
+	"\x06issuer\x18\x06 \x01(\tR\x06issuer\"\x0e\n" +
+	"\fStopResponse\"g\n" +
 	"\rResumeRequest\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +
-	"\x06tenant\x18\x03 \x01(\tR\x06tenant\"\x10\n" +
-	"\x0eResumeResponse\"%\n" +
+	"\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x16\n" +
+	"\x06issuer\x18\x04 \x01(\tR\x06issuer\"\x10\n" +
+	"\x0eResumeResponse\"=\n" +
 	"\vListRequest\x12\x16\n" +
-	"\x06tenant\x18\x01 \x01(\tR\x06tenant\"L\n" +
+	"\x06tenant\x18\x01 \x01(\tR\x06tenant\x12\x16\n" +
+	"\x06issuer\x18\x02 \x01(\tR\x06issuer\"L\n" +
 	"\fListResponse\x12<\n" +
 	"\bswitches\x18\x01 \x03(\v2 .laenenai.agentruntime.v1.SwitchR\bswitches\"2\n" +
 	"\x16ApplyKinControlRequest\x12\x18\n" +

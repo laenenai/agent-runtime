@@ -304,6 +304,10 @@ message StopRequest {
   // DurationSec expires the switch after this many seconds. Zero means no
   // expiry; the server caps it at 30 days.
   int64 duration_sec = 5;
+  // Issuer is the verified issuer the tenant belongs to. Required when Tenant
+  // is non-empty: the switch is keyed by (issuer, tenant), never the raw tenant
+  // alone. It must name an issuer the gateway trusts.
+  string issuer = 6;
 }
 
 // StopResponse is empty: the switch is in the control store.
@@ -317,6 +321,10 @@ message ResumeRequest {
   string name = 2;
   // Tenant scopes the switch. Empty means global.
   string tenant = 3;
+  // Issuer is the verified issuer the tenant belongs to. Required when Tenant
+  // is non-empty: the switch is keyed by (issuer, tenant), never the raw tenant
+  // alone. It must name an issuer the gateway trusts.
+  string issuer = 4;
 }
 
 // ResumeResponse is empty: the switch is gone.
@@ -326,6 +334,9 @@ message ResumeResponse {}
 message ListRequest {
   // Tenant scopes the answer. Empty means the global scope.
   string tenant = 1;
+  // Issuer is the verified issuer the tenant belongs to. Required when Tenant
+  // is non-empty, for the same reason a stop needs it.
+  string issuer = 2;
 }
 
 // ListResponse carries the active switches.

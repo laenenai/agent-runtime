@@ -637,6 +637,12 @@ components:
           type: string
           title: tenant
           description: Tenant scopes the answer. Empty means the global scope.
+        issuer:
+          type: string
+          title: issuer
+          description: |-
+            Issuer is the verified issuer the tenant belongs to. Required when Tenant
+             is non-empty, for the same reason a stop needs it.
       title: ListRequest
       additionalProperties: false
       description: ListRequest asks for the switches in force.
@@ -743,6 +749,13 @@ components:
           type: string
           title: tenant
           description: Tenant scopes the switch. Empty means global.
+        issuer:
+          type: string
+          title: issuer
+          description: |-
+            Issuer is the verified issuer the tenant belongs to. Required when Tenant
+             is non-empty: the switch is keyed by (issuer, tenant), never the raw tenant
+             alone. It must name an issuer the gateway trusts.
       title: ResumeRequest
       additionalProperties: false
       description: ResumeRequest removes one switch.
@@ -891,6 +904,13 @@ components:
           description: |-
             DurationSec expires the switch after this many seconds. Zero means no
              expiry; the server caps it at 30 days.
+        issuer:
+          type: string
+          title: issuer
+          description: |-
+            Issuer is the verified issuer the tenant belongs to. Required when Tenant
+             is non-empty: the switch is keyed by (issuer, tenant), never the raw tenant
+             alone. It must name an issuer the gateway trusts.
       title: StopRequest
       additionalProperties: false
       description: StopRequest sets one switch.

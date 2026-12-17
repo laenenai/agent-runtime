@@ -94,6 +94,7 @@ func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Di
 		Kind:        string(kind),
 		Name:        name,
 		Tenant:      tenant,
+		Issuer:      issuer,
 		Reason:      *reason,
 		DurationSec: int64(*ttl / time.Second),
 	})
@@ -129,6 +130,7 @@ func Resume(ctx context.Context, cfg Config, args []string, out io.Writer, dial 
 		Kind:   string(kind),
 		Name:   name,
 		Tenant: tenant,
+		Issuer: issuer,
 	})
 	withDevHeaders(req, role, tenant, user)
 	if _, err := client.Resume(ctx, req); err != nil {
@@ -150,12 +152,17 @@ func Controls(ctx context.Context, cfg Config, args []string, out io.Writer, dia
 		return err
 	}
 
-	base, tenant, _, user, role := common.values()
-	if tenant != "" && !natsx.ValidID(tenant) {
-		return fmt.Errorf("controls: tenant: %w", natsx.ErrInvalidID)
+	base, tenant, issuer, user, role := common.values()
+	if tenant != "" {
+		if !natsx.ValidID(tenant) {
+			return fmt.Errorf("controls: tenant: %w", natsx.ErrInvalidID)
+		}
+		if strings.TrimSpace(issuer) == "" {
+			return errors.New("controls: tenant requires --issuer (the app's verified issuer)")
+		}
 	}
 	client := dial(base)
-	req := connect.NewRequest(&v1.ListRequest{Tenant: tenant})
+	req := connect.NewRequest(&v1.ListRequest{Tenant: tenant, Issuer: issuer})
 	withDevHeaders(req, role, tenant, user)
 	res, err := client.List(ctx, req)
 	if err != nil {

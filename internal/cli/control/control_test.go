@@ -74,7 +74,7 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 			name: "a tenant tool for two hours",
 			args: []string{"tool", "python", "--tenant", "t1", "--issuer", "https://a.example", "--reason", "INC-2041 duplicate bookings", "--for", "2h"},
 			want: &v1.StopRequest{
-				Kind: "tool", Name: "python", Tenant: "t1",
+				Kind: "tool", Name: "python", Tenant: "t1", Issuer: "https://a.example",
 				Reason: "INC-2041 duplicate bookings", DurationSec: 7200,
 			},
 			wantRole: control.DefaultRole,
@@ -91,7 +91,7 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 			name: "a model name with a slash and a tenant admin",
 			args: []string{"model", "zai-org/GLM-5.3", "--tenant", "t1", "--issuer", "https://a.example", "--reason", "cost", "--user", "op", "--role", "tenant-admin"},
 			want: &v1.StopRequest{
-				Kind: "model", Name: "zai-org/GLM-5.3", Tenant: "t1", Reason: "cost",
+				Kind: "model", Name: "zai-org/GLM-5.3", Tenant: "t1", Issuer: "https://a.example", Reason: "cost",
 			},
 			wantRole: "tenant-admin",
 		},
@@ -118,6 +118,7 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 			if got := fake.stop; got.GetKind() != tt.want.GetKind() ||
 				got.GetName() != tt.want.GetName() ||
 				got.GetTenant() != tt.want.GetTenant() ||
+				got.GetIssuer() != tt.want.GetIssuer() ||
 				got.GetReason() != tt.want.GetReason() ||
 				got.GetDurationSec() != tt.want.GetDurationSec() {
 				t.Errorf("StopRequest = %+v, want %+v", got, tt.want)
@@ -218,6 +219,52 @@ func TestTenantRequiresIssuer(t *testing.T) {
 	}
 	if fake.stop != nil {
 		t.Errorf("sent a request despite the error: %+v", fake.stop)
+	}
+}
+
+// TestResumeCommandSendsIssuer proves a tenant-scoped resume carries the issuer
+// its tenant key is derived from.
+func TestResumeCommandSendsIssuer(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeClient{}
+	var out bytes.Buffer
+	err := control.Resume(context.Background(), control.Config{API: "http://example.test"},
+		[]string{"runs", "--tenant", "t1", "--issuer", "https://a.example"}, &out,
+		func(string) control.Client { return fake })
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if fake.resume == nil {
+		t.Fatal("Resume sent no request")
+	}
+	if got := fake.resume.GetIssuer(); got != "https://a.example" {
+		t.Errorf("Resume issuer = %q, want the named issuer", got)
+	}
+}
+
+// TestControlsCommandRequiresAndSendsIssuer proves a tenant-scoped list names
+// its issuer, and that leaving it out is refused before a request is sent.
+func TestControlsCommandRequiresAndSendsIssuer(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	if err := control.Controls(context.Background(), control.Config{API: "http://example.test"},
+		[]string{"--tenant", "t1"}, &out, func(string) control.Client { return &fakeClient{} }); err == nil {
+		t.Fatal("Controls without --issuer: want an error")
+	}
+
+	fake := &fakeClient{}
+	if err := control.Controls(context.Background(), control.Config{API: "http://example.test"},
+		[]string{"--tenant", "t1", "--issuer", "https://a.example"}, &out,
+		func(string) control.Client { return fake }); err != nil {
+		t.Fatalf("Controls: %v", err)
+	}
+	if fake.list == nil {
+		t.Fatal("Controls sent no request")
+	}
+	if got := fake.list.GetIssuer(); got != "https://a.example" {
+		t.Errorf("List issuer = %q, want the named issuer", got)
 	}
 }
 

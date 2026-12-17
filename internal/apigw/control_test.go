@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -69,6 +72,117 @@ func controlTestContext(t *testing.T) context.Context {
 	return ctx
 }
 
+// controlRegistry builds an issuer registry with the named issuer entries, so
+// a control request can name a tenant that belongs to a known app.
+func controlRegistry(t *testing.T, issuers ...string) *kinauth.Registry {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString("deployment_id: \"agent-runtime:test\"\nissuers:\n")
+	for i, iss := range issuers {
+		fmt.Fprintf(&b, "  - iss: %q\n    jwks_url: %q\n    typs: [kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt, kin-control+jwt]\n    dev: true\n",
+			iss, fmt.Sprintf("https://jwks.example/%d", i))
+	}
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("write issuer registry: %v", err)
+	}
+	reg, err := kinauth.LoadIssuers(path, false)
+	if err != nil {
+		t.Fatalf("load issuer registry: %v", err)
+	}
+	return reg
+}
+
+// TestOperatorStopHitsTenantOfIssuer proves an operator's stop is scoped by the
+// issuer the request names, not by the caller's issuer and not by the raw
+// tenant id alone: two apps with the same tenant id must not share a switch.
+func TestOperatorStopHitsTenantOfIssuer(t *testing.T) {
+	t.Parallel()
+
+	_, js := testenv.NATS(t)
+	const (
+		issA = "https://a.example"
+		issB = "https://b.example"
+	)
+	c := newControlClient(t, apigw.Config{DevAuth: true, Kin: controlRegistry(t, issA, issB)}, js)
+	ctx := controlTestContext(t)
+
+	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "runs", Tenant: "t1", Issuer: issA, Reason: "A's runs are stopped",
+	}, "platform_admin", "t1", "u1")); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	watchCtx, stop := context.WithCancel(ctx)
+	t.Cleanup(stop)
+	w, err := controls.NewWatcher(watchCtx, js)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	select {
+	case <-w.Ready():
+	case <-ctx.Done():
+		t.Fatalf("control watcher not ready: %v", ctx.Err())
+	}
+
+	now := time.Now().UTC()
+	if _, ok := w.Snapshot().RunsStopped(tenancy.KeyFor(issA, "t1"), now); !ok {
+		t.Fatal("A's tenant is not stopped by its own issuer's switch")
+	}
+	if _, ok := w.Snapshot().RunsStopped(tenancy.KeyFor(issB, "t1"), now); ok {
+		t.Fatal("A's switch stopped B's tenant with the same tenant id")
+	}
+}
+
+// TestOperatorStopWithoutIssuerRefused proves a tenant-scoped request must name
+// the issuer its tenant key is derived from; guessing one would make the stop
+// silently miss.
+func TestOperatorStopWithoutIssuerRefused(t *testing.T) {
+	t.Parallel()
+
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "runs", Tenant: "t1", Reason: "no issuer",
+	}, "platform_admin", "t1", "u1"))
+	if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if keys, err := kv.Keys(ctx); err == nil && len(keys) != 0 {
+		t.Fatalf("a refused stop wrote %v", keys)
+	}
+}
+
+// TestOperatorStopUnknownIssuerRefused proves an issuer outside the gateway's
+// trust set cannot be used to address a tenant.
+func TestOperatorStopUnknownIssuerRefused(t *testing.T) {
+	t.Parallel()
+
+	_, js := testenv.NATS(t)
+	c := newControlClient(t, apigw.Config{DevAuth: true, Kin: controlRegistry(t, "https://a.example")}, js)
+	ctx := controlTestContext(t)
+
+	_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		Kind: "runs", Tenant: "t1", Issuer: "https://unknown.example", Reason: "unknown issuer",
+	}, "platform_admin", "t1", "u1"))
+	if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if keys, err := kv.Keys(ctx); err == nil && len(keys) != 0 {
+		t.Fatalf("a refused stop wrote %v", keys)
+	}
+}
+
 // TestStopWritesKVAndAudits proves Stop stores the switch through controls.Key
 // and publishes one audit record whose message ID is the KV revision.
 func TestStopWritesKVAndAudits(t *testing.T) {
@@ -82,6 +196,7 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 		Kind:        "tool",
 		Name:        "python",
 		Tenant:      "t1",
+		Issuer:      authtest.DefaultIssuer,
 		Reason:      "INC-2041 duplicate bookings",
 		DurationSec: 3600,
 	}, "platform_admin", "t1", "u1"))
@@ -161,7 +276,7 @@ func TestResumeDeletes(t *testing.T) {
 	stop := &v1.StopRequest{
 		Kind:   "skill",
 		Name:   "invoice-intake",
-		Tenant: "t1",
+		Tenant: "t1", Issuer: authtest.DefaultIssuer,
 		Reason: "INC-7 bad skill",
 	}
 	if _, err := c.Stop(ctx, controlRequest(stop, "platform_admin", "t1", "u1")); err != nil {
@@ -170,7 +285,7 @@ func TestResumeDeletes(t *testing.T) {
 	if _, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
 		Kind:   "skill",
 		Name:   "invoice-intake",
-		Tenant: "t1",
+		Tenant: "t1", Issuer: authtest.DefaultIssuer,
 	}, "platform_admin", "t1", "u2")); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -277,7 +392,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
 		Kind:   "tool",
 		Name:   "fetch_url",
-		Tenant: "t2",
+		Tenant: "t2", Issuer: authtest.DefaultIssuer,
 		Reason: "INC-9",
 	}, "platform_admin", "t2", "admin")); err != nil {
 		t.Fatalf("platform Stop: %v", err)
@@ -291,7 +406,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 			name: "stop another tenant",
 			call: func() error {
 				_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-					Kind: "tool", Name: "python", Tenant: "t2", Reason: "nope",
+					Kind: "tool", Name: "python", Tenant: "t2", Issuer: authtest.DefaultIssuer, Reason: "nope",
 				}, "admin", "t1", "u1"))
 				return err
 			},
@@ -300,7 +415,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 			name: "resume another tenant",
 			call: func() error {
 				_, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
-					Kind: "tool", Name: "fetch_url", Tenant: "t2",
+					Kind: "tool", Name: "fetch_url", Tenant: "t2", Issuer: authtest.DefaultIssuer,
 				}, "admin", "t1", "u1"))
 				return err
 			},
@@ -309,7 +424,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 			name: "list another tenant",
 			call: func() error {
 				_, err := c.List(ctx, controlRequest(&v1.ListRequest{
-					Tenant: "t2",
+					Tenant: "t2", Issuer: authtest.DefaultIssuer,
 				}, "admin", "t1", "u1"))
 				return err
 			},
@@ -347,7 +462,7 @@ func TestControlRolesFromToken(t *testing.T) {
 	ctx := controlTestContext(t)
 
 	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "t1", Reason: "own tenant",
+		Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "own tenant",
 	}, "admin", "t1", "u1")); err != nil {
 		t.Fatalf("tenant admin stopping its own tenant: %v", err)
 	}
@@ -394,7 +509,7 @@ func TestReasonRequired(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-				Kind: "tool", Name: "python", Tenant: "t1", Reason: tt.reason,
+				Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: tt.reason,
 			}, "platform_admin", "t1", "u1"))
 			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
@@ -404,7 +519,7 @@ func TestReasonRequired(t *testing.T) {
 
 	// Exactly 200 characters is allowed.
 	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "t1", Reason: strings.Repeat("x", 200),
+		Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: strings.Repeat("x", 200),
 	}, "platform_admin", "t1", "u1")); err != nil {
 		t.Fatalf("Stop with a 200-character reason: %v", err)
 	}
@@ -420,7 +535,7 @@ func TestStopDurationLimit(t *testing.T) {
 	const maxStopSeconds = 30 * 24 * 60 * 60
 	for _, seconds := range []int64{-1, maxStopSeconds + 1} {
 		_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-			Kind: "tool", Name: "python", Tenant: "t1", Reason: "x", DurationSec: seconds,
+			Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "x", DurationSec: seconds,
 		}, "platform_admin", "t1", "u1"))
 		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 			t.Errorf("duration %ds: code = %v, want InvalidArgument (err: %v)", seconds, code, err)
@@ -428,7 +543,7 @@ func TestStopDurationLimit(t *testing.T) {
 	}
 
 	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "t1", Reason: "x", DurationSec: maxStopSeconds,
+		Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "x", DurationSec: maxStopSeconds,
 	}, "platform_admin", "t1", "u1")); err != nil {
 		t.Fatalf("Stop for 30 days: %v", err)
 	}
@@ -445,8 +560,8 @@ func TestListScoped(t *testing.T) {
 
 	stops := []*v1.StopRequest{
 		{Kind: "tool", Name: "global_tool", Reason: "global"},
-		{Kind: "tool", Name: "t1_tool", Tenant: "t1", Reason: "t1 only"},
-		{Kind: "model", Name: "t2-model", Tenant: "t2", Reason: "t2 only"},
+		{Kind: "tool", Name: "t1_tool", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "t1 only"},
+		{Kind: "model", Name: "t2-model", Tenant: "t2", Issuer: authtest.DefaultIssuer, Reason: "t2 only"},
 	}
 	for _, stop := range stops {
 		if _, err := c.Stop(ctx, controlRequest(stop, "platform_admin", "t1", "u1")); err != nil {
@@ -486,7 +601,7 @@ func TestListScoped(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			res, err := c.List(ctx, controlRequest(&v1.ListRequest{
-				Tenant: tt.tenant,
+				Tenant: tt.tenant, Issuer: authtest.DefaultIssuer,
 			}, tt.role, tt.home, "u1"))
 			if tt.code != 0 {
 				if got := connect.CodeOf(err); got != tt.code {
