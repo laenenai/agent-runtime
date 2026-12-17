@@ -33,7 +33,9 @@ go-jose v4, `internal/keyring` + `internal/seal`, `internal/jcs`,
 - Control `seq` is per `(tenant key, target)`; a command is applied only if `seq` > last applied `seq` for that exact target, else answered `stale` (same seq, new jti included).
 - Timed stops end at `decided + duration_seconds` (NumericDate seconds), whatever the delivery delay.
 - Kin's stops are a separate key space from operator stops; a Kin resume never lifts an operator stop and vice versa; a resume lifts exactly its target.
-- `cancel_run` target `{thread, mjti}`; a cancelled `mjti` is kept until that message token's maximum life could have passed. The runtime may not have seen the token yet, so it keeps the entry for `decided + 900 + thread max_run_seconds + 60` s (900 s = the message token's maximum lifetime), so a late `SendMessage` is refused.
+- `cancel_run` target `{thread, mjti}`; a cancelled `mjti` is kept until that message token's maximum life could have passed. The runtime may not have seen the token yet, so it keeps the entry for `decided + 900 + 604800 + 60` s: 900 s is the message token's maximum lifetime and 604,800 s the contract's platform ceiling for `max_run_seconds` (§2.3), never the thread's current setting, because settings can change after the cancel is decided (Kin lead, 2026-12-17). That mjti is refused for the whole window, and each refusal is counted on a metric outcome with no ids.
+- `cancel_run` seq is strictly increasing per (issuer, tenant, thread, mjti), i.e. per run, using the tenant key (which includes the issuer), and is separate from stop/resume seq per target.
+- **Space-scoped stops (Kin lead, 2026-12-17):** a space-scoped stop matches only threads whose settings carry that `space`. **A thread with no space is never matched by a space-scoped stop**; org-wide (tenant) and thread stops still apply. Kin threads come in three kinds: space conversations (space always set), direct conversations between named people (no space), and private assistant threads under a message in a shared conversation (space = the source conversation's space; none under a direct conversation). Tests cover all three.
 - Actions `shred`, `erase_subject`, `disconnect`, `offboard_tenant` → `ApplyKinControl` answers `Unimplemented` in R3 (R5/R7).
 - Held state: sealed under a per-run DEK (key id `run/<thread>/<run>`, KEK = the tenant's workspace KEK); deleted on use or at `held_until`; a held run continues at most once.
 - Every key and subject uses `tenancy.Key` (issuer + tenant); no raw tenant, thread or person id in telemetry; `causation_id` of an event caused by a Kin command = the command's `jti`.
@@ -190,7 +192,7 @@ go-jose v4, `internal/keyring` + `internal/seal`, `internal/jcs`,
 
 **Interfaces:**
 - Consumes: Task 4 `Store.Apply`.
-- Produces: KV key `kincancel.<tenantkey>.<kt>.<mjti>` with TTL from `decided` = 900 + the thread's `max_run_seconds` + 60 s (see Global Constraints); `func (v View) Cancelled(k tenancy.Key, thread, mjti string) bool`.
+- Produces: KV key `kincancel.<tenantkey>.<kt>.<mjti>` with TTL from `decided` = 900 + 604800 (the platform max_run_seconds ceiling) + 60 s (see Global Constraints); `func (v View) Cancelled(k tenancy.Key, thread, mjti string) bool`.
 - [ ] **Step 1: Failing tests**
   - `TestCancelNextStep`: cancel during a model step → run ends `cancelled {by: kin}` before the next step (CAN-1).
   - `TestCancelWhileAwaitingApproval`: run waiting on approval → ends `cancelled`, the awakeable resolved as withdrawn, `approval.resolved` reason `cancelled` (CAN-3).
