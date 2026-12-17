@@ -1,20 +1,47 @@
-# Kin R3: controls, approvals and continuation — Implementation Plan
+# R3: controls, approvals and continuation — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Depends on the one-protocol migration** (`docs/superpowers/plans/2026-12-17-one-protocol-migration.md`, design `docs/specs/2026-12-17-one-protocol-design.md`, owner-approved): R3 starts only after it has merged (neutral names, issuer capabilities, the registry in KV, `appauth`/`appclient`/`appfake`, the `at_` thread key). See "One-protocol delta" at the end.
+## Owner summary
+
+What R3 and W-1 deliver, in plain words (for the owner's approval):
+
+- **Stop, resume and cancel, signed by the app.** An app can stop a skill, a tool,
+  a thread or a whole tenant (or one space), resume it, cancel a single run, or
+  end a thread for good. Each command is signed by the app, short-lived, used
+  once and ordered, so an old or replayed command can never undo a newer one.
+- **Approvals, signed by the app.** A risky tool call waits for a signed
+  approval tied to exactly that call (tool and arguments, hashed). Without one
+  it is refused, never run. There is no role-based shortcut any more.
+- **Long waits without a running process.** If no one answers in time, an app
+  that receives signals and landings can have the run *held* for up to its hold
+  time; the run stops, and later continues exactly where it was once approved.
+  Apps without those capabilities cannot hold: the action is simply refused.
+- **Held state is locked away.** What a held run remembers is encrypted under its
+  own key (tenant → thread → run); it can be resumed once only, and is destroyed
+  when it expires, is cancelled or is shredded.
+- **The app is told, not polled (W-1).** An app with the `signals` capability gets
+  each "approval needed", "approval resolved" and "run stopped" pushed to its
+  API, reliably and in order, even after an outage. Apps without it check
+  `GetRunStatus`. Live viewing (`WatchRun`) needs a fresh app-signed watch token.
+- **Ending a thread is final.** `end_thread` cancels its runs and leaves a
+  permanent marker, so the thread can never be revived or replayed.
+- **Old run tokens are removed; safety stays first:** only signed commands
+  remain, anything unclear fails closed, and no person or tenant ids reach logs.
+
+**Builds on the merged one-protocol migration** (`docs/superpowers/plans/2026-12-17-one-protocol-migration.md`, design `docs/specs/2026-12-17-one-protocol-design.md`): main already has `internal/appauth`, `internal/appfake`, `internal/appclient`, `internal/apigw/app.go`, `app-*` typs with no aliases, issuer capabilities with the snapshot (`CreateThreadResponse.capabilities`), the issuer registry in NATS KV (`Registry.Current`, per-step generation check, `Registry.Verify` reads the generation before verifying), `EffectiveCapabilities`/`EffectiveHoldSeconds` (hold treated as 0 after a capability loss), `hold_unavailable` and `approval_unavailable`, `internal/cmdjournal`, and the history digest. The contract is `docs/contracts/app-runtime-v1/` (conformance side `app`). R3 starts from that main.
 
 **Revision 6** (2026-12-17), **APPROVED** by independent review at 667740a; this commit adds three implementation-review notes. Answers the independent review rounds 1–5 and contract errata E-3, E-4 and E-5
 (`r3-plan-review.md`), Kin's rulings 1–4 and contract errata E-3 and E-4. See
 "Review response" and "Review response, rounds 2 to 5" at the end.
 
-**Goal:** Kin can stop, resume and cancel runs and approve actions with signed
+**Goal:** Every app can stop, resume and cancel runs and approve actions with signed
 commands; a run can wait for an approval longer than it may live and continue
 later; and the state it holds while waiting is sealed under a per-run key in
 the tenant → thread → run key hierarchy.
 
 **Architecture:** Kin-signed approval and control commands are verified by
-`internal/appauth` (new typ handlers with per-issuer aliases). Kin's stops and
+`internal/appauth` (new typ handlers; no aliases). The app's stops and
 cancels live in the `controls` KV under their own key spaces, one record per
 target holding `{seq, state, …}` updated by compare-and-swap on the record's
 revision, so ordering and state change together. Start and step checks read the
@@ -29,7 +56,7 @@ R3 implementations, marked `// R4:`.
 **Tech Stack:** Go, Restate Go SDK, NATS JetStream (KV, object store), go-jose v4,
 `internal/keyring` + `internal/seal`, `internal/jcs`, `internal/tenancy`, Connect.
 
-**Spec:** `docs/contracts/kin-skills-v1/README.md` §2.2, §2.7, §2.8, §2.9, §9,
+**Spec:** `docs/contracts/app-runtime-v1/README.md` §2.2, §2.7, §2.8, §2.9, §9,
 §9.1, §9a, §10, §10a, §12.5, §12.7, §15, §16; roadmap
 `docs/superpowers/plans/2026-12-16-kin-runtime-roadmap.md` (R3);
 `docs/specs/2026-12-17-multi-app-design.md` (lite apps keep the role path);
@@ -38,7 +65,7 @@ R3 implementations, marked `// R4:`.
 ## Global Constraints
 
 - Approval and control commands: `typ` `app-approval+jwt` / `app-control+jwt` (no aliases: every `kin-…` typ is refused since the one-protocol migration), `alg` ES256, `exp − iat` ≤ 300 s, `aud` = this deployment id, replay-checked in the shared store (`kin:<iss>:<jti>`, hashed by `appauth`).
-- An alias is accepted only from the issuer entry that lists it; an alias of another type is refused with the same error as an unknown typ (§16).
+- One object type per endpoint: an object of another `typ` is refused with the same error as an unknown typ (§16, NAM-2). Every verifier goes through `Registry.Verify`, which reads the issuer's generation from the KV registry first (fail closed if it is unreachable: `unavailable`).
 - Action hash v1: `"sha256:" + hex(sha256(JCS({"v":1,"tool":…,"arguments":…})))` with `internal/jcs` (§9.1); a profile refusal refuses the approval request itself.
 - **Caller authentication (§2.2):** `Approve` with `app_approval` and `ApplyAppControl` require the pinned client certificate **of the command's issuer** (in dev, an issuer entry without a pin is accepted only when `RUNTIME_ENV` is not `production`); the tenant key is `tenancy.KeyFor(cmd.Iss, cmd.Tenant)` and must equal the run's/thread's owner key.
 - **One protocol (design §9.2–9.3):** signed approvals and signed controls apply to **every** thread of every app; there is no Kin/lite distinction and no role-based `Approve` path. `Approve` without `app_approval` → `unauthenticated` (RM-2). A missing run record, a lookup error or a decode error → refuse (`PermissionDenied`), fail closed.
@@ -103,7 +130,7 @@ R3 implementations, marked `// R4:`.
 
 **Files:**
 - Create: `internal/appauth/commands.go`, `commands_test.go`, `actionhash.go`, `actionhash_test.go`
-- Modify: `internal/appauth/registry.go` (alias table per issuer), `internal/appfake/appfake.go` (`SignControlAs`, `SignApprovalAs`)
+- Modify: `internal/appauth/registry.go` (the two typs), `internal/appfake/appfake.go` (`SignControlAs`, `SignApprovalAs`)
 
 **Interfaces:**
 - Consumes: `Registry.Verify`, the replay store used by `VerifyMessage`, `jcs.Canonicalize`.
@@ -118,13 +145,13 @@ R3 implementations, marked `// R4:`.
   - `TestActionHashVectors`: every action-hash vector in `fixtures/jcs-vectors.json`; the README `write_file` example → `sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843`; `1e21` → `unsafe_number` (APR-1).
   - `TestCommandLifetime`: 300 accepted, 301 refused (LIF-3, LIF-4); `TestCommandExpired` (`exp` < now − 60), `TestCommandIatFuture` (`iat` = now + 61), `TestCommandBadSignature`, `TestCommandAlgNone` → refused.
   - `TestCommandWrongDeployment` (DEP-4); `TestCommandReplayAcrossNodes` (REP-2).
-  - `TestAliasOnlyFromOwningIssuer` (NAM-1); `TestAliasOfOtherType` (NAM-2).
+  - `TestControlAtApprovalEndpointRefused` (NAM-2: an `app-control+jwt` at the approval endpoint is refused like an unknown typ).
   - `TestControlClaimsValid`: unknown action; `stop` without reason; reason > 200; duration > 2,592,000; `decided` > now + 60 → refused.
   - `TestControlTargetShapes` (finding 12), one row each: `space` without id; `thread`/`run` without id; `skill`/`tool` without name; `tenant` with id/name; `cancel_run` with kind ≠ `thread` or without `mjti`; `stop`/`resume` with `mjti` set; `hash` on a non-skill → refused.
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/appauth/ -run 'ActionHash|Command|Alias|Control' -count=1`.
-- [ ] **Step 3: Implement** — strict decoding like `settings.go`; alias table from each issuer entry's `typs`, Kin's entry defaulting to the `kin-…` names.
+- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/appauth/ -run 'ActionHash|Command|Endpoint|Control' -count=1`.
+- [ ] **Step 3: Implement** — strict decoding like `settings.go`; verification through `Registry.Verify` (generation check included).
 - [ ] **Step 4: Run, expect PASS**, plus `./internal/appauth/ ./internal/appfake/`.
-- [ ] **Step 5: Commit** `feat(kinauth): verify Kin approval and control commands; action hash v1; per-issuer aliases (§9, §10, §16)`
+- [ ] **Step 5: Commit** `feat(appauth): verify signed approval and control commands; action hash v1 (§9, §10, §16)`
 
 ### Task 1b: Optional space in thread settings (erratum E-4)
 
@@ -145,7 +172,7 @@ R3 implementations, marked `// R4:`.
 - [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/appauth/ ./internal/agent/ ./internal/apigw/ -run 'SettingsSpace|UpdateSpace|SpaceMove|SendMessageAfterSpaceMove|CreateThreadRetryAfterSpaceMove' -count=1` (`TestSpaceMoveAppliesNextStep` and `TestUpdateSpaceClearStopsMatching` are written here and run green once Task 5 lands; until then they are skipped with `t.Skip("needs Task 5")`, removed in Task 5).
 - [ ] **Step 3: Implement** — in the id loop, `space` is checked only when present and non-empty.
 - [ ] **Step 4: Run, expect PASS**, plus `./internal/appauth/ ./internal/apigw/`.
-- [ ] **Step 5: Commit** `fix(kinauth): space in thread settings is optional (erratum E-4)`
+- [ ] **Step 5: Commit** `fix(appauth): space in thread settings is optional (erratum E-4)`
 
 ### Task 2: Thread and run keys (§12.7)
 
@@ -208,7 +235,7 @@ R3 implementations, marked `// R4:`.
   - `type runrecord.Record struct { TenantKey tenancy.Key; IssuerKey tenancy.IssuerKey; AT, MJTI, Space string /* start-time copy, audit only, never used for stop matching (R4-4) */; State string /* running|finished|held|cancelled */; PendingApproval string /* approval id while one is pending or held, else empty (R3-6) */ }`, KV `runs` (MaxAge 1,296,000 s, R2-7), `Put`, `Get` (absent → `ErrNotFound`), `SetState` (CAS); `PutMJTIIndex(tk, at, mjti, run)` and `RunForMJTI(tk, at, mjti) (run string, err error)` (absent → `ErrNotFound`), written by `appSend` before the run starts (R2-2)
   - **`RunSignals` virtual object (keyed `<tk>/<run>`) with the exclusive handler `Transition(TransitionInput{ApprovalKey, From, To, Author string; Decision, Approver string; Signals []Signal}) (TransitionResult{Won bool; Current approvalstate.Record}, error)`, created in this task** with no signals (Task 11 adds them). It is the **only** writer of approval records (W3-2): creation (`none → pending`, author `run:<run id>`), the run's `pending → held|expired` (`run:<run id>`), `Approve`'s `pending → decided` (`approve:<command jti>`), and later the cancel, continuation and sweeper transitions. A call to it from a run is a journaled call outside `restate.Run`.
   - `type approvalstate.Record struct { State string /* pending|decided|held|cancelled|expired */; Decision string; Approver string /* Kin's opaque keyed id, as signed */; Author string; Outcome string; Version int }`, KV `approvals` key `<tk>.<run>.<approval>` (MaxAge 1,296,000 s); `Create` (pending, by the run in the requesting step), `Transition(ctx, key, from, to Record) (won bool, current Record, err error)` — one CAS on the KV revision
-  - `func requireIssuerCert(ctx context.Context, peer *x509.Certificate, iss string, reg *appauth.Registry, production bool) error` in `appcred.go`
+  - `func requireIssuerCert(ctx context.Context, iss string, reg *appauth.Registry) error` in `appcred.go`: reads the entry with `Registry.Current` and reuses main's `appClientCertOK` (`internal/apigw/app.go`); do not duplicate the pin check
   - `approvalRequest` gains `ActionHash`, `Label *labels.Label`; `approvalDecision` gains `Approver`, `CommandJTI`
 - [ ] **Step 1: Failing tests**
   - `TestApprovalRequestedCarriesActionHash` (label, arguments, phrase on a Kin thread).
@@ -334,7 +361,7 @@ R3 implementations, marked `// R4:`.
   - `TestCancelledRunNeverHeld` (a cancelled mjti found after the wait → `cancelled`, no `Put`, no `Lander`) (findings 7, 16).
   - E-3 (R2-1): `TestApproveResignedSameDecisionIdempotent` (APNP-1: original success, no second resolve, the tool's call counter is 1); `TestApproveDifferentDecisionRefused` (APNP-2: other decision or other approver); `TestApproveAfterHoldRefused` extended to held, expired and unknown approvals (APNP-3); `TestApproveSameJTIReplayRefused` (byte-identical replay → `unauthenticated`, before the comparison); `TestApproverNotLogged` (an approver canary appears in no log, span or metric label).
 - [ ] **Step 2: Run, expect FAIL.** `./internal/agent/ -run 'Hold|ApproveAfterHold|ApproveRacing|CancelledRunNeverHeld'`, `./internal/apigw/ -run ApproveAfterHold`
-- **Capabilities (design §9a, §12.1, §12.3):** `hold_unavailable` at `CreateThread`/`UpdateThreadSettings` for an app without `signals` and `landing` is enforced by the migration (Task 2b, CAP-5); this task treats a hold as 0 when a live thread's app has lost either capability, and adds `ExpireOnCapabilityRemoval(ctx, issuer)`: on removal of `signals` or `landing`, every held approval of that app moves `held → expired` at once through `RunSignals/Transition` (author `capability_off`). Tests `TestHoldTreatedAsZeroAfterCapabilityLoss`, `TestCapabilityRemovalExpiresHeld` (a later continuation gets `continuation_expired`, `GetRunStatus` answers `ended`; CAP-9).
+- **Capabilities (design §9a, §12.1, §12.3):** `hold_unavailable`, `approval_unavailable` and "treat the hold as 0 after a capability loss" (`appauth.EffectiveHoldSeconds`, read per step) are already on main; do not reimplement them. This task adds `ExpireOnCapabilityRemoval(ctx, issuer)`, driven by `Registry.Subscribe()`: when a change removes `signals` or `landing` from an entry (not a suspension: an endpoint or audience change only pauses), every held approval of that issuer moves `held → expired` at once through `RunSignals/Transition` (author `capability_off`). An entry removal stops the issuer's live runs (reason `policy`). Tests `TestCapabilityRemovalExpiresHeld` (a later continuation gets `continuation_expired`, `GetRunStatus` answers `ended`; CAP-9), `TestCapabilitySuspensionKeepsHeld`.
 - [ ] **Step 3: Implement** — the hold: journaled `Cancelled` check, run key, `Put`, held event, then the record change `pending → held` as a journaled call to `RunSignals/Transition` (author `run:<run id>`; W3-2), `Lander`, finish. **Implementation-review note (3):** `decision_delivery_failed` is used only when delivery is exhausted **and** the approval record is unreadable (Task 4); a timeout, a hold or a failed delivery alone never produces it.
 - [ ] **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Commit** `feat(agent): hold a run awaiting approval, sealed, with a terminal held event (§9a)`
@@ -403,7 +430,7 @@ Not covered by the migration plan (it defers this to R3), so it is done here, on
 ### Task 10: R3 conformance coverage
 
 **Files:**
-- Modify: `internal/conformance/list_test.go`, `docs/contracts/kin-skills-v1/conformance/tests.yaml` (+ `mise run conformance-json`)
+- Modify: `internal/conformance/list_test.go`, `docs/contracts/app-runtime-v1/conformance/tests.yaml` (+ `mise run conformance-json`)
 - [ ] **Step 1: Failing test** `TestR3RuntimeCovered`.
 - [ ] **Step 2: Run, expect FAIL** listing the uncovered IDs.
 - [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, APNP-1..3 (Task 7; APNP-1 also `TestApproveAfterContinuationSameDecision`), SPC-2 and SPC-3 (Task 1b: `TestSpaceMoveAppliesNextStep`, `TestUpdateSpaceClearStopsMatching`), CTL-1..6, CAN-1, CAN-3..6, CAN-7 (cancel first: `TestCancelHeldRunThenContinuationRefused`), CAN-8 (`TestCancelFinalRunStale`), CAN-9 (continuation first: `TestContinuationThenCancelStale`), SIG-1 (`TestApprovalRequestedSignalShape`, `TestSignalDeliveredOnce`), SIG-2 (`TestSignalAppDownThenUp`, `TestSignalOrderPerRun`, `TestSignalStaleEndsDelivery`), SIG-3 (`TestSignalCrashBetweenEventAndEnqueue`), SIG-4 (`TestSignalExpiredDroppedWithAudit`), SIG-5 (`TestGetRunStatus`, `TestGetRunStatusRequiresIssuerCert`, `TestGetRunStatusForeignIdenticalToAbsent`), SIG-6 (`TestSignalHeldResolvedDeliveredLate`), SIG-7 (`TestHeldTransitionsEmitResolved`), SIG-8 (`TestSignalOneInFlight`), SIG-10 (`TestSignalBeforeSendMessageResponse`), SIG-11 (`TestSignalActionHashOverSentTool`), SIG-12 (`TestSignalArgumentsCanary`), WAT-1 (`TestRunEventsRetention8Days`), WAT-2 (`TestWatchRunEventsExpired`), all Task 11; SIG-9 is Kin-side (`TestSignalStaleAudited` covers the runtime's audit of a STALE); SIG-14 (`TestCancelledRunEmitsRunStopped`), SIG-15 (`TestHeldTransitionCrashAfterCAS`), SIG-17 (`TestRunningRunCancelledWhileWaiting`), SIG-18 (`TestTransitionNotBlockedByDelivery`), SIG-19 (`TestHoldSignalNeverAfterCancel`), SIG-20 (`TestRunSeesCancelBeforeHandlerTransition`), SIG-22 (`TestOneDeliverChain`, `TestStaleAckIgnored`, `TestCutoffReReadEachAttempt`), SIG-23 (`TestNoSignalsWithoutCapability`: an app without `signals` gets no call; `GetRunStatus` answers `awaiting_approval`), SIG-24 (`TestEndThreadCancelsRunningAndHeld`, Task 7b: `approval_resolved{cancelled}` then `run_stopped{thread_ended}`), and SIG-21 is Kin-side (a re-send of an applied signal answers DUPLICATE, never STALE), WAT-10 (`TestWatchStreamClosesAtRunEnd`), all Task 11; SIG-16 is Kin-side (the §10a.3 exception for `run.signal`); WAT-6 (`TestWatchNoTokenRefused`), WAT-7 (`TestWatchOtherTenantRun`), WAT-8 (`TestWatchJTIReuseRefused`), WAT-9 (`TestWatchExpiredAtOpenRefused`, `TestWatchStreamOutlivesExp`), all Task 11b; SIG-13 (`TestSignalsDroppedOnShred`) and WAT-5 (`TestShredMakesEventsUnreadable`) are R5 stubs, CON-1..5, SPC-1, NAM-2 (NAM-1 removed: no aliases since the one-protocol migration), END-1..5 (Task 7b), RM-1..3 (Task 12), CAP-9 (Task 7; CAP-11 completes in R5) to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
@@ -416,6 +443,7 @@ Contract addendum W-1, redrafted and revised after its review (W1-1..W1-8): `doc
 
 **Design (from the redesign):**
 - **Signals are pushed, durably, only to apps with the `signals` capability** (design §9.4; others get none and reconcile with `GetRunStatus`). A Restate virtual object `RunSignals` delivers run signals to the app's `app.agents.v1.RunSignals.ReportRunSignal` (Kin's audience values are Kin's configuration) (audience `kin-agents`, `act = runtime`, scope `run.signal`, a call token minted fresh for each attempt).
+- **Capability check on every attempt (design §12.2, §12.3):** `RunSignalDelivery` reads the issuer with `Registry.Current` (authoritative generation) before each attempt, next to the cutoff. `signals` not in the thread's effective capabilities because it was **suspended** (endpoint or audience changed) → no call, the attempt is rescheduled; **removed** → the exclusive handler drops the head and everything behind it (counted, audited, no ids); registry unreachable → no call, rescheduled. Tests `TestNoSignalsWithoutCapability` (SIG-23, CAP-4), `TestSignalsSuspendedPauseThenResume`, `TestSignalsRemovedDropped`.
 - **Signal shape** (a oneof):
   - `approval_requested {run_id, approval_id, tool (qualified name), arguments, action_hash, label, confirmation (destructive tools only), expires_at}`;
   - `approval_resolved {run_id, approval_id, outcome: decided|held|cancelled|expired}`;
@@ -474,10 +502,10 @@ Contract addendum W-1, redrafted and revised after its review (W1-1..W1-8): `doc
 
 **Files:**
 - Create: `internal/appauth/watch.go`, `internal/appauth/watch_test.go`, `internal/apigw/watch_token_test.go`
-- Modify: `internal/appauth/registry.go` (typ `app-watch+jwt`, neutral `app-watch+jwt`, per-issuer alias), `internal/apigw/server.go` (`WatchRun`), `internal/appfake/appfake.go` (`SignWatch`)
+- Modify: `internal/appauth/registry.go` (typ `app-watch+jwt`), `internal/apigw/server.go` (`WatchRun`), `internal/appfake/appfake.go` (`SignWatch`)
 
 **Interfaces:**
-- Consumes: Task 1's alias table and the replay store; Task 4's `requireIssuerCert` and run record.
+- Consumes: `Registry.Verify` and the replay store; Task 4's `requireIssuerCert` and run record.
 - Produces:
   - `type WatchToken struct { Iss, Tenant, Run, JTI string; IAT, EXP int64 }`
   - `func (r *Registry) VerifyWatch(ctx context.Context, raw string, now time.Time, replay authn.ReplayCache) (WatchToken, error)`: ES256, `aud` = the deployment id, `exp − iat` ≤ 60 s, §2.7 rules, `jti` recorded once
@@ -487,7 +515,7 @@ Contract addendum W-1, redrafted and revised after its review (W1-1..W1-8): `doc
   - `TestWatchOtherTenantRun`: a valid token whose run belongs to another tenant key → `NotFound`, identical bytes to an absent run (WAT-7).
   - `TestWatchJTIReuseRefused` (WAT-8).
   - `TestWatchExpiredAtOpenRefused` and `TestWatchStreamOutlivesExp` (a stream opened in time keeps receiving events after `exp`, with a fake clock) (WAT-9).
-  - `TestWatchTokenLifetime`: `exp − iat` = 60 accepted, 61 refused; `TestWatchAliasFromOtherIssuerRefused` (§16).
+  - `TestWatchTokenLifetime`: `exp − iat` = 60 accepted, 61 refused; `TestWatchFormerKinTypRefused` (CUT-1: a `kin-watch+jwt` is refused like an unknown typ).
 - [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/appauth/ ./internal/apigw/ -run 'Watch' -count=1`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run, expect PASS.**
@@ -586,4 +614,8 @@ Applied from the owner-approved one-protocol design (`docs/specs/2026-12-17-one-
 7. **Last R3 task:** new Task 12 removes the legacy run-token path, `authn.RunClaims` and the unsigned `CancelRun`/`EndThread`/`GetArtifact` (RM-1..3). The migration plan explicitly defers this to R3, so it happens once, here.
 8. **Conformance:** NAM-1 removed; END-1..5, RM-1..3 and CAP-9 added to Task 10; SIG-23 and SIG-24 (contract W-1 after its one-protocol rebase) added to Task 11. `run_stopped` gains the reason `thread_ended`.
 9. **Dependency:** R3 starts only after the one-protocol migration has merged.
+
+## Migrated-main update (2026-12-18)
+
+The one-protocol migration has merged. Changes: contract path `docs/contracts/app-runtime-v1/` (conformance side `app`; the journal group is JRN, which R3 does not own); no aliases, so Task 1 drops the alias table and NAM-1 (NAM-2 stays as "one object type per endpoint") and Task 11b tests CUT-1 for `kin-watch+jwt`; every verifier goes through `Registry.Verify`, which already checks the KV generation; `requireIssuerCert` reuses main's `appClientCertOK`; the hold-as-0 rule, `hold_unavailable` and `approval_unavailable` are already on main, so Task 7 only adds the removal expiry (driven by `Registry.Subscribe`); `RunSignalDelivery` checks the capability with `Registry.Current` on each attempt (suspended → pause, removed → drop). Task 1b (optional space) is still needed: `appauth/settings.go` still requires `space`. An "Owner summary" is at the top.
 
