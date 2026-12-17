@@ -1968,7 +1968,15 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "a cancel of a held (AWAITING_APPROVAL) run answers applied; a later continuation is refused continuation_expired and the held action never runs, whichever of cancel and continuation arrives first"
+      "then": "cancel first: a cancel of a held (AWAITING_APPROVAL) run answers applied; a later continuation is refused continuation_expired and the held action never runs"
+    },
+    {
+      "id": "CAN-9",
+      "section": "9a",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "continuation first: a continuation that claimed a held run (held to decided) wins; a later cancel of that run answers stale and the held action runs exactly once"
     },
     {
       "id": "CAN-8",

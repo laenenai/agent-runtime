@@ -2548,5 +2548,5 @@ subjects. Kin accepted this erratum with two additions.
 
 | Item | Disposition |
 |---|---|
-| Cancel of a landed run | Done (§9a.9): a held (`AWAITING_APPROVAL`) run's cancel moves the hold from held to cancelled atomically and answers `applied`, after which a continuation is refused and the held action never runs; a final run's cancel is `stale`; a continuation claims only after moving held to decided atomically. Kin lead's ruling (R3 plan review round 4). Conformance CAN-7, CAN-8. |
+| Cancel of a landed run | Done (§9a.9): a held (`AWAITING_APPROVAL`) run's cancel moves the hold from held to cancelled atomically and answers `applied`, after which a continuation is refused and the held action never runs; a final run's cancel is `stale`; a continuation claims only after moving held to decided atomically. Kin lead's ruling (R3 plan review round 4). Conformance CAN-7 (cancel first), CAN-9 (continuation first), CAN-8 (final run). |
 
