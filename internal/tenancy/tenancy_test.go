@@ -38,6 +38,35 @@ func TestKeyForNoConcatAmbiguity(t *testing.T) {
 	}
 }
 
+func TestDeriveNoSeparatorCollision(t *testing.T) {
+	t.Parallel()
+	if a, b := tenancy.KeyFor("a\x00b", "c"), tenancy.KeyFor("a", "b\x00c"); a == b {
+		t.Errorf("KeyFor collides across NUL separators: %q", a.String())
+	}
+}
+
+func TestKeyZeroIsZero(t *testing.T) {
+	t.Parallel()
+	// Unforgeability is a compile-time property: Key and IssuerKey have an
+	// unexported field, so tenancy.Key("raw") does not compile outside this
+	// package. These assertions cover the zero value, which callers must
+	// reject rather than use as an address.
+	var k tenancy.Key
+	if !k.IsZero() {
+		t.Errorf("zero Key must report IsZero, got %q", k.String())
+	}
+	if tenancy.KeyFor("https://a", "t1").IsZero() {
+		t.Error("derived Key must not be zero")
+	}
+	var ik tenancy.IssuerKey
+	if !ik.IsZero() {
+		t.Errorf("zero IssuerKey must report IsZero, got %q", ik.String())
+	}
+	if tenancy.IssuerKeyFor("https://a").IsZero() {
+		t.Error("derived IssuerKey must not be zero")
+	}
+}
+
 func TestParseKeyRefusesMalformed(t *testing.T) {
 	t.Parallel()
 	for _, s := range []string{
@@ -64,7 +93,7 @@ func TestIssuerKeyFor(t *testing.T) {
 	if got := first.String(); !pattern.MatchString(got) {
 		t.Errorf("issuer key %q does not match %s", got, pattern)
 	}
-	if string(first) == tenancy.KeyFor("https://a", "https://a").String() {
+	if first.String() == tenancy.KeyFor("https://a", "https://a").String() {
 		t.Errorf("issuer key must differ from tenant key for same string")
 	}
 	if parsed, err := tenancy.ParseIssuerKey(first.String()); err != nil || parsed != first {
