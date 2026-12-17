@@ -325,6 +325,17 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		return approvalOutcomeDenied, content, nil
 	}
 
+	// A Kin thread bounds how many approvals one run may ask. The request that
+	// would exceed the bound ends the run rather than asking a person.
+	wait := approvalTimeout
+	if d.kinThread {
+		if d.approvals >= int(d.effective.Limits.MaxApprovalsPerRun) {
+			return "", "", &kinStop{reason: stopPolicy}
+		}
+		d.approvals++
+		wait = time.Duration(d.effective.ApprovalWaitSeconds) * time.Second
+	}
+
 	awakeable := restate.Awakeable[approvalDecision](d.ctx)
 	approvalID := awakeable.Id()
 	if approvalID == "" {
@@ -358,6 +369,16 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	done := d.trackApproval(call.Name, approvalID)
 	defer done()
 
+	// The wait is measured against the run's active seconds: limits.seconds
+	// excludes it, MaxRunEnd includes it.
+	var waitStarted time.Time
+	if d.kinThread {
+		waitStarted, err = journaledNow(d.ctx)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
 	if err := d.publishStep(stepID, events.Custom, approvalRequest{
 		Name:       approvalRequestedName,
 		ApprovalID: approvalID,
@@ -367,26 +388,41 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		Arguments:  arguments,
 		Args:       canonical,
 		ArgsSHA256: sum,
-		TimeoutSec: int(approvalTimeout / time.Second),
+		TimeoutSec: int(wait / time.Second),
 	}); err != nil {
 		return "", "", err
 	}
 
-	first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, approvalTimeout))
+	// approval_wait_seconds = 0 refuses at once: the person is never asked to
+	// wait for a decision.
+	if wait <= 0 {
+		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout"); err != nil {
+			return "", "", err
+		}
+		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
+	}
+
+	first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, wait))
 	if terr != nil {
 		return "", "", fmt.Errorf("agent: wait for approval of %s: %w", call.Name, terr)
 	}
 	if first != awakeable {
 		// The timer won: an unanswered request is a denial, not a failure.
+		if err := d.noteApprovalWait(waitStarted); err != nil {
+			return "", "", err
+		}
 		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout"); err != nil {
 			return "", "", err
 		}
-		return approvalOutcomeTimeout, approvalTimeoutResult, nil
+		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
 	}
 
 	decision, terr := awakeable.Result()
 	if terr != nil {
 		return "", "", fmt.Errorf("agent: approval of %s: %w", call.Name, terr)
+	}
+	if err := d.noteApprovalWait(waitStarted); err != nil {
+		return "", "", err
 	}
 	if !decision.Approved {
 		reason := "denied"
@@ -531,6 +567,32 @@ func (d *durableRun) publishApprovalResolved(stepID, approvalID string, approved
 		Approved:   approved,
 		Reason:     reason,
 	})
+}
+
+// noteApprovalWait records how long an approval waited. The duration is
+// journaled, so a replay attributes the same time and limits.seconds stays
+// stable.
+func (d *durableRun) noteApprovalWait(started time.Time) error {
+	if !d.kinThread || started.IsZero() {
+		return nil
+	}
+	ended, err := journaledNow(d.ctx)
+	if err != nil {
+		return err
+	}
+	if !ended.Before(started) {
+		d.approvalWait += ended.Sub(started)
+	}
+	return nil
+}
+
+// approvalTimeoutContent is what the model reads when no answer arrived. The
+// legacy run keeps its fixed sentence; a Kin run names its own wait.
+func approvalTimeoutContent(wait time.Duration) string {
+	if wait == approvalTimeout {
+		return approvalTimeoutResult
+	}
+	return fmt.Sprintf("no approval within %s; the action was not performed", wait)
 }
 
 // trackApproval registers a waiting approval so a tool switch can deny it. The

@@ -222,6 +222,17 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	if maxSteps <= 0 {
 		maxSteps = DefaultMaxSteps
 	}
+	startLabel := labels.Label{}
+	if in.KinThread {
+		parsed, err := labels.Parse(in.StartLabel.Level, in.StartLabel.Compartments)
+		if err != nil {
+			return RunOutput{}, restate.ToTerminalError(fmt.Errorf("agent: run start label: %w", err))
+		}
+		startLabel = parsed
+		// A Kin run's step budget is the thread's model_calls. A skill may still
+		// raise the loop budget; effectiveSettings caps the calls it may take.
+		maxSteps = min(maxSteps, int(in.StartedSettings.Limits.ModelCalls))
+	}
 	_, maxLifetime := session.Lifecycle()
 	startedAt, err := journaledNow(ctx)
 	if err != nil {
@@ -240,6 +251,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	// submitted message carries, and never below the level the app's token
 	// assigned. The event tells a viewer before any data moves.
 	label := highestLabel(w.historyLabel(in.History), in.Label)
+	if in.KinThread {
+		// The Kin start label is the joined label of the message's inputs and
+		// the thread; it is what the ceiling is checked against.
+		label = startLabel.Level
+	}
 	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, runStarted{
 		Label: label,
 		User:  in.User,
@@ -249,35 +265,40 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	}
 
 	d := &durableRun{
-		ctx:            ctx,
-		w:              w,
-		tenant:         in.Tenant,
-		user:           in.User,
-		threadID:       in.ThreadID,
-		runID:          runID,
-		model:          w.runModel(in),
-		label:          label,
-		space:          in.Space,
-		roles:          append([]string(nil), in.Roles...),
-		skills:         runSkills,
-		skillsVerified: skillsVerified,
-		claims:         tokenClaimsOf(in),
-		sandboxID:      sandboxID,
-		image:          image,
-		defaultImage:   image,
-		files:          in.Files,
-		idleTimeout:    w.effectiveIdleTimeout(in.IdleTimeout, 0),
-		maxLifetime:    maxLifetime,
-		requested:      in.IdleTimeoutSet,
-		startedAt:      startedAt,
-		exported:       make(map[string]bool),
-		staged:         stagedPaths(in.Files),
-		outputGrant:    in.OutputGrant,
-		outputs:        w.Outputs,
-		restoredSeen:   false,
-		applied:        make(map[string]bool),
-		active:         make(map[string]bool),
-		maxSteps:       maxSteps,
+		ctx:             ctx,
+		w:               w,
+		tenant:          in.Tenant,
+		user:            in.User,
+		threadID:        in.ThreadID,
+		runID:           runID,
+		model:           w.runModel(in),
+		label:           label,
+		space:           in.Space,
+		roles:           append([]string(nil), in.Roles...),
+		skills:          runSkills,
+		skillsVerified:  skillsVerified,
+		claims:          tokenClaimsOf(in),
+		sandboxID:       sandboxID,
+		image:           image,
+		defaultImage:    image,
+		files:           in.Files,
+		idleTimeout:     w.effectiveIdleTimeout(in.IdleTimeout, 0),
+		maxLifetime:     maxLifetime,
+		requested:       in.IdleTimeoutSet,
+		startedAt:       startedAt,
+		exported:        make(map[string]bool),
+		staged:          stagedPaths(in.Files),
+		outputGrant:     in.OutputGrant,
+		outputs:         w.Outputs,
+		restoredSeen:    false,
+		applied:         make(map[string]bool),
+		active:          make(map[string]bool),
+		maxSteps:        maxSteps,
+		kinThread:       in.KinThread,
+		messageIAT:      in.MessageIAT,
+		startLabel:      startLabel,
+		startedSettings: in.StartedSettings,
+		effective:       in.StartedSettings,
 	}
 	// Runs are tracked under the empty tool name so a `runs` switch can reach
 	// this invocation through its existing Cancel handler.
@@ -410,6 +431,12 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		// The gateway checked these already; a run started another way must not
 		// carry a value the rest of the system cannot name.
 		return restate.TerminalErrorf("run token claims are not valid identifiers")
+	case in.KinThread && in.MessageIAT <= 0:
+		return restate.TerminalErrorf("agent: Kin run input has no message iat")
+	case in.KinThread && in.StartedSettings.Limits.ModelCalls == 0:
+		return restate.TerminalErrorf("agent: Kin run input has no settings")
+	case in.KinThread && in.StartLabel.Level == "":
+		return restate.TerminalErrorf("agent: Kin run input has no start label")
 	case w.LLM == nil, w.Registry == nil, w.Pub == nil:
 		return restate.ToTerminalError(errors.New("agent: run workflow is missing a model client, registry or publisher"))
 	case w.Model == "":
@@ -560,6 +587,109 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext) error {
 	return nil
 }
 
+// The stop reasons a Kin thread's settings give a run. limit_steps and
+// limit_time are the contract's RunOutcome values; stopped is the fail-closed
+// answer for a tightened ceiling or a model policy that allows nothing.
+const (
+	stopLimitSteps = "limit_steps"
+	stopLimitTime  = "limit_time"
+	stopPolicy     = "stopped"
+)
+
+// kinStop ends a run that a Kin limit refuses. The loop turns it into a normal
+// run outcome rather than a failure, so the run still archives and completes.
+type kinStop struct{ reason string }
+
+// Error implements error. It carries no settings value or person id.
+func (e *kinStop) Error() string { return "agent: run stopped by the Kin thread settings" }
+
+// stopReason is the outcome the run reports.
+func (e *kinStop) stopReason() string { return e.reason }
+
+// stopReasonOf reports whether err ends a run at a Kin limit, and with which
+// outcome.
+func stopReasonOf(err error) (string, bool) {
+	var stopped interface{ stopReason() string }
+	if errors.As(err, &stopped) {
+		return stopped.stopReason(), true
+	}
+	return "", false
+}
+
+// effectiveSettings reads the thread's newest settings at a step boundary and
+// returns the stricter of the document the run started with and that one
+// (§2.8). A tightening therefore applies from the next step and a loosening
+// from the next run. The read is a journaled Restate call, so a replay sees the
+// same document at the same step.
+func (d *durableRun) effectiveSettings() (kinauth.Settings, error) {
+	if !d.kinThread {
+		return d.startedSettings, nil
+	}
+	newest, err := restate.Object[kinauth.Settings](d.ctx, "Thread", d.tenant+"/"+d.threadID, "Settings").
+		Request(restate.Void{})
+	if err != nil {
+		return kinauth.Settings{}, fmt.Errorf("agent: read thread settings: %w", err)
+	}
+	return kinauth.Stricter(d.startedSettings, newest), nil
+}
+
+// CheckStep is the loop's step boundary on a Kin thread. It refuses the next
+// step when a tightened setting is already exceeded: the label is above the
+// ceiling, the model calls are spent, the active seconds are spent, or the
+// run's maximum age has passed. done is the number of model calls already
+// made. A legacy run has no boundary.
+func (d *durableRun) CheckStep(done int) (string, error) {
+	if !d.kinThread {
+		return "", nil
+	}
+	effective, err := d.effectiveSettings()
+	if err != nil {
+		return "", err
+	}
+	d.effective = effective
+	if len(effective.ModelPolicy.AllowedClasses) == 0 {
+		// An empty policy allows no model. It must not be read as allow-all.
+		return stopPolicy, nil
+	}
+	if !effective.Ceiling.Covers(d.startLabel) {
+		return stopPolicy, nil
+	}
+	if done >= int(effective.Limits.ModelCalls) {
+		return stopLimitSteps, nil
+	}
+	now, err := journaledNow(d.ctx)
+	if err != nil {
+		return "", err
+	}
+	if d.activeElapsed(now) >= time.Duration(effective.Limits.Seconds)*time.Second {
+		return stopLimitTime, nil
+	}
+	if !now.Before(kinauth.MaxRunEnd(d.messageIAT, d.startedSettings, effective)) {
+		return stopLimitTime, nil
+	}
+	return "", nil
+}
+
+// activeElapsed is the run's age less the time it spent waiting for people.
+// limits.seconds excludes approval waits; MaxRunEnd does not.
+func (d *durableRun) activeElapsed(now time.Time) time.Duration {
+	elapsed := now.Sub(d.startedAt) - d.approvalWait
+	if elapsed < 0 {
+		return 0
+	}
+	return elapsed
+}
+
+// BudgetStopReason reports how a Kin run that used its model_calls ended. A
+// run stopped by a smaller deployment budget, or a legacy run, returns "" and
+// keeps the loop's max_steps.
+func (d *durableRun) BudgetStopReason(done int) string {
+	if d.kinThread && done >= int(d.effective.Limits.ModelCalls) {
+		return stopLimitSteps
+	}
+	return ""
+}
+
 // publish writes one run-level event inside a Restate Run step, so a replay
 // does not duplicate it.
 func (w *RunWorkflow) publish(ctx restate.Context, tenant, runID string, t events.Type, payload any) error {
@@ -651,6 +781,20 @@ type durableRun struct {
 	// activated skill's x-runtime.max-steps. The loop reads it through
 	// StepBudget after every step.
 	maxSteps int
+
+	// Kin thread settings. kinThread is false for a legacy run, whose limits
+	// stay the deployment's. startedSettings is the verified document the run
+	// began with and effective is the stricter-of view for the step in
+	// progress; both are read through effectiveSettings.
+	kinThread       bool
+	messageIAT      int64
+	startLabel      labels.Label
+	startedSettings kinauth.Settings
+	effective       kinauth.Settings
+	// approvals counts the requests this run has asked, and approvalWait is
+	// the time spent waiting for people, which limits.seconds excludes.
+	approvals    int
+	approvalWait time.Duration
 }
 
 // skillActivation is what choosing an activated skill's image changed: the

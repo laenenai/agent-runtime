@@ -47,6 +47,23 @@ type StepBudget interface {
 	StepBudget(current int) int
 }
 
+// StepGuard is an optional extension of Durable. Before every model step the
+// loop asks it whether the run may take that step. A non-empty reason ends the
+// loop normally with that stop reason; an error is a failure of the check
+// itself. done is the number of model calls already made. A Kin run uses the
+// boundary to apply tightened settings from the next step.
+type StepGuard interface {
+	CheckStep(done int) (string, error)
+}
+
+// BudgetStopReasoner is an optional extension of Durable. When the loop stops
+// because the step budget ran out, it asks for the reason to report, given the
+// model calls it made. It must derive the answer from the run's own state, not
+// the clock.
+type BudgetStopReasoner interface {
+	BudgetStopReason(done int) string
+}
+
 // Durable is the loop's only dependency. Each method is one durable step: the
 // Run workflow journals it, so a retry returns the recorded result rather than
 // calling the model or the sandbox again.
@@ -110,6 +127,16 @@ func Loop(d Durable, in LoopInput) (LoopOutput, error) {
 	// step counter and the budget, so a replay places it identically.
 	wrapUpAt := -1
 	for i := 1; i <= maxSteps; i++ {
+		if g, ok := d.(StepGuard); ok {
+			reason, err := g.CheckStep(i - 1)
+			if err != nil {
+				return LoopOutput{}, fmt.Errorf("agent: check limits before m%d: %w", i, err)
+			}
+			if reason != "" {
+				out.StopReason = reason
+				return out, nil
+			}
+		}
 		stepID := fmt.Sprintf("m%d", i)
 		if wrapUpAt < 0 && maxSteps >= wrapUpMinSteps && i >= maxSteps-1 {
 			wrapUpAt = len(out.Messages)
@@ -151,6 +178,10 @@ func Loop(d Durable, in LoopInput) (LoopOutput, error) {
 			stepID := fmt.Sprintf("t%d-%d", i, j)
 			result, err := d.Tool(stepID, call)
 			if err != nil {
+				if reason, stopped := stopReasonOf(err); stopped {
+					out.StopReason = reason
+					return out, nil
+				}
 				return LoopOutput{}, fmt.Errorf("agent: tool step %s: %w", stepID, err)
 			}
 			content := result.Content
@@ -171,6 +202,11 @@ func Loop(d Durable, in LoopInput) (LoopOutput, error) {
 		}
 	}
 	out.StopReason = "max_steps"
+	if r, ok := d.(BudgetStopReasoner); ok {
+		if reason := r.BudgetStopReason(out.Steps); reason != "" {
+			out.StopReason = reason
+		}
+	}
 	return out, nil
 }
 
