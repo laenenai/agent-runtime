@@ -352,9 +352,9 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 	issuer, err := a.app.Current(ctx, token.Iss)
 	if err != nil {
 		if errors.Is(err, appauth.ErrUnavailable) {
-			return appauth.Settings{}, connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+			return appauth.Settings{}, "", connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
 		}
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	// With context off, the runtime must not call out; the app's earlier push is
 	// the only settings source.
