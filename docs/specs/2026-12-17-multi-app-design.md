@@ -2,9 +2,14 @@
 
 - **Date:** 2026-12-17
 - **Status:** Direction approved by the owner (2026-12-17): keep the lite
-  profile, fix tenant separation, and do all six items below. This document
-  is for review. The generic names (§5) are a contract proposal that the
-  Kin lead must agree to.
+  profile, fix tenant separation, and do all six items below. **Design
+  approved by the owner 2026-12-17.** The generic names (§5) are agreed by
+  the Kin lead (contract addendum N-1) with three conditions: aliases are per
+  issuer (kin-… names only from Kin's entry); one object type per endpoint
+  stays strict across aliases; and the issuer is part of every
+  runtime-internal key that holds tenant data (threads, runs, sandboxes,
+  workspaces and KEKs, events and run ownership, audit, approvals, controls,
+  connections, jobs and the replay store).
 - **Related:** contract `docs/contracts/kin-skills-v1/` (§2.2 issuers and
   deployment ids, §15 telemetry); `docs/specs/2026-12-17-observability-design.md`;
   `docs/specs/2026-12-16-content-service-design.md`; roadmap
