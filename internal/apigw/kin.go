@@ -23,6 +23,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // Restate names the Kin thread handlers use. They address the registered
@@ -232,6 +233,9 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 	if err != nil {
 		return nil, unauthenticated("the message token was refused")
 	}
+	// The call token's jti is the run's mjti: one opaque id joins Kin's audit,
+	// this run's events and its logs. It is not a bearer credential.
+	ctx = telemetry.WithCorrelation(ctx, token.JTI)
 	if req.GetThreadId() != token.Thread {
 		return nil, unauthenticated("the message token was refused")
 	}

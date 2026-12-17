@@ -22,6 +22,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 func main() {
@@ -92,6 +93,21 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	deploymentID := os.Getenv("DEPLOYMENT_ID")
+	if deploymentID == "" {
+		deploymentID = "agent-runtime:dev"
+	}
+	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Config{
+		Service:      "sandboxd",
+		Version:      os.Getenv("SERVICE_VERSION"),
+		DeploymentID: deploymentID,
+	})
+	if err != nil {
+		return fmt.Errorf("sandboxd: telemetry: %w", err)
+	}
+	defer func() { _ = shutdownTelemetry(context.Background()) }()
+	telemetry.InstallLogger("sandboxd")
 
 	return node.New(node.Config{NodeID: *nodeID, Capacity: *capacity}, nc, js, vms).Run(ctx)
 }

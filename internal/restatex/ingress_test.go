@@ -7,9 +7,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // TestIngressPaths pins the ingress URL shapes. They are the wire contract with
@@ -60,6 +65,40 @@ func TestIngressPaths(t *testing.T) {
 		default:
 			t.Fatalf("request %d was not sent", i)
 		}
+	}
+}
+
+// TestIngressCarriesTraceparent proves the default ingress client injects the
+// caller's W3C trace context, so Restate can join our trace.
+func TestIngressCarriesTraceparent(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	restore := telemetry.InstallTestExporter(exp)
+	t.Cleanup(restore)
+
+	var gotTraceparent, gotTracestate string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTraceparent = r.Header.Get("traceparent")
+		gotTracestate = r.Header.Get("tracestate")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+
+	ing := &restatex.Ingress{BaseURL: srv.URL}
+	ctx, span := otel.Tracer("test").Start(context.Background(), "caller")
+	defer span.End()
+	if err := ing.Call(ctx, "Thread", "k1", "Send", nil, nil); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+
+	parts := strings.Split(gotTraceparent, "-")
+	if len(parts) != 4 {
+		t.Fatalf("traceparent = %q, want a W3C value", gotTraceparent)
+	}
+	if want := span.SpanContext().TraceID().String(); parts[1] != want {
+		t.Errorf("traceparent trace id = %s, want %s", parts[1], want)
+	}
+	if gotTracestate != "" {
+		t.Errorf("tracestate = %q, want none", gotTracestate)
 	}
 }
 

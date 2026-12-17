@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"connectrpc.com/otelconnect"
 	"filippo.io/age"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -60,6 +61,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -190,9 +192,15 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
 	}
-	opts := []connect.HandlerOption{
-		connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg), cfg.Kin)),
+	// The telemetry interceptor is outermost so its server span covers the
+	// authentication and handler work. Default options keep an inbound trace
+	// context untrusted: it becomes a link, never a parent.
+	otelOpts := []connect.HandlerOption{}
+	if ti, err := otelconnect.NewInterceptor(); err == nil {
+		otelOpts = append(otelOpts, connect.WithInterceptors(ti))
 	}
+	opts := otelOpts
+	opts = append(opts, connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg), cfg.Kin)))
 
 	mux := http.NewServeMux()
 	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
@@ -207,12 +215,80 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	// run token, so it deliberately has no run-token interceptor. The handler
 	// verifies the document and, when the issuer pins one, the client
 	// certificate.
-	kinPath, kinHandler := threadsv1connect.NewThreadServiceHandler(api)
+	kinPath, kinHandler := threadsv1connect.NewThreadServiceHandler(api, otelOpts...)
 	mux.Handle(kinPath, kinPeerTLS(kinHandler))
 	if cfg.Docs {
 		registerDocs(mux)
 	}
-	return mux
+	return withInboundTraceContext(mux)
+}
+
+// withInboundTraceContext drops an inbound trace-context value the W3C format
+// does not permit, or a tracestate over its bounds, before the telemetry
+// interceptor reads it. A malformed value is never an error and never logged;
+// each drop is counted under signal="context". tracestate never crosses the
+// gateway in either direction.
+func withInboundTraceContext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var dropped int64
+		if tp := r.Header.Get("traceparent"); tp != "" && !validTraceparent(tp) {
+			r.Header.Del("traceparent")
+			dropped++
+		}
+		if ts := r.Header.Get("tracestate"); ts != "" {
+			if !validTracestate(ts) {
+				dropped++
+			}
+			r.Header.Del("tracestate")
+		}
+		if dropped > 0 {
+			telemetry.RecordContextDrop(r.Context(), dropped)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// validTraceparent accepts exactly W3C traceparent version 00: 55 lowercase
+// hex characters, non-zero trace and parent ids.
+func validTraceparent(v string) bool {
+	if len(v) != 55 || v[2] != '-' || v[35] != '-' || v[52] != '-' {
+		return false
+	}
+	if v[:2] != "00" {
+		return false
+	}
+	traceID, parentID, flags := v[3:35], v[36:52], v[53:55]
+	if !isLowerHex(traceID) || !isLowerHex(parentID) || !isLowerHex(flags) {
+		return false
+	}
+	return strings.Trim(traceID, "0") != "" && strings.Trim(parentID, "0") != ""
+}
+
+// validTracestate accepts at most 512 bytes and 32 non-empty members.
+func validTracestate(v string) bool {
+	if len(v) > 512 {
+		return false
+	}
+	members := strings.Split(v, ",")
+	if len(members) > 32 {
+		return false
+	}
+	for _, member := range members {
+		if strings.TrimSpace(member) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // api serves both Connect services.

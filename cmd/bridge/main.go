@@ -26,6 +26,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 func main() {
@@ -65,6 +66,21 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	deploymentID := os.Getenv("DEPLOYMENT_ID")
+	if deploymentID == "" {
+		deploymentID = "agent-runtime:dev"
+	}
+	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Config{
+		Service:      "bridge",
+		Version:      os.Getenv("SERVICE_VERSION"),
+		DeploymentID: deploymentID,
+	})
+	if err != nil {
+		return fmt.Errorf("bridge: telemetry: %w", err)
+	}
+	defer func() { _ = shutdownTelemetry(context.Background()) }()
+	telemetry.InstallLogger("bridge")
 
 	ing := &restatex.Ingress{BaseURL: *restateIngress}
 	b := bridge.New(js, nc, restateIngressClient{ing: ing}, events.NewPublisher(js))

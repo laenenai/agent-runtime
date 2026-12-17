@@ -41,6 +41,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -55,6 +56,17 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Config{
+		Service:      "runtime",
+		Version:      os.Getenv("SERVICE_VERSION"),
+		DeploymentID: envOr("DEPLOYMENT_ID", "agent-runtime:dev"),
+	})
+	if err != nil {
+		return fmt.Errorf("runtime: telemetry: %w", err)
+	}
+	defer func() { _ = shutdownTelemetry(context.Background()) }()
+	telemetry.InstallLogger("runtime")
 
 	natsURL := envOr("NATS_URL", nats.DefaultURL)
 	listen := envOr("LISTEN", ":9080")

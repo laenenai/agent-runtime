@@ -38,6 +38,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -51,6 +52,17 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Config{
+		Service:      "apigw",
+		Version:      os.Getenv("SERVICE_VERSION"),
+		DeploymentID: envOr("DEPLOYMENT_ID", "agent-runtime:dev"),
+	})
+	if err != nil {
+		return fmt.Errorf("apigw: telemetry: %w", err)
+	}
+	defer func() { _ = shutdownTelemetry(context.Background()) }()
+	telemetry.InstallLogger("apigw")
 
 	natsURL := envOr("NATS_URL", nats.DefaultURL)
 	listen := envOr("LISTEN", ":8088")

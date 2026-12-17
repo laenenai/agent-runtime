@@ -57,10 +57,12 @@ type Options struct {
 	Clock          func() time.Time
 }
 
-// Call is one request the runtime made to the fake: the Kin RPC name and the
-// scope the call token carried, if it parsed.
+// Call is one request the runtime made to the fake: the Kin RPC name, the
+// scope the call token carried if it parsed, and the W3C trace context it sent.
 type Call struct {
 	Method, Scope string
+	Traceparent   string
+	Tracestate    string
 }
 
 // Kin is the fake server and its signing state. It is safe for concurrent use.
@@ -347,7 +349,12 @@ func (k *Kin) handleGetThreadSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scope, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"), req.ThreadID)
-	k.record(Call{Method: getThreadSettings, Scope: scope})
+	k.record(Call{
+		Method:      getThreadSettings,
+		Scope:       scope,
+		Traceparent: r.Header.Get("traceparent"),
+		Tracestate:  r.Header.Get("tracestate"),
+	})
 	if !ok {
 		http.Error(w, "kinfake: unauthenticated", http.StatusUnauthorized)
 		return

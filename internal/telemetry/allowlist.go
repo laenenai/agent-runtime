@@ -69,6 +69,9 @@ const (
 	SignalLogs
 	// SignalMetrics covers metric labels.
 	SignalMetrics
+	// SignalContext covers inbound trace context dropped before it becomes a
+	// span attribute.
+	SignalContext
 )
 
 // String returns the metric label value used for the signal.
@@ -80,6 +83,8 @@ func (s Signal) String() string {
 		return "logs"
 	case SignalMetrics:
 		return "metrics"
+	case SignalContext:
+		return "context"
 	default:
 		return "unknown"
 	}

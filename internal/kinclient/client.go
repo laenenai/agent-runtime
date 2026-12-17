@@ -18,6 +18,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // ErrThreadEnded reports that Kin no longer holds the thread: GetThreadSettings
@@ -52,9 +54,22 @@ func New(endpoint string, httpc *http.Client) (*Client, error) {
 		return nil, errors.New("kinclient: endpoint must be https, or http to a loopback host")
 	}
 	if httpc == nil {
-		httpc = &http.Client{}
+		httpc = &http.Client{Transport: otelhttp.NewTransport(withoutTracestate{next: http.DefaultTransport},
+			otelhttp.WithSpanNameFormatter(func(string, *http.Request) string { return "kin.call" }))}
 	}
 	return &Client{endpoint: endpoint, httpc: httpc}, nil
+}
+
+// withoutTracestate strips the W3C tracestate header after the telemetry
+// transport injected trace context but before the request leaves the process.
+// traceparent crosses the Kin boundary; tracestate never does.
+type withoutTracestate struct {
+	next http.RoundTripper
+}
+
+func (t withoutTracestate) RoundTrip(r *http.Request) (*http.Response, error) {
+	r.Header.Del("tracestate")
+	return t.next.RoundTrip(r)
 }
 
 // secureEndpoint reports whether a request to u protects the call token in

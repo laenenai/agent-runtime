@@ -22,6 +22,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1/toolsv1connect"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/tools/v1/toolsv1mcp"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolsd/clock"
 	"github.com/laenenai/agent-runtime/internal/toolsd/fx"
@@ -69,6 +70,17 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Config{
+		Service:      "toolsd",
+		Version:      os.Getenv("SERVICE_VERSION"),
+		DeploymentID: envOr("DEPLOYMENT_ID", "agent-runtime:dev"),
+	})
+	if err != nil {
+		return fmt.Errorf("toolsd: telemetry: %w", err)
+	}
+	defer func() { _ = shutdownTelemetry(context.Background()) }()
+	telemetry.InstallLogger("toolsd")
 
 	cfg := loadConfig()
 	handler, err := newHandler(cfg)

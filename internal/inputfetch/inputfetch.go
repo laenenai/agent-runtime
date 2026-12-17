@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -282,7 +283,7 @@ func (f *Fetcher) fetchOne(
 	if err != nil {
 		return Stored{}, &Error{File: file.Name, Kind: KindInvalid, detail: "invalid url"}
 	}
-	res, err := f.client.Do(req)
+	res, err := f.do(req)
 	if err != nil {
 		return Stored{}, &Error{File: file.Name, Kind: KindUnavailable}
 	}
@@ -332,6 +333,19 @@ func (f *Fetcher) fetchOne(
 		return Stored{}, &Error{File: file.Name, Kind: KindHashMismatch}
 	}
 	return Stored{Name: file.Name, ObjectKey: key, SHA256: digest, Size: size}, nil
+}
+
+// do runs one request through the guarded transport wrapped for telemetry. The
+// wrap happens per call so a test that swaps the client's transport (to trust
+// an ephemeral certificate) is still the transport underneath. The presigned
+// URL is a bearer credential: otelhttp adds url.full, path and query, and
+// telemetry's export allow-list is what drops them; the span name names the
+// intake step, not the URL.
+func (f *Fetcher) do(req *http.Request) (*http.Response, error) {
+	client := *f.client
+	client.Transport = otelhttp.NewTransport(f.client.Transport,
+		otelhttp.WithSpanNameFormatter(func(string, *http.Request) string { return "inputfetch.get" }))
+	return client.Do(req)
 }
 
 // cleanup deletes the objects stored earlier in a request that has failed. It

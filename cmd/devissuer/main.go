@@ -53,6 +53,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/s3post"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 const (
@@ -176,6 +177,17 @@ func configFromFlags(args []string) config {
 
 // run serves until ctx is cancelled.
 func run(ctx context.Context, cfg config) error {
+	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Config{
+		Service:      "devissuer",
+		Version:      os.Getenv("SERVICE_VERSION"),
+		DeploymentID: cfg.DeploymentID,
+	})
+	if err != nil {
+		return fmt.Errorf("devissuer: telemetry: %w", err)
+	}
+	defer func() { _ = shutdownTelemetry(context.WithoutCancel(ctx)) }()
+	telemetry.InstallLogger("devissuer")
+
 	dev, err := newDevIssuer(cfg)
 	if err != nil {
 		return err

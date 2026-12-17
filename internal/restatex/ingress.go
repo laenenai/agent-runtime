@@ -22,6 +22,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // requestTimeout bounds one ingress call when the caller's context has no
@@ -138,9 +140,13 @@ func (i *Ingress) do(ctx context.Context, method, path string, in, out any) erro
 	return nil
 }
 
+// defaultClient injects trace context into every ingress call. It resolves the
+// global tracer at request time, so it is correct whether or not Setup has run.
+var defaultClient = &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}
+
 func (i *Ingress) client() *http.Client {
 	if i.HC != nil {
 		return i.HC
 	}
-	return http.DefaultClient
+	return defaultClient
 }
