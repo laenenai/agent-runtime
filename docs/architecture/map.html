@@ -52,6 +52,21 @@ code, .mono { font-family: var(--font-mono); font-size: 12.5px }
 code { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; overflow-wrap: anywhere }
 .chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font-body); padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor }
 .chip.built { color: var(--ok) } .chip.wip { color: var(--wip) } .chip.agreed { color: var(--agreed) } .chip.planned { color: var(--planned) } .chip.drafted { color: var(--drafted) }
+.main.iface { grid-template-columns: minmax(0, 1fr) } .main.iface .diagram { display: none }
+.iflt { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+.iflt select, .iflt input { font: 13px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 0 }
+.iflt input { flex: 1 1 200px }
+.itab { width: 100%; border-collapse: collapse; font-size: 13px }
+.itab th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line); padding: 6px 8px }
+.itab td { border-bottom: 1px solid var(--line); padding: 6px 8px; vertical-align: top }
+.itab tr.grp td { font: 600 12px var(--font-body); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); background: var(--bg) }
+.itab tr.row { cursor: pointer } .itab tr.row:hover, .itab tr.row:focus { background: var(--core-soft); outline: none }
+.itab tr.row:focus-visible { outline: 2px solid var(--core); outline-offset: -2px }
+.itab code { font: 12px var(--font-mono); overflow-wrap: anywhere }
+.itab .det td { background: var(--bg) } .itab .det dl { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 12px; margin: 0 }
+.itab .det dt { color: var(--muted) } .itab .det dd { margin: 0; overflow-wrap: anywhere }
+.dirtag { font: 500 11px var(--font-body); color: var(--muted); white-space: nowrap }
+@media (max-width: 720px) { .itab .hide-sm { display: none } .itab .det dl { grid-template-columns: minmax(0, 1fr) } }
 .chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12.5px; color: var(--muted) }
 .legend span { display: inline-flex; align-items: center; gap: 6px }
@@ -128,6 +143,7 @@ footer { color: var(--muted); font-size: 12.5px }
     <button role="tab" id="tab-run" aria-selected="false" data-view="run">Follow a run</button>
     <button role="tab" id="tab-trust" aria-selected="false" data-view="trust">Trust boundaries</button>
     <button role="tab" id="tab-life" aria-selected="false" data-view="life">Threads &amp; sandboxes</button>
+    <button role="tab" id="tab-iface" aria-selected="false" data-view="interfaces">Interfaces</button>
     <button role="tab" id="tab-status" aria-selected="false" data-view="status">What's built</button>
   </nav>
 
@@ -454,6 +470,129 @@ function selectNode(id) {
   document.getElementById("clear").onclick = () => { selected = null; for (const k in nodeEls) nodeEls[k].classList.remove("selected"); renderSide(); };
 }
 
+// Interfaces between apps and the runtime. Source of truth: proto/laenenai/agentruntime/**,
+// docs/contracts/kin-skills-v1/ (protos + README) on main, and the W-1 draft (branch docs/contract-w1).
+// dir: "in" = app → runtime, "out" = runtime → app, "op" = operator → runtime.
+// who: kin | lite | both | operator.  st: built | agreed | drafted | planned.
+const CT = "../contracts/kin-skills-v1/README.md";
+const TK = (aud, scope, act) => `Runtime call token (runtime-call+jwt, EdDSA, ≤ 60 s): aud ${aud}, scope ${scope}, act ${act}; minted per call, run-bound (mjti)`;
+const IFACES = [
+  // Threads & messages
+  { id: "thr-create", g: "Threads & messages", dir: "in", who: "kin", m: "laenenai.agentruntime.threads.v1.ThreadService/CreateThread", st: "built", ph: "R1",
+    p: "Create a Kin thread from Kin's signed thread settings.", auth: "mTLS with Kin's pinned client certificate + signed settings document (kin-thread-settings+jwt / app-thread-settings+jwt, ES256)",
+    f: "settings (compact JWS) → thread (Kin's id; keyed internally as kt_…)", props: "Idempotent: the same version and document is a no-op; a later version follows the §2.8 update rules (strictly increasing, tightening now, loosening next run); POST only", err: "unauthenticated · invalid_argument · failed_precondition (same version, different document) · already_exists (same id, other tenant or space)", sec: "§2.3, §2.8" },
+  { id: "thr-update", g: "Threads & messages", dir: "in", who: "kin", m: "laenenai.agentruntime.threads.v1.ThreadService/UpdateThreadSettings", st: "built", ph: "R1",
+    p: "Push a newer settings version (Kin's outbox retries until acknowledged).", auth: "mTLS + kin-thread-settings+jwt",
+    f: "settings (JWS) → (empty)", props: "settings_version strictly increasing; an identical repeat is a no-op; tightening applies from the next step, loosening from the next run; space may be set, changed or cleared (E-4)", err: "unauthenticated · failed_precondition (older version) · invalid_argument", sec: "§2.8, E-4" },
+  { id: "send-kin", g: "Threads & messages", dir: "in", who: "kin", m: "laenenai.agentruntime.v1.ThreadService/SendMessage (Kin)", st: "built", ph: "R1",
+    p: "Start a run with exactly one new user message; history comes from Kin via GetRunContext (R4).", auth: "Bearer message token (kin-message+jwt / app-message+jwt, ES256, ≤ 15 min, aud = deployment)",
+    f: "thread_id, messages (one), input_files / dev_files (with level, compartments), model, continuation (R3) → run_id", props: "jti used once across all nodes (replay store kin:<iss>:<jti>); inputs digest must match the token; a newer settings_version is fetched from Kin first; inputs above the ceiling are refused", err: "unauthenticated · invalid_argument · failed_precondition (inputs above the ceiling) · unavailable (Kin unreachable for newer settings) · unimplemented (continuation, until R3)", sec: "§2.4, §11.1, §12.6" },
+  { id: "send-lite", g: "Threads & messages", dir: "in", who: "lite", m: "laenenai.agentruntime.v1.ThreadService/SendMessage (lite)", st: "built", ph: "today; lite profile planned",
+    p: "Start a run; the app sends the conversation history with each message.", auth: "Bearer run token from the app's issuer (today the runtime's run token; the per-issuer lite profile with app-message+jwt is planned)",
+    f: "thread_id, messages (history), input_files, dev_files, output_grant, model → run_id", props: "Thread keyed by (issuer, tenant); never reaches a Kin thread (kt_ ids refused on this path)", err: "unauthenticated · permission_denied (Kin thread) · invalid_argument · resource_exhausted (attachments)", sec: "multi-app design §3" },
+  { id: "models", g: "Threads & messages", dir: "in", who: "both", m: "laenenai.agentruntime.v1.ThreadService/ListModels", st: "built", ph: "built",
+    p: "List the model aliases a message may name, and the default.", auth: "Same as SendMessage for the caller's profile", f: "→ models, default_model", props: "Read-only; describes the deployment, not tenant-scoped", err: "unauthenticated", sec: "runtime API" },
+  { id: "end", g: "Threads & messages", dir: "in", who: "both", m: "laenenai.agentruntime.v1.ThreadService/EndThread", st: "built", ph: "built",
+    p: "End a thread: archive its workspace and free its sandbox.", auth: "Caller's token; tenant-scoped", f: "thread_id → (empty)", props: "Idempotent; legacy path refuses Kin (kt_) threads", err: "unauthenticated · permission_denied · not_found", sec: "runtime API" },
+  { id: "artifact", g: "Threads & messages", dir: "in", who: "both", m: "laenenai.agentruntime.v1.ThreadService/GetArtifact (stream)", st: "built", ph: "built",
+    p: "Download a file the run exported (dev path; production uses output grants).", auth: "Caller's token; run ownership by tenant key", f: "run_id, name → stream of chunks", props: "Another app's run answers exactly like an absent run", err: "unauthenticated · not_found", sec: "runtime API" },
+  // Runs & live view
+  { id: "watch-lite", g: "Runs & live view", dir: "in", who: "lite", m: "laenenai.agentruntime.v1.RunService/WatchRun (stream)", st: "built", ph: "built",
+    p: "Live view of a run's events (tokens, tool calls, approvals, result).", auth: "Caller's run token; ownership by tenant key", f: "run_id, after_seq → stream RunEvent", props: "Resume with after_seq; today events are kept 24 h (8 days with W-1)", err: "unauthenticated · not_found", sec: "runtime API" },
+  { id: "watch-kin", g: "Runs & live view", dir: "in", who: "kin", m: "laenenai.agentruntime.v1.RunService/WatchRun (Kin)", st: "drafted", ph: "W-1 (R3)",
+    p: "Live viewing only; nothing safety-relevant depends on it.", auth: "mTLS + watch token (kin-watch+jwt / app-watch+jwt, ES256, exp − iat ≤ 60 s to open; the stream may outlive it)",
+    f: "run_id, after_seq → stream RunEvent", props: "Watch jti used once; closes after the run's final event, at once on shred, and at max end (held_until for held runs); 8-day retention", err: "unauthenticated (no or bad token) · not_found (another tenant's run) · out_of_range events_expired", sec: "§2.2, §17 (draft)" },
+  { id: "status", g: "Runs & live view", dir: "in", who: "kin", m: "laenenai.agentruntime.v1.RunService/GetRunStatus", st: "drafted", ph: "W-1 (R3)",
+    p: "Kin's single safety-net call when its per-run deadline passes with no landing.", auth: "mTLS with Kin's pinned client certificate (§2.2); returns no content",
+    f: "run_id → state (running | awaiting_approval | held | ended | unknown), held_until", props: "POST, read-only, idempotent; no seq, no content, no ids beyond the run id", err: "not_found (treated as unknown)", sec: "§17 (draft)" },
+  { id: "cancel-lite", g: "Runs & live view", dir: "in", who: "lite", m: "laenenai.agentruntime.v1.RunService/CancelRun", st: "built", ph: "built",
+    p: "Stop a run at its next step (Kin uses the signed cancel_run control instead).", auth: "Caller's run token; ownership by tenant key", f: "run_id → (empty)", props: "Idempotent; another app's run answers like an absent run", err: "unauthenticated · not_found", sec: "runtime API" },
+  // Approvals
+  { id: "approve-lite", g: "Approvals", dir: "in", who: "lite", m: "laenenai.agentruntime.v1.RunService/Approve (role path)", st: "built", ph: "built",
+    p: "Answer a pending approval with the approver role.", auth: "Caller's run token with the approver role", f: "run_id, approval_id, approved, confirmation → (empty)", props: "Refused on Kin threads (they need kin_approval)", err: "unauthenticated · permission_denied · not_found · failed_precondition", sec: "runtime API, §9" },
+  { id: "approve-kin", g: "Approvals", dir: "in", who: "kin", m: "laenenai.agentruntime.v1.RunService/Approve (kin_approval)", st: "agreed", ph: "R3 (refuses until then)",
+    p: "Apply Kin's signed approval decision.", auth: "mTLS with Kin's certificate + approval command (kin-approval+jwt, ES256, ≤ 300 s)",
+    f: "run_id, approval_id, approved, kin_approval (JWS) → (empty)", props: "jti once; action_hash must match; a re-signed SAME decision answers the original success (E-3); single writer via KinSignals/Transition", err: "unauthenticated · failed_precondition approval_not_pending (different decision, held, expired or unknown) · unimplemented (today)", sec: "§9, §9.1, E-3" },
+  { id: "continue", g: "Approvals", dir: "in", who: "kin", m: "SendMessage with continuation", st: "agreed", ph: "R3 (refuses until then)",
+    p: "Continue a held run after Kin's decision (approve or reject).", auth: "Fresh message token + kin_approval in Continuation{prev_run_id, kin_approval}",
+    f: "continuation → run_id", props: "Synchronous checks before returning; atomic held→decided; the approved action runs first, exactly as hashed; at most once", err: "failed_precondition continuation_expired · approval_mismatch · context_revoked · tool_not_allowed · label_above_ceiling", sec: "§9a, E-5" },
+  // Controls
+  { id: "kincontrol", g: "Controls", dir: "in", who: "kin", m: "laenenai.agentruntime.v1.ControlService/ApplyKinControl", st: "agreed", ph: "R3 (refuses until then)",
+    p: "Kin's signed stop, resume and cancel_run (shred/erase_subject/disconnect/offboard_tenant in R5/R7).", auth: "mTLS with Kin's certificate + control command (kin-control+jwt, ES256, ≤ 300 s)",
+    f: "command (JWS) → result APPLIED | STALE", props: "seq strictly increasing per target (cancel_run per run); one CAS record per target; durable; Kin's and the operator's stops are independent, the stricter wins", err: "unauthenticated · invalid_argument · unavailable (never 'applied' on doubt) · unimplemented (today)", sec: "§10, §10a, E-5" },
+  { id: "opstop", g: "Controls", dir: "op", who: "operator", m: "laenenai.agentruntime.v1.ControlService/Stop · Resume · List", st: "built", ph: "built",
+    p: "The runtime operator's kill switch (artctl), independent of Kin.", auth: "Operator credentials; tenant targets must name the issuer",
+    f: "kind, name, tenant, issuer, reason → (empty) / list", props: "Stored in the controls KV under the tenant key; a target without an issuer is refused", err: "unauthenticated · invalid_argument (no or unknown issuer)", sec: "runtime API" },
+  { id: "shred", g: "Controls", dir: "in", who: "kin", m: "laenenai.agentruntime.threads.v1.ThreadService/ShredThread · ShredRun", st: "agreed", ph: "R5 (refuses until then)",
+    p: "Erase a thread or run: destroy its keys at once, remove data within 24 h.", auth: "mTLS + Kin-signed shred control (kin-control+jwt, action shred)",
+    f: "thread or run → (empty)", props: "Irreversible; idempotent; events and pending signals become unreadable at once", err: "unauthenticated · unimplemented (today)", sec: "§12.7" },
+  // Skills
+  { id: "settings-get", g: "Skills", dir: "out", who: "kin", m: "kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings", st: "built", ph: "R1",
+    p: "Fetch a newer settings version named by a message token.", auth: TK("kin-skills", "threads.settings", "runtime"),
+    f: "thread_id → settings (JWS, verified by the runtime)", props: "POST only; https except loopback", err: "not_found (thread ended) · unauthenticated", sec: "§2.8" },
+  { id: "sugg", g: "Skills", dir: "out", who: "kin", m: "kin.skills.v1.SkillDelivery/GetSuggestedSkills", st: "agreed", ph: "R2",
+    p: "Up to 16 skills to name in the system prompt, and the total available.", auth: TK("kin-skills", "skills.status", "runtime"), f: "run_state → skills[], total_available", props: "NO_SIDE_EFFECTS, POST only", err: "unauthenticated · rate_limited · label_above_ceiling", sec: "§3.3, §6" },
+  { id: "skstatus", g: "Skills", dir: "out", who: "kin", m: "kin.skills.v1.SkillDelivery/GetStatus", st: "agreed", ph: "R2",
+    p: "Whether each skill may be used now (Kin's kill switch).", auth: TK("kin-skills", "skills.status", "runtime"), f: "run_state, skills[] → states (ACTIVE | STOPPED | EXCLUDED_BY_RUN_STATE)", props: "Last-known answer ≤ 5 min if Kin is unreachable, then fail closed", err: "unauthenticated · rate_limited", sec: "§3.3, §6" },
+  { id: "sksearch", g: "Skills", dir: "out", who: "kin", m: "kin.skills.v1.SkillDelivery/SearchSkills", st: "agreed", ph: "R2",
+    p: "The model's search_skills tool.", auth: TK("kin-skills", "skills.search", "runtime"), f: "run_state, query, page_size, page_token → hits[], next_page_token", props: "Query never logged or put in a URL; POST only", err: "unauthenticated · invalid_argument · rate_limited", sec: "§5" },
+  { id: "bundle", g: "Skills", dir: "out", who: "kin", m: "GET {KIN_SKILLS_ENDPOINT}/skills/v1/bundles/{name}/{hash}", st: "agreed", ph: "R2",
+    p: "Download a skill bundle; the runtime recomputes skill hash v1.", auth: TK("kin-skills", "skills.fetch", "runtime"), f: "qualified name (one segment, / as %2F), hash → tar.gz ≤ 20 MiB", props: "The one GET Kin accepts; hash mismatch refused", err: "400 · 401 · 403 skill_stopped · 404 not_found · 429", sec: "§3.2, §4" },
+  // Context & memory
+  { id: "ctx", g: "Context & memory", dir: "out", who: "kin", m: "kin.agents.v1.AgentContext/GetRunContext", st: "agreed", ph: "R4",
+    p: "What a run starts with: focus, pinned entries, the conversation, allowed tools (and resume mode for continuations).", auth: TK("kin-agents", "run.context", "runtime"), f: "thread_id, max_tokens, run_state, resume → items[], allowed_tools, transcript grant", props: "Records the read set; fail closed if Kin is unreachable", err: "unauthenticated · context_revoked (resume)", sec: "§12.2" },
+  { id: "land", g: "Context & memory", dir: "out", who: "kin", m: "kin.agents.v1.RunLanding/LandRun", st: "agreed", ph: "R4",
+    p: "Report the run's outcome, messages, artifacts and transcript to Kin.", auth: TK("kin-agents", "run.land", "runtime") + "; accepted until max life + 24 h", f: "run_id, outcome, messages[], artifacts[], usage, transcript_blob_id, pending → COMPLETED | PENDING", props: "Idempotent by run_id; a cancelled run never lands", err: "unauthenticated · already_landed_differently · blob_not_found", sec: "§12.5" },
+  { id: "tgrant", g: "Context & memory", dir: "out", who: "kin", m: "kin.agents.v1.RunLanding/GetTranscriptGrant", st: "agreed", ph: "R4",
+    p: "A fresh upload grant when the transcript grant expired during a long run.", auth: TK("kin-agents", "run.transcript_grant", "runtime"), f: "→ upload grant", props: "NO_SIDE_EFFECTS", err: "unauthenticated", sec: "§12.5" },
+  { id: "msearch", g: "Context & memory", dir: "out", who: "kin", m: "kin.memory.v1.MemoryTools/SearchMemory", st: "agreed", ph: "R4", p: "The model's memory_search tool.", auth: TK("kin-memory", "memory.search", "skill | tool"), f: "query, limit, run_state → hits (text, label)", props: "Results join the run's label; read set recorded", err: "unauthenticated · memory_off · refused", sec: "§12.4" },
+  { id: "mwrite", g: "Context & memory", dir: "out", who: "kin", m: "kin.memory.v1.MemoryTools/WriteMemory", st: "agreed", ph: "R4", p: "The model's memory_write tool.", auth: TK("kin-memory", "memory.write", "skill | tool"), f: "text, label, citations, run_state, idempotency_key → memory_id, state", props: "Idempotent by idempotency_key", err: "above_ceiling · read_set_too_large · limit_reached", sec: "§12.4" },
+  { id: "mforget", g: "Context & memory", dir: "out", who: "kin", m: "kin.memory.v1.MemoryTools/ForgetMemory", st: "agreed", ph: "R4", p: "Retire a memory (never deletes).", auth: TK("kin-memory", "memory.forget", "skill | tool"), f: "memory_id → memory_id", props: "Idempotent", err: "not_found · refused", sec: "§12.4" },
+  { id: "dsearch", g: "Context & memory", dir: "out", who: "kin", m: "kin.memory.v1.DataTools/DocumentSearch", st: "agreed", ph: "R4", p: "The model's document search.", auth: TK("kin-memory", "data.document_search", "skill | tool"), f: "query, run_state → hits", props: "Refused with only_focus", err: "refused · unauthenticated", sec: "§12.4" },
+  { id: "dread", g: "Context & memory", dir: "out", who: "kin", m: "kin.memory.v1.DataTools/DocumentRead", st: "agreed", ph: "R4", p: "Read a document or section.", auth: TK("kin-memory", "data.document_read", "skill | tool"), f: "document_id, section_id, max_tokens, run_state → text, label", props: "Label joined before the model sees it", err: "not_found · refused", sec: "§12.4" },
+  { id: "ssearch", g: "Context & memory", dir: "out", who: "kin", m: "kin.memory.v1.DataTools/SpaceSearch", st: "agreed", ph: "R4", p: "Search across the space.", auth: TK("kin-memory", "data.space_search", "skill | tool"), f: "query, run_state → hits", props: "Refused with only_focus", err: "refused", sec: "§12.4" },
+  // Files & jobs
+  { id: "inlinks", g: "Files & jobs", dir: "out", who: "both", m: "Input links: presigned GET (fetched by the gateway at intake)", st: "built", ph: "built",
+    p: "Stage the app's files into the run's workspace.", auth: "The link itself (bearer); host allow-list (INPUT_URL_HOSTS); never reaches the sandbox or the model", f: "SendMessage.input_files[] (name, url, sha256, size, label)", props: "sha256 and size checked; private addresses refused; ≤ 200 MiB per deployment", err: "invalid_argument input … (no URL echoed)", sec: "§11.1, §12a" },
+  { id: "outgrant", g: "Files & jobs", dir: "out", who: "both", m: "Output grant: presigned POST to the app's storage (age-encrypted)", st: "built", ph: "built",
+    p: "Upload the run's exported files to the app's own bucket.", auth: "The grant (bearer POST policy) + the app's age recipient", f: "SendMessage.output_grant → uploads under the grant's prefix", props: "Encrypted in one pass; no overwrite (Kin grants); host allow-list (OUTPUT_URL_HOSTS)", err: "reported on the run", sec: "§12a, §12.5" },
+  { id: "filelink", g: "Files & jobs", dir: "out", who: "kin", m: "kin.files.v1.FileAccess/GetFileLink", st: "agreed", ph: "R6",
+    p: "A ≤ 5-minute link to one Kin file version or copy, fetched by the runtime, never the sandbox.", auth: TK("kin-files", "files.read", "skill | tool"), f: "file_id, version, copy, run_state → url, sha256, size, label, expires_at", props: "Link never logged or shown to the model", err: "not_found · not_yet_checked · label_above_ceiling", sec: "§12a" },
+  { id: "ograntk", g: "Files & jobs", dir: "out", who: "kin", m: "kin.files.v1.FileAccess/GetOutputGrant", st: "agreed", ph: "R6",
+    p: "An upload grant bound to the run.", auth: TK("kin-files", "files.write", "skill | tool"), f: "max_bytes → url, form fields, age_recipient, key_prefix, max_objects", props: "Unique prefix; no overwrite (409)", err: "refused · limit_reached", sec: "§12a, §12.5" },
+  { id: "runjob", g: "Files & jobs", dir: "in", who: "kin", m: "laenenai.agentruntime.jobs.v1.JobService/RunJob", st: "agreed", ph: "R6",
+    p: "A system job with no model: malware scan, document conversion or embedding (scan: single-use warm pool).", auth: "mTLS + job document (kin-job+jwt, ES256, ≤ 300 s)", f: "job (JWS) → accepted | duplicate", props: "Idempotent by job_id; inputs fetched at acceptance; separate job pool", err: "unauthenticated · refused model_class_not_cleared", sec: "§12b" },
+  { id: "jobtools", g: "Files & jobs", dir: "in", who: "kin", m: "laenenai.agentruntime.jobs.v1.JobService/ListJobTools", st: "agreed", ph: "R6", p: "The closed list of job tools the runtime offers.", auth: "mTLS with Kin's certificate", f: "→ tools (name, version)", props: "NO_SIDE_EFFECTS", err: "unauthenticated", sec: "§12b" },
+  { id: "jobreport", g: "Files & jobs", dir: "out", who: "kin", m: "kin.files.v1.JobReports/ReportJobResult", st: "agreed", ph: "R6",
+    p: "Report a job's result from the runtime's outbox.", auth: "Job call token (runtime-job-call+jwt): aud kin-files, scope jobs.report, act runtime", f: "job_id, outcome, output blob ids, scan verdict", props: "Idempotent by job_id; window: first job iat + time limit + 24 h", err: "already_reported_differently · blob_not_found", sec: "§12b" },
+  { id: "mcp", g: "Files & jobs", dir: "out", who: "both", m: "Tool calls (MCP) through agentgateway to the app's tools", st: "built", ph: "built; context token R7",
+    p: "The model's MCP tool calls to services the app exposes.", auth: "Per-call tool token (EdDSA, scope = tool name); from R7 also the context token (Agent-Context: runtime-tool-context+jwt) and the person's own credential via the broker", f: "MCP tools/call", props: "Never the inbound token; outside services get a pairwise sub and no internal ids", err: "tool result errors", sec: "§12d, §12e" },
+  // Connections & credentials
+  { id: "putconn", g: "Connections & credentials", dir: "in", who: "kin", m: "laenenai.agentruntime.connections.v1.ConnectionService/PutConnection", st: "agreed", ph: "R7",
+    p: "Declare a tool connection: endpoints, auth mode, scopes, context keys.", auth: "mTLS + connection descriptor (kin-connection+jwt, ES256)", f: "descriptor (JWS) → applied | stale", props: "Immutable endpoints and issuer; scopes only shrink; connect-time probe (unlinked subject must be refused)", err: "invalid_argument · idp_links_unknown_subjects", sec: "§12d.3, E-1" },
+  { id: "confirm", g: "Connections & credentials", dir: "in", who: "kin", m: "laenenai.agentruntime.connections.v1.ConnectionService/ConfirmConnect", st: "agreed", ph: "R7",
+    p: "Kin confirms (or discards) a pending person token after checking its own session.", auth: "mTLS + connect confirm (kin-connect-confirm+jwt)", f: "confirm (JWS) → applied | stale", props: "Single use; a second confirm is stale", err: "unauthenticated · stale", sec: "§12d.4" },
+  { id: "cstart", g: "Connections & credentials", dir: "in", who: "kin", m: "POST {broker}/connect/start (browser form POST)", st: "agreed", ph: "R7",
+    p: "Start 'Connect your account' for one person and connection.", auth: "Connect intent (kin-connect+jwt) in the form body; Origin check", f: "intent → redirect to the provider (PKCE S256, state = nonce)", props: "Never in a URL; one use", err: "403 (wrong Origin) · refused intent", sec: "§12d.4" },
+  { id: "ccb", g: "Connections & credentials", dir: "in", who: "kin", m: "GET {broker}/callback/<connection_id> (from the provider)", st: "agreed", ph: "R7",
+    p: "Receive the provider's code; store the token as PENDING until ConfirmConnect.", auth: "Browser cookie from /connect/start + state = the intent's nonce; RFC 9207 iss check", f: "code, state, iss → return to Kin with the intent's jti", props: "response_mode=query only; pending token expires in 10 min", err: "refused, revoked", sec: "§12d.4" },
+  { id: "connrep", g: "Connections & credentials", dir: "out", who: "kin", m: "kin.connections.v1.ConnectReports/ReportConnectCompleted", st: "agreed", ph: "R7",
+    p: "Tell Kin a connection is ready, so its UI shows 'connected'.", auth: "Connect call token: aud kin-files, scope connect.report, act runtime", f: "tenant, person, connection_id, scopes_granted, expires_at", props: "Idempotent", err: "unauthenticated", sec: "§12d.4" },
+  { id: "secout", g: "Connections & credentials", dir: "out", who: "kin", m: "kin.connections.v1.ConnectReports/ReportSecretOutdated", st: "agreed", ph: "R8",
+    p: "After a restore, a static secret is older than Kin's version: ask the admin to re-enter it.", auth: "Sync call token: aud kin-files, scope connections.report, act runtime", f: "connection_id, secret_version", props: "Idempotent", err: "unauthenticated", sec: "§12d.6" },
+  // Restore
+  { id: "cmdlog", g: "Restore", dir: "out", who: "kin", m: "kin.threads.v1.CommandLog/ListCommandsSince", st: "agreed", ph: "R8",
+    p: "After a restore, replay every Kin command since the backup before serving anything.", auth: "Sync call token: aud kin-files, scope commands.sync, act runtime", f: "since, page_size, page_token → commands[] (controls, descriptors, settings)", props: "Paged; seq rules make the replay idempotent; the runtime stays closed until done", err: "unauthenticated", sec: "§12d.6" },
+  // Signals
+  { id: "signal", g: "Signals", dir: "out", who: "kin", m: "kin.agents.v1.RunSignals/ReportRunSignal", st: "drafted", ph: "W-1 (R3)",
+    p: "Push approval_requested, approval_resolved and run_stopped from the durable outbox.", auth: TK("kin-agents", "run.signal", "runtime") + "; accepted until max(max life, held_until) + 24 h, also for a cancelled run",
+    f: "signal_id, run_id, mjti, seq, one of approval_requested | approval_resolved | run_stopped", props: "One in flight per run, in seq order; deterministic signal_id; Kin checks signal_id before seq; delivery never blocks a caller", err: "ACCEPTED · DUPLICATE · STALE (all end delivery)", sec: "§17 (draft)" },
+];
+const IGROUPS = ["Threads & messages", "Runs & live view", "Approvals", "Controls", "Skills", "Context & memory", "Files & jobs", "Connections & credentials", "Restore", "Signals"];
+const DIRLABEL = { in: "App → runtime", out: "Runtime → app", op: "Operator → runtime" };
+const WHOLABEL = { kin: "Kin (home)", lite: "Lite app", both: "Kin and lite", operator: "Operator" };
+let ifFilter = { dir: "", who: "", st: "", q: "" }, ifOpen = new Set();
+
 function renderSide() {
   stopPlay(); boundaries(false);
   if (view === "map") {
@@ -512,6 +651,22 @@ function renderSide() {
       <h3>Who sets the timeout</h3><ul><li>Request (<code>/timeout 45m</code>) &gt; skill metadata &gt; platform default (15 min)</li><li>Always clamped: 1 min to 2 h idle, 8 h total</li></ul>
       <h3>Why a workflow per run, not per thread</h3><ul><li>Bounded journals: fast recovery</li><li>New code applies from the next run</li><li>A failed turn never poisons the thread</li></ul>
       <h3>Later</h3><p>Idle sandboxes pause to a Firecracker snapshot (RAM freed, Python state kept) after about 5 min.</p>`;
+  } else if (view === "interfaces") {
+    light(null);
+    const opt = (k, m) => `<option value="">${k}</option>` + Object.entries(m).map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
+    side.innerHTML = `<h2>Interfaces between apps and the runtime</h2>
+      <p><b>How to read this.</b> Every call between an app and the runtime, from the protos and the contract. <b>App → runtime</b>: the app calls the runtime's API. <b>Runtime → app</b>: the runtime calls the app back; only home apps such as Kin are called back, a lite app never is. Click or press Enter on a row for authentication, fields, idempotency and refusals. A status of <i>Contract agreed</i> with “refuses until R3” means the call exists in the proto but answers <code>unimplemented</code> today.</p>
+      <div class="iflt" role="group" aria-label="Filters">
+        <select id="if-dir" aria-label="Direction">${opt("All directions", DIRLABEL)}</select>
+        <select id="if-who" aria-label="App type">${opt("All apps", WHOLABEL)}</select>
+        <select id="if-st" aria-label="Status">${opt("All statuses", { built: "Built", agreed: "Contract agreed", drafted: "Drafted, pending owner", planned: "Planned" })}</select>
+        <input id="if-q" type="search" placeholder="Search method, auth or field" aria-label="Search">
+      </div>
+      <p id="if-count" style="color:var(--muted)" aria-live="polite"></p>
+      <div class="tablewrap"><table class="itab"><thead><tr><th>Interface</th><th class="hide-sm">Direction</th><th class="hide-sm">Who</th><th>Status</th></tr></thead><tbody id="if-body"></tbody></table></div>`;
+    for (const [id, k] of [["if-dir", "dir"], ["if-who", "who"], ["if-st", "st"]]) { const el = document.getElementById(id); el.value = ifFilter[k]; el.onchange = () => { ifFilter[k] = el.value; drawIfaces(); }; }
+    const q = document.getElementById("if-q"); q.value = ifFilter.q; q.oninput = () => { ifFilter.q = q.value; drawIfaces(); };
+    drawIfaces();
   } else if (view === "status") {
     const lit = N.filter((n) => n.st === S.built || n.st === S.wip).map((n) => n.id);
     light(lit, E.filter(([a, b]) => lit.includes(a) && lit.includes(b)).map(([a, b]) => [a, b]));
@@ -520,6 +675,27 @@ function renderSide() {
       ${STATUS.map(([c, st, d]) => `<tr><td><b>${esc(c)}</b><br><span style="color:var(--muted)">${esc(d)}</span></td><td>${chip(st)}</td></tr>`).join("")}
       </tbody></table></div>`;
   }
+}
+function drawIfaces() {
+  const body = document.getElementById("if-body"); if (!body) return;
+  const q = ifFilter.q.trim().toLowerCase();
+  const match = (r) => (!ifFilter.dir || r.dir === ifFilter.dir) && (!ifFilter.who || r.who === ifFilter.who || (r.who === "both" && (ifFilter.who === "kin" || ifFilter.who === "lite"))) && (!ifFilter.st || r.st === ifFilter.st) && (!q || [r.m, r.p, r.auth, r.f, r.props, r.err, r.sec].join(" ").toLowerCase().includes(q));
+  let html = "", n = 0;
+  for (const grp of IGROUPS) {
+    const rows = IFACES.filter((r) => r.g === grp && match(r)); if (!rows.length) continue;
+    html += `<tr class="grp"><td colspan="4">${esc(grp)}</td></tr>`;
+    for (const r of rows) {
+      n++; const open = ifOpen.has(r.id);
+      html += `<tr class="row" tabindex="0" role="button" aria-expanded="${open}" aria-controls="det-${r.id}" data-id="${r.id}"><td><code>${esc(r.m)}</code><br><span style="color:var(--muted)">${esc(r.p)}</span></td><td class="hide-sm"><span class="dirtag">${DIRLABEL[r.dir]}</span></td><td class="hide-sm">${esc(WHOLABEL[r.who])}</td><td>${chip(r.st)}<br><span class="dirtag">${esc(r.ph)}</span></td></tr>`;
+      if (open) html += `<tr class="det" id="det-${r.id}"><td colspan="4"><dl><dt>Direction</dt><dd>${DIRLABEL[r.dir]} · ${esc(WHOLABEL[r.who])}</dd><dt>Authentication</dt><dd>${esc(r.auth)}</dd><dt>Fields</dt><dd><code>${esc(r.f)}</code></dd><dt>Properties</dt><dd>${esc(r.props)}</dd><dt>Refusals</dt><dd>${esc(r.err)}</dd><dt>Contract</dt><dd><a href="${CT}">${esc(r.sec)}</a> · <code>docs/contracts/kin-skills-v1/README.md</code></dd></dl></td></tr>`;
+    }
+  }
+  body.innerHTML = html || `<tr><td colspan="4">No interface matches these filters.</td></tr>`;
+  const c = document.getElementById("if-count"); if (c) c.textContent = `${n} of ${IFACES.length} interfaces`;
+  body.querySelectorAll("tr.row").forEach((tr) => {
+    const t = () => { const id = tr.dataset.id; ifOpen.has(id) ? ifOpen.delete(id) : ifOpen.add(id); drawIfaces(); body.querySelector(`tr.row[data-id="${id}"]`)?.focus(); };
+    tr.onclick = t; tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); t(); } };
+  });
 }
 function goApp(i) {
   appStep = i; const s = APPS[appFlow][i]; light(s.n, s.e);
@@ -535,6 +711,7 @@ function stopPlay() { clearInterval(timer); timer = null; const b = document.get
 
 function setView(v) {
   view = v;
+  document.querySelector(".main").classList.toggle("iface", v === "interfaces");
   document.querySelectorAll("nav.tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === v)));
   for (const k in nodeEls) nodeEls[k].classList.remove("selected");
   try { location.hash = v === "map" ? "" : v; } catch (e) {}
@@ -543,7 +720,7 @@ function setView(v) {
 document.querySelectorAll("nav.tabs button").forEach((b) => b.onclick = () => setView(b.dataset.view));
 draw();
 const start = (location.hash || "").replace("#", "");
-setView(["apps", "run", "trust", "life", "status"].includes(start) ? start : "map");
+setView(["apps", "run", "trust", "life", "interfaces", "status"].includes(start) ? start : "map");
 matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => { draw(); renderSide(); });
 new MutationObserver(() => { draw(); renderSide(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 </script>
