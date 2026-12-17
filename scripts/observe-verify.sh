@@ -221,8 +221,26 @@ def search(kind, sql):
     try:
         with urllib.request.urlopen(req, timeout=10) as res:
             return json.loads(res.read())
+    except urllib.error.HTTPError as err:
+        # OpenObserve answers a query error (such as code 20004, a field the
+        # stream's schema does not have yet) with a JSON body; keep it so the
+        # caller can tell "no such field" from "no records".
+        try:
+            body = json.loads(err.read())
+        except Exception:
+            body = {}
+        return body if isinstance(body, dict) else {}
     except Exception:
         return {}
+
+
+def search_hits(kind, sql):
+    """Hits of one query. A field the stream has never seen (code 20004) means
+    no record carries it yet, which is no hits, not an error."""
+    res = search(kind, sql)
+    if res.get("code") == 20004:
+        return []
+    return res.get("hits") or []
 
 
 def values(hit):
@@ -339,32 +357,39 @@ recent_traces = search(
 )
 forbidden_hits(recent_traces.get("hits") or [], "recent spans")
 
-# Poll the logs stream for the remaining time. A stream with no records yet is
-# not an error; any record that is there must be clean.
-log_hits = []
+# Poll the logs stream until at least one record is linked to the trace, by
+# trace_id or by correlation_id. Each is its own query: OpenObserve refuses a
+# query naming a field the stream has never received (code 20004), and an OR
+# over both would fail as a whole while only one of them exists.
+linked = []
 logs_deadline = time.time() + bound
-last_logs = {}
 while time.time() < logs_deadline:
-    last_logs = search(
-        "logs",
-        f"SELECT * FROM \"default\" WHERE trace_id = '{trace_id}' OR service_name IN ({services_sql})",
-    )
-    hits = last_logs.get("hits") or []
-    if hits:
-        log_hits = hits
-        break
-    if last_logs.get("code") == 20004:
-        # The logs schema may not have a trace_id field yet; check by service.
-        log_hits = search(
-            "logs",
-            f"SELECT * FROM \"default\" WHERE service_name IN ({services_sql})",
-        ).get("hits") or []
+    by_trace = search_hits("logs", f"SELECT * FROM \"default\" WHERE trace_id = '{trace_id}'")
+    by_correlation = search_hits("logs", f"SELECT * FROM \"default\" WHERE correlation_id = '{jti}'")
+    seen = set()
+    linked = []
+    for hit in by_trace + by_correlation:
+        key = json.dumps(hit, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            linked.append(hit)
+    if linked:
         break
     time.sleep(1)
-forbidden_hits(log_hits, "logs")
+if not linked:
+    raise SystemExit(
+        f"observe: no log record linked to trace {trace_id} (by trace_id) or to "
+        f"correlation {jti} (by correlation_id) arrived within {bound}s"
+    )
+forbidden_hits(linked, "linked logs")
+
+# Every recent record of our services must be clean too, linked or not.
+recent_logs = search_hits("logs", f"SELECT * FROM \"default\" WHERE service_name IN ({services_sql})")
+forbidden_hits(recent_logs, "recent logs")
 
 print(
     f"observe: verified trace {trace_id} (run {run_id}, correlation {jti}) "
-    f"with {len(trace_hits)} span(s) and {len(log_hits)} log record(s)"
+    f"with {len(trace_hits)} span(s), {len(linked)} linked log record(s) "
+    f"and {len(recent_logs)} recent log record(s) checked"
 )
 PY
