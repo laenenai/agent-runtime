@@ -29,17 +29,17 @@ import (
 // The typ values and App identifiers this fake speaks. They mirror the
 // contract's constants; appauth deliberately keeps its copies unexported.
 const (
-	typThreadSettings = "kin-thread-settings+jwt"
-	typMessage        = "kin-message+jwt"
-	typApproval       = "kin-approval+jwt"
-	typControl        = "kin-control+jwt"
+	typThreadSettings = "app-thread-settings+jwt"
+	typMessage        = "app-message+jwt"
+	typApproval       = "app-approval+jwt"
+	typControl        = "app-control+jwt"
 	typCall           = "runtime-call+jwt"
 
 	appSkillsAud         = "kin-skills"
 	scopeThreadsSettings = "threads.settings"
 
 	jwksPath             = "/.well-known/jwks.json"
-	getThreadSettingsRPC = "/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
+	getThreadSettingsRPC = "/app.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
 	getThreadSettings    = "GetThreadSettings"
 
 	// callMaxLife is the contract's longest call-token lifetime (§2.5, §2.7).

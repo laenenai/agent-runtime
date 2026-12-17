@@ -1,5 +1,5 @@
 // Package conformance reads the language-neutral conformance list for
-// kin-skills-v1 §14 and maps its entries onto the runtime's Go tests.
+// app-runtime-v1 §14 and maps its entries onto the runtime's Go tests.
 //
 // The list lives once, in the contract, so App and the runtime assert the
 // same behaviour under the same IDs. Load decodes it strictly: a misspelt
@@ -61,7 +61,7 @@ func Encode(tests []Test) ([]byte, error) {
 // defaultPath is the list relative to a package under internal/ or cmd/, both
 // of which are two directories below the repository root. It is where
 // RuntimeTests reads from.
-var defaultPath = filepath.Join("..", "..", "docs", "contracts", "kin-skills-v1", "conformance", "tests.yaml")
+var defaultPath = filepath.Join("..", "..", "docs", "contracts", "app-runtime-v1", "conformance", "tests.yaml")
 
 // Load reads and strictly decodes the conformance list at path.
 func Load(path string) ([]Test, error) {

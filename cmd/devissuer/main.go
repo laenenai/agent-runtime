@@ -761,7 +761,7 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
 		return
 	}
-	raw, err := d.signApp("kin-thread-settings+jwt", payload)
+	raw, err := d.signApp("app-thread-settings+jwt", payload)
 	if err != nil {
 		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
 		return
@@ -857,7 +857,7 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
 		return
 	}
-	raw, err := d.signApp("kin-message+jwt", payload)
+	raw, err := d.signApp("app-message+jwt", payload)
 	if err != nil {
 		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
 		return

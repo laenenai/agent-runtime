@@ -29,7 +29,7 @@ var ErrThreadEnded = errors.New("appclient: thread ended")
 const (
 	callTimeout        = 10 * time.Second
 	maxResponseBytes   = 64 << 10
-	threadSettingsPath = "/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
+	threadSettingsPath = "/app.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
 )
 
 // threadIDRE is the request's declared bound (thread_settings.proto).

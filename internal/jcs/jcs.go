@@ -1,5 +1,5 @@
 // Package jcs implements the JSON Canonicalization Scheme (RFC 8785) with the
-// kin-skills-v1 profile of the contract (README §9.1).
+// app-runtime-v1 profile of the contract (README §9.1).
 //
 // The input must be UTF-8 I-JSON: duplicate object members, lone surrogates
 // and non-JSON input are refused. A number whose written magnitude exceeds

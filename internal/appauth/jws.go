@@ -15,11 +15,12 @@ import (
 )
 
 // The typ values the runtime checks on every App-signed object (contract §2.2).
+// There are no aliases: the former kin-… names are refused as unknown types.
 const (
-	typThreadSettings = "kin-thread-settings+jwt"
-	typMessage        = "kin-message+jwt"
-	typApproval       = "kin-approval+jwt"
-	typControl        = "kin-control+jwt"
+	typThreadSettings = "app-thread-settings+jwt"
+	typMessage        = "app-message+jwt"
+	typApproval       = "app-approval+jwt"
+	typControl        = "app-control+jwt"
 )
 
 // Verify checks raw as one App-signed object of the given typ and returns its

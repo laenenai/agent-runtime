@@ -34,10 +34,10 @@ import (
 )
 
 const (
-	typSettings = "kin-thread-settings+jwt"
-	typMessage  = "kin-message+jwt"
-	typApproval = "kin-approval+jwt"
-	typControl  = "kin-control+jwt"
+	typSettings = "app-thread-settings+jwt"
+	typMessage  = "app-message+jwt"
+	typApproval = "app-approval+jwt"
+	typControl  = "app-control+jwt"
 
 	deploymentID = "agent-runtime:test"
 	issuerID     = "https://app.example"
@@ -457,6 +457,51 @@ func TestTypConfusion(t *testing.T) {
 				requireRefused(t, err)
 			})
 		}
+	}
+}
+
+// TestOldTypRefused proves the former kin-… typ values are no longer aliases:
+// each is refused, and the refusal is byte-identical to the refusal of a typ
+// that was never valid (conformance CUT-1).
+func TestOldTypRefused(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	unknown := iss.mint(t, "never-a-known-typ+jwt", iss.kid,
+		claimsFor(issuerID, deploymentID, now, 0))
+	_, _, unknownErr := r.Verify(context.Background(), unknown, typSettings, 0, now)
+	requireRefused(t, unknownErr)
+	unknownBytes := []byte(unknownErr.Error())
+
+	former := []struct {
+		name     string
+		typ      string
+		expected string
+		life     time.Duration
+	}{
+		{"thread_settings", "kin-thread-settings+jwt", typSettings, 0},
+		{"message", "kin-message+jwt", typMessage, 900 * time.Second},
+		{"approval", "kin-approval+jwt", typApproval, 300 * time.Second},
+		{"control", "kin-control+jwt", typControl, 300 * time.Second},
+		{"watch", "kin-watch+jwt", "app-watch+jwt", 60 * time.Second},
+		{"connect", "kin-connect+jwt", "app-connect+jwt", 60 * time.Second},
+		{"connect_confirm", "kin-connect-confirm+jwt", "app-connect-confirm+jwt", 300 * time.Second},
+		{"connection", "kin-connection+jwt", "app-connection+jwt", 0},
+		{"job", "kin-job+jwt", "app-job+jwt", 0},
+	}
+	for _, tc := range former {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := iss.mint(t, tc.typ, iss.kid, claimsFor(issuerID, deploymentID, now, tc.life))
+			_, _, err := r.Verify(context.Background(), raw, tc.expected, tc.life, now)
+			requireRefused(t, err)
+			if got := []byte(err.Error()); string(got) != string(unknownBytes) {
+				t.Fatalf("error = %q, want byte-identical to an unknown typ %q", got, unknownBytes)
+			}
+		})
 	}
 }
 

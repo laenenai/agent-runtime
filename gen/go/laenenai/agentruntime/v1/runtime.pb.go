@@ -212,7 +212,7 @@ type Continuation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// PrevRunId is the run id of the run that ended awaiting approval.
 	PrevRunId string `protobuf:"bytes,1,opt,name=prev_run_id,json=prevRunId,proto3" json:"prev_run_id,omitempty"`
-	// AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+	// AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
 	// on that run's pending approval.
 	AppApproval   string `protobuf:"bytes,2,opt,name=app_approval,json=appApproval,proto3" json:"app_approval,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -957,7 +957,7 @@ type ApproveRequest struct {
 	// It is required for a destructive tool's approved=true answer and is
 	// ignored otherwise. The phrase comes from the runtime, never the model.
 	Confirmation string `protobuf:"bytes,4,opt,name=confirmation,proto3" json:"confirmation,omitempty"`
-	// AppApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+	// AppApproval is the compact JWS (typ "app-approval+jwt") carrying Kin's
 	// decision (§9). RunId, ApprovalId and Approved must then match it. A
 	// non-empty value is currently refused as unimplemented.
 	AppApproval   string `protobuf:"bytes,5,opt,name=app_approval,json=appApproval,proto3" json:"app_approval,omitempty"`
@@ -1725,7 +1725,7 @@ func (x *ListResponse) GetSwitches() []*Switch {
 // ApplyAppControlRequest carries one Kin-signed control command.
 type ApplyAppControlRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Command is the compact JWS (typ "kin-control+jwt") (§10).
+	// Command is the compact JWS (typ "app-control+jwt") (§10).
 	Command       string `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

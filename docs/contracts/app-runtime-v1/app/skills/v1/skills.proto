@@ -1,0 +1,284 @@
+// app-runtime-v1: skill delivery from Kin's skill registry to the agent runtime.
+// Contract: docs/contracts/app-runtime-v1/README.md. DRAFT until both leads and
+// the product owner approve. Kin owns this package and implements the server;
+// the agent runtime generates its Go client from this file.
+syntax = "proto3";
+
+package app.skills.v1;
+
+import "buf/validate/validate.proto";
+import "kin/options.proto";
+import "app/threads/v1/thread_settings.proto";
+
+// SkillDelivery answers the runtime during a run. Every call carries a runtime
+// call token (README §2.5) with the scope named on the method. Kin decides
+// every answer live, for the token's person and space and the acting skill or
+// tool (README §2.10). Kin's service-caller listener accepts POST only, so no
+// request ever travels in a URL.
+service SkillDelivery {
+  // GetSuggestedSkills returns up to 16 skills to name in the system prompt,
+  // and how many are available in all. Scope: skills.status.
+  rpc GetSuggestedSkills(GetSuggestedSkillsRequest) returns (GetSuggestedSkillsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (kin.method) = {
+      errors: "SKILL_DELIVERY_ERROR_UNAUTHENTICATED"
+      errors: "SKILL_DELIVERY_ERROR_INVALID_ARGUMENT"
+      errors: "SKILL_DELIVERY_ERROR_RATE_LIMITED"
+      errors: "SKILL_DELIVERY_ERROR_LABEL_ABOVE_CEILING"
+    };
+  }
+  // GetStatus says whether each skill may be used now. A ref the person may
+  // not see in this space answers as absent (omitted), never as stopped.
+  // Scope: skills.status.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (kin.method) = {
+      errors: "SKILL_DELIVERY_ERROR_UNAUTHENTICATED"
+      errors: "SKILL_DELIVERY_ERROR_INVALID_ARGUMENT"
+      errors: "SKILL_DELIVERY_ERROR_RATE_LIMITED"
+      errors: "SKILL_DELIVERY_ERROR_LABEL_ABOVE_CEILING"
+    };
+  }
+  // SearchSkills finds skills the person may use in this space (README §5).
+  // It is NO_SIDE_EFFECTS, which Connect would let a client call with GET,
+  // putting the query text in a URL. Kin's service-caller listener is POST
+  // only (a tested property, README §3.4), so the query never travels in a
+  // URL. Scope: skills.search.
+  rpc SearchSkills(SearchSkillsRequest) returns (SearchSkillsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (kin.method) = {
+      errors: "SKILL_DELIVERY_ERROR_UNAUTHENTICATED"
+      errors: "SKILL_DELIVERY_ERROR_INVALID_ARGUMENT"
+      errors: "SKILL_DELIVERY_ERROR_RATE_LIMITED"
+      errors: "SKILL_DELIVERY_ERROR_LABEL_ABOVE_CEILING"
+    };
+  }
+}
+
+// SkillDeliveryError lists every documented refusal of this package and of the
+// plain bundle GET (README §3.3). An RPC refusal travels as the Connect code
+// named on the value, with a app.v1.DomainError detail whose code is the
+// value's suffix in lower case (for example "label_above_ceiling"); the bundle
+// GET sends the same code as {"code":"..."} with the HTTP status in README §3.
+enum SkillDeliveryError {
+  option (kin.errors) = true;
+
+  // No refusal.
+  SKILL_DELIVERY_ERROR_UNSPECIFIED = 0;
+  // The call token is missing, malformed, expired, wrongly signed, has the
+  // wrong audience or scope, or names a thread Kin does not hold for that
+  // tenant and space. HTTP 401.
+  SKILL_DELIVERY_ERROR_UNAUTHENTICATED = 1 [(kin.error) = {
+    connect_code: "unauthenticated"
+    guidance: "Mint a fresh call token with the scope this endpoint names."
+  }];
+  // The request breaks a declared bound, or a bundle path has a malformed name
+  // or hash. HTTP 400. The answer never depends on whether a skill exists.
+  SKILL_DELIVERY_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
+    connect_code: "invalid_argument"
+    guidance: "Fix the field named in the detail; the value is never echoed."
+    detail: "app.v1.ValidationError"
+  }];
+  // The caller exceeded a rate limit (README §3.5). HTTP 429 with Retry-After.
+  SKILL_DELIVERY_ERROR_RATE_LIMITED = 3 [(kin.error) = {
+    connect_code: "resource_exhausted"
+    guidance: "Retry after the delay in the Retry-After header."
+  }];
+  // RunState.label is not covered by the thread's ceiling. The runtime must
+  // not have let the run get there; it stops the run.
+  SKILL_DELIVERY_ERROR_LABEL_ABOVE_CEILING = 4 [(kin.error) = {
+    connect_code: "failed_precondition"
+    guidance: "Stop the run: its label is above the thread's ceiling."
+  }];
+  // Bundle GET only: no skill the person may see in this space has this name
+  // and hash. Identical for absent, not visible and another tenant's skill.
+  // HTTP 404.
+  SKILL_DELIVERY_ERROR_NOT_FOUND = 5 [(kin.error) = {
+    connect_code: "not_found"
+    guidance: "Do not activate the skill."
+  }];
+  // Bundle GET only: the skill is visible to the person but stopped by Kin's
+  // kill switch. HTTP 403.
+  SKILL_DELIVERY_ERROR_SKILL_STOPPED = 6 [(kin.error) = {
+    connect_code: "permission_denied"
+    guidance: "Do not activate the skill; it was stopped."
+  }];
+}
+
+// SkillRef identifies one approved skill version.
+message SkillRef {
+  // Name is the skill's qualified name (README §12c): a level prefix
+  // ("platform", "org", "space/<spc id>" or "personal/<idn id>"), then "/" and
+  // a local name of 1 to 63 characters; at most 128 characters in all. The
+  // name is not part of the skill hash (README §4.5).
+  string name = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+    }
+  ];
+  // Hash is the skill hash v1, "sha256:" and 64 lowercase hex digits
+  // (README §4).
+  string hash = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 71
+      pattern: "^sha256:[0-9a-f]{64}$"
+    }
+  ];
+}
+
+// SkillPolicy is the enforcement data from the APPROVED version's record,
+// never from the bundle's own front matter.
+message SkillPolicy {
+  // MaxClassification is the highest run label the skill may run under: the
+  // skill is usable only while this label covers the run's label (README §3.1).
+  app.threads.v1.SensitivityLabel max_classification = 1 [(buf.validate.field).required = true];
+  // Tools are the tools the skill may use, as qualified tool names (README
+  // §12c). Empty means NO tools, never all. The runtime intersects them with
+  // the bundle's allowed-tools and with the run's allowed_tools (README
+  // §12.3), so it can only narrow them.
+  repeated string tools = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).repeated = {
+      max_items: 32
+      unique: true
+      items: {
+        string: {
+          max_len: 128
+          pattern: "^(builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+        }
+      }
+    }
+  ];
+  // RequiresLocalModel says the skill may only run on a MODEL_CLASS_LOCAL
+  // model.
+  bool requires_local_model = 3;
+}
+
+// GetSuggestedSkillsRequest carries the run's state at the start of the run.
+message GetSuggestedSkillsRequest {
+  // RunState filters the suggestions to skills usable in it.
+  app.threads.v1.RunState run_state = 1 [(buf.validate.field).required = true];
+}
+
+// GetSuggestedSkillsResponse is the system prompt's skill list.
+message GetSuggestedSkillsResponse {
+  // Skills are at most 16 suggestions, best first.
+  repeated SkillHit skills = 1 [(buf.validate.field).repeated = {max_items: 16}];
+  // TotalAvailable counts every skill the person may use in this space under
+  // the run state, suggestions included. When it exceeds the suggestions, the
+  // runtime offers search_skills.
+  uint32 total_available = 2;
+}
+
+// GetStatusRequest names the skills to check.
+message GetStatusRequest {
+  // RunState is the run's state now; entries are judged against it.
+  app.threads.v1.RunState run_state = 1 [(buf.validate.field).required = true];
+  // Skills are the refs to check, 1 to 64. Duplicates are answered once.
+  repeated SkillRef skills = 2 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 64
+  }];
+}
+
+// SkillState is one skill's status at the time of the call.
+message SkillState {
+  // State is whether the skill may be used.
+  enum State {
+    // Not set. The runtime treats it, and any value it does not know, as not
+    // usable (fail closed).
+    STATE_UNSPECIFIED = 0;
+    // The skill may be used under the run state sent. A superseded version
+    // that is not stopped stays ACTIVE.
+    STATE_ACTIVE = 1;
+    // Kin's kill switch stopped the skill.
+    STATE_STOPPED = 2;
+    // The skill is not stopped, but its policy does not admit the run state
+    // (label not covered, or it needs a local model).
+    STATE_EXCLUDED_BY_RUN_STATE = 3;
+  }
+  // Skill is the ref this entry answers.
+  SkillRef skill = 1;
+  // State is the skill's state.
+  State state = 2;
+  // Policy is set for STATE_ACTIVE and STATE_EXCLUDED_BY_RUN_STATE.
+  SkillPolicy policy = 3;
+}
+
+// GetStatusResponse answers each visible ref once.
+message GetStatusResponse {
+  // Skills holds one entry per distinct requested ref the person may see in
+  // this space, in no particular order; match entries by ref.
+  repeated SkillState skills = 1 [(buf.validate.field).repeated = {max_items: 64}];
+}
+
+// SearchSkillsRequest is one search. It travels in a POST body only.
+message SearchSkillsRequest {
+  // RunState is the run's state now; only skills usable in it are returned.
+  app.threads.v1.RunState run_state = 1 [(buf.validate.field).required = true];
+  // Query is plain text, 1 to 200 code points (so at most 800 UTF-8 bytes),
+  // with no control characters and no query language. It is user content:
+  // never logged, audited or put in a URL.
+  string query = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 200
+      pattern: "^[^\\p{Cc}]+$"
+    }
+  ];
+  // PageSize is 0 for the default of 20, otherwise 1 to 50. A larger value is
+  // refused as invalid_argument.
+  int32 page_size = 3 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 50
+  }];
+  // PageToken is the next_page_token of the previous page, or empty.
+  string page_token = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {max_len: 512}
+  ];
+}
+
+// SkillHit is one skill found or suggested.
+message SkillHit {
+  // Skill is the approved version that matched.
+  SkillRef skill = 1;
+  // Description is from the approved version's record.
+  string description = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).string = {max_len: 1024}
+  ];
+  // Score is relative within one response only; 0 in GetSuggestedSkills.
+  float score = 3;
+  // Tags are for display only.
+  repeated string tags = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).repeated = {
+      max_items: 16
+      items: {
+        string: {max_len: 64}
+      }
+    }
+  ];
+  // Policy is from the approved version's record.
+  SkillPolicy policy = 5;
+}
+
+// SearchSkillsResponse is one page of hits.
+message SearchSkillsResponse {
+  // Hits are at most page_size skills, best first.
+  repeated SkillHit hits = 1 [(buf.validate.field).repeated = {max_items: 50}];
+  // NextPageToken continues the search, or is empty on the last page. It is
+  // opaque, holds no query text, and is valid only for the same call-token
+  // iss, sub, thread and mjti, the same query and run state, for 15 minutes.
+  string next_page_token = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {max_len: 512}
+  ];
+}

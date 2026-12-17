@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-const fixturesDir = "../../docs/contracts/kin-skills-v1/fixtures"
+const fixturesDir = "../../docs/contracts/app-runtime-v1/fixtures"
 
 type expectedFixtures struct {
 	SkillHash string `json:"skillhash"`

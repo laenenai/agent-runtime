@@ -44,7 +44,7 @@ import (
 const (
 	appTestIssuer       = "https://app.example"
 	appTestDeploymentID = "agent-runtime:test"
-	appSettingsTyp      = "kin-thread-settings+jwt"
+	appSettingsTyp      = "app-thread-settings+jwt"
 )
 
 // appTestSigner is a placeholder for the fake App of Task 11: one ES256 key,
@@ -137,7 +137,7 @@ func newAppTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin strin
 		Issuers: []appIssuerEntry{{
 			Iss:              appTestIssuer,
 			JWKSURL:          jwksURL,
-			Typs:             []string{appSettingsTyp, "kin-message+jwt", "kin-approval+jwt", "kin-control+jwt"},
+			Typs:             []string{appSettingsTyp, "app-message+jwt", "app-approval+jwt", "app-control+jwt"},
 			ClientCertSHA256: clientCertPin,
 		}},
 	}

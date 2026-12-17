@@ -13,7 +13,7 @@ import (
 func TestContractProtoCopy(t *testing.T) {
 	t.Parallel()
 
-	master := filepath.Join("..", "docs", "contracts", "kin-skills-v1",
+	master := filepath.Join("..", "docs", "contracts", "app-runtime-v1",
 		"laenenai", "agentruntime", "threads", "v1", "threads.proto")
 	copied := filepath.Join("laenenai", "agentruntime", "threads", "v1", "threads.proto")
 

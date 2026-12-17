@@ -11,11 +11,13 @@ import (
 	"testing"
 )
 
-// TestNoKinIdentifiers is a temporary guard for Task 3: no Go identifier under
-// internal/ or cmd/ names Kin. The signed-object typ constant strings are
-// allowed until Task 1 renames them; app-chosen values (audiences and
-// endpoints) and the contract references are allowed because Task 1 owns them.
-func TestNoKinIdentifiers(t *testing.T) {
+// TestNoKinNamesInRuntime guards the no-alias rule: no Go identifier under
+// internal/ or cmd/ names Kin, and no string literal outside tests names Kin
+// except the app-chosen audience values contract §12.5 exempts. Test literals
+// are not scanned because they include the former typ values TestOldTypRefused
+// proves are refused. Comments are not parsed, so comments that cite contract
+// sections or history do not trigger it.
+func TestNoKinNamesInRuntime(t *testing.T) {
 	t.Parallel()
 
 	root := filepath.Join("..", "..")
@@ -108,17 +110,13 @@ func isIdentByte(b byte) bool {
 	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-// allowedKinString reports whether s is one of the strings that may still carry
-// the old app name: the typ constants (Task 1 renames them), app-chosen
-// audiences (contract §12.5 exempts them), the contract paths, and the replay
-// key namespace.
+// allowedKinString reports whether s is one of the strings that may carry the
+// old app name: the audiences contract §12.5 exempts because an app chooses its
+// own audience. Nothing else is allowed in runtime code.
 func allowedKinString(s string) bool {
 	switch s {
-	case "kin-thread-settings+jwt", "kin-message+jwt", "kin-approval+jwt", "kin-control+jwt",
-		"kin-skills", "kin-agents", "kin-memory", "kin-files",
-		"kin-skills-v1", "kin:":
+	case "kin-skills", "kin-agents", "kin-memory", "kin-files":
 		return true
 	}
-	return strings.Contains(s, "contracts/kin-skills-v1") || strings.Contains(s, "/kin.threads.v1") ||
-		strings.Contains(s, "kin-issuers")
+	return false
 }

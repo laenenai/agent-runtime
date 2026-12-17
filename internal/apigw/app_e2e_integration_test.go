@@ -192,7 +192,7 @@ func e2eSettings(version uint64, ceiling labels.Label, modelCalls uint32) appaut
 func e2eRegistry(t *testing.T, app *appfake.App, deployment string) *appauth.Registry {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "kin-issuers.yaml")
-	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    typs: [kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt, kin-control+jwt]\n    dev: true\n",
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    typs: [app-thread-settings+jwt, app-message+jwt, app-approval+jwt, app-control+jwt]\n    dev: true\n",
 		deployment, e2eIss, app.JWKSURL())
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)

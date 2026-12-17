@@ -13,7 +13,7 @@ import (
 
 // testsPath is relative to internal/conformance, which is the working
 // directory of this package's tests.
-var testsPath = filepath.Join("..", "..", "docs", "contracts", "kin-skills-v1", "conformance", "tests.yaml")
+var testsPath = filepath.Join("..", "..", "docs", "contracts", "app-runtime-v1", "conformance", "tests.yaml")
 
 var idPattern = regexp.MustCompile(`^[A-Z]{2,5}-[0-9]+$`)
 
@@ -88,6 +88,7 @@ var covered = map[string][]string{
 	"DEP-2": {"internal/agent.TestDeploymentBinding", "internal/apigw.TestAppR1EndToEnd"},
 	"DEP-3": {"internal/apigw.TestAppR1EndToEnd", "internal/appauth.TestAudMustBeDeployment"},
 	"TYP-1": {"internal/appauth.TestTypConfusion"},
+	"CUT-1": {"internal/appauth.TestOldTypRefused"},
 	"ALG-1": {"internal/appauth.TestAlgRefused"},
 	"ALG-2": {"internal/appauth.TestHeaderKeysIgnored", "internal/appauth.TestHeaderKeySourcesIgnored"},
 	// REP-1 is the message-token half; REP-2 (R3) covers approval and control commands.
@@ -182,7 +183,7 @@ func TestR1RuntimeCovered(t *testing.T) {
 // skillHashFixtures returns the fixture paths of fixtures/expected.json.
 func skillHashFixtures(t *testing.T) map[string]bool {
 	t.Helper()
-	path := filepath.Join("..", "..", "docs", "contracts", "kin-skills-v1", "fixtures", "expected.json")
+	path := filepath.Join("..", "..", "docs", "contracts", "app-runtime-v1", "fixtures", "expected.json")
 	data, err := os.ReadFile(path) // #nosec G304 -- a fixed contract path, not request input.
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)

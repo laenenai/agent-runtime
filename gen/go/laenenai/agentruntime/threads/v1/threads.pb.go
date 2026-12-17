@@ -1,4 +1,4 @@
-// kin-skills-v1: the runtime's thread API that Kin calls (README §2.2, §2.3, §2.8).
+// app-runtime-v1: the runtime's thread API that Kin calls (README §2.2, §2.3, §2.8).
 // The agent runtime owns this package and implements the server; Kin generates
 // its client from this file. It moves into the runtime's proto/ tree when the
 // contract is approved.
@@ -29,7 +29,7 @@ const (
 // ShredThreadRequest carries the signed shred command.
 type ShredThreadRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Command is the compact JWS (typ "kin-control+jwt", action "shred",
+	// Command is the compact JWS (typ "app-control+jwt", action "shred",
 	// target kind "thread").
 	Command       string `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -123,7 +123,7 @@ func (x *ShredThreadResponse) GetState() string {
 // ShredRunRequest carries the signed shred command.
 type ShredRunRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Command is the compact JWS (typ "kin-control+jwt", action "shred",
+	// Command is the compact JWS (typ "app-control+jwt", action "shred",
 	// target kind "run" with the runtime's run id).
 	Command       string `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -221,7 +221,7 @@ type Continuation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// PrevRunId is the run id of the run that ended awaiting approval.
 	PrevRunId string `protobuf:"bytes,1,opt,name=prev_run_id,json=prevRunId,proto3" json:"prev_run_id,omitempty"`
-	// AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+	// AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
 	// on that run's pending approval. Its run and mjti name the previous run.
 	AppApproval   string `protobuf:"bytes,2,opt,name=app_approval,json=appApproval,proto3" json:"app_approval,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -275,7 +275,7 @@ func (x *Continuation) GetAppApproval() string {
 // CreateThreadRequest carries the first settings document of a thread.
 type CreateThreadRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Settings is the compact JWS whose payload is a kin.threads.v1.ThreadSettings
+	// Settings is the compact JWS whose payload is a app.threads.v1.ThreadSettings
 	// document; at most 8 KiB.
 	Settings      string `protobuf:"bytes,1,opt,name=settings,proto3" json:"settings,omitempty"`
 	unknownFields protoimpl.UnknownFields

@@ -1,6 +1,6 @@
 // Package skillhash implements skill hash v1, the content address of a skill
-// bundle in the kin-skills-v1 contract (README §4). The reference
-// implementation is docs/contracts/kin-skills-v1/reference/skillhash.py.
+// bundle in the app-runtime-v1 contract (README §4). The reference
+// implementation is docs/contracts/app-runtime-v1/reference/skillhash.py.
 package skillhash
 
 import (

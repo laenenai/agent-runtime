@@ -1,0 +1,494 @@
+// app-runtime-v1: Kin files for runs and jobs (README §12a, §12b). Kin owns this
+// package and implements the servers; the agent runtime generates its Go
+// client from this file. Every link and grant here is a bearer secret: never
+// logged, evented, journaled or shown to a model.
+syntax = "proto3";
+
+package app.files.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+import "kin/options.proto";
+import "app/threads/v1/thread_settings.proto";
+
+// FileAccess gives a run links to Kin files and grants for its outputs. Every
+// call carries a runtime call token (README §2.5) with audience kin-files,
+// act skill or tool, and the scope named on the method. POST only.
+service FileAccess {
+  // GetFileLink returns a link of at most 5 minutes to one file version or
+  // copy, bound to the call token's mjti. The runtime's fetcher uses it; the
+  // sandbox never sees it (README §12a). Scope: files.read.
+  rpc GetFileLink(GetFileLinkRequest) returns (GetFileLinkResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (kin.method) = {
+      errors: "FILES_ERROR_UNAUTHENTICATED"
+      errors: "FILES_ERROR_INVALID_ARGUMENT"
+      errors: "FILES_ERROR_NOT_FOUND"
+      errors: "FILES_ERROR_NOT_YET_CHECKED"
+      errors: "FILES_ERROR_LABEL_ABOVE_CEILING"
+      errors: "FILES_ERROR_RATE_LIMITED"
+      errors: "FILES_ERROR_UNAVAILABLE"
+    };
+  }
+  // GetOutputGrant returns an upload grant for files the run exports, in the
+  // call token's space and bound to its mjti. The grant is a capability, not
+  // a stored change, so the method is NO_SIDE_EFFECTS (README §12.5); the
+  // listener is POST only. Scope: files.write.
+  rpc GetOutputGrant(GetOutputGrantRequest) returns (GetOutputGrantResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (kin.method) = {
+      errors: "FILES_ERROR_UNAUTHENTICATED"
+      errors: "FILES_ERROR_INVALID_ARGUMENT"
+      errors: "FILES_ERROR_REFUSED"
+      errors: "FILES_ERROR_LIMIT_REACHED"
+      errors: "FILES_ERROR_RATE_LIMITED"
+      errors: "FILES_ERROR_UNAVAILABLE"
+    };
+  }
+}
+
+// JobReports receives the outcome of a job (README §12b). Every call carries a
+// job call token (typ runtime-job-call+jwt) with audience kin-files, act
+// runtime and scope jobs.report. The runtime's outbox retries until Kin
+// answers; Kin is idempotent by job_id. POST only.
+service JobReports {
+  // ReportJobResult records one job's final outcome. A second report with the
+  // same content is a no-op; one with different content is refused.
+  rpc ReportJobResult(ReportJobResultRequest) returns (ReportJobResultResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (kin.method) = {
+      errors: "FILES_ERROR_UNAUTHENTICATED"
+      errors: "FILES_ERROR_INVALID_ARGUMENT"
+      errors: "FILES_ERROR_ALREADY_REPORTED_DIFFERENTLY"
+      errors: "FILES_ERROR_UNAVAILABLE"
+    };
+  }
+}
+
+// FilesError lists every documented refusal of this package. A refusal
+// travels as the Connect code named on the value, with a app.v1.DomainError
+// detail whose code is the value's suffix in lower case.
+enum FilesError {
+  option (kin.errors) = true;
+
+  // No refusal.
+  FILES_ERROR_UNSPECIFIED = 0;
+  // The token is missing, malformed, expired, wrongly signed, has the wrong
+  // audience, scope or act, a failed run binding, a cancelled run, an ended
+  // grant, or names a job Kin did not sign for this deployment.
+  FILES_ERROR_UNAUTHENTICATED = 1 [(kin.error) = {
+    connect_code: "unauthenticated"
+    guidance: "Mint a fresh token with the scope this method names."
+  }];
+  // The request breaks a declared bound.
+  FILES_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
+    connect_code: "invalid_argument"
+    guidance: "Fix the field named in the detail; the value is never echoed."
+    detail: "app.v1.ValidationError"
+  }];
+  // Identical for absent, not visible to the person in this space, and
+  // another tenant's file.
+  FILES_ERROR_NOT_FOUND = 3 [(kin.error) = {
+    connect_code: "not_found"
+    guidance: "Tell the model the file is not available."
+  }];
+  // The version is still being checked, or is quarantined.
+  FILES_ERROR_NOT_YET_CHECKED = 4 [(kin.error) = {
+    connect_code: "failed_precondition"
+    guidance: "Tell the model the file is not available yet."
+  }];
+  // RunState.label is not covered by the thread's ceiling, or the file's
+  // label is not covered by it.
+  FILES_ERROR_LABEL_ABOVE_CEILING = 5 [(kin.error) = {
+    connect_code: "failed_precondition"
+    guidance: "Do not read the file; report label_above_ceiling (README §11.2)."
+  }];
+  // Kin's live decision refuses the call.
+  FILES_ERROR_REFUSED = 6 [(kin.error) = {
+    connect_code: "permission_denied"
+    guidance: "Tell the model the action is not allowed."
+  }];
+  // A storage limit of the space or organisation is reached.
+  FILES_ERROR_LIMIT_REACHED = 7 [(kin.error) = {
+    connect_code: "resource_exhausted"
+    guidance: "Tell the model the space has no room for the file."
+  }];
+  // The caller exceeded a rate limit (README §3.5).
+  FILES_ERROR_RATE_LIMITED = 8 [(kin.error) = {
+    connect_code: "resource_exhausted"
+    guidance: "Retry after the delay in the Retry-After header."
+  }];
+  // Kin's store is unreachable. Fail closed at once (README §6).
+  FILES_ERROR_UNAVAILABLE = 9 [(kin.error) = {
+    connect_code: "unavailable"
+    guidance: "Fail closed; the 5-minute last-known rule does not apply."
+  }];
+  // ReportJobResult only: the job was already reported with other content.
+  FILES_ERROR_ALREADY_REPORTED_DIFFERENTLY = 10 [(kin.error) = {
+    connect_code: "already_exists"
+    guidance: "Stop retrying and raise an alert."
+  }];
+}
+
+// UploadGrant is an S3-POST-compatible upload grant whose content is
+// encrypted to Kin's age recipient before upload. Kin's edge decrypts the age
+// layer and reseals the content under a new item key. It matches the
+// runtime's output grant (runtime design §12a point 6).
+message UploadGrant {
+  // Url is the POST endpoint on Kin's edge.
+  string url = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
+    (buf.validate.field).string = {max_len: 2048}
+  ];
+  // Fields are the form fields to send with the POST, policy included, in
+  // order. Names are unique.
+  repeated FormField fields = 2 [(buf.validate.field).repeated = {max_items: 32}];
+  // KeyPrefix is unique to this grant: it holds the grant id and random
+  // bits, and names the grant's binding (the mjti or the job_id). The POST
+  // policy carries "starts-with $key <key_prefix>". The runtime appends a
+  // suffix matching ^[A-Za-z0-9._-]{1,128}$ (not "." or ".."); the full key,
+  // at most 512 bytes, is the blob id it reports (README §12.5).
+  string key_prefix = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {max_len: 383}
+  ];
+  // AgeRecipient is Kin's age X25519 recipient for this grant.
+  string age_recipient = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {max_len: 128}
+  ];
+  // MaxBytes is the largest object the grant accepts, after age encryption.
+  int64 max_bytes = 5 [(buf.validate.field).int64 = {
+    gt: 0
+    lte: 5368709120
+  }];
+  // ExpiresAt is when the grant stops accepting uploads; at most 1 hour away.
+  google.protobuf.Timestamp expires_at = 6 [(buf.validate.field).required = true];
+  // MaxObjects is how many objects the grant accepts: at most 16 for an
+  // output grant, exactly 1 for a transcript grant.
+  int32 max_objects = 7 [(buf.validate.field).int32 = {
+    gte: 1
+    lte: 16
+  }];
+}
+
+// FormField is one form field of an upload grant. Both parts are secret: the
+// policy and its signature are among them.
+message FormField {
+  // Name is the form field's name.
+  string name = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 128
+    }
+  ];
+  // Value is the form field's value.
+  string value = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
+    (buf.validate.field).string = {max_len: 8192}
+  ];
+}
+
+// GetFileLinkRequest names one file version or copy.
+message GetFileLinkRequest {
+  // FileId is Kin's file id, from a context item or a search hit.
+  string file_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // Version is the version number; 0 means the current one.
+  int32 version = 2 [(buf.validate.field).int32 = {gte: 0}];
+  // Copy is a conversion name (for example "pdf" or "md"); empty means the
+  // original.
+  string copy = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[a-z0-9.-]*$"
+    }
+  ];
+  // RunState is the run's state now.
+  app.threads.v1.RunState run_state = 4 [(buf.validate.field).required = true];
+}
+
+// GetFileLinkResponse is one link and what the runtime checks it against.
+message GetFileLinkResponse {
+  // Url is the edge link, at most 5 minutes, bound to the mjti. Kin's edge
+  // checks it at request start and re-checks the mjti then.
+  string url = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
+    (buf.validate.field).string = {max_len: 2048}
+  ];
+  // Sha256 is the lowercase hex SHA-256 of the plaintext the edge streams.
+  string sha256 = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
+  ];
+  // Size is the plaintext size in bytes.
+  int64 size = 3 [(buf.validate.field).int64 = {gte: 0}];
+  // Label is the file's label; the runtime joins it into the run's label
+  // before the content reaches a model (README §11.2).
+  app.threads.v1.SensitivityLabel label = 4 [(buf.validate.field).required = true];
+  // ExpiresAt is when the link stops starting downloads.
+  google.protobuf.Timestamp expires_at = 5 [(buf.validate.field).required = true];
+}
+
+// GetOutputGrantRequest asks for one upload grant. The space and run come
+// from the call token, never from the request.
+message GetOutputGrantRequest {
+  // MaxBytes is the largest object the runtime will upload.
+  int64 max_bytes = 1 [(buf.validate.field).int64 = {
+    gt: 0
+    lte: 5368709120
+  }];
+}
+
+// GetOutputGrantResponse carries the grant.
+message GetOutputGrantResponse {
+  // Grant is the upload grant, bound to the call token's mjti.
+  UploadGrant grant = 1 [(buf.validate.field).required = true];
+}
+
+// JobClaims: typ "app-job+jwt", ES256, Kin signs. The payload of the job
+// document that the runtime's JobService.RunJob receives (README §12b). It
+// carries links, so the whole document is a bearer secret.
+message JobClaims {
+  // Iss is Kin's issuer id.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is the runtime deployment id that runs the job.
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tenant is Kin's opaque organisation id.
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // JobId is Kin's id for the job; the runtime deduplicates by it.
+  string job_id = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Kind is "scan", "convert" or "embed".
+  string kind = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "scan",
+        "convert",
+        "embed"
+      ]
+    }
+  ];
+  // Tool is one entry of the runtime's published job-tool list.
+  JobTool tool = 6 [(buf.validate.field).required = true];
+  // Params are the tool's parameters, as its published list declares them
+  // (for example the target format of a conversion). Names are unique.
+  repeated JobParam params = 7 [(buf.validate.field).repeated = {max_items: 16}];
+  // Inputs are the files the job reads, 1 to 64.
+  repeated JobInput inputs = 8 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 64
+  }];
+  // Output is the grant the job's results go to; absent for a scan.
+  UploadGrant output = 9;
+  // ModelClass is the class of the embedding model; for kind embed only.
+  app.threads.v1.ModelClass model_class = 10 [(buf.validate.field).enum = {defined_only: true}];
+  // TimeLimitSeconds bounds the job; 1 to 3,600.
+  uint32 time_limit_seconds = 11 [(buf.validate.field).uint32 = {
+    gte: 1
+    lte: 3600
+  }];
+  // Jti is one-time; a re-signed job gets a new one and keeps job_id.
+  string jti = 12 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when Kin signed the document.
+  int64 iat = 13 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 300 seconds after iat.
+  int64 exp = 14 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
+// JobParam is one parameter of a job tool.
+message JobParam {
+  // Name is a parameter name the tool's published list declares.
+  string name = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[a-z0-9_]+$"
+    }
+  ];
+  // Value is the parameter's value.
+  string value = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {max_len: 256}
+  ];
+}
+
+// JobTool names one job tool at one version.
+message JobTool {
+  // Name is the job tool's name from the runtime's list.
+  string name = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[a-z0-9]+([._-][a-z0-9]+)*$"
+    }
+  ];
+  // Version is the tool's version from the runtime's list.
+  string version = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[A-Za-z0-9._+-]+$"
+    }
+  ];
+}
+
+// JobInput is one file a job reads.
+message JobInput {
+  // Url is a Kin edge link bound to the job_id, valid for at least as long
+  // as the job document.
+  string url = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_SECRET},
+    (buf.validate.field).string = {max_len: 2048}
+  ];
+  // Sha256 is the lowercase hex SHA-256 of the plaintext.
+  string sha256 = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
+  ];
+  // Size is the plaintext size in bytes.
+  int64 size = 3 [(buf.validate.field).int64 = {gte: 0}];
+  // Label is the input's label.
+  app.threads.v1.SensitivityLabel label = 4 [(buf.validate.field).required = true];
+}
+
+// ReportJobResultRequest is one job's final outcome.
+message ReportJobResultRequest {
+  // JobId must equal the job call token's job claim.
+  string job_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Outcome is "succeeded", "failed", "timed_out" or "refused" (the job was
+  // refused before it ran, for example an unknown tool version).
+  string outcome = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "succeeded",
+        "failed",
+        "timed_out",
+        "refused"
+      ]
+    }
+  ];
+  // Reason is a fixed code for failed, timed_out or refused, never free text
+  // from the input (for example "input_sha256_mismatch").
+  string reason = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^([a-z0-9_]+)?$"
+    }
+  ];
+  // Verdict is the scan verdict for kind scan: "clean" or "infected"; empty
+  // otherwise.
+  string verdict = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "",
+        "clean",
+        "infected"
+      ]
+    }
+  ];
+  // Outputs are the objects the job uploaded through the output grant.
+  repeated JobOutput outputs = 5 [(buf.validate.field).repeated = {max_items: 64}];
+}
+
+// JobOutput is one object a job uploaded.
+message JobOutput {
+  // BlobId is the full object key, under the prefix of the job's output
+  // grant (README §12.5).
+  string blob_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 512
+    }
+  ];
+  // Name is the output's base name, for example "page-1.md" or
+  // "chunks.jsonl".
+  string name = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 255
+    }
+  ];
+  // Sha256 is the lowercase hex SHA-256 of the plaintext.
+  string sha256 = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
+  ];
+  // Size is the plaintext size in bytes.
+  int64 size = 4 [(buf.validate.field).int64 = {gte: 0}];
+}
+
+// ReportJobResultResponse confirms the report.
+message ReportJobResultResponse {}

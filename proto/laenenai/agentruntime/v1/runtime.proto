@@ -83,7 +83,7 @@ message SendMessageRequest {
 message Continuation {
   // PrevRunId is the run id of the run that ended awaiting approval.
   string prev_run_id = 1;
-  // AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+  // AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
   // on that run's pending approval.
   string app_approval = 2;
 }
@@ -213,7 +213,7 @@ message ApproveRequest {
   // It is required for a destructive tool's approved=true answer and is
   // ignored otherwise. The phrase comes from the runtime, never the model.
   string confirmation = 4;
-  // AppApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+  // AppApproval is the compact JWS (typ "app-approval+jwt") carrying Kin's
   // decision (§9). RunId, ApprovalId and Approved must then match it. A
   // non-empty value is currently refused as unimplemented.
   string app_approval = 5;
@@ -348,7 +348,7 @@ message ListResponse {
 
 // ApplyAppControlRequest carries one Kin-signed control command.
 message ApplyAppControlRequest {
-  // Command is the compact JWS (typ "kin-control+jwt") (§10).
+  // Command is the compact JWS (typ "app-control+jwt") (§10).
   string command = 1;
 }
 

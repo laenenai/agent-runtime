@@ -92,14 +92,14 @@ func TestFakeSignsVerifiable(t *testing.T) {
 	control := k.SignControl(map[string]any{
 		"iat": now.Unix(), "exp": now.Unix() + 300, "jti": "ctl_1", "command": "stop",
 	})
-	if _, _, err := r.Verify(ctx, control, "kin-control+jwt", 300*time.Second, now); err != nil {
+	if _, _, err := r.Verify(ctx, control, "app-control+jwt", 300*time.Second, now); err != nil {
 		t.Fatalf("Verify control: %v, want success", err)
 	}
 
 	approval := k.SignApproval(map[string]any{
 		"iat": now.Unix(), "exp": now.Unix() + 300, "jti": "apv_1", "decision": "approve",
 	})
-	if _, _, err := r.Verify(ctx, approval, "kin-approval+jwt", 300*time.Second, now); err != nil {
+	if _, _, err := r.Verify(ctx, approval, "app-approval+jwt", 300*time.Second, now); err != nil {
 		t.Fatalf("Verify approval: %v, want success", err)
 	}
 }
@@ -359,7 +359,7 @@ func postSettings(t *testing.T, client *http.Client, k *appfake.App, token strin
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		k.Endpoint()+"/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings",
+		k.Endpoint()+"/app.threads.v1.ThreadSettingsDelivery/GetThreadSettings",
 		strings.NewReader(`{"thread_id":"`+testThread+`"}`))
 	if err != nil {
 		t.Fatalf("new request: %v", err)

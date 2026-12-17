@@ -1,4 +1,4 @@
-// kin-skills-v1: the runtime's thread API that Kin calls (README §2.2, §2.3, §2.8).
+// app-runtime-v1: the runtime's thread API that Kin calls (README §2.2, §2.3, §2.8).
 // The agent runtime owns this package and implements the server; Kin generates
 // its client from this file. It moves into the runtime's proto/ tree when the
 // contract is approved.
@@ -8,7 +8,7 @@ package laenenai.agentruntime.threads.v1;
 
 // ThreadService creates threads and changes their settings. Each request
 // carries a Kin-signed settings document (compact JWS, typ
-// "kin-thread-settings+jwt", ES256, verified against Kin's JWKS) whose aud is
+// "app-thread-settings+jwt", ES256, verified against Kin's JWKS) whose aud is
 // this runtime's deployment id; any other aud is refused. The signature is
 // the authority; the caller is also authenticated with Kin's service
 // credential (mTLS) as defence in depth. POST only.
@@ -30,13 +30,13 @@ service ThreadService {
   }
   // ShredThread makes everything the runtime holds about a thread unreadable
   // at once, by destroying the thread's key, and removes it physically within
-  // 24 hours (README §12.7). It carries a kin-control+jwt with action "shred"
+  // 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
   // and target kind "thread". The thread ends. Repeating it is a no-op.
   rpc ShredThread(ShredThreadRequest) returns (ShredThreadResponse) {
     option idempotency_level = IDEMPOTENT;
   }
   // ShredRun does the same for one run, by destroying the run's key (README
-  // §12.7). It carries a kin-control+jwt with action "shred" and target kind
+  // §12.7). It carries a app-control+jwt with action "shred" and target kind
   // "run". A running run is cancelled first. Repeating it is a no-op.
   rpc ShredRun(ShredRunRequest) returns (ShredRunResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -45,7 +45,7 @@ service ThreadService {
 
 // ShredThreadRequest carries the signed shred command.
 message ShredThreadRequest {
-  // Command is the compact JWS (typ "kin-control+jwt", action "shred",
+  // Command is the compact JWS (typ "app-control+jwt", action "shred",
   // target kind "thread").
   string command = 1;
 }
@@ -59,7 +59,7 @@ message ShredThreadResponse {
 
 // ShredRunRequest carries the signed shred command.
 message ShredRunRequest {
-  // Command is the compact JWS (typ "kin-control+jwt", action "shred",
+  // Command is the compact JWS (typ "app-control+jwt", action "shred",
   // target kind "run" with the runtime's run id).
   string command = 1;
 }
@@ -77,14 +77,14 @@ message ShredRunResponse {
 message Continuation {
   // PrevRunId is the run id of the run that ended awaiting approval.
   string prev_run_id = 1;
-  // AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+  // AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
   // on that run's pending approval. Its run and mjti name the previous run.
   string app_approval = 2;
 }
 
 // CreateThreadRequest carries the first settings document of a thread.
 message CreateThreadRequest {
-  // Settings is the compact JWS whose payload is a kin.threads.v1.ThreadSettings
+  // Settings is the compact JWS whose payload is a app.threads.v1.ThreadSettings
   // document; at most 8 KiB.
   string settings = 1;
 }

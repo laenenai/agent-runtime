@@ -1,0 +1,540 @@
+// app-runtime-v1: tool connections and the person's own access (README §12d).
+// Kin owns this package: it signs the connect intent and the connection
+// descriptor, and serves ConnectReports. The runtime's credential broker
+// verifies the signed objects and calls ConnectReports. Kin never sees an
+// authorization code or a token.
+syntax = "proto3";
+
+package app.connections.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+import "kin/options.proto";
+
+// ConnectReports receives the outcome of a consent flow. Every call carries a
+// connect call token (typ runtime-connect-call+jwt) with audience kin-files,
+// act runtime and scope connect.report. POST only.
+service ConnectReports {
+  // ReportConnectCompleted records that the person's token for a connection
+  // is stored. Idempotent by the intent; a second report with other content
+  // is refused.
+  rpc ReportConnectCompleted(ReportConnectCompletedRequest) returns (ReportConnectCompletedResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (kin.method) = {
+      errors: "CONNECTIONS_ERROR_UNAUTHENTICATED"
+      errors: "CONNECTIONS_ERROR_INVALID_ARGUMENT"
+      errors: "CONNECTIONS_ERROR_ALREADY_REPORTED_DIFFERENTLY"
+      errors: "CONNECTIONS_ERROR_UNAVAILABLE"
+    };
+  }
+  // ReportSecretOutdated tells Kin that a connection's stored secret is older
+  // than the descriptor's secret_version, typically after a restore, so the
+  // connection is unusable until an administrator re-enters the credentials
+  // (README §12d.6). It carries a sync call token (typ runtime-sync-call+jwt)
+  // with scope connections.report; Kin accepts it only for a connection it
+  // addressed to that deployment. Idempotent.
+  rpc ReportSecretOutdated(ReportSecretOutdatedRequest) returns (ReportSecretOutdatedResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (kin.method) = {
+      errors: "CONNECTIONS_ERROR_UNAUTHENTICATED"
+      errors: "CONNECTIONS_ERROR_INVALID_ARGUMENT"
+      errors: "CONNECTIONS_ERROR_UNAVAILABLE"
+    };
+  }
+}
+
+// ConnectionsError lists every documented refusal of this package.
+enum ConnectionsError {
+  option (kin.errors) = true;
+
+  // No refusal.
+  CONNECTIONS_ERROR_UNSPECIFIED = 0;
+  // The token is bad, or names an intent Kin did not sign for this tenant and
+  // deployment, or one past its reporting window.
+  CONNECTIONS_ERROR_UNAUTHENTICATED = 1 [(kin.error) = {
+    connect_code: "unauthenticated"
+    guidance: "Mint a fresh connect call token; if refused again, stop."
+  }];
+  // The request breaks a declared bound, or names another person or
+  // connection than the intent.
+  CONNECTIONS_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
+    connect_code: "invalid_argument"
+    guidance: "Fix the field named in the detail; the value is never echoed."
+    detail: "app.v1.ValidationError"
+  }];
+  // The intent was already reported with other content.
+  CONNECTIONS_ERROR_ALREADY_REPORTED_DIFFERENTLY = 3 [(kin.error) = {
+    connect_code: "already_exists"
+    guidance: "Stop retrying and raise an alert."
+  }];
+  // Kin cannot answer now.
+  CONNECTIONS_ERROR_UNAVAILABLE = 4 [(kin.error) = {
+    connect_code: "unavailable"
+    guidance: "Retry from the outbox with backoff."
+  }];
+}
+
+// AuthMode is how the broker obtains a credential for a connection, in the
+// order of preference (README §12d).
+enum AuthMode {
+  // Not set; refused.
+  AUTH_MODE_UNSPECIFIED = 0;
+  // An exchange at the IdP from the person's IdP token, with the grant in
+  // ConnectionDescriptorClaims.exchange_grant (README §12d.1a).
+  AUTH_MODE_TOKEN_EXCHANGE = 1;
+  // The person's own consent, with the token kept in the broker's vault.
+  AUTH_MODE_PERSON_CONSENT = 2;
+  // Identity Assertion JWT Authorization Grant (Cross-App Access), when the
+  // IdP supports it.
+  AUTH_MODE_ID_JAG = 3;
+  // A static key: a shared identity, labelled as such everywhere.
+  AUTH_MODE_STATIC_KEY = 4;
+}
+
+// ExchangeGrant is the grant the broker uses at the IdP for token_exchange
+// and id_jag (README §12d.1a). Immutable per connection.
+enum ExchangeGrant {
+  // Not set: jwt_bearer for a new connection.
+  EXCHANGE_GRANT_UNSPECIFIED = 0;
+  // RFC 7523 JWT authorization grant; the default and recommended grant.
+  EXCHANGE_GRANT_JWT_BEARER = 1;
+  // RFC 8693 token exchange; only for an IdP that refuses unlinked subjects.
+  EXCHANGE_GRANT_TOKEN_EXCHANGE = 2;
+}
+
+// ConnectIntentClaims: typ "app-connect+jwt", ES256, Kin signs. It starts a
+// consent flow at the broker for one person and one connection. Single use.
+message ConnectIntentClaims {
+  // Iss is Kin's issuer id.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is the runtime deployment id whose broker runs the flow.
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tenant is Kin's opaque organisation id.
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Person is Kin's opaque id of the person who consents.
+  string person = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // ConnectionId is the connection.
+  string connection_id = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^con_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // Scopes are the scopes requested, from the connection descriptor.
+  repeated string scopes = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).repeated = {
+      max_items: 32
+      unique: true
+      items: {
+        string: {
+          max_len: 256
+          pattern: "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+        }
+      }
+    }
+  ];
+  // Nonce is 128 to 256 random bits, base64url; the broker uses it as the
+  // OAuth state.
+  string nonce = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 43
+      pattern: "^[A-Za-z0-9_-]{22,43}$"
+    }
+  ];
+  // Jti is one-time.
+  string jti = 8 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when Kin signed it.
+  int64 iat = 9 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 600 seconds after iat.
+  int64 exp = 10 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
+// ConnectConfirmClaims: typ "app-connect-confirm+jwt", ES256, Kin signs. Kin
+// sends it to the broker's ConfirmConnect after its own return page checked
+// that the browser's Kin session is the one that asked for the intent and
+// belongs to the intent's person (README §12d.4). Only then is a pending token
+// activated; "discard" deletes and revokes it.
+message ConnectConfirmClaims {
+  // Iss is Kin's issuer id.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is the runtime deployment id whose broker holds the pending token.
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tenant is Kin's opaque organisation id.
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Intent is the connect intent's jti; it names the pending token.
+  string intent = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Person is the person of Kin's session; it must equal the intent's person.
+  string person = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Decision is "confirm" or "discard".
+  string decision = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "confirm",
+        "discard"
+      ]
+    }
+  ];
+  // Jti is one-time.
+  string jti = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when Kin signed it.
+  int64 iat = 8 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 300 seconds after iat.
+  int64 exp = 9 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
+// ConnectionDescriptorClaims: typ "app-connection+jwt", ES256, Kin signs. It
+// tells the runtime how to reach and authenticate to one connection
+// (README §12d.3). A higher version replaces a lower one. The provider
+// endpoints, issuer, idp_connection_id, operator and the endpoint's host are
+// immutable for a connection_id; scopes may only shrink.
+message ConnectionDescriptorClaims {
+  // Iss is Kin's issuer id.
+  string iss = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Aud is the runtime deployment id.
+  string aud = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tenant is Kin's opaque organisation id.
+  string tenant = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // ConnectionId is the connection.
+  string connection_id = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^con_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // Version is 1, then strictly increasing; at most 2^53 - 1.
+  uint64 version = 5 [(buf.validate.field).uint64 = {
+    gte: 1
+    lte: 9007199254740991
+  }];
+  // State is "active" or "removed"; removed deletes every stored token of
+  // the connection and revokes it at the provider.
+  string state = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "active",
+        "removed"
+      ]
+    }
+  ];
+  // Endpoint is the MCP server's URL.
+  string endpoint = 7 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^https://[^\\s]+$"
+    }
+  ];
+  // AuthMode is the first mode in README §12d's order the service supports.
+  AuthMode auth_mode = 8 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).enum = {defined_only: true}
+  ];
+  // ExchangeGrant is the IdP grant for token_exchange and id_jag
+  // (README §12d.1a); immutable. Unset means jwt_bearer.
+  ExchangeGrant exchange_grant = 24 [(buf.validate.field).enum = {defined_only: true}];
+  // Scopes are the minimal scopes, shown to the administrator at connect time.
+  repeated string scopes = 9 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).repeated = {
+      max_items: 32
+      unique: true
+      items: {
+        string: {
+          max_len: 256
+          pattern: "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+        }
+      }
+    }
+  ];
+  // ContextKeys are the ctx keys this connection may receive (README §12e);
+  // empty means no context token for an outside service.
+  repeated string context_keys = 10 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).repeated = {
+      max_items: 16
+      unique: true
+      items: {
+        string: {
+          max_len: 32
+          pattern: "^[a-z][a-z0-9_]{0,31}$"
+        }
+      }
+    }
+  ];
+  // MaxIdleDays deletes a person's token after this many days without use;
+  // 1 to 365. Kin's default is 90, and 30 for an IdP connection.
+  uint32 max_idle_days = 11 [(buf.validate.field).uint32 = {
+    gte: 1
+    lte: 365
+  }];
+  // IdpConnectionId names the tenant's IdP connection whose per-person
+  // refresh token feeds token_exchange and id_jag; empty otherwise.
+  string idp_connection_id = 12 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^(con_[0-9A-HJKMNP-TV-Z]{26})?$"
+    }
+  ];
+  // AuthorizationEndpoint is the provider's OAuth authorization endpoint.
+  string authorization_endpoint = 13 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^(https://[^\\s]+)?$"
+    }
+  ];
+  // TokenEndpoint is the provider's OAuth token endpoint.
+  string token_endpoint = 14 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^(https://[^\\s]+)?$"
+    }
+  ];
+  // RevocationEndpoint is the provider's RFC 7009 endpoint; empty when it has none.
+  string revocation_endpoint = 15 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^(https://[^\\s]+)?$"
+    }
+  ];
+  // ClientId is the broker's OAuth client id at the provider. The client
+  // secret, if any, is stored by Kin at kin-conn/<tenant>/<connection_id>.
+  string client_id = 16 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {max_len: 256}
+  ];
+  // Shared says the connection acts as one shared identity (static_key);
+  // runs, cards and audit show it.
+  bool shared = 17;
+  // Issuer is the provider's issuer identifier, checked against the RFC 9207
+  // "iss" authorization response parameter where the provider sends it.
+  // Immutable.
+  string issuer = 21 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^(https://[^\\s]+)?$"
+    }
+  ];
+  // Operator is who runs the service: "outside" (a third party), "runtime"
+  // or "kin". It decides the tool context token's claims (README §12e).
+  // "runtime" and "kin" are accepted only for an endpoint host on the
+  // runtime's configured host list for that operator (README §12d.3).
+  // Immutable.
+  string operator = 22 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "outside",
+        "runtime",
+        "kin"
+      ]
+    }
+  ];
+  // SecretVersion is Kin's own strictly increasing counter of writes to the
+  // connection's secret at kin-conn/<tenant>/<connection_id>; Kin writes the
+  // same number inside the entry. 0 means the connection has no secret. The
+  // broker uses the secret only when the entry's number is at least this one
+  // (README §12d.6).
+  uint64 secret_version = 23 [(buf.validate.field).uint64 = {lte: 9007199254740991}];
+  // Jti is one-time.
+  string jti = 18 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Iat is when Kin signed it.
+  int64 iat = 19 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+  // Exp is at most 300 seconds after iat.
+  int64 exp = 20 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).int64 = {gt: 0}
+  ];
+}
+
+// ReportConnectCompletedRequest is the outcome of one consent flow.
+message ReportConnectCompletedRequest {
+  // Person must equal the intent's person.
+  string person = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // ConnectionId must equal the intent's connection.
+  string connection_id = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^con_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // Scopes are the scopes the provider granted.
+  repeated string scopes_granted = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).repeated = {
+      max_items: 32
+      unique: true
+      items: {
+        string: {
+          max_len: 256
+          pattern: "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+        }
+      }
+    }
+  ];
+  // ExpiresAt is when the stored grant ends: the provider's refresh-token
+  // expiry, or the max_idle_days horizon, whichever is sooner.
+  google.protobuf.Timestamp expires_at = 4 [(buf.validate.field).required = true];
+}
+
+// ReportConnectCompletedResponse confirms the report.
+message ReportConnectCompletedResponse {}
+
+// ReportSecretOutdatedRequest names a connection whose secret must be
+// re-entered.
+message ReportSecretOutdatedRequest {
+  // ConnectionId is the connection.
+  string connection_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 30
+      pattern: "^con_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // StoredSecretVersion is the secret_version found in the stored entry
+  // (0 when the entry is missing).
+  uint64 stored_secret_version = 2 [(buf.validate.field).uint64 = {lte: 9007199254740991}];
+  // DescriptorSecretVersion is the descriptor's secret_version.
+  uint64 descriptor_secret_version = 3 [(buf.validate.field).uint64 = {lte: 9007199254740991}];
+}
+
+// ReportSecretOutdatedResponse confirms the report.
+message ReportSecretOutdatedResponse {}

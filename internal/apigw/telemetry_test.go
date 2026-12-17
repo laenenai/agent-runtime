@@ -215,7 +215,7 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		app.SetSettings(thread, app.SignSettings(stored))
 
 		issuerFile := filepath.Join(t.TempDir(), "kin-issuers.yaml")
-		doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    typs: [kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt, kin-control+jwt]\n    dev: true\n",
+		doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    typs: [app-thread-settings+jwt, app-message+jwt, app-approval+jwt, app-control+jwt]\n    dev: true\n",
 			appSendDeployment, appSendIssuer, app.JWKSURL())
 		if err := os.WriteFile(issuerFile, []byte(doc), 0o600); err != nil {
 			t.Fatalf("write issuer file: %v", err)

@@ -14,7 +14,7 @@ func TestRuntimeProtoVendored(t *testing.T) {
 	t.Parallel()
 
 	master := filepath.Join("..", "..", "proto", "laenenai", "agentruntime", "v1", "runtime.proto")
-	vendored := filepath.Join("..", "..", "docs", "contracts", "kin-skills-v1",
+	vendored := filepath.Join("..", "..", "docs", "contracts", "app-runtime-v1",
 		"laenenai", "agentruntime", "v1", "runtime.proto")
 
 	want, err := os.ReadFile(master) // #nosec G304 -- a fixed repository path, not request input.

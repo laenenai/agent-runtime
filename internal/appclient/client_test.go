@@ -53,7 +53,7 @@ func TestGetThreadSettings(t *testing.T) {
 	if gotMethod != http.MethodPost {
 		t.Fatalf("method = %q, want POST", gotMethod)
 	}
-	wantPath := "/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
+	wantPath := "/app.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
 	if gotPath != wantPath {
 		t.Fatalf("path = %q, want %q", gotPath, wantPath)
 	}

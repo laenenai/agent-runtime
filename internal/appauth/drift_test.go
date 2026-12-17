@@ -25,7 +25,7 @@ func protoMessageFields(t *testing.T, file, message string) []string {
 		t.Fatal("cannot locate the source tree")
 	}
 	path := filepath.Join(filepath.Dir(source), "..", "..",
-		"docs", "contracts", "kin-skills-v1", "kin", "threads", "v1", file)
+		"docs", "contracts", "app-runtime-v1", "app", "threads", "v1", file)
 	data, err := os.ReadFile(path) // #nosec G304 -- the path is this repository's fixed contract tree.
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)

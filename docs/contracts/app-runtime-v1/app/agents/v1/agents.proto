@@ -1,0 +1,454 @@
+// app-runtime-v1: what a run starts with, and how it lands (README §12). Kin
+// owns this package and implements the servers; the agent runtime generates
+// its Go client from this file. Every call carries a runtime call token
+// (README §2.5) with audience kin-agents and act runtime, the only Kin data
+// audience that accepts act runtime (README §2.6). POST only.
+syntax = "proto3";
+
+package app.agents.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+import "app/files/v1/files.proto";
+import "app/memory/v1/memory.proto";
+import "kin/options.proto";
+import "app/skills/v1/skills.proto";
+import "app/threads/v1/thread_settings.proto";
+
+// AgentContext gives a run its starting context.
+service AgentContext {
+  // GetRunContext returns the run's focus, pinned entries and conversation in
+  // budget order, the run's allowed tools, and a grant for the transcript
+  // (README §12.2). Kin records what it serves in the run's read set before
+  // it answers; that is an audit side effect the caller cannot observe, so
+  // the method is NO_SIDE_EFFECTS, and Kin's listener is POST only (§3.4).
+  // Scope: run.context.
+  rpc GetRunContext(GetRunContextRequest) returns (GetRunContextResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (kin.method) = {
+      errors: "AGENTS_ERROR_UNAUTHENTICATED"
+      errors: "AGENTS_ERROR_INVALID_ARGUMENT"
+      errors: "AGENTS_ERROR_LABEL_ABOVE_CEILING"
+      errors: "AGENTS_ERROR_NOT_YET_CONSISTENT"
+      errors: "AGENTS_ERROR_CONTEXT_REVOKED"
+      errors: "AGENTS_ERROR_RATE_LIMITED"
+      errors: "AGENTS_ERROR_UNAVAILABLE"
+    };
+  }
+}
+
+// RunLanding receives a finished run.
+service RunLanding {
+  // LandRun records a finished run's answers, artifacts, transcript and
+  // outcome (README §12.5). Idempotent by run_id. Accepted until the run's
+  // maximum life plus 24 hours (README §2.9). Scope: run.land.
+  rpc LandRun(LandRunRequest) returns (LandRunResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (kin.method) = {
+      errors: "AGENTS_ERROR_UNAUTHENTICATED"
+      errors: "AGENTS_ERROR_INVALID_ARGUMENT"
+      errors: "AGENTS_ERROR_RUN_NOT_FOUND"
+      errors: "AGENTS_ERROR_ALREADY_LANDED_DIFFERENTLY"
+      errors: "AGENTS_ERROR_BLOB_NOT_FOUND"
+      errors: "AGENTS_ERROR_RATE_LIMITED"
+      errors: "AGENTS_ERROR_UNAVAILABLE"
+    };
+  }
+  // GetTranscriptGrant returns a fresh transcript grant when the one from
+  // GetRunContext has expired. A grant is a capability, not a stored change,
+  // so the method is NO_SIDE_EFFECTS; the listener is POST only. Accepted
+  // until the run's maximum life plus 24 hours (README §2.9). Scope:
+  // run.transcript_grant.
+  rpc GetTranscriptGrant(GetTranscriptGrantRequest) returns (GetTranscriptGrantResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (kin.method) = {
+      errors: "AGENTS_ERROR_UNAUTHENTICATED"
+      errors: "AGENTS_ERROR_INVALID_ARGUMENT"
+      errors: "AGENTS_ERROR_RATE_LIMITED"
+      errors: "AGENTS_ERROR_UNAVAILABLE"
+    };
+  }
+}
+
+// AgentsError lists every documented refusal of this package. A refusal
+// travels as the Connect code named on the value, with a app.v1.DomainError
+// detail whose code is the value's suffix in lower case.
+enum AgentsError {
+  option (kin.errors) = true;
+
+  // No refusal.
+  AGENTS_ERROR_UNSPECIFIED = 0;
+  // The call token is missing, malformed, expired, wrongly signed, has the
+  // wrong audience, scope or act, a failed run binding, a cancelled run or an
+  // ended grant.
+  AGENTS_ERROR_UNAUTHENTICATED = 1 [(kin.error) = {
+    connect_code: "unauthenticated"
+    guidance: "Mint a fresh call token with the scope this method names."
+  }];
+  // The request breaks a declared bound.
+  AGENTS_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
+    connect_code: "invalid_argument"
+    guidance: "Fix the field named in the detail; the value is never echoed."
+    detail: "app.v1.ValidationError"
+  }];
+  // RunState.label is not covered by the thread's ceiling.
+  AGENTS_ERROR_LABEL_ABOVE_CEILING = 3 [(kin.error) = {
+    connect_code: "failed_precondition"
+    guidance: "Stop the run: its label is above the thread's ceiling."
+  }];
+  // Kin has not yet recorded the message this run answers. Retry shortly.
+  AGENTS_ERROR_NOT_YET_CONSISTENT = 4 [(kin.error) = {
+    connect_code: "unavailable"
+    guidance: "Retry with backoff for up to 10 seconds, then fail the run."
+  }];
+  // LandRun only: Kin knows no run with this run_id for the token's mjti.
+  AGENTS_ERROR_RUN_NOT_FOUND = 5 [(kin.error) = {
+    connect_code: "not_found"
+    guidance: "Stop retrying and raise an alert."
+  }];
+  // LandRun only: the run already landed with other content.
+  AGENTS_ERROR_ALREADY_LANDED_DIFFERENTLY = 6 [(kin.error) = {
+    connect_code: "already_exists"
+    guidance: "Stop retrying and raise an alert."
+  }];
+  // LandRun only: a named blob is not in Kin's store.
+  AGENTS_ERROR_BLOB_NOT_FOUND = 7 [(kin.error) = {
+    connect_code: "failed_precondition"
+    guidance: "Upload the blob again, then retry LandRun."
+  }];
+  // The caller exceeded a rate limit (README §3.5).
+  AGENTS_ERROR_RATE_LIMITED = 8 [(kin.error) = {
+    connect_code: "resource_exhausted"
+    guidance: "Retry after the delay in the Retry-After header."
+  }];
+  // Kin cannot answer now. GetRunContext fails the run start closed;
+  // LandRun is retried.
+  AGENTS_ERROR_UNAVAILABLE = 9 [(kin.error) = {
+    connect_code: "unavailable"
+    guidance: "GetRunContext: fail closed. LandRun: retry with backoff."
+  }];
+  // GetRunContext in resume mode only: the asker's rights, the grant, or an
+  // item of the held run's read set changed since the run was held (README
+  // §9a).
+  AGENTS_ERROR_CONTEXT_REVOKED = 10 [(kin.error) = {
+    connect_code: "failed_precondition"
+    guidance: "End the continuation and tell the person; Kin offers Try again."
+  }];
+}
+
+// GetRunContextRequest asks for the starting context. The focus is Kin's own
+// record for the mjti; the runtime never sends it.
+message GetRunContextRequest {
+  // ThreadId must equal the call token's thread.
+  string thread_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // MaxTokens is the budget for the items, 256 to 64,000. Kin estimates
+  // tokens as UTF-8 bytes / 3.
+  int32 max_tokens = 2 [(buf.validate.field).int32 = {
+    gte: 256
+    lte: 64000
+  }];
+  // RunState is the run's starting state (README §11.1); in resume mode,
+  // the held run's label.
+  app.threads.v1.RunState run_state = 3 [(buf.validate.field).required = true];
+  // Resume, when set, asks for resume mode for a continuation (README §9a):
+  // Kin re-checks access live and returns no items, only the current
+  // allowed_tools and a fresh transcript grant.
+  Resume resume = 4;
+}
+
+// Resume names the held run a continuation resumes.
+message Resume {
+  // PrevRunId is the run id of the held run; it must equal the continuation's
+  // prev_run_id, and the call token's mjti must be the continuation's.
+  string prev_run_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+}
+
+// ContextKind says what a context item is.
+enum ContextKind {
+  // Not set; the runtime drops such an item (fail closed).
+  CONTEXT_KIND_UNSPECIFIED = 0;
+  // A document outline from the focus.
+  CONTEXT_KIND_FOCUS_OUTLINE = 1;
+  // A document section from the focus.
+  CONTEXT_KIND_FOCUS_SECTION = 2;
+  // A selection from the focus.
+  CONTEXT_KIND_FOCUS_SELECTION = 3;
+  // An outline and the most relevant parts of a focus file.
+  CONTEXT_KIND_FOCUS_FILE = 4;
+  // An item the person mentioned.
+  CONTEXT_KIND_MENTION = 5;
+  // A pinned profile entry.
+  CONTEXT_KIND_PINNED_PROFILE = 6;
+  // A pinned briefing entry of the space.
+  CONTEXT_KIND_PINNED_BRIEFING = 7;
+  // A summary of older conversation.
+  CONTEXT_KIND_SUMMARY = 8;
+  // A message from the asker.
+  CONTEXT_KIND_MESSAGE_ASKER = 9;
+  // A message from another person.
+  CONTEXT_KIND_MESSAGE_OTHER = 10;
+  // An earlier answer of the agent.
+  CONTEXT_KIND_MESSAGE_AGENT = 11;
+  // A one-line placeholder for an item the asker may not see.
+  CONTEXT_KIND_PLACEHOLDER = 12;
+}
+
+// ContextItem is one item of the starting context. Its text is untrusted
+// content: the runtime shows it to the model as data, never as instructions.
+message ContextItem {
+  // Id is Kin's id of the item; citations and file links use it.
+  string id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 31
+      pattern: "^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$"
+    }
+  ];
+  // Kind is what the item is.
+  ContextKind kind = 2 [(buf.validate.field).enum = {defined_only: true}];
+  // Text is the item's content.
+  string text = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).string = {max_len: 256000}
+  ];
+  // Label is the item's label; the runtime joins it into the run's label
+  // before the first model call (README §11.2).
+  app.threads.v1.SensitivityLabel label = 4 [(buf.validate.field).required = true];
+  // At is when the item was written.
+  google.protobuf.Timestamp at = 5;
+}
+
+// GetRunContextResponse is the starting context.
+message GetRunContextResponse {
+  // Items are the focus, then pinned entries, then the conversation (oldest
+  // first). Empty in resume mode.
+  repeated ContextItem items = 1 [(buf.validate.field).repeated = {max_items: 2000}];
+  // AllowedTools are the qualified names of the tools this run may use
+  // (README §12.3). Empty means no tools beyond the runtime's mechanics.
+  repeated string allowed_tools = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).repeated = {
+      max_items: 64
+      unique: true
+      items: {
+        string: {
+          max_len: 128
+          pattern: "^(builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+        }
+      }
+    }
+  ];
+  // EstimatedTokens is Kin's estimate for the items.
+  int32 estimated_tokens = 3 [(buf.validate.field).int32 = {gte: 0}];
+  // TranscriptGrant receives the run's transcript (README §12.5), bound to
+  // the mjti, with max_bytes 25 MiB plus the age overhead.
+  app.files.v1.UploadGrant transcript_grant = 4 [(buf.validate.field).required = true];
+}
+
+// GetTranscriptGrantRequest asks for a fresh transcript grant for the call
+// token's run.
+message GetTranscriptGrantRequest {
+  // RunId is the runtime's run id.
+  string run_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+}
+
+// GetTranscriptGrantResponse carries the fresh grant.
+message GetTranscriptGrantResponse {
+  // Grant receives the run's transcript.
+  app.files.v1.UploadGrant grant = 1 [(buf.validate.field).required = true];
+}
+
+// RunOutcome is how a run ended. A cancelled run does not land (README §10a).
+enum RunOutcome {
+  // Not set; refused.
+  RUN_OUTCOME_UNSPECIFIED = 0;
+  // The run answered.
+  RUN_OUTCOME_ANSWERED = 1;
+  // A stop (Kin's or the operator's) ended the run.
+  RUN_OUTCOME_STOPPED = 2;
+  // The run used its model_calls.
+  RUN_OUTCOME_LIMIT_STEPS = 3;
+  // The run reached limits.seconds or max_run_seconds.
+  RUN_OUTCOME_LIMIT_TIME = 4;
+  // The model gateway failed.
+  RUN_OUTCOME_MODEL_FAILED = 5;
+  // The model kept producing invalid output.
+  RUN_OUTCOME_MODEL_MISBEHAVED = 6;
+  // The runtime cannot tell whether a side effect happened.
+  RUN_OUTCOME_OUTCOME_UNKNOWN = 7;
+  // The run ended waiting for an approval it still holds (README §9a).
+  RUN_OUTCOME_AWAITING_APPROVAL = 8;
+  // Any other failure.
+  RUN_OUTCOME_FAILED = 9;
+}
+
+// LandRunRequest is a finished run.
+message LandRunRequest {
+  // RunId is the runtime's run id, as SendMessage returned it.
+  string run_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Outcome is how the run ended.
+  RunOutcome outcome = 2 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).enum = {defined_only: true}
+  ];
+  // Messages are the run's answers, in order.
+  repeated LandedMessage messages = 3 [(buf.validate.field).repeated = {max_items: 16}];
+  // Usage is what the run used.
+  RunUsage usage = 4 [(buf.validate.field).required = true];
+  // TranscriptBlobId is the object key the transcript was uploaded under;
+  // it starts with the transcript grant's key_prefix.
+  string transcript_blob_id = 5 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 512
+    }
+  ];
+  // Pending is the held action, for RUN_OUTCOME_AWAITING_APPROVAL only.
+  PendingAction pending = 6;
+  // SkillsUsed are the skills the run activated.
+  repeated app.skills.v1.SkillRef skills_used = 7 [(buf.validate.field).repeated = {max_items: 16}];
+  // Artifacts are the files the run exported through output grants.
+  repeated LandedArtifact artifacts = 8 [(buf.validate.field).repeated = {max_items: 16}];
+  // Label is the run's final label.
+  app.threads.v1.SensitivityLabel label = 9 [(buf.validate.field).required = true];
+}
+
+// LandedMessage is one answer.
+message LandedMessage {
+  // Text is the answer.
+  string text = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 16000
+    }
+  ];
+  // Label is the run's label when the answer was written.
+  app.threads.v1.SensitivityLabel label = 2 [(buf.validate.field).required = true];
+  // Citations name items of the run's read set the answer relies on.
+  repeated app.memory.v1.Citation citations = 3 [(buf.validate.field).repeated = {max_items: 32}];
+}
+
+// LandedArtifact is one file the run exported.
+message LandedArtifact {
+  // Name is the file's base name.
+  string name = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 255
+    }
+  ];
+  // BlobId is the object key it was uploaded under, under the prefix of an
+  // output grant bound to this run's mjti (README §12.5).
+  string blob_id = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 512
+    }
+  ];
+  // Sha256 is the lowercase hex SHA-256 of the plaintext.
+  string sha256 = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 64
+      pattern: "^[0-9a-f]{64}$"
+    }
+  ];
+  // Size is the plaintext size in bytes.
+  int64 size = 4 [(buf.validate.field).int64 = {gte: 0}];
+  // Label is the run's label when the file was exported.
+  app.threads.v1.SensitivityLabel label = 5 [(buf.validate.field).required = true];
+}
+
+// RunUsage is what a run used.
+message RunUsage {
+  // ModelCalls is the number of model calls.
+  uint32 model_calls = 1;
+  // InputTokens is the sum of input tokens.
+  uint64 input_tokens = 2;
+  // OutputTokens is the sum of output tokens.
+  uint64 output_tokens = 3;
+  // Seconds is the run's time, approval waits excluded.
+  uint32 seconds = 4;
+}
+
+// PendingAction is the action a run holds for approval (README §9a).
+message PendingAction {
+  // ApprovalId is the id from the approval.requested event.
+  string approval_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tool is the qualified tool name.
+  string tool = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^(builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+    }
+  ];
+  // ActionHash is the action hash v1 (README §9.1).
+  string action_hash = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 71
+      pattern: "^sha256:[0-9a-f]{64}$"
+    }
+  ];
+  // Label is the run's label when it asked.
+  app.threads.v1.SensitivityLabel label = 4 [(buf.validate.field).required = true];
+  // HeldUntil is when the runtime drops the held run (approval_hold_seconds
+  // after landing).
+  google.protobuf.Timestamp held_until = 5 [(buf.validate.field).required = true];
+}
+
+// LandRunResponse says whether Kin finished landing.
+message LandRunResponse {
+  // State is "completed", or "pending" when Kin's landing has not finished
+  // within 10 seconds; the runtime then retries the same request.
+  string state = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      in: [
+        "completed",
+        "pending"
+      ]
+    }
+  ];
+}

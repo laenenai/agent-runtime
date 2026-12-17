@@ -1,0 +1,49 @@
+syntax = "proto3";
+package app.v1;
+import "google/protobuf/struct.proto";
+import "kin/options.proto";
+
+// A domain rejection's typed detail, carried as a Connect error detail.
+message DomainError {
+  string code = 1;
+  google.protobuf.Struct metadata = 2;
+}
+
+// One field that failed a declared validation rule.
+message ValidationViolation {
+  // The field's path in the request, e.g. `items[0].title`.
+  string field = 1;
+  // The rule id, e.g. `string.min_len`.
+  string rule = 2;
+  // A person-readable message that never echoes the rejected value.
+  string message = 3;
+}
+
+// The typed detail of an `invalid_argument` rejection.
+message ValidationError {
+  repeated ValidationViolation violations = 1;
+}
+
+// The reasons Kin's own ingress returns before an application can speak. They are
+// part of the runtime, so every Kin application inherits them without declaring
+// anything of its own.
+enum KinError {
+  option (kin.errors) = true;
+
+  // No refusal.
+  KIN_ERROR_UNSPECIFIED = 0;
+
+  // The Idempotency-Key was already used for a different request. The request
+  // changes nothing; use a new key for a new intention.
+  KIN_ERROR_IDEMPOTENCY_KEY_REUSED = 1 [(kin.error) = {
+    connect_code: "aborted"
+    guidance: "This key was already used for a different request; use a new key for a new request."
+  }];
+
+  // Another request has already claimed the same derived identifier. The request
+  // changes nothing; read the current state and retry.
+  KIN_ERROR_CLAIM_TAKEN = 2 [(kin.error) = {
+    connect_code: "already_exists"
+    guidance: "Reload the current state, then retry the request."
+  }];
+}

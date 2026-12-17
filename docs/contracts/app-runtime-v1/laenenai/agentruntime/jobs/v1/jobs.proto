@@ -1,0 +1,65 @@
+// app-runtime-v1: the runtime's job API that Kin calls (README §12b). The agent
+// runtime owns this package and implements the server; Kin generates its
+// client from this file. A job runs one tool from a closed list, with no model
+// conversation and no person's run: malware scans, conversions and
+// embeddings. POST only, with Kin's service credential (mTLS) as defence in
+// depth; the signature is the authority.
+syntax = "proto3";
+
+package laenenai.agentruntime.jobs.v1;
+
+// JobService accepts jobs and publishes the job tools.
+service JobService {
+  // RunJob accepts one Kin-signed job document (typ "app-job+jwt", ES256,
+  // aud = this deployment). The runtime verifies it, fetches the inputs at
+  // once, and answers accepted, or duplicate when it already accepted that
+  // job_id (with any jti). The result goes back through Kin's
+  // JobReports.ReportJobResult from the runtime's outbox.
+  rpc RunJob(RunJobRequest) returns (RunJobResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // ListJobTools returns the closed list of job tools this deployment runs.
+  rpc ListJobTools(ListJobToolsRequest) returns (ListJobToolsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// RunJobRequest carries one job document.
+message RunJobRequest {
+  // Job is the compact JWS whose payload is a app.files.v1.JobClaims
+  // document; at most 32 KiB. It carries links: a bearer secret.
+  string job = 1;
+}
+
+// RunJobResponse says whether the job was taken.
+message RunJobResponse {
+  // State is "accepted" or "duplicate".
+  string state = 1;
+}
+
+// ListJobToolsRequest is empty.
+message ListJobToolsRequest {}
+
+// ListJobToolsResponse is the job-tool list.
+message ListJobToolsResponse {
+  // Tools are every job tool this deployment runs.
+  repeated JobToolSpec tools = 1;
+}
+
+// JobToolSpec describes one job tool at one version.
+message JobToolSpec {
+  // Name is the tool's name, for example "scan.malware".
+  string name = 1;
+  // Version is the tool's version; a job names it exactly.
+  string version = 2;
+  // Kind is "scan", "convert" or "embed".
+  string kind = 3;
+  // Params are the parameter names the tool accepts; any other is refused.
+  repeated string params = 4;
+  // MaxInputBytes is the largest single input the tool accepts.
+  int64 max_input_bytes = 5;
+  // Network is always false: a job's sandbox has no network. An embed
+  // tool's model calls go from the runtime to LiteLLM, never from the
+  // sandbox.
+  bool network = 6;
+}

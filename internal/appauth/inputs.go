@@ -1,5 +1,5 @@
 // Package appauth validates App-signed documents and builds the input
-// manifest digest of the kin-skills-v1 contract.
+// manifest digest of the app-runtime-v1 contract.
 package appauth
 
 import (

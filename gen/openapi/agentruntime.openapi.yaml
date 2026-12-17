@@ -91,7 +91,7 @@ components:
         command:
           type: string
           title: command
-          description: Command is the compact JWS (typ "kin-control+jwt") (§10).
+          description: Command is the compact JWS (typ "app-control+jwt") (§10).
       title: ApplyAppControlRequest
       additionalProperties: false
       description: ApplyAppControlRequest carries one Kin-signed control command.
@@ -141,7 +141,7 @@ components:
           type: string
           title: app_approval
           description: |-
-            AppApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+            AppApproval is the compact JWS (typ "app-approval+jwt") carrying Kin's
              decision (§9). RunId, ApprovalId and Approved must then match it. A
              non-empty value is currently refused as unimplemented.
       title: ApproveRequest
@@ -204,7 +204,7 @@ components:
           type: string
           title: app_approval
           description: |-
-            AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+            AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
              on that run's pending approval.
       title: Continuation
       additionalProperties: false

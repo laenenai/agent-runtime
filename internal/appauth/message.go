@@ -151,11 +151,11 @@ func (w messageWire) message() (MessageToken, bool) {
 }
 
 // replayKey namespaces one issuer's jti space as the contract requires:
-// kin:<iss>:<jti> (erratum E-2). The composite contains colons and slashes and
+// app:<iss>:<jti> (erratum E-2). The composite contains colons and slashes and
 // may exceed the 64-byte identifier bound the replay store enforces, so it is
 // hashed to a fixed identifier; the digest keeps the same one-key-per-issuer
 // semantics and never puts an issuer URL into a bucket key.
 func replayKey(iss, jti string) string {
-	sum := sha256.Sum256([]byte("kin:" + iss + ":" + jti))
+	sum := sha256.Sum256([]byte("app:" + iss + ":" + jti))
 	return hex.EncodeToString(sum[:])
 }

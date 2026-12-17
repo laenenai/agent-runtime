@@ -1,4 +1,4 @@
-// Command genjson writes tests.json, the JSON twin of the kin-skills-v1
+// Command genjson writes tests.json, the JSON twin of the app-runtime-v1
 // conformance list, from tests.yaml. Run it from the repository root:
 //
 //	go run ./internal/conformance/cmd/genjson
@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	defaultIn  = "docs/contracts/kin-skills-v1/conformance/tests.yaml"
-	defaultOut = "docs/contracts/kin-skills-v1/conformance/tests.json"
+	defaultIn  = "docs/contracts/app-runtime-v1/conformance/tests.yaml"
+	defaultOut = "docs/contracts/app-runtime-v1/conformance/tests.json"
 )
 
 func main() {

@@ -40,7 +40,7 @@ type vectorFile struct {
 
 func loadVectors(t *testing.T) vectorFile {
 	t.Helper()
-	raw, err := os.ReadFile("../../docs/contracts/kin-skills-v1/fixtures/jcs-vectors.json")
+	raw, err := os.ReadFile("../../docs/contracts/app-runtime-v1/fixtures/jcs-vectors.json")
 	if err != nil {
 		t.Fatalf("read vectors: %v", err)
 	}

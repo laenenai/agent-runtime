@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	ucdDir      = "../../../docs/contracts/kin-skills-v1/reference/ucd"
+	ucdDir      = "../../../docs/contracts/app-runtime-v1/reference/ucd"
 	categorySrc = "DerivedGeneralCategory-16.0.0.txt"
 	foldingSrc  = "CaseFolding-16.0.0.txt"
 	output      = "tables.go"

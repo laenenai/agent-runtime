@@ -113,7 +113,7 @@
           "command": {
             "type": "string",
             "title": "command",
-            "description": "Command is the compact JWS (typ \"kin-control+jwt\") (§10)."
+            "description": "Command is the compact JWS (typ \"app-control+jwt\") (§10)."
           }
         },
         "title": "ApplyAppControlRequest",
@@ -169,7 +169,7 @@
           "appApproval": {
             "type": "string",
             "title": "app_approval",
-            "description": "AppApproval is the compact JWS (typ \"kin-approval+jwt\") carrying Kin's\n decision (§9). RunId, ApprovalId and Approved must then match it. A\n non-empty value is currently refused as unimplemented."
+            "description": "AppApproval is the compact JWS (typ \"app-approval+jwt\") carrying Kin's\n decision (§9). RunId, ApprovalId and Approved must then match it. A\n non-empty value is currently refused as unimplemented."
           }
         },
         "title": "ApproveRequest",
@@ -237,7 +237,7 @@
           "appApproval": {
             "type": "string",
             "title": "app_approval",
-            "description": "AppApproval is the compact JWS (typ \"kin-approval+jwt\") with the decision\n on that run's pending approval."
+            "description": "AppApproval is the compact JWS (typ \"app-approval+jwt\") with the decision\n on that run's pending approval."
           }
         },
         "title": "Continuation",
