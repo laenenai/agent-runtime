@@ -11,6 +11,10 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -45,14 +49,94 @@ type openAICompatible struct {
 	hc      *http.Client
 }
 
+// llmSpanModelKey carries the request's model alias from Stream to the
+// instrumented round trip, which sets it on the llm.chat span.
+type llmSpanModelKey struct{}
+
+// usageTransport is the base of the otelhttp transport, so the request context
+// it sees carries the llm.chat span. It tags that span with the request model
+// and wraps the response body so the token usage is set on the span as the
+// usage chunk streams past: otelhttp ends the span when the body reaches EOF,
+// which is before the caller has parsed the last chunk.
+type usageTransport struct{ base http.RoundTripper }
+
+func (t usageTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	span := trace.SpanFromContext(req.Context())
+	if model, ok := req.Context().Value(llmSpanModelKey{}).(string); ok {
+		span.SetAttributes(attribute.String("gen_ai.request.model", model))
+	}
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil || !span.IsRecording() {
+		return resp, err
+	}
+	resp.Body = &usageSniffer{ReadCloser: resp.Body, span: span}
+	return resp, nil
+}
+
+// usageSniffer watches SSE lines for the usage chunk and copies its token
+// counts onto the span. Only the current line is buffered, bounded by
+// maxSSELine; nothing of the content is kept or exported.
+type usageSniffer struct {
+	io.ReadCloser
+	span trace.Span
+	line []byte
+	skip bool
+}
+
+func (s *usageSniffer) Read(p []byte) (int, error) {
+	n, err := s.ReadCloser.Read(p)
+	for _, b := range p[:n] {
+		if b != '\n' {
+			if !s.skip {
+				if len(s.line) >= maxSSELine {
+					s.line, s.skip = s.line[:0], true
+				} else {
+					s.line = append(s.line, b)
+				}
+			}
+			continue
+		}
+		if !s.skip {
+			s.observe(s.line)
+		}
+		s.line, s.skip = s.line[:0], false
+	}
+	return n, err
+}
+
+func (s *usageSniffer) observe(line []byte) {
+	data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
+		return
+	}
+	var chunk wireChunk
+	if json.Unmarshal(bytes.TrimSpace(data), &chunk) != nil || chunk.Usage == nil {
+		return
+	}
+	s.span.SetAttributes(
+		attribute.Int("gen_ai.usage.input_tokens", chunk.Usage.PromptTokens),
+		attribute.Int("gen_ai.usage.output_tokens", chunk.Usage.CompletionTokens),
+	)
+}
+
 // NewOpenAICompatible returns a Client for an OpenAI-compatible endpoint
 // such as LiteLLM. baseURL is the server root (without /v1). A nil hc uses
-// http.DefaultClient; callers bound each call with ctx.
+// http.DefaultClient; callers bound each call with ctx. Every request carries
+// a traceparent and is exported as the llm.chat client span.
 func NewOpenAICompatible(baseURL, apiKey string, hc *http.Client) Client {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	return &openAICompatible{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, hc: hc}
+	// Clone the caller's client so wrapping its transport does not change a
+	// shared one.
+	client := *hc
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	client.Transport = otelhttp.NewTransport(usageTransport{base: base},
+		otelhttp.WithSpanNameFormatter(func(string, *http.Request) string { return "llm.chat" }))
+	return &openAICompatible{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, hc: &client}
 }
 
 // Wire types for the OpenAI chat completions API.
@@ -132,6 +216,7 @@ func (c *openAICompatible) Stream(ctx context.Context, req CompletionRequest, on
 	if err != nil {
 		return Completion{}, fmt.Errorf("llm: encode request: %w", err)
 	}
+	ctx = context.WithValue(ctx, llmSpanModelKey{}, req.Model)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+completionsPath, bytes.NewReader(body))
 	if err != nil {
 		return Completion{}, fmt.Errorf("llm: build request: %w", err)

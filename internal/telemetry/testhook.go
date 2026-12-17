@@ -28,6 +28,65 @@ func InstallTestExporter(exp sdktrace.SpanExporter) (restore func()) {
 	}
 }
 
+// TestMetricPoint is one collected data point. Value is a counter's sum or a
+// histogram's observation count.
+type TestMetricPoint struct {
+	Name   string
+	Unit   string
+	Labels map[string]string
+	Value  int64
+}
+
+// InstallTestMetricReader installs a manual reader as the global meter provider
+// and returns a snapshot of every counter and histogram data point collected so
+// far, plus a restore function. Tests outside this package use it instead of
+// importing the metric SDK themselves.
+func InstallTestMetricReader() (collect func() []TestMetricPoint, restore func()) {
+	reader := sdkmetric.NewManualReader()
+	previous := otel.GetMeterProvider()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(provider)
+
+	collect = func() []TestMetricPoint {
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &rm); err != nil {
+			return nil
+		}
+		var out []TestMetricPoint
+		add := func(m metricdata.Metrics, attrs attribute.Set, v int64) {
+			labels := make(map[string]string, attrs.Len())
+			for _, kv := range attrs.ToSlice() {
+				labels[string(kv.Key)] = kv.Value.String()
+			}
+			out = append(out, TestMetricPoint{Name: m.Name, Unit: m.Unit, Labels: labels, Value: v})
+		}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				switch data := m.Data.(type) {
+				case metricdata.Sum[int64]:
+					for _, dp := range data.DataPoints {
+						add(m, dp.Attributes, dp.Value)
+					}
+				case metricdata.Histogram[float64]:
+					for _, dp := range data.DataPoints {
+						add(m, dp.Attributes, int64(dp.Count)) //nolint:gosec // a test count
+					}
+				case metricdata.Histogram[int64]:
+					for _, dp := range data.DataPoints {
+						add(m, dp.Attributes, int64(dp.Count)) //nolint:gosec // a test count
+					}
+				}
+			}
+		}
+		return out
+	}
+	restore = func() {
+		_ = provider.Shutdown(context.Background())
+		otel.SetMeterProvider(previous)
+	}
+	return collect, restore
+}
+
 // InstallTestMeter installs a manual reader as the global meter provider and
 // returns a count of agentruntime.telemetry.redacted for one signal value,
 // plus a restore function. Tests outside this package use it so the metric SDK

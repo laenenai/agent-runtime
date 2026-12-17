@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -375,8 +376,9 @@ func mcpConnect(ctx context.Context, endpoint, key, token string, timeout time.D
 	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: endpoint,
 		HTTPClient: &http.Client{
-			Transport: &mcpHeaderTransport{key: key, token: token},
-			Timeout:   timeout,
+			Transport: otelhttp.NewTransport(&mcpHeaderTransport{key: key, token: token},
+				otelhttp.WithSpanNameFormatter(func(string, *http.Request) string { return "mcp.call" })),
+			Timeout: timeout,
 		},
 		// The runtime only makes request/response calls; a standing SSE stream
 		// would hold a connection open per tool step for no benefit.

@@ -8,12 +8,16 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/audit"
@@ -65,6 +69,11 @@ const (
 // not retry it, and Run publishes it as cancelledMessage rather than as a
 // fault.
 var errCancelled = restate.ToTerminalError(errors.New(cancelledMessage))
+
+// agentTracer creates the run's own spans. Spans start in the handler context,
+// never inside restate.Run. The tracer is looked up on every use so a provider
+// installed after package init (Setup, or a test exporter) is the one used.
+func agentTracer() trace.Tracer { return otel.Tracer("agent-runtime/agent") }
 
 // cancelSignal is the value the cancel promise carries; only its presence
 // matters.
@@ -210,13 +219,31 @@ func (w *RunWorkflow) ServiceName() string { return "Run" }
 // thread's workspace and completes the Thread object. The sandbox is not
 // destroyed: it belongs to the thread and expires on its own idle or maximum
 // lifetime.
-func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, error) {
+func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunOutput, retErr error) {
 	runID := restate.Key(ctx)
 	if err := w.validate(runID, in); err != nil {
 		return RunOutput{}, err
 	}
 	correlation := runCorrelationID(in, runID)
 	ctx = restate.WrapContext(ctx, telemetry.WithCorrelation(ctx, correlation))
+	attempt := invocationAttempt(ctx)
+	runCtx, runSpan := agentTracer().Start(ctx, "run", trace.WithAttributes(runSpanAttrs(runID, correlation, attempt, in)...))
+	ctx = restate.WrapContext(ctx, runCtx)
+	runStartedAt := time.Now()
+	defer func() {
+		outcome := runOutcome(result.StopReason, retErr)
+		runSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, string(outcome)))
+		if retErr != nil && !errors.Is(retErr, errCancelled) {
+			runSpan.SetStatus(codes.Error, "error")
+		}
+		runSpan.End()
+		// A transient fault is retried; only a finished attempt is a run.
+		if retErr == nil || restate.IsTerminalError(retErr) {
+			m := telemetry.Metrics()
+			m.Runs.Add(ctx, outcome, in.KinThread)
+			m.RunDuration.Record(ctx, outcome, time.Since(runStartedAt))
+		}
+	}()
 
 	sandboxID := session.SandboxID(in.Tenant, in.ThreadID)
 	if !natsx.ValidID(sandboxID) {
@@ -270,6 +297,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	d := &durableRun{
 		ctx:             ctx,
 		w:               w,
+		attempt:         attempt,
 		tenant:          in.Tenant,
 		user:            in.User,
 		threadID:        in.ThreadID,
@@ -408,7 +436,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		return RunOutput{}, err
 	}
 	unexported := d.unexported()
-	result := RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
+	result = RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
 	// Release the thread before announcing the end (see the error path).
 	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
 		return RunOutput{}, err
@@ -806,6 +834,143 @@ func traceIDFromContext(ctx context.Context) string {
 	return sc.TraceID().String()
 }
 
+// runSpanAttrs are the attributes the run span carries. A legacy thread's id is
+// client-chosen, so only a Kin thread's derived kt_ key is exported.
+func runSpanAttrs(runID, correlation, attempt string, in RunInput) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String(telemetry.AttrRunID, runID),
+		attribute.String(telemetry.AttrCorrelationID, correlation),
+	}
+	if in.KinThread {
+		attrs = append(attrs, attribute.String(telemetry.AttrThread, in.ThreadID))
+	}
+	if attempt != "" {
+		attrs = append(attrs, attribute.String(telemetry.AttrAttempt, attempt))
+	}
+	return attrs
+}
+
+// runOutcome maps one terminal attempt onto the metric and span outcome.
+func runOutcome(stopReason string, err error) telemetry.Outcome {
+	switch {
+	case err != nil && errors.Is(err, errCancelled):
+		return telemetry.OutcomeCancelled
+	case err != nil:
+		return telemetry.OutcomeFailed
+	}
+	switch stopReason {
+	case "", "final":
+		return telemetry.OutcomeFinal
+	case stopLimitSteps:
+		return telemetry.OutcomeLimitSteps
+	case stopLimitTime:
+		return telemetry.OutcomeLimitTime
+	default:
+		return telemetry.OutcomeStopped
+	}
+}
+
+// invocationAttempt identifies Restate's invocation attempt. A numeric attempt
+// header wins when the runtime sends one; otherwise the per-attempt Restate span
+// in the extracted trace context is the identifier, so a retry is still
+// distinguishable from the attempt it replaces.
+func invocationAttempt(ctx context.Context) string {
+	if req, ok := ctx.(interface{ Request() *restate.Request }); ok && req.Request() != nil {
+		for key, values := range req.Request().AttemptHeaders {
+			if len(values) == 0 || !strings.Contains(strings.ToLower(key), "attempt") {
+				continue
+			}
+			if n, err := strconv.Atoi(strings.TrimSpace(values[0])); err == nil && n > 0 {
+				return strconv.Itoa(n)
+			}
+		}
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if sc.IsValid() && sc.IsRemote() {
+		return sc.SpanID().String()
+	}
+	return ""
+}
+
+// stepSpanAttrs are the attributes of one run.step span.
+func stepSpanAttrs(stepID, attempt string) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{attribute.String(telemetry.AttrStep, stepID)}
+	if attempt != "" {
+		attrs = append(attrs, attribute.String(telemetry.AttrAttempt, attempt))
+	}
+	return attrs
+}
+
+// toolSpanAttrs are the attributes of one tool.call span. The tool's
+// model-facing name is exported only when it is one of the runtime's own tools
+// and carries no id; any other tool (an MCP tool's qualified name embeds a
+// connection id, an unknown name is the model's free text) is described by its
+// kind alone.
+func toolSpanAttrs(stepID, name string, kind telemetry.ToolKind, attempt string) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String(telemetry.AttrToolKind, string(kind)),
+		attribute.String(telemetry.AttrStep, stepID),
+	}
+	if spanToolName(name, kind) {
+		attrs = append(attrs, attribute.String(telemetry.AttrToolName, name))
+	}
+	if attempt != "" {
+		attrs = append(attrs, attribute.String(telemetry.AttrAttempt, attempt))
+	}
+	return attrs
+}
+
+// exportableToolNames are the runtime's own tools, whose fixed names may be a
+// span attribute. A tool not listed here is exported by its kind only.
+var exportableToolNames = map[string]bool{
+	"activate_skill":  true,
+	"read_skill_file": true,
+	"update_plan":     true,
+	"bash":            true,
+	"python":          true,
+	"read_file":       true,
+	"write_file":      true,
+	"list_files":      true,
+	"export_artifact": true,
+	"web_search":      true,
+	"fetch_url":       true,
+}
+
+// spanToolName reports whether a tool's name may be exported on its span: a
+// registered builtin on the allow-list whose name contains no id.
+func spanToolName(name string, kind telemetry.ToolKind) bool {
+	return kind == telemetry.ToolKindBuiltin && exportableToolNames[name] && !telemetry.LooksLikeID(name)
+}
+
+// telemetryModelClass is the bounded metric label for a model.
+func telemetryModelClass(class string) telemetry.ModelClass {
+	switch class {
+	case ModelClassLocal:
+		return telemetry.ModelClassLocal
+	case ModelClassPublic:
+		return telemetry.ModelClassPublic
+	default:
+		return telemetry.ModelClassUnknown
+	}
+}
+
+// telemetryToolKind maps a tool onto the bounded tool_kind label. A tool the
+// registry does not know is other; the runtime's local and sandbox tools are
+// builtin.
+func telemetryToolKind(tool tools.Tool, ok bool) telemetry.ToolKind {
+	if !ok {
+		return telemetry.ToolKindOther
+	}
+	switch tool.Kind() {
+	case tools.KindLocal, tools.KindSandbox:
+		return telemetry.ToolKindBuiltin
+	case tools.KindMCP:
+		return telemetry.ToolKindMCP
+	default:
+		return telemetry.ToolKindOther
+	}
+}
+
 // publishEvent writes an event inside a Restate step, so a replay does not
 // publish it again.
 func (d *durableRun) publishEvent(ev events.Event) error {
@@ -842,6 +1007,11 @@ type durableRun struct {
 	lastEventID      string
 	lastStepFinished string
 	lastStepStarted  string
+	// stepSpan is the current model step's span context, so a tool.call span
+	// nests under the step that produced it.
+	stepSpan trace.SpanContext
+	// attempt identifies Restate's invocation attempt on every span.
+	attempt string
 	// defaultImage is the deployment's image, used when no activated skill
 	// declares one.
 	defaultImage string
@@ -969,8 +1139,12 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		StepFinishedID: finishedID,
 		TraceID:        traceIDFromContext(d.ctx),
 	}
+	_, stepSpan := agentTracer().Start(d.ctx, "run.step", trace.WithAttributes(stepSpanAttrs(stepID, d.attempt)...))
+	defer stepSpan.End()
+	d.stepSpan = stepSpan.SpanContext()
+	stepStarted := time.Now()
 	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
-		c, err := StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
+		c, err := StreamModelStep(trace.ContextWithSpan(rc, stepSpan), d.w.LLM, d.w.Pub, meta, req)
 		var se *llm.StatusError
 		if errors.As(err, &se) && se.Permanent() {
 			// The request itself is wrong (e.g. a 400); retrying cannot help.
@@ -982,9 +1156,18 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		restate.WithInitialRetryInterval(time.Second),
 		restate.WithMaxRetryInterval(30*time.Second),
 	)
+	class := telemetryModelClass(d.w.ModelClasses[d.model])
+	m := telemetry.Metrics()
 	if err != nil {
+		stepSpan.SetStatus(codes.Error, "error")
+		m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeError)
+		m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
 		return c, err
 	}
+	m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeSuccess)
+	m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
+	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionInput, int64(c.Usage.PromptTokens))
+	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionOutput, int64(c.Usage.CompletionTokens))
 	d.lastEventID = finishedID
 	d.lastStepFinished = finishedID
 	d.lastStepStarted = startedID
@@ -1043,6 +1226,14 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	if err := d.stopIfCancelled(); err != nil {
 		return tools.Result{}, err
 	}
+	var parent context.Context = d.ctx
+	if d.stepSpan.IsValid() {
+		parent = trace.ContextWithSpanContext(d.ctx, d.stepSpan)
+	}
+	tool, ok := d.w.Registry.Lookup(call.Name)
+	toolKind := telemetryToolKind(tool, ok)
+	toolCtx, toolSpan := agentTracer().Start(parent, "tool.call", trace.WithAttributes(toolSpanAttrs(stepID, call.Name, toolKind, d.attempt)...))
+	defer toolSpan.End()
 	env := tools.Env{
 		Tenant:  d.tenant,
 		RunID:   d.runID,
@@ -1069,7 +1260,6 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		result tools.Result
 		err    error
 	)
-	tool, ok := d.w.Registry.Lookup(call.Name)
 	level, targetArg := tools.ApprovalNone, ""
 	if ok {
 		level, targetArg = d.approvalPolicy(call.Name, tool)
@@ -1096,7 +1286,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 			// An unknown tool is the model's mistake: the registry turns it into
 			// an error result and the run continues. It still gets a start and a
 			// result event, so a viewer shows what the model tried.
-			result, err = d.w.Registry.Invoke(d.ctx, env, call)
+			result, err = d.w.Registry.Invoke(toolCtx, env, call)
 		case tool.Kind() == tools.KindSandbox:
 			// An activated skill's image is chosen before its files are
 			// staged, so they land in the sandbox of that image rather than in
@@ -1120,7 +1310,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 				// sent from outside the run; cancelling the local context would
 				// only abandon the client side of a durable request.
 				done := processInflight.Track(d.tenant, call.Name, d.runID, d.sandboxID, nil)
-				result, err = d.w.Registry.Invoke(d.ctx, env, call)
+				result, err = d.w.Registry.Invoke(toolCtx, env, call)
 				done()
 			}
 			d.noteSandbox(sb)
@@ -1142,7 +1332,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 			// For MCP that also covers the retry: a replay reuses the journaled
 			// result, and a retry after a crash carries the same idempotency key.
 			result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
-				callCtx, cancel := context.WithCancel(rc)
+				callCtx, cancel := context.WithCancel(trace.ContextWithSpan(rc, toolSpan))
 				defer cancel()
 				done := processInflight.Track(d.tenant, call.Name, d.runID, "", cancel)
 				defer done()
@@ -1180,6 +1370,13 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	if err != nil {
 		return tools.Result{}, err
 	}
+	outcome := telemetry.OutcomeSuccess
+	if result.IsError {
+		outcome = telemetry.OutcomeError
+		toolSpan.SetStatus(codes.Error, "error")
+	}
+	toolSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, string(outcome)))
+	telemetry.Metrics().ToolCalls.Add(d.ctx, toolKind, outcome)
 	// A cancelled run does not report the interrupted call as the tool's
 	// answer: the model never continues, so the result would only be a stale
 	// tool message on a viewer that stayed open.
