@@ -62,6 +62,7 @@ func decodeCompact(t *testing.T, raw string) (map[string]any, map[string]any) {
 // callBinding is a complete run binding of the shape a App run carries.
 func callBinding() appauth.RunBinding {
 	return appauth.RunBinding{
+		App:    issuerID,
 		Sub:    "idn_" + ulid,
 		Tenant: "org_" + ulid,
 		Thread: "thr_" + strings.Repeat("a", 64),
@@ -110,7 +111,7 @@ func TestMintCallShape(t *testing.T) {
 	}
 
 	wantKeys := map[string]bool{
-		"iss": true, "aud": true, "sub": true, "tenant": true, "space": true,
+		"iss": true, "aud": true, "app": true, "sub": true, "tenant": true, "space": true,
 		"thread": true, "mjti": true, "act": true, "scope": true, "jti": true,
 		"iat": true, "exp": true,
 	}
@@ -134,6 +135,9 @@ func TestMintCallShape(t *testing.T) {
 	}
 	if claims["aud"] != "kin-memory" {
 		t.Fatalf("aud = %v, want kin-memory", claims["aud"])
+	}
+	if claims["app"] != issuerID {
+		t.Fatalf("app = %v, want %s", claims["app"], issuerID)
 	}
 	if claims["sub"] != b.Sub || claims["tenant"] != b.Tenant ||
 		claims["thread"] != b.Thread || claims["space"] != b.Space ||
@@ -173,9 +177,9 @@ func TestMintCallActTable(t *testing.T) {
 		wantErr bool
 	}{
 		{"skills_rejects_skill_actor", "kin-skills", "skills.fetch", "skill", true},
-		{"agents_rejects_skill_scope", "kin-agents", "skills.status", "runtime", true},
+		{"agents_rejects_runtime_scope_skill_actor", "kin-agents", "run.context", "skill", true},
 		{"memory_rejects_runtime_actor", "kin-memory", "memory.search", "runtime", true},
-		{"unknown_audience", "app-other", "skills.fetch", "runtime", true},
+		{"custom_audience_allowed", "app-other", "skills.fetch", "runtime", false},
 		{"agents_run_context", "kin-agents", "run.context", "runtime", false},
 		{"agents_run_land", "kin-agents", "run.land", "runtime", false},
 		{"memory_skill_search", "kin-memory", "memory.search", "skill", false},
@@ -202,12 +206,73 @@ func TestMintCallActTable(t *testing.T) {
 	}
 }
 
+// TestCallTokenCarriesAppClaim proves every call token names the issuer entry it
+// is meant for in the `app` claim, and that a token without one is refused.
+func TestCallTokenCarriesAppClaim(t *testing.T) {
+	t.Parallel()
+	signer, _, _ := callSigner(t)
+	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+	b := callBinding()
+	raw, err := appauth.MintCall(signer, deploymentID, b, "app-aud", "run.context", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, now)
+	if err != nil {
+		t.Fatalf("MintCall: %v", err)
+	}
+	_, claims := decodeCompact(t, raw)
+	if claims["app"] != b.App {
+		t.Fatalf("app claim = %v, want %q", claims["app"], b.App)
+	}
+
+	withoutApp := b
+	withoutApp.App = ""
+	if _, err := appauth.MintCall(signer, deploymentID, withoutApp, "app-aud", "run.context", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, now); err == nil {
+		t.Fatal("MintCall without an app claim succeeded")
+	}
+}
+
+// TestActTableByScope proves the actor rules are keyed by scope, not by a fixed
+// set of audiences: an app chooses its audiences.
+func TestActTableByScope(t *testing.T) {
+	t.Parallel()
+	signer, _, _ := callSigner(t)
+	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+	b := callBinding()
+	runtimeAct := appauth.Act{Kind: "runtime", Name: "agent-runtime"}
+	toolAct := appauth.Act{Kind: "tool", Name: "mcp/con_" + ulid + "/search"}
+
+	cases := []struct {
+		name    string
+		aud     string
+		scope   string
+		act     appauth.Act
+		wantErr bool
+	}{
+		{"runtime_scope_app_audience", "app-context-aud", "skills.fetch", runtimeAct, false},
+		{"memory_scope_runtime_refused", "app-context-aud", "memory.search", runtimeAct, true},
+		{"memory_scope_skill_allowed", "memory-aud", "memory.search", skillAct(), false},
+		{"files_scope_tool_allowed", "files-aud", "files.read", toolAct, false},
+		{"files_scope_runtime_refused", "files-aud", "files.read", runtimeAct, true},
+		{"jobs_scope_runtime_allowed", "jobs-aud", "jobs.report", runtimeAct, false},
+		{"unknown_scope_refused", "app-context-aud", "telemetry.write", runtimeAct, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := appauth.MintCall(signer, deploymentID, b, tc.aud, tc.scope, tc.act, now)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("MintCall(%s, %s, %s) error = %v, wantErr %v",
+					tc.aud, tc.scope, tc.act.Kind, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestMintCallSize(t *testing.T) {
 	t.Parallel()
 	signer, _, _ := callSigner(t)
 	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
 
 	b := appauth.RunBinding{
+		App:    issuerID,
 		Sub:    "idn_" + ulid,
 		Tenant: "org_" + ulid,
 		Thread: "thr_" + strings.Repeat("a", 64),

@@ -51,7 +51,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -159,10 +158,6 @@ type Config struct {
 	// document. It is a second check on the registry's own deployment_id, so a
 	// gateway and its issuer file cannot silently disagree.
 	DeploymentID string
-	// AppClient fetches a thread's newer settings from App when a message token
-	// names a version the runtime has not stored. Nil refuses such a message:
-	// the gateway cannot confirm the settings it would run under.
-	AppClient *appclient.Client
 	// AppSigner mints the call token that fetch needs. Nil refuses a message
 	// that needs newer settings.
 	AppSigner *toolauth.Signer
@@ -186,7 +181,6 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		inputs:          cfg.Inputs,
 		app:             cfg.App,
 		appDeployment:   cfg.DeploymentID,
-		appClient:       cfg.AppClient,
 		appSigner:       cfg.AppSigner,
 		replay:          cfg.Replay,
 		liteIssuer:      cfg.Issuer,
@@ -280,7 +274,6 @@ type api struct {
 	inputs          *inputfetch.Fetcher
 	app             *appauth.Registry
 	appDeployment   string
-	appClient       *appclient.Client
 	appSigner       *toolauth.Signer
 	replay          authn.ReplayCache
 	// liteIssuer is the iss the run-token verifier accepts (the dev/lite app).

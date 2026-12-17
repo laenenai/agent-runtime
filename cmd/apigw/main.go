@@ -32,7 +32,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -90,13 +89,12 @@ func run() error {
 	// App's issuer file is optional: a gateway without it refuses the App
 	// thread RPCs rather than trusting an unverified document. Both settings
 	// travel together, so a half-configured deployment stops at start-up.
-	appIssuersFile := os.Getenv("KIN_ISSUERS_FILE")
+	appIssuersFile := os.Getenv("ISSUERS_FILE")
 	deploymentID := os.Getenv("DEPLOYMENT_ID")
 	if (appIssuersFile == "") != (deploymentID == "") {
-		return errors.New("apigw: KIN_ISSUERS_FILE and DEPLOYMENT_ID must be set together")
+		return errors.New("apigw: ISSUERS_FILE and DEPLOYMENT_ID must be set together")
 	}
 	var app *appauth.Registry
-	var appClient *appclient.Client
 	var appSigner *toolauth.Signer
 	if appIssuersFile != "" {
 		production, err := productionEnv()
@@ -108,21 +106,14 @@ func run() error {
 			return fmt.Errorf("apigw: app issuers: %w", err)
 		}
 		// A version bump in a message token needs App's current settings, and
-		// that fetch is authorized by a runtime call token. Without both, the
-		// gateway refuses such a message; production refuses to start instead
-		// of running a gateway that cannot honor a valid token.
-		if endpoint := os.Getenv("KIN_ENDPOINT"); endpoint != "" {
-			appClient, err = appclient.New(endpoint, nil)
-			if err != nil {
-				return fmt.Errorf("apigw: app endpoint: %w", err)
-			}
-		}
+		// that fetch is authorized by a runtime call token to the capability's
+		// configured endpoint. Production refuses to start without a signer.
 		appSigner, err = toolauth.LoadSignerFromEnv(ctx)
 		if err != nil {
 			return fmt.Errorf("apigw: app signer: %w", err)
 		}
-		if production && (appClient == nil || appSigner == nil) {
-			return errors.New("apigw: production requires KIN_ENDPOINT and TOOL_SIGNING_KEY_FILE for App")
+		if production && appSigner == nil {
+			return errors.New("apigw: production requires TOOL_SIGNING_KEY_FILE for App")
 		}
 	}
 	// The allowlist the gateway enforces is the runtime's, read from the same
@@ -217,7 +208,6 @@ func run() error {
 			// App's signed settings are accepted only from a configured
 			// issuer, and every accepted document must name this deployment.
 			App:          app,
-			AppClient:    appClient,
 			AppSigner:    appSigner,
 			DeploymentID: deploymentID,
 		},
@@ -232,7 +222,7 @@ func run() error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
 	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models),
-		"docs", docs, "kin_issuers", app != nil)
+		"docs", docs, "issuers", app != nil)
 
 	select {
 	case err := <-errCh:

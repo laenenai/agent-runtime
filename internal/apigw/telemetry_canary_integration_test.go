@@ -124,7 +124,6 @@ func TestTelemetryCanaries(t *testing.T) {
 	gw := startE2EGateway(t, apigw.Config{
 		App:          w.registry,
 		DeploymentID: e2eDeployment,
-		AppClient:    w.client,
 		AppSigner:    w.signer,
 		Replay:       w.replay,
 		Keys:         w.keys,

@@ -25,7 +25,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -142,6 +141,13 @@ type appSendFixture struct {
 
 func newAppSendFixture(t *testing.T, js jetstream.JetStream, stored appauth.Settings) *appSendFixture {
 	t.Helper()
+	return newAppSendFixtureWithContext(t, js, stored, true)
+}
+
+// newAppSendFixtureWithContext builds the fixture with the context capability
+// present or absent in the issuer entry.
+func newAppSendFixtureWithContext(t *testing.T, js jetstream.JetStream, stored appauth.Settings, contextCap bool) *appSendFixture {
+	t.Helper()
 
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -163,9 +169,12 @@ func newAppSendFixture(t *testing.T, js jetstream.JetStream, stored appauth.Sett
 		app.SetSettings(stored.Thread, app.SignSettings(stored))
 	}
 
-	path := filepath.Join(t.TempDir(), "kin-issuers.yaml")
-	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    typs: [app-thread-settings+jwt, app-message+jwt, app-approval+jwt, app-control+jwt]\n    dev: true\n",
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n",
 		appSendDeployment, appSendIssuer, app.JWKSURL())
+	if contextCap {
+		doc += fmt.Sprintf("    capabilities:\n      context:\n        endpoint: %s\n        audience: kin-skills\n", app.Endpoint())
+	}
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
 	}
@@ -173,17 +182,12 @@ func newAppSendFixture(t *testing.T, js jetstream.JetStream, stored appauth.Sett
 	if err != nil {
 		t.Fatalf("load issuers: %v", err)
 	}
-	client, err := appclient.New(app.Endpoint(), nil)
-	if err != nil {
-		t.Fatalf("app client: %v", err)
-	}
 
 	sender := &appSender{settings: stored}
 	c := newClients(t, apigw.Config{
 		DevAuth:      true,
 		App:          registry,
 		DeploymentID: appSendDeployment,
-		AppClient:    client,
 		AppSigner:    signer,
 	}, js, sender)
 	return &appSendFixture{app: app, sender: sender, clients: c, js: js}

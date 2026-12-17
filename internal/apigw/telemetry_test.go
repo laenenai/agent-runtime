@@ -25,7 +25,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/labels"
@@ -214,9 +213,9 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		})
 		app.SetSettings(thread, app.SignSettings(stored))
 
-		issuerFile := filepath.Join(t.TempDir(), "kin-issuers.yaml")
-		doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    typs: [app-thread-settings+jwt, app-message+jwt, app-approval+jwt, app-control+jwt]\n    dev: true\n",
-			appSendDeployment, appSendIssuer, app.JWKSURL())
+		issuerFile := filepath.Join(t.TempDir(), "issuers.yaml")
+		doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n    capabilities:\n      context:\n        endpoint: %s\n        audience: kin-skills\n",
+			appSendDeployment, appSendIssuer, app.JWKSURL(), app.Endpoint())
 		if err := os.WriteFile(issuerFile, []byte(doc), 0o600); err != nil {
 			t.Fatalf("write issuer file: %v", err)
 		}
@@ -224,15 +223,9 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load issuers: %v", err)
 		}
-		appClient, err := appclient.New(app.Endpoint(), nil)
-		if err != nil {
-			t.Fatalf("app client: %v", err)
-		}
-
 		gw := httptest.NewServer(apigw.New(apigw.Config{
 			App:          registry,
 			DeploymentID: appSendDeployment,
-			AppClient:    appClient,
 			AppSigner:    signer,
 			Replay:       authn.NewMemoryReplayCache(),
 		}, nil, &restatex.Ingress{BaseURL: ingress.URL}))

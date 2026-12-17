@@ -28,8 +28,10 @@ type Act struct {
 }
 
 // RunBinding is the run context a call token copies from the message token and
-// the verified thread settings.
+// the verified thread settings. App is the issuer entry's iss, carried as the
+// call token's `app` claim.
 type RunBinding struct {
+	App    string
 	Sub    string
 	Tenant string
 	Thread string
@@ -39,61 +41,29 @@ type RunBinding struct {
 	Grant  string
 }
 
-// callScopes is the §2.6 table: which scope each audience accepts through each
-// actor kind. A scope outside this table is refused before any token is built.
-var callScopes = map[string]map[string]map[string]bool{
-	"kin-skills": {
-		"runtime": {
-			"skills.fetch":     true,
-			"skills.status":    true,
-			"skills.search":    true,
-			"threads.settings": true,
-		},
-	},
-	"kin-agents": {
-		"runtime": {
-			"run.context":          true,
-			"run.land":             true,
-			"run.transcript_grant": true,
-		},
-	},
-	"kin-memory": {
-		"skill": {
-			"memory.search":        true,
-			"memory.write":         true,
-			"memory.forget":        true,
-			"data.document_search": true,
-			"data.document_read":   true,
-			"data.space_search":    true,
-		},
-		"tool": {
-			"memory.search":        true,
-			"memory.write":         true,
-			"memory.forget":        true,
-			"data.document_search": true,
-			"data.document_read":   true,
-			"data.space_search":    true,
-		},
-	},
-	"kin-files": {
-		"skill": {
-			"files.read":  true,
-			"files.write": true,
-		},
-		"tool": {
-			"files.read":  true,
-			"files.write": true,
-		},
-		// The run-less reports use their own token types (§2.5); the table
-		// still allows the audience and actor combination, so a caller that
-		// passes them here gets a refusal at App rather than a widened token.
-		"runtime": {
-			"jobs.report":        true,
-			"connect.report":     true,
-			"commands.sync":      true,
-			"connections.report": true,
-		},
-	},
+// scopeActKinds is the §2.6 table keyed by scope: which actor kinds a scope
+// accepts. Audiences are per-app configuration, so they do not pick the actor;
+// a scope outside this table is refused before any token is built.
+var scopeActKinds = map[string]map[string]bool{
+	"skills.fetch":         {"runtime": true},
+	"skills.status":        {"runtime": true},
+	"skills.search":        {"runtime": true},
+	"threads.settings":     {"runtime": true},
+	"run.context":          {"runtime": true},
+	"run.land":             {"runtime": true},
+	"run.transcript_grant": {"runtime": true},
+	"memory.search":        {"skill": true, "tool": true},
+	"memory.write":         {"skill": true, "tool": true},
+	"memory.forget":        {"skill": true, "tool": true},
+	"data.document_search": {"skill": true, "tool": true},
+	"data.document_read":   {"skill": true, "tool": true},
+	"data.space_search":    {"skill": true, "tool": true},
+	"files.read":           {"skill": true, "tool": true},
+	"files.write":          {"skill": true, "tool": true},
+	"jobs.report":          {"runtime": true},
+	"connect.report":       {"runtime": true},
+	"commands.sync":        {"runtime": true},
+	"connections.report":   {"runtime": true},
 }
 
 // qualifiedNameRE is the Actor.name shape from CallTokenClaims.
@@ -107,6 +77,7 @@ var skillHashRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 type callClaims struct {
 	Iss    string    `json:"iss"`
 	Aud    string    `json:"aud"`
+	App    string    `json:"app"`
 	Sub    string    `json:"sub"`
 	Tenant string    `json:"tenant"`
 	Space  string    `json:"space"`
@@ -136,8 +107,11 @@ func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope 
 	if !deploymentPattern.MatchString(deploymentID) {
 		return "", fmt.Errorf("appauth: deployment id is invalid: %w", ErrRefused)
 	}
-	if !callScopes[aud][act.Kind][scope] {
-		return "", fmt.Errorf("appauth: scope is not allowed for %s through %s: %w", aud, act.Kind, ErrRefused)
+	if !validContractID(aud) {
+		return "", fmt.Errorf("appauth: call audience is invalid: %w", ErrRefused)
+	}
+	if !scopeActKinds[scope][act.Kind] {
+		return "", fmt.Errorf("appauth: scope is not allowed through %s: %w", act.Kind, ErrRefused)
 	}
 	if err := b.validate(); err != nil {
 		return "", err
@@ -154,6 +128,7 @@ func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope 
 	claims := callClaims{
 		Iss:    deploymentID,
 		Aud:    aud,
+		App:    b.App,
 		Sub:    b.Sub,
 		Tenant: b.Tenant,
 		Space:  b.Space,
@@ -185,6 +160,9 @@ func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope 
 // ids in a signed object, not NATS subjects, so the contract's own shape is
 // the right bound.
 func (b RunBinding) validate() error {
+	if b.App == "" {
+		return fmt.Errorf("appauth: call binding app is empty: %w", ErrRefused)
+	}
 	for _, id := range []struct{ name, value string }{
 		{"sub", b.Sub},
 		{"tenant", b.Tenant},

@@ -215,6 +215,15 @@ func TestFakeRefusesWrongIssCallToken(t *testing.T) {
 	})
 }
 
+// TestFakeRefusesWrongAppCallToken proves App refuses a call token minted for
+// another app: the `app` claim must equal its own issuer.
+func TestFakeRefusesWrongAppCallToken(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["app"] = "https://other.example"
+	})
+}
+
 func TestFakeRefusesWrongActCallToken(t *testing.T) {
 	t.Parallel()
 	refuseCall(t, func(claims map[string]any) {
@@ -234,12 +243,9 @@ func TestFakeRefusesMissingMJTICallToken(t *testing.T) {
 func registryFor(t *testing.T, k *appfake.App) *appauth.Registry {
 	t.Helper()
 	entry := k.RegistryEntry()
-	typs := make([]string, len(entry.Typs))
-	for i, typ := range entry.Typs {
-		typs[i] = fmt.Sprintf("%q", typ)
-	}
-	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    typs: [%s]\n    dev: %v\n",
-		entry.DeploymentID, entry.Iss, entry.JWKSURL, strings.Join(typs, ", "), entry.Dev)
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: %v\n    capabilities:\n      context:\n        endpoint: %q\n        audience: %q\n",
+		entry.DeploymentID, entry.Iss, entry.JWKSURL, entry.Dev,
+		entry.Capabilities[appauth.CapContext].URL, entry.Capabilities[appauth.CapContext].Audience)
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
@@ -290,6 +296,7 @@ func validCallClaims(aud, scope string) map[string]any {
 	return map[string]any{
 		"iss":    testDeploymentID,
 		"aud":    aud,
+		"app":    testIss,
 		"sub":    "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		"tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		"space":  "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",

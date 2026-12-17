@@ -585,17 +585,17 @@ func TestDevIssuerDefaultPort(t *testing.T) {
 
 // appTestRegistry loads the checked-in dev issuer file with its JWKS URL
 // pointed at srv. The file itself stays the source of truth for the deployment
-// id, issuer shape and typ list; only the port differs per test.
+// id and issuer shape; only the port differs per test.
 func appTestRegistry(t *testing.T, srv *httptest.Server) *appauth.Registry {
 	t.Helper()
-	path := filepath.Join("..", "..", "deploy", "dev", "kin-issuers.yaml")
+	path := filepath.Join("..", "..", "deploy", "dev", "issuers.yaml")
 	raw, err := os.ReadFile(path) // #nosec G304 -- the checked-in dev configuration.
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	rewritten := strings.ReplaceAll(string(raw), "http://127.0.0.1:18095", srv.URL)
 	dir := t.TempDir()
-	temp := filepath.Join(dir, "kin-issuers.yaml")
+	temp := filepath.Join(dir, "issuers.yaml")
 	if err := os.WriteFile(temp, []byte(rewritten), 0o600); err != nil { // #nosec G703 -- temp is under t.TempDir().
 
 		t.Fatalf("write registry fixture: %v", err)
@@ -715,7 +715,7 @@ func TestDevIssuerRefusesBadAppRequests(t *testing.T) {
 // only: a production registry refuses it before it can trust a signature.
 func TestDevRefusedInProduction(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join("..", "..", "deploy", "dev", "kin-issuers.yaml")
+	path := filepath.Join("..", "..", "deploy", "dev", "issuers.yaml")
 	if _, err := appauth.LoadIssuers(path, true); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("LoadIssuers(production) = %v, want %v", err, appauth.ErrRefused)
 	}

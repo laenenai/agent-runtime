@@ -118,10 +118,9 @@ func appTestJWKS(t *testing.T, signer *appTestSigner) string {
 }
 
 type appIssuerEntry struct {
-	Iss              string   `yaml:"iss"`
-	JWKSURL          string   `yaml:"jwks_url"`
-	Typs             []string `yaml:"typs"`
-	ClientCertSHA256 string   `yaml:"client_cert_sha256,omitempty"`
+	Iss              string `yaml:"iss"`
+	JWKSURL          string `yaml:"jwks_url"`
+	ClientCertSHA256 string `yaml:"client_cert_sha256,omitempty"`
 }
 
 type appIssuersFile struct {
@@ -137,7 +136,6 @@ func newAppTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin strin
 		Issuers: []appIssuerEntry{{
 			Iss:              appTestIssuer,
 			JWKSURL:          jwksURL,
-			Typs:             []string{appSettingsTyp, "app-message+jwt", "app-approval+jwt", "app-control+jwt"},
 			ClientCertSHA256: clientCertPin,
 		}},
 	}
@@ -145,7 +143,7 @@ func newAppTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin strin
 	if err != nil {
 		t.Fatalf("marshal issuers: %v", err)
 	}
-	path := filepath.Join(t.TempDir(), "kin-issuers.yaml")
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
 	}

@@ -117,15 +117,28 @@ func (k *App) JWKSURL() string { return k.server.URL + jwksPath }
 // Endpoint is App's service-caller base URL.
 func (k *App) Endpoint() string { return k.server.URL }
 
-// RegistryEntry is the issuer configuration the runtime loads: the fake is a
-// dev issuer, accepts every object type, and binds to its deployment.
+// RegistryEntry is the issuer configuration the runtime loads: the fake is a dev
+// issuer with every capability pointing at itself, and binds to its deployment.
 func (k *App) RegistryEntry() appauth.Issuer {
+	endpoint := func(aud string) appauth.Endpoint {
+		return appauth.Endpoint{URL: k.Endpoint(), Audience: aud}
+	}
 	return appauth.Issuer{
 		Iss:          k.opts.Iss,
 		JWKSURL:      k.JWKSURL(),
 		DeploymentID: k.opts.DeploymentID,
-		Typs:         []string{typThreadSettings, typMessage, typApproval, typControl},
 		Dev:          true,
+		Capabilities: map[appauth.Capability]appauth.Endpoint{
+			appauth.CapContext:     endpoint(appSkillsAud),
+			appauth.CapSkills:      endpoint("skills-aud"),
+			appauth.CapMemory:      endpoint("memory-aud"),
+			appauth.CapLanding:     endpoint("landing-aud"),
+			appauth.CapSignals:     endpoint("signals-aud"),
+			appauth.CapConnections: endpoint("connections-aud"),
+			appauth.CapJobs:        endpoint("jobs-aud"),
+			appauth.CapFiles:       endpoint("files-aud"),
+			appauth.CapRestore:     endpoint("restore-aud"),
+		},
 	}
 }
 
@@ -422,17 +435,20 @@ func (k *App) verifyCall(ctx context.Context, authorization, thread string) (str
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return "", false
 	}
-	if !callClaimsOK(claims, k.opts.DeploymentID, thread, k.now()) {
+	if !callClaimsOK(claims, k.opts.Iss, k.opts.DeploymentID, thread, k.now()) {
 		return claims.Scope, false
 	}
 	return claims.Scope, true
 }
 
 // callClaimsOK applies the call-token claim rules the fake can check without
-// App's registry: issuer, audience, scope, run binding, thread binding, the
+// App's registry: issuer, app, audience, scope, run binding, thread binding, the
 // actor for kin-skills, and the §2.7 time bounds.
-func callClaimsOK(claims callClaims, deploymentID, thread string, now time.Time) bool {
+func callClaimsOK(claims callClaims, appIss, deploymentID, thread string, now time.Time) bool {
 	if claims.Iss != deploymentID {
+		return false
+	}
+	if claims.App != appIss {
 		return false
 	}
 	if claims.Aud != appSkillsAud || claims.Scope != scopeThreadsSettings {
@@ -464,6 +480,7 @@ func callClaimsOK(claims callClaims, deploymentID, thread string, now time.Time)
 type callClaims struct {
 	Iss    string `json:"iss"`
 	Aud    string `json:"aud"`
+	App    string `json:"app"`
 	Sub    string `json:"sub"`
 	Tenant string `json:"tenant"`
 	Thread string `json:"thread"`

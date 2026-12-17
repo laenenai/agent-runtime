@@ -183,24 +183,36 @@ func audienceMatches(raw json.RawMessage, want string) bool {
 	return aud == want
 }
 
-// allowsTyp reports whether the issuer's configuration accepts typ.
+// allowsTyp reports whether the issuer's configuration accepts typ. The core
+// objects every app signs are always accepted; a capability's own objects
+// require that capability to be on.
 func allowsTyp(iss Issuer, typ string) bool {
-	for _, allowed := range iss.Typs {
-		if allowed == typ {
-			return true
-		}
+	if coreTyp(typ) {
+		return true
+	}
+	if capability, ok := typNeedsCapability[typ]; ok {
+		return iss.Has(capability)
 	}
 	return false
 }
 
-// knownTyp reports whether typ is one of the contract's object types.
-func knownTyp(typ string) bool {
+// coreTyp reports whether typ is one of the core object types every app signs.
+func coreTyp(typ string) bool {
 	switch typ {
-	case typThreadSettings, typMessage, typApproval, typControl:
+	case typThreadSettings, typMessage, typApproval, typControl, "app-watch+jwt":
 		return true
 	default:
 		return false
 	}
+}
+
+// typNeedsCapability maps each capability-owned object type to its capability
+// (design §3.2).
+var typNeedsCapability = map[string]Capability{
+	"app-connect+jwt":         CapConnections,
+	"app-connect-confirm+jwt": CapConnections,
+	"app-connection+jwt":      CapConnections,
+	"app-job+jwt":             CapJobs,
 }
 
 // splitCompact decodes the protected header and payload of a compact JWS. JSON

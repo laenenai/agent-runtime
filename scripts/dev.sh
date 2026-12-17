@@ -409,7 +409,7 @@ fi
     RESTATE_INGRESS="$ingress_url" \
     APP_JWKS_URL="$issuer_url/.well-known/jwks.json" \
     APP_ISSUER="$issuer_url" \
-    KIN_ISSUERS_FILE="$PWD/deploy/dev/kin-issuers.yaml" \
+    ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
     DEPLOYMENT_ID="agent-runtime:dev" \
     TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
     OPENBAO_ADDR="$openbao_url" \

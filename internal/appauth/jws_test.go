@@ -160,11 +160,14 @@ func (s *jwksServer) set(data []byte) { s.data.Store(data) }
 func (s *jwksServer) down() { s.status.Store(http.StatusInternalServerError) }
 
 type issuerConfig struct {
-	Iss              string   `yaml:"iss"`
-	JWKSURL          string   `yaml:"jwks_url"`
-	Typs             []string `yaml:"typs"`
-	ClientCertSHA256 string   `yaml:"client_cert_sha256,omitempty"`
-	Dev              bool     `yaml:"dev,omitempty"`
+	Iss              string                                  `yaml:"iss"`
+	JWKSURL          string                                  `yaml:"jwks_url"`
+	ClientCertSHA256 string                                  `yaml:"client_cert_sha256,omitempty"`
+	Dev              bool                                    `yaml:"dev,omitempty"`
+	Quotas           *appauth.Quotas                         `yaml:"quotas,omitempty"`
+	SkillsDir        string                                  `yaml:"skills_dir,omitempty"`
+	DefaultTools     []string                                `yaml:"default_tools,omitempty"`
+	Capabilities     map[appauth.Capability]appauth.Endpoint `yaml:"capabilities,omitempty"`
 }
 
 type registryConfig struct {
@@ -190,7 +193,7 @@ func newRegistry(t *testing.T, serverURL string) *appauth.Registry {
 	t.Helper()
 	path := writeRegistryFile(t, registryConfig{
 		DeploymentID: deploymentID,
-		Issuers:      []issuerConfig{{Iss: issuerID, JWKSURL: serverURL, Typs: allTyps}},
+		Issuers:      []issuerConfig{{Iss: issuerID, JWKSURL: serverURL}},
 	})
 	r, err := appauth.LoadIssuers(path, false)
 	if err != nil {
@@ -784,7 +787,6 @@ func TestProductionRefusesDev(t *testing.T) {
 		Issuers: []issuerConfig{{
 			Iss:              issuerID,
 			JWKSURL:          "https://app.example/jwks.json",
-			Typs:             allTyps,
 			ClientCertSHA256: strings.Repeat("a", 64),
 			Dev:              true,
 		}},
@@ -805,7 +807,6 @@ func TestProductionRequiresPin(t *testing.T) {
 		Issuers: []issuerConfig{{
 			Iss:     issuerID,
 			JWKSURL: "https://app.example/jwks.json",
-			Typs:    allTyps,
 		}},
 	})
 
@@ -840,7 +841,6 @@ func TestHTTPJWKSRefused(t *testing.T) {
 				Issuers: []issuerConfig{{
 					Iss:     issuerID,
 					JWKSURL: tc.jwksURL,
-					Typs:    allTyps,
 				}},
 			})
 			_, err := appauth.LoadIssuers(path, false)

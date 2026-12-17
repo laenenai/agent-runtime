@@ -20,6 +20,7 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -330,10 +331,22 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 // thread and identity, or the message is refused (README §2.8).
 func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, stored appauth.Settings) (appauth.Settings, error) {
 	refused := unauthenticated("the newer settings were refused")
-	if a.appClient == nil || a.appSigner == nil || a.appDeployment == "" {
+	if a.app == nil || a.appSigner == nil || a.appDeployment == "" {
+		return appauth.Settings{}, refused
+	}
+	issuer, ok := a.app.Lookup(token.Iss)
+	if !ok {
+		return appauth.Settings{}, refused
+	}
+	// GetThreadSettings is a runtime-to-app call owned by the context capability.
+	// With context off, the runtime must not call out; the app's earlier push is
+	// the only settings source.
+	endpoint, ok := issuer.Endpoint(appauth.CapContext)
+	if !ok {
 		return appauth.Settings{}, refused
 	}
 	callToken, err := appauth.MintCall(a.appSigner, a.appDeployment, appauth.RunBinding{
+		App:    token.Iss,
 		Sub:    token.Sub,
 		Tenant: token.Tenant,
 		Thread: token.Thread,
@@ -341,11 +354,15 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 		MJTI:   token.JTI,
 		Agent:  token.Agent,
 		Grant:  token.Grant,
-	}, "kin-skills", "threads.settings", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, time.Now())
+	}, endpoint.Audience, "threads.settings", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, time.Now())
 	if err != nil {
 		return appauth.Settings{}, refused
 	}
-	raw, err := a.appClient.GetThreadSettings(ctx, callToken, token.Thread)
+	client, err := appclient.New(endpoint.URL, nil)
+	if err != nil {
+		return appauth.Settings{}, refused
+	}
+	raw, err := client.GetThreadSettings(ctx, callToken, token.Thread)
 	if err != nil {
 		return appauth.Settings{}, refused
 	}

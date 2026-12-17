@@ -47,6 +47,7 @@ Payload:
 {
   "iss": "agent-runtime:dev",
   "aud": "kin-skills",
+  "app": "http://127.0.0.1:18095",
   "sub": "u-1",
   "tenant": "t1",
   "space": "s1",
@@ -147,25 +148,21 @@ and `grant` are optional and appear together, with `grant` only alongside
 {"runId":"r-1"}
 ```
 
-## Registry entry for Kin's dev issuer
+## Registry entry for the dev issuer
 
-The runtime's `KIN_ISSUERS_FILE` (`deploy/dev/kin-issuers.yaml`) carries Kin's
-dev issuer. The development gateway loads exactly this entry:
+The runtime's `ISSUERS_FILE` (`deploy/dev/issuers.yaml`) carries the dev issuer.
+The development gateway loads exactly this entry:
 
 ```yaml
 deployment_id: agent-runtime:dev
 issuers:
   - iss: http://127.0.0.1:18095
     jwks_url: http://127.0.0.1:18095/.well-known/jwks.json
-    typs:
-      - app-thread-settings+jwt
-      - app-message+jwt
-      - app-approval+jwt
-      - app-control+jwt
     dev: true
 ```
 
-`dev: true` is refused when the runtime runs with `RUNTIME_ENV=production`, and
-a production entry must also pin the certificate Kin presents with
-`client_cert_sha256`. Plain `http` JWKS URLs are accepted only for a loopback
-host, so the development issuer cannot be reached across a network.
+Capabilities are all off by default and `typs` is gone. `dev: true` is refused
+when the runtime runs with `RUNTIME_ENV=production`, and a production entry must
+also pin the certificate the app presents with `client_cert_sha256`. Plain `http`
+JWKS URLs and capability endpoints are accepted only for a loopback host, so the
+development issuer cannot be reached across a network.

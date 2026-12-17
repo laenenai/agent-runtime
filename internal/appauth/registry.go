@@ -25,10 +25,13 @@ package appauth
 
 import (
 	"context"
+	"crypto"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -71,6 +74,36 @@ var ErrRefused = errors.New("appauth: refused")
 // deploymentPattern is the configured deployment id's shape (contract §2.2).
 var deploymentPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
+// Capability names one app-provided capability (design §3). Every runtime-to-app
+// call belongs to exactly one capability, and an absent capability is off.
+type Capability string
+
+// The capability names of the protocol (design §3).
+const (
+	CapContext     Capability = "context"
+	CapSkills      Capability = "skills"
+	CapMemory      Capability = "memory"
+	CapLanding     Capability = "landing"
+	CapSignals     Capability = "signals"
+	CapConnections Capability = "connections"
+	CapJobs        Capability = "jobs"
+	CapFiles       Capability = "files"
+	CapRestore     Capability = "restore"
+)
+
+// Endpoint is one capability's service base URL and the audience its runtime
+// call tokens carry (design §3.2).
+type Endpoint struct {
+	URL      string `yaml:"endpoint" json:"endpoint"`
+	Audience string `yaml:"audience" json:"audience"`
+}
+
+// Quotas bounds one issuer's load; a zero value means no quota is configured.
+type Quotas struct {
+	RunsPerMinute  int `yaml:"runs_per_minute" json:"runs_per_minute"`
+	ConcurrentRuns int `yaml:"concurrent_runs" json:"concurrent_runs"`
+}
+
 // Issuer is one accepted App issuer. DeploymentID is the aud every object from
 // this issuer must carry, and ClientCertSHA256 pins the certificate App presents
 // for the RPCs that need caller authentication as defence in depth.
@@ -79,19 +112,47 @@ type Issuer struct {
 	JWKSURL          string
 	DeploymentID     string
 	ClientCertSHA256 string
-	Typs             []string
 	Dev              bool
+	Quotas           Quotas
+	SkillsDir        string
+	DefaultTools     []string
+	Capabilities     map[Capability]Endpoint
+}
+
+// Has reports whether the issuer has the capability enabled. A capability is off
+// by default, and a configured capability is only on when both its endpoint and
+// audience are present.
+func (i Issuer) Has(c Capability) bool {
+	_, ok := i.Endpoint(c)
+	return ok
+}
+
+// Endpoint returns the configured endpoint for c, or false when c is off.
+func (i Issuer) Endpoint(c Capability) (Endpoint, bool) {
+	if i.Capabilities == nil {
+		return Endpoint{}, false
+	}
+	ep, ok := i.Capabilities[c]
+	if !ok || ep.URL == "" || ep.Audience == "" {
+		return Endpoint{}, false
+	}
+	return ep, true
 }
 
 // Registry holds the configured issuers and their cached key sets. It is safe
 // for concurrent use.
 type Registry struct {
 	issuers map[string]*issuerEntry
+	// keyMu guards keyOwners, which records the issuer that first published each
+	// key thumbprint. Two entries in one registry may not share a signing key.
+	keyMu     sync.Mutex
+	keyOwners map[string]string
 }
 
 // issuerEntry is one issuer's configuration plus the state of its JWKS cache.
 type issuerEntry struct {
 	Issuer
+	registry *Registry
 
 	mu sync.Mutex
 	// cached is the last key set the issuer published. Nil means no fetch has
@@ -114,11 +175,14 @@ type issuersConfig struct {
 }
 
 type issuerConfig struct {
-	Iss              string   `yaml:"iss"`
-	JWKSURL          string   `yaml:"jwks_url"`
-	Typs             []string `yaml:"typs"`
-	ClientCertSHA256 string   `yaml:"client_cert_sha256"`
-	Dev              bool     `yaml:"dev"`
+	Iss              string                  `yaml:"iss"`
+	JWKSURL          string                  `yaml:"jwks_url"`
+	ClientCertSHA256 string                  `yaml:"client_cert_sha256"`
+	Dev              bool                    `yaml:"dev"`
+	Quotas           Quotas                  `yaml:"quotas"`
+	SkillsDir        string                  `yaml:"skills_dir"`
+	DefaultTools     []string                `yaml:"default_tools"`
+	Capabilities     map[Capability]Endpoint `yaml:"capabilities"`
 }
 
 // LoadIssuers reads the issuer registry from path. A production registry
@@ -142,17 +206,29 @@ func LoadIssuers(path string, production bool) (*Registry, error) {
 	}
 
 	r := &Registry{
-		issuers: make(map[string]*issuerEntry, len(cfg.Issuers)),
+		issuers:   make(map[string]*issuerEntry, len(cfg.Issuers)),
+		keyOwners: make(map[string]string),
 	}
 	for _, ic := range cfg.Issuers {
+		var caps map[Capability]Endpoint
+		if len(ic.Capabilities) > 0 {
+			caps = make(map[Capability]Endpoint, len(ic.Capabilities))
+			for c, ep := range ic.Capabilities {
+				caps[c] = ep
+			}
+		}
 		r.issuers[ic.Iss] = &issuerEntry{
+			registry: r,
 			Issuer: Issuer{
 				Iss:              ic.Iss,
 				JWKSURL:          ic.JWKSURL,
 				DeploymentID:     cfg.DeploymentID,
 				ClientCertSHA256: ic.ClientCertSHA256,
-				Typs:             append([]string(nil), ic.Typs...),
 				Dev:              ic.Dev,
+				Quotas:           ic.Quotas,
+				SkillsDir:        ic.SkillsDir,
+				DefaultTools:     append([]string(nil), ic.DefaultTools...),
+				Capabilities:     caps,
 			},
 			client: newJWKSClient(),
 		}
@@ -182,27 +258,44 @@ func (c issuersConfig) validate(production bool) error {
 	if len(c.Issuers) == 0 {
 		return fmt.Errorf("appauth: no issuers configured: %w", ErrRefused)
 	}
-	seen := make(map[string]struct{}, len(c.Issuers))
+	seenIss := make(map[string]struct{}, len(c.Issuers))
+	seenJWKS := make(map[string]string, len(c.Issuers))
+	seenCert := make(map[string]string, len(c.Issuers))
+	seenAudience := make(map[string]string)
+	seenOrigin := make(map[string]string)
 	for i, ic := range c.Issuers {
 		if ic.Iss == "" {
 			return fmt.Errorf("appauth: issuers[%d]: iss is empty: %w", i, ErrRefused)
 		}
-		if _, dup := seen[ic.Iss]; dup {
+		if _, dup := seenIss[ic.Iss]; dup {
 			return fmt.Errorf("appauth: issuers[%d]: iss is duplicated: %w", i, ErrRefused)
 		}
-		seen[ic.Iss] = struct{}{}
+		seenIss[ic.Iss] = struct{}{}
+		issOrigin, ok := urlOrigin(ic.Iss)
+		if !ok {
+			return fmt.Errorf("appauth: issuers[%d]: iss must be an http or https URL: %w", i, ErrRefused)
+		}
 
 		if !validJWKSURL(ic.JWKSURL) {
 			return fmt.Errorf("appauth: issuers[%d]: jwks_url must be https, or http to a loopback host: %w", i, ErrRefused)
 		}
-		if len(ic.Typs) == 0 {
-			return fmt.Errorf("appauth: issuers[%d]: typs is empty: %w", i, ErrRefused)
+		jwksKey := canonicalURLKey(ic.JWKSURL)
+		if prev, dup := seenJWKS[jwksKey]; dup {
+			return fmt.Errorf("appauth: issuers[%d]: jwks_url is duplicated with %s: %w", i, prev, ErrRefused)
 		}
-		for _, typ := range ic.Typs {
-			if !knownTyp(typ) {
-				return fmt.Errorf("appauth: issuers[%d]: unknown typ: %w", i, ErrRefused)
+		seenJWKS[jwksKey] = ic.Iss
+
+		if cert := normalizedCert(ic.ClientCertSHA256); cert != "" {
+			if prev, dup := seenCert[cert]; dup {
+				return fmt.Errorf("appauth: issuers[%d]: client_cert_sha256 is duplicated with %s: %w", i, prev, ErrRefused)
 			}
+			seenCert[cert] = ic.Iss
 		}
+
+		if ic.Quotas.RunsPerMinute < 0 || ic.Quotas.ConcurrentRuns < 0 {
+			return fmt.Errorf("appauth: issuers[%d]: quotas must not be negative: %w", i, ErrRefused)
+		}
+
 		if production {
 			if ic.Dev {
 				return fmt.Errorf("appauth: issuers[%d]: dev issuer in production: %w", i, ErrRefused)
@@ -211,8 +304,125 @@ func (c issuersConfig) validate(production bool) error {
 				return fmt.Errorf("appauth: issuers[%d]: production requires client_cert_sha256: %w", i, ErrRefused)
 			}
 		}
+
+		// Each capability's audience is unique across entries, and no audience may
+		// be shared by a runtime-act capability and a skill- or tool-act one.
+		actClasses := make(map[string]map[string]bool)
+		for cap, ep := range ic.Capabilities {
+			if !knownCapability(cap) {
+				return fmt.Errorf("appauth: issuers[%d]: unknown capability %q: %w", i, cap, ErrRefused)
+			}
+			if ep.URL == "" || ep.Audience == "" {
+				return fmt.Errorf("appauth: issuers[%d]: capability %q needs an endpoint and audience: %w", i, cap, ErrRefused)
+			}
+			if !validEndpointURL(ep.URL) {
+				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint must be https, or http to a loopback host: %w", i, cap, ErrRefused)
+			}
+			epOrigin, ok := urlOrigin(ep.URL)
+			if !ok {
+				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint is not a URL: %w", i, cap, ErrRefused)
+			}
+			// A dev entry may point a capability at another loopback origin; a
+			// production registry refuses that override because it refuses dev
+			// entries outright.
+			if epOrigin != issOrigin && (!ic.Dev || production) {
+				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint origin must match iss: %w", i, cap, ErrRefused)
+			}
+			if prev, dup := seenAudience[ep.Audience]; dup && prev != ic.Iss {
+				return fmt.Errorf("appauth: issuers[%d]: capability %q audience is duplicated with %s: %w", i, cap, prev, ErrRefused)
+			}
+			seenAudience[ep.Audience] = ic.Iss
+			if prev, dup := seenOrigin[epOrigin]; dup && prev != ic.Iss {
+				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint origin is duplicated with %s: %w", i, cap, prev, ErrRefused)
+			}
+			seenOrigin[epOrigin] = ic.Iss
+
+			kinds := capabilityActKinds(cap)
+			if actClasses[ep.Audience] == nil {
+				actClasses[ep.Audience] = make(map[string]bool, len(kinds))
+			}
+			for kind := range kinds {
+				actClasses[ep.Audience][kind] = true
+			}
+		}
+		for _, kinds := range actClasses {
+			if kinds["runtime"] && (kinds["skill"] || kinds["tool"]) {
+				return fmt.Errorf("appauth: issuers[%d]: an audience is shared by runtime-act and skill/tool-act capabilities: %w", i, ErrRefused)
+			}
+		}
 	}
 	return nil
+}
+
+// knownCapability reports whether c is one of the protocol's capabilities.
+func knownCapability(c Capability) bool {
+	switch c {
+	case CapContext, CapSkills, CapMemory, CapLanding, CapSignals,
+		CapConnections, CapJobs, CapFiles, CapRestore:
+		return true
+	default:
+		return false
+	}
+}
+
+// capabilityActKinds returns the act kinds the capability's calls use. The
+// §12.5 rule forbids one audience being shared between a runtime-act capability
+// and a skill- or tool-act one.
+func capabilityActKinds(c Capability) map[string]bool {
+	switch c {
+	case CapMemory, CapConnections:
+		return map[string]bool{"skill": true, "tool": true}
+	default:
+		return map[string]bool{"runtime": true}
+	}
+}
+
+// validEndpointURL requires https, or plain http only to a loopback host, the
+// same rule the App client enforces for a capability endpoint.
+func validEndpointURL(raw string) bool {
+	return validJWKSURL(raw)
+}
+
+// urlOrigin returns the canonical scheme://host:port origin of raw.
+func urlOrigin(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(host, port), true
+}
+
+// canonicalURLKey normalizes a JWKS URL for duplicate comparison.
+func canonicalURLKey(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return raw
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	return strings.TrimRight(u.String(), "/")
+}
+
+// normalizedCert normalizes a client-certificate SHA-256 pin for duplicate
+// comparison.
+func normalizedCert(raw string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), ":", ""))
 }
 
 // newJWKSClient returns the client every issuer's fetches use. A redirect
@@ -348,5 +558,32 @@ func (e *issuerEntry) fetch(ctx context.Context) (jose.JSONWebKeySet, error) {
 	if len(set.Keys) == 0 {
 		return jose.JSONWebKeySet{}, errors.New("appauth: jwks publishes no keys")
 	}
+	if e.registry != nil {
+		if err := e.registry.claimKeyThumbprints(e.Iss, set); err != nil {
+			return jose.JSONWebKeySet{}, err
+		}
+	}
 	return set, nil
+}
+
+// claimKeyThumbprints records every key's SHA-256 thumbprint against iss and
+// refuses a key another issuer entry already published. The check runs when keys
+// are fetched because the thumbprint is not part of the registry file.
+func (r *Registry) claimKeyThumbprints(iss string, set jose.JSONWebKeySet) error {
+	for _, key := range set.Keys {
+		thumb, err := key.Thumbprint(crypto.SHA256)
+		if err != nil {
+			return fmt.Errorf("appauth: jwks key thumbprint: %w", err)
+		}
+		id := hex.EncodeToString(thumb)
+		r.keyMu.Lock()
+		owner, seen := r.keyOwners[id]
+		if seen && owner != iss {
+			r.keyMu.Unlock()
+			return fmt.Errorf("appauth: issuer %s publishes a key thumbprint from %s: %w", iss, owner, ErrRefused)
+		}
+		r.keyOwners[id] = iss
+		r.keyMu.Unlock()
+	}
+	return nil
 }

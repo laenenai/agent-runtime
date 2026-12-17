@@ -32,6 +32,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -67,6 +68,18 @@ func run() error {
 	}
 	defer func() { _ = shutdownTelemetry(context.Background()) }()
 	telemetry.InstallLogger("runtime")
+
+	// The issuer registry is validated at start-up when configured, so a bad
+	// entry stops the runtime before it can serve a thread with it.
+	if issuersFile := os.Getenv("ISSUERS_FILE"); issuersFile != "" {
+		production, err := productionEnv()
+		if err != nil {
+			return err
+		}
+		if _, err := appauth.LoadIssuers(issuersFile, production); err != nil {
+			return fmt.Errorf("runtime: app issuers: %w", err)
+		}
+	}
 
 	natsURL := envOr("NATS_URL", nats.DefaultURL)
 	listen := envOr("LISTEN", ":9080")
@@ -325,6 +338,19 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// productionEnv reads RUNTIME_ENV. An unknown value is a start-up error, not a
+// silent fall back to development: a typo must not disable the production checks.
+func productionEnv() (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RUNTIME_ENV"))) {
+	case "", "dev", "development":
+		return false, nil
+	case "production":
+		return true, nil
+	default:
+		return false, errors.New("runtime: RUNTIME_ENV must be development or production")
+	}
 }
 
 // boolEnvDefault reads a boolean whose unset value is fallback. A malformed

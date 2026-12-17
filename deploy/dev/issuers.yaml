@@ -1,0 +1,10 @@
+# The development stand-in for the app issuer entry. It is the runtime's
+# ISSUERS_FILE; the dev issuer signs the objects in this file's shape and
+# publishes its keys at the pinned JWKS URL. No client-certificate pin: the
+# issuer binds loopback only, and production refuses this entry. Capabilities are
+# all off by default; this app has no runtime->app callbacks.
+deployment_id: agent-runtime:dev
+issuers:
+  - iss: http://127.0.0.1:18095
+    jwks_url: http://127.0.0.1:18095/.well-known/jwks.json
+    dev: true
