@@ -1,0 +1,130 @@
+// Package kinclient calls Kin's Connect API on behalf of one run.
+//
+// Every call carries a runtime call token (README §2.5) and Kin decides the
+// answer live (README §2.10). The client never logs or returns the token, and a
+// refusal is mapped to the module's sentinel rather than to a value from the
+// response.
+package kinclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// ErrThreadEnded reports that Kin no longer holds the thread: GetThreadSettings
+// answered not_found (README §2.10). No further run may start on it.
+var ErrThreadEnded = errors.New("kinclient: thread ended")
+
+const (
+	callTimeout        = 10 * time.Second
+	maxResponseBytes   = 64 << 10
+	threadSettingsPath = "/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
+)
+
+// threadIDRE is the request's declared bound (thread_settings.proto).
+var threadIDRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// Client calls one Kin endpoint. It is safe for concurrent use.
+type Client struct {
+	endpoint string
+	httpc    *http.Client
+}
+
+// New returns a client for endpoint, which is the base URL of Kin's
+// service-caller listener. A nil httpc uses a client with no additional
+// configuration; every request still carries its own ten-second deadline.
+func New(endpoint string, httpc *http.Client) *Client {
+	if httpc == nil {
+		httpc = &http.Client{}
+	}
+	return &Client{endpoint: strings.TrimRight(endpoint, "/"), httpc: httpc}
+}
+
+// GetThreadSettings fetches the thread's current signed settings document
+// (README §2.8) and returns the compact JWS exactly as Kin served it. The call
+// is a POST with the call token as a Bearer credential; nothing travels in the
+// URL. A not_found answer is ErrThreadEnded.
+func (c *Client) GetThreadSettings(ctx context.Context, callToken, thread string) (string, error) {
+	if c == nil || c.endpoint == "" {
+		return "", errors.New("kinclient: no endpoint configured")
+	}
+	if callToken == "" {
+		return "", errors.New("kinclient: no call token")
+	}
+	if !threadIDRE.MatchString(thread) {
+		return "", errors.New("kinclient: invalid thread id")
+	}
+	base, err := url.Parse(c.endpoint)
+	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		return "", errors.New("kinclient: endpoint must be an http or https URL")
+	}
+
+	body, err := json.Marshal(struct {
+		ThreadID string `json:"thread_id"`
+	}{ThreadID: thread})
+	if err != nil {
+		return "", fmt.Errorf("kinclient: marshal request: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.endpoint+threadSettingsPath, bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("kinclient: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+callToken)
+
+	res, err := c.httpc.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("kinclient: get thread settings: %w", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("kinclient: read thread settings: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return "", errors.New("kinclient: thread settings response exceeds the size limit")
+	}
+	if res.StatusCode != http.StatusOK {
+		if res.StatusCode == http.StatusNotFound || connectCode(data) == "not_found" {
+			return "", ErrThreadEnded
+		}
+		return "", fmt.Errorf("kinclient: get thread settings: status %d", res.StatusCode)
+	}
+
+	var out struct {
+		Settings string `json:"settings"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", fmt.Errorf("kinclient: decode thread settings: %w", err)
+	}
+	if out.Settings == "" {
+		return "", errors.New("kinclient: Kin returned an empty settings document")
+	}
+	return out.Settings, nil
+}
+
+// connectCode reads the Connect error code from a refusal body. The body holds
+// a code and a message, never the settings document.
+func connectCode(data []byte) string {
+	var e struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(data, &e); err != nil {
+		return ""
+	}
+	return e.Code
+}

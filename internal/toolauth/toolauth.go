@@ -249,6 +249,37 @@ func (s *Signer) MintService(aud, scope string) (string, error) {
 	return s.sign(claims)
 }
 
+// SignCompact signs payload as a compact JWS with the current key, under the
+// given protected typ, and returns the serialized token. It exists for the
+// runtime's other token types, such as Kin call tokens, that share this key
+// pair but not the tool-token claim shape. It always uses the current key and
+// never the previous one, so a fresh token verifies under the key the JWKS
+// publishes first.
+func (s *Signer) SignCompact(typ string, payload []byte) (string, error) {
+	if err := s.check(); err != nil {
+		return "", err
+	}
+	if typ == "" {
+		return "", errors.New("toolauth: typ is required")
+	}
+	opts := (&jose.SignerOptions{}).WithHeader("kid", s.current.kid)
+	opts.ExtraHeaders[jose.HeaderKey("typ")] = typ
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.EdDSA, Key: s.current.key}, opts)
+	if err != nil {
+		return "", fmt.Errorf("toolauth: signer: %w", err)
+	}
+	signed, err := signer.Sign(payload)
+	if err != nil {
+		return "", fmt.Errorf("toolauth: sign: %w", err)
+	}
+	raw, err := signed.CompactSerialize()
+	if err != nil {
+		return "", fmt.Errorf("toolauth: serialize: %w", err)
+	}
+	return raw, nil
+}
+
 // mintAt is Mint with an explicit clock, so a test can create an expired token
 // without sleeping.
 func (s *Signer) mintAt(now time.Time, run authn.RunClaims, act Act, target, tool string) (string, error) {
