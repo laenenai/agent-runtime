@@ -33,9 +33,11 @@ import (
 )
 
 // The tenant-isolation proof uses two issuers and one raw tenant id. Issuer A is
-// the fake Kin the e2e world starts; issuer B is the dev run-token issuer.
+// the fake Kin the e2e world starts; issuer B is the dev run-token issuer. The
+// raw tenant id is distinctive so its absence can be checked by simple substring
+// across every telemetry sink with no exceptions.
 const (
-	isoTenant = "t1"
+	isoTenant = "rawtenantX9Q7"
 	isoThread = "thr_01JTENANTISOLATION000000000001"
 )
 
@@ -63,7 +65,7 @@ func isoKinSettings(version uint64, modelCalls uint32) kinauth.Settings {
 	}
 }
 
-// kinToken signs a fresh Kin message token for the shared thread under tenant t1.
+// kinToken signs a fresh Kin message token for the shared thread and tenant.
 func (w *e2eWorld) kinToken(inputs string) string {
 	w.jtis++
 	now := time.Now()
@@ -80,9 +82,9 @@ func (w *e2eWorld) kinToken(inputs string) string {
 	})
 }
 
-// devToken mints a fresh issuer B run token for the shared thread under tenant
-// t1. Every request gets its own token so replay cannot be mistaken for an
-// ownership refusal.
+// devToken mints a fresh issuer B run token for the shared thread and tenant.
+// Every request gets its own token so replay cannot be mistaken for an ownership
+// refusal.
 func (w *e2eWorld) devToken(t *testing.T, roles ...string) string {
 	t.Helper()
 	if len(roles) == 0 {
@@ -223,7 +225,7 @@ func requireRunNotFound(t *testing.T, what string, got, want error) {
 
 // TestTenantIsolationEndToEnd proves two apps with the same raw tenant id never
 // share data: issuer A (the fake Kin) and issuer B (the dev run-token issuer)
-// use the same thread id and tenant t1, yet get separate runs, workspace
+// use the same thread id and raw tenant, yet get separate runs, workspace
 // buckets, KEKs, audit subjects and controls, and issuer B cannot reach issuer
 // A's run through any run API.
 func TestTenantIsolationEndToEnd(t *testing.T) {
@@ -253,7 +255,7 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	}
 	kinInternal := kinauth.InternalThreadID(e2eIss, isoThread)
 
-	// 1. Kin creates the shared raw thread under (issuer A, t1).
+	// 1. Kin creates the shared raw thread under (issuer A, raw tenant).
 	rawSettings := w.kin.SignSettings(isoKinSettings(1, 5))
 	w.kin.SetSettings(isoThread, rawSettings)
 	if _, err := gw.kin.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
@@ -475,43 +477,21 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	// issuer A's raw thread id.
 	points := collectMetrics()
 	assertNoTelemetryLeaks(t, exp, points, logs.String(), keyA.String(), keyB.String(), isoThread)
-	assertRawTenantAbsent(t, exp, points, logs.String(), isoTenant)
+	assertRawTenantAbsent(ctx, t, w, exp, points, logs.String(), isoTenant)
 }
 
-// containsRawTenant reports whether s carries tenant. The run's structural step
-// id is t<turn>-<tool> ("t1-0" for turn 1, tool 0), whose prefix happens to be
-// the raw tenant id in this test, so that one form is skipped; a tenant key,
-// subject segment or standalone tenant id is not.
-func containsRawTenant(s, tenant string) bool {
-	for {
-		i := strings.Index(s, tenant)
-		if i < 0 {
-			return false
-		}
-		rest := s[i+len(tenant):]
-		if len(rest) >= 2 && rest[0] == '-' && rest[1] >= '0' && rest[1] <= '9' {
-			s = rest
-			continue
-		}
-		return true
-	}
-}
-
-// assertRawTenantAbsent checks spans, metrics and JSON log records for the raw
-// tenant id, skipping the structural agentruntime.step attribute.
-func assertRawTenantAbsent(t *testing.T, exp *tracetest.InMemoryExporter, points []telemetry.TestMetricPoint, logText, tenant string) {
+// assertRawTenantAbsent checks every collected span, metric, log, stored run
+// event and stored audit record for the raw tenant id, with no exceptions.
+func assertRawTenantAbsent(ctx context.Context, t *testing.T, w *e2eWorld, exp *tracetest.InMemoryExporter, points []telemetry.TestMetricPoint, logText, tenant string) {
 	t.Helper()
 	check := func(where, text string) {
-		if containsRawTenant(text, tenant) {
+		if strings.Contains(text, tenant) {
 			t.Errorf("%s carries the raw tenant %q: %q", where, tenant, text)
 		}
 	}
 	for _, s := range exp.GetSpans() {
 		check("span name", s.Name)
 		for _, kv := range s.Attributes {
-			if string(kv.Key) == telemetry.AttrStep {
-				continue
-			}
 			check("span attribute "+string(kv.Key), kv.Value.String())
 		}
 		for _, ev := range s.Events {
@@ -528,37 +508,29 @@ func assertRawTenantAbsent(t *testing.T, exp *tracetest.InMemoryExporter, points
 			check("metric label "+key, value)
 		}
 	}
-	for _, line := range strings.Split(strings.TrimSuffix(logText, "\n"), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var doc any
-		if err := json.Unmarshal([]byte(line), &doc); err != nil {
-			t.Fatalf("decode captured log line: %v", err)
-		}
-		checkRawTenantJSON(t, "captured log", doc, tenant)
-	}
-}
+	check("log capture", logText)
 
-func checkRawTenantJSON(t *testing.T, where string, doc any, tenant string) {
-	t.Helper()
-	switch x := doc.(type) {
-	case map[string]any:
-		for key, value := range x {
-			if key == telemetry.AttrStep {
-				continue
-			}
-			if s, ok := value.(string); ok {
-				if containsRawTenant(s, tenant) {
-					t.Errorf("%s field %q carries the raw tenant %q: %q", where, key, tenant, s)
-				}
-				continue
-			}
-			checkRawTenantJSON(t, where+"."+key, value, tenant)
+	for _, streamName := range []string{natsx.StreamRunEvents, natsx.StreamAuditEvents} {
+		stream, err := w.js.Stream(ctx, streamName)
+		if err != nil {
+			t.Fatalf("Stream %s: %v", streamName, err)
 		}
-	case []any:
-		for _, item := range x {
-			checkRawTenantJSON(t, where, item, tenant)
+		info, err := stream.Info(ctx)
+		if err != nil {
+			t.Fatalf("%s info: %v", streamName, err)
+		}
+		for seq := uint64(1); seq <= info.State.LastSeq; seq++ {
+			msg, err := stream.GetMsg(ctx, seq)
+			if err != nil {
+				t.Fatalf("%s message %d: %v", streamName, seq, err)
+			}
+			check(streamName+" subject", msg.Subject)
+			for key, values := range msg.Header {
+				for _, value := range values {
+					check(streamName+" header "+key, value)
+				}
+			}
+			check(streamName+" data", string(msg.Data))
 		}
 	}
 }
