@@ -49,6 +49,8 @@ type kinSender struct {
 	settingsHit int
 	settingsKey string
 	sendKey     string
+	puts        []kinauth.Settings
+	putKey      string
 }
 
 func (s *kinSender) Call(_ context.Context, _ string, key, handler string, in, out any) error {
@@ -62,6 +64,15 @@ func (s *kinSender) Call(_ context.Context, _ string, key, handler string, in, o
 			return s.settingsErr
 		}
 		*out = s.settings
+		return nil
+	case *agent.PutResult:
+		put, ok := in.(kinauth.Settings)
+		if !ok {
+			return errors.New("apigw_test: unexpected PutSettings input type")
+		}
+		s.putKey = key
+		s.puts = append(s.puts, put)
+		*out = agent.PutResult{Version: put.Version}
 		return nil
 	case *agent.SendOutput:
 		s.sendKey = key
@@ -105,6 +116,12 @@ func (s *kinSender) settingsCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.settingsHit
+}
+
+func (s *kinSender) stored() ([]kinauth.Settings, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]kinauth.Settings(nil), s.puts...), s.putKey
 }
 
 func (s *kinSender) keyOfSend() string {
@@ -636,6 +653,16 @@ func TestKinSendNewerSettings(t *testing.T) {
 		if calls := f.kin.Calls(); len(calls) != 1 {
 			t.Fatalf("GetThreadSettings calls = %d, want 1", len(calls))
 		}
+		// The fetched document is the runtime's newest verified copy: it is
+		// stored on the thread, so the run's per-step read sees version 5
+		// rather than taking the stricter of 5 and the stale 4.
+		puts, key := f.sender.stored()
+		if len(puts) != 1 || puts[0].Version != 5 {
+			t.Fatalf("stored settings = %+v, want one put of version 5", puts)
+		}
+		if want := "t1/" + kinauth.InternalThreadID(kinSendIssuer, "s1"); key != want {
+			t.Errorf("put key = %q, want the derived internal id %q", key, want)
+		}
 	})
 
 	t.Run("Kin answers an older version", func(t *testing.T) {
@@ -656,6 +683,9 @@ func TestKinSendNewerSettings(t *testing.T) {
 		if f.sender.started() {
 			t.Error("the run started on stale settings")
 		}
+		if puts, _ := f.sender.stored(); len(puts) != 0 {
+			t.Errorf("stored settings = %+v, want none", puts)
+		}
 	})
 
 	t.Run("Kin is down", func(t *testing.T) {
@@ -675,6 +705,9 @@ func TestKinSendNewerSettings(t *testing.T) {
 		}
 		if f.sender.started() {
 			t.Error("the run started while Kin was down")
+		}
+		if puts, _ := f.sender.stored(); len(puts) != 0 {
+			t.Errorf("stored settings = %+v, want none", puts)
 		}
 	})
 }

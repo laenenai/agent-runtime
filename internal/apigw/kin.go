@@ -261,6 +261,9 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		if err != nil {
 			return nil, err
 		}
+		if err := a.storeNewerSettings(ctx, key, effective); err != nil {
+			return nil, err
+		}
 	}
 
 	entries, err := kinInputEntries(req)
@@ -356,6 +359,26 @@ func (a *api) newerSettings(ctx context.Context, token kinauth.MessageToken, sto
 		return kinauth.Settings{}, refused
 	}
 	return settings, nil
+}
+
+// storeNewerSettings makes the settings fetched from Kin the thread's newest
+// verified copy (README §2.8). The run reads the thread's settings at every
+// step and takes the stricter of those and the ones it started with; without
+// this, a run started under the fetched version would still be held to the
+// stale stored one, so a loosening would not apply to the next run. A 409
+// means the outbox already delivered this or a newer version, which is fine:
+// the run then takes the stricter of the two.
+func (a *api) storeNewerSettings(ctx context.Context, key string, settings kinauth.Settings) error {
+	var result agent.PutResult
+	err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result)
+	if err == nil {
+		return nil
+	}
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict {
+		return nil
+	}
+	return connect.NewError(connect.CodeUnavailable, errors.New("the newer settings could not be stored"))
 }
 
 // kinInputEntries is the canonical input manifest the message token commits
