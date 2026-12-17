@@ -22,6 +22,10 @@
 - `RUNTIME_ENV=production` refuses a plain-`http` OTLP endpoint that is not loopback (127.0.0.1, ::1, localhost).
 - Inbound trace context at the gateway and from Kin is a **link**, never a parent.
 - No `traceparent`/`tracestate` header into envd (the sandbox).
+- No tenant, thread, run-owner, person or organisation id in any attribute, span, log field or metric label. Allowed: the `kt_` thread key, run ids, and `tenant_ref` (spans and logs only, never a metric label; only when `K_telemetry` is configured; spec §4.5).
+- Inbound `traceparent` is validated strictly and `tracestate` is bounded (≤ 512 bytes, ≤ 32 members); anything malformed or oversized is dropped silently, never an error and never logged raw. `tracestate` is never sent to Kin, and is dropped when received from Kin.
+- `causation_id` for an event caused by a Kin-signed command = the command's `jti` (from R3).
+- The dev issuer's default port is `127.0.0.1:18095` (Kin's dev server owns 18090).
 - `event_id` from `restate.UUID(ctx)`, drawn outside `restate.Run`/`RunVoid`.
 - `correlation_id` = the run's `mjti` on Kin threads, the `run_id` otherwise.
 - Go only through mise (`mise exec -- go test ...`); tests without `-short` before claiming a pass; `mise run check` green.
@@ -70,12 +74,16 @@
   - `func Setup(ctx context.Context, cfg Config) (shutdown func(context.Context) error, err error)`: sets the global tracer, meter and propagator (`propagation.TraceContext{}` only, no baggage).
   - `func NewFilteringExporter(next sdktrace.SpanExporter) sdktrace.SpanExporter`
   - `const` attribute keys: `AttrRunID = "agentruntime.run_id"`, and the rest of spec §4.5's `agentruntime.*` keys as `Attr…` constants.
-  - `func Allowed(key string) bool`
+  - `type Signal int` (`SignalSpans`, `SignalLogs`, `SignalMetrics`) and `func Allowed(sig Signal, key string) bool`: one list with a per-signal column; `tenant_ref` is allowed for spans and logs only, and metric labels allow only the label names of spec §4.6.
+  - `func TenantRef(tenant string) (string, bool)`: `"tr_" + base64url(HMAC-SHA256(K_telemetry, tenant)[:12])`, or `("", false)` when no key is configured. The key comes from `TELEMETRY_HMAC_KEY_FILE` (dev) or the OpenBao path in `TELEMETRY_HMAC_KEY_BAO` (production). It is a dedicated key, never shared with any other HMAC or signing key, and loaded once at startup.
   - `var MustNeverAppear = []string{"url.full", "url.path", "url.query", "http.request.header.authorization", "exception.message", "exception.stacktrace", "messaging.destination.name"}` and `var MustAppear = []string{AttrRunID, "correlation_id", "rpc.method"}`: shared by the canary test (Task 8) and the verifier (Task 7)
   - `AttrCorrelationID = "correlation_id"`, `AttrCausationID = "causation_id"` (unprefixed, Kin's keys)
 
 - [ ] **Step 1: Write the failing tests.**
   - `TestAllowListDropsForbidden`: a span with `url.full`, `http.request.header.authorization`, `exception.message`, `messaging.destination.name`, `agentruntime.run_id` and `http.response.status_code`, exported through `NewFilteringExporter(tracetest.NewInMemoryExporter())`, has exactly the last two. Its events are dropped except `exception` with only `exception.type`, and its status description is `"error"` when the status is Error; `agentruntime.telemetry.redacted{signal="spans"}` increased by 4.
+  - `TestTenantRef`: the same key and tenant give the same `tr_…` (19 chars); another key gives a different ref; with no key configured, `("", false)`.
+  - `TestTenantRefNeverMetricLabel`: recording a metric with a `tenant_ref` label exports the point without that label and increments `redacted{signal="metrics"}`.
+  - `TestRawIdKeysDropped`: `tenant`, `agentruntime.tenant`, `user`, `sub`, `owner` and `thread_id` are dropped on all three signals.
   - `TestSetupNoEndpointIsNoop`: with `OTEL_EXPORTER_OTLP_ENDPOINT` unset, the returned tracer provider records nothing and `shutdown` returns nil.
   - `TestHeadersNotLogged`: with `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic Q0FOQVJZ`, setup with a captured slog handler and an unreachable endpoint logs nothing containing `Q0FOQVJZ`.
   - `TestProductionRefusesPlainHTTP`: `RUNTIME_ENV=production` with endpoint `http://collector:4318` → error; with `http://127.0.0.1:4318` and with `https://collector:4318` → ok.
@@ -101,12 +109,14 @@
   - `func WithCorrelation(ctx context.Context, id string) context.Context`
   - `func CorrelationFrom(ctx context.Context) string`
   - `func NewLogHandler(next slog.Handler) slog.Handler`: adds `trace_id`, `span_id` and `correlation_id` when present.
-  - `func InstallLogger(service string)`: sets `slog.Default` to JSON on stdout wrapped by `NewLogHandler`, plus the `otelslog` bridge filtered by `Allowed` or the log keys `run`, `tenant`, `thread`, `node`, `err` when `OTEL_LOGS_EXPORTER=otlp`.
+  - `func InstallLogger(service string)`: sets `slog.Default` to JSON on stdout wrapped by `NewLogHandler`, plus the `otelslog` bridge filtered by `Allowed(SignalLogs, …)` (which includes the log keys `run`, `node`, `err`, `tenant_ref` and `kt`) when `OTEL_LOGS_EXPORTER=otlp`.
+  - The existing `slog` call sites that log `tenant` or a raw `thread` (grep `"tenant"` and `"thread"` across `internal/` and `cmd/`) change to `tenant_ref` (via `TenantRef`, only when configured) and `kt` (the `kt_` key, only for Kin threads), or drop the field.
 
 - [ ] **Step 1: Write the failing tests.**
   - `TestLogHandlerAddsIDs`: a record logged with a context holding a sampled span and correlation `"mjti-1"` has `trace_id` (32 hex), `span_id` (16 hex) and `correlation_id="mjti-1"`.
   - `TestLogHandlerNoSpan`: without them, none of the three keys appear.
   - `TestOTLPLogFilter`: an attribute `prompt="secret"` is not in the exported record, and `run` is.
+  - `TestNoTenantInLogCallSites`: a grep-style test over `internal/` and `cmd/` that fails if a `slog` call passes the key `"tenant"`, `"user"`, `"sub"` or `"thread"`.
   - `TestStdoutLogFilter`: the stdout JSON handler drops `prompt` the same way and counts it under `signal="logs"` (one list, every sink).
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement as specified.
@@ -162,7 +172,13 @@
   - `TestInboundTraceparentIsLink` (apigw, in-memory exporter installed through a test hook in telemetry): a SendMessage with `traceparent: 00-<T>-<S>-01` produces a server span whose trace id != T and whose `Links` contain (T, S).
   - `TestIngressCarriesTraceparent` (restatex): an httptest ingress receives a `traceparent` whose trace id equals the caller span's.
   - `TestPresignedURLNotInSpans` (inputfetch): a fetch of `https://bucket.example/obj?X-Amz-Signature=canary` exports spans in which no attribute value contains `canary` or `X-Amz`.
-  - `TestKinCallSpan` (kinclient, with kinfake): the call produces a `kin.call` client span, and the fake receives a `traceparent`.
+  - `TestKinCallSpan` (kinclient, with kinfake): the call produces a `kin.call` client span; the fake receives a `traceparent` and **no `tracestate`**, even with a `tracestate` in the caller's context.
+  - `TestInboundTraceContextBounded` (apigw), table-driven, each a SendMessage that must succeed normally:
+    - `traceparent` of `00-zz…` (bad hex), version `ff`, all-zero trace id, 56 chars, and 4 KB of junk: each yields a root span with **no** link, no error, and no log record containing the raw value;
+    - `tracestate` of 513 bytes or 33 members: dropped, and the span has no link from it;
+    - a valid `traceparent` plus a `tracestate` on a Kin-authenticated call: a link to the traceparent, and the `tracestate` is not propagated to any outgoing call (assert on the ingress test server's request).
+    
+    Each drop increments `redacted{signal="context"}`.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement as specified.
 - [ ] **Step 4:** Run `mise exec -- go test ./internal/apigw/ ./internal/restatex/ ./internal/inputfetch/ ./internal/kinclient/ ./cmd/... -count=1`. Expected: PASS.
@@ -221,6 +237,7 @@
 **Files:**
 - Modify: `scripts/dev.sh`, `mise.toml` (task `observe:verify`), `deploy/dev/compose.yaml` (Restate tracing env only, if it can send the auth header), `deploy/dev/agentgateway/config.tmpl.yaml` (tracing block, same condition), `README.md` (one line)
 - Create: `scripts/observe-verify.sh`, `docs/runbooks/observability.md`
+- Modify (port rename): `cmd/devissuer/main.go` (`-addr` and `-issuer` defaults → `127.0.0.1:18095`), `cmd/devissuer/main_test.go`, `deploy/dev/kin-issuers.yaml` (`iss` and `jwks_url`), `scripts/dev.sh`, `docs/contracts/kin-skills-v1/conformance/runtime-reference.md`, and any test or doc that hard-codes 18090 for the dev issuer (grep `18090`; leave Kin's references alone)
 
 **Interfaces:**
 - Consumes: the env contract of Task 1; `telemetry.MustAppear` and `MustNeverAppear` (printed by a tiny `go run ./internal/telemetry/cmd/keys` added here, so the shell script reads the same lists).
@@ -228,6 +245,7 @@
   - `dev.sh`: when `curl -fsS http://127.0.0.1:15080/healthz` answers, export `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:15080/api/default`, `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic <base64(email:password)>`. The credentials come from `OPENOBSERVE_ROOT_USER_EMAIL`/`OPENOBSERVE_ROOT_PASSWORD`, defaulting to Kin's dev values. Set `OTEL_SERVICE_NAME` per process. When OpenObserve is not up, telemetry stays off.
   - `mise run observe:verify`.
 
+- [ ] **Step 0: Rename the dev issuer's port to 18095.** Update the tests first (`cmd/devissuer/main_test.go` expects the new default), run `mise exec -- go test ./cmd/devissuer/ ./internal/cli/... -count=1` (expected FAIL), change the files listed above, and run again (expected PASS). Commit separately: `chore(devissuer): default port 18095 (Kin's dev server owns 18090)`.
 - [ ] **Step 1: Write `scripts/observe-verify.sh`.**
   - It requires OpenObserve on 15080. If it's missing, it prints the start command for Kin's profile and exits 2; it never starts or stops Kin's services.
   - It requires the dev stack (`mise run dev`); it doesn't start a second one.
@@ -245,6 +263,8 @@
   - filter our signals by `service.name`;
   - turn sampling up;
   - the rule that the allow-list changes only in review, never to make debugging easier.
+  - retention: telemetry is kept 30 days in dev; in production it's the operator's setting, recorded in the runbook;
+  - `tenant_ref`: spans and logs only; `K_telemetry` is its own key in OpenBao, its reads are audited, and rotating it deliberately breaks linkage to older telemetry; on `offboard_tenant` nothing in telemetry is scrubbed, because the ref links only within the retention window or until rotation.
 - [ ] **Step 5: Commit** `chore(dev): export telemetry to Kin's OpenObserve; mise run observe:verify`.
 
 ### Task 8: the canary test across the whole run
@@ -257,13 +277,14 @@
 
 - [ ] **Step 1: Write `TestTelemetryCanaries`.** Using the R1 end-to-end harness with the in-memory span exporter, the metric reader and a captured log handler, run a Kin thread where:
   - the Kin thread id contains `CANARYTHREAD`;
+  - the tenant id is `CANARYTENANT` and the person (`sub`) is `CANARYPERSON`, with no `K_telemetry` configured in one sub-test and a test key configured in another;
   - `ctx` has `flowdoc=CANARYCTX`;
   - the user message is `CANARY-PROMPT`;
   - a dev file is named `CANARY-FILE.pdf`;
   - an input URL carries the query `?sig=CANARY-SIG`;
   - the model replies `CANARY-OUT`.
 
-  Assert that none of those strings appear in any exported span (name, attribute, event, status), metric (name, label) or log record. Assert that every `telemetry.MustAppear` key appears on the `run` span, that `correlation_id` == the token's `jti`, that `kt_` ids appear, and that no `telemetry.MustNeverAppear` key appears anywhere.
+  Assert that none of those strings appear in any exported span (name, attribute, event, status), metric (name, label) or log record. Assert that `CANARYTENANT` and `CANARYPERSON` appear nowhere. With the key configured, `tenant_ref` appears on spans and logs but in no metric label, and its value is not the raw tenant. Assert that every `telemetry.MustAppear` key appears on the `run` span, that `correlation_id` == the token's `jti`, that `kt_` ids appear, and that no `telemetry.MustNeverAppear` key appears anywhere.
 - [ ] **Step 2:** Run it: `mise exec -- go test ./internal/apigw/ -run TestTelemetryCanaries -count=1`. Expected: PASS if Tasks 1–6 hold. If it fails, fix the leaking site in its own commit, with the narrowest change, and re-run.
 - [ ] **Step 3:** Run `mise run check`. Expected: exit 0.
 - [ ] **Step 4: Commit** `test(telemetry): no content, credential or raw Kin id leaves in telemetry`.
