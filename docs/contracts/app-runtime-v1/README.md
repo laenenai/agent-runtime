@@ -325,11 +325,11 @@ app chooses for its capabilities (Kin's are `kin-skills`, `kin-agents`,
 `kin-memory` and `kin-files`). One audience may not be shared between a
 capability whose scopes accept `act = runtime` (`context`, `landing`,
 `signals`, `skills`) and one whose scopes accept `skill` or `tool` (`memory`,
-`connections`); the runtime refuses such an issuer entry at load.
+`connections`); the runtime refuses such an issuer entry at load. Conformance AUD-5.
 
 | Scope | Accepted `act.kind` | Notes |
 |---|---|---|
-| `skills.*` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
+| `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
 | `run.context`, `run.land`, `run.transcript_grant` (§12), `run.signal` (§17) | `runtime` only | the run's own calls, made before or after any skill or tool |
 | `memory.*`, `data.*` (§12.4) | `skill` or `tool`, never `runtime` | see below |
 | `files.read`, `files.write` (§12a, §12b) | `skill` or `tool` | |
@@ -2321,6 +2321,16 @@ matters to that app's API.
   app's entry, its held approvals move `held → expired` at once through the
   run's outbox object (author `capability_off`) and its pending signals are
   dropped through the outbox object, counted and audited.
+- **Suspension is not removal.** A change of the `signals` (or `landing`)
+  capability's `endpoint` or `audience` in the issuer entry **suspends** it for
+  live threads (effective capabilities = the thread's snapshot ∩ the current
+  entry): delivery **pauses** (no call is made, attempts are rescheduled and
+  resume when the capability is effective again), **nothing is dropped** and no
+  approval changes state; held runs keep waiting until their own
+  `held_until`, where they expire normally. Only the cutoff of §2.9 still
+  applies. **Only removal** of the capability (confirmed by the operator) drops
+  pending signals or expires held approvals (above). A registry that cannot be
+  read is treated like suspension for delivery: no call, retried later.
 
 - **Pushed signals.** The runtime delivers run signals from a durable outbox
   (a Restate virtual object keyed by run) to the app's
@@ -2445,8 +2455,14 @@ matters to that app's API.
 - Landing (held as `AWAITING_APPROVAL`, or final) stays `LandRun` (§12);
   signals carry no transcript.
 - **`WatchRun` is for live viewing only** (token streaming to an open screen).
-  Nothing safety-relevant depends on it; Kin opens it only while someone is
-  watching. There is no heartbeat. The runtime **closes** an open stream
+  - **For an app with `signals`,** nothing safety-relevant depends on
+    `WatchRun`; the app opens it only while someone is watching.
+  - **For an app without `signals`,** approvals are **in-run only**: the app
+    learns of one through `WatchRun`'s `approval.requested` or by polling
+    `GetRunStatus` (SIG-23), and answers within the run's
+    `approval_wait_seconds`. Such an app cannot hold a run (`hold_unavailable`),
+    so a missed approval can only end in a **refusal** of the action: never a
+    hold, and never a run of the action. There is no heartbeat. The runtime **closes** an open stream
   after the run's final event, at once when the run or its thread is shredded,
   and at the latest at the run's maximum end (§2.9), or at `held_until` for a
   held run; Kin reopens with a fresh watch token if it still needs to.
@@ -2816,5 +2832,5 @@ subjects. Kin accepted this erratum with two additions.
 
 | Item | Disposition |
 |---|---|
-| Push, not poll | Drafted (§17), after the owner's pushback relayed by the Kin lead: the runtime pushes `approval_requested`, `approval_resolved` and `run_stopped` through `ReportRunSignal` from a durable outbox (`ACCEPTED`/`DUPLICATE`/`STALE`); `WatchRun` is live viewing only, no heartbeat; 8-day retention with `events_expired`, never outliving a shred; Kin's deadline timer calls a minimal `GetRunStatus` once, then cancels and marks the run lost. Revised after the runtime's W-1 review (W1-1..W1-8): `run.signal` in the §2.9 window until `max(max life, held_until) + 24 h`; held transitions emitted by their CAS winner through the per-run outbox with a per-run counter; one signal in flight per run, seq "greater than", STALE audited; signals keyed by `mjti` before the run id is known; `action_hash` over the signal's own tool and arguments; pending signals sealed and dropped on shred; `GetRunStatus` authentication and `not_found` = `unknown`; closed `run_stopped` reasons. Kin's decisions afterwards: `WatchRun` on Kin threads requires a Kin-signed watch token (`kin-watch+jwt`, 60 s to open) on top of mTLS, while `GetRunStatus` stays mTLS-only; a cancelled run emits `run_stopped` (`stopped_by_kin` / `stopped_by_operator`). Round 2 of the runtime's review: every held transition (and a running run's pending-approval cancel) changes the approval record inside a journaled handler of the run's outbox object, with the author recorded, and enqueues in that handler; `signal_id` is deterministic per (run, transition) and seq is assigned by the outbox object; the §10a.3 cut keeps `run.signal` open; a running run emits `approval_resolved{cancelled}` then `run_stopped`; the interim tool name until R2 is stated; `WatchRun` streams close at run end, on shred and at the run's maximum end at the latest. Round 3: every approval-record change, the run's own included, goes through the outbox object's handler, so seq order matches state order; delivery is one short attempt per invocation with a 10 s HTTP timeout and a delayed self-message, never holding the object; a run's other signals are enqueued by a journaled call right after their step. Round 4: a run resolves its pending approval through the outbox object before enqueueing `run_stopped`, so the order holds whoever gets there first; delivery's HTTP call runs outside the object's lock (a shared read, then a short `Ack`/`Fail`), with a 3 s attempt timeout (≤ a third of callers' 10 s), one chain per run, and the cutoff re-read on every attempt; Kin checks `signal_id` before seq. Rebased onto the neutral rename (N-0) and the one-protocol design: `stopped_by_app`, `thread_ended`, `app.agents.v1.RunSignals` (Kin's audience is Kin's configuration), `app-watch+jwt` for every app's `WatchRun`, `ApplyAppControl`, `app_approval`, `at_`, `cancelled {by: app}`; "Kin" in §17 reads as the app on the receiving side; signals only for apps with `signals`, with `GetRunStatus` as the reconciliation for apps without; the §2.6 `act` table keyed by scope. Conformance SIG-1..24, WAT-1..2, WAT-5..10. |
+| Push, not poll | Drafted (§17), after the owner's pushback relayed by the Kin lead: the runtime pushes `approval_requested`, `approval_resolved` and `run_stopped` through `ReportRunSignal` from a durable outbox (`ACCEPTED`/`DUPLICATE`/`STALE`); `WatchRun` is live viewing only, no heartbeat; 8-day retention with `events_expired`, never outliving a shred; Kin's deadline timer calls a minimal `GetRunStatus` once, then cancels and marks the run lost. Revised after the runtime's W-1 review (W1-1..W1-8): `run.signal` in the §2.9 window until `max(max life, held_until) + 24 h`; held transitions emitted by their CAS winner through the per-run outbox with a per-run counter; one signal in flight per run, seq "greater than", STALE audited; signals keyed by `mjti` before the run id is known; `action_hash` over the signal's own tool and arguments; pending signals sealed and dropped on shred; `GetRunStatus` authentication and `not_found` = `unknown`; closed `run_stopped` reasons. Kin's decisions afterwards: `WatchRun` on Kin threads requires a Kin-signed watch token (`kin-watch+jwt`, 60 s to open) on top of mTLS, while `GetRunStatus` stays mTLS-only; a cancelled run emits `run_stopped` (`stopped_by_kin` / `stopped_by_operator`). Round 2 of the runtime's review: every held transition (and a running run's pending-approval cancel) changes the approval record inside a journaled handler of the run's outbox object, with the author recorded, and enqueues in that handler; `signal_id` is deterministic per (run, transition) and seq is assigned by the outbox object; the §10a.3 cut keeps `run.signal` open; a running run emits `approval_resolved{cancelled}` then `run_stopped`; the interim tool name until R2 is stated; `WatchRun` streams close at run end, on shred and at the run's maximum end at the latest. Round 3: every approval-record change, the run's own included, goes through the outbox object's handler, so seq order matches state order; delivery is one short attempt per invocation with a 10 s HTTP timeout and a delayed self-message, never holding the object; a run's other signals are enqueued by a journaled call right after their step. Round 4: a run resolves its pending approval through the outbox object before enqueueing `run_stopped`, so the order holds whoever gets there first; delivery's HTTP call runs outside the object's lock (a shared read, then a short `Ack`/`Fail`), with a 3 s attempt timeout (≤ a third of callers' 10 s), one chain per run, and the cutoff re-read on every attempt; Kin checks `signal_id` before seq. Rebased onto the neutral rename (N-0) and the one-protocol design: `stopped_by_app`, `thread_ended`, `app.agents.v1.RunSignals` (Kin's audience is Kin's configuration), `app-watch+jwt` for every app's `WatchRun`, `ApplyAppControl`, `app_approval`, `at_`, `cancelled {by: app}`; "Kin" in §17 reads as the app on the receiving side; signals only for apps with `signals`, with `GetRunStatus` as the reconciliation for apps without; the §2.6 `act` table keyed by scope. Kin lead's review of 15a7583: `WatchRun` safety-relevant only as the in-run approval channel of apps without `signals` (a missed approval is refused, never held or run); suspension pauses and drops nothing; the scope-keyed `act` table pinned by AUD-5. Conformance SIG-1..25, WAT-1..2, WAT-5..10, AUD-5. |
 
