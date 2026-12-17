@@ -82,8 +82,9 @@ R3 implementations, marked `// R4:`.
 
 ## Order and parallelism
 
-1 ∥ 1b → (2 → 3) ∥ 4 ∥ 5 ∥ 11 → 6 → 7 → 8 → 9 → 10.
-- 11 (run event durability, contract addendum W-1, pending the owner) is independent: it touches `internal/natsx/natsx.go` (stream config), `internal/apigw/server.go` (`WatchRun`, new `GetRunStatus`) and `proto/…/runtime.proto` plus its vendored copy. **Avoid conflicts with 4** (`Approve` in `internal/apigw/server.go`: 11 edits only `WatchRun` and adds `GetRunStatus` in a new file `internal/apigw/runstatus.go`) and with any task editing `runtime.proto` (none of 1–10 do). Whichever of 4 and 11 merges second rebases.
+1 ∥ 1b → (2 → 3) ∥ 4 ∥ 5 ∥ 11a → 6 → 7 → 11 → 8 → 9 → 10.
+- 11a (the `natsx` retention and `GetRunStatus` parts of Task 11) is independent and may run in parallel with Tasks 2–5; it touches `internal/natsx/natsx.go`, `internal/apigw/runstatus.go` and `runtime.proto` (+ vendored copy). **Avoid conflicts with 4** (`internal/apigw/server.go`: 11a adds `GetRunStatus` in its own file; whichever merges second rebases).
+- 11 (the `KinSignals` outbox) follows Task 7, because it adds an enqueue at each event-publishing site that Tasks 4, 6 and 7 create.
 - 1b (optional space in `kinauth/settings.go`) touches only `internal/kinauth/settings.go` and its tests; **avoid conflicts with 1** (`internal/kinauth/commands.go`, `registry.go`): 1b merges first if both are ready.
 - 2/3 touch only `internal/runkeys`, `internal/heldstate`.
 - 4 touches `internal/runrecord`, `internal/apigw/server.go`, `internal/apigw/kincred.go`, `internal/agent/approval.go`, `internal/agent/run.go` (one write at run start). **Avoid conflicts with 5:** 4 owns `kincred.go`; 5 imports it after 4 merges, so 5 merges after 4.
@@ -368,35 +369,53 @@ R3 implementations, marked `// R4:`.
 - Modify: `internal/conformance/list_test.go`, `docs/contracts/kin-skills-v1/conformance/tests.yaml` (+ `mise run conformance-json`)
 - [ ] **Step 1: Failing test** `TestR3RuntimeCovered`.
 - [ ] **Step 2: Run, expect FAIL** listing the uncovered IDs.
-- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, APNP-1..3 (Task 7; APNP-1 also `TestApproveAfterContinuationSameDecision`), SPC-2 and SPC-3 (Task 1b: `TestSpaceMoveAppliesNextStep`, `TestUpdateSpaceClearStopsMatching`), CTL-1..6, CAN-1, CAN-3..6, CAN-7 (cancel first: `TestCancelHeldRunThenContinuationRefused`), CAN-8 (`TestCancelFinalRunStale`), CAN-9 (continuation first: `TestContinuationThenCancelStale`), WAT-1..4 (Task 11; WAT-5 is R5), CON-1..5, SPC-1, NAM-1, NAM-2 to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
+- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, APNP-1..3 (Task 7; APNP-1 also `TestApproveAfterContinuationSameDecision`), SPC-2 and SPC-3 (Task 1b: `TestSpaceMoveAppliesNextStep`, `TestUpdateSpaceClearStopsMatching`), CTL-1..6, CAN-1, CAN-3..6, CAN-7 (cancel first: `TestCancelHeldRunThenContinuationRefused`), CAN-8 (`TestCancelFinalRunStale`), CAN-9 (continuation first: `TestContinuationThenCancelStale`), the W-1 ids (Task 11; mapped when the coordinator sends the redrafted contract's head; shred is R5), CON-1..5, SPC-1, NAM-1, NAM-2 to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
 - [ ] **Step 4: Run** `mise exec -- go test ./internal/conformance/ -count=1`, then `mise run check`.
 - [ ] **Step 5: Commit** `test(conformance): R3 runtime coverage`
 
-### Task 11: Run event durability (contract addendum W-1, §17)
+### Task 11: Run signals to Kin and run status (contract addendum W-1, redesigned, §17)
 
-Contract addendum W-1 (branch `docs/contract-w1` at a05500f) is **pending the owner's approval**; this task merges only after it does.
+Contract addendum W-1 is being **redrafted** on `docs/contract-w1` (the heartbeat and the full status call are withdrawn). This task follows the redesign below and merges only after the owner approves W-1. **The conformance ids are mapped once the coordinator sends the redraft's head** (see Task 10).
+
+**Design (from the redesign):**
+- **Signals are pushed, durably.** A Restate service `KinSignals` delivers run signals to Kin through Kin's new kin-agents RPC `RunSignals.ReportRunSignal` (audience `kin-agents`, `act = runtime`, scope `run.signal`, a call token minted fresh for each attempt).
+- **Signal shape** (a oneof):
+  - `approval_requested {run_id, approval_id, tool (qualified name), arguments, action_hash, label, confirmation (destructive tools only), expires_at}`;
+  - `approval_resolved {run_id, approval_id, outcome: decided|held|cancelled|expired}`;
+  - `run_stopped {run_id, outcome, reason}`, with reasons including `decision_delivery_failed` and `controls_unavailable`.
+- `signal_id` = the source event's `event_id`. Kin answers `ACCEPTED | DUPLICATE | STALE`; all three end delivery.
+- **Retry:** 1 s doubling to 5 min, until acknowledged or the run's maximum life + 24 h; then counted on `agentruntime.kin.signals{outcome="expired"}` and dropped with an audit record.
+- **Ordering per run** by event seq. The signal is enqueued **in the same journaled step that publishes the event**, so a crash yields neither or both.
+- **`WatchRun` is live view only;** nothing safety-relevant depends on it.
+- **Retention:** `RUN_EVENTS` keeps 604,800 + 86,400 s (8 days); `events_expired` as before.
+- **`GetRunStatus(run_id) → {state: running|awaiting_approval|held|ended|unknown, held_until}`**: no seq, no content, the same auth and ownership as `WatchRun`. It is Kin's single safety-net call when its per-run deadline passes with no landing.
+- **No heartbeat.**
+- `// R4: LandRun`: landing held and final runs is still R4's `LandRun`; signals carry no transcript.
 
 **Files:**
-- Modify: `internal/natsx/natsx.go` (`runEventsMaxAge`), `internal/natsx/natsx_test.go`, `internal/apigw/server.go` (`WatchRun`), `proto/laenenai/agentruntime/v1/runtime.proto`, regenerated `gen/go/…`, the vendored copy `docs/contracts/kin-skills-v1/laenenai/agentruntime/v1/runtime.proto` (byte-identical) and `docs/contracts/kin-skills-v1/VENDORED.md` (sha256)
-- Create: `internal/apigw/runstatus.go`, `internal/apigw/runstatus_test.go`, `internal/apigw/watch_durability_test.go`
+- Create: `internal/kinsignals/` (`outbox.go`: the Restate service `KinSignals` with `Enqueue` and a per-run ordered delivery loop; `client.go`: the `ReportRunSignal` client; tests), `internal/apigw/runstatus.go`, `internal/apigw/runstatus_test.go`, `internal/apigw/watch_expired_test.go`
+- Modify: `internal/agent/approval.go`, `internal/agent/hold.go`, `internal/agent/run.go` (enqueue in the publishing step), `internal/natsx/natsx.go` (`runEventsMaxAge`), `internal/apigw/server.go` (`WatchRun` `events_expired`), `proto/laenenai/agentruntime/v1/runtime.proto` (`GetRunStatus`) with the vendored copy and `VENDORED.md` sha, `internal/kinauth/calltoken.go` (scope `run.signal` in the §2.6 table), `cmd/runtime/main.go` (bind `KinSignals`)
+- **Avoid conflicts with:** Tasks 4, 6, 7 (they edit `approval.go`/`run.go`): Task 11 adds one enqueue call per publishing site and merges **after Task 7**. The order becomes … → 7 → 11 → 8 → 9 → 10; the `natsx` retention and `GetRunStatus` parts may land earlier as Task 11a in parallel with Tasks 2–5.
 
 **Interfaces:**
+- Consumes: the generated client for `kin.agents.v1.RunSignals` from the redrafted contract; `kinauth.MintCall`; Task 4 `runrecord`; Task 4/7 approval records; `events.Event.EventID`.
 - Produces:
-  - `runEventsMaxAge = 1296000 * time.Second` (15 days = 604,800 + 604,800 + 86,400). `EnsureStreams` already uses `CreateOrUpdateStream`, which updates an existing deployment's `RUN_EVENTS` config in place; keep it that way.
-  - `WatchRun`: `after_seq` older than the oldest retained event of the run → `connect.CodeOutOfRange` with the error detail code `events_expired`, never an empty stream. The oldest retained seq for the run is the seq of the first stored message on the run's subject (`stream.GetMsg` by subject, first); when the run's subject has no message left but `after_seq` > 0, compare with the stream's `FirstSeq`.
-  - Heartbeat: while a `WatchRun` stream is idle, every 20 s it sends a wire-only `RunEvent{type: "HEARTBEAT", seq: 0, payload_json: {"latest_seq": N}}` (an additive value of the `type` string, documented in the proto comment). It is never published to `RUN_EVENTS` and never gets a seq. The clock is injectable for tests.
-  - `rpc GetRunStatus(GetRunStatusRequest{run_id}) returns (GetRunStatusResponse{state, latest_seq, held_until})` on `RunService`, POST only, read-only, idempotent (`NO_SIDE_EFFECTS`). `state` ∈ `running`, `awaiting_approval`, `held`, or the final outcome; `held_until` only when held. Same authentication and ownership as `WatchRun` (tenant-key compare; another tenant's run → `NotFound`, identical to absent). It returns no content and no id beyond the run id. State comes from the run record (Task 4) and the approval record; `latest_seq` from the last message on the run's subject.
+  - `func kinsignals.Enqueue(ctx restate.Context, tk tenancy.Key, run string, seq uint64, sig Signal) error`, called inside the same `restate.Run` step that publishes the event
+  - `type Signal struct { ID string /* = event_id */; Kind string; Payload proto.Message }`
+  - `runEventsMaxAge = (604800 + 86400) * time.Second` (8 days), updated in place by `CreateOrUpdateStream`
+  - `rpc GetRunStatus(GetRunStatusRequest{run_id}) returns (GetRunStatusResponse{state, held_until})` on `RunService`, `NO_SIDE_EFFECTS`, POST only
 - [ ] **Step 1: Failing tests**
-  - `TestRunEventsRetention15Days`: after `EnsureStreams`, `RUN_EVENTS` has `MaxAge` 1,296,000 s; with an existing stream created at 24 h, a second `EnsureStreams` updates it to 15 days (WAT-1).
-  - `TestWatchRunEventsExpired`: `after_seq` below the run's first retained seq (and, separately, a run whose events were all removed) → `OutOfRange` with code `events_expired`, no events sent (WAT-2).
-  - `TestWatchRunHeartbeat`: with a fake clock, an idle stream gets a `HEARTBEAT` frame every 20 s carrying the latest stored seq; the stored stream gains no message and no seq is consumed (WAT-3).
-  - `TestGetRunStatus`: running, awaiting approval, held (with `held_until`) and a final outcome each reported; another tenant key's run → `NotFound` identical to absent; the response holds no field beyond state, latest seq, held_until and the run id (WAT-4).
-  - `TestShredMakesEventsUnreadable`: `// R5:` skipped with `t.Skip("R5: ShredRun/ShredThread")` (WAT-5).
-  - `TestRuntimeProtoVendored` (existing) stays green: the vendored copy is byte-identical and `VENDORED.md` has the new sha256.
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/natsx/ ./internal/apigw/ ./internal/conformance/ -run 'RunEventsRetention|WatchRunEventsExpired|WatchRunHeartbeat|GetRunStatus|Shred|RuntimeProtoVendored' -count=1`.
-- [ ] **Step 3: Implement** — regenerate the code with the repo's generator and copy `runtime.proto` to the contract directory.
-- [ ] **Step 4: Run, expect PASS**, plus `./internal/apigw/ ./internal/natsx/` in full.
-- [ ] **Step 5: Commit** `feat(runs): 15-day run event retention, events_expired, heartbeat and GetRunStatus (addendum W-1, §17)`
+  - Outbox: `TestSignalDeliveredOnce` (Kin answers ACCEPTED, one call); `TestSignalKinDownThenUp` (Kin unreachable, then up: delivered once; a redelivery after a lost acknowledgement answers DUPLICATE and ends delivery); `TestSignalStaleEndsDelivery`; `TestSignalOrderPerRun` (signals of one run reach Kin in event-seq order, even when an earlier one retries); `TestSignalCrashBetweenEventAndEnqueue` (a crash inside the publishing step yields neither or both, never an event without its signal); `TestSignalExpiredDroppedWithAudit` (Kin down past max life + 24 h: dropped, counted, one audit record); `TestSignalCallTokenFreshPerAttempt` (each attempt's token has a new `jti`, scope `run.signal`, `act = runtime`, audience `kin-agents`).
+  - Content: `TestApprovalRequestedSignalShape` (qualified tool name, arguments, action hash, label, confirmation only for destructive tools, `expires_at`); `TestRunStoppedSignalReasons` (`decision_delivery_failed`, `controls_unavailable`); no signal carries a transcript.
+  - Telemetry: signal payloads (arguments, labels) never appear in logs, spans or metric labels.
+  - Retention: `TestRunEventsRetention8Days` (`MaxAge` 691,200 s; an existing 24 h stream is updated in place).
+  - `TestWatchRunEventsExpired` → `OutOfRange` `events_expired`, never an empty stream.
+  - `TestGetRunStatus`: each state (`running`, `awaiting_approval`, `held` with `held_until`, `ended`, `unknown` for a missing run record of an owned run); another tenant key's run → `NotFound` identical to absent; no field beyond state, held_until and the run id.
+  - `TestShredMakesEventsUnreadable`: skipped with `t.Skip("R5: ShredRun/ShredThread")`.
+- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/kinsignals/ ./internal/natsx/ ./internal/apigw/ ./internal/agent/ -run 'Signal|RunEventsRetention|WatchRunEventsExpired|GetRunStatus|Shred' -count=1`.
+- [ ] **Step 3: Implement** — `KinSignals` is a Restate virtual object keyed by `<tk>/<run>` holding an ordered queue; one journaled delivery loop sends the head, retries with the stated backoff, and pops on ACCEPTED, DUPLICATE or STALE. Regenerate the code; copy `runtime.proto` to the contract directory.
+- [ ] **Step 4: Run, expect PASS.**
+- [ ] **Step 5: Commit** `feat(runs): durable run signals to Kin, 8-day run events, events_expired and GetRunStatus (addendum W-1, §17)`
 
 ---
 
