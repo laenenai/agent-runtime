@@ -42,4 +42,6 @@ date when made.
   `embed.chunks` and chat sandboxes (hides Kata's slower start); optionally
   Firecracker snapshot/restore for millisecond starts. Snapshots are harder
   on Kata, so this follows the Talos/Kata decision.
+- **Related:** the image pipeline and node layout in
+  `docs/specs/2026-12-17-infra-design.md` (§4.1, §4.5).
 

@@ -211,6 +211,19 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
 - **Proof (§14):** the restore drill, the command log scope (Kin's part),
   and the post-restore tests.
 
+## Infrastructure (independent of the R-phases)
+
+- **Design:** `docs/specs/2026-12-17-infra-design.md` (OpenTofu with
+  `siderolabs/talos`, Flux, GitLab CI images; owner's choice 2026-12-17).
+- **Delivers:** Talos nodes from OpenTofu (per-role schematics and patches),
+  the layered Flux bootstrap (Cilium → Zot on a local volume → platform →
+  External Secrets → runtime → policies), the signed image pipeline with
+  digests published to sandboxd, OCI→ext4 conversion for Firecracker, a dev
+  cluster in VMs, and backups within the 30-day rule.
+- **Depends on:** nothing in the R-phases; R6's scan image and warm pool use
+  the image pipeline once both exist. The Kata choice waits for a hardware
+  measurement (`spike/kata`).
+
 ## Conformance harness (agreed with Kin, 2026-12-16)
 
 - **One test list:** §14 lives once, as a language-neutral list in the
