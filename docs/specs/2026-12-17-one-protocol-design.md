@@ -51,12 +51,14 @@ runtime, and a **built-in default** used when the app does not declare it.
 
 | Capability | When declared (app provides it) | Built-in default |
 |---|---|---|
-| `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) | the app sends history in `SendMessage.messages`, bound by the message token's `history` digest and counted at the thread's ceiling label; `allowed_tools` = the issuer's `default_tools` (empty by default), ∩ the skill's tools once a skill is active (§12.4) |
+| `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) and `GetThreadSettings` (the §2.8 fetch when a message token names a newer `settings_version`) | the app sends history in `SendMessage.messages`, bound by the message token's `history` digest and counted at the thread's ceiling label; `allowed_tools` = the issuer's `default_tools` (empty by default), ∩ the skill's tools once a skill is active (§12.4); no settings fetch: the app must push `UpdateThreadSettings` before sending a message with a newer `settings_version`, otherwise the message is refused |
 | `skills` | the app's `SkillDelivery` (suggested, status, search, bundle GET) | the runtime's per-app skill directory (`skills_dir`), hash-pinned with skill hash v1 |
 | `memory` | `MemoryTools` and `DataTools` call the app | no memory or data tools are offered |
-| `landing` | `LandRun` and the transcript grant | results stay in run events (`WatchRun`) and output grants; no transcript upload |
+| `landing` | `LandRun` and `GetTranscriptGrant` (the transcript upload is part of landing) | results stay in run events (`WatchRun`) and output grants; no transcript upload |
 | `signals` | the runtime pushes `ReportRunSignal` from its outbox | none pushed; the app learns state through `GetRunStatus` and `WatchRun` |
-| `connections` | per-person credentials, the broker, connection descriptors, context tokens | no outside tool credentials; outside tools need none or are not offered |
+| `connections` | per-person credentials, the broker, connection descriptors, context tokens, and `ReportSecretOutdated` (it concerns connection secrets) | no outside tool credentials; outside tools need none or are not offered |
+| `files` (new) | the run reads app files mid-run (`GetFileLink`, C1) and asks the app for upload grants (`GetOutputGrant`, C2) | files only through input links in the message, and outputs only through an output grant passed in `SendMessage`; nothing is fetched or granted mid-run |
+| `restore` (new) | the restore sweep reads the app's `ListCommandsSince` (contract §12d.6) | the runtime replays the app's applied commands from its own command journal, kept outside the restorable stores (the same mechanism as operator destructions, §12d.6 F7) |
 | `jobs` | `RunJob` / `ReportJobResult` | no jobs |
 
 ### 3.1 History digest (the `context` default)
@@ -87,6 +89,8 @@ issuers:
       signals:     {endpoint: https://kin.example.eu/svc, audience: kin-agents}
       connections: {endpoint: https://kin.example.eu/svc, audience: kin-files}
       jobs:        {endpoint: https://kin.example.eu/svc, audience: kin-files}
+      files:       {endpoint: https://kin.example.eu/svc, audience: kin-files}
+      restore:     {endpoint: https://kin.example.eu/svc, audience: kin-files}
 ```
 
 - Audiences, scopes, endpoint base URLs and paths are **per-app
@@ -455,5 +459,6 @@ These vectors become `conformance/history-vectors.json` in the contract.
 | R2-2 | The 5 s window | Generation checked before every signed-object verification (§12.2); KV unreachable fails closed (`registry_unavailable`); an endpoint or audience change **suspends** (no calls, nothing destroyed, held runs wait to their hold end) and only an explicit removal is destructive (§9a(2), §12.2–§12.3); `artctl issuers apply` shows the diff and needs `--confirm` for any removal; a stale `CreateThread` snapshot is detectable through the returned snapshot. |
 | R2-3 | Tombstone retention | Permanent, keyed (issuer, thread key), no tenant data, survives `shred` and `offboard_tenant`; checked at `CreateThread`, `UpdateThreadSettings`, `SendMessage` and atomically at run start (§12.6). |
 | R2-4 | Thin history vectors; `label` | Three more vectors (tool calls, escapes, non-BMP) from `reference/jcs.py`; `label` included as sent, ceiling is the floor, above the ceiling refused, unknown refused (§12.8). |
+| R2-6 | Which capability owns each runtime→app call (coordinator clarification) | Every runtime→app call now has an owner, so an app without capabilities receives no callbacks at all: `GetThreadSettings` → `context` (default: the app pushes `UpdateThreadSettings` first, otherwise a newer `settings_version` is refused); `GetTranscriptGrant` → `landing`; `ReportSecretOutdated` → `connections`; **new `files` capability** for `GetFileLink` and `GetOutputGrant` (default: input links and an output grant in the message); **new `restore` capability** for `ListCommandsSince` (default: the runtime's own off-backup command journal). **Kin to confirm the two new capabilities.** Erasure stays core regardless (§12.3). |
 | R2-5 | Kin P4 notes | Recorded for Kin's side: the call-token verifier accepts and checks the `app` claim before the runtime emits it (verifiers before signers); the settings outbox treats `thread_ended` as terminal. |
 
