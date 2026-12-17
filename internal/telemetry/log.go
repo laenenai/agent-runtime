@@ -66,8 +66,12 @@ func (h *logHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 // Handle filters the record once and passes a copy with context ids to each
-// sink.
+// sink. A record whose context has no correlation id of its own (the Restate
+// SDK's lines) takes the ids bound to its request's log scope, see
+// BindLogScope. The OTLP sink reads trace_id and span_id from the context it is
+// handed, so the enriched context is what every sink receives.
 func (h *logHandler) Handle(ctx context.Context, r slog.Record) error {
+	ctx = withLogScope(ctx)
 	r = filterLogRecord(ctx, r)
 	var errs []error
 	for _, s := range h.sinks {

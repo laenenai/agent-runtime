@@ -20,6 +20,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // restateImage is pinned to the version deploy/dev/compose.yaml runs, so a
@@ -58,7 +59,8 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 	if err != nil {
 		t.Fatalf("testenv: build Restate handler: %v", err)
 	}
-	svc := httptest.NewServer(handler)
+	// Served like cmd/runtime: every request gets a log scope.
+	svc := httptest.NewServer(telemetry.LogScopeHandler(handler))
 	t.Cleanup(svc.Close)
 
 	u, err := url.Parse(svc.URL)

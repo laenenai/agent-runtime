@@ -1,10 +1,13 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -344,5 +347,116 @@ func TestToolTelemetryCarriesNoIDs(t *testing.T) {
 	}
 	if toolCalls["mcp"] != 1 || toolCalls["builtin"] != 1 || len(toolCalls) != 2 {
 		t.Errorf("agentruntime.tool.calls by tool_kind = %v, want mcp=1 builtin=1", toolCalls)
+	}
+}
+
+// lockedBuffer is a log sink the SDK's goroutines and the test share.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) lines(t *testing.T) []map[string]any {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(b.buf.Bytes()), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(line, &fields); err != nil {
+			t.Fatalf("decode log line %q: %v", line, err)
+		}
+		out = append(out, fields)
+	}
+	return out
+}
+
+// TestRunLogsCarryTraceContext proves the log lines of a traced run, ours and
+// the Restate SDK's, carry the run's trace_id, span_id and correlation_id, and
+// that no line carries a key outside the log allow-list or the prompt.
+func TestRunLogsCarryTraceContext(t *testing.T) {
+	const prompt = "CANARY-PROMPT-LOG-3"
+	exp := tracetest.NewInMemoryExporter()
+	restore := telemetry.InstallTestExporter(exp)
+	t.Cleanup(restore)
+	sink := &lockedBuffer{}
+	prev := slog.Default()
+	// The Restate server built by startTelemetryRun captures the default
+	// handler, so it must be installed first.
+	slog.SetDefault(slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(sink, nil))))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	runID := startTelemetryRun(t, func(int32) []string { return withUsage(text("done")) }, prompt)
+
+	var runSpan, stepSpan tracetest.SpanStub
+	for _, s := range exp.GetSpans() {
+		switch s.Name {
+		case "run":
+			runSpan = s
+		case "run.step":
+			stepSpan = s
+		}
+	}
+	if !runSpan.SpanContext.IsValid() || !stepSpan.SpanContext.IsValid() {
+		t.Fatalf("missing run or run.step span")
+	}
+	traceID := runSpan.SpanContext.TraceID().String()
+
+	base := map[string]bool{"time": true, "level": true, "msg": true, "trace_id": true, "span_id": true}
+	seen := map[string]map[string]any{}
+	for _, fields := range sink.lines(t) {
+		for key, value := range fields {
+			if !base[key] && !telemetry.Allowed(telemetry.SignalLogs, key) {
+				t.Errorf("log line carries disallowed key %q: %v", key, fields)
+			}
+			if s, ok := value.(string); ok && strings.Contains(s, prompt) {
+				t.Errorf("log line carries the prompt: %v", fields)
+			}
+		}
+		if fields["correlation_id"] != runID {
+			continue
+		}
+		msg, _ := fields["msg"].(string)
+		if _, dup := seen[msg]; !dup {
+			seen[msg] = fields
+		}
+		if got := fields["trace_id"]; got != traceID {
+			t.Errorf("%q trace_id = %v, want the run's %s", msg, got, traceID)
+		}
+	}
+
+	want := map[string]string{
+		"run started":                       runSpan.SpanContext.SpanID().String(),
+		"run step started":                  stepSpan.SpanContext.SpanID().String(),
+		"run step finished":                 stepSpan.SpanContext.SpanID().String(),
+		"run finished":                      runSpan.SpanContext.SpanID().String(),
+		"Invocation completed successfully": runSpan.SpanContext.SpanID().String(),
+	}
+	for msg, spanID := range want {
+		fields, ok := seen[msg]
+		if !ok {
+			t.Errorf("no %q line with correlation_id %s", msg, runID)
+			continue
+		}
+		if got := fields["span_id"]; got != spanID {
+			t.Errorf("%q span_id = %v, want %s", msg, got, spanID)
+		}
+	}
+	if f := seen["run finished"]; f != nil {
+		if f["run"] != runID || f[telemetry.AttrOutcome] != string(telemetry.OutcomeFinal) {
+			t.Errorf("run finished = %v, want run %s and outcome %s", f, runID, telemetry.OutcomeFinal)
+		}
+	}
+	if f := seen["run step finished"]; f != nil && f[telemetry.AttrStep] == nil {
+		t.Errorf("run step finished has no %s: %v", telemetry.AttrStep, f)
 	}
 }

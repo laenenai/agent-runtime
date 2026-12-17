@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"slices"
 	"sort"
@@ -238,6 +239,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	ctx = restate.WrapContext(ctx, telemetry.WithTraceContext(ctx, in.TraceContext))
 	runCtx, runSpan := agentTracer().Start(ctx, "run", trace.WithAttributes(runSpanAttrs(runID, correlation, attempt, in)...))
 	ctx = restate.WrapContext(ctx, runCtx)
+	// The SDK's own lines for this invocation (its completion or failure) are
+	// logged on its base context; bind the run's ids so they carry them too.
+	telemetry.BindLogScope(ctx)
+	idAttrs := runLogAttrs(runID, in)
+	runLog(ctx, ctx, "run started", idAttrs...)
 	runStartedAt := time.Now()
 	defer func() {
 		outcome := runOutcome(result.StopReason, retErr)
@@ -251,6 +257,9 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 			m := telemetry.Metrics()
 			m.Runs.Add(ctx, outcome, in.KinThread)
 			m.RunDuration.Record(ctx, outcome, time.Since(runStartedAt))
+			runLog(ctx, ctx, "run finished", append(slices.Clip(idAttrs), slog.String(telemetry.AttrOutcome, string(outcome)))...)
+		} else {
+			runLog(ctx, ctx, "run attempt failed; Restate retries it", idAttrs...)
 		}
 	}()
 
@@ -843,6 +852,25 @@ func traceIDFromContext(ctx context.Context) string {
 	return sc.TraceID().String()
 }
 
+// runLog writes one content-free run line through the invocation's logger, so
+// a line already written by an earlier attempt is not repeated while the SDK
+// replays the journal. logCtx supplies the trace, span and correlation ids; the
+// attrs must be allow-listed ids or enums, never content.
+func runLog(rc restate.Context, logCtx context.Context, msg string, attrs ...slog.Attr) {
+	rc.Log().LogAttrs(logCtx, slog.LevelInfo, msg, attrs...)
+}
+
+// runLogAttrs identifies a run in its log lines: the run id and, for a Kin
+// thread, its derived kt_ key. A legacy thread id is client-chosen and stays
+// out, as on the run span.
+func runLogAttrs(runID string, in RunInput) []slog.Attr {
+	attrs := []slog.Attr{slog.String("run", runID)}
+	if in.KinThread {
+		attrs = append(attrs, slog.String("kt", in.ThreadID))
+	}
+	return attrs
+}
+
 // runSpanAttrs are the attributes the run span carries. A legacy thread's id is
 // client-chosen, so only a Kin thread's derived kt_ key is exported.
 func runSpanAttrs(runID, correlation, attempt string, in RunInput) []attribute.KeyValue {
@@ -1148,9 +1176,17 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		StepFinishedID: finishedID,
 		TraceID:        traceIDFromContext(d.ctx),
 	}
-	_, stepSpan := agentTracer().Start(d.ctx, "run.step", trace.WithAttributes(stepSpanAttrs(stepID, d.attempt)...))
+	stepCtx, stepSpan := agentTracer().Start(d.ctx, "run.step", trace.WithAttributes(stepSpanAttrs(stepID, d.attempt)...))
 	defer stepSpan.End()
 	d.stepSpan = stepSpan.SpanContext()
+	stepAttrs := []slog.Attr{
+		slog.String("run", d.runID),
+		slog.String(telemetry.AttrStep, stepID),
+	}
+	if cause != "" {
+		stepAttrs = append(stepAttrs, slog.String(telemetry.AttrCausationID, cause))
+	}
+	runLog(d.ctx, stepCtx, "run step started", stepAttrs...)
 	stepStarted := time.Now()
 	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
 		c, err := StreamModelStep(trace.ContextWithSpan(rc, stepSpan), d.w.LLM, d.w.Pub, meta, req)
@@ -1171,8 +1207,10 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		stepSpan.SetStatus(codes.Error, "error")
 		m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeError)
 		m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
+		runLog(d.ctx, stepCtx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeError)))...)
 		return c, err
 	}
+	runLog(d.ctx, stepCtx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeSuccess)))...)
 	m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeSuccess)
 	m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
 	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionInput, int64(c.Usage.PromptTokens))

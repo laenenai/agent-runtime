@@ -386,7 +386,9 @@ func runtimeHandler(srv http.Handler, signer *toolauth.Signer, recipients ...*ag
 		})
 		break
 	}
-	mux.Handle("/", srv)
+	// Each Restate request gets a log scope, so the SDK's own lines carry the
+	// ids its handler binds (telemetry.BindLogScope).
+	mux.Handle("/", telemetry.LogScopeHandler(srv))
 	return mux
 }
 
