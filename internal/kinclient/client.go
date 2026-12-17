@@ -40,19 +40,49 @@ type Client struct {
 }
 
 // New returns a client for endpoint, which is the base URL of Kin's
-// service-caller listener. A nil httpc uses a client with no additional
-// configuration; every request still carries its own ten-second deadline.
-func New(endpoint string, httpc *http.Client) *Client {
+// service-caller listener. It refuses anything but https, or plain http to a
+// loopback host, the same rule the Kin JWKS registry applies: a public
+// plain-http endpoint would let anyone on the path read the call token. A nil
+// httpc uses a client with no additional configuration; every request still
+// carries its own ten-second deadline.
+func New(endpoint string, httpc *http.Client) (*Client, error) {
+	endpoint = strings.TrimRight(endpoint, "/")
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" || !secureEndpoint(u) {
+		return nil, errors.New("kinclient: endpoint must be https, or http to a loopback host")
+	}
 	if httpc == nil {
 		httpc = &http.Client{}
 	}
-	return &Client{endpoint: strings.TrimRight(endpoint, "/"), httpc: httpc}
+	return &Client{endpoint: endpoint, httpc: httpc}, nil
+}
+
+// secureEndpoint reports whether a request to u protects the call token in
+// transit. Plain http to a loopback host is allowed for tests and the dev
+// issuer; anywhere else it would expose the token to every hop.
+func secureEndpoint(u *url.URL) bool {
+	if u.Scheme == "https" {
+		return true
+	}
+	return u.Scheme == "http" && isLoopbackHost(u.Hostname())
+}
+
+// isLoopbackHost is the same set kinauth accepts for a plain-http JWKS URL.
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	default:
+		return false
+	}
 }
 
 // GetThreadSettings fetches the thread's current signed settings document
-// (README §2.8) and returns the compact JWS exactly as Kin served it. The call
-// is a POST with the call token as a Bearer credential; nothing travels in the
-// URL. A not_found answer is ErrThreadEnded.
+// (README §2.8) and returns the compact JWS exactly as Kin served it. The
+// returned document is unverified: the caller must pass it through
+// Registry.VerifySettings before trusting any value in it. The call is a POST
+// with the call token as a Bearer credential; nothing travels in the URL. A
+// not_found answer is ErrThreadEnded.
 func (c *Client) GetThreadSettings(ctx context.Context, callToken, thread string) (string, error) {
 	if c == nil || c.endpoint == "" {
 		return "", errors.New("kinclient: no endpoint configured")
@@ -62,10 +92,6 @@ func (c *Client) GetThreadSettings(ctx context.Context, callToken, thread string
 	}
 	if !threadIDRE.MatchString(thread) {
 		return "", errors.New("kinclient: invalid thread id")
-	}
-	base, err := url.Parse(c.endpoint)
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return "", errors.New("kinclient: endpoint must be an http or https URL")
 	}
 
 	body, err := json.Marshal(struct {
