@@ -149,6 +149,9 @@ digest), approvals, cancel, watch token, and an output grant for `/get`.
   stays.
 - **New:** the capability table (§3), the `history` claim (§3.1), the
   `end_thread` control action, `typs` replaced by capabilities.
+- **New declared code:** `approval_unavailable` (an approval needed while the
+  thread's `approval_wait_seconds` is 0), and the hold rule of §9a(1): no
+  hold without both `signals` and `landing`.
 - **Unchanged:** every other rule (§2–§15, §17 W-1 once approved), the
   conformance list except NAM-1 and the renamed ids.
 - **Needs the Kin lead's agreement** before merging.
@@ -187,6 +190,50 @@ digest), approvals, cancel, watch token, and an output grant for `/get`.
 7. **Last R3 task:** remove the legacy run-token path and `authn.RunClaims`
    from the gateway once signed approvals, controls and watch are in.
 8. **Conformance:** NAM-1 removed from the mapping; ids otherwise unchanged.
+
+## 9a. Capability behaviour
+
+**(1) Approvals without `signals` and/or `landing`.**
+- The **in-run wait** works for every app: the app learns of a pending
+  approval from `WatchRun`'s `approval.requested` event (live view) and from
+  `GetRunStatus` (`awaiting_approval`, no content), and answers with a signed
+  `app-approval+jwt`.
+- **Holding** (pausing up to `approval_hold_seconds`, §9a of the contract)
+  needs **both** `signals` and `landing`: without them the app could never
+  learn that the run was held or resolved. For an app missing either, the
+  runtime treats `approval_hold_seconds` as 0: an unanswered approval times
+  out and the tool call is refused (fails closed); the run is never held.
+- An app that wants **no approvals at all** sets `approval_wait_seconds` to 0:
+  a tool that needs approval is refused at once with the declared code
+  `approval_unavailable`.
+- Why: nothing is lost silently. Without the capabilities a held run would
+  need, a missed approval can only ever **refuse** the action, never leave it
+  waiting unseen or run it.
+
+**(2) Capability changes while threads are live.** Capabilities are
+snapshotted into the thread record at `CreateThread`.
+- Turning a capability **off** on the issuer entry is a tightening (like
+  §2.8) and applies **at once** to live threads:
+  - `connections`: credentials stop being injected at the next tool call;
+  - `signals`: delivery stops; pending signals are dropped, counted and
+    audited;
+  - held runs of that app expire at their hold end without continuation
+    (`approval_resolved` can no longer be pushed; the app's own deadline
+    handles it); the other capabilities likewise stop being called from the
+    next step.
+- Turning a capability **on** applies to **new threads only**.
+- Each case has a test in the migration plan (Task 2b).
+
+**(3) Built-in defaults store no tenant data.** The `context` default is
+caller-sent history (the runtime stores nothing beyond the run as today); the
+`memory` default is none; the `skills` default reads static per-app
+directories configured by the operator (not tenant content). There is nothing
+new to seal or shred.
+
+**(4) Cut-over is a hard cut.** Kin is not live and its signer (P4) is not
+built, so there is no drain window. From migration Task 1, old `kin-…` `typ`
+values are refused (`unauthenticated`, identical to an unknown `typ`). Dev
+data is reset with `mise run dev:reset`.
 
 ## 10. Decisions
 

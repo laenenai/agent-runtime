@@ -51,6 +51,19 @@
 
 - [ ] Tests first; implement; run; commit `feat(appauth): issuer entries with capability flags (default off)`.
 
+### Task 2b: Capability behaviour (design §9a)
+
+**Files:**
+- Modify: `internal/appauth/registry.go` (snapshot of capabilities into the thread record at `CreateThread`; a live lookup of the issuer entry for tightening), `internal/agent/thread.go` (store the snapshot), the settings path (`approval_hold_seconds` treated as 0 unless the thread's app has both `signals` and `landing`), the approval path (`approval_wait_seconds = 0` → `approval_unavailable`).
+- Tests:
+  - `TestNoHoldWithoutSignalsAndLanding` (unanswered approval times out and the tool is refused; never held);
+  - `TestApprovalUnavailableWhenWaitZero`;
+  - `TestCapabilityOffAppliesToLiveThreads` (connections stop injecting; signals stop and pending ones are dropped and audited; a held run expires at hold end without continuation);
+  - `TestCapabilityOnOnlyNewThreads`.
+  Parts that depend on R3 (held runs, signals) are written as skipped stubs naming the R3 task that enables them.
+
+- [ ] Tests first; implement the snapshot, the hold rule and `approval_unavailable`; run; commit `feat(appauth): capability snapshot, tightening and approval rules`.
+
 ### Task 3: Rename packages, thread key and telemetry names
 
 **Files:**
@@ -81,5 +94,5 @@
 ## Order
 
 Task 1 waits for the Kin lead. Tasks 2 and 3 can start now, on the current
-`kin-…` constants (Task 1 swaps them later); then Task 4, then Task 5. All
+`kin-…` constants (Task 1 swaps them later); Task 2b after Task 2; then Task 4, then Task 5. All
 five merge before R3 Task 1 starts.
