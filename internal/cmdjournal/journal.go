@@ -51,6 +51,13 @@ const (
 	journalKeyID = keyring.KeyID("cmdjournal")
 )
 
+// journalKEKID derives the keyring KEK id for one tenant's journal from the
+// tenant key. It is separate from natsx.WorkspaceKEKID (the workspace KEK)
+// and from the per-person sub-keys, which are addressed by (tenant, person).
+func journalKEKID(k tenancy.Key) keyring.KEKID {
+	return keyring.KEKID("agent-runtime-journal-t-" + k.String())
+}
+
 // The signed object types the journal may hold. Everything else, including a
 // message token or a job document, is refused: the journal holds applied
 // commands only.
@@ -219,9 +226,9 @@ func personPrefix(k tenancy.Key, hash string) string {
 
 // personKEKID derives the keyring KEK id for a person's sub-key from the
 // tenant key and the person hash, so the raw person id never reaches the key
-// manager.
+// manager. It is separate from journalKEKID, the tenant journal's own key.
 func personKEKID(k tenancy.Key, hash string) keyring.KEKID {
-	return keyring.KEKID("agent-runtime-journal-" + k.String() + "-" + hash)
+	return keyring.KEKID("agent-runtime-journal-p-" + k.String() + "-" + hash)
 }
 
 // personDEKKey names the record that holds a person's wrapped journal DEK.
@@ -296,12 +303,12 @@ func newEntryID(at time.Time) (string, error) {
 	return fmt.Sprintf("%020d_%s", at.UnixNano(), hex.EncodeToString(random[:])), nil
 }
 
-// tenantDEK returns the tenant's journal DEK, minting it under the tenant key's
-// KEK on first use and recording its wrapped form at tenantDEKKey. A concurrent
+// tenantDEK returns the tenant's journal DEK, minting it under journalKEKID(k)
+// on first use and recording its wrapped form at tenantDEKKey. A concurrent
 // first writer is resolved by Create, so every process converges on one DEK.
 func (j *Journal) tenantDEK(ctx context.Context, k tenancy.Key) (keyring.DEK, error) {
 	key := tenantDEKKey(k)
-	kekID := natsx.WorkspaceKEKID(k)
+	kekID := journalKEKID(k)
 	entry, err := j.kv.Get(ctx, key)
 	if err == nil {
 		wrapped, err := decodeWrapped(entry.Value())
@@ -619,8 +626,8 @@ func (j *Journal) EraseTenant(ctx context.Context, tenant tenancy.Key) error {
 			return fmt.Errorf("cmdjournal: destroy person key: %w", err)
 		}
 	}
-	if err := j.km.DestroyKEK(ctx, natsx.WorkspaceKEKID(tenant)); err != nil && !errors.Is(err, keyring.ErrKEKNotFound) {
-		return fmt.Errorf("cmdjournal: destroy tenant key: %w", err)
+	if err := j.km.DestroyKEK(ctx, journalKEKID(tenant)); err != nil && !errors.Is(err, keyring.ErrKEKNotFound) {
+		return fmt.Errorf("cmdjournal: destroy tenant journal key: %w", err)
 	}
 	for _, key := range keys {
 		if err := j.purgeKey(ctx, key); err != nil {

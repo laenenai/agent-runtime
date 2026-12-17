@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/cmdjournal"
 	"github.com/laenenai/agent-runtime/internal/keyring"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -210,6 +212,84 @@ func TestJournalHoldsOnlyEnvelopes(t *testing.T) {
 	}
 	if len(got) != len(want) {
 		t.Errorf("replayed %d entries after refusals, want %d", len(got), len(want))
+	}
+}
+
+// recordingKeys wraps a key manager and records the KEK ids the journal mints
+// and destroys, so a test can prove the journal key and the per-person sub-key
+// ids are distinct.
+type recordingKeys struct {
+	keyring.KeyManager
+	mu        sync.Mutex
+	generated []keyring.KEKID
+	destroyed []keyring.KEKID
+}
+
+func (r *recordingKeys) GenerateDEK(ctx context.Context, kekID keyring.KEKID, keyID keyring.KeyID) (keyring.DEK, keyring.WrappedDEK, error) {
+	r.mu.Lock()
+	r.generated = append(r.generated, kekID)
+	r.mu.Unlock()
+	return r.KeyManager.GenerateDEK(ctx, kekID, keyID)
+}
+
+func (r *recordingKeys) DestroyKEK(ctx context.Context, kekID keyring.KEKID) error {
+	r.mu.Lock()
+	r.destroyed = append(r.destroyed, kekID)
+	r.mu.Unlock()
+	return r.KeyManager.DestroyKEK(ctx, kekID)
+}
+
+// TestJournalKeyIDsDoNotCollide proves the journal's own tenant key and the
+// per-person sub-key are distinct from each other and from the workspace KEK.
+func TestJournalKeyIDsDoNotCollide(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	km := &recordingKeys{KeyManager: testenv.Keys(t)}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	j, err := cmdjournal.Open(ctx, js, km, cmdjournal.Config{})
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	tenant := tenancy.KeyFor("https://app.test", "t1")
+	const person = "idn_person_a"
+
+	if err := j.Append(ctx, tenant, testEnvelope(t, "app-thread-settings+jwt", `{"settings_version":1}`), ""); err != nil {
+		t.Fatalf("append tenant entry: %v", err)
+	}
+	if err := j.Append(ctx, tenant, testEnvelope(t, "app-control+jwt", `{"action":"erase_subject","person":"`+person+`"}`), person); err != nil {
+		t.Fatalf("append person entry: %v", err)
+	}
+
+	km.mu.Lock()
+	generated := append([]keyring.KEKID(nil), km.generated...)
+	km.mu.Unlock()
+	if len(generated) != 2 {
+		t.Fatalf("generated KEK ids = %v, want 2", generated)
+	}
+	wantTenant := keyring.KEKID("agent-runtime-journal-t-" + tenant.String())
+	wantPerson := keyring.KEKID("agent-runtime-journal-p-" + tenant.String() + "-" + personHash(person))
+	if generated[0] != wantTenant {
+		t.Errorf("tenant journal KEK id = %q, want %q", generated[0], wantTenant)
+	}
+	if generated[1] != wantPerson {
+		t.Errorf("person sub-key KEK id = %q, want %q", generated[1], wantPerson)
+	}
+	if generated[0] == generated[1] {
+		t.Errorf("tenant journal KEK id and person sub-key KEK id collide at %q", generated[0])
+	}
+	if generated[0] == natsx.WorkspaceKEKID(tenant) || generated[1] == natsx.WorkspaceKEKID(tenant) {
+		t.Errorf("a journal KEK id collides with the workspace KEK %q", natsx.WorkspaceKEKID(tenant))
+	}
+
+	if err := j.ErasePerson(ctx, tenant, person); err != nil {
+		t.Fatalf("erase person: %v", err)
+	}
+	km.mu.Lock()
+	destroyed := append([]keyring.KEKID(nil), km.destroyed...)
+	km.mu.Unlock()
+	if len(destroyed) != 1 || destroyed[0] != wantPerson {
+		t.Errorf("destroyed KEK ids = %v, want only the person sub-key %q", destroyed, wantPerson)
 	}
 }
 
@@ -408,10 +488,18 @@ func TestEraseSubjectErasesOnlyThatPerson(t *testing.T) {
 // while another tenant is unaffected.
 func TestOffboardTenantLeavesNothingReadable(t *testing.T) {
 	t.Parallel()
-	ctx, js, j, _ := newTestJournal(t, nil, 0)
+	ctx, js, j, km := newTestJournal(t, nil, 0)
 	t1 := tenancy.KeyFor("https://app.test", "t1")
 	t2 := tenancy.KeyFor("https://app.test", "t2")
 	const person = "idn_person_a"
+
+	workspace, err := natsx.WorkspaceBucket(ctx, js, t1, km)
+	if err != nil {
+		t.Fatalf("open workspace: %v", err)
+	}
+	if _, err := workspace.Put(ctx, t1, "th1", "artifacts/x.txt", strings.NewReader("workspace data")); err != nil {
+		t.Fatalf("put workspace object: %v", err)
+	}
 
 	tenantEnv := testEnvelope(t, "app-thread-settings+jwt", `{"settings_version":1}`)
 	personEnv := testEnvelope(t, "app-control+jwt", `{"action":"erase_subject","person":"`+person+`"}`)
@@ -442,6 +530,36 @@ func TestOffboardTenantLeavesNothingReadable(t *testing.T) {
 	if err := j.EraseTenant(ctx, t1); err != nil {
 		t.Fatalf("erase tenant: %v", err)
 	}
+
+	// EraseTenant owns the journal's keys only; the shared workspace KEK must
+	// still exist and its objects must stay readable.
+	lister, ok := km.(keyring.KEKVersionLister)
+	if !ok {
+		t.Fatal("key manager does not expose CurrentKEKVersion")
+	}
+	if _, err := lister.CurrentKEKVersion(ctx, natsx.WorkspaceKEKID(t1)); err != nil {
+		t.Errorf("workspace KEK is gone after EraseTenant: %v", err)
+	}
+	reopened, err := natsx.WorkspaceBucket(ctx, js, t1, km)
+	if err != nil {
+		t.Fatalf("reopen workspace after EraseTenant: %v", err)
+	}
+	rc, err := reopened.Get(ctx, t1, "th1", "artifacts/x.txt")
+	if err != nil {
+		t.Fatalf("workspace object unreadable after EraseTenant: %v", err)
+	}
+	data, readErr := io.ReadAll(rc)
+	closeErr := rc.Close()
+	if readErr != nil {
+		t.Fatalf("read workspace object after EraseTenant: %v", readErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close workspace object after EraseTenant: %v", closeErr)
+	}
+	if string(data) != "workspace data" {
+		t.Errorf("workspace data = %q after EraseTenant, want it intact", data)
+	}
+
 	if got, err := j.Replay(ctx, t1, time.Time{}); err != nil {
 		t.Fatalf("replay erased tenant: %v", err)
 	} else if len(got) != 0 {
