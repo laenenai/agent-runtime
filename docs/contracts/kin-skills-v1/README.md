@@ -1850,8 +1850,9 @@ both per thread and per message.
   random 128-bit `jti`, unique across **all** such types from one issuer: the
   message token (`kin-message+jwt`), a control command (`kin-control+jwt`), an
   approval command (`kin-approval+jwt`), the connect intent
-  (`kin-connect+jwt`), the connect confirm (`kin-connect-confirm+jwt`) and the
-  job document (`kin-job+jwt`). The runtime's replay store can then key them as
+  (`kin-connect+jwt`), the connect confirm (`kin-connect-confirm+jwt`), the
+  connection descriptor (`kin-connection+jwt`) and the job document
+  (`kin-job+jwt`). The runtime's replay store can then key them as
   `kin:<iss>:<jti>` without the type, and a `jti` used by one type is refused
   for any other (erratum E-2). The settings document carries no jti; it is
   ordered by settings_version (§2.8).
@@ -2428,5 +2429,5 @@ subjects. Kin accepted this erratum with two additions.
 
 | Item | Disposition |
 |---|---|
-| Replay key space | Done (§13): the runtime keys Kin-signed tokens' and commands' `jti`s as `kin:<iss>:<jti>`, across all such types; Kin's signer uses random 128-bit `jti`s, unique across all types from one issuer — the message token (`kin-message+jwt`), a control command (`kin-control+jwt`), an approval command (`kin-approval+jwt`), the connect intent (`kin-connect+jwt`), the connect confirm (`kin-connect-confirm+jwt`) and the job document (`kin-job+jwt`) — with a test in Kin's P4 suite. The settings document carries no jti; it is ordered by settings_version (§2.8). Accepted by the Kin lead. |
+| Replay key space | Done (§13): the runtime keys Kin-signed tokens' and commands' `jti`s as `kin:<iss>:<jti>`, across all such types; Kin's signer uses random 128-bit `jti`s, unique across all types from one issuer — the message token (`kin-message+jwt`), a control command (`kin-control+jwt`), an approval command (`kin-approval+jwt`), the connect intent (`kin-connect+jwt`), the connect confirm (`kin-connect-confirm+jwt`), the connection descriptor (`kin-connection+jwt`) and the job document (`kin-job+jwt`) — with a test in Kin's P4 suite. The settings document carries no jti; it is ordered by settings_version (§2.8). Accepted by the Kin lead. |
 
