@@ -617,7 +617,8 @@ func TestDevSettingsAndMessage(t *testing.T) {
 	reg := kinTestRegistry(t, srv)
 
 	status, raw := postJSON(t, srv, "/settings", `{
-		"thread":"kin-thread-1","tenant":"t1","space":"s1","owner":"u1"
+		"thread":"kin-thread-1","tenant":"t1","space":"s1","owner":"u1",
+		"ctx":{"flowdoc":"CANARY-OBS-test"}
 	}`)
 	if status != http.StatusOK {
 		t.Fatalf("POST /settings status = %d: %s", status, raw)
@@ -642,6 +643,9 @@ func TestDevSettingsAndMessage(t *testing.T) {
 	}
 	if settings.Ceiling.Level != "internal" || len(settings.Ceiling.Compartments) != 0 {
 		t.Errorf("ceiling = %+v, want internal with no compartments", settings.Ceiling)
+	}
+	if settings.Ctx["flowdoc"] != "CANARY-OBS-test" {
+		t.Errorf("ctx = %v, want flowdoc=CANARY-OBS-test", settings.Ctx)
 	}
 	if settings.Limits.ModelCalls == 0 || settings.Limits.Seconds == 0 ||
 		settings.Limits.MaxRunSeconds < settings.Limits.Seconds {

@@ -18,6 +18,7 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"gopkg.in/yaml.v3"
 
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -113,6 +114,37 @@ func TestRenderDenyList(t *testing.T) {
 	}
 	if !bytes.Equal(got, golden) {
 		t.Errorf("rendered config differs from %s;\n--- got ---\n%s\n--- want ---\n%s", goldenPath, got, golden)
+	}
+}
+
+// TestRenderTracingWhenEnvSet proves the template renders the agentgateway
+// tracing block only when the dev stack set the OTLP endpoint, and that the
+// endpoint and header stay in the environment rather than the rendered file.
+func TestRenderTracingWhenEnvSet(t *testing.T) {
+	t.Setenv("AGENTGATEWAY_OTEL_ENDPOINT", "http://host.docker.internal:15080/api/default/v1/traces")
+	tmpl, err := parseTemplate(templatePath)
+	if err != nil {
+		t.Fatalf("parseTemplate(%s): %v", templatePath, err)
+	}
+	got, err := RenderConfig(tmpl, nil)
+	if err != nil {
+		t.Fatalf("RenderConfig: %v", err)
+	}
+	var cfg struct {
+		Config struct {
+			Tracing *struct {
+				RandomSampling any `yaml:"randomSampling"`
+			} `yaml:"tracing"`
+		} `yaml:"config"`
+	}
+	if err := yaml.Unmarshal(got, &cfg); err != nil {
+		t.Fatalf("rendered config is not YAML: %v\n%s", err, got)
+	}
+	if cfg.Config.Tracing == nil || cfg.Config.Tracing.RandomSampling != true {
+		t.Fatalf("rendered config has no tracing block with randomSampling: true:\n%s", got)
+	}
+	if bytes.Contains(got, []byte("Basic ")) {
+		t.Errorf("rendered config carries the auth header:\n%s", got)
 	}
 }
 

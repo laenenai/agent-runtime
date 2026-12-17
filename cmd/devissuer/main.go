@@ -650,11 +650,12 @@ func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
 // issuer fills in the version, ceiling, limits and model policy; production
 // Kin owns those values.
 type settingsRequest struct {
-	Thread          string `json:"thread"`
-	Tenant          string `json:"tenant"`
-	Space           string `json:"space"`
-	Owner           string `json:"owner"`
-	SettingsVersion uint64 `json:"settings_version"`
+	Thread          string            `json:"thread"`
+	Tenant          string            `json:"tenant"`
+	Space           string            `json:"space"`
+	Owner           string            `json:"owner"`
+	SettingsVersion uint64            `json:"settings_version"`
+	Ctx             map[string]string `json:"ctx,omitempty"`
 }
 
 // settingsResponse carries the compact JWS CreateThread verifies and the
@@ -750,6 +751,7 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 		},
 		ApprovalWaitSeconds: 600,
 		ApprovalHoldSeconds: 86400,
+		Ctx:                 req.Ctx,
 		ModelPolicy: devModelPolicy{
 			AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 			AllowedModels:  []string{},

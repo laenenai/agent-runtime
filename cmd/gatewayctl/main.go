@@ -341,10 +341,11 @@ type templateData struct {
 }
 
 // parseTemplate parses the agentgateway config template and registers the
-// celList function its deny-list rule uses.
+// celList function its deny-list rule uses, plus env so the template can enable
+// the tracing block only when the dev stack exports telemetry.
 func parseTemplate(path string) (*template.Template, error) {
 	tmpl, err := template.New(filepath.Base(path)).
-		Funcs(template.FuncMap{"celList": celList}).
+		Funcs(template.FuncMap{"celList": celList, "env": os.Getenv}).
 		ParseFiles(path)
 	if err != nil {
 		return nil, fmt.Errorf("gatewayctl: parse template %s: %w", path, err)

@@ -47,6 +47,38 @@ nats_apigw_password="dev-apigw-password"
 nats_bridge_password="dev-bridge-password"
 nats_node_password="dev-node-password"
 
+# --- telemetry -------------------------------------------------------------
+#
+# Export to Kin's OpenObserve only when it answers on 15080. The endpoint and
+# the Basic auth header come from the environment or Kin's dev defaults; neither
+# is ever printed or written to a file. The standard OTEL_* variables are for
+# the Go processes; agentgateway's exporter takes a full /v1/traces URL and a
+# CEL-quoted header value, so it gets its own pair.
+obs_port="${AR_OPENOBSERVE_PORT:-15080}"
+obs_org="${OPENOBSERVE_ORG:-default}"
+obs_email="${OPENOBSERVE_ROOT_USER_EMAIL:-root@example.com}"
+obs_pass="${OPENOBSERVE_ROOT_PASSWORD:-Complexpass!123}"
+otel_endpoint=""
+otel_headers=""
+otel_logs_exporter=""
+agentgateway_otel_endpoint=""
+agentgateway_otel_headers=""
+if curl -fsS --max-time 2 -u "${obs_email}:${obs_pass}" \
+  "http://127.0.0.1:${obs_port}/healthz" >/dev/null 2>&1; then
+  otel_endpoint="http://127.0.0.1:${obs_port}/api/${obs_org}"
+  otel_basic="$(printf '%s:%s' "$obs_email" "$obs_pass" | base64 | tr -d '\n')"
+  otel_headers="Authorization=Basic ${otel_basic}"
+  otel_logs_exporter="otlp"
+  agentgateway_otel_endpoint="http://host.docker.internal:${obs_port}/api/${obs_org}/v1/traces"
+  agentgateway_otel_headers="Authorization=\"Basic ${otel_basic}\""
+fi
+export OTEL_EXPORTER_OTLP_ENDPOINT="$otel_endpoint" \
+  OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf" \
+  OTEL_EXPORTER_OTLP_HEADERS="$otel_headers" \
+  OTEL_LOGS_EXPORTER="$otel_logs_exporter" \
+  AR_AGENTGATEWAY_OTEL_ENDPOINT="$agentgateway_otel_endpoint" \
+  AR_AGENTGATEWAY_OTEL_HEADERS="$agentgateway_otel_headers"
+
 # `mise run dev-up` starts just the containers; it still needs the same
 # certificates and encryption key, so it comes through this path rather than
 # asking the developer to reproduce the generation by hand.
@@ -179,7 +211,7 @@ spawn() { # name command...
   local name="$1"
   shift
   : >"$logs/$name.log"
-  "$@" >>"$logs/$name.log" 2>&1 &
+  OTEL_SERVICE_NAME="agent-runtime-${name}" "$@" >>"$logs/$name.log" 2>&1 &
   children+=("$!")
   names+=("$name")
 }
@@ -317,6 +349,7 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     SKILL_URL_HOSTS=file \
     OUTPUT_URL_HOSTS=127.0.0.1 \
     OUTPUT_ALLOW_PRIVATE=true \
+    OTEL_SERVICE_NAME=agent-runtime-runtime \
     RESTATE_INGRESS="$ingress_url" \
     LISTEN="$runtime_addr"
   exec build/bin/runtime
@@ -368,7 +401,8 @@ fi
     NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=apigw \
-    NATS_PASSWORD="$nats_apigw_password"
+    NATS_PASSWORD="$nats_apigw_password" \
+    OTEL_SERVICE_NAME=agent-runtime-apigw
   exec build/bin/apigw
 ) >>"$logs/apigw.log" 2>&1 &
 children+=("$!")

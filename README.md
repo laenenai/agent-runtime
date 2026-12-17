@@ -287,6 +287,10 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
 mise run smoke
 ```
 
+With Kin's OpenObserve running on 15080, `mise run dev` exports telemetry to it
+and `mise run observe:verify` checks that one Kin-style message's trace and logs
+arrived with no forbidden key or canary value.
+
 ### Firecracker on macOS
 
 ```bash

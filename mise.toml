@@ -119,6 +119,10 @@ run = "images/build.sh"
 description = "End-to-end smoke test against a running dev stack (see README)."
 run = "bash scripts/smoke.sh"
 
+[tasks."observe:verify"]
+description = "Send one Kin-style message through the dev stack and verify its telemetry reached Kin's OpenObserve."
+run = "bash scripts/observe-verify.sh"
+
 [tasks.image-docker]
 description = "Build agent-sandbox-<variant>:dev for the local docker backend; arg: [variant], default base (e.g. docs)."
 run = "bash images/docker-image.sh"
