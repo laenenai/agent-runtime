@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Revision 5** (2026-12-17): answers the independent review rounds 1–4 and contract erratum E-5 (§9a.9)
+**Revision 6** (2026-12-17): answers the independent review rounds 1–5 and contract errata E-3, E-4 and E-5
 (`r3-plan-review.md`), Kin's rulings 1–4 and contract errata E-3 and E-4. See
-"Review response" and "Review response, rounds 2, 3 and 4" at the end.
+"Review response" and "Review response, rounds 2 to 5" at the end.
 
 **Goal:** Kin can stop, resume and cancel runs and approve actions with signed
 commands; a run can wait for an approval longer than it may live and continue
@@ -121,15 +121,19 @@ R3 implementations, marked `// R4:`.
 ### Task 1b: Optional space in thread settings (erratum E-4)
 
 **Files:**
-- Modify: `internal/kinauth/settings.go`, `internal/kinauth/claims_test.go`, `internal/agent/thread.go` (update rule)
+- Modify: `internal/kinauth/settings.go`, `internal/kinauth/claims_test.go`, `internal/agent/thread.go` (update rule at :311; `ThreadOwner` and its checks at :506, :537, :541, :561), `internal/apigw/kin.go` (newer-settings check at :363; `ThreadOwner` claim and owner check at :80, :122), `internal/apigw/kin_send_test.go`, `internal/apigw/kin_test.go` (R5-1)
+- Space is **not** part of ownership identity: `ThreadOwner` keeps `Tenant` and `Thread` only (the `Space` field is removed; the stored-owner comparisons drop it), and the newer-settings check at `kin.go:363` no longer compares `Space`. A `CreateThread` retry with the same document stays idempotent; a retry with a later version whose space moved is handled as an update, not `already_exists`.
 
 **Interfaces:**
 - Produces: `Settings.Space` may be `""`; no freeze rule: an update may set, change or clear `space`.
 - [ ] **Step 1: Failing tests**
   - `TestSettingsSpaceOptional`: `space` absent → accepted, `Space == ""`; `space` empty → accepted; `space` `"bad space"` → refused (SPC-2).
   - `TestUpdateSpaceMayChange`: stored `""` → `"spc_1"` accepted; `"spc_1"` → `"spc_2"` accepted; `"spc_1"` → no space accepted; `"bad space"` refused (R3-3).
-  - `TestSpaceMoveAppliesNextStep` (in `internal/agent`, with Task 5's `CheckRun`): an S2 skill stop is in force; a running run in S1 is not stopped; `UpdateThreadSettings` moves the thread to S2; the run is stopped at its next step; an S1 stop no longer matches it.
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/kinauth/ ./internal/agent/ -run 'SettingsSpace|UpdateSpace|SpaceMove' -count=1` (`TestSpaceMoveAppliesNextStep` is written here and runs green once Task 5 lands; until then it is skipped with `t.Skip("needs Task 5")`, removed in Task 5).
+  - `TestSendMessageAfterSpaceMove`: a message token names a newer `settings_version` whose space moved; the fetched settings are accepted, stored, and the message runs (R5-1).
+  - `TestCreateThreadRetryAfterSpaceMove`: `CreateThread` with the original document after an update moved the space → idempotent success (no `already_exists`), the stored settings keep the newer space (R5-1).
+  - `TestUpdateSpaceClearStopsMatching` (SPC-3, clearing half): an S1 stop stops a run in S1; an update clears the space; from the next step the S1 stop no longer matches, while a tenant-wide stop still does.
+  - `TestSpaceMoveAppliesNextStep` (SPC-3, moving half; in `internal/agent`, with Task 5's `CheckRun`): an S2 skill stop is in force; a running run in S1 is not stopped; `UpdateThreadSettings` moves the thread to S2; the run is stopped at its next step; an S1 stop no longer matches it.
+- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/kinauth/ ./internal/agent/ ./internal/apigw/ -run 'SettingsSpace|UpdateSpace|SpaceMove|SendMessageAfterSpaceMove|CreateThreadRetryAfterSpaceMove' -count=1` (`TestSpaceMoveAppliesNextStep` and `TestUpdateSpaceClearStopsMatching` are written here and run green once Task 5 lands; until then they are skipped with `t.Skip("needs Task 5")`, removed in Task 5).
 - [ ] **Step 3: Implement** — in the id loop, `space` is checked only when present and non-empty.
 - [ ] **Step 4: Run, expect PASS**, plus `./internal/kinauth/ ./internal/apigw/`.
 - [ ] **Step 5: Commit** `fix(kinauth): space in thread settings is optional (erratum E-4)`
@@ -206,7 +210,7 @@ R3 implementations, marked `// R4:`.
 - [ ] **Step 2: Run, expect FAIL.** `./internal/runrecord/ ./internal/apigw/ -run 'KinApprove|LiteApprove|Cred'`, `./internal/agent/ -run 'ApprovalRequestedCarries|ActionProfile'`
 - [ ] **Step 3: Implement** — `Approve`: read the run record (fail closed); home profile → require `kin_approval` + issuer certificate, verify, bind, confirm. **Decide (R2-3)** is ONE CAS on the approval record, `pending → decided{decision, approver}`:
   - the gateway wins the CAS → it sends a durable one-way Restate call `ApprovalDelivery/Deliver(approval key)` (idempotency key = the approval key), whose handler resolves the run's awakeable, retrying 10 attempts from 1 s doubling to a 60 s cap (about 5 minutes); then the gateway answers OK. If the one-way send itself fails (ingress down), the gateway answers `Unavailable`; the decision is already recorded, so Kin's re-signed retry takes the E-3 "same decision" path, which re-sends the delivery (R4-3);
-  - **delivery backstop (R4-3):** while waiting, the run also wakes every 60 s (a durable Restate sleep) and reads its approval record; a `decided` record is acted on at once, so an approved action never waits for `approval_wait_seconds`. If that read fails 3 times in a row after the record was seen `decided`, or delivery is exhausted and the record cannot be read, the run stops with outcome `stopped`, reason `decision_delivery_failed`, and lands with it;
+  - **delivery backstop (R4-3):** while waiting, the run also wakes on a durable Restate sleep and reads its approval record, first after 60 s, then doubling to a 15-minute cap (60, 120, 240, 480, 900, 900, … s); a `decided` record is acted on at once, so an approved action never waits for `approval_wait_seconds`. Journal bound: for the maximum wait of 86,400 s that is at most 4 + ⌈(86,400 − 900) / 900⌉ = 4 + 95 = 99 polls, about 200 journal entries (a sleep and a read each) per approval. If that read fails 3 times in a row after the record was seen `decided`, or delivery is exhausted and the record cannot be read, the run stops with outcome `stopped`, reason `decision_delivery_failed`, counted on `agentruntime.kin.refusals{reason="decision_delivery_failed"}`, and lands with it. **This reaches Kin only through landing, which is R4** (`// R4:` in Task 7); in R3 Kin sees it in the run's events through `WatchRun`;
   - the gateway loses the CAS → it reads the record and applies erratum E-3 (Task 7);
   - the run's timeout and cancel paths do the same CAS from `pending` (`→ held`, `→ cancelled`, `→ expired`) inside a journaled step; if the run loses because the record is `decided`, it proceeds with the stored decision.
   "Accepted" is answered only after winning the CAS. The run, not the gateway, publishes `approval.resolved`.
@@ -215,7 +219,7 @@ R3 implementations, marked `// R4:`.
     |---|---|---|---|---|---|
     | timeout wins | run CAS `pending→held` before the gateway's CAS | 0 | yes | `approval_not_pending` | held |
     | gateway wins, then timer | gateway CAS `pending→decided`, then the timer fires; the run's CAS loses and it follows the stored decision | 1 | no (no `Put`, no `Lander`, no held event) | OK | decided |
-    | gateway wins, delivery fails | gateway CAS wins, `Deliver` never reaches the run; the run's 60 s poll finds `decided` and acts within 60 s (asserted with a fake clock), not at the wait's timer | 1 | no | OK | decided |
+    | gateway wins, delivery fails | gateway CAS wins, `Deliver` never reaches the run; the run's next poll finds `decided` and acts within that poll interval (at most 15 minutes, 60 s for an early decision; asserted with a fake clock), not at the wait's timer | 1 | no | OK | decided |
     | decision undeliverable | gateway CAS wins, delivery fails, and the run's record reads fail | 0 | no | OK | decided; run ends `stopped` / `decision_delivery_failed` |
     | cancel first | handler CAS `pending→cancelled`, then Decide | 0 | no | `approval_not_pending` | cancelled |
     | decide first | Decide CAS wins, then cancel | 0 (the run's pre-tool cancel check stops it) | no | OK | decided (cancel answers `stale` for the approval; the run ends `cancelled`) |
@@ -308,7 +312,7 @@ R3 implementations, marked `// R4:`.
   - `type Lander interface { LandAwaitingApproval(ctx context.Context, run string, p Pending) error }` — R3 `noopLander` (`// R4: LandRun`)
   - event `approval.resolved{reason: "held", held_until}` published in the **same journaled step** that decides the timeout; run record state → `held`; `RUN_FINISHED` outcome `awaiting_approval`
   - `Approve` on a non-pending approval follows contract erratum E-3 (§9, agreed by Kin):
-    - the SAME (run, approval, decision, approver) re-signed by Kin's outbox after success → the original success, and the action ran once (test `TestApproveResignedSameDecisionIdempotent`, APNP-1); its `jti` is still checked and recorded, so a byte-identical replay stays `unauthenticated`;
+    - the SAME (run, approval, decision, approver) re-signed by Kin's outbox after success → the original success, and the action ran once (test `TestApproveResignedSameDecisionIdempotent`, APNP-1); its `jti` is still checked and recorded, so a byte-identical replay stays `unauthenticated`. This includes an `Approve` arriving after a continuation already moved the record `held → decided` with the same (decision, approver): it gets the original success, and the action still runs once through the continuation (`TestApproveAfterContinuationSameDecision`, APNP-1; R5-3);
     - a different decision or approver on a decided approval → `FailedPrecondition` `approval_not_pending` (`TestApproveDifferentDecisionRefused`, APNP-2);
     - a held, expired or unknown approval → `FailedPrecondition` `approval_not_pending` (`TestApproveAfterHoldRefused`, APNP-3);
     - the approver is stored and compared **exactly as Kin sends it** in the signed command: `ApprovalCommand.Approver` is Kin's opaque, per-tenant keyed id. No runtime key is involved (R3-5). It lives only in the approval record (`approvalstate.Record.Approver`) and the access-controlled audit stream; it is never logged, put in telemetry or used as a metric label
@@ -361,7 +365,7 @@ R3 implementations, marked `// R4:`.
 - Modify: `internal/conformance/list_test.go`, `docs/contracts/kin-skills-v1/conformance/tests.yaml` (+ `mise run conformance-json`)
 - [ ] **Step 1: Failing test** `TestR3RuntimeCovered`.
 - [ ] **Step 2: Run, expect FAIL** listing the uncovered IDs.
-- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, APNP-1..3 (Task 7), SPC-2 (Task 1b), CTL-1..6, CAN-1, CAN-3..8, CON-1..5, SPC-1, NAM-1, NAM-2 to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
+- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, APNP-1..3 (Task 7; APNP-1 also `TestApproveAfterContinuationSameDecision`), SPC-2 and SPC-3 (Task 1b: `TestSpaceMoveAppliesNextStep`, `TestUpdateSpaceClearStopsMatching`), CTL-1..6, CAN-1, CAN-3..6, CAN-7 (cancel first: `TestCancelHeldRunThenContinuationRefused`), CAN-8 (`TestCancelFinalRunStale`), CAN-9 (continuation first: `TestContinuationThenCancelStale`), CON-1..5, SPC-1, NAM-1, NAM-2 to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
 - [ ] **Step 4: Run** `mise exec -- go test ./internal/conformance/ -count=1`, then `mise run check`.
 - [ ] **Step 5: Commit** `test(conformance): R3 runtime coverage`
 
@@ -390,7 +394,7 @@ Answers to `r3-plan-review.md` (independent review of 2df2367) and Kin's rulings
 
 **Kin rulings:** 1 → finding 1; 2 → finding 2; 3 → finding 3 (plus the three Kin thread kinds in Global Constraints); 4 → `tenancy.Key` and `kt_` in every key (finding 10) and the telemetry canary (finding 15).
 
-## Review response, rounds 2, 3 and 4
+## Review response, rounds 2 to 5
 
 ### Round 2
 
@@ -424,4 +428,12 @@ Answers to "## Round 4" of `r3-plan-review.md` (review of eca0fe5), aligned with
 - **R4-3 (failed resolve) — accepted.** Delivery is a durable one-way Restate call retried 10 times over about 5 minutes (1 s doubling to 60 s), and the waiting run polls its approval record every 60 s, so an approved action starts within 60 s even if delivery is lost. If the decision cannot be read either, the run stops with reason `decision_delivery_failed` and lands with it. `TestDecideOrderings` rows "gateway wins, delivery fails" and "decision undeliverable".
 - **R4-4 (space source) — accepted.** `RunScope.Space` comes from the thread's current settings, read in the journaled step; `runrecord.Record.Space` is a start-time copy for audit only. `TestSpaceMoveAppliesNextStep` stays.
 - **R4-5 (stale text) — done.** The round-2 answers now name `TestDecideOrderings`, the approver as signed (no MAC), APNP-1..3, the movable space, the attempt-cap-only retry bound and `held → cancelled`.
+
+### Round 5
+
+Answers to "## Round 5" of `r3-plan-review.md` (review of 455ec49) and the coordinator's instructions.
+
+- **R5-1 (existing space-freeze code) — accepted.** Task 1b now also changes `internal/apigw/kin.go` (the newer-settings check at :363 and the `ThreadOwner` claim and check at :80, :122) and `internal/agent/thread.go` (:311, :506, :537, :541, :561). Space is removed from ownership identity, and a `CreateThread` retry stays idempotent after a move. Tests `TestSendMessageAfterSpaceMove`, `TestCreateThreadRetryAfterSpaceMove`, `TestUpdateSpaceClearStopsMatching`; SPC-3 is mapped in Task 10.
+- **R5-2 (CAN-7 wording) — handled by the coordinator in the contract.** Task 10 maps CAN-7 (cancel first → `applied`, never runs: `TestCancelHeldRunThenContinuationRefused`) and CAN-9 (continuation first → `stale`, runs once: `TestContinuationThenCancelStale`).
+- **R5-3 (minor) — accepted.** (a) The approval poll backs off from 60 s doubling to a 15-minute cap: at most 99 polls (about 200 journal entries) for the maximum 86,400 s wait. (b) `decision_delivery_failed` is counted and reaches Kin only through landing in R4 (`// R4:`); in R3 it is visible in the run's events. (c) An `Approve` after a continuation already decided with the same (decision, approver) takes E-3's original-success path; it is part of APNP-1 (`TestApproveAfterContinuationSameDecision`), and APNP-3's test does not assert `approval_not_pending` for it.
 
