@@ -2,52 +2,63 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Revision 2** (2026-12-17): answers the independent review
+(`r3-plan-review.md`, verdict REVISE, 16 findings) and Kin's rulings 1–4. See
+"Review response" at the end.
+
 **Goal:** Kin can stop, resume and cancel runs and approve actions with signed
-commands, a run can wait for an approval longer than it may live and continue
-later, and the state it holds while waiting is sealed under a per-run key.
+commands; a run can wait for an approval longer than it may live and continue
+later; and the state it holds while waiting is sealed under a per-run key in
+the tenant → thread → run key hierarchy.
 
-**Architecture:** Kin-signed approval and control commands are verified by the
-existing `internal/kinauth` registry (new typ handlers) and applied through
-the gateway. Kin's stops live in the `controls` KV under their own key space
-(`kin.…`), beside the operator's, and the run's existing step checks consult
-both (the stricter wins). A held run's working state is written to a sealed
-object store under a per-run DEK wrapped by the tenant KEK. Landing (`LandRun`)
-and the live re-check (`GetRunContext` resume mode) are R4: R3 defines them as
-interfaces with R3 implementations and marks the R4 hooks.
+**Architecture:** Kin-signed approval and control commands are verified by
+`internal/kinauth` (new typ handlers with per-issuer aliases). Kin's stops and
+cancels live in the `controls` KV under their own key spaces, one record per
+target holding `{seq, state, …}` updated by compare-and-swap on the record's
+revision, so ordering and state change together. Start and step checks read the
+authoritative KV records (bounded timeout, fail closed), not only a watcher
+snapshot. Cancel is applied through a Restate handler, so the signal to a
+waiting run is durable. A held run's working state is sealed under a run key
+wrapped by its thread key, wrapped by the tenant KEK, and claimed once by a
+Restate-journaled continuation. Landing (`LandRun`) and the live re-check
+(`GetRunContext` resume mode, `GetStatus`) are R4/R2: R3 defines interfaces with
+R3 implementations, marked `// R4:`.
 
-**Tech Stack:** Go, Restate Go SDK, NATS JetStream (KV, object store),
-go-jose v4, `internal/keyring` + `internal/seal`, `internal/jcs`,
-`internal/tenancy`, Connect.
+**Tech Stack:** Go, Restate Go SDK, NATS JetStream (KV, object store), go-jose v4,
+`internal/keyring` + `internal/seal`, `internal/jcs`, `internal/tenancy`, Connect.
 
-**Spec:** `docs/contracts/kin-skills-v1/README.md` §2.2, §2.7, §9, §9.1, §9a,
-§10, §10a, §12.7, §16; roadmap `docs/superpowers/plans/2026-12-16-kin-runtime-roadmap.md` (R3);
+**Spec:** `docs/contracts/kin-skills-v1/README.md` §2.2, §2.7, §2.8, §2.9, §9,
+§9.1, §9a, §10, §10a, §12.5, §12.7, §15, §16; roadmap
+`docs/superpowers/plans/2026-12-16-kin-runtime-roadmap.md` (R3);
 `docs/specs/2026-12-17-multi-app-design.md` (lite apps keep the role path);
 `docs/specs/2026-12-17-observability-design.md` (causation, no ids).
 
 ## Global Constraints
 
-- Approval and control commands: `typ` `kin-approval+jwt` / `kin-control+jwt` (or the issuer's §16 neutral name `app-approval+jwt` / `app-control+jwt`), `alg` ES256, `exp − iat` ≤ 300 s, `aud` = this deployment id, replay-checked in the shared store (`kin:<iss>:<jti>` as already hashed by `kinauth`).
+- Approval and control commands: `typ` `kin-approval+jwt` / `kin-control+jwt` (or the issuer's §16 neutral name `app-approval+jwt` / `app-control+jwt`), `alg` ES256, `exp − iat` ≤ 300 s, `aud` = this deployment id, replay-checked in the shared store (`kin:<iss>:<jti>`, hashed by `kinauth`).
 - An alias is accepted only from the issuer entry that lists it; an alias of another type is refused with the same error as an unknown typ (§16).
 - Action hash v1: `"sha256:" + hex(sha256(JCS({"v":1,"tool":…,"arguments":…})))` with `internal/jcs` (§9.1); a profile refusal refuses the approval request itself.
-- On a Kin thread, `Approve` without `kin_approval` → `PermissionDenied`, whatever role the caller has. Lite (non-Kin) threads keep the role path unchanged.
-- Control `seq` is per `(tenant key, target)`; a command is applied only if `seq` > last applied `seq` for that exact target, else answered `stale` (same seq, new jti included).
-- Timed stops end at `decided + duration_seconds` (NumericDate seconds), whatever the delivery delay.
-- Kin's stops are a separate key space from operator stops; a Kin resume never lifts an operator stop and vice versa; a resume lifts exactly its target.
-- `cancel_run` target `{thread, mjti}`; a cancelled `mjti` is kept until that message token's maximum life could have passed. The runtime may not have seen the token yet, so it keeps the entry for `decided + 900 + 604800 + 60` s: 900 s is the message token's maximum lifetime and 604,800 s the contract's platform ceiling for `max_run_seconds` (§2.3), never the thread's current setting, because settings can change after the cancel is decided (Kin lead, 2026-12-17). That mjti is refused for the whole window, and each refusal is counted on a metric outcome with no ids.
-- `cancel_run` seq is strictly increasing per (issuer, tenant, thread, mjti), i.e. per run, using the tenant key (which includes the issuer), and is separate from stop/resume seq per target.
-- **Space-scoped stops (Kin lead, 2026-12-17):** a space-scoped stop matches only threads whose settings carry that `space`. **A thread with no space is never matched by a space-scoped stop**; org-wide (tenant) and thread stops still apply. Kin threads come in three kinds: space conversations (space always set), direct conversations between named people (no space), and private assistant threads under a message in a shared conversation (space = the source conversation's space; none under a direct conversation). Tests cover all three.
-- Actions `shred`, `erase_subject`, `disconnect`, `offboard_tenant` → `ApplyKinControl` answers `Unimplemented` in R3 (R5/R7).
-- Held state: sealed under a per-run DEK (key id `run/<thread>/<run>`, KEK = the tenant's workspace KEK); deleted on use or at `held_until`; a held run continues at most once.
-- Every key and subject uses `tenancy.Key` (issuer + tenant); no raw tenant, thread or person id in telemetry; `causation_id` of an event caused by a Kin command = the command's `jti`.
-- Tests run with `mise exec -- go test … -count=1`, without `-short`, in the foreground; `mise run lint` 0 issues.
+- **Caller authentication (§2.2):** `Approve` with `kin_approval` and `ApplyKinControl` require the pinned client certificate **of the command's issuer** (in dev, an issuer entry without a pin is accepted only when `RUNTIME_ENV` is not `production`); the tenant key is `tenancy.KeyFor(cmd.Iss, cmd.Tenant)` and must equal the run's/thread's owner key.
+- **Kin-ness fails closed:** whether a run belongs to a home (Kin) issuer comes from the durable run record (Task 4), never from a defaulted flag. A missing record, a lookup error or a decode error → `PermissionDenied` for `Approve`, never the role path. Lite threads keep the role path.
+- **One record per target:** a Kin stop target's record holds `{seq, state (stopped|resumed), decided, duration_seconds, reason_present, version}`; it is written only with `kv.Update(key, value, lastRevision)` (or `kv.Create` for a new target) and retried on a revision conflict; resume writes state `resumed` (never deletes). A command is applied only if `cmd.seq > record.seq`, else `stale` (same seq, new jti included).
+- **Stop key (ruling 3):** `kin.<tk>.<kind>.<name>.<hash|_>.<space|_>`, each segment escaped, `_` for absent; a space-scoped stop and a tenant-wide stop of the same skill are different targets with separate seq. A space-scoped stop matches only runs whose thread settings carry that exact space; **a run with no space (`""`) is never matched by a space-scoped stop**; tenant-wide and thread stops still apply. A run whose space cannot be determined is refused (fail closed). Kin threads come in three kinds (Kin lead, 2026-12-17): space conversations (space always set), direct conversations between named people (no space), and private assistant threads under a message in a shared conversation (space = the source conversation's space; none under a direct conversation). Tests cover all three.
+- **Cancel (rulings 1, 2):** `cancel_run` uses its own record `kincancel.<tk>.<kt>.<mjti>` `{seq, state, decided, until}`, selected by `action == cancel_run` (never by target kind), with seq per (issuer, tenant, thread, mjti) — never shared with thread stop/resume seq. `until = decided + 900 + 604800 + 60` (= decided + 605760), a constant independent of the thread's settings. The mjti is refused for the whole window; each refusal is counted on a metric outcome with no ids. Expiry is an `until` field checked on read plus a sweeper; the `controls` bucket never gets a `MaxAge`.
+- Timed stops end at `decided + duration_seconds`, whatever the delivery delay.
+- Kin's stops are separate from operator stops; a Kin resume never lifts an operator stop and vice versa; a resume lifts exactly its target. A pinned version stop (`skill` with `hash`) matches only that `(name, hash)`; a stop without hash matches every version.
+- Start and step checks read the authoritative records with a 2 s timeout; error → refuse (`Unavailable` at start; the run stops at the step). An undecodable `kin.`/`kincancel.` record is treated as a stop of its whole tenant key and counted on `agentruntime.kin.refusals{reason="record_undecodable"}`.
+- Actions `shred`, `erase_subject`, `disconnect`, `offboard_tenant` → `Unimplemented` in R3 (R5/R7), nothing written.
+- **Key hierarchy (§12.7, ruling 4):** tenant KEK (`natsx.WorkspaceKEKID(tk)`) → thread key (DEK, key id `thread/<kt>`, wrapped by the KEK, stored once per thread) → run key (DEK, sealed under the thread key with record address `("runkey", tk, kt, run)`). Ids use the tenant key and the internal `kt_` thread id, never Kin's raw thread id.
+- Held state: sealed under the run key; bucket `held-<tk>`, object `<kt>/<run>`; claimed once (Task 3); swept after `held_until + 3600`; bucket `MaxAge` 604800 + 7200 as a backstop.
+- No raw tenant, thread or person id, approver id, `sub`, stop `reason` text or tool arguments in logs, spans or metric labels; `tracestate` never sent; `causation_id` of an event caused by a Kin command = the command's `jti`.
+- Every NATS and Restate call has a context timeout. Tests run with `mise exec -- go test … -count=1`, without `-short`, in the foreground; `mise run lint` 0 issues.
 
 ## Review Focus
 
-1. A control for target `space` with a `space` that does not match the thread settings' space must not stop other spaces' runs (SPC-1) — Task 4.
-2. An approval command whose `run`/`approval` names a run of another tenant key (same raw tenant, other issuer) must be refused like an absent approval — Task 3.
-3. A continuation whose held state was written by a different tenant key must be `continuation_expired`, never readable — Task 6.
-4. A clock skewed command (`iat` 61 s in the future, `decided` in the future) is refused, and a timed stop never ends before `decided + duration` — Task 4.
-5. A cancel for an `mjti` arriving before the matching `SendMessage` (reordered delivery) prevents the run (CAN-5) — Task 5.
+1. Two gateways: a cancel applied on A is refused at start on B even when B's watcher is paused — Task 6 `TestCancelSeenAcrossGateways`.
+2. A command for a run of another tenant key (same raw tenant, other issuer) → refused like an absent approval/target — Tasks 4, 5.
+3. A continuation whose held state was written by another tenant key → `continuation_expired`, never readable — Task 3.
+4. Clock skew: `iat` 61 s ahead or `decided` > now + 60 s → refused; a timed stop never ends before `decided + duration` — Tasks 1, 5.
+5. A cancel arriving before its `SendMessage` prevents the run, including at the second gateway (CAN-5) — Task 6.
 
 ---
 
@@ -55,208 +66,265 @@ go-jose v4, `internal/keyring` + `internal/seal`, `internal/jcs`,
 
 | File | Responsibility |
 |---|---|
-| `internal/kinauth/commands.go` (new) | `ApprovalCommand`, `ControlCommand` types; `VerifyApproval`, `VerifyControl` (typ, aliases, lifetime, replay, claims) |
-| `internal/kinauth/actionhash.go` (new) | `ActionHash(tool string, args json.RawMessage) (string, error)` |
-| `internal/kincontrols/` (new) | Kin key space in the `controls` KV: `Apply`, `Snapshot` view, seq records, cancelled mjti |
-| `internal/runkeys/` (new) | per-run DEK: `RunKey`, wrapped-key encoding |
-| `internal/heldstate/` (new) | sealed held-run store: `Put`, `Take`, `Delete`, expiry |
-| `internal/agent/approval.go`, `controls.go`, `run.go`, `thread.go` | event fields, Kin stop checks, landing awaiting approval, continuation start |
-| `internal/apigw/server.go` (Approve), `control.go` (ApplyKinControl), `kin.go` (continuation) | entry points |
-| `internal/kinfake/kinfake.go` | sign neutral/alias names, commands with defaults |
+| `internal/kinauth/commands.go`, `actionhash.go` (new) | command types; `VerifyApproval`, `VerifyControl`; target shape rules; action hash v1 |
+| `internal/runkeys/` (new) | thread keys and run keys (§12.7) |
+| `internal/heldstate/` (new) | sealed held-run store: `Put`, `Claim`, `Release`, `Delete`, sweeper |
+| `internal/runrecord/` (new) | durable run record (tenant key, issuer key, profile, kt, mjti, state) in KV `runs` |
+| `internal/kincontrols/` (new) | Kin stop and cancel records: atomic `Apply`, authoritative `Check*`, sweeper, fail-closed decode |
+| `internal/agent/approval.go`, `controls.go`, `run.go`, `thread.go`, `hold.go`, `continuation.go`, `lander.go`, `kincancel.go` | run-side behaviour |
+| `internal/apigw/server.go` (Approve), `control.go` (ApplyKinControl), `kin.go` (continuation), `kincred.go` (issuer cert check) | entry points |
+| `internal/kinfake/kinfake.go` | signing helpers |
 | `internal/conformance/list_test.go` | R3 runners |
 
 ## Order and parallelism
 
-1 → (2 ∥ 3) → 4 → 5 → 6 → 7 → 8. Task 2 (key hierarchy) and Task 3 (approvals) touch disjoint files. 4 and 5 share `internal/kincontrols`, so sequential. 6 needs 2, 3, 5. 8 is last.
+1 → (2 → 3) ∥ 4 ∥ 5 → 6 → 7 → 8 → 9 → 10.
+- 2/3 touch only `internal/runkeys`, `internal/heldstate`.
+- 4 touches `internal/runrecord`, `internal/apigw/server.go`, `internal/apigw/kincred.go`, `internal/agent/approval.go`, `internal/agent/run.go` (one write at run start). **Avoid conflicts with 5:** 4 owns `kincred.go`; 5 imports it after 4 merges, so 5 merges after 4.
+- 5 touches `internal/kincontrols`, `internal/apigw/control.go`, `internal/agent/controls.go`, `internal/controls/watcher.go`.
+- 6 (cancel) needs 4 (run record) and 5 (records). 7 (hold) needs 3, 4, 6. 8 (continuation) needs 7. 9, 10 last.
 
 ---
 
 ### Task 1: Verify Kin approval and control commands
 
 **Files:**
-- Create: `internal/kinauth/commands.go`, `internal/kinauth/commands_test.go`, `internal/kinauth/actionhash.go`, `internal/kinauth/actionhash_test.go`
-- Modify: `internal/kinauth/registry.go` (alias table per issuer), `internal/kinfake/kinfake.go` (sign with a chosen typ)
+- Create: `internal/kinauth/commands.go`, `commands_test.go`, `actionhash.go`, `actionhash_test.go`
+- Modify: `internal/kinauth/registry.go` (alias table per issuer), `internal/kinfake/kinfake.go` (`SignControlAs`, `SignApprovalAs`)
 
 **Interfaces:**
-- Consumes: `Registry.Verify(ctx, raw, typ, maxLife, now)`, the replay store from `VerifyMessage`, `internal/jcs.Canonicalize`.
+- Consumes: `Registry.Verify`, the replay store used by `VerifyMessage`, `jcs.Canonicalize`.
 - Produces:
-  - `type ApprovalCommand struct { Iss, Tenant, Thread, MJTI, Run, Approval, ActionHash, Approver, Decision, Confirmation, JTI string; IAT, EXP int64 }` (`Decision` ∈ `approve`|`reject`)
+  - `type ApprovalCommand struct { Iss, Tenant, Thread, MJTI, Run, Approval, ActionHash, Approver, Decision, Confirmation, JTI string; IAT, EXP int64 }`
   - `type ControlTarget struct { Kind, ID, Name, Hash, Space, MJTI, Person, ConnectionID string }`
   - `type ControlCommand struct { Iss, Tenant, Action, Reason, JTI string; Target ControlTarget; Seq uint64; Decided, DurationSeconds, IAT, EXP int64 }`
   - `func (r *Registry) VerifyApproval(ctx context.Context, raw string, now time.Time, replay authn.ReplayCache) (ApprovalCommand, error)`
   - `func (r *Registry) VerifyControl(ctx context.Context, raw string, now time.Time, replay authn.ReplayCache) (ControlCommand, error)`
   - `func ActionHash(tool string, args json.RawMessage) (string, error)`
-  - kinfake: `SignControlAs(typ string, claims map[string]any) string`, `SignApprovalAs(typ string, claims map[string]any) string`
-
-- [ ] **Step 1: Write the failing tests**
-  - `TestActionHashVectors`: every action-hash vector in `docs/contracts/kin-skills-v1/fixtures/jcs-vectors.json` reproduces; the README example `write_file` `{"path":"report.md","overwrite":true,"lines":3}` → `sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843`; `1e21` in arguments → error `unsafe_number` (APR-1).
-  - `TestCommandLifetime`: approval and control with `exp−iat` = 300 accepted, 301 refused (LIF-3, LIF-4).
-  - `TestCommandWrongDeployment`: `aud` = another deployment → refused (DEP-4).
-  - `TestCommandReplayAcrossNodes`: same `jti` on a second replay store client → refused (REP-2).
-  - `TestAliasOnlyFromOwningIssuer`: `kin-control+jwt` signed by a non-Kin issuer entry → refused as unauthenticated (NAM-1); `app-control+jwt` from an issuer listing it → accepted.
-  - `TestAliasOfOtherType`: a `kin-control+jwt` given to `VerifyApproval` → same error value as an unknown typ (NAM-2).
-  - `TestControlClaimsValid`: unknown `action` → refused; `stop` without `reason` → refused; `reason` > 200 chars → refused; `duration_seconds` > 2,592,000 → refused; `decided` > now + 60 s → refused; unknown member → refused.
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/kinauth/ -run 'ActionHash|Command|Alias|ControlClaims' -count=1` → undefined symbols.
-- [ ] **Step 3: Implement** — `ActionHash` builds the object with `encoding/json` then `jcs.Canonicalize`; the alias table is a per-issuer map `neutral typ → issuer's typ` loaded from the issuer entry's `typs`, defaulting Kin's entry to the `kin-…` names; strict decoding like `settings.go`.
-- [ ] **Step 4: Run, expect PASS**, plus `go test ./internal/kinauth/ ./internal/kinfake/ -count=1`.
+- [ ] **Step 1: Failing tests**
+  - `TestActionHashVectors`: every action-hash vector in `fixtures/jcs-vectors.json`; the README `write_file` example → `sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843`; `1e21` → `unsafe_number` (APR-1).
+  - `TestCommandLifetime`: 300 accepted, 301 refused (LIF-3, LIF-4); `TestCommandExpired` (`exp` < now − 60), `TestCommandIatFuture` (`iat` = now + 61), `TestCommandBadSignature`, `TestCommandAlgNone` → refused.
+  - `TestCommandWrongDeployment` (DEP-4); `TestCommandReplayAcrossNodes` (REP-2).
+  - `TestAliasOnlyFromOwningIssuer` (NAM-1); `TestAliasOfOtherType` (NAM-2).
+  - `TestControlClaimsValid`: unknown action; `stop` without reason; reason > 200; duration > 2,592,000; `decided` > now + 60 → refused.
+  - `TestControlTargetShapes` (finding 12), one row each: `space` without id; `thread`/`run` without id; `skill`/`tool` without name; `tenant` with id/name; `cancel_run` with kind ≠ `thread` or without `mjti`; `stop`/`resume` with `mjti` set; `hash` on a non-skill → refused.
+- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/kinauth/ -run 'ActionHash|Command|Alias|Control' -count=1`.
+- [ ] **Step 3: Implement** — strict decoding like `settings.go`; alias table from each issuer entry's `typs`, Kin's entry defaulting to the `kin-…` names.
+- [ ] **Step 4: Run, expect PASS**, plus `./internal/kinauth/ ./internal/kinfake/`.
 - [ ] **Step 5: Commit** `feat(kinauth): verify Kin approval and control commands; action hash v1; per-issuer aliases (§9, §10, §16)`
 
-### Task 2: Per-run keys and the sealed held-state store
+### Task 2: Thread and run keys (§12.7)
 
 **Files:**
-- Create: `internal/runkeys/runkeys.go`, `internal/runkeys/runkeys_test.go`, `internal/heldstate/heldstate.go`, `internal/heldstate/heldstate_test.go`
-- Avoid conflicts with: Task 3 (no shared files).
+- Create: `internal/runkeys/runkeys.go`, `internal/runkeys/runkeys_test.go`
 
 **Interfaces:**
-- Consumes: `keyring.KeyManager` (`GenerateDEK`, `UnwrapDEK`), `natsx.WorkspaceKEKID(tenancy.Key)`, `seal.NewRecordWriter/NewRecordReader`, `seal.NewRecordAddress`.
+- Consumes: `keyring.KeyManager`, `natsx.WorkspaceKEKID`, `seal.NewRecordWriter/Reader`, `seal.NewRecordAddress`, a JetStream KV `threadkeys-<tk>`.
 - Produces:
-  - `func runkeys.New(ctx context.Context, km keyring.KeyManager, k tenancy.Key, thread, run string) (keyring.DEK, keyring.WrappedDEK, error)` — key id `run/<thread>/<run>`
-  - `func runkeys.Open(ctx context.Context, km keyring.KeyManager, k tenancy.Key, thread, run string, w keyring.WrappedDEK) (keyring.DEK, error)` — refuses a wrapped key whose KEK or key id does not match
-  - `type heldstate.State struct { PrevRunID, MJTI, ApprovalID, Tool, ActionHash string; Arguments json.RawMessage; Label labels.Label; Messages []llm.Message; Approvals int; HeldUntil int64; Skill string }`
-  - `func heldstate.Open(ctx context.Context, js jetstream.JetStream, km keyring.KeyManager, k tenancy.Key) (*Store, error)` — bucket `held-<tenantkey>`
-  - `func (s *Store) Put(ctx context.Context, thread, run string, st State) error`
-  - `func (s *Store) Take(ctx context.Context, thread, run string, now time.Time) (State, error)` — reads, deletes, returns `ErrExpired` when absent or past `HeldUntil`
-  - `func (s *Store) Delete(ctx context.Context, thread, run string) error`
-
+  - `func runkeys.Open(ctx context.Context, js jetstream.JetStream, km keyring.KeyManager, tk tenancy.Key) (*Keys, error)`
+  - `func (k *Keys) ThreadKey(ctx context.Context, kt string) (keyring.DEK, error)` — creates once (KV `Create`, conflict → read), key id `thread/<kt>`
+  - `func (k *Keys) NewRunKey(ctx context.Context, kt, run string) (keyring.DEK, []byte, error)` — returns the run DEK and its sealed form (sealed under the thread key, address `("runkey", tk, kt, run)`)
+  - `func (k *Keys) OpenRunKey(ctx context.Context, kt, run string, sealed []byte) (keyring.DEK, error)`
+  - `func (k *Keys) DestroyThreadKey(ctx context.Context, kt string) error` — for R5's `ShredThread`
 - [ ] **Step 1: Failing tests**
-  - `TestRunKeyBoundToRun`: a wrapped key for (k, thread, runA) cannot be opened as runB, other thread, or another tenant key (same raw tenant, other issuer).
-  - `TestHeldRoundTrip`: Put then Take returns the same State; the stored object bytes do not contain the arguments or a message text (canary).
-  - `TestHeldTakeOnce`: a second Take → `ErrExpired` (CON-5 storage half).
-  - `TestHeldExpired`: Take at `HeldUntil+1` → `ErrExpired`, and the object is gone.
-  - `TestHeldOtherTenantKey`: a Store for another tenant key cannot read it → `ErrExpired` (Review Focus 3).
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/runkeys/ ./internal/heldstate/ -count=1`.
-- [ ] **Step 3: Implement** — wrapped DEK stored in the object's metadata header as base64 JSON; record address `seal.NewRecordAddress("held", k.String(), thread, run)`; object name `<thread>/<run>`; use the in-process NATS from `internal/testenv` and the local key manager from `internal/testenv/keys.go` in tests.
+  - `TestRunKeyBoundToRun`: a sealed run key for (tk, ktA, runA) does not open as runB, ktB, or another tenant key (same raw tenant, other issuer).
+  - `TestThreadKeyCreatedOnce`: two concurrent `ThreadKey` calls return the same key.
+  - `TestDestroyThreadKeyKillsRunKeys`: after `DestroyThreadKey`, `OpenRunKey` fails for every run of that thread.
+- [ ] **Step 2: Run, expect FAIL.** `mise exec -- go test ./internal/runkeys/ -count=1`
+- [ ] **Step 3: Implement**; tests use `internal/testenv` NATS and `internal/testenv/keys.go`.
 - [ ] **Step 4: Run, expect PASS.**
-- [ ] **Step 5: Commit** `feat(runkeys,heldstate): per-run keys under the tenant KEK; sealed single-use held state (§9a, §12.7)`
+- [ ] **Step 5: Commit** `feat(runkeys): tenant → thread → run key hierarchy (§12.7)`
 
-### Task 3: Kin approvals on Kin threads
-
-**Files:**
-- Modify: `internal/agent/approval.go` (event fields; waiting on Kin decisions), `internal/apigw/server.go` (`Approve`), `internal/apigw/approval_auth_test.go`
-- Create: `internal/apigw/kin_approve_test.go`
-- Avoid conflicts with: Task 2.
-
-**Interfaces:**
-- Consumes: Task 1 `VerifyApproval`, `ActionHash`.
-- Produces: `approvalRequest` gains `ActionHash string \`json:"action_hash"\`` and `Label *labels.Label \`json:"label,omitempty"\`` (Kin threads: the run's current label); `approvalDecision` gains `Approver string`, `CommandJTI string`.
-
-- [ ] **Step 1: Failing tests**
-  - `TestApprovalRequestedCarriesActionHash`: on a Kin thread the `approval.requested` event has `action_hash` = `ActionHash(tool, arguments)`, the label, the arguments and (double approval) the phrase.
-  - `TestKinApproveRequiresCommand`: Kin thread, caller with approver role, no `kin_approval` → `PermissionDenied` (APR-3).
-  - `TestKinApproveMismatchHash`: command `action_hash` ≠ pending → `FailedPrecondition` and the approval stays pending (APR-2).
-  - `TestKinApproveIDsMustMatch`: `run_id`/`approval_id`/`approved` in the request differ from the command → `InvalidArgument`.
-  - `TestKinApproveOtherTenantKey`: command for a run owned by another tenant key → `NotFound`, identical to an absent approval (Review Focus 2).
-  - `TestKinApproveConfirmation`: destructive tool, `approve` without the phrase → refused.
-  - `TestKinApproveRecordsApprover`: the `approval.resolved` event and audit record carry `approver` from the signature and `causation_id` = command `jti`.
-  - `TestLiteApproveUnchanged`: a non-Kin thread still approves with the role path.
-  - `TestActionProfileRefusal`: arguments with `1e21` on a Kin thread → the approval request is refused and the tool call ends with reason `unsafe_number`.
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/apigw/ -run 'KinApprove|LiteApprove' -count=1` and `./internal/agent/ -run 'ApprovalRequestedCarries|ActionProfile'`.
-- [ ] **Step 3: Implement** — `Approve`: if the thread is a Kin thread (run's events carry the `kt_` key / run input `KinThread`), require `kin_approval`, verify (Task 1), check claims against the pending approval (`PendingApproval`), confirmation via `Approval.CheckConfirmation`, then resolve the awakeable with `approvalDecision{Approver, CommandJTI}`; remove the Unimplemented guard.
-- [ ] **Step 4: Run, expect PASS**, plus the full `./internal/apigw/ ./internal/agent/` packages.
-- [ ] **Step 5: Commit** `feat(approvals): Kin-signed approvals with the action hash on Kin threads (§9)`
-
-### Task 4: ApplyKinControl stop and resume
+### Task 3: Sealed held state, claimed once, swept
 
 **Files:**
-- Create: `internal/kincontrols/kincontrols.go`, `internal/kincontrols/kincontrols_test.go`
-- Modify: `internal/apigw/control.go` (`ApplyKinControl`), `internal/agent/controls.go` (consult Kin stops), `internal/controls/watcher.go` (deliver `kin.` keys to a second snapshot)
+- Create: `internal/heldstate/heldstate.go`, `heldstate_test.go`, `sweeper.go`, `sweeper_test.go`
 
 **Interfaces:**
-- Consumes: Task 1 `VerifyControl`; `controls` KV; `tenancy.Key`.
+- Consumes: Task 2 `Keys`.
 - Produces:
-  - KV keys: `kin.<tenantkey>.<kind>.<escaped id or name>[.<hash>]` for the stop record and `kinseq.<tenantkey>.<kind>.<escaped>` for the last applied seq; kinds `thread|run|skill|tool|space|tenant`.
-  - `type kincontrols.Result int` (`Applied`, `Stale`)
-  - `func (s *Store) Apply(ctx context.Context, k tenancy.Key, cmd kinauth.ControlCommand, now time.Time) (Result, error)` — compare-and-set on the seq key
-  - `func (v View) Stopped(k tenancy.Key, target Target, now time.Time) (Stop, bool)` and `func (v View) RunStopped(k tenancy.Key, thread, run, space string, skills, tools []string, now time.Time) (Stop, bool)`
+  - `type State struct { PrevRunID, MJTI, ApprovalID, Tool, ActionHash string; Arguments json.RawMessage; Label labels.Label; Messages []llm.Message; Approvals int; HeldUntil int64; Skill, SkillHash string }`
+  - `func Open(ctx context.Context, js jetstream.JetStream, keys *runkeys.Keys, tk tenancy.Key) (*Store, error)` — object bucket `held-<tk>` (MaxAge 604800 + 7200), claim KV `heldclaim-<tk>`
+  - `func (s *Store) Put(ctx context.Context, kt, run string, st State) error`
+  - `func (s *Store) Claim(ctx context.Context, kt, run, claimant string, now time.Time) (State, error)` — `kv.Create(<kt>.<run>, claimant)`; if it exists with the **same** claimant, returns the state again (idempotent retry); another claimant, absent or past `HeldUntil` → `ErrExpired`
+  - `func (s *Store) Release(ctx context.Context, kt, run, claimant string) error` — deletes object and claim after the continuation journaled the state
+  - `func (s *Store) Sweep(ctx context.Context, now time.Time) (int, error)` — removes objects past `HeldUntil + 3600`
 - [ ] **Step 1: Failing tests**
-  - `TestApplyStale`: stop seq 5 applied; resume seq 6 applied; stop seq 5 again → `Stale`, still resumed (CTL-1).
-  - `TestApplySameSeqNewJTI`: re-signed applied command (same seq, new jti) → `Stale` (CTL-2).
-  - `TestStopsSurviveRestart`: a new Store/watcher over the same KV sees the stop (CTL-3).
-  - `TestTimedStopEndsAtDecided`: `decided` = t0, duration 60, applied at t0+50 → stopped at t0+59, not at t0+61; applied at t0+70 → already ended but seq recorded (CTL-4).
-  - `TestResumeExactTarget`: tenant stop + skill stop; resume skill → tenant stop still in force (CTL-5); resume tenant → skill stop still in force (CTL-6).
-  - `TestKinResumeLeavesOperatorStop`: operator stop on a tool + Kin stop; Kin resume → operator stop still in force.
-  - `TestSpaceScopedStop`: skill stop with `space` S1 stops a run whose settings' space is S1, not one in S2 (SPC-1, Review Focus 1).
-  - `TestTargetMustBelongToTenant`: thread/run/space target of another tenant key → refused (`InvalidArgument`, nothing written).
-  - `TestUnimplementedActions`: `shred`, `erase_subject`, `disconnect`, `offboard_tenant` → `Unimplemented`, nothing written.
-  - `TestStopAppliesNextStep`: a running run hits the Kin thread stop at its next model step and ends `stopped` with the reason shown as untrusted notice; `causation_id` = command jti.
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/kincontrols/ ./internal/apigw/ -run 'Apply|Stops|Timed|Resume|Space|Target|Unimplemented' -count=1`.
-- [ ] **Step 3: Implement** — `ApplyKinControl` verifies (Task 1), requires Kin's service credential as `CreateThread` does, derives `tenancy.KeyFor(cmd.Iss, cmd.Tenant)`, applies, answers `RESULT_APPLIED|RESULT_STALE`; `checkRunStart`/`checkModelStep`/`checkToolCall` consult the operator snapshot and the Kin view (stricter wins).
-- [ ] **Step 4: Run, expect PASS**, plus `./internal/controls/ ./internal/agent/`.
-- [ ] **Step 5: Commit** `feat(controls): Kin-signed stop and resume with seq ordering, timed and space-scoped stops (§10)`
-
-### Task 5: cancel_run
-
-**Files:**
-- Modify: `internal/kincontrols/kincontrols.go` (cancelled mjti), `internal/apigw/control.go`, `internal/apigw/kin.go` (refuse a cancelled mjti in `kinSend`), `internal/agent/controls.go` (check at each step), `internal/agent/approval.go` (end a waiting approval)
-- Create: `internal/kincontrols/cancel_test.go`, `internal/apigw/kin_cancel_test.go`
-
-**Interfaces:**
-- Consumes: Task 4 `Store.Apply`.
-- Produces: KV key `kincancel.<tenantkey>.<kt>.<mjti>` with TTL from `decided` = 900 + 604800 (the platform max_run_seconds ceiling) + 60 s (see Global Constraints); `func (v View) Cancelled(k tenancy.Key, thread, mjti string) bool`.
-- [ ] **Step 1: Failing tests**
-  - `TestCancelNextStep`: cancel during a model step → run ends `cancelled {by: kin}` before the next step (CAN-1).
-  - `TestCancelWhileAwaitingApproval`: run waiting on approval → ends `cancelled`, the awakeable resolved as withdrawn, `approval.resolved` reason `cancelled` (CAN-3).
-  - `TestCancelAfterFinish`: cancel for a finished run → `Stale` (CAN-4).
-  - `TestCancelBeforeStart`: cancel for an mjti, then `SendMessage` with that token → refused `FailedPrecondition` and no run starts (CAN-5, Review Focus 5).
-  - `TestCancelDuplicate`: the same cancel re-signed → `Stale` (CAN-6).
-  - `TestCancelNoPartialLanding`: a cancelled run calls no `Lander` (Task 6 interface; use a recording fake).
+  - `TestHeldRoundTrip`: Put, Claim → same State; stored bytes contain no argument or message canary.
+  - `TestClaimSameClaimantIdempotent`; `TestConcurrentContinuationsOneWins` (two claimants race: one State, one `ErrExpired`) (finding 9).
+  - `TestHeldExpired`: Claim after `HeldUntil` → `ErrExpired`.
+  - `TestHeldOtherTenantKey` → `ErrExpired` (Review Focus 3).
+  - `TestHeldStateSweptAfterHeldUntil`: unused state is gone after `Sweep(HeldUntil+3601)`, and its sealed bytes too.
 - [ ] **Step 2: Run, expect FAIL.**
-- [ ] **Step 3: Implement** — `cancel_run` uses `seq` per `(tenantkey, run:<mjti>)`; finished runs are detected from the run's events (`RUN_FINISHED`).
+- [ ] **Step 3: Implement**; the run key's sealed form travels in the object's metadata.
 - [ ] **Step 4: Run, expect PASS.**
-- [ ] **Step 5: Commit** `feat(controls): Kin cancel_run, including a cancel before the run starts (§10a)`
+- [ ] **Step 5: Commit** `feat(heldstate): sealed held runs, claimed once, swept (§9a)`
 
-### Task 6: Landing awaiting approval and the continuation
+### Task 4: Durable run record and Kin approvals
 
 **Files:**
-- Create: `internal/agent/continuation.go`, `internal/agent/continuation_integration_test.go`, `internal/agent/lander.go`
-- Modify: `internal/agent/approval.go` (hold instead of expire), `internal/agent/run.go` (start from held state), `internal/agent/thread.go` (continuation input), `internal/apigw/kin.go` (accept `continuation`, remove the Unimplemented guard), `internal/apigw/server.go` (lite path keeps refusing `continuation`)
+- Create: `internal/runrecord/runrecord.go`, `runrecord_test.go`, `internal/apigw/kincred.go`, `internal/apigw/kincred_test.go`, `internal/apigw/kin_approve_test.go`
+- Modify: `internal/agent/run.go` (write the record at start, update state at end), `internal/agent/approval.go` (event fields), `internal/apigw/server.go` (`Approve`)
+- Avoid conflicts with: Task 5 (`internal/agent/controls.go`, `internal/apigw/control.go`).
 
 **Interfaces:**
-- Consumes: Task 2 `heldstate`, `runkeys`; Task 3 decisions; Task 1 `VerifyApproval`.
 - Produces:
-  - `type Lander interface { LandAwaitingApproval(ctx context.Context, run string, pending Pending) error }` with `type Pending struct { ApprovalID, Tool, ActionHash string; Label labels.Label; HeldUntil int64 }` — R3 implementation `noopLander` (R4 replaces it with `LandRun`)
-  - `type ResumeChecker interface { CheckResume(ctx context.Context, st heldstate.State) (allowedTools []string, err error) }` — R3 implementation checks only Kin/operator stops for the tool and skill; R4 replaces it with `GetRunContext` resume mode + `GetStatus` (comment `// R4:`)
-  - run outcome `awaiting_approval` in `RUN_FINISHED`
-  - errors: `continuation_expired`, `approval_mismatch`, `label_above_ceiling`, `tool_not_allowed` as `FailedPrecondition` with these fixed messages
+  - `type runrecord.Record struct { TenantKey tenancy.Key; IssuerKey tenancy.IssuerKey; Profile string /* home|lite */; KT, MJTI, Space string; State string /* running|finished|held|cancelled */ }`, KV `runs` (MaxAge 8 days), `Put`, `Get` (absent → `ErrNotFound`), `SetState` (CAS)
+  - `func requireIssuerCert(ctx context.Context, peer *x509.Certificate, iss string, reg *kinauth.Registry, production bool) error` in `kincred.go`
+  - `approvalRequest` gains `ActionHash`, `Label *labels.Label`; `approvalDecision` gains `Approver`, `CommandJTI`
 - [ ] **Step 1: Failing tests**
-  - `TestHoldOnTimeout`: `approval_hold_seconds` 3600, no decision within `approval_wait_seconds` → `RUN_FINISHED` outcome `awaiting_approval`, held state stored, `Lander` called once with `HeldUntil` = landing + 3600.
-  - `TestNoHoldWhenZero`: `approval_hold_seconds` 0 → expires as before, nothing stored.
-  - `TestContinuationExpired`: continuation after `held_until` → `continuation_expired` (CON-1).
-  - `TestContinuationMismatch`: command with another `action_hash` → `approval_mismatch` (CON-2).
-  - `TestContinuationRunsHeldActionFirst`: approve → the held tool runs with the stored arguments before any model call; then the model continues (CON-3).
-  - `TestContinuationReject`: reject → the model is told it was rejected and continues; no tool call.
-  - `TestApprovalsCountAcrossChain`: `max_approvals_per_run` 1; the continuation's next approval request ends the run (CON-4).
-  - `TestSecondContinuationRefused`: second continuation → `continuation_expired` (CON-5).
-  - `TestContinuationLabelAboveCeiling`: ceiling lowered below the held label → `label_above_ceiling`.
-  - `TestContinuationToolStopped`: the held tool is stopped by Kin → `tool_not_allowed`.
-  - `TestLiteContinuationRefused`: a non-Kin thread's `SendMessage` with `continuation` → `Unimplemented` (unchanged).
-- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/agent/ -run 'Hold|Continuation|ApprovalsCountAcrossChain' -count=1`.
-- [ ] **Step 3: Implement** — on wait timeout with hold > 0: build `heldstate.State` from the run's journaled history, `Put`, call `Lander`, finish `awaiting_approval`. Continuation: `kinSend` verifies token and command, `Take`s the held state (single use), runs the checks in the order of §9a step 4, then `ResumeChecker`, then starts a new run whose first step executes the held action (journaled) and whose history is the held messages; starting label = held label.
+  - `TestApprovalRequestedCarriesActionHash` (label, arguments, phrase on a Kin thread).
+  - `TestKinApproveRequiresCommand` (APR-3); `TestKinApproveOwnershipLookupErrorRefuses` (record missing or KV error → `PermissionDenied`, never the role path) (finding 5).
+  - `TestKinApproveRequiresServiceCredential`; `TestKinApproveCredentialOfOtherIssuer` (issuer-B cert with an issuer-A command → refused).
+  - `TestKinApproveMismatchHash` (APR-2); `TestKinApproveIDsMustMatch`; `TestKinApproveBindings` (command `mjti` or `thread` differs from the run record → refused) (finding 13).
+  - `TestKinApproveOtherTenantKey` → `NotFound` (Review Focus 2); `TestKinApproveConfirmation`; `TestKinApproveRecordsApprover` (approver from the signature; `causation_id` = jti; approver never in logs).
+  - `TestLiteApproveUnchanged`; `TestActionProfileRefusal` (`unsafe_number`).
+- [ ] **Step 2: Run, expect FAIL.** `./internal/runrecord/ ./internal/apigw/ -run 'KinApprove|LiteApprove|Cred'`, `./internal/agent/ -run 'ApprovalRequestedCarries|ActionProfile'`
+- [ ] **Step 3: Implement** — `Approve`: read the run record (fail closed); home profile → require `kin_approval` + issuer certificate, verify, bind, confirm, then resolve the awakeable **through a Restate call to the run** (`Run/Decide`) that returns whether the run accepted the decision; only then answer OK. The run, not the gateway, records `approval.resolved`.
+- [ ] **Step 4: Run, expect PASS**, plus full `./internal/apigw/ ./internal/agent/`.
+- [ ] **Step 5: Commit** `feat(approvals): Kin-signed approvals on home threads, fail closed, issuer-bound credential (§9, §2.2)`
+
+### Task 5: Kin stop and resume
+
+**Files:**
+- Create: `internal/kincontrols/records.go`, `records_test.go`, `check.go`, `check_test.go`
+- Modify: `internal/apigw/control.go` (`ApplyKinControl`), `internal/agent/controls.go`, `internal/controls/watcher.go` (Kin keys share the `Ready` gate; undecodable records fail closed)
+
+**Interfaces:**
+- Consumes: Task 1 `VerifyControl`; Task 4 `requireIssuerCert`, `runrecord`.
+- Produces:
+  - `type Record struct { Seq uint64; State string; Decided, DurationSeconds int64; Version int }`
+  - `func StopKey(tk tenancy.Key, kind, name, hash, space string) string` — `kin.<tk>.<kind>.<name>.<hash|_>.<space|_>`
+  - `func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd kinauth.ControlCommand, now time.Time) (Result, error)` — CAS on the record revision; `Result` = `Applied|Stale`
+  - `type RunScope struct { TK tenancy.Key; KT, Run, MJTI, Space string; SpaceKnown bool; Skills []SkillRef /* {Name, Hash} */; Tools []string }`
+  - `func (s *Store) CheckRun(ctx context.Context, sc RunScope, now time.Time) (Stop, bool, error)` — authoritative KV reads; `SpaceKnown == false` → stopped (fail closed)
+- [ ] **Step 1: Failing tests**
+  - `TestApplyStale` (CTL-1); `TestApplySameSeqNewJTI` (CTL-2); `TestStopsSurviveRestart` (CTL-3); `TestTimedStopEndsAtDecided` (CTL-4); `TestResumeExactTarget` (CTL-5, CTL-6); `TestKinResumeLeavesOperatorStop`.
+  - `TestApplyConcurrentStopResume` (finding 4): a hook between read and write interleaves stop seq 5 and resume seq 6 on two Stores; final state `resumed`, seq 6. `TestOneRecordPerTarget`: after apply, exactly one KV key exists for the target.
+  - `TestSpaceAndTenantStopsAreSeparateTargets`, `TestSpaceStopsPerSpace`, `TestSpaceStopNeverMatchesEmptySpace` (a run with space `""` is not stopped by an S1 stop), `TestSpaceUnknownFailsClosed` (finding 3, SPC-1).
+  - `TestSpaceStopThreeThreadKinds`: an S1 skill stop stops a space conversation in S1 and a private assistant thread whose source is in S1; it does not stop a direct conversation (no space) or a private thread under a direct conversation; a tenant-wide stop stops all four.
+  - `TestPinnedVersionStop` (finding 11): stop `skill X@hashA` stops runs with X@hashA, not X@hashB; stop `skill X` stops both.
+  - `TestThreadTargetSpaceMismatchRefused`, `TestTargetMustBelongToTenant`, `TestUnknownSpaceAccepted` (a space id unknown to the runtime is stored within the tenant key; it can match nothing until a thread carries it) (finding 12).
+  - `TestUnimplementedActions`.
+  - `TestKinRecordUndecodableFailsClosed` (counted, tenant key stopped) and `TestKinViewNotReadyRefusesStart` (finding 8).
+  - `TestApplyKinControlRequiresServiceCredential`, `TestApplyKinControlCredentialOfOtherIssuer` (finding 5).
+  - `TestStopAppliesNextStep` in `internal/agent` (reason shown only as an untrusted notice, never logged).
+- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/kincontrols/ ./internal/apigw/ ./internal/agent/ -run 'Apply|Stops|Timed|Resume|Space|Pinned|Target|Unimplemented|Undecodable|NotReady|StopAppliesNextStep' -count=1` (finding 16).
+- [ ] **Step 3: Implement** — `checkRunStart`/`checkModelStep`/`checkToolCall` call `CheckRun` (journaled via `restate.Run`) and the operator snapshot; stricter wins.
+- [ ] **Step 4: Run, expect PASS**, plus `./internal/controls/`.
+- [ ] **Step 5: Commit** `feat(controls): Kin stop and resume, one CAS record per target, space and version targets, fail closed (§10)`
+
+### Task 6: cancel_run, durable
+
+**Files:**
+- Create: `internal/kincontrols/cancel.go`, `cancel_test.go`, `internal/agent/kincancel.go` (Restate service `KinControl` with handler `Cancel`), `internal/agent/kincancel_integration_test.go`, `internal/apigw/kin_cancel_test.go`
+- Modify: `internal/apigw/control.go` (route `cancel_run` to the Restate service with idempotency key `<tk>.<kt>.<mjti>.<seq>`), `internal/apigw/kin.go` (refuse a cancelled mjti, authoritative read), `internal/agent/approval.go` (check cancel after any wait return), `cmd/runtime/main.go` (bind the service)
+
+**Interfaces:**
+- Produces:
+  - `const CancelWindow = (900 + 604800 + 60) * time.Second`
+  - `func CancelKey(tk tenancy.Key, kt, mjti string) string` — `kincancel.<tk>.<kt>.<mjti>`
+  - `func (s *Store) ApplyCancel(ctx context.Context, tk tenancy.Key, kt string, cmd kinauth.ControlCommand, now time.Time) (Result, error)` — record `{seq, state, decided, until = decided + CancelWindow}`, CAS; separate from stop keys
+  - `func (s *Store) Cancelled(ctx context.Context, tk tenancy.Key, kt, mjti string, now time.Time) (bool, error)` — authoritative read; error → treated as cancelled by callers
+  - `func (s *Store) SweepCancels(ctx context.Context, now time.Time) (int, error)`
+  - Restate `KinControl/Cancel(ctx, CancelInput{TK, KT, MJTI, Seq})`: journaled `ApplyCancel`, then journaled lookup of the run for the mjti (run record) and, if waiting on an approval, resolve its awakeable as `cancelled`; Restate retries the handler until it completes
+- [ ] **Step 1: Failing tests**
+  - `TestCancelWindowIsCeiling`: `until` = `decided + 605760` with thread `max_run_seconds` 60 and 604800 (finding 1).
+  - `TestCancelSeqSeparateFromThreadStop` (thread stop seq 7, then cancel seq 1 → applied; cancel seq 9 then thread resume seq 8 → applied) and `TestCancelSeqPerMJTI` (finding 2).
+  - `TestCancelNextStep` (CAN-1); `TestCancelWhileAwaitingApproval` (CAN-3); `TestCancelAfterFinish` → `stale` (CAN-4); `TestCancelBeforeStart` (CAN-5); `TestCancelDuplicate` → `stale` (CAN-6).
+  - `TestCancelSeenAcrossGateways`: gateway A applies; gateway B with its watcher paused refuses `SendMessage` (finding 8, Review Focus 1).
+  - `TestCancelThenTimeoutDoesNotHold`, `TestCancelBeforeApprovalResolvedToolNeverRuns`, `TestCancelResolveCrashRecovers` (the `KinControl/Cancel` invocation is killed after `ApplyCancel`; Restate's retry resolves the awakeable; the run ends `cancelled`, never holds or lands) (finding 7).
+  - `TestCancelRefusalCountedNoIds`: each refusal increments `agentruntime.kin.refusals{reason="cancelled"}` with no id labels.
+- [ ] **Step 2: Run, expect FAIL.**
+- [ ] **Step 3: Implement**; the run checks `Cancelled` (journaled) after every approval wait returns, before executing an approved tool, before holding, and at each step.
+- [ ] **Step 4: Run, expect PASS.**
+- [ ] **Step 5: Commit** `feat(controls): durable Kin cancel_run with its own seq and the platform-ceiling window (§10a)`
+
+### Task 7: Hold awaiting approval
+
+**Files:**
+- Create: `internal/agent/hold.go`, `internal/agent/lander.go`, `internal/agent/hold_integration_test.go`
+- Modify: `internal/agent/approval.go`, `internal/apigw/server.go` (`Approve` refuses held/finished)
+
+**Interfaces:**
+- Consumes: Task 3 `heldstate`; Task 4 `runrecord`, `Run/Decide`; Task 6 `Cancelled`.
+- Produces:
+  - `type Pending struct { ApprovalID, Tool, ActionHash string; Label labels.Label; HeldUntil int64 }`
+  - `type Lander interface { LandAwaitingApproval(ctx context.Context, run string, p Pending) error }` — R3 `noopLander` (`// R4: LandRun`)
+  - event `approval.resolved{reason: "held", held_until}` published in the **same journaled step** that decides the timeout; run record state → `held`; `RUN_FINISHED` outcome `awaiting_approval`
+  - `Approve` on a held or finished approval → `FailedPrecondition` with code `approval_not_pending` (see contract note in the Review response)
+- [ ] **Step 1: Failing tests**
+  - `TestHoldOnTimeout`; `TestNoHoldWhenZero`; `TestHoldUsesTightenedHold` (hold tightened to 0 mid-wait → expires, nothing stored) (finding 14).
+  - `TestApproveAfterHoldRefused` and `TestApproveRacingTimeout` (exactly one of {tool ran, held}; the Approve answer agrees) (finding 6).
+  - `TestCancelledRunNeverHeld` (a cancelled mjti found after the wait → `cancelled`, no `Put`, no `Lander`) (findings 7, 16).
+- [ ] **Step 2: Run, expect FAIL.** `./internal/agent/ -run 'Hold|ApproveAfterHold|ApproveRacing|CancelledRunNeverHeld'`, `./internal/apigw/ -run ApproveAfterHold`
+- [ ] **Step 3: Implement** — the hold: journaled `Cancelled` check, run key, `Put`, held event, record state, `Lander`, finish.
+- [ ] **Step 4: Run, expect PASS.**
+- [ ] **Step 5: Commit** `feat(agent): hold a run awaiting approval, sealed, with a terminal held event (§9a)`
+
+### Task 8: Continuation
+
+**Files:**
+- Create: `internal/agent/continuation.go`, `internal/agent/continuation_integration_test.go`
+- Modify: `internal/apigw/kin.go` (accept `continuation`), `internal/agent/thread.go`, `internal/agent/run.go`, `internal/apigw/server.go` (lite path still refuses `continuation`)
+
+**Interfaces:**
+- Produces:
+  - `type ResumeChecker interface { CheckResume(ctx context.Context, st heldstate.State, sc kincontrols.RunScope) error }` — R3: Kin/operator stops for the tool and `(Skill, SkillHash)` (`// R4: GetRunContext resume mode; R2: GetStatus`)
+  - errors (`FailedPrecondition`, fixed messages): `continuation_expired`, `approval_mismatch`, `label_above_ceiling`, `tool_not_allowed`
+- [ ] **Step 1: Failing tests**
+  - `TestContinuationExpired` (CON-1); `TestContinuationMismatch` (CON-2); `TestContinuationRunsHeldActionFirst` (CON-3); `TestContinuationReject`; `TestApprovalsCountAcrossChain` (CON-4); `TestSecondContinuationRefused` (CON-5).
+  - `TestContinuationLabelAboveCeiling`; `TestContinuationToolStopped`; `TestLiteContinuationRefused`.
+  - `TestContinuationOtherThreadRefused`: command `run` ≠ `prev_run_id`, command `mjti` ≠ held `MJTI`, or thread ≠ the message token's thread → refused (finding 13).
+  - `TestContinuationCancelledBeforeClaim`: the continuation's own mjti is cancelled → refused **before** `Claim`; the held state is still claimable later (finding 16).
+  - `TestContinuationStartFailureKeepsHeldState`: Restate fails after `Claim` → a retry with the same continuation run id resumes; the approved action runs once (finding 9).
+- [ ] **Step 2: Run, expect FAIL.**
+- [ ] **Step 3: Implement** — order: verify token and command → cancel check of the new mjti → bindings → `Claim` with claimant = the continuation run id inside the new run's first journaled step → expiry/mismatch/label checks → `ResumeChecker` → execute the held action (journaled) → `Release` → continue with the held messages; starting label = held label.
 - [ ] **Step 4: Run, expect PASS**, plus `./internal/apigw/`.
-- [ ] **Step 5: Commit** `feat(agent): hold awaiting approval and continue with a Kin approval (§9a; LandRun and resume mode are R4)`
+- [ ] **Step 5: Commit** `feat(agent): continue a held run with a Kin approval, claimed once (§9a; resume mode is R4)`
 
-### Task 7: fake Kin and end-to-end
+### Task 9: Fake Kin, end to end, telemetry
 
 **Files:**
-- Modify: `internal/kinfake/kinfake.go` (defaults for commands: `aud`, `iat`, `exp`, `jti`, monotonically increasing `seq`)
+- Modify: `internal/kinfake/kinfake.go` (`Control`, `Approval` helpers with auto `seq`)
 - Create: `internal/apigw/kin_r3_e2e_integration_test.go`
-
-**Interfaces:**
-- Consumes: everything above.
-- Produces: `func (k *Kin) Control(action string, target map[string]any) string` (seq auto-incremented per target), `func (k *Kin) Approval(run, approval, actionHash, decision string) string`.
-- [ ] **Step 1: Failing test** `TestKinR3EndToEnd` on the real gateway + Restate + fake Kin: a run asks approval → Kin approves → tool runs; a run asks approval → wait passes → `awaiting_approval` → continuation approves → held action runs; a Kin thread stop stops a running run; a cancel before start prevents a run; telemetry of all four carries `correlation_id` = mjti and no raw tenant/thread id.
+- [ ] **Step 1: Failing test** `TestKinR3EndToEnd`: approve → tool runs; wait passes → held → continuation → held action runs; a thread stop stops a running run; a cancel before start prevents a run on a second gateway. Canary check (finding 15) over spans, logs and metric labels: no raw tenant, Kin thread id, approver, `sub`, stop reason text or tool arguments; `correlation_id` = mjti; no outbound request carries `tracestate`.
 - [ ] **Step 2: Run, expect FAIL.**
-- [ ] **Step 3: Implement** the fake helpers; fix integration gaps found (each fix with its own unit test and commit).
-- [ ] **Step 4: Run, expect PASS** — `mise exec -- go test ./internal/apigw/ -run TestKinR3EndToEnd -count=1`.
+- [ ] **Step 3: Implement** the helpers; fix gaps with their own unit tests and commits.
+- [ ] **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Commit** `test(kin): R3 end to end against the fake Kin`
 
-### Task 8: R3 conformance coverage
+### Task 10: R3 conformance coverage
 
 **Files:**
-- Modify: `internal/conformance/list_test.go`, `docs/contracts/kin-skills-v1/conformance/tests.yaml` (status `specified` for runtime R3 IDs with runners; regenerate `tests.json` with `mise run conformance-json`)
-
-- [ ] **Step 1: Failing test** `TestR3RuntimeCovered`: every R3 entry with side `runtime` or `both` has at least one runner in the `covered` map that exists as a test function (same check as R1).
+- Modify: `internal/conformance/list_test.go`, `docs/contracts/kin-skills-v1/conformance/tests.yaml` (+ `mise run conformance-json`)
+- [ ] **Step 1: Failing test** `TestR3RuntimeCovered`.
 - [ ] **Step 2: Run, expect FAIL** listing the uncovered IDs.
-- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, CTL-1..6, CAN-1, CAN-3..6, CON-1..5, SPC-1, NAM-1, NAM-2 to the tests named in Tasks 1–7; OBS-1..4 to the observability tests already on main (`internal/apigw/telemetry_test.go`, `internal/apigw/telemetry_canary_integration_test.go`); SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) are not runtime runners.
-- [ ] **Step 4: Run** `mise exec -- go test ./internal/conformance/ -count=1` → PASS, then `mise run check`.
+- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, CTL-1..6, CAN-1, CAN-3..6, CON-1..5, SPC-1, NAM-1, NAM-2 to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
+- [ ] **Step 4: Run** `mise exec -- go test ./internal/conformance/ -count=1`, then `mise run check`.
 - [ ] **Step 5: Commit** `test(conformance): R3 runtime coverage`
+
+---
+
+## Review response
+
+Answers to `r3-plan-review.md` (independent review of 2df2367) and Kin's rulings.
+
+1. **Cancel window — accepted.** Constant `CancelWindow = 900 + 604800 + 60` from `decided`, no settings lookup (Global Constraints; Task 6 `TestCancelWindowIsCeiling` with thread settings 60 and 604800).
+2. **Cancel seq scope — accepted.** Own record `kincancel.<tk>.<kt>.<mjti>` chosen by `action == cancel_run`, seq per (issuer, tenant, thread, mjti); tests `TestCancelSeqSeparateFromThreadStop` (both orders) and `TestCancelSeqPerMJTI` (Task 6).
+3. **Space-scoped stops — accepted.** Key gains `<space|_>` (and `<hash|_>`); space-scoped and tenant-wide stops are separate targets; a run with space `""` is never matched; an undeterminable space fails closed. Tests in Task 5.
+4. **Seq and state in two keys — accepted.** One record per target `{seq, state, decided, duration}` updated by CAS on the record revision; resume writes `resumed`. Tests `TestApplyConcurrentStopResume`, `TestOneRecordPerTarget`. Cancel records follow the same rule.
+5. **Kin-ness fails open; credential unspecified — accepted.** New durable run record (Task 4) decides home vs lite; any lookup or decode failure → `PermissionDenied`. `Approve` with `kin_approval` and `ApplyKinControl` require the pinned certificate of the command's issuer (`kincred.go`); the tenant key is `KeyFor(cmd.Iss, cmd.Tenant)` and must match the owner. Tests in Tasks 4 and 5.
+6. **Approve vs the hold timer — accepted.** The hold publishes `approval.resolved{reason:"held"}` in the step that decides the timeout; the decision reaches the run through `Run/Decide` and `Approve` answers OK only if the run accepted it; a held or finished approval → `FailedPrecondition` `approval_not_pending`. **Contract note:** §9 says a later copy "is refused" without naming a code; `approval_not_pending` is proposed as a contract erratum for Kin's agreement before Task 7 merges. Tests `TestApproveAfterHoldRefused`, `TestApproveRacingTimeout`.
+7. **Cancel during an approval wait — accepted.** Cancel goes through the Restate service `KinControl/Cancel` (journaled apply, then resolve the awakeable; retried by Restate); the run checks `Cancelled` after every wait return, before an approved tool, before holding; `Approve` refuses a cancelled run; a cancelled run never holds or lands. Tests `TestCancelThenTimeoutDoesNotHold`, `TestCancelBeforeApprovalResolvedToolNeverRuns`, `TestCancelResolveCrashRecovers`.
+8. **Watcher snapshot fails open — accepted.** Start and step checks read the authoritative KV records (2 s timeout, error → refuse); the Kin keys share the watcher's `Ready` gate; an undecodable record stops its whole tenant key and is counted. Tests `TestCancelSeenAcrossGateways`, `TestKinViewNotReadyRefusesStart`, `TestKinRecordUndecodableFailsClosed`.
+9. **Held state not crash-safe; never removed — accepted.** `Claim` with a KV `Create` marker keyed by the continuation run id inside the new run's first journaled step; same-claimant retry is idempotent; `Release` only after the held state is journaled; `Sweep` after `held_until + 3600`; bucket `MaxAge` 604800 + 7200 as a backstop. Tests `TestContinuationStartFailureKeepsHeldState`, `TestHeldStateSweptAfterHeldUntil`, `TestConcurrentContinuationsOneWins`.
+10. **Missing thread key level — accepted.** Task 2 now builds tenant KEK → thread key → run key (run keys sealed under the thread key), with `DestroyThreadKey` for R5. Ids use the tenant key and `kt_` (ruling 4).
+11. **Pinned version stops — accepted.** `RunScope.Skills` carries `{Name, Hash}`; `TestPinnedVersionStop`.
+12. **Target shapes and space equality — accepted.** `TestControlTargetShapes` (Task 1), `TestThreadTargetSpaceMismatchRefused`; an unknown space id is accepted and stored under the tenant key (it matches nothing until a thread carries it), so Kin's outbox does not retry an `InvalidArgument` forever.
+13. **Bindings and forged/expired commands — accepted.** `TestKinApproveBindings`, `TestContinuationOtherThreadRefused`, and `TestCommandExpired`, `TestCommandIatFuture`, `TestCommandBadSignature`, `TestCommandAlgNone` in Task 1.
+14. **Hold length tightening — accepted.** The hold uses the stricter of the start and current `approval_hold_seconds`; `TestHoldUsesTightenedHold`.
+15. **Telemetry narrower than ruling 4 — accepted.** Task 9's canary covers approver, `sub`, stop reason text and held tool arguments, and asserts no `tracestate` on any outbound call; Global Constraints state that `reason` is never logged.
+16. **Plan mechanics — accepted.** (a) `Lander` now lives in Task 7, and the no-landing check for cancelled runs is `TestCancelledRunNeverHeld` there. (b) Task 5's Step 2 runs `./internal/agent/` too. (c) No bucket `MaxAge` on `controls`: cancel expiry is an `until` field checked on read plus `SweepCancels`. (d) The continuation checks its own mjti for a cancel before `Claim` (`TestContinuationCancelledBeforeClaim`).
+
+**Kin rulings:** 1 → finding 1; 2 → finding 2; 3 → finding 3 (plus the three Kin thread kinds in Global Constraints); 4 → `tenancy.Key` and `kt_` in every key (finding 10) and the telemetry canary (finding 15).
