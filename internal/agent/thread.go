@@ -145,6 +145,15 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 	if err != nil {
 		return SendOutput{}, err
 	}
+	// A Kin thread's object may only be driven by the verified Kin message
+	// path. A legacy caller that reaches the derived kt_ key is refused here
+	// even if it bypassed the gateway's own guard.
+	if settings.Kin != nil && !in.KinThread {
+		return SendOutput{}, restate.ToTerminalError(
+			errors.New("thread belongs to Kin"),
+			restate.WithErrorCode(403),
+		)
+	}
 
 	// A request is the highest-precedence choice and is stored for every later
 	// message. Without one, the thread keeps the stored choice (which a skill

@@ -246,6 +246,55 @@ func kinTestContext(t *testing.T) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 10*time.Second)
 }
 
+// TestLegacyTokenCannotReachKinThread proves a run token naming a derived Kin
+// thread id (`kt_...`) cannot reach that thread through any legacy path. The
+// answer is one fixed PermissionDenied and no Restate call.
+func TestLegacyTokenCannotReachKinThread(t *testing.T) {
+	t.Parallel()
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
+	ctx, cancel := kinTestContext(t)
+	defer cancel()
+
+	const refusal = "the thread id is not available to this caller"
+	threadID := "kt_" + strings.Repeat("0", 61)
+	check := func(name string, err error) {
+		t.Helper()
+		if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
+			t.Fatalf("%s code = %v, want PermissionDenied (err: %v)", name, code, err)
+		}
+		if !strings.Contains(err.Error(), refusal) {
+			t.Fatalf("%s error = %q, want the fixed refusal %q", name, err, refusal)
+		}
+	}
+
+	_, err := c.threads.SendMessage(ctx, withBearer(connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: threadID,
+		Messages: userMessages("hi"),
+	}), tokenFor(t, "t1", threadID)))
+	check("SendMessage", err)
+
+	_, err = c.threads.EndThread(ctx, withBearer(connect.NewRequest(&v1.EndThreadRequest{
+		ThreadId: threadID,
+	}), tokenFor(t, "t1", threadID)))
+	check("EndThread", err)
+
+	stream, err := c.threads.GetArtifact(ctx, withBearer(connect.NewRequest(&v1.GetArtifactRequest{
+		ThreadId: threadID,
+		Path:     "export.txt",
+	}), tokenFor(t, "t1", threadID)))
+	if err == nil {
+		for stream.Receive() {
+		}
+		err = stream.Err()
+	}
+	check("GetArtifact", err)
+
+	if got := fs.snapshot(); got.service != "" {
+		t.Fatalf("a legacy path reached %s/%s/%s", got.service, got.key, got.handler)
+	}
+}
+
 // TestKinSendHappy proves a verified message starts the run on a Kin thread with
 // the input label joined into the start label.
 func TestKinSendHappy(t *testing.T) {
@@ -376,6 +425,53 @@ func TestKinSendUnusableTenant(t *testing.T) {
 	}
 	if f.sender.started() {
 		t.Error("the run started for an unusable tenant")
+	}
+}
+
+// TestKinSendStoredThreadMismatch proves the stored document must bind to the
+// same raw thread and issuer the message token names.
+func TestKinSendStoredThreadMismatch(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		mutate func(*kinauth.Settings)
+	}{
+		{
+			name: "raw thread",
+			mutate: func(s *kinauth.Settings) {
+				s.Thread = "s2"
+			},
+		},
+		{
+			name: "issuer",
+			mutate: func(s *kinauth.Settings) {
+				s.Iss = "https://other.example"
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stored := storedSettings("t1", "s1", 1,
+				labels.Label{Level: "public", Compartments: []string{}})
+			tt.mutate(&stored)
+			f := newKinSendFixture(t, nil, stored)
+			token := f.message("s1", "t1", 1, "")
+			ctx, cancel := kinTestContext(t)
+			defer cancel()
+
+			_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+				ThreadId: "s1",
+				Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
+			}))
+			if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+				t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
+			}
+			if !strings.Contains(err.Error(), "the thread was refused") {
+				t.Fatalf("error = %q, want the fixed thread refusal", err)
+			}
+			if f.sender.started() {
+				t.Error("the run started on a misbound stored document")
+			}
+		})
 	}
 }
 

@@ -158,6 +158,26 @@ func (a *api) ShredRun(
 // newest verified Kin settings. A legacy thread has none and fails closed.
 const settingsHandler = "Settings"
 
+// kinThreadIDPrefix marks the runtime's derived id for a Kin thread. A legacy
+// run token must never name one: its Restate object is reachable only through
+// the verified Kin message path.
+const kinThreadIDPrefix = "kt_"
+
+// legacyKinThreadRefusal is the one answer a legacy caller gets for a Kin
+// thread id. It names no value from the token.
+const legacyKinThreadRefusal = "the thread id is not available to this caller"
+
+// isKinThreadID reports whether id is one of the runtime's derived Kin thread
+// ids.
+func isKinThreadID(id string) bool {
+	return strings.HasPrefix(id, kinThreadIDPrefix)
+}
+
+// kinThreadRefused refuses a legacy path that names a Kin thread.
+func kinThreadRefused() error {
+	return connect.NewError(connect.CodePermissionDenied, errors.New(legacyKinThreadRefusal))
+}
+
 // kinIssuer reads iss from an unverified compact JWS and returns it only when
 // the gateway's registry already trusts that issuer. It exists to route
 // SendMessage between the Kin and legacy authentication paths; nothing in the
@@ -229,6 +249,9 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		return nil, unauthenticated("the thread was refused")
 	}
 	if stored.Tenant != token.Tenant {
+		return nil, unauthenticated("the thread was refused")
+	}
+	if stored.Thread != token.Thread || stored.Iss != token.Iss {
 		return nil, unauthenticated("the thread was refused")
 	}
 

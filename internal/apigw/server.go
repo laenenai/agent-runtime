@@ -317,6 +317,9 @@ func (a *api) SendMessage(
 	if err != nil {
 		return nil, err
 	}
+	if isKinThreadID(c.claims.Thread) || isKinThreadID(req.Msg.GetThreadId()) {
+		return nil, kinThreadRefused()
+	}
 	if req.Msg.GetContinuation() != nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
 	}
@@ -619,6 +622,9 @@ func (a *api) EndThread(
 		return nil, err
 	}
 	threadID := req.Msg.GetThreadId()
+	if isKinThreadID(threadID) {
+		return nil, kinThreadRefused()
+	}
 	if !natsx.ValidID(threadID) {
 		return nil, invalidArgument("thread id")
 	}
@@ -642,6 +648,9 @@ func (a *api) GetArtifact(
 		return err
 	}
 	threadID := req.Msg.GetThreadId()
+	if isKinThreadID(threadID) {
+		return kinThreadRefused()
+	}
 	if !natsx.ValidID(threadID) {
 		return invalidArgument("thread id")
 	}

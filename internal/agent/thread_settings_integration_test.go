@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +35,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -294,6 +296,37 @@ func storedSettings(ctx context.Context, t *testing.T, ing *restatex.Ingress, ke
 		t.Fatalf("Settings(%s): %v", key, err)
 	}
 	return got
+}
+
+// TestLegacySendRefusedOnThreadWithKinSettings proves the Thread object itself
+// refuses a legacy send when the thread carries Kin settings, even if a caller
+// reaches its object key.
+func TestLegacySendRefusedOnThreadWithKinSettings(t *testing.T) {
+	h := newKinHarness(t)
+	ctx, cancel := kinContext(t)
+	defer cancel()
+
+	if _, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	var out agent.SendOutput
+	err := h.ing.Call(ctx, "Thread", kinInternalKey("t1", "s1"), "Send", &agent.SendInput{
+		Messages: []llm.Message{{Role: "user", Content: "hi"}},
+		User:     "u1",
+		Tenant:   "t1",
+		Space:    "sp1",
+	}, &out)
+	if err == nil {
+		t.Fatal("the legacy Send started a run on a Kin thread")
+	}
+	var httpErr *restatex.HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("Send error = %T %v, want *restatex.HTTPError", err, err)
+	}
+	if httpErr.Status != http.StatusForbidden {
+		t.Fatalf("Send status = %d, want 403 (body: %s)", httpErr.Status, httpErr.Body)
+	}
 }
 
 // TestCreateThreadIdempotent proves CreateThread stores the first document and
