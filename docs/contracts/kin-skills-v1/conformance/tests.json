@@ -1897,6 +1897,30 @@
       "phase": "R3",
       "status": "stub",
       "then": "spans, logs and metrics of a run carry correlation_id = mjti, and no tenant, thread, person or organisation id appears in any of them"
+    },
+    {
+      "id": "NAM-1",
+      "section": "16",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a token whose typ is a kin-… alias, signed by a non-Kin issuer, is refused as unauthenticated"
+    },
+    {
+      "id": "NAM-2",
+      "section": "16",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "an alias of object type A presented where type B is expected (e.g. kin-control+jwt at the approval endpoint) is refused with the same error as an unknown typ"
+    },
+    {
+      "id": "SEP-1",
+      "section": "16",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "two issuers with the same tenant id never share a thread, run, sandbox, workspace, key, event, audit record, approval, control, connection, job or replay entry"
     }
   ]
 }

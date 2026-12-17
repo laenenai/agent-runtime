@@ -2173,6 +2173,37 @@ Agreed by both leads; the owner approved the runtime's observability design on
 - **Development.** Both sides export OTLP to the same OpenObserve instance,
   told apart by `service.name` (the runtime's are `agent-runtime-<binary>`).
 
+## 16. Neutral object names and per-issuer separation (addendum N-1)
+
+Agreed by both leads; the owner approved the runtime's multi-app design on
+2026-12-17. The runtime serves other apps beside Kin, each as its own issuer
+entry. No claim, rule or refusal of an existing object changes.
+
+- **Neutral names.** Each signed object has a neutral `typ`:
+  `app-thread-settings+jwt`, `app-message+jwt`, `app-approval+jwt`,
+  `app-control+jwt`, `app-connect+jwt`, `app-connect-confirm+jwt`,
+  `app-connection+jwt` and `app-job+jwt`. An issuer entry lists the names it
+  uses. `runtime-call+jwt` (with its job, sync and connect variants) and
+  `runtime-tool-context+jwt` are already neutral.
+- **Kin's names are aliases of Kin's entry only.** The runtime accepts the
+  `kin-…` names, unchanged and indefinitely, ONLY from Kin's issuer entry.
+  No other entry may list a `kin-…` name, and Kin's entry may not list
+  another app's names. A `kin-…` `typ` signed by any other issuer is refused
+  as `unauthenticated`. Kin's signer does not change.
+- **One object type per endpoint, across aliases.** Each endpoint accepts
+  exactly one object type, under its neutral name or that issuer's alias. An
+  alias of another type (for example `kin-control+jwt` at the approval
+  endpoint) is refused with the same error as an unknown `typ`.
+- **Audiences.** `kin-skills`, `kin-agents`, `kin-memory` and `kin-files` stay
+  Kin's own. Another home app names its own audiences in its entry.
+- **Per-issuer separation (runtime invariant).** The issuer is part of every
+  runtime-internal key that holds tenant data: threads, runs, sandboxes,
+  workspaces and their keys, events and run ownership, audit records,
+  approvals, controls, connections, jobs and the replay store. Two issuers
+  using the same tenant id never share any of them.
+- **Dev file.** The runtime's issuer file is `deploy/dev/issuers.yaml`;
+  `kin-issuers.yaml` stays as an alias for a transition period.
+
 ## Appendix A. Disposition of Kin's reviews
 
 ### Round 1 (draft 1)
@@ -2468,4 +2499,10 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | Trace context and correlation | Done (§15): `traceparent` on every boundary call, recorded as a link and never a parent, with no effect on sampling; malformed or oversized context dropped silently; no `tracestate` across the boundary; `correlation_id` = `mjti`, `causation_id` = the causing event's id or the Kin object's `jti`; no tenant, thread, person or organisation id (or pseudonym) in telemetry. Agreed by the Kin lead; runtime design approved by the owner 2026-12-17. |
+
+### Addendum N-1 (after acceptance; multi-app)
+
+| Item | Disposition |
+|---|---|
+| Neutral names, per-issuer aliases, strict types, per-issuer separation | Done (§16). Agreed by the Kin lead with three conditions (aliases per issuer only; one object type per endpoint across aliases; the issuer in every runtime key that holds tenant data); runtime multi-app design approved by the owner 2026-12-17. Conformance NAM-1, NAM-2 and SEP-1. |
 
