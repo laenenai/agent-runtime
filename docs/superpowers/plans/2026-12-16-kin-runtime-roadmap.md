@@ -104,7 +104,29 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
     tools `scan.malware`, `convert.document` and `embed.chunks`, and
     embed-class clearance;
   - the job call token and the `ReportJobResult` outbox;
-  - deletion of job sandboxes and staged inputs at job end.
+  - deletion of job sandboxes and staged inputs at job end;
+  - **malware scanning (`scan.malware`), decided by the owner 2026-12-17:**
+    - a `scan` image variant (`images/scan/`) with ClamAV (clamd, signatures
+      baked in, `ConcurrentDatabaseReload no`) and optional YARA rules; scan
+      VMs never have network;
+    - a signature-update job (freshclam), the only component allowed to reach
+      the ClamAV mirror (an egress allow-list of that host), which publishes
+      a new signature set and rebuilds the `scan` image or its read-only
+      database drive; the signature version is recorded on every verdict;
+    - a **single-use warm pool** in sandboxd: N ready scan VMs (Kata pods or
+      Firecracker VMs) are booted ahead with clamd's database loaded; a job
+      takes one, scans its files, reports, and the VM is destroyed, never
+      reused across jobs or tenants; the pool refills in the background,
+      grows with the job queue, is replaced when new signatures are
+      published, and recycles an unused ready VM after a maximum age (default
+      1 h); pool size and VM memory (about 2 GB) are per deployment;
+    - files reach the VM through the runtime's fetcher into the workspace
+      (§12a rules), never over the network from inside the VM;
+    - verdicts map to Kin's: clean → `clean`; found → `infected` (signature
+      name kept out of telemetry); error, timeout or an unknown result →
+      quarantine (`could not be checked` after Kin's retries), never clean;
+    - later, optional: Firecracker snapshot/restore and the same warm pool
+      for conversions, embeddings and chat sandboxes (backlog).
 - **Unblocks:** (d), Kin's SF2.
 - **Depends on:** R1; R4 for output grants on runs.
 - **Proof (§14):** files, jobs, embed clearance, grants (runtime part).

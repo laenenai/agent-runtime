@@ -34,3 +34,12 @@ date when made.
 - **Contract impact when picked up:** an additive section in kin-skills-v1
   (the thread-settings member, the catalogue delivery and
   `LandedMessage.format`).
+
+## RT-2 Warm pools beyond scanning, and VM snapshots
+
+- **Status:** later; follows the R6 scan warm pool.
+- **What:** reuse the single-use warm pool for `convert.document`,
+  `embed.chunks` and chat sandboxes (hides Kata's slower start); optionally
+  Firecracker snapshot/restore for millisecond starts. Snapshots are harder
+  on Kata, so this follows the Talos/Kata decision.
+
