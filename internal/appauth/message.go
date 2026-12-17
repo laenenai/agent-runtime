@@ -1,4 +1,4 @@
-package kinauth
+package appauth
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 // (README §2.7).
 const messageMaxLife = 900 * time.Second
 
-// MessageToken is the verified payload of a Kin message token (README §2.4).
+// MessageToken is the verified payload of a App message token (README §2.4).
 // It carries context only: who, where, which run and through what.
 type MessageToken struct {
 	Iss             string            `json:"iss"`
@@ -53,7 +53,7 @@ var (
 	agentIDRE      = regexp.MustCompile(`^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$`)
 )
 
-// VerifyMessage checks raw as a Kin-signed message token, validates every
+// VerifyMessage checks raw as a App-signed message token, validates every
 // claim, and records its jti until exp plus the leeway so the same token is
 // refused at every node. Every refusal is ErrRefused.
 func (r *Registry) VerifyMessage(ctx context.Context, raw string, now time.Time, replay authn.ReplayCache) (MessageToken, error) {

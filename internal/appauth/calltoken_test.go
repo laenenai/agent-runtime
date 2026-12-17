@@ -1,4 +1,4 @@
-package kinauth_test
+package appauth_test
 
 import (
 	"crypto/ed25519"
@@ -11,7 +11,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
-	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -59,9 +59,9 @@ func decodeCompact(t *testing.T, raw string) (map[string]any, map[string]any) {
 	return header, claims
 }
 
-// callBinding is a complete run binding of the shape a Kin run carries.
-func callBinding() kinauth.RunBinding {
-	return kinauth.RunBinding{
+// callBinding is a complete run binding of the shape a App run carries.
+func callBinding() appauth.RunBinding {
+	return appauth.RunBinding{
 		Sub:    "idn_" + ulid,
 		Tenant: "org_" + ulid,
 		Thread: "thr_" + strings.Repeat("a", 64),
@@ -71,8 +71,8 @@ func callBinding() kinauth.RunBinding {
 }
 
 // skillAct is a qualified space-skill actor with a v1 hash.
-func skillAct() kinauth.Act {
-	return kinauth.Act{
+func skillAct() appauth.Act {
+	return appauth.Act{
 		Kind: "skill",
 		Name: "space/spc_" + ulid + "/pdf-extractor",
 		Hash: "sha256:" + strings.Repeat("b", 64),
@@ -85,7 +85,7 @@ func TestMintCallShape(t *testing.T) {
 	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
 	b := callBinding()
 
-	raw, err := kinauth.MintCall(signer, deploymentID, b, "kin-memory", "memory.search", skillAct(), now)
+	raw, err := appauth.MintCall(signer, deploymentID, b, "kin-memory", "memory.search", skillAct(), now)
 	if err != nil {
 		t.Fatalf("MintCall: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestMintCallActTable(t *testing.T) {
 		{"skills_rejects_skill_actor", "kin-skills", "skills.fetch", "skill", true},
 		{"agents_rejects_skill_scope", "kin-agents", "skills.status", "runtime", true},
 		{"memory_rejects_runtime_actor", "kin-memory", "memory.search", "runtime", true},
-		{"unknown_audience", "kin-other", "skills.fetch", "runtime", true},
+		{"unknown_audience", "app-other", "skills.fetch", "runtime", true},
 		{"agents_run_context", "kin-agents", "run.context", "runtime", false},
 		{"agents_run_land", "kin-agents", "run.land", "runtime", false},
 		{"memory_skill_search", "kin-memory", "memory.search", "skill", false},
@@ -186,14 +186,14 @@ func TestMintCallActTable(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			act := kinauth.Act{Kind: "runtime", Name: "agent-runtime"}
+			act := appauth.Act{Kind: "runtime", Name: "agent-runtime"}
 			switch tc.kind {
 			case "skill":
 				act = skillAct()
 			case "tool":
-				act = kinauth.Act{Kind: "tool", Name: "mcp/con_" + ulid + "/search"}
+				act = appauth.Act{Kind: "tool", Name: "mcp/con_" + ulid + "/search"}
 			}
-			_, err := kinauth.MintCall(signer, deploymentID, b, tc.aud, tc.scope, act, now)
+			_, err := appauth.MintCall(signer, deploymentID, b, tc.aud, tc.scope, act, now)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("MintCall(%s, %s, %s) error = %v, wantErr %v",
 					tc.aud, tc.scope, tc.kind, err, tc.wantErr)
@@ -207,7 +207,7 @@ func TestMintCallSize(t *testing.T) {
 	signer, _, _ := callSigner(t)
 	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
 
-	b := kinauth.RunBinding{
+	b := appauth.RunBinding{
 		Sub:    "idn_" + ulid,
 		Tenant: "org_" + ulid,
 		Thread: "thr_" + strings.Repeat("a", 64),
@@ -216,12 +216,12 @@ func TestMintCallSize(t *testing.T) {
 		Agent:  "agt_" + ulid,
 		Grant:  "grn_" + ulid,
 	}
-	raw, err := kinauth.MintCall(signer, deploymentID, b, "kin-memory", "memory.search", skillAct(), now)
+	raw, err := appauth.MintCall(signer, deploymentID, b, "kin-memory", "memory.search", skillAct(), now)
 	if err != nil {
 		t.Fatalf("MintCall: %v", err)
 	}
-	if len(raw) > kinauth.MaxTokenBytes {
-		t.Fatalf("token is %d bytes, want at most %d", len(raw), kinauth.MaxTokenBytes)
+	if len(raw) > appauth.MaxTokenBytes {
+		t.Fatalf("token is %d bytes, want at most %d", len(raw), appauth.MaxTokenBytes)
 	}
 }
 

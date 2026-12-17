@@ -345,12 +345,12 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		return approvalOutcomeDenied, content, nil
 	}
 
-	// A Kin thread bounds how many approvals one run may ask. The request that
+	// A App thread bounds how many approvals one run may ask. The request that
 	// would exceed the bound ends the run rather than asking a person.
 	wait := approvalTimeout
-	if d.kinThread {
+	if d.appThread {
 		if d.approvals >= int(d.effective.Limits.MaxApprovalsPerRun) {
-			return "", "", &kinStop{reason: stopPolicy}
+			return "", "", &appStop{reason: stopPolicy}
 		}
 		d.approvals++
 		wait = time.Duration(d.effective.ApprovalWaitSeconds) * time.Second
@@ -392,7 +392,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	// The wait is measured against the run's active seconds: limits.seconds
 	// excludes it, MaxRunEnd includes it.
 	var waitStarted time.Time
-	if d.kinThread {
+	if d.appThread {
 		waitStarted, err = journaledNow(d.ctx)
 		if err != nil {
 			return "", "", err
@@ -594,7 +594,7 @@ func (d *durableRun) publishApprovalResolved(stepID, approvalID string, approved
 // journaled, so a replay attributes the same time and limits.seconds stays
 // stable.
 func (d *durableRun) noteApprovalWait(started time.Time) error {
-	if !d.kinThread || started.IsZero() {
+	if !d.appThread || started.IsZero() {
 		return nil
 	}
 	ended, err := journaledNow(d.ctx)
@@ -608,7 +608,7 @@ func (d *durableRun) noteApprovalWait(started time.Time) error {
 }
 
 // approvalTimeoutContent is what the model reads when no answer arrived. The
-// legacy run keeps its fixed sentence; a Kin run names its own wait.
+// legacy run keeps its fixed sentence; a App run names its own wait.
 func approvalTimeoutContent(wait time.Duration) string {
 	if wait == approvalTimeout {
 		return approvalTimeoutResult

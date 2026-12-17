@@ -33,7 +33,7 @@ import (
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -42,19 +42,19 @@ import (
 )
 
 const (
-	kinTestIssuer       = "https://kin.example"
-	kinTestDeploymentID = "agent-runtime:test"
-	kinSettingsTyp      = "kin-thread-settings+jwt"
+	appTestIssuer       = "https://app.example"
+	appTestDeploymentID = "agent-runtime:test"
+	appSettingsTyp      = "kin-thread-settings+jwt"
 )
 
-// kinTestSigner is a placeholder for the fake Kin of Task 11: one ES256 key,
+// appTestSigner is a placeholder for the fake App of Task 11: one ES256 key,
 // the kid its JWKS publishes, and a compact-JWS minter for settings documents.
-type kinTestSigner struct {
+type appTestSigner struct {
 	key *ecdsa.PrivateKey
 	kid string
 }
 
-func newKinTestSigner(t *testing.T) *kinTestSigner {
+func newAppTestSigner(t *testing.T) *appTestSigner {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -64,11 +64,11 @@ func newKinTestSigner(t *testing.T) *kinTestSigner {
 	if err != nil {
 		t.Fatalf("thumbprint: %v", err)
 	}
-	return &kinTestSigner{key: key, kid: base64.RawURLEncoding.EncodeToString(thumb)}
+	return &appTestSigner{key: key, kid: base64.RawURLEncoding.EncodeToString(thumb)}
 }
 
 // jwks returns the key set the test serves at the issuer's pinned URL.
-func (s *kinTestSigner) jwks(t *testing.T) []byte {
+func (s *appTestSigner) jwks(t *testing.T) []byte {
 	t.Helper()
 	data, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
 		Key:       &s.key.PublicKey,
@@ -83,7 +83,7 @@ func (s *kinTestSigner) jwks(t *testing.T) []byte {
 }
 
 // sign returns payload as a compact JWS with typ and the signer's kid.
-func (s *kinTestSigner) sign(t *testing.T, typ string, payload any) string {
+func (s *appTestSigner) sign(t *testing.T, typ string, payload any) string {
 	t.Helper()
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -105,8 +105,8 @@ func (s *kinTestSigner) sign(t *testing.T, typ string, payload any) string {
 	return raw
 }
 
-// kinTestJWKS serves one key set and returns its URL.
-func kinTestJWKS(t *testing.T, signer *kinTestSigner) string {
+// appTestJWKS serves one key set and returns its URL.
+func appTestJWKS(t *testing.T, signer *appTestSigner) string {
 	t.Helper()
 	data := signer.jwks(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -117,27 +117,27 @@ func kinTestJWKS(t *testing.T, signer *kinTestSigner) string {
 	return srv.URL
 }
 
-type kinIssuerEntry struct {
+type appIssuerEntry struct {
 	Iss              string   `yaml:"iss"`
 	JWKSURL          string   `yaml:"jwks_url"`
 	Typs             []string `yaml:"typs"`
 	ClientCertSHA256 string   `yaml:"client_cert_sha256,omitempty"`
 }
 
-type kinIssuersFile struct {
+type appIssuersFile struct {
 	DeploymentID string           `yaml:"deployment_id"`
-	Issuers      []kinIssuerEntry `yaml:"issuers"`
+	Issuers      []appIssuerEntry `yaml:"issuers"`
 }
 
-// newKinTestRegistry writes an issuer file and loads it as the gateway would.
-func newKinTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin string) *kinauth.Registry {
+// newAppTestRegistry writes an issuer file and loads it as the gateway would.
+func newAppTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin string) *appauth.Registry {
 	t.Helper()
-	cfg := kinIssuersFile{
+	cfg := appIssuersFile{
 		DeploymentID: deploymentID,
-		Issuers: []kinIssuerEntry{{
-			Iss:              kinTestIssuer,
+		Issuers: []appIssuerEntry{{
+			Iss:              appTestIssuer,
 			JWKSURL:          jwksURL,
-			Typs:             []string{kinSettingsTyp, "kin-message+jwt", "kin-approval+jwt", "kin-control+jwt"},
+			Typs:             []string{appSettingsTyp, "kin-message+jwt", "kin-approval+jwt", "kin-control+jwt"},
 			ClientCertSHA256: clientCertPin,
 		}},
 	}
@@ -149,18 +149,18 @@ func newKinTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin strin
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
 	}
-	reg, err := kinauth.LoadIssuers(path, false)
+	reg, err := appauth.LoadIssuers(path, false)
 	if err != nil {
 		t.Fatalf("LoadIssuers: %v", err)
 	}
 	return reg
 }
 
-// kinTestSettings is a valid settings document with every required member.
-func kinTestSettings(tenant, thread, space, owner string, version uint64) kinauth.Settings {
-	return kinauth.Settings{
-		Iss:                 kinTestIssuer,
-		Aud:                 kinTestDeploymentID,
+// appTestSettings is a valid settings document with every required member.
+func appTestSettings(tenant, thread, space, owner string, version uint64) appauth.Settings {
+	return appauth.Settings{
+		Iss:                 appTestIssuer,
+		Aud:                 appTestDeploymentID,
 		IAT:                 time.Now().Unix(),
 		Thread:              thread,
 		Tenant:              tenant,
@@ -168,17 +168,17 @@ func kinTestSettings(tenant, thread, space, owner string, version uint64) kinaut
 		Owner:               owner,
 		Version:             version,
 		Ceiling:             labels.Label{Level: "internal"},
-		Limits:              kinauth.Limits{ModelCalls: 5, Seconds: 30, MaxApprovalsPerRun: 2, MaxRunSeconds: 600},
+		Limits:              appauth.Limits{ModelCalls: 5, Seconds: 30, MaxApprovalsPerRun: 2, MaxRunSeconds: 600},
 		ApprovalWaitSeconds: 10,
 		ApprovalHoldSeconds: 60,
-		ModelPolicy:         kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
+		ModelPolicy:         appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
 	}
 }
 
-// kinTestPayload renders Settings in the contract's wire names. kinauth.Settings
+// appTestPayload renders Settings in the contract's wire names. appauth.Settings
 // marshals labels.Label without its wire tags, so the signed payload is built
 // explicitly rather than by marshalling the struct.
-func kinTestPayload(s kinauth.Settings) map[string]any {
+func appTestPayload(s appauth.Settings) map[string]any {
 	payload := map[string]any{
 		"iss":                   s.Iss,
 		"aud":                   s.Aud,
@@ -208,9 +208,9 @@ func kinTestPayload(s kinauth.Settings) map[string]any {
 	return payload
 }
 
-// kinThreadsEndpoint hosts the Thread object and the tenant index a Kin
+// appThreadsEndpoint hosts the Thread object and the tenant index a App
 // CreateThread needs.
-func kinThreadsEndpoint(t *testing.T) restatex.Ingress {
+func appThreadsEndpoint(t *testing.T) restatex.Ingress {
 	t.Helper()
 	return testenv.RestateEndpoint(t,
 		restate.Reflect(&agent.ThreadObject{}),
@@ -218,47 +218,47 @@ func kinThreadsEndpoint(t *testing.T) restatex.Ingress {
 	)
 }
 
-// kinGateway mounts the gateway with reg and returns a client for the Kin
+// appGateway mounts the gateway with reg and returns a client for the App
 // thread service.
-func kinGateway(t *testing.T, reg *kinauth.Registry, ing restatex.Ingress) threadsv1connect.ThreadServiceClient {
+func appGateway(t *testing.T, reg *appauth.Registry, ing restatex.Ingress) threadsv1connect.ThreadServiceClient {
 	t.Helper()
 	srv := httptest.NewServer(apigw.New(apigw.Config{
-		Kin:          reg,
-		DeploymentID: kinTestDeploymentID,
+		App:          reg,
+		DeploymentID: appTestDeploymentID,
 	}, nil, &ing))
 	t.Cleanup(srv.Close)
 	return threadsv1connect.NewThreadServiceClient(srv.Client(), srv.URL)
 }
 
-// kinHarness is one test's signer, Restate endpoint and gateway.
-type kinHarness struct {
-	signer *kinTestSigner
+// appHarness is one test's signer, Restate endpoint and gateway.
+type appHarness struct {
+	signer *appTestSigner
 	ing    *restatex.Ingress
 	client threadsv1connect.ThreadServiceClient
 }
 
-// newKinHarness starts Restate and a gateway pinned to one freshly generated
-// Kin key.
-func newKinHarness(t *testing.T) *kinHarness {
+// newAppHarness starts Restate and a gateway pinned to one freshly generated
+// App key.
+func newAppHarness(t *testing.T) *appHarness {
 	t.Helper()
-	signer := newKinTestSigner(t)
-	reg := newKinTestRegistry(t, kinTestJWKS(t, signer), kinTestDeploymentID, "")
-	ing := kinThreadsEndpoint(t)
-	return &kinHarness{
+	signer := newAppTestSigner(t)
+	reg := newAppTestRegistry(t, appTestJWKS(t, signer), appTestDeploymentID, "")
+	ing := appThreadsEndpoint(t)
+	return &appHarness{
 		signer: signer,
 		ing:    &ing,
-		client: kinGateway(t, reg, ing),
+		client: appGateway(t, reg, ing),
 	}
 }
 
 // sign renders and signs one settings document.
-func (h *kinHarness) sign(t *testing.T, s kinauth.Settings) string {
+func (h *appHarness) sign(t *testing.T, s appauth.Settings) string {
 	t.Helper()
-	return h.signer.sign(t, kinSettingsTyp, kinTestPayload(s))
+	return h.signer.sign(t, appSettingsTyp, appTestPayload(s))
 }
 
-// kinContext bounds one test's RPCs.
-func kinContext(t *testing.T) (context.Context, context.CancelFunc) {
+// appContext bounds one test's RPCs.
+func appContext(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
 	return context.WithTimeout(context.Background(), 2*time.Minute)
 }
@@ -281,45 +281,45 @@ func updateThread(ctx context.Context, c threadsv1connect.ThreadServiceClient, r
 	return res.Msg.GetSettingsVersion(), nil
 }
 
-// kinInternalKey is the Restate key of a Kin thread: the tenant plus the
-// derived internal id, never Kin's raw thread id.
-func kinInternalKey(tenant, thread string) string {
-	return agent.ThreadKey(tenancy.KeyFor(kinTestIssuer, tenant), kinauth.InternalThreadID(kinTestIssuer, thread))
+// appInternalKey is the Restate key of a App thread: the tenant plus the
+// derived internal id, never App's raw thread id.
+func appInternalKey(tenant, thread string) string {
+	return agent.ThreadKey(tenancy.KeyFor(appTestIssuer, tenant), appauth.InternalThreadID(appTestIssuer, thread))
 }
 
 // storedSettings reads the thread's newest verified settings through the
 // object's shared handler. The key is the internal id, which is safe to print
 // in a failure.
-func storedSettings(ctx context.Context, t *testing.T, ing *restatex.Ingress, key string) kinauth.Settings {
+func storedSettings(ctx context.Context, t *testing.T, ing *restatex.Ingress, key string) appauth.Settings {
 	t.Helper()
-	var got kinauth.Settings
+	var got appauth.Settings
 	if err := ing.Call(ctx, "Thread", key, "Settings", nil, &got); err != nil {
 		t.Fatalf("Settings(%s): %v", key, err)
 	}
 	return got
 }
 
-// TestLegacySendRefusedOnThreadWithKinSettings proves the Thread object itself
-// refuses a legacy send when the thread carries Kin settings, even if a caller
+// TestLegacySendRefusedOnThreadWithAppSettings proves the Thread object itself
+// refuses a legacy send when the thread carries App settings, even if a caller
 // reaches its object key.
-func TestLegacySendRefusedOnThreadWithKinSettings(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+func TestLegacySendRefusedOnThreadWithAppSettings(t *testing.T) {
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	if _, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
+	if _, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
 	var out agent.SendOutput
-	err := h.ing.Call(ctx, "Thread", kinInternalKey("t1", "s1"), "Send", &agent.SendInput{
+	err := h.ing.Call(ctx, "Thread", appInternalKey("t1", "s1"), "Send", &agent.SendInput{
 		Messages: []llm.Message{{Role: "user", Content: "hi"}},
 		User:     "u1",
 		Tenant:   "t1",
 		Space:    "sp1",
 	}, &out)
 	if err == nil {
-		t.Fatal("the legacy Send started a run on a Kin thread")
+		t.Fatal("the legacy Send started a run on a App thread")
 	}
 	var httpErr *restatex.HTTPError
 	if !errors.As(err, &httpErr) {
@@ -334,11 +334,11 @@ func TestLegacySendRefusedOnThreadWithKinSettings(t *testing.T) {
 // answers a repeat of the same document with the stored version, not a second
 // write.
 func TestCreateThreadIdempotent(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	raw := h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))
+	raw := h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 1))
 
 	first, err := createThread(ctx, h.client, raw)
 	if err != nil {
@@ -356,24 +356,24 @@ func TestCreateThreadIdempotent(t *testing.T) {
 		t.Fatalf("second CreateThread did not return the stored thread id at version 1")
 	}
 
-	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 1 {
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Version != 1 {
 		t.Errorf("stored version = %d, want 1", got.Version)
 	}
 }
 
-// TestCreateOtherTenantAlreadyExists proves Kin's thread id belongs to one
+// TestCreateOtherTenantAlreadyExists proves App's thread id belongs to one
 // tenant: a second CreateThread for the same id under another tenant is
 // refused, even though the Thread object is keyed tenant/thread.
 func TestCreateOtherTenantAlreadyExists(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	if _, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
+	if _, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
 		t.Fatalf("first tenant's CreateThread: %v", err)
 	}
 
-	_, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t2", "s1", "sp2", "o2", 1)))
+	_, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t2", "s1", "sp2", "o2", 1)))
 	if code := connect.CodeOf(err); code != connect.CodeAlreadyExists {
 		t.Fatalf("second tenant's CreateThread code = %v, want AlreadyExists (err: %v)", code, err)
 	}
@@ -383,11 +383,11 @@ func TestCreateOtherTenantAlreadyExists(t *testing.T) {
 // object key, is narrowed from the contract's wider id shape to natsx.ValidID:
 // a colon is valid in a signed document but not in an object key.
 func TestCreateThreadRejectsUnsafeTenant(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	settings := kinTestSettings("t1", "s1", "sp1", "o1", 1)
+	settings := appTestSettings("t1", "s1", "sp1", "o1", 1)
 	settings.Tenant = "t:1"
 
 	_, err := createThread(ctx, h.client, h.sign(t, settings))
@@ -396,12 +396,12 @@ func TestCreateThreadRejectsUnsafeTenant(t *testing.T) {
 	}
 }
 
-// TestCreateThreadLongOpaqueID proves a Kin thread id of the contract's full
+// TestCreateThreadLongOpaqueID proves a App thread id of the contract's full
 // width, including the characters a Restate key cannot carry, is accepted and
 // stored under the derived internal id.
 func TestCreateThreadLongOpaqueID(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
 	// 128 characters from [A-Za-z0-9._:-], with both '.' and ':'.
@@ -410,7 +410,7 @@ func TestCreateThreadLongOpaqueID(t *testing.T) {
 		t.Fatalf("test thread id is %d characters, want 128", len(threadID))
 	}
 
-	created, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", threadID, "sp1", "o1", 1)))
+	created, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t1", threadID, "sp1", "o1", 1)))
 	if err != nil {
 		t.Fatalf("CreateThread with a 128-character id: %v", err)
 	}
@@ -418,9 +418,9 @@ func TestCreateThreadLongOpaqueID(t *testing.T) {
 		t.Fatalf("CreateThread did not return the document's thread id")
 	}
 
-	stored := storedSettings(ctx, t, h.ing, kinInternalKey("t1", threadID))
+	stored := storedSettings(ctx, t, h.ing, appInternalKey("t1", threadID))
 	if stored.Thread != threadID {
-		t.Errorf("stored Kin thread id does not match the document's thread")
+		t.Errorf("stored App thread id does not match the document's thread")
 	}
 }
 
@@ -429,8 +429,8 @@ func TestCreateThreadLongOpaqueID(t *testing.T) {
 // handler sees the value, so the refusal crosses the trust boundary as
 // Unauthenticated.
 func TestCreateThreadRefusesOversizeID(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
 	threadID := "thr:" + strings.Repeat("a", 60) + "." + strings.Repeat("b", 64)
@@ -438,7 +438,7 @@ func TestCreateThreadRefusesOversizeID(t *testing.T) {
 		t.Fatalf("test thread id is %d characters, want 129", len(threadID))
 	}
 
-	_, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", threadID, "sp1", "o1", 1)))
+	_, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t1", threadID, "sp1", "o1", 1)))
 	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
 		t.Fatalf("129-character id: code = %v, want Unauthenticated (err: %v)", code, err)
 	}
@@ -447,32 +447,32 @@ func TestCreateThreadRefusesOversizeID(t *testing.T) {
 // TestUpdateLowerRefused proves a version at or below the stored one is refused
 // unless it is the identical document.
 func TestUpdateLowerRefused(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	if _, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 2))); err != nil {
+	if _, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 2))); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
-	_, err := updateThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1)))
+	_, err := updateThread(ctx, h.client, h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 1)))
 	if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
 		t.Fatalf("lower version code = %v, want FailedPrecondition (err: %v)", code, err)
 	}
 
-	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 2 {
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Version != 2 {
 		t.Errorf("stored version = %d, want 2", got.Version)
 	}
 }
 
-// TestUpdateIdenticalNoop proves Kin's outbox retry of the same signed document
+// TestUpdateIdenticalNoop proves App's outbox retry of the same signed document
 // is acknowledged without rewriting the settings.
 func TestUpdateIdenticalNoop(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	raw := h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))
+	raw := h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 1))
 	if _, err := createThread(ctx, h.client, raw); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -489,22 +489,22 @@ func TestUpdateIdenticalNoop(t *testing.T) {
 // TestUpdateIdentityChangeRefused proves a newer document may not move a
 // thread to another thread id, tenant, space or owner.
 func TestUpdateIdentityChangeRefused(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	if _, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
+	if _, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
 	tests := []struct {
 		name     string
-		settings kinauth.Settings
+		settings appauth.Settings
 	}{
-		{name: "thread", settings: kinTestSettings("t1", "s2", "sp1", "o1", 2)},
-		{name: "tenant", settings: kinTestSettings("t2", "s1", "sp1", "o1", 2)},
-		{name: "space", settings: kinTestSettings("t1", "s1", "sp2", "o1", 2)},
-		{name: "owner", settings: kinTestSettings("t1", "s1", "sp1", "o2", 2)},
+		{name: "thread", settings: appTestSettings("t1", "s2", "sp1", "o1", 2)},
+		{name: "tenant", settings: appTestSettings("t2", "s1", "sp1", "o1", 2)},
+		{name: "space", settings: appTestSettings("t1", "s1", "sp2", "o1", 2)},
+		{name: "owner", settings: appTestSettings("t1", "s1", "sp1", "o2", 2)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -515,7 +515,7 @@ func TestUpdateIdentityChangeRefused(t *testing.T) {
 		})
 	}
 
-	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 1 || got.Owner != "o1" {
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Version != 1 || got.Owner != "o1" {
 		t.Errorf("stored settings = version %d owner %q, want version 1 owner o1", got.Version, got.Owner)
 	}
 }
@@ -524,18 +524,18 @@ func TestUpdateIdentityChangeRefused(t *testing.T) {
 // the version check always leaves the highest version, whichever update the
 // cluster runs first.
 func TestConcurrentUpdatesHighestWins(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	if _, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
+	if _, err := createThread(ctx, h.client, h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
 	versions := []uint64{3, 2}
 	documents := make([]string, len(versions))
 	for i, version := range versions {
-		documents[i] = h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", version))
+		documents[i] = h.sign(t, appTestSettings("t1", "s1", "sp1", "o1", version))
 	}
 
 	errs := make([]error, len(versions))
@@ -554,7 +554,7 @@ func TestConcurrentUpdatesHighestWins(t *testing.T) {
 			t.Errorf("update to version %d: %v, want success or FailedPrecondition", versions[i], err)
 		}
 	}
-	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 3 {
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Version != 3 {
 		t.Errorf("stored version = %d, want 3", got.Version)
 	}
 }
@@ -563,11 +563,11 @@ func TestConcurrentUpdatesHighestWins(t *testing.T) {
 // deployment is refused at both RPCs, so a document leaked from one runtime
 // cannot create or change a thread at another.
 func TestDeploymentBinding(t *testing.T) {
-	h := newKinHarness(t)
-	ctx, cancel := kinContext(t)
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
-	other := kinTestSettings("t1", "s1", "sp1", "o1", 1)
+	other := appTestSettings("t1", "s1", "sp1", "o1", 1)
 	other.Aud = "agent-runtime:other"
 	raw := h.sign(t, other)
 
@@ -580,17 +580,17 @@ func TestDeploymentBinding(t *testing.T) {
 }
 
 // TestClientCertPin proves the issuer's pinned certificate is required on top
-// of the signature: another Kin certificate, or none, is unauthenticated.
+// of the signature: another App certificate, or none, is unauthenticated.
 func TestClientCertPin(t *testing.T) {
-	signer := newKinTestSigner(t)
-	certA, pinA := kinSelfSignedClientCert(t, "kin-a")
-	certB, _ := kinSelfSignedClientCert(t, "kin-b")
-	reg := newKinTestRegistry(t, kinTestJWKS(t, signer), kinTestDeploymentID, pinA)
-	ing := kinThreadsEndpoint(t)
+	signer := newAppTestSigner(t)
+	certA, pinA := appSelfSignedClientCert(t, "app-a")
+	certB, _ := appSelfSignedClientCert(t, "app-b")
+	reg := newAppTestRegistry(t, appTestJWKS(t, signer), appTestDeploymentID, pinA)
+	ing := appThreadsEndpoint(t)
 
 	srv := httptest.NewUnstartedServer(apigw.New(apigw.Config{
-		Kin:          reg,
-		DeploymentID: kinTestDeploymentID,
+		App:          reg,
+		DeploymentID: appTestDeploymentID,
 	}, nil, &ing))
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
 	srv.StartTLS()
@@ -607,12 +607,12 @@ func TestClientCertPin(t *testing.T) {
 			&http.Client{Transport: transport, Timeout: 30 * time.Second}, srv.URL)
 	}
 
-	ctx, cancel := kinContext(t)
+	ctx, cancel := appContext(t)
 	defer cancel()
 
 	pinned := clientFor(&certA)
-	if _, err := createThread(ctx, pinned, signer.sign(t, kinSettingsTyp,
-		kinTestPayload(kinTestSettings("t1", "s1", "sp1", "o1", 1)))); err != nil {
+	if _, err := createThread(ctx, pinned, signer.sign(t, appSettingsTyp,
+		appTestPayload(appTestSettings("t1", "s1", "sp1", "o1", 1)))); err != nil {
 		t.Fatalf("CreateThread with the pinned certificate: %v", err)
 	}
 
@@ -620,16 +620,16 @@ func TestClientCertPin(t *testing.T) {
 		"other certificate": clientFor(&certB),
 		"no certificate":    clientFor(nil),
 	} {
-		raw := signer.sign(t, kinSettingsTyp, kinTestPayload(kinTestSettings("t1", "s2", "sp1", "o1", 1)))
+		raw := signer.sign(t, appSettingsTyp, appTestPayload(appTestSettings("t1", "s2", "sp1", "o1", 1)))
 		if _, err := createThread(ctx, client, raw); connect.CodeOf(err) != connect.CodeUnauthenticated {
 			t.Errorf("%s: code = %v, want Unauthenticated (err: %v)", name, connect.CodeOf(err), err)
 		}
 	}
 }
 
-// kinSelfSignedClientCert returns a certificate the test presents as Kin's
+// appSelfSignedClientCert returns a certificate the test presents as App's
 // client certificate and its sha256 pin.
-func kinSelfSignedClientCert(t *testing.T, name string) (tls.Certificate, string) {
+func appSelfSignedClientCert(t *testing.T, name string) (tls.Certificate, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

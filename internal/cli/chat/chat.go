@@ -47,9 +47,9 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agex"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/render"
 	"github.com/laenenai/agent-runtime/internal/events"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
@@ -134,9 +134,9 @@ type repl struct {
 	cfg     Config
 	threads v1connect.ThreadServiceClient
 	runs    v1connect.RunServiceClient
-	// kin creates the thread at the runtime from the dev issuer's signed
-	// settings, the way Kin does before it sends a message.
-	kin threadsv1connect.ThreadServiceClient
+	// app creates the thread at the runtime from the dev issuer's signed
+	// settings, the way App does before it sends a message.
+	app threadsv1connect.ThreadServiceClient
 	// settingsVersion is the version the thread's message tokens name. A new
 	// thread gets it from CreateThread; an existing thread starts at 1.
 	settingsVersion uint64
@@ -176,7 +176,7 @@ func Run(
 	out io.Writer,
 	threads v1connect.ThreadServiceClient,
 	runs v1connect.RunServiceClient,
-	kin threadsv1connect.ThreadServiceClient,
+	app threadsv1connect.ThreadServiceClient,
 ) error {
 	if threads == nil || runs == nil {
 		return errors.New("chat: missing API client")
@@ -217,12 +217,12 @@ func Run(
 		cfg:             cfg,
 		threads:         threads,
 		runs:            runs,
-		kin:             kin,
+		app:             app,
 		settingsVersion: 1,
 		http:            &http.Client{Timeout: 10 * time.Second},
 	}
 	if newThread {
-		// Kin creates the thread before it sends anything. The dev issuer
+		// App creates the thread before it sends anything. The dev issuer
 		// signs the settings document the runtime's CreateThread verifies.
 		if err := r.createThread(ctx); err != nil {
 			return err
@@ -1207,19 +1207,19 @@ type settingsResponse struct {
 }
 
 // createThread asks the issuer for the thread's settings and registers the
-// thread with the runtime, the way Kin does before its first message. The raw
-// Kin thread id never enters a log or an error.
+// thread with the runtime, the way App does before its first message. The raw
+// App thread id never enters a log or an error.
 func (r *repl) createThread(ctx context.Context) error {
 	settings, version, err := r.fetchSettings(ctx)
 	if err != nil {
 		return err
 	}
-	if r.kin == nil {
-		return errors.New("chat: the Kin thread client is missing")
+	if r.app == nil {
+		return errors.New("chat: the App thread client is missing")
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	res, err := r.kin.CreateThread(cctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
+	res, err := r.app.CreateThread(cctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
 		Settings: settings,
 	}))
 	if err != nil {
@@ -1410,26 +1410,26 @@ func (r *repl) fetchMessageToken(ctx context.Context, inputs string) (string, er
 // the request, and a mismatch refuses the message.
 func (r *repl) messageInputs() (string, error) {
 	label := labels.Label{Level: "public", Compartments: []string{}}
-	entries := make([]kinauth.InputEntry, 0, len(r.pending))
+	entries := make([]appauth.InputEntry, 0, len(r.pending))
 	for _, a := range r.pending {
 		if a.link != nil {
 			if a.link.GetSha256() == "" {
 				return "", fmt.Errorf("chat: the input link for %s has no sha256", a.name)
 			}
-			entries = append(entries, kinauth.InputEntry{
+			entries = append(entries, appauth.InputEntry{
 				Set: "input", Name: a.name, SHA256: a.link.GetSha256(), Label: label,
 			})
 			continue
 		}
 		sum := sha256.Sum256(a.content)
-		entries = append(entries, kinauth.InputEntry{
+		entries = append(entries, appauth.InputEntry{
 			Set: "dev", Name: a.name, SHA256: hex.EncodeToString(sum[:]), Label: label,
 		})
 	}
 	if len(entries) == 0 {
 		return "", nil
 	}
-	return kinauth.InputsDigest(entries)
+	return appauth.InputsDigest(entries)
 }
 
 // grantResponse is the dev issuer's answer to POST /grant: the signed fields

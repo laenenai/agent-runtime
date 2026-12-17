@@ -1,4 +1,4 @@
-// Package labels implements the sensitivity-label lattice of the Kin contract
+// Package labels implements the sensitivity-label lattice of the App contract
 // (README §3.1): an ordered level and a set of compartments.
 //
 // public < internal < confidential < restricted. A label A covers B when A's

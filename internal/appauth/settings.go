@@ -1,4 +1,4 @@
-package kinauth
+package appauth
 
 import (
 	"bytes"
@@ -25,7 +25,7 @@ const (
 )
 
 // Settings is the verified payload of a thread-settings document (README
-// §2.3). Raw is the payload exactly as Kin signed it, so the runtime stores
+// §2.3). Raw is the payload exactly as App signed it, so the runtime stores
 // the newest verified copy without re-encoding it.
 type Settings struct {
 	Iss                 string            `json:"iss"`
@@ -104,7 +104,7 @@ type modelPolicyWire struct {
 type jsonInt json.Number
 
 // errNotJSONInteger is returned when a numeric claim is not a JSON number.
-var errNotJSONInteger = errors.New("kinauth: not a JSON integer")
+var errNotJSONInteger = errors.New("appauth: not a JSON integer")
 
 // UnmarshalJSON refuses every JSON value that is not a number literal.
 func (n *jsonInt) UnmarshalJSON(data []byte) error {
@@ -205,7 +205,7 @@ func strictDecode(payload []byte, out any) bool {
 	return true
 }
 
-// VerifySettings checks raw as a Kin-signed thread-settings document and
+// VerifySettings checks raw as a App-signed thread-settings document and
 // returns its validated members. The document has no exp, so the common checks
 // are run with maxLife 0. Every refusal is ErrRefused.
 func (r *Registry) VerifySettings(ctx context.Context, raw string, now time.Time) (Settings, error) {

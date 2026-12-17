@@ -1,4 +1,4 @@
-package kinauth_test
+package appauth_test
 
 import (
 	"context"
@@ -30,7 +30,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"gopkg.in/yaml.v3"
 
-	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 )
 
 const (
@@ -40,7 +40,7 @@ const (
 	typControl  = "kin-control+jwt"
 
 	deploymentID = "agent-runtime:test"
-	issuerID     = "https://kin.example"
+	issuerID     = "https://app.example"
 )
 
 var allTyps = []string{typSettings, typMessage, typApproval, typControl}
@@ -186,20 +186,20 @@ func writeRegistryFile(t *testing.T, cfg registryConfig) string {
 }
 
 // newRegistry builds a non-production registry pinned to serverURL.
-func newRegistry(t *testing.T, serverURL string) *kinauth.Registry {
+func newRegistry(t *testing.T, serverURL string) *appauth.Registry {
 	t.Helper()
 	path := writeRegistryFile(t, registryConfig{
 		DeploymentID: deploymentID,
 		Issuers:      []issuerConfig{{Iss: issuerID, JWKSURL: serverURL, Typs: allTyps}},
 	})
-	r, err := kinauth.LoadIssuers(path, false)
+	r, err := appauth.LoadIssuers(path, false)
 	if err != nil {
 		t.Fatalf("LoadIssuers: %v", err)
 	}
 	return r
 }
 
-// claimsFor builds the claims every Kin-signed object carries, with an exp only
+// claimsFor builds the claims every App-signed object carries, with an exp only
 // when life is positive.
 func claimsFor(iss, aud string, iat time.Time, life time.Duration) map[string]any {
 	c := map[string]any{"iss": iss, "aud": aud, "iat": iat.Unix()}
@@ -211,7 +211,7 @@ func claimsFor(iss, aud string, iat time.Time, life time.Duration) map[string]an
 
 func requireRefused(t *testing.T, err error) {
 	t.Helper()
-	if !errors.Is(err, kinauth.ErrRefused) {
+	if !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("error = %v, want errors.Is(err, ErrRefused)", err)
 	}
 }
@@ -351,7 +351,7 @@ func TestHeaderKeysIgnored(t *testing.T) {
 		"alg": "ES256", "typ": typMessage, "kid": attacker.kid, "jku": attackerJWKS.URL(),
 	})
 	raw = attacker.signHeader(t, header, payload, nil)
-	if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); !errors.Is(err, kinauth.ErrRefused) {
+	if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("Verify with an attacker jku: %v, want ErrRefused", err)
 	}
 	if attackerJWKS.hits.Load() != 0 {
@@ -402,7 +402,7 @@ func TestHeaderKeySourcesIgnored(t *testing.T) {
 			for _, kid := range []string{attacker.kid, pinned.kid} {
 				header := jsonHeader(t, map[string]any{"alg": "ES256", "typ": typMessage, "kid": kid, name: value})
 				raw := attacker.signHeader(t, header, payload, nil)
-				if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); !errors.Is(err, kinauth.ErrRefused) {
+				if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); !errors.Is(err, appauth.ErrRefused) {
 					t.Fatalf("Verify an attacker token with %s and kid %q: %v, want ErrRefused", name, kid, err)
 				}
 			}
@@ -469,7 +469,7 @@ func TestAudMustBeDeployment(t *testing.T) {
 
 	other := iss.mint(t, typMessage, iss.kid,
 		claimsFor(issuerID, "agent-runtime:other", now, 900*time.Second))
-	if _, _, err := r.Verify(context.Background(), other, typMessage, 900*time.Second, now); !errors.Is(err, kinauth.ErrRefused) {
+	if _, _, err := r.Verify(context.Background(), other, typMessage, 900*time.Second, now); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("Verify with another deployment's aud: %v, want ErrRefused", err)
 	}
 
@@ -511,8 +511,8 @@ func TestLifetimeEdges(t *testing.T) {
 		life     time.Duration
 		refused  bool
 	}{
-		{name: "iat_at_leeway", iatShift: kinauth.Leeway, life: 60 * time.Second},
-		{name: "iat_past_leeway", iatShift: kinauth.Leeway + time.Second, life: 60 * time.Second, refused: true},
+		{name: "iat_at_leeway", iatShift: appauth.Leeway, life: 60 * time.Second},
+		{name: "iat_past_leeway", iatShift: appauth.Leeway + time.Second, life: 60 * time.Second, refused: true},
 		{name: "life_at_max", life: 900 * time.Second},
 		{name: "life_past_max", life: 901 * time.Second, refused: true},
 	}
@@ -591,24 +591,24 @@ func TestSizeCap(t *testing.T) {
 
 	t.Run("token_at_cap", func(t *testing.T) {
 		t.Parallel()
-		raw := tokenOfSize(t, iss, typMessage, 900*time.Second, kinauth.MaxTokenBytes)
+		raw := tokenOfSize(t, iss, typMessage, 900*time.Second, appauth.MaxTokenBytes)
 		if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); err != nil {
-			t.Fatalf("Verify a %d-byte token: %v, want success", kinauth.MaxTokenBytes, err)
+			t.Fatalf("Verify a %d-byte token: %v, want success", appauth.MaxTokenBytes, err)
 		}
 	})
 
 	t.Run("token_over_cap", func(t *testing.T) {
 		t.Parallel()
-		raw := tokenOfSize(t, iss, typMessage, 900*time.Second, kinauth.MaxTokenBytes+1)
+		raw := tokenOfSize(t, iss, typMessage, 900*time.Second, appauth.MaxTokenBytes+1)
 		_, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now)
 		requireRefused(t, err)
 	})
 
 	t.Run("settings_at_cap", func(t *testing.T) {
 		t.Parallel()
-		raw := tokenOfSize(t, iss, typSettings, 0, kinauth.MaxSettingsBytes)
+		raw := tokenOfSize(t, iss, typSettings, 0, appauth.MaxSettingsBytes)
 		if _, _, err := r.Verify(context.Background(), raw, typSettings, 0, now); err != nil {
-			t.Fatalf("Verify a %d-byte settings document: %v, want success", kinauth.MaxSettingsBytes, err)
+			t.Fatalf("Verify a %d-byte settings document: %v, want success", appauth.MaxSettingsBytes, err)
 		}
 	})
 
@@ -616,7 +616,7 @@ func TestSizeCap(t *testing.T) {
 		t.Parallel()
 		// Base64 moves in 4-byte steps, so the first length above an attainable
 		// cap may be cap+4 rather than cap+1. That is still over the cap.
-		raw := tokenOfSize(t, iss, typSettings, 0, kinauth.MaxSettingsBytes+4)
+		raw := tokenOfSize(t, iss, typSettings, 0, appauth.MaxSettingsBytes+4)
 		_, _, err := r.Verify(context.Background(), raw, typSettings, 0, now)
 		requireRefused(t, err)
 	})
@@ -738,17 +738,17 @@ func TestProductionRefusesDev(t *testing.T) {
 		DeploymentID: deploymentID,
 		Issuers: []issuerConfig{{
 			Iss:              issuerID,
-			JWKSURL:          "https://kin.example/jwks.json",
+			JWKSURL:          "https://app.example/jwks.json",
 			Typs:             allTyps,
 			ClientCertSHA256: strings.Repeat("a", 64),
 			Dev:              true,
 		}},
 	})
 
-	if _, err := kinauth.LoadIssuers(path, true); !errors.Is(err, kinauth.ErrRefused) {
+	if _, err := appauth.LoadIssuers(path, true); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("LoadIssuers(production) with a dev issuer = %v, want ErrRefused", err)
 	}
-	if _, err := kinauth.LoadIssuers(path, false); err != nil {
+	if _, err := appauth.LoadIssuers(path, false); err != nil {
 		t.Fatalf("LoadIssuers(development) with a dev issuer: %v, want success", err)
 	}
 }
@@ -759,15 +759,15 @@ func TestProductionRequiresPin(t *testing.T) {
 		DeploymentID: deploymentID,
 		Issuers: []issuerConfig{{
 			Iss:     issuerID,
-			JWKSURL: "https://kin.example/jwks.json",
+			JWKSURL: "https://app.example/jwks.json",
 			Typs:    allTyps,
 		}},
 	})
 
-	if _, err := kinauth.LoadIssuers(path, true); !errors.Is(err, kinauth.ErrRefused) {
+	if _, err := appauth.LoadIssuers(path, true); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("LoadIssuers(production) without a client-cert pin = %v, want ErrRefused", err)
 	}
-	if _, err := kinauth.LoadIssuers(path, false); err != nil {
+	if _, err := appauth.LoadIssuers(path, false); err != nil {
 		t.Fatalf("LoadIssuers(development) without a pin: %v, want success", err)
 	}
 }
@@ -779,8 +779,8 @@ func TestHTTPJWKSRefused(t *testing.T) {
 		jwksURL string
 		refused bool
 	}{
-		{name: "https", jwksURL: "https://kin.example/jwks.json"},
-		{name: "http_public", jwksURL: "http://kin.example/jwks.json", refused: true},
+		{name: "https", jwksURL: "https://app.example/jwks.json"},
+		{name: "http_public", jwksURL: "http://app.example/jwks.json", refused: true},
 		{name: "http_public_subdomain", jwksURL: "http://localhost.evil.example/jwks.json", refused: true},
 		{name: "http_loopback_v4", jwksURL: "http://127.0.0.1:8080/jwks.json"},
 		{name: "http_loopback_v6", jwksURL: "http://[::1]:8080/jwks.json"},
@@ -798,7 +798,7 @@ func TestHTTPJWKSRefused(t *testing.T) {
 					Typs:    allTyps,
 				}},
 			})
-			_, err := kinauth.LoadIssuers(path, false)
+			_, err := appauth.LoadIssuers(path, false)
 			if tc.refused {
 				requireRefused(t, err)
 				return

@@ -21,8 +21,8 @@ import (
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
@@ -71,10 +71,10 @@ func checkForbiddenKeys(t *testing.T, where string, doc any) {
 	}
 }
 
-// TestTelemetryCanaries runs one Kin thread end to end with every content,
+// TestTelemetryCanaries runs one App thread end to end with every content,
 // credential and identity marker set, then proves none of them, and no
 // MustNeverAppear key, reaches an exported span, metric or log record. The
-// run's derived kt_ thread key, run id and message-token jti are present.
+// run's derived at_ thread key, run id and message-token jti are present.
 func TestTelemetryCanaries(t *testing.T) {
 	if testing.Short() {
 		t.Skip("the end-to-end canary needs Docker for Restate")
@@ -122,10 +122,10 @@ func TestTelemetryCanaries(t *testing.T) {
 
 	w := startE2EWorld(t)
 	gw := startE2EGateway(t, apigw.Config{
-		Kin:          w.registry,
+		App:          w.registry,
 		DeploymentID: e2eDeployment,
-		KinClient:    w.client,
-		KinSigner:    w.signer,
+		AppClient:    w.client,
+		AppSigner:    w.signer,
 		Replay:       w.replay,
 		Keys:         w.keys,
 		Inputs:       inputs,
@@ -138,9 +138,9 @@ func TestTelemetryCanaries(t *testing.T) {
 	settings.Thread = canaryThread
 	settings.Tenant = canaryTenant
 	settings.Ctx = map[string]string{"flowdoc": canaryCtxValue}
-	rawSettings := w.kin.SignSettings(settings)
-	w.kin.SetSettings(canaryThread, rawSettings)
-	if _, err := gw.kin.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: rawSettings})); err != nil {
+	rawSettings := w.app.SignSettings(settings)
+	w.app.SetSettings(canaryThread, rawSettings)
+	if _, err := gw.app.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: rawSettings})); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
@@ -150,11 +150,11 @@ func TestTelemetryCanaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse input label: %v", err)
 	}
-	inputEntry := kinauth.InputEntry{Set: "input", Name: inputName, SHA256: inputSHA, Label: inputLabel}
+	inputEntry := appauth.InputEntry{Set: "input", Name: inputName, SHA256: inputSHA, Label: inputLabel}
 	digest := inputsDigest(t, devEntry, inputEntry)
 	now := time.Now()
 	jti := fmt.Sprintf("jti_canary_%d", now.UnixNano())
-	token := w.kin.SignMessage(kinauth.MessageToken{
+	token := w.app.SignMessage(appauth.MessageToken{
 		Iss:             e2eIss,
 		Sub:             canaryPerson,
 		Tenant:          canaryTenant,
@@ -167,7 +167,7 @@ func TestTelemetryCanaries(t *testing.T) {
 		Ctx:             map[string]string{"flowdoc": canaryCtxValue},
 	})
 	w.llm.script(func(int) []string { return e2eText(canaryOut) })
-	sent, err := gw.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	sent, err := gw.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: canaryThread,
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: canaryPrompt}},
 		DevFiles: []*v1.DevFile{devFile},
@@ -186,7 +186,7 @@ func TestTelemetryCanaries(t *testing.T) {
 		t.Fatalf("run final = %q, want %q", out.Final, canaryOut)
 	}
 
-	ktID := kinauth.InternalThreadID(e2eIss, canaryThread)
+	ktID := appauth.InternalThreadID(e2eIss, canaryThread)
 	assertNoCanaryLeaks(t, exp, collectMetrics(), logs.String(), sent.Msg.GetRunId(), jti, ktID)
 }
 
@@ -258,7 +258,7 @@ func assertNoTelemetryLeaks(t *testing.T, exp *tracetest.InMemoryExporter, point
 // assertNoCanaryLeaks checks every telemetry sink collected during the canary
 // run: spans must carry the MustAppear keys (with rpc.method on the gateway's
 // RPC span, as the verifier expects), the run span must carry the run id,
-// message-token jti and derived kt_ thread id, and no sink may contain a canary
+// message-token jti and derived at_ thread id, and no sink may contain a canary
 // string or a MustNeverAppear key.
 func assertNoCanaryLeaks(t *testing.T, exp *tracetest.InMemoryExporter, points []telemetry.TestMetricPoint, logText, runID, jti, ktID string) {
 	t.Helper()
@@ -302,17 +302,17 @@ func assertNoCanaryLeaks(t *testing.T, exp *tracetest.InMemoryExporter, points [
 		t.Errorf("run span %s = %q, want the token jti %q", telemetry.AttrCorrelationID, got, jti)
 	}
 	if got, _ := spanAttr(runSpan, telemetry.AttrThread); got != ktID {
-		t.Errorf("run span %s = %q, want the derived kt_ thread id %q", telemetry.AttrThread, got, ktID)
+		t.Errorf("run span %s = %q, want the derived at_ thread id %q", telemetry.AttrThread, got, ktID)
 	}
 	sawKT := false
 	for _, s := range spans {
 		for _, kv := range s.Attributes {
-			if strings.HasPrefix(kv.Value.String(), "kt_") {
+			if strings.HasPrefix(kv.Value.String(), "at_") {
 				sawKT = true
 			}
 		}
 	}
 	if !sawKT {
-		t.Error("no exported span carries a kt_ thread id")
+		t.Error("no exported span carries a at_ thread id")
 	}
 }

@@ -1,4 +1,4 @@
-package kinfake_test
+package appfake_test
 
 import (
 	"context"
@@ -18,15 +18,15 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
-	"github.com/laenenai/agent-runtime/internal/kinfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
 const (
-	testIss          = "https://kin.test"
+	testIss          = "https://app.test"
 	testDeploymentID = "agent-runtime:test"
 	testThread       = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
 )
@@ -39,10 +39,10 @@ func TestFakeSignsVerifiable(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Second)
 	ctx := context.Background()
-	k := kinfake.Start(t, kinfake.Options{Iss: testIss, DeploymentID: testDeploymentID})
+	k := appfake.Start(t, appfake.Options{Iss: testIss, DeploymentID: testDeploymentID})
 	r := registryFor(t, k)
 
-	settings := kinauth.Settings{
+	settings := appauth.Settings{
 		Iss:                 testIss,
 		Aud:                 testDeploymentID,
 		Thread:              testThread,
@@ -52,11 +52,11 @@ func TestFakeSignsVerifiable(t *testing.T) {
 		IAT:                 now.Unix(),
 		Version:             1,
 		Ceiling:             labels.Label{Level: "confidential", Compartments: []string{"hr"}},
-		Limits:              kinauth.Limits{ModelCalls: 2, Seconds: 60, MaxApprovalsPerRun: 1, MaxRunSeconds: 120},
+		Limits:              appauth.Limits{ModelCalls: 2, Seconds: 60, MaxApprovalsPerRun: 1, MaxRunSeconds: 120},
 		ApprovalWaitSeconds: 30,
 		ApprovalHoldSeconds: 60,
 		Ctx:                 map[string]string{"project": "prj_01JFQ7Z8K3M9X2C4V6B8N0P1R3"},
-		ModelPolicy:         kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}, AllowedModels: []string{}},
+		ModelPolicy:         appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}, AllowedModels: []string{}},
 	}
 	got, err := r.VerifySettings(ctx, k.SignSettings(settings), now)
 	if err != nil {
@@ -70,7 +70,7 @@ func TestFakeSignsVerifiable(t *testing.T) {
 		t.Fatalf("settings round trip = %#v, want %#v", got, settings)
 	}
 
-	msg := kinauth.MessageToken{
+	msg := appauth.MessageToken{
 		Iss:             testIss,
 		Sub:             "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		Tenant:          "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -107,7 +107,7 @@ func TestFakeSignsVerifiable(t *testing.T) {
 func TestFakeRefusesWrongCallToken(t *testing.T) {
 	t.Parallel()
 	key, signer, runtimeJWKS := runtimeSigner(t)
-	k := kinfake.Start(t, kinfake.Options{
+	k := appfake.Start(t, appfake.Options{
 		Iss:            testIss,
 		DeploymentID:   testDeploymentID,
 		RuntimeJWKSURL: runtimeJWKS,
@@ -142,7 +142,7 @@ func TestFakeRefusesWrongCallToken(t *testing.T) {
 	if len(calls) != 3 {
 		t.Fatalf("recorded calls = %d, want 3", len(calls))
 	}
-	if want := (kinfake.Call{Method: "GetThreadSettings", Scope: "threads.settings"}); calls[0] != want {
+	if want := (appfake.Call{Method: "GetThreadSettings", Scope: "threads.settings"}); calls[0] != want {
 		t.Fatalf("first call = %#v, want %#v", calls[0], want)
 	}
 	if calls[1].Method != "GetThreadSettings" || calls[1].Scope != "skills.fetch" {
@@ -155,7 +155,7 @@ func TestFakeRefusesWrongCallToken(t *testing.T) {
 
 func TestFakeDown(t *testing.T) {
 	t.Parallel()
-	k := kinfake.Start(t, kinfake.Options{Iss: testIss, DeploymentID: testDeploymentID})
+	k := appfake.Start(t, appfake.Options{Iss: testIss, DeploymentID: testDeploymentID})
 	k.Down(true)
 	client := &http.Client{Timeout: 5 * time.Second}
 
@@ -181,7 +181,7 @@ func TestFakeRefusesTooLongCallToken(t *testing.T) {
 	})
 }
 
-// TestFakeCallTokenLifetimeEdge is conformance LIF-2 at Kin's side: a call
+// TestFakeCallTokenLifetimeEdge is conformance LIF-2 at App's side: a call
 // token living exactly 60 s from iat is accepted (TestFakeRefusesWrongCallToken
 // sends one) and one living 61 s is refused. The runtime's side, minting at
 // exactly 60 s, is TestMintCallShape.
@@ -231,7 +231,7 @@ func TestFakeRefusesMissingMJTICallToken(t *testing.T) {
 
 // registryFor builds the runtime's issuer registry from the fake's published
 // entry, so the tests verify signed objects through the real loader.
-func registryFor(t *testing.T, k *kinfake.Kin) *kinauth.Registry {
+func registryFor(t *testing.T, k *appfake.App) *appauth.Registry {
 	t.Helper()
 	entry := k.RegistryEntry()
 	typs := make([]string, len(entry.Typs))
@@ -244,7 +244,7 @@ func registryFor(t *testing.T, k *kinfake.Kin) *kinauth.Registry {
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
 	}
-	r, err := kinauth.LoadIssuers(path, false)
+	r, err := appauth.LoadIssuers(path, false)
 	if err != nil {
 		t.Fatalf("LoadIssuers: %v", err)
 	}
@@ -283,7 +283,7 @@ func mintCall(t *testing.T, key ed25519.PrivateKey, aud, scope string) string {
 	return mintCallClaims(t, key, validCallClaims(aud, scope))
 }
 
-// validCallClaims is the call token Kin accepts: the runtime's deployment,
+// validCallClaims is the call token App accepts: the runtime's deployment,
 // the given audience and scope, and every claim §2.5 requires.
 func validCallClaims(aud, scope string) map[string]any {
 	now := fixedNow.Unix()
@@ -304,11 +304,11 @@ func validCallClaims(aud, scope string) map[string]any {
 }
 
 // refuseCall sends a GetThreadSettings call whose token the mutation has made
-// invalid, and requires Kin to refuse it with 401.
+// invalid, and requires App to refuse it with 401.
 func refuseCall(t *testing.T, mutate func(claims map[string]any)) {
 	t.Helper()
 	key, _, runtimeJWKS := runtimeSigner(t)
-	k := kinfake.Start(t, kinfake.Options{
+	k := appfake.Start(t, appfake.Options{
 		Iss:            testIss,
 		DeploymentID:   testDeploymentID,
 		RuntimeJWKSURL: runtimeJWKS,
@@ -354,7 +354,7 @@ func mintCallClaims(t *testing.T, key ed25519.PrivateKey, claims map[string]any)
 }
 
 // postSettings makes the GetThreadSettings call the runtime client will make.
-func postSettings(t *testing.T, client *http.Client, k *kinfake.Kin, token string) (int, string) {
+func postSettings(t *testing.T, client *http.Client, k *appfake.App, token string) (int, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -1,4 +1,4 @@
-package kinauth
+package appauth
 
 import (
 	"bytes"
@@ -14,7 +14,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 )
 
-// The typ values the runtime checks on every Kin-signed object (contract §2.2).
+// The typ values the runtime checks on every App-signed object (contract §2.2).
 const (
 	typThreadSettings = "kin-thread-settings+jwt"
 	typMessage        = "kin-message+jwt"
@@ -22,7 +22,7 @@ const (
 	typControl        = "kin-control+jwt"
 )
 
-// Verify checks raw as one Kin-signed object of the given typ and returns its
+// Verify checks raw as one App-signed object of the given typ and returns its
 // signed payload and the issuer that signed it. A maxLife of zero means the
 // object must carry no exp; any other value is the longest lifetime it may
 // have, measured from iat.
@@ -203,11 +203,11 @@ func knownTyp(typ string) bool {
 }
 
 // splitCompact decodes the protected header and payload of a compact JWS. JSON
-// serialization is refused: every Kin-signed object is compact.
+// serialization is refused: every App-signed object is compact.
 func splitCompact(raw string) (header, payload []byte, err error) {
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" {
-		return nil, nil, errors.New("kinauth: not a compact JWS")
+		return nil, nil, errors.New("appauth: not a compact JWS")
 	}
 	header, err = base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
@@ -231,7 +231,7 @@ func rejectDuplicates(data []byte) error {
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return errors.New("kinauth: trailing JSON value")
+			return errors.New("appauth: trailing JSON value")
 		}
 		return err
 	}
@@ -259,10 +259,10 @@ func scanValue(dec *json.Decoder) error {
 			}
 			key, ok := keyTok.(string)
 			if !ok {
-				return errors.New("kinauth: object key is not a string")
+				return errors.New("appauth: object key is not a string")
 			}
 			if _, dup := seen[key]; dup {
-				return errors.New("kinauth: duplicate JSON member")
+				return errors.New("appauth: duplicate JSON member")
 			}
 			seen[key] = struct{}{}
 			if err := scanValue(dec); err != nil {
@@ -280,7 +280,7 @@ func scanValue(dec *json.Decoder) error {
 		_, err := dec.Token() // the closing bracket
 		return err
 	default:
-		return errors.New("kinauth: unexpected JSON delimiter")
+		return errors.New("appauth: unexpected JSON delimiter")
 	}
 }
 

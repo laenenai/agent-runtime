@@ -21,10 +21,10 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -117,18 +117,16 @@ type RunInput struct {
 	// Nil keeps them in temporary storage and reachable through /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
 
-	// KinThread marks a run started by a Kin message token.
-	KinThread bool `json:"kin_thread,omitempty"`
 	// MessageIAT is the iat of that message token, the origin of the run's
 	// maximum life.
 	MessageIAT int64 `json:"message_iat,omitempty"`
-	// MJTI is the message token's jti: the run's correlation id on a Kin thread.
+	// MJTI is the message token's jti: the run's correlation id on a App thread.
 	MJTI string `json:"mjti,omitempty"`
-	// StartLabel is the join of the message's input labels; a Kin run's label
+	// StartLabel is the join of the message's input labels; a App run's label
 	// may never fall below it.
 	StartLabel labels.Label `json:"start_label,omitempty"`
 	// StartedSettings is the verified thread settings the run started from.
-	StartedSettings kinauth.Settings `json:"started_settings,omitempty"`
+	StartedSettings appauth.Settings `json:"started_settings,omitempty"`
 
 	// TraceContext is the W3C trace context of the request that started the
 	// run (the gateway's RPC span), carried through the Thread object:
@@ -155,8 +153,8 @@ type RunWorkflow struct {
 	// default is the only allowed model.
 	Models []string
 	// ModelClasses maps a model name to ModelClassLocal or ModelClassPublic.
-	// A Kin thread's model policy checks against it; a model with no entry is
-	// unknown and may not run on a Kin thread.
+	// A App thread's model policy checks against it; a model with no entry is
+	// unknown and may not run on a App thread.
 	ModelClasses map[string]string
 	// ModelWindows maps a model name to its input window, read once from
 	// LiteLLM at startup. An unknown model uses DefaultContextWindow.
@@ -260,7 +258,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// A transient fault is retried; only a finished attempt is a run.
 		if retErr == nil || restate.IsTerminalError(retErr) {
 			m := telemetry.Metrics()
-			m.Runs.Add(ctx, outcome, in.KinThread)
+			m.Runs.Add(ctx, outcome, appThreadInput(in))
 			m.RunDuration.Record(ctx, outcome, time.Since(runStartedAt))
 			runLog(ctx, ctx, "run finished", append(slices.Clip(idAttrs), slog.String(telemetry.AttrOutcome, string(outcome)))...)
 		} else {
@@ -284,13 +282,13 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		maxSteps = DefaultMaxSteps
 	}
 	startLabel := labels.Label{}
-	if in.KinThread {
+	if appThreadInput(in) {
 		parsed, err := labels.Parse(in.StartLabel.Level, in.StartLabel.Compartments)
 		if err != nil {
 			return RunOutput{}, restate.ToTerminalError(fmt.Errorf("agent: run start label: %w", err))
 		}
 		startLabel = parsed
-		// A Kin run's step budget is the thread's model_calls. A skill may still
+		// A App run's step budget is the thread's model_calls. A skill may still
 		// raise the loop budget; effectiveSettings caps the calls it may take.
 		maxSteps = min(maxSteps, int(in.StartedSettings.Limits.ModelCalls))
 	}
@@ -312,8 +310,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	// submitted message carries, and never below the level the app's token
 	// assigned. The event tells a viewer before any data moves.
 	label := highestLabel(w.historyLabel(in.History), in.Label)
-	if in.KinThread {
-		// The Kin start label is the joined label of the message's inputs and
+	if appThreadInput(in) {
+		// The App start label is the joined label of the message's inputs and
 		// the thread; it is what the ceiling is checked against.
 		label = startLabel.Level
 	}
@@ -349,7 +347,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		applied:         make(map[string]bool),
 		active:          make(map[string]bool),
 		maxSteps:        maxSteps,
-		kinThread:       in.KinThread,
+		appThread:       appThreadInput(in),
 		messageIAT:      in.MessageIAT,
 		mjti:            in.MJTI,
 		runLabel:        startLabel,
@@ -503,12 +501,12 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("run token claims are not valid identifiers")
 	case in.MJTI != "" && !natsx.ValidID(in.MJTI):
 		return restate.TerminalErrorf("mjti: %v", natsx.ErrInvalidID)
-	case in.KinThread && in.MessageIAT <= 0:
-		return restate.TerminalErrorf("agent: Kin run input has no message iat")
-	case in.KinThread && in.StartedSettings.Limits.ModelCalls == 0:
-		return restate.TerminalErrorf("agent: Kin run input has no settings")
-	case in.KinThread && in.StartLabel.Level == "":
-		return restate.TerminalErrorf("agent: Kin run input has no start label")
+	case appThreadInput(in) && in.MessageIAT <= 0:
+		return restate.TerminalErrorf("agent: App run input has no message iat")
+	case appThreadInput(in) && in.StartedSettings.Limits.ModelCalls == 0:
+		return restate.TerminalErrorf("agent: App run input has no settings")
+	case appThreadInput(in) && in.StartLabel.Level == "":
+		return restate.TerminalErrorf("agent: App run input has no start label")
 	case w.LLM == nil, w.Registry == nil, w.Pub == nil:
 		return restate.ToTerminalError(errors.New("agent: run workflow is missing a model client, registry or publisher"))
 	case w.Model == "":
@@ -659,7 +657,7 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext) error {
 	return nil
 }
 
-// The stop reasons a Kin thread's settings give a run. limit_steps and
+// The stop reasons a App thread's settings give a run. limit_steps and
 // limit_time are the contract's RunOutcome values; stopped is the fail-closed
 // answer for a tightened ceiling or a model policy that allows nothing.
 const (
@@ -668,17 +666,17 @@ const (
 	stopPolicy     = "stopped"
 )
 
-// kinStop ends a run that a Kin limit refuses. The loop turns it into a normal
+// appStop ends a run that a App limit refuses. The loop turns it into a normal
 // run outcome rather than a failure, so the run still archives and completes.
-type kinStop struct{ reason string }
+type appStop struct{ reason string }
 
 // Error implements error. It carries no settings value or person id.
-func (e *kinStop) Error() string { return "agent: run stopped by the Kin thread settings" }
+func (e *appStop) Error() string { return "agent: run stopped by the App thread settings" }
 
 // stopReason is the outcome the run reports.
-func (e *kinStop) stopReason() string { return e.reason }
+func (e *appStop) stopReason() string { return e.reason }
 
-// stopReasonOf reports whether err ends a run at a Kin limit, and with which
+// stopReasonOf reports whether err ends a run at a App limit, and with which
 // outcome.
 func stopReasonOf(err error) (string, bool) {
 	var stopped interface{ stopReason() string }
@@ -693,25 +691,25 @@ func stopReasonOf(err error) (string, bool) {
 // (§2.8). A tightening therefore applies from the next step and a loosening
 // from the next run. The read is a journaled Restate call, so a replay sees the
 // same document at the same step.
-func (d *durableRun) effectiveSettings() (kinauth.Settings, error) {
-	if !d.kinThread {
+func (d *durableRun) effectiveSettings() (appauth.Settings, error) {
+	if !d.appThread {
 		return d.startedSettings, nil
 	}
-	newest, err := restate.Object[kinauth.Settings](d.ctx, "Thread", ThreadKey(d.tenantKey, d.threadID), "Settings").
+	newest, err := restate.Object[appauth.Settings](d.ctx, "Thread", ThreadKey(d.tenantKey, d.threadID), "Settings").
 		Request(restate.Void{})
 	if err != nil {
-		return kinauth.Settings{}, fmt.Errorf("agent: read thread settings: %w", err)
+		return appauth.Settings{}, fmt.Errorf("agent: read thread settings: %w", err)
 	}
-	return kinauth.Stricter(d.startedSettings, newest), nil
+	return appauth.Stricter(d.startedSettings, newest), nil
 }
 
-// CheckStep is the loop's step boundary on a Kin thread. It refuses the next
+// CheckStep is the loop's step boundary on a App thread. It refuses the next
 // step when a tightened setting is already exceeded: the label is above the
 // ceiling, the model calls are spent, the active seconds are spent, or the
 // run's maximum age has passed. done is the number of model calls already
 // made. A legacy run has no boundary.
 func (d *durableRun) CheckStep(done int) (string, error) {
-	if !d.kinThread {
+	if !d.appThread {
 		return "", nil
 	}
 	effective, err := d.effectiveSettings()
@@ -739,7 +737,7 @@ func (d *durableRun) CheckStep(done int) (string, error) {
 	if d.activeElapsed(now) >= time.Duration(effective.Limits.Seconds)*time.Second {
 		return stopLimitTime, nil
 	}
-	if !now.Before(kinauth.MaxRunEnd(d.messageIAT, d.startedSettings, effective)) {
+	if !now.Before(appauth.MaxRunEnd(d.messageIAT, d.startedSettings, effective)) {
 		return stopLimitTime, nil
 	}
 	return "", nil
@@ -749,7 +747,7 @@ func (d *durableRun) CheckStep(done int) (string, error) {
 // deployment must have classified it, its class must be allowed, and, when
 // allowed_models names any, the model must be on that list. A model with no
 // class, or with a class token the policy does not name, is refused.
-func (d *durableRun) modelAllowed(policy kinauth.ModelPolicy) bool {
+func (d *durableRun) modelAllowed(policy appauth.ModelPolicy) bool {
 	class, ok := d.w.ModelClasses[d.model]
 	if !ok {
 		return false
@@ -776,7 +774,7 @@ func (d *durableRun) modelAllowed(policy kinauth.ModelPolicy) bool {
 // It uses the settings the run started with; CheckStep re-checks the newest at
 // every step boundary. A legacy run has no policy.
 func (d *durableRun) startStopReason() string {
-	if !d.kinThread {
+	if !d.appThread {
 		return ""
 	}
 	if !d.modelAllowed(d.effective.ModelPolicy) {
@@ -795,11 +793,11 @@ func (d *durableRun) activeElapsed(now time.Time) time.Duration {
 	return elapsed
 }
 
-// BudgetStopReason reports how a Kin run that used its model_calls ended. A
+// BudgetStopReason reports how a App run that used its model_calls ended. A
 // run stopped by a smaller deployment budget, or a legacy run, returns "" and
 // keeps the loop's max_steps.
 func (d *durableRun) BudgetStopReason(done int) string {
-	if d.kinThread && done >= int(d.effective.Limits.ModelCalls) {
+	if d.appThread && done >= int(d.effective.Limits.ModelCalls) {
 		return stopLimitSteps
 	}
 	return ""
@@ -827,10 +825,10 @@ func (d *durableRun) nextEvent(t events.Type, cause string) events.Event {
 	return ev
 }
 
-// correlationID is the run's correlation id: the message token's mjti on a Kin
+// correlationID is the run's correlation id: the message token's mjti on a App
 // thread, the run id otherwise.
 func (d *durableRun) correlationID() string {
-	if d.kinThread && d.mjti != "" {
+	if d.appThread && d.mjti != "" {
 		return d.mjti
 	}
 	if d.runID != "" {
@@ -841,10 +839,17 @@ func (d *durableRun) correlationID() string {
 
 // runCorrelationID computes the correlation id for a run before durableRun exists.
 func runCorrelationID(in RunInput, runID string) string {
-	if in.KinThread && in.MJTI != "" {
+	if appThreadInput(in) && in.MJTI != "" {
 		return in.MJTI
 	}
 	return runID
+}
+
+// appThreadInput reports whether the run belongs to an app thread: every such
+// thread carries verified settings, while a legacy run leaves StartedSettings
+// zero.
+func appThreadInput(in RunInput) bool {
+	return in.StartedSettings.Iss != "" || in.StartedSettings.Version != 0
 }
 
 // traceIDFromContext returns the hex trace id of ctx's span, or "" when tracing
@@ -868,25 +873,25 @@ func runLog(logCtx context.Context, rc restate.Context, msg string, attrs ...slo
 	rc.Log().LogAttrs(logCtx, slog.LevelInfo, msg, attrs...)
 }
 
-// runLogAttrs identifies a run in its log lines: the run id and, for a Kin
-// thread, its derived kt_ key. A legacy thread id is client-chosen and stays
+// runLogAttrs identifies a run in its log lines: the run id and, for a App
+// thread, its derived at_ key. A legacy thread id is client-chosen and stays
 // out, as on the run span.
 func runLogAttrs(runID string, in RunInput) []slog.Attr {
 	attrs := []slog.Attr{slog.String("run", runID)}
-	if in.KinThread {
-		attrs = append(attrs, slog.String("kt", in.ThreadID))
+	if appThreadInput(in) {
+		attrs = append(attrs, slog.String("at", in.ThreadID))
 	}
 	return attrs
 }
 
 // runSpanAttrs are the attributes the run span carries. A legacy thread's id is
-// client-chosen, so only a Kin thread's derived kt_ key is exported.
+// client-chosen, so only a App thread's derived at_ key is exported.
 func runSpanAttrs(runID, correlation, attempt string, in RunInput) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{
 		attribute.String(telemetry.AttrRunID, runID),
 		attribute.String(telemetry.AttrCorrelationID, correlation),
 	}
-	if in.KinThread {
+	if appThreadInput(in) {
 		attrs = append(attrs, attribute.String(telemetry.AttrThread, in.ThreadID))
 	}
 	if attempt != "" {
@@ -1126,18 +1131,18 @@ type durableRun struct {
 	// StepBudget after every step.
 	maxSteps int
 
-	// Kin thread settings. kinThread is false for a legacy run, whose limits
+	// App thread settings. appThread is false for a legacy run, whose limits
 	// stay the deployment's. startedSettings is the verified document the run
 	// began with and effective is the stricter-of view for the step in
 	// progress; both are read through effectiveSettings.
-	kinThread  bool
+	appThread  bool
 	messageIAT int64
 	mjti       string
 	// runLabel is the run's current label, which the ceiling is checked
 	// against. It equals the message's start label until R4 raises it on reads.
 	runLabel        labels.Label
-	startedSettings kinauth.Settings
-	effective       kinauth.Settings
+	startedSettings appauth.Settings
+	effective       appauth.Settings
 	// approvals counts the requests this run has asked, and approvalWait is
 	// the time spent waiting for people, which limits.seconds excludes.
 	approvals    int

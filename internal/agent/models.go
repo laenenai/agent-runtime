@@ -5,9 +5,9 @@ import (
 	"strings"
 )
 
-// The model classes a Kin thread's policy names (README §2.3). The deployment's
+// The model classes a App thread's policy names (README §2.3). The deployment's
 // MODEL_CLASSES maps a model to one of these, and a model with no class is
-// unknown: a Kin run refuses to call it rather than assuming it is safe.
+// unknown: a App run refuses to call it rather than assuming it is safe.
 const (
 	ModelClassLocal  = "local"
 	ModelClassPublic = "public"

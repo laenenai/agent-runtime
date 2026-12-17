@@ -23,12 +23,12 @@ import (
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
-	"github.com/laenenai/agent-runtime/internal/kinfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -55,7 +55,7 @@ func TestThreadKeyOnlyFromTenancyKey(t *testing.T) {
 }
 
 const (
-	separateKinIssuer  = "https://kin.separate.example"
+	separateAppIssuer  = "https://app.separate.example"
 	separateDeployment = "agent-runtime:test"
 	separateTenant     = "t1"
 	separateThread     = "thr_same"
@@ -76,24 +76,24 @@ func testSandboxID(tenant, thread string) string {
 	return session.SandboxID(testTenantKey(tenant), thread)
 }
 
-func separateKinRegistry(t *testing.T, kin *kinfake.Kin) *kinauth.Registry {
+func separateAppRegistry(t *testing.T, app *appfake.App) *appauth.Registry {
 	t.Helper()
 	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    typs: [kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt, kin-control+jwt]\n    dev: true\n",
-		separateDeployment, separateKinIssuer, kin.JWKSURL())
+		separateDeployment, separateAppIssuer, app.JWKSURL())
 	path := filepath.Join(t.TempDir(), "kin-issuers.yaml")
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
 	}
-	reg, err := kinauth.LoadIssuers(path, false)
+	reg, err := appauth.LoadIssuers(path, false)
 	if err != nil {
 		t.Fatalf("load issuer file: %v", err)
 	}
 	return reg
 }
 
-func separateSettings() kinauth.Settings {
-	return kinauth.Settings{
-		Iss:                 separateKinIssuer,
+func separateSettings() appauth.Settings {
+	return appauth.Settings{
+		Iss:                 separateAppIssuer,
 		Aud:                 separateDeployment,
 		Thread:              separateThread,
 		Tenant:              separateTenant,
@@ -102,10 +102,10 @@ func separateSettings() kinauth.Settings {
 		IAT:                 time.Now().Unix(),
 		Version:             1,
 		Ceiling:             labels.Label{Level: "internal"},
-		Limits:              kinauth.Limits{ModelCalls: 5, Seconds: 60, MaxApprovalsPerRun: 1, MaxRunSeconds: 600},
+		Limits:              appauth.Limits{ModelCalls: 5, Seconds: 60, MaxApprovalsPerRun: 1, MaxRunSeconds: 600},
 		ApprovalWaitSeconds: 10,
 		ApprovalHoldSeconds: 60,
-		ModelPolicy:         kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
+		ModelPolicy:         appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
 	}
 }
 
@@ -117,11 +117,11 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	kin := kinfake.Start(t, kinfake.Options{
-		Iss:          separateKinIssuer,
+	app := appfake.Start(t, appfake.Options{
+		Iss:          separateAppIssuer,
 		DeploymentID: separateDeployment,
 	})
-	registry := separateKinRegistry(t, kin)
+	registry := separateAppRegistry(t, app)
 
 	devIssuer, err := authtest.New()
 	if err != nil {
@@ -181,26 +181,26 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		JWKSURL:      jwksSrv.URL,
 		Issuer:       authtest.DefaultIssuer,
 		Replay:       authn.NewMemoryReplayCache(),
-		Kin:          registry,
+		App:          registry,
 		DeploymentID: separateDeployment,
 		Keys:         keys,
 	}, js, &ing))
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
-	kinClient := threadsv1connect.NewThreadServiceClient(hc, srv.URL)
+	appClient := threadsv1connect.NewThreadServiceClient(hc, srv.URL)
 	devClient := v1connect.NewThreadServiceClient(hc, srv.URL)
 
 	settings := separateSettings()
-	rawSettings := kin.SignSettings(settings)
-	if _, err := kinClient.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
+	rawSettings := app.SignSettings(settings)
+	if _, err := appClient.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
 		Settings: rawSettings,
 	})); err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
 
 	now := time.Now()
-	rawMessage := kin.SignMessage(kinauth.MessageToken{
-		Iss:             separateKinIssuer,
+	rawMessage := app.SignMessage(appauth.MessageToken{
+		Iss:             separateAppIssuer,
 		Sub:             "user_1",
 		Tenant:          separateTenant,
 		Thread:          separateThread,
@@ -209,14 +209,14 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
 	})
-	kinReq := connect.NewRequest(&v1.SendMessageRequest{
+	appReq := connect.NewRequest(&v1.SendMessageRequest{
 		ThreadId: separateThread,
-		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "from kin"}},
+		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "from app"}},
 	})
-	kinReq.Header().Set("Authorization", "Bearer "+rawMessage)
-	kinSent, err := devClient.SendMessage(ctx, kinReq)
+	appReq.Header().Set("Authorization", "Bearer "+rawMessage)
+	appSent, err := devClient.SendMessage(ctx, appReq)
 	if err != nil {
-		t.Fatalf("Kin SendMessage: %v", err)
+		t.Fatalf("App SendMessage: %v", err)
 	}
 
 	rawRunToken, err := devIssuer.Mint(authn.RunClaims{
@@ -239,34 +239,34 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dev SendMessage: %v", err)
 	}
-	if kinSent.Msg.GetRunId() == devSent.Msg.GetRunId() {
-		t.Fatalf("both issuers got the same run id %q", kinSent.Msg.GetRunId())
+	if appSent.Msg.GetRunId() == devSent.Msg.GetRunId() {
+		t.Fatalf("both issuers got the same run id %q", appSent.Msg.GetRunId())
 	}
 
 	release()
-	var kinOut, devOut agent.RunOutput
-	if err := waitWorkflowOutput(ctx, t, &ing, kinSent.Msg.GetRunId(), &kinOut); err != nil {
-		t.Fatalf("Kin run output: %v", err)
+	var appOut, devOut agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, appSent.Msg.GetRunId(), &appOut); err != nil {
+		t.Fatalf("App run output: %v", err)
 	}
 	if err := waitWorkflowOutput(ctx, t, &ing, devSent.Msg.GetRunId(), &devOut); err != nil {
 		t.Fatalf("dev run output: %v", err)
 	}
-	if kinOut.Final != "done" || devOut.Final != "done" {
-		t.Fatalf("run finals = (kin %q, dev %q), want both done", kinOut.Final, devOut.Final)
+	if appOut.Final != "done" || devOut.Final != "done" {
+		t.Fatalf("run finals = (app %q, dev %q), want both done", appOut.Final, devOut.Final)
 	}
 
-	kinTenantKey := tenancy.KeyFor(separateKinIssuer, separateTenant)
+	appTenantKey := tenancy.KeyFor(separateAppIssuer, separateTenant)
 	devTenantKey := tenancy.KeyFor(authtest.DefaultIssuer, separateTenant)
-	kinInternal := kinauth.InternalThreadID(separateKinIssuer, separateThread)
-	kinKey := agent.ThreadKey(kinTenantKey, kinInternal)
+	appInternal := appauth.InternalThreadID(separateAppIssuer, separateThread)
+	appKey := agent.ThreadKey(appTenantKey, appInternal)
 	devKey := agent.ThreadKey(devTenantKey, separateThread)
-	if kinKey == devKey {
-		t.Fatalf("the two issuers share a Thread key %q", kinKey)
+	if appKey == devKey {
+		t.Fatalf("the two issuers share a Thread key %q", appKey)
 	}
-	if got := session.SandboxID(kinTenantKey, kinInternal); got == "" {
-		t.Error("Kin SandboxID is empty")
+	if got := session.SandboxID(appTenantKey, appInternal); got == "" {
+		t.Error("App SandboxID is empty")
 	} else if other := session.SandboxID(devTenantKey, separateThread); other == "" || other == got {
-		t.Errorf("SandboxIDs did not separate: kin %q dev %q", got, other)
+		t.Errorf("SandboxIDs did not separate: app %q dev %q", got, other)
 	}
 
 	// Each run's events and audit record carry its own issuer's tenant key,
@@ -275,7 +275,7 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		id  string
 		key tenancy.Key
 	}{
-		{id: kinSent.Msg.GetRunId(), key: kinTenantKey},
+		{id: appSent.Msg.GetRunId(), key: appTenantKey},
 		{id: devSent.Msg.GetRunId(), key: devTenantKey},
 	} {
 		requireRunEventsKeyed(ctx, t, js, run.id, run.key)
@@ -285,8 +285,8 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		}
 		requireNoRawTenant(t, "audit record of "+run.id, raw)
 	}
-	if audit.Subject(kinTenantKey) == audit.Subject(devTenantKey) {
-		t.Fatalf("both issuers share audit subject %q", audit.Subject(kinTenantKey))
+	if audit.Subject(appTenantKey) == audit.Subject(devTenantKey) {
+		t.Fatalf("both issuers share audit subject %q", audit.Subject(appTenantKey))
 	}
 
 	seenThreadKeys := map[string]bool{}
@@ -296,8 +296,8 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 			seenThreadKeys[key] = true
 		}
 	}
-	if !seenThreadKeys[kinKey] || !seenThreadKeys[devKey] {
-		t.Fatalf("Restate Thread keys = %v, want both %q and %q", seenThreadKeys, kinKey, devKey)
+	if !seenThreadKeys[appKey] || !seenThreadKeys[devKey] {
+		t.Fatalf("Restate Thread keys = %v, want both %q and %q", seenThreadKeys, appKey, devKey)
 	}
 }
 

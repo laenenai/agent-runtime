@@ -7,7 +7,7 @@ import "context"
 type correlationKey struct{}
 
 // WithCorrelation returns a context carrying id as the runtime's correlation id:
-// the run's mjti on a Kin thread and the run id otherwise.
+// the run's mjti on a App thread and the run id otherwise.
 func WithCorrelation(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, correlationKey{}, id)
 }

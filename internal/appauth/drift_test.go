@@ -1,4 +1,4 @@
-package kinauth
+package appauth
 
 import (
 	"os"

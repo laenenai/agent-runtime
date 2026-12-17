@@ -84,35 +84,35 @@ func TestRuntimeTestsFilters(t *testing.T) {
 // "/<subtest>". TestR1RuntimeCovered checks that every named test function
 // exists, so an entry cannot point at a runner that was renamed or removed.
 var covered = map[string][]string{
-	"DEP-1": {"internal/agent.TestDeploymentBinding", "internal/apigw.TestKinR1EndToEnd"},
-	"DEP-2": {"internal/agent.TestDeploymentBinding", "internal/apigw.TestKinR1EndToEnd"},
-	"DEP-3": {"internal/apigw.TestKinR1EndToEnd", "internal/kinauth.TestAudMustBeDeployment"},
-	"TYP-1": {"internal/kinauth.TestTypConfusion"},
-	"ALG-1": {"internal/kinauth.TestAlgRefused"},
-	"ALG-2": {"internal/kinauth.TestHeaderKeysIgnored", "internal/kinauth.TestHeaderKeySourcesIgnored"},
+	"DEP-1": {"internal/agent.TestDeploymentBinding", "internal/apigw.TestAppR1EndToEnd"},
+	"DEP-2": {"internal/agent.TestDeploymentBinding", "internal/apigw.TestAppR1EndToEnd"},
+	"DEP-3": {"internal/apigw.TestAppR1EndToEnd", "internal/appauth.TestAudMustBeDeployment"},
+	"TYP-1": {"internal/appauth.TestTypConfusion"},
+	"ALG-1": {"internal/appauth.TestAlgRefused"},
+	"ALG-2": {"internal/appauth.TestHeaderKeysIgnored", "internal/appauth.TestHeaderKeySourcesIgnored"},
 	// REP-1 is the message-token half; REP-2 (R3) covers approval and control commands.
 	"REP-1": {
-		"internal/kinauth.TestMessageReplayAcrossNodes",
-		"internal/apigw.TestKinR1EndToEnd",
-		"internal/apigw.TestKinSendReplay",
+		"internal/appauth.TestMessageReplayAcrossNodes",
+		"internal/apigw.TestAppR1EndToEnd",
+		"internal/apigw.TestAppSendReplay",
 	},
-	"LIF-1": {"internal/kinauth.TestLifetimeEdges"},
-	// The runtime mints call tokens at exactly 60 s; Kin (the fake) refuses
+	"LIF-1": {"internal/appauth.TestLifetimeEdges"},
+	// The runtime mints call tokens at exactly 60 s; App (the fake) refuses
 	// 61 s.
-	"LIF-2": {"internal/kinauth.TestMintCallShape", "internal/kinfake.TestFakeCallTokenLifetimeEdge"},
-	"SET-1": {"internal/agent.TestUpdateLowerRefused", "internal/apigw.TestKinR1EndToEnd"},
+	"LIF-2": {"internal/appauth.TestMintCallShape", "internal/appfake.TestFakeCallTokenLifetimeEdge"},
+	"SET-1": {"internal/agent.TestUpdateLowerRefused", "internal/apigw.TestAppR1EndToEnd"},
 	"SET-2": {
-		"internal/kinauth.TestSettingsRefusals/unknown_top_level",
-		"internal/kinauth.TestSettingsRefusals/unknown_limits_member",
+		"internal/appauth.TestSettingsRefusals/unknown_top_level",
+		"internal/appauth.TestSettingsRefusals/unknown_limits_member",
 	},
-	"SET-3":  {"internal/kinauth.TestSettingsRefusals/max_run_below_seconds"},
-	"INP-1":  {"internal/apigw.TestKinSendInputsMismatch/changed_sha256", "internal/apigw.TestKinR1EndToEnd"},
-	"INP-2":  {"internal/apigw.TestKinSendInputsMismatch/claim_without_inputs"},
-	"INP-3":  {"internal/apigw.TestKinSendInputsMismatch/inputs_without_a_claim"},
-	"INP-4":  {"internal/kinauth.TestInputsVector"},
-	"SIZE-1": {"internal/kinauth.TestSizeCap/token_over_cap"},
-	"SIZE-2": {"internal/kinauth.TestSizeCap/token_at_cap"},
-	"CTX-1":  {"internal/kinauth.TestMessageCtxBounds"},
+	"SET-3":  {"internal/appauth.TestSettingsRefusals/max_run_below_seconds"},
+	"INP-1":  {"internal/apigw.TestAppSendInputsMismatch/changed_sha256", "internal/apigw.TestAppR1EndToEnd"},
+	"INP-2":  {"internal/apigw.TestAppSendInputsMismatch/claim_without_inputs"},
+	"INP-3":  {"internal/apigw.TestAppSendInputsMismatch/inputs_without_a_claim"},
+	"INP-4":  {"internal/appauth.TestInputsVector"},
+	"SIZE-1": {"internal/appauth.TestSizeCap/token_over_cap"},
+	"SIZE-2": {"internal/appauth.TestSizeCap/token_at_cap"},
+	"CTX-1":  {"internal/appauth.TestMessageCtxBounds"},
 }
 
 // skillHashRunner runs every SH-* entry: it hashes each fixture in

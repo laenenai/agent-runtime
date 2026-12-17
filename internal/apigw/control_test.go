@@ -18,11 +18,11 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -74,7 +74,7 @@ func controlTestContext(t *testing.T) context.Context {
 
 // controlRegistry builds an issuer registry with the named issuer entries, so
 // a control request can name a tenant that belongs to a known app.
-func controlRegistry(t *testing.T, issuers ...string) *kinauth.Registry {
+func controlRegistry(t *testing.T, issuers ...string) *appauth.Registry {
 	t.Helper()
 	var b strings.Builder
 	b.WriteString("deployment_id: \"agent-runtime:test\"\nissuers:\n")
@@ -86,7 +86,7 @@ func controlRegistry(t *testing.T, issuers ...string) *kinauth.Registry {
 	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		t.Fatalf("write issuer registry: %v", err)
 	}
-	reg, err := kinauth.LoadIssuers(path, false)
+	reg, err := appauth.LoadIssuers(path, false)
 	if err != nil {
 		t.Fatalf("load issuer registry: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestOperatorStopHitsTenantOfIssuer(t *testing.T) {
 		issA = "https://a.example"
 		issB = "https://b.example"
 	)
-	c := newControlClient(t, apigw.Config{DevAuth: true, Kin: controlRegistry(t, issA, issB)}, js)
+	c := newControlClient(t, apigw.Config{DevAuth: true, App: controlRegistry(t, issA, issB)}, js)
 	ctx := controlTestContext(t)
 
 	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
@@ -165,7 +165,7 @@ func TestOperatorStopUnknownIssuerRefused(t *testing.T) {
 	t.Parallel()
 
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true, Kin: controlRegistry(t, "https://a.example")}, js)
+	c := newControlClient(t, apigw.Config{DevAuth: true, App: controlRegistry(t, "https://a.example")}, js)
 	ctx := controlTestContext(t)
 
 	_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{

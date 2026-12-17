@@ -1,23 +1,50 @@
-package kinauth_test
+package appauth_test
 
 import (
 	"strings"
 	"testing"
 
-	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
+
+// TestThreadKeyPrefix pins the derived thread key to the neutral "at_" prefix
+// followed by 58 lowercase hex digits, and checks that its derivation is
+// unchanged from the contract's sha256(iss || 0x00 || thread).
+func TestThreadKeyPrefix(t *testing.T) {
+	t.Parallel()
+
+	const iss = "https://app.example"
+	const thread = "thr:01JFQ7.8K3M9X2C4V6B8N0P1R3"
+	id := appauth.InternalThreadID(iss, thread)
+	if !strings.HasPrefix(id, "at_") {
+		t.Errorf("InternalThreadID(%q, %q) = %q, want the at_ prefix", iss, thread, id)
+	}
+	suffix := strings.TrimPrefix(id, "at_")
+	if len(suffix) != 58 {
+		t.Errorf("hex suffix of %q has length %d, want 58", id, len(suffix))
+	}
+	for _, c := range suffix {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			t.Errorf("InternalThreadID = %q, want 58 lowercase hex digits after at_", id)
+			break
+		}
+	}
+	if !natsx.ValidID(id) {
+		t.Errorf("%q is not a valid runtime identifier", id)
+	}
+}
 
 // TestInternalThreadIDStable proves the derived id is deterministic, is safe in
 // every place the runtime keys by it, and separates issuers.
 func TestInternalThreadIDStable(t *testing.T) {
 	t.Parallel()
 
-	const iss = "https://kin.example"
+	const iss = "https://app.example"
 	const thread = "thr:01JFQ7.8K3M9X2C4V6B8N0P1R3"
 
-	first := kinauth.InternalThreadID(iss, thread)
-	if second := kinauth.InternalThreadID(iss, thread); second != first {
+	first := appauth.InternalThreadID(iss, thread)
+	if second := appauth.InternalThreadID(iss, thread); second != first {
 		t.Errorf("the same input produced %q then %q", first, second)
 	}
 	if len(first) != 61 {
@@ -26,7 +53,7 @@ func TestInternalThreadIDStable(t *testing.T) {
 	if !natsx.ValidID(first) {
 		t.Errorf("%q is not a valid runtime identifier", first)
 	}
-	if other := kinauth.InternalThreadID("https://other.example", thread); other == first {
+	if other := appauth.InternalThreadID("https://other.example", thread); other == first {
 		t.Errorf("another issuer produced the same internal id %q", first)
 	}
 }
@@ -49,13 +76,13 @@ func TestInternalThreadIDDistinct(t *testing.T) {
 		{iss: "iss", thread: "bc"},
 		{iss: "ab", thread: "c"},
 		{iss: "a", thread: "bc"},
-		{iss: "https://kin.example", thread: "thr:1"},
-		{iss: "https://kin.example", thread: "thr:2"},
+		{iss: "https://app.example", thread: "thr:1"},
+		{iss: "https://app.example", thread: "thr:2"},
 	}
 
 	seen := make(map[string]struct{}, len(pairs))
 	for _, pair := range pairs {
-		id := kinauth.InternalThreadID(pair.iss, pair.thread)
+		id := appauth.InternalThreadID(pair.iss, pair.thread)
 		if _, ok := seen[id]; ok {
 			t.Errorf("two distinct inputs share internal id %q", id)
 		}
@@ -90,7 +117,7 @@ func TestValidThreadID(t *testing.T) {
 		{name: "short with punctuation", thread: "thr:1.2-3_4", ok: true},
 	}
 	for _, tc := range tests {
-		if got := kinauth.ValidThreadID(tc.thread); got != tc.ok {
+		if got := appauth.ValidThreadID(tc.thread); got != tc.ok {
 			t.Errorf("%s: ValidThreadID = %v, want %v", tc.name, got, tc.ok)
 		}
 	}

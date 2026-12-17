@@ -56,11 +56,11 @@ const (
 type ToolKind string
 
 // The tool kinds. builtin covers the runtime's own local and sandbox tools,
-// kin a tool reaching Kin's data, mcp a tool behind the agentgateway,
+// app a tool reaching App's data, mcp a tool behind the agentgateway,
 // skill_script a script shipped by a skill, and other anything unregistered.
 const (
 	ToolKindBuiltin     ToolKind = "builtin"
-	ToolKindKin         ToolKind = "kin"
+	ToolKindApp         ToolKind = "app"
 	ToolKindMCP         ToolKind = "mcp"
 	ToolKindSkillScript ToolKind = "skill_script"
 	ToolKindOther       ToolKind = "other"
@@ -68,13 +68,13 @@ const (
 
 // ToolKinds returns every tool_kind label value.
 func ToolKinds() []ToolKind {
-	return []ToolKind{ToolKindBuiltin, ToolKindKin, ToolKindMCP, ToolKindSkillScript, ToolKindOther}
+	return []ToolKind{ToolKindBuiltin, ToolKindApp, ToolKindMCP, ToolKindSkillScript, ToolKindOther}
 }
 
-// idPatterns match the shapes of the runtime's and Kin's ids: a con_, kt_ or
+// idPatterns match the shapes of the runtime's and App's ids: a con_, at_ or
 // run_ prefixed id, a ULID, or a run of 32 or more hex digits (run ids).
 var idPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(^|[^a-z0-9])(con|kt|run)_`),
+	regexp.MustCompile(`(^|[^a-z0-9])(con|at|run)_`),
 	regexp.MustCompile(`(?i)(^|[^0-9a-z])[0-7][0-9a-hjkmnp-tv-z]{25}($|[^0-9a-z])`),
 	regexp.MustCompile(`[0-9a-fA-F]{32,}`),
 }
@@ -114,10 +114,10 @@ const (
 	DecisionExpired  Decision = "expired"
 )
 
-// KinTyp is a Kin refusal's fixed type code.
-type KinTyp string
+// AppTyp is a App refusal's fixed type code.
+type AppTyp string
 
-// RefusalReason is a Kin refusal's fixed reason code.
+// RefusalReason is a App refusal's fixed reason code.
 type RefusalReason string
 
 // Instruments is the runtime's metric set. The typed label arguments make a
@@ -131,7 +131,7 @@ type Instruments struct {
 	ToolCalls       ToolCallsCounter
 	SandboxStart    SandboxStartHistogram
 	Approvals       ApprovalsCounter
-	KinRefusals     KinRefusalsCounter
+	AppRefusals     AppRefusalsCounter
 	InputFetchBytes InputFetchBytesHistogram
 }
 
@@ -148,7 +148,7 @@ func Metrics() *Instruments {
 		ToolCalls:       ToolCallsCounter{c: counter(m, "agentruntime.tool.calls", "Tool calls by kind and outcome.")},
 		SandboxStart:    SandboxStartHistogram{h: floatHistogram(m, "agentruntime.sandbox.start.duration", "Sandbox start duration in seconds.", "s")},
 		Approvals:       ApprovalsCounter{c: counter(m, "agentruntime.approvals", "Approval decisions.")},
-		KinRefusals:     KinRefusalsCounter{c: counter(m, "agentruntime.kin.refusals", "Kin refusals by type and reason.")},
+		AppRefusals:     AppRefusalsCounter{c: counter(m, "agentruntime.app.refusals", "App refusals by type and reason.")},
 		InputFetchBytes: InputFetchBytesHistogram{h: intHistogram(m, "agentruntime.input.fetch.bytes", "Bytes fetched for an input.", "By")},
 	}
 }
@@ -181,13 +181,13 @@ func intHistogram(m metric.Meter, name, desc, unit string) metric.Int64Histogram
 type RunCounter struct{ c metric.Int64Counter }
 
 // Add records one run outcome.
-func (m RunCounter) Add(ctx context.Context, outcome Outcome, kin bool) {
+func (m RunCounter) Add(ctx context.Context, outcome Outcome, app bool) {
 	if m.c == nil {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("outcome", string(outcome)),
-		attribute.Bool("kin", kin),
+		attribute.Bool("app", app),
 	))
 }
 
@@ -281,11 +281,11 @@ func (m ApprovalsCounter) Add(ctx context.Context, decision Decision) {
 	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("decision", string(decision))))
 }
 
-// KinRefusalsCounter records agentruntime.kin.refusals.
-type KinRefusalsCounter struct{ c metric.Int64Counter }
+// AppRefusalsCounter records agentruntime.app.refusals.
+type AppRefusalsCounter struct{ c metric.Int64Counter }
 
-// Add records one Kin refusal.
-func (m KinRefusalsCounter) Add(ctx context.Context, typ KinTyp, reason RefusalReason) {
+// Add records one App refusal.
+func (m AppRefusalsCounter) Add(ctx context.Context, typ AppTyp, reason RefusalReason) {
 	if m.c == nil {
 		return
 	}

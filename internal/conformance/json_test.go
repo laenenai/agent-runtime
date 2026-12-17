@@ -10,7 +10,7 @@ import (
 )
 
 // TestJSONTwinMatches proves tests.json is the checked-in twin of tests.yaml.
-// Kin has no YAML parser, so the JSON must be regenerated whenever the list
+// App has no YAML parser, so the JSON must be regenerated whenever the list
 // changes: go run ./internal/conformance/cmd/genjson.
 func TestJSONTwinMatches(t *testing.T) {
 	t.Parallel()

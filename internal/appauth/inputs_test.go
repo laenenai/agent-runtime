@@ -1,4 +1,4 @@
-package kinauth_test
+package appauth_test
 
 import (
 	"crypto/sha256"
@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 )
 
@@ -36,12 +36,12 @@ func TestInputsVector(t *testing.T) {
 		t.Fatalf("salaries sha256: got %s", salariesSHA)
 	}
 
-	entries := []kinauth.InputEntry{
+	entries := []appauth.InputEntry{
 		{Set: "input", Name: "brief.pdf", SHA256: briefSHA, Label: mustParse(t, "internal", nil)},
 		{Set: "input", Name: "salaries.xlsx", SHA256: salariesSHA, Label: mustParse(t, "confidential", []string{"hr"})},
 	}
 
-	got, err := kinauth.InputsDigest(entries)
+	got, err := appauth.InputsDigest(entries)
 	if err != nil {
 		t.Fatalf("digest: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestInputsVector(t *testing.T) {
 		t.Fatalf("digest: got %s, want %s", got, want)
 	}
 
-	start := kinauth.StartLabel(entries)
+	start := appauth.StartLabel(entries)
 	if start.Level != "confidential" || !slices.Equal(start.Compartments, []string{"hr"}) {
 		t.Fatalf("start label: got %+v", start)
 	}
@@ -61,52 +61,52 @@ func TestInputsRefusals(t *testing.T) {
 
 	internal := mustParse(t, "internal", nil)
 	sha := hexSHA("x")
-	valid := kinauth.InputEntry{Set: "input", Name: "a.pdf", SHA256: sha, Label: internal}
+	valid := appauth.InputEntry{Set: "input", Name: "a.pdf", SHA256: sha, Label: internal}
 
 	tests := []struct {
 		name    string
-		entries []kinauth.InputEntry
+		entries []appauth.InputEntry
 	}{
 		{
 			name: "duplicate name within a set",
-			entries: []kinauth.InputEntry{
+			entries: []appauth.InputEntry{
 				valid,
 				{Set: "input", Name: "a.pdf", SHA256: hexSHA("y"), Label: internal},
 			},
 		},
 		{
 			name: "unsorted compartments",
-			entries: []kinauth.InputEntry{
+			entries: []appauth.InputEntry{
 				{Set: "input", Name: "a.pdf", SHA256: sha, Label: labels.Label{Level: "confidential", Compartments: []string{"b", "a"}}},
 			},
 		},
 		{
 			name: "duplicate compartments",
-			entries: []kinauth.InputEntry{
+			entries: []appauth.InputEntry{
 				{Set: "input", Name: "a.pdf", SHA256: sha, Label: labels.Label{Level: "confidential", Compartments: []string{"a", "a"}}},
 			},
 		},
 		{
 			name: "unknown set",
-			entries: []kinauth.InputEntry{
+			entries: []appauth.InputEntry{
 				{Set: "other", Name: "a.pdf", SHA256: sha, Label: internal},
 			},
 		},
 		{
 			name: "sha256 is not lowercase hex",
-			entries: []kinauth.InputEntry{
+			entries: []appauth.InputEntry{
 				{Set: "input", Name: "a.pdf", SHA256: "ABC", Label: internal},
 			},
 		},
 		{
 			name: "empty name",
-			entries: []kinauth.InputEntry{
+			entries: []appauth.InputEntry{
 				{Set: "input", Name: "", SHA256: sha, Label: internal},
 			},
 		},
 		{
 			name: "name is not valid UTF-8",
-			entries: []kinauth.InputEntry{
+			entries: []appauth.InputEntry{
 				{Set: "input", Name: "a\xff.pdf", SHA256: sha, Label: internal},
 			},
 		},
@@ -115,7 +115,7 @@ func TestInputsRefusals(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got, err := kinauth.InputsDigest(tc.entries); err == nil {
+			if got, err := appauth.InputsDigest(tc.entries); err == nil {
 				t.Fatalf("digest: got %s, want refusal", got)
 			}
 		})
@@ -124,7 +124,7 @@ func TestInputsRefusals(t *testing.T) {
 
 func TestStartLabelEmpty(t *testing.T) {
 	t.Parallel()
-	got := kinauth.StartLabel(nil)
+	got := appauth.StartLabel(nil)
 	if got.Level != "public" || len(got.Compartments) != 0 {
 		t.Fatalf("start label: got %+v, want public{}", got)
 	}

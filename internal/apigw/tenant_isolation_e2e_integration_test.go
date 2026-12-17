@@ -19,12 +19,12 @@ import (
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/keyring"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -33,7 +33,7 @@ import (
 )
 
 // The tenant-isolation proof uses two issuers and one raw tenant id. Issuer A is
-// the fake Kin the e2e world starts; issuer B is the dev run-token issuer. The
+// the fake App the e2e world starts; issuer B is the dev run-token issuer. The
 // raw tenant id is distinctive so its absence can be checked by simple substring
 // across every telemetry sink with no exceptions.
 const (
@@ -41,9 +41,9 @@ const (
 	isoThread = "thr_01JTENANTISOLATION000000000001"
 )
 
-// isoKinSettings is one version of the shared thread's settings as Kin signs it.
-func isoKinSettings(version uint64, modelCalls uint32) kinauth.Settings {
-	return kinauth.Settings{
+// isoAppSettings is one version of the shared thread's settings as App signs it.
+func isoAppSettings(version uint64, modelCalls uint32) appauth.Settings {
+	return appauth.Settings{
 		Iss:     e2eIss,
 		Aud:     e2eDeployment,
 		Thread:  isoThread,
@@ -53,7 +53,7 @@ func isoKinSettings(version uint64, modelCalls uint32) kinauth.Settings {
 		IAT:     time.Now().Unix(),
 		Version: version,
 		Ceiling: labels.Label{Level: "internal"},
-		Limits: kinauth.Limits{
+		Limits: appauth.Limits{
 			ModelCalls:         modelCalls,
 			Seconds:            600,
 			MaxApprovalsPerRun: 1,
@@ -61,15 +61,15 @@ func isoKinSettings(version uint64, modelCalls uint32) kinauth.Settings {
 		},
 		ApprovalWaitSeconds: 10,
 		ApprovalHoldSeconds: 600,
-		ModelPolicy:         kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
+		ModelPolicy:         appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
 	}
 }
 
-// kinToken signs a fresh Kin message token for the shared thread and tenant.
-func (w *e2eWorld) kinToken(inputs string) string {
+// appToken signs a fresh App message token for the shared thread and tenant.
+func (w *e2eWorld) appToken(inputs string) string {
 	w.jtis++
 	now := time.Now()
-	return w.kin.SignMessage(kinauth.MessageToken{
+	return w.app.SignMessage(appauth.MessageToken{
 		Iss:             e2eIss,
 		Sub:             e2ePerson,
 		Tenant:          isoTenant,
@@ -224,7 +224,7 @@ func requireRunNotFound(t *testing.T, what string, got, want error) {
 }
 
 // TestTenantIsolationEndToEnd proves two apps with the same raw tenant id never
-// share data: issuer A (the fake Kin) and issuer B (the dev run-token issuer)
+// share data: issuer A (the fake App) and issuer B (the dev run-token issuer)
 // use the same thread id and raw tenant, yet get separate runs, workspace
 // buckets, KEKs, audit subjects and controls, and issuer B cannot reach issuer
 // A's run through any run API.
@@ -253,12 +253,12 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	if keyA == keyB {
 		t.Fatalf("two issuers for the same tenant share key %q", keyA)
 	}
-	kinInternal := kinauth.InternalThreadID(e2eIss, isoThread)
+	appInternal := appauth.InternalThreadID(e2eIss, isoThread)
 
-	// 1. Kin creates the shared raw thread under (issuer A, raw tenant).
-	rawSettings := w.kin.SignSettings(isoKinSettings(1, 5))
-	w.kin.SetSettings(isoThread, rawSettings)
-	if _, err := gw.kin.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
+	// 1. App creates the shared raw thread under (issuer A, raw tenant).
+	rawSettings := w.app.SignSettings(isoAppSettings(1, 5))
+	w.app.SetSettings(isoThread, rawSettings)
+	if _, err := gw.app.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
 		Settings: rawSettings,
 	})); err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -267,7 +267,7 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	// 2. Issuer A sends a message with a dev file and gets its own run.
 	devA, entryA := devInput(t, "a.txt", "issuer A only", "internal", nil)
 	w.llm.script(func(int) []string { return e2eText("A done") })
-	sentA, err := gw.threads.SendMessage(ctx, kinSendRequest(w.kinToken(inputsDigest(t, entryA)), &v1.SendMessageRequest{
+	sentA, err := gw.threads.SendMessage(ctx, appSendRequest(w.appToken(inputsDigest(t, entryA)), &v1.SendMessageRequest{
 		ThreadId: isoThread,
 		Messages: []*v1.Message{{Id: "a1", Role: "user", Content: "from A"}},
 		DevFiles: []*v1.DevFile{devA},
@@ -351,11 +351,11 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 		t.Fatalf("open issuer A workspace: %v", err)
 	}
 	artifactPath := "out/a.txt"
-	artifactObject := natsx.ArtifactKey(kinInternal, runA, artifactPath)
-	if _, err := storeA.Put(ctx, keyA, kinInternal, artifactObject, strings.NewReader("issuer A artifact")); err != nil {
+	artifactObject := natsx.ArtifactKey(appInternal, runA, artifactPath)
+	if _, err := storeA.Put(ctx, keyA, appInternal, artifactObject, strings.NewReader("issuer A artifact")); err != nil {
 		t.Fatalf("seed issuer A artifact: %v", err)
 	}
-	if _, err := storeA.Stat(ctx, keyA, kinInternal, artifactObject); err != nil {
+	if _, err := storeA.Stat(ctx, keyA, appInternal, artifactObject); err != nil {
 		t.Fatalf("issuer A artifact is missing: %v", err)
 	}
 
@@ -419,7 +419,7 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 		}
 		return e2eText("A survived")
 	})
-	sentA2, err := gw.threads.SendMessage(ctx, kinSendRequest(w.kinToken(""), &v1.SendMessageRequest{
+	sentA2, err := gw.threads.SendMessage(ctx, appSendRequest(w.appToken(""), &v1.SendMessageRequest{
 		ThreadId: isoThread,
 		Messages: []*v1.Message{{Id: "a2", Role: "user", Content: "keep running"}},
 	}))

@@ -1,7 +1,7 @@
 // Package conformance reads the language-neutral conformance list for
 // kin-skills-v1 §14 and maps its entries onto the runtime's Go tests.
 //
-// The list lives once, in the contract, so Kin and the runtime assert the
+// The list lives once, in the contract, so App and the runtime assert the
 // same behaviour under the same IDs. Load decodes it strictly: a misspelt
 // field is an error rather than silently empty, because a list that quietly
 // loses an assertion is worse than one that fails to parse.

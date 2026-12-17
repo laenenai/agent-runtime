@@ -103,7 +103,7 @@ func TestParseKeyRefusesMalformed(t *testing.T) {
 		"t1",
 		"tn_XYZ",
 		"tn_" + strings.Repeat("a", 31),
-		"kt_" + strings.Repeat("a", 32),
+		"at_" + strings.Repeat("a", 32),
 		tenancy.KeyFor("https://a", "t1").String() + "\n",
 	} {
 		if _, err := tenancy.ParseKey(s); err == nil {

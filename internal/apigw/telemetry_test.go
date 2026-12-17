@@ -24,10 +24,10 @@ import (
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appclient"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
-	"github.com/laenenai/agent-runtime/internal/kinclient"
-	"github.com/laenenai/agent-runtime/internal/kinfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
@@ -176,9 +176,9 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		})
 	}
 
-	t.Run("kin authenticated call links traceparent and sends no tracestate", func(t *testing.T) {
+	t.Run("app authenticated call links traceparent and sends no tracestate", func(t *testing.T) {
 		const (
-			thread = "thr-kin-telemetry"
+			thread = "thr-app-telemetry"
 			tenant = "t1"
 		)
 		stored := storedSettings(tenant, thread, 1, labels.Label{Level: "public"})
@@ -207,33 +207,33 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		}))
 		t.Cleanup(jwks.Close)
 
-		kin := kinfake.Start(t, kinfake.Options{
-			Iss:            kinSendIssuer,
-			DeploymentID:   kinSendDeployment,
+		app := appfake.Start(t, appfake.Options{
+			Iss:            appSendIssuer,
+			DeploymentID:   appSendDeployment,
 			RuntimeJWKSURL: jwks.URL,
 		})
-		kin.SetSettings(thread, kin.SignSettings(stored))
+		app.SetSettings(thread, app.SignSettings(stored))
 
 		issuerFile := filepath.Join(t.TempDir(), "kin-issuers.yaml")
 		doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    typs: [kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt, kin-control+jwt]\n    dev: true\n",
-			kinSendDeployment, kinSendIssuer, kin.JWKSURL())
+			appSendDeployment, appSendIssuer, app.JWKSURL())
 		if err := os.WriteFile(issuerFile, []byte(doc), 0o600); err != nil {
 			t.Fatalf("write issuer file: %v", err)
 		}
-		registry, err := kinauth.LoadIssuers(issuerFile, false)
+		registry, err := appauth.LoadIssuers(issuerFile, false)
 		if err != nil {
 			t.Fatalf("load issuers: %v", err)
 		}
-		kinClient, err := kinclient.New(kin.Endpoint(), nil)
+		appClient, err := appclient.New(app.Endpoint(), nil)
 		if err != nil {
-			t.Fatalf("kin client: %v", err)
+			t.Fatalf("app client: %v", err)
 		}
 
 		gw := httptest.NewServer(apigw.New(apigw.Config{
-			Kin:          registry,
-			DeploymentID: kinSendDeployment,
-			KinClient:    kinClient,
-			KinSigner:    signer,
+			App:          registry,
+			DeploymentID: appSendDeployment,
+			AppClient:    appClient,
+			AppSigner:    signer,
 			Replay:       authn.NewMemoryReplayCache(),
 		}, nil, &restatex.Ingress{BaseURL: ingress.URL}))
 		t.Cleanup(gw.Close)
@@ -253,8 +253,8 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		}
 
 		now := time.Now()
-		token := kin.SignMessage(kinauth.MessageToken{
-			Iss:             kinSendIssuer,
+		token := app.SignMessage(appauth.MessageToken{
+			Iss:             appSendIssuer,
 			Sub:             "u1",
 			Tenant:          tenant,
 			Thread:          thread,

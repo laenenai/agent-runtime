@@ -81,7 +81,7 @@ func assertCausationChain(t *testing.T, evs []events.Event, correlation string) 
 
 // TestCausationChain proves RUN_STARTED is caused by the correlation id, the
 // first STEP_STARTED by RUN_STARTED, and a TOOL_CALL_RESULT by its
-// TOOL_CALL_START, for a legacy run and for a Kin thread.
+// TOOL_CALL_START, for a legacy run and for a App thread.
 func TestCausationChain(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -124,7 +124,7 @@ func TestCausationChain(t *testing.T) {
 		assertCausationChain(t, evs, send.RunID)
 	})
 
-	t.Run("kin", func(t *testing.T) {
+	t.Run("app", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		llmSrv := scriptedLiteLLM(t, func(n int32) []string {
@@ -134,7 +134,7 @@ func TestCausationChain(t *testing.T) {
 			return text("done")
 		})
 		_, js := testenv.NATS(t)
-		settings := kinLimitSettings("t1", "s1")
+		settings := appLimitSettings("t1", "s1")
 		w := &agent.RunWorkflow{
 			LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 			Model:        "test-model",
@@ -147,7 +147,7 @@ func TestCausationChain(t *testing.T) {
 		}
 		ing := testenv.RestateEndpoint(t,
 			restate.Reflect(w),
-			restate.Reflect(&kinSettingsThread{}),
+			restate.Reflect(&appSettingsThread{}),
 		)
 		key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), settings.Thread)
 		var put agent.PutResult
@@ -160,7 +160,6 @@ func TestCausationChain(t *testing.T) {
 			ThreadID:        settings.Thread,
 			RunID:           "krun1",
 			Model:           "test-model",
-			KinThread:       true,
 			MJTI:            "msg_test_mjti",
 			MessageIAT:      time.Now().Unix(),
 			StartLabel:      labels.Label{Level: "internal"},

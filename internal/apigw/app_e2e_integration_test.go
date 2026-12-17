@@ -26,14 +26,14 @@ import (
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appclient"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/keyring"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
-	"github.com/laenenai/agent-runtime/internal/kinclient"
-	"github.com/laenenai/agent-runtime/internal/kinfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -43,11 +43,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
-// The end-to-end test's Kin identity. The thread, tenant, space, owner and
-// person ids have Kin's shape; the raw thread id must never appear in an error
+// The end-to-end test's App identity. The thread, tenant, space, owner and
+// person ids have App's shape; the raw thread id must never appear in an error
 // the gateway returns.
 const (
-	e2eIss         = "https://kin.e2e.example"
+	e2eIss         = "https://app.e2e.example"
 	e2eDeployment  = "agent-runtime:test"
 	e2eOther       = "agent-runtime:other"
 	e2eThread      = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
@@ -164,9 +164,9 @@ func (e2eNoopTool) Invoke(context.Context, tools.Env, json.RawMessage) (tools.Re
 	return tools.Result{Content: "ok"}, nil
 }
 
-// e2eSettings is one version of the thread's settings as Kin signs them.
-func e2eSettings(version uint64, ceiling labels.Label, modelCalls uint32) kinauth.Settings {
-	return kinauth.Settings{
+// e2eSettings is one version of the thread's settings as App signs them.
+func e2eSettings(version uint64, ceiling labels.Label, modelCalls uint32) appauth.Settings {
+	return appauth.Settings{
 		Iss:     e2eIss,
 		Aud:     e2eDeployment,
 		Thread:  e2eThread,
@@ -176,7 +176,7 @@ func e2eSettings(version uint64, ceiling labels.Label, modelCalls uint32) kinaut
 		IAT:     time.Now().Unix(),
 		Version: version,
 		Ceiling: ceiling,
-		Limits: kinauth.Limits{
+		Limits: appauth.Limits{
 			ModelCalls:         modelCalls,
 			Seconds:            60,
 			MaxApprovalsPerRun: 1,
@@ -184,30 +184,30 @@ func e2eSettings(version uint64, ceiling labels.Label, modelCalls uint32) kinaut
 		},
 		ApprovalWaitSeconds: 10,
 		ApprovalHoldSeconds: 600,
-		ModelPolicy:         kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
+		ModelPolicy:         appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
 	}
 }
 
-// e2eRegistry loads an issuer file that trusts the fake Kin for deployment.
-func e2eRegistry(t *testing.T, kin *kinfake.Kin, deployment string) *kinauth.Registry {
+// e2eRegistry loads an issuer file that trusts the fake App for deployment.
+func e2eRegistry(t *testing.T, app *appfake.App, deployment string) *appauth.Registry {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "kin-issuers.yaml")
 	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    typs: [kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt, kin-control+jwt]\n    dev: true\n",
-		deployment, e2eIss, kin.JWKSURL())
+		deployment, e2eIss, app.JWKSURL())
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
 	}
-	reg, err := kinauth.LoadIssuers(path, false)
+	reg, err := appauth.LoadIssuers(path, false)
 	if err != nil {
 		t.Fatalf("load issuers: %v", err)
 	}
 	return reg
 }
 
-// e2eGateway is one apigw instance: the Kin-facing thread service and the
+// e2eGateway is one apigw instance: the App-facing thread service and the
 // runtime API's thread, run and control services.
 type e2eGateway struct {
-	kin     threadsv1connect.ThreadServiceClient
+	app     threadsv1connect.ThreadServiceClient
 	threads agentruntimev1connect.ThreadServiceClient
 	runs    agentruntimev1connect.RunServiceClient
 	control agentruntimev1connect.ControlServiceClient
@@ -219,20 +219,20 @@ func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
 	return e2eGateway{
-		kin:     threadsv1connect.NewThreadServiceClient(hc, srv.URL),
+		app:     threadsv1connect.NewThreadServiceClient(hc, srv.URL),
 		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
 		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
 		control: agentruntimev1connect.NewControlServiceClient(hc, srv.URL),
 	}
 }
 
-// e2eWorld is the whole R1 slice: a fake Kin, the runtime's call-token signer,
+// e2eWorld is the whole R1 slice: a fake App, the runtime's call-token signer,
 // NATS, Restate with the real Thread, ThreadIndex and Run, and gateways.
 type e2eWorld struct {
-	kin        *kinfake.Kin
+	app        *appfake.App
 	signer     *toolauth.Signer
-	registry   *kinauth.Registry
-	client     *kinclient.Client
+	registry   *appauth.Registry
+	client     *appclient.Client
 	devIssuer  *authtest.Issuer
 	devJWKSURL string
 	llm        *e2eLLM
@@ -257,14 +257,14 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 	}))
 	t.Cleanup(runtimeJWKS.Close)
 
-	kin := kinfake.Start(t, kinfake.Options{
+	app := appfake.Start(t, appfake.Options{
 		Iss:            e2eIss,
 		DeploymentID:   e2eDeployment,
 		RuntimeJWKSURL: runtimeJWKS.URL,
 	})
-	client, err := kinclient.New(kin.Endpoint(), nil)
+	client, err := appclient.New(app.Endpoint(), nil)
 	if err != nil {
-		t.Fatalf("kin client: %v", err)
+		t.Fatalf("app client: %v", err)
 	}
 
 	// The dev run-token issuer (issuer B in the tenant-isolation proof).
@@ -323,9 +323,9 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 	)
 
 	return &e2eWorld{
-		kin:        kin,
+		app:        app,
 		signer:     signer,
-		registry:   e2eRegistry(t, kin, e2eDeployment),
+		registry:   e2eRegistry(t, app, e2eDeployment),
 		client:     client,
 		devIssuer:  devIssuer,
 		devJWKSURL: devJWKSSrv.URL,
@@ -346,10 +346,10 @@ func (w *e2eWorld) gateway(t *testing.T) e2eGateway {
 		DevAuth:      true,
 		JWKSURL:      w.devJWKSURL,
 		Issuer:       authtest.DefaultIssuer,
-		Kin:          w.registry,
+		App:          w.registry,
 		DeploymentID: e2eDeployment,
-		KinClient:    w.client,
-		KinSigner:    w.signer,
+		AppClient:    w.client,
+		AppSigner:    w.signer,
 		Replay:       w.replay,
 		Keys:         w.keys,
 	}, w.js, &w.ing)
@@ -359,7 +359,7 @@ func (w *e2eWorld) gateway(t *testing.T) e2eGateway {
 func (w *e2eWorld) message(version uint64, inputs string) string {
 	w.jtis++
 	now := time.Now()
-	return w.kin.SignMessage(kinauth.MessageToken{
+	return w.app.SignMessage(appauth.MessageToken{
 		Iss:             e2eIss,
 		Sub:             e2ePerson,
 		Tenant:          e2eTenant,
@@ -403,18 +403,18 @@ func (w *e2eWorld) runOutput(ctx context.Context, t *testing.T, runID string) ag
 // storedVersion reads the thread's newest verified settings version.
 func (w *e2eWorld) storedVersion(ctx context.Context, t *testing.T) uint64 {
 	t.Helper()
-	key := agent.ThreadKey(tenancy.KeyFor(e2eIss, e2eTenant), kinauth.InternalThreadID(e2eIss, e2eThread))
-	var got kinauth.Settings
+	key := agent.ThreadKey(tenancy.KeyFor(e2eIss, e2eTenant), appauth.InternalThreadID(e2eIss, e2eThread))
+	var got appauth.Settings
 	if err := w.ing.Call(ctx, "Thread", key, "Settings", nil, &got); err != nil {
 		t.Fatalf("Settings: %v", err)
 	}
 	return got.Version
 }
 
-// settingsCalls counts the fake Kin's GetThreadSettings requests.
+// settingsCalls counts the fake App's GetThreadSettings requests.
 func (w *e2eWorld) settingsCalls() int {
 	n := 0
-	for _, c := range w.kin.Calls() {
+	for _, c := range w.app.Calls() {
 		if c.Method == "GetThreadSettings" {
 			n++
 		}
@@ -423,32 +423,32 @@ func (w *e2eWorld) settingsCalls() int {
 }
 
 // requireRefusal asserts a refusal's code and that its message never carries
-// Kin's raw thread id.
+// App's raw thread id.
 func requireRefusal(t *testing.T, what string, err error, want connect.Code) {
 	t.Helper()
 	if code := connect.CodeOf(err); code != want {
 		t.Fatalf("%s: code = %v, want %v (err: %v)", what, code, want, err)
 	}
 	if strings.Contains(err.Error(), e2eThread) {
-		t.Fatalf("%s: the error names Kin's raw thread id", what)
+		t.Fatalf("%s: the error names App's raw thread id", what)
 	}
 }
 
 func e2eSend(token string, dev ...*v1.DevFile) *connect.Request[v1.SendMessageRequest] {
-	return kinSendRequest(token, &v1.SendMessageRequest{
+	return appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: e2eThread,
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "summarise"}},
 		DevFiles: dev,
 	})
 }
 
-// TestKinR1EndToEnd drives the R1 slice against the fake Kin: CreateThread from
-// a Kin-signed document, SendMessage with a message token and two labelled
+// TestAppR1EndToEnd drives the R1 slice against the fake App: CreateThread from
+// a App-signed document, SendMessage with a message token and two labelled
 // inputs, a completed run, a tightening that applies mid-run, a message naming
 // newer settings that the runtime fetches with a call token, replay across two
 // gateway instances, and a second deployment that refuses every object signed
 // for this one.
-func TestKinR1EndToEnd(t *testing.T) {
+func TestAppR1EndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("the end-to-end test needs Docker for Restate")
 	}
@@ -460,11 +460,11 @@ func TestKinR1EndToEnd(t *testing.T) {
 
 	hr := labels.Label{Level: "confidential", Compartments: []string{"hr"}}
 
-	// 1. Kin signs the thread's first settings and creates the thread.
+	// 1. App signs the thread's first settings and creates the thread.
 	v1Settings := e2eSettings(1, hr, 5)
-	v1Raw := w.kin.SignSettings(v1Settings)
-	w.kin.SetSettings(e2eThread, v1Raw)
-	created, err := gwA.kin.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: v1Raw}))
+	v1Raw := w.app.SignSettings(v1Settings)
+	w.app.SetSettings(e2eThread, v1Raw)
+	created, err := gwA.app.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: v1Raw}))
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
 	}
@@ -473,14 +473,14 @@ func TestKinR1EndToEnd(t *testing.T) {
 	}
 
 	// SET-1: the same version with different content is refused; the identical
-	// document is Kin's outbox retry and is a no-op.
+	// document is App's outbox retry and is a no-op.
 	same := v1Settings
 	same.Limits.ModelCalls = 4
-	_, err = gwA.kin.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
-		Settings: w.kin.SignSettings(same),
+	_, err = gwA.app.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
+		Settings: w.app.SignSettings(same),
 	}))
 	requireRefusal(t, "UpdateThreadSettings at the stored version", err, connect.CodeFailedPrecondition)
-	if _, err := gwA.kin.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
+	if _, err := gwA.app.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
 		Settings: v1Raw,
 	})); err != nil {
 		t.Fatalf("identical UpdateThreadSettings: %v", err)
@@ -533,7 +533,7 @@ func TestKinR1EndToEnd(t *testing.T) {
 	_, err = gwB.threads.SendMessage(ctx, e2eSend(w.message(1, inputsDigest(t, secretEntry)), secret))
 	requireRefusal(t, "input above the ceiling", err, connect.CodeFailedPrecondition)
 
-	// Tightening mid-run: Kin lowers model_calls to 1 while the run's first
+	// Tightening mid-run: App lowers model_calls to 1 while the run's first
 	// model call is in flight. The run stops before its second step.
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -558,9 +558,9 @@ func TestKinR1EndToEnd(t *testing.T) {
 		t.Fatalf("the second run's first model call never started: %v", ctx.Err())
 	}
 	v2Settings := e2eSettings(2, hr, 1)
-	v2Raw := w.kin.SignSettings(v2Settings)
-	w.kin.SetSettings(e2eThread, v2Raw)
-	updated, err := gwA.kin.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
+	v2Raw := w.app.SignSettings(v2Settings)
+	w.app.SetSettings(e2eThread, v2Raw)
+	updated, err := gwA.app.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
 		Settings: v2Raw,
 	}))
 	if err != nil {
@@ -578,13 +578,13 @@ func TestKinR1EndToEnd(t *testing.T) {
 		t.Fatalf("tightened run model calls = %d, want 1: the tightening applies from the next step", got)
 	}
 
-	// Newer settings: Kin has signed v3, which loosens model_calls again, but
+	// Newer settings: App has signed v3, which loosens model_calls again, but
 	// its outbox has not delivered it yet. A message token naming v3 makes the
 	// runtime fetch it with a call token before the run starts, and the run
 	// runs under v3: a loosening applies from the next run.
 	v3Settings := e2eSettings(3, hr, 5)
-	v3Raw := w.kin.SignSettings(v3Settings)
-	w.kin.SetSettings(e2eThread, v3Raw)
+	v3Raw := w.app.SignSettings(v3Settings)
+	w.app.SetSettings(e2eThread, v3Raw)
 	if calls := w.settingsCalls(); calls != 0 {
 		t.Fatalf("GetThreadSettings calls before the newer message = %d, want 0", calls)
 	}
@@ -598,8 +598,8 @@ func TestKinR1EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendMessage naming v3: %v", err)
 	}
-	if calls := w.kin.Calls(); len(calls) != 1 || calls[0].Method != "GetThreadSettings" || calls[0].Scope != "threads.settings" {
-		t.Fatalf("Kin calls = %+v, want one GetThreadSettings with scope threads.settings", calls)
+	if calls := w.app.Calls(); len(calls) != 1 || calls[0].Method != "GetThreadSettings" || calls[0].Scope != "threads.settings" {
+		t.Fatalf("App calls = %+v, want one GetThreadSettings with scope threads.settings", calls)
 	}
 	out = w.runOutput(ctx, t, third.Msg.GetRunId())
 	if out.StopReason != "final" {
@@ -612,15 +612,15 @@ func TestKinR1EndToEnd(t *testing.T) {
 		t.Fatalf("stored settings version = %d, want 3: the runtime keeps its newest verified copy", got)
 	}
 
-	// 4. A call token minted for GetThreadSettings is accepted by the fake Kin,
+	// 4. A call token minted for GetThreadSettings is accepted by the fake App,
 	// and the document it answers verifies.
-	call, err := kinauth.MintCall(w.signer, e2eDeployment, kinauth.RunBinding{
+	call, err := appauth.MintCall(w.signer, e2eDeployment, appauth.RunBinding{
 		Sub:    e2ePerson,
 		Tenant: e2eTenant,
 		Thread: e2eThread,
 		Space:  e2eSpace,
 		MJTI:   "jti_e2e_binding",
-	}, "kin-skills", "threads.settings", kinauth.Act{Kind: "runtime", Name: "agent-runtime"}, time.Now())
+	}, "kin-skills", "threads.settings", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, time.Now())
 	if err != nil {
 		t.Fatalf("MintCall: %v", err)
 	}
@@ -630,42 +630,42 @@ func TestKinR1EndToEnd(t *testing.T) {
 	}
 	got, err := w.registry.VerifySettings(ctx, fetched, time.Now())
 	if err != nil {
-		t.Fatalf("VerifySettings of Kin's answer: %v", err)
+		t.Fatalf("VerifySettings of App's answer: %v", err)
 	}
 	if got.Version != 3 {
-		t.Fatalf("Kin answered version %d, want 3", got.Version)
+		t.Fatalf("App answered version %d, want 3", got.Version)
 	}
 
 	// 6. DEP-1..3: a deployment with another id refuses the settings document
 	// and the message token signed for this one, through its registry and its
 	// gateway.
-	otherReg := e2eRegistry(t, w.kin, e2eOther)
-	if _, err := otherReg.VerifySettings(ctx, v1Raw, time.Now()); !errors.Is(err, kinauth.ErrRefused) {
+	otherReg := e2eRegistry(t, w.app, e2eOther)
+	if _, err := otherReg.VerifySettings(ctx, v1Raw, time.Now()); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("other registry VerifySettings = %v, want ErrRefused", err)
 	}
 	unused := w.message(3, "")
-	if _, err := otherReg.VerifyMessage(ctx, unused, time.Now(), authn.NewMemoryReplayCache()); !errors.Is(err, kinauth.ErrRefused) {
+	if _, err := otherReg.VerifyMessage(ctx, unused, time.Now(), authn.NewMemoryReplayCache()); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("other registry VerifyMessage = %v, want ErrRefused", err)
 	}
 	gwOther := startE2EGateway(t, apigw.Config{
-		Kin:          otherReg,
+		App:          otherReg,
 		DeploymentID: e2eOther,
-		KinClient:    w.client,
-		KinSigner:    w.signer,
+		AppClient:    w.client,
+		AppSigner:    w.signer,
 		Replay:       w.replay,
 		Keys:         w.keys,
 	}, w.js, &w.ing)
-	_, err = gwOther.kin.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: v1Raw}))
+	_, err = gwOther.app.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: v1Raw}))
 	requireRefusal(t, "CreateThread at another deployment", err, connect.CodeUnauthenticated)
-	_, err = gwOther.kin.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
-		Settings: w.kin.SignSettings(e2eSettings(4, hr, 5)),
+	_, err = gwOther.app.UpdateThreadSettings(ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{
+		Settings: w.app.SignSettings(e2eSettings(4, hr, 5)),
 	}))
 	requireRefusal(t, "UpdateThreadSettings at another deployment", err, connect.CodeUnauthenticated)
 	_, err = gwOther.threads.SendMessage(ctx, e2eSend(unused))
 	requireRefusal(t, "SendMessage at another deployment", err, connect.CodeUnauthenticated)
 
 	// The refusal there spent nothing: the same token still starts a run at
-	// this deployment, which now holds v3 and asks Kin nothing more.
+	// this deployment, which now holds v3 and asks App nothing more.
 	w.llm.script(func(int) []string { return e2eText("done") })
 	fourth, err := gwB.threads.SendMessage(ctx, e2eSend(unused))
 	if err != nil {

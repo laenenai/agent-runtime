@@ -8,7 +8,7 @@ import (
 )
 
 // TestContractProtoCopy proves the runtime's threads.proto is byte-identical to
-// the contract's copy, which Kin generates its client from. The two files are
+// the contract's copy, which App generates its client from. The two files are
 // the same contract; a drift is a client/server disagreement.
 func TestContractProtoCopy(t *testing.T) {
 	t.Parallel()

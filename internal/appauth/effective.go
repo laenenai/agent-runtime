@@ -1,4 +1,4 @@
-package kinauth
+package appauth
 
 import (
 	"slices"
@@ -20,7 +20,7 @@ import (
 //
 // The identity members, iat, version, ctx and raw stay the run's own: the
 // contract applies a ctx change from the next run, and the run is bound to the
-// document Kin signed when it started. Callers that need the newest metadata
+// document App signed when it started. Callers that need the newest metadata
 // read newest directly.
 func Stricter(started, newest Settings) Settings {
 	effective := started

@@ -26,21 +26,21 @@ func (refusingSender) ResolveAwakeable(context.Context, string, any) error {
 	return errors.New("apigw_test: unexpected awakeable resolution")
 }
 
-// newKinClients mounts the gateway and returns a client for the Kin-facing
+// newAppClients mounts the gateway and returns a client for the App-facing
 // thread service.
-func newKinClients(t *testing.T, cfg apigw.Config, s apigw.ThreadSender) threadsv1connect.ThreadServiceClient {
+func newAppClients(t *testing.T, cfg apigw.Config, s apigw.ThreadSender) threadsv1connect.ThreadServiceClient {
 	t.Helper()
 	srv := httptest.NewServer(apigw.New(cfg, nil, s))
 	t.Cleanup(srv.Close)
 	return threadsv1connect.NewThreadServiceClient(srv.Client(), srv.URL)
 }
 
-// TestKinCreateThreadNeedsIssuerRegistry proves the Kin RPCs fail closed when
+// TestAppCreateThreadNeedsIssuerRegistry proves the App RPCs fail closed when
 // the gateway has no issuer registry: a settings document is never trusted on
 // its own.
-func TestKinCreateThreadNeedsIssuerRegistry(t *testing.T) {
+func TestAppCreateThreadNeedsIssuerRegistry(t *testing.T) {
 	t.Parallel()
-	c := newKinClients(t, apigw.Config{}, refusingSender{})
+	c := newAppClients(t, apigw.Config{}, refusingSender{})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -59,21 +59,21 @@ func TestKinCreateThreadNeedsIssuerRegistry(t *testing.T) {
 	}
 }
 
-// TestKinShredUnimplemented proves the shredding RPCs refuse until the control
+// TestAppShredUnimplemented proves the shredding RPCs refuse until the control
 // path lands, even for an authenticated caller.
-func TestKinShredUnimplemented(t *testing.T) {
+func TestAppShredUnimplemented(t *testing.T) {
 	t.Parallel()
-	c := newKinClients(t, apigw.Config{}, refusingSender{})
+	c := newAppClients(t, apigw.Config{}, refusingSender{})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if _, err := c.ShredThread(ctx, connect.NewRequest(&threadsv1.ShredThreadRequest{
-		Command: "compact-kin-control-jws",
+		Command: "compact-app-control-jws",
 	})); connect.CodeOf(err) != connect.CodeUnimplemented {
 		t.Fatalf("ShredThread code = %v, want Unimplemented (err: %v)", connect.CodeOf(err), err)
 	}
 	if _, err := c.ShredRun(ctx, connect.NewRequest(&threadsv1.ShredRunRequest{
-		Command: "compact-kin-control-jws",
+		Command: "compact-app-control-jws",
 	})); connect.CodeOf(err) != connect.CodeUnimplemented {
 		t.Fatalf("ShredRun code = %v, want Unimplemented (err: %v)", connect.CodeOf(err), err)
 	}

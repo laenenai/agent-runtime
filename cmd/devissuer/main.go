@@ -47,8 +47,8 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/laenenai/agent-runtime/internal/agex"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/s3post"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
@@ -128,11 +128,11 @@ type config struct {
 	// tokens the gateway has already cached keys for.
 	KeyFile string
 	// ES256KeyFile is the PEM-encoded P-256 private key that signs the objects
-	// Kin signs: thread settings and message tokens. It is created 0600 when
-	// absent and reused across restarts, so a thread Kin already created stays
+	// App signs: thread settings and message tokens. It is created 0600 when
+	// absent and reused across restarts, so a thread App already created stays
 	// verifiable.
 	ES256KeyFile string
-	// DeploymentID is the aud of every Kin-shaped object and the iss of every
+	// DeploymentID is the aud of every App-shaped object and the iss of every
 	// runtime call token. The dev stack uses agent-runtime:dev.
 	DeploymentID string
 	// SkillsFrom is a comma-separated list of directories of skill folders.
@@ -158,9 +158,9 @@ func configFromFlags(args []string) config {
 	fs.StringVar(&cfg.KeyFile, "key-file", filepath.Join("build", "dev", "secrets", "devissuer.key"),
 		"Ed25519 private key file (created 0600 when absent)")
 	fs.StringVar(&cfg.ES256KeyFile, "es256-key-file", filepath.Join("build", "dev", "secrets", "devissuer-es256.key"),
-		"P-256 private key file for Kin-shaped objects (created 0600 when absent)")
+		"P-256 private key file for App-shaped objects (created 0600 when absent)")
 	fs.StringVar(&cfg.DeploymentID, "deployment-id", "agent-runtime:dev",
-		"deployment id every Kin-shaped object names as aud")
+		"deployment id every App-shaped object names as aud")
 	fs.StringVar(&cfg.SkillsFrom, "skills-from", "",
 		"comma-separated directories of skill folders to advertise (name, canonical hash and file:// URL)")
 	fs.StringVar(&cfg.S3URL, "s3-url", "http://127.0.0.1:18333",
@@ -237,9 +237,9 @@ type devIssuer struct {
 	key    ed25519.PrivateKey
 	kid    string
 	issuer string
-	// kinKey signs the two objects Kin signs; kinKid names it in the JWKS.
-	kinKey       *ecdsa.PrivateKey
-	kinKid       string
+	// appKey signs the two objects App signs; appKid names it in the JWKS.
+	appKey       *ecdsa.PrivateKey
+	appKid       string
 	deploymentID string
 	// skills are the bundles --skills-from advertised. A token that names no
 	// skills gets all of them; a token that names some gets its empty hash and
@@ -305,11 +305,11 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if err != nil {
 		return nil, err
 	}
-	kinKey, err := loadOrCreateES256Key(cfg.ES256KeyFile)
+	appKey, err := loadOrCreateES256Key(cfg.ES256KeyFile)
 	if err != nil {
 		return nil, err
 	}
-	kinKid, err := keyID(&kinKey.PublicKey)
+	appKid, err := keyID(&appKey.PublicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -321,8 +321,8 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 		key:          key,
 		kid:          kid,
 		issuer:       cfg.Issuer,
-		kinKey:       kinKey,
-		kinKid:       kinKid,
+		appKey:       appKey,
+		appKid:       appKid,
 		deploymentID: cfg.DeploymentID,
 		skills:       advertised,
 		storage: s3post.Config{
@@ -559,7 +559,7 @@ func validInputName(name string) bool {
 }
 
 // serveJWKS publishes both public keys: the Ed25519 key that signs run tokens
-// and the ES256 key that signs the objects Kin signs. The runtime tells them
+// and the ES256 key that signs the objects App signs. The runtime tells them
 // apart by kid and typ.
 func (d *devIssuer) serveJWKS(w http.ResponseWriter, _ *http.Request) {
 	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
@@ -570,8 +570,8 @@ func (d *devIssuer) serveJWKS(w http.ResponseWriter, _ *http.Request) {
 			Use:       "sig",
 		},
 		{
-			Key:       &d.kinKey.PublicKey,
-			KeyID:     d.kinKid,
+			Key:       &d.appKey.PublicKey,
+			KeyID:     d.appKid,
 			Algorithm: string(jose.ES256),
 			Use:       "sig",
 		},
@@ -648,7 +648,7 @@ func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
 
 // settingsRequest asks for one thread's first settings document. The dev
 // issuer fills in the version, ceiling, limits and model policy; production
-// Kin owns those values.
+// App owns those values.
 type settingsRequest struct {
 	Thread          string            `json:"thread"`
 	Tenant          string            `json:"tenant"`
@@ -701,8 +701,8 @@ type devModelPolicy struct {
 }
 
 // serveSettings signs one thread's first settings document. It is the dev
-// issuer standing in for Kin; the runtime's CreateThread verifies it exactly as
-// it verifies Kin's.
+// issuer standing in for App; the runtime's CreateThread verifies it exactly as
+// it verifies App's.
 func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 	var req settingsRequest
@@ -712,7 +712,7 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "request body must be JSON with thread, tenant, space and owner")
 		return
 	}
-	if !kinauth.ValidThreadID(req.Thread) {
+	if !appauth.ValidThreadID(req.Thread) {
 		badRequest(w, "thread must be a valid thread id")
 		return
 	}
@@ -761,7 +761,7 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
 		return
 	}
-	raw, err := d.signKin("kin-thread-settings+jwt", payload)
+	raw, err := d.signApp("kin-thread-settings+jwt", payload)
 	if err != nil {
 		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
 		return
@@ -814,7 +814,7 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "request body must be JSON with user, tenant, space, thread and settings_version")
 		return
 	}
-	if !kinauth.ValidThreadID(req.Thread) {
+	if !appauth.ValidThreadID(req.Thread) {
 		badRequest(w, "thread must be a valid thread id")
 		return
 	}
@@ -857,7 +857,7 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
 		return
 	}
-	raw, err := d.signKin("kin-message+jwt", payload)
+	raw, err := d.signApp("kin-message+jwt", payload)
 	if err != nil {
 		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
 		return
@@ -874,26 +874,26 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// signKin produces a compact ES256 JWS with the contract's typ header. A
+// signApp produces a compact ES256 JWS with the contract's typ header. A
 // settings document and a message token differ only by typ, so the runtime's
 // verifier can never accept one as the other.
-func (d *devIssuer) signKin(typ string, payload []byte) (string, error) {
+func (d *devIssuer) signApp(typ string, payload []byte) (string, error) {
 	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.ES256, Key: d.kinKey},
+		jose.SigningKey{Algorithm: jose.ES256, Key: d.appKey},
 		(&jose.SignerOptions{}).
 			WithType(jose.ContentType(typ)).
-			WithHeader("kid", d.kinKid),
+			WithHeader("kid", d.appKid),
 	)
 	if err != nil {
-		return "", fmt.Errorf("devissuer: kin signer: %w", err)
+		return "", fmt.Errorf("devissuer: app signer: %w", err)
 	}
 	signed, err := signer.Sign(payload)
 	if err != nil {
-		return "", fmt.Errorf("devissuer: sign kin object: %w", err)
+		return "", fmt.Errorf("devissuer: sign app object: %w", err)
 	}
 	raw, err := signed.CompactSerialize()
 	if err != nil {
-		return "", fmt.Errorf("devissuer: serialize kin object: %w", err)
+		return "", fmt.Errorf("devissuer: serialize app object: %w", err)
 	}
 	return raw, nil
 }

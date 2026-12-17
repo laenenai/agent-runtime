@@ -12,25 +12,25 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// TestKinApplyControlUnimplemented proves ApplyAppControl refuses a control
-// command until the Kin control path lands, even for an authenticated caller.
-func TestKinApplyControlUnimplemented(t *testing.T) {
+// TestAppApplyControlUnimplemented proves ApplyAppControl refuses a control
+// command until the App control path lands, even for an authenticated caller.
+func TestAppApplyControlUnimplemented(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
 	_, err := c.ApplyAppControl(ctx, controlRequest(&v1.ApplyAppControlRequest{
-		Command: "compact-kin-control-jws",
+		Command: "compact-app-control-jws",
 	}, "platform_admin", "t1", "u1"))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
 		t.Fatalf("code = %v, want Unimplemented (err: %v)", code, err)
 	}
 }
 
-// TestKinApproveUnimplemented proves an Approve carrying a Kin approval command
-// is refused until the Kin approval path lands, and never reaches the run.
-func TestKinApproveUnimplemented(t *testing.T) {
+// TestAppApproveUnimplemented proves an Approve carrying a App approval command
+// is refused until the App approval path lands, and never reaches the run.
+func TestAppApproveUnimplemented(t *testing.T) {
 	t.Parallel()
 	fs := &fakeSender{}
 	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
@@ -41,7 +41,7 @@ func TestKinApproveUnimplemented(t *testing.T) {
 		RunId:       "r1",
 		ApprovalId:  "aw1",
 		Approved:    true,
-		AppApproval: "compact-kin-approval-jws",
+		AppApproval: "compact-app-approval-jws",
 	}), tokenFor(t, "t1", "s1")))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
 		t.Fatalf("code = %v, want Unimplemented (err: %v)", code, err)
@@ -51,9 +51,9 @@ func TestKinApproveUnimplemented(t *testing.T) {
 	}
 }
 
-// TestKinSendContinuationUnimplemented proves SendMessage refuses a
+// TestAppSendContinuationUnimplemented proves SendMessage refuses a
 // continuation until the approval-continuation path lands, and starts no run.
-func TestKinSendContinuationUnimplemented(t *testing.T) {
+func TestAppSendContinuationUnimplemented(t *testing.T) {
 	t.Parallel()
 	fs := &fakeSender{runID: "r1"}
 	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
@@ -64,7 +64,7 @@ func TestKinSendContinuationUnimplemented(t *testing.T) {
 		ThreadId: "s1",
 		Continuation: &v1.Continuation{
 			PrevRunId:   "r0",
-			AppApproval: "compact-kin-approval-jws",
+			AppApproval: "compact-app-approval-jws",
 		},
 	}), tokenFor(t, "t1", "s1")))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {

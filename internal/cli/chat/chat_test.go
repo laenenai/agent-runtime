@@ -476,7 +476,7 @@ func TestChatWritesNothingSecret(t *testing.T) {
 	}
 }
 
-// newClients mounts the public services and Kin's thread service behind one
+// newClients mounts the public services and App's thread service behind one
 // httptest server.
 func newClients(
 	t *testing.T,
@@ -493,8 +493,8 @@ func newClients(
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(runs)
 	mux.Handle(runPath, runHandler)
-	kinPath, kinHandler := threadsv1connect.NewThreadServiceHandler(threads)
-	mux.Handle(kinPath, kinHandler)
+	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(threads)
+	mux.Handle(appPath, appHandler)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return v1connect.NewThreadServiceClient(srv.Client(), srv.URL),

@@ -31,10 +31,10 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
-	"github.com/laenenai/agent-runtime/internal/kinclient"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -87,42 +87,42 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// Kin's issuer file is optional: a gateway without it refuses the Kin
+	// App's issuer file is optional: a gateway without it refuses the App
 	// thread RPCs rather than trusting an unverified document. Both settings
 	// travel together, so a half-configured deployment stops at start-up.
-	kinIssuersFile := os.Getenv("KIN_ISSUERS_FILE")
+	appIssuersFile := os.Getenv("KIN_ISSUERS_FILE")
 	deploymentID := os.Getenv("DEPLOYMENT_ID")
-	if (kinIssuersFile == "") != (deploymentID == "") {
+	if (appIssuersFile == "") != (deploymentID == "") {
 		return errors.New("apigw: KIN_ISSUERS_FILE and DEPLOYMENT_ID must be set together")
 	}
-	var kin *kinauth.Registry
-	var kinClient *kinclient.Client
-	var kinSigner *toolauth.Signer
-	if kinIssuersFile != "" {
+	var app *appauth.Registry
+	var appClient *appclient.Client
+	var appSigner *toolauth.Signer
+	if appIssuersFile != "" {
 		production, err := productionEnv()
 		if err != nil {
 			return err
 		}
-		kin, err = kinauth.LoadIssuers(kinIssuersFile, production)
+		app, err = appauth.LoadIssuers(appIssuersFile, production)
 		if err != nil {
-			return fmt.Errorf("apigw: kin issuers: %w", err)
+			return fmt.Errorf("apigw: app issuers: %w", err)
 		}
-		// A version bump in a message token needs Kin's current settings, and
+		// A version bump in a message token needs App's current settings, and
 		// that fetch is authorized by a runtime call token. Without both, the
 		// gateway refuses such a message; production refuses to start instead
 		// of running a gateway that cannot honor a valid token.
 		if endpoint := os.Getenv("KIN_ENDPOINT"); endpoint != "" {
-			kinClient, err = kinclient.New(endpoint, nil)
+			appClient, err = appclient.New(endpoint, nil)
 			if err != nil {
-				return fmt.Errorf("apigw: kin endpoint: %w", err)
+				return fmt.Errorf("apigw: app endpoint: %w", err)
 			}
 		}
-		kinSigner, err = toolauth.LoadSignerFromEnv(ctx)
+		appSigner, err = toolauth.LoadSignerFromEnv(ctx)
 		if err != nil {
-			return fmt.Errorf("apigw: kin signer: %w", err)
+			return fmt.Errorf("apigw: app signer: %w", err)
 		}
-		if production && (kinClient == nil || kinSigner == nil) {
-			return errors.New("apigw: production requires KIN_ENDPOINT and TOOL_SIGNING_KEY_FILE for Kin")
+		if production && (appClient == nil || appSigner == nil) {
+			return errors.New("apigw: production requires KIN_ENDPOINT and TOOL_SIGNING_KEY_FILE for App")
 		}
 	}
 	// The allowlist the gateway enforces is the runtime's, read from the same
@@ -214,11 +214,11 @@ func run() error {
 			// DOCS_ENABLED (default true) serves the API reference at /docs
 			// without a run token; false leaves the routes unregistered.
 			Docs: docs,
-			// Kin's signed settings are accepted only from a configured
+			// App's signed settings are accepted only from a configured
 			// issuer, and every accepted document must name this deployment.
-			Kin:          kin,
-			KinClient:    kinClient,
-			KinSigner:    kinSigner,
+			App:          app,
+			AppClient:    appClient,
+			AppSigner:    appSigner,
 			DeploymentID: deploymentID,
 		},
 		js,
@@ -232,7 +232,7 @@ func run() error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
 	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models),
-		"docs", docs, "kin_issuers", kin != nil)
+		"docs", docs, "kin_issuers", app != nil)
 
 	select {
 	case err := <-errCh:
@@ -256,7 +256,7 @@ func run() error {
 
 // productionEnv reads RUNTIME_ENV. An unknown value is a start-up error, not a
 // silent fall back to development: a typo must not disable the production
-// checks that refuse the development issuer and an unpinned Kin certificate.
+// checks that refuse the development issuer and an unpinned App certificate.
 func productionEnv() (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("RUNTIME_ENV"))) {
 	case "", "dev", "development":

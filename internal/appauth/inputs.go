@@ -1,6 +1,6 @@
-// Package kinauth validates Kin-signed documents and builds the input
+// Package appauth validates App-signed documents and builds the input
 // manifest digest of the kin-skills-v1 contract.
-package kinauth
+package appauth
 
 import (
 	"crypto/sha256"
@@ -42,7 +42,7 @@ func InputsDigest(entries []InputEntry) (string, error) {
 	})
 	for i := 1; i < len(sorted); i++ {
 		if sorted[i].Set == sorted[i-1].Set && sorted[i].Name == sorted[i-1].Name {
-			return "", fmt.Errorf("kinauth: duplicate input name in set %q", sorted[i].Set)
+			return "", fmt.Errorf("appauth: duplicate input name in set %q", sorted[i].Set)
 		}
 	}
 
@@ -57,11 +57,11 @@ func InputsDigest(entries []InputEntry) (string, error) {
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
-		return "", fmt.Errorf("kinauth: marshal input manifest: %w", err)
+		return "", fmt.Errorf("appauth: marshal input manifest: %w", err)
 	}
 	canonical, err := jcs.Canonicalize(raw)
 	if err != nil {
-		return "", fmt.Errorf("kinauth: canonicalize input manifest: %w", err)
+		return "", fmt.Errorf("appauth: canonicalize input manifest: %w", err)
 	}
 	sum := sha256.Sum256(canonical)
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
@@ -82,23 +82,23 @@ func StartLabel(entries []InputEntry) labels.Label {
 
 func (e InputEntry) validate() error {
 	if e.Set != "input" && e.Set != "dev" {
-		return fmt.Errorf("kinauth: input set %q is neither input nor dev", e.Set)
+		return fmt.Errorf("appauth: input set %q is neither input nor dev", e.Set)
 	}
 	if e.Name == "" {
-		return fmt.Errorf("kinauth: input name is empty")
+		return fmt.Errorf("appauth: input name is empty")
 	}
 	if !utf8.ValidString(e.Name) {
-		return fmt.Errorf("kinauth: input name is not valid UTF-8")
+		return fmt.Errorf("appauth: input name is not valid UTF-8")
 	}
 	if !isLowerHex(e.SHA256, 64) {
-		return fmt.Errorf("kinauth: input sha256 must be 64 lowercase hex characters")
+		return fmt.Errorf("appauth: input sha256 must be 64 lowercase hex characters")
 	}
 	canonical, err := labels.Parse(e.Label.Level, e.Label.Compartments)
 	if err != nil {
-		return fmt.Errorf("kinauth: input label: %w", err)
+		return fmt.Errorf("appauth: input label: %w", err)
 	}
 	if !equalStrings(canonical.Compartments, e.Label.Compartments) {
-		return fmt.Errorf("kinauth: input compartments are not sorted and unique")
+		return fmt.Errorf("appauth: input compartments are not sorted and unique")
 	}
 	return nil
 }

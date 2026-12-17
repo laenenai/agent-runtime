@@ -24,9 +24,9 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
-	"github.com/laenenai/agent-runtime/internal/kinclient"
-	"github.com/laenenai/agent-runtime/internal/kinfake"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appclient"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -34,15 +34,15 @@ import (
 )
 
 const (
-	kinSendIssuer     = "https://kin.example"
-	kinSendDeployment = "agent-runtime:test"
+	appSendIssuer     = "https://app.example"
+	appSendDeployment = "agent-runtime:test"
 )
 
-// kinSender answers the two Thread handlers the Kin SendMessage path calls: it
+// appSender answers the two Thread handlers the App SendMessage path calls: it
 // serves the stored settings and records the SendInput a started run receives.
-type kinSender struct {
+type appSender struct {
 	mu          sync.Mutex
-	settings    kinauth.Settings
+	settings    appauth.Settings
 	settingsErr error
 	last        agent.SendInput
 	sent        bool
@@ -50,15 +50,15 @@ type kinSender struct {
 	settingsHit int
 	settingsKey string
 	sendKey     string
-	puts        []kinauth.Settings
+	puts        []appauth.Settings
 	putKey      string
 }
 
-func (s *kinSender) Call(_ context.Context, _ string, key, handler string, in, out any) error {
+func (s *appSender) Call(_ context.Context, _ string, key, handler string, in, out any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch out := out.(type) {
-	case *kinauth.Settings:
+	case *appauth.Settings:
 		s.settingsHit++
 		s.settingsKey = key
 		if s.settingsErr != nil {
@@ -67,7 +67,7 @@ func (s *kinSender) Call(_ context.Context, _ string, key, handler string, in, o
 		*out = s.settings
 		return nil
 	case *agent.PutResult:
-		put, ok := in.(kinauth.Settings)
+		put, ok := in.(appauth.Settings)
 		if !ok {
 			return errors.New("apigw_test: unexpected PutSettings input type")
 		}
@@ -93,54 +93,54 @@ func (s *kinSender) Call(_ context.Context, _ string, key, handler string, in, o
 	}
 }
 
-func (s *kinSender) ResolveAwakeable(context.Context, string, any) error { return nil }
+func (s *appSender) ResolveAwakeable(context.Context, string, any) error { return nil }
 
-func (s *kinSender) sentInput() agent.SendInput {
+func (s *appSender) sentInput() agent.SendInput {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.last
 }
 
-func (s *kinSender) started() bool {
+func (s *appSender) started() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sent
 }
 
-func (s *kinSender) sendCount() int {
+func (s *appSender) sendCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sends
 }
 
-func (s *kinSender) settingsCalls() int {
+func (s *appSender) settingsCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.settingsHit
 }
 
-func (s *kinSender) stored() ([]kinauth.Settings, string) {
+func (s *appSender) stored() ([]appauth.Settings, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]kinauth.Settings(nil), s.puts...), s.putKey
+	return append([]appauth.Settings(nil), s.puts...), s.putKey
 }
 
-func (s *kinSender) keyOfSend() string {
+func (s *appSender) keyOfSend() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sendKey
 }
 
-// kinSendFixture is one gateway with a fake Kin, a runtime signer, the issuer
-// registry that trusts the fake, and a client for Kin's settings RPC.
-type kinSendFixture struct {
-	kin     *kinfake.Kin
-	sender  *kinSender
+// appSendFixture is one gateway with a fake App, a runtime signer, the issuer
+// registry that trusts the fake, and a client for App's settings RPC.
+type appSendFixture struct {
+	app     *appfake.App
+	sender  *appSender
 	clients clients
 	js      jetstream.JetStream
 }
 
-func newKinSendFixture(t *testing.T, js jetstream.JetStream, stored kinauth.Settings) *kinSendFixture {
+func newAppSendFixture(t *testing.T, js jetstream.JetStream, stored appauth.Settings) *appSendFixture {
 	t.Helper()
 
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -154,46 +154,46 @@ func newKinSendFixture(t *testing.T, js jetstream.JetStream, stored kinauth.Sett
 	}))
 	t.Cleanup(jwks.Close)
 
-	kin := kinfake.Start(t, kinfake.Options{
-		Iss:            kinSendIssuer,
-		DeploymentID:   kinSendDeployment,
+	app := appfake.Start(t, appfake.Options{
+		Iss:            appSendIssuer,
+		DeploymentID:   appSendDeployment,
 		RuntimeJWKSURL: jwks.URL,
 	})
 	if stored.Thread != "" {
-		kin.SetSettings(stored.Thread, kin.SignSettings(stored))
+		app.SetSettings(stored.Thread, app.SignSettings(stored))
 	}
 
 	path := filepath.Join(t.TempDir(), "kin-issuers.yaml")
 	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    typs: [kin-thread-settings+jwt, kin-message+jwt, kin-approval+jwt, kin-control+jwt]\n    dev: true\n",
-		kinSendDeployment, kinSendIssuer, kin.JWKSURL())
+		appSendDeployment, appSendIssuer, app.JWKSURL())
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
 	}
-	registry, err := kinauth.LoadIssuers(path, false)
+	registry, err := appauth.LoadIssuers(path, false)
 	if err != nil {
 		t.Fatalf("load issuers: %v", err)
 	}
-	client, err := kinclient.New(kin.Endpoint(), nil)
+	client, err := appclient.New(app.Endpoint(), nil)
 	if err != nil {
-		t.Fatalf("kin client: %v", err)
+		t.Fatalf("app client: %v", err)
 	}
 
-	sender := &kinSender{settings: stored}
+	sender := &appSender{settings: stored}
 	c := newClients(t, apigw.Config{
 		DevAuth:      true,
-		Kin:          registry,
-		DeploymentID: kinSendDeployment,
-		KinClient:    client,
-		KinSigner:    signer,
+		App:          registry,
+		DeploymentID: appSendDeployment,
+		AppClient:    client,
+		AppSigner:    signer,
 	}, js, sender)
-	return &kinSendFixture{kin: kin, sender: sender, clients: c, js: js}
+	return &appSendFixture{app: app, sender: sender, clients: c, js: js}
 }
 
 // message signs a message token for the fixture's issuer and deployment.
-func (f *kinSendFixture) message(thread, tenant string, version uint64, inputs string) string {
+func (f *appSendFixture) message(thread, tenant string, version uint64, inputs string) string {
 	now := time.Now()
-	return f.kin.SignMessage(kinauth.MessageToken{
-		Iss:             kinSendIssuer,
+	return f.app.SignMessage(appauth.MessageToken{
+		Iss:             appSendIssuer,
 		Sub:             "u1",
 		Tenant:          tenant,
 		Thread:          thread,
@@ -206,10 +206,10 @@ func (f *kinSendFixture) message(thread, tenant string, version uint64, inputs s
 }
 
 // storedSettings is a valid document a thread holds before a message arrives.
-func storedSettings(tenant, thread string, version uint64, ceiling labels.Label) kinauth.Settings {
-	return kinauth.Settings{
-		Iss:     kinSendIssuer,
-		Aud:     kinSendDeployment,
+func storedSettings(tenant, thread string, version uint64, ceiling labels.Label) appauth.Settings {
+	return appauth.Settings{
+		Iss:     appSendIssuer,
+		Aud:     appSendDeployment,
 		Thread:  thread,
 		Tenant:  tenant,
 		Space:   "sp1",
@@ -217,7 +217,7 @@ func storedSettings(tenant, thread string, version uint64, ceiling labels.Label)
 		IAT:     time.Now().Unix(),
 		Version: version,
 		Ceiling: ceiling,
-		Limits: kinauth.Limits{
+		Limits: appauth.Limits{
 			ModelCalls:         10,
 			Seconds:            60,
 			MaxApprovalsPerRun: 1,
@@ -225,7 +225,7 @@ func storedSettings(tenant, thread string, version uint64, ceiling labels.Label)
 		},
 		ApprovalWaitSeconds: 10,
 		ApprovalHoldSeconds: 600,
-		ModelPolicy: kinauth.ModelPolicy{
+		ModelPolicy: appauth.ModelPolicy{
 			AllowedClasses: []string{"MODEL_CLASS_PUBLIC", "MODEL_CLASS_LOCAL"},
 		},
 	}
@@ -233,7 +233,7 @@ func storedSettings(tenant, thread string, version uint64, ceiling labels.Label)
 
 // devInput builds one dev file and the manifest entry the message token commits
 // to for it.
-func devInput(t *testing.T, name, content, level string, compartments []string) (*v1.DevFile, kinauth.InputEntry) {
+func devInput(t *testing.T, name, content, level string, compartments []string) (*v1.DevFile, appauth.InputEntry) {
 	t.Helper()
 	sum := sha256.Sum256([]byte(content))
 	file := &v1.DevFile{Name: name, Content: []byte(content), Level: level, Compartments: compartments}
@@ -241,41 +241,41 @@ func devInput(t *testing.T, name, content, level string, compartments []string) 
 	if err != nil {
 		t.Fatalf("test label: %v", err)
 	}
-	return file, kinauth.InputEntry{Set: "dev", Name: name, SHA256: hex.EncodeToString(sum[:]), Label: label}
+	return file, appauth.InputEntry{Set: "dev", Name: name, SHA256: hex.EncodeToString(sum[:]), Label: label}
 }
 
-func inputsDigest(t *testing.T, entries ...kinauth.InputEntry) string {
+func inputsDigest(t *testing.T, entries ...appauth.InputEntry) string {
 	t.Helper()
-	digest, err := kinauth.InputsDigest(entries)
+	digest, err := appauth.InputsDigest(entries)
 	if err != nil {
 		t.Fatalf("InputsDigest: %v", err)
 	}
 	return digest
 }
 
-func kinSendRequest(token string, req *v1.SendMessageRequest) *connect.Request[v1.SendMessageRequest] {
+func appSendRequest(token string, req *v1.SendMessageRequest) *connect.Request[v1.SendMessageRequest] {
 	out := connect.NewRequest(req)
 	out.Header().Set("Authorization", "Bearer "+token)
 	return out
 }
 
-func kinTestContext(t *testing.T) (context.Context, context.CancelFunc) {
+func appTestContext(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
 	return context.WithTimeout(context.Background(), 10*time.Second)
 }
 
-// TestLegacyTokenCannotReachKinThread proves a run token naming a derived Kin
-// thread id (`kt_...`) cannot reach that thread through any legacy path. The
+// TestLegacyTokenCannotReachAppThread proves a run token naming a derived App
+// thread id (`at_...`) cannot reach that thread through any legacy path. The
 // answer is one fixed PermissionDenied and no Restate call.
-func TestLegacyTokenCannotReachKinThread(t *testing.T) {
+func TestLegacyTokenCannotReachAppThread(t *testing.T) {
 	t.Parallel()
 	fs := &fakeSender{runID: "r1"}
 	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
 	const refusal = "the thread id is not available to this caller"
-	threadID := "kt_" + strings.Repeat("0", 61)
+	threadID := "at_" + strings.Repeat("0", 61)
 	check := func(name string, err error) {
 		t.Helper()
 		if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
@@ -313,22 +313,22 @@ func TestLegacyTokenCannotReachKinThread(t *testing.T) {
 	}
 }
 
-// TestKinSendHappy proves a verified message starts the run on a Kin thread with
+// TestAppSendHappy proves a verified message starts the run on a App thread with
 // the input label joined into the start label.
-func TestKinSendHappy(t *testing.T) {
+func TestAppSendHappy(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "confidential", Compartments: []string{"hr"}})
-	f := newKinSendFixture(t, js, stored)
+	f := newAppSendFixture(t, js, stored)
 
 	dev, first := devInput(t, "brief.txt", "brief", "internal", nil)
 	dev2, second := devInput(t, "salaries.txt", "salaries", "confidential", []string{"hr"})
 	token := f.message("s1", "t1", 1, inputsDigest(t, first, second))
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	res, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	res, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "summarise"}},
 		DevFiles: []*v1.DevFile{dev, dev2},
@@ -341,8 +341,8 @@ func TestKinSendHappy(t *testing.T) {
 	}
 
 	sent := f.sender.sentInput()
-	if !sent.KinThread {
-		t.Error("the run was not marked as a Kin thread")
+	if sent.StartedSettings.Iss != appSendIssuer || sent.StartedSettings.Thread != "s1" {
+		t.Errorf("the run did not carry the thread's settings: %+v", sent.StartedSettings)
 	}
 	if want := (labels.Label{Level: "confidential", Compartments: []string{"hr"}}); !reflect.DeepEqual(sent.StartLabel, want) {
 		t.Errorf("start label = %#v, want %#v", sent.StartLabel, want)
@@ -353,26 +353,26 @@ func TestKinSendHappy(t *testing.T) {
 	if sent.Space != "sp1" {
 		t.Errorf("space = %q, want sp1", sent.Space)
 	}
-	wantKey := agent.ThreadKey(tenancy.KeyFor(kinSendIssuer, "t1"), kinauth.InternalThreadID(kinSendIssuer, "s1"))
+	wantKey := agent.ThreadKey(tenancy.KeyFor(appSendIssuer, "t1"), appauth.InternalThreadID(appSendIssuer, "s1"))
 	if got := f.sender.keyOfSend(); got != wantKey {
 		t.Errorf("thread key = %q, want the derived internal id %q", got, wantKey)
 	}
 }
 
-// TestKinSendThreadMismatch proves a token for one thread cannot start a run on
+// TestAppSendThreadMismatch proves a token for one thread cannot start a run on
 // another.
-func TestKinSendThreadMismatch(t *testing.T) {
+func TestAppSendThreadMismatch(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
-	ctx, cancel := kinTestContext(t)
+	f := newAppSendFixture(t, nil, stored)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	// A matching message proves the Kin path itself works; the mismatch below
+	// A matching message proves the App path itself works; the mismatch below
 	// must then add no second send.
 	good := f.message("s1", "t1", 1, "")
-	if _, err := f.clients.threads.SendMessage(ctx, kinSendRequest(good, &v1.SendMessageRequest{
+	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(good, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	})); err != nil {
@@ -381,7 +381,7 @@ func TestKinSendThreadMismatch(t *testing.T) {
 	before := f.sender.sendCount()
 
 	token := f.message("s1", "t1", 1, "")
-	_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s2",
 		Messages: []*v1.Message{{Id: "m2", Role: "user", Content: "hi"}},
 	}))
@@ -393,18 +393,18 @@ func TestKinSendThreadMismatch(t *testing.T) {
 	}
 }
 
-// TestKinSendTenantMismatch proves the stored thread's tenant must equal the
+// TestAppSendTenantMismatch proves the stored thread's tenant must equal the
 // token's tenant.
-func TestKinSendTenantMismatch(t *testing.T) {
+func TestAppSendTenantMismatch(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t2", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
+	f := newAppSendFixture(t, nil, stored)
 	token := f.message("s1", "t1", 1, "")
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	}))
@@ -412,26 +412,26 @@ func TestKinSendTenantMismatch(t *testing.T) {
 		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 	}
 	if f.sender.settingsCalls() == 0 {
-		t.Fatal("the Kin path did not read the thread's settings")
+		t.Fatal("the App path did not read the thread's settings")
 	}
 	if f.sender.started() {
 		t.Error("the run started for a tenant mismatch")
 	}
 }
 
-// TestKinSendUnusableTenant proves a tenant the runtime cannot put in a Restate
+// TestAppSendUnusableTenant proves a tenant the runtime cannot put in a Restate
 // key is refused before any key is built.
-func TestKinSendUnusableTenant(t *testing.T) {
+func TestAppSendUnusableTenant(t *testing.T) {
 	t.Parallel()
 	tenant := strings.Repeat("t", 65) // valid in a signed object, too long for natsx.
 	stored := storedSettings(tenant, "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
+	f := newAppSendFixture(t, nil, stored)
 	token := f.message("s1", tenant, 1, "")
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	}))
@@ -446,23 +446,23 @@ func TestKinSendUnusableTenant(t *testing.T) {
 	}
 }
 
-// TestKinSendStoredThreadMismatch proves the stored document must bind to the
+// TestAppSendStoredThreadMismatch proves the stored document must bind to the
 // same raw thread and issuer the message token names.
-func TestKinSendStoredThreadMismatch(t *testing.T) {
+func TestAppSendStoredThreadMismatch(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name   string
-		mutate func(*kinauth.Settings)
+		mutate func(*appauth.Settings)
 	}{
 		{
 			name: "raw thread",
-			mutate: func(s *kinauth.Settings) {
+			mutate: func(s *appauth.Settings) {
 				s.Thread = "s2"
 			},
 		},
 		{
 			name: "issuer",
-			mutate: func(s *kinauth.Settings) {
+			mutate: func(s *appauth.Settings) {
 				s.Iss = "https://other.example"
 			},
 		},
@@ -471,12 +471,12 @@ func TestKinSendStoredThreadMismatch(t *testing.T) {
 			stored := storedSettings("t1", "s1", 1,
 				labels.Label{Level: "public", Compartments: []string{}})
 			tt.mutate(&stored)
-			f := newKinSendFixture(t, nil, stored)
+			f := newAppSendFixture(t, nil, stored)
 			token := f.message("s1", "t1", 1, "")
-			ctx, cancel := kinTestContext(t)
+			ctx, cancel := appTestContext(t)
 			defer cancel()
 
-			_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 			}))
@@ -493,19 +493,19 @@ func TestKinSendStoredThreadMismatch(t *testing.T) {
 	}
 }
 
-// TestKinSendUnknownThread proves a token for a thread this runtime does not
+// TestAppSendUnknownThread proves a token for a thread this runtime does not
 // hold starts nothing.
-func TestKinSendUnknownThread(t *testing.T) {
+func TestAppSendUnknownThread(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
+	f := newAppSendFixture(t, nil, stored)
 	f.sender.settingsErr = errors.New("apigw_test: thread not found")
 	token := f.message("s1", "t1", 1, "")
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	}))
@@ -513,16 +513,16 @@ func TestKinSendUnknownThread(t *testing.T) {
 		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 	}
 	if f.sender.settingsCalls() == 0 {
-		t.Fatal("the Kin path did not read the thread's settings")
+		t.Fatal("the App path did not read the thread's settings")
 	}
 	if f.sender.started() {
 		t.Error("the run started for an unknown thread")
 	}
 }
 
-// TestKinSendInputsMismatch proves the token's input digest and the request's
+// TestAppSendInputsMismatch proves the token's input digest and the request's
 // manifest must both be present and agree.
-func TestKinSendInputsMismatch(t *testing.T) {
+func TestAppSendInputsMismatch(t *testing.T) {
 	t.Parallel()
 	ceiling := labels.Label{Level: "confidential", Compartments: []string{}}
 	for _, tt := range []struct {
@@ -534,7 +534,7 @@ func TestKinSendInputsMismatch(t *testing.T) {
 			name: "changed sha256",
 			token: func(t *testing.T) string {
 				sum := sha256.Sum256([]byte("brief"))
-				return inputsDigest(t, kinauth.InputEntry{
+				return inputsDigest(t, appauth.InputEntry{
 					Set: "input", Name: "brief.pdf", SHA256: hex.EncodeToString(sum[:]),
 					Label: labels.Label{Level: "public", Compartments: []string{}},
 				})
@@ -579,17 +579,17 @@ func TestKinSendInputsMismatch(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stored := storedSettings("t1", "s1", 1, ceiling)
-			f := newKinSendFixture(t, nil, stored)
+			f := newAppSendFixture(t, nil, stored)
 			token := f.message("s1", "t1", 1, tt.token(t))
-			ctx, cancel := kinTestContext(t)
+			ctx, cancel := appTestContext(t)
 			defer cancel()
 
-			_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, tt.req(t)))
+			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, tt.req(t)))
 			if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
 				t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 			}
 			if f.sender.settingsCalls() == 0 {
-				t.Fatal("the Kin path did not read the thread's settings")
+				t.Fatal("the App path did not read the thread's settings")
 			}
 			if f.sender.started() {
 				t.Error("the run started with mismatched inputs")
@@ -598,19 +598,19 @@ func TestKinSendInputsMismatch(t *testing.T) {
 	}
 }
 
-// TestKinSendAboveCeiling proves a start label the thread's ceiling does not
+// TestAppSendAboveCeiling proves a start label the thread's ceiling does not
 // cover is refused as failed_precondition.
-func TestKinSendAboveCeiling(t *testing.T) {
+func TestAppSendAboveCeiling(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
+	f := newAppSendFixture(t, nil, stored)
 	dev, entry := devInput(t, "brief.txt", "brief", "internal", nil)
 	token := f.message("s1", "t1", 1, inputsDigest(t, entry))
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		DevFiles: []*v1.DevFile{dev},
@@ -619,30 +619,30 @@ func TestKinSendAboveCeiling(t *testing.T) {
 		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", code, err)
 	}
 	if f.sender.settingsCalls() == 0 {
-		t.Fatal("the Kin path did not read the thread's settings")
+		t.Fatal("the App path did not read the thread's settings")
 	}
 	if f.sender.started() {
 		t.Error("the run started above the ceiling")
 	}
 }
 
-// TestKinSendNewerSettings proves a token that names a newer settings version
-// makes the gateway fetch it from Kin before the run starts, and that a stale
+// TestAppSendNewerSettings proves a token that names a newer settings version
+// makes the gateway fetch it from App before the run starts, and that a stale
 // or unreachable answer is refused.
-func TestKinSendNewerSettings(t *testing.T) {
+func TestAppSendNewerSettings(t *testing.T) {
 	t.Parallel()
 	ceiling := labels.Label{Level: "confidential", Compartments: []string{}}
 
-	t.Run("Kin answers the token's version", func(t *testing.T) {
+	t.Run("App answers the token's version", func(t *testing.T) {
 		stored := storedSettings("t1", "s1", 4, ceiling)
-		f := newKinSendFixture(t, nil, stored)
+		f := newAppSendFixture(t, nil, stored)
 		fresh := storedSettings("t1", "s1", 5, ceiling)
-		f.kin.SetSettings("s1", f.kin.SignSettings(fresh))
+		f.app.SetSettings("s1", f.app.SignSettings(fresh))
 		token := f.message("s1", "t1", 5, "")
-		ctx, cancel := kinTestContext(t)
+		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		if _, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+		if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		})); err != nil {
@@ -651,7 +651,7 @@ func TestKinSendNewerSettings(t *testing.T) {
 		if got := f.sender.sentInput().StartedSettings.Version; got != 5 {
 			t.Fatalf("started settings version = %d, want 5", got)
 		}
-		if calls := f.kin.Calls(); len(calls) != 1 {
+		if calls := f.app.Calls(); len(calls) != 1 {
 			t.Fatalf("GetThreadSettings calls = %d, want 1", len(calls))
 		}
 		// The fetched document is the runtime's newest verified copy: it is
@@ -661,20 +661,20 @@ func TestKinSendNewerSettings(t *testing.T) {
 		if len(puts) != 1 || puts[0].Version != 5 {
 			t.Fatalf("stored settings = %+v, want one put of version 5", puts)
 		}
-		if want := agent.ThreadKey(tenancy.KeyFor(kinSendIssuer, "t1"), kinauth.InternalThreadID(kinSendIssuer, "s1")); key != want {
+		if want := agent.ThreadKey(tenancy.KeyFor(appSendIssuer, "t1"), appauth.InternalThreadID(appSendIssuer, "s1")); key != want {
 			t.Errorf("put key = %q, want the derived internal id %q", key, want)
 		}
 	})
 
-	t.Run("Kin answers an older version", func(t *testing.T) {
+	t.Run("App answers an older version", func(t *testing.T) {
 		stored := storedSettings("t1", "s1", 4, ceiling)
-		f := newKinSendFixture(t, nil, stored)
-		f.kin.SetSettings("s1", f.kin.SignSettings(storedSettings("t1", "s1", 4, ceiling)))
+		f := newAppSendFixture(t, nil, stored)
+		f.app.SetSettings("s1", f.app.SignSettings(storedSettings("t1", "s1", 4, ceiling)))
 		token := f.message("s1", "t1", 5, "")
-		ctx, cancel := kinTestContext(t)
+		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+		_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		}))
@@ -689,15 +689,15 @@ func TestKinSendNewerSettings(t *testing.T) {
 		}
 	})
 
-	t.Run("Kin is down", func(t *testing.T) {
+	t.Run("App is down", func(t *testing.T) {
 		stored := storedSettings("t1", "s1", 4, ceiling)
-		f := newKinSendFixture(t, nil, stored)
-		f.kin.Down(true)
+		f := newAppSendFixture(t, nil, stored)
+		f.app.Down(true)
 		token := f.message("s1", "t1", 5, "")
-		ctx, cancel := kinTestContext(t)
+		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+		_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		}))
@@ -705,7 +705,7 @@ func TestKinSendNewerSettings(t *testing.T) {
 			t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 		}
 		if f.sender.started() {
-			t.Error("the run started while Kin was down")
+			t.Error("the run started while App was down")
 		}
 		if puts, _ := f.sender.stored(); len(puts) != 0 {
 			t.Errorf("stored settings = %+v, want none", puts)
@@ -713,18 +713,18 @@ func TestKinSendNewerSettings(t *testing.T) {
 	})
 }
 
-// TestKinSendOneMessageOnly proves a Kin thread accepts exactly the new
+// TestAppSendOneMessageOnly proves a App thread accepts exactly the new
 // message: no history until R4.
-func TestKinSendOneMessageOnly(t *testing.T) {
+func TestAppSendOneMessageOnly(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
+	f := newAppSendFixture(t, nil, stored)
 	token := f.message("s1", "t1", 1, "")
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{
 			{Id: "m1", Role: "user", Content: "earlier"},
@@ -739,21 +739,21 @@ func TestKinSendOneMessageOnly(t *testing.T) {
 	}
 }
 
-// TestKinSendContinuationRefused proves a continuation is refused until R3.
-func TestKinSendContinuationRefused(t *testing.T) {
+// TestAppSendContinuationRefused proves a continuation is refused until R3.
+func TestAppSendContinuationRefused(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
+	f := newAppSendFixture(t, nil, stored)
 	token := f.message("s1", "t1", 1, "")
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, kinSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Continuation: &v1.Continuation{
 			PrevRunId:   "r0",
-			AppApproval: "compact-kin-approval-jws",
+			AppApproval: "compact-app-approval-jws",
 		},
 	}))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
@@ -764,20 +764,20 @@ func TestKinSendContinuationRefused(t *testing.T) {
 	}
 }
 
-// TestKinSendReplay proves the same message token is refused the second time.
-func TestKinSendReplay(t *testing.T) {
+// TestAppSendReplay proves the same message token is refused the second time.
+func TestAppSendReplay(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
-	f := newKinSendFixture(t, nil, stored)
+	f := newAppSendFixture(t, nil, stored)
 	token := f.message("s1", "t1", 1, "")
 	request := func() *connect.Request[v1.SendMessageRequest] {
-		return kinSendRequest(token, &v1.SendMessageRequest{
+		return appSendRequest(token, &v1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		})
 	}
-	ctx, cancel := kinTestContext(t)
+	ctx, cancel := appTestContext(t)
 	defer cancel()
 
 	if _, err := f.clients.threads.SendMessage(ctx, request()); err != nil {

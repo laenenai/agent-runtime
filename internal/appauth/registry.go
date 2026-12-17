@@ -1,12 +1,12 @@
-// Package kinauth verifies the objects Kin signs for a runtime deployment: the
+// Package appauth verifies the objects App signs for a runtime deployment: the
 // thread settings document, the message token, approval commands and control
 // commands. This file holds the checks every one of them shares; later
 // increments add each object's own claim rules.
 //
-// The runtime is always the verifier: it holds no Kin signing key, only the
+// The runtime is always the verifier: it holds no App signing key, only the
 // pinned JWKS URL of each configured issuer. Every check fails closed:
 //
-//   - only ES256 is accepted; "none", HS* and asymmetric algorithms Kin does
+//   - only ES256 is accepted; "none", HS* and asymmetric algorithms App does
 //     not use are refused before a signature is attempted;
 //   - jku, x5u, x5c and jwk headers are ignored, and a crit header is refused;
 //   - the signature must verify against the key set pinned for iss, never a URL
@@ -21,7 +21,7 @@
 // hands an attacker a dimension to search along, so the reason is not part of
 // the value crossing the trust boundary. Invariant: no method here logs or
 // returns a token, a signature, a settings payload or a ctx value.
-package kinauth
+package appauth
 
 import (
 	"context"
@@ -55,7 +55,7 @@ const (
 const (
 	jwksRefreshMin = time.Minute
 	// jwksRefreshTTL is how long a cached key set is trusted before it is
-	// refetched, so a key Kin removed stops verifying.
+	// refetched, so a key App removed stops verifying.
 	jwksRefreshTTL = 10 * time.Minute
 	// jwksMaxAge is the hard limit: a set this old is never served, even when
 	// the refetch fails. This bounds how long a removed key can survive.
@@ -66,13 +66,13 @@ const (
 
 // ErrRefused is returned for every object this package refuses. It never names
 // which check failed.
-var ErrRefused = errors.New("kinauth: refused")
+var ErrRefused = errors.New("appauth: refused")
 
 // deploymentPattern is the configured deployment id's shape (contract §2.2).
 var deploymentPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
-// Issuer is one accepted Kin issuer. DeploymentID is the aud every object from
-// this issuer must carry, and ClientCertSHA256 pins the certificate Kin presents
+// Issuer is one accepted App issuer. DeploymentID is the aud every object from
+// this issuer must carry, and ClientCertSHA256 pins the certificate App presents
 // for the RPCs that need caller authentication as defence in depth.
 type Issuer struct {
 	Iss              string
@@ -127,7 +127,7 @@ type issuerConfig struct {
 func LoadIssuers(path string, production bool) (*Registry, error) {
 	f, err := os.Open(path) // #nosec G304 -- the operator names this configuration file.
 	if err != nil {
-		return nil, fmt.Errorf("kinauth: open issuers: %w", err)
+		return nil, fmt.Errorf("appauth: open issuers: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -135,7 +135,7 @@ func LoadIssuers(path string, production bool) (*Registry, error) {
 	dec.KnownFields(true)
 	var cfg issuersConfig
 	if err := dec.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("kinauth: decode issuers: %w", err)
+		return nil, fmt.Errorf("appauth: decode issuers: %w", err)
 	}
 	if err := cfg.validate(production); err != nil {
 		return nil, err
@@ -177,38 +177,38 @@ func (r *Registry) Lookup(iss string) (Issuer, bool) {
 // treats every refusal alike keeps working.
 func (c issuersConfig) validate(production bool) error {
 	if !deploymentPattern.MatchString(c.DeploymentID) {
-		return fmt.Errorf("kinauth: deployment_id is invalid: %w", ErrRefused)
+		return fmt.Errorf("appauth: deployment_id is invalid: %w", ErrRefused)
 	}
 	if len(c.Issuers) == 0 {
-		return fmt.Errorf("kinauth: no issuers configured: %w", ErrRefused)
+		return fmt.Errorf("appauth: no issuers configured: %w", ErrRefused)
 	}
 	seen := make(map[string]struct{}, len(c.Issuers))
 	for i, ic := range c.Issuers {
 		if ic.Iss == "" {
-			return fmt.Errorf("kinauth: issuers[%d]: iss is empty: %w", i, ErrRefused)
+			return fmt.Errorf("appauth: issuers[%d]: iss is empty: %w", i, ErrRefused)
 		}
 		if _, dup := seen[ic.Iss]; dup {
-			return fmt.Errorf("kinauth: issuers[%d]: iss is duplicated: %w", i, ErrRefused)
+			return fmt.Errorf("appauth: issuers[%d]: iss is duplicated: %w", i, ErrRefused)
 		}
 		seen[ic.Iss] = struct{}{}
 
 		if !validJWKSURL(ic.JWKSURL) {
-			return fmt.Errorf("kinauth: issuers[%d]: jwks_url must be https, or http to a loopback host: %w", i, ErrRefused)
+			return fmt.Errorf("appauth: issuers[%d]: jwks_url must be https, or http to a loopback host: %w", i, ErrRefused)
 		}
 		if len(ic.Typs) == 0 {
-			return fmt.Errorf("kinauth: issuers[%d]: typs is empty: %w", i, ErrRefused)
+			return fmt.Errorf("appauth: issuers[%d]: typs is empty: %w", i, ErrRefused)
 		}
 		for _, typ := range ic.Typs {
 			if !knownTyp(typ) {
-				return fmt.Errorf("kinauth: issuers[%d]: unknown typ: %w", i, ErrRefused)
+				return fmt.Errorf("appauth: issuers[%d]: unknown typ: %w", i, ErrRefused)
 			}
 		}
 		if production {
 			if ic.Dev {
-				return fmt.Errorf("kinauth: issuers[%d]: dev issuer in production: %w", i, ErrRefused)
+				return fmt.Errorf("appauth: issuers[%d]: dev issuer in production: %w", i, ErrRefused)
 			}
 			if ic.ClientCertSHA256 == "" {
-				return fmt.Errorf("kinauth: issuers[%d]: production requires client_cert_sha256: %w", i, ErrRefused)
+				return fmt.Errorf("appauth: issuers[%d]: production requires client_cert_sha256: %w", i, ErrRefused)
 			}
 		}
 	}
@@ -229,7 +229,7 @@ func newJWKSClient() *http.Client {
 
 // validJWKSURL requires https, or plain http only to a loopback host so tests
 // and the dev issuer can run without TLS. A public http JWKS would let anyone on
-// the path replace Kin's keys.
+// the path replace App's keys.
 func validJWKSURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
@@ -275,7 +275,7 @@ func (e *issuerEntry) keys(ctx context.Context, kid string, now time.Time) (jose
 		// Never serve a set this old. Try one refresh, rate-limited like any
 		// other, then refuse if it fails.
 		if !e.refreshAllowed(now) {
-			return jose.JSONWebKeySet{}, errors.New("kinauth: jwks cache is too old")
+			return jose.JSONWebKeySet{}, errors.New("appauth: jwks cache is too old")
 		}
 		set, err := e.fetch(ctx)
 		e.lastRefresh = now
@@ -318,35 +318,35 @@ func (e *issuerEntry) refreshAllowed(now time.Time) bool {
 // or payload material; Verify collapses them to ErrRefused.
 func (e *issuerEntry) fetch(ctx context.Context) (jose.JSONWebKeySet, error) {
 	if !validJWKSURL(e.JWKSURL) {
-		return jose.JSONWebKeySet{}, errors.New("kinauth: jwks url is invalid")
+		return jose.JSONWebKeySet{}, errors.New("appauth: jwks url is invalid")
 	}
 	ctx, cancel := context.WithTimeout(ctx, jwksTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.JWKSURL, nil)
 	if err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("kinauth: jwks request: %w", err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("appauth: jwks request: %w", err)
 	}
 	res, err := e.client.Do(req)
 	if err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("kinauth: jwks fetch: %w", err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("appauth: jwks fetch: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return jose.JSONWebKeySet{}, fmt.Errorf("kinauth: jwks status %d", res.StatusCode)
+		return jose.JSONWebKeySet{}, fmt.Errorf("appauth: jwks status %d", res.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, jwksMaxBytes+1))
 	if err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("kinauth: jwks read: %w", err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("appauth: jwks read: %w", err)
 	}
 	if len(body) > jwksMaxBytes {
-		return jose.JSONWebKeySet{}, errors.New("kinauth: jwks exceeds the size limit")
+		return jose.JSONWebKeySet{}, errors.New("appauth: jwks exceeds the size limit")
 	}
 	var set jose.JSONWebKeySet
 	if err := json.Unmarshal(body, &set); err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("kinauth: jwks decode: %w", err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("appauth: jwks decode: %w", err)
 	}
 	if len(set.Keys) == 0 {
-		return jose.JSONWebKeySet{}, errors.New("kinauth: jwks publishes no keys")
+		return jose.JSONWebKeySet{}, errors.New("appauth: jwks publishes no keys")
 	}
 	return set, nil
 }

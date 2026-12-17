@@ -50,12 +50,12 @@ import (
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
-	"github.com/laenenai/agent-runtime/internal/kinclient"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -151,21 +151,21 @@ type Config struct {
 	// /openapi.yaml and /openapi.json. They need no run token; every RPC
 	// keeps its authentication. False registers none of them.
 	Docs bool
-	// Kin is the registry of issuers whose signed settings documents this
+	// App is the registry of issuers whose signed settings documents this
 	// gateway accepts. Nil refuses every CreateThread and UpdateThreadSettings:
 	// the signature, not a request header, is the authority.
-	Kin *kinauth.Registry
+	App *appauth.Registry
 	// DeploymentID, when set, must equal the aud of every accepted settings
 	// document. It is a second check on the registry's own deployment_id, so a
 	// gateway and its issuer file cannot silently disagree.
 	DeploymentID string
-	// KinClient fetches a thread's newer settings from Kin when a message token
+	// AppClient fetches a thread's newer settings from App when a message token
 	// names a version the runtime has not stored. Nil refuses such a message:
 	// the gateway cannot confirm the settings it would run under.
-	KinClient *kinclient.Client
-	// KinSigner mints the call token that fetch needs. Nil refuses a message
+	AppClient *appclient.Client
+	// AppSigner mints the call token that fetch needs. Nil refuses a message
 	// that needs newer settings.
-	KinSigner *toolauth.Signer
+	AppSigner *toolauth.Signer
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -184,10 +184,10 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		inputIdentity:   cfg.InputIdentity,
 		outputGrants:    cfg.OutputGrants,
 		inputs:          cfg.Inputs,
-		kin:             cfg.Kin,
-		kinDeployment:   cfg.DeploymentID,
-		kinClient:       cfg.KinClient,
-		kinSigner:       cfg.KinSigner,
+		app:             cfg.App,
+		appDeployment:   cfg.DeploymentID,
+		appClient:       cfg.AppClient,
+		appSigner:       cfg.AppSigner,
 		replay:          cfg.Replay,
 		liteIssuer:      cfg.Issuer,
 	}
@@ -202,7 +202,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		otelOpts = append(otelOpts, connect.WithInterceptors(ti))
 	}
 	opts := otelOpts
-	opts = append(opts, connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg), cfg.Kin)))
+	opts = append(opts, connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg), cfg.App)))
 
 	mux := http.NewServeMux()
 	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
@@ -213,12 +213,12 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	// token, never from a request header.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
 	mux.Handle(controlPath, controlHandler)
-	// ThreadService is Kin's API: its calls carry a Kin-signed document, not a
+	// ThreadService is App's API: its calls carry a App-signed document, not a
 	// run token, so it deliberately has no run-token interceptor. The handler
 	// verifies the document and, when the issuer pins one, the client
 	// certificate.
-	kinPath, kinHandler := threadsv1connect.NewThreadServiceHandler(api, otelOpts...)
-	mux.Handle(kinPath, kinPeerTLS(kinHandler))
+	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(api, otelOpts...)
+	mux.Handle(appPath, appPeerTLS(appHandler))
 	if cfg.Docs {
 		registerDocs(mux)
 	}
@@ -278,14 +278,14 @@ type api struct {
 	inputIdentity   *age.X25519Identity
 	outputGrants    *outputgrant.Uploader
 	inputs          *inputfetch.Fetcher
-	kin             *kinauth.Registry
-	kinDeployment   string
-	kinClient       *kinclient.Client
-	kinSigner       *toolauth.Signer
+	app             *appauth.Registry
+	appDeployment   string
+	appClient       *appclient.Client
+	appSigner       *toolauth.Signer
 	replay          authn.ReplayCache
 	// liteIssuer is the iss the run-token verifier accepts (the dev/lite app).
 	// It is a known issuer for an operator tenant target even though it has no
-	// Kin registry entry.
+	// App registry entry.
 	liteIssuer string
 }
 
@@ -359,11 +359,11 @@ func (a *api) SendMessage(
 	ctx context.Context,
 	req *connect.Request[v1.SendMessageRequest],
 ) (*connect.Response[v1.SendMessageResponse], error) {
-	// A bearer whose iss is a configured Kin issuer is a message token; the
+	// A bearer whose iss is a configured App issuer is a message token; the
 	// interceptor deliberately let it through without a run token. Anything
 	// else keeps the legacy run-token path until R2.
-	if raw, ok := bearerToken(req.Header()); ok && a.kin != nil && kinIssuer(a.kin, raw) != "" {
-		out, err := a.kinSend(ctx, raw, req.Msg)
+	if raw, ok := bearerToken(req.Header()); ok && a.app != nil && appIssuer(a.app, raw) != "" {
+		out, err := a.appSend(ctx, raw, req.Msg)
 		if err != nil {
 			return nil, err
 		}
@@ -373,8 +373,8 @@ func (a *api) SendMessage(
 	if err != nil {
 		return nil, err
 	}
-	if isKinThreadID(c.claims.Thread) || isKinThreadID(req.Msg.GetThreadId()) {
-		return nil, kinThreadRefused()
+	if isAppThreadID(c.claims.Thread) || isAppThreadID(req.Msg.GetThreadId()) {
+		return nil, appThreadRefused()
 	}
 	if req.Msg.GetContinuation() != nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
@@ -467,8 +467,8 @@ func (a *api) SendMessage(
 			// that would be refused as a run in progress. Log the identity of
 			// the record, never the input URL.
 			attrs := []any{"run", out.RunID, "error", err}
-			if isKinThreadID(threadID) {
-				attrs = append(attrs, "kt", threadID)
+			if isAppThreadID(threadID) {
+				attrs = append(attrs, "at", threadID)
 			}
 			slog.Warn("apigw: publish the input audit record", attrs...)
 		}
@@ -534,7 +534,7 @@ func (a *api) Approve(
 		return nil, err
 	}
 	if req.Msg.GetAppApproval() != "" {
-		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("kin approval is not implemented"))
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("app approval is not implemented"))
 	}
 	runID := req.Msg.GetRunId()
 	if !natsx.ValidID(runID) {
@@ -685,8 +685,8 @@ func (a *api) EndThread(
 		return nil, err
 	}
 	threadID := req.Msg.GetThreadId()
-	if isKinThreadID(threadID) {
-		return nil, kinThreadRefused()
+	if isAppThreadID(threadID) {
+		return nil, appThreadRefused()
 	}
 	if !natsx.ValidID(threadID) {
 		return nil, invalidArgument("thread id")
@@ -711,8 +711,8 @@ func (a *api) GetArtifact(
 		return err
 	}
 	threadID := req.Msg.GetThreadId()
-	if isKinThreadID(threadID) {
-		return kinThreadRefused()
+	if isAppThreadID(threadID) {
+		return appThreadRefused()
 	}
 	if !natsx.ValidID(threadID) {
 		return invalidArgument("thread id")

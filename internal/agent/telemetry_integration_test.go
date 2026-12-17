@@ -236,7 +236,7 @@ func TestRunMetrics(t *testing.T) {
 		}
 		switch p.Name {
 		case "agentruntime.runs":
-			if p.Labels["outcome"] == string(telemetry.OutcomeFinal) && p.Labels["kin"] == "false" {
+			if p.Labels["outcome"] == string(telemetry.OutcomeFinal) && p.Labels["app"] == "false" {
 				finalRuns += p.Value
 			}
 		case "agentruntime.model.calls":
@@ -244,7 +244,7 @@ func TestRunMetrics(t *testing.T) {
 		}
 	}
 	if finalRuns != 1 {
-		t.Errorf("agentruntime.runs{outcome=final,kin=false} = %d, want 1", finalRuns)
+		t.Errorf("agentruntime.runs{outcome=final,app=false} = %d, want 1", finalRuns)
 	}
 	if totalCalls != modelCalls {
 		t.Errorf("agentruntime.model.calls = %d, want %d", totalCalls, modelCalls)

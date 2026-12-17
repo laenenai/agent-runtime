@@ -50,7 +50,7 @@ type StepBudget interface {
 // StepGuard is an optional extension of Durable. Before every model step the
 // loop asks it whether the run may take that step. A non-empty reason ends the
 // loop normally with that stop reason; an error is a failure of the check
-// itself. done is the number of model calls already made. A Kin run uses the
+// itself. done is the number of model calls already made. A App run uses the
 // boundary to apply tightened settings from the next step.
 type StepGuard interface {
 	CheckStep(done int) (string, error)

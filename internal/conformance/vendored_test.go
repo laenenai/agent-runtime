@@ -8,7 +8,7 @@ import (
 )
 
 // TestRuntimeProtoVendored proves the contract's copy of runtime.proto is
-// byte-identical to the runtime's master. Kin generates its client from the
+// byte-identical to the runtime's master. App generates its client from the
 // contract copy, so a drift is a client/server disagreement.
 func TestRuntimeProtoVendored(t *testing.T) {
 	t.Parallel()

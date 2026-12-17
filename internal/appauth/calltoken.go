@@ -1,4 +1,4 @@
-package kinauth
+package appauth
 
 import (
 	"crypto/rand"
@@ -86,7 +86,7 @@ var callScopes = map[string]map[string]map[string]bool{
 		},
 		// The run-less reports use their own token types (§2.5); the table
 		// still allows the audience and actor combination, so a caller that
-		// passes them here gets a refusal at Kin rather than a widened token.
+		// passes them here gets a refusal at App rather than a widened token.
 		"runtime": {
 			"jobs.report":        true,
 			"connect.report":     true,
@@ -97,7 +97,7 @@ var callScopes = map[string]map[string]map[string]bool{
 }
 
 // qualifiedNameRE is the Actor.name shape from CallTokenClaims.
-var qualifiedNameRE = regexp.MustCompile(`^(agent-runtime|(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})$`)
+var qualifiedNameRE = regexp.MustCompile(`^(agent-runtime|(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})$`)
 
 // skillHashRE is the Actor.hash shape for a skill.
 var skillHashRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -127,17 +127,17 @@ type callActor struct {
 	Hash string `json:"hash"`
 }
 
-// MintCall mints one EdDSA call token for a Kin call (README §2.5). The token
+// MintCall mints one EdDSA call token for a App call (README §2.5). The token
 // is signed with the signer's current key only and lives exactly 60 seconds
 // from now. It refuses an audience outside the contract's four, a scope the
 // audience and actor kind do not allow, an incomplete binding, a malformed
 // actor and any token over the 2,048-byte limit.
 func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope string, act Act, now time.Time) (string, error) {
 	if !deploymentPattern.MatchString(deploymentID) {
-		return "", fmt.Errorf("kinauth: deployment id is invalid: %w", ErrRefused)
+		return "", fmt.Errorf("appauth: deployment id is invalid: %w", ErrRefused)
 	}
 	if !callScopes[aud][act.Kind][scope] {
-		return "", fmt.Errorf("kinauth: scope is not allowed for %s through %s: %w", aud, act.Kind, ErrRefused)
+		return "", fmt.Errorf("appauth: scope is not allowed for %s through %s: %w", aud, act.Kind, ErrRefused)
 	}
 	if err := b.validate(); err != nil {
 		return "", err
@@ -169,14 +169,14 @@ func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope 
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
-		return "", fmt.Errorf("kinauth: marshal call claims: %w", err)
+		return "", fmt.Errorf("appauth: marshal call claims: %w", err)
 	}
 	raw, err := s.SignCompact(typCall, payload)
 	if err != nil {
-		return "", fmt.Errorf("kinauth: sign call token: %w", err)
+		return "", fmt.Errorf("appauth: sign call token: %w", err)
 	}
 	if len(raw) > MaxTokenBytes {
-		return "", fmt.Errorf("kinauth: call token exceeds %d bytes: %w", MaxTokenBytes, ErrRefused)
+		return "", fmt.Errorf("appauth: call token exceeds %d bytes: %w", MaxTokenBytes, ErrRefused)
 	}
 	return raw, nil
 }
@@ -193,14 +193,14 @@ func (b RunBinding) validate() error {
 		{"mjti", b.MJTI},
 	} {
 		if !validContractID(id.value) {
-			return fmt.Errorf("kinauth: call binding %s: %w", id.name, ErrRefused)
+			return fmt.Errorf("appauth: call binding %s: %w", id.name, ErrRefused)
 		}
 	}
 	if b.Agent != "" && !agentIDRE.MatchString(b.Agent) {
-		return fmt.Errorf("kinauth: call binding agent: %w", ErrRefused)
+		return fmt.Errorf("appauth: call binding agent: %w", ErrRefused)
 	}
 	if b.Grant != "" && (!agentIDRE.MatchString(b.Grant) || b.Agent == "") {
-		return fmt.Errorf("kinauth: call binding grant: %w", ErrRefused)
+		return fmt.Errorf("appauth: call binding grant: %w", ErrRefused)
 	}
 	return nil
 }
@@ -208,23 +208,23 @@ func (b RunBinding) validate() error {
 // validate checks the actor against the claims' rules before it is signed.
 func (a Act) validate() error {
 	if !qualifiedNameRE.MatchString(a.Name) {
-		return fmt.Errorf("kinauth: call actor name: %w", ErrRefused)
+		return fmt.Errorf("appauth: call actor name: %w", ErrRefused)
 	}
 	switch a.Kind {
 	case "runtime":
 		if a.Name != "agent-runtime" || a.Hash != "" {
-			return fmt.Errorf("kinauth: runtime actor: %w", ErrRefused)
+			return fmt.Errorf("appauth: runtime actor: %w", ErrRefused)
 		}
 	case "skill":
 		if !skillHashRE.MatchString(a.Hash) {
-			return fmt.Errorf("kinauth: skill actor hash: %w", ErrRefused)
+			return fmt.Errorf("appauth: skill actor hash: %w", ErrRefused)
 		}
 	case "tool":
 		if a.Hash != "" {
-			return fmt.Errorf("kinauth: tool actor hash: %w", ErrRefused)
+			return fmt.Errorf("appauth: tool actor hash: %w", ErrRefused)
 		}
 	default:
-		return fmt.Errorf("kinauth: call actor kind: %w", ErrRefused)
+		return fmt.Errorf("appauth: call actor kind: %w", ErrRefused)
 	}
 	return nil
 }
@@ -234,7 +234,7 @@ func (a Act) validate() error {
 func newCallJTI() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
-		return "", fmt.Errorf("kinauth: call jti: %w", err)
+		return "", fmt.Errorf("appauth: call jti: %w", err)
 	}
 	return hex.EncodeToString(buf[:]), nil
 }

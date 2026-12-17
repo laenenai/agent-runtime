@@ -1,18 +1,18 @@
-package kinauth_test
+package appauth_test
 
 import (
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 )
 
 // runSettings returns a complete Settings value for the stricter-of tests. The
 // tests never verify it; every member is set directly.
-func runSettings() kinauth.Settings {
-	return kinauth.Settings{
+func runSettings() appauth.Settings {
+	return appauth.Settings{
 		Iss:     issuerID,
 		Aud:     deploymentID,
 		Thread:  "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -22,7 +22,7 @@ func runSettings() kinauth.Settings {
 		IAT:     1_700_000_000,
 		Version: 7,
 		Ceiling: labels.Label{Level: "confidential", Compartments: []string{"hr"}},
-		Limits: kinauth.Limits{
+		Limits: appauth.Limits{
 			ModelCalls:         20,
 			Seconds:            600,
 			MaxApprovalsPerRun: 5,
@@ -31,7 +31,7 @@ func runSettings() kinauth.Settings {
 		ApprovalWaitSeconds: 300,
 		ApprovalHoldSeconds: 86400,
 		Ctx:                 map[string]string{"project": "prj_01JFQ7Z8K3M9X2C4V6B8N0P1R3"},
-		ModelPolicy: kinauth.ModelPolicy{
+		ModelPolicy: appauth.ModelPolicy{
 			AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 			AllowedModels:  []string{"claude-sonnet", "local/llama"},
 		},
@@ -73,7 +73,7 @@ func TestStricterCeiling(t *testing.T) {
 			t.Parallel()
 			newest := started
 			newest.Ceiling = tc.newest
-			got := kinauth.Stricter(started, newest)
+			got := appauth.Stricter(started, newest)
 			if !reflect.DeepEqual(got.Ceiling, tc.want) {
 				t.Fatalf("ceiling = %#v, want %#v", got.Ceiling, tc.want)
 			}
@@ -120,7 +120,7 @@ func TestStricterIncomparableCeiling(t *testing.T) {
 			started.Ceiling = tc.started
 			newest := base
 			newest.Ceiling = tc.newest
-			got := kinauth.Stricter(started, newest)
+			got := appauth.Stricter(started, newest)
 			if !reflect.DeepEqual(got.Ceiling, tc.want) {
 				t.Fatalf("ceiling = %#v, want %#v", got.Ceiling, tc.want)
 			}
@@ -132,7 +132,7 @@ func TestStricterLimits(t *testing.T) {
 	t.Parallel()
 	started := runSettings()
 	newest := started
-	newest.Limits = kinauth.Limits{
+	newest.Limits = appauth.Limits{
 		ModelCalls:         10,   // smaller than started's 20
 		Seconds:            900,  // larger than started's 600
 		MaxApprovalsPerRun: 3,    // smaller than started's 5
@@ -141,8 +141,8 @@ func TestStricterLimits(t *testing.T) {
 	newest.ApprovalWaitSeconds = 60   // smaller than started's 300
 	newest.ApprovalHoldSeconds = 1200 // smaller than started's 86400
 
-	got := kinauth.Stricter(started, newest)
-	want := kinauth.Limits{
+	got := appauth.Stricter(started, newest)
+	want := appauth.Limits{
 		ModelCalls:         10,
 		Seconds:            600,
 		MaxApprovalsPerRun: 3,
@@ -161,55 +161,55 @@ func TestStricterModelPolicy(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name   string
-		newest kinauth.ModelPolicy
-		want   kinauth.ModelPolicy
+		newest appauth.ModelPolicy
+		want   appauth.ModelPolicy
 	}{
 		{
 			name: "subset_of_classes_and_models_is_tighter",
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL"},
 				AllowedModels:  []string{"local/llama"},
 			},
-			want: kinauth.ModelPolicy{
+			want: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL"},
 				AllowedModels:  []string{"local/llama"},
 			},
 		},
 		{
 			name: "subset_of_models_is_tighter",
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet"},
 			},
-			want: kinauth.ModelPolicy{
+			want: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet"},
 			},
 		},
 		{
 			name: "empty_models_means_all_and_is_wider",
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 			},
-			want: kinauth.ModelPolicy{
+			want: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet", "local/llama"},
 			},
 		},
 		{
 			name: "disjoint_models_allow_nothing",
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"other-model"},
 			},
-			want: kinauth.ModelPolicy{},
+			want: appauth.ModelPolicy{},
 		},
 		{
 			name: "all_models_is_wider_than_a_list",
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 			},
-			want: kinauth.ModelPolicy{
+			want: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet", "local/llama"},
 			},
@@ -222,7 +222,7 @@ func TestStricterModelPolicy(t *testing.T) {
 			t.Parallel()
 			newest := started
 			newest.ModelPolicy = tc.newest
-			got := kinauth.Stricter(started, newest)
+			got := appauth.Stricter(started, newest)
 			if !reflect.DeepEqual(got.ModelPolicy, tc.want) {
 				t.Fatalf("model_policy = %#v, want %#v", got.ModelPolicy, tc.want)
 			}
@@ -231,12 +231,12 @@ func TestStricterModelPolicy(t *testing.T) {
 
 	// A wider class set is not a subset, even when the models are unchanged.
 	narrow := started
-	narrow.ModelPolicy = kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}}
+	narrow.ModelPolicy = appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}}
 	wider := narrow
-	wider.ModelPolicy = kinauth.ModelPolicy{
+	wider.ModelPolicy = appauth.ModelPolicy{
 		AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 	}
-	if got := kinauth.Stricter(narrow, wider); !reflect.DeepEqual(got.ModelPolicy, narrow.ModelPolicy) {
+	if got := appauth.Stricter(narrow, wider); !reflect.DeepEqual(got.ModelPolicy, narrow.ModelPolicy) {
 		t.Fatalf("wider classes: model_policy = %#v, want the started %#v", got.ModelPolicy, narrow.ModelPolicy)
 	}
 }
@@ -247,35 +247,35 @@ func TestStricterIncomparablePolicy(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name    string
-		started kinauth.ModelPolicy
-		newest  kinauth.ModelPolicy
-		want    kinauth.ModelPolicy
+		started appauth.ModelPolicy
+		newest  appauth.ModelPolicy
+		want    appauth.ModelPolicy
 	}{
 		{
 			name: "classes_and_models_both_intersect",
-			started: kinauth.ModelPolicy{
+			started: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet", "local/llama"},
 			},
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet", "other-model"},
 			},
-			want: kinauth.ModelPolicy{
+			want: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet"},
 			},
 		},
 		{
 			name: "one_empty_model_list_keeps_the_other",
-			started: kinauth.ModelPolicy{
+			started: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet", "local/llama"},
 			},
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
 			},
-			want: kinauth.ModelPolicy{
+			want: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet", "local/llama"},
 			},
@@ -290,7 +290,7 @@ func TestStricterIncomparablePolicy(t *testing.T) {
 			started.ModelPolicy = tc.started
 			newest := base
 			newest.ModelPolicy = tc.newest
-			got := kinauth.Stricter(started, newest)
+			got := appauth.Stricter(started, newest)
 			if !reflect.DeepEqual(got.ModelPolicy, tc.want) {
 				t.Fatalf("model_policy = %#v, want %#v", got.ModelPolicy, tc.want)
 			}
@@ -305,27 +305,27 @@ func TestStricterEmptyPolicyIntersectionAllowsNothing(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name    string
-		started kinauth.ModelPolicy
-		newest  kinauth.ModelPolicy
+		started appauth.ModelPolicy
+		newest  appauth.ModelPolicy
 	}{
 		{
 			name: "disjoint_classes",
-			started: kinauth.ModelPolicy{
+			started: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL"},
 				AllowedModels:  []string{"claude-sonnet"},
 			},
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet"},
 			},
 		},
 		{
 			name: "disjoint_models",
-			started: kinauth.ModelPolicy{
+			started: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"claude-sonnet"},
 			},
-			newest: kinauth.ModelPolicy{
+			newest: appauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"other-model"},
 			},
@@ -340,8 +340,8 @@ func TestStricterEmptyPolicyIntersectionAllowsNothing(t *testing.T) {
 			started.ModelPolicy = tc.started
 			newest := base
 			newest.ModelPolicy = tc.newest
-			got := kinauth.Stricter(started, newest)
-			if !reflect.DeepEqual(got.ModelPolicy, kinauth.ModelPolicy{}) {
+			got := appauth.Stricter(started, newest)
+			if !reflect.DeepEqual(got.ModelPolicy, appauth.ModelPolicy{}) {
 				t.Fatalf("model_policy = %#v, want the empty allows-nothing policy", got.ModelPolicy)
 			}
 		})
@@ -370,7 +370,7 @@ func TestMaxRunEnd(t *testing.T) {
 			newest := started
 			newest.Limits.MaxRunSeconds = tc.newestSeconds
 
-			got := kinauth.MaxRunEnd(iat, started, newest)
+			got := appauth.MaxRunEnd(iat, started, newest)
 			want := time.Unix(iat, 0).Add(time.Duration(tc.wantSeconds) * time.Second)
 			if !got.Equal(want) {
 				t.Fatalf("MaxRunEnd = %v, want %v", got, want)
@@ -400,7 +400,7 @@ func TestHoldTighter(t *testing.T) {
 			hold.ApprovalHoldSeconds = tc.next
 			base := old
 			base.ApprovalHoldSeconds = tc.old
-			if got := kinauth.Tightened(base, hold); got != tc.want {
+			if got := appauth.Tightened(base, hold); got != tc.want {
 				t.Fatalf("Tightened = %v, want %v", got, tc.want)
 			}
 		})
@@ -411,36 +411,36 @@ func TestTightened(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name   string
-		mutate func(*kinauth.Settings)
+		mutate func(*appauth.Settings)
 		want   bool
 	}{
-		{name: "unchanged", mutate: func(*kinauth.Settings) {}, want: false},
-		{name: "lower_ceiling", mutate: func(s *kinauth.Settings) {
+		{name: "unchanged", mutate: func(*appauth.Settings) {}, want: false},
+		{name: "lower_ceiling", mutate: func(s *appauth.Settings) {
 			s.Ceiling = labels.Label{Level: "internal"}
 		}, want: true},
-		{name: "higher_ceiling_is_a_loosening", mutate: func(s *kinauth.Settings) {
+		{name: "higher_ceiling_is_a_loosening", mutate: func(s *appauth.Settings) {
 			s.Ceiling = labels.Label{Level: "restricted", Compartments: []string{"hr"}}
 		}, want: false},
-		{name: "incomparable_ceiling_drops_a_compartment", mutate: func(s *kinauth.Settings) {
+		{name: "incomparable_ceiling_drops_a_compartment", mutate: func(s *appauth.Settings) {
 			s.Ceiling = labels.Label{Level: "restricted"}
 		}, want: true},
-		{name: "fewer_model_calls", mutate: func(s *kinauth.Settings) { s.Limits.ModelCalls-- }, want: true},
-		{name: "fewer_seconds", mutate: func(s *kinauth.Settings) { s.Limits.Seconds-- }, want: true},
-		{name: "fewer_approvals", mutate: func(s *kinauth.Settings) { s.Limits.MaxApprovalsPerRun-- }, want: true},
-		{name: "shorter_max_run", mutate: func(s *kinauth.Settings) { s.Limits.MaxRunSeconds-- }, want: true},
-		{name: "shorter_wait", mutate: func(s *kinauth.Settings) { s.ApprovalWaitSeconds-- }, want: true},
-		{name: "shorter_hold", mutate: func(s *kinauth.Settings) { s.ApprovalHoldSeconds-- }, want: true},
-		{name: "tighter_model_policy", mutate: func(s *kinauth.Settings) {
+		{name: "fewer_model_calls", mutate: func(s *appauth.Settings) { s.Limits.ModelCalls-- }, want: true},
+		{name: "fewer_seconds", mutate: func(s *appauth.Settings) { s.Limits.Seconds-- }, want: true},
+		{name: "fewer_approvals", mutate: func(s *appauth.Settings) { s.Limits.MaxApprovalsPerRun-- }, want: true},
+		{name: "shorter_max_run", mutate: func(s *appauth.Settings) { s.Limits.MaxRunSeconds-- }, want: true},
+		{name: "shorter_wait", mutate: func(s *appauth.Settings) { s.ApprovalWaitSeconds-- }, want: true},
+		{name: "shorter_hold", mutate: func(s *appauth.Settings) { s.ApprovalHoldSeconds-- }, want: true},
+		{name: "tighter_model_policy", mutate: func(s *appauth.Settings) {
 			s.ModelPolicy.AllowedClasses = []string{"MODEL_CLASS_LOCAL"}
 		}, want: true},
-		{name: "disjoint_model_policy", mutate: func(s *kinauth.Settings) {
+		{name: "disjoint_model_policy", mutate: func(s *appauth.Settings) {
 			s.ModelPolicy.AllowedModels = []string{"other-model"}
 		}, want: true},
-		{name: "incomparable_model_policy_drops_a_choice", mutate: func(s *kinauth.Settings) {
+		{name: "incomparable_model_policy_drops_a_choice", mutate: func(s *appauth.Settings) {
 			s.ModelPolicy.AllowedClasses = []string{"MODEL_CLASS_LOCAL"}
 			s.ModelPolicy.AllowedModels = []string{"claude-sonnet", "other-model"}
 		}, want: true},
-		{name: "wider_model_policy", mutate: func(s *kinauth.Settings) {
+		{name: "wider_model_policy", mutate: func(s *appauth.Settings) {
 			s.ModelPolicy.AllowedModels = nil
 		}, want: false},
 	}
@@ -451,7 +451,7 @@ func TestTightened(t *testing.T) {
 			t.Parallel()
 			next := old
 			tc.mutate(&next)
-			if got := kinauth.Tightened(old, next); got != tc.want {
+			if got := appauth.Tightened(old, next); got != tc.want {
 				t.Fatalf("Tightened = %v, want %v", got, tc.want)
 			}
 		})

@@ -50,7 +50,7 @@ func (f *fakeClient) List(_ context.Context, req *connect.Request[v1.ListRequest
 }
 
 // ApplyAppControl completes the generated client interface; artctl does not
-// send Kin control commands.
+// send App control commands.
 func (f *fakeClient) ApplyAppControl(_ context.Context, _ *connect.Request[v1.ApplyAppControlRequest]) (*connect.Response[v1.ApplyAppControlResponse], error) {
 	if f.err != nil {
 		return nil, f.err

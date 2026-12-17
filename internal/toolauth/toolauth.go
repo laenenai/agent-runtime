@@ -251,7 +251,7 @@ func (s *Signer) MintService(aud, scope string) (string, error) {
 
 // SignCompact signs payload as a compact JWS with the current key, under the
 // given protected typ, and returns the serialized token. It exists for the
-// runtime's other token types, such as Kin call tokens, that share this key
+// runtime's other token types, such as App call tokens, that share this key
 // pair but not the tool-token claim shape. It always uses the current key and
 // never the previous one, so a fresh token verifies under the key the JWKS
 // publishes first.

@@ -2,6 +2,7 @@ package telemetry_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,7 +40,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 	m.ToolCalls.Add(ctx, telemetry.ToolKindBuiltin, telemetry.OutcomeSuccess)
 	m.SandboxStart.Record(ctx, telemetry.BackendDocker, "base", time.Second)
 	m.Approvals.Add(ctx, telemetry.DecisionApproved)
-	m.KinRefusals.Add(ctx, "call", "expired")
+	m.AppRefusals.Add(ctx, "call", "expired")
 	m.InputFetchBytes.Record(ctx, 10)
 
 	var rm metricdata.ResourceMetrics
@@ -57,7 +58,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		unit   string
 		labels []string
 	}{
-		"agentruntime.runs":                   {"", []string{"kin", "outcome"}},
+		"agentruntime.runs":                   {"", []string{"app", "outcome"}},
 		"agentruntime.run.duration":           {"s", []string{"outcome"}},
 		"agentruntime.model.calls":            {"", []string{"model", "model_class", "outcome"}},
 		"agentruntime.model.duration":         {"s", []string{"model_class"}},
@@ -65,7 +66,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.tool.calls":             {"", []string{"outcome", "tool_kind"}},
 		"agentruntime.sandbox.start.duration": {"s", []string{"backend", "image"}},
 		"agentruntime.approvals":              {"", []string{"decision"}},
-		"agentruntime.kin.refusals":           {"", []string{"reason", "typ"}},
+		"agentruntime.app.refusals":           {"", []string{"reason", "typ"}},
 		"agentruntime.input.fetch.bytes":      {"By", nil},
 	}
 	if len(got) != len(want) {
@@ -106,8 +107,8 @@ func assertMetricSignatures(m *telemetry.Instruments) {
 	sandboxStart(m.SandboxStart.Record)
 	approval := func(func(context.Context, telemetry.Decision)) {}
 	approval(m.Approvals.Add)
-	kinRefusal := func(func(context.Context, telemetry.KinTyp, telemetry.RefusalReason)) {}
-	kinRefusal(m.KinRefusals.Add)
+	appRefusal := func(func(context.Context, telemetry.AppTyp, telemetry.RefusalReason)) {}
+	appRefusal(m.AppRefusals.Add)
 	inputFetch := func(func(context.Context, int64)) {}
 	inputFetch(m.InputFetchBytes.Record)
 }
@@ -168,6 +169,72 @@ func sameStrings(a, b []string) bool {
 	return true
 }
 
+// TestNoAppNameInMetricLabels proves TEL-1: the thread-key log key is "at", no
+// metric label carries an app or issuer name, and the tool kind value is the
+// neutral "app" rather than an app's name.
+func TestNoAppNameInMetricLabels(t *testing.T) {
+	if !telemetry.Allowed(telemetry.SignalLogs, "at") {
+		t.Error("at is not an allowed log key")
+	}
+	if telemetry.Allowed(telemetry.SignalLogs, "kt") {
+		t.Error("kt is still an allowed log key")
+	}
+	if !telemetry.Allowed(telemetry.SignalMetrics, "app") {
+		t.Error("app is not an allowed metric label")
+	}
+	if telemetry.Allowed(telemetry.SignalMetrics, "kin") {
+		t.Error("kin is still an allowed metric label")
+	}
+
+	kinds := make([]string, 0, len(telemetry.ToolKinds()))
+	for _, k := range telemetry.ToolKinds() {
+		kinds = append(kinds, string(k))
+	}
+	if !sameStrings(kinds, []string{"app", "builtin", "mcp", "other", "skill_script"}) {
+		t.Errorf("ToolKinds = %v, want app, builtin, mcp, other, skill_script", kinds)
+	}
+
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+
+	m := telemetry.Metrics()
+	ctx := context.Background()
+	m.Runs.Add(ctx, telemetry.OutcomeFinal, true)
+	m.RunDuration.Record(ctx, telemetry.OutcomeFailed, time.Second)
+	m.ModelCalls.Add(ctx, "test-model", telemetry.ModelClassPublic, telemetry.OutcomeError)
+	m.ModelDuration.Record(ctx, telemetry.ModelClassPublic, time.Second)
+	m.ModelTokens.Add(ctx, telemetry.ModelClassPublic, telemetry.DirectionOutput, 7)
+	for _, k := range telemetry.ToolKinds() {
+		m.ToolCalls.Add(ctx, k, telemetry.OutcomeSuccess)
+	}
+	m.SandboxStart.Record(ctx, telemetry.BackendLocal, "base", time.Second)
+	m.Approvals.Add(ctx, telemetry.DecisionExpired)
+	m.AppRefusals.Add(ctx, "call", "expired")
+	m.InputFetchBytes.Record(ctx, 10)
+
+	for _, p := range collect() {
+		for key, value := range p.Labels {
+			if isAppNameLabel(key) || isAppNameLabel(value) {
+				t.Errorf("metric %s label %s=%q carries an app or issuer name", p.Name, key, value)
+			}
+		}
+	}
+}
+
+// isAppNameLabel reports whether a metric label key or value names an app or an
+// issuer: the app-only "kin" (or its identifier form) or a URL. Generic words
+// such as "tool_kind" and "app" are not app names.
+func isAppNameLabel(s string) bool {
+	if strings.Contains(s, "://") {
+		return true
+	}
+	l := strings.ToLower(s)
+	if l == "kin" || l == "kinauth" || l == "kinclient" || l == "kinfake" {
+		return true
+	}
+	return strings.HasPrefix(l, "kin-") || strings.HasPrefix(l, "kin:")
+}
+
 // TestToolKindsBounded pins the tool_kind label to its fixed set: a tool's
 // name, which for MCP carries a connection id, is never a label value.
 func TestToolKindsBounded(t *testing.T) {
@@ -175,7 +242,7 @@ func TestToolKindsBounded(t *testing.T) {
 	for _, k := range telemetry.ToolKinds() {
 		got = append(got, string(k))
 	}
-	want := []string{"builtin", "kin", "mcp", "skill_script", "other"}
+	want := []string{"builtin", "app", "mcp", "skill_script", "other"}
 	if !sameStrings(got, want) {
 		t.Fatalf("ToolKinds = %v, want %v", got, want)
 	}
@@ -185,7 +252,7 @@ func TestLooksLikeID(t *testing.T) {
 	ids := []string{
 		"con_01JABCDEF",
 		"mcp/con_7f3a/search",
-		"kt_3f9a8b",
+		"at_3f9a8b",
 		"run_42",
 		"01J9ZQ3W4X5Y6Z7A8B9C0D1E2F",
 		"0123456789abcdef0123456789abcdef",
@@ -226,7 +293,7 @@ func TestMetricLabelsCarryNoIDs(t *testing.T) {
 	}
 	m.SandboxStart.Record(ctx, telemetry.BackendLocal, "base", time.Second)
 	m.Approvals.Add(ctx, telemetry.DecisionExpired)
-	m.KinRefusals.Add(ctx, "call", "expired")
+	m.AppRefusals.Add(ctx, "call", "expired")
 	m.InputFetchBytes.Record(ctx, 10)
 
 	points := collect()

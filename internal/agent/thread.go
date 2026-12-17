@@ -9,8 +9,8 @@ import (
 
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -29,7 +29,7 @@ const (
 	stateActiveRun = "active_run"
 	stateSettings  = "settings"
 	stateLastUsed  = "last_used"
-	// stateOwner records the person who created a Kin thread, once.
+	// stateOwner records the person who created a App thread, once.
 	stateOwner = "owner"
 )
 
@@ -65,13 +65,12 @@ type SendInput struct {
 	// Nil keeps them in temporary storage for /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
 
-	// KinThread marks a run started by a Kin message token. The fields below
-	// are the verified message's context; legacy runs leave them zero.
-	KinThread       bool             `json:"kin_thread,omitempty"`
+	// The fields below are the verified message's context; legacy runs leave
+	// them zero.
 	MessageIAT      int64            `json:"message_iat,omitempty"`
 	MJTI            string           `json:"mjti,omitempty"`
 	StartLabel      labels.Label     `json:"start_label,omitempty"`
-	StartedSettings kinauth.Settings `json:"started_settings,omitempty"`
+	StartedSettings appauth.Settings `json:"started_settings,omitempty"`
 
 	// TraceContext is the gateway span's W3C trace context: traceparent only,
 	// never tracestate. It is part of the durable input, so every replay sees
@@ -95,15 +94,15 @@ type CompleteInput struct {
 type threadSettings struct {
 	Model          string        `json:"model,omitempty"`
 	SandboxTimeout time.Duration `json:"sandbox_timeout,omitempty"`
-	// Kin is the newest verified Kin-signed settings document of a Kin thread,
+	// App is the newest verified App-signed settings document of a App thread,
 	// and nil for a legacy thread. It shares the state key the design names
 	// ("settings") with the caller's model choice, so neither overwrites the
 	// other when Send or SetIdleTimeout rewrites the struct.
 	//
-	// Its Thread member is Kin's raw thread id. It is stored because call
+	// Its Thread member is App's raw thread id. It is stored because call
 	// tokens and audit need it; it is never used as a key, subject token or
 	// bucket name, and never written to a log, span, metric label or error.
-	Kin *kinauth.Settings `json:"kin,omitempty"`
+	App *appauth.Settings `json:"app,omitempty"`
 }
 
 // ThreadObject is the Restate virtual object that owns one conversation's
@@ -155,12 +154,12 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 	if err != nil {
 		return SendOutput{}, err
 	}
-	// A Kin thread's object may only be driven by the verified Kin message
-	// path. A legacy caller that reaches the derived kt_ key is refused here
+	// A App thread's object may only be driven by the verified App message
+	// path. A legacy caller that reaches the derived at_ key is refused here
 	// even if it bypassed the gateway's own guard.
-	if settings.Kin != nil && !in.KinThread {
+	if settings.App != nil && !appThreadSend(in) {
 		return SendOutput{}, restate.ToTerminalError(
-			errors.New("thread belongs to Kin"),
+			errors.New("thread belongs to App"),
 			restate.WithErrorCode(403),
 		)
 	}
@@ -200,7 +199,6 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		Label:           in.Label,
 		Skills:          in.Skills,
 		OutputGrant:     in.OutputGrant,
-		KinThread:       in.KinThread,
 		MessageIAT:      in.MessageIAT,
 		MJTI:            in.MJTI,
 		StartLabel:      in.StartLabel,
@@ -270,24 +268,24 @@ type PutResult struct {
 	Noop    bool   `json:"noop"`
 }
 
-// PutSettings stores Kin's newest verified settings for the thread. The
+// PutSettings stores App's newest verified settings for the thread. The
 // gateway has already checked the signature, typ and aud; this handler owns the
 // part that needs the stored state: the identity may not change, and the
 // version must increase except for an identical repeat.
 //
 // Restate runs one exclusive handler per object key at a time, so two racing
 // updates are ordered here and the highest version wins.
-func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s kinauth.Settings) (PutResult, error) {
+func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s appauth.Settings) (PutResult, error) {
 	tenantKey, threadID, err := parseThreadKey(restate.Key(ctx))
 	if err != nil {
 		return PutResult{}, err
 	}
-	// The object key is the internal id, never Kin's raw thread id. Re-derive
+	// The object key is the internal id, never App's raw thread id. Re-derive
 	// them from the document so a settings value cannot be stored on an object
 	// that belongs to another (iss, thread) pair.
-	if !kinauth.ValidThreadID(s.Thread) ||
+	if !appauth.ValidThreadID(s.Thread) ||
 		tenancy.KeyFor(s.Iss, s.Tenant) != tenantKey ||
-		kinauth.InternalThreadID(s.Iss, s.Thread) != threadID {
+		appauth.InternalThreadID(s.Iss, s.Thread) != threadID {
 		return PutResult{}, restate.ToTerminalError(
 			errors.New("settings name a different thread"),
 			restate.WithErrorCode(400),
@@ -298,11 +296,11 @@ func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s kinauth.Settings
 	if err != nil {
 		return PutResult{}, err
 	}
-	if settings.Kin == nil {
+	if settings.App == nil {
 		// First document: the thread is created under this owner, once.
 		restate.Set(ctx, stateOwner, s.Owner)
 	} else {
-		stored := *settings.Kin
+		stored := *settings.App
 		owner, err := restate.Get[string](ctx, stateOwner)
 		if err != nil {
 			return PutResult{}, err
@@ -329,7 +327,7 @@ func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s kinauth.Settings
 	// The raw payload is not persisted: Restate journals the typed value, and
 	// the runtime never re-serves the signed form.
 	s.Raw = ""
-	settings.Kin = &s
+	settings.App = &s
 	restate.Set(ctx, stateSettings, settings)
 	return PutResult{Version: s.Version}, nil
 }
@@ -345,28 +343,28 @@ func staleSettings() error {
 
 // sameSettings reports whether two documents carry the same settings. Raw is
 // the signed form and is not stored, so it is not compared.
-func sameSettings(a, b kinauth.Settings) bool {
+func sameSettings(a, b appauth.Settings) bool {
 	a.Raw, b.Raw = "", ""
 	return reflect.DeepEqual(a, b)
 }
 
-// Settings returns the newest verified Kin settings of the thread. A legacy
+// Settings returns the newest verified App settings of the thread. A legacy
 // thread has none, which is a terminal 404 rather than an empty document.
-func (o *ThreadObject) Settings(ctx restate.ObjectSharedContext) (kinauth.Settings, error) {
+func (o *ThreadObject) Settings(ctx restate.ObjectSharedContext) (appauth.Settings, error) {
 	if _, _, err := parseThreadKey(restate.Key(ctx)); err != nil {
-		return kinauth.Settings{}, err
+		return appauth.Settings{}, err
 	}
 	settings, err := restate.Get[threadSettings](ctx, stateSettings)
 	if err != nil {
-		return kinauth.Settings{}, err
+		return appauth.Settings{}, err
 	}
-	if settings.Kin == nil {
-		return kinauth.Settings{}, restate.ToTerminalError(
-			errors.New("thread has no Kin settings"),
+	if settings.App == nil {
+		return appauth.Settings{}, restate.ToTerminalError(
+			errors.New("thread has no App settings"),
 			restate.WithErrorCode(404),
 		)
 	}
-	return *settings.Kin, nil
+	return *settings.App, nil
 }
 
 // Complete clears the active run. A completion for a run that is not active is
@@ -442,6 +440,13 @@ func (o *ThreadObject) StateKeys(ctx restate.ObjectSharedContext) ([]string, err
 	return keys, nil
 }
 
+// appThreadSend reports whether the turn belongs to an app thread: every such
+// thread carries verified settings, while a legacy turn leaves StartedSettings
+// zero.
+func appThreadSend(in SendInput) bool {
+	return in.StartedSettings.Iss != "" || in.StartedSettings.Version != 0
+}
+
 // threadSettingsOf reads the thread's remembered choices, defaulting to none.
 func threadSettingsOf(ctx restate.ObjectContext) (threadSettings, error) {
 	settings, err := restate.Get[threadSettings](ctx, stateSettings)
@@ -490,7 +495,7 @@ func parseThreadKey(key string) (tenantKey tenancy.Key, threadID string, err err
 	return tenantKey, threadID, nil
 }
 
-// ThreadIndexObject records which tenant and space own a Kin thread id. The
+// ThreadIndexObject records which tenant and space own a App thread id. The
 // Thread object is keyed tenant key/thread, so without this index a second
 // CreateThread for the same thread id under another tenant would create a
 // second, unrelated thread instead of answering already_exists.
@@ -499,12 +504,12 @@ type ThreadIndexObject struct{}
 // ServiceName pins the registered object name.
 func (o *ThreadIndexObject) ServiceName() string { return "ThreadIndex" }
 
-// ThreadOwner is the tenant, space and Kin thread id an internal thread id was
+// ThreadOwner is the tenant, space and App thread id an internal thread id was
 // created for.
 type ThreadOwner struct {
 	Tenant string `json:"tenant"`
 	Space  string `json:"space"`
-	// Thread is Kin's raw thread id. The index key is the derived internal id;
+	// Thread is App's raw thread id. The index key is the derived internal id;
 	// this member keeps the original for identity checks, call tokens and
 	// audit. It is never used as a key, subject token or bucket name, and never
 	// written to a log, span, metric label or error.
@@ -524,9 +529,9 @@ func (o *ThreadIndexObject) Claim(ctx restate.ObjectContext, owner ThreadOwner) 
 	if !natsx.ValidID(owner.Tenant) {
 		return ThreadOwner{}, restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
 	}
-	if !kinauth.ValidThreadID(owner.Thread) {
+	if !appauth.ValidThreadID(owner.Thread) {
 		return ThreadOwner{}, restate.ToTerminalError(
-			errors.New("kin thread id is invalid"),
+			errors.New("app thread id is invalid"),
 			restate.WithErrorCode(400),
 		)
 	}

@@ -1,4 +1,4 @@
-package kinauth_test
+package appauth_test
 
 import (
 	"context"
@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -96,7 +96,7 @@ func TestSettingsValid(t *testing.T) {
 	if !reflect.DeepEqual(got.Ceiling, wantCeiling) {
 		t.Fatalf("ceiling = %#v, want %#v", got.Ceiling, wantCeiling)
 	}
-	wantLimits := kinauth.Limits{ModelCalls: 20, Seconds: 600, MaxApprovalsPerRun: 5, MaxRunSeconds: 3600}
+	wantLimits := appauth.Limits{ModelCalls: 20, Seconds: 600, MaxApprovalsPerRun: 5, MaxRunSeconds: 3600}
 	if got.Limits != wantLimits {
 		t.Fatalf("limits = %#v, want %#v", got.Limits, wantLimits)
 	}
@@ -107,7 +107,7 @@ func TestSettingsValid(t *testing.T) {
 	if !reflect.DeepEqual(got.Ctx, map[string]string{"project": "prj_01JFQ7Z8K3M9X2C4V6B8N0P1R3"}) {
 		t.Fatalf("ctx = %#v, want the document's", got.Ctx)
 	}
-	wantPolicy := kinauth.ModelPolicy{
+	wantPolicy := appauth.ModelPolicy{
 		AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 		AllowedModels:  []string{"claude-sonnet", "local/llama"},
 	}
@@ -212,7 +212,7 @@ func TestMessageValid(t *testing.T) {
 		t.Fatalf("VerifyMessage: %v, want success", err)
 	}
 
-	want := kinauth.MessageToken{
+	want := appauth.MessageToken{
 		Iss:             issuerID,
 		Sub:             "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		Tenant:          "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -342,7 +342,7 @@ func TestMessageReplayAcrossNodes(t *testing.T) {
 	if _, err := nodeA.VerifyMessage(ctx, raw, now, cache); err != nil {
 		t.Fatalf("node A VerifyMessage: %v, want success", err)
 	}
-	if _, err := nodeB.VerifyMessage(ctx, raw, now, cache); !errors.Is(err, kinauth.ErrRefused) {
+	if _, err := nodeB.VerifyMessage(ctx, raw, now, cache); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("node B VerifyMessage = %v, want ErrRefused", err)
 	}
 }

@@ -1,4 +1,4 @@
-package kinclient_test
+package appclient_test
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/laenenai/agent-runtime/internal/kinclient"
+	"github.com/laenenai/agent-runtime/internal/appclient"
 )
 
 const (
@@ -39,7 +39,7 @@ func TestGetThreadSettings(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := kinclient.New(srv.URL, srv.Client())
+	client, err := appclient.New(srv.URL, srv.Client())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -81,12 +81,12 @@ func TestGetThreadSettingsNotFoundIsEnded(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := kinclient.New(srv.URL, srv.Client())
+	client, err := appclient.New(srv.URL, srv.Client())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	_, err = client.GetThreadSettings(context.Background(), testToken, testThread)
-	if !errors.Is(err, kinclient.ErrThreadEnded) {
+	if !errors.Is(err, appclient.ErrThreadEnded) {
 		t.Fatalf("error = %v, want ErrThreadEnded", err)
 	}
 }
@@ -100,7 +100,7 @@ func TestGetThreadSettingsOtherErrorIsNotEnded(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := kinclient.New(srv.URL, srv.Client())
+	client, err := appclient.New(srv.URL, srv.Client())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestGetThreadSettingsOtherErrorIsNotEnded(t *testing.T) {
 	if err == nil {
 		t.Fatal("GetThreadSettings succeeded on a 500 response")
 	}
-	if errors.Is(err, kinclient.ErrThreadEnded) {
+	if errors.Is(err, appclient.ErrThreadEnded) {
 		t.Fatalf("error = %v, want a failure other than ErrThreadEnded", err)
 	}
 }
@@ -121,18 +121,18 @@ func TestClientRefusesPlainHTTP(t *testing.T) {
 		endpoint string
 		wantErr  bool
 	}{
-		{"public_plain_http", "http://kin.example", true},
-		{"public_https", "https://kin.example", false},
+		{"public_plain_http", "http://app.example", true},
+		{"public_https", "https://app.example", false},
 		{"loopback_v4", "http://127.0.0.1:8080", false},
 		{"loopback_v6", "http://[::1]:8080", false},
 		{"loopback_name", "http://localhost:8080", false},
-		{"other_scheme", "ftp://kin.example", true},
+		{"other_scheme", "ftp://app.example", true},
 		{"missing_host", "https://", true},
 		{"empty", "", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			client, err := kinclient.New(tc.endpoint, nil)
+			client, err := appclient.New(tc.endpoint, nil)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("New(%q) error = %v, wantErr %v", tc.endpoint, err, tc.wantErr)
 			}

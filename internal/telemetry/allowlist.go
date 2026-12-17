@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-// Attribute keys shared with Kin (unprefixed) and owned by the runtime.
+// Attribute keys shared with App (unprefixed) and owned by the runtime.
 const (
 	AttrCorrelationID = "correlation_id"
 	AttrCausationID   = "causation_id"
@@ -38,7 +38,7 @@ const (
 	AttrImage          = "agentruntime.image"
 	AttrSandboxBackend = "agentruntime.sandbox.backend"
 	AttrNode           = "agentruntime.node"
-	AttrKinTyp         = "agentruntime.kin.typ"
+	AttrAppTyp         = "agentruntime.app.typ"
 	AttrRefusal        = "agentruntime.refusal"
 	AttrDeploymentID   = "agentruntime.deployment_id"
 )
@@ -99,11 +99,11 @@ type allowEntry struct {
 
 // allowList is spec §4.5 plus §4.7's log-only keys and §4.6's metric labels.
 var allowList = []allowEntry{
-	// Shared with Kin, unprefixed so one query spans both systems.
+	// Shared with App, unprefixed so one query spans both systems.
 	{AttrCorrelationID, true, true, false},
 	{AttrCausationID, true, true, false},
 
-	// Runtime attributes (kt_ thread key and run ids only).
+	// Runtime attributes (at_ thread key and run ids only).
 	{AttrRunID, true, true, false},
 	{AttrThread, true, true, false},
 	{AttrStep, true, true, false},
@@ -118,7 +118,7 @@ var allowList = []allowEntry{
 	{AttrImage, true, true, false},
 	{AttrSandboxBackend, true, true, false},
 	{AttrNode, true, true, false},
-	{AttrKinTyp, true, true, false},
+	{AttrAppTyp, true, true, false},
 	{AttrRefusal, true, true, false},
 	{AttrDeploymentID, true, true, false},
 
@@ -142,11 +142,11 @@ var allowList = []allowEntry{
 	{"run", false, true, false},
 	{"node", false, true, false},
 	{"err", false, true, false},
-	{"kt", false, true, false},
+	{"at", false, true, false},
 
 	// §4.6 metric labels: bounded enums only, never ids.
 	{"outcome", false, false, true},
-	{"kin", false, false, true},
+	{"app", false, false, true},
 	{"model", false, false, true},
 	{"model_class", false, false, true},
 	{"direction", false, false, true},

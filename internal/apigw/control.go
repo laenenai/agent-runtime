@@ -97,7 +97,7 @@ func (c controlCaller) authorizeIssuer(issuer string) error {
 }
 
 // issuerKnown reports whether iss names an app this gateway trusts: the
-// run-token verifier's issuer (the dev/lite app) or one in the Kin registry.
+// run-token verifier's issuer (the dev/lite app) or one in the App registry.
 func (a *api) issuerKnown(iss string) bool {
 	if iss == "" {
 		return false
@@ -105,10 +105,10 @@ func (a *api) issuerKnown(iss string) bool {
 	if a.liteIssuer != "" && iss == a.liteIssuer {
 		return true
 	}
-	if a.kin == nil {
+	if a.app == nil {
 		return false
 	}
-	_, ok := a.kin.Lookup(iss)
+	_, ok := a.app.Lookup(iss)
 	return ok
 }
 
@@ -260,13 +260,13 @@ func (a *api) Resume(
 	return connect.NewResponse(&v1.ResumeResponse{}), nil
 }
 
-// ApplyAppControl refuses a Kin-signed control command until the Kin control
+// ApplyAppControl refuses a App-signed control command until the App control
 // path lands. It fails closed rather than applying a command it cannot verify.
 func (a *api) ApplyAppControl(
 	_ context.Context,
 	_ *connect.Request[v1.ApplyAppControlRequest],
 ) (*connect.Response[v1.ApplyAppControlResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("kin control is not implemented"))
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("app control is not implemented"))
 }
 
 // List returns the active switches for the caller's scope: the global ones plus

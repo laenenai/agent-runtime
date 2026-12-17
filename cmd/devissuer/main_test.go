@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -217,7 +217,7 @@ func TestDevIssuerJWKS(t *testing.T) {
 		t.Fatalf("decode jwks: %v", err)
 	}
 	if len(set.Keys) != 2 {
-		t.Fatalf("jwks = %+v, want the Ed25519 run-token key and the ES256 Kin key", set.Keys)
+		t.Fatalf("jwks = %+v, want the Ed25519 run-token key and the ES256 App key", set.Keys)
 	}
 	seen := make(map[string]bool, len(set.Keys))
 	for _, key := range set.Keys {
@@ -284,11 +284,11 @@ func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Errorf("key file mode = %04o, want 0600", perm)
 	}
-	kinInfo, err := os.Stat(cfg.ES256KeyFile)
+	appInfo, err := os.Stat(cfg.ES256KeyFile)
 	if err != nil {
 		t.Fatalf("stat ES256 key file: %v", err)
 	}
-	if perm := kinInfo.Mode().Perm(); perm != 0o600 {
+	if perm := appInfo.Mode().Perm(); perm != 0o600 {
 		t.Errorf("ES256 key file mode = %04o, want 0600", perm)
 	}
 
@@ -299,8 +299,8 @@ func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
 	if first.kid != second.kid {
 		t.Errorf("key id changed across restarts: %q then %q", first.kid, second.kid)
 	}
-	if first.kinKid != second.kinKid {
-		t.Errorf("Kin key id changed across restarts: %q then %q", first.kinKid, second.kinKid)
+	if first.appKid != second.appKid {
+		t.Errorf("App key id changed across restarts: %q then %q", first.appKid, second.appKid)
 	}
 }
 
@@ -571,7 +571,7 @@ func postJSON(t *testing.T, srv *httptest.Server, path, body string) (int, []byt
 }
 
 // TestDevIssuerDefaultPort proves the default listen address and issuer are
-// 18095, not Kin's development server's 18090.
+// 18095, not App's development server's 18090.
 func TestDevIssuerDefaultPort(t *testing.T) {
 	t.Parallel()
 	cfg := configFromFlags(nil)
@@ -583,10 +583,10 @@ func TestDevIssuerDefaultPort(t *testing.T) {
 	}
 }
 
-// kinTestRegistry loads the checked-in dev issuer file with its JWKS URL
+// appTestRegistry loads the checked-in dev issuer file with its JWKS URL
 // pointed at srv. The file itself stays the source of truth for the deployment
 // id, issuer shape and typ list; only the port differs per test.
-func kinTestRegistry(t *testing.T, srv *httptest.Server) *kinauth.Registry {
+func appTestRegistry(t *testing.T, srv *httptest.Server) *appauth.Registry {
 	t.Helper()
 	path := filepath.Join("..", "..", "deploy", "dev", "kin-issuers.yaml")
 	raw, err := os.ReadFile(path) // #nosec G304 -- the checked-in dev configuration.
@@ -600,24 +600,24 @@ func kinTestRegistry(t *testing.T, srv *httptest.Server) *kinauth.Registry {
 
 		t.Fatalf("write registry fixture: %v", err)
 	}
-	reg, err := kinauth.LoadIssuers(temp, false)
+	reg, err := appauth.LoadIssuers(temp, false)
 	if err != nil {
 		t.Fatalf("LoadIssuers: %v", err)
 	}
 	return reg
 }
 
-// TestDevSettingsAndMessage proves the dev issuer signs the two objects Kin
-// signs in Kin's shape: a settings document accepted by CreateThread and a
+// TestDevSettingsAndMessage proves the dev issuer signs the two objects App
+// signs in App's shape: a settings document accepted by CreateThread and a
 // message token accepted by SendMessage. Both verify through the same registry
 // entry the development gateway loads.
 func TestDevSettingsAndMessage(t *testing.T) {
 	t.Parallel()
 	srv, cfg := startDevIssuer(t)
-	reg := kinTestRegistry(t, srv)
+	reg := appTestRegistry(t, srv)
 
 	status, raw := postJSON(t, srv, "/settings", `{
-		"thread":"kin-thread-1","tenant":"t1","space":"s1","owner":"u1",
+		"thread":"app-thread-1","tenant":"t1","space":"s1","owner":"u1",
 		"ctx":{"flowdoc":"CANARY-OBS-test"}
 	}`)
 	if status != http.StatusOK {
@@ -638,8 +638,8 @@ func TestDevSettingsAndMessage(t *testing.T) {
 	if settings.Iss != cfg.Issuer || settings.Aud != cfg.DeploymentID {
 		t.Errorf("iss/aud = %q/%q, want %q/%q", settings.Iss, settings.Aud, cfg.Issuer, cfg.DeploymentID)
 	}
-	if settings.Thread != "kin-thread-1" || settings.Tenant != "t1" || settings.Space != "s1" || settings.Owner != "u1" {
-		t.Errorf("settings identity = %+v, want kin-thread-1/t1/s1/u1", settings)
+	if settings.Thread != "app-thread-1" || settings.Tenant != "t1" || settings.Space != "s1" || settings.Owner != "u1" {
+		t.Errorf("settings identity = %+v, want app-thread-1/t1/s1/u1", settings)
 	}
 	if settings.Ceiling.Level != "internal" || len(settings.Ceiling.Compartments) != 0 {
 		t.Errorf("ceiling = %+v, want internal with no compartments", settings.Ceiling)
@@ -653,7 +653,7 @@ func TestDevSettingsAndMessage(t *testing.T) {
 	}
 
 	status, raw = postJSON(t, srv, "/message", `{
-		"user":"u1","tenant":"t1","space":"s1","thread":"kin-thread-1","settings_version":1
+		"user":"u1","tenant":"t1","space":"s1","thread":"app-thread-1","settings_version":1
 	}`)
 	if status != http.StatusOK {
 		t.Fatalf("POST /message status = %d: %s", status, raw)
@@ -670,8 +670,8 @@ func TestDevSettingsAndMessage(t *testing.T) {
 		t.Fatalf("VerifyMessage: %v", err)
 	}
 	if token.Iss != cfg.Issuer || token.Sub != "u1" || token.Tenant != "t1" ||
-		token.Thread != "kin-thread-1" || token.SettingsVersion != 1 {
-		t.Errorf("message claims = %+v, want u1/t1/kin-thread-1 at version 1", token)
+		token.Thread != "app-thread-1" || token.SettingsVersion != 1 {
+		t.Errorf("message claims = %+v, want u1/t1/app-thread-1 at version 1", token)
 	}
 	if lifetime := time.Unix(token.EXP, 0).Sub(time.Unix(token.IAT, 0)); lifetime != 900*time.Second {
 		t.Errorf("message lifetime = %v, want 900s", lifetime)
@@ -686,9 +686,9 @@ func TestDevSettingsAndMessage(t *testing.T) {
 	}
 }
 
-// TestDevIssuerRefusesBadKinRequests proves the two signing endpoints validate
+// TestDevIssuerRefusesBadAppRequests proves the two signing endpoints validate
 // every identifier they put in a signed object before signing it.
-func TestDevIssuerRefusesBadKinRequests(t *testing.T) {
+func TestDevIssuerRefusesBadAppRequests(t *testing.T) {
 	t.Parallel()
 	srv, _ := startDevIssuer(t)
 
@@ -716,7 +716,7 @@ func TestDevIssuerRefusesBadKinRequests(t *testing.T) {
 func TestDevRefusedInProduction(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join("..", "..", "deploy", "dev", "kin-issuers.yaml")
-	if _, err := kinauth.LoadIssuers(path, true); !errors.Is(err, kinauth.ErrRefused) {
-		t.Fatalf("LoadIssuers(production) = %v, want %v", err, kinauth.ErrRefused)
+	if _, err := appauth.LoadIssuers(path, true); !errors.Is(err, appauth.ErrRefused) {
+		t.Fatalf("LoadIssuers(production) = %v, want %v", err, appauth.ErrRefused)
 	}
 }

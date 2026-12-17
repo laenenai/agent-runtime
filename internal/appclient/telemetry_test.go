@@ -1,4 +1,4 @@
-package kinclient_test
+package appclient_test
 
 import (
 	"context"
@@ -9,21 +9,21 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/laenenai/agent-runtime/internal/kinclient"
-	"github.com/laenenai/agent-runtime/internal/kinfake"
+	"github.com/laenenai/agent-runtime/internal/appclient"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
-func TestKinCallSpan(t *testing.T) {
+func TestAppCallSpan(t *testing.T) {
 	exp := tracetest.NewInMemoryExporter()
 	restore := telemetry.InstallTestExporter(exp)
 	t.Cleanup(restore)
 
-	kin := kinfake.Start(t, kinfake.Options{
-		Iss:          "https://kin.example",
+	app := appfake.Start(t, appfake.Options{
+		Iss:          "https://app.example",
 		DeploymentID: "agent-runtime:test",
 	})
-	client, err := kinclient.New(kin.Endpoint(), nil)
+	client, err := appclient.New(app.Endpoint(), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -52,39 +52,39 @@ func TestKinCallSpan(t *testing.T) {
 	defer caller.End()
 
 	// The fake refuses the unauthenticated call, but the request and its span
-	// have already been made; this test is about what Kin receives.
+	// have already been made; this test is about what App receives.
 	_, _ = client.GetThreadSettings(ctx, "call-token", testThread)
 
 	spans := exp.GetSpans()
-	var kinSpan *tracetest.SpanStub
+	var appSpan *tracetest.SpanStub
 	for i := range spans {
-		if spans[i].Name == "kin.call" {
-			kinSpan = &spans[i]
+		if spans[i].Name == "app.call" {
+			appSpan = &spans[i]
 			break
 		}
 	}
-	if kinSpan == nil {
-		t.Fatalf("no kin.call span among %d exported spans", len(spans))
+	if appSpan == nil {
+		t.Fatalf("no app.call span among %d exported spans", len(spans))
 	}
-	if kinSpan.SpanKind != trace.SpanKindClient {
-		t.Errorf("kin.call span kind = %v, want client", kinSpan.SpanKind)
+	if appSpan.SpanKind != trace.SpanKindClient {
+		t.Errorf("app.call span kind = %v, want client", appSpan.SpanKind)
 	}
-	if want := caller.SpanContext().TraceID(); kinSpan.SpanContext.TraceID() != want {
-		t.Errorf("kin.call trace id = %s, want %s", kinSpan.SpanContext.TraceID(), want)
+	if want := caller.SpanContext().TraceID(); appSpan.SpanContext.TraceID() != want {
+		t.Errorf("app.call trace id = %s, want %s", appSpan.SpanContext.TraceID(), want)
 	}
 
-	calls := kin.Calls()
+	calls := app.Calls()
 	if len(calls) == 0 {
-		t.Fatal("the fake Kin received no call")
+		t.Fatal("the fake App received no call")
 	}
 	last := calls[len(calls)-1]
 	if last.Traceparent == "" {
-		t.Error("the fake Kin received no traceparent")
+		t.Error("the fake App received no traceparent")
 	}
 	if want := caller.SpanContext().TraceID().String(); !strings.Contains(last.Traceparent, want) {
 		t.Errorf("traceparent = %q, want trace id %s", last.Traceparent, want)
 	}
 	if last.Tracestate != "" {
-		t.Errorf("tracestate = %q, want none across the Kin boundary", last.Tracestate)
+		t.Errorf("tracestate = %q, want none across the App boundary", last.Tracestate)
 	}
 }
