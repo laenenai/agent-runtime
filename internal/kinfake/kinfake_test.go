@@ -181,6 +181,18 @@ func TestFakeRefusesTooLongCallToken(t *testing.T) {
 	})
 }
 
+// TestFakeCallTokenLifetimeEdge is conformance LIF-2 at Kin's side: a call
+// token living exactly 60 s from iat is accepted (TestFakeRefusesWrongCallToken
+// sends one) and one living 61 s is refused. The runtime's side, minting at
+// exactly 60 s, is TestMintCallShape.
+func TestFakeCallTokenLifetimeEdge(t *testing.T) {
+	t.Parallel()
+	refuseCall(t, func(claims map[string]any) {
+		claims["iat"] = fixedNow.Unix()
+		claims["exp"] = fixedNow.Unix() + 61
+	})
+}
+
 func TestFakeRefusesFutureIATCallToken(t *testing.T) {
 	t.Parallel()
 	refuseCall(t, func(claims map[string]any) {

@@ -10,11 +10,14 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -353,6 +356,60 @@ func TestHeaderKeysIgnored(t *testing.T) {
 	}
 	if attackerJWKS.hits.Load() != 0 {
 		t.Fatalf("attacker JWKS was fetched %d times, want 0", attackerJWKS.hits.Load())
+	}
+}
+
+// TestHeaderKeySourcesIgnored extends TestHeaderKeysIgnored to the other key
+// sources a JOSE header can name: x5u, x5c and jwk (conformance ALG-2). Each is
+// ignored: the pinned key's token is accepted with it, and an attacker's token
+// that embeds or points at the attacker's own key is refused.
+func TestHeaderKeySourcesIgnored(t *testing.T) {
+	t.Parallel()
+	pinned := newTestIssuer(t)
+	attacker := newTestIssuer(t)
+	pinnedJWKS := newJWKS(t, pinned.jwks(t))
+	attackerJWKS := newJWKS(t, attacker.jwks(t))
+	r := newRegistry(t, pinnedJWKS.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+	payload := jsonPayload(t, claimsFor(issuerID, deploymentID, now, 900*time.Second))
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "attacker"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &attacker.key.PublicKey, attacker.key)
+	if err != nil {
+		t.Fatalf("create attacker certificate: %v", err)
+	}
+	attackerJWK := jose.JSONWebKey{Key: &attacker.key.PublicKey, KeyID: attacker.kid, Algorithm: string(jose.ES256), Use: "sig"}
+
+	sources := map[string]any{
+		"x5u": attackerJWKS.URL(),
+		"x5c": []string{base64.StdEncoding.EncodeToString(der)},
+		"jwk": attackerJWK,
+	}
+	for name, value := range sources {
+		// Not parallel: the x5u fetch count below must see every subtest.
+		t.Run(name, func(t *testing.T) {
+			header := jsonHeader(t, map[string]any{"alg": "ES256", "typ": typMessage, "kid": pinned.kid, name: value})
+			raw := pinned.signHeader(t, header, payload, nil)
+			if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); err != nil {
+				t.Fatalf("Verify a pinned-key token with an ignored %s: %v, want success", name, err)
+			}
+
+			for _, kid := range []string{attacker.kid, pinned.kid} {
+				header := jsonHeader(t, map[string]any{"alg": "ES256", "typ": typMessage, "kid": kid, name: value})
+				raw := attacker.signHeader(t, header, payload, nil)
+				if _, _, err := r.Verify(context.Background(), raw, typMessage, 900*time.Second, now); !errors.Is(err, kinauth.ErrRefused) {
+					t.Fatalf("Verify an attacker token with %s and kid %q: %v, want ErrRefused", name, kid, err)
+				}
+			}
+		})
+	}
+	if attackerJWKS.hits.Load() != 0 {
+		t.Fatalf("attacker x5u was fetched %d times, want 0", attackerJWKS.hits.Load())
 	}
 }
 

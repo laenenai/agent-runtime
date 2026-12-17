@@ -261,6 +261,65 @@ func TestMessageRefusals(t *testing.T) {
 	}
 }
 
+// TestMessageCtxBounds is conformance CTX-1 for the message token: the §12e
+// bounds on ctx are enforced there as on the settings document. 16 keys and
+// exactly 768 bytes of compact JSON are accepted.
+func TestMessageCtxBounds(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 16 keys "k00".."k15" with 38-byte values are 16*(2+3+1+2+38)+15+2 = 753
+	// bytes; one more value byte on 15 of them reaches 768 exactly.
+	atCap := ctxDoc(16, 38)
+	for i := range 15 {
+		atCap[fmt.Sprintf("k%02d", i)] = strings.Repeat("a", 39)
+	}
+	encoded, err := json.Marshal(atCap)
+	if err != nil {
+		t.Fatalf("marshal ctx: %v", err)
+	}
+	if len(encoded) != 768 {
+		t.Fatalf("the at-cap ctx is %d bytes, want 768", len(encoded))
+	}
+
+	table := []struct {
+		name    string
+		ctx     map[string]any
+		refused bool
+	}{
+		{"16_keys_768_bytes", atCap, false},
+		{"17_keys", ctxDoc(17, 1), true},
+		{"769_bytes", ctxDoc(16, 39), true},
+		{"key_uppercase", map[string]any{"Project": "x"}, true},
+		{"key_leading_digit", map[string]any{"1project": "x"}, true},
+		{"key_33_chars", map[string]any{"k" + strings.Repeat("a", 32): "x"}, true},
+		{"value_slash", map[string]any{"project": "a/b"}, true},
+		{"value_empty", map[string]any{"project": ""}, true},
+		{"value_129_chars", map[string]any{"project": strings.Repeat("a", 129)}, true},
+		{"value_not_string", map[string]any{"project": 1}, true},
+		{"reserved_key_mjti", map[string]any{"mjti": "x"}, true},
+	}
+	for _, tc := range table {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc := messageDoc(now)
+			doc["ctx"] = tc.ctx
+			raw := iss.mint(t, typMessage, iss.kid, doc)
+			_, err := r.VerifyMessage(context.Background(), raw, now, authn.NewMemoryReplayCache())
+			if tc.refused {
+				requireRefused(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("VerifyMessage: %v, want success", err)
+			}
+		})
+	}
+}
+
 // TestMessageReplayAcrossNodes is the review-focus case for message tokens:
 // two registry values share one NATS replay cache, so a token used at one node
 // is refused at another.
