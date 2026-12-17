@@ -83,7 +83,7 @@ func (d *durableRun) noteSandbox(sb tools.Sandbox) {
 func (d *durableRun) auditRecord(outcome string, finishedAt time.Time) audit.RunRecord {
 	rec := audit.RunRecord{
 		Schema:           audit.Schema,
-		Tenant:           d.tenant,
+		TenantKey:        d.tenantKey,
 		User:             d.user,
 		Thread:           d.threadID,
 		Run:              d.runID,

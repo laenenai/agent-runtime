@@ -11,13 +11,14 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // StepMeta identifies one step for the events its execution publishes.
 type StepMeta struct {
-	Tenant string
-	RunID  string
-	StepID string
+	TenantKey tenancy.Key
+	RunID     string
+	StepID    string
 	// CorrelationID is the run's correlation id. CauseID is the STEP_STARTED
 	// causation; StepStartedID and StepFinishedID are drawn by the caller
 	// outside the Run step so a retried step keeps the same event ids.
@@ -76,7 +77,7 @@ func StreamModelStep(ctx context.Context, c llm.Client, pub events.Publisher, m 
 		}
 		id := nextID(t)
 		event := events.Event{
-			Tenant:        m.Tenant,
+			TenantKey:     m.TenantKey,
 			RunID:         m.RunID,
 			EventID:       id,
 			CorrelationID: m.CorrelationID,

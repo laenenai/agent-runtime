@@ -3,27 +3,29 @@ package audit_test
 import (
 	"context"
 	"encoding/json"
-	"strings"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
 func TestControlSubject(t *testing.T) {
 	t.Parallel()
+	key := tenancy.KeyFor("https://tests.example", "t1")
 	tests := []struct {
-		tenant string
-		want   string
+		key  tenancy.Key
+		want string
 	}{
-		{tenant: "t1", want: "audit.t1.control"},
-		{tenant: "", want: "audit._global.control"},
+		{key: key, want: "audit." + key.String() + ".control"},
+		{key: tenancy.Key{}, want: "audit._global.control"},
 	}
 	for _, tt := range tests {
-		if got := audit.ControlSubject(tt.tenant); got != tt.want {
-			t.Errorf("ControlSubject(%q) = %q, want %q", tt.tenant, got, tt.want)
+		if got := audit.ControlSubject(tt.key); got != tt.want {
+			t.Errorf("ControlSubject(%q) = %q, want %q", tt.key, got, tt.want)
 		}
 	}
 }
@@ -37,16 +39,17 @@ func TestPublishControlDedups(t *testing.T) {
 	defer cancel()
 	_, js := testenv.NATS(t)
 	until := time.Unix(200, 0).UTC()
+	key := tenancy.KeyFor("https://tests.example", "t1")
 	rec := audit.ControlRecord{
-		Schema: audit.ControlSchema,
-		Action: audit.ActionStop,
-		Kind:   "tool",
-		Name:   "python",
-		Tenant: "t1",
-		Reason: "INC-1",
-		By:     "u1",
-		At:     time.Unix(100, 0).UTC(),
-		Until:  &until,
+		Schema:    audit.ControlSchema,
+		Action:    audit.ActionStop,
+		Kind:      "tool",
+		Name:      "python",
+		TenantKey: key,
+		Reason:    "INC-1",
+		By:        "u1",
+		At:        time.Unix(100, 0).UTC(),
+		Until:     &until,
 	}
 
 	if err := audit.PublishControl(ctx, js, rec, 7); err != nil {
@@ -68,7 +71,7 @@ func TestPublishControlDedups(t *testing.T) {
 		t.Fatalf("AUDIT_EVENTS holds %d messages, want 1 after republishing revision 7", info.State.Msgs)
 	}
 
-	msg, err := stream.GetLastMsgForSubject(ctx, "audit.t1.control")
+	msg, err := stream.GetLastMsgForSubject(ctx, audit.ControlSubject(key))
 	if err != nil {
 		t.Fatalf("GetLastMsgForSubject: %v", err)
 	}
@@ -79,7 +82,7 @@ func TestPublishControlDedups(t *testing.T) {
 	if err := json.Unmarshal(msg.Data, &stored); err != nil {
 		t.Fatalf("decode record: %v", err)
 	}
-	if stored.Action != audit.ActionStop || stored.Name != "python" || stored.Tenant != "t1" {
+	if stored.Action != audit.ActionStop || stored.Name != "python" || stored.TenantKey != key {
 		t.Errorf("stored record = %+v, want the stop's scope", stored)
 	}
 
@@ -97,26 +100,15 @@ func TestPublishControlDedups(t *testing.T) {
 	}
 }
 
-// TestPublishControlRejectsInvalidTenant proves a tenant that would become a
-// subject token is validated first.
+// TestPublishControlRejectsInvalidTenant proves a malformed stored tenant_key
+// is refused: it cannot even be decoded into a tenancy.Key, so it can never
+// become a control subject.
 func TestPublishControlRejectsInvalidTenant(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
-	_, js := testenv.NATS(t)
-	rec := audit.ControlRecord{
-		Schema: audit.ControlSchema,
-		Action: audit.ActionStop,
-		Kind:   "tool",
-		Name:   "python",
-		Tenant: "a.>",
-		At:     time.Unix(1, 0).UTC(),
-	}
-	err := audit.PublishControl(ctx, js, rec, 1)
-	if err == nil {
-		t.Fatal("want an error for an invalid tenant")
-	}
-	if !strings.Contains(err.Error(), "invalid identifier") {
-		t.Errorf("error = %v, want it to mention the invalid identifier", err)
+	var rec audit.ControlRecord
+	err := json.Unmarshal([]byte(`{"schema":"agent-runtime.audit.control.v1","tenant_key":"a.>"}`), &rec)
+	if !errors.Is(err, tenancy.ErrInvalidKey) {
+		t.Fatalf("unmarshal ControlRecord with a malformed tenant key = %v, want %v", err, tenancy.ErrInvalidKey)
 	}
 }

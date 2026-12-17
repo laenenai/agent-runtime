@@ -1,18 +1,22 @@
 // Package events defines the run event envelope that streams from the agent
 // loop to clients, and its transport over NATS JetStream.
 //
-// Event types are AG-UI's. The envelope adds tenant, run, step and attempt:
-// a step retried after a crash publishes under a new Attempt, so a client
-// discards partial output from earlier attempts of the same StepID.
+// Event types are AG-UI's. The envelope adds tenant key, run, step and
+// attempt: a step retried after a crash publishes under a new Attempt, so a
+// client discards partial output from earlier attempts of the same StepID.
 //
 // Invariant: an Event is routed by RunID, which must pass natsx.ValidID; the
-// publisher refuses anything else, so a run ID can never widen the subject.
+// publisher refuses anything else, so a run ID can never widen the subject. Its
+// TenantKey is the opaque key derived from the verified issuer and tenant; the
+// raw tenant id never appears in an event.
 package events
 
 import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // Type is an AG-UI event type.
@@ -41,7 +45,7 @@ const (
 // Seq is set only on events read back by Replay: it is the JetStream stream
 // sequence, monotonic within a run but not contiguous across runs.
 type Event struct {
-	Tenant        string          `json:"tenant"`
+	TenantKey     tenancy.Key     `json:"tenant_key"`
 	RunID         string          `json:"run_id"`
 	EventID       string          `json:"event_id"`
 	CorrelationID string          `json:"correlation_id,omitempty"`

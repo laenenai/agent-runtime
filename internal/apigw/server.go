@@ -449,11 +449,11 @@ func (a *api) SendMessage(
 	}
 	if len(storedInputs) > 0 && a.js != nil {
 		rec := audit.InputRecord{
-			Schema: audit.InputSchema,
-			Tenant: c.tenant,
-			Thread: threadID,
-			Run:    out.RunID,
-			Files:  make([]audit.InputFileRecord, 0, len(storedInputs)),
+			Schema:    audit.InputSchema,
+			TenantKey: c.tenantKey,
+			Thread:    threadID,
+			Run:       out.RunID,
+			Files:     make([]audit.InputFileRecord, 0, len(storedInputs)),
 		}
 		for _, stored := range storedInputs {
 			rec.Files = append(rec.Files, audit.InputFileRecord{
@@ -507,11 +507,11 @@ func (a *api) CancelRun(
 		return nil, invalidArgument("run id")
 	}
 
-	tenant, err := a.runTenant(ctx, runID)
+	tenantKey, err := a.runTenant(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
-	if tenant != c.tenant {
+	if tenantKey != c.tenantKey {
 		return nil, runNotFound()
 	}
 	if err := a.sender.Call(ctx, runService, runID, cancelHandler, nil, nil); err != nil {
@@ -545,11 +545,11 @@ func (a *api) Approve(
 		return nil, invalidArgument("approval id")
 	}
 
-	tenant, err := a.runTenant(ctx, runID)
+	tenantKey, err := a.runTenant(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
-	if tenant != c.tenant {
+	if tenantKey != c.tenantKey {
 		return nil, runNotFound()
 	}
 	ident, err := a.runIdentity(ctx, runID)
@@ -590,7 +590,7 @@ func (a *api) Approve(
 			if !errors.Is(err, agent.ErrConfirmationMismatch) {
 				return nil, connect.NewError(connect.CodeUnavailable, errors.New("check the confirmation"))
 			}
-			if err := agent.RecordApprovalMismatch(ctx, a.js, tenant, runID, approvalID); err != nil {
+			if err := agent.RecordApprovalMismatch(ctx, a.js, tenantKey, runID, approvalID); err != nil {
 				return nil, connect.NewError(connect.CodeUnavailable, errors.New("record the failed confirmation"))
 			}
 			if pending.Mismatches+1 >= agent.MaxConfirmationAttempts {
@@ -732,12 +732,12 @@ func (a *api) GetArtifact(
 	}
 
 	if runID != "" {
-		tenant, err := a.runTenant(ctx, runID)
+		tenantKey, err := a.runTenant(ctx, runID)
 		if err != nil {
 			return err
 		}
-		if tenant != c.tenant {
-			return artifactNotFound()
+		if tenantKey != c.tenantKey {
+			return runNotFound()
 		}
 		key, err := a.runArtifact(ctx, store, c.tenantKey, threadID, runID, artifactPath)
 		if err != nil {
@@ -984,27 +984,31 @@ func artifactNotFound() error {
 	return connect.NewError(connect.CodeNotFound, errors.New("artifact not found"))
 }
 
-// runTenant returns the tenant of the run's most recent event. Every event of
-// one run carries the same tenant, so this is the ownership check WatchRun
-// makes from the first event, without opening a stream that a run with no
-// events would hold open.
-func (a *api) runTenant(ctx context.Context, runID string) (string, error) {
+// runTenant returns the tenant key of the run's most recent event. Every event
+// of one run carries the same tenant key, so this is the ownership check the
+// gateway makes from the run's events, without opening a stream that a run with
+// no events would hold open.
+func (a *api) runTenant(ctx context.Context, runID string) (tenancy.Key, error) {
 	stream, err := a.js.Stream(ctx, natsx.StreamRunEvents)
 	if err != nil {
-		return "", connect.NewError(connect.CodeUnavailable, errors.New("open the run events stream"))
+		return tenancy.Key{}, connect.NewError(connect.CodeUnavailable, errors.New("open the run events stream"))
 	}
 	msg, err := stream.GetLastMsgForSubject(ctx, events.Subject(runID))
 	if err != nil {
 		if errors.Is(err, jetstream.ErrMsgNotFound) || errors.Is(err, nats.ErrMsgNotFound) {
-			return "", runNotFound()
+			return tenancy.Key{}, runNotFound()
 		}
-		return "", connect.NewError(connect.CodeUnavailable, errors.New("read the run's events"))
+		return tenancy.Key{}, connect.NewError(connect.CodeUnavailable, errors.New("read the run's events"))
 	}
 	var e events.Event
 	if err := json.Unmarshal(msg.Data, &e); err != nil {
-		return "", connect.NewError(connect.CodeInternal, errors.New("decode a run event"))
+		return tenancy.Key{}, connect.NewError(connect.CodeInternal, errors.New("decode a run event"))
 	}
-	return e.Tenant, nil
+	key, err := tenancy.ParseKey(e.TenantKey.String())
+	if err != nil {
+		return tenancy.Key{}, connect.NewError(connect.CodeInternal, errors.New("decode a run event"))
+	}
+	return key, nil
 }
 
 // runIdentity returns the tenant, owner user and space a run started with. The
@@ -1013,9 +1017,9 @@ func (a *api) runTenant(ctx context.Context, runID string) (string, error) {
 // NotFound; a run whose RUN_STARTED predates those fields has no owner identity
 // and fails closed for anyone but an approver with a matching space.
 type runIdentity struct {
-	Tenant string
-	User   string
-	Space  string
+	TenantKey tenancy.Key
+	User      string
+	Space     string
 }
 
 func (a *api) runIdentity(ctx context.Context, runID string) (runIdentity, error) {
@@ -1026,7 +1030,7 @@ func (a *api) runIdentity(ctx context.Context, runID string) (runIdentity, error
 	if len(history) == 0 {
 		return runIdentity{}, runNotFound()
 	}
-	ident := runIdentity{Tenant: history[0].Tenant}
+	ident := runIdentity{TenantKey: history[0].TenantKey}
 	for _, e := range history {
 		if e.Type != events.RunStarted || len(e.Payload) == 0 {
 			continue
@@ -1118,8 +1122,8 @@ func (a *api) WatchRun(
 			// sent to a caller from another tenant.
 			if first {
 				first = false
-				if e.Tenant != c.tenant {
-					return connect.NewError(connect.CodeNotFound, errors.New("run not found"))
+				if e.TenantKey != c.tenantKey {
+					return runNotFound()
 				}
 			}
 			if err := stream.Send(toRunEvent(e)); err != nil {

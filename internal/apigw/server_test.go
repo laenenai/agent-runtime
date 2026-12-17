@@ -27,6 +27,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -1085,7 +1086,7 @@ func publishAll(t *testing.T, pub events.Publisher, tenant, runID string, types 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, typ := range types {
-		e := events.Event{Tenant: tenant, RunID: runID, Type: typ, TS: time.Now().UTC()}
+		e := events.Event{TenantKey: tenancy.KeyFor(authtest.DefaultIssuer, tenant), RunID: runID, Type: typ, TS: time.Now().UTC()}
 		if err := pub.Publish(ctx, e); err != nil {
 			t.Fatalf("publish %s: %v", typ, err)
 		}
@@ -1331,7 +1332,7 @@ func TestSendMessageDuplicateNamesAcrossDevAndInputFiles(t *testing.T) {
 }
 
 // TestAuditInputRecord proves a successful intake publishes exactly one record
-// on audit.<tenant>.input with each file's name, size and plaintext SHA-256,
+// on audit.<tenant key>.input with each file's name, size and plaintext SHA-256,
 // and that neither the URL nor its host reaches the record.
 func TestAuditInputRecord(t *testing.T) {
 	t.Parallel()
@@ -1376,25 +1377,27 @@ func TestAuditInputRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("audit stream info: %v", err)
 	}
+	wantKey := tenancy.KeyFor(authtest.DefaultIssuer, "t1")
+	wantSubject := audit.InputSubject(wantKey)
 	var found []json.RawMessage
 	for seq := uint64(1); seq <= info.State.LastSeq; seq++ {
 		msg, err := stream.GetMsg(ctx, seq)
 		if err != nil {
 			continue
 		}
-		if msg.Subject == "audit.t1.input" {
+		if msg.Subject == wantSubject {
 			found = append(found, json.RawMessage(msg.Data))
 		}
 	}
 	if len(found) != 1 {
-		t.Fatalf("audit.t1.input holds %d records, want one", len(found))
+		t.Fatalf("%s holds %d records, want one", wantSubject, len(found))
 	}
 
 	var rec struct {
-		Tenant string `json:"tenant"`
-		Thread string `json:"thread"`
-		Run    string `json:"run"`
-		Files  []struct {
+		TenantKey tenancy.Key `json:"tenant_key"`
+		Thread    string      `json:"thread"`
+		Run       string      `json:"run"`
+		Files     []struct {
 			Name   string `json:"name"`
 			Size   int64  `json:"size"`
 			SHA256 string `json:"sha256"`
@@ -1403,8 +1406,8 @@ func TestAuditInputRecord(t *testing.T) {
 	if err := json.Unmarshal(found[0], &rec); err != nil {
 		t.Fatalf("decode input record: %v", err)
 	}
-	if rec.Tenant != "t1" || rec.Thread != "s1" || rec.Run != "r1" {
-		t.Errorf("record identity = %s/%s/%s, want t1/s1/r1", rec.Tenant, rec.Thread, rec.Run)
+	if rec.TenantKey != wantKey || rec.Thread != "s1" || rec.Run != "r1" {
+		t.Errorf("record identity = %s/%s/%s, want %s/s1/r1", rec.TenantKey, rec.Thread, rec.Run, wantKey)
 	}
 	if len(rec.Files) != 1 {
 		t.Fatalf("files = %d, want one", len(rec.Files))

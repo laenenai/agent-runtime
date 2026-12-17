@@ -240,7 +240,8 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	msg, err := stream.GetLastMsgForSubject(ctx, "audit.t1.control")
+	wantKey := tenancy.KeyFor(authtest.DefaultIssuer, "t1")
+	msg, err := stream.GetLastMsgForSubject(ctx, audit.ControlSubject(wantKey))
 	if err != nil {
 		t.Fatalf("GetLastMsgForSubject: %v", err)
 	}
@@ -254,8 +255,8 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 	if rec.Schema != audit.ControlSchema || rec.Action != audit.ActionStop {
 		t.Errorf("record = %+v, want schema %q and action %q", rec, audit.ControlSchema, audit.ActionStop)
 	}
-	if rec.Kind != "tool" || rec.Name != "python" || rec.Tenant != "t1" {
-		t.Errorf("record scope = %s/%s/%s, want tool/python/t1", rec.Kind, rec.Name, rec.Tenant)
+	if rec.Kind != "tool" || rec.Name != "python" || rec.TenantKey != wantKey {
+		t.Errorf("record scope = %s/%s/%s, want tool/python/%s", rec.Kind, rec.Name, rec.TenantKey, wantKey)
 	}
 	if rec.Reason != "INC-2041 duplicate bookings" || rec.By != "u1" {
 		t.Errorf("record = %+v, want the request's reason and user", rec)
@@ -315,7 +316,8 @@ func TestResumeDeletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	msg, err := stream.GetLastMsgForSubject(ctx, "audit.t1.control")
+	wantKey := tenancy.KeyFor(authtest.DefaultIssuer, "t1")
+	msg, err := stream.GetLastMsgForSubject(ctx, audit.ControlSubject(wantKey))
 	if err != nil {
 		t.Fatalf("GetLastMsgForSubject: %v", err)
 	}
@@ -326,8 +328,8 @@ func TestResumeDeletes(t *testing.T) {
 	if err := json.Unmarshal(msg.Data, &rec); err != nil {
 		t.Fatalf("decode control record: %v", err)
 	}
-	if rec.Action != audit.ActionResume || rec.Kind != "skill" || rec.Name != "invoice-intake" || rec.Tenant != "t1" {
-		t.Errorf("record = %+v, want resume skill/invoice-intake/t1", rec)
+	if rec.Action != audit.ActionResume || rec.Kind != "skill" || rec.Name != "invoice-intake" || rec.TenantKey != wantKey {
+		t.Errorf("record = %+v, want resume skill/invoice-intake/%s", rec, wantKey)
 	}
 	if rec.By != "u2" {
 		t.Errorf("by = %q, want u2", rec.By)

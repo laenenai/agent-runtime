@@ -216,11 +216,11 @@ func updatePlan(ctx context.Context, env Env, args json.RawMessage) (Result, err
 		return Result{}, errors.New("tools: update_plan: no event publisher configured")
 	}
 	event := events.Event{
-		Tenant:  env.Tenant,
-		RunID:   env.RunID,
-		StepID:  env.StepID,
-		Type:    events.StateSnapshot,
-		Payload: payload,
+		TenantKey: env.TenantKey,
+		RunID:     env.RunID,
+		StepID:    env.StepID,
+		Type:      events.StateSnapshot,
+		Payload:   payload,
 	}
 	if err := env.Events.Publish(ctx, event); err != nil {
 		return Result{}, fmt.Errorf("tools: update_plan: publish: %w", err)

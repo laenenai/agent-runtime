@@ -11,6 +11,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -191,7 +192,12 @@ func withSkills(c *skills.Catalog) envOption {
 }
 
 func testEnv(opts ...envOption) tools.Env {
-	env := tools.Env{Tenant: "t1", RunID: "r1", StepID: "s1"}
+	env := tools.Env{
+		Tenant:    "t1",
+		TenantKey: tenancy.KeyFor("https://tests.example", "t1"),
+		RunID:     "r1",
+		StepID:    "s1",
+	}
 	for _, opt := range opts {
 		opt(&env)
 	}

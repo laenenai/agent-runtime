@@ -16,6 +16,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -34,10 +35,10 @@ func publishRunStarted(t *testing.T, js jetstream.JetStream, tenant, runID, user
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := events.NewPublisher(js).Publish(ctx, events.Event{
-		Tenant:  tenant,
-		RunID:   runID,
-		Type:    events.RunStarted,
-		Payload: payload,
+		TenantKey: tenancy.KeyFor(authtest.DefaultIssuer, tenant),
+		RunID:     runID,
+		Type:      events.RunStarted,
+		Payload:   payload,
 	}); err != nil {
 		t.Fatalf("publish RUN_STARTED: %v", err)
 	}
@@ -74,10 +75,10 @@ func publishPendingApproval(t *testing.T, js jetstream.JetStream, tenant, runID,
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := events.NewPublisher(js).Publish(ctx, events.Event{
-		Tenant:  tenant,
-		RunID:   runID,
-		Type:    events.Custom,
-		Payload: payload,
+		TenantKey: tenancy.KeyFor(authtest.DefaultIssuer, tenant),
+		RunID:     runID,
+		Type:      events.Custom,
+		Payload:   payload,
 	}); err != nil {
 		t.Fatalf("publish approval.requested: %v", err)
 	}

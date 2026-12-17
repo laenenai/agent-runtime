@@ -30,6 +30,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 )
 
@@ -85,12 +86,15 @@ func (e *SandboxRefusal) Error() string { return e.Msg }
 // rather than a session: a tool cannot widen the tenant or run it publishes
 // under, because it cannot construct a different Env.
 type Env struct {
-	Tenant  string
-	RunID   string
-	StepID  string
-	Skills  *skills.Catalog
-	Sandbox Sandbox
-	Events  events.Publisher
+	// Tenant is the raw tenant id, kept for tool and MCP token claims only. It
+	// never becomes an event address; TenantKey is the address.
+	Tenant    string
+	TenantKey tenancy.Key
+	RunID     string
+	StepID    string
+	Skills    *skills.Catalog
+	Sandbox   Sandbox
+	Events    events.Publisher
 	// Context is the run's trusted context. An internal tool may forward it to
 	// its server; a web tool must not, because the destination is outside the
 	// platform.

@@ -28,6 +28,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -149,12 +150,17 @@ func (r *destructiveRun) runToken() (string, error) {
 	}, authtest.Options{})
 }
 
+// gatewayTenantKey is the tenant key of the gateway's callers in these tests:
+// the run must belong to the same (issuer, tenant) for its approvals to be
+// reachable through the gateway.
+var gatewayTenantKey = tenancy.KeyFor(authtest.DefaultIssuer, "t1")
+
 // send starts the run and records its ID. User and Space are the identity the
 // gateway's approval token carries, so the run's own user may answer it.
 func (r *destructiveRun) send(ctx context.Context, t *testing.T) {
 	t.Helper()
 	var out agent.SendOutput
-	if err := r.ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+	if err := r.ing.Call(ctx, "Thread", agent.ThreadKey(gatewayTenantKey, "s1"), "Send", agent.SendInput{
 		Tenant:   "t1",
 		Messages: userMessages("do it"),
 		User:     "u1",
@@ -300,7 +306,7 @@ func TestDestructiveNeedsPhrase(t *testing.T) {
 		t.Errorf("events lack an approved approval.resolved for %s", asked.ApprovalID)
 	}
 
-	rec, raw := waitAuditRecord(ctx, t, r.js, "t1", r.runID)
+	rec, raw := waitAuditRecord(ctx, t, r.js, gatewayTenantKey, r.runID)
 	var use *audit.ToolUse
 	for i := range rec.Tools {
 		if rec.Tools[i].Name == "mcp_notes_delete" {

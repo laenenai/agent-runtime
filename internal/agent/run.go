@@ -815,7 +815,7 @@ func (d *durableRun) nextEvent(t events.Type, cause string) events.Event {
 	}
 	id := restate.UUID(d.ctx).String()
 	ev := events.Event{
-		Tenant:        d.tenant,
+		TenantKey:     d.tenantKey,
 		RunID:         d.runID,
 		EventID:       id,
 		CorrelationID: d.correlationID(),
@@ -1176,7 +1176,7 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		cause = d.lastEventID
 	}
 	meta := StepMeta{
-		Tenant:         d.tenant,
+		TenantKey:      d.tenantKey,
 		RunID:          d.runID,
 		StepID:         stepID,
 		CorrelationID:  d.correlationID(),
@@ -1291,13 +1291,14 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	toolCtx, toolSpan := agentTracer().Start(parent, "tool.call", trace.WithAttributes(toolSpanAttrs(stepID, call.Name, toolKind, d.attempt)...))
 	defer toolSpan.End()
 	env := tools.Env{
-		Tenant:  d.tenant,
-		RunID:   d.runID,
-		StepID:  stepID,
-		Skills:  d.skills,
-		Events:  d.w.Pub,
-		Context: d.context(),
-		MCP:     d.mcpAuth(),
+		Tenant:    d.tenant,
+		TenantKey: d.tenantKey,
+		RunID:     d.runID,
+		StepID:    stepID,
+		Skills:    d.skills,
+		Events:    d.w.Pub,
+		Context:   d.context(),
+		MCP:       d.mcpAuth(),
 	}
 	startEvent, startErr := d.publishStep(stepID, d.lastStepStarted, events.ToolCallStart, toolStart{
 		ToolCallID: call.ID,

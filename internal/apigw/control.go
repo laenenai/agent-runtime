@@ -148,7 +148,7 @@ func (a *api) Stop(
 	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
 		return nil, err
 	}
-	kind, name, tenant, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
+	kind, name, tenantKey, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +195,7 @@ func (a *api) Stop(
 		Action:         audit.ActionStop,
 		Kind:           string(kind),
 		Name:           name,
-		Tenant:         tenant,
+		TenantKey:      tenantKey,
 		Reason:         reason,
 		By:             c.user,
 		At:             now,
@@ -224,7 +224,7 @@ func (a *api) Resume(
 	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
 		return nil, err
 	}
-	kind, name, tenant, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
+	kind, name, tenantKey, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +249,7 @@ func (a *api) Resume(
 		Action:         audit.ActionResume,
 		Kind:           string(kind),
 		Name:           name,
-		Tenant:         tenant,
+		TenantKey:      tenantKey,
 		By:             c.user,
 		At:             now,
 		PreviousReason: previous,
@@ -352,29 +352,29 @@ func (a *api) List(
 // through controls.Key. The tenant scope is resolved to a tenant key from the
 // issuer the request names, so a raw tenant id never becomes a key. Every value
 // here comes from the request.
-func (a *api) controlTarget(rawKind, rawName, tenant, issuer string) (controls.Kind, string, string, string, error) {
+func (a *api) controlTarget(rawKind, rawName, tenant, issuer string) (controls.Kind, string, tenancy.Key, string, error) {
 	kind := controls.Kind(rawKind)
 	switch kind {
 	case controls.KindTool, controls.KindSkill, controls.KindModel, controls.KindRuns:
 	default:
-		return "", "", "", "", controlInvalid("kind must be tool, skill, model or runs")
+		return "", "", tenancy.Key{}, "", controlInvalid("kind must be tool, skill, model or runs")
 	}
 	if kind == controls.KindRuns {
 		if rawName != "" {
-			return "", "", "", "", controlInvalid("runs has no name")
+			return "", "", tenancy.Key{}, "", controlInvalid("runs has no name")
 		}
 	} else if rawName == "" {
-		return "", "", "", "", controlInvalid("name is required")
+		return "", "", tenancy.Key{}, "", controlInvalid("name is required")
 	}
 	k, err := a.tenantKeyFor(tenant, issuer)
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", tenancy.Key{}, "", err
 	}
 	key, err := controls.Key(kind, rawName, k)
 	if err != nil {
-		return "", "", "", "", controlInvalid("switch key")
+		return "", "", tenancy.Key{}, "", controlInvalid("switch key")
 	}
-	return kind, rawName, tenant, key, nil
+	return kind, rawName, k, key, nil
 }
 
 // controlKV opens the control bucket. The key is the only writer of that

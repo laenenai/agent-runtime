@@ -8,6 +8,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 func TestActivateSkill(t *testing.T) {
@@ -100,8 +101,8 @@ func TestUpdatePlanPublishes(t *testing.T) {
 	if want := `{"plan":[{"title":"load","status":"done"},{"title":"chart","status":"in_progress"}]}`; string(e.Payload) != want {
 		t.Errorf("payload = %s, want %s", e.Payload, want)
 	}
-	if e.Tenant != "t1" || e.RunID != "r1" || e.StepID != "s1" {
-		t.Errorf("event envelope = %+v, want tenant t1, run r1, step s1", e)
+	if e.TenantKey != tenancy.KeyFor("https://tests.example", "t1") || e.RunID != "r1" || e.StepID != "s1" {
+		t.Errorf("event envelope = %+v, want tenant key %s, run r1, step s1", e, tenancy.KeyFor("https://tests.example", "t1"))
 	}
 
 	bad := invoke(t, "update_plan", `{"items":[{"title":"x","status":"later"}]}`, withPub(pub))

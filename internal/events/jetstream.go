@@ -12,6 +12,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 type jsPublisher struct{ js jetstream.JetStream }
@@ -22,6 +23,11 @@ func NewPublisher(js jetstream.JetStream) Publisher { return &jsPublisher{js: js
 func (p *jsPublisher) Publish(ctx context.Context, e Event) error {
 	if !natsx.ValidID(e.RunID) {
 		return fmt.Errorf("events: publish: run id: %w", natsx.ErrInvalidID)
+	}
+	// An event names its owner by tenant key only. A missing or malformed key
+	// would make the event unreadable and the run unowned, so it is refused.
+	if _, err := tenancy.ParseKey(e.TenantKey.String()); err != nil {
+		return fmt.Errorf("events: publish: tenant key: %w", err)
 	}
 	if e.TS.IsZero() {
 		e.TS = time.Now().UTC()

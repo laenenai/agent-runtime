@@ -10,6 +10,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // fakePub records published events.
@@ -52,7 +53,7 @@ func TestStreamModelStepAttempts(t *testing.T) {
 	t.Parallel()
 	pub := &fakePub{}
 	c := fakeLLM{"a", "b"}
-	m := agent.StepMeta{Tenant: "t1", RunID: "r1", StepID: "m1"}
+	m := agent.StepMeta{TenantKey: tenancy.KeyFor("https://tests.example", "t1"), RunID: "r1", StepID: "m1"}
 	req := llm.CompletionRequest{Model: "m", Messages: []llm.Message{{Role: "user", Content: "hi"}}}
 
 	if _, err := agent.StreamModelStep(context.Background(), c, pub, m, req); err != nil {
@@ -95,8 +96,8 @@ func TestStreamModelStepAttempts(t *testing.T) {
 		if e.StepID != "m1" {
 			t.Errorf("event %d StepID = %q, want m1", i, e.StepID)
 		}
-		if e.RunID != "r1" || e.Tenant != "t1" {
-			t.Errorf("event %d envelope = tenant %q run %q, want t1/r1", i, e.Tenant, e.RunID)
+		if e.RunID != "r1" || e.TenantKey != tenancy.KeyFor("https://tests.example", "t1") {
+			t.Errorf("event %d envelope = tenant key %q run %q, want %s/r1", i, e.TenantKey, e.RunID, tenancy.KeyFor("https://tests.example", "t1"))
 		}
 		if want := got[0].Attempt; i < 6 && e.Attempt != want {
 			t.Errorf("event %d Attempt = %q, want %q", i, e.Attempt, want)

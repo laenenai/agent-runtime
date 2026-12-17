@@ -18,8 +18,8 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
-	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -272,9 +272,9 @@ func validTargetArg(arg string) bool {
 // RecordApprovalMismatch publishes the failed-confirmation event that counts
 // toward MaxConfirmationAttempts. The event names the approval and nothing
 // else: neither the person's typo nor the model's text is recorded.
-func RecordApprovalMismatch(ctx context.Context, js jetstream.JetStream, tenant, runID, approvalID string) error {
-	if !natsx.ValidID(tenant) {
-		return fmt.Errorf("agent: approval mismatch: tenant: %w", natsx.ErrInvalidID)
+func RecordApprovalMismatch(ctx context.Context, js jetstream.JetStream, tenantKey tenancy.Key, runID, approvalID string) error {
+	if _, err := tenancy.ParseKey(tenantKey.String()); err != nil {
+		return fmt.Errorf("agent: approval mismatch: tenant key: %w", err)
 	}
 	payload, err := json.Marshal(struct {
 		Name       string `json:"name"`
@@ -288,7 +288,7 @@ func RecordApprovalMismatch(ctx context.Context, js jetstream.JetStream, tenant,
 		return fmt.Errorf("agent: approval mismatch: %w", err)
 	}
 	if err := events.NewPublisher(js).Publish(ctx, events.Event{
-		Tenant:        tenant,
+		TenantKey:     tenantKey,
 		RunID:         runID,
 		EventID:       eventID,
 		CorrelationID: telemetry.CorrelationFrom(ctx),

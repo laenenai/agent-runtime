@@ -184,7 +184,7 @@ func TestSkillChoosesSandboxImage(t *testing.T) {
 		t.Errorf("assignment image = %q, want docs: the next sandbox tool did not request the skill's image", a.Image)
 	}
 
-	rec, _ := waitAuditRecord(r.ctx, t, r.js, "t1", r.runID)
+	rec, _ := waitAuditRecord(r.ctx, t, r.js, testTenantKey("t1"), r.runID)
 	if rec.Sandbox == nil {
 		t.Fatal("audit record has no sandbox")
 	}

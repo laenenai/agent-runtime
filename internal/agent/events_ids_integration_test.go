@@ -293,7 +293,7 @@ func TestAuditRecordIDs(t *testing.T) {
 	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
 		t.Fatalf("WorkflowOutput: %v", err)
 	}
-	rec, _ := waitAuditRecord(ctx, t, js, "t1", send.RunID)
+	rec, _ := waitAuditRecord(ctx, t, js, testTenantKey("t1"), send.RunID)
 	if want := "run/" + send.RunID; rec.EventID != want {
 		t.Errorf("audit event_id = %q, want %q", rec.EventID, want)
 	}

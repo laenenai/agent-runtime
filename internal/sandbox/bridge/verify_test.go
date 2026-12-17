@@ -103,8 +103,8 @@ func TestRelayFrame(t *testing.T) {
 	if e.RunID != "r1" {
 		t.Errorf("RunID = %q, want r1", e.RunID)
 	}
-	if want := tenancy.KeyFor("https://issuer.test", "t1").String(); e.Tenant != want {
-		t.Errorf("Tenant = %q, want the tenant key %q", e.Tenant, want)
+	if want := tenancy.KeyFor("https://issuer.test", "t1"); e.TenantKey != want {
+		t.Errorf("TenantKey = %q, want the tenant key %q", e.TenantKey, want)
 	}
 	var payload struct {
 		Name   string `json:"name"`

@@ -18,9 +18,10 @@
 // bearer credential.
 //
 // Invariants:
-//   - Every record goes to audit.<tenant>.<kind>, and a tenant passes
-//     natsx.ValidID before it becomes part of a subject or a message ID. A
-//     global record uses the fixed tenant token "_global".
+//   - Every record goes to audit.<tenant key>.<kind>, and a tenant key passes
+//     tenancy.ParseKey before it becomes part of a subject or a message ID. The
+//     raw tenant id never appears in a record or subject. A global record uses
+//     the fixed tenant token "_global".
 //   - A run's message ID is run/<run_id>, so a run replayed after a crash
 //     leaves one message on the stream rather than two.
 //   - A control record's message ID is control/<kv revision>, so retrying the
@@ -42,6 +43,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // Schema identifies the record's shape. A consumer that does not understand it
@@ -57,13 +59,13 @@ const (
 
 // RunRecord is one run's content-free audit record.
 type RunRecord struct {
-	Schema     string    `json:"schema"`
-	Tenant     string    `json:"tenant"`
-	User       string    `json:"user,omitempty"`
-	Thread     string    `json:"thread"`
-	Run        string    `json:"run"`
-	StartedAt  time.Time `json:"started_at"`
-	FinishedAt time.Time `json:"finished_at"`
+	Schema     string      `json:"schema"`
+	TenantKey  tenancy.Key `json:"tenant_key"`
+	User       string      `json:"user,omitempty"`
+	Thread     string      `json:"thread"`
+	Run        string      `json:"run"`
+	StartedAt  time.Time   `json:"started_at"`
+	FinishedAt time.Time   `json:"finished_at"`
 	// Outcome is finished, error or cancelled.
 	Outcome string `json:"outcome"`
 	// Models is the set of models the run called, in first-use order.
@@ -143,25 +145,25 @@ const (
 // until when. The reason is the operator's own text; it is the only
 // operator-supplied content this record carries.
 type ControlRecord struct {
-	Schema         string     `json:"schema"`
-	Action         string     `json:"action"`
-	Kind           string     `json:"kind"`
-	Name           string     `json:"name,omitempty"`
-	Tenant         string     `json:"tenant,omitempty"`
-	Reason         string     `json:"reason,omitempty"`
-	By             string     `json:"by"`
-	At             time.Time  `json:"at"`
-	Until          *time.Time `json:"until,omitempty"`
-	PreviousReason string     `json:"previous_reason,omitempty"`
-	EventID        string     `json:"event_id"`
-	CorrelationID  string     `json:"correlation_id,omitempty"`
-	CausationID    string     `json:"causation_id,omitempty"`
-	TraceID        string     `json:"trace_id,omitempty"`
+	Schema         string      `json:"schema"`
+	Action         string      `json:"action"`
+	Kind           string      `json:"kind"`
+	Name           string      `json:"name,omitempty"`
+	TenantKey      tenancy.Key `json:"tenant_key,omitzero"`
+	Reason         string      `json:"reason,omitempty"`
+	By             string      `json:"by"`
+	At             time.Time   `json:"at"`
+	Until          *time.Time  `json:"until,omitempty"`
+	PreviousReason string      `json:"previous_reason,omitempty"`
+	EventID        string      `json:"event_id"`
+	CorrelationID  string      `json:"correlation_id,omitempty"`
+	CausationID    string      `json:"causation_id,omitempty"`
+	TraceID        string      `json:"trace_id,omitempty"`
 }
 
-// Subject is the NATS subject carrying a tenant's run audit records. tenant
-// must pass natsx.ValidID; Publish checks it before using the result.
-func Subject(tenant string) string { return "audit." + tenant + ".run" }
+// Subject is the NATS subject carrying a tenant's run audit records. key must
+// be a well-formed tenant key; Publish checks it before using the result.
+func Subject(key tenancy.Key) string { return "audit." + key.String() + ".run" }
 
 // InputSchema identifies an intake record's shape.
 const InputSchema = "agent-runtime.audit.input.v1"
@@ -171,7 +173,7 @@ const InputSchema = "agent-runtime.audit.input.v1"
 // presigned URL is a bearer credential.
 type InputRecord struct {
 	Schema        string            `json:"schema"`
-	Tenant        string            `json:"tenant"`
+	TenantKey     tenancy.Key       `json:"tenant_key"`
 	Thread        string            `json:"thread"`
 	Run           string            `json:"run"`
 	Files         []InputFileRecord `json:"files,omitempty"`
@@ -190,25 +192,25 @@ type InputFileRecord struct {
 }
 
 // InputSubject is the NATS subject carrying a tenant's input audit records.
-// PublishInput checks the tenant before using the result.
-func InputSubject(tenant string) string { return "audit." + tenant + ".input" }
+// PublishInput checks the key before using the result.
+func InputSubject(key tenancy.Key) string { return "audit." + key.String() + ".input" }
 
-// ControlSubject is the NATS subject carrying control records for tenant. An
-// empty tenant is the global scope. PublishControl checks the tenant before
-// using the result.
-func ControlSubject(tenant string) string {
-	if tenant == "" {
+// ControlSubject is the NATS subject carrying control records for key. The
+// zero key is the global scope. PublishControl checks the key before using the
+// result.
+func ControlSubject(key tenancy.Key) string {
+	if key.IsZero() {
 		return "audit._global.control"
 	}
-	return "audit." + tenant + ".control"
+	return "audit." + key.String() + ".control"
 }
 
 // Publish writes rec to the tenant's audit subject with Nats-Msg-Id
 // run/<run_id>. The message ID makes a republished record a no-op, so a run
 // that is retried after a crash still produces exactly one message.
 func Publish(ctx context.Context, js jetstream.JetStream, rec RunRecord) error {
-	if !natsx.ValidID(rec.Tenant) {
-		return fmt.Errorf("audit: publish: tenant: %w", natsx.ErrInvalidID)
+	if err := validateTenantKey(rec.TenantKey); err != nil {
+		return fmt.Errorf("audit: publish: tenant key: %w", err)
 	}
 	if !natsx.ValidID(rec.Run) {
 		return fmt.Errorf("audit: publish: run: %w", natsx.ErrInvalidID)
@@ -218,7 +220,7 @@ func Publish(ctx context.Context, js jetstream.JetStream, rec RunRecord) error {
 	if err != nil {
 		return fmt.Errorf("audit: encode run %s: %w", rec.Run, err)
 	}
-	if err := publishMsg(ctx, js, Subject(rec.Tenant), data, "run/"+rec.Run); err != nil {
+	if err := publishMsg(ctx, js, Subject(rec.TenantKey), data, "run/"+rec.Run); err != nil {
 		return fmt.Errorf("audit: publish run %s: %w", rec.Run, err)
 	}
 	return nil
@@ -229,8 +231,8 @@ func Publish(ctx context.Context, js jetstream.JetStream, rec RunRecord) error {
 // identifier that reaches the subject or message ID is validated first; the
 // record carries no URL.
 func PublishInput(ctx context.Context, js jetstream.JetStream, rec InputRecord) error {
-	if !natsx.ValidID(rec.Tenant) {
-		return fmt.Errorf("audit: publish input: tenant: %w", natsx.ErrInvalidID)
+	if err := validateTenantKey(rec.TenantKey); err != nil {
+		return fmt.Errorf("audit: publish input: tenant key: %w", err)
 	}
 	if !natsx.ValidID(rec.Thread) {
 		return fmt.Errorf("audit: publish input: thread: %w", natsx.ErrInvalidID)
@@ -243,7 +245,7 @@ func PublishInput(ctx context.Context, js jetstream.JetStream, rec InputRecord) 
 	if err != nil {
 		return fmt.Errorf("audit: encode input for run %s: %w", rec.Run, err)
 	}
-	if err := publishMsg(ctx, js, InputSubject(rec.Tenant), data, "input/"+rec.Run); err != nil {
+	if err := publishMsg(ctx, js, InputSubject(rec.TenantKey), data, "input/"+rec.Run); err != nil {
 		return fmt.Errorf("audit: publish input for run %s: %w", rec.Run, err)
 	}
 	return nil
@@ -254,8 +256,10 @@ func PublishInput(ctx context.Context, js jetstream.JetStream, rec InputRecord) 
 // revision of the change. The message ID makes a republished record a no-op
 // without collapsing two distinct changes.
 func PublishControl(ctx context.Context, js jetstream.JetStream, rec ControlRecord, revision uint64) error {
-	if rec.Tenant != "" && !natsx.ValidID(rec.Tenant) {
-		return fmt.Errorf("audit: publish control: tenant: %w", natsx.ErrInvalidID)
+	if !rec.TenantKey.IsZero() {
+		if err := validateTenantKey(rec.TenantKey); err != nil {
+			return fmt.Errorf("audit: publish control: tenant key: %w", err)
+		}
 	}
 	switch rec.Action {
 	case ActionStop, ActionResume:
@@ -271,10 +275,17 @@ func PublishControl(ctx context.Context, js jetstream.JetStream, rec ControlReco
 		return fmt.Errorf("audit: encode control %s: %w", rec.Action, err)
 	}
 	msgID := fmt.Sprintf("control/%d", revision)
-	if err := publishMsg(ctx, js, ControlSubject(rec.Tenant), data, msgID); err != nil {
+	if err := publishMsg(ctx, js, ControlSubject(rec.TenantKey), data, msgID); err != nil {
 		return fmt.Errorf("audit: publish control %s: %w", rec.Action, err)
 	}
 	return nil
+}
+
+// validateTenantKey checks that key is a well-formed tenant key read back or
+// derived before it becomes part of a subject or message ID.
+func validateTenantKey(key tenancy.Key) error {
+	_, err := tenancy.ParseKey(key.String())
+	return err
 }
 
 // publishMsg publishes data to subject with the W3C trace context in ctx as a

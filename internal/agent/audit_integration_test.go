@@ -23,6 +23,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -54,7 +55,7 @@ func demoCatalog(t *testing.T) *skills.Catalog {
 // waitAuditRecord waits for the run's record on the tenant's audit subject and
 // returns it with the raw stored bytes, so a test can also assert that nothing
 // from the conversation reached the stream.
-func waitAuditRecord(ctx context.Context, t *testing.T, js jetstream.JetStream, tenant, runID string) (audit.RunRecord, string) {
+func waitAuditRecord(ctx context.Context, t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, runID string) (audit.RunRecord, string) {
 	t.Helper()
 
 	stream, err := js.Stream(ctx, natsx.StreamAuditEvents)
@@ -72,7 +73,7 @@ func waitAuditRecord(ctx context.Context, t *testing.T, js jetstream.JetStream, 
 			if err != nil {
 				continue
 			}
-			if msg.Subject != audit.Subject(tenant) {
+			if msg.Subject != audit.Subject(tenantKey) {
 				continue
 			}
 			var rec audit.RunRecord
@@ -156,12 +157,12 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 		t.Fatalf("WorkflowOutput: %v", err)
 	}
 
-	rec, raw := waitAuditRecord(ctx, t, js, "t1", send.RunID)
+	rec, raw := waitAuditRecord(ctx, t, js, testTenantKey("t1"), send.RunID)
 	if rec.Schema != audit.Schema {
 		t.Errorf("schema = %q, want %q", rec.Schema, audit.Schema)
 	}
-	if rec.Tenant != "t1" || rec.Thread != "s1" || rec.Run != send.RunID {
-		t.Errorf("record identity = tenant %q thread %q run %q", rec.Tenant, rec.Thread, rec.Run)
+	if rec.TenantKey != testTenantKey("t1") || rec.Thread != "s1" || rec.Run != send.RunID {
+		t.Errorf("record identity = tenant key %q thread %q run %q", rec.TenantKey, rec.Thread, rec.Run)
 	}
 	if rec.Outcome != audit.OutcomeFinished {
 		t.Errorf("outcome = %q, want %q", rec.Outcome, audit.OutcomeFinished)
@@ -287,7 +288,7 @@ func TestAuditCarriesSpace(t *testing.T) {
 		t.Fatalf("WorkflowOutput: %v", err)
 	}
 
-	rec, _ := waitAuditRecord(ctx, t, js, "t1", send.RunID)
+	rec, _ := waitAuditRecord(ctx, t, js, testTenantKey("t1"), send.RunID)
 	if rec.Space != "sp9" {
 		t.Errorf("space = %q, want sp9", rec.Space)
 	}
@@ -353,7 +354,7 @@ func TestCancelledRunAudited(t *testing.T) {
 		t.Fatal("WorkflowOutput succeeded, want the cancelled run to fail")
 	}
 
-	rec, _ := waitAuditRecord(ctx, t, js, "t1", send.RunID)
+	rec, _ := waitAuditRecord(ctx, t, js, testTenantKey("t1"), send.RunID)
 	if rec.Outcome != audit.OutcomeCancelled {
 		t.Errorf("outcome = %q, want %q", rec.Outcome, audit.OutcomeCancelled)
 	}

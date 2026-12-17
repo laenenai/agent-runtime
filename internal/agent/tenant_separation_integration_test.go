@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
@@ -21,6 +23,7 @@ import (
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -28,6 +31,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/kinfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -265,6 +269,26 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		t.Errorf("SandboxIDs did not separate: kin %q dev %q", got, other)
 	}
 
+	// Each run's events and audit record carry its own issuer's tenant key,
+	// land on that key's audit subject, and never name the raw tenant.
+	for _, run := range []struct {
+		id  string
+		key tenancy.Key
+	}{
+		{id: kinSent.Msg.GetRunId(), key: kinTenantKey},
+		{id: devSent.Msg.GetRunId(), key: devTenantKey},
+	} {
+		requireRunEventsKeyed(ctx, t, js, run.id, run.key)
+		rec, raw := waitAuditRecord(ctx, t, js, run.key, run.id)
+		if rec.TenantKey != run.key {
+			t.Errorf("run %s audit tenant key = %q, want %q", run.id, rec.TenantKey, run.key)
+		}
+		requireNoRawTenant(t, "audit record of "+run.id, raw)
+	}
+	if audit.Subject(kinTenantKey) == audit.Subject(devTenantKey) {
+		t.Fatalf("both issuers share audit subject %q", audit.Subject(kinTenantKey))
+	}
+
 	seenThreadKeys := map[string]bool{}
 	for _, row := range testenv.RestateQuery(t, ing,
 		"select service_key from state where service_name = 'Thread'") {
@@ -274,5 +298,47 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 	}
 	if !seenThreadKeys[kinKey] || !seenThreadKeys[devKey] {
 		t.Fatalf("Restate Thread keys = %v, want both %q and %q", seenThreadKeys, kinKey, devKey)
+	}
+}
+
+// requireRunEventsKeyed proves every stored event of runID carries key and
+// none names the raw tenant.
+func requireRunEventsKeyed(ctx context.Context, t *testing.T, js jetstream.JetStream, runID string, key tenancy.Key) {
+	t.Helper()
+	stream, err := js.Stream(ctx, natsx.StreamRunEvents)
+	if err != nil {
+		t.Fatalf("Stream %s: %v", natsx.StreamRunEvents, err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("run events stream info: %v", err)
+	}
+	found := 0
+	for seq := uint64(1); seq <= info.State.LastSeq; seq++ {
+		msg, err := stream.GetMsg(ctx, seq)
+		if err != nil || msg.Subject != events.Subject(runID) {
+			continue
+		}
+		found++
+		var e events.Event
+		if err := json.Unmarshal(msg.Data, &e); err != nil {
+			t.Fatalf("decode event of %s: %v", runID, err)
+		}
+		if e.TenantKey != key {
+			t.Errorf("event %s of %s tenant key = %q, want %q", e.Type, runID, e.TenantKey, key)
+		}
+		requireNoRawTenant(t, "event of "+runID, string(msg.Data))
+	}
+	if found == 0 {
+		t.Fatalf("run %s has no stored events", runID)
+	}
+}
+
+// requireNoRawTenant fails if a stored record has a "tenant" field or the raw
+// tenant id as a JSON string.
+func requireNoRawTenant(t *testing.T, what, raw string) {
+	t.Helper()
+	if strings.Contains(raw, `"tenant"`) || strings.Contains(raw, `"`+separateTenant+`"`) {
+		t.Errorf("%s carries the raw tenant: %s", what, raw)
 	}
 }

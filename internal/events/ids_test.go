@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // TestEventJSONFields proves the four id fields marshal under their JSON names,
@@ -13,7 +14,7 @@ func TestEventJSONFields(t *testing.T) {
 	t.Parallel()
 
 	full := events.Event{
-		Tenant:        "t1",
+		TenantKey:     tenancy.KeyFor("https://tests.example", "t1"),
 		RunID:         "r1",
 		EventID:       "ev-1",
 		CorrelationID: "corr-1",
@@ -40,7 +41,7 @@ func TestEventJSONFields(t *testing.T) {
 		}
 	}
 
-	empty := events.Event{Tenant: "t1", RunID: "r1", Type: events.RunStarted}
+	empty := events.Event{TenantKey: tenancy.KeyFor("https://tests.example", "t1"), RunID: "r1", Type: events.RunStarted}
 	b, err = json.Marshal(empty)
 	if err != nil {
 		t.Fatalf("marshal empty event: %v", err)

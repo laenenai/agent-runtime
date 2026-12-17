@@ -3,6 +3,8 @@ package audit_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,12 +12,14 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
 func TestSubject(t *testing.T) {
 	t.Parallel()
-	if got, want := audit.Subject("t1"), "audit.t1.run"; got != want {
+	key := tenancy.KeyFor("https://tests.example", "t1")
+	if got, want := audit.Subject(key), "audit."+key.String()+".run"; got != want {
 		t.Fatalf("Subject = %q, want %q", got, want)
 	}
 }
@@ -67,9 +71,10 @@ func TestPublishDedups(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
+	key := tenancy.KeyFor("https://tests.example", "t1")
 	rec := audit.RunRecord{
 		Schema:     audit.Schema,
-		Tenant:     "t1",
+		TenantKey:  key,
 		Thread:     "s1",
 		Run:        "r1",
 		StartedAt:  time.Unix(1, 0).UTC(),
@@ -99,7 +104,7 @@ func TestPublishDedups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMsg: %v", err)
 	}
-	if want := "audit.t1.run"; msg.Subject != want {
+	if want := audit.Subject(key); msg.Subject != want {
 		t.Errorf("message subject = %q, want %q", msg.Subject, want)
 	}
 	var stored audit.RunRecord
@@ -118,21 +123,20 @@ func TestPublishRejectsInvalidIDs(t *testing.T) {
 
 	ctx := context.Background()
 	_, js := testenv.NATS(t)
+	key := tenancy.KeyFor("https://tests.example", "t1")
 	cases := []struct {
 		name string
 		rec  audit.RunRecord
+		want error
 	}{
-		{name: "tenant", rec: audit.RunRecord{Tenant: "a.b", Run: "r1"}},
-		{name: "run", rec: audit.RunRecord{Tenant: "t1", Run: "../r1"}},
+		{name: "tenant key", rec: audit.RunRecord{Run: "r1"}, want: tenancy.ErrInvalidKey},
+		{name: "run", rec: audit.RunRecord{TenantKey: key, Run: "../r1"}, want: natsx.ErrInvalidID},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := audit.Publish(ctx, js, tc.rec)
-			if err == nil {
-				t.Fatal("want an error for an invalid identifier")
-			}
-			if !strings.Contains(err.Error(), "invalid identifier") {
-				t.Errorf("error = %v, want it to mention the invalid identifier", err)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
 			}
 		})
 	}
@@ -140,7 +144,8 @@ func TestPublishRejectsInvalidIDs(t *testing.T) {
 
 func TestInputSubject(t *testing.T) {
 	t.Parallel()
-	if got, want := audit.InputSubject("t1"), "audit.t1.input"; got != want {
+	key := tenancy.KeyFor("https://tests.example", "t1")
+	if got, want := audit.InputSubject(key), "audit."+key.String()+".input"; got != want {
 		t.Fatalf("InputSubject = %q, want %q", got, want)
 	}
 }
@@ -154,11 +159,12 @@ func TestPublishInput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
+	key := tenancy.KeyFor("https://tests.example", "t1")
 	rec := audit.InputRecord{
-		Schema: audit.InputSchema,
-		Tenant: "t1",
-		Thread: "s1",
-		Run:    "r1",
+		Schema:    audit.InputSchema,
+		TenantKey: key,
+		Thread:    "s1",
+		Run:       "r1",
 		Files: []audit.InputFileRecord{
 			{Name: "a.pdf", Size: 10, SHA256: strings.Repeat("a", 64)},
 		},
@@ -184,7 +190,7 @@ func TestPublishInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMsg: %v", err)
 	}
-	if want := "audit.t1.input"; msg.Subject != want {
+	if want := audit.InputSubject(key); msg.Subject != want {
 		t.Errorf("message subject = %q, want %q", msg.Subject, want)
 	}
 	var stored audit.InputRecord
@@ -196,12 +202,105 @@ func TestPublishInput(t *testing.T) {
 	}
 
 	for _, bad := range []audit.InputRecord{
-		{Tenant: "a.b", Thread: "s1", Run: "r1"},
-		{Tenant: "t1", Thread: "a/b", Run: "r1"},
-		{Tenant: "t1", Thread: "s1", Run: "../r1"},
+		{Thread: "s1", Run: "r1"},
+		{TenantKey: key, Thread: "a/b", Run: "r1"},
+		{TenantKey: key, Thread: "s1", Run: "../r1"},
 	} {
 		if err := audit.PublishInput(ctx, js, bad); err == nil {
 			t.Errorf("PublishInput(%+v) succeeded, want an invalid identifier error", bad)
 		}
+	}
+}
+
+// TestAuditSubjectsPerIssuer proves run, input and control records for two
+// issuers with the same raw tenant id land on different audit subjects, and
+// that neither a subject nor a stored record carries the raw tenant id.
+func TestAuditSubjectsPerIssuer(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+
+	const rawTenant = "acme-raw-tenant"
+	keyA := tenancy.KeyFor("https://issuer-a.example", rawTenant)
+	keyB := tenancy.KeyFor("https://issuer-b.example", rawTenant)
+	if keyA == keyB {
+		t.Fatalf("two issuers for the same tenant share key %q", keyA)
+	}
+
+	for i, key := range []tenancy.Key{keyA, keyB} {
+		runID := fmt.Sprintf("r%d", i+1)
+		if err := audit.Publish(ctx, js, audit.RunRecord{
+			Schema:     audit.Schema,
+			TenantKey:  key,
+			Thread:     "s1",
+			Run:        runID,
+			StartedAt:  time.Unix(1, 0).UTC(),
+			FinishedAt: time.Unix(2, 0).UTC(),
+			Outcome:    audit.OutcomeFinished,
+		}); err != nil {
+			t.Fatalf("Publish(%q): %v", key, err)
+		}
+		if err := audit.PublishInput(ctx, js, audit.InputRecord{
+			Schema:    audit.InputSchema,
+			TenantKey: key,
+			Thread:    "s1",
+			Run:       runID,
+		}); err != nil {
+			t.Fatalf("PublishInput(%q): %v", key, err)
+		}
+		if err := audit.PublishControl(ctx, js, audit.ControlRecord{
+			Schema:    audit.ControlSchema,
+			Action:    audit.ActionStop,
+			Kind:      "tool",
+			Name:      "python",
+			TenantKey: key,
+			Reason:    "test",
+			By:        "u1",
+			At:        time.Unix(1, 0).UTC(),
+		}, uint64(i+1)); err != nil {
+			t.Fatalf("PublishControl(%q): %v", key, err)
+		}
+	}
+
+	stream, err := js.Stream(ctx, natsx.StreamAuditEvents)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	seen := map[string]bool{}
+	for seq := uint64(1); seq <= info.State.LastSeq; seq++ {
+		msg, err := stream.GetMsg(ctx, seq)
+		if err != nil {
+			continue
+		}
+		seen[msg.Subject] = true
+		if strings.Contains(string(msg.Data), rawTenant) || strings.Contains(string(msg.Data), `"tenant"`) {
+			t.Errorf("record on %q carries the raw tenant: %s", msg.Subject, msg.Data)
+		}
+	}
+
+	for _, key := range []tenancy.Key{keyA, keyB} {
+		for _, subject := range []string{
+			audit.Subject(key),
+			audit.InputSubject(key),
+			audit.ControlSubject(key),
+		} {
+			if !seen[subject] {
+				t.Errorf("no record arrived on %q; subjects = %v", subject, seen)
+			}
+			if strings.Contains(subject, rawTenant) {
+				t.Errorf("subject %q carries the raw tenant id", subject)
+			}
+		}
+	}
+	if audit.Subject(keyA) == audit.Subject(keyB) ||
+		audit.InputSubject(keyA) == audit.InputSubject(keyB) ||
+		audit.ControlSubject(keyA) == audit.ControlSubject(keyB) {
+		t.Errorf("two issuers for the same tenant collide on an audit subject")
 	}
 }
