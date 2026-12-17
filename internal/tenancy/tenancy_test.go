@@ -1,0 +1,76 @@
+package tenancy_test
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+)
+
+func TestKeyForStable(t *testing.T) {
+	t.Parallel()
+	pattern := regexp.MustCompile(`^tn_[0-9a-f]{32}$`)
+	first := tenancy.KeyFor("https://a", "t1")
+	if second := tenancy.KeyFor("https://a", "t1"); first != second {
+		t.Fatalf("KeyFor not stable: %q != %q", first, second)
+	}
+	if got := first.String(); !pattern.MatchString(got) {
+		t.Errorf("key %q does not match %s", got, pattern)
+	}
+	if !natsx.ValidID(first.String()) {
+		t.Errorf("key %q is not natsx.ValidID-safe", first)
+	}
+}
+
+func TestKeyForSeparatesIssuers(t *testing.T) {
+	t.Parallel()
+	if a, b := tenancy.KeyFor("https://a", "t1"), tenancy.KeyFor("https://b", "t1"); a == b {
+		t.Errorf("keys for different issuers must differ: %q", a)
+	}
+}
+
+func TestKeyForNoConcatAmbiguity(t *testing.T) {
+	t.Parallel()
+	if a, b := tenancy.KeyFor("a", "bc"), tenancy.KeyFor("ab", "c"); a == b {
+		t.Errorf("KeyFor has concatenation ambiguity: %q", a)
+	}
+}
+
+func TestParseKeyRefusesMalformed(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{
+		"",
+		"t1",
+		"tn_XYZ",
+		"tn_" + strings.Repeat("a", 31),
+		"kt_" + strings.Repeat("a", 32),
+		tenancy.KeyFor("https://a", "t1").String() + "\n",
+	} {
+		if _, err := tenancy.ParseKey(s); err == nil {
+			t.Errorf("ParseKey(%q) accepted malformed key: %q", s, s)
+		}
+	}
+}
+
+func TestIssuerKeyFor(t *testing.T) {
+	t.Parallel()
+	pattern := regexp.MustCompile(`^ap_[0-9a-f]{32}$`)
+	first := tenancy.IssuerKeyFor("https://a")
+	if second := tenancy.IssuerKeyFor("https://a"); first != second {
+		t.Fatalf("IssuerKeyFor not stable: %q != %q", first, second)
+	}
+	if got := first.String(); !pattern.MatchString(got) {
+		t.Errorf("issuer key %q does not match %s", got, pattern)
+	}
+	if string(first) == tenancy.KeyFor("https://a", "https://a").String() {
+		t.Errorf("issuer key must differ from tenant key for same string")
+	}
+	if parsed, err := tenancy.ParseIssuerKey(first.String()); err != nil || parsed != first {
+		t.Errorf("ParseIssuerKey(%q) = %q, %v; want %q, nil", first, parsed, err, first)
+	}
+	if _, err := tenancy.ParseIssuerKey("ap_XYZ"); err == nil {
+		t.Error("ParseIssuerKey accepted malformed issuer key")
+	}
+}
