@@ -1,0 +1,470 @@
+// Package kinfake is an in-process Kin for the runtime's contract tests. It
+// signs the objects Kin signs with a real ES256 key, publishes the matching
+// JWKS, and serves the one Kin endpoint the runtime calls in R1:
+// GetThreadSettings. It is a test double, never part of the runtime binary.
+package kinfake
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/laenenai/agent-runtime/internal/kinauth"
+)
+
+// The typ values and Kin identifiers this fake speaks. They mirror the
+// contract's constants; kinauth deliberately keeps its copies unexported.
+const (
+	typThreadSettings = "kin-thread-settings+jwt"
+	typMessage        = "kin-message+jwt"
+	typApproval       = "kin-approval+jwt"
+	typControl        = "kin-control+jwt"
+	typCall           = "runtime-call+jwt"
+
+	kinSkillsAud         = "kin-skills"
+	scopeThreadsSettings = "threads.settings"
+
+	jwksPath             = "/.well-known/jwks.json"
+	getThreadSettingsRPC = "/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings"
+	getThreadSettings    = "GetThreadSettings"
+)
+
+// Options configures one fake Kin. RuntimeJWKSURL is where the fake fetches the
+// runtime's keys to verify call tokens; when it is empty every
+// GetThreadSettings call is refused.
+type Options struct {
+	Iss            string
+	DeploymentID   string
+	RuntimeJWKSURL string
+}
+
+// Call is one request the runtime made to the fake: the Kin RPC name and the
+// scope the call token carried, if it parsed.
+type Call struct {
+	Method, Scope string
+}
+
+// Kin is the fake server and its signing state. It is safe for concurrent use.
+type Kin struct {
+	opts   Options
+	server *httptest.Server
+	key    *ecdsa.PrivateKey
+	kid    string
+	jwks   []byte
+
+	mu       sync.Mutex
+	settings map[string]string
+	calls    []Call
+	down     bool
+}
+
+// Start runs a fake Kin until the test finishes. The ES256 key is generated
+// fresh for every test, so one test's tokens never verify in another.
+func Start(t *testing.T, opts Options) *Kin {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("kinfake: generate ES256 key: %v", err)
+	}
+	k := &Kin{
+		opts:     opts,
+		key:      key,
+		kid:      "kin-fake",
+		settings: make(map[string]string),
+	}
+	k.jwks, err = json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+		Key:       &key.PublicKey,
+		KeyID:     k.kid,
+		Algorithm: string(jose.ES256),
+		Use:       "sig",
+	}}})
+	if err != nil {
+		t.Fatalf("kinfake: marshal JWKS: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(jwksPath, k.handleJWKS)
+	mux.HandleFunc(getThreadSettingsRPC, k.handleGetThreadSettings)
+	k.server = httptest.NewServer(mux)
+	t.Cleanup(k.server.Close)
+	return k
+}
+
+// JWKSURL is the key set a runtime registry pins for this issuer.
+func (k *Kin) JWKSURL() string { return k.server.URL + jwksPath }
+
+// Endpoint is Kin's service-caller base URL.
+func (k *Kin) Endpoint() string { return k.server.URL }
+
+// RegistryEntry is the issuer configuration the runtime loads: the fake is a
+// dev issuer, accepts every object type, and binds to its deployment.
+func (k *Kin) RegistryEntry() kinauth.Issuer {
+	return kinauth.Issuer{
+		Iss:          k.opts.Iss,
+		JWKSURL:      k.JWKSURL(),
+		DeploymentID: k.opts.DeploymentID,
+		Typs:         []string{typThreadSettings, typMessage, typApproval, typControl},
+		Dev:          true,
+	}
+}
+
+// SetSettings makes raw the document served for thread. It is served exactly
+// as stored, so a test can put any document (valid or not) behind the call.
+func (k *Kin) SetSettings(thread, raw string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.settings[thread] = raw
+}
+
+// Calls returns every GetThreadSettings request the fake has seen, oldest
+// first. The slice is a copy.
+func (k *Kin) Calls() []Call {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return append([]Call(nil), k.calls...)
+}
+
+// Down makes every endpoint answer 503, or starts serving again.
+func (k *Kin) Down(down bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.down = down
+}
+
+// SignSettings signs s as a thread-settings document. An empty Iss or Aud
+// falls back to the fake's configuration, while a caller that sets them can
+// deliberately sign a document for another deployment or issuer.
+func (k *Kin) SignSettings(s kinauth.Settings) string {
+	iss, aud := s.Iss, s.Aud
+	if iss == "" {
+		iss = k.opts.Iss
+	}
+	if aud == "" {
+		aud = k.opts.DeploymentID
+	}
+	doc := map[string]any{
+		"iss":              iss,
+		"aud":              aud,
+		"iat":              s.IAT,
+		"thread":           s.Thread,
+		"tenant":           s.Tenant,
+		"space":            s.Space,
+		"owner":            s.Owner,
+		"settings_version": s.Version,
+		"ceiling": map[string]any{
+			"level":        s.Ceiling.Level,
+			"compartments": s.Ceiling.Compartments,
+		},
+		"limits": map[string]any{
+			"model_calls":           s.Limits.ModelCalls,
+			"seconds":               s.Limits.Seconds,
+			"max_approvals_per_run": s.Limits.MaxApprovalsPerRun,
+			"max_run_seconds":       s.Limits.MaxRunSeconds,
+		},
+		"approval_wait_seconds": s.ApprovalWaitSeconds,
+		"approval_hold_seconds": s.ApprovalHoldSeconds,
+		"model_policy": map[string]any{
+			"allowed_classes": s.ModelPolicy.AllowedClasses,
+			"allowed_models":  s.ModelPolicy.AllowedModels,
+		},
+	}
+	if s.Ctx != nil {
+		doc["ctx"] = s.Ctx
+	}
+	return k.sign(typThreadSettings, doc)
+}
+
+// SignMessage signs m as a message token. A message token does not carry aud
+// in its Go form, so the fake adds the configured deployment id.
+func (k *Kin) SignMessage(m kinauth.MessageToken) string {
+	iss := m.Iss
+	if iss == "" {
+		iss = k.opts.Iss
+	}
+	claims := map[string]any{
+		"iss":              iss,
+		"aud":              k.opts.DeploymentID,
+		"sub":              m.Sub,
+		"tenant":           m.Tenant,
+		"thread":           m.Thread,
+		"settings_version": m.SettingsVersion,
+		"jti":              m.JTI,
+		"iat":              m.IAT,
+		"exp":              m.EXP,
+	}
+	if m.Inputs != "" {
+		claims["inputs"] = m.Inputs
+	}
+	if m.Agent != "" {
+		claims["agent"] = m.Agent
+	}
+	if m.Grant != "" {
+		claims["grant"] = m.Grant
+	}
+	if m.Ctx != nil {
+		claims["ctx"] = m.Ctx
+	}
+	return k.sign(typMessage, claims)
+}
+
+// SignControl signs an R3 control command. Missing iss and aud are filled in
+// from the fake's configuration; every other claim is the caller's.
+func (k *Kin) SignControl(claims map[string]any) string {
+	return k.signWithDefaults(typControl, claims)
+}
+
+// SignApproval signs an R3 approval command. Missing iss and aud are filled in
+// from the fake's configuration; every other claim is the caller's.
+func (k *Kin) SignApproval(claims map[string]any) string {
+	return k.signWithDefaults(typApproval, claims)
+}
+
+// signWithDefaults copies claims and adds the envelope members Kin always
+// controls, so a test only spells out the command's own members.
+func (k *Kin) signWithDefaults(typ string, claims map[string]any) string {
+	doc := make(map[string]any, len(claims)+2)
+	for name, value := range claims {
+		doc[name] = value
+	}
+	if _, ok := doc["iss"]; !ok {
+		doc["iss"] = k.opts.Iss
+	}
+	if _, ok := doc["aud"]; !ok {
+		doc["aud"] = k.opts.DeploymentID
+	}
+	return k.sign(typ, doc)
+}
+
+// sign marshals claims and returns a compact JWS with alg ES256 and typ. The
+// fake builds every payload itself, so the only failure here is an invalid
+// key, which Start already ruled out; an empty string means the test's own
+// signature check will fail loudly.
+func (k *Kin) sign(typ string, claims any) string {
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return ""
+	}
+	opts := (&jose.SignerOptions{}).
+		WithType(jose.ContentType(typ)).
+		WithHeader("kid", k.kid)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: k.key}, opts)
+	if err != nil {
+		return ""
+	}
+	obj, err := signer.Sign(payload)
+	if err != nil {
+		return ""
+	}
+	raw, err := obj.CompactSerialize()
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+// Bounds on the fake's own reads. They keep a malformed test request from
+// growing memory without limit.
+const (
+	maxRequestBytes = 1 << 20
+	maxJWKSBytes    = 1 << 20
+	fetchTimeout    = 5 * time.Second
+)
+
+// isDown reports whether every endpoint should answer 503.
+func (k *Kin) isDown() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.down
+}
+
+// record appends one observed GetThreadSettings call.
+func (k *Kin) record(call Call) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.calls = append(k.calls, call)
+}
+
+// handleJWKS serves the ES256 public key the runtime registry pins.
+func (k *Kin) handleJWKS(w http.ResponseWriter, _ *http.Request) {
+	if k.isDown() {
+		http.Error(w, "kinfake: down", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(k.jwks)
+}
+
+// handleGetThreadSettings is Kin's only R1 endpoint. It refuses anything but
+// POST, a body that is not a thread request, a call token that does not verify
+// against the runtime's JWKS, and a thread the test has not set.
+func (k *Kin) handleGetThreadSettings(w http.ResponseWriter, r *http.Request) {
+	if k.isDown() {
+		http.Error(w, "kinfake: down", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "kinfake: method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		ThreadID string `json:"thread_id"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.ThreadID == "" {
+		http.Error(w, "kinfake: invalid_argument", http.StatusBadRequest)
+		return
+	}
+
+	scope, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"))
+	k.record(Call{Method: getThreadSettings, Scope: scope})
+	if !ok {
+		http.Error(w, "kinfake: unauthenticated", http.StatusUnauthorized)
+		return
+	}
+
+	k.mu.Lock()
+	raw, found := k.settings[req.ThreadID]
+	k.mu.Unlock()
+	if !found {
+		http.Error(w, "kinfake: not_found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"settings": raw})
+}
+
+// callHeader is the part of a call token's protected header the fake checks.
+type callHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+	Typ string `json:"typ"`
+}
+
+// verifyCall checks a Bearer call token the way Kin does: EdDSA against the
+// runtime's pinned JWKS, typ runtime-call+jwt, aud kin-skills, and scope
+// threads.settings. It returns the scope it read for Calls, and whether the
+// request may proceed.
+func (k *Kin) verifyCall(ctx context.Context, authorization string) (string, bool) {
+	const prefix = "Bearer "
+	if !strings.HasPrefix(authorization, prefix) {
+		return "", false
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(authorization, prefix))
+	if raw == "" || k.opts.RuntimeJWKSURL == "" {
+		return "", false
+	}
+
+	hdr, ok := parseCallHeader(raw)
+	if !ok || hdr.Alg != string(jose.EdDSA) || hdr.Typ != typCall || hdr.Kid == "" {
+		return "", false
+	}
+	signed, err := jose.ParseSignedCompact(raw, []jose.SignatureAlgorithm{jose.EdDSA})
+	if err != nil || len(signed.Signatures) != 1 {
+		return "", false
+	}
+	keys, err := k.runtimeKeys(ctx)
+	if err != nil {
+		return "", false
+	}
+	var payload []byte
+	for _, key := range keys.Key(hdr.Kid) {
+		if key.Key == nil {
+			continue
+		}
+		if verified, err := signed.Verify(key); err == nil {
+			payload = verified
+			break
+		}
+	}
+	if payload == nil {
+		return "", false
+	}
+
+	var claims struct {
+		Aud   string `json:"aud"`
+		Scope string `json:"scope"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return "", false
+	}
+	if claims.Aud != kinSkillsAud || claims.Scope != scopeThreadsSettings {
+		return claims.Scope, false
+	}
+	return claims.Scope, true
+}
+
+// parseCallHeader decodes the compact token's protected header without
+// verifying it. Only the unverified header is read here; the payload is
+// trusted only after the signature check.
+func parseCallHeader(raw string) (callHeader, bool) {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 || parts[0] == "" {
+		return callHeader{}, false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return callHeader{}, false
+	}
+	var hdr callHeader
+	if err := json.Unmarshal(decoded, &hdr); err != nil {
+		return callHeader{}, false
+	}
+	return hdr, true
+}
+
+// runtimeKeys fetches the runtime's JWKS for this request. The fake does not
+// cache it: tests are short-lived, and a stale key would hide a rotation bug.
+func (k *Kin) runtimeKeys(ctx context.Context) (jose.JSONWebKeySet, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, k.opts.RuntimeJWKSURL, nil)
+	if err != nil {
+		return jose.JSONWebKeySet{}, err
+	}
+	client := &http.Client{
+		Timeout: fetchTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return jose.JSONWebKeySet{}, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return jose.JSONWebKeySet{}, fmt.Errorf("kinfake: runtime JWKS status %d", res.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxJWKSBytes+1))
+	if err != nil {
+		return jose.JSONWebKeySet{}, err
+	}
+	if len(body) > maxJWKSBytes {
+		return jose.JSONWebKeySet{}, errors.New("kinfake: runtime JWKS is too large")
+	}
+	var set jose.JSONWebKeySet
+	if err := json.Unmarshal(body, &set); err != nil {
+		return jose.JSONWebKeySet{}, err
+	}
+	if len(set.Keys) == 0 {
+		return jose.JSONWebKeySet{}, errors.New("kinfake: runtime JWKS publishes no keys")
+	}
+	return set, nil
+}

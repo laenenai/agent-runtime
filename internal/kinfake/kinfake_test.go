@@ -1,0 +1,286 @@
+package kinfake_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/kinfake"
+	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
+)
+
+const (
+	testIss          = "https://kin.test"
+	testDeploymentID = "agent-runtime:test"
+	testThread       = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+)
+
+func TestFakeSignsVerifiable(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	ctx := context.Background()
+	k := kinfake.Start(t, kinfake.Options{Iss: testIss, DeploymentID: testDeploymentID})
+	r := registryFor(t, k)
+
+	settings := kinauth.Settings{
+		Iss:                 testIss,
+		Aud:                 testDeploymentID,
+		Thread:              testThread,
+		Tenant:              "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		Space:               "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		Owner:               "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		IAT:                 now.Unix(),
+		Version:             1,
+		Ceiling:             labels.Label{Level: "confidential", Compartments: []string{"hr"}},
+		Limits:              kinauth.Limits{ModelCalls: 2, Seconds: 60, MaxApprovalsPerRun: 1, MaxRunSeconds: 120},
+		ApprovalWaitSeconds: 30,
+		ApprovalHoldSeconds: 60,
+		Ctx:                 map[string]string{"project": "prj_01JFQ7Z8K3M9X2C4V6B8N0P1R3"},
+		ModelPolicy:         kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}, AllowedModels: []string{}},
+	}
+	got, err := r.VerifySettings(ctx, k.SignSettings(settings), now)
+	if err != nil {
+		t.Fatalf("VerifySettings: %v, want success", err)
+	}
+	if got.Raw == "" {
+		t.Fatal("verified settings have no raw payload")
+	}
+	got.Raw = ""
+	if !reflect.DeepEqual(got, settings) {
+		t.Fatalf("settings round trip = %#v, want %#v", got, settings)
+	}
+
+	msg := kinauth.MessageToken{
+		Iss:             testIss,
+		Sub:             "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		Tenant:          "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		Thread:          testThread,
+		JTI:             "msg_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		SettingsVersion: 1,
+		IAT:             now.Unix(),
+		EXP:             now.Unix() + 900,
+		Ctx:             map[string]string{"project": "prj_01JFQ7Z8K3M9X2C4V6B8N0P1R3"},
+	}
+	gotMsg, err := r.VerifyMessage(ctx, k.SignMessage(msg), now, authn.NewMemoryReplayCache())
+	if err != nil {
+		t.Fatalf("VerifyMessage: %v, want success", err)
+	}
+	if !reflect.DeepEqual(gotMsg, msg) {
+		t.Fatalf("message round trip = %#v, want %#v", gotMsg, msg)
+	}
+
+	control := k.SignControl(map[string]any{
+		"iat": now.Unix(), "exp": now.Unix() + 300, "jti": "ctl_1", "command": "stop",
+	})
+	if _, _, err := r.Verify(ctx, control, "kin-control+jwt", 300*time.Second, now); err != nil {
+		t.Fatalf("Verify control: %v, want success", err)
+	}
+
+	approval := k.SignApproval(map[string]any{
+		"iat": now.Unix(), "exp": now.Unix() + 300, "jti": "apv_1", "decision": "approve",
+	})
+	if _, _, err := r.Verify(ctx, approval, "kin-approval+jwt", 300*time.Second, now); err != nil {
+		t.Fatalf("Verify approval: %v, want success", err)
+	}
+}
+
+func TestFakeRefusesWrongCallToken(t *testing.T) {
+	t.Parallel()
+	key, signer, runtimeJWKS := runtimeSigner(t)
+	k := kinfake.Start(t, kinfake.Options{
+		Iss:            testIss,
+		DeploymentID:   testDeploymentID,
+		RuntimeJWKSURL: runtimeJWKS,
+	})
+	k.SetSettings(testThread, "settings-doc")
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	status, body := postSettings(t, client, k, mintCall(t, key, "kin-skills", "threads.settings"))
+	if status != http.StatusOK {
+		t.Fatalf("valid call token: status = %d, want 200", status)
+	}
+	if body != "settings-doc" {
+		t.Fatalf("settings body = %q, want the stored document", body)
+	}
+
+	status, _ = postSettings(t, client, k, mintCall(t, key, "kin-skills", "skills.fetch"))
+	if status != http.StatusUnauthorized {
+		t.Fatalf("wrong scope: status = %d, want 401", status)
+	}
+
+	toolToken, err := signer.MintService("kin-skills", "threads.settings")
+	if err != nil {
+		t.Fatalf("MintService: %v", err)
+	}
+	status, _ = postSettings(t, client, k, toolToken)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("tool token: status = %d, want 401", status)
+	}
+
+	calls := k.Calls()
+	if len(calls) != 3 {
+		t.Fatalf("recorded calls = %d, want 3", len(calls))
+	}
+	if want := (kinfake.Call{Method: "GetThreadSettings", Scope: "threads.settings"}); calls[0] != want {
+		t.Fatalf("first call = %#v, want %#v", calls[0], want)
+	}
+	if calls[1].Method != "GetThreadSettings" || calls[1].Scope != "skills.fetch" {
+		t.Fatalf("second call = %#v, want the wrong-scope request", calls[1])
+	}
+	if calls[2].Method != "GetThreadSettings" || calls[2].Scope != "" {
+		t.Fatalf("third call = %#v, want the unparsable tool token", calls[2])
+	}
+}
+
+func TestFakeDown(t *testing.T) {
+	t.Parallel()
+	k := kinfake.Start(t, kinfake.Options{Iss: testIss, DeploymentID: testDeploymentID})
+	k.Down(true)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	status, _ := postSettings(t, client, k, "ignored-while-down")
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("down: status = %d, want 503", status)
+	}
+}
+
+// registryFor builds the runtime's issuer registry from the fake's published
+// entry, so the tests verify signed objects through the real loader.
+func registryFor(t *testing.T, k *kinfake.Kin) *kinauth.Registry {
+	t.Helper()
+	entry := k.RegistryEntry()
+	typs := make([]string, len(entry.Typs))
+	for i, typ := range entry.Typs {
+		typs[i] = fmt.Sprintf("%q", typ)
+	}
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    typs: [%s]\n    dev: %v\n",
+		entry.DeploymentID, entry.Iss, entry.JWKSURL, strings.Join(typs, ", "), entry.Dev)
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write issuers: %v", err)
+	}
+	r, err := kinauth.LoadIssuers(path, false)
+	if err != nil {
+		t.Fatalf("LoadIssuers: %v", err)
+	}
+	return r
+}
+
+// runtimeSigner stands in for the runtime: one Ed25519 key, its toolauth
+// signer, and the JWKS the fake fetches to verify call tokens.
+func runtimeSigner(t *testing.T) (ed25519.PrivateKey, *toolauth.Signer, string) {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate Ed25519 key: %v", err)
+	}
+	kid, err := toolauth.KeyID(key.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+	signer := toolauth.NewSigner(key, kid)
+	jwks := signer.JWKS()
+	if jwks == nil {
+		t.Fatal("toolauth signer published no JWKS")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwks)
+	}))
+	t.Cleanup(srv.Close)
+	return key, signer, srv.URL
+}
+
+// mintCall signs a runtime call token. Task 10's minter is not available in
+// every worktree, so the fake's tests mint the same shape themselves.
+func mintCall(t *testing.T, key ed25519.PrivateKey, aud, scope string) string {
+	t.Helper()
+	kid, err := toolauth.KeyID(key.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+	now := time.Now().Unix()
+	payload, err := json.Marshal(map[string]any{
+		"iss":    testDeploymentID,
+		"aud":    aud,
+		"sub":    "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		"tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		"space":  "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		"thread": testThread,
+		"mjti":   "msg_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		"act":    map[string]any{"kind": "runtime", "name": "agent-runtime", "hash": ""},
+		"scope":  scope,
+		"jti":    "call_1",
+		"iat":    now,
+		"exp":    now + 60,
+	})
+	if err != nil {
+		t.Fatalf("marshal call claims: %v", err)
+	}
+	opts := (&jose.SignerOptions{}).
+		WithType(jose.ContentType("runtime-call+jwt")).
+		WithHeader("kid", kid)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: key}, opts)
+	if err != nil {
+		t.Fatalf("new call signer: %v", err)
+	}
+	obj, err := signer.Sign(payload)
+	if err != nil {
+		t.Fatalf("sign call token: %v", err)
+	}
+	raw, err := obj.CompactSerialize()
+	if err != nil {
+		t.Fatalf("serialize call token: %v", err)
+	}
+	return raw
+}
+
+// postSettings makes the GetThreadSettings call the runtime client will make.
+func postSettings(t *testing.T, client *http.Client, k *kinfake.Kin, token string) (int, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		k.Endpoint()+"/kin.threads.v1.ThreadSettingsDelivery/GetThreadSettings",
+		strings.NewReader(`{"thread_id":"`+testThread+`"}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GetThreadSettings: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		return res.StatusCode, string(body)
+	}
+	var out struct {
+		Settings string `json:"settings"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return res.StatusCode, out.Settings
+}
