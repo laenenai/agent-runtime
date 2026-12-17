@@ -17,7 +17,9 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -37,6 +39,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -45,6 +48,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/s3post"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
@@ -78,7 +82,24 @@ const (
 	inputTimeout = 5 * time.Minute
 	// maxInputNameBytes bounds an input's file name, as the runtime does.
 	maxInputNameBytes = 255
+	// messageTTL is the contract's longest message-token lifetime (§2.7).
+	messageTTL = 900 * time.Second
+	// devSettingsVersion is the version POST /settings signs unless the caller
+	// asks for another. A new thread starts at 1.
+	devSettingsVersion = 1
+	// devCeiling is the highest label a dev run may reach. Public inputs fit
+	// under it.
+	devCeilingLevel = "internal"
+	// maxSettingsVersion is the contract's largest settings_version: 2^53 - 1.
+	maxSettingsVersion = uint64(1)<<53 - 1
 )
+
+// deploymentRE is the contract's deployment-id shape (§2.2).
+var deploymentRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// inputsDigestRE is the sha256 digest POST /message accepts for a message's
+// canonical input manifest.
+var inputsDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 func main() {
 	if err := serve(); err != nil {
@@ -105,6 +126,14 @@ type config struct {
 	// does not exist and reused otherwise, so a restart does not invalidate
 	// tokens the gateway has already cached keys for.
 	KeyFile string
+	// ES256KeyFile is the PEM-encoded P-256 private key that signs the objects
+	// Kin signs: thread settings and message tokens. It is created 0600 when
+	// absent and reused across restarts, so a thread Kin already created stays
+	// verifiable.
+	ES256KeyFile string
+	// DeploymentID is the aud of every Kin-shaped object and the iss of every
+	// runtime call token. The dev stack uses agent-runtime:dev.
+	DeploymentID string
 	// SkillsFrom is a comma-separated list of directories of skill folders.
 	// When set, the issuer
 	// advertises every skill in it with its canonical hash and a file:// URL,
@@ -127,6 +156,10 @@ func configFromFlags(args []string) config {
 	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18090", "public URL, used as the token's iss")
 	fs.StringVar(&cfg.KeyFile, "key-file", filepath.Join("build", "dev", "secrets", "devissuer.key"),
 		"Ed25519 private key file (created 0600 when absent)")
+	fs.StringVar(&cfg.ES256KeyFile, "es256-key-file", filepath.Join("build", "dev", "secrets", "devissuer-es256.key"),
+		"P-256 private key file for Kin-shaped objects (created 0600 when absent)")
+	fs.StringVar(&cfg.DeploymentID, "deployment-id", "agent-runtime:dev",
+		"deployment id every Kin-shaped object names as aud")
 	fs.StringVar(&cfg.SkillsFrom, "skills-from", "",
 		"comma-separated directories of skill folders to advertise (name, canonical hash and file:// URL)")
 	fs.StringVar(&cfg.S3URL, "s3-url", "http://127.0.0.1:18333",
@@ -192,6 +225,10 @@ type devIssuer struct {
 	key    ed25519.PrivateKey
 	kid    string
 	issuer string
+	// kinKey signs the two objects Kin signs; kinKid names it in the JWKS.
+	kinKey       *ecdsa.PrivateKey
+	kinKid       string
+	deploymentID string
 	// skills are the bundles --skills-from advertised. A token that names no
 	// skills gets all of them; a token that names some gets its empty hash and
 	// URL fields filled from this list.
@@ -245,6 +282,9 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, errors.New("devissuer: issuer must be an http or https URL")
 	}
+	if !deploymentRE.MatchString(cfg.DeploymentID) {
+		return nil, errors.New("devissuer: deployment id is invalid")
+	}
 	key, err := loadOrCreateKey(cfg.KeyFile)
 	if err != nil {
 		return nil, err
@@ -253,15 +293,26 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if err != nil {
 		return nil, err
 	}
+	kinKey, err := loadOrCreateES256Key(cfg.ES256KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	kinKid, err := keyID(&kinKey.PublicKey)
+	if err != nil {
+		return nil, err
+	}
 	advertised, cleanup, err := loadAdvertisedSkills(cfg.SkillsFrom)
 	if err != nil {
 		return nil, err
 	}
 	return &devIssuer{
-		key:    key,
-		kid:    kid,
-		issuer: cfg.Issuer,
-		skills: advertised,
+		key:          key,
+		kid:          kid,
+		issuer:       cfg.Issuer,
+		kinKey:       kinKey,
+		kinKid:       kinKid,
+		deploymentID: cfg.DeploymentID,
+		skills:       advertised,
 		storage: s3post.Config{
 			Endpoint:  cfg.S3URL,
 			Bucket:    cfg.S3Bucket,
@@ -280,6 +331,8 @@ func (d *devIssuer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/jwks.json", d.serveJWKS)
 	mux.HandleFunc("POST /token", d.serveToken)
+	mux.HandleFunc("POST /settings", d.serveSettings)
+	mux.HandleFunc("POST /message", d.serveMessage)
 	mux.HandleFunc("POST /grant", d.serveGrant)
 	mux.HandleFunc("POST /input", d.serveInput)
 	return mux
@@ -493,14 +546,24 @@ func validInputName(name string) bool {
 	return true
 }
 
-// serveJWKS publishes the public key.
+// serveJWKS publishes both public keys: the Ed25519 key that signs run tokens
+// and the ES256 key that signs the objects Kin signs. The runtime tells them
+// apart by kid and typ.
 func (d *devIssuer) serveJWKS(w http.ResponseWriter, _ *http.Request) {
-	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
-		Key:       d.key.Public(),
-		KeyID:     d.kid,
-		Algorithm: string(jose.EdDSA),
-		Use:       "sig",
-	}}}
+	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+		{
+			Key:       d.key.Public(),
+			KeyID:     d.kid,
+			Algorithm: string(jose.EdDSA),
+			Use:       "sig",
+		},
+		{
+			Key:       &d.kinKey.PublicKey,
+			KeyID:     d.kinKid,
+			Algorithm: string(jose.ES256),
+			Use:       "sig",
+		},
+	}}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(set); err != nil {
@@ -569,6 +632,256 @@ func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		return
 	}
+}
+
+// settingsRequest asks for one thread's first settings document. The dev
+// issuer fills in the version, ceiling, limits and model policy; production
+// Kin owns those values.
+type settingsRequest struct {
+	Thread          string `json:"thread"`
+	Tenant          string `json:"tenant"`
+	Space           string `json:"space"`
+	Owner           string `json:"owner"`
+	SettingsVersion uint64 `json:"settings_version"`
+}
+
+// settingsResponse carries the compact JWS CreateThread verifies and the
+// version the caller must name in its message tokens.
+type settingsResponse struct {
+	Settings        string `json:"settings"`
+	SettingsVersion uint64 `json:"settings_version"`
+}
+
+// devSettings is the wire form of the settings document, by contract name.
+type devSettings struct {
+	Iss                 string            `json:"iss"`
+	Aud                 string            `json:"aud"`
+	IAT                 int64             `json:"iat"`
+	Thread              string            `json:"thread"`
+	Tenant              string            `json:"tenant"`
+	Space               string            `json:"space"`
+	Owner               string            `json:"owner"`
+	SettingsVersion     uint64            `json:"settings_version"`
+	Ceiling             devLabel          `json:"ceiling"`
+	Limits              devLimits         `json:"limits"`
+	ApprovalWaitSeconds uint32            `json:"approval_wait_seconds"`
+	ApprovalHoldSeconds uint32            `json:"approval_hold_seconds"`
+	Ctx                 map[string]string `json:"ctx,omitempty"`
+	ModelPolicy         devModelPolicy    `json:"model_policy"`
+}
+
+type devLabel struct {
+	Level        string   `json:"level"`
+	Compartments []string `json:"compartments"`
+}
+
+type devLimits struct {
+	ModelCalls         uint32 `json:"model_calls"`
+	Seconds            uint32 `json:"seconds"`
+	MaxApprovalsPerRun uint32 `json:"max_approvals_per_run"`
+	MaxRunSeconds      uint32 `json:"max_run_seconds"`
+}
+
+type devModelPolicy struct {
+	AllowedClasses []string `json:"allowed_classes"`
+	AllowedModels  []string `json:"allowed_models"`
+}
+
+// serveSettings signs one thread's first settings document. It is the dev
+// issuer standing in for Kin; the runtime's CreateThread verifies it exactly as
+// it verifies Kin's.
+func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	var req settingsRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		badRequest(w, "request body must be JSON with thread, tenant, space and owner")
+		return
+	}
+	if !kinauth.ValidThreadID(req.Thread) {
+		badRequest(w, "thread must be a valid thread id")
+		return
+	}
+	for _, id := range []struct{ name, value string }{
+		{"tenant", req.Tenant}, {"space", req.Space}, {"owner", req.Owner},
+	} {
+		if !natsx.ValidID(id.value) {
+			badRequest(w, id.name+" must be a valid identifier")
+			return
+		}
+	}
+	version := req.SettingsVersion
+	if version == 0 {
+		version = devSettingsVersion
+	}
+	if version > maxSettingsVersion {
+		badRequest(w, "settings_version is out of range")
+		return
+	}
+
+	payload, err := json.Marshal(devSettings{
+		Iss:             d.issuer,
+		Aud:             d.deploymentID,
+		IAT:             time.Now().Unix(),
+		Thread:          req.Thread,
+		Tenant:          req.Tenant,
+		Space:           req.Space,
+		Owner:           req.Owner,
+		SettingsVersion: version,
+		Ceiling:         devLabel{Level: devCeilingLevel, Compartments: []string{}},
+		Limits: devLimits{
+			ModelCalls:         200,
+			Seconds:            1800,
+			MaxApprovalsPerRun: 10,
+			MaxRunSeconds:      14400,
+		},
+		ApprovalWaitSeconds: 600,
+		ApprovalHoldSeconds: 86400,
+		ModelPolicy: devModelPolicy{
+			AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
+			AllowedModels:  []string{},
+		},
+	})
+	if err != nil {
+		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
+		return
+	}
+	raw, err := d.signKin("kin-thread-settings+jwt", payload)
+	if err != nil {
+		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(settingsResponse{
+		Settings:        raw,
+		SettingsVersion: version,
+	}); err != nil {
+		return
+	}
+}
+
+// messageRequest asks for one message token. Inputs is the canonical manifest
+// digest the runtime recomputes from the message's files; it is absent when the
+// message carries none.
+type messageRequest struct {
+	User            string `json:"user"`
+	Tenant          string `json:"tenant"`
+	Space           string `json:"space"`
+	Thread          string `json:"thread"`
+	SettingsVersion uint64 `json:"settings_version"`
+	Inputs          string `json:"inputs"`
+}
+
+// devMessage is the wire form of a message token.
+type devMessage struct {
+	Iss             string `json:"iss"`
+	Aud             string `json:"aud"`
+	Sub             string `json:"sub"`
+	Tenant          string `json:"tenant"`
+	Thread          string `json:"thread"`
+	SettingsVersion uint64 `json:"settings_version"`
+	Inputs          string `json:"inputs,omitempty"`
+	JTI             string `json:"jti"`
+	IAT             int64  `json:"iat"`
+	EXP             int64  `json:"exp"`
+}
+
+// serveMessage signs one message token for SendMessage. jti is fresh for every
+// request, so the runtime's replay store accepts each token once.
+func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	var req messageRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		badRequest(w, "request body must be JSON with user, tenant, space, thread and settings_version")
+		return
+	}
+	if !kinauth.ValidThreadID(req.Thread) {
+		badRequest(w, "thread must be a valid thread id")
+		return
+	}
+	for _, id := range []struct{ name, value string }{
+		{"user", req.User}, {"tenant", req.Tenant}, {"space", req.Space},
+	} {
+		if !natsx.ValidID(id.value) {
+			badRequest(w, id.name+" must be a valid identifier")
+			return
+		}
+	}
+	if req.SettingsVersion == 0 || req.SettingsVersion > maxSettingsVersion {
+		badRequest(w, "settings_version must be between 1 and 2^53-1")
+		return
+	}
+	if req.Inputs != "" && !inputsDigestRE.MatchString(req.Inputs) {
+		badRequest(w, "inputs must be a sha256 digest")
+		return
+	}
+	jti, err := newJTI()
+	if err != nil {
+		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
+		return
+	}
+	now := time.Now()
+	expires := now.Add(messageTTL)
+	payload, err := json.Marshal(devMessage{
+		Iss:             d.issuer,
+		Aud:             d.deploymentID,
+		Sub:             req.User,
+		Tenant:          req.Tenant,
+		Thread:          req.Thread,
+		SettingsVersion: req.SettingsVersion,
+		Inputs:          req.Inputs,
+		JTI:             jti,
+		IAT:             now.Unix(),
+		EXP:             expires.Unix(),
+	})
+	if err != nil {
+		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
+		return
+	}
+	raw, err := d.signKin("kin-message+jwt", payload)
+	if err != nil {
+		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(tokenResponse{
+		Token:     raw,
+		ExpiresAt: expires.UTC(),
+		ExpiresIn: int(messageTTL.Seconds()),
+	}); err != nil {
+		return
+	}
+}
+
+// signKin produces a compact ES256 JWS with the contract's typ header. A
+// settings document and a message token differ only by typ, so the runtime's
+// verifier can never accept one as the other.
+func (d *devIssuer) signKin(typ string, payload []byte) (string, error) {
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.ES256, Key: d.kinKey},
+		(&jose.SignerOptions{}).
+			WithType(jose.ContentType(typ)).
+			WithHeader("kid", d.kinKid),
+	)
+	if err != nil {
+		return "", fmt.Errorf("devissuer: kin signer: %w", err)
+	}
+	signed, err := signer.Sign(payload)
+	if err != nil {
+		return "", fmt.Errorf("devissuer: sign kin object: %w", err)
+	}
+	raw, err := signed.CompactSerialize()
+	if err != nil {
+		return "", fmt.Errorf("devissuer: serialize kin object: %w", err)
+	}
+	return raw, nil
 }
 
 // advertisedFor returns the skills a token should carry. With --skills-from,
@@ -816,9 +1129,82 @@ func generateKey() (ed25519.PrivateKey, error) {
 	return key, nil
 }
 
+// loadOrCreateES256Key reads a P-256 private key from path, creating one when
+// the file does not exist. The file is 0600 and its directory 0700.
+func loadOrCreateES256Key(path string) (*ecdsa.PrivateKey, error) {
+	if path == "" {
+		return generateES256Key()
+	}
+	data, err := os.ReadFile(path) // #nosec G304 -- the path is the operator's --es256-key-file.
+	switch {
+	case err == nil:
+		return parseES256Key(data)
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("devissuer: read ES256 key file: %w", err)
+	}
+
+	key, err := generateES256Key()
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("devissuer: encode ES256 key: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("devissuer: create the ES256 key directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- see loadOrCreateES256Key.
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			existing, readErr := os.ReadFile(path) // #nosec G304 -- see loadOrCreateES256Key.
+			if readErr != nil {
+				return nil, fmt.Errorf("devissuer: read the ES256 key file: %w", readErr)
+			}
+			return parseES256Key(existing)
+		}
+		return nil, fmt.Errorf("devissuer: create the ES256 key file: %w", err)
+	}
+	block := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	if _, err := f.Write(block); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("devissuer: write the ES256 key file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("devissuer: close the ES256 key file: %w", err)
+	}
+	return key, nil
+}
+
+// parseES256Key decodes a PEM PKCS#8 P-256 private key.
+func parseES256Key(data []byte) (*ecdsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("devissuer: ES256 key file is not PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("devissuer: parse ES256 key: %w", err)
+	}
+	key, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok || key.Curve != elliptic.P256() {
+		return nil, errors.New("devissuer: key file is not a P-256 private key")
+	}
+	return key, nil
+}
+
+// generateES256Key returns a fresh P-256 private key, the curve ES256 names.
+func generateES256Key() (*ecdsa.PrivateKey, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("devissuer: generate ES256 key: %w", err)
+	}
+	return key, nil
+}
+
 // keyID is the RFC 7638 thumbprint of the public key, base64url encoded. It is
 // public: it names the key a token was signed with, not the key.
-func keyID(pub ed25519.PublicKey) (string, error) {
+func keyID(pub any) (string, error) {
 	sum, err := (&jose.JSONWebKey{Key: pub}).Thumbprint(crypto.SHA256)
 	if err != nil {
 		return "", fmt.Errorf("devissuer: thumbprint: %w", err)

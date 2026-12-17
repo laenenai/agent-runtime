@@ -34,9 +34,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/kinclient"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
 func main() {
@@ -82,6 +84,8 @@ func run() error {
 		return errors.New("apigw: KIN_ISSUERS_FILE and DEPLOYMENT_ID must be set together")
 	}
 	var kin *kinauth.Registry
+	var kinClient *kinclient.Client
+	var kinSigner *toolauth.Signer
 	if kinIssuersFile != "" {
 		production, err := productionEnv()
 		if err != nil {
@@ -90,6 +94,23 @@ func run() error {
 		kin, err = kinauth.LoadIssuers(kinIssuersFile, production)
 		if err != nil {
 			return fmt.Errorf("apigw: kin issuers: %w", err)
+		}
+		// A version bump in a message token needs Kin's current settings, and
+		// that fetch is authorized by a runtime call token. Without both, the
+		// gateway refuses such a message; production refuses to start instead
+		// of running a gateway that cannot honor a valid token.
+		if endpoint := os.Getenv("KIN_ENDPOINT"); endpoint != "" {
+			kinClient, err = kinclient.New(endpoint, nil)
+			if err != nil {
+				return fmt.Errorf("apigw: kin endpoint: %w", err)
+			}
+		}
+		kinSigner, err = toolauth.LoadSignerFromEnv(ctx)
+		if err != nil {
+			return fmt.Errorf("apigw: kin signer: %w", err)
+		}
+		if production && (kinClient == nil || kinSigner == nil) {
+			return errors.New("apigw: production requires KIN_ENDPOINT and TOOL_SIGNING_KEY_FILE for Kin")
 		}
 	}
 	// The allowlist the gateway enforces is the runtime's, read from the same
@@ -184,6 +205,8 @@ func run() error {
 			// Kin's signed settings are accepted only from a configured
 			// issuer, and every accepted document must name this deployment.
 			Kin:          kin,
+			KinClient:    kinClient,
+			KinSigner:    kinSigner,
 			DeploymentID: deploymentID,
 		},
 		js,

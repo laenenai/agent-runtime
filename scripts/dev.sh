@@ -341,6 +341,7 @@ spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user node-dev-1 --nats-password "$nats_node_password" \
   --backend docker --allow-dev-backends
 spawn devissuer build/bin/devissuer --addr "$devissuer_addr" --issuer "$issuer_url" \
+  --deployment-id agent-runtime:dev \
   --skills-from skills/examples,skills/vendor/anthropic \
   --s3-url "http://127.0.0.1:${AR_SEAWEEDFS_S3_PORT:-18333}"
 if ! await_port "${devissuer_addr##*:}" 30 devissuer; then
@@ -353,6 +354,9 @@ fi
     RESTATE_INGRESS="$ingress_url" \
     APP_JWKS_URL="$issuer_url/.well-known/jwks.json" \
     APP_ISSUER="$issuer_url" \
+    KIN_ISSUERS_FILE="$PWD/deploy/dev/kin-issuers.yaml" \
+    DEPLOYMENT_ID="agent-runtime:dev" \
+    TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
     OPENBAO_ADDR="$openbao_url" \
     OPENBAO_TOKEN="$openbao_token" \
     MODELS="$models_csv" \

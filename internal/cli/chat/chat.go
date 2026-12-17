@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -41,11 +42,15 @@ import (
 	"filippo.io/age"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
+	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/cli/render"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
@@ -129,8 +134,14 @@ type repl struct {
 	cfg     Config
 	threads v1connect.ThreadServiceClient
 	runs    v1connect.RunServiceClient
-	pending []attachment
-	bytes   int
+	// kin creates the thread at the runtime from the dev issuer's signed
+	// settings, the way Kin does before it sends a message.
+	kin threadsv1connect.ThreadServiceClient
+	// settingsVersion is the version the thread's message tokens name. A new
+	// thread gets it from CreateThread; an existing thread starts at 1.
+	settingsVersion uint64
+	pending         []attachment
+	bytes           int
 	// sc is the same scanner the loop reads commands from, so the Ctrl+C
 	// question and the next command cannot both claim a line.
 	sc *bufio.Scanner
@@ -165,6 +176,7 @@ func Run(
 	out io.Writer,
 	threads v1connect.ThreadServiceClient,
 	runs v1connect.RunServiceClient,
+	kin threadsv1connect.ThreadServiceClient,
 ) error {
 	if threads == nil || runs == nil {
 		return errors.New("chat: missing API client")
@@ -189,7 +201,8 @@ func Run(
 		return fmt.Errorf("chat: user: %w", natsx.ErrInvalidID)
 	}
 
-	if cfg.Thread == "" {
+	newThread := cfg.Thread == ""
+	if newThread {
 		id, err := newThreadID()
 		if err != nil {
 			return err
@@ -201,10 +214,19 @@ func Run(
 	}
 
 	r := &repl{
-		cfg:     cfg,
-		threads: threads,
-		runs:    runs,
-		http:    &http.Client{Timeout: 10 * time.Second},
+		cfg:             cfg,
+		threads:         threads,
+		runs:            runs,
+		kin:             kin,
+		settingsVersion: 1,
+		http:            &http.Client{Timeout: 10 * time.Second},
+	}
+	if newThread {
+		// Kin creates the thread before it sends anything. The dev issuer
+		// signs the settings document the runtime's CreateThread verifies.
+		if err := r.createThread(ctx); err != nil {
+			return err
+		}
 	}
 	if err := r.loadHistory(); err != nil {
 		writef(out, "  ! %v\n", err)
@@ -269,6 +291,11 @@ func (r *repl) command(ctx context.Context, line string, out io.Writer) (bool, e
 		r.history = nil
 		r.pending = nil
 		r.bytes = 0
+		r.settingsVersion = 1
+		if err := r.createThread(ctx); err != nil {
+			writef(out, "  ✗ %s\n", r.errorLine(err))
+			break
+		}
 		writef(out, "new thread %s\n", id)
 	case "/verbose":
 		r.cfg.Verbose = !r.cfg.Verbose
@@ -332,6 +359,7 @@ func (r *repl) resumeThread(id string, out io.Writer) {
 	r.history = nil
 	r.pending = nil
 	r.bytes = 0
+	r.settingsVersion = 1
 	if err := r.loadHistory(); err != nil {
 		writef(out, "  ! %v\n", err)
 		return
@@ -342,7 +370,7 @@ func (r *repl) resumeThread(id string, out io.Writer) {
 // help lists the commands.
 const help = `commands:
   /attach <path>        attach a local file to the next message
-  /attach-url <url> [name]  attach a presigned link the API fetches
+  /attach-url <url> [name] [sha256:<hex>]  attach a presigned link the API fetches
   /model <name>         choose the model for the following messages
   /models               list the allowed models
   /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
@@ -734,9 +762,9 @@ func (r *repl) attach(path string, out io.Writer) {
 // defaults to the last segment of the URL's path. The URL is never printed: it
 // is a bearer credential.
 func (r *repl) attachURL(arg string, out io.Writer) {
-	const usage = "usage: /attach-url <url> [name]\n"
+	const usage = "usage: /attach-url <url> [name] [sha256:<hex>]\n"
 	fields := strings.Fields(arg)
-	if len(fields) == 0 || len(fields) > 2 {
+	if len(fields) == 0 || len(fields) > 3 {
 		writef(out, usage)
 		return
 	}
@@ -745,16 +773,45 @@ func (r *repl) attachURL(arg string, out io.Writer) {
 		writef(out, "  ✗ not an http(s) URL\n"+usage)
 		return
 	}
+	// A message token commits to the file's digest, so a link the API cannot
+	// hash on this side must name its sha256. The prefix is accepted for
+	// convenience; the request carries the bare hex. The optional name may come
+	// before or after the digest.
 	name := path.Base(u.Path)
-	if len(fields) == 2 {
-		name = fields[1]
+	sha := ""
+	for _, extra := range fields[1:] {
+		candidate := strings.TrimPrefix(extra, "sha256:")
+		if isSHA256Hex(candidate) {
+			sha = candidate
+			continue
+		}
+		name = extra
 	}
 	if !validInputName(name) {
 		writef(out, "  ✗ the link names no plain file name\n"+usage)
 		return
 	}
-	r.pending = append(r.pending, attachment{name: name, link: &v1.InputFile{Name: name, Url: fields[0]}})
+	if sha == "" {
+		writef(out, "  ✗ the link needs its sha256 for a message token\n"+usage)
+		return
+	}
+	r.pending = append(r.pending, attachment{name: name, link: &v1.InputFile{Name: name, Url: fields[0], Sha256: sha, Level: "public"}})
 	writef(out, "attached %s (link)\n", name)
+}
+
+// isSHA256Hex reports whether s is 64 lowercase hex characters, the digest
+// shape an input file carries.
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // attachLink uploads a local file to the dev issuer's storage and queues the
@@ -820,7 +877,7 @@ func (r *repl) uploadInput(ctx context.Context, name string, body io.Reader) (*v
 	if got.URL == "" {
 		return nil, errors.New("chat: the issuer returned no input link")
 	}
-	return &v1.InputFile{Name: name, Url: got.URL, Sha256: got.SHA256}, nil
+	return &v1.InputFile{Name: name, Url: got.URL, Sha256: got.SHA256, Level: "public"}, nil
 }
 
 // validInputName accepts one plain path segment, the rule the gateway applies
@@ -865,10 +922,15 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		SandboxIdleTimeoutSec: int64((r.timeout + time.Second - 1) / time.Second),
 		OutputGrant:           grant,
 	})
+	inputs, err := r.messageInputs()
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
 	runCtx, cancel := r.turnContext(ctx)
 	defer cancel()
 
-	if err := r.authorize(runCtx, req); err != nil {
+	if err := r.authorizeMessage(runCtx, req, inputs); err != nil {
 		if runCtx.Err() != nil {
 			stopped(out)
 			return
@@ -1127,6 +1189,92 @@ func (r *repl) turnContext(ctx context.Context) (context.Context, context.Cancel
 	return context.WithCancel(ctx)
 }
 
+// settingsRequest asks the dev issuer for the settings document CreateThread
+// verifies. The owner is the person the thread belongs to.
+type settingsRequest struct {
+	Thread          string `json:"thread"`
+	Tenant          string `json:"tenant"`
+	Space           string `json:"space"`
+	Owner           string `json:"owner"`
+	SettingsVersion uint64 `json:"settings_version,omitempty"`
+}
+
+// settingsResponse is the dev issuer's answer: the compact JWS and the version
+// the thread's message tokens must name.
+type settingsResponse struct {
+	Settings        string `json:"settings"`
+	SettingsVersion uint64 `json:"settings_version"`
+}
+
+// createThread asks the issuer for the thread's settings and registers the
+// thread with the runtime, the way Kin does before its first message. The raw
+// Kin thread id never enters a log or an error.
+func (r *repl) createThread(ctx context.Context) error {
+	settings, version, err := r.fetchSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if r.kin == nil {
+		return errors.New("chat: the Kin thread client is missing")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	res, err := r.kin.CreateThread(cctx, connect.NewRequest(&threadsv1.CreateThreadRequest{
+		Settings: settings,
+	}))
+	if err != nil {
+		return err
+	}
+	createdVersion := res.Msg.GetSettingsVersion()
+	if createdVersion == 0 {
+		createdVersion = version
+	}
+	if createdVersion == 0 {
+		return errors.New("chat: the API returned no settings version")
+	}
+	r.settingsVersion = createdVersion
+	return nil
+}
+
+// fetchSettings asks the dev issuer to sign this thread's first settings
+// document. Errors name the issuer and the status only.
+func (r *repl) fetchSettings(ctx context.Context) (string, uint64, error) {
+	body, err := json.Marshal(settingsRequest{
+		Thread:          r.cfg.Thread,
+		Tenant:          r.cfg.Tenant,
+		Space:           r.cfg.Space,
+		Owner:           r.cfg.User,
+		SettingsVersion: 1,
+	})
+	if err != nil {
+		return "", 0, errors.New("chat: encode the settings request")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
+		strings.TrimRight(r.cfg.Issuer, "/")+"/settings", bytes.NewReader(body))
+	if err != nil {
+		return "", 0, errors.New("chat: build the settings request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := r.http.Do(req)
+	if err != nil {
+		return "", 0, fmt.Errorf("chat: ask the issuer at %s for settings: %w", r.cfg.Issuer, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("chat: the issuer at %s refused the settings request (%d)", r.cfg.Issuer, res.StatusCode)
+	}
+	var out settingsResponse
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
+		return "", 0, errors.New("chat: the issuer's settings answer is not JSON")
+	}
+	if out.Settings == "" {
+		return "", 0, errors.New("chat: the issuer returned no settings document")
+	}
+	return out.Settings, out.SettingsVersion, nil
+}
+
 // tokenRequest is the body the dev issuer expects. It carries no credential:
 // it is the CLI's stand-in for the app identifying its user.
 type tokenRequest struct {
@@ -1141,6 +1289,17 @@ type tokenRequest struct {
 type tokenResponse struct {
 	Token     string `json:"token"`
 	ExpiresIn int    `json:"expires_in"`
+}
+
+// messageRequest is the body of POST /message. Inputs is the canonical manifest
+// digest of the files this message carries, absent when it carries none.
+type messageRequest struct {
+	User            string `json:"user"`
+	Tenant          string `json:"tenant"`
+	Space           string `json:"space"`
+	Thread          string `json:"thread"`
+	SettingsVersion uint64 `json:"settings_version"`
+	Inputs          string `json:"inputs,omitempty"`
 }
 
 // authorize fetches a fresh run token for the current thread and attaches it to
@@ -1192,6 +1351,85 @@ func (r *repl) fetchToken(ctx context.Context) (string, error) {
 		return "", errors.New("chat: the token issuer returned no token")
 	}
 	return out.Token, nil
+}
+
+// authorizeMessage attaches a fresh message token to SendMessage. Unlike a run
+// token, a message token names the run's input manifest, so it is fetched after
+// the request's files are known and can be spent only once.
+func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() http.Header }, inputs string) error {
+	token, err := r.fetchMessageToken(ctx, inputs)
+	if err != nil {
+		return err
+	}
+	req.Header().Set("Authorization", "Bearer "+token)
+	return nil
+}
+
+// fetchMessageToken asks the dev issuer for one message token. The token is a
+// credential: it goes into the request header and nowhere else.
+func (r *repl) fetchMessageToken(ctx context.Context, inputs string) (string, error) {
+	body, err := json.Marshal(messageRequest{
+		User:            r.cfg.User,
+		Tenant:          r.cfg.Tenant,
+		Space:           r.cfg.Space,
+		Thread:          r.cfg.Thread,
+		SettingsVersion: r.settingsVersion,
+		Inputs:          inputs,
+	})
+	if err != nil {
+		return "", errors.New("chat: encode the message-token request")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
+		strings.TrimRight(r.cfg.Issuer, "/")+"/message", bytes.NewReader(body))
+	if err != nil {
+		return "", errors.New("chat: build the message-token request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := r.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("chat: ask the issuer at %s for a message token: %w", r.cfg.Issuer, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("chat: the token issuer at %s refused the message (%d)", r.cfg.Issuer, res.StatusCode)
+	}
+	var out tokenResponse
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
+		return "", errors.New("chat: the token issuer's answer is not JSON")
+	}
+	if out.Token == "" {
+		return "", errors.New("chat: the token issuer returned no message token")
+	}
+	return out.Token, nil
+}
+
+// messageInputs is the canonical input manifest digest the message token must
+// name, or "" when the message carries no files. The gateway recomputes it from
+// the request, and a mismatch refuses the message.
+func (r *repl) messageInputs() (string, error) {
+	label := labels.Label{Level: "public", Compartments: []string{}}
+	entries := make([]kinauth.InputEntry, 0, len(r.pending))
+	for _, a := range r.pending {
+		if a.link != nil {
+			if a.link.GetSha256() == "" {
+				return "", fmt.Errorf("chat: the input link for %s has no sha256", a.name)
+			}
+			entries = append(entries, kinauth.InputEntry{
+				Set: "input", Name: a.name, SHA256: a.link.GetSha256(), Label: label,
+			})
+			continue
+		}
+		sum := sha256.Sum256(a.content)
+		entries = append(entries, kinauth.InputEntry{
+			Set: "dev", Name: a.name, SHA256: hex.EncodeToString(sum[:]), Label: label,
+		})
+	}
+	if len(entries) == 0 {
+		return "", nil
+	}
+	return kinauth.InputsDigest(entries)
 }
 
 // grantResponse is the dev issuer's answer to POST /grant: the signed fields
@@ -1253,7 +1491,7 @@ func (r *repl) devFiles() []*v1.DevFile {
 	var files []*v1.DevFile
 	for _, a := range r.pending {
 		if a.link == nil {
-			files = append(files, &v1.DevFile{Name: a.name, Content: a.content})
+			files = append(files, &v1.DevFile{Name: a.name, Content: a.content, Level: "public"})
 		}
 	}
 	return files

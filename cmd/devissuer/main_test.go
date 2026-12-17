@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -26,9 +28,11 @@ import (
 func startDevIssuer(t *testing.T) (*httptest.Server, config) {
 	t.Helper()
 	cfg := config{
-		Addr:    "127.0.0.1:0",
-		Issuer:  "https://dev.example",
-		KeyFile: filepath.Join(t.TempDir(), "devissuer.pem"),
+		Addr:         "127.0.0.1:0",
+		Issuer:       "https://dev.example",
+		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
+		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
+		DeploymentID: "agent-runtime:dev",
 	}
 	dev, err := newDevIssuer(cfg)
 	if err != nil {
@@ -36,6 +40,10 @@ func startDevIssuer(t *testing.T) (*httptest.Server, config) {
 	}
 	srv := httptest.NewServer(dev.handler())
 	t.Cleanup(srv.Close)
+	// The issuer in a signed object must match the URL the registry pinned, and
+	// an httptest URL is only known once the server is listening.
+	dev.issuer = srv.URL
+	cfg.Issuer = srv.URL
 	return srv, cfg
 }
 
@@ -208,8 +216,18 @@ func TestDevIssuerJWKS(t *testing.T) {
 	if err := json.NewDecoder(res.Body).Decode(&set); err != nil {
 		t.Fatalf("decode jwks: %v", err)
 	}
-	if len(set.Keys) != 1 || set.Keys[0].Kty != "OKP" || set.Keys[0].Crv != "Ed25519" || set.Keys[0].Kid == "" {
-		t.Fatalf("jwks = %+v, want one Ed25519 key with a kid", set.Keys)
+	if len(set.Keys) != 2 {
+		t.Fatalf("jwks = %+v, want the Ed25519 run-token key and the ES256 Kin key", set.Keys)
+	}
+	seen := make(map[string]bool, len(set.Keys))
+	for _, key := range set.Keys {
+		if key.Kid == "" {
+			t.Errorf("a published key has no kid: %+v", key)
+		}
+		seen[key.Kty+"/"+key.Crv] = true
+	}
+	if !seen["OKP/Ed25519"] || !seen["EC/P-256"] {
+		t.Fatalf("jwks = %+v, want OKP/Ed25519 and EC/P-256", set.Keys)
 	}
 }
 
@@ -249,9 +267,11 @@ func TestDevIssuerRejectsBadRequests(t *testing.T) {
 func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
 	t.Parallel()
 	cfg := config{
-		Addr:    "127.0.0.1:0",
-		Issuer:  "https://dev.example",
-		KeyFile: filepath.Join(t.TempDir(), "devissuer.pem"),
+		Addr:         "127.0.0.1:0",
+		Issuer:       "https://dev.example",
+		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
+		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
+		DeploymentID: "agent-runtime:dev",
 	}
 	first, err := newDevIssuer(cfg)
 	if err != nil {
@@ -264,6 +284,13 @@ func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Errorf("key file mode = %04o, want 0600", perm)
 	}
+	kinInfo, err := os.Stat(cfg.ES256KeyFile)
+	if err != nil {
+		t.Fatalf("stat ES256 key file: %v", err)
+	}
+	if perm := kinInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("ES256 key file mode = %04o, want 0600", perm)
+	}
 
 	second, err := newDevIssuer(cfg)
 	if err != nil {
@@ -272,6 +299,9 @@ func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
 	if first.kid != second.kid {
 		t.Errorf("key id changed across restarts: %q then %q", first.kid, second.kid)
 	}
+	if first.kinKid != second.kinKid {
+		t.Errorf("Kin key id changed across restarts: %q then %q", first.kinKid, second.kinKid)
+	}
 }
 
 // TestDevIssuerRefusesNonLoopback proves the server never listens beyond the
@@ -279,9 +309,11 @@ func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
 func TestDevIssuerRefusesNonLoopback(t *testing.T) {
 	t.Parallel()
 	cfg := config{
-		Addr:    ":0",
-		Issuer:  "https://dev.example",
-		KeyFile: filepath.Join(t.TempDir(), "devissuer.pem"),
+		Addr:         ":0",
+		Issuer:       "https://dev.example",
+		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
+		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
+		DeploymentID: "agent-runtime:dev",
 	}
 	err := run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "loopback") {
@@ -308,10 +340,12 @@ func TestDevIssuerAdvertisesSkillsFromDirectory(t *testing.T) {
 	}
 
 	cfg := config{
-		Addr:       "127.0.0.1:0",
-		Issuer:     "https://dev.example",
-		KeyFile:    filepath.Join(t.TempDir(), "devissuer.pem"),
-		SkillsFrom: root,
+		Addr:         "127.0.0.1:0",
+		Issuer:       "https://dev.example",
+		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
+		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
+		DeploymentID: "agent-runtime:dev",
+		SkillsFrom:   root,
 	}
 	dev, err := newDevIssuer(cfg)
 	if err != nil {
@@ -426,13 +460,15 @@ func TestTokenResponseHasNoPrivateKey(t *testing.T) {
 func TestIssuerInputPresigns(t *testing.T) {
 	sw := testenv.StartSeaweedFS(t)
 	dev, err := newDevIssuer(config{
-		Addr:        "127.0.0.1:0",
-		Issuer:      "https://dev.example",
-		KeyFile:     filepath.Join(t.TempDir(), "devissuer.pem"),
-		S3URL:       sw.S3URL,
-		S3Bucket:    sw.Bucket,
-		S3AccessKey: sw.AccessKey,
-		S3SecretKey: sw.SecretKey,
+		Addr:         "127.0.0.1:0",
+		Issuer:       "https://dev.example",
+		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
+		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
+		DeploymentID: "agent-runtime:dev",
+		S3URL:        sw.S3URL,
+		S3Bucket:     sw.Bucket,
+		S3AccessKey:  sw.AccessKey,
+		S3SecretKey:  sw.SecretKey,
 	})
 	if err != nil {
 		t.Fatalf("newDevIssuer: %v", err)
@@ -510,5 +546,160 @@ func TestIssuerInputPresigns(t *testing.T) {
 		if res.StatusCode != http.StatusBadRequest {
 			t.Errorf("name %q: status = %d, want 400", bad, res.StatusCode)
 		}
+	}
+}
+
+// postJSON posts body to path and returns the status and raw answer.
+func postJSON(t *testing.T, srv *httptest.Server, path, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build POST %s: %v", path, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read POST %s: %v", path, err)
+	}
+	return res.StatusCode, raw
+}
+
+// kinTestRegistry loads the checked-in dev issuer file with its JWKS URL
+// pointed at srv. The file itself stays the source of truth for the deployment
+// id, issuer shape and typ list; only the port differs per test.
+func kinTestRegistry(t *testing.T, srv *httptest.Server) *kinauth.Registry {
+	t.Helper()
+	path := filepath.Join("..", "..", "deploy", "dev", "kin-issuers.yaml")
+	raw, err := os.ReadFile(path) // #nosec G304 -- the checked-in dev configuration.
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	rewritten := strings.ReplaceAll(string(raw), "http://127.0.0.1:18090", srv.URL)
+	dir := t.TempDir()
+	temp := filepath.Join(dir, "kin-issuers.yaml")
+	if err := os.WriteFile(temp, []byte(rewritten), 0o600); err != nil { // #nosec G703 -- temp is under t.TempDir().
+
+		t.Fatalf("write registry fixture: %v", err)
+	}
+	reg, err := kinauth.LoadIssuers(temp, false)
+	if err != nil {
+		t.Fatalf("LoadIssuers: %v", err)
+	}
+	return reg
+}
+
+// TestDevSettingsAndMessage proves the dev issuer signs the two objects Kin
+// signs in Kin's shape: a settings document accepted by CreateThread and a
+// message token accepted by SendMessage. Both verify through the same registry
+// entry the development gateway loads.
+func TestDevSettingsAndMessage(t *testing.T) {
+	t.Parallel()
+	srv, cfg := startDevIssuer(t)
+	reg := kinTestRegistry(t, srv)
+
+	status, raw := postJSON(t, srv, "/settings", `{
+		"thread":"kin-thread-1","tenant":"t1","space":"s1","owner":"u1"
+	}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST /settings status = %d: %s", status, raw)
+	}
+	var signed settingsResponse
+	if err := json.Unmarshal(raw, &signed); err != nil {
+		t.Fatalf("decode settings answer: %v", err)
+	}
+	if signed.Settings == "" || signed.SettingsVersion != 1 {
+		t.Fatalf("settings answer = %+v, want a document at version 1", signed)
+	}
+
+	settings, err := reg.VerifySettings(context.Background(), signed.Settings, time.Now())
+	if err != nil {
+		t.Fatalf("VerifySettings: %v", err)
+	}
+	if settings.Iss != cfg.Issuer || settings.Aud != cfg.DeploymentID {
+		t.Errorf("iss/aud = %q/%q, want %q/%q", settings.Iss, settings.Aud, cfg.Issuer, cfg.DeploymentID)
+	}
+	if settings.Thread != "kin-thread-1" || settings.Tenant != "t1" || settings.Space != "s1" || settings.Owner != "u1" {
+		t.Errorf("settings identity = %+v, want kin-thread-1/t1/s1/u1", settings)
+	}
+	if settings.Ceiling.Level != "internal" || len(settings.Ceiling.Compartments) != 0 {
+		t.Errorf("ceiling = %+v, want internal with no compartments", settings.Ceiling)
+	}
+	if settings.Limits.ModelCalls == 0 || settings.Limits.Seconds == 0 ||
+		settings.Limits.MaxRunSeconds < settings.Limits.Seconds {
+		t.Errorf("limits = %+v, want a usable run limit", settings.Limits)
+	}
+
+	status, raw = postJSON(t, srv, "/message", `{
+		"user":"u1","tenant":"t1","space":"s1","thread":"kin-thread-1","settings_version":1
+	}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST /message status = %d: %s", status, raw)
+	}
+	var message tokenResponse
+	if err := json.Unmarshal(raw, &message); err != nil {
+		t.Fatalf("decode message answer: %v", err)
+	}
+
+	now := time.Now()
+	replay := authn.NewMemoryReplayCache()
+	token, err := reg.VerifyMessage(context.Background(), message.Token, now, replay)
+	if err != nil {
+		t.Fatalf("VerifyMessage: %v", err)
+	}
+	if token.Iss != cfg.Issuer || token.Sub != "u1" || token.Tenant != "t1" ||
+		token.Thread != "kin-thread-1" || token.SettingsVersion != 1 {
+		t.Errorf("message claims = %+v, want u1/t1/kin-thread-1 at version 1", token)
+	}
+	if lifetime := time.Unix(token.EXP, 0).Sub(time.Unix(token.IAT, 0)); lifetime != 900*time.Second {
+		t.Errorf("message lifetime = %v, want 900s", lifetime)
+	}
+	if token.JTI == "" || token.Inputs != "" || token.Agent != "" || token.Grant != "" {
+		t.Errorf("unexpected optional claims: %+v", token)
+	}
+
+	// A message token is one-use: the registry refuses the replay.
+	if _, err := reg.VerifyMessage(context.Background(), message.Token, now, replay); err == nil {
+		t.Error("the same message token was accepted twice")
+	}
+}
+
+// TestDevIssuerRefusesBadKinRequests proves the two signing endpoints validate
+// every identifier they put in a signed object before signing it.
+func TestDevIssuerRefusesBadKinRequests(t *testing.T) {
+	t.Parallel()
+	srv, _ := startDevIssuer(t)
+
+	cases := []struct{ path, body string }{
+		{path: "/settings", body: `{"thread":"","tenant":"t1","space":"s1","owner":"u1"}`},
+		{path: "/settings", body: `{"thread":"a/b","tenant":"t1","space":"s1","owner":"u1"}`},
+		{path: "/settings", body: `{"thread":"th1","tenant":"t*","space":"s1","owner":"u1"}`},
+		{path: "/settings", body: `{"thread":"th1","tenant":"t1","space":"s1","owner":"u 1"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"a/b","settings_version":1}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":0}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":9007199254740992}`},
+		{path: "/settings", body: `{"thread":"th1","tenant":"t1","space":"s1","owner":"u1","settings_version":9007199254740992}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"inputs":"not-a-digest"}`},
+	}
+	for _, tc := range cases {
+		status, raw := postJSON(t, srv, tc.path, tc.body)
+		if status != http.StatusBadRequest {
+			t.Errorf("POST %s %s = %d: %s, want 400", tc.path, tc.body, status, raw)
+		}
+	}
+}
+
+// TestDevRefusedInProduction proves the checked-in dev issuer entry is dev
+// only: a production registry refuses it before it can trust a signature.
+func TestDevRefusedInProduction(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join("..", "..", "deploy", "dev", "kin-issuers.yaml")
+	if _, err := kinauth.LoadIssuers(path, true); !errors.Is(err, kinauth.ErrRefused) {
+		t.Fatalf("LoadIssuers(production) = %v, want %v", err, kinauth.ErrRefused)
 	}
 }

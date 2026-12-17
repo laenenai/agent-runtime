@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	controlcli "github.com/laenenai/agent-runtime/internal/cli/control"
@@ -147,6 +148,7 @@ func chatCmd(args []string) error {
 		os.Stdout,
 		v1connect.NewThreadServiceClient(hc, *api),
 		v1connect.NewRunServiceClient(hc, *api),
+		threadsv1connect.NewThreadServiceClient(hc, *api),
 	)
 }
 

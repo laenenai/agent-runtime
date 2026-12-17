@@ -20,6 +20,8 @@ import (
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
+	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
@@ -42,6 +44,8 @@ type fakeThreads struct {
 	getErr       error
 	ended        []string
 	endErr       error
+	// createdSettings is every settings document CreateThread received.
+	createdSettings []string
 }
 
 func (f *fakeThreads) SendMessage(
@@ -123,6 +127,52 @@ func (f *fakeThreads) EndThread(
 		return nil, f.endErr
 	}
 	return connect.NewResponse(&v1.EndThreadResponse{}), nil
+}
+
+// CreateThread accepts the settings document artctl got from the dev issuer.
+// It records it so a test can prove a new thread was registered before any
+// message was sent.
+func (f *fakeThreads) CreateThread(
+	_ context.Context,
+	req *connect.Request[threadsv1.CreateThreadRequest],
+) (*connect.Response[threadsv1.CreateThreadResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if req.Msg.GetSettings() == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("settings required"))
+	}
+	f.createdSettings = append(f.createdSettings, req.Msg.GetSettings())
+	return connect.NewResponse(&threadsv1.CreateThreadResponse{
+		ThreadId:        "s-test",
+		SettingsVersion: 1,
+	}), nil
+}
+
+func (f *fakeThreads) UpdateThreadSettings(
+	context.Context,
+	*connect.Request[threadsv1.UpdateThreadSettingsRequest],
+) (*connect.Response[threadsv1.UpdateThreadSettingsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("not implemented"))
+}
+
+func (f *fakeThreads) ShredThread(
+	context.Context,
+	*connect.Request[threadsv1.ShredThreadRequest],
+) (*connect.Response[threadsv1.ShredThreadResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("not implemented"))
+}
+
+func (f *fakeThreads) ShredRun(
+	context.Context,
+	*connect.Request[threadsv1.ShredRunRequest],
+) (*connect.Response[threadsv1.ShredRunResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("not implemented"))
+}
+
+func (f *fakeThreads) created() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.createdSettings...)
 }
 
 func (f *fakeThreads) endedThreads() []string {
@@ -251,12 +301,19 @@ var testIssuerURL string
 // test would only repeat what TestChatFetchesTokenPerMessage examines.
 func TestMain(m *testing.M) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/token" {
+		if r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+		switch r.URL.Path {
+		case "/settings":
+			_, _ = io.WriteString(w, `{"settings":"test-settings","settings_version":1}`)
+		case "/token", "/message":
+			_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	testIssuerURL = srv.URL
 	code := m.Run()
@@ -264,55 +321,76 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fakeIssuer is a token issuer that hands out a distinct token per request and
+// fakeIssuer is a dev issuer that hands out a distinct token per request and
 // records every request body, so a test can prove the CLI asks per message.
 type fakeIssuer struct {
 	mu       sync.Mutex
-	requests []chatTokenRequest
+	requests []chatMessageRequest
+	settings int
 }
 
-// chatTokenRequest is the body the CLI posts. It mirrors the dev issuer's
-// contract without importing it, which keeps this a CLI test.
-type chatTokenRequest struct {
-	User   string   `json:"user"`
-	Tenant string   `json:"tenant"`
-	Space  string   `json:"space"`
-	Thread string   `json:"thread"`
-	Roles  []string `json:"roles"`
+// chatMessageRequest is the body the CLI posts to POST /message. It mirrors the
+// dev issuer's contract without importing it, which keeps this a CLI test.
+type chatMessageRequest struct {
+	User            string `json:"user"`
+	Tenant          string `json:"tenant"`
+	Space           string `json:"space"`
+	Thread          string `json:"thread"`
+	SettingsVersion uint64 `json:"settings_version"`
+	Inputs          string `json:"inputs"`
 }
 
 // start serves the issuer on a fresh httptest server.
 func (f *fakeIssuer) start(t *testing.T) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/token" {
+		if r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
 		}
-		var body chatTokenRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
-		}
-		f.mu.Lock()
-		f.requests = append(f.requests, body)
-		n := len(f.requests)
-		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"token":      fmt.Sprintf("token-%d", n),
-			"expires_in": 900,
-		})
+		switch r.URL.Path {
+		case "/settings":
+			f.mu.Lock()
+			f.settings++
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"settings":         "test-settings",
+				"settings_version": 1,
+			})
+		case "/message":
+			var body chatMessageRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			f.mu.Lock()
+			f.requests = append(f.requests, body)
+			n := len(f.requests)
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      fmt.Sprintf("token-%d", n),
+				"expires_in": 900,
+			})
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
 
-// requested returns the bodies the CLI sent, in order.
-func (f *fakeIssuer) requested() []chatTokenRequest {
+// requested returns the message-token bodies the CLI sent, in order.
+func (f *fakeIssuer) requested() []chatMessageRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]chatTokenRequest(nil), f.requests...)
+	return append([]chatMessageRequest(nil), f.requests...)
+}
+
+func (f *fakeIssuer) settingsRequests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.settings
 }
 
 // TestChatFetchesTokenPerMessage proves the CLI asks the issuer for a fresh run
@@ -324,14 +402,14 @@ func TestChatFetchesTokenPerMessage(t *testing.T) {
 	threads := &fakeThreads{}
 	testIssuer := &fakeIssuer{}
 	apiIssuer := testIssuer.start(t)
-	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
 
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = apiIssuer
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -360,14 +438,18 @@ func TestChatFetchesTokenPerMessage(t *testing.T) {
 	}
 	for _, r := range requests {
 		if r.Tenant != "dev" || r.Space != "space1" || r.User != "dev" {
-			t.Errorf("token request identity = %+v, want dev/space1/dev", r)
+			t.Errorf("message-token request identity = %+v, want dev/space1/dev", r)
 		}
 		if r.Thread != "s-test" {
-			t.Errorf("token request thread = %q, want s-test", r.Thread)
+			t.Errorf("message-token request thread = %q, want s-test", r.Thread)
 		}
-		if len(r.Roles) != 1 || r.Roles[0] != "member" {
-			t.Errorf("token request roles = %v, want [member]", r.Roles)
+		if r.SettingsVersion != 1 {
+			t.Errorf("message-token settings_version = %d, want 1", r.SettingsVersion)
 		}
+	}
+	// The thread already exists, so the CLI must not create it again.
+	if got := testIssuer.settingsRequests(); got != 0 {
+		t.Errorf("settings requests = %d, want 0 for an existing thread", got)
 	}
 	if out.Len() == 0 {
 		t.Error("the REPL wrote nothing")
@@ -379,14 +461,14 @@ func TestChatFetchesTokenPerMessage(t *testing.T) {
 func TestChatWritesNothingSecret(t *testing.T) {
 	threads := &fakeThreads{}
 	testIssuer := &fakeIssuer{}
-	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
 
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = testIssuer.start(t)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if strings.Contains(out.String(), "token-1") {
@@ -394,12 +476,13 @@ func TestChatWritesNothingSecret(t *testing.T) {
 	}
 }
 
-// newClients mounts both fake services behind one httptest server.
+// newClients mounts the public services and Kin's thread service behind one
+// httptest server.
 func newClients(
 	t *testing.T,
 	threads *fakeThreads,
 	runs *fakeRuns,
-) (v1connect.ThreadServiceClient, v1connect.RunServiceClient) {
+) (v1connect.ThreadServiceClient, v1connect.RunServiceClient, threadsv1connect.ThreadServiceClient) {
 	t.Helper()
 	// A saved conversation must never land in the developer's own state
 	// directory, and one test's history must not leak into another's. A test
@@ -410,10 +493,13 @@ func newClients(
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(runs)
 	mux.Handle(runPath, runHandler)
+	kinPath, kinHandler := threadsv1connect.NewThreadServiceHandler(threads)
+	mux.Handle(kinPath, kinHandler)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return v1connect.NewThreadServiceClient(srv.Client(), srv.URL),
-		v1connect.NewRunServiceClient(srv.Client(), srv.URL)
+		v1connect.NewRunServiceClient(srv.Client(), srv.URL),
+		threadsv1connect.NewThreadServiceClient(srv.Client(), srv.URL)
 }
 
 // runEvents is one finished run with a single text message.
@@ -455,7 +541,7 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	err := chat.Run(
@@ -465,6 +551,7 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 		&out,
 		sc,
 		rc,
+		kc,
 	)
 	if err != nil {
 		t.Fatalf("chat.Run: %v", err)
@@ -504,11 +591,11 @@ func TestHistorySentAndAppended(t *testing.T) {
 	t.Chdir(t.TempDir())
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -541,14 +628,14 @@ func TestHistorySentAndAppended(t *testing.T) {
 // directory is 0700 and its file 0600.
 func TestThreadFilePermissions(t *testing.T) {
 	threads := &fakeThreads{}
-	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
 	stateDir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateDir)
 	t.Chdir(t.TempDir())
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -575,11 +662,11 @@ func TestChatRunInProgressMessage(t *testing.T) {
 	threads := &fakeThreads{
 		err: connect.NewError(connect.CodeFailedPrecondition, errors.New("run in progress")),
 	}
-	sc, rc := newClients(t, threads, &fakeRuns{})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -594,11 +681,11 @@ var threadIDRe = regexp.MustCompile(`thread (s-[0-9a-z]+)`)
 
 func TestChatNewThreadChangesID(t *testing.T) {
 	threads := &fakeThreads{}
-	sc, rc := newClients(t, threads, &fakeRuns{})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/thread\n/new\n/thread\n"), &out, sc, rc); err != nil {
+		strings.NewReader("/thread\n/new\n/thread\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -609,6 +696,9 @@ func TestChatNewThreadChangesID(t *testing.T) {
 	first, last := ids[0][1], ids[len(ids)-1][1]
 	if first == last {
 		t.Errorf("thread id did not change: %q", first)
+	}
+	if got := threads.created(); len(got) != 1 || got[0] != "test-settings" {
+		t.Errorf("CreateThread settings = %v, want one document for the new thread", got)
 	}
 }
 
@@ -624,6 +714,7 @@ func TestChatUnreachableAPI(t *testing.T) {
 		strings.NewReader("hi\n/quit\n"), &out,
 		v1connect.NewThreadServiceClient(http.DefaultClient, url),
 		v1connect.NewRunServiceClient(http.DefaultClient, url),
+		threadsv1connect.NewThreadServiceClient(http.DefaultClient, url),
 	)
 	if err != nil {
 		t.Fatalf("chat.Run: %v", err)
@@ -639,13 +730,13 @@ func TestChatInterruptedRunReturnsToPrompt(t *testing.T) {
 
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents(), cancel: cancel}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	done := make(chan error, 1)
 	go func() {
 		done <- chat.Run(ctx, testConfig("http://api.test"),
-			strings.NewReader("hi\n/quit\n"), &out, sc, rc)
+			strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc)
 	}()
 
 	select {
@@ -665,11 +756,11 @@ func TestChatInterruptedRunReturnsToPrompt(t *testing.T) {
 
 func TestChatRejectsInvalidRunID(t *testing.T) {
 	threads := &fakeThreads{runID: "not a run id"}
-	sc, rc := newClients(t, threads, &fakeRuns{})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "invalid run ID") {
@@ -685,11 +776,11 @@ func TestModelCommand(t *testing.T) {
 		models:       []string{"test-model", "glm"},
 		defaultModel: "test-model",
 	}
-	sc, rc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
 
 	var out strings.Builder
 	err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/models\n/model not-a-model\n/model glm\nhi\n/quit\n"), &out, sc, rc)
+		strings.NewReader("/models\n/model not-a-model\n/model glm\nhi\n/quit\n"), &out, sc, rc, kc)
 	if err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
@@ -723,11 +814,11 @@ func TestCancelCommandCallsCancelRun(t *testing.T) {
 	runs := &fakeRuns{events: []*v1.RunEvent{
 		{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`},
 	}}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/cancel\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n/cancel\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -750,13 +841,13 @@ func TestChatInterruptOffersCancel(t *testing.T) {
 		events: []*v1.RunEvent{{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`}},
 		cancel: cancel,
 	}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	done := make(chan error, 1)
 	go func() {
 		done <- chat.Run(ctx, testConfig("http://api.test"),
-			strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc)
+			strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc, kc)
 	}()
 
 	select {
@@ -786,11 +877,11 @@ func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
 	threads := &fakeThreads{artifacts: map[string][]byte{
 		"s-test//out/a.txt": []byte("new"),
 	}}
-	sc, rc := newClients(t, threads, &fakeRuns{})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get out/a.txt\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("/get out/a.txt\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "exists; use /get!") {
@@ -802,7 +893,7 @@ func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
 
 	out.Reset()
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get! out/a.txt\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("/get! out/a.txt\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if got, err := os.ReadFile("a.txt"); err != nil || string(got) != "new" {
@@ -820,11 +911,11 @@ func TestGetQuotedNameWithSpaces(t *testing.T) {
 	threads := &fakeThreads{artifacts: map[string][]byte{
 		"s-test//04 - Deck vF7.pdf": []byte("pdf"),
 	}}
-	sc, rc := newClients(t, threads, &fakeRuns{})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{})
 	var out strings.Builder
 	in := "/get \"04 - Deck vF7.pdf\"\n/get '04 - Deck vF7.pdf' 'my copy.pdf'\n/quit\n"
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader(in), &out, sc, rc); err != nil {
+		strings.NewReader(in), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	for _, name := range []string{"04 - Deck vF7.pdf", "my copy.pdf"} {
@@ -834,7 +925,7 @@ func TestGetQuotedNameWithSpaces(t *testing.T) {
 	}
 	out.Reset()
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get \"unterminated\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("/get \"unterminated\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "usage: /get") {
@@ -845,10 +936,10 @@ func TestGetQuotedNameWithSpaces(t *testing.T) {
 // TestEndCommand ends the current thread and says the files are kept.
 func TestEndCommand(t *testing.T) {
 	threads := &fakeThreads{}
-	sc, rc := newClients(t, threads, &fakeRuns{})
+	sc, rc, kc := newClients(t, threads, &fakeRuns{})
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/end\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("/end\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if got, want := threads.endedThreads(), []string{"s-test"}; !slices.Equal(got, want) {
@@ -877,11 +968,11 @@ func approvalRequest() []*v1.RunEvent {
 func TestApprovalPromptYes(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: approvalRequest()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -899,11 +990,11 @@ func TestApprovalPromptYes(t *testing.T) {
 func TestApprovalPromptDefaultNo(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: approvalRequest()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "[y/N]") {
@@ -919,14 +1010,14 @@ func TestApprovalPromptDefaultNo(t *testing.T) {
 func TestApprovalAutoApprove(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: approvalRequest()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	cfg := testConfig("http://api.test")
 	cfg.Yes = true
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "(auto-approved)") {
@@ -956,11 +1047,11 @@ func destructiveApprovalRequest() []*v1.RunEvent {
 func TestApprovalDestructivePhrase(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: destructiveApprovalRequest()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\ny\ndelete 7\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\ny\ndelete 7\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	const want = "Type  delete 7  to confirm:"
@@ -978,11 +1069,11 @@ func TestApprovalDestructivePhrase(t *testing.T) {
 func TestApprovalDestructiveRetriesPhrase(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: destructiveApprovalRequest(), requireConfirmation: "delete 7"}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\ny\ndelete 6\ndelete 7\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\ny\ndelete 6\ndelete 7\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "confirmation does not match") {
@@ -1002,14 +1093,14 @@ func TestApprovalDestructiveRetriesPhrase(t *testing.T) {
 func TestYesDoesNotConfirmDestructive(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: destructiveApprovalRequest()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	cfg := testConfig("http://api.test")
 	cfg.Yes = true
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if strings.Contains(out.String(), "(auto-approved)") {
@@ -1032,6 +1123,7 @@ func TestChatRejectsInvalidThreadID(t *testing.T) {
 	err := chat.Run(context.Background(), cfg, strings.NewReader(""), &out,
 		v1connect.NewThreadServiceClient(http.DefaultClient, cfg.API),
 		v1connect.NewRunServiceClient(http.DefaultClient, cfg.API),
+		threadsv1connect.NewThreadServiceClient(http.DefaultClient, cfg.API),
 	)
 	if !errors.Is(err, natsx.ErrInvalidID) {
 		t.Fatalf("chat.Run error = %v, want %v", err, natsx.ErrInvalidID)
@@ -1053,6 +1145,9 @@ func (f *inputIssuer) start(t *testing.T) string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/message":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/input":
@@ -1093,14 +1188,14 @@ func TestAttachWithInputURLsQueuesLink(t *testing.T) {
 	issuer := &inputIssuer{}
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents()}
-	sc, rc := newClients(t, threads, runs)
+	sc, rc, kc := newClients(t, threads, runs)
 
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = issuer.start(t)
 	cfg.InputURLs = true
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("/attach f.pdf\nconvert it\n/quit\n"), &out, sc, rc); err != nil {
+		strings.NewReader("/attach f.pdf\nconvert it\n/quit\n"), &out, sc, rc, kc); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -1164,10 +1259,10 @@ func TestInputErrorsShownAsSent(t *testing.T) {
 	}
 	for _, c := range cases {
 		threads := &fakeThreads{err: c.err}
-		sc, rc := newClients(t, threads, &fakeRuns{})
+		sc, rc, kc := newClients(t, threads, &fakeRuns{})
 		var out strings.Builder
 		if err := chat.Run(context.Background(), testConfig("http://api.test"),
-			strings.NewReader("hello\n/quit\n"), &out, sc, rc); err != nil {
+			strings.NewReader("hello\n/quit\n"), &out, sc, rc, kc); err != nil {
 			t.Fatalf("chat.Run: %v", err)
 		}
 		if !strings.Contains(out.String(), c.want) {
@@ -1177,26 +1272,29 @@ func TestInputErrorsShownAsSent(t *testing.T) {
 }
 
 func TestAttachURLCommand(t *testing.T) {
+	const digest = "abababababababababababababababababababababababababababababababab"
 	tests := []struct {
 		name  string
 		line  string
 		want  string
 		usage bool
 	}{
-		{name: "name from path", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker, want: "a.pdf"},
-		{name: "explicit name", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker + " b.pdf", want: "b.pdf"},
+		{name: "name from path", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker + " " + digest, want: "a.pdf"},
+		{name: "explicit name", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker + " b.pdf sha256:" + digest, want: "b.pdf"},
+		{name: "no sha256", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker, usage: true},
+		{name: "bad sha256", line: "/attach-url https://h/p/a.pdf?sig=" + linkMarker + " a.pdf not-a-digest", usage: true},
 		{name: "no file name", line: "/attach-url https://h/", usage: true},
 		{name: "no url", line: "/attach-url", usage: true},
-		{name: "bad explicit name", line: "/attach-url https://h/p/a.pdf ../x", usage: true},
+		{name: "bad explicit name", line: "/attach-url https://h/p/a.pdf ../x " + digest, usage: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			threads := &fakeThreads{}
 			runs := &fakeRuns{events: runEvents()}
-			sc, rc := newClients(t, threads, runs)
+			sc, rc, kc := newClients(t, threads, runs)
 			var out strings.Builder
 			if err := chat.Run(context.Background(), testConfig("http://api.test"),
-				strings.NewReader(tt.line+"\nhi\n/quit\n"), &out, sc, rc); err != nil {
+				strings.NewReader(tt.line+"\nhi\n/quit\n"), &out, sc, rc, kc); err != nil {
 				t.Fatalf("chat.Run: %v", err)
 			}
 			got, _ := threads.snapshot()
@@ -1221,6 +1319,9 @@ func TestAttachURLCommand(t *testing.T) {
 			}
 			if !strings.Contains(inputs[0].GetUrl(), linkMarker) {
 				t.Error("the queued input does not carry the URL as given")
+			}
+			if inputs[0].GetSha256() != digest {
+				t.Errorf("queued input sha256 = %q, want %q", inputs[0].GetSha256(), digest)
 			}
 			if !strings.Contains(out.String(), "attached "+tt.want+" (link)") {
 				t.Errorf("output lacks %q:\n%s", "attached "+tt.want+" (link)", out.String())
