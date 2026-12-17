@@ -271,6 +271,7 @@ func run() error {
 	srv, err := newRestateServer(identityKey).
 		Bind(restate.Reflect(workflow)).
 		Bind(restate.Reflect(&agent.ThreadObject{})).
+		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
 		Bind(restate.Reflect(sandbox)).
 		Handler()
 	if err != nil {

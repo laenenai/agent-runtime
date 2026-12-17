@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -71,6 +72,25 @@ func run() error {
 	docs, err := docsEnabled()
 	if err != nil {
 		return err
+	}
+	// Kin's issuer file is optional: a gateway without it refuses the Kin
+	// thread RPCs rather than trusting an unverified document. Both settings
+	// travel together, so a half-configured deployment stops at start-up.
+	kinIssuersFile := os.Getenv("KIN_ISSUERS_FILE")
+	deploymentID := os.Getenv("DEPLOYMENT_ID")
+	if (kinIssuersFile == "") != (deploymentID == "") {
+		return errors.New("apigw: KIN_ISSUERS_FILE and DEPLOYMENT_ID must be set together")
+	}
+	var kin *kinauth.Registry
+	if kinIssuersFile != "" {
+		production, err := productionEnv()
+		if err != nil {
+			return err
+		}
+		kin, err = kinauth.LoadIssuers(kinIssuersFile, production)
+		if err != nil {
+			return fmt.Errorf("apigw: kin issuers: %w", err)
+		}
 	}
 	// The allowlist the gateway enforces is the runtime's, read from the same
 	// environment. When neither value is set the list is empty: a message may
@@ -161,6 +181,10 @@ func run() error {
 			// DOCS_ENABLED (default true) serves the API reference at /docs
 			// without a run token; false leaves the routes unregistered.
 			Docs: docs,
+			// Kin's signed settings are accepted only from a configured
+			// issuer, and every accepted document must name this deployment.
+			Kin:          kin,
+			DeploymentID: deploymentID,
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},
@@ -172,7 +196,8 @@ func run() error {
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
-	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models), "docs", docs)
+	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models),
+		"docs", docs, "kin_issuers", kin != nil)
 
 	select {
 	case err := <-errCh:
@@ -191,6 +216,20 @@ func run() error {
 			_ = httpSrv.Close()
 		}
 		return nil
+	}
+}
+
+// productionEnv reads RUNTIME_ENV. An unknown value is a start-up error, not a
+// silent fall back to development: a typo must not disable the production
+// checks that refuse the development issuer and an unpinned Kin certificate.
+func productionEnv() (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RUNTIME_ENV"))) {
+	case "", "dev", "development":
+		return false, nil
+	case "production":
+		return true, nil
+	default:
+		return false, errors.New("apigw: RUNTIME_ENV must be development or production")
 	}
 }
 

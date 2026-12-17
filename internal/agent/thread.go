@@ -3,12 +3,14 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -24,6 +26,8 @@ const (
 	stateActiveRun = "active_run"
 	stateSettings  = "settings"
 	stateLastUsed  = "last_used"
+	// stateOwner records the person who created a Kin thread, once.
+	stateOwner = "owner"
 )
 
 // threadStateTTL is how long an idle thread keeps its coordination state. It is
@@ -73,6 +77,11 @@ type CompleteInput struct {
 type threadSettings struct {
 	Model          string        `json:"model,omitempty"`
 	SandboxTimeout time.Duration `json:"sandbox_timeout,omitempty"`
+	// Kin is the newest verified Kin-signed settings document of a Kin thread,
+	// and nil for a legacy thread. It shares the state key the design names
+	// ("settings") with the caller's model choice, so neither overwrites the
+	// other when Send or SetIdleTimeout rewrites the struct.
+	Kin *kinauth.Settings `json:"kin,omitempty"`
 }
 
 // ThreadObject is the Restate virtual object that owns one conversation's
@@ -214,6 +223,107 @@ func (o *ThreadObject) SetIdleTimeout(ctx restate.ObjectContext, d time.Duration
 	return nil
 }
 
+// PutResult is the version a thread holds after PutSettings. Noop reports that
+// the document was the one already stored.
+type PutResult struct {
+	Version uint64 `json:"version"`
+	Noop    bool   `json:"noop"`
+}
+
+// PutSettings stores Kin's newest verified settings for the thread. The
+// gateway has already checked the signature, typ and aud; this handler owns the
+// part that needs the stored state: the identity may not change, and the
+// version must increase except for an identical repeat.
+//
+// Restate runs one exclusive handler per object key at a time, so two racing
+// updates are ordered here and the highest version wins.
+func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s kinauth.Settings) (PutResult, error) {
+	tenant, threadID, err := parseThreadKey(restate.Key(ctx))
+	if err != nil {
+		return PutResult{}, err
+	}
+	if s.Tenant != tenant || s.Thread != threadID {
+		return PutResult{}, restate.ToTerminalError(
+			errors.New("settings name a different thread"),
+			restate.WithErrorCode(400),
+		)
+	}
+
+	settings, err := threadSettingsOf(ctx)
+	if err != nil {
+		return PutResult{}, err
+	}
+	if settings.Kin == nil {
+		// First document: the thread is created under this owner, once.
+		restate.Set(ctx, stateOwner, s.Owner)
+	} else {
+		stored := *settings.Kin
+		owner, err := restate.Get[string](ctx, stateOwner)
+		if err != nil {
+			return PutResult{}, err
+		}
+		if s.Tenant != stored.Tenant || s.Thread != stored.Thread ||
+			s.Space != stored.Space || s.Owner != stored.Owner ||
+			(owner != "" && owner != s.Owner) {
+			return PutResult{}, restate.ToTerminalError(
+				errors.New("settings change the thread identity"),
+				restate.WithErrorCode(400),
+			)
+		}
+		switch {
+		case s.Version < stored.Version:
+			return PutResult{}, staleSettings()
+		case s.Version == stored.Version:
+			if !sameSettings(s, stored) {
+				return PutResult{}, staleSettings()
+			}
+			return PutResult{Version: stored.Version, Noop: true}, nil
+		}
+	}
+
+	// The raw payload is not persisted: Restate journals the typed value, and
+	// the runtime never re-serves the signed form.
+	s.Raw = ""
+	settings.Kin = &s
+	restate.Set(ctx, stateSettings, settings)
+	return PutResult{Version: s.Version}, nil
+}
+
+// staleSettings refuses a version at or below the stored one that is not an
+// identical repeat of it.
+func staleSettings() error {
+	return restate.ToTerminalError(
+		errors.New("settings version is not newer than the stored one"),
+		restate.WithErrorCode(409),
+	)
+}
+
+// sameSettings reports whether two documents carry the same settings. Raw is
+// the signed form and is not stored, so it is not compared.
+func sameSettings(a, b kinauth.Settings) bool {
+	a.Raw, b.Raw = "", ""
+	return reflect.DeepEqual(a, b)
+}
+
+// Settings returns the newest verified Kin settings of the thread. A legacy
+// thread has none, which is a terminal 404 rather than an empty document.
+func (o *ThreadObject) Settings(ctx restate.ObjectSharedContext) (kinauth.Settings, error) {
+	if _, _, err := parseThreadKey(restate.Key(ctx)); err != nil {
+		return kinauth.Settings{}, err
+	}
+	settings, err := restate.Get[threadSettings](ctx, stateSettings)
+	if err != nil {
+		return kinauth.Settings{}, err
+	}
+	if settings.Kin == nil {
+		return kinauth.Settings{}, restate.ToTerminalError(
+			errors.New("thread has no Kin settings"),
+			restate.WithErrorCode(404),
+		)
+	}
+	return *settings.Kin, nil
+}
+
 // Complete clears the active run. A completion for a run that is not active is
 // refused: it would release a slot another run holds.
 func (o *ThreadObject) Complete(ctx restate.ObjectContext, in CompleteInput) error {
@@ -330,4 +440,69 @@ func parseThreadKey(key string) (tenant, threadID string, err error) {
 		return "", "", restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
 	}
 	return tenant, threadID, nil
+}
+
+// ThreadIndexObject records which tenant and space own a Kin thread id. The
+// Thread object is keyed tenant/thread, so without this index a second
+// CreateThread for the same thread id under another tenant would create a
+// second, unrelated thread instead of answering already_exists.
+type ThreadIndexObject struct{}
+
+// ServiceName pins the registered object name.
+func (o *ThreadIndexObject) ServiceName() string { return "ThreadIndex" }
+
+// ThreadOwner is the tenant and space a thread id belongs to.
+type ThreadOwner struct {
+	Tenant string `json:"tenant"`
+	Space  string `json:"space"`
+}
+
+// stateThreadOwner is the index object's one state key.
+const stateThreadOwner = "owner"
+
+// Claim binds threadID to owner and returns the binding. It is idempotent for
+// the same owner and refuses a different one with 409, which the gateway turns
+// into already_exists.
+func (o *ThreadIndexObject) Claim(ctx restate.ObjectContext, owner ThreadOwner) (ThreadOwner, error) {
+	if !natsx.ValidID(restate.Key(ctx)) {
+		return ThreadOwner{}, restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(owner.Tenant) {
+		return ThreadOwner{}, restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
+	}
+	stored, err := restate.Get[ThreadOwner](ctx, stateThreadOwner)
+	if err != nil {
+		return ThreadOwner{}, err
+	}
+	if stored.Tenant == "" && stored.Space == "" {
+		restate.Set(ctx, stateThreadOwner, owner)
+		return owner, nil
+	}
+	if stored.Tenant != owner.Tenant || stored.Space != owner.Space {
+		return ThreadOwner{}, restate.ToTerminalError(
+			errors.New("thread id already belongs to another tenant or space"),
+			restate.WithErrorCode(409),
+		)
+	}
+	return stored, nil
+}
+
+// Owner returns the tenant and space bound to threadID. An unknown thread is a
+// terminal 404: an UpdateThreadSettings for it names a thread that was never
+// created.
+func (o *ThreadIndexObject) Owner(ctx restate.ObjectSharedContext) (ThreadOwner, error) {
+	if !natsx.ValidID(restate.Key(ctx)) {
+		return ThreadOwner{}, restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
+	}
+	stored, err := restate.Get[ThreadOwner](ctx, stateThreadOwner)
+	if err != nil {
+		return ThreadOwner{}, err
+	}
+	if stored.Tenant == "" && stored.Space == "" {
+		return ThreadOwner{}, restate.ToTerminalError(
+			errors.New("thread id is not known"),
+			restate.WithErrorCode(404),
+		)
+	}
+	return stored, nil
 }

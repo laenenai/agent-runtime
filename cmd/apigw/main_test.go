@@ -66,3 +66,31 @@ func TestDocsEnabledMalformed(t *testing.T) {
 		t.Errorf("DOCS_ENABLED=maybe: no error")
 	}
 }
+
+// TestProductionEnv proves RUNTIME_ENV selects the production checks and that a
+// misspelling stops start-up instead of quietly running in development mode.
+func TestProductionEnv(t *testing.T) {
+	tests := []struct {
+		value      string
+		production bool
+		wantErr    bool
+	}{
+		{value: "", production: false},
+		{value: "development", production: false},
+		{value: "dev", production: false},
+		{value: "production", production: true},
+		{value: "Production", production: true},
+		{value: "prod", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Setenv("RUNTIME_ENV", tc.value)
+		production, err := productionEnv()
+		if (err != nil) != tc.wantErr {
+			t.Errorf("RUNTIME_ENV=%q: err = %v, wantErr %v", tc.value, err, tc.wantErr)
+			continue
+		}
+		if production != tc.production {
+			t.Errorf("RUNTIME_ENV=%q: production = %v, want %v", tc.value, production, tc.production)
+		}
+	}
+}

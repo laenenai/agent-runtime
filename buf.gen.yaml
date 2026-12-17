@@ -7,17 +7,28 @@ plugins:
   # would create a second registration of the same proto file. Excluding it
   # from this plugin keeps the one registered copy; the other plugins only
   # emit code for files that declare a service or messages of their own.
+  #
+  # The contract's threads.proto is a byte-for-byte copy and deliberately has
+  # no go_package: Kin owns that file and the copy must stay identical. The M
+  # argument supplies the import path the generator would otherwise read from
+  # it.
   - local: protoc-gen-go
     out: gen/go
-    opt: paths=source_relative
+    opt:
+      - paths=source_relative
+      - Mlaenenai/agentruntime/threads/v1/threads.proto=github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1
     exclude_types:
       - mcp.v1
   - local: protoc-gen-connect-go
     out: gen/go
-    opt: paths=source_relative
+    opt:
+      - paths=source_relative
+      - Mlaenenai/agentruntime/threads/v1/threads.proto=github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1
   - local: protoc-gen-go-mcp
     out: gen/go
-    opt: paths=source_relative
+    opt:
+      - paths=source_relative
+      - Mlaenenai/agentruntime/threads/v1/threads.proto=github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1
     # Only the tool protos become MCP tools; the runtime's own API is not an
     # MCP server.
     types:

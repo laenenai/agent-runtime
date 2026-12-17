@@ -44,6 +44,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/keyring"
 
+	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
@@ -52,6 +53,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
+	"github.com/laenenai/agent-runtime/internal/kinauth"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -144,6 +146,14 @@ type Config struct {
 	// /openapi.yaml and /openapi.json. They need no run token; every RPC
 	// keeps its authentication. False registers none of them.
 	Docs bool
+	// Kin is the registry of issuers whose signed settings documents this
+	// gateway accepts. Nil refuses every CreateThread and UpdateThreadSettings:
+	// the signature, not a request header, is the authority.
+	Kin *kinauth.Registry
+	// DeploymentID, when set, must equal the aud of every accepted settings
+	// document. It is a second check on the registry's own deployment_id, so a
+	// gateway and its issuer file cannot silently disagree.
+	DeploymentID string
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -162,6 +172,8 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		inputIdentity:   cfg.InputIdentity,
 		outputGrants:    cfg.OutputGrants,
 		inputs:          cfg.Inputs,
+		kin:             cfg.Kin,
+		kinDeployment:   cfg.DeploymentID,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
@@ -179,6 +191,12 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	// token, never from a request header.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
 	mux.Handle(controlPath, controlHandler)
+	// ThreadService is Kin's API: its calls carry a Kin-signed document, not a
+	// run token, so it deliberately has no run-token interceptor. The handler
+	// verifies the document and, when the issuer pins one, the client
+	// certificate.
+	kinPath, kinHandler := threadsv1connect.NewThreadServiceHandler(api)
+	mux.Handle(kinPath, kinPeerTLS(kinHandler))
 	if cfg.Docs {
 		registerDocs(mux)
 	}
@@ -196,6 +214,8 @@ type api struct {
 	inputIdentity   *age.X25519Identity
 	outputGrants    *outputgrant.Uploader
 	inputs          *inputfetch.Fetcher
+	kin             *kinauth.Registry
+	kinDeployment   string
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
