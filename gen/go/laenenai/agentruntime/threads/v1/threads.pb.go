@@ -319,32 +319,36 @@ func (x *CreateThreadRequest) GetSettings() string {
 	return ""
 }
 
-// CapabilityEndpoint is one capability's configured endpoint and audience in the
-// thread's capability snapshot.
-type CapabilityEndpoint struct {
+// CapabilityGrant is one capability in a thread's capability snapshot: its name
+// and the endpoint and audience configured at CreateThread. It is repeated
+// rather than a protobuf map because Kin's code generator does not support map
+// fields in contract protos.
+type CapabilityGrant struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	// Name is one of the capability names (design §3).
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// Endpoint is the capability's service base URL.
-	Endpoint string `protobuf:"bytes,1,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	Endpoint string `protobuf:"bytes,2,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
 	// Audience is the audience runtime call tokens carry for the capability.
-	Audience      string `protobuf:"bytes,2,opt,name=audience,proto3" json:"audience,omitempty"`
+	Audience      string `protobuf:"bytes,3,opt,name=audience,proto3" json:"audience,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *CapabilityEndpoint) Reset() {
-	*x = CapabilityEndpoint{}
+func (x *CapabilityGrant) Reset() {
+	*x = CapabilityGrant{}
 	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *CapabilityEndpoint) String() string {
+func (x *CapabilityGrant) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*CapabilityEndpoint) ProtoMessage() {}
+func (*CapabilityGrant) ProtoMessage() {}
 
-func (x *CapabilityEndpoint) ProtoReflect() protoreflect.Message {
+func (x *CapabilityGrant) ProtoReflect() protoreflect.Message {
 	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -356,19 +360,26 @@ func (x *CapabilityEndpoint) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use CapabilityEndpoint.ProtoReflect.Descriptor instead.
-func (*CapabilityEndpoint) Descriptor() ([]byte, []int) {
+// Deprecated: Use CapabilityGrant.ProtoReflect.Descriptor instead.
+func (*CapabilityGrant) Descriptor() ([]byte, []int) {
 	return file_laenenai_agentruntime_threads_v1_threads_proto_rawDescGZIP(), []int{6}
 }
 
-func (x *CapabilityEndpoint) GetEndpoint() string {
+func (x *CapabilityGrant) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CapabilityGrant) GetEndpoint() string {
 	if x != nil {
 		return x.Endpoint
 	}
 	return ""
 }
 
-func (x *CapabilityEndpoint) GetAudience() string {
+func (x *CapabilityGrant) GetAudience() string {
 	if x != nil {
 		return x.Audience
 	}
@@ -385,7 +396,7 @@ type CreateThreadResponse struct {
 	// Capabilities is the thread's capability snapshot, taken at creation. Only
 	// capabilities enabled for the thread appear; a capability added later does not
 	// reach this thread (design §12.2, §12.7).
-	Capabilities  map[string]*CapabilityEndpoint `protobuf:"bytes,3,rep,name=capabilities,proto3" json:"capabilities,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Capabilities  []*CapabilityGrant `protobuf:"bytes,3,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -434,7 +445,7 @@ func (x *CreateThreadResponse) GetSettingsVersion() uint64 {
 	return 0
 }
 
-func (x *CreateThreadResponse) GetCapabilities() map[string]*CapabilityEndpoint {
+func (x *CreateThreadResponse) GetCapabilities() []*CapabilityGrant {
 	if x != nil {
 		return x.Capabilities
 	}
@@ -551,17 +562,15 @@ const file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc = "" +
 	"\vprev_run_id\x18\x01 \x01(\tR\tprevRunId\x12!\n" +
 	"\fapp_approval\x18\x02 \x01(\tR\vappApproval\"1\n" +
 	"\x13CreateThreadRequest\x12\x1a\n" +
-	"\bsettings\x18\x01 \x01(\tR\bsettings\"L\n" +
-	"\x12CapabilityEndpoint\x12\x1a\n" +
-	"\bendpoint\x18\x01 \x01(\tR\bendpoint\x12\x1a\n" +
-	"\baudience\x18\x02 \x01(\tR\baudience\"\xc3\x02\n" +
+	"\bsettings\x18\x01 \x01(\tR\bsettings\"]\n" +
+	"\x0fCapabilityGrant\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
+	"\bendpoint\x18\x02 \x01(\tR\bendpoint\x12\x1a\n" +
+	"\baudience\x18\x03 \x01(\tR\baudience\"\xb5\x01\n" +
 	"\x14CreateThreadResponse\x12\x1b\n" +
 	"\tthread_id\x18\x01 \x01(\tR\bthreadId\x12)\n" +
-	"\x10settings_version\x18\x02 \x01(\x04R\x0fsettingsVersion\x12l\n" +
-	"\fcapabilities\x18\x03 \x03(\v2H.laenenai.agentruntime.threads.v1.CreateThreadResponse.CapabilitiesEntryR\fcapabilities\x1au\n" +
-	"\x11CapabilitiesEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12J\n" +
-	"\x05value\x18\x02 \x01(\v24.laenenai.agentruntime.threads.v1.CapabilityEndpointR\x05value:\x028\x01\"9\n" +
+	"\x10settings_version\x18\x02 \x01(\x04R\x0fsettingsVersion\x12U\n" +
+	"\fcapabilities\x18\x03 \x03(\v21.laenenai.agentruntime.threads.v1.CapabilityGrantR\fcapabilities\"9\n" +
 	"\x1bUpdateThreadSettingsRequest\x12\x1a\n" +
 	"\bsettings\x18\x01 \x01(\tR\bsettings\"I\n" +
 	"\x1cUpdateThreadSettingsResponse\x12)\n" +
@@ -584,7 +593,7 @@ func file_laenenai_agentruntime_threads_v1_threads_proto_rawDescGZIP() []byte {
 	return file_laenenai_agentruntime_threads_v1_threads_proto_rawDescData
 }
 
-var file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_laenenai_agentruntime_threads_v1_threads_proto_goTypes = []any{
 	(*ShredThreadRequest)(nil),           // 0: laenenai.agentruntime.threads.v1.ShredThreadRequest
 	(*ShredThreadResponse)(nil),          // 1: laenenai.agentruntime.threads.v1.ShredThreadResponse
@@ -592,28 +601,26 @@ var file_laenenai_agentruntime_threads_v1_threads_proto_goTypes = []any{
 	(*ShredRunResponse)(nil),             // 3: laenenai.agentruntime.threads.v1.ShredRunResponse
 	(*Continuation)(nil),                 // 4: laenenai.agentruntime.threads.v1.Continuation
 	(*CreateThreadRequest)(nil),          // 5: laenenai.agentruntime.threads.v1.CreateThreadRequest
-	(*CapabilityEndpoint)(nil),           // 6: laenenai.agentruntime.threads.v1.CapabilityEndpoint
+	(*CapabilityGrant)(nil),              // 6: laenenai.agentruntime.threads.v1.CapabilityGrant
 	(*CreateThreadResponse)(nil),         // 7: laenenai.agentruntime.threads.v1.CreateThreadResponse
 	(*UpdateThreadSettingsRequest)(nil),  // 8: laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest
 	(*UpdateThreadSettingsResponse)(nil), // 9: laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse
-	nil,                                  // 10: laenenai.agentruntime.threads.v1.CreateThreadResponse.CapabilitiesEntry
 }
 var file_laenenai_agentruntime_threads_v1_threads_proto_depIdxs = []int32{
-	10, // 0: laenenai.agentruntime.threads.v1.CreateThreadResponse.capabilities:type_name -> laenenai.agentruntime.threads.v1.CreateThreadResponse.CapabilitiesEntry
-	6,  // 1: laenenai.agentruntime.threads.v1.CreateThreadResponse.CapabilitiesEntry.value:type_name -> laenenai.agentruntime.threads.v1.CapabilityEndpoint
-	5,  // 2: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:input_type -> laenenai.agentruntime.threads.v1.CreateThreadRequest
-	8,  // 3: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:input_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest
-	0,  // 4: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:input_type -> laenenai.agentruntime.threads.v1.ShredThreadRequest
-	2,  // 5: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:input_type -> laenenai.agentruntime.threads.v1.ShredRunRequest
-	7,  // 6: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:output_type -> laenenai.agentruntime.threads.v1.CreateThreadResponse
-	9,  // 7: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:output_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse
-	1,  // 8: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:output_type -> laenenai.agentruntime.threads.v1.ShredThreadResponse
-	3,  // 9: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:output_type -> laenenai.agentruntime.threads.v1.ShredRunResponse
-	6,  // [6:10] is the sub-list for method output_type
-	2,  // [2:6] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	6, // 0: laenenai.agentruntime.threads.v1.CreateThreadResponse.capabilities:type_name -> laenenai.agentruntime.threads.v1.CapabilityGrant
+	5, // 1: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:input_type -> laenenai.agentruntime.threads.v1.CreateThreadRequest
+	8, // 2: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:input_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest
+	0, // 3: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:input_type -> laenenai.agentruntime.threads.v1.ShredThreadRequest
+	2, // 4: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:input_type -> laenenai.agentruntime.threads.v1.ShredRunRequest
+	7, // 5: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:output_type -> laenenai.agentruntime.threads.v1.CreateThreadResponse
+	9, // 6: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:output_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse
+	1, // 7: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:output_type -> laenenai.agentruntime.threads.v1.ShredThreadResponse
+	3, // 8: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:output_type -> laenenai.agentruntime.threads.v1.ShredRunResponse
+	5, // [5:9] is the sub-list for method output_type
+	1, // [1:5] is the sub-list for method input_type
+	1, // [1:1] is the sub-list for extension type_name
+	1, // [1:1] is the sub-list for extension extendee
+	0, // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_laenenai_agentruntime_threads_v1_threads_proto_init() }
@@ -627,7 +634,7 @@ func file_laenenai_agentruntime_threads_v1_threads_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc), len(file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

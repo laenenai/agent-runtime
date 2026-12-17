@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -110,12 +111,19 @@ func (a *api) CreateThread(
 		SettingsVersion: result.Version,
 	}
 	if len(result.Capabilities) > 0 {
-		response.Capabilities = make(map[string]*threadsv1.CapabilityEndpoint, len(result.Capabilities))
-		for c, ep := range result.Capabilities {
-			response.Capabilities[string(c)] = &threadsv1.CapabilityEndpoint{
+		names := make([]string, 0, len(result.Capabilities))
+		for c := range result.Capabilities {
+			names = append(names, string(c))
+		}
+		sort.Strings(names)
+		response.Capabilities = make([]*threadsv1.CapabilityGrant, 0, len(names))
+		for _, name := range names {
+			ep := result.Capabilities[appauth.Capability(name)]
+			response.Capabilities = append(response.Capabilities, &threadsv1.CapabilityGrant{
+				Name:     name,
 				Endpoint: ep.URL,
 				Audience: ep.Audience,
-			}
+			})
 		}
 	}
 	return connect.NewResponse(response), nil

@@ -6,6 +6,8 @@ syntax = "proto3";
 
 package laenenai.agentruntime.threads.v1;
 
+import "buf/validate/validate.proto";
+
 // ThreadService creates threads and changes their settings. Each request
 // carries a Kin-signed settings document (compact JWS, typ
 // "app-thread-settings+jwt", ES256, verified against Kin's JWKS) whose aud is
@@ -89,13 +91,29 @@ message CreateThreadRequest {
   string settings = 1;
 }
 
-// CapabilityEndpoint is one capability's configured endpoint and audience in the
-// thread's capability snapshot.
-message CapabilityEndpoint {
+// CapabilityGrant is one capability in a thread's capability snapshot: its name
+// and the endpoint and audience configured at CreateThread. It is repeated
+// rather than a protobuf map because Kin's code generator does not support map
+// fields in contract protos.
+message CapabilityGrant {
+  // Name is one of the capability names (design §3).
+  string name = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 16
+      pattern: "^[a-z]{2,16}$"
+    }
+  ];
   // Endpoint is the capability's service base URL.
-  string endpoint = 1;
+  string endpoint = 2 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {max_len: 2048}
+  ];
   // Audience is the audience runtime call tokens carry for the capability.
-  string audience = 2;
+  string audience = 3 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {max_len: 256}
+  ];
 }
 
 // CreateThreadResponse confirms the stored thread.
@@ -107,7 +125,9 @@ message CreateThreadResponse {
   // Capabilities is the thread's capability snapshot, taken at creation. Only
   // capabilities enabled for the thread appear; a capability added later does not
   // reach this thread (design §12.2, §12.7).
-  map<string, CapabilityEndpoint> capabilities = 3;
+  repeated CapabilityGrant capabilities = 3 [
+    (buf.validate.field).repeated = {max_items: 16}
+  ];
 }
 
 // UpdateThreadSettingsRequest carries the next settings document.

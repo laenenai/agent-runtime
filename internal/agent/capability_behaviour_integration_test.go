@@ -317,10 +317,12 @@ func TestCapabilityOnOnlyNewThreads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateThread new thread on the on registry: %v", err)
 	}
-	if got := newCreated.GetCapabilities()["context"]; got == nil ||
-		got.GetEndpoint() != appTestIssuer+"/svc" || got.GetAudience() != "context-aud" {
-		t.Errorf("new thread CreateThreadResponse context capability = %+v, want endpoint %q audience context-aud",
-			got, appTestIssuer+"/svc")
+	if grants := newCreated.GetCapabilities(); len(grants) != 1 ||
+		grants[0].GetName() != string(appauth.CapContext) ||
+		grants[0].GetEndpoint() != appTestIssuer+"/svc" ||
+		grants[0].GetAudience() != "context-aud" {
+		t.Errorf("new thread CreateThreadResponse capabilities = %+v, want one context grant endpoint %q audience context-aud",
+			grants, appTestIssuer+"/svc")
 	}
 
 	replayed, err := createThread(ctx, on, oldRaw)

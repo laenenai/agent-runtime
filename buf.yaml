@@ -15,6 +15,10 @@ lint:
     # contract the plan pins for the client, and a wrapper would only add a
     # hop between the stream and the event it carries.
     - RPC_RESPONSE_STANDARD_NAME
+  ignore:
+    # Vendored verbatim from the contract; see
+    # docs/contracts/app-runtime-v1/VENDORED.md.
+    - proto/buf/validate/validate.proto
 breaking:
   use:
     - FILE

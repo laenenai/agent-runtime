@@ -19,6 +19,10 @@ plugins:
       - Mlaenenai/agentruntime/threads/v1/threads.proto=github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1
     exclude_types:
       - mcp.v1
+      # Vendored from the contract so the threads.proto validation options
+      # resolve; its go_package points at the upstream protovalidate Go module,
+      # so generating a second copy here would register the proto twice.
+      - buf.validate
   - local: protoc-gen-connect-go
     out: gen/go
     opt:
