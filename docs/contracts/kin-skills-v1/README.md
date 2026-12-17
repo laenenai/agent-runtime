@@ -2141,6 +2141,38 @@ Kin's.
   read or list; a canary credential never appears in a log, event, journal,
   model context or sandbox.
 
+## 15. Trace context and correlation (addendum O-1)
+
+Agreed by both leads; the owner approved the runtime's observability design on
+2026-12-17. It adds no field to any signed object and no new refusal.
+
+- **`traceparent` on every boundary call.** Both sides send a W3C
+  `traceparent` header on every call across the boundary:
+  - Kin to the runtime: `CreateThread`, `UpdateThreadSettings`, `SendMessage`,
+    `Approve`, `ApplyKinControl`, `PutConnection`, `ConfirmConnect`, `RunJob`;
+  - the runtime to Kin: every call-token call and `LandRun`.
+- **A link, never a parent.** The receiver records an inbound `traceparent`
+  as a span link, never as the parent of its own span, and it never
+  influences the receiver's sampling decision.
+- **Bounded.** A malformed `traceparent`, or a `traceparent` or `tracestate`
+  over its size limit (`tracestate`: 512 bytes or 32 members), is dropped
+  silently: never an error, never logged raw.
+- **No `tracestate` across the boundary.** Neither side sends it, and an
+  inbound one is dropped.
+- **Correlation.** The run's `mjti` is the correlation id on both sides,
+  carried as the unprefixed attribute `correlation_id`. Kin keeps its own
+  per-request id under a separate key.
+- **Causation.** `causation_id` (unprefixed) is the id of the directly
+  causing event; for an event caused by a Kin-signed token or command, it is
+  that object's `jti`.
+- **No identities in telemetry.** No tenant, thread, run-owner, person or
+  organisation id appears in any span attribute, log field or metric label on
+  either side, and no pseudonym of one. The runtime may use its derived thread
+  key (`kt_…`) and run ids. Neither side returns trace data to the other
+  beyond the opaque `trace_id` in run events.
+- **Development.** Both sides export OTLP to the same OpenObserve instance,
+  told apart by `service.name` (the runtime's are `agent-runtime-<binary>`).
+
 ## Appendix A. Disposition of Kin's reviews
 
 ### Round 1 (draft 1)
@@ -2430,4 +2462,10 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | Replay key space | Done (§13): the runtime keys Kin-signed tokens' and commands' `jti`s as `kin:<iss>:<jti>`, across all such types; Kin's signer uses random 128-bit `jti`s, unique across all types from one issuer — the message token (`kin-message+jwt`), a control command (`kin-control+jwt`), an approval command (`kin-approval+jwt`), the connect intent (`kin-connect+jwt`), the connect confirm (`kin-connect-confirm+jwt`), the connection descriptor (`kin-connection+jwt`) and the job document (`kin-job+jwt`) — with a test in Kin's P4 suite. The settings document carries no jti; it is ordered by settings_version (§2.8). Accepted by the Kin lead. |
+
+### Addendum O-1 (after acceptance; observability)
+
+| Item | Disposition |
+|---|---|
+| Trace context and correlation | Done (§15): `traceparent` on every boundary call, recorded as a link and never a parent, with no effect on sampling; malformed or oversized context dropped silently; no `tracestate` across the boundary; `correlation_id` = `mjti`, `causation_id` = the causing event's id or the Kin object's `jti`; no tenant, thread, person or organisation id (or pseudonym) in telemetry. Agreed by the Kin lead; runtime design approved by the owner 2026-12-17. |
 

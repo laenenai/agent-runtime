@@ -216,3 +216,7 @@ tests:
   - {id: IDP-2, section: "12d.1", side: runtime, phase: R7, status: stub, then: "an IdP connection's token idle for 30 days is revoked and deleted"}
   - {id: CRD-1, section: "12d", side: runtime, phase: R7, status: stub, then: "Kin's OpenBao identity can write but not read or list"}
   - {id: CRD-2, section: "12d", side: runtime, phase: R7, status: stub, then: "a canary credential never appears in a log, event, journal, model context or sandbox"}
+  - {id: OBS-1, section: "15", side: both, phase: R3, status: stub, then: "an inbound traceparent is recorded as a span link, never as the parent, and does not change the sampling decision"}
+  - {id: OBS-2, section: "15", side: both, phase: R3, status: stub, then: "a malformed traceparent, or an oversized traceparent or tracestate, is dropped silently: the call succeeds and nothing raw is logged"}
+  - {id: OBS-3, section: "15", side: both, phase: R3, status: stub, then: "no tracestate is sent across the boundary, and an inbound one is not propagated"}
+  - {id: OBS-4, section: "15", side: both, phase: R3, status: stub, then: "spans, logs and metrics of a run carry correlation_id = mjti, and no tenant, thread, person or organisation id appears in any of them"}
