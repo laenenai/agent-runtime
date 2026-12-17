@@ -570,6 +570,19 @@ func postJSON(t *testing.T, srv *httptest.Server, path, body string) (int, []byt
 	return res.StatusCode, raw
 }
 
+// TestDevIssuerDefaultPort proves the default listen address and issuer are
+// 18095, not Kin's development server's 18090.
+func TestDevIssuerDefaultPort(t *testing.T) {
+	t.Parallel()
+	cfg := configFromFlags(nil)
+	if cfg.Addr != "127.0.0.1:18095" {
+		t.Errorf("default -addr = %q, want 127.0.0.1:18095", cfg.Addr)
+	}
+	if cfg.Issuer != "http://127.0.0.1:18095" {
+		t.Errorf("default -issuer = %q, want http://127.0.0.1:18095", cfg.Issuer)
+	}
+}
+
 // kinTestRegistry loads the checked-in dev issuer file with its JWKS URL
 // pointed at srv. The file itself stays the source of truth for the deployment
 // id, issuer shape and typ list; only the port differs per test.
@@ -580,7 +593,7 @@ func kinTestRegistry(t *testing.T, srv *httptest.Server) *kinauth.Registry {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	rewritten := strings.ReplaceAll(string(raw), "http://127.0.0.1:18090", srv.URL)
+	rewritten := strings.ReplaceAll(string(raw), "http://127.0.0.1:18095", srv.URL)
 	dir := t.TempDir()
 	temp := filepath.Join(dir, "kin-issuers.yaml")
 	if err := os.WriteFile(temp, []byte(rewritten), 0o600); err != nil { // #nosec G703 -- temp is under t.TempDir().

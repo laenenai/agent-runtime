@@ -185,7 +185,7 @@ func Run(
 		cfg.API = "http://localhost:8088"
 	}
 	if cfg.Issuer == "" {
-		cfg.Issuer = "http://127.0.0.1:18090"
+		cfg.Issuer = "http://127.0.0.1:18095"
 	}
 	if u, err := url.Parse(cfg.Issuer); err != nil || u.Host == "" ||
 		(u.Scheme != "http" && u.Scheme != "https") {

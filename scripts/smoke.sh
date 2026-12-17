@@ -9,7 +9,7 @@
 set -euo pipefail
 
 api="${APIGW_URL:-http://localhost:8088}"
-issuer="${DEV_ISSUER_URL:-http://127.0.0.1:18090}"
+issuer="${DEV_ISSUER_URL:-http://127.0.0.1:18095}"
 thread="smoke$RANDOM"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

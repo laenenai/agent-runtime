@@ -78,7 +78,7 @@ The settings document decodes to:
 
 ```json
 {
-  "iss": "http://127.0.0.1:18090",
+  "iss": "http://127.0.0.1:18095",
   "aud": "agent-runtime:dev",
   "iat": 1790000000,
   "thread": "kin-thread-1",
@@ -126,7 +126,7 @@ The message token decodes to (header `typ: kin-message+jwt`):
 
 ```json
 {
-  "iss": "http://127.0.0.1:18090",
+  "iss": "http://127.0.0.1:18095",
   "aud": "agent-runtime:dev",
   "sub": "u-1",
   "tenant": "t1",
@@ -155,8 +155,8 @@ dev issuer. The development gateway loads exactly this entry:
 ```yaml
 deployment_id: agent-runtime:dev
 issuers:
-  - iss: http://127.0.0.1:18090
-    jwks_url: http://127.0.0.1:18090/.well-known/jwks.json
+  - iss: http://127.0.0.1:18095
+    jwks_url: http://127.0.0.1:18095/.well-known/jwks.json
     typs:
       - kin-thread-settings+jwt
       - kin-message+jwt

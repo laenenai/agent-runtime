@@ -76,7 +76,7 @@ openbao_token="dev-root-token"
 gateway_url="http://127.0.0.1:${AR_AGENTGATEWAY_PORT:-13000}/mcp"
 # The dev issuer plays the app: it mints the run tokens the CLI sends and
 # publishes the JWKS apigw verifies them against.
-devissuer_addr="127.0.0.1:${AR_DEV_ISSUER_PORT:-18090}"
+devissuer_addr="127.0.0.1:${AR_DEV_ISSUER_PORT:-18095}"
 issuer_url="http://${devissuer_addr}"
 
 # --- model gateway settings ------------------------------------------------

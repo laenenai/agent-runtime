@@ -4,8 +4,8 @@
 # issuer binds loopback only, and production refuses this entry.
 deployment_id: agent-runtime:dev
 issuers:
-  - iss: http://127.0.0.1:18090
-    jwks_url: http://127.0.0.1:18090/.well-known/jwks.json
+  - iss: http://127.0.0.1:18095
+    jwks_url: http://127.0.0.1:18095/.well-known/jwks.json
     typs:
       - kin-thread-settings+jwt
       - kin-message+jwt

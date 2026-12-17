@@ -273,12 +273,12 @@ mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:1
   --nats-ca build/dev/certs/ca.pem --nats-user node-dev-1 --nats-password dev-node-password \
   --backend docker --allow-dev-backends
 
-mise exec -- go run ./cmd/devissuer --skills-from skills/examples,skills/vendor/anthropic  # run tokens for the CLI, on 127.0.0.1:18090
+mise exec -- go run ./cmd/devissuer --skills-from skills/examples,skills/vendor/anthropic  # run tokens for the CLI, on 127.0.0.1:18095
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=apigw NATS_PASSWORD=dev-apigw-password \
   RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
-  APP_JWKS_URL=http://127.0.0.1:18090/.well-known/jwks.json \
-  APP_ISSUER=http://127.0.0.1:18090 \
+  APP_JWKS_URL=http://127.0.0.1:18095/.well-known/jwks.json \
+  APP_ISSUER=http://127.0.0.1:18095 \
   OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
   MODELS=deepseek-ai/DeepSeek-V4.1-Flash \
   mise exec -- go run ./cmd/apigw
@@ -320,7 +320,7 @@ Bearer field, or use curl. A token is accepted once and lives 15 minutes, so
 mint one per call:
 
 ```bash
-TOKEN=$(curl -s -XPOST http://127.0.0.1:18090/token -H 'Content-Type: application/json' \
+TOKEN=$(curl -s -XPOST http://127.0.0.1:18095/token -H 'Content-Type: application/json' \
   -d '{"user":"u1","tenant":"t1","space":"sp1","thread":"th1"}' | jq -r .token)
 curl -s -XPOST http://127.0.0.1:8088/laenenai.agentruntime.v1.ThreadService/ListModels \
   -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{}'

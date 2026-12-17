@@ -76,7 +76,7 @@ control commands:
   --role (default platform-admin) sets X-Role for development
 
 chat flags:
-  --issuer URL          dev issuer that mints run tokens (default http://127.0.0.1:18090)
+  --issuer URL          dev issuer that mints run tokens (default http://127.0.0.1:18095)
   --tenant, --user      identity the token names
   --space               space the token names (default dev)
   --roles               comma-separated roles (default member)
@@ -103,7 +103,7 @@ func controlCmd(
 func chatCmd(args []string) error {
 	fs := flag.NewFlagSet("artctl chat", flag.ContinueOnError)
 	api := fs.String("api", "http://localhost:8088", "API gateway base URL")
-	issuer := fs.String("issuer", "http://127.0.0.1:18090", "dev issuer that mints this client's run tokens")
+	issuer := fs.String("issuer", "http://127.0.0.1:18095", "dev issuer that mints this client's run tokens")
 	tenant := fs.String("tenant", "dev", "tenant the run token names")
 	user := fs.String("user", "dev", "user the run token names")
 	space := fs.String("space", "dev", "space the run token names")

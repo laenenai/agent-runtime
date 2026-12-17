@@ -153,8 +153,8 @@ type config struct {
 func configFromFlags(args []string) config {
 	fs := flag.NewFlagSet("devissuer", flag.ContinueOnError)
 	cfg := config{}
-	fs.StringVar(&cfg.Addr, "addr", "127.0.0.1:18090", "loopback address to listen on")
-	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18090", "public URL, used as the token's iss")
+	fs.StringVar(&cfg.Addr, "addr", "127.0.0.1:18095", "loopback address to listen on")
+	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18095", "public URL, used as the token's iss")
 	fs.StringVar(&cfg.KeyFile, "key-file", filepath.Join("build", "dev", "secrets", "devissuer.key"),
 		"Ed25519 private key file (created 0600 when absent)")
 	fs.StringVar(&cfg.ES256KeyFile, "es256-key-file", filepath.Join("build", "dev", "secrets", "devissuer-es256.key"),
