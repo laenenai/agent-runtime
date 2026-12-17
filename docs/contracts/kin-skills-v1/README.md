@@ -820,8 +820,20 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   bounded by the pending approval's `approval_wait_seconds`. Kin's outbox
   re-signs the same decision (new `jti`, `iat`, `exp`) until the runtime
   acknowledges it, and **checks the approver's permission again** before each
-  re-signing. After the first decision the approval is no longer pending, so
-  a later copy is refused.
+  re-signing. After the first decision the approval is no longer pending
+  (erratum E-3):
+  - a command with the **same** run, approval, decision and approver as the
+    decision already applied answers the **original success** (its `jti` is
+    still checked and recorded, so a byte-identical replay of a used `jti`
+    stays `unauthenticated`), and the action runs only once;
+  - a command with a **different** decision or approver on a non-pending
+    approval, or any command for a held, expired or unknown approval, is
+    refused with `failed_precondition`, code `approval_not_pending`;
+  - the runtime compares the approver only in a keyed, non-reversible form
+    (an HMAC under a runtime key, scoped to the run); it never logs the
+    approver id, puts it in telemetry or uses it as a metric label. The audit
+    record of the decision follows the rule above ("records the approver from
+    Kin's signature"), in the access-controlled audit stream only.
 - **Limits:** each approval waits at most `approval_wait_seconds`; a run may
   request at most `max_approvals_per_run`, and the next request ends the run.
 
@@ -2508,4 +2520,10 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | Neutral names, per-issuer aliases, strict types, per-issuer separation | Done (§16). Agreed by the Kin lead with three conditions (aliases per issuer only; one object type per endpoint across aliases; the issuer in every runtime key that holds tenant data); runtime multi-app design approved by the owner 2026-12-17. Conformance NAM-1, NAM-2 and SEP-1. |
+
+### Erratum E-3 (after acceptance; from runtime R3 planning)
+
+| Item | Disposition |
+|---|---|
+| Approve on a non-pending approval | Done (§9): the same (run, approval, decision, approver) re-signed by Kin's outbox answers the original success (idempotent retries); a different decision or approver, or a held, expired or unknown approval, is `failed_precondition` `approval_not_pending`; the approver is compared only in a keyed form and never logged or used in telemetry. Conformance APNP-1..3. Agreed by the Kin lead. |
 

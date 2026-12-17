@@ -1921,6 +1921,30 @@
       "phase": "R3",
       "status": "stub",
       "then": "two issuers with the same tenant id never share a thread, run, sandbox, workspace, key, event, audit record, approval, control, connection, job or replay entry"
+    },
+    {
+      "id": "APNP-1",
+      "section": "9",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a re-signed command with the same run, approval, decision and approver after success answers the original success, and the action ran exactly once"
+    },
+    {
+      "id": "APNP-2",
+      "section": "9",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a command with a different decision (or approver) on an already-decided approval is refused failed_precondition approval_not_pending"
+    },
+    {
+      "id": "APNP-3",
+      "section": "9",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a command for a held or expired approval is refused failed_precondition approval_not_pending"
     }
   ]
 }
