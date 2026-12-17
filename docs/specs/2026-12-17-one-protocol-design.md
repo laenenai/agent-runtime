@@ -58,7 +58,7 @@ runtime, and a **built-in default** used when the app does not declare it.
 | `signals` | the runtime pushes `ReportRunSignal` from its outbox | none pushed; the app learns state through `GetRunStatus` and `WatchRun` |
 | `connections` | per-person credentials, the broker, connection descriptors, context tokens, and `ReportSecretOutdated` (it concerns connection secrets) | no outside tool credentials; outside tools need none or are not offered |
 | `files` (new) | the run reads app files mid-run (`GetFileLink`, C1) and asks the app for upload grants (`GetOutputGrant`, C2) | files only through input links in the message, and outputs only through an output grant passed in `SendMessage`; nothing is fetched or granted mid-run |
-| `restore` (new) | the restore sweep reads the app's `ListCommandsSince` (contract §12d.6) | the runtime replays the app's applied commands from its own command journal, kept outside the restorable stores (the same mechanism as operator destructions, §12d.6 F7) |
+| `restore` (new) | the restore sweep reads the app's `ListCommandsSince` (contract §12d.6) | the runtime replays the app's applied commands from its own **command journal**, kept outside the restorable stores (the same mechanism as operator destructions, §12d.6 F7), under the four rules of §12.9 |
 | `jobs` | `RunJob` / `ReportJobResult` | no jobs |
 
 ### 3.1 History digest (the `context` default)
@@ -384,6 +384,27 @@ data is reset with `mise run dev:reset`.
 - `CreateThreadResponse` returns the capability snapshot, so the app can
   detect a misconfigured entry.
 
+### 12.9 The command journal (the `restore` default; Kin's conditions on R2-6)
+- **(a) Content:** only the signed command envelopes the app already sent
+  (controls, approvals, settings documents, connection descriptors), exactly
+  as received. No message content, no person names; per-person commands carry
+  only the app's opaque person id inside the envelope.
+- **(b) Sealing:** entries are sealed per tenant, under a DEK wrapped by the
+  tenant key's KEK. Entries whose envelope names a person (`disconnect`,
+  `erase_subject`, and any connection descriptor or confirm keyed to a person)
+  are sealed under a **per-person sub-key** (tenant key, person), so they can
+  be erased one person at a time without editing a signed envelope.
+- **(c) Retention:** at least the longest supported restore point: the 30-day
+  backup retention (contract §12d.6) plus a margin, so **31 days**; older
+  entries are deleted.
+- **(d) Erasure:** `offboard_tenant` destroys the tenant's journal DEK (the
+  KEK is destroyed with the tenant) and deletes the entries; `erase_subject`
+  destroys that person's sub-key and deletes the entries sealed under it.
+  Signed envelopes are never edited: they are deleted, and crypto-erased by
+  the destroyed key in any copy that remains until deletion completes.
+- The journal sits outside the restorable stores, so a restore can never bring
+  an erased entry back.
+
 ### 12.8 Conformance groups
 
 | Group | Cases | Owner |
@@ -394,6 +415,7 @@ data is reset with `mise run dev:reset`.
 | RM | RM-1 unsigned `CancelRun`, `EndThread`, `GetArtifact` not served; RM-2 `Approve` without `app_approval` → `unauthenticated` for every app; RM-3 every legacy run token refused | R3 delta 7 (last R3 task) |
 | CUT | CUT-1 every `kin-*` typ refused, bytes identical to an unknown typ | migration Task 1 |
 | TEL | TEL-1 `at` is an allowed key; no app or issuer name appears in metric labels | migration Task 3 |
+| RST | RST-1 after `offboard_tenant`, the command journal holds no readable entries for that tenant; RST-2 after `erase_subject`, it holds no readable entries naming that person, and entries of other persons of the tenant stay readable; RST-3 entries hold only signed envelopes (no message content); RST-4 entries older than 31 days are gone; RST-5 a restore replays the journal's commands before the store serves anything | migration Task 2d |
 
 **Pinned history form (HIS-4).** `history` = `"sha256:"` + lowercase hex of
 SHA-256 over the contract's JCS profile (§9.1) of
@@ -459,6 +481,6 @@ These vectors become `conformance/history-vectors.json` in the contract.
 | R2-2 | The 5 s window | Generation checked before every signed-object verification (§12.2); KV unreachable fails closed (`registry_unavailable`); an endpoint or audience change **suspends** (no calls, nothing destroyed, held runs wait to their hold end) and only an explicit removal is destructive (§9a(2), §12.2–§12.3); `artctl issuers apply` shows the diff and needs `--confirm` for any removal; a stale `CreateThread` snapshot is detectable through the returned snapshot. |
 | R2-3 | Tombstone retention | Permanent, keyed (issuer, thread key), no tenant data, survives `shred` and `offboard_tenant`; checked at `CreateThread`, `UpdateThreadSettings`, `SendMessage` and atomically at run start (§12.6). |
 | R2-4 | Thin history vectors; `label` | Three more vectors (tool calls, escapes, non-BMP) from `reference/jcs.py`; `label` included as sent, ceiling is the floor, above the ceiling refused, unknown refused (§12.8). |
-| R2-6 | Which capability owns each runtime→app call (coordinator clarification) | Every runtime→app call now has an owner, so an app without capabilities receives no callbacks at all: `GetThreadSettings` → `context` (default: the app pushes `UpdateThreadSettings` first, otherwise a newer `settings_version` is refused); `GetTranscriptGrant` → `landing`; `ReportSecretOutdated` → `connections`; **new `files` capability** for `GetFileLink` and `GetOutputGrant` (default: input links and an output grant in the message); **new `restore` capability** for `ListCommandsSince` (default: the runtime's own off-backup command journal). **Kin to confirm the two new capabilities.** Erasure stays core regardless (§12.3). |
+| R2-6 | Which capability owns each runtime→app call (coordinator clarification) | Every runtime→app call now has an owner, so an app without capabilities receives no callbacks at all: `GetThreadSettings` → `context` (default: the app pushes `UpdateThreadSettings` first, otherwise a newer `settings_version` is refused); `GetTranscriptGrant` → `landing`; `ReportSecretOutdated` → `connections`; **new `files` capability** for `GetFileLink` and `GetOutputGrant` (default: input links and an output grant in the message); **new `restore` capability** for `ListCommandsSince` (default: the runtime's own off-backup command journal). Confirmed by Kin, with four conditions on the `restore` default, now §12.9 (envelopes only, sealed per tenant with per-person sub-keys, 31-day retention, erased by `offboard_tenant` and `erase_subject`) and conformance RST-1…5. Erasure stays core regardless (§12.3). |
 | R2-5 | Kin P4 notes | Recorded for Kin's side: the call-token verifier accepts and checks the `app` claim before the runtime emits it (verifiers before signers); the settings outbox treats `thread_ended` as terminal. |
 

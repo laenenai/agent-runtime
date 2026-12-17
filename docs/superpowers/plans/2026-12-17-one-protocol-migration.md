@@ -83,6 +83,16 @@
 
 - [ ] Tests first; implement the snapshot, the hold rule and `approval_unavailable`; run; commit `feat(appauth): capability snapshot, tightening and approval rules`.
 
+### Task 2d: The command journal, the `restore` default (design §12.9)
+
+**Files:**
+- Create: `internal/cmdjournal/journal.go`, `internal/cmdjournal/journal_test.go` (append the applied signed envelope, sealed under the tenant key's journal DEK, or under a per-person sub-key (tenant key, person) for envelopes that name a person; a store outside the restorable stores; 31-day retention; `EraseTenant`, `ErasePerson`; `Replay(since)` for the restore sweep).
+- Modify: the paths that apply signed commands (settings, controls, approvals, connection descriptors) to append to the journal after they apply; the restore sweep reads it for apps without `restore`.
+- Conformance: RST-1 … RST-5.
+- Tests: `TestJournalHoldsOnlyEnvelopes`, `TestJournalSealedPerTenant`, `TestEraseSubjectErasesOnlyThatPerson`, `TestOffboardTenantLeavesNothingReadable`, `TestJournalRetention31Days`, `TestRestoreReplaysJournalFirst`. Parts that need R3/R7/R8 objects use the R1 settings documents now and stubs for the rest.
+
+- [ ] Tests first; implement; run; commit `feat(cmdjournal): sealed per-tenant command journal for the restore default`.
+
 ### Task 3: Rename packages, thread key and telemetry names
 
 **Files:**
@@ -115,4 +125,4 @@
 
 ## Order
 
-Task 1's first deliverable (the contract renames) merges first, before Kin's P4 S1; the rest of Task 1 follows. Tasks 2 and 3 can start now; Task 2c after Task 2; Task 2b after Tasks 2 and 2c; then Task 4, then Task 5. All merge before R3 Task 1 starts. END-1…5 and RM-1…3 belong to R3 (design §9 and §12.8).
+Task 1's first deliverable (the contract renames) merges first, before Kin's P4 S1; the rest of Task 1 follows. Tasks 2 and 3 can start now; Task 2c after Task 2; Task 2b after Tasks 2 and 2c; Task 2d after Task 2; then Task 4, then Task 5. All merge before R3 Task 1 starts. END-1…5 and RM-1…3 belong to R3 (design §9 and §12.8).
