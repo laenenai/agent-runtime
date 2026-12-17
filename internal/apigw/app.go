@@ -89,6 +89,9 @@ func (a *api) CreateThread(
 		return nil, appIngressError(err, connect.CodeAlreadyExists,
 			"the thread already holds different settings")
 	}
+	if err := a.recordSettingsEnvelope(ctx, tenancy.KeyFor(settings.Iss, settings.Tenant), req.Msg.GetSettings()); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&threadsv1.CreateThreadResponse{
 		ThreadId:        settings.Thread,
 		SettingsVersion: result.Version,
@@ -135,6 +138,9 @@ func (a *api) UpdateThreadSettings(
 	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
 		return nil, appIngressError(err, connect.CodeFailedPrecondition,
 			"the settings version is not newer than the stored one")
+	}
+	if err := a.recordSettingsEnvelope(ctx, tenancy.KeyFor(settings.Iss, settings.Tenant), req.Msg.GetSettings()); err != nil {
+		return nil, err
 	}
 	return connect.NewResponse(&threadsv1.UpdateThreadSettingsResponse{
 		SettingsVersion: result.Version,
@@ -264,12 +270,19 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 
 	effective := stored
 	if token.SettingsVersion > stored.Version {
-		effective, err = a.newerSettings(ctx, token, stored)
+		var raw string
+		effective, raw, err = a.newerSettings(ctx, token, stored)
 		if err != nil {
 			return nil, err
 		}
-		if err := a.storeNewerSettings(ctx, key, effective); err != nil {
+		storedNewer, err := a.storeNewerSettings(ctx, key, effective)
+		if err != nil {
 			return nil, err
+		}
+		if storedNewer {
+			if err := a.recordSettingsEnvelope(ctx, tenancy.KeyFor(effective.Iss, effective.Tenant), raw); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -329,21 +342,21 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 // newerSettings fetches the settings a message token names when they are newer
 // than the stored copy. App must answer a version at least as new, for the same
 // thread and identity, or the message is refused (README §2.8).
-func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, stored appauth.Settings) (appauth.Settings, error) {
+func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, stored appauth.Settings) (appauth.Settings, string, error) {
 	refused := unauthenticated("the newer settings were refused")
 	if a.app == nil || a.appSigner == nil || a.appDeployment == "" {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	issuer, ok := a.app.Lookup(token.Iss)
 	if !ok {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	// GetThreadSettings is a runtime-to-app call owned by the context capability.
 	// With context off, the runtime must not call out; the app's earlier push is
 	// the only settings source.
 	endpoint, ok := issuer.Endpoint(appauth.CapContext)
 	if !ok {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	callToken, err := appauth.MintCall(a.appSigner, a.appDeployment, appauth.RunBinding{
 		App:    token.Iss,
@@ -356,34 +369,34 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 		Grant:  token.Grant,
 	}, endpoint.Audience, "threads.settings", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, time.Now())
 	if err != nil {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	client, err := appclient.New(endpoint.URL, nil)
 	if err != nil {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	raw, err := client.GetThreadSettings(ctx, callToken, token.Thread)
 	if err != nil {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	settings, err := a.app.VerifySettings(ctx, raw, time.Now())
 	if err != nil {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	if a.appDeployment != "" && settings.Aud != a.appDeployment {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	if settings.Iss != token.Iss ||
 		settings.Thread != token.Thread ||
 		settings.Tenant != stored.Tenant ||
 		settings.Space != stored.Space ||
 		settings.Owner != stored.Owner {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
 	if settings.Version < token.SettingsVersion {
-		return appauth.Settings{}, refused
+		return appauth.Settings{}, "", refused
 	}
-	return settings, nil
+	return settings, raw, nil
 }
 
 // storeNewerSettings makes the settings fetched from App the thread's newest
@@ -393,17 +406,17 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 // stale stored one, so a loosening would not apply to the next run. A 409
 // means the outbox already delivered this or a newer version, which is fine:
 // the run then takes the stricter of the two.
-func (a *api) storeNewerSettings(ctx context.Context, key string, settings appauth.Settings) error {
+func (a *api) storeNewerSettings(ctx context.Context, key string, settings appauth.Settings) (bool, error) {
 	var result agent.PutResult
 	err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result)
 	if err == nil {
-		return nil
+		return true, nil
 	}
 	var httpErr *restatex.HTTPError
 	if errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict {
-		return nil
+		return false, nil
 	}
-	return connect.NewError(connect.CodeUnavailable, errors.New("the newer settings could not be stored"))
+	return false, connect.NewError(connect.CodeUnavailable, errors.New("the newer settings could not be stored"))
 }
 
 // appInputEntries is the canonical input manifest the message token commits
@@ -503,4 +516,17 @@ func appIngressError(err error, conflict connect.Code, reason string) error {
 // appUnavailable refuses when the gateway cannot reach the thread services.
 func appUnavailable() error {
 	return connect.NewError(connect.CodeUnavailable, errors.New("the thread service is not configured"))
+}
+
+// recordSettingsEnvelope appends an applied signed settings document to the
+// command journal. A nil journal skips journaling for callers that do not use
+// the restore default.
+func (a *api) recordSettingsEnvelope(ctx context.Context, tenant tenancy.Key, raw string) error {
+	if a.journal == nil {
+		return nil
+	}
+	if err := a.journal.Append(ctx, tenant, raw, ""); err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("the settings could not be recorded in the command journal"))
+	}
+	return nil
 }

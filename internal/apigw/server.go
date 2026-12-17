@@ -53,6 +53,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/cmdjournal"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -161,6 +162,10 @@ type Config struct {
 	// AppSigner mints the call token that fetch needs. Nil refuses a message
 	// that needs newer settings.
 	AppSigner *toolauth.Signer
+	// Journal records every applied App-signed command for the restore default
+	// (design §12.9). Nil disables journaling, for callers that do not exercise
+	// the command journal.
+	Journal *cmdjournal.Journal
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -183,6 +188,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		appDeployment:   cfg.DeploymentID,
 		appSigner:       cfg.AppSigner,
 		replay:          cfg.Replay,
+		journal:         cfg.Journal,
 		liteIssuer:      cfg.Issuer,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
@@ -276,6 +282,7 @@ type api struct {
 	appDeployment   string
 	appSigner       *toolauth.Signer
 	replay          authn.ReplayCache
+	journal         *cmdjournal.Journal
 	// liteIssuer is the iss the run-token verifier accepts (the dev/lite app).
 	// It is a known issuer for an operator tenant target even though it has no
 	// App registry entry.

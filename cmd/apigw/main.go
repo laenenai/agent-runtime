@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/cmdjournal"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -155,6 +156,12 @@ func run() error {
 	if closer, ok := keys.(keyring.Closer); ok {
 		defer func() { _ = closer.Close() }()
 	}
+	// The command journal lives outside the restorable stores, under the same
+	// key manager, and records every applied App-signed command.
+	journal, err := cmdjournal.Open(ctx, js, keys, cmdjournal.Config{})
+	if err != nil {
+		return fmt.Errorf("apigw: %w", err)
+	}
 
 	// The age identity opens inputs the app encrypted to the runtime. Without
 	// a file it is ephemeral: encrypted input survives only this process, and
@@ -210,6 +217,7 @@ func run() error {
 			App:          app,
 			AppSigner:    appSigner,
 			DeploymentID: deploymentID,
+			Journal:      journal,
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress},
