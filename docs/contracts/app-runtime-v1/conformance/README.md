@@ -61,3 +61,12 @@ the checked-in file is stale.
 and, from Task 13 on, fails when a specified `runtime`/`both` R1 ID has no Go
 test in its `covered` map. The list is the contract; a runner is what proves
 it, and neither is allowed to drift from the other silently.
+
+## Sections prefixed "OP"
+
+A `section` starting with `OP` (for example `OP 12.5`) refers to the
+one-protocol design, `docs/specs/2026-12-17-one-protocol-design.md`, not to
+the contract README. The CAP, HIS, END, RM, TEL and JRN groups come from it.
+They carry phase `R3`: the coverage check only knows R1–R8, and these cases
+must be covered by the end of R3 (the migration's cases before R3 starts).
+JRN (the command journal) is distinct from RST (the contract's restore drill).

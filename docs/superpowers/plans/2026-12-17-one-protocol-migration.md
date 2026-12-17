@@ -88,7 +88,7 @@
 **Files:**
 - Create: `internal/cmdjournal/journal.go`, `internal/cmdjournal/journal_test.go` (append the applied signed envelope, sealed under the tenant key's journal DEK, or under a per-person sub-key (tenant key, person) for envelopes that name a person; a store outside the restorable stores; 31-day retention; `EraseTenant`, `ErasePerson`; `Replay(since)` for the restore sweep).
 - Modify: the paths that apply signed commands (settings, controls, approvals, connection descriptors) to append to the journal after they apply; the restore sweep reads it for apps without `restore`.
-- Conformance: RST-1 … RST-5.
+- Conformance: JRN-1 … JRN-5 (renamed from RST: the contract's RST-1…9 are the restore drill).
 - Tests: `TestJournalHoldsOnlyEnvelopes`, `TestJournalSealedPerTenant`, `TestEraseSubjectErasesOnlyThatPerson`, `TestOffboardTenantLeavesNothingReadable`, `TestJournalRetention31Days`, `TestRestoreReplaysJournalFirst`. Parts that need R3/R7/R8 objects use the R1 settings documents now and stubs for the rest.
 
 - [ ] Tests first; implement; run; commit `feat(cmdjournal): sealed per-tenant command journal for the restore default`.

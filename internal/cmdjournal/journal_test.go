@@ -662,7 +662,7 @@ func TestJournalRetention31Days(t *testing.T) {
 
 // restoreStore is a stub of the restorable store the restore sweep applies
 // commands to. It refuses to serve until the sweep has replayed the journal,
-// which is the RST-5 ordering rule.
+// which is the JRN-5 ordering rule.
 type restoreStore struct {
 	mu      sync.Mutex
 	swept   bool

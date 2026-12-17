@@ -231,3 +231,36 @@ tests:
   - {id: CAN-7, section: "9a", side: runtime, phase: R3, status: stub, then: "cancel first: a cancel of a held (AWAITING_APPROVAL) run answers applied; a later continuation is refused continuation_expired and the held action never runs"}
   - {id: CAN-9, section: "9a", side: runtime, phase: R3, status: stub, then: "continuation first: a continuation that claimed a held run (held to decided) wins; a later cancel of that run answers stale and the held action runs exactly once"}
   - {id: CAN-8, section: "9a", side: runtime, phase: R3, status: stub, then: "a cancel of a run that landed in a final state answers stale"}
+  - {id: CAP-1, section: "OP 12.2", side: runtime, phase: R3, status: stub, then: "a capability without endpoint or audience is refused at load"}
+  - {id: CAP-2, section: "OP 12.5", side: runtime, phase: R3, status: stub, then: "a duplicate audience, endpoint origin, JWKS URL or key, or client certificate across issuer entries is refused at load"}
+  - {id: CAP-3, section: "OP 3.2", side: runtime, phase: R3, status: stub, then: "app-connect+jwt or app-job+jwt from an app without that capability is refused, byte-identical to an unknown typ"}
+  - {id: CAP-4, section: "OP 3", side: runtime, phase: R3, status: stub, then: "no signal is pushed to an app without signals, even when an endpoint is reachable"}
+  - {id: CAP-5, section: "OP 12.1", side: runtime, phase: R3, status: stub, then: "settings with approval_hold_seconds > 0 for an app lacking signals or landing are refused failed_precondition hold_unavailable"}
+  - {id: CAP-6, section: "OP 9a", side: runtime, phase: R3, status: stub, then: "with approval_wait_seconds 0, a tool that needs approval is refused approval_unavailable"}
+  - {id: CAP-7, section: "OP 12.2", side: runtime, phase: R3, status: stub, then: "a capability removed mid-run stops being used at the next step or tool call, for each capability"}
+  - {id: CAP-8, section: "OP 9a", side: runtime, phase: R3, status: stub, then: "a capability turned on never reaches an existing thread"}
+  - {id: CAP-9, section: "OP 12.3", side: runtime, phase: R3, status: stub, then: "after signals is removed, a held run's continuation gets continuation_expired and GetRunStatus answers ended"}
+  - {id: CAP-10, section: "OP 12.2", side: runtime, phase: R3, status: stub, then: "an endpoint or audience change suspends the capability for live threads: no calls, nothing destroyed, held runs wait to their hold end"}
+  - {id: CAP-11, section: "OP 12.3", side: runtime, phase: R3, status: stub, then: "erasure (shred, erase_subject, disconnect, offboard_tenant) is accepted after connections is removed"}
+  - {id: CAP-12, section: "OP 12.5", side: runtime, phase: R3, status: stub, then: "a capability endpoint whose origin differs from the issuer's iss origin is refused at load (production)"}
+  - {id: HIS-1, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "without context, a message token without a history claim is refused"}
+  - {id: HIS-2, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "with context, a history claim or request history is refused"}
+  - {id: HIS-3, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a history digest that does not match the request's messages is refused"}
+  - {id: HIS-4, section: "OP 12.8", side: both, phase: R3, status: stub, then: "every vector in history-vectors.json (owned by migration Task 4) hashes to its digest"}
+  - {id: HIS-5, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "an empty history and a continuation (no new message) produce and accept the pinned empty-history digest"}
+  - {id: HIS-6, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a message token with a history claim stays within the 2 KiB cap"}
+  - {id: HIS-7, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "caller-sent history counts at the thread's ceiling; a message label above the ceiling is refused label_above_ceiling; an unknown level is refused"}
+  - {id: END-1, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "end_thread cancels running and held runs, emitting approval_resolved{cancelled} before run_stopped with reason thread_ended"}
+  - {id: END-2, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "after end_thread, CreateThread (including a replayed settings document), UpdateThreadSettings and SendMessage answer failed_precondition thread_ended, and a run accepted just before does not start"}
+  - {id: END-3, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "a later resume, whatever its seq, never revives an ended thread"}
+  - {id: END-4, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "end_thread for another tenant's thread is refused"}
+  - {id: END-5, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "a re-signed end_thread answers applied or stale"}
+  - {id: RM-1, section: "OP 5", side: runtime, phase: R3, status: stub, then: "the unsigned CancelRun, EndThread and GetArtifact are not served"}
+  - {id: RM-2, section: "OP 5", side: runtime, phase: R3, status: stub, then: "Approve without app_approval answers unauthenticated for every app"}
+  - {id: RM-3, section: "OP 5", side: runtime, phase: R3, status: stub, then: "every legacy run token is refused"}
+  - {id: TEL-1, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "at is an allowed telemetry key, and no app or issuer name appears in any metric label"}
+  - {id: JRN-1, section: "OP 12.9", side: runtime, phase: R3, status: stub, then: "after offboard_tenant, the command journal holds no readable entries for that tenant"}
+  - {id: JRN-2, section: "OP 12.9", side: runtime, phase: R3, status: stub, then: "after erase_subject, the command journal holds no readable entries naming that person, and other persons' entries of the tenant stay readable"}
+  - {id: JRN-3, section: "OP 12.9", side: runtime, phase: R3, status: stub, then: "command journal entries hold only the signed envelopes the app sent, with no message content"}
+  - {id: JRN-4, section: "OP 12.9", side: runtime, phase: R3, status: stub, then: "command journal entries older than 31 days are gone"}
+  - {id: JRN-5, section: "OP 12.9", side: runtime, phase: R3, status: stub, then: "a restore replays the command journal before the store serves anything"}
