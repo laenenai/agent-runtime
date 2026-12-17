@@ -13,10 +13,13 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	lognoop "go.opentelemetry.io/otel/log/noop"
 	noopmetric "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -56,9 +59,13 @@ func Setup(ctx context.Context, cfg Config) (shutdown func(context.Context) erro
 		env = os.Getenv(envRuntime)
 	}
 	endpoint := strings.TrimSpace(os.Getenv(envEndpoint))
+	logsEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv(envLogsExporter)), logsExporterOTLP)
 	if endpoint == "" {
 		otel.SetTracerProvider(noop.NewTracerProvider())
 		otel.SetMeterProvider(noopmetric.NewMeterProvider())
+		if logsEnabled {
+			otel.SetLoggerProvider(lognoop.NewLoggerProvider())
+		}
 		return func(context.Context) error { return nil }, nil
 	}
 	if env == prodEnv && !endpointAllowed(endpoint) {
@@ -84,6 +91,21 @@ func Setup(ctx context.Context, cfg Config) (shutdown func(context.Context) erro
 		return nil, fmt.Errorf("telemetry: metric exporter: %w", err)
 	}
 
+	var logProv *sdklog.LoggerProvider
+	if logsEnabled {
+		logExp, err := otlploghttp.New(ctx)
+		if err != nil {
+			_ = traceExp.Shutdown(ctx)
+			_ = metricExp.Shutdown(ctx)
+			return nil, fmt.Errorf("telemetry: log exporter: %w", err)
+		}
+		logProv = sdklog.NewLoggerProvider(
+			sdklog.WithResource(res),
+			sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)),
+		)
+		otel.SetLoggerProvider(logProv)
+	}
+
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(NewFilteringExporter(traceExp)),
 		sdktrace.WithResource(res),
@@ -97,7 +119,11 @@ func Setup(ctx context.Context, cfg Config) (shutdown func(context.Context) erro
 	otel.SetMeterProvider(mp)
 
 	return func(ctx context.Context) error {
-		return errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx))
+		errs := []error{tp.Shutdown(ctx), mp.Shutdown(ctx)}
+		if logProv != nil {
+			errs = append(errs, logProv.Shutdown(ctx))
+		}
+		return errors.Join(errs...)
 	}, nil
 }
 

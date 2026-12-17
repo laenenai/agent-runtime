@@ -24,9 +24,9 @@ import (
 // ignored: it may be the runtime's discovery service token, which is scoped for
 // agentgateway and is not a tool context.
 //
-// The request log is DEBUG and names only the tenant and the run: a tool call
-// may carry user data in its arguments and result, and neither belongs in a
-// log line. The token is never logged.
+// The request log is DEBUG and names only the run and, for a Kin thread, its
+// kt_ key: a tool call may carry user data in its arguments and result, and
+// neither belongs in a log line. The token is never logged.
 func tokenMiddleware(require bool, verifier *toolauth.ToolVerifier, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
@@ -62,7 +62,11 @@ func tokenMiddleware(require bool, verifier *toolauth.ToolVerifier, next http.Ha
 			http.Error(w, "unauthenticated", http.StatusUnauthorized)
 			return
 		}
-		slog.Debug("toolsd: tool call", "tenant", c.Tenant, "run", c.Run)
+		attrs := []any{"run", c.Run}
+		if strings.HasPrefix(c.Thread, "kt_") {
+			attrs = append(attrs, "kt", c.Thread)
+		}
+		slog.Debug("toolsd: tool call", attrs...)
 		next.ServeHTTP(w, r.WithContext(toolctx.WithContext(r.Context(), c)))
 	})
 }

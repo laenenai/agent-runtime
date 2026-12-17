@@ -406,8 +406,11 @@ func (a *api) SendMessage(
 			// The run has started; a failed audit write must not invite a retry
 			// that would be refused as a run in progress. Log the identity of
 			// the record, never the input URL.
-			slog.Warn("apigw: publish the input audit record",
-				"tenant", c.tenant, "thread", threadID, "run", out.RunID, "error", err)
+			attrs := []any{"run", out.RunID, "error", err}
+			if isKinThreadID(threadID) {
+				attrs = append(attrs, "kt", threadID)
+			}
+			slog.Warn("apigw: publish the input audit record", attrs...)
 		}
 	}
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: out.RunID}), nil
