@@ -90,8 +90,7 @@ var covered = map[string][]string{
 	"TYP-1": {"internal/kinauth.TestTypConfusion"},
 	"ALG-1": {"internal/kinauth.TestAlgRefused"},
 	"ALG-2": {"internal/kinauth.TestHeaderKeysIgnored", "internal/kinauth.TestHeaderKeySourcesIgnored"},
-	// REP-1's message-token half. Its approval and control half has no
-	// runtime verifier before R3: see notInR1Runtime.
+	// REP-1 is the message-token half; REP-2 (R3) covers approval and control commands.
 	"REP-1": {
 		"internal/kinauth.TestMessageReplayAcrossNodes",
 		"internal/apigw.TestKinR1EndToEnd",
@@ -124,11 +123,7 @@ const skillHashRunner = "internal/skillhash.TestFixtures"
 // notInR1Runtime lists R1 IDs the runtime cannot run before the phase that
 // gives it the object they verify. Each needs the list corrected (phase R3),
 // after which TestR1RuntimeCovered requires the entry to be deleted.
-var notInR1Runtime = map[string]string{
-	"DEP-4": "approval and control commands are verified from R3 (ApplyKinControl and Approve.kin_approval answer unimplemented in R1)",
-	"LIF-3": "approval commands are verified from R3",
-	"LIF-4": "control commands are verified from R3",
-}
+var notInR1Runtime = map[string]string{}
 
 func TestR1RuntimeCovered(t *testing.T) {
 	t.Parallel()
