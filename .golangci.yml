@@ -25,23 +25,20 @@ linters:
           msg: "panic is forbidden outside main; return a typed error instead"
     depguard:
       rules:
-        # internal/obs is the only package that creates OTel metric
-        # instruments or wires the metric SDK. Its own NewCounter /
-        # NewUpDownCounter / NewHistogram enforce the cardinality
-        # discipline (no tenant/document/blob/principal/job id as a
-        # metric attribute) at both instrument-creation and measurement
-        # time; calling go.opentelemetry.io/otel/metric directly from
-        # anywhere else bypasses that enforcement entirely, so it is
-        # denied at the import level rather than relying on convention.
+        # internal/telemetry is the only package that creates OTel metric
+        # instruments or wires the metric SDK. Its allow-list limits metric
+        # labels to the bounded enums of the observability design (never ids),
+        # so an instrument created anywhere else would bypass that discipline;
+        # it is denied at the import level rather than relying on convention.
         otel-metric-boundary:
           list-mode: lax
           files:
-            - "!**/internal/obs/**"
+            - "!**/internal/telemetry/**"
           deny:
             - pkg: go.opentelemetry.io/otel/metric
-              desc: "create instruments via internal/obs.NewCounter/NewUpDownCounter/NewHistogram instead of the OTel metric API directly"
+              desc: "create instruments via internal/telemetry.Metrics instead of the OTel metric API directly"
             - pkg: go.opentelemetry.io/otel/sdk/metric
-              desc: "only internal/obs wires the metric SDK (see obs.Setup)"
+              desc: "only internal/telemetry wires the metric SDK (see telemetry.Setup)"
   exclusions:
     rules:
       # panic is allowed only in the main package itself: files directly
