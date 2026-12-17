@@ -57,6 +57,10 @@ git diff --exit-code gen/ internal/apigw/docs/
 test -z "$(git status --porcelain --untracked-files=all gen/ internal/apigw/docs/)"
 """
 
+[tasks.conformance-json]
+description = "Regenerate docs/contracts/kin-skills-v1/conformance/tests.json from tests.yaml."
+run = "go run ./internal/conformance/cmd/genjson"
+
 [tasks.docs-vendor]
 description = "Re-download the pinned Scalar bundle for /docs, verify its checksums and scrub external origins (see internal/apigw/docs/README.md)."
 run = "bash scripts/docs-vendor.sh"

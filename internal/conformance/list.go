@@ -8,6 +8,8 @@
 package conformance
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,22 +17,45 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Test is one assertion from the conformance list.
+// Test is one assertion from the conformance list. The JSON tags fix the key
+// order of tests.json: id, section, side, phase, status, given, when, then,
+// refs; an empty field is omitted.
 type Test struct {
-	ID      string   `yaml:"id"`
-	Section string   `yaml:"section"`
-	Side    string   `yaml:"side"`
-	Phase   string   `yaml:"phase"`
-	Given   string   `yaml:"given"`
-	When    string   `yaml:"when"`
-	Then    string   `yaml:"then"`
-	Status  string   `yaml:"status"`
-	Refs    []string `yaml:"refs"`
+	ID      string   `yaml:"id" json:"id"`
+	Section string   `yaml:"section" json:"section,omitempty"`
+	Side    string   `yaml:"side" json:"side,omitempty"`
+	Phase   string   `yaml:"phase" json:"phase,omitempty"`
+	Status  string   `yaml:"status" json:"status,omitempty"`
+	Given   string   `yaml:"given" json:"given,omitempty"`
+	When    string   `yaml:"when" json:"when,omitempty"`
+	Then    string   `yaml:"then" json:"then,omitempty"`
+	Refs    []string `yaml:"refs" json:"refs,omitempty"`
 }
 
 // document is the YAML file's top level.
 type document struct {
 	Tests []Test `yaml:"tests"`
+}
+
+// jsonDocument is the JSON file's top level.
+type jsonDocument struct {
+	Tests []Test `json:"tests"`
+}
+
+// Encode renders the list as tests.json: the same content in the fixed key
+// order, 2-space indented, with a trailing newline.
+func Encode(tests []Test) ([]byte, error) {
+	if tests == nil {
+		tests = []Test{}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(jsonDocument{Tests: tests}); err != nil {
+		return nil, fmt.Errorf("encode conformance list: %w", err)
+	}
+	return buf.Bytes(), nil
 }
 
 // defaultPath is the list relative to a package under internal/ or cmd/, both

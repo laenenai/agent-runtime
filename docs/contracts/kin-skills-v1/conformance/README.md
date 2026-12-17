@@ -39,6 +39,21 @@ R1 is `specified`: `SH-*` (one per fixture path in
 `LIF-1..4`, `SET-1..3`, `INP-1..4`, `SIZE-1..2` and `CTX-1`. Every other
 entry is a `stub`, filled in when its phase starts.
 
+## JSON twin
+
+Kin has no YAML parser, so `tests.json` is the same list in JSON: top level
+`{"tests":[...]}`, each test's keys in the order `id`, `section`, `side`,
+`phase`, `status`, `given`, `when`, `then`, `refs`, with empty fields omitted,
+2-space indented and with a trailing newline. Regenerate it after editing
+`tests.yaml`:
+
+```sh
+go run ./internal/conformance/cmd/genjson
+```
+
+or `mise run conformance-json`. `internal/conformance/json_test.go` fails when
+the checked-in file is stale.
+
 ## Runtime runner
 
 `internal/conformance` loads this file and filters it by phase
