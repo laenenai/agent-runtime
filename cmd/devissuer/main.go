@@ -99,7 +99,7 @@ const (
 var deploymentRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 // inputsDigestRE is the sha256 digest POST /message accepts for a message's
-// canonical input manifest.
+// canonical input manifest or history.
 var inputsDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 func main() {
@@ -787,6 +787,7 @@ type messageRequest struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs"`
+	History         string `json:"history"`
 }
 
 // devMessage is the wire form of a message token.
@@ -798,6 +799,7 @@ type devMessage struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs,omitempty"`
+	History         string `json:"history,omitempty"`
 	JTI             string `json:"jti"`
 	IAT             int64  `json:"iat"`
 	EXP             int64  `json:"exp"`
@@ -834,6 +836,10 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "inputs must be a sha256 digest")
 		return
 	}
+	if req.History != "" && !inputsDigestRE.MatchString(req.History) {
+		badRequest(w, "history must be a sha256 digest")
+		return
+	}
 	jti, err := newJTI()
 	if err != nil {
 		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
@@ -849,6 +855,7 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		Thread:          req.Thread,
 		SettingsVersion: req.SettingsVersion,
 		Inputs:          req.Inputs,
+		History:         req.History,
 		JTI:             jti,
 		IAT:             now.Unix(),
 		EXP:             expires.Unix(),

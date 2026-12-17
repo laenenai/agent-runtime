@@ -686,6 +686,34 @@ func TestDevSettingsAndMessage(t *testing.T) {
 	}
 }
 
+// TestDevIssuerSignsHistory proves POST /message signs the optional history
+// claim and validates its digest shape.
+func TestDevIssuerSignsHistory(t *testing.T) {
+	t.Parallel()
+	srv, cfg := startDevIssuer(t)
+	reg := appTestRegistry(t, srv)
+	history := "sha256:" + strings.Repeat("a", 64)
+
+	status, raw := postJSON(t, srv, "/message", `{
+		"user":"u1","tenant":"t1","space":"s1","thread":"app-thread-1","settings_version":1,"history":"`+history+`"
+	}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST /message status = %d: %s", status, raw)
+	}
+	var message tokenResponse
+	if err := json.Unmarshal(raw, &message); err != nil {
+		t.Fatalf("decode message answer: %v", err)
+	}
+	now := time.Now()
+	token, err := reg.VerifyMessage(context.Background(), message.Token, now, authn.NewMemoryReplayCache())
+	if err != nil {
+		t.Fatalf("VerifyMessage: %v", err)
+	}
+	if token.Iss != cfg.Issuer || token.History != history {
+		t.Errorf("message claims = %+v, want iss %q and history %q", token, cfg.Issuer, history)
+	}
+}
+
 // TestDevIssuerRefusesBadAppRequests proves the two signing endpoints validate
 // every identifier they put in a signed object before signing it.
 func TestDevIssuerRefusesBadAppRequests(t *testing.T) {
@@ -702,6 +730,7 @@ func TestDevIssuerRefusesBadAppRequests(t *testing.T) {
 		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":9007199254740992}`},
 		{path: "/settings", body: `{"thread":"th1","tenant":"t1","space":"s1","owner":"u1","settings_version":9007199254740992}`},
 		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"inputs":"not-a-digest"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"history":"not-a-digest"}`},
 	}
 	for _, tc := range cases {
 		status, raw := postJSON(t, srv, tc.path, tc.body)

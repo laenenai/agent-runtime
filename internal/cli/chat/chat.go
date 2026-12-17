@@ -927,10 +927,15 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		writef(out, "  ✗ %v\n", err)
 		return
 	}
+	history, err := appauth.HistoryDigest(storedHistory(conversation))
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
 	runCtx, cancel := r.turnContext(ctx)
 	defer cancel()
 
-	if err := r.authorizeMessage(runCtx, req, inputs); err != nil {
+	if err := r.authorizeMessage(runCtx, req, inputs, history); err != nil {
 		if runCtx.Err() != nil {
 			stopped(out)
 			return
@@ -1300,6 +1305,7 @@ type messageRequest struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs,omitempty"`
+	History         string `json:"history,omitempty"`
 }
 
 // authorize fetches a fresh run token for the current thread and attaches it to
@@ -1356,8 +1362,8 @@ func (r *repl) fetchToken(ctx context.Context) (string, error) {
 // authorizeMessage attaches a fresh message token to SendMessage. Unlike a run
 // token, a message token names the run's input manifest, so it is fetched after
 // the request's files are known and can be spent only once.
-func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() http.Header }, inputs string) error {
-	token, err := r.fetchMessageToken(ctx, inputs)
+func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() http.Header }, inputs, history string) error {
+	token, err := r.fetchMessageToken(ctx, inputs, history)
 	if err != nil {
 		return err
 	}
@@ -1367,7 +1373,7 @@ func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() htt
 
 // fetchMessageToken asks the dev issuer for one message token. The token is a
 // credential: it goes into the request header and nowhere else.
-func (r *repl) fetchMessageToken(ctx context.Context, inputs string) (string, error) {
+func (r *repl) fetchMessageToken(ctx context.Context, inputs, history string) (string, error) {
 	body, err := json.Marshal(messageRequest{
 		User:            r.cfg.User,
 		Tenant:          r.cfg.Tenant,
@@ -1375,6 +1381,7 @@ func (r *repl) fetchMessageToken(ctx context.Context, inputs string) (string, er
 		Thread:          r.cfg.Thread,
 		SettingsVersion: r.settingsVersion,
 		Inputs:          inputs,
+		History:         history,
 	})
 	if err != nil {
 		return "", errors.New("chat: encode the message-token request")
@@ -1506,6 +1513,31 @@ func (r *repl) inputFiles() []*v1.InputFile {
 		}
 	}
 	return files
+}
+
+// storedHistory converts the saved conversation to the history digest's input
+// shape: the messages exactly as they are sent, including labels.
+func storedHistory(history []storedMessage) []appauth.HistoryMessage {
+	out := make([]appauth.HistoryMessage, 0, len(history))
+	for _, m := range history {
+		hm := appauth.HistoryMessage{
+			ID:         m.ID,
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+			Label:      m.Label,
+		}
+		hm.ToolCalls = make([]appauth.HistoryToolCall, 0, len(m.ToolCalls))
+		for _, call := range m.ToolCalls {
+			hm.ToolCalls = append(hm.ToolCalls, appauth.HistoryToolCall{
+				ID:            call.ID,
+				Name:          call.Name,
+				ArgumentsJSON: call.Arguments,
+			})
+		}
+		out = append(out, hm)
+	}
+	return out
 }
 
 // toProtoMessages converts the saved conversation to the wire type.

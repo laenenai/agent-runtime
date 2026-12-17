@@ -229,6 +229,9 @@ func (k *App) SignMessage(m appauth.MessageToken) string {
 	if m.Inputs != "" {
 		claims["inputs"] = m.Inputs
 	}
+	if m.History != "" {
+		claims["history"] = m.History
+	}
 	if m.Agent != "" {
 		claims["agent"] = m.Agent
 	}

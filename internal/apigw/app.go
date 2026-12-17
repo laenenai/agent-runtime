@@ -224,12 +224,6 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 	if req.GetContinuation() != nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
 	}
-	if len(req.GetMessages()) != 1 {
-		return nil, invalidMessage("a App message carries exactly one new user message")
-	}
-	if err := validateMessages(req.GetMessages()); err != nil {
-		return nil, err
-	}
 	if a.app == nil {
 		return nil, unauthenticated("App is not configured")
 	}
@@ -252,6 +246,23 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 	}
 	if !appauth.ValidThreadID(token.Thread) {
 		return nil, unauthenticated("the message token was refused")
+	}
+	issuer, err := a.app.Current(ctx, token.Iss)
+	if err != nil {
+		return nil, appAuthError(err, "the message token was refused")
+	}
+	hasContext := issuer.Has(appauth.CapContext)
+	if hasContext && token.History != "" {
+		return nil, unauthenticated("the message token was refused")
+	}
+	if !hasContext && token.History == "" {
+		return nil, unauthenticated("the message token was refused")
+	}
+	if hasContext && len(req.GetMessages()) != 1 {
+		return nil, invalidMessage("a App message carries exactly one new user message")
+	}
+	if err := validateMessages(req.GetMessages()); err != nil {
+		return nil, err
 	}
 
 	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
@@ -304,7 +315,25 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		}
 	}
 
+	if !hasContext {
+		digest, err := appauth.HistoryDigest(appHistory(req.GetMessages()))
+		if err != nil {
+			return nil, invalidArgument("history")
+		}
+		if token.History != digest {
+			return nil, unauthenticated("the history digest was refused")
+		}
+		if err := appMessageLabels(req.GetMessages(), effective.Ceiling); err != nil {
+			return nil, err
+		}
+	}
+
 	start := appauth.StartLabel(entries)
+	if !hasContext {
+		// Caller-sent history counts at the thread's ceiling: the ceiling is the
+		// floor of the run's starting label (design §12.4, §12.8).
+		start = start.Join(effective.Ceiling)
+	}
 	if !effective.Ceiling.Covers(start) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			errors.New("the message's inputs are above the thread's ceiling"))
@@ -421,6 +450,50 @@ func (a *api) storeNewerSettings(ctx context.Context, key string, settings appau
 		return false, nil
 	}
 	return false, connect.NewError(connect.CodeUnavailable, errors.New("the newer settings could not be stored"))
+}
+
+// appHistory maps request messages onto the history digest's input shape. Every
+// field is included, including empty values and labels as sent.
+func appHistory(messages []*v1.Message) []appauth.HistoryMessage {
+	out := make([]appauth.HistoryMessage, 0, len(messages))
+	for _, m := range messages {
+		h := appauth.HistoryMessage{
+			ID:         m.GetId(),
+			Role:       m.GetRole(),
+			Content:    m.GetContent(),
+			ToolCallID: m.GetToolCallId(),
+			Label:      m.GetLabel(),
+		}
+		h.ToolCalls = make([]appauth.HistoryToolCall, 0, len(m.GetToolCalls()))
+		for _, call := range m.GetToolCalls() {
+			h.ToolCalls = append(h.ToolCalls, appauth.HistoryToolCall{
+				ID:            call.GetId(),
+				Name:          call.GetName(),
+				ArgumentsJSON: call.GetArgumentsJson(),
+			})
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// appMessageLabels refuses an unknown message label as invalid_argument and a
+// label above the thread's ceiling as failed_precondition label_above_ceiling.
+func appMessageLabels(messages []*v1.Message, ceiling labels.Label) error {
+	for _, m := range messages {
+		level := m.GetLabel()
+		if level == "" {
+			continue
+		}
+		if _, err := labels.Parse(level, nil); err != nil {
+			return invalidArgument("message label")
+		}
+		if !ceiling.Covers(labels.Label{Level: level}) {
+			return connect.NewError(connect.CodeFailedPrecondition,
+				errors.New("label_above_ceiling: the message's label is above the thread's ceiling"))
+		}
+	}
+	return nil
 }
 
 // appInputEntries is the canonical input manifest the message token commits

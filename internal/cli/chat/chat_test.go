@@ -24,6 +24,7 @@ import (
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
@@ -338,6 +339,7 @@ type chatMessageRequest struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs"`
+	History         string `json:"history"`
 }
 
 // start serves the issuer on a fresh httptest server.
@@ -453,6 +455,56 @@ func TestChatFetchesTokenPerMessage(t *testing.T) {
 	}
 	if out.Len() == 0 {
 		t.Error("the REPL wrote nothing")
+	}
+}
+
+// TestChatSendsHistoryDigest proves each message token request carries the
+// history digest of the messages the matching SendMessage carries.
+func TestChatSendsHistoryDigest(t *testing.T) {
+	t.Chdir(t.TempDir())
+	threads := &fakeThreads{}
+	testIssuer := &fakeIssuer{}
+	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cfg := testConfig("http://api.test")
+	cfg.Issuer = testIssuer.start(t)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc, kc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	requests := testIssuer.requested()
+	sends := threads.sendRequests()
+	if len(requests) != len(sends) || len(requests) == 0 {
+		t.Fatalf("token requests = %d, sends = %d, want equal and non-zero", len(requests), len(sends))
+	}
+	for i := range sends {
+		history := make([]appauth.HistoryMessage, 0, len(sends[i].GetMessages()))
+		for _, m := range sends[i].GetMessages() {
+			hm := appauth.HistoryMessage{
+				ID:         m.GetId(),
+				Role:       m.GetRole(),
+				Content:    m.GetContent(),
+				ToolCallID: m.GetToolCallId(),
+				Label:      m.GetLabel(),
+			}
+			hm.ToolCalls = make([]appauth.HistoryToolCall, 0, len(m.GetToolCalls()))
+			for _, call := range m.GetToolCalls() {
+				hm.ToolCalls = append(hm.ToolCalls, appauth.HistoryToolCall{
+					ID:            call.GetId(),
+					Name:          call.GetName(),
+					ArgumentsJSON: call.GetArgumentsJson(),
+				})
+			}
+			history = append(history, hm)
+		}
+		want, err := appauth.HistoryDigest(history)
+		if err != nil {
+			t.Fatalf("HistoryDigest: %v", err)
+		}
+		if got := requests[i].History; got != want {
+			t.Errorf("message %d history = %q, want %q", i, got, want)
+		}
 	}
 }
 
