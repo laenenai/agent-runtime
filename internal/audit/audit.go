@@ -36,9 +36,12 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // Schema identifies the record's shape. A consumer that does not understand it
@@ -91,7 +94,11 @@ type RunRecord struct {
 	// MaxSteps is the run's step limit at its end: the deployment's default,
 	// or the higher budget an activated skill declared (x-runtime.max-steps),
 	// capped by MAX_STEPS_CEILING.
-	MaxSteps int `json:"max_steps,omitempty"`
+	MaxSteps      int    `json:"max_steps,omitempty"`
+	EventID       string `json:"event_id"`
+	CorrelationID string `json:"correlation_id,omitempty"`
+	CausationID   string `json:"causation_id,omitempty"`
+	TraceID       string `json:"trace_id,omitempty"`
 }
 
 // SkillUse names an activated skill and the hash of the content the run used,
@@ -146,6 +153,10 @@ type ControlRecord struct {
 	At             time.Time  `json:"at"`
 	Until          *time.Time `json:"until,omitempty"`
 	PreviousReason string     `json:"previous_reason,omitempty"`
+	EventID        string     `json:"event_id"`
+	CorrelationID  string     `json:"correlation_id,omitempty"`
+	CausationID    string     `json:"causation_id,omitempty"`
+	TraceID        string     `json:"trace_id,omitempty"`
 }
 
 // Subject is the NATS subject carrying a tenant's run audit records. tenant
@@ -159,11 +170,15 @@ const InputSchema = "agent-runtime.audit.input.v1"
 // to and what each staged file was. It has no URL and no host field; the
 // presigned URL is a bearer credential.
 type InputRecord struct {
-	Schema string            `json:"schema"`
-	Tenant string            `json:"tenant"`
-	Thread string            `json:"thread"`
-	Run    string            `json:"run"`
-	Files  []InputFileRecord `json:"files,omitempty"`
+	Schema        string            `json:"schema"`
+	Tenant        string            `json:"tenant"`
+	Thread        string            `json:"thread"`
+	Run           string            `json:"run"`
+	Files         []InputFileRecord `json:"files,omitempty"`
+	EventID       string            `json:"event_id"`
+	CorrelationID string            `json:"correlation_id,omitempty"`
+	CausationID   string            `json:"causation_id,omitempty"`
+	TraceID       string            `json:"trace_id,omitempty"`
 }
 
 // InputFileRecord is one input that landed in temporary storage. SHA256 is the
@@ -198,11 +213,12 @@ func Publish(ctx context.Context, js jetstream.JetStream, rec RunRecord) error {
 	if !natsx.ValidID(rec.Run) {
 		return fmt.Errorf("audit: publish: run: %w", natsx.ErrInvalidID)
 	}
+	fillAuditIDs(ctx, &rec.CorrelationID, &rec.TraceID)
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("audit: encode run %s: %w", rec.Run, err)
 	}
-	if _, err := js.Publish(ctx, Subject(rec.Tenant), data, jetstream.WithMsgID("run/"+rec.Run)); err != nil {
+	if err := publishMsg(ctx, js, Subject(rec.Tenant), data, "run/"+rec.Run); err != nil {
 		return fmt.Errorf("audit: publish run %s: %w", rec.Run, err)
 	}
 	return nil
@@ -222,11 +238,12 @@ func PublishInput(ctx context.Context, js jetstream.JetStream, rec InputRecord) 
 	if !natsx.ValidID(rec.Run) {
 		return fmt.Errorf("audit: publish input: run: %w", natsx.ErrInvalidID)
 	}
+	fillAuditIDs(ctx, &rec.CorrelationID, &rec.TraceID)
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("audit: encode input for run %s: %w", rec.Run, err)
 	}
-	if _, err := js.Publish(ctx, InputSubject(rec.Tenant), data, jetstream.WithMsgID("input/"+rec.Run)); err != nil {
+	if err := publishMsg(ctx, js, InputSubject(rec.Tenant), data, "input/"+rec.Run); err != nil {
 		return fmt.Errorf("audit: publish input for run %s: %w", rec.Run, err)
 	}
 	return nil
@@ -248,13 +265,37 @@ func PublishControl(ctx context.Context, js jetstream.JetStream, rec ControlReco
 	if revision == 0 {
 		return errors.New("audit: publish control: revision is zero")
 	}
+	fillAuditIDs(ctx, &rec.CorrelationID, &rec.TraceID)
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("audit: encode control %s: %w", rec.Action, err)
 	}
 	msgID := fmt.Sprintf("control/%d", revision)
-	if _, err := js.Publish(ctx, ControlSubject(rec.Tenant), data, jetstream.WithMsgID(msgID)); err != nil {
+	if err := publishMsg(ctx, js, ControlSubject(rec.Tenant), data, msgID); err != nil {
 		return fmt.Errorf("audit: publish control %s: %w", rec.Action, err)
 	}
 	return nil
+}
+
+// publishMsg publishes data to subject with the W3C trace context in ctx as a
+// message header and msgID for JetStream deduplication.
+func publishMsg(ctx context.Context, js jetstream.JetStream, subject string, data []byte, msgID string) error {
+	msg := nats.NewMsg(subject)
+	msg.Data = data
+	natsx.InjectTrace(ctx, msg.Header)
+	_, err := js.PublishMsg(ctx, msg, jetstream.WithMsgID(msgID))
+	return err
+}
+
+// fillAuditIDs sets the record's correlation and trace ids from ctx when the
+// caller has not already chosen them.
+func fillAuditIDs(ctx context.Context, correlationID, traceID *string) {
+	if *correlationID == "" {
+		*correlationID = telemetry.CorrelationFrom(ctx)
+	}
+	if *traceID == "" && ctx != nil {
+		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+			*traceID = sc.TraceID().String()
+		}
+	}
 }

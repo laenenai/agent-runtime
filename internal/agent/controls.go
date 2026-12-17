@@ -392,13 +392,9 @@ func (d *durableRun) publishControlApplied(stepID string, applied appliedControl
 	if err != nil {
 		return fmt.Errorf("agent: encode control.applied: %w", err)
 	}
-	event := events.Event{
-		Tenant:  d.tenant,
-		RunID:   d.runID,
-		StepID:  stepID,
-		Type:    events.Custom,
-		Payload: raw,
-	}
+	event := d.nextEvent(events.Custom, "")
+	event.StepID = stepID
+	event.Payload = raw
 	first := applied.New
 	return restate.RunVoid(d.ctx, func(rc restate.RunContext) error {
 		if !first {

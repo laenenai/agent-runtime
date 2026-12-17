@@ -309,6 +309,7 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		Label:           start.Level,
 		KinThread:       true,
 		MessageIAT:      token.IAT,
+		MJTI:            token.JTI,
 		StartLabel:      start,
 		StartedSettings: effective,
 	}, &out)

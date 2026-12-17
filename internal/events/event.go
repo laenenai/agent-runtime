@@ -41,14 +41,18 @@ const (
 // Seq is set only on events read back by Replay: it is the JetStream stream
 // sequence, monotonic within a run but not contiguous across runs.
 type Event struct {
-	Tenant  string          `json:"tenant"`
-	RunID   string          `json:"run_id"`
-	Seq     uint64          `json:"seq,omitempty"`
-	StepID  string          `json:"step_id,omitempty"`
-	Attempt string          `json:"attempt,omitempty"`
-	Type    Type            `json:"type"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-	TS      time.Time       `json:"ts"`
+	Tenant        string          `json:"tenant"`
+	RunID         string          `json:"run_id"`
+	EventID       string          `json:"event_id"`
+	CorrelationID string          `json:"correlation_id,omitempty"`
+	CausationID   string          `json:"causation_id,omitempty"`
+	TraceID       string          `json:"trace_id,omitempty"`
+	Seq           uint64          `json:"seq,omitempty"`
+	StepID        string          `json:"step_id,omitempty"`
+	Attempt       string          `json:"attempt,omitempty"`
+	Type          Type            `json:"type"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
+	TS            time.Time       `json:"ts"`
 }
 
 // Terminal reports whether e ends its run's event stream.

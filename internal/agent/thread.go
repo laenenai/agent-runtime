@@ -65,6 +65,7 @@ type SendInput struct {
 	// are the verified message's context; legacy runs leave them zero.
 	KinThread       bool             `json:"kin_thread,omitempty"`
 	MessageIAT      int64            `json:"message_iat,omitempty"`
+	MJTI            string           `json:"mjti,omitempty"`
 	StartLabel      labels.Label     `json:"start_label,omitempty"`
 	StartedSettings kinauth.Settings `json:"started_settings,omitempty"`
 }
@@ -191,6 +192,7 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		OutputGrant:     in.OutputGrant,
 		KinThread:       in.KinThread,
 		MessageIAT:      in.MessageIAT,
+		MJTI:            in.MJTI,
 		StartLabel:      in.StartLabel,
 		StartedSettings: in.StartedSettings,
 	})

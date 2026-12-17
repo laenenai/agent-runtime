@@ -26,7 +26,7 @@ func TestEventJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"tenant":"t1","run_id":"r1","type":"RUN_STARTED","ts":"1970-01-01T00:00:00Z"}`
+	want := `{"tenant":"t1","run_id":"r1","event_id":"","type":"RUN_STARTED","ts":"1970-01-01T00:00:00Z"}`
 	if string(b) != want {
 		t.Fatalf("got  %s\nwant %s", b, want)
 	}

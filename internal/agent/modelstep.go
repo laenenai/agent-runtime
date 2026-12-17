@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,14 @@ type StepMeta struct {
 	Tenant string
 	RunID  string
 	StepID string
+	// CorrelationID is the run's correlation id. CauseID is the STEP_STARTED
+	// causation; StepStartedID and StepFinishedID are drawn by the caller
+	// outside the Run step so a retried step keeps the same event ids.
+	CorrelationID  string
+	CauseID        string
+	StepStartedID  string
+	StepFinishedID string
+	TraceID        string
 }
 
 // StreamModelStep runs one model completion and publishes its stream as AG-UI
@@ -35,7 +44,27 @@ func StreamModelStep(ctx context.Context, c llm.Client, pub events.Publisher, m 
 		return llm.Completion{}, err
 	}
 
+	base := m.StepStartedID
+	if base == "" {
+		base = attempt
+	}
+	counts := make(map[events.Type]int)
+	nextID := func(t events.Type) string {
+		switch t {
+		case events.StepStarted:
+			return base
+		case events.StepFinished:
+			if m.StepFinishedID != "" {
+				return m.StepFinishedID
+			}
+		}
+		n := counts[t]
+		counts[t] = n + 1
+		return derivedEventID(base, t, n)
+	}
+
 	var pubErr error
+	last := m.CauseID
 	publish := func(t events.Type, payload any) {
 		if pubErr != nil {
 			return
@@ -45,14 +74,20 @@ func StreamModelStep(ctx context.Context, c llm.Client, pub events.Publisher, m 
 			pubErr = fmt.Errorf("agent: encode %s: %w", t, err)
 			return
 		}
+		id := nextID(t)
 		event := events.Event{
-			Tenant:  m.Tenant,
-			RunID:   m.RunID,
-			StepID:  m.StepID,
-			Attempt: attempt,
-			Type:    t,
-			Payload: raw,
+			Tenant:        m.Tenant,
+			RunID:         m.RunID,
+			EventID:       id,
+			CorrelationID: m.CorrelationID,
+			CausationID:   last,
+			TraceID:       m.TraceID,
+			StepID:        m.StepID,
+			Attempt:       attempt,
+			Type:          t,
+			Payload:       raw,
 		}
+		last = id
 		if err := pub.Publish(ctx, event); err != nil {
 			pubErr = fmt.Errorf("agent: publish %s: %w", t, err)
 		}
@@ -101,6 +136,19 @@ func newAttemptID() (string, error) {
 		return "", fmt.Errorf("agent: attempt id: %w", err)
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// derivedEventID returns a deterministic v4-shaped event id for an event within
+// a step, derived from the step's base id and a per-type counter. It lets a
+// retried attempt reproduce every streamed event's id without touching the
+// handler's random source inside a Restore Run step.
+func derivedEventID(base string, t events.Type, n int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", base, t, n)))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func encodePayload(payload any) (json.RawMessage, error) {

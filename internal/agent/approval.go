@@ -19,6 +19,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -282,15 +283,34 @@ func RecordApprovalMismatch(ctx context.Context, js jetstream.JetStream, tenant,
 	if err != nil {
 		return fmt.Errorf("agent: approval mismatch: encode: %w", err)
 	}
+	eventID, err := newLocalEventID()
+	if err != nil {
+		return fmt.Errorf("agent: approval mismatch: %w", err)
+	}
 	if err := events.NewPublisher(js).Publish(ctx, events.Event{
-		Tenant:  tenant,
-		RunID:   runID,
-		Type:    events.Custom,
-		Payload: payload,
+		Tenant:        tenant,
+		RunID:         runID,
+		EventID:       eventID,
+		CorrelationID: telemetry.CorrelationFrom(ctx),
+		TraceID:       traceIDFromContext(ctx),
+		Type:          events.Custom,
+		Payload:       payload,
 	}); err != nil {
 		return fmt.Errorf("agent: approval mismatch: %w", err)
 	}
 	return nil
+}
+
+// newLocalEventID returns a random event id for publish sites outside a Restate
+// handler, where restate.UUID is unavailable.
+func newLocalEventID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("agent: event id: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
 // approvalResolved is the CUSTOM payload that records the outcome, whether it
@@ -379,7 +399,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		}
 	}
 
-	if err := d.publishStep(stepID, events.Custom, approvalRequest{
+	if _, err := d.publishStep(stepID, "", events.Custom, approvalRequest{
 		Name:       approvalRequestedName,
 		ApprovalID: approvalID,
 		Tool:       call.Name,
@@ -561,12 +581,13 @@ func truncateRunes(s string, n int) string {
 
 // publishApprovalResolved journals one answered request.
 func (d *durableRun) publishApprovalResolved(stepID, approvalID string, approved bool, reason string) error {
-	return d.publishStep(stepID, events.Custom, approvalResolved{
+	_, err := d.publishStep(stepID, "", events.Custom, approvalResolved{
 		Name:       approvalResolvedName,
 		ApprovalID: approvalID,
 		Approved:   approved,
 		Reason:     reason,
 	})
+	return err
 }
 
 // noteApprovalWait records how long an approval waited. The duration is

@@ -102,6 +102,10 @@ func (d *durableRun) auditRecord(outcome string, finishedAt time.Time) audit.Run
 		OutputsEncrypted: d.outputGrant != nil && d.outputs != nil && d.outputs.Encrypts(*d.outputGrant, d.tenant),
 		Image:            d.audit.sandboxImage,
 		MaxSteps:         d.maxSteps,
+		EventID:          "run/" + d.runID,
+		CorrelationID:    d.correlationID(),
+		CausationID:      d.lastEventID,
+		TraceID:          traceIDFromContext(d.ctx),
 	}
 	if d.audit.sandbox != nil {
 		sandbox := *d.audit.sandbox

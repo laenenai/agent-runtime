@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 type jsPublisher struct{ js jetstream.JetStream }
@@ -24,11 +27,22 @@ func (p *jsPublisher) Publish(ctx context.Context, e Event) error {
 		e.TS = time.Now().UTC()
 	}
 	e.Seq = 0 // assigned by the stream, never by the publisher
+	if e.CorrelationID == "" {
+		e.CorrelationID = telemetry.CorrelationFrom(ctx)
+	}
+	if e.TraceID == "" && ctx != nil {
+		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+			e.TraceID = sc.TraceID().String()
+		}
+	}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return fmt.Errorf("events: encode: %w", err)
 	}
-	if _, err := p.js.Publish(ctx, Subject(e.RunID), b); err != nil {
+	msg := nats.NewMsg(Subject(e.RunID))
+	msg.Data = b
+	natsx.InjectTrace(ctx, msg.Header)
+	if _, err := p.js.PublishMsg(ctx, msg); err != nil {
 		return fmt.Errorf("events: publish: %w", err)
 	}
 	return nil

@@ -14,6 +14,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
@@ -26,6 +27,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -105,6 +107,8 @@ type RunInput struct {
 	// MessageIAT is the iat of that message token, the origin of the run's
 	// maximum life.
 	MessageIAT int64 `json:"message_iat,omitempty"`
+	// MJTI is the message token's jti: the run's correlation id on a Kin thread.
+	MJTI string `json:"mjti,omitempty"`
 	// StartLabel is the join of the message's input labels; a Kin run's label
 	// may never fall below it.
 	StartLabel labels.Label `json:"start_label,omitempty"`
@@ -211,6 +215,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	if err := w.validate(runID, in); err != nil {
 		return RunOutput{}, err
 	}
+	correlation := runCorrelationID(in, runID)
+	ctx = restate.WrapContext(ctx, telemetry.WithCorrelation(ctx, correlation))
 
 	sandboxID := session.SandboxID(in.Tenant, in.ThreadID)
 	if !natsx.ValidID(sandboxID) {
@@ -261,14 +267,6 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		// the thread; it is what the ceiling is checked against.
 		label = startLabel.Level
 	}
-	if err := w.publish(ctx, in.Tenant, runID, events.RunStarted, runStarted{
-		Label: label,
-		User:  in.User,
-		Space: in.Space,
-	}); err != nil {
-		return RunOutput{}, err
-	}
-
 	d := &durableRun{
 		ctx:             ctx,
 		w:               w,
@@ -301,9 +299,17 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		maxSteps:        maxSteps,
 		kinThread:       in.KinThread,
 		messageIAT:      in.MessageIAT,
+		mjti:            in.MJTI,
 		runLabel:        startLabel,
 		startedSettings: in.StartedSettings,
 		effective:       in.StartedSettings,
+	}
+	if err := d.publish(events.RunStarted, correlation, runStarted{
+		Label: label,
+		User:  in.User,
+		Space: in.Space,
+	}); err != nil {
+		return RunOutput{}, err
 	}
 	// Runs are tracked under the empty tool name so a `runs` switch can reach
 	// this invocation through its existing Cancel handler.
@@ -372,7 +378,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		if err := w.publishAudit(ctx, d.auditRecord(outcome, finishedAt)); err != nil {
 			return RunOutput{}, err
 		}
-		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
+		if err := d.publish(events.RunError, "", payload); err != nil {
 			return RunOutput{}, err
 		}
 		return RunOutput{}, err
@@ -396,7 +402,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeError, finishedAt)); err != nil {
 			return RunOutput{}, err
 		}
-		if err := w.publish(ctx, in.Tenant, runID, events.RunError, payload); err != nil {
+		if err := d.publish(events.RunError, "", payload); err != nil {
 			return RunOutput{}, err
 		}
 		return RunOutput{}, err
@@ -415,7 +421,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		return RunOutput{}, err
 	}
 	newMessages := newMessagesFor(runID, label, out.Messages)
-	if err := w.publish(ctx, in.Tenant, runID, events.RunFinished, finalPayload(out.Final, unexported, d.artifacts, newMessages)); err != nil {
+	if err := d.publish(events.RunFinished, "", finalPayload(out.Final, unexported, d.artifacts, newMessages)); err != nil {
 		return RunOutput{}, err
 	}
 	return result, nil
@@ -441,6 +447,8 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		// The gateway checked these already; a run started another way must not
 		// carry a value the rest of the system cannot name.
 		return restate.TerminalErrorf("run token claims are not valid identifiers")
+	case in.MJTI != "" && !natsx.ValidID(in.MJTI):
+		return restate.TerminalErrorf("mjti: %v", natsx.ErrInvalidID)
 	case in.KinThread && in.MessageIAT <= 0:
 		return restate.TerminalErrorf("agent: Kin run input has no message iat")
 	case in.KinThread && in.StartedSettings.Limits.ModelCalls == 0:
@@ -743,17 +751,78 @@ func (d *durableRun) BudgetStopReason(done int) string {
 	return ""
 }
 
-// publish writes one run-level event inside a Restate Run step, so a replay
-// does not duplicate it.
-func (w *RunWorkflow) publish(ctx restate.Context, tenant, runID string, t events.Type, payload any) error {
+// nextEvent builds the next run event envelope. EventID is drawn from
+// restate.UUID outside any Run step so a replay reproduces it; cause is the id
+// of the causing event, defaulting to the previous event when empty. It updates
+// lastEventID.
+func (d *durableRun) nextEvent(t events.Type, cause string) events.Event {
+	if cause == "" {
+		cause = d.lastEventID
+	}
+	id := restate.UUID(d.ctx).String()
+	ev := events.Event{
+		Tenant:        d.tenant,
+		RunID:         d.runID,
+		EventID:       id,
+		CorrelationID: d.correlationID(),
+		CausationID:   cause,
+		TraceID:       traceIDFromContext(d.ctx),
+		Type:          t,
+	}
+	d.lastEventID = id
+	return ev
+}
+
+// correlationID is the run's correlation id: the message token's mjti on a Kin
+// thread, the run id otherwise.
+func (d *durableRun) correlationID() string {
+	if d.kinThread && d.mjti != "" {
+		return d.mjti
+	}
+	if d.runID != "" {
+		return d.runID
+	}
+	return telemetry.CorrelationFrom(d.ctx)
+}
+
+// runCorrelationID computes the correlation id for a run before durableRun exists.
+func runCorrelationID(in RunInput, runID string) string {
+	if in.KinThread && in.MJTI != "" {
+		return in.MJTI
+	}
+	return runID
+}
+
+// traceIDFromContext returns the hex trace id of ctx's span, or "" when tracing
+// is off.
+func traceIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return ""
+	}
+	return sc.TraceID().String()
+}
+
+// publishEvent writes an event inside a Restate step, so a replay does not
+// publish it again.
+func (d *durableRun) publishEvent(ev events.Event) error {
+	return restate.RunVoid(d.ctx, func(rc restate.RunContext) error {
+		return d.w.Pub.Publish(rc, ev)
+	})
+}
+
+// publish builds and journals one run-level event.
+func (d *durableRun) publish(t events.Type, cause string, payload any) error {
 	raw, err := encodePayload(payload)
 	if err != nil {
 		return fmt.Errorf("agent: encode %s: %w", t, err)
 	}
-	event := events.Event{Tenant: tenant, RunID: runID, Type: t, Payload: raw}
-	return restate.RunVoid(ctx, func(rc restate.RunContext) error {
-		return w.Pub.Publish(rc, event)
-	})
+	ev := d.nextEvent(t, cause)
+	ev.Payload = raw
+	return d.publishEvent(ev)
 }
 
 // durableRun is the Durable the loop drives. Each method is one journaled
@@ -767,6 +836,12 @@ type durableRun struct {
 	runID     string
 	sandboxID string
 	image     string
+	// lastEventID is the most recently built event's id; lastStepFinished is
+	// the last STEP_FINISHED (or RUN_STARTED) event id. Together they carry
+	// the spec §4.3 causation chain across journaled steps.
+	lastEventID      string
+	lastStepFinished string
+	lastStepStarted  string
 	// defaultImage is the deployment's image, used when no activated skill
 	// declares one.
 	defaultImage string
@@ -841,6 +916,7 @@ type durableRun struct {
 	// progress; both are read through effectiveSettings.
 	kinThread  bool
 	messageIAT int64
+	mjti       string
 	// runLabel is the run's current label, which the ceiling is checked
 	// against. It equals the message's start label until R4 raises it on reads.
 	runLabel        labels.Label
@@ -875,7 +951,24 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		return llm.Completion{}, err
 	}
 	req.Tools = withoutTools(req.Tools, hidden)
-	meta := StepMeta{Tenant: d.tenant, RunID: d.runID, StepID: stepID}
+	// The step's event ids are drawn here, outside the Run step, and handed to
+	// StreamModelStep so a retried attempt reuses them.
+	startedID := restate.UUID(d.ctx).String()
+	finishedID := restate.UUID(d.ctx).String()
+	cause := d.lastStepFinished
+	if cause == "" {
+		cause = d.lastEventID
+	}
+	meta := StepMeta{
+		Tenant:         d.tenant,
+		RunID:          d.runID,
+		StepID:         stepID,
+		CorrelationID:  d.correlationID(),
+		CauseID:        cause,
+		StepStartedID:  startedID,
+		StepFinishedID: finishedID,
+		TraceID:        traceIDFromContext(d.ctx),
+	}
 	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
 		c, err := StreamModelStep(rc, d.w.LLM, d.w.Pub, meta, req)
 		var se *llm.StatusError
@@ -892,6 +985,9 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	if err != nil {
 		return c, err
 	}
+	d.lastEventID = finishedID
+	d.lastStepFinished = finishedID
+	d.lastStepStarted = startedID
 	d.tokensUsed = c.Usage.PromptTokens + c.Usage.CompletionTokens
 	d.recordModel(c)
 	return c, nil
@@ -936,7 +1032,8 @@ func tokenClaimsOf(in RunInput) *toolctx.TokenClaims {
 // drop earlier messages. It is a journaled step of its own, so a replay
 // returns the recorded publication rather than publishing it again.
 func (d *durableRun) Compact(stepID string, c ContextCompacted) error {
-	return d.publishStep(stepID, events.Custom, c)
+	_, err := d.publishStep(stepID, "", events.Custom, c)
+	return err
 }
 
 // Tool journals one tool call. A local or MCP tool runs entirely inside a Run
@@ -955,16 +1052,17 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		Context: d.context(),
 		MCP:     d.mcpAuth(),
 	}
-	if err := d.publishStep(stepID, events.ToolCallStart, toolStart{
+	startEvent, startErr := d.publishStep(stepID, d.lastStepStarted, events.ToolCallStart, toolStart{
 		ToolCallID: call.ID,
 		Name:       call.Name,
-	}); err != nil {
-		return tools.Result{}, err
+	})
+	if startErr != nil {
+		return tools.Result{}, startErr
 	}
 	if content, stopped, err := d.checkToolCall(call); err != nil {
 		return tools.Result{}, err
 	} else if stopped {
-		return d.stoppedToolResult(stepID, call, content)
+		return d.stoppedToolResult(stepID, startEvent.EventID, call, content)
 	}
 
 	var (
@@ -1089,10 +1187,10 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		return tools.Result{}, err
 	}
 
-	if err := d.publishStep(stepID, events.ToolCallEnd, toolEnd{ToolCallID: call.ID}); err != nil {
+	if _, err := d.publishStep(stepID, "", events.ToolCallEnd, toolEnd{ToolCallID: call.ID}); err != nil {
 		return tools.Result{}, err
 	}
-	if err := d.publishStep(stepID, events.ToolCallResult, toolResult{
+	if _, err := d.publishStep(stepID, startEvent.EventID, events.ToolCallResult, toolResult{
 		ToolCallID: call.ID,
 		Content:    result.Content,
 		IsError:    result.IsError,
@@ -1120,7 +1218,7 @@ func (d *durableRun) approvalPolicy(name string, tool tools.Tool) (tools.Approva
 // stoppedToolResult publishes the events for a tool call an operator stopped.
 // The model still sees what it tried and the operator's reason; the tool itself
 // is never invoked.
-func (d *durableRun) stoppedToolResult(stepID string, call llm.ToolCall, content string) (tools.Result, error) {
+func (d *durableRun) stoppedToolResult(stepID, startEventID string, call llm.ToolCall, content string) (tools.Result, error) {
 	result := tools.Result{IsError: true, Content: content}
 	kind := ""
 	level := tools.ApprovalNone
@@ -1133,10 +1231,10 @@ func (d *durableRun) stoppedToolResult(stepID string, call llm.ToolCall, content
 	if err != nil {
 		return tools.Result{}, err
 	}
-	if err := d.publishStep(stepID, events.ToolCallEnd, toolEnd{ToolCallID: call.ID}); err != nil {
+	if _, err := d.publishStep(stepID, "", events.ToolCallEnd, toolEnd{ToolCallID: call.ID}); err != nil {
 		return tools.Result{}, err
 	}
-	if err := d.publishStep(stepID, events.ToolCallResult, toolResult{
+	if _, err := d.publishStep(stepID, startEventID, events.ToolCallResult, toolResult{
 		ToolCallID: call.ID,
 		Content:    content,
 		IsError:    true,
@@ -1385,7 +1483,7 @@ func (d *durableRun) archive() error {
 		return err
 	}
 	if res.TooLarge {
-		return d.w.publish(d.ctx, d.tenant, d.runID, events.Custom, workspaceNotSaved{
+		return d.publish(events.Custom, "", workspaceNotSaved{
 			Name:   "workspace.not_saved",
 			Reason: "too large",
 		})
@@ -1424,7 +1522,7 @@ func (d *durableRun) deliverExports() error {
 		return err
 	}
 	d.artifacts = artifacts
-	return d.w.publish(d.ctx, d.tenant, d.runID, events.Custom, artifactExported{
+	return d.publish(events.Custom, "", artifactExported{
 		Name:      "artifact.exported",
 		Artifacts: artifacts,
 	})
@@ -1564,22 +1662,20 @@ func isHiddenPath(p string) bool {
 	return false
 }
 
-// publishStep journals one step event.
-func (d *durableRun) publishStep(stepID string, t events.Type, payload any) error {
+// publishStep journals one step event and returns the built event so a caller
+// can chain a later event's causation to it.
+func (d *durableRun) publishStep(stepID, cause string, t events.Type, payload any) (events.Event, error) {
 	raw, err := encodePayload(payload)
 	if err != nil {
-		return fmt.Errorf("agent: encode %s: %w", t, err)
+		return events.Event{}, fmt.Errorf("agent: encode %s: %w", t, err)
 	}
-	event := events.Event{
-		Tenant:  d.tenant,
-		RunID:   d.runID,
-		StepID:  stepID,
-		Type:    t,
-		Payload: raw,
+	ev := d.nextEvent(t, cause)
+	ev.StepID = stepID
+	ev.Payload = raw
+	if err := d.publishEvent(ev); err != nil {
+		return events.Event{}, err
 	}
-	return restate.RunVoid(d.ctx, func(rc restate.RunContext) error {
-		return d.w.Pub.Publish(rc, event)
-	})
+	return ev, nil
 }
 
 // stopIfCancelled reports errCancelled once the run's cancel promise is
