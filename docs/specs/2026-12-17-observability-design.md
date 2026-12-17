@@ -1,7 +1,7 @@
 # Observability: traces, metrics, logs, correlation — design
 
 - **Date:** 2026-12-17
-- **Status:** DRAFT for the product owner. The Kin boundary addendum (§4.8) is agreed by the Kin lead, subject to the owner approving this design · plan: `docs/superpowers/plans/2026-12-17-observability.md`
+- **Status:** Approved by the owner 2026-12-17. The Kin boundary addendum (§4.8) is agreed by the Kin lead.
 - **Builds on:** Kin's observability (`rust-actor` `docs/observability.md`: one `ALLOWED_KEYS` list dropped at every sink, OpenObserve in the `observe` compose profile), design §18 ("OpenTelemetry traces propagated across Restate steps, NATS messages and sandbox commands"), contract kin-skills-v1 (§2.9 `mjti`, §2.10 audit line), the Kin privacy rules (no raw Kin thread id in telemetry)
 
 ## 1. Why
@@ -27,7 +27,7 @@ Today the runtime logs with `slog` and its run events and audit records carry `r
 - Content in telemetry: prompts, model output, tool arguments or results, file names or contents, ctx values, labels' compartments.
 - Credentials or links in telemetry: tokens, presigned URLs, POST policies, keys, `Authorization` headers, `url.full` of a presigned request.
 - Kin's raw thread id in any span, log, metric or error; only the derived `kt_` id.
-- **Any tenant, thread, run-owner, person or organisation id in any attribute, span, log field or metric label** (raw Kin thread ids, Kin `sub`, tenant ids, legacy client-chosen thread ids included). Allowed instead: the derived `kt_` thread key, runtime-generated run ids, and the pseudonymous `tenant_ref` (§4.5).
+- **Any tenant, thread, run-owner, person or organisation id in any attribute, span, log field or metric label** (raw Kin thread ids, Kin `sub`, tenant ids, legacy client-chosen thread ids included). Allowed instead: the derived `kt_` thread key and runtime-generated run ids.
 - Ids of any kind as **metric labels**.
 - An inbound malformed or oversized `traceparent`/`tracestate` causing an error, a log line with its raw value, or `tracestate` crossing the Kin boundary.
 - A caller (Kin or any client) controlling our sampling or becoming the trusted parent of our traces.
@@ -109,14 +109,7 @@ Non-run operations (`CreateThread`, `UpdateThreadSettings`, `ApplyKinControl`): 
 Only these keys leave the process (anything else is dropped by the processor):
 
 - Shared with Kin, unprefixed so one OpenObserve query spans both systems: `correlation_id`, `causation_id`.
-- Ours: `agentruntime.run_id`, `agentruntime.thread` (the `kt_` key only; omitted for legacy threads, whose ids are client-chosen), `tenant_ref` (below), `agentruntime.step`, `agentruntime.attempt`, `agentruntime.tool.name`, `agentruntime.tool.kind`, `agentruntime.model`, `agentruntime.model_class`, `agentruntime.outcome`, `agentruntime.stop_reason`, `agentruntime.label.level` (level only, no compartments), `agentruntime.image`, `agentruntime.sandbox.backend`, `agentruntime.node`, `agentruntime.kin.typ`, `agentruntime.refusal` (a fixed reason code), `agentruntime.deployment_id`.
-- **`tenant_ref`** (owner-optional, §6): for per-tenant operations only, a pseudonym `"tr_" + base64url(first 12 bytes of HMAC-SHA256(K_telemetry, tenant))`. Limits:
-  1. **Spans and logs only, never a metric label.** The allow-list is per signal: `tenant_ref` is on the span and log lists and absent from the metric-label list, so a metric recorded with it loses the label and counts a redaction.
-  2. **Its own key.** `K_telemetry` is a dedicated key in our OpenBao (a key file only in dev), sharing no material with any other HMAC or signing key (not `K_tenant` of §12e, not the token keys). It is rotatable. Rotation deliberately breaks linkage to older telemetry.
-  3. **Pseudonymous, not anonymous.** Whoever holds the key can recompute a tenant's ref, so the key is a secret and every read of it is audited. Telemetry retention is bounded and stated: 30 days in dev; in production the operator's setting, documented in the runbook.
-  4. **Erasure.** On `offboard_tenant` nothing in telemetry needs scrubbing. The ref links a tenant's telemetry only within the retention window, or until the key rotates, and telemetry holds no raw tenant id to delete.
-  
-  Without a configured key (tests, dev by default) the attribute is simply omitted. Kin does not adopt it: Kin's telemetry carries no tenant reference of any kind.
+- Ours: `agentruntime.run_id`, `agentruntime.thread` (the `kt_` key only; omitted for legacy threads, whose ids are client-chosen), `agentruntime.step`, `agentruntime.attempt`, `agentruntime.tool.name`, `agentruntime.tool.kind`, `agentruntime.model`, `agentruntime.model_class`, `agentruntime.outcome`, `agentruntime.stop_reason`, `agentruntime.label.level` (level only, no compartments), `agentruntime.image`, `agentruntime.sandbox.backend`, `agentruntime.node`, `agentruntime.kin.typ`, `agentruntime.refusal` (a fixed reason code), `agentruntime.deployment_id`.
 - Standard: `rpc.system`, `rpc.service`, `rpc.method`, `rpc.connect_rpc.error_code`, `http.request.method`, `http.response.status_code`, `server.address` (host only; never a path or query), `error.type`, `exception.type`, `messaging.system`, `messaging.operation.type`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.request.model`.
 - Never: any tenant, person (`sub`), organisation or raw thread id key (`tenant`, `agentruntime.tenant`, `user`, `sub`, `owner`, `thread_id`), `url.full`, `url.path`, `url.query`, `http.request.header.*`, `http.response.header.*`, `messaging.destination.name` (NATS subjects contain run and thread ids, allowed above as their own attributes), `exception.message`, `exception.stacktrace`, `db.*`.
 
@@ -140,7 +133,7 @@ Names in OTel style (dots; the Prometheus exporter renders underscores), **no id
 
 ### 4.7 Logs
 - A `slog` handler wrapper (`telemetry.NewLogHandler(next)`) adds `trace_id`, `span_id` and `correlation_id` from the context to every record. stdout JSON stays the primary sink.
-- OTLP log export through the `otelslog` bridge, behind `OTEL_LOGS_EXPORTER=otlp`, filtered by the same allow-list plus the log keys `run`, `node`, `err`, `tenant_ref` and `kt`. Existing log calls that use `tenant` or a raw `thread` are changed at the call site to `tenant_ref` / `kt` or lose the field; at the sink an unlisted key is dropped and counted.
+- OTLP log export through the `otelslog` bridge, behind `OTEL_LOGS_EXPORTER=otlp`, filtered by the same allow-list plus the log keys `run`, `node`, `err` and `kt`. Existing log calls that carry `tenant` or a raw `thread` drop the tenant and use `kt` (Kin threads) or `run` only; at the sink an unlisted key is dropped and counted.
 - Existing log calls already carry no content (house rule); the wrapper adds ids only.
 
 ### 4.8 Sampling and the Kin boundary
@@ -170,17 +163,19 @@ Names in OTel style (dots; the Prometheus exporter renders underscores), **no id
 3. No trace headers into the sandbox; no trace headers to outside MCP services.
 4. One allow-list, enforced at every sink (spans, logs, metric labels, stdout), with a redaction counter, mirroring Kin.
 6. Dev exports straight to Kin's OpenObserve; no collector of our own until a real need appears.
-7. No tenant, thread, owner, person or organisation id in telemetry; only `kt_`, run ids and the optional `tenant_ref`.
+7. No tenant, thread, owner, person or organisation id in telemetry; only `kt_` and run ids.
 8. Inbound trace context is bounded; `tracestate` never crosses the Kin boundary.
 
 The dev issuer moves from `127.0.0.1:18090` to `127.0.0.1:18095` (plan Task 7), because Kin's own dev server uses 18090.
 5. `event_id` is deterministic per invocation (`restate.UUID`), so replays don't mint new ids.
 
 ## 6. Open points
-- **`tenant_ref` (owner decision):** a pseudonymous per-tenant attribute (spans and logs only, its own rotatable key, audited key access, bounded retention; §4.5) lets operators group one tenant's traces without exposing the tenant id. It is a design choice we can drop: without it, telemetry carries no tenant dimension at all. Kin will not adopt it.
 - Whether Restate 1.8.1 and agentgateway v1.8.1 can export OTLP/HTTP with a Basic auth header to OpenObserve directly (otherwise their spans stay off in dev, or a collector becomes the justified exception).
 
-## 7. Left to the builder
+## 7. Considered and left out
+**A pseudonymous tenant reference** (owner decision, 2026-12-17). Telemetry carries no tenant dimension at all. Per-tenant lookup goes through the access-controlled audit log (tenant → run ids → traces by `run_id` / `correlation_id`); usage per tenant belongs to metering, not telemetry. Revisit if support needs it.
+
+## 8. Left to the builder
 - Batch queue sizes (Kin uses 2048 / 512).
 - Histogram bucket boundaries.
 - Whether `sandboxd` creates its spans as children of the NATS-propagated context or links when the session's trace was not sampled (parent-based suffices).
