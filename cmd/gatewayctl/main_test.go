@@ -29,7 +29,6 @@ import (
 const (
 	templatePath = "../../deploy/dev/agentgateway/config.tmpl.yaml"
 	goldenPath   = "testdata/config.golden.yaml"
-	baselinePath = "../../deploy/dev/agentgateway/config.yaml"
 )
 
 // TestRenderDenyList renders the real dev template from a set of switches and
@@ -268,26 +267,42 @@ func TestCELListQuotesNames(t *testing.T) {
 	}
 }
 
-// TestCommittedConfigMatchesEmptyRender keeps the checked-in config.yaml equal
-// to the template rendered with an empty deny list. It is the file the gateway
-// starts from before the first snapshot loads.
-func TestCommittedConfigMatchesEmptyRender(t *testing.T) {
+// TestEnsureBaseline proves a fresh checkout gets a config to start from: the
+// rendered config.yaml is not checked in, so gatewayctl writes the template
+// rendered with an empty deny list when the file is missing, and keeps a file
+// that already exists (it holds the last deny list).
+func TestEnsureBaseline(t *testing.T) {
 	t.Parallel()
 
 	tmpl, err := parseTemplate(templatePath)
 	if err != nil {
 		t.Fatalf("parseTemplate(%s): %v", templatePath, err)
 	}
-	got, err := RenderConfig(tmpl, nil)
+	want, err := RenderConfig(tmpl, nil)
 	if err != nil {
 		t.Fatalf("RenderConfig: %v", err)
 	}
-	committed, err := os.ReadFile(baselinePath)
-	if err != nil {
-		t.Fatalf("read %s: %v", baselinePath, err)
+	out := filepath.Join(t.TempDir(), "config.yaml")
+	if err := ensureBaseline(tmpl, out); err != nil {
+		t.Fatalf("ensureBaseline (missing file): %v", err)
 	}
-	if !bytes.Equal(got, committed) {
-		t.Errorf("%s is stale; regenerate it with an empty deny list;\n--- rendered ---\n%s", baselinePath, got)
+	got, err := os.ReadFile(filepath.Clean(out))
+	if err != nil {
+		t.Fatalf("read %s: %v", out, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("baseline = %s, want the empty-deny-list render %s", got, want)
+	}
+
+	existing := []byte("# the last rendered deny list\n")
+	if err := os.WriteFile(out, existing, 0o600); err != nil {
+		t.Fatalf("write %s: %v", out, err)
+	}
+	if err := ensureBaseline(tmpl, out); err != nil {
+		t.Fatalf("ensureBaseline (existing file): %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Clean(out)); !bytes.Equal(got, existing) {
+		t.Errorf("ensureBaseline replaced an existing config: %s", got)
 	}
 }
 

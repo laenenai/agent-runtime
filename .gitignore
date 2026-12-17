@@ -23,7 +23,10 @@ go.work.sum
 spikes/agentgateway/out/*
 !spikes/agentgateway/out/.gitkeep
 
-# gatewayctl's in-flight config write (renamed over config.yaml when complete)
+# gatewayctl renders the gateway config from config.tmpl.yaml on every dev
+# start (scripts/dev.sh writes the baseline on a fresh checkout), plus its
+# in-flight write (renamed over config.yaml when complete)
+deploy/dev/agentgateway/config.yaml
 deploy/dev/agentgateway/.config.yaml.tmp-*
 
 # Licensed fonts for the docs image stay local

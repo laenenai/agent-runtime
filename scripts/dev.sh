@@ -254,6 +254,13 @@ await_port() {
 
 # --- infra -----------------------------------------------------------------
 
+# The rendered gateway config is not checked in. On a fresh checkout write the
+# empty-deny-list baseline first, so agentgateway has a file to start from
+# before gatewayctl's first render; an existing file is left alone.
+mise exec -- go run ./cmd/gatewayctl -baseline \
+  -template deploy/dev/agentgateway/config.tmpl.yaml \
+  -out deploy/dev/agentgateway/config.yaml
+
 echo "infra: docker compose up -d --build"
 docker compose -f deploy/dev/compose.yaml up -d --build
 # gatewayctl renders the gateway's config.yaml from config.tmpl.yaml at

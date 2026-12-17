@@ -30,6 +30,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -86,6 +87,7 @@ func run() (err error) {
 		tmplPath     = flag.String("template", "deploy/dev/agentgateway/config.tmpl.yaml", "agentgateway config template to render")
 		outPath      = flag.String("out", "deploy/dev/agentgateway/config.yaml", "path of the rendered agentgateway config")
 		listen       = flag.String("listen", ":9082", "address of the /healthz server")
+		baselineOnly = flag.Bool("baseline", false, "write the empty-deny-list render to -out if it does not exist, then exit")
 	)
 	flag.Parse()
 
@@ -99,6 +101,14 @@ func run() (err error) {
 	targets, err := gatewayTargets(tmpl)
 	if err != nil {
 		return err
+	}
+	// The rendered config is not checked in. Until the first controls snapshot
+	// loads, the gateway needs a file to start from: the empty-deny-list render.
+	if err := ensureBaseline(tmpl, *outPath); err != nil {
+		return err
+	}
+	if *baselineOnly {
+		return nil
 	}
 
 	// The health server starts before NATS is reached, so /healthz can answer
@@ -388,6 +398,27 @@ func RenderConfig(tmpl *template.Template, denied []string) ([]byte, error) {
 		return nil, fmt.Errorf("gatewayctl: render config: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// ensureBaseline writes the template rendered with an empty deny list to out
+// when out does not exist yet. An existing file is kept: it holds the last
+// deny list, and replacing it with an empty one would reopen stopped tools
+// until the controls snapshot loads.
+func ensureBaseline(tmpl *template.Template, out string) error {
+	if _, err := os.Stat(out); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("gatewayctl: stat %s: %w", out, err)
+	}
+	data, err := RenderConfig(tmpl, nil)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(out, data); err != nil {
+		return err
+	}
+	slog.Info("gatewayctl: baseline config written", "out", out)
+	return nil
 }
 
 // celList renders names as a CEL string-list literal: ["a", "b"]. Every name

@@ -115,8 +115,10 @@ approval flow lands.
 The gateway's config is rendered, never edited in place: `cmd/gatewayctl` (a
 compose sidecar) watches the NATS KV bucket `controls` and writes
 `deploy/dev/agentgateway/config.yaml` from
-`deploy/dev/agentgateway/config.tmpl.yaml`. It replaces the file atomically,
-and the whole directory is mounted into both containers, so the running
+`deploy/dev/agentgateway/config.tmpl.yaml`. The rendered file is not checked
+in (it is in `.gitignore`); on a fresh checkout `scripts/dev.sh` writes the
+empty-deny-list baseline with `gatewayctl -baseline` before the containers
+start. gatewayctl replaces the file atomically, and the whole directory is mounted into both containers, so the running
 gateway notices the rename and reloads. To expose another system, add it as a
 target in the template:
 
