@@ -856,7 +856,7 @@ func traceIDFromContext(ctx context.Context) string {
 // a line already written by an earlier attempt is not repeated while the SDK
 // replays the journal. logCtx supplies the trace, span and correlation ids; the
 // attrs must be allow-listed ids or enums, never content.
-func runLog(rc restate.Context, logCtx context.Context, msg string, attrs ...slog.Attr) {
+func runLog(logCtx context.Context, rc restate.Context, msg string, attrs ...slog.Attr) {
 	rc.Log().LogAttrs(logCtx, slog.LevelInfo, msg, attrs...)
 }
 
@@ -1186,7 +1186,7 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	if cause != "" {
 		stepAttrs = append(stepAttrs, slog.String(telemetry.AttrCausationID, cause))
 	}
-	runLog(d.ctx, stepCtx, "run step started", stepAttrs...)
+	runLog(stepCtx, d.ctx, "run step started", stepAttrs...)
 	stepStarted := time.Now()
 	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
 		c, err := StreamModelStep(trace.ContextWithSpan(rc, stepSpan), d.w.LLM, d.w.Pub, meta, req)
@@ -1207,10 +1207,10 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 		stepSpan.SetStatus(codes.Error, "error")
 		m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeError)
 		m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
-		runLog(d.ctx, stepCtx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeError)))...)
+		runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeError)))...)
 		return c, err
 	}
-	runLog(d.ctx, stepCtx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeSuccess)))...)
+	runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeSuccess)))...)
 	m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeSuccess)
 	m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
 	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionInput, int64(c.Usage.PromptTokens))

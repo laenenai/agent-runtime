@@ -27,7 +27,7 @@ var baseLogKeys = map[string]bool{"time": true, "level": true, "msg": true, "tra
 func serveScoped(t *testing.T, fn func(r *http.Request)) {
 	t.Helper()
 	h := telemetry.LogScopeHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { fn(r) }))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/invoke/Run/r1/Run", nil))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/invoke/Run/r1/Run", nil))
 }
 
 // TestLogScopeCarriesHandlerIDs models the Restate SDK: it logs on the
