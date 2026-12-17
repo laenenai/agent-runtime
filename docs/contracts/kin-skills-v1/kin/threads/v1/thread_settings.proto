@@ -126,10 +126,14 @@ message ThreadSettings {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Space is Kin's opaque space id.
+  // Space is Kin's opaque space id. It is optional (erratum E-4): a direct
+  // conversation between named people, and a private assistant thread under
+  // one, has no space and sends it empty. A non-empty value must match the
+  // pattern. An update may set, change or clear it; stop matching uses the
+  // current settings.
   string space = 6 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).required = true,
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
     (buf.validate.field).string = {
       max_len: 128
       pattern: "^[A-Za-z0-9._:-]+$"

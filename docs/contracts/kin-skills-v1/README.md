@@ -181,7 +181,8 @@
   | `aud` | the deployment id of the runtime that holds the thread (§2.2) |
   | `iat` | when Kin signed this version |
   | `thread` | Kin's opaque thread id; the runtime creates the thread under it |
-  | `tenant`, `space`, `owner` | opaque ids; `owner` is the person who created the thread |
+  | `tenant`, `owner` | opaque ids; `owner` is the person who created the thread |
+  | `space` | **optional** opaque id (erratum E-4): absent or empty for a direct conversation between named people, and for a private assistant thread under one; a space conversation, and a private assistant thread under a message in a shared conversation, carry their space. A non-empty value must be a well-formed id. An update may set, change or clear `space` (Kin moves a private assistant thread with its source conversation, for example); stop matching always uses the thread's **current** settings, so after a move the new space's stops apply from the next step and the old space's no longer do. Space-scoped stops (§10) never match a thread without a space; call tokens (§2.5) copy `space` as given, empty included |
   | `settings_version` | 1, then strictly increasing; ≤ 2^53 − 1 |
   | `ceiling` | `{level, compartments}`: the highest label any run in the thread may reach (§3.1) |
   | `limits` | per run, all required: `model_calls` (1 to 1,000), `seconds` (1 to 7,200, approval waits excluded), `max_approvals_per_run` (0 to 100, e.g. 10), `max_run_seconds` (60 to 604,800, ≥ `seconds`; the run's maximum age from the message token's `iat`, approval waits included). No cost limit until the runtime meters cost; a document carrying one is refused |
@@ -206,7 +207,7 @@
     `limits.seconds`, and no unknown member is present. Unknown members are
     refused, not ignored: a setting the runtime does not understand may be a
     restriction it would fail to enforce;
-  - on update, `thread`, `tenant`, `space` and `owner` equal the stored ones.
+  - on update, `thread`, `tenant` and `owner` equal the stored ones (`space` may change: erratum E-4).
 
 ### 2.4 Message token
 
@@ -829,9 +830,10 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   - a command with a **different** decision or approver on a non-pending
     approval, or any command for a held, expired or unknown approval, is
     refused with `failed_precondition`, code `approval_not_pending`;
-  - the runtime compares the approver only in a keyed, non-reversible form
-    (an HMAC under a runtime key, scoped to the run); it never logs the
-    approver id, puts it in telemetry or uses it as a metric label. The audit
+  - the runtime compares the approver exactly as Kin signs it in the
+    command (Kin's opaque, per-tenant keyed approver id) and holds no key of
+    its own for this; it never logs the approver id, puts it in telemetry or
+    uses it as a metric label. The audit
     record of the decision follows the rule above ("records the approver from
     Kin's signature"), in the access-controlled audit stream only.
 - **Limits:** each approval waits at most `approval_wait_seconds`; a run may
@@ -939,8 +941,17 @@ Additive to §9. A run may wait for an approval longer than it may live.
    run of the chain from its own message token. `max_approvals_per_run`
    counts across the whole chain.
 9. **Once.** A held run continues at most once; afterwards its state is
-   dropped. A cancel (§10a) of a run that has already landed is `stale`; Kin
-   withdraws a held approval by not continuing it, or with `ShredRun`.
+   dropped. **Cancelling a landed run (§10a; erratum E-5, Kin lead's ruling):**
+   - landed as `AWAITING_APPROVAL` (held): the cancel cancels the hold (the
+     held approval moves from held to cancelled in one atomic update) and
+     answers `applied`; a continuation of that run is then refused
+     (`continuation_expired`) and the held action never runs;
+   - landed in a final state: the cancel answers `stale`.
+
+   A continuation claims a held run only after atomically moving its held
+   approval from held to decided; if a cancel won first, the continuation is
+   refused and nothing runs. Kin may also withdraw a held approval by not
+   continuing it, or with `ShredRun`.
    **When an erasure reaches an item in a held run's read set**, Kin sends
    `ShredRun` for that held run and withdraws the card.
 10. **Kin's hold.** Kin sets `approval_hold_seconds` at least as long as it
@@ -2525,5 +2536,17 @@ subjects. Kin accepted this erratum with two additions.
 
 | Item | Disposition |
 |---|---|
-| Approve on a non-pending approval | Done (§9): the same (run, approval, decision, approver) re-signed by Kin's outbox answers the original success (idempotent retries); a different decision or approver, or a held, expired or unknown approval, is `failed_precondition` `approval_not_pending`; the approver is compared only in a keyed form and never logged or used in telemetry. Conformance APNP-1..3. Agreed by the Kin lead. |
+| Approve on a non-pending approval | Done (§9): the same (run, approval, decision, approver) re-signed by Kin's outbox answers the original success (idempotent retries); a different decision or approver, or a held, expired or unknown approval, is `failed_precondition` `approval_not_pending`; the approver is compared exactly as Kin signs it (Kin's per-tenant keyed id; no runtime key) and never logged or used in telemetry. Conformance APNP-1..3. Agreed by the Kin lead. |
+
+### Erratum E-4 (after acceptance; optional space)
+
+| Item | Disposition |
+|---|---|
+| `space` in the thread settings is optional | Done (§2.3, proto `ThreadSettings.space` with `IGNORE_IF_ZERO_VALUE`): Kin's direct conversations and private assistant threads under them have no space; a non-empty space must be well-formed; an update may set, change or clear it, and stop matching always uses the current settings (Kin lead's ruling, round 3); space-scoped stops never match a thread without a space (§10, Kin lead 2026-12-17). Conformance SPC-2 and SPC-3. Raised by the runtime's R3 plan review (round 2, R2-6). |
+
+### Erratum E-5 (after acceptance; cancelling a held run)
+
+| Item | Disposition |
+|---|---|
+| Cancel of a landed run | Done (§9a.9): a held (`AWAITING_APPROVAL`) run's cancel moves the hold from held to cancelled atomically and answers `applied`, after which a continuation is refused and the held action never runs; a final run's cancel is `stale`; a continuation claims only after moving held to decided atomically. Kin lead's ruling (R3 plan review round 4). Conformance CAN-7, CAN-8. |
 
