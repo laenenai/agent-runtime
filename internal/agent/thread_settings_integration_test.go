@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -277,8 +278,15 @@ func updateThread(ctx context.Context, c threadsv1connect.ThreadServiceClient, r
 	return res.Msg.GetSettingsVersion(), nil
 }
 
+// kinInternalKey is the Restate key of a Kin thread: the tenant plus the
+// derived internal id, never Kin's raw thread id.
+func kinInternalKey(tenant, thread string) string {
+	return tenant + "/" + kinauth.InternalThreadID(kinTestIssuer, thread)
+}
+
 // storedSettings reads the thread's newest verified settings through the
-// object's shared handler.
+// object's shared handler. The key is the internal id, which is safe to print
+// in a failure.
 func storedSettings(ctx context.Context, t *testing.T, ing *restatex.Ingress, key string) kinauth.Settings {
 	t.Helper()
 	var got kinauth.Settings
@@ -303,7 +311,7 @@ func TestCreateThreadIdempotent(t *testing.T) {
 		t.Fatalf("first CreateThread: %v", err)
 	}
 	if first.GetThreadId() != "s1" || first.GetSettingsVersion() != 1 {
-		t.Fatalf("first CreateThread = %+v, want thread s1 version 1", first)
+		t.Fatalf("first CreateThread did not return the document's thread id at version 1")
 	}
 
 	second, err := createThread(ctx, h.client, raw)
@@ -311,10 +319,10 @@ func TestCreateThreadIdempotent(t *testing.T) {
 		t.Fatalf("second CreateThread: %v", err)
 	}
 	if second.GetThreadId() != "s1" || second.GetSettingsVersion() != 1 {
-		t.Fatalf("second CreateThread = %+v, want thread s1 version 1", second)
+		t.Fatalf("second CreateThread did not return the stored thread id at version 1")
 	}
 
-	if got := storedSettings(ctx, t, h.ing, "t1/s1"); got.Version != 1 {
+	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 1 {
 		t.Errorf("stored version = %d, want 1", got.Version)
 	}
 }
@@ -328,33 +336,77 @@ func TestCreateOtherTenantAlreadyExists(t *testing.T) {
 	defer cancel()
 
 	if _, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", "s1", "sp1", "o1", 1))); err != nil {
-		t.Fatalf("CreateThread t1/s1: %v", err)
+		t.Fatalf("first tenant's CreateThread: %v", err)
 	}
 
 	_, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t2", "s1", "sp2", "o2", 1)))
 	if code := connect.CodeOf(err); code != connect.CodeAlreadyExists {
-		t.Fatalf("CreateThread t2/s1 code = %v, want AlreadyExists (err: %v)", code, err)
+		t.Fatalf("second tenant's CreateThread code = %v, want AlreadyExists (err: %v)", code, err)
 	}
 }
 
-// TestCreateThreadRejectsUnsafeKeyParts proves the contract's wider id shape is
-// narrowed again before any part of it becomes a Restate key: a colon is valid
-// in a signed document but not in an object key.
-func TestCreateThreadRejectsUnsafeKeyParts(t *testing.T) {
+// TestCreateThreadRejectsUnsafeTenant proves the tenant, which still forms the
+// object key, is narrowed from the contract's wider id shape to natsx.ValidID:
+// a colon is valid in a signed document but not in an object key.
+func TestCreateThreadRejectsUnsafeTenant(t *testing.T) {
 	h := newKinHarness(t)
 	ctx, cancel := kinContext(t)
 	defer cancel()
 
-	tenant := kinTestSettings("t1", "s1", "sp1", "o1", 1)
-	tenant.Tenant = "t:1"
-	thread := kinTestSettings("t1", "s1", "sp1", "o1", 1)
-	thread.Thread = "s:1"
+	settings := kinTestSettings("t1", "s1", "sp1", "o1", 1)
+	settings.Tenant = "t:1"
 
-	for name, settings := range map[string]kinauth.Settings{"tenant": tenant, "thread": thread} {
-		_, err := createThread(ctx, h.client, h.sign(t, settings))
-		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
-			t.Errorf("%s with a colon: code = %v, want InvalidArgument (err: %v)", name, code, err)
-		}
+	_, err := createThread(ctx, h.client, h.sign(t, settings))
+	if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
+		t.Errorf("tenant with a colon: code = %v, want InvalidArgument (err: %v)", code, err)
+	}
+}
+
+// TestCreateThreadLongOpaqueID proves a Kin thread id of the contract's full
+// width, including the characters a Restate key cannot carry, is accepted and
+// stored under the derived internal id.
+func TestCreateThreadLongOpaqueID(t *testing.T) {
+	h := newKinHarness(t)
+	ctx, cancel := kinContext(t)
+	defer cancel()
+
+	// 128 characters from [A-Za-z0-9._:-], with both '.' and ':'.
+	threadID := "thr:" + strings.Repeat("a", 60) + "." + strings.Repeat("b", 63)
+	if len(threadID) != 128 {
+		t.Fatalf("test thread id is %d characters, want 128", len(threadID))
+	}
+
+	created, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", threadID, "sp1", "o1", 1)))
+	if err != nil {
+		t.Fatalf("CreateThread with a 128-character id: %v", err)
+	}
+	if created.GetThreadId() != threadID {
+		t.Fatalf("CreateThread did not return the document's thread id")
+	}
+
+	stored := storedSettings(ctx, t, h.ing, kinInternalKey("t1", threadID))
+	if stored.Thread != threadID {
+		t.Errorf("stored Kin thread id does not match the document's thread")
+	}
+}
+
+// TestCreateThreadRefusesOversizeID proves a thread id over the contract's 128
+// characters is refused. The strict settings decoder refuses it before the
+// handler sees the value, so the refusal crosses the trust boundary as
+// Unauthenticated.
+func TestCreateThreadRefusesOversizeID(t *testing.T) {
+	h := newKinHarness(t)
+	ctx, cancel := kinContext(t)
+	defer cancel()
+
+	threadID := "thr:" + strings.Repeat("a", 60) + "." + strings.Repeat("b", 64)
+	if len(threadID) != 129 {
+		t.Fatalf("test thread id is %d characters, want 129", len(threadID))
+	}
+
+	_, err := createThread(ctx, h.client, h.sign(t, kinTestSettings("t1", threadID, "sp1", "o1", 1)))
+	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+		t.Fatalf("129-character id: code = %v, want Unauthenticated (err: %v)", code, err)
 	}
 }
 
@@ -374,7 +426,7 @@ func TestUpdateLowerRefused(t *testing.T) {
 		t.Fatalf("lower version code = %v, want FailedPrecondition (err: %v)", code, err)
 	}
 
-	if got := storedSettings(ctx, t, h.ing, "t1/s1"); got.Version != 2 {
+	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 2 {
 		t.Errorf("stored version = %d, want 2", got.Version)
 	}
 }
@@ -429,7 +481,7 @@ func TestUpdateIdentityChangeRefused(t *testing.T) {
 		})
 	}
 
-	if got := storedSettings(ctx, t, h.ing, "t1/s1"); got.Version != 1 || got.Owner != "o1" {
+	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 1 || got.Owner != "o1" {
 		t.Errorf("stored settings = version %d owner %q, want version 1 owner o1", got.Version, got.Owner)
 	}
 }
@@ -468,7 +520,7 @@ func TestConcurrentUpdatesHighestWins(t *testing.T) {
 			t.Errorf("update to version %d: %v, want success or FailedPrecondition", versions[i], err)
 		}
 	}
-	if got := storedSettings(ctx, t, h.ing, "t1/s1"); got.Version != 3 {
+	if got := storedSettings(ctx, t, h.ing, kinInternalKey("t1", "s1")); got.Version != 3 {
 		t.Errorf("stored version = %d, want 3", got.Version)
 	}
 }

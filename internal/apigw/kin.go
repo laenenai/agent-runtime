@@ -58,22 +58,26 @@ func (a *api) CreateThread(
 	if !natsx.ValidID(settings.Tenant) {
 		return nil, invalidArgument("tenant")
 	}
-	if !natsx.ValidID(settings.Thread) {
+	if !kinauth.ValidThreadID(settings.Thread) {
 		return nil, invalidArgument("thread id")
 	}
 	if a.sender == nil {
 		return nil, kinUnavailable()
 	}
 
+	// Kin's raw thread id may contain '.' and ':'; the Restate key may not. The
+	// derived id is what both the index and the Thread object are keyed by, and
+	// it is the only form allowed in telemetry.
+	internalID := kinauth.InternalThreadID(settings.Iss, settings.Thread)
 	var owner agent.ThreadOwner
-	if err := a.sender.Call(ctx, threadIndexService, settings.Thread, threadIndexClaim,
-		agent.ThreadOwner{Tenant: settings.Tenant, Space: settings.Space}, &owner); err != nil {
+	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexClaim,
+		agent.ThreadOwner{Tenant: settings.Tenant, Space: settings.Space, Thread: settings.Thread}, &owner); err != nil {
 		return nil, kinIngressError(err, connect.CodeAlreadyExists,
 			"the thread id already belongs to another tenant or space")
 	}
 
 	var result agent.PutResult
-	key := settings.Tenant + "/" + settings.Thread
+	key := settings.Tenant + "/" + internalID
 	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
 		return nil, kinIngressError(err, connect.CodeAlreadyExists,
 			"the thread already holds different settings")
@@ -95,20 +99,21 @@ func (a *api) UpdateThreadSettings(
 	if err != nil {
 		return nil, err
 	}
-	if !natsx.ValidID(settings.Thread) {
+	if !kinauth.ValidThreadID(settings.Thread) {
 		return nil, invalidArgument("thread id")
 	}
 	if a.sender == nil {
 		return nil, kinUnavailable()
 	}
 
+	internalID := kinauth.InternalThreadID(settings.Iss, settings.Thread)
 	var owner agent.ThreadOwner
-	if err := a.sender.Call(ctx, threadIndexService, settings.Thread, threadIndexOwner, nil, &owner); err != nil {
+	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexOwner, nil, &owner); err != nil {
 		// An unknown thread id names a thread that was never created.
 		return nil, kinIngressError(err, connect.CodeInvalidArgument,
 			"the thread id is not known")
 	}
-	if owner.Tenant != settings.Tenant || owner.Space != settings.Space {
+	if owner.Tenant != settings.Tenant || owner.Space != settings.Space || owner.Thread != settings.Thread {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("the settings change the thread identity"))
 	}
@@ -119,7 +124,7 @@ func (a *api) UpdateThreadSettings(
 	}
 
 	var result agent.PutResult
-	key := owner.Tenant + "/" + settings.Thread
+	key := owner.Tenant + "/" + internalID
 	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
 		return nil, kinIngressError(err, connect.CodeFailedPrecondition,
 			"the settings version is not newer than the stored one")

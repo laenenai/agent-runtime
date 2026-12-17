@@ -81,6 +81,10 @@ type threadSettings struct {
 	// and nil for a legacy thread. It shares the state key the design names
 	// ("settings") with the caller's model choice, so neither overwrites the
 	// other when Send or SetIdleTimeout rewrites the struct.
+	//
+	// Its Thread member is Kin's raw thread id. It is stored because call
+	// tokens and audit need it; it is never used as a key, subject token or
+	// bucket name, and never written to a log, span, metric label or error.
 	Kin *kinauth.Settings `json:"kin,omitempty"`
 }
 
@@ -242,7 +246,12 @@ func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s kinauth.Settings
 	if err != nil {
 		return PutResult{}, err
 	}
-	if s.Tenant != tenant || s.Thread != threadID {
+	// The object key is the internal id, never Kin's raw thread id. Re-derive
+	// it from the document so a settings value cannot be stored on an object
+	// that belongs to another (iss, thread) pair.
+	if !kinauth.ValidThreadID(s.Thread) ||
+		s.Tenant != tenant ||
+		kinauth.InternalThreadID(s.Iss, s.Thread) != threadID {
 		return PutResult{}, restate.ToTerminalError(
 			errors.New("settings name a different thread"),
 			restate.WithErrorCode(400),
@@ -451,10 +460,16 @@ type ThreadIndexObject struct{}
 // ServiceName pins the registered object name.
 func (o *ThreadIndexObject) ServiceName() string { return "ThreadIndex" }
 
-// ThreadOwner is the tenant and space a thread id belongs to.
+// ThreadOwner is the tenant, space and Kin thread id an internal thread id was
+// created for.
 type ThreadOwner struct {
 	Tenant string `json:"tenant"`
 	Space  string `json:"space"`
+	// Thread is Kin's raw thread id. The index key is the derived internal id;
+	// this member keeps the original for identity checks, call tokens and
+	// audit. It is never used as a key, subject token or bucket name, and never
+	// written to a log, span, metric label or error.
+	Thread string `json:"thread"`
 }
 
 // stateThreadOwner is the index object's one state key.
@@ -470,15 +485,21 @@ func (o *ThreadIndexObject) Claim(ctx restate.ObjectContext, owner ThreadOwner) 
 	if !natsx.ValidID(owner.Tenant) {
 		return ThreadOwner{}, restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
 	}
+	if !kinauth.ValidThreadID(owner.Thread) {
+		return ThreadOwner{}, restate.ToTerminalError(
+			errors.New("kin thread id is invalid"),
+			restate.WithErrorCode(400),
+		)
+	}
 	stored, err := restate.Get[ThreadOwner](ctx, stateThreadOwner)
 	if err != nil {
 		return ThreadOwner{}, err
 	}
-	if stored.Tenant == "" && stored.Space == "" {
+	if stored.Tenant == "" && stored.Space == "" && stored.Thread == "" {
 		restate.Set(ctx, stateThreadOwner, owner)
 		return owner, nil
 	}
-	if stored.Tenant != owner.Tenant || stored.Space != owner.Space {
+	if stored.Tenant != owner.Tenant || stored.Space != owner.Space || stored.Thread != owner.Thread {
 		return ThreadOwner{}, restate.ToTerminalError(
 			errors.New("thread id already belongs to another tenant or space"),
 			restate.WithErrorCode(409),
