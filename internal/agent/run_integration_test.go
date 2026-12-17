@@ -378,10 +378,13 @@ func TestThreadStateExpires(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}
-	restore := agent.SetThreadStateTTLForTest(2 * time.Second)
+	// Not parallel: overrides the process-global thread state TTL. The explicit
+	// TTL is short but long enough that a loaded machine cannot expire the
+	// state before the test observes last_used; waitBound only bounds the hang.
+	restore := agent.SetThreadStateTTLForTest(10 * time.Second)
 	t.Cleanup(restore)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	llmSrv := scriptedLiteLLM(t, func(int32) []string { return text("ok") })
@@ -405,11 +408,9 @@ func TestThreadStateExpires(t *testing.T) {
 		agent.SendInput{Tenant: "t2", Messages: userMessages("hello")}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	var out agent.RunOutput
-	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
-		t.Fatalf("WorkflowOutput: %v", err)
-	}
-
+	// Check the precondition right after Send, before waiting for the run to
+	// finish: under load the run can outlast the TTL, and then the state is
+	// already gone by the time the output is ready.
 	var keys []string
 	if err := ing.Call(ctx, "Thread", testThreadKey("t2", "s2"), "StateKeys", nil, &keys); err != nil {
 		t.Fatalf("StateKeys before expiry: %v", err)
@@ -418,7 +419,12 @@ func TestThreadStateExpires(t *testing.T) {
 		t.Fatalf("state keys = %v, want last_used before expiry", keys)
 	}
 
-	deadline := time.Now().Add(20 * time.Second)
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+
+	deadline := time.Now().Add(waitBound)
 	for {
 		keys = nil
 		if err := ing.Call(ctx, "Thread", testThreadKey("t2", "s2"), "StateKeys", nil, &keys); err != nil {
@@ -831,8 +837,12 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 		t.Skip("needs Docker for Restate")
 	}
 
+	// Not parallel: overrides the process-global sandbox lifecycle defaults.
+	// The 10 s idle window leaves headroom for a loaded machine while still
+	// being far shorter than the production default, and waitForArchive
+	// below bounds only a hang.
 	oldIdle, oldMax := session.Lifecycle()
-	session.SetLifecycle(3*time.Second, time.Hour)
+	session.SetLifecycle(10*time.Second, time.Hour)
 	t.Cleanup(func() { session.SetLifecycle(oldIdle, oldMax) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -1269,6 +1279,10 @@ func TestStagedInputNotListedUnexported(t *testing.T) {
 	}
 }
 
+// waitBound is the upper bound on a condition poll. It only bounds a hang;
+// the expected path returns as soon as the condition holds.
+const waitBound = 60 * time.Second
+
 // waitForNode waits until a node's heartbeat is in sandbox_nodes, so a Send
 // cannot race the daemon's first claim and wait out the production claim
 // timeout.
@@ -1278,7 +1292,7 @@ func waitForNode(ctx context.Context, t *testing.T, js jetstream.JetStream, node
 	if err != nil {
 		t.Fatalf("sandbox_nodes: %v", err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(waitBound)
 	for {
 		if _, err := kv.Get(ctx, nodeID); err == nil {
 			return
@@ -1302,7 +1316,7 @@ func waitForArchiveAndNoWorkspace(ctx context.Context, t *testing.T, js jetstrea
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(waitBound)
 	for {
 		_, aerr := store.Stat(ctx, tenantKey, thread, "threads/"+thread+"/workspace.tar.gz")
 		_, serr := os.Stat(filepath.Join(base, sid))
