@@ -8,6 +8,7 @@ import (
 
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -31,7 +32,7 @@ func TestEnsureWithoutNodeTimesOut(t *testing.T) {
 
 	// No daemon is started, so nothing can claim the session.
 	var a Assignment
-	err := ing.Call(ctx, "SandboxSession", "nocap", "Ensure", EnsureRequest{Tenant: "t1", Thread: "th1", Image: "base"}, &a)
+	err := ing.Call(ctx, "SandboxSession", "nocap", "Ensure", EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a)
 	if err == nil {
 		t.Fatal("Ensure succeeded without a node")
 	}

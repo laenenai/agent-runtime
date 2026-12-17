@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node/nodetest"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -41,12 +42,12 @@ func TestCreateAssignsAndStagesFiles(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 	coreNC, js := dev.Core(t)
 	nc := dev.Connect(t, "node-a")
-	putObject(t, js, "t1", "th1", "uploads/s1/a.csv", "x,y\n1,2\n")
+	putObject(t, js, testTenantKey, "th1", "uploads/s1/a.csv", "x,y\n1,2\n")
 	startDaemon(t, nc, js, node.Config{NodeID: "a", Capacity: 2})
 
 	res := createSession(t, js, proto.CreateMsg{
 		SessionID:   "s1",
-		Tenant:      "t1",
+		TenantKey:   testTenantKey,
 		Thread:      "th1",
 		AwakeableID: "aw1",
 		Files:       []proto.StageFile{{ObjectKey: "uploads/s1/a.csv", Path: "a.csv"}},
@@ -71,8 +72,8 @@ func TestCapacityLimitsClaims(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s2", Tenant: "t1", Thread: "th2", AwakeableID: "aw2"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "s2", TenantKey: testTenantKey, Thread: "th2", AwakeableID: "aw2"})
 
 	if _, ok := awaitAssigned(t, js, "s1", 5*time.Second); !ok {
 		t.Fatal("s1 was not assigned")
@@ -94,7 +95,7 @@ func TestCapacityLimitsClaims(t *testing.T) {
 func TestExecStreamsAndTruncates(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
 
 	var frames atomic.Int64
 	var tagged atomic.Bool
@@ -138,9 +139,9 @@ func TestExecStreamsAndTruncates(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", workspaceKeys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey, workspaceKeys(t))
 	must(t, err)
-	full, err := readObject(ctx, store, "t1", "th1", r.FullOutputKey)
+	full, err := readObject(ctx, store, testTenantKey, "th1", r.FullOutputKey)
 	must(t, err)
 	if len(full) < 100000 {
 		t.Errorf("full output is %d bytes, want >= 100000", len(full))
@@ -150,7 +151,7 @@ func TestExecStreamsAndTruncates(t *testing.T) {
 func TestDuplicateJobExecutesOnce(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
 
 	cmd := proto.Command{
 		JobID: "j3", Op: proto.OpExec,
@@ -171,7 +172,7 @@ func TestDuplicateJobExecutesOnce(t *testing.T) {
 func TestExport(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
 
 	const content = "<h1>hi</h1>"
 	w := command(t, nc, "n1", "s1", proto.Command{JobID: "j5", Op: proto.OpWriteFile, Path: "out.html", Data: []byte(content)})
@@ -186,9 +187,9 @@ func TestExport(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", workspaceKeys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey, workspaceKeys(t))
 	must(t, err)
-	got, err := readObject(ctx, store, "t1", "th1", r.ExportKey)
+	got, err := readObject(ctx, store, testTenantKey, "th1", r.ExportKey)
 	must(t, err)
 	if string(got) != content {
 		t.Errorf("exported object = %q, want %q", got, content)
@@ -223,16 +224,23 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 
-	// A session ID that climbs out of the workspace, and a tenant that does
-	// not name a bucket, both leave the work queue for good.
-	publishCreate(t, js, proto.CreateMsg{SessionID: "../escape", Tenant: "t1", Thread: "th1", AwakeableID: "aw1"})
+	// A session ID that climbs out of the workspace, and a tenant key that is
+	// not well-formed, both leave the work queue for good. A typed key cannot
+	// be malformed, so the tenant case is the raw form a bad publisher could
+	// send; the node refuses it when it decodes the message.
+	publishCreate(t, js, proto.CreateMsg{SessionID: "../escape", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
 	awaitQueueDrained(t, js)
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s0", Tenant: "../t1", Thread: "th1", AwakeableID: "aw2"})
+	badKey := []byte(`{"session_id":"s0","tenant_key":"../t1","thread":"th1","awakeable_id":"aw2"}`)
+	pctx, pcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer pcancel()
+	if _, err := js.Publish(pctx, proto.SubjCreate, badKey, jetstream.WithMsgID("s0")); err != nil {
+		t.Fatalf("publish malformed create: %v", err)
+	}
 	awaitQueueDrained(t, js)
 
 	// A create with no workspace key is terminated too: the node could stage
 	// no inputs and write no archive, and it must not invent a key.
-	keyless := proto.CreateMsg{SessionID: "s2", Tenant: "t1", Thread: "th1", AwakeableID: "aw4"}
+	keyless := proto.CreateMsg{SessionID: "s2", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw4"}
 	keylessBody, err := proto.EncodeCreateMsg(keyless)
 	must(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -244,13 +252,13 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 
 	// A create whose key belongs to another thread is terminated as well.
 	publishCreate(t, js, proto.CreateMsg{
-		SessionID: "s3", Tenant: "t1", Thread: "th1", AwakeableID: "aw5",
-		WorkspaceKey: threadKey(t, js, "t1", "th2"),
+		SessionID: "s3", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw5",
+		WorkspaceKey: threadKey(t, js, testTenantKey, "th2"),
 	})
 	awaitQueueDrained(t, js)
 
 	// The node is still healthy and claims a valid session afterwards.
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", AwakeableID: "aw3"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw3"})
 
 	for _, cmd := range []proto.Command{
 		{JobID: "j1", Op: proto.OpExport, Path: "../x"},
@@ -266,7 +274,7 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 	// one thread's DEK and must not act as another.
 	mismatched := proto.Command{
 		JobID: "j4", Op: proto.OpArchive, Thread: "th1",
-		WorkspaceKey: threadKey(t, js, "t1", "th2"),
+		WorkspaceKey: threadKey(t, js, testTenantKey, "th2"),
 	}
 	if ack := requestAck(t, nc, "n1", "s1", mismatched); ack.Accepted {
 		t.Error("accepted a command carrying another thread's workspace key")
@@ -329,26 +337,30 @@ func startDaemon(t *testing.T, nc *nats.Conn, js jetstream.JetStream, cfg node.C
 // putObject stages an input in the tenant's workspace bucket, as the core
 // would before asking for a sandbox. The thread is the one the CreateMsg will
 // name, not a segment of the object key.
-func putObject(t *testing.T, js jetstream.JetStream, tenant, thread, key, data string) {
+func putObject(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thread, key, data string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant, workspaceKeys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, workspaceKeys(t))
 	must(t, err)
-	if _, err := store.Put(ctx, tenant, thread, key, strings.NewReader(data)); err != nil {
+	if _, err := store.Put(ctx, tenantKey, thread, key, strings.NewReader(data)); err != nil {
 		t.Fatalf("put object %s: %v", key, err)
 	}
 }
 
 // readObject reads one sealed workspace object.
-func readObject(ctx context.Context, store *natsx.SealedStore, tenant, thread, key string) ([]byte, error) {
-	rc, err := store.Get(ctx, tenant, thread, key)
+func readObject(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, thread, key string) ([]byte, error) {
+	rc, err := store.Get(ctx, tenantKey, thread, key)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rc.Close() }()
 	return io.ReadAll(rc)
 }
+
+// testTenantKey is the tenant key the node tests address: one fixed issuer and
+// tenant, so the bucket a test opens is the one the CreateMsg names.
+var testTenantKey = tenancy.KeyFor("https://issuer.test", "t1")
 
 // workspaceKeys is the key manager the node tests share between the messages
 // they build and the assertions they make. An in-memory keyring is enough:
@@ -375,11 +387,11 @@ func workspaceKeys(t *testing.T) keyring.KeyManager {
 
 // threadKey mints or recovers the thread's workspace key in the test's own
 // bucket, exactly as the runtime does before publishing a CreateMsg.
-func threadKey(t *testing.T, js jetstream.JetStream, tenant, thread string) *proto.ThreadKey {
+func threadKey(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thread string) *proto.ThreadKey {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant, workspaceKeys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, workspaceKeys(t))
 	must(t, err)
 	dek, wrapped, err := store.ThreadKey(ctx, thread)
 	must(t, err)
@@ -388,8 +400,8 @@ func threadKey(t *testing.T, js jetstream.JetStream, tenant, thread string) *pro
 
 func publishCreate(t *testing.T, js jetstream.JetStream, msg proto.CreateMsg) {
 	t.Helper()
-	if msg.WorkspaceKey == nil && natsx.ValidID(msg.Tenant) && natsx.ValidID(msg.Thread) {
-		msg.WorkspaceKey = threadKey(t, js, msg.Tenant, msg.Thread)
+	if msg.WorkspaceKey == nil && !msg.TenantKey.IsZero() && natsx.ValidID(msg.Thread) {
+		msg.WorkspaceKey = threadKey(t, js, msg.TenantKey, msg.Thread)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

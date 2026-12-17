@@ -35,6 +35,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/netguard"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 const (
@@ -235,7 +236,7 @@ func (f *Fetcher) Validate(files []File) error {
 // Fetch validates files, downloads them one at a time and stores each under
 // prefix + <random> + "/" + name. On any failure it deletes every object this
 // call stored and returns an *Error; nothing is left staged.
-func (f *Fetcher) Fetch(ctx context.Context, store *natsx.SealedStore, tenant, thread, prefix string, files []File) ([]Stored, error) {
+func (f *Fetcher) Fetch(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, thread, prefix string, files []File) ([]Stored, error) {
 	if err := f.Validate(files); err != nil {
 		return nil, err
 	}
@@ -247,9 +248,9 @@ func (f *Fetcher) Fetch(ctx context.Context, store *natsx.SealedStore, tenant, t
 	keys := make([]string, 0, len(files))
 	var total int64
 	for _, file := range files {
-		one, err := f.fetchOne(ctx, store, tenant, thread, prefix, file, total)
+		one, err := f.fetchOne(ctx, store, tenantKey, thread, prefix, file, total)
 		if err != nil {
-			f.cleanup(ctx, store, tenant, thread, keys)
+			f.cleanup(ctx, store, tenantKey, thread, keys)
 			return nil, err
 		}
 		stored = append(stored, one)
@@ -264,7 +265,8 @@ func (f *Fetcher) Fetch(ctx context.Context, store *natsx.SealedStore, tenant, t
 func (f *Fetcher) fetchOne(
 	ctx context.Context,
 	store *natsx.SealedStore,
-	tenant, thread, prefix string,
+	tenantKey tenancy.Key,
+	thread, prefix string,
 	file File,
 	total int64,
 ) (Stored, error) {
@@ -317,19 +319,19 @@ func (f *Fetcher) fetchOne(
 	if err != nil {
 		return Stored{}, &Error{File: file.Name, Kind: KindUnavailable}
 	}
-	_, putErr := store.Put(fileCtx, tenant, thread, key, body)
+	_, putErr := store.Put(fileCtx, tenantKey, thread, key, body)
 	if size > limit {
-		f.delete(ctx, store, tenant, thread, key)
+		f.delete(ctx, store, tenantKey, thread, key)
 		return Stored{}, &Error{File: file.Name, Kind: KindTooLarge, limit: limit}
 	}
 	if putErr != nil {
-		f.delete(ctx, store, tenant, thread, key)
+		f.delete(ctx, store, tenantKey, thread, key)
 		return Stored{}, &Error{File: file.Name, Kind: KindUnavailable}
 	}
 
 	digest := hex.EncodeToString(hasher.Sum(nil))
 	if file.SHA256 != "" && !strings.EqualFold(file.SHA256, digest) {
-		f.delete(ctx, store, tenant, thread, key)
+		f.delete(ctx, store, tenantKey, thread, key)
 		return Stored{}, &Error{File: file.Name, Kind: KindHashMismatch}
 	}
 	return Stored{Name: file.Name, ObjectKey: key, SHA256: digest, Size: size}, nil
@@ -350,19 +352,19 @@ func (f *Fetcher) do(req *http.Request) (*http.Response, error) {
 
 // cleanup deletes the objects stored earlier in a request that has failed. It
 // is best effort and runs detached from the caller's cancellation.
-func (f *Fetcher) cleanup(ctx context.Context, store *natsx.SealedStore, tenant, thread string, keys []string) {
+func (f *Fetcher) cleanup(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, thread string, keys []string) {
 	if len(keys) == 0 {
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	for _, key := range keys {
-		_ = store.Delete(cleanupCtx, tenant, thread, key)
+		_ = store.Delete(cleanupCtx, tenantKey, thread, key)
 	}
 }
 
-func (f *Fetcher) delete(ctx context.Context, store *natsx.SealedStore, tenant, thread, key string) {
-	f.cleanup(ctx, store, tenant, thread, []string{key})
+func (f *Fetcher) delete(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, thread, key string) {
+	f.cleanup(ctx, store, tenantKey, thread, []string{key})
 }
 
 // countingWriter counts the plaintext bytes the sealed store consumed.

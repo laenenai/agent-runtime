@@ -185,11 +185,11 @@ func TestSendMessageStagesInputFiles(t *testing.T) {
 		}
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, run.js, "t1", testenv.Keys(t))
+	store, err := natsx.WorkspaceBucket(ctx, run.js, testTenantKey("t1"), testenv.Keys(t))
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	infos, err := store.List(ctx, "t1")
+	infos, err := store.List(ctx, testTenantKey("t1"))
 	if err != nil {
 		t.Fatalf("list the workspace: %v", err)
 	}

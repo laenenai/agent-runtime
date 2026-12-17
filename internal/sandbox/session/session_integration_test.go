@@ -16,6 +16,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -54,7 +55,7 @@ func TestSandboxSessionEndToEnd(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var a session.Assignment
-	if err := ing.Call(ctx, "SandboxSession", "s1", "Ensure", session.EnsureRequest{Tenant: "t1", Thread: "th1", Image: "base"}, &a); err != nil {
+	if err := ing.Call(ctx, "SandboxSession", "s1", "Ensure", session.EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	if a.Status != session.StatusActive {
@@ -106,9 +107,9 @@ func TestEnsureSwitchesImage(t *testing.T) {
 		t.Helper()
 		var a session.Assignment
 		if err := ing.Call(ctx, "SandboxSession", sid, "Ensure", session.EnsureRequest{
-			Tenant: tenant,
-			Thread: thread,
-			Image:  image,
+			TenantKey: tenancy.KeyFor("https://issuer.test", tenant),
+			Thread:    thread,
+			Image:     image,
 		}, &a); err != nil {
 			t.Fatalf("Ensure(%q): %v", image, err)
 		}

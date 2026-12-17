@@ -138,7 +138,7 @@ func Lifecycle() (idle, maximum time.Duration) { return idleTimeout, maxLifetime
 // image the active sandbox was created with, so Ensure can refuse to keep
 // serving an assignment the caller did not ask for.
 type Assignment struct {
-	Tenant           string        `json:"tenant"`
+	TenantKey        tenancy.Key   `json:"tenant_key,omitzero"`
 	Thread           string        `json:"thread,omitempty"`
 	Image            string        `json:"image,omitempty"`
 	NodeID           string        `json:"node_id"`
@@ -153,10 +153,12 @@ type Assignment struct {
 }
 
 // EnsureRequest creates a session with an image and optional staged files.
-// Thread names the archive prefix. IdleTimeout and MaxLifetime are the
-// effective limits; a zero value means the platform default.
+// TenantKey names the tenant's workspace bucket and KEK; the raw tenant id
+// never reaches the sandbox. Thread names the archive prefix. IdleTimeout and
+// MaxLifetime are the effective limits; a zero value means the platform
+// default.
 type EnsureRequest struct {
-	Tenant      string            `json:"tenant"`
+	TenantKey   tenancy.Key       `json:"tenant_key"`
 	Thread      string            `json:"thread"`
 	Image       string            `json:"image"`
 	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
@@ -230,7 +232,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	if err != nil {
 		return Assignment{}, err
 	}
-	if a.Tenant != "" && a.Tenant != req.Tenant {
+	if !a.TenantKey.IsZero() && a.TenantKey != req.TenantKey {
 		return Assignment{}, restate.TerminalErrorf("sandbox session %s belongs to another tenant", sid)
 	}
 	if a.Status == StatusActive {
@@ -270,7 +272,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	}
 
 	files := req.Files
-	restored, err := o.restoreArchive(ctx, req.Tenant, req.Thread, &files)
+	restored, err := o.restoreArchive(ctx, req.TenantKey, req.Thread, &files)
 	if err != nil {
 		return Assignment{}, err
 	}
@@ -284,7 +286,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	prevGen := a.Gen
 	aw := restate.Awakeable[proto.Result](ctx)
 	a = Assignment{
-		Tenant:           req.Tenant,
+		TenantKey:        req.TenantKey,
 		Thread:           req.Thread,
 		Image:            req.Image,
 		Status:           StatusPending,
@@ -303,7 +305,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	}
 	create := proto.CreateMsg{
 		SessionID:   sid,
-		Tenant:      req.Tenant,
+		TenantKey:   req.TenantKey,
 		Thread:      req.Thread,
 		Image:       req.Image,
 		AwakeableID: aw.Id(),
@@ -328,7 +330,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		// it pending, so a later claim's result is rejected instead of
 		// completing a GiveUp that nobody is waiting for, and a retried Ensure
 		// starts from scratch.
-		setAssignment(ctx, Assignment{Tenant: req.Tenant, Thread: req.Thread})
+		setAssignment(ctx, Assignment{TenantKey: req.TenantKey, Thread: req.Thread})
 		return Assignment{}, restate.ToTerminalError(
 			errors.New("no sandbox capacity"),
 			restate.WithErrorCode(503),
@@ -628,16 +630,16 @@ func (o *Object) scheduleExpire(ctx restate.ObjectContext, sid string, in Expire
 
 // restoreArchive checks for the thread's archive and, when it exists, prepends
 // a StageFile that asks the node to unpack it before any uploaded file.
-func (o *Object) restoreArchive(ctx restate.ObjectContext, tenant, thread string, files *[]proto.StageFile) (bool, error) {
+func (o *Object) restoreArchive(ctx restate.ObjectContext, tenantKey tenancy.Key, thread string, files *[]proto.StageFile) (bool, error) {
 	if thread == "" {
 		return false, nil
 	}
 	exists, err := restate.Run(ctx, func(rctx restate.RunContext) (bool, error) {
-		store, err := natsx.WorkspaceBucket(rctx, o.JS, tenant, o.Keys)
+		store, err := natsx.WorkspaceBucket(rctx, o.JS, tenantKey, o.Keys)
 		if err != nil {
 			return false, err
 		}
-		_, err = store.Stat(rctx, tenant, thread, workspaceArchiveKey(thread))
+		_, err = store.Stat(rctx, tenantKey, thread, workspaceArchiveKey(thread))
 		if errors.Is(err, jetstream.ErrObjectNotFound) {
 			return false, nil
 		}
@@ -716,8 +718,8 @@ func (o *Object) validateSession(sid string, req EnsureRequest) error {
 	switch {
 	case !natsx.ValidID(sid):
 		return restate.TerminalErrorf("sandbox session id: %v", natsx.ErrInvalidID)
-	case !natsx.ValidID(req.Tenant):
-		return restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
+	case req.TenantKey.IsZero():
+		return restate.TerminalErrorf("tenant key: %v", tenancy.ErrInvalidKey)
 	case !natsx.ValidID(req.Thread):
 		return restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
 	case req.Image != "" && !natsx.ValidID(req.Image):
@@ -762,7 +764,7 @@ func (o *Object) send(ctx restate.ObjectContext, a Assignment, sid string, cmd p
 
 	return restate.RunVoid(ctx, func(rctx restate.RunContext) error {
 		if workspaceKeyOp(cmd.Op) {
-			key, err := o.threadKey(rctx, a.Tenant, a.Thread)
+			key, err := o.threadKey(rctx, a.TenantKey, a.Thread)
 			if err != nil {
 				return fmt.Errorf("workspace key: %w", err)
 			}
@@ -846,11 +848,11 @@ func (o *Object) request(ctx context.Context, subj string, body []byte) error {
 // threadKey returns the thread's workspace key for one message. It is called
 // from inside a Restate Run step, so the key is derived and used there and is
 // never written to Restate state.
-func (o *Object) threadKey(ctx context.Context, tenant, thread string) (*proto.ThreadKey, error) {
+func (o *Object) threadKey(ctx context.Context, tenantKey tenancy.Key, thread string) (*proto.ThreadKey, error) {
 	if o.Keys == nil {
 		return nil, errors.New("sandbox session: workspace key manager is required")
 	}
-	store, err := natsx.WorkspaceBucket(ctx, o.JS, tenant, o.Keys)
+	store, err := natsx.WorkspaceBucket(ctx, o.JS, tenantKey, o.Keys)
 	if err != nil {
 		return nil, err
 	}
@@ -877,7 +879,7 @@ func workspaceKeyOp(op proto.Op) bool {
 // is deduplicated, while a sandbox recreated after expiry inside the stream's
 // dedup window still reaches a node.
 func (o *Object) publishCreate(ctx context.Context, create proto.CreateMsg) error {
-	key, err := o.threadKey(ctx, create.Tenant, create.Thread)
+	key, err := o.threadKey(ctx, create.TenantKey, create.Thread)
 	if err != nil {
 		return fmt.Errorf("workspace key: %w", err)
 	}

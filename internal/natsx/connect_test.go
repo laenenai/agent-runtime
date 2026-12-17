@@ -13,6 +13,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -262,8 +263,9 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := natsx.WorkspaceBucket(ctx, rjs, "t1", testKeys(t)); err != nil {
-		t.Fatalf("runtime creates ws-t1: %v", err)
+	tenantKey := tenancy.KeyFor("https://issuer.test", "t1")
+	if _, err := natsx.WorkspaceBucket(ctx, rjs, tenantKey, testKeys(t)); err != nil {
+		t.Fatalf("runtime creates the tenant's workspace bucket: %v", err)
 	}
 
 	nc := dev.Connect(t, "node-a")
@@ -278,9 +280,9 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := js.ObjectStore(ctx, "ws-t1")
+	store, err := js.ObjectStore(ctx, "ws-"+tenantKey.String())
 	if err != nil {
-		t.Fatalf("node-a opening ws-t1: %v", err)
+		t.Fatalf("node-a opening the tenant's workspace bucket: %v", err)
 	}
 	if _, err := store.PutBytes(ctx, "outputs/s1/j1.log", []byte("hello")); err != nil {
 		t.Fatalf("node-a writing an object: %v", err)
@@ -319,12 +321,14 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	}
 }
 
-// rjsStore opens ws-t1 as the runtime, to write test objects the node reads.
+// rjsStore opens the tenant's workspace bucket as the runtime, to write test
+// objects the node reads.
 func rjsStore(ctx context.Context, t *testing.T, js jetstream.JetStream) jetstream.ObjectStore {
 	t.Helper()
-	os, err := js.ObjectStore(ctx, "ws-t1")
+	name := "ws-" + tenancy.KeyFor("https://issuer.test", "t1").String()
+	os, err := js.ObjectStore(ctx, name)
 	if err != nil {
-		t.Fatalf("runtime opens ws-t1: %v", err)
+		t.Fatalf("runtime opens the tenant's workspace bucket: %v", err)
 	}
 	return os
 }

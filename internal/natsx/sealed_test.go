@@ -18,6 +18,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -37,15 +38,22 @@ func testKeys(t *testing.T) keyring.KeyManager {
 	return km
 }
 
+// The test issuers and tenants. The key, not the raw tenant, is what every
+// address in these tests is built from.
+var (
+	tenantKeyT1 = tenancy.KeyFor("https://issuer.test", "t1")
+	tenantKeyT2 = tenancy.KeyFor("https://issuer.test", "t2")
+)
+
 // sealedWorkspace opens a core-side sealed store over a fresh in-process
 // JetStream.
-func sealedWorkspace(t *testing.T, tenant string) (context.Context, jetstream.JetStream, *natsx.SealedStore, keyring.KeyManager) {
+func sealedWorkspace(t *testing.T, tenantKey tenancy.Key) (context.Context, jetstream.JetStream, *natsx.SealedStore, keyring.KeyManager) {
 	t.Helper()
 	_, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	km := testKeys(t)
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant, km)
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, km)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
@@ -54,7 +62,7 @@ func sealedWorkspace(t *testing.T, tenant string) (context.Context, jetstream.Je
 
 // readSealed reads one object through the sealed store, closing the reader and
 // reporting a decryption failure from either Read or Close.
-func readSealed(ctx context.Context, store *natsx.SealedStore, tenant, thread, name string) ([]byte, error) {
+func readSealed(ctx context.Context, store *natsx.SealedStore, tenant tenancy.Key, thread, name string) ([]byte, error) {
 	rc, err := store.Get(ctx, tenant, thread, name)
 	if err != nil {
 		return nil, err
@@ -72,14 +80,14 @@ func readSealed(ctx context.Context, store *natsx.SealedStore, tenant, thread, n
 // because the thread's wrapped DEK is recorded.
 func TestSealedRoundTrip(t *testing.T) {
 	t.Parallel()
-	ctx, js, store, km := sealedWorkspace(t, "t1")
+	ctx, js, store, km := sealedWorkspace(t, tenantKeyT1)
 
 	const (
 		thread string = "th1"
 		name   string = "artifacts/th1/r1/report.txt"
 		body   string = "quarterly numbers, not for the model"
 	)
-	info, err := store.Put(ctx, "t1", "th1", name, strings.NewReader(body))
+	info, err := store.Put(ctx, tenantKeyT1, "th1", name, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
@@ -90,7 +98,7 @@ func TestSealedRoundTrip(t *testing.T) {
 		t.Errorf("info size = %d, want %d", info.Size, len(body))
 	}
 
-	got, err := readSealed(ctx, store, "t1", thread, name)
+	got, err := readSealed(ctx, store, tenantKeyT1, thread, name)
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -98,7 +106,7 @@ func TestSealedRoundTrip(t *testing.T) {
 		t.Errorf("round trip = %q, want %q", got, body)
 	}
 
-	st, err := store.Stat(ctx, "t1", thread, name)
+	st, err := store.Stat(ctx, tenantKeyT1, thread, name)
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
@@ -106,7 +114,7 @@ func TestSealedRoundTrip(t *testing.T) {
 		t.Errorf("stat size = %d, want %d", st.Size, len(body))
 	}
 
-	infos, err := store.List(ctx, "t1")
+	infos, err := store.List(ctx, tenantKeyT1)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -122,11 +130,11 @@ func TestSealedRoundTrip(t *testing.T) {
 
 	// Another store is another process's view: it has no cache to lean on and
 	// must recover the thread DEK from the workspace itself.
-	other, err := natsx.WorkspaceBucket(ctx, js, "t1", km)
+	other, err := natsx.WorkspaceBucket(ctx, js, tenantKeyT1, km)
 	if err != nil {
 		t.Fatalf("second workspace bucket: %v", err)
 	}
-	got, err = readSealed(ctx, other, "t1", thread, name)
+	got, err = readSealed(ctx, other, tenantKeyT1, thread, name)
 	if err != nil {
 		t.Fatalf("get through a second store: %v", err)
 	}
@@ -137,26 +145,26 @@ func TestSealedRoundTrip(t *testing.T) {
 	// Every value that becomes an object key or part of the address is
 	// validated before use: a thread or name that could address another
 	// object, or a caller naming another tenant, is refused.
-	if _, err := store.Put(ctx, "t1", "bad.thread", "artifacts/x", strings.NewReader("x")); err == nil {
+	if _, err := store.Put(ctx, tenantKeyT1, "bad.thread", "artifacts/x", strings.NewReader("x")); err == nil {
 		t.Error("an invalid thread id was accepted")
 	}
-	if _, err := store.Put(ctx, "t1", "th1", "../escape", strings.NewReader("x")); err == nil {
+	if _, err := store.Put(ctx, tenantKeyT1, "th1", "../escape", strings.NewReader("x")); err == nil {
 		t.Error("a traversal object name was accepted")
 	}
-	if _, err := store.Get(ctx, "t1", "th1", "/absolute"); err == nil {
+	if _, err := store.Get(ctx, tenantKeyT1, "th1", "/absolute"); err == nil {
 		t.Error("an absolute object name was accepted")
 	}
-	if _, err := store.Get(ctx, "t2", "th1", name); err == nil {
+	if _, err := store.Get(ctx, tenantKeyT2, "th1", name); err == nil {
 		t.Error("a store opened for t1 accepted a t2 read")
 	}
 
 	// A second object of the same thread carries the same wrapped DEK, so
 	// either object is enough to recover the thread's key.
 	second := "outputs/s1/j1.log"
-	if _, err := store.Put(ctx, "t1", thread, second, strings.NewReader("second")); err != nil {
+	if _, err := store.Put(ctx, tenantKeyT1, thread, second, strings.NewReader("second")); err != nil {
 		t.Fatalf("put second: %v", err)
 	}
-	raw, err := js.ObjectStore(ctx, "ws-t1")
+	raw, err := js.ObjectStore(ctx, "ws-"+tenantKeyT1.String())
 	if err != nil {
 		t.Fatalf("raw store: %v", err)
 	}
@@ -181,29 +189,29 @@ func TestSealedRoundTrip(t *testing.T) {
 // validates its target exactly like Put.
 func TestSealedDelete(t *testing.T) {
 	t.Parallel()
-	ctx, _, store, _ := sealedWorkspace(t, "t1")
+	ctx, _, store, _ := sealedWorkspace(t, tenantKeyT1)
 
 	const (
 		thread string = "th1"
 		name   string = "uploads/th1/x/a.txt"
 	)
-	if _, err := store.Put(ctx, "t1", thread, name, strings.NewReader("temporary")); err != nil {
+	if _, err := store.Put(ctx, tenantKeyT1, thread, name, strings.NewReader("temporary")); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if err := store.Delete(ctx, "t1", thread, name); err != nil {
+	if err := store.Delete(ctx, tenantKeyT1, thread, name); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if _, err := store.Stat(ctx, "t1", thread, name); !errors.Is(err, jetstream.ErrObjectNotFound) {
+	if _, err := store.Stat(ctx, tenantKeyT1, thread, name); !errors.Is(err, jetstream.ErrObjectNotFound) {
 		t.Fatalf("stat after delete = %v, want jetstream.ErrObjectNotFound", err)
 	}
 
-	if err := store.Delete(ctx, "t1", thread, "uploads/th1/x/missing.txt"); err != nil {
+	if err := store.Delete(ctx, tenantKeyT1, thread, "uploads/th1/x/missing.txt"); err != nil {
 		t.Fatalf("delete of a missing object = %v, want nil", err)
 	}
-	if err := store.Delete(ctx, "t2", thread, name); err == nil {
+	if err := store.Delete(ctx, tenantKeyT2, thread, name); err == nil {
 		t.Fatal("delete through a store opened for t1 accepted tenant t2")
 	}
-	if err := store.Delete(ctx, "t1", thread, "../escape"); err == nil {
+	if err := store.Delete(ctx, tenantKeyT1, thread, "../escape"); err == nil {
 		t.Fatal("delete accepted a traversal object name")
 	}
 }
@@ -213,18 +221,18 @@ func TestSealedDelete(t *testing.T) {
 // yield a readable object.
 func TestRelocatedObjectFailsToDecrypt(t *testing.T) {
 	t.Parallel()
-	ctx, js, store, km := sealedWorkspace(t, "t1")
+	ctx, js, store, km := sealedWorkspace(t, tenantKeyT1)
 
 	const (
 		thread string = "th1"
 		name   string = "artifacts/th1/r1/report.txt"
 		body   string = "salary band Q4"
 	)
-	if _, err := store.Put(ctx, "t1", thread, name, strings.NewReader(body)); err != nil {
+	if _, err := store.Put(ctx, tenantKeyT1, thread, name, strings.NewReader(body)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
-	raw, err := js.ObjectStore(ctx, "ws-t1")
+	raw, err := js.ObjectStore(ctx, "ws-"+tenantKeyT1.String())
 	if err != nil {
 		t.Fatalf("raw store: %v", err)
 	}
@@ -246,7 +254,7 @@ func TestRelocatedObjectFailsToDecrypt(t *testing.T) {
 
 	t.Run("another name", func(t *testing.T) {
 		copyObject(t, raw, "artifacts/th1/r1/other.txt")
-		got, err := readSealed(ctx, store, "t1", thread, "artifacts/th1/r1/other.txt")
+		got, err := readSealed(ctx, store, tenantKeyT1, thread, "artifacts/th1/r1/other.txt")
 		if err == nil {
 			t.Fatalf("relocated ciphertext decrypted to %q", got)
 		}
@@ -254,23 +262,23 @@ func TestRelocatedObjectFailsToDecrypt(t *testing.T) {
 
 	t.Run("another thread", func(t *testing.T) {
 		copyObject(t, raw, "artifacts/th2/r1/report.txt")
-		got, err := readSealed(ctx, store, "t1", "th2", "artifacts/th2/r1/report.txt")
+		got, err := readSealed(ctx, store, tenantKeyT1, "th2", "artifacts/th2/r1/report.txt")
 		if err == nil {
 			t.Fatalf("ciphertext under another thread decrypted to %q", got)
 		}
 	})
 
 	t.Run("another tenant", func(t *testing.T) {
-		other, err := natsx.WorkspaceBucket(ctx, js, "t2", km)
+		other, err := natsx.WorkspaceBucket(ctx, js, tenantKeyT2, km)
 		if err != nil {
 			t.Fatalf("t2 bucket: %v", err)
 		}
-		rawOther, err := js.ObjectStore(ctx, "ws-t2")
+		rawOther, err := js.ObjectStore(ctx, "ws-"+tenantKeyT2.String())
 		if err != nil {
 			t.Fatalf("t2 raw store: %v", err)
 		}
 		copyObject(t, rawOther, name)
-		got, err := readSealed(ctx, other, "t2", thread, name)
+		got, err := readSealed(ctx, other, tenantKeyT2, thread, name)
 		if err == nil {
 			t.Fatalf("ciphertext under another tenant decrypted to %q", got)
 		}
@@ -282,7 +290,7 @@ func TestRelocatedObjectFailsToDecrypt(t *testing.T) {
 // metadata.
 func TestRawBucketIsCiphertext(t *testing.T) {
 	t.Parallel()
-	ctx, js, store, _ := sealedWorkspace(t, "t1")
+	ctx, js, store, _ := sealedWorkspace(t, tenantKeyT1)
 
 	const (
 		thread string = "th1"
@@ -290,11 +298,11 @@ func TestRawBucketIsCiphertext(t *testing.T) {
 		marker string = "PLAINTEXT-MARKER-0123456789"
 	)
 	body := strings.Repeat(marker, 4)
-	if _, err := store.Put(ctx, "t1", thread, name, strings.NewReader(body)); err != nil {
+	if _, err := store.Put(ctx, tenantKeyT1, thread, name, strings.NewReader(body)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
-	raw, err := js.ObjectStore(ctx, "ws-t1")
+	raw, err := js.ObjectStore(ctx, "ws-"+tenantKeyT1.String())
 	if err != nil {
 		t.Fatalf("raw store: %v", err)
 	}
@@ -324,29 +332,29 @@ func TestRawBucketIsCiphertext(t *testing.T) {
 // every object of that tenant stops opening, including through a fresh store.
 func TestCryptoShredding(t *testing.T) {
 	t.Parallel()
-	ctx, js, store, km := sealedWorkspace(t, "t1")
+	ctx, js, store, km := sealedWorkspace(t, tenantKeyT1)
 
 	const (
 		thread string = "th1"
 		name   string = "artifacts/th1/r1/report.txt"
 		body   string = "to be shredded"
 	)
-	if _, err := store.Put(ctx, "t1", thread, name, strings.NewReader(body)); err != nil {
+	if _, err := store.Put(ctx, tenantKeyT1, thread, name, strings.NewReader(body)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if _, err := readSealed(ctx, store, "t1", thread, name); err != nil {
+	if _, err := readSealed(ctx, store, tenantKeyT1, thread, name); err != nil {
 		t.Fatalf("get before shredding: %v", err)
 	}
 
-	if err := km.DestroyKEK(ctx, natsx.WorkspaceKEKID("t1")); err != nil {
+	if err := km.DestroyKEK(ctx, natsx.WorkspaceKEKID(tenantKeyT1)); err != nil {
 		t.Fatalf("destroy tenant KEK: %v", err)
 	}
 
-	other, err := natsx.WorkspaceBucket(ctx, js, "t1", km)
+	other, err := natsx.WorkspaceBucket(ctx, js, tenantKeyT1, km)
 	if err != nil {
 		t.Fatalf("second workspace bucket: %v", err)
 	}
-	got, err := readSealed(ctx, other, "t1", thread, name)
+	got, err := readSealed(ctx, other, tenantKeyT1, thread, name)
 	if err == nil {
 		t.Fatalf("object decrypted after its KEK was destroyed: %q", got)
 	}
@@ -361,7 +369,7 @@ func TestCryptoShredding(t *testing.T) {
 // json.Marshal of a message must not render the key at all.
 func TestNodeGetsOnlyItsThreadKeys(t *testing.T) {
 	t.Parallel()
-	ctx, _, store, _ := sealedWorkspace(t, "t1")
+	ctx, _, store, _ := sealedWorkspace(t, tenantKeyT1)
 
 	dekA, wrappedA, err := store.ThreadKey(ctx, "thA")
 	if err != nil {
@@ -377,14 +385,14 @@ func TestNodeGetsOnlyItsThreadKeys(t *testing.T) {
 
 	createA := proto.CreateMsg{
 		SessionID:    "sA",
-		Tenant:       "t1",
+		TenantKey:    tenantKeyT1,
 		Thread:       "thA",
 		AwakeableID:  "awA",
 		WorkspaceKey: proto.NewThreadKey(dekA, wrappedA),
 	}
 	createB := proto.CreateMsg{
 		SessionID:    "sB",
-		Tenant:       "t1",
+		TenantKey:    tenantKeyT1,
 		Thread:       "thB",
 		AwakeableID:  "awB",
 		WorkspaceKey: proto.NewThreadKey(dekB, wrappedB),
@@ -502,4 +510,73 @@ func TestWorkspaceTTLAtLeastMaxLifetime(t *testing.T) {
 			t.Fatal("a zero WORKSPACE_TTL was accepted")
 		}
 	})
+}
+
+// TestWorkspaceBucketPerIssuer pins the separation the tenant key buys: two
+// issuers using the same tenant id get different buckets and different KEKs,
+// and neither can list or read the other's workspace object.
+func TestWorkspaceBucketPerIssuer(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	km := testKeys(t)
+
+	keyA := tenancy.KeyFor("https://a", "t1")
+	keyB := tenancy.KeyFor("https://b", "t1")
+	if keyA == keyB {
+		t.Fatal("two issuers with the same tenant id derived one key")
+	}
+
+	storeA, err := natsx.WorkspaceBucket(ctx, js, keyA, km)
+	if err != nil {
+		t.Fatalf("issuer A workspace bucket: %v", err)
+	}
+	storeB, err := natsx.WorkspaceBucket(ctx, js, keyB, km)
+	if err != nil {
+		t.Fatalf("issuer B workspace bucket: %v", err)
+	}
+
+	// The bucket names and KEK ids are derived from the keys, so they differ.
+	if _, err := js.ObjectStore(ctx, "ws-"+keyA.String()); err != nil {
+		t.Errorf("issuer A bucket ws-%s: %v", keyA, err)
+	}
+	if _, err := js.ObjectStore(ctx, "ws-"+keyB.String()); err != nil {
+		t.Errorf("issuer B bucket ws-%s: %v", keyB, err)
+	}
+	kekA, kekB := natsx.WorkspaceKEKID(keyA), natsx.WorkspaceKEKID(keyB)
+	if kekA == kekB {
+		t.Errorf("two issuers share one KEK id %q", kekA)
+	}
+	if want := "agent-runtime-" + keyA.String(); string(kekA) != want {
+		t.Errorf("issuer A KEK id = %q, want %q", kekA, want)
+	}
+
+	const (
+		thread string = "th1"
+		name   string = "artifacts/th1/r1/report.txt"
+		body   string = "issuer A only"
+	)
+	if _, err := storeA.Put(ctx, keyA, thread, name, strings.NewReader(body)); err != nil {
+		t.Fatalf("put through issuer A: %v", err)
+	}
+
+	infos, err := storeB.List(ctx, keyB)
+	if err != nil {
+		t.Fatalf("list through issuer B: %v", err)
+	}
+	for _, info := range infos {
+		if info.Name == name {
+			t.Errorf("issuer B lists issuer A's object %q", name)
+		}
+	}
+	if got, err := readSealed(ctx, storeB, keyB, thread, name); err == nil {
+		t.Fatalf("issuer B read issuer A's object: %q", got)
+	}
+
+	// A store also refuses a caller naming the other issuer's key, exactly as
+	// it refuses any other tenant.
+	if _, err := storeB.Get(ctx, keyA, thread, name); !errors.Is(err, natsx.ErrTenantMismatch) {
+		t.Errorf("issuer B store with issuer A's key = %v, want ErrTenantMismatch", err)
+	}
 }

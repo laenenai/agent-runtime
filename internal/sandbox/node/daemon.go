@@ -27,6 +27,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 const (
@@ -263,7 +264,7 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 	started := time.Now()
 	vm, err := d.vms.Start(startCtx, VMSpec{
 		SessionID: cm.SessionID,
-		Tenant:    cm.Tenant,
+		Tenant:    cm.TenantKey.String(),
 		Image:     cm.Image,
 	})
 	telemetry.Metrics().SandboxStart.Record(ctx, backendName(d.vms), telemetry.Image(cm.Image), time.Since(started))
@@ -291,7 +292,7 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 	now := time.Now()
 	s := &session{
 		id:           cm.SessionID,
-		tenant:       cm.Tenant,
+		tenant:       cm.TenantKey,
 		thread:       cm.Thread,
 		image:        cm.Image,
 		dek:          dek,
@@ -1017,7 +1018,7 @@ func (d *Daemon) forgetSession(s *session) {
 // idempotent.
 type session struct {
 	id     string
-	tenant string
+	tenant tenancy.Key
 	thread string
 	image  string
 	vm     VM
@@ -1124,11 +1125,14 @@ func (c *streamCap) truncated() bool { return c.total > len(c.buf) }
 // escape the workspace or name an object-store key with traversal segments.
 // Such a message is terminated rather than retried: no redelivery can fix it.
 func validateCreate(cm proto.CreateMsg) error {
+	// The tenant key arrives from NATS, so it is parsed rather than trusted:
+	// a message that is not a well-formed key must never become a bucket.
+	if _, err := tenancy.ParseKey(cm.TenantKey.String()); err != nil {
+		return fmt.Errorf("tenant key: %w", err)
+	}
 	switch {
 	case !natsx.ValidID(cm.SessionID):
 		return fmt.Errorf("session id: %w", natsx.ErrInvalidID)
-	case !natsx.ValidID(cm.Tenant):
-		return fmt.Errorf("tenant: %w", natsx.ErrInvalidID)
 	case !natsx.ValidID(cm.Thread):
 		return fmt.Errorf("thread: %w", natsx.ErrInvalidID)
 	case cm.Image != "" && !natsx.ValidID(cm.Image):
@@ -1148,7 +1152,7 @@ func validateCreate(cm proto.CreateMsg) error {
 	if !ok || !okWrapped {
 		return natsx.ErrNoWorkspaceKey
 	}
-	if err := natsx.ValidateThreadKey(cm.Tenant, cm.Thread, dek, wrapped); err != nil {
+	if err := natsx.ValidateThreadKey(cm.TenantKey, cm.Thread, dek, wrapped); err != nil {
 		return err
 	}
 	for _, f := range cm.Files {

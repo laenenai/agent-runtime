@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/keyring/keymanager/openbaotransit"
 	"github.com/laenenai/agent-runtime/internal/seal"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // The workspace object store holds uploads, thread archives, full tool outputs
@@ -76,9 +77,9 @@ const (
 	// reaching the object store's chunk subjects.
 	maxObjectNameBytes = 1024
 
-	// workspaceKEKPrefix names a tenant's KEK: "agent-runtime-<tenant>".
+	// workspaceKEKPrefix names a tenant's KEK: "agent-runtime-<tenant key>".
 	// OpenBao's transit adapter prefixes the backend key name with "kek-",
-	// so the transit key an operator sees is "kek-agent-runtime-<tenant>".
+	// so the transit key an operator sees is "kek-agent-runtime-<tenant key>".
 	workspaceKEKPrefix = "agent-runtime-"
 )
 
@@ -121,7 +122,7 @@ type ObjectInfo struct {
 // It is safe for concurrent use.
 type SealedStore struct {
 	store  jetstream.ObjectStore
-	tenant string
+	tenant tenancy.Key
 
 	// km is nil on a node, which has no path to the tenant's KEK.
 	km keyring.KeyManager
@@ -142,20 +143,23 @@ type threadKey struct {
 	wrapped keyring.WrappedDEK
 }
 
-// WorkspaceBucket returns the tenant's temporary object store ("ws-<tenant>"),
-// creating it on first use with WORKSPACE_TTL. km is required for the core
-// processes that write and read workspace objects; a sandbox node passes nil
-// and derives a per-thread view with WithThreadKey.
+// WorkspaceBucket returns the tenant's temporary object store
+// ("ws-<tenant key>"), creating it on first use with WORKSPACE_TTL. km is
+// required for the core processes that write and read workspace objects; a
+// sandbox node passes nil and derives a per-thread view with WithThreadKey.
+//
+// A zero key is refused: it is not an address, and a bucket named "ws-" would
+// be shared by every caller that failed to derive one.
 //
 // The bucket's TTL is applied on every core-side open, so a changed
 // WORKSPACE_TTL takes effect without recreating the bucket. A node only opens
 // an existing bucket: it has no permission to create or update streams, and a
 // missing bucket is an error rather than a quietly unencrypted workspace.
-func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, tenant string, km keyring.KeyManager) (*SealedStore, error) {
-	if !ValidID(tenant) {
-		return nil, fmt.Errorf("natsx: workspace bucket: tenant: %w", ErrInvalidID)
+func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key, km keyring.KeyManager) (*SealedStore, error) {
+	if k.IsZero() || !ValidID(k.String()) {
+		return nil, fmt.Errorf("natsx: workspace bucket: tenant key: %w", ErrInvalidID)
 	}
-	name := workspaceBucketPrefix + tenant
+	name := workspaceBucketPrefix + k.String()
 	var store jetstream.ObjectStore
 	var err error
 	if km != nil {
@@ -177,7 +181,7 @@ func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, tenant string,
 	if err != nil {
 		return nil, fmt.Errorf("natsx: open bucket %s: %w", name, err)
 	}
-	return &SealedStore{store: store, tenant: tenant, km: km, keys: make(map[string]threadKey)}, nil
+	return &SealedStore{store: store, tenant: k, km: km, keys: make(map[string]threadKey)}, nil
 }
 
 // WithThreadKey returns a node-side view of the store that encrypts and
@@ -200,8 +204,8 @@ func (s *SealedStore) WithThreadKey(thread string, dek keyring.DEK, wrapped keyr
 // ValidateThreadKey checks that a delivered DEK and its wrapped record belong
 // to the tenant and thread they claim. A node has no key manager to ask, so it
 // checks the binding the record carries.
-func ValidateThreadKey(tenant, thread string, dek keyring.DEK, wrapped keyring.WrappedDEK) error {
-	if !ValidID(tenant) || !ValidID(thread) {
+func ValidateThreadKey(tenant tenancy.Key, thread string, dek keyring.DEK, wrapped keyring.WrappedDEK) error {
+	if tenant.IsZero() || !ValidID(tenant.String()) || !ValidID(thread) {
 		return ErrInvalidID
 	}
 	if err := dek.Validate(); err != nil {
@@ -211,9 +215,14 @@ func ValidateThreadKey(tenant, thread string, dek keyring.DEK, wrapped keyring.W
 }
 
 // WorkspaceKEKID names the key encryption key that wraps a tenant's DEKs. It
-// is a keyring record identifier, not a secret.
-func WorkspaceKEKID(tenant string) keyring.KEKID {
-	return keyring.KEKID(workspaceKEKPrefix + tenant)
+// is a keyring record identifier, not a secret. The name is derived from the
+// tenant key, so two issuers with the same tenant id never share a KEK. A zero
+// key yields "" rather than the bare prefix, which no tenant can own.
+func WorkspaceKEKID(k tenancy.Key) keyring.KEKID {
+	if k.IsZero() {
+		return ""
+	}
+	return keyring.KEKID(workspaceKEKPrefix + k.String())
 }
 
 // ThreadKey returns the thread's current DEK and its wrapped record, minting
@@ -242,7 +251,7 @@ func (s *SealedStore) ThreadKey(ctx context.Context, thread string) (keyring.DEK
 // object key ("artifacts/<thread>/<run>/<path>", "uploads/...", ...); it is not
 // a secret, and it is not what the ciphertext is bound to directly — see
 // sealedAddress.
-func (s *SealedStore) Put(ctx context.Context, tenant, thread, name string, r io.Reader) (ObjectInfo, error) {
+func (s *SealedStore) Put(ctx context.Context, tenant tenancy.Key, thread, name string, r io.Reader) (ObjectInfo, error) {
 	if err := s.checkTarget(tenant, thread, name); err != nil {
 		return ObjectInfo{}, err
 	}
@@ -314,7 +323,7 @@ func (s *SealedStore) Put(ctx context.Context, tenant, thread, name string, r io
 // Delete removes the named object from the tenant's workspace. It validates
 // like Put, and deleting an object that is already gone is not an error: the
 // intake cleanup path deletes objects it stored, and a retry must be safe.
-func (s *SealedStore) Delete(ctx context.Context, tenant, thread, name string) error {
+func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, name string) error {
 	if err := s.checkTarget(tenant, thread, name); err != nil {
 		return err
 	}
@@ -327,7 +336,7 @@ func (s *SealedStore) Delete(ctx context.Context, tenant, thread, name string) e
 // Get returns a reader that decrypts the named object. The caller must close
 // it: seal authenticates every unread frame on Close, which is what stops a
 // short read from suppressing a later authentication failure.
-func (s *SealedStore) Get(ctx context.Context, tenant, thread, name string) (io.ReadCloser, error) {
+func (s *SealedStore) Get(ctx context.Context, tenant tenancy.Key, thread, name string) (io.ReadCloser, error) {
 	if err := s.checkTarget(tenant, thread, name); err != nil {
 		return nil, err
 	}
@@ -375,7 +384,7 @@ func (s *SealedStore) Get(ctx context.Context, tenant, thread, name string) (io.
 
 // Stat returns one object's information without decrypting it. Size is the
 // plaintext size when the object recorded it.
-func (s *SealedStore) Stat(ctx context.Context, tenant, thread, name string) (ObjectInfo, error) {
+func (s *SealedStore) Stat(ctx context.Context, tenant tenancy.Key, thread, name string) (ObjectInfo, error) {
 	if err := s.checkTarget(tenant, thread, name); err != nil {
 		return ObjectInfo{}, err
 	}
@@ -388,7 +397,7 @@ func (s *SealedStore) Stat(ctx context.Context, tenant, thread, name string) (Ob
 
 // List returns every object in the tenant's workspace. Object names are IDs and
 // paths, never content, so a caller filters by its own prefix.
-func (s *SealedStore) List(ctx context.Context, tenant string) ([]ObjectInfo, error) {
+func (s *SealedStore) List(ctx context.Context, tenant tenancy.Key) ([]ObjectInfo, error) {
 	if err := s.checkTenant(tenant); err != nil {
 		return nil, err
 	}
@@ -407,7 +416,7 @@ func (s *SealedStore) List(ctx context.Context, tenant string) ([]ObjectInfo, er
 }
 
 // checkTenant rejects a caller addressing a workspace other than this store's.
-func (s *SealedStore) checkTenant(tenant string) error {
+func (s *SealedStore) checkTenant(tenant tenancy.Key) error {
 	if tenant != s.tenant {
 		return ErrTenantMismatch
 	}
@@ -416,7 +425,7 @@ func (s *SealedStore) checkTenant(tenant string) error {
 
 // checkTarget validates every value that becomes an object key or part of the
 // authenticated address.
-func (s *SealedStore) checkTarget(tenant, thread, name string) error {
+func (s *SealedStore) checkTarget(tenant tenancy.Key, thread, name string) error {
 	if err := s.checkTenant(tenant); err != nil {
 		return err
 	}
@@ -594,10 +603,10 @@ func validObjectName(name string) bool {
 // therefore the thread plus the SHA-256 of the exact object key: moving the
 // object to another key, thread or tenant changes the address and the object
 // stops authenticating, without weakening the binding to a truncated name.
-func sealedAddress(tenant, thread, name string) (seal.ObjectAddress, error) {
+func sealedAddress(tenant tenancy.Key, thread, name string) (seal.ObjectAddress, error) {
 	sum := sha256.Sum256([]byte(name))
 	object := thread + ":" + hex.EncodeToString(sum[:])
-	addr, err := seal.NewObjectAddress(tenant, object)
+	addr, err := seal.NewObjectAddress(tenant.String(), object)
 	if err != nil {
 		return seal.ObjectAddress{}, fmt.Errorf("natsx: workspace address: %w", err)
 	}
@@ -607,7 +616,7 @@ func sealedAddress(tenant, thread, name string) (seal.ObjectAddress, error) {
 // validateWrapped binds a wrapped DEK to the tenant's KEK and the thread it
 // protects. The record carries both, so a record lifted from another object or
 // another tenant is refused before it reaches the key manager.
-func validateWrapped(tenant, thread string, wrapped keyring.WrappedDEK) error {
+func validateWrapped(tenant tenancy.Key, thread string, wrapped keyring.WrappedDEK) error {
 	if err := wrapped.Validate(); err != nil {
 		return fmt.Errorf("natsx: workspace key: %w", err)
 	}

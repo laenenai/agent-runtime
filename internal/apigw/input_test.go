@@ -50,11 +50,11 @@ func TestEncryptedInputDecryptedAtIntake(t *testing.T) {
 	if len(got.in.Files) != 1 {
 		t.Fatalf("files = %d, want 1", len(got.in.Files))
 	}
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	rc, err := store.Get(ctx, "t1", "s1", got.in.Files[0].ObjectKey)
+	rc, err := store.Get(ctx, testTenantKey("t1"), "s1", got.in.Files[0].ObjectKey)
 	if err != nil {
 		t.Fatalf("get staged file: %v", err)
 	}
@@ -95,11 +95,11 @@ func TestPlaintextInputStillAccepted(t *testing.T) {
 		t.Fatalf("SendMessage: %v", err)
 	}
 	got := fs.snapshot()
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	rc, err := store.Get(ctx, "t1", "s1", got.in.Files[0].ObjectKey)
+	rc, err := store.Get(ctx, testTenantKey("t1"), "s1", got.in.Files[0].ObjectKey)
 	if err != nil {
 		t.Fatalf("get staged file: %v", err)
 	}

@@ -105,10 +105,10 @@ func TestClaimSurvivesSlowStart(t *testing.T) {
 
 	msg := proto.CreateMsg{
 		SessionID:    "s1",
-		Tenant:       "t1",
+		TenantKey:    internalTenantKey,
 		Thread:       "th1",
 		AwakeableID:  "aw1",
-		WorkspaceKey: nodeThreadKey(t, js, "t1", "th1"),
+		WorkspaceKey: nodeThreadKey(t, js, internalTenantKey, "th1"),
 	}
 	b, err := proto.EncodeCreateMsg(msg)
 	if err != nil {

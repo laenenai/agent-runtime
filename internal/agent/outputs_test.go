@@ -10,6 +10,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -47,24 +48,24 @@ func TestNoGrantKeepsTempStorage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", testenv.Keys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, tenancy.KeyFor("https://issuer.test", "t1"), testenv.Keys(t))
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
 	key := natsx.ArtifactKey("th1", "r1", "report.txt")
 	body := []byte("kept\n")
-	if _, err := store.Put(ctx, "t1", "th1", key, bytes.NewReader(body)); err != nil {
+	if _, err := store.Put(ctx, tenancy.KeyFor("https://issuer.test", "t1"), "th1", key, bytes.NewReader(body)); err != nil {
 		t.Fatalf("put export: %v", err)
 	}
 
-	artifacts, err := uploadExports(ctx, store, nil, "t1", nil, "th1", "r1", []string{"report.txt"})
+	artifacts, err := uploadExports(ctx, store, nil, tenancy.KeyFor("https://issuer.test", "t1"), "t1", nil, "th1", "r1", []string{"report.txt"})
 	if err != nil {
 		t.Fatalf("uploadExports without a grant: %v", err)
 	}
 	if len(artifacts) != 0 {
 		t.Fatalf("artifacts = %+v, want none", artifacts)
 	}
-	rc, err := store.Get(ctx, "t1", "th1", key)
+	rc, err := store.Get(ctx, tenancy.KeyFor("https://issuer.test", "t1"), "th1", key)
 	if err != nil {
 		t.Fatalf("export was removed: %v", err)
 	}

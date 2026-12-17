@@ -1501,7 +1501,7 @@ func (d *durableRun) stoppedToolResult(stepID, startEventID string, call llm.Too
 // tool call, but Ensure inside it is idempotent.
 func (d *durableRun) newSandbox() tools.Sandbox {
 	return session.NewRestateSandbox(d.ctx, d.sandboxID, d.runID, d.threadID, session.EnsureRequest{
-		Tenant:      d.tenant,
+		TenantKey:   d.tenantKey,
 		Thread:      d.threadID,
 		Image:       d.image,
 		IdleTimeout: d.idleTimeout,
@@ -1765,11 +1765,11 @@ func (d *durableRun) deliverExports() error {
 	sort.Strings(paths)
 
 	artifacts, err := restate.Run(d.ctx, func(rc restate.RunContext) ([]outputgrant.Artifact, error) {
-		store, err := natsx.WorkspaceBucket(rc, d.w.JS, d.tenant, d.w.Keys)
+		store, err := natsx.WorkspaceBucket(rc, d.w.JS, d.tenantKey, d.w.Keys)
 		if err != nil {
 			return nil, fmt.Errorf("agent: open the workspace: %w", err)
 		}
-		return uploadExports(rc, store, d.outputs, d.tenant, d.outputGrant, d.threadID, d.runID, paths)
+		return uploadExports(rc, store, d.outputs, d.tenantKey, d.tenant, d.outputGrant, d.threadID, d.runID, paths)
 	})
 	if err != nil {
 		return err
@@ -1788,6 +1788,7 @@ func uploadExports(
 	ctx context.Context,
 	store *natsx.SealedStore,
 	uploader *outputgrant.Uploader,
+	tenantKey tenancy.Key,
 	tenant string,
 	grant *outputgrant.Grant,
 	threadID, runID string,
@@ -1802,14 +1803,14 @@ func uploadExports(
 	delivered := make([]outputgrant.Artifact, 0, len(paths))
 	for _, p := range paths {
 		name := natsx.ArtifactKey(threadID, runID, p)
-		info, err := store.Stat(ctx, tenant, threadID, name)
+		info, err := store.Stat(ctx, tenantKey, threadID, name)
 		if err != nil {
 			return nil, restate.ToTerminalError(errors.New("agent: read an export's size"))
 		}
 		// Get returns the object's plaintext: the sealed store unwraps the
 		// DEK and decrypts. The uploader's one pass age-encrypts that stream;
 		// the raw sealed bytes are never read here.
-		plaintext, err := store.Get(ctx, tenant, threadID, name)
+		plaintext, err := store.Get(ctx, tenantKey, threadID, name)
 		if err != nil {
 			return nil, restate.ToTerminalError(errors.New("agent: read an export to upload"))
 		}

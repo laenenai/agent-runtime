@@ -39,6 +39,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -881,7 +882,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 		t.Fatalf("first WorkflowOutput: %v", err)
 	}
 
-	waitForArchiveAndNoWorkspace(ctx, t, js, keys, "t1", "s1", base, sid)
+	waitForArchiveAndNoWorkspace(ctx, t, js, keys, testTenantKey("t1"), "s1", base, sid)
 
 	var second agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("read")}, &second); err != nil {
@@ -1225,12 +1226,12 @@ func TestStagedInputNotListedUnexported(t *testing.T) {
 	waitForNode(ctx, t, js, "n1")
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
 	const uploadKey = "uploads/s1/upload1/s.csv"
-	if _, err := store.Put(ctx, "t1", "s1", uploadKey, bytes.NewReader([]byte("a,b\n1,2\n"))); err != nil {
+	if _, err := store.Put(ctx, testTenantKey("t1"), "s1", uploadKey, bytes.NewReader([]byte("a,b\n1,2\n"))); err != nil {
 		t.Fatalf("stage input: %v", err)
 	}
 
@@ -1295,15 +1296,15 @@ func waitForNode(ctx context.Context, t *testing.T, js jetstream.JetStream, node
 
 // waitForArchiveAndNoWorkspace waits until the thread's archive exists and the
 // sandbox's local workspace directory is gone.
-func waitForArchiveAndNoWorkspace(ctx context.Context, t *testing.T, js jetstream.JetStream, keys keyring.KeyManager, tenant, thread, base, sid string) {
+func waitForArchiveAndNoWorkspace(ctx context.Context, t *testing.T, js jetstream.JetStream, keys keyring.KeyManager, tenantKey tenancy.Key, thread, base, sid string) {
 	t.Helper()
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant, keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		_, aerr := store.Stat(ctx, tenant, thread, "threads/"+thread+"/workspace.tar.gz")
+		_, aerr := store.Stat(ctx, tenantKey, thread, "threads/"+thread+"/workspace.tar.gz")
 		_, serr := os.Stat(filepath.Join(base, sid))
 		if aerr == nil && os.IsNotExist(serr) {
 			return

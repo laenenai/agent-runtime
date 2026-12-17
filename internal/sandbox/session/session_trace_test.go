@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -104,7 +105,7 @@ func TestCreatePublishCarriesTraceHeaders(t *testing.T) {
 
 	create := proto.CreateMsg{
 		SessionID:   "s1",
-		Tenant:      "t1",
+		TenantKey:   tenancy.KeyFor("https://issuer.test", "t1"),
 		Thread:      "th1",
 		Image:       "base",
 		AwakeableID: "aw1",

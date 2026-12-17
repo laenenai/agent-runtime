@@ -17,6 +17,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -57,12 +58,12 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 
 	cm := proto.CreateMsg{
 		SessionID:    "s1",
-		Tenant:       "t1",
+		TenantKey:    internalTenantKey,
 		Thread:       "th1",
 		AwakeableID:  "aw1",
 		IdleTimeout:  time.Second,
 		MaxLifetime:  time.Hour,
-		WorkspaceKey: nodeThreadKey(t, js, "t1", "th1"),
+		WorkspaceKey: nodeThreadKey(t, js, internalTenantKey, "th1"),
 	}
 	b, err := proto.EncodeCreateMsg(cm)
 	if err != nil {
@@ -84,7 +85,7 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 			if r.NodeID != "n1" || r.SessionID != "s1" {
 				t.Fatalf("expired result = %+v, want node n1 session s1", r)
 			}
-			assertArchived(t, js, "t1", "th1")
+			assertArchived(t, js, internalTenantKey, "th1")
 			if _, err := os.Stat(filepath.Join(base, "s1")); !os.IsNotExist(err) {
 				t.Fatalf("sandbox workspace still exists after expiry (err %v)", err)
 			}
@@ -96,18 +97,21 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 }
 
 // assertArchived checks that the thread's archive object exists.
-func assertArchived(t *testing.T, js jetstream.JetStream, tenant, thread string) {
+func assertArchived(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thread string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant, nodeTestKeys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, nodeTestKeys(t))
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	if _, err := store.Stat(ctx, tenant, thread, "threads/"+thread+"/workspace.tar.gz"); err != nil {
+	if _, err := store.Stat(ctx, tenantKey, thread, "threads/"+thread+"/workspace.tar.gz"); err != nil {
 		t.Fatalf("archive object %s: %v", "threads/"+thread+"/workspace.tar.gz", err)
 	}
 }
+
+// internalTenantKey is the tenant key the in-package node tests address.
+var internalTenantKey = tenancy.KeyFor("https://issuer.test", "t1")
 
 // nodeTestKeys is this package's in-memory key manager, shared by the message
 // it builds and the assertion it makes.
@@ -132,11 +136,11 @@ func nodeTestKeys(t *testing.T) keyring.KeyManager {
 }
 
 // nodeThreadKey is the runtime side of a CreateMsg.
-func nodeThreadKey(t *testing.T, js jetstream.JetStream, tenant, thread string) *proto.ThreadKey {
+func nodeThreadKey(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thread string) *proto.ThreadKey {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant, nodeTestKeys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, nodeTestKeys(t))
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}

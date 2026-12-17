@@ -330,7 +330,7 @@ func RelayFrame(subjNode, sid string, a session.Assignment, frame []byte, pub ev
 	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
 	defer cancel()
 	if err := pub.Publish(ctx, events.Event{
-		Tenant:  a.Tenant,
+		Tenant:  a.TenantKey.String(),
 		RunID:   sid,
 		Type:    events.Custom,
 		Payload: payload,

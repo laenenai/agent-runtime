@@ -324,11 +324,11 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 		t.Errorf("object key = %q, want uploads/s1/<random>/data.csv", file.ObjectKey)
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", c.keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), c.keys)
 	if err != nil {
 		t.Fatalf("workspace bucket ws-t1: %v", err)
 	}
-	content, err := readWorkspaceObject(ctx, store, "t1", "s1", file.ObjectKey)
+	content, err := readWorkspaceObject(ctx, store, testTenantKey("t1"), "s1", file.ObjectKey)
 	if err != nil {
 		t.Fatalf("get %q: %v", file.ObjectKey, err)
 	}
@@ -702,7 +702,7 @@ func TestGetArtifactStreams(t *testing.T) {
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/a.txt", "hello")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "hello")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -732,9 +732,9 @@ func TestGetArtifactLatestRunByPath(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/a.txt", "first")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "first")
 	time.Sleep(10 * time.Millisecond)
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r2/out/a.txt", "second")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r2/out/a.txt", "second")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -758,8 +758,8 @@ func TestGetArtifactByBaseName(t *testing.T) {
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/deck.pdf", "pdf")
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/notes.txt", "notes")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/deck.pdf", "pdf")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/notes.txt", "notes")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -789,9 +789,9 @@ func TestGetArtifactAmbiguousBaseName(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/deck.pdf", "first")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/deck.pdf", "first")
 	time.Sleep(10 * time.Millisecond)
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/final/deck.pdf", "second")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/final/deck.pdf", "second")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -820,8 +820,8 @@ func TestGetArtifactBaseNameStaysInThread(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/a.txt", "mine")
-	putArtifact(t, js, c.keys, "t1", "artifacts/th2/r1/out/deck.pdf", "secret")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "mine")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th2/r1/out/deck.pdf", "secret")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -872,7 +872,7 @@ func TestGetArtifactOtherThreadNotFound(t *testing.T) {
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-	putArtifact(t, js, c.keys, "t1", "artifacts/other/r1/out/a.txt", "secret")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/other/r1/out/a.txt", "secret")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -898,7 +898,7 @@ func TestGetArtifactOtherTenantNotFound(t *testing.T) {
 	_, js := testenv.NATS(t)
 	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-	putArtifact(t, js, c.keys, "t1", "artifacts/th1/r1/out/a.txt", "secret")
+	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "secret")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -917,10 +917,16 @@ func TestGetArtifactOtherTenantNotFound(t *testing.T) {
 	}
 }
 
+// testTenantKey derives the tenant key the dev-auth test client addresses:
+// its verified issuer is authtest.DefaultIssuer.
+func testTenantKey(tenant string) tenancy.Key {
+	return tenancy.KeyFor(authtest.DefaultIssuer, tenant)
+}
+
 // putArtifact stores one sealed object in a tenant's workspace bucket. The
 // thread is the key's second segment: artifacts/<thread>/... and
 // uploads/<thread>/...
-func putArtifact(t *testing.T, js jetstream.JetStream, keys keyring.KeyManager, tenant, key, content string) {
+func putArtifact(t *testing.T, js jetstream.JetStream, keys keyring.KeyManager, tenantKey tenancy.Key, key, content string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -928,11 +934,11 @@ func putArtifact(t *testing.T, js jetstream.JetStream, keys keyring.KeyManager, 
 	if !natsx.ValidID(thread) {
 		t.Fatalf("artifact key %q names no thread", key)
 	}
-	store, err := natsx.WorkspaceBucket(ctx, js, tenant, keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	if _, err := store.Put(ctx, tenant, thread, key, strings.NewReader(content)); err != nil {
+	if _, err := store.Put(ctx, tenantKey, thread, key, strings.NewReader(content)); err != nil {
 		t.Fatalf("put %s: %v", key, err)
 	}
 }
@@ -947,8 +953,8 @@ func keyThread(key string) string {
 }
 
 // readWorkspaceObject reads one sealed object back as a string.
-func readWorkspaceObject(ctx context.Context, store *natsx.SealedStore, tenant, thread, key string) (string, error) {
-	rc, err := store.Get(ctx, tenant, thread, key)
+func readWorkspaceObject(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, thread, key string) (string, error) {
+	rc, err := store.Get(ctx, tenantKey, thread, key)
 	if err != nil {
 		return "", err
 	}
@@ -1263,11 +1269,11 @@ func TestSendMessageInputFailureStartsNoRun(t *testing.T) {
 		t.Errorf("Thread was called despite a failed input: %s/%s/%s", got.service, got.key, got.handler)
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", c.keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), c.keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	infos, err := store.List(ctx, "t1")
+	infos, err := store.List(ctx, testTenantKey("t1"))
 	if err != nil {
 		t.Fatalf("list the workspace: %v", err)
 	}

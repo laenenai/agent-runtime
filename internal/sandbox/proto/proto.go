@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 const (
@@ -67,14 +68,15 @@ type FileInfo struct {
 	ModTime time.Time `json:"mod_time,omitempty"`
 }
 
-// CreateMsg asks a node to create one sandbox session. SessionID, Tenant and
-// Image are validated by the receiving node: the session ID names a VM, a
-// directory and a NATS subject, and the tenant names an object-store bucket.
-// Thread names the archive prefix and RunID names the artifact prefix; both
-// are validated where they reach an object key.
+// CreateMsg asks a node to create one sandbox session. SessionID, TenantKey
+// and Image are validated by the receiving node: the session ID names a VM, a
+// directory and a NATS subject, and the tenant key names an object-store
+// bucket. The raw tenant id never travels here. Thread names the archive
+// prefix and RunID names the artifact prefix; both are validated where they
+// reach an object key.
 type CreateMsg struct {
 	SessionID   string        `json:"session_id"`
-	Tenant      string        `json:"tenant"`
+	TenantKey   tenancy.Key   `json:"tenant_key"`
 	Thread      string        `json:"thread"`
 	Image       string        `json:"image"`
 	AwakeableID string        `json:"awakeable_id"`
@@ -90,7 +92,8 @@ type CreateMsg struct {
 }
 
 // StageFile asks the node to copy an object from the tenant's workspace
-// bucket ("ws-<tenant>") into the session's workspace before it is assigned.
+// bucket ("ws-<tenant key>") into the session's workspace before it is
+// assigned.
 // Unpack restores a workspace archive instead of writing one file.
 type StageFile struct {
 	ObjectKey string `json:"object_key"`

@@ -31,7 +31,7 @@ func TestDaemonSpanParentFromNATS(t *testing.T) {
 
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", Image: "base", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", Image: "base", AwakeableID: "aw1"})
 
 	parentCtx, parent := otel.Tracer("test").Start(context.Background(), "parent")
 	cmd := proto.Command{
@@ -91,7 +91,7 @@ func TestSandboxSpanNoContent(t *testing.T) {
 
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", Tenant: "t1", Thread: "th1", Image: "base", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", Image: "base", AwakeableID: "aw1"})
 
 	const canary = "CANARY-CODE-9"
 	res := command(t, nc, "n1", "s1", proto.Command{

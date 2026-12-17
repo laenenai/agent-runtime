@@ -9,6 +9,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 func must(t *testing.T, err error) {
@@ -89,7 +90,7 @@ func (p *fakePub) Publish(_ context.Context, e events.Event) error {
 // publishing.
 func TestRelayFrame(t *testing.T) {
 	pub := &fakePub{}
-	a := session.Assignment{Tenant: "t1", NodeID: "n1", Status: "active"}
+	a := session.Assignment{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), NodeID: "n1", Status: "active"}
 	must(t, bridge.RelayFrame("n1", "r1", a, []byte(`{"job_id":"r1-1","stream":"stdout","data":"hi"}`), pub))
 
 	if len(pub.events) != 1 {
@@ -102,8 +103,8 @@ func TestRelayFrame(t *testing.T) {
 	if e.RunID != "r1" {
 		t.Errorf("RunID = %q, want r1", e.RunID)
 	}
-	if e.Tenant != "t1" {
-		t.Errorf("Tenant = %q, want t1", e.Tenant)
+	if want := tenancy.KeyFor("https://issuer.test", "t1").String(); e.Tenant != want {
+		t.Errorf("Tenant = %q, want the tenant key %q", e.Tenant, want)
 	}
 	var payload struct {
 		Name   string `json:"name"`
@@ -134,7 +135,7 @@ func TestRelayFrame(t *testing.T) {
 // inactive session has no output to show.
 func TestRelayFrameRejectsInactive(t *testing.T) {
 	pub := &fakePub{}
-	a := session.Assignment{Tenant: "t1", NodeID: "n1", Status: "destroyed"}
+	a := session.Assignment{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), NodeID: "n1", Status: "destroyed"}
 	if err := bridge.RelayFrame("n1", "r1", a, []byte(`{"data":"hi"}`), pub); err == nil {
 		t.Fatal("RelayFrame accepted a frame for an inactive session")
 	}
@@ -147,7 +148,7 @@ func TestRelayFrameRejectsInactive(t *testing.T) {
 // event.
 func TestRelayFrameRejectsGarbage(t *testing.T) {
 	pub := &fakePub{}
-	a := session.Assignment{Tenant: "t1", NodeID: "n1", Status: "active"}
+	a := session.Assignment{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), NodeID: "n1", Status: "active"}
 	if err := bridge.RelayFrame("n1", "r1", a, []byte(`not json`), pub); err == nil {
 		t.Fatal("RelayFrame accepted a malformed frame")
 	}

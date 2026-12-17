@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -50,13 +51,13 @@ func TestFetchAllowsPrivateAllowlistedHost(t *testing.T) {
 	_, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
-	store, err := natsx.WorkspaceBucket(ctx, js, "t1", testenv.Keys(t))
+	store, err := natsx.WorkspaceBucket(ctx, js, tenancy.KeyFor("https://issuer.test", "t1"), testenv.Keys(t))
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
 
 	file := File{Name: "a.txt", URL: server.URL + "/a.txt"}
-	stored, err := f.Fetch(ctx, store, "t1", "th1", "uploads/th1/", []File{file})
+	stored, err := f.Fetch(ctx, store, tenancy.KeyFor("https://issuer.test", "t1"), "th1", "uploads/th1/", []File{file})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -64,7 +65,7 @@ func TestFetchAllowsPrivateAllowlistedHost(t *testing.T) {
 		t.Fatalf("stored = %d, want 1", len(stored))
 	}
 
-	rc, err := store.Get(ctx, "t1", "th1", stored[0].ObjectKey)
+	rc, err := store.Get(ctx, tenancy.KeyFor("https://issuer.test", "t1"), "th1", stored[0].ObjectKey)
 	if err != nil {
 		t.Fatalf("get stored object: %v", err)
 	}

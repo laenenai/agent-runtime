@@ -296,7 +296,7 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 			errors.New("the message's inputs are above the thread's ceiling"))
 	}
 
-	files, _, err := a.stageFiles(ctx, token.Tenant, internalID, req.GetDevFiles(), req.GetInputFiles())
+	files, _, err := a.stageFiles(ctx, tenantKey, internalID, req.GetDevFiles(), req.GetInputFiles())
 	if err != nil {
 		return nil, err
 	}

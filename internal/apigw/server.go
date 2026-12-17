@@ -62,6 +62,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -410,7 +411,7 @@ func (a *api) SendMessage(
 		return nil, err
 	}
 
-	files, storedInputs, err := a.stageFiles(ctx, c.tenant, threadID, req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
+	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -725,7 +726,7 @@ func (a *api) GetArtifact(
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("artifact path"))
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, a.js, c.tenant, a.keys)
+	store, err := natsx.WorkspaceBucket(ctx, a.js, c.tenantKey, a.keys)
 	if err != nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("open the tenant's workspace"))
 	}
@@ -738,18 +739,18 @@ func (a *api) GetArtifact(
 		if tenant != c.tenant {
 			return artifactNotFound()
 		}
-		key, err := a.runArtifact(ctx, store, c.tenant, threadID, runID, artifactPath)
+		key, err := a.runArtifact(ctx, store, c.tenantKey, threadID, runID, artifactPath)
 		if err != nil {
 			return err
 		}
-		return a.streamArtifact(ctx, stream, store, c.tenant, threadID, key, artifactPath)
+		return a.streamArtifact(ctx, stream, store, c.tenantKey, threadID, key, artifactPath)
 	}
 
-	key, err := a.latestArtifact(ctx, store, c.tenant, threadID, artifactPath)
+	key, err := a.latestArtifact(ctx, store, c.tenantKey, threadID, artifactPath)
 	if err != nil {
 		return err
 	}
-	return a.streamArtifact(ctx, stream, store, c.tenant, threadID, key, artifactPath)
+	return a.streamArtifact(ctx, stream, store, c.tenantKey, threadID, key, artifactPath)
 }
 
 // streamArtifact decrypts one exported object and streams it. Size is the
@@ -758,9 +759,10 @@ func (a *api) streamArtifact(
 	ctx context.Context,
 	stream *connect.ServerStream[v1.ArtifactChunk],
 	store *natsx.SealedStore,
-	tenant, threadID, key, artifactPath string,
+	tenantKey tenancy.Key,
+	threadID, key, artifactPath string,
 ) error {
-	info, err := store.Stat(ctx, tenant, threadID, key)
+	info, err := store.Stat(ctx, tenantKey, threadID, key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrObjectNotFound) {
 			return artifactNotFound()
@@ -770,7 +772,7 @@ func (a *api) streamArtifact(
 	if info.Size > maxArtifactDownloadBytes {
 		return connect.NewError(connect.CodeResourceExhausted, errors.New("artifact is larger than the download limit"))
 	}
-	obj, err := store.Get(ctx, tenant, threadID, key)
+	obj, err := store.Get(ctx, tenantKey, threadID, key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrObjectNotFound) {
 			return artifactNotFound()
@@ -785,8 +787,8 @@ func (a *api) streamArtifact(
 // and artifactPath is a bare file name, it looks for that name among the
 // exports of the newest run that has any: a viewer that saw a run export
 // "out/deck.pdf" can ask for "deck.pdf".
-func (a *api) latestArtifact(ctx context.Context, store *natsx.SealedStore, tenant, threadID, artifactPath string) (string, error) {
-	infos, err := store.List(ctx, tenant)
+func (a *api) latestArtifact(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, threadID, artifactPath string) (string, error) {
+	infos, err := store.List(ctx, tenantKey)
 	if err != nil {
 		return "", connect.NewError(connect.CodeUnavailable, errors.New("list the tenant's artifacts"))
 	}
@@ -819,11 +821,11 @@ func (a *api) latestArtifact(ctx context.Context, store *natsx.SealedStore, tena
 // runArtifact resolves artifactPath inside one run. A path with a directory is
 // the run's key for it; a bare file name falls back to the run's export with
 // that base name when no export has the exact path.
-func (a *api) runArtifact(ctx context.Context, store *natsx.SealedStore, tenant, threadID, runID, artifactPath string) (string, error) {
+func (a *api) runArtifact(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, threadID, runID, artifactPath string) (string, error) {
 	if !isBareArtifactName(artifactPath) {
 		return artifactKey(threadID, runID, artifactPath), nil
 	}
-	infos, err := store.List(ctx, tenant)
+	infos, err := store.List(ctx, tenantKey)
 	if err != nil {
 		return "", connect.NewError(connect.CodeUnavailable, errors.New("list the tenant's artifacts"))
 	}
@@ -1334,7 +1336,8 @@ func inputError(err error) error {
 // the dev files it already stored, so a refused request leaves nothing staged.
 func (a *api) stageFiles(
 	ctx context.Context,
-	tenant, threadID string,
+	tenantKey tenancy.Key,
+	threadID string,
 	dev []*v1.DevFile,
 	inputFiles []*v1.InputFile,
 ) ([]sandboxproto.StageFile, []inputfetch.Stored, error) {
@@ -1361,7 +1364,7 @@ func (a *api) stageFiles(
 		return nil, nil, nil
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, a.js, tenant, a.keys)
+	store, err := natsx.WorkspaceBucket(ctx, a.js, tenantKey, a.keys)
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("open the tenant's workspace"))
 	}
@@ -1377,7 +1380,7 @@ func (a *api) stageFiles(
 		// The upload is age-decrypted above; the sealed store is what
 		// envelope-encrypts the plaintext for the workspace. Neither raw
 		// plaintext nor age ciphertext reaches the bucket.
-		if _, err := store.Put(ctx, tenant, threadID, key, bytes.NewReader(file.content)); err != nil {
+		if _, err := store.Put(ctx, tenantKey, threadID, key, bytes.NewReader(file.content)); err != nil {
 			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("store an uploaded file"))
 		}
 		devKeys = append(devKeys, key)
@@ -1387,9 +1390,9 @@ func (a *api) stageFiles(
 	if len(requested) == 0 {
 		return staged, nil, nil
 	}
-	stored, err := a.inputs.Fetch(ctx, store, tenant, threadID, uploadsPrefix+threadID+"/", requested)
+	stored, err := a.inputs.Fetch(ctx, store, tenantKey, threadID, uploadsPrefix+threadID+"/", requested)
 	if err != nil {
-		deleteStaged(ctx, store, tenant, threadID, devKeys)
+		deleteStaged(ctx, store, tenantKey, threadID, devKeys)
 		return nil, nil, inputError(err)
 	}
 	for _, one := range stored {
@@ -1401,14 +1404,14 @@ func (a *api) stageFiles(
 // deleteStaged removes objects this request stored before a later step failed.
 // It runs detached from the caller's cancellation, so a timed-out request still
 // cleans up after itself.
-func deleteStaged(ctx context.Context, store *natsx.SealedStore, tenant, threadID string, keys []string) {
+func deleteStaged(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, threadID string, keys []string) {
 	if len(keys) == 0 {
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	for _, key := range keys {
-		_ = store.Delete(cleanupCtx, tenant, threadID, key)
+		_ = store.Delete(cleanupCtx, tenantKey, threadID, key)
 	}
 }
 

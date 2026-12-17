@@ -10,6 +10,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -30,8 +31,9 @@ func TestValidID(t *testing.T) {
 func TestWorkspaceBucketRejectsBadTenant(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	if _, err := natsx.WorkspaceBucket(context.Background(), js, "a.b", nil); err == nil {
-		t.Fatal("want error for invalid tenant")
+	var zero tenancy.Key
+	if _, err := natsx.WorkspaceBucket(context.Background(), js, zero, nil); err == nil {
+		t.Fatal("want error for a zero tenant key")
 	}
 }
 
@@ -40,18 +42,19 @@ func TestWorkspaceBucketCreatesAndReuses(t *testing.T) {
 	ctx := context.Background()
 	_, js := testenv.NATS(t)
 	km := testKeys(t)
-	b1, err := natsx.WorkspaceBucket(ctx, js, "t1", km)
+	key := tenancy.KeyFor("https://issuer.test", "t1")
+	b1, err := natsx.WorkspaceBucket(ctx, js, key, km)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b1.Put(ctx, "t1", "th1", "k", strings.NewReader("v")); err != nil {
+	if _, err := b1.Put(ctx, key, "th1", "k", strings.NewReader("v")); err != nil {
 		t.Fatal(err)
 	}
-	b2, err := natsx.WorkspaceBucket(ctx, js, "t1", km)
+	b2, err := natsx.WorkspaceBucket(ctx, js, key, km)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, err := b2.Get(ctx, "t1", "th1", "k")
+	rc, err := b2.Get(ctx, key, "th1", "k")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}

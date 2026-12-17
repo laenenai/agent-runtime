@@ -22,14 +22,17 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
 const (
-	testTenant = "t1"
 	testThread = "th1"
 	testPrefix = "uploads/th1/"
 )
+
+// testTenant is the tenant key every workspace address in these tests uses.
+var testTenant = tenancy.KeyFor("https://issuer.test", "t1")
 
 // testWorkspace opens a sealed store over a fresh in-process JetStream.
 func testWorkspace(t *testing.T) (context.Context, *natsx.SealedStore) {
