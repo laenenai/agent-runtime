@@ -5,6 +5,15 @@
 `rust-actor` `docs/plans/agent-platform-roadmap.md` at `9ca0eeb4` (P1–P12,
 M1–M7, SF1–SF6). ADR 0021 pins `6b5bb4f`.
 
+**Multi-app work (owner, 2026-12-17).** After the observability plan
+(`2026-12-17-observability.md`), **tenant separation**
+(`2026-12-17-tenant-separation.md`) runs **before R3**. It changes every
+tenant-derived address, and every later phase builds on it. The **lite
+profile and multi-app** plan (`2026-12-17-lite-profile.md`) follows R3 and
+runs alongside R4 as capacity allows. Its neutral-names task waits for
+Kin's agreement. The full order: observability → tenant separation → R3 →
+R4 (∥ lite profile) → R6 → R2 → R5 → R7 → R8.
+
 **Order.** Kin asked for R3 before R2: Kin's first provable slice is M1
 (threads, runs, cancel, approvals), and nothing on Kin's side exercises
 skills before SF4. So the order is **R1 → R3 → R4 → R6 → R2 → R5 → R7 →
@@ -111,8 +120,11 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
   - skill activation narrowed to `allowed_tools` ∩ `policy.tools` ∩
     `allowed-tools`;
   - `act.kind = skill` call tokens.
-- **Then:** the legacy run-token path (skills and roles in the token) is
-  removed. The dev issuer serves `SkillDelivery` from `SKILLS_DIR`.
+- **Then:** the run-token path is **kept** as the supported **lite profile**
+  (owner decision 2026-12-17; `docs/specs/2026-12-17-multi-app-design.md`).
+  It is formalised in `2026-12-17-lite-profile.md`. The dev issuer serves
+  `SkillDelivery` from `SKILLS_DIR` for the home path; lite apps keep their
+  per-app skill directories.
 - **Unblocks:** (e), Kin's SF4.
 - **Depends on:** R1, R4 (`allowed_tools`).
 - **Proof (§14):** skill hash (bundle side), fail behaviour, qualified names.
