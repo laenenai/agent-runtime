@@ -11,15 +11,17 @@ import (
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/kinauth"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // caller is the authenticated identity of one request, taken from the run token
 // the interceptor verified. No part of it comes from a request header: a caller
 // cannot name its own tenant, user, thread, space or roles.
 type caller struct {
-	tenant string
-	user   string
-	claims authn.RunClaims
+	tenant    string
+	tenantKey tenancy.Key
+	user      string
+	claims    authn.RunClaims
 }
 
 // callerKey is the request context key holding the caller.
@@ -75,9 +77,10 @@ func (i *authInterceptor) authenticate(ctx context.Context, header http.Header) 
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("run token verification is unavailable"))
 	}
 	return context.WithValue(ctx, callerKey{}, caller{
-		tenant: claims.Tenant,
-		user:   claims.Subject,
-		claims: claims,
+		tenant:    claims.Tenant,
+		tenantKey: tenancy.KeyFor(claims.Issuer, claims.Tenant),
+		user:      claims.Subject,
+		claims:    claims,
 	}), nil
 }
 

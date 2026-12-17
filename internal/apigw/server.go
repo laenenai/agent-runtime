@@ -414,7 +414,7 @@ func (a *api) SendMessage(
 	err = a.sender.Call(
 		ctx,
 		threadService,
-		c.tenant+"/"+threadID,
+		agent.ThreadKey(c.tenantKey, threadID),
 		sendHandler,
 		&agent.SendInput{
 			Messages:    toLLMMessages(req.Msg.GetMessages()),
@@ -423,6 +423,7 @@ func (a *api) SendMessage(
 			Files:       files,
 			IdleTimeout: time.Duration(idleSec) * time.Second,
 			Tenant:      c.tenant,
+			TenantKey:   c.tenantKey,
 			Space:       c.claims.Space,
 			Roles:       c.claims.Roles,
 			Label:       c.claims.Label,
@@ -667,8 +668,8 @@ func approvalError(err error) error {
 }
 
 // EndThread archives the thread's workspace and destroys its sandbox. The
-// key is the caller's own tenant plus the thread, so one tenant can never end
-// another's thread.
+// key is the caller's own tenant key plus the thread, so one tenant can never
+// end another's thread.
 func (a *api) EndThread(
 	ctx context.Context,
 	req *connect.Request[v1.EndThreadRequest],
@@ -684,7 +685,7 @@ func (a *api) EndThread(
 	if !natsx.ValidID(threadID) {
 		return nil, invalidArgument("thread id")
 	}
-	if err := a.sender.Call(ctx, threadService, c.tenant+"/"+threadID, endHandler, nil, nil); err != nil {
+	if err := a.sender.Call(ctx, threadService, agent.ThreadKey(c.tenantKey, threadID), endHandler, nil, nil); err != nil {
 		return nil, senderError(err)
 	}
 	return connect.NewResponse(&v1.EndThreadResponse{}), nil

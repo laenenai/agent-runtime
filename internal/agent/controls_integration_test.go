@@ -177,7 +177,8 @@ func sendControlRun(ctx context.Context, t *testing.T, ing *restatex.Ingress, te
 		skills = append(skills, authn.SkillRef{Name: name, Hash: "sha256:" + name})
 	}
 	var out agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+		Tenant:   "t1",
 		Messages: userMessages(text),
 		Skills:   skills,
 	}, &out); err != nil {

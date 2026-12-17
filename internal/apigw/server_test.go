@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -305,8 +306,9 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 	}
 
 	got := fs.snapshot()
-	if got.service != "Thread" || got.key != "t1/s1" || got.handler != "Send" {
-		t.Errorf("call = %s/%s/%s, want Thread/t1/s1/Send", got.service, got.key, got.handler)
+	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
+	if got.service != "Thread" || got.key != wantKey || got.handler != "Send" {
+		t.Errorf("call = %s/%s/%s, want Thread/%s/Send", got.service, got.key, got.handler, wantKey)
 	}
 	if len(got.in.Messages) != 1 || got.in.Messages[0].Content != "count rows" {
 		t.Errorf("messages = %+v, want one user message %q", got.in.Messages, "count rows")
@@ -687,8 +689,9 @@ func TestEndThread(t *testing.T) {
 		t.Fatalf("EndThread: %v", err)
 	}
 	got := fs.snapshot()
-	if got.service != "Thread" || got.key != "t1/s1" || got.handler != "End" {
-		t.Errorf("call = %s/%s/%s, want Thread/t1/s1/End", got.service, got.key, got.handler)
+	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
+	if got.service != "Thread" || got.key != wantKey || got.handler != "End" {
+		t.Errorf("call = %s/%s/%s, want Thread/%s/End", got.service, got.key, got.handler, wantKey)
 	}
 }
 

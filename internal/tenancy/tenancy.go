@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"regexp"
 )
@@ -37,6 +38,25 @@ func (k Key) String() string { return k.s }
 
 // IsZero reports whether k is the invalid zero value.
 func (k Key) IsZero() bool { return k.s == "" }
+
+// MarshalJSON serializes the key as its wire string, so a durable value that
+// carries a Key (a Restate input or event) keeps it across a round trip.
+func (k Key) MarshalJSON() ([]byte, error) { return json.Marshal(k.s) }
+
+// UnmarshalJSON parses a key read back from storage and refuses anything that
+// is not a well-formed key.
+func (k *Key) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	parsed, err := ParseKey(s)
+	if err != nil {
+		return err
+	}
+	*k = parsed
+	return nil
+}
 
 // KeyFor derives the tenant key for a verified issuer and tenant id.
 func KeyFor(iss, tenant string) Key {

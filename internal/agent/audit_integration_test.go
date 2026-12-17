@@ -138,8 +138,9 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
 		agent.SendInput{
+			Tenant:   "t1",
 			Messages: userMessages("SECRET-123: use the demo skill"),
 			Skills:   []authn.SkillRef{{Name: "demo", Hash: "sha256:demo"}},
 		}, &send); err != nil {
@@ -222,7 +223,7 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 	if rec.Sandbox.Node != "n1" {
 		t.Errorf("sandbox node = %q, want n1", rec.Sandbox.Node)
 	}
-	if want := session.SandboxID("t1", "s1"); rec.Sandbox.SandboxID != want {
+	if want := testSandboxID("t1", "s1"); rec.Sandbox.SandboxID != want {
 		t.Errorf("sandbox id = %q, want %q", rec.Sandbox.SandboxID, want)
 	}
 
@@ -272,7 +273,8 @@ func TestAuditCarriesSpace(t *testing.T) {
 	)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+		Tenant:   "t1",
 		User:     "u1",
 		Messages: userMessages("hello"),
 		Space:    "sp9",
@@ -333,11 +335,11 @@ func TestCancelledRunAudited(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 	// Local backend: the sandbox is an in-process envd, so there is no Docker
 	// container to clean up.
-	sid := session.SandboxID("t1", "s1")
+	sid := testSandboxID("t1", "s1")
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
-		agent.SendInput{Messages: userMessages("cancel me")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
+		agent.SendInput{Tenant: "t1", Messages: userMessages("cancel me")}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	waitSandboxExec(ctx, t, &ing, sid)

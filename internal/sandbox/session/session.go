@@ -39,6 +39,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // Assignment states. A session is pending while a node is being found, active
@@ -194,15 +195,16 @@ type Object struct {
 // not the Go type, so the name may not follow a rename of this struct.
 func (o *Object) ServiceName() string { return "SandboxSession" }
 
-// SandboxID derives the sandbox object key from a tenant and a thread: the
-// first 32 hex characters of sha256(tenant + "/" + thread). It is stable across
-// runs of the thread, fits natsx.ValidID, and cannot collide across tenants
-// without breaking SHA-256. An invalid tenant or thread yields "".
-func SandboxID(tenant, thread string) string {
-	if !natsx.ValidID(tenant) || !natsx.ValidID(thread) {
+// SandboxID derives the sandbox object key from a tenant key and a thread: the
+// first 32 hex characters of sha256(key + "/" + thread). It is stable across
+// runs of the thread, fits natsx.ValidID, and cannot collide across tenants or
+// issuers without breaking SHA-256. A zero or invalid tenant key, or an
+// invalid thread, yields "".
+func SandboxID(k tenancy.Key, thread string) string {
+	if k.IsZero() || !natsx.ValidID(k.String()) || !natsx.ValidID(thread) {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(tenant + "/" + thread))
+	sum := sha256.Sum256([]byte(k.String() + "/" + thread))
 	return hex.EncodeToString(sum[:])[:32]
 }
 

@@ -1,6 +1,7 @@
 package tenancy_test
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -64,6 +65,32 @@ func TestKeyZeroIsZero(t *testing.T) {
 	}
 	if tenancy.IssuerKeyFor("https://a").IsZero() {
 		t.Error("derived IssuerKey must not be zero")
+	}
+}
+
+func TestKeyJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+	k := tenancy.KeyFor("https://a", "t1")
+	data, err := json.Marshal(k)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if string(data) != `"`+k.String()+`"` {
+		t.Errorf("Marshal = %s, want the wire string %q", data, k.String())
+	}
+	var got tenancy.Key
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if got != k {
+		t.Errorf("Unmarshal = %q, want %q", got, k)
+	}
+	var malformed tenancy.Key
+	if err := json.Unmarshal([]byte(`"t1"`), &malformed); err == nil {
+		t.Error("Unmarshal accepted a raw tenant id")
+	}
+	if !malformed.IsZero() {
+		t.Errorf("failed Unmarshal changed the key to %q", malformed)
 	}
 }
 

@@ -28,6 +28,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/kinclient"
 	"github.com/laenenai/agent-runtime/internal/kinfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
@@ -352,7 +353,7 @@ func TestKinSendHappy(t *testing.T) {
 	if sent.Space != "sp1" {
 		t.Errorf("space = %q, want sp1", sent.Space)
 	}
-	wantKey := "t1/" + kinauth.InternalThreadID(kinSendIssuer, "s1")
+	wantKey := agent.ThreadKey(tenancy.KeyFor(kinSendIssuer, "t1"), kinauth.InternalThreadID(kinSendIssuer, "s1"))
 	if got := f.sender.keyOfSend(); got != wantKey {
 		t.Errorf("thread key = %q, want the derived internal id %q", got, wantKey)
 	}
@@ -660,7 +661,7 @@ func TestKinSendNewerSettings(t *testing.T) {
 		if len(puts) != 1 || puts[0].Version != 5 {
 			t.Fatalf("stored settings = %+v, want one put of version 5", puts)
 		}
-		if want := "t1/" + kinauth.InternalThreadID(kinSendIssuer, "s1"); key != want {
+		if want := agent.ThreadKey(tenancy.KeyFor(kinSendIssuer, "t1"), kinauth.InternalThreadID(kinSendIssuer, "s1")); key != want {
 			t.Errorf("put key = %q, want the derived internal id %q", key, want)
 		}
 	})

@@ -15,6 +15,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -110,8 +111,8 @@ func TestCausationChain(t *testing.T) {
 			restate.Reflect(&agent.ThreadObject{}),
 		)
 		var send agent.SendOutput
-		if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
-			agent.SendInput{Messages: userMessages("run a tool")}, &send); err != nil {
+		if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
+			agent.SendInput{Tenant: "t1", Messages: userMessages("run a tool")}, &send); err != nil {
 			t.Fatalf("Send: %v", err)
 		}
 		var out agent.RunOutput
@@ -148,13 +149,14 @@ func TestCausationChain(t *testing.T) {
 			restate.Reflect(w),
 			restate.Reflect(&kinSettingsThread{}),
 		)
-		key := settings.Tenant + "/" + settings.Thread
+		key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), settings.Thread)
 		var put agent.PutResult
 		if err := ing.Call(ctx, "Thread", key, "PutSettings", settings, &put); err != nil {
 			t.Fatalf("PutSettings: %v", err)
 		}
 		in := agent.RunInput{
 			Tenant:          settings.Tenant,
+			TenantKey:       tenancy.KeyFor(settings.Iss, settings.Tenant),
 			ThreadID:        settings.Thread,
 			RunID:           "krun1",
 			Model:           "test-model",
@@ -217,8 +219,8 @@ func TestEventIDStableAcrossReplay(t *testing.T) {
 	)
 	_ = nc
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
-		agent.SendInput{Messages: userMessages("hello")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
+		agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -283,8 +285,8 @@ func TestAuditRecordIDs(t *testing.T) {
 	)
 	_ = nc
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send",
-		agent.SendInput{Messages: userMessages("hello")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
+		agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput

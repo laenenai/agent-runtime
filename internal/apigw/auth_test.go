@@ -12,9 +12,11 @@ import (
 	"connectrpc.com/connect"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // The gateway tests share one run-token issuer: one JWKS endpoint for the whole
@@ -242,8 +244,9 @@ func TestThreadMismatchRejected(t *testing.T) {
 	}), tokenFor(t, "t1", "s1"))); err != nil {
 		t.Fatalf("SendMessage without a thread id: %v", err)
 	}
-	if got := fs.snapshot(); got.key != "t1/s1" {
-		t.Errorf("Thread key = %q, want t1/s1", got.key)
+	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
+	if got := fs.snapshot(); got.key != wantKey {
+		t.Errorf("Thread key = %q, want %q", got.key, wantKey)
 	}
 }
 

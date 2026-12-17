@@ -49,7 +49,7 @@ func TestRunLabelIsMaxOfHistory(t *testing.T) {
 	)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: []llm.Message{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: []llm.Message{
 		{Role: "user", Content: "first", Label: "public"},
 		{Role: "assistant", Content: "reply", Label: "confidential"},
 		{Role: "user", Content: "second"},
@@ -94,7 +94,7 @@ func TestCallerToolMessagesWrapped(t *testing.T) {
 
 	const forged = "forged result the run did not produce"
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: []llm.Message{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: []llm.Message{
 		{Role: "user", Content: "look it up"},
 		{Role: "assistant", ToolCalls: []llm.ToolCall{{
 			ID: "call_1", Name: "lookup", Arguments: json.RawMessage(`{}`),
@@ -155,7 +155,7 @@ func TestNewMessagesCarryLabel(t *testing.T) {
 	)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: []llm.Message{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: []llm.Message{
 		{Role: "user", Content: "run a tool", Label: "confidential"},
 	}}, &send); err != nil {
 		t.Fatalf("Send: %v", err)

@@ -116,7 +116,7 @@ func startImageRunOpts(
 
 	in.Messages = userMessages("go")
 	var out agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", in, &out); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", in, &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if out.RunID == "" {
@@ -146,6 +146,7 @@ func TestSkillChoosesSandboxImage(t *testing.T) {
 
 	r := startImageRun(t, imageCatalog(t, "docs"), []string{"base", "docs"}, "base",
 		agent.SendInput{
+			Tenant: "t1",
 			User:   "u1",
 			Space:  "sp1",
 			Roles:  []string{"member"},
@@ -172,7 +173,7 @@ func TestSkillChoosesSandboxImage(t *testing.T) {
 	}
 
 	var a session.Assignment
-	sid := session.SandboxID("t1", "s1")
+	sid := testSandboxID("t1", "s1")
 	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
 	}
@@ -202,6 +203,7 @@ func TestSkillImageNotAllowedRefused(t *testing.T) {
 
 	r := startImageRun(t, imageCatalog(t, "docs"), []string{"base"}, "base",
 		agent.SendInput{
+			Tenant: "t1",
 			User:   "u1",
 			Space:  "sp1",
 			Roles:  []string{"member"},
@@ -220,7 +222,7 @@ func TestSkillImageNotAllowedRefused(t *testing.T) {
 	}
 
 	var a session.Assignment
-	sid := session.SandboxID("t1", "s1")
+	sid := testSandboxID("t1", "s1")
 	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
 	}
@@ -237,7 +239,7 @@ func TestDefaultImageWithoutSkill(t *testing.T) {
 	}
 
 	r := startImageRun(t, nil, []string{"base", "docs"}, "docs",
-		agent.SendInput{User: "u1"}, func(n int32) []string {
+		agent.SendInput{Tenant: "t1", User: "u1"}, func(n int32) []string {
 			if n == 1 {
 				return toolCall("bash", `{"code":`+strconv.Quote("echo hi")+`}`)
 			}
@@ -246,7 +248,7 @@ func TestDefaultImageWithoutSkill(t *testing.T) {
 
 	r.output()
 	var a session.Assignment
-	sid := session.SandboxID("t1", "s1")
+	sid := testSandboxID("t1", "s1")
 	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
 	}
@@ -276,6 +278,7 @@ func TestActivateSkillShowsImageTools(t *testing.T) {
 		return text("done")
 	}
 	in := agent.SendInput{
+		Tenant: "t1",
 		User:   "u1",
 		Space:  "sp1",
 		Roles:  []string{"member"},
@@ -336,6 +339,7 @@ func toolContents(messages []llm.Message) []string {
 }
 
 var scriptSkillInput = agent.SendInput{
+	Tenant: "t1",
 	User:   "u1",
 	Space:  "sp1",
 	Roles:  []string{"member"},
@@ -373,7 +377,7 @@ func TestSkillFilesPresentAfterImageSwitch(t *testing.T) {
 	}
 
 	var a session.Assignment
-	if err := r.ing.Call(r.ctx, "SandboxSession", session.SandboxID("t1", "s1"), "GetAssignment", nil, &a); err != nil {
+	if err := r.ing.Call(r.ctx, "SandboxSession", testSandboxID("t1", "s1"), "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
 	}
 	if a.Image != "docs" {
@@ -390,7 +394,7 @@ func TestSkillFilesRestagedAfterRecreate(t *testing.T) {
 	}
 
 	var ing *restatex.Ingress
-	sid := session.SandboxID("t1", "s1")
+	sid := testSandboxID("t1", "s1")
 	r := startImageRunOpts(t, scriptCatalog(t, "base"), []string{"base", "docs"}, "base",
 		imageRunOpts{onIngress: func(i *restatex.Ingress) { ing = i }}, scriptSkillInput,
 		func(n int32) []string {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -32,7 +33,12 @@ func validWorkflow() *RunWorkflow {
 }
 
 func validInput(runID string) RunInput {
-	return RunInput{Tenant: "t1", ThreadID: "s1", RunID: runID}
+	return RunInput{
+		Tenant:    "t1",
+		TenantKey: tenancy.KeyFor("https://tests.example", "t1"),
+		ThreadID:  "s1",
+		RunID:     runID,
+	}
 }
 
 // TestRunWorkflowValidate checks every value from outside the process that
@@ -53,7 +59,7 @@ func TestRunWorkflowValidate(t *testing.T) {
 		{name: "tenant with a slash", runID: "r1", in: RunInput{Tenant: "a/b", ThreadID: "s1"}, want: false},
 		{name: "empty thread", runID: "r1", in: RunInput{Tenant: "t1"}, want: false},
 		{name: "thread with a wildcard", runID: "r1", in: RunInput{Tenant: "t1", ThreadID: "*"}, want: false},
-		{name: "valid user", runID: "r1", in: RunInput{Tenant: "t1", User: "u1", ThreadID: "s1"}, want: true},
+		{name: "valid user", runID: "r1", in: RunInput{Tenant: "t1", TenantKey: tenancy.KeyFor("https://tests.example", "t1"), User: "u1", ThreadID: "s1"}, want: true},
 		{name: "user with a slash", runID: "r1", in: RunInput{Tenant: "t1", User: "a/b", ThreadID: "s1"}, want: false},
 	}
 	for _, tt := range tests {
@@ -139,23 +145,26 @@ func TestParseModels(t *testing.T) {
 	}
 }
 
-// TestParseThreadKey checks the "<tenant>/<thread>" key that becomes a
-// workspace bucket and a sandbox ID.
+// TestParseThreadKey checks the "<tenant key>/<thread>" key that is read back
+// from Restate and becomes a sandbox ID.
 func TestParseThreadKey(t *testing.T) {
 	t.Parallel()
+	validKey := tenancy.KeyFor("https://tests.example", "t1")
 	tests := []struct {
-		key   string
-		ok    bool
-		parts [2]string
+		key      string
+		ok       bool
+		tenant   tenancy.Key
+		threadID string
 	}{
-		{key: "t1/s1", ok: true, parts: [2]string{"t1", "s1"}},
+		{key: ThreadKey(validKey, "s1"), ok: true, tenant: validKey, threadID: "s1"},
+		{key: "t1/s1", ok: false},
 		{key: "t1", ok: false},
-		{key: "t1/", ok: false},
+		{key: validKey.String() + "/", ok: false},
 		{key: "/s1", ok: false},
-		{key: "t1/s1/extra", ok: false},
+		{key: ThreadKey(validKey, "s1") + "/extra", ok: false},
 		{key: "../s1", ok: false},
 		{key: "t1/../s1", ok: false},
-		{key: "t1/s.1", ok: false},
+		{key: validKey.String() + "/s.1", ok: false},
 	}
 	for _, tt := range tests {
 		tenant, threadID, err := parseThreadKey(tt.key)
@@ -163,8 +172,8 @@ func TestParseThreadKey(t *testing.T) {
 			t.Errorf("parseThreadKey(%q) error = %v, want ok=%v", tt.key, err, tt.ok)
 			continue
 		}
-		if tt.ok && (tenant != tt.parts[0] || threadID != tt.parts[1]) {
-			t.Errorf("parseThreadKey(%q) = %q, %q, want %q, %q", tt.key, tenant, threadID, tt.parts[0], tt.parts[1])
+		if tt.ok && (tenant != tt.tenant || threadID != tt.threadID) {
+			t.Errorf("parseThreadKey(%q) = %q, %q, want %q, %q", tt.key, tenant, threadID, tt.tenant, tt.threadID)
 		}
 	}
 }

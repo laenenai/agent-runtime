@@ -134,7 +134,7 @@ func startSkillRun(
 
 	in.Messages = userMessages("go")
 	var out agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", in, &out); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", in, &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if out.RunID == "" {
@@ -162,6 +162,7 @@ func TestSkillNotInTokenRefused(t *testing.T) {
 	}
 
 	r := startSkillRun(t, twoSkillCatalog(t), agent.SendInput{
+		Tenant: "t1",
 		User:   "u1",
 		Space:  "sp1",
 		Roles:  []string{"member"},
@@ -190,6 +191,7 @@ func TestCatalogLimitedToTokenSkills(t *testing.T) {
 	}
 
 	r := startSkillRun(t, twoSkillCatalog(t), agent.SendInput{
+		Tenant: "t1",
 		User:   "u1",
 		Space:  "sp1",
 		Roles:  []string{"member"},

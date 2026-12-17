@@ -35,6 +35,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -359,7 +360,7 @@ func (w *e2eWorld) runOutput(ctx context.Context, t *testing.T, runID string) ag
 // storedVersion reads the thread's newest verified settings version.
 func (w *e2eWorld) storedVersion(ctx context.Context, t *testing.T) uint64 {
 	t.Helper()
-	key := e2eTenant + "/" + kinauth.InternalThreadID(e2eIss, e2eThread)
+	key := agent.ThreadKey(tenancy.KeyFor(e2eIss, e2eTenant), kinauth.InternalThreadID(e2eIss, e2eThread))
 	var got kinauth.Settings
 	if err := w.ing.Call(ctx, "Thread", key, "Settings", nil, &got); err != nil {
 		t.Fatalf("Settings: %v", err)

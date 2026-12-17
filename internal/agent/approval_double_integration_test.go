@@ -154,7 +154,8 @@ func (r *destructiveRun) runToken() (string, error) {
 func (r *destructiveRun) send(ctx context.Context, t *testing.T) {
 	t.Helper()
 	var out agent.SendOutput
-	if err := r.ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{
+	if err := r.ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+		Tenant:   "t1",
 		Messages: userMessages("do it"),
 		User:     "u1",
 		Space:    "sp1",

@@ -26,6 +26,7 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -35,6 +36,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -169,7 +171,7 @@ func TestSendMessageStagesInputFiles(t *testing.T) {
 	}
 	run.waitFinished(ctx, t, res.GetRunId())
 
-	sid := session.SandboxID("t1", "s1")
+	sid := session.SandboxID(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
 	if sid == "" {
 		t.Fatal("sandbox ID is empty")
 	}

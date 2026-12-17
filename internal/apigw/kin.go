@@ -24,6 +24,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // Restate names the Kin thread handlers use. They address the registered
@@ -82,7 +83,7 @@ func (a *api) CreateThread(
 	}
 
 	var result agent.PutResult
-	key := settings.Tenant + "/" + internalID
+	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), internalID)
 	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
 		return nil, kinIngressError(err, connect.CodeAlreadyExists,
 			"the thread already holds different settings")
@@ -129,7 +130,7 @@ func (a *api) UpdateThreadSettings(
 	}
 
 	var result agent.PutResult
-	key := owner.Tenant + "/" + internalID
+	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), internalID)
 	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
 		return nil, kinIngressError(err, connect.CodeFailedPrecondition,
 			"the settings version is not newer than the stored one")
@@ -246,8 +247,9 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		return nil, unauthenticated("the message token was refused")
 	}
 
+	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
 	internalID := kinauth.InternalThreadID(token.Iss, token.Thread)
-	key := token.Tenant + "/" + internalID
+	key := agent.ThreadKey(tenantKey, internalID)
 	var stored kinauth.Settings
 	if err := a.sender.Call(ctx, threadService, key, settingsHandler, nil, &stored); err != nil {
 		return nil, unauthenticated("the thread was refused")
@@ -305,6 +307,7 @@ func (a *api) kinSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		User:            token.Sub,
 		Files:           files,
 		Tenant:          token.Tenant,
+		TenantKey:       tenantKey,
 		Space:           effective.Space,
 		Label:           start.Level,
 		KinThread:       true,

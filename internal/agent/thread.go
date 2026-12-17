@@ -18,6 +18,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // Thread state keys. They are part of the durable journal's meaning: changing
@@ -41,10 +42,11 @@ var threadStateTTL = 24 * time.Hour
 // IdleTimeout is the requester's sandbox idle timeout; zero means the thread
 // keeps its stored choice (a skill's suggestion, or the platform default).
 //
-// Tenant, Space, Roles, Label and Skills come from the verified run token, not
-// from the request body. The Thread key already names the tenant, so Tenant is
-// a consistency check rather than a second source: a disagreement means the
-// gateway passed on a token for a different tenant, and the turn is refused.
+// Tenant, TenantKey, Space, Roles, Label and Skills come from the verified run
+// token, not from the request body. The Thread key already names the tenant
+// key, so TenantKey is a consistency check rather than a second source: a
+// disagreement means the gateway passed on a token for a different tenant, and
+// the turn is refused. Tenant stays the raw tenant id, for claims only.
 type SendInput struct {
 	Messages []llm.Message `json:"messages,omitempty"`
 	// User is the authenticated user the run belongs to.
@@ -53,11 +55,12 @@ type SendInput struct {
 	Files       []proto.StageFile `json:"files,omitempty"`
 	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
 
-	Tenant string           `json:"tenant,omitempty"`
-	Space  string           `json:"space,omitempty"`
-	Roles  []string         `json:"roles,omitempty"`
-	Label  string           `json:"label,omitempty"`
-	Skills []authn.SkillRef `json:"skills,omitempty"`
+	Tenant    string           `json:"tenant,omitempty"`
+	TenantKey tenancy.Key      `json:"tenant_key,omitzero"`
+	Space     string           `json:"space,omitempty"`
+	Roles     []string         `json:"roles,omitempty"`
+	Label     string           `json:"label,omitempty"`
+	Skills    []authn.SkillRef `json:"skills,omitempty"`
 	// OutputGrant is the app's presigned POST policy for this run's exports.
 	// Nil keeps them in temporary storage for /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
@@ -105,7 +108,7 @@ type threadSettings struct {
 
 // ThreadObject is the Restate virtual object that owns one conversation's
 // coordination state and its active run. It is registered as "Thread" and
-// keyed by "<tenant>/<thread>".
+// keyed by "<tenant key>/<thread>".
 //
 // Invariant: at most one run is active for a thread, and a completion is
 // applied only to the run that is active. The conversation itself lives with
@@ -119,11 +122,11 @@ func (o *ThreadObject) ServiceName() string { return "Thread" }
 // the caller's conversation. A thread that already has a run gets a terminal
 // 409: the caller waits for the current run rather than starting a second.
 func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput, error) {
-	tenant, threadID, err := parseThreadKey(restate.Key(ctx))
+	tenantKey, threadID, err := parseThreadKey(restate.Key(ctx))
 	if err != nil {
 		return SendOutput{}, err
 	}
-	if in.Tenant != "" && in.Tenant != tenant {
+	if !in.TenantKey.IsZero() && in.TenantKey != tenantKey {
 		// The key and the token disagree about who the run is for. There is no
 		// safe way to pick one.
 		return SendOutput{}, restate.ToTerminalError(
@@ -182,7 +185,8 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 	}
 
 	restate.WorkflowSend(ctx, "Run", runID, "Run").Send(RunInput{
-		Tenant:          tenant,
+		Tenant:          in.Tenant,
+		TenantKey:       tenantKey,
 		User:            in.User,
 		ThreadID:        threadID,
 		RunID:           runID,
@@ -213,7 +217,7 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 // though this thread has ended. A thread with no sandbox archives and destroys
 // nothing, which makes End idempotent.
 func (o *ThreadObject) End(ctx restate.ObjectContext) error {
-	tenant, threadID, err := parseThreadKey(restate.Key(ctx))
+	tenantKey, threadID, err := parseThreadKey(restate.Key(ctx))
 	if err != nil {
 		return err
 	}
@@ -226,7 +230,7 @@ func (o *ThreadObject) End(ctx restate.ObjectContext) error {
 		// is using and orphan its completion.
 		return restate.ToTerminalError(errors.New("run in progress"), restate.WithErrorCode(409))
 	}
-	sandboxID := session.SandboxID(tenant, threadID)
+	sandboxID := session.SandboxID(tenantKey, threadID)
 	if !natsx.ValidID(sandboxID) {
 		return restate.TerminalErrorf("sandbox id: %v", natsx.ErrInvalidID)
 	}
@@ -274,15 +278,15 @@ type PutResult struct {
 // Restate runs one exclusive handler per object key at a time, so two racing
 // updates are ordered here and the highest version wins.
 func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s kinauth.Settings) (PutResult, error) {
-	tenant, threadID, err := parseThreadKey(restate.Key(ctx))
+	tenantKey, threadID, err := parseThreadKey(restate.Key(ctx))
 	if err != nil {
 		return PutResult{}, err
 	}
 	// The object key is the internal id, never Kin's raw thread id. Re-derive
-	// it from the document so a settings value cannot be stored on an object
+	// them from the document so a settings value cannot be stored on an object
 	// that belongs to another (iss, thread) pair.
 	if !kinauth.ValidThreadID(s.Thread) ||
-		s.Tenant != tenant ||
+		tenancy.KeyFor(s.Iss, s.Tenant) != tenantKey ||
 		kinauth.InternalThreadID(s.Iss, s.Thread) != threadID {
 		return PutResult{}, restate.ToTerminalError(
 			errors.New("settings name a different thread"),
@@ -468,23 +472,26 @@ func scheduleThreadExpire(ctx restate.ObjectContext, d time.Duration) {
 		Send(restate.Void{}, restate.WithDelay(d))
 }
 
-// parseThreadKey splits "<tenant>/<thread>" and validates both halves, which
-// become a workspace bucket name and a sandbox ID.
-func parseThreadKey(key string) (tenant, threadID string, err error) {
-	tenant, threadID, ok := strings.Cut(key, "/")
-	switch {
-	case !ok || tenant == "" || threadID == "" || strings.Contains(threadID, "/"):
-		return "", "", restate.TerminalErrorf("thread key must be <tenant>/<thread>")
-	case !natsx.ValidID(tenant):
-		return "", "", restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
-	case !natsx.ValidID(threadID):
-		return "", "", restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
+// parseThreadKey splits "<tenant key>/<thread>" and validates both halves,
+// which become a sandbox ID and a workspace address. The tenant half is read
+// back from the Restate key and must parse as a well-formed tenancy.Key.
+func parseThreadKey(key string) (tenantKey tenancy.Key, threadID string, err error) {
+	rawKey, threadID, ok := strings.Cut(key, "/")
+	if !ok || rawKey == "" || threadID == "" || strings.Contains(threadID, "/") {
+		return tenancy.Key{}, "", restate.TerminalErrorf("thread key must be <tenant key>/<thread>")
 	}
-	return tenant, threadID, nil
+	tenantKey, err = tenancy.ParseKey(rawKey)
+	if err != nil {
+		return tenancy.Key{}, "", restate.TerminalErrorf("tenant key: %v", tenancy.ErrInvalidKey)
+	}
+	if !natsx.ValidID(threadID) {
+		return tenancy.Key{}, "", restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
+	}
+	return tenantKey, threadID, nil
 }
 
 // ThreadIndexObject records which tenant and space own a Kin thread id. The
-// Thread object is keyed tenant/thread, so without this index a second
+// Thread object is keyed tenant key/thread, so without this index a second
 // CreateThread for the same thread id under another tenant would create a
 // second, unrelated thread instead of answering already_exists.
 type ThreadIndexObject struct{}

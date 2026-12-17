@@ -37,6 +37,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -283,7 +284,7 @@ func updateThread(ctx context.Context, c threadsv1connect.ThreadServiceClient, r
 // kinInternalKey is the Restate key of a Kin thread: the tenant plus the
 // derived internal id, never Kin's raw thread id.
 func kinInternalKey(tenant, thread string) string {
-	return tenant + "/" + kinauth.InternalThreadID(kinTestIssuer, thread)
+	return agent.ThreadKey(tenancy.KeyFor(kinTestIssuer, tenant), kinauth.InternalThreadID(kinTestIssuer, thread))
 }
 
 // storedSettings reads the thread's newest verified settings through the

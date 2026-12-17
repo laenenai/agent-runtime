@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -91,7 +92,11 @@ var modelMaxAttempts uint = 6
 // through from the gateway. Space, roles and the skill names bound what the run
 // may do; Label seeds its classification.
 type RunInput struct {
-	Tenant string `json:"tenant"`
+	// Tenant is the raw tenant id, kept for claims only. It never becomes an
+	// address; TenantKey is the address derived from the verified issuer and
+	// tenant.
+	Tenant    string      `json:"tenant"`
+	TenantKey tenancy.Key `json:"tenant_key"`
 	// User is the authenticated user the run belongs to.
 	User        string        `json:"user,omitempty"`
 	ThreadID    string        `json:"thread_id"`
@@ -263,7 +268,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		}
 	}()
 
-	sandboxID := session.SandboxID(in.Tenant, in.ThreadID)
+	sandboxID := session.SandboxID(in.TenantKey, in.ThreadID)
 	if !natsx.ValidID(sandboxID) {
 		return RunOutput{}, restate.TerminalErrorf("sandbox id: %v", natsx.ErrInvalidID)
 	}
@@ -317,6 +322,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		w:               w,
 		attempt:         attempt,
 		tenant:          in.Tenant,
+		tenantKey:       in.TenantKey,
 		user:            in.User,
 		threadID:        in.ThreadID,
 		runID:           runID,
@@ -410,7 +416,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// conversation could never start another run. The slot is released
 		// BEFORE RUN_ERROR is published, so a client that sends its next
 		// message on seeing the event finds the thread free.
-		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
+		if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
 			return RunOutput{}, err
 		}
 		finishedAt, nowErr := journaledNow(ctx)
@@ -438,7 +444,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// file it was promised. End the run the same way a terminal loop error
 		// does, with the grant's own (URL-free) reason.
 		payload := runErrorMessage(err)
-		if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
+		if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
 			return RunOutput{}, err
 		}
 		finishedAt, err := journaledNow(ctx)
@@ -456,7 +462,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	unexported := d.unexported()
 	result = RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
 	// Release the thread before announcing the end (see the error path).
-	if err := completeThread(ctx, in.Tenant, in.ThreadID, runID); err != nil {
+	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
 		return RunOutput{}, err
 	}
 	finishedAt, err := journaledNow(ctx)
@@ -483,6 +489,8 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("run input names a different run")
 	case !natsx.ValidID(in.Tenant):
 		return restate.TerminalErrorf("tenant: %v", natsx.ErrInvalidID)
+	case in.TenantKey.IsZero():
+		return restate.TerminalErrorf("tenant key: %v", tenancy.ErrInvalidKey)
 	case in.User != "" && !natsx.ValidID(in.User):
 		return restate.TerminalErrorf("user: %v", natsx.ErrInvalidID)
 	case in.Space != "" && !natsx.ValidID(in.Space):
@@ -689,7 +697,7 @@ func (d *durableRun) effectiveSettings() (kinauth.Settings, error) {
 	if !d.kinThread {
 		return d.startedSettings, nil
 	}
-	newest, err := restate.Object[kinauth.Settings](d.ctx, "Thread", d.tenant+"/"+d.threadID, "Settings").
+	newest, err := restate.Object[kinauth.Settings](d.ctx, "Thread", ThreadKey(d.tenantKey, d.threadID), "Settings").
 		Request(restate.Void{})
 	if err != nil {
 		return kinauth.Settings{}, fmt.Errorf("agent: read thread settings: %w", err)
@@ -1033,6 +1041,7 @@ type durableRun struct {
 	ctx       restate.WorkflowContext
 	w         *RunWorkflow
 	tenant    string
+	tenantKey tenancy.Key
 	user      string
 	threadID  string
 	runID     string
@@ -1568,7 +1577,7 @@ func (d *durableRun) recordTool(call llm.ToolCall, result tools.Result) (tools.R
 			return tools.Result{}, err
 		}
 		d.idleTimeout = duration
-		if _, err := restate.Object[restate.Void](d.ctx, "Thread", d.tenant+"/"+d.threadID, "SetIdleTimeout").Request(duration); err != nil {
+		if _, err := restate.Object[restate.Void](d.ctx, "Thread", ThreadKey(d.tenantKey, d.threadID), "SetIdleTimeout").Request(duration); err != nil {
 			return tools.Result{}, fmt.Errorf("agent: store skill idle timeout: %w", err)
 		}
 	}
@@ -1946,8 +1955,8 @@ func journaledNow(ctx restate.Context) (time.Time, error) {
 }
 
 // completeThread clears the Thread object's active-run slot.
-func completeThread(ctx restate.WorkflowContext, tenant, threadID, runID string) error {
-	key := tenant + "/" + threadID
+func completeThread(ctx restate.WorkflowContext, tenantKey tenancy.Key, threadID, runID string) error {
+	key := ThreadKey(tenantKey, threadID)
 	if _, err := restate.Object[restate.Void](ctx, "Thread", key, "Complete").Request(CompleteInput{
 		RunID: runID,
 	}); err != nil {

@@ -222,10 +222,10 @@ func TestStopToolMidCallInterruptsSandbox(t *testing.T) {
 	startInflightStopper(ctx, t, watcher, &ing)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", agent.SendInput{Messages: userMessages("write then sleep")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("write then sleep")}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	sid := session.SandboxID("t1", "s1")
+	sid := testSandboxID("t1", "s1")
 	waitToolCallStart(ctx, t, js, send.RunID, "python")
 	waitSandboxExec(ctx, t, &ing, sid)
 
@@ -301,12 +301,13 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 
 	var send agent.SendOutput
 	sendInput := agent.SendInput{
+		Tenant:   "t1",
 		Messages: userMessages("call the slow tool"),
 		User:     "u1",
 		Space:    "sp1",
 		Roles:    []string{"member"},
 	}
-	if err := ing.Call(ctx, "Thread", "t1/s1", "Send", sendInput, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", sendInput, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	select {
@@ -404,20 +405,21 @@ func TestKillRunsCancelsRunningRuns(t *testing.T) {
 	sends := make(map[string]agent.SendOutput, 3)
 	for _, tc := range []struct {
 		thread string
+		tenant string
 		text   string
 	}{
-		{"t1/s1", "sleep one"},
-		{"t1/s2", "sleep two"},
-		{"t2/b1", "quick finish"},
+		{testThreadKey("t1", "s1"), "t1", "sleep one"},
+		{testThreadKey("t1", "s2"), "t1", "sleep two"},
+		{testThreadKey("t2", "b1"), "t2", "quick finish"},
 	} {
 		var out agent.SendOutput
-		if err := ing.Call(ctx, "Thread", tc.thread, "Send", agent.SendInput{Messages: userMessages(tc.text)}, &out); err != nil {
+		if err := ing.Call(ctx, "Thread", tc.thread, "Send", agent.SendInput{Tenant: tc.tenant, Messages: userMessages(tc.text)}, &out); err != nil {
 			t.Fatalf("Send %s: %v", tc.thread, err)
 		}
 		sends[tc.thread] = out
 	}
 
-	for _, sid := range []string{session.SandboxID("t1", "s1"), session.SandboxID("t1", "s2")} {
+	for _, sid := range []string{testSandboxID("t1", "s1"), testSandboxID("t1", "s2")} {
 		waitSandboxExec(ctx, t, &ing, sid)
 	}
 	select {
@@ -431,14 +433,14 @@ func TestKillRunsCancelsRunningRuns(t *testing.T) {
 	putControlSwitch(ctx, t, js, controls.KindRuns, "", "t1", "tenant freeze")
 	killCtx, killCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer killCancel()
-	for _, thread := range []string{"t1/s1", "t1/s2"} {
+	for _, thread := range []string{testThreadKey("t1", "s1"), testThreadKey("t1", "s2")} {
 		waitRunErrorWithin(killCtx, t, js, sends[thread].RunID, 2*time.Second)
 	}
 
 	// The tenant-B run is still waiting on the model and must not have ended.
 	peekCtx, peekCancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	var peek agent.RunOutput
-	if err := waitWorkflowOutput(peekCtx, t, &ing, sends["t2/b1"].RunID, &peek); err == nil {
+	if err := waitWorkflowOutput(peekCtx, t, &ing, sends[testThreadKey("t2", "b1")].RunID, &peek); err == nil {
 		peekCancel()
 		t.Fatal("the tenant-B run ended before it was released; the runs switch crossed tenants")
 	}
@@ -446,7 +448,7 @@ func TestKillRunsCancelsRunningRuns(t *testing.T) {
 
 	close(releaseB)
 	var out agent.RunOutput
-	if err := waitWorkflowOutput(ctx, t, &ing, sends["t2/b1"].RunID, &out); err != nil {
+	if err := waitWorkflowOutput(ctx, t, &ing, sends[testThreadKey("t2", "b1")].RunID, &out); err != nil {
 		t.Fatalf("tenant-B WorkflowOutput: %v", err)
 	}
 	if out.Final != "done" {
@@ -494,7 +496,7 @@ func TestPendingApprovalDeniedWhenToolStopped(t *testing.T) {
 	startInflightStopper(ctx, t, watcher, &ing)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", "t1/a1", "Send", agent.SendInput{Messages: userMessages("write a note")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "a1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("write a note")}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	asked := waitApprovalRequest(ctx, t, js, send.RunID)

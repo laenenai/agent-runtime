@@ -17,6 +17,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -104,6 +105,7 @@ func kinLimitSettings(tenant, thread string) kinauth.Settings {
 func kinRunInput(s kinauth.Settings, runID string, msgIAT int64) agent.RunInput {
 	return agent.RunInput{
 		Tenant:          s.Tenant,
+		TenantKey:       tenancy.KeyFor(s.Iss, s.Tenant),
 		ThreadID:        s.Thread,
 		RunID:           runID,
 		Model:           "test-model",
@@ -130,7 +132,7 @@ func startKinLimitsRun(t *testing.T, w *agent.RunWorkflow, settings kinauth.Sett
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	key := settings.Tenant + "/" + in.ThreadID
+	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), in.ThreadID)
 	var put agent.PutResult
 	if err := ing.Call(ctx, "Thread", key, "PutSettings", settings, &put); err != nil {
 		t.Fatalf("seed thread settings: %v", err)
@@ -147,7 +149,7 @@ func (h *kinLimitsHarness) updateKinSettings(t *testing.T, settings kinauth.Sett
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var put agent.PutResult
-	if err := h.ing.Call(ctx, "Thread", settings.Tenant+"/"+settings.Thread, "PutSettings", settings, &put); err != nil {
+	if err := h.ing.Call(ctx, "Thread", agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), settings.Thread), "PutSettings", settings, &put); err != nil {
 		t.Fatalf("update thread settings: %v", err)
 	}
 }
