@@ -39,9 +39,9 @@ func TestListParses(t *testing.T) {
 		seen[tc.ID] = true
 
 		switch tc.Side {
-		case "runtime", "kin", "both":
+		case "runtime", "app", "both":
 		default:
-			t.Errorf("%s: side %q is not runtime, kin or both", tc.ID, tc.Side)
+			t.Errorf("%s: side %q is not runtime, app or both", tc.ID, tc.Side)
 		}
 		if !phasePattern.MatchString(tc.Phase) {
 			t.Errorf("%s: phase %q is not R1..R8", tc.ID, tc.Phase)

@@ -26,7 +26,7 @@ assertions is split, so a failure names the exact behaviour.
 |---|---|
 | `id` | `<AREA>-<n>`, area `[A-Z]{2,5}`; unique. R1's IDs are fixed by the R1 plan. |
 | `section` | The contract section that defines the behaviour, e.g. `2.2`, `12d.4`. |
-| `side` | `runtime`, `kin` or `both`: which side runs the assertion. |
+| `side` | `runtime`, `app` or `both`: which side runs the assertion (`app` is the app on the other side of the protocol, e.g. Kin). |
 | `phase` | `R1` … `R8`, from `docs/superpowers/plans/2026-12-16-kin-runtime-roadmap.md`. |
 | `status` | `specified` (exact inputs and expected answer written down) or `stub` (ID and intent reserved for a later phase). |
 | `given` | The inputs, exact where R1 is `specified`. |

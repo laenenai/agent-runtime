@@ -743,7 +743,7 @@
     {
       "id": "RUN-1",
       "section": "2.9",
-      "side": "kin",
+      "side": "app",
       "phase": "R3",
       "status": "stub",
       "then": "a call token with an unknown mjti is refused (401)"
@@ -751,7 +751,7 @@
     {
       "id": "RUN-2",
       "section": "2.9",
-      "side": "kin",
+      "side": "app",
       "phase": "R3",
       "status": "stub",
       "then": "a call token with an mjti of another thread or sub is refused (401)"
@@ -759,7 +759,7 @@
     {
       "id": "RUN-3",
       "section": "2.9",
-      "side": "kin",
+      "side": "app",
       "phase": "R3",
       "status": "stub",
       "then": "a call token past the run's maximum life is refused (401)"
@@ -767,7 +767,7 @@
     {
       "id": "ACT-1",
       "section": "2.6",
-      "side": "kin",
+      "side": "app",
       "phase": "R2",
       "status": "stub",
       "then": "kin-skills refuses act.kind skill and act.kind tool"
@@ -775,7 +775,7 @@
     {
       "id": "ACT-2",
       "section": "2.6",
-      "side": "kin",
+      "side": "app",
       "phase": "R2",
       "status": "stub",
       "then": "a Kin data API refuses act.kind runtime"
@@ -783,7 +783,7 @@
     {
       "id": "ACT-3",
       "section": "2.6",
-      "side": "kin",
+      "side": "app",
       "phase": "R2",
       "status": "stub",
       "then": "a Kin data API refuses a skill Kin did not answer STATE_ACTIVE for in that run"
@@ -791,7 +791,7 @@
     {
       "id": "LSN-1",
       "section": "3.4",
-      "side": "kin",
+      "side": "app",
       "phase": "R2",
       "status": "stub",
       "then": "a Connect GET to any method is refused"
@@ -879,7 +879,7 @@
     {
       "id": "CAN-2",
       "section": "10a",
-      "side": "kin",
+      "side": "app",
       "phase": "R3",
       "status": "stub",
       "then": "a call token after the cancel is refused by Kin"
@@ -943,7 +943,7 @@
     {
       "id": "AUD-1",
       "section": "12.1",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "kin-memory refuses act = runtime"
@@ -951,7 +951,7 @@
     {
       "id": "AUD-2",
       "section": "12.1",
-      "side": "kin",
+      "side": "app",
       "phase": "R2",
       "status": "stub",
       "then": "kin-agents refuses act.kind skill and act.kind tool"
@@ -959,7 +959,7 @@
     {
       "id": "AUD-3",
       "section": "12.1",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "kin-agents refuses act.kind runtime for any scope but run.context, run.land and run.transcript_grant"
@@ -967,7 +967,7 @@
     {
       "id": "AUD-4",
       "section": "12.1",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "kin-files refuses act.kind runtime for any scope but jobs.report"
@@ -975,7 +975,7 @@
     {
       "id": "MEM-1",
       "section": "12.4",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "a cancelled mjti gets 401"
@@ -983,7 +983,7 @@
     {
       "id": "MEM-2",
       "section": "12.4",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "an ended grant gets 401"
@@ -991,7 +991,7 @@
     {
       "id": "MEM-3",
       "section": "12.4",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "hidden, absent and foreign answers are byte-identical"
@@ -999,7 +999,7 @@
     {
       "id": "MEM-4",
       "section": "12.4",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "only_focus refuses the broadening tools"
@@ -1007,7 +1007,7 @@
     {
       "id": "MEM-5",
       "section": "12.4",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "a reused idempotency_key with another request is refused"
@@ -1247,7 +1247,7 @@
     {
       "id": "LWD-1",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "LandRun is accepted between the run's maximum life plus 60 s and plus 24 hours"
@@ -1255,7 +1255,7 @@
     {
       "id": "LWD-2",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "GetTranscriptGrant is accepted between the run's maximum life plus 60 s and plus 24 hours"
@@ -1263,7 +1263,7 @@
     {
       "id": "LWD-3",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "every other scope is refused between the run's maximum life plus 60 s and plus 24 hours"
@@ -1271,7 +1271,7 @@
     {
       "id": "LWD-4",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R4",
       "status": "stub",
       "then": "a cancelled or shredded run is refused in the landing window"
@@ -1279,7 +1279,7 @@
     {
       "id": "GRT-1",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "an upload to an existing key answers 409"
@@ -1287,7 +1287,7 @@
     {
       "id": "GRT-2",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a suffix with /, . or .., or over 128 characters, is refused"
@@ -1295,7 +1295,7 @@
     {
       "id": "GRT-3",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a 17th object on an output grant is refused"
@@ -1303,7 +1303,7 @@
     {
       "id": "GRT-4",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a 2nd object on a transcript grant is refused"
@@ -1311,7 +1311,7 @@
     {
       "id": "GRT-5",
       "section": "12.5",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a LandRun naming a blob under another run's grant answers blob_not_found, byte-identical to an absent blob"
@@ -1375,7 +1375,7 @@
     {
       "id": "JBK-1",
       "section": "12b",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a report for a job issued to another deployment is refused"
@@ -1383,7 +1383,7 @@
     {
       "id": "JBK-2",
       "section": "12b",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a report for a job issued to another tenant is refused"
@@ -1391,7 +1391,7 @@
     {
       "id": "JBK-3",
       "section": "12b",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a report for a cancelled job is refused"
@@ -1399,7 +1399,7 @@
     {
       "id": "JBK-4",
       "section": "12b",
-      "side": "kin",
+      "side": "app",
       "phase": "R6",
       "status": "stub",
       "then": "a report after the reporting window is refused"
@@ -1767,7 +1767,7 @@
     {
       "id": "CLS-1",
       "section": "12d.6",
-      "side": "kin",
+      "side": "app",
       "phase": "R8",
       "status": "stub",
       "then": "ListCommandsSince returns nothing addressed to another deployment"
@@ -1775,7 +1775,7 @@
     {
       "id": "CLS-2",
       "section": "12d.6",
-      "side": "kin",
+      "side": "app",
       "phase": "R8",
       "status": "stub",
       "then": "every reason in ListCommandsSince is empty"
@@ -1839,7 +1839,7 @@
     {
       "id": "TCT-1",
       "section": "12e",
-      "side": "kin",
+      "side": "app",
       "phase": "R7",
       "status": "stub",
       "then": "every Kin API refuses a runtime-tool-context+jwt"

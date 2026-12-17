@@ -75,13 +75,13 @@ tests:
   - {id: SH-48, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/v7-header.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_header"}
   - {id: SH-49, section: "4.7", side: both, phase: R1, status: specified, given: "fixture refused/pax-path-and-longname.tar.gz", when: "skill hash v1 is computed", then: "refused with bad_header"}
   - {id: SH-50, section: "4.7", side: both, phase: R1, status: specified, given: "fixture generated/compressed-too-large.tar.gz", when: "skill hash v1 is computed", then: "refused with compressed_too_large"}
-  - {id: RUN-1, section: "2.9", side: kin, phase: R3, status: stub, then: "a call token with an unknown mjti is refused (401)"}
-  - {id: RUN-2, section: "2.9", side: kin, phase: R3, status: stub, then: "a call token with an mjti of another thread or sub is refused (401)"}
-  - {id: RUN-3, section: "2.9", side: kin, phase: R3, status: stub, then: "a call token past the run's maximum life is refused (401)"}
-  - {id: ACT-1, section: "2.6", side: kin, phase: R2, status: stub, then: "kin-skills refuses act.kind skill and act.kind tool"}
-  - {id: ACT-2, section: "2.6", side: kin, phase: R2, status: stub, then: "a Kin data API refuses act.kind runtime"}
-  - {id: ACT-3, section: "2.6", side: kin, phase: R2, status: stub, then: "a Kin data API refuses a skill Kin did not answer STATE_ACTIVE for in that run"}
-  - {id: LSN-1, section: "3.4", side: kin, phase: R2, status: stub, then: "a Connect GET to any method is refused"}
+  - {id: RUN-1, section: "2.9", side: app, phase: R3, status: stub, then: "a call token with an unknown mjti is refused (401)"}
+  - {id: RUN-2, section: "2.9", side: app, phase: R3, status: stub, then: "a call token with an mjti of another thread or sub is refused (401)"}
+  - {id: RUN-3, section: "2.9", side: app, phase: R3, status: stub, then: "a call token past the run's maximum life is refused (401)"}
+  - {id: ACT-1, section: "2.6", side: app, phase: R2, status: stub, then: "kin-skills refuses act.kind skill and act.kind tool"}
+  - {id: ACT-2, section: "2.6", side: app, phase: R2, status: stub, then: "a Kin data API refuses act.kind runtime"}
+  - {id: ACT-3, section: "2.6", side: app, phase: R2, status: stub, then: "a Kin data API refuses a skill Kin did not answer STATE_ACTIVE for in that run"}
+  - {id: LSN-1, section: "3.4", side: app, phase: R2, status: stub, then: "a Connect GET to any method is refused"}
   - {id: APR-1, section: "9", side: both, phase: R3, status: stub, then: "every vector in fixtures/jcs-vectors.json reproduces"}
   - {id: APR-2, section: "9", side: runtime, phase: R3, status: stub, then: "a command whose action_hash differs from the pending action is refused"}
   - {id: APR-3, section: "9", side: runtime, phase: R3, status: stub, then: "on an app thread, an Approve without app_approval is refused, even from a caller with the approver role"}
@@ -92,7 +92,7 @@ tests:
   - {id: CTL-5, section: "10", side: runtime, phase: R3, status: stub, then: "resuming a skill leaves a tenant-level stop in force"}
   - {id: CTL-6, section: "10", side: runtime, phase: R3, status: stub, then: "resuming the tenant leaves the skill stop in force"}
   - {id: CAN-1, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel during a step stops the run at the next step boundary"}
-  - {id: CAN-2, section: "10a", side: kin, phase: R3, status: stub, then: "a call token after the cancel is refused by Kin"}
+  - {id: CAN-2, section: "10a", side: app, phase: R3, status: stub, then: "a call token after the cancel is refused by Kin"}
   - {id: CAN-3, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel while awaiting approval ends the run and the approval"}
   - {id: CAN-4, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel after the run finished answers stale"}
   - {id: CAN-5, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel before the run starts prevents it"}
@@ -100,15 +100,15 @@ tests:
   - {id: FAIL-1, section: "8", side: runtime, phase: R2, status: stub, then: "with Kin unreachable, an activation within 5 minutes of the last known answer uses it"}
   - {id: FAIL-2, section: "8", side: runtime, phase: R2, status: stub, then: "with Kin unreachable, an activation after 5 minutes fails closed"}
   - {id: FAIL-3, section: "8", side: runtime, phase: R2, status: stub, then: "artctl stops apply immediately whether or not Kin is reachable"}
-  - {id: AUD-1, section: "12.1", side: kin, phase: R4, status: stub, then: "kin-memory refuses act = runtime"}
-  - {id: AUD-2, section: "12.1", side: kin, phase: R2, status: stub, then: "kin-agents refuses act.kind skill and act.kind tool"}
-  - {id: AUD-3, section: "12.1", side: kin, phase: R4, status: stub, then: "kin-agents refuses act.kind runtime for any scope but run.context, run.land and run.transcript_grant"}
-  - {id: AUD-4, section: "12.1", side: kin, phase: R6, status: stub, then: "kin-files refuses act.kind runtime for any scope but jobs.report"}
-  - {id: MEM-1, section: "12.4", side: kin, phase: R4, status: stub, then: "a cancelled mjti gets 401"}
-  - {id: MEM-2, section: "12.4", side: kin, phase: R4, status: stub, then: "an ended grant gets 401"}
-  - {id: MEM-3, section: "12.4", side: kin, phase: R4, status: stub, then: "hidden, absent and foreign answers are byte-identical"}
-  - {id: MEM-4, section: "12.4", side: kin, phase: R4, status: stub, then: "only_focus refuses the broadening tools"}
-  - {id: MEM-5, section: "12.4", side: kin, phase: R4, status: stub, then: "a reused idempotency_key with another request is refused"}
+  - {id: AUD-1, section: "12.1", side: app, phase: R4, status: stub, then: "kin-memory refuses act = runtime"}
+  - {id: AUD-2, section: "12.1", side: app, phase: R2, status: stub, then: "kin-agents refuses act.kind skill and act.kind tool"}
+  - {id: AUD-3, section: "12.1", side: app, phase: R4, status: stub, then: "kin-agents refuses act.kind runtime for any scope but run.context, run.land and run.transcript_grant"}
+  - {id: AUD-4, section: "12.1", side: app, phase: R6, status: stub, then: "kin-files refuses act.kind runtime for any scope but jobs.report"}
+  - {id: MEM-1, section: "12.4", side: app, phase: R4, status: stub, then: "a cancelled mjti gets 401"}
+  - {id: MEM-2, section: "12.4", side: app, phase: R4, status: stub, then: "an ended grant gets 401"}
+  - {id: MEM-3, section: "12.4", side: app, phase: R4, status: stub, then: "hidden, absent and foreign answers are byte-identical"}
+  - {id: MEM-4, section: "12.4", side: app, phase: R4, status: stub, then: "only_focus refuses the broadening tools"}
+  - {id: MEM-5, section: "12.4", side: app, phase: R4, status: stub, then: "a reused idempotency_key with another request is refused"}
   - {id: RCX-1, section: "12.2", side: runtime, phase: R4, status: stub, then: "an item above the ceiling is dropped and never reaches the model"}
   - {id: RCX-2, section: "12.2", side: runtime, phase: R4, status: stub, then: "the run's label after GetRunContext is the join of the items' labels"}
   - {id: RCX-3, section: "12.2", side: runtime, phase: R4, status: stub, then: "only allowed_tools and the mechanics are offered"}
@@ -138,15 +138,15 @@ tests:
   - {id: QN-1, section: "12c", side: both, phase: R2, status: stub, then: "the bundle GET with org%2F<name> matches"}
   - {id: QN-2, section: "12c", side: both, phase: R2, status: stub, then: "a literal / or %252F answers 400"}
   - {id: QN-3, section: "12c", side: both, phase: R2, status: stub, then: "the skill-hash fixtures are unchanged"}
-  - {id: LWD-1, section: "12.5", side: kin, phase: R4, status: stub, then: "LandRun is accepted between the run's maximum life plus 60 s and plus 24 hours"}
-  - {id: LWD-2, section: "12.5", side: kin, phase: R4, status: stub, then: "GetTranscriptGrant is accepted between the run's maximum life plus 60 s and plus 24 hours"}
-  - {id: LWD-3, section: "12.5", side: kin, phase: R4, status: stub, then: "every other scope is refused between the run's maximum life plus 60 s and plus 24 hours"}
-  - {id: LWD-4, section: "12.5", side: kin, phase: R4, status: stub, then: "a cancelled or shredded run is refused in the landing window"}
-  - {id: GRT-1, section: "12.5", side: kin, phase: R6, status: stub, then: "an upload to an existing key answers 409"}
-  - {id: GRT-2, section: "12.5", side: kin, phase: R6, status: stub, then: "a suffix with /, . or .., or over 128 characters, is refused"}
-  - {id: GRT-3, section: "12.5", side: kin, phase: R6, status: stub, then: "a 17th object on an output grant is refused"}
-  - {id: GRT-4, section: "12.5", side: kin, phase: R6, status: stub, then: "a 2nd object on a transcript grant is refused"}
-  - {id: GRT-5, section: "12.5", side: kin, phase: R6, status: stub, then: "a LandRun naming a blob under another run's grant answers blob_not_found, byte-identical to an absent blob"}
+  - {id: LWD-1, section: "12.5", side: app, phase: R4, status: stub, then: "LandRun is accepted between the run's maximum life plus 60 s and plus 24 hours"}
+  - {id: LWD-2, section: "12.5", side: app, phase: R4, status: stub, then: "GetTranscriptGrant is accepted between the run's maximum life plus 60 s and plus 24 hours"}
+  - {id: LWD-3, section: "12.5", side: app, phase: R4, status: stub, then: "every other scope is refused between the run's maximum life plus 60 s and plus 24 hours"}
+  - {id: LWD-4, section: "12.5", side: app, phase: R4, status: stub, then: "a cancelled or shredded run is refused in the landing window"}
+  - {id: GRT-1, section: "12.5", side: app, phase: R6, status: stub, then: "an upload to an existing key answers 409"}
+  - {id: GRT-2, section: "12.5", side: app, phase: R6, status: stub, then: "a suffix with /, . or .., or over 128 characters, is refused"}
+  - {id: GRT-3, section: "12.5", side: app, phase: R6, status: stub, then: "a 17th object on an output grant is refused"}
+  - {id: GRT-4, section: "12.5", side: app, phase: R6, status: stub, then: "a 2nd object on a transcript grant is refused"}
+  - {id: GRT-5, section: "12.5", side: app, phase: R6, status: stub, then: "a LandRun naming a blob under another run's grant answers blob_not_found, byte-identical to an absent blob"}
   - {id: RES-1, section: "9a", side: both, phase: R4, status: stub, then: "with the asker removed from the space, resume mode answers context_revoked and the held action does not run"}
   - {id: RES-2, section: "9a", side: both, phase: R4, status: stub, then: "with an item of the read set erased, resume mode answers context_revoked and the held action does not run"}
   - {id: RES-3, section: "9a", side: both, phase: R4, status: stub, then: "with the held tool gone from allowed_tools, the continuation ends with tool_not_allowed"}
@@ -154,10 +154,10 @@ tests:
   - {id: SHC-2, section: "12.7", side: runtime, phase: R5, status: stub, then: "after ShredRun, its event payloads including approval.requested arguments cannot be read back"}
   - {id: SHC-3, section: "12.7", side: runtime, phase: R5, status: stub, then: "after ShredRun, its outbox entries cannot be read back"}
   - {id: SHC-4, section: "12.7", side: runtime, phase: R5, status: stub, then: "a shred cannot be resumed"}
-  - {id: JBK-1, section: "12b", side: kin, phase: R6, status: stub, then: "a report for a job issued to another deployment is refused"}
-  - {id: JBK-2, section: "12b", side: kin, phase: R6, status: stub, then: "a report for a job issued to another tenant is refused"}
-  - {id: JBK-3, section: "12b", side: kin, phase: R6, status: stub, then: "a report for a cancelled job is refused"}
-  - {id: JBK-4, section: "12b", side: kin, phase: R6, status: stub, then: "a report after the reporting window is refused"}
+  - {id: JBK-1, section: "12b", side: app, phase: R6, status: stub, then: "a report for a job issued to another deployment is refused"}
+  - {id: JBK-2, section: "12b", side: app, phase: R6, status: stub, then: "a report for a job issued to another tenant is refused"}
+  - {id: JBK-3, section: "12b", side: app, phase: R6, status: stub, then: "a report for a cancelled job is refused"}
+  - {id: JBK-4, section: "12b", side: app, phase: R6, status: stub, then: "a report after the reporting window is refused"}
   - {id: EMB-1, section: "12b", side: runtime, phase: R6, status: stub, then: "an embed job whose model_class does not clear the join of its inputs' labels is refused"}
   - {id: CTX-2, section: "12e", side: runtime, phase: R7, status: stub, then: "a message ctx key overrides the thread's key"}
   - {id: CTX-3, section: "12e", side: runtime, phase: R7, status: stub, then: "the tool context token carries only context_keys"}
@@ -203,8 +203,8 @@ tests:
   - {id: RST-7, section: "12d.6", side: both, phase: R8, status: stub, then: "after the restore, a connection whose static key was re-entered before the backup is unusable, Kin receives ReportSecretOutdated, and after re-entry it works again"}
   - {id: RST-8, section: "12d.6", side: both, phase: R8, status: stub, then: "a message token signed before the reopening is refused, and its jti is never accepted twice"}
   - {id: RST-9, section: "12d.6", side: both, phase: R8, status: stub, then: "a restored pending connect token older than 10 minutes is gone"}
-  - {id: CLS-1, section: "12d.6", side: kin, phase: R8, status: stub, then: "ListCommandsSince returns nothing addressed to another deployment"}
-  - {id: CLS-2, section: "12d.6", side: kin, phase: R8, status: stub, then: "every reason in ListCommandsSince is empty"}
+  - {id: CLS-1, section: "12d.6", side: app, phase: R8, status: stub, then: "ListCommandsSince returns nothing addressed to another deployment"}
+  - {id: CLS-2, section: "12d.6", side: app, phase: R8, status: stub, then: "every reason in ListCommandsSince is empty"}
   - {id: OPC-1, section: "12d.3", side: runtime, phase: R7, status: stub, then: "operator: runtime for a host not on the runtime's list answers invalid_argument"}
   - {id: OPC-2, section: "12d.3", side: runtime, phase: R7, status: stub, then: "a host removed from the list later gets the outside claim set"}
   - {id: CFR-1, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a second ConfirmConnect for an intent answers stale and changes nothing"}
@@ -212,7 +212,7 @@ tests:
   - {id: PW-2, section: "12e", side: runtime, phase: R7, status: stub, then: "two connections receive different sub values for one person"}
   - {id: PW-3, section: "12e", side: runtime, phase: R7, status: stub, then: "a runtime-operated connection receives the full set"}
   - {id: PW-4, section: "12e", side: runtime, phase: R7, status: stub, then: "ctx with a reserved key is refused"}
-  - {id: TCT-1, section: "12e", side: kin, phase: R7, status: stub, then: "every Kin API refuses a runtime-tool-context+jwt"}
+  - {id: TCT-1, section: "12e", side: app, phase: R7, status: stub, then: "every Kin API refuses a runtime-tool-context+jwt"}
   - {id: IDP-1, section: "12d.1", side: runtime, phase: R7, status: stub, then: "where the IdP supports DPoP or mTLS binding, the stored IdP refresh token is sender-constrained"}
   - {id: IDP-2, section: "12d.1", side: runtime, phase: R7, status: stub, then: "an IdP connection's token idle for 30 days is revoked and deleted"}
   - {id: CRD-1, section: "12d", side: runtime, phase: R7, status: stub, then: "Kin's OpenBao identity can write but not read or list"}
