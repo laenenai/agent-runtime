@@ -1,8 +1,11 @@
-# Lite Profile and Multi-App Implementation Plan
+# App Defaults, Quotas and Developer Experience (formerly: Lite Profile) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Let several apps use one runtime: a per-issuer registry with a `home` or `lite` profile, the lite profile as a supported integration (today's run-token path), per-app quotas, usage records and skill directories, neutral token names (behind Kin's agreement), and the developer experience (TypeScript client, guide, reference app).
+
+> **Revised 2026-12-17 for the one-protocol design** (`docs/specs/2026-12-17-one-protocol-design.md`). There is no lite profile: every app uses one protocol, and an app without a capability gets the built-in default. This plan now covers only **the built-in default per capability, quotas, usage, client libraries, the guide and a reference app**. Tasks 1–4 are **removed** (their work moved to `2026-12-17-one-protocol-migration.md` and the R3 delta). Tasks 5–6 stay. Tasks 7 and 9 are **changed** as noted. Task 8 stays. New Task 10 adds the defaults for the remaining capabilities. Where the text below says "lite issuer", read "an app without the capability"; where it says `kin-…`/`kinauth`, read `app-…`/`appauth`.
+
+**Goal (revised):** the built-in default per capability, per-app quotas and usage records, the TypeScript client, the guide and a reference app. **Original goal, kept for history:** Let several apps use one runtime: a per-issuer registry with a `home` or `lite` profile, the lite profile as a supported integration (today's run-token path), per-app quotas, usage records and skill directories, neutral token names (behind Kin's agreement), and the developer experience (TypeScript client, guide, reference app).
 
 **Architecture:** One issuer registry file (`ISSUERS_FILE`, formerly `KIN_ISSUERS_FILE`) lists every app with its profile. Home issuers keep the Kin-contract verification (`internal/kinauth`). Lite issuers get one `authn.Verifier` each. The gateway picks the verifier from the token's issuer entry; the token never chooses its profile. Tenant separation (`2026-12-17-tenant-separation.md`) is a prerequisite.
 
@@ -34,6 +37,9 @@
 
 ### Task 1: One issuer registry with profiles
 
+> **REMOVED:** moved to the migration plan, Task 2 (issuer entry with capabilities).
+
+
 **Files:**
 - Modify: `internal/kinauth/registry.go` (the `Issuer` gains `Profile` (`home`|`lite`), `Quotas`, `SkillsDirs`; the loader accepts `ISSUERS_FILE`, and `KIN_ISSUERS_FILE` as a deprecated alias), `cmd/apigw/main.go`, `deploy/dev/kin-issuers.yaml` → `deploy/dev/issuers.yaml` (the Kin dev entry plus a lite dev entry for the dev issuer), `scripts/dev.sh`.
 - Test: `internal/kinauth/registry_profile_test.go`
@@ -52,6 +58,9 @@
 - [ ] **Step 5: Commit** `feat(issuers): one registry with home and lite profiles`
 
 ### Task 2: Lite verification per issuer
+
+> **REMOVED:** there is no lite verifier; every app signs app-… objects (migration plan Task 1, R3 delta 7 removes the run-token path).
+
 
 **Files:**
 - Modify: `internal/authn/authn.go` (`NewVerifier` per issuer; require header `typ: app-run+jwt`), `internal/apigw/auth.go` and `internal/apigw/server.go` (choose the verifier by the issuer entry), `cmd/apigw/main.go` (build one verifier per lite entry; `APP_ISSUER` and `APP_JWKS_URL` become a deprecated single lite entry in dev only), `cmd/devissuer/main.go` (sign `typ: app-run+jwt`), `internal/cli/chat` if it builds run tokens.
@@ -72,6 +81,9 @@
 
 ### Task 3: Profile enforcement and threads bound to their issuer
 
+> **REMOVED:** no profiles to enforce. Binding a thread to its issuer is already done by tenant separation and the thread key (issuer, thread).
+
+
 **Files:**
 - Modify: `internal/apigw/server.go`, `internal/apigw/kin.go` (refuse a lite issuer on the home APIs: `CreateThread`, `UpdateThreadSettings`, `ApplyKinControl`, `Approve.kin_approval`, `SendMessage.continuation`; refuse a home issuer on run-token paths), `internal/agent/thread.go` (the Thread state records the `IssuerKey` on first use; any later call with another issuer key is refused).
 - Test: `internal/apigw/profile_test.go`, `internal/agent/thread_issuer_integration_test.go`
@@ -88,6 +100,9 @@
 - [ ] **Step 5: Commit** `feat(apigw): profiles enforced per issuer; threads bound to their issuer`
 
 ### Task 4: Neutral token names (WAITS for Kin's agreement on addendum N-1)
+
+> **REMOVED:** neutral names without aliases are migration plan Task 1.
+
 
 **Files:**
 - Modify: `internal/kinauth/jws.go` and `registry.go` (an alias table: each neutral name ↔ its `kin-…` name, both mapped to one object type; the endpoint check compares object types), `docs/contracts/kin-skills-v1/README.md` (addendum N-1, as agreed), `docs/contracts/kin-skills-v1/conformance/tests.yaml` and `.json` (new IDs NAME-1, NAME-2).
@@ -142,6 +157,9 @@
 
 ### Task 7: Skills for lite apps
 
+> **CHANGED:** this is the built-in default of the `skills` capability: an app without `skills` uses its `skills_dir`. Read `Issuer.SkillsDirs` as `Issuer.SkillsDir` from the issuer entry; no profile check.
+
+
 **Files:**
 - Modify: `internal/skills/dirs.go` (load skill sets per issuer from `Issuer.SkillsDirs`), the run start in `internal/agent/run.go` (a lite run's skills are resolved only within its issuer's set, by name and skill hash v1), `cmd/runtime/main.go`.
 - Test: `internal/skills/perapp_test.go`
@@ -171,6 +189,9 @@
 
 ### Task 9: Guide and lite reference app
 
+> **CHANGED:** the reference app is "an app with no capabilities": it signs app-thread-settings, app-message (with the history digest), app-approval, app-control and app-watch objects with its own key, and gets results through WatchRun and an output grant. No run token, no GetArtifact.
+
+
 **Files:**
 - Create: `examples/lite-app/main.go` (signs run tokens with its own Ed25519 key, serves `/.well-known/jwks.json`, sends a message with history and an input file, streams `WatchRun`, fetches the artifact), `examples/lite-app/README.md`, `internal/apigw/lite_reference_integration_test.go`
 - Modify: `docs/api/guide.md` (the "Integrate your app" chapter), `mise.toml` (`example:lite`), `deploy/dev/issuers.yaml` (an entry for the example app on loopback).
@@ -184,6 +205,11 @@
   - errors, quotas, and when to choose home.
 - [ ] **Step 4:** Run `mise exec -- go test ./internal/apigw/ -run TestLiteReferenceApp -count=1`, then `mise run check`. Expected: PASS, exit 0.
 - [ ] **Step 5: Commit** `docs(api): integrate-your-app guide and a lite reference app`
+
+### Task 10: Built-in defaults for the other capabilities (NEW)
+
+**Files:**
+- Modify: `internal/appauth/registry.go` (capability lookup), `internal/agent/run.go` and the tool registry (memory/data tools offered only with `memory`; landing only with `landing`; signals only with `signals`; jobs and connections refused without their capability), with a test per capability: `TestCapabilityDefaultsWhenOff` (each capability off → its default; no call to an app endpoint is ever made), `TestCapabilityOnUsesApp` (on → the app's endpoint with the configured audience).
 
 ## Order
 

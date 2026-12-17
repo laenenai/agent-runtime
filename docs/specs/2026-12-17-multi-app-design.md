@@ -59,6 +59,9 @@ threads, workspaces, encryption keys, audit subjects and run ownership.
 
 ## 3. Profiles
 
+> **Superseded (2026-12-17)** by `docs/specs/2026-12-17-one-protocol-design.md`: there are no profiles; every app uses one protocol with optional capabilities, and neutral names have no aliases. Kept for history.
+
+
 Each issuer entry in the registry names its `profile`.
 
 | | **home** (Kin) | **lite** |
@@ -87,6 +90,8 @@ Each issuer entry in the registry names its `profile`.
   and is generalised: a thread belongs to exactly one issuer and one profile.
 
 ## 4. Tenant separation
+
+> Still current: tenant separation is unchanged by the one-protocol design.
 
 **The tenant key**
 
@@ -133,6 +138,9 @@ buckets, controls KV, Restate state and the RUN_EVENTS stream), documented in
 the runbook with a `mise run dev:reset`. No dual-read period.
 
 ## 5. Generic names (contract proposal, needs Kin's agreement)
+
+> **Superseded (2026-12-17)** by `docs/specs/2026-12-17-one-protocol-design.md`: there are no profiles; every app uses one protocol with optional capabilities, and neutral names have no aliases. Kept for history.
+
 
 Proposed contract change (kin-skills-v1 addendum N-1, or v2):
 
@@ -185,6 +193,9 @@ An app is onboarded by one issuer entry (`deploy/<env>/issuers.yaml`, today
 
 ## 7. Skills for lite apps
 
+> **Superseded (2026-12-17)** by `docs/specs/2026-12-17-one-protocol-design.md`: there are no profiles; every app uses one protocol with optional capabilities, and neutral names have no aliases. Kept for history.
+
+
 - **v1:** each lite issuer entry names a runtime-managed `skills_dir`. Only
   the run token's `skills` claim selects from that directory (by name and
   skill hash v1). An app can never reach another app's directory or the
@@ -195,6 +206,9 @@ An app is onboarded by one issuer entry (`deploy/<env>/issuers.yaml`, today
   design §4) can replace per-app directories. It is not needed for v1.
 
 ## 8. Developer experience
+
+> **Superseded (2026-12-17)** by `docs/specs/2026-12-17-one-protocol-design.md`: there are no profiles; every app uses one protocol with optional capabilities, and neutral names have no aliases. Kept for history.
+
 
 - **Generated clients:**
   - **Go:** from the existing protos (`gen/go`).
