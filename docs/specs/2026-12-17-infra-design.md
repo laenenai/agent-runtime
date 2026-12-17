@@ -1,9 +1,10 @@
 # Cluster bootstrap, image pipeline and infrastructure as code — design
 
 - **Date:** 2026-12-17
-- **Status:** DRAFT for the owner's review. The owner chose OpenTofu (with
-  the `siderolabs/talos` provider) and Flux on 2026-12-17. Open points are
-  marked **[OPEN]**.
+- **Status:** Approved by the owner 2026-12-17: OpenTofu (with the
+  `siderolabs/talos` provider), Flux, Zot as the in-cluster registry mirror,
+  KubeSpan off, a separate `infra` repository, LiteLLM in the cluster.
+  Remaining open: Spegel (later, if needed) and the Kata decision.
 - **Related:** observability design (2026-12-17); multi-app design
   (2026-12-17); roadmap R6 (scan image, single-use warm pool); backlog RT-2;
   contract kin-skills-v1 §12d.6 (restore sweep, 30-day backups); spikes
@@ -282,15 +283,22 @@ infra/
 The agent-runtime repo keeps the image sources (`images/`), the service
 Dockerfiles and its `.gitlab-ci.yml`, which includes the shared CI templates.
 
-## 6. Open points for the owner
+## 6. Decisions and remaining open points
 
-1. **Registry:** Zot (small, a pull-through mirror) or Harbor (UI,
-   replication, built-in scanning).
-2. **KubeSpan:** off (one site network) or on (encrypted node-to-node).
-3. **Spegel** (peer-to-peer image sharing between nodes) later, if pulling
-   large images to all nodes is slow.
-4. **Separate `infra` repo** (proposed) or a folder in agent-runtime.
-5. **LiteLLM placement:** in the cluster (layer 5) or outside it, as today.
+Decided by the owner on 2026-12-17:
+1. **Registry mirror: Zot** (small, OCI-native pull-through mirror on a local
+   volume). Harbor is not used.
+2. **KubeSpan: off.** All nodes share one site network; node-to-node traffic
+   is protected by Cilium network policies (and WireGuard via Cilium only if
+   a later review requires it).
+3. **A separate `infra` repository** for OpenTofu, Talos patches, Flux and the
+   shared CI templates; agent-runtime keeps its image sources and CI file.
+4. **LiteLLM runs in the cluster** (layer 5), with its upstream API keys from
+   OpenBao through External Secrets and egress allowed only to the
+   configured model providers.
+
+Still open:
+5. **Spegel** later, if pulling large images to all nodes is slow.
 6. **The Kata decision,** after the hardware measurement; until then sandbox
    nodes run Firecracker.
 
