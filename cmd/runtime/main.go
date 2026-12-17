@@ -59,6 +59,10 @@ func run() error {
 	natsURL := envOr("NATS_URL", nats.DefaultURL)
 	listen := envOr("LISTEN", ":9080")
 	models := agent.ParseModels(os.Getenv("MODELS"), os.Getenv("MODEL"))
+	modelClasses, err := agent.ParseModelClasses(os.Getenv("MODEL_CLASSES"))
+	if err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
 	image := envOr("SANDBOX_IMAGE", agent.DefaultSandboxImage)
 	sandboxImages, err := parseSandboxImages(os.Getenv("SANDBOX_IMAGES"), image)
 	if err != nil {
@@ -239,6 +243,7 @@ func run() error {
 		LLM:              llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
 		Model:            models[0],
 		Models:           models,
+		ModelClasses:     modelClasses,
 		ModelWindows:     windows,
 		DefaultLabel:     envOr("DEFAULT_LABEL", "internal"),
 		IdleTimeoutMax:   idleMax,

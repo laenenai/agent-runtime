@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -128,6 +129,10 @@ type RunWorkflow struct {
 	// Models is the allowlist a run's model must appear in. Empty means the
 	// default is the only allowed model.
 	Models []string
+	// ModelClasses maps a model name to ModelClassLocal or ModelClassPublic.
+	// A Kin thread's model policy checks against it; a model with no entry is
+	// unknown and may not run on a Kin thread.
+	ModelClasses map[string]string
 	// ModelWindows maps a model name to its input window, read once from
 	// LiteLLM at startup. An unknown model uses DefaultContextWindow.
 	ModelWindows map[string]int
@@ -296,7 +301,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 		maxSteps:        maxSteps,
 		kinThread:       in.KinThread,
 		messageIAT:      in.MessageIAT,
-		startLabel:      startLabel,
+		runLabel:        startLabel,
 		startedSettings: in.StartedSettings,
 		effective:       in.StartedSettings,
 	}
@@ -308,14 +313,19 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (RunOutput, 
 	var out LoopOutput
 	err = d.checkRunStart()
 	if err == nil {
-		out, err = Loop(d, LoopInput{
-			System:   SystemPrompt(catalogList(runSkills), image, w.ImageTools[image]),
-			Model:    d.model,
-			Window:   w.contextWindow(d.model),
-			History:  withFileNote(in, untrustedHistory(in.History)),
-			Tools:    w.Registry.Specs(),
-			MaxSteps: maxSteps,
-		})
+		if reason := d.startStopReason(); reason != "" {
+			// The thread's policy refuses this run's model before any call.
+			out.StopReason = reason
+		} else {
+			out, err = Loop(d, LoopInput{
+				System:   SystemPrompt(catalogList(runSkills), image, w.ImageTools[image]),
+				Model:    d.model,
+				Window:   w.contextWindow(d.model),
+				History:  withFileNote(in, untrustedHistory(in.History)),
+				Tools:    w.Registry.Specs(),
+				MaxSteps: maxSteps,
+			})
+		}
 	}
 	if err != nil {
 		// A terminal error is our own bounded refusal (no sandbox capacity,
@@ -647,11 +657,14 @@ func (d *durableRun) CheckStep(done int) (string, error) {
 		return "", err
 	}
 	d.effective = effective
-	if len(effective.ModelPolicy.AllowedClasses) == 0 {
-		// An empty policy allows no model. It must not be read as allow-all.
+	if !d.modelAllowed(effective.ModelPolicy) {
+		// An empty policy allows no model, and neither does one whose class or
+		// model list excludes this run's model. It must not be read as allow-all.
 		return stopPolicy, nil
 	}
-	if !effective.Ceiling.Covers(d.startLabel) {
+	// currentLabel equals the message's start label until R4 raises it on reads.
+	currentLabel := d.runLabel
+	if !effective.Ceiling.Covers(currentLabel) {
 		return stopPolicy, nil
 	}
 	if done >= int(effective.Limits.ModelCalls) {
@@ -668,6 +681,46 @@ func (d *durableRun) CheckStep(done int) (string, error) {
 		return stopLimitTime, nil
 	}
 	return "", nil
+}
+
+// modelAllowed reports whether this run's model satisfies a thread policy: the
+// deployment must have classified it, its class must be allowed, and, when
+// allowed_models names any, the model must be on that list. A model with no
+// class, or with a class token the policy does not name, is refused.
+func (d *durableRun) modelAllowed(policy kinauth.ModelPolicy) bool {
+	class, ok := d.w.ModelClasses[d.model]
+	if !ok {
+		return false
+	}
+	var contractClass string
+	switch class {
+	case ModelClassLocal:
+		contractClass = "MODEL_CLASS_LOCAL"
+	case ModelClassPublic:
+		contractClass = "MODEL_CLASS_PUBLIC"
+	default:
+		return false
+	}
+	if !slices.Contains(policy.AllowedClasses, contractClass) {
+		return false
+	}
+	if len(policy.AllowedModels) > 0 && !slices.Contains(policy.AllowedModels, d.model) {
+		return false
+	}
+	return true
+}
+
+// startStopReason is the run-start enforcement of the thread's model policy.
+// It uses the settings the run started with; CheckStep re-checks the newest at
+// every step boundary. A legacy run has no policy.
+func (d *durableRun) startStopReason() string {
+	if !d.kinThread {
+		return ""
+	}
+	if !d.modelAllowed(d.effective.ModelPolicy) {
+		return stopPolicy
+	}
+	return ""
 }
 
 // activeElapsed is the run's age less the time it spent waiting for people.
@@ -786,9 +839,11 @@ type durableRun struct {
 	// stay the deployment's. startedSettings is the verified document the run
 	// began with and effective is the stricter-of view for the step in
 	// progress; both are read through effectiveSettings.
-	kinThread       bool
-	messageIAT      int64
-	startLabel      labels.Label
+	kinThread  bool
+	messageIAT int64
+	// runLabel is the run's current label, which the ceiling is checked
+	// against. It equals the message's start label until R4 raises it on reads.
+	runLabel        labels.Label
 	startedSettings kinauth.Settings
 	effective       kinauth.Settings
 	// approvals counts the requests this run has asked, and approvalWait is

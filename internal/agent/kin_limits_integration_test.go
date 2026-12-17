@@ -166,11 +166,13 @@ func (h *kinLimitsHarness) finish(ctx context.Context, t *testing.T, runID strin
 // sandbox, and a scripted model.
 func kinRunWorkflow(llmSrv *httptest.Server, registry *tools.Registry) *agent.RunWorkflow {
 	return &agent.RunWorkflow{
-		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
-		Model:    "test-model",
-		Models:   []string{"test-model"},
-		MaxSteps: 5,
-		Registry: registry,
+		LLM:    llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:  "test-model",
+		Models: []string{"test-model"},
+		// Every existing Kin limits test runs a local model.
+		ModelClasses: map[string]string{"test-model": "local"},
+		MaxSteps:     5,
+		Registry:     registry,
 	}
 }
 
@@ -443,6 +445,146 @@ func TestKinApprovalLimit(t *testing.T) {
 	}
 	if requests != 1 {
 		t.Errorf("approval requests = %d, want 1: the second is refused without asking", requests)
+	}
+}
+
+// TestKinModelClassNotAllowed proves a public model may not run under a
+// local-only policy, even though the model is on the deployment's allowlist.
+func TestKinModelClassNotAllowed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	var modelCalls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		modelCalls.Add(1)
+		return text("done")
+	})
+	settings := kinLimitSettings("t1", "s1")
+	settings.ModelPolicy = kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}}
+	in := kinRunInput(settings, "run8", time.Now().Unix())
+	w := kinRunWorkflow(llmSrv, tools.NewRegistry(&kinNoopTool{}))
+	w.ModelClasses = map[string]string{"test-model": "public"}
+	h := startKinLimitsRun(t, w, settings, in)
+
+	out := h.finish(ctx, t, in.RunID)
+	if out.StopReason != "stopped" {
+		t.Errorf("StopReason = %q, want stopped", out.StopReason)
+	}
+	if got := modelCalls.Load(); got != 0 {
+		t.Errorf("model calls = %d, want 0: a public model may not run under a local-only policy", got)
+	}
+}
+
+// TestKinModelNotInAllowedModels proves a model outside allowed_models is
+// refused even when its class is allowed.
+func TestKinModelNotInAllowedModels(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	var modelCalls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		modelCalls.Add(1)
+		return text("done")
+	})
+	settings := kinLimitSettings("t1", "s1")
+	settings.ModelPolicy = kinauth.ModelPolicy{
+		AllowedClasses: []string{"MODEL_CLASS_LOCAL"},
+		AllowedModels:  []string{"another-local"},
+	}
+	in := kinRunInput(settings, "run9", time.Now().Unix())
+	w := kinRunWorkflow(llmSrv, tools.NewRegistry(&kinNoopTool{}))
+	w.ModelClasses = map[string]string{"test-model": "local"}
+	h := startKinLimitsRun(t, w, settings, in)
+
+	out := h.finish(ctx, t, in.RunID)
+	if out.StopReason != "stopped" {
+		t.Errorf("StopReason = %q, want stopped", out.StopReason)
+	}
+	if got := modelCalls.Load(); got != 0 {
+		t.Errorf("model calls = %d, want 0: the model is not in allowed_models", got)
+	}
+}
+
+// TestKinUnknownModelClassRefused proves the run fails closed when the
+// deployment never classified its model.
+func TestKinUnknownModelClassRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	var modelCalls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		modelCalls.Add(1)
+		return text("done")
+	})
+	settings := kinLimitSettings("t1", "s1")
+	in := kinRunInput(settings, "run10", time.Now().Unix())
+	w := kinRunWorkflow(llmSrv, tools.NewRegistry(&kinNoopTool{}))
+	w.ModelClasses = map[string]string{"another-model": "local"}
+	h := startKinLimitsRun(t, w, settings, in)
+
+	out := h.finish(ctx, t, in.RunID)
+	if out.StopReason != "stopped" {
+		t.Errorf("StopReason = %q, want stopped", out.StopReason)
+	}
+	if got := modelCalls.Load(); got != 0 {
+		t.Errorf("model calls = %d, want 0: a model with no class is unknown", got)
+	}
+}
+
+// TestKinPolicyTightenedRemovesModelMidRun proves a tightened model policy
+// that no longer allows the run's model stops the run at its next step.
+func TestKinPolicyTightenedRemovesModelMidRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var modelCalls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		if modelCalls.Add(1) == 1 {
+			entered <- struct{}{}
+			<-release
+			return toolCall("noop", "{}")
+		}
+		return text("done")
+	})
+	tool := &kinNoopTool{}
+	settings := kinLimitSettings("t1", "s1")
+	settings.ModelPolicy = kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}}
+	in := kinRunInput(settings, "run11", time.Now().Unix())
+	w := kinRunWorkflow(llmSrv, tools.NewRegistry(tool))
+	w.ModelClasses = map[string]string{"test-model": "local"}
+	h := startKinLimitsRun(t, w, settings, in)
+
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatalf("the first model call never started: %v", ctx.Err())
+	}
+	tighter := settings
+	tighter.Version = 2
+	tighter.ModelPolicy = kinauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_PUBLIC"}}
+	h.updateKinSettings(t, tighter)
+	close(release)
+
+	out := h.finish(ctx, t, in.RunID)
+	if out.StopReason != "stopped" {
+		t.Errorf("StopReason = %q, want stopped", out.StopReason)
+	}
+	if got := modelCalls.Load(); got != 1 {
+		t.Errorf("model calls = %d, want 1: the policy tightening applies from the next step", got)
 	}
 }
 

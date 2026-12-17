@@ -1,6 +1,48 @@
 package agent
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
+
+// The model classes a Kin thread's policy names (README §2.3). The deployment's
+// MODEL_CLASSES maps a model to one of these, and a model with no class is
+// unknown: a Kin run refuses to call it rather than assuming it is safe.
+const (
+	ModelClassLocal  = "local"
+	ModelClassPublic = "public"
+)
+
+// ParseModelClasses builds the deployment's model-class map from MODEL_CLASSES,
+// a comma-separated list of model=class entries. MODELS names the models the
+// deployment may call; this names which of them run locally and which are
+// public. A malformed or repeated conflicting entry is a startup error, and an
+// unknown class is refused so a typo cannot silently unclassify a model.
+func ParseModelClasses(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		model, class, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, fmt.Errorf("agent: MODEL_CLASSES: %q is not model=class", entry)
+		}
+		model, class = strings.TrimSpace(model), strings.TrimSpace(class)
+		if model == "" || class == "" {
+			return nil, fmt.Errorf("agent: MODEL_CLASSES: %q is not model=class", entry)
+		}
+		if class != ModelClassLocal && class != ModelClassPublic {
+			return nil, fmt.Errorf("agent: MODEL_CLASSES: unknown class %q", class)
+		}
+		if previous, seen := out[model]; seen && previous != class {
+			return nil, fmt.Errorf("agent: MODEL_CLASSES: %q is repeated with another class", model)
+		}
+		out[model] = class
+	}
+	return out, nil
+}
 
 // DefaultContextWindow is the model window assumed when the gateway did not
 // report one. It is deliberately generous: a wrong smaller window would drop
