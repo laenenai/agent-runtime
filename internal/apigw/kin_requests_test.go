@@ -12,7 +12,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// TestKinApplyControlUnimplemented proves ApplyKinControl refuses a control
+// TestKinApplyControlUnimplemented proves ApplyAppControl refuses a control
 // command until the Kin control path lands, even for an authenticated caller.
 func TestKinApplyControlUnimplemented(t *testing.T) {
 	t.Parallel()
@@ -20,7 +20,7 @@ func TestKinApplyControlUnimplemented(t *testing.T) {
 	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
-	_, err := c.ApplyKinControl(ctx, controlRequest(&v1.ApplyKinControlRequest{
+	_, err := c.ApplyAppControl(ctx, controlRequest(&v1.ApplyAppControlRequest{
 		Command: "compact-kin-control-jws",
 	}, "platform_admin", "t1", "u1"))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
@@ -41,7 +41,7 @@ func TestKinApproveUnimplemented(t *testing.T) {
 		RunId:       "r1",
 		ApprovalId:  "aw1",
 		Approved:    true,
-		KinApproval: "compact-kin-approval-jws",
+		AppApproval: "compact-kin-approval-jws",
 	}), tokenFor(t, "t1", "s1")))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
 		t.Fatalf("code = %v, want Unimplemented (err: %v)", code, err)
@@ -64,7 +64,7 @@ func TestKinSendContinuationUnimplemented(t *testing.T) {
 		ThreadId: "s1",
 		Continuation: &v1.Continuation{
 			PrevRunId:   "r0",
-			KinApproval: "compact-kin-approval-jws",
+			AppApproval: "compact-kin-approval-jws",
 		},
 	}), tokenFor(t, "t1", "s1")))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {

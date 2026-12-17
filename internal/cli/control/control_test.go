@@ -49,13 +49,13 @@ func (f *fakeClient) List(_ context.Context, req *connect.Request[v1.ListRequest
 	return connect.NewResponse(&v1.ListResponse{}), nil
 }
 
-// ApplyKinControl completes the generated client interface; artctl does not
+// ApplyAppControl completes the generated client interface; artctl does not
 // send Kin control commands.
-func (f *fakeClient) ApplyKinControl(_ context.Context, _ *connect.Request[v1.ApplyKinControlRequest]) (*connect.Response[v1.ApplyKinControlResponse], error) {
+func (f *fakeClient) ApplyAppControl(_ context.Context, _ *connect.Request[v1.ApplyAppControlRequest]) (*connect.Response[v1.ApplyAppControlResponse], error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	return connect.NewResponse(&v1.ApplyKinControlResponse{}), nil
+	return connect.NewResponse(&v1.ApplyAppControlResponse{}), nil
 }
 
 // TestKillCommandBuildsRequest proves artctl kill turns its positional kind and

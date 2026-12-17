@@ -221,9 +221,9 @@ type Continuation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// PrevRunId is the run id of the run that ended awaiting approval.
 	PrevRunId string `protobuf:"bytes,1,opt,name=prev_run_id,json=prevRunId,proto3" json:"prev_run_id,omitempty"`
-	// KinApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+	// AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
 	// on that run's pending approval. Its run and mjti name the previous run.
-	KinApproval   string `protobuf:"bytes,2,opt,name=kin_approval,json=kinApproval,proto3" json:"kin_approval,omitempty"`
+	AppApproval   string `protobuf:"bytes,2,opt,name=app_approval,json=appApproval,proto3" json:"app_approval,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -265,9 +265,9 @@ func (x *Continuation) GetPrevRunId() string {
 	return ""
 }
 
-func (x *Continuation) GetKinApproval() string {
+func (x *Continuation) GetAppApproval() string {
 	if x != nil {
-		return x.KinApproval
+		return x.AppApproval
 	}
 	return ""
 }
@@ -482,7 +482,7 @@ const file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc = "" +
 	"\x05state\x18\x01 \x01(\tR\x05state\"Q\n" +
 	"\fContinuation\x12\x1e\n" +
 	"\vprev_run_id\x18\x01 \x01(\tR\tprevRunId\x12!\n" +
-	"\fkin_approval\x18\x02 \x01(\tR\vkinApproval\"1\n" +
+	"\fapp_approval\x18\x02 \x01(\tR\vappApproval\"1\n" +
 	"\x13CreateThreadRequest\x12\x1a\n" +
 	"\bsettings\x18\x01 \x01(\tR\bsettings\"^\n" +
 	"\x14CreateThreadResponse\x12\x1b\n" +

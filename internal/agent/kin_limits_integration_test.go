@@ -349,11 +349,11 @@ func TestKinCeilingStop(t *testing.T) {
 	}
 }
 
-// TestKinApprovalWait proves a Kin thread waits approval_wait_seconds for a
+// TestAppApprovalWait proves a Kin thread waits approval_wait_seconds for a
 // person, then denies. The wait does not count against limits.seconds. A
 // legacy thread keeps the fixed approvalTimeout: TestApprovalApproved asserts
 // its request carries 600 seconds.
-func TestKinApprovalWait(t *testing.T) {
+func TestAppApprovalWait(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}
@@ -400,10 +400,10 @@ func TestKinApprovalWait(t *testing.T) {
 	}
 }
 
-// TestKinApprovalLimit proves a run may ask max_approvals_per_run approvals;
+// TestAppApprovalLimit proves a run may ask max_approvals_per_run approvals;
 // the request that would exceed it ends the run. approval_wait_seconds = 0
 // refuses the first request at once, so the model can ask again immediately.
-func TestKinApprovalLimit(t *testing.T) {
+func TestAppApprovalLimit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}

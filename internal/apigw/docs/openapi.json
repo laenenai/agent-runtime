@@ -107,7 +107,7 @@
         "format": "date-time",
         "description": "A point in time in RFC 3339 format, with up to nanosecond precision. Output uses UTC (`Z`); input may use an offset from UTC."
       },
-      "laenenai.agentruntime.v1.ApplyKinControlRequest": {
+      "laenenai.agentruntime.v1.ApplyAppControlRequest": {
         "type": "object",
         "properties": {
           "command": {
@@ -116,24 +116,24 @@
             "description": "Command is the compact JWS (typ \"kin-control+jwt\") (§10)."
           }
         },
-        "title": "ApplyKinControlRequest",
+        "title": "ApplyAppControlRequest",
         "additionalProperties": false,
-        "description": "ApplyKinControlRequest carries one Kin-signed control command."
+        "description": "ApplyAppControlRequest carries one Kin-signed control command."
       },
-      "laenenai.agentruntime.v1.ApplyKinControlResponse": {
+      "laenenai.agentruntime.v1.ApplyAppControlResponse": {
         "type": "object",
         "properties": {
           "result": {
             "title": "result",
             "description": "Result is the command's disposition.",
-            "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlResponse.Result"
+            "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApplyAppControlResponse.Result"
           }
         },
-        "title": "ApplyKinControlResponse",
+        "title": "ApplyAppControlResponse",
         "additionalProperties": false,
-        "description": "ApplyKinControlResponse reports whether a control command was applied."
+        "description": "ApplyAppControlResponse reports whether a control command was applied."
       },
-      "laenenai.agentruntime.v1.ApplyKinControlResponse.Result": {
+      "laenenai.agentruntime.v1.ApplyAppControlResponse.Result": {
         "type": "string",
         "title": "Result",
         "enum": [
@@ -166,10 +166,10 @@
             "title": "confirmation",
             "description": "Confirmation is the typed phrase the approval.requested event showed.\n It is required for a destructive tool's approved=true answer and is\n ignored otherwise. The phrase comes from the runtime, never the model."
           },
-          "kinApproval": {
+          "appApproval": {
             "type": "string",
-            "title": "kin_approval",
-            "description": "KinApproval is the compact JWS (typ \"kin-approval+jwt\") carrying Kin's\n decision (§9). RunId, ApprovalId and Approved must then match it. A\n non-empty value is currently refused as unimplemented."
+            "title": "app_approval",
+            "description": "AppApproval is the compact JWS (typ \"kin-approval+jwt\") carrying Kin's\n decision (§9). RunId, ApprovalId and Approved must then match it. A\n non-empty value is currently refused as unimplemented."
           }
         },
         "title": "ApproveRequest",
@@ -234,10 +234,10 @@
             "title": "prev_run_id",
             "description": "PrevRunId is the run id of the run that ended awaiting approval."
           },
-          "kinApproval": {
+          "appApproval": {
             "type": "string",
-            "title": "kin_approval",
-            "description": "KinApproval is the compact JWS (typ \"kin-approval+jwt\") with the decision\n on that run's pending approval."
+            "title": "app_approval",
+            "description": "AppApproval is the compact JWS (typ \"kin-approval+jwt\") with the decision\n on that run's pending approval."
           }
         },
         "title": "Continuation",
@@ -781,14 +781,14 @@
     }
   ],
   "paths": {
-    "/laenenai.agentruntime.v1.ControlService/ApplyKinControl": {
+    "/laenenai.agentruntime.v1.ControlService/ApplyAppControl": {
       "post": {
         "tags": [
           "ControlService"
         ],
-        "summary": "ApplyKinControl",
-        "description": "ApplyKinControl applies a Kin-signed control command (§10). It answers\n applied or stale; a non-empty command is currently refused as\n unimplemented.",
-        "operationId": "laenenai.agentruntime.v1.ControlService.ApplyKinControl",
+        "summary": "ApplyAppControl",
+        "description": "ApplyAppControl applies a Kin-signed control command (§10). It answers\n applied or stale; a non-empty command is currently refused as\n unimplemented.",
+        "operationId": "laenenai.agentruntime.v1.ControlService.ApplyAppControl",
         "parameters": [
           {
             "name": "Connect-Protocol-Version",
@@ -813,7 +813,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlRequest"
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApplyAppControlRequest"
               }
             }
           },
@@ -835,7 +835,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlResponse"
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ApplyAppControlResponse"
                 }
               }
             }

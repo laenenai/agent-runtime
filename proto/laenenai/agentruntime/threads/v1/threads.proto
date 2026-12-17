@@ -77,9 +77,9 @@ message ShredRunResponse {
 message Continuation {
   // PrevRunId is the run id of the run that ended awaiting approval.
   string prev_run_id = 1;
-  // KinApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+  // AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
   // on that run's pending approval. Its run and mjti name the previous run.
-  string kin_approval = 2;
+  string app_approval = 2;
 }
 
 // CreateThreadRequest carries the first settings document of a thread.

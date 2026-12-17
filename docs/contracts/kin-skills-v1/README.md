@@ -163,7 +163,7 @@
   refuses the development issuer. The v1 `typ` names stay as written; generic
   names are a v2 matter.
 - **Caller authentication, as defence in depth:** `CreateThread`,
-  `UpdateThreadSettings`, `Approve` with a Kin command and `ApplyKinControl`
+  `UpdateThreadSettings`, `Approve` with a Kin command and `ApplyAppControl`
   also require Kin's service credential (mTLS with Kin's client certificate,
   pinned in the issuer's entry). The signature stays the authority.
 
@@ -792,7 +792,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   not cover it never sees them.
 - **The decision reaches the runtime as a Kin-signed approval command**
   through the runtime's `Approve` RPC (a new field
-  `ApproveRequest.kin_approval = 5`, the compact JWS; `run_id`, `approval_id`
+  `ApproveRequest.app_approval = 5`, the compact JWS; `run_id`, `approval_id`
   and `approved` must then match the command). Claims (`ApprovalCommand`):
 
   | Claim | Meaning |
@@ -814,7 +814,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   in that tenant, that `action_hash` equals the pending action's, and the
   confirmation phrase for a destructive tool. It then **drops its own
   approver-role check** for Kin threads: the signature is the authority.
-- **On a Kin thread, an `Approve` without `kin_approval` is refused**, whatever
+- **On a Kin thread, an `Approve` without `app_approval` is refused**, whatever
   role the caller has, so the role-based path cannot go around Kin's live
   decision. The runtime records the approver from Kin's signature.
 - **Lifetime and retries:** 300 s is confirmed by Kin. The command is also
@@ -902,10 +902,10 @@ Additive to §9. A run may wait for an approval longer than it may live.
 3. **Continuation.** Kin continues the run with a new `SendMessage`:
    - a fresh message token (new `jti`, so the continuation is a new run with
      its own `mjti`), with no new message;
-   - `continuation = {prev_run_id, kin_approval}`
+   - `continuation = {prev_run_id, app_approval}`
      (`SendMessageRequest.continuation = 9`, a runtime proto change;
      `laenenai.agentruntime.threads.v1.Continuation`).
-   The `kin_approval` is the §9 approval command; its `run` and `mjti` name
+   The `app_approval` is the §9 approval command; its `run` and `mjti` name
    the previous run, and its `approval` the held approval.
 4. **The runtime checks** the message token (§2.4) and the approval command
    (§9, with "pending" meaning held), then:
@@ -971,8 +971,8 @@ Additive to §9. A run may wait for an approval longer than it may live.
   - **A resume lifts the stop on exactly the target it names.** Resuming a
     skill does not lift a space-level or tenant-level stop, and resuming a
     tenant does not lift a skill, tool, space, thread or run stop.
-- **Delivery:** a new `ControlService.ApplyKinControl` RPC carrying the
-  compact JWS (`ApplyKinControlRequest.command`), POST only, with Kin's
+- **Delivery:** a new `ControlService.ApplyAppControl` RPC carrying the
+  compact JWS (`ApplyAppControlRequest.command`), POST only, with Kin's
   service credential (§2.2). Claims (`ControlCommand`):
 
   | Claim | Meaning |
@@ -1000,7 +1000,7 @@ Additive to §9. A run may wait for an approval longer than it may live.
 - **Ordering:** the runtime applies a command only when its `seq` is greater
   than the last `seq` it applied to that exact target. Any other command,
   including the same `seq` with a different `jti`, is **not applied** and is
-  answered `stale`, so Kin's outbox stops retrying it. `ApplyKinControl`
+  answered `stale`, so Kin's outbox stops retrying it. `ApplyAppControl`
   answers `applied` or `stale`. A late or re-signed old stop can therefore
   never undo a newer resume.
 - **Durability:** Kin's stops, with the last applied `seq` per target, are
@@ -1033,7 +1033,7 @@ to §10.
    does today). Kin records `(message jti ↔ run_id)` for audit and display.
 2. **The command** is a Kin-signed `kin-control+jwt` (§10) with
    `action: cancel_run` and `target: {kind: "thread", id: <thread>, mjti}`, under the same `seq`,
-   `decided`, 300 s life and outbox re-signing rules. `ApplyKinControl`
+   `decided`, 300 s life and outbox re-signing rules. `ApplyAppControl`
    answers `applied | stale`. Kin's door decides who may cancel (the asker or
    a space manager); the runtime performs no role check.
 3. **Kin cuts first.** From the decision on, Kin refuses every call token
@@ -1041,7 +1041,7 @@ to §10.
    the run is cut off from Kin data before the runtime acts.
 4. **The runtime stops the run** at the next step boundary, cancels a pending
    approval (Kin withdraws its inbox card), and ends the run with status
-   `cancelled {by: kin}` and no partial `LandRun` (§12). Content already
+   `cancelled {by: app}` and no partial `LandRun` (§12). Content already
    landed stays.
 5. **Edge cases:** a cancel for a finished run is answered `stale`; a cancel
    that arrives before the run starts makes the runtime refuse to start it
@@ -2016,7 +2016,7 @@ Kin's.
   claim without inputs are each refused; the §11.1 test vector reproduces.
 - **Approvals:** every vector in `fixtures/jcs-vectors.json` reproduces; a
   command whose `action_hash` differs from the pending action is refused; **on
-  a Kin thread, an `Approve` without `kin_approval` is refused**, even from a
+  a Kin thread, an `Approve` without `app_approval` is refused**, even from a
   caller with the approver role.
 - **Control ordering:** an old `stop` (lower `seq`) arriving after a newer
   `resume` for the same target is answered `stale` and changes nothing; a
@@ -2172,7 +2172,7 @@ Agreed by both leads; the owner approved the runtime's observability design on
 - **`traceparent` on every boundary call.** Both sides send a W3C
   `traceparent` header on every call across the boundary:
   - Kin to the runtime: `CreateThread`, `UpdateThreadSettings`, `SendMessage`,
-    `Approve`, `ApplyKinControl`, `PutConnection`, `ConfirmConnect`, `RunJob`;
+    `Approve`, `ApplyAppControl`, `PutConnection`, `ConfirmConnect`, `RunJob`;
   - the runtime to Kin: every call-token call and `LandRun`.
 - **A link, never a parent.** The receiver records an inbound `traceparent`
   as a span link, never as the parent of its own span, and it never
@@ -2191,7 +2191,7 @@ Agreed by both leads; the owner approved the runtime's observability design on
 - **No identities in telemetry.** No tenant, thread, run-owner, person or
   organisation id appears in any span attribute, log field or metric label on
   either side, and no pseudonym of one. The runtime may use its derived thread
-  key (`kt_…`) and run ids. Neither side returns trace data to the other
+  key (`at_…`) and run ids. Neither side returns trace data to the other
   beyond the opaque `trace_id` in run events.
 - **Development.** Both sides export OTLP to the same OpenObserve instance,
   told apart by `service.name` (the runtime's are `agent-runtime-<binary>`).
@@ -2295,7 +2295,7 @@ about.
 | Unicode answer (a) | Done (§4.1, §13): Cn refused first with a pinned 16.0.0 table; NFC tables ≥ 16.0.0 allowed; Kin's fold table from the vendored file. |
 | Service caller answer (b) | Done (§13). |
 | §9 (a) approvals | Done (§9): Kin-signed `kin-approval+jwt` through `Approve`, action hash v1 by RFC 8785 JCS with a test vector. |
-| §9 (b) controls | Done (§10): `kin-control+jwt` through `ApplyKinControl`; `artctl` local; most restrictive wins. |
+| §9 (b) controls | Done (§10): `kin-control+jwt` through `ApplyAppControl`; `artctl` local; most restrictive wins. |
 | §9 (c) availability | Kept pending the owner (§8.2), with Kin's limits (§6). |
 | §9 (d) other apps | Done (§2.2): per-issuer configuration; dev issuer refused in production. |
 | §9 (e) input labels | Done (§11): `inputs` digest over a JCS manifest with a test vector; labels on Kin data raise the run's label by join. |
@@ -2305,7 +2305,7 @@ about.
 | Item | Disposition |
 |---|---|
 | R3-1 control ordering | Done (§10): `seq` per `(tenant, target)` allocated by Kin at decision time; not greater than the last applied (including the same `seq` with a new `jti`) → not applied, answered `stale`; Kin's stops stored durably in the runtime's NATS KV bucket `controls`; `duration_seconds` from `decided_at`; 300 s confirmed with the outbox re-signing; Kin cuts its own data at once. Conformance tests added (§14). |
-| R3-2 approvals | Done (§9): on a Kin thread an `Approve` without `kin_approval` is refused, whatever the caller's role; conformance test added (§14). |
+| R3-2 approvals | Done (§9): on a Kin thread an `Approve` without `app_approval` is refused, whatever the caller's role; conformance test added (§14). |
 | R3-3 approval command | Done (§9): 300 s confirmed and bounded by `approval_wait_seconds`; the approver re-checked before each re-signing; `approval.requested` carries the run's current label and Kin shows the card only to approvers cleared for it. |
 | R3-4 precedence | Done (§10): a resume lifts exactly the target it names; `reason` reaches the model only as untrusted text in a delimited system notice. |
 | R3-5 run life | Done (§2.9, §13): the smaller of `max_run_seconds` at issue and now. |
@@ -2324,7 +2324,7 @@ Kin lead accepted the review under the product owner's delegation.
 | Item | Disposition |
 |---|---|
 | B1 `GetRunContext` audience | Done (§2.6, §12.1): on `kin-agents` with `act = runtime`, scope `run.context`. `kin-agents` accepts `runtime` for `run.context`, `run.land` and `run.transcript_grant` only; `kin-memory` and `kin-files` stay `skill`/`tool` (plus §12b's `jobs.report`). |
-| B2 approval continuation | Done (§9a): in-run wait, then landing as `AWAITING_APPROVAL` with `pending`; continuation by a new `SendMessage` with a fresh message token and `{prev_run_id, kin_approval}`; held state sealed for `approval_hold_seconds` (new required setting, ≤ 7 days, ≥ Kin's hold, Kin sets both); `continuation_expired`; `approval_mismatch` (Kin's addition); the held action runs first, exactly as hashed; `max_approvals_per_run` across the chain. |
+| B2 approval continuation | Done (§9a): in-run wait, then landing as `AWAITING_APPROVAL` with `pending`; continuation by a new `SendMessage` with a fresh message token and `{prev_run_id, app_approval}`; held state sealed for `approval_hold_seconds` (new required setting, ≤ 7 days, ≥ Kin's hold, Kin sets both); `continuation_expired`; `approval_mismatch` (Kin's addition); the held action runs first, exactly as hashed; `max_approvals_per_run` across the chain. |
 | B3 shred | Done (§12.7): per-thread key and per-run keys over everything the runtime holds, journal payloads included; `ShredThread`/`ShredRun` answer `shredded` when unreadable, physical removal ≤ 24 h; read-back conformance test (§14). |
 | B4 outputs and transcript | Done (§12.5): `LandedArtifact` (≤ 16); the transcript grant comes from `GetRunContext` (and `GetTranscriptGrant` when it expires), so no runtime `act` on `kin-files`; transcript JSON `v: 1`, ≤ 25 MiB (Kin's figure), never secrets, links or tokens. |
 | S1 idempotency levels | Done (§12.1): `NO_SIDE_EFFECTS` for `GetRunContext`, the searches and reads, consistently, since the read set is an audit side effect; POST-only listener. Kin confirms against its generator when reviewing this draft. |
@@ -2549,4 +2549,10 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | Cancel of a landed run | Done (§9a.9): a held (`AWAITING_APPROVAL`) run's cancel moves the hold from held to cancelled atomically and answers `applied`, after which a continuation is refused and the held action never runs; a final run's cancel is `stale`; a continuation claims only after moving held to decided atomically. Kin lead's ruling (R3 plan review round 4). Conformance CAN-7 (cancel first), CAN-9 (continuation first), CAN-8 (final run). |
+
+### Rename N-0 (neutral terms, first step of the one-protocol migration)
+
+| Item | Disposition |
+|---|---|
+| Neutral runtime terms | `ApplyKinControl` → `ApplyAppControl` (and its request/response messages); `ApproveRequest.kin_approval = 5` and `Continuation.kin_approval = 2` → `app_approval` (**the binary wire format is unchanged; JSON and Connect field names change**); `cancelled {by: kin}` → `cancelled {by: app}`; the runtime's derived thread key named `at_…`. Signed-object `typ` names and the contract's directory name change in the next step (one-protocol design, migration Task 1), with the Kin lead's agreement. |
 

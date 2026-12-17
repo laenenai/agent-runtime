@@ -533,7 +533,7 @@ func (a *api) Approve(
 	if err != nil {
 		return nil, err
 	}
-	if req.Msg.GetKinApproval() != "" {
+	if req.Msg.GetAppApproval() != "" {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("kin approval is not implemented"))
 	}
 	runID := req.Msg.GetRunId()

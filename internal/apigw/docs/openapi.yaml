@@ -386,27 +386,27 @@ components:
         - "2024-12-25T12:00:00Z"
       format: date-time
       description: A point in time in RFC 3339 format, with up to nanosecond precision. Output uses UTC (`Z`); input may use an offset from UTC.
-    laenenai.agentruntime.v1.ApplyKinControlRequest:
+    laenenai.agentruntime.v1.ApplyAppControlRequest:
       type: object
       properties:
         command:
           type: string
           title: command
           description: Command is the compact JWS (typ "kin-control+jwt") (§10).
-      title: ApplyKinControlRequest
+      title: ApplyAppControlRequest
       additionalProperties: false
-      description: ApplyKinControlRequest carries one Kin-signed control command.
-    laenenai.agentruntime.v1.ApplyKinControlResponse:
+      description: ApplyAppControlRequest carries one Kin-signed control command.
+    laenenai.agentruntime.v1.ApplyAppControlResponse:
       type: object
       properties:
         result:
           title: result
           description: Result is the command's disposition.
-          $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlResponse.Result'
-      title: ApplyKinControlResponse
+          $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyAppControlResponse.Result'
+      title: ApplyAppControlResponse
       additionalProperties: false
-      description: ApplyKinControlResponse reports whether a control command was applied.
-    laenenai.agentruntime.v1.ApplyKinControlResponse.Result:
+      description: ApplyAppControlResponse reports whether a control command was applied.
+    laenenai.agentruntime.v1.ApplyAppControlResponse.Result:
       type: string
       title: Result
       enum:
@@ -438,11 +438,11 @@ components:
             Confirmation is the typed phrase the approval.requested event showed.
              It is required for a destructive tool's approved=true answer and is
              ignored otherwise. The phrase comes from the runtime, never the model.
-        kinApproval:
+        appApproval:
           type: string
-          title: kin_approval
+          title: app_approval
           description: |-
-            KinApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+            AppApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
              decision (§9). RunId, ApprovalId and Approved must then match it. A
              non-empty value is currently refused as unimplemented.
       title: ApproveRequest
@@ -501,11 +501,11 @@ components:
           type: string
           title: prev_run_id
           description: PrevRunId is the run id of the run that ended awaiting approval.
-        kinApproval:
+        appApproval:
           type: string
-          title: kin_approval
+          title: app_approval
           description: |-
-            KinApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+            AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
              on that run's pending approval.
       title: Continuation
       additionalProperties: false
@@ -995,16 +995,16 @@ components:
 security:
   - runToken: []
 paths:
-  /laenenai.agentruntime.v1.ControlService/ApplyKinControl:
+  /laenenai.agentruntime.v1.ControlService/ApplyAppControl:
     post:
       tags:
         - ControlService
-      summary: ApplyKinControl
+      summary: ApplyAppControl
       description: |-
-        ApplyKinControl applies a Kin-signed control command (§10). It answers
+        ApplyAppControl applies a Kin-signed control command (§10). It answers
          applied or stale; a non-empty command is currently refused as
          unimplemented.
-      operationId: laenenai.agentruntime.v1.ControlService.ApplyKinControl
+      operationId: laenenai.agentruntime.v1.ControlService.ApplyAppControl
       parameters:
         - name: Connect-Protocol-Version
           in: header
@@ -1022,7 +1022,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlRequest'
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyAppControlRequest'
         required: true
       responses:
         default:
@@ -1036,7 +1036,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyKinControlResponse'
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ApplyAppControlResponse'
   /laenenai.agentruntime.v1.ControlService/List:
     post:
       tags:

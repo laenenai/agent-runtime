@@ -67,9 +67,9 @@ const (
 	ControlServiceResumeProcedure = "/laenenai.agentruntime.v1.ControlService/Resume"
 	// ControlServiceListProcedure is the fully-qualified name of the ControlService's List RPC.
 	ControlServiceListProcedure = "/laenenai.agentruntime.v1.ControlService/List"
-	// ControlServiceApplyKinControlProcedure is the fully-qualified name of the ControlService's
-	// ApplyKinControl RPC.
-	ControlServiceApplyKinControlProcedure = "/laenenai.agentruntime.v1.ControlService/ApplyKinControl"
+	// ControlServiceApplyAppControlProcedure is the fully-qualified name of the ControlService's
+	// ApplyAppControl RPC.
+	ControlServiceApplyAppControlProcedure = "/laenenai.agentruntime.v1.ControlService/ApplyAppControl"
 )
 
 // ThreadServiceClient is a client for the laenenai.agentruntime.v1.ThreadService service.
@@ -377,10 +377,10 @@ type ControlServiceClient interface {
 	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)
 	// List returns the active switches for the requested scope.
 	List(context.Context, *connect.Request[v1.ListRequest]) (*connect.Response[v1.ListResponse], error)
-	// ApplyKinControl applies a Kin-signed control command (§10). It answers
+	// ApplyAppControl applies a Kin-signed control command (§10). It answers
 	// applied or stale; a non-empty command is currently refused as
 	// unimplemented.
-	ApplyKinControl(context.Context, *connect.Request[v1.ApplyKinControlRequest]) (*connect.Response[v1.ApplyKinControlResponse], error)
+	ApplyAppControl(context.Context, *connect.Request[v1.ApplyAppControlRequest]) (*connect.Response[v1.ApplyAppControlResponse], error)
 }
 
 // NewControlServiceClient constructs a client for the laenenai.agentruntime.v1.ControlService
@@ -412,10 +412,10 @@ func NewControlServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(controlServiceMethods.ByName("List")),
 			connect.WithClientOptions(opts...),
 		),
-		applyKinControl: connect.NewClient[v1.ApplyKinControlRequest, v1.ApplyKinControlResponse](
+		applyAppControl: connect.NewClient[v1.ApplyAppControlRequest, v1.ApplyAppControlResponse](
 			httpClient,
-			baseURL+ControlServiceApplyKinControlProcedure,
-			connect.WithSchema(controlServiceMethods.ByName("ApplyKinControl")),
+			baseURL+ControlServiceApplyAppControlProcedure,
+			connect.WithSchema(controlServiceMethods.ByName("ApplyAppControl")),
 			connect.WithClientOptions(opts...),
 		),
 	}
@@ -426,7 +426,7 @@ type controlServiceClient struct {
 	stop            *connect.Client[v1.StopRequest, v1.StopResponse]
 	resume          *connect.Client[v1.ResumeRequest, v1.ResumeResponse]
 	list            *connect.Client[v1.ListRequest, v1.ListResponse]
-	applyKinControl *connect.Client[v1.ApplyKinControlRequest, v1.ApplyKinControlResponse]
+	applyAppControl *connect.Client[v1.ApplyAppControlRequest, v1.ApplyAppControlResponse]
 }
 
 // Stop calls laenenai.agentruntime.v1.ControlService.Stop.
@@ -444,9 +444,9 @@ func (c *controlServiceClient) List(ctx context.Context, req *connect.Request[v1
 	return c.list.CallUnary(ctx, req)
 }
 
-// ApplyKinControl calls laenenai.agentruntime.v1.ControlService.ApplyKinControl.
-func (c *controlServiceClient) ApplyKinControl(ctx context.Context, req *connect.Request[v1.ApplyKinControlRequest]) (*connect.Response[v1.ApplyKinControlResponse], error) {
-	return c.applyKinControl.CallUnary(ctx, req)
+// ApplyAppControl calls laenenai.agentruntime.v1.ControlService.ApplyAppControl.
+func (c *controlServiceClient) ApplyAppControl(ctx context.Context, req *connect.Request[v1.ApplyAppControlRequest]) (*connect.Response[v1.ApplyAppControlResponse], error) {
+	return c.applyAppControl.CallUnary(ctx, req)
 }
 
 // ControlServiceHandler is an implementation of the laenenai.agentruntime.v1.ControlService
@@ -459,10 +459,10 @@ type ControlServiceHandler interface {
 	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)
 	// List returns the active switches for the requested scope.
 	List(context.Context, *connect.Request[v1.ListRequest]) (*connect.Response[v1.ListResponse], error)
-	// ApplyKinControl applies a Kin-signed control command (§10). It answers
+	// ApplyAppControl applies a Kin-signed control command (§10). It answers
 	// applied or stale; a non-empty command is currently refused as
 	// unimplemented.
-	ApplyKinControl(context.Context, *connect.Request[v1.ApplyKinControlRequest]) (*connect.Response[v1.ApplyKinControlResponse], error)
+	ApplyAppControl(context.Context, *connect.Request[v1.ApplyAppControlRequest]) (*connect.Response[v1.ApplyAppControlResponse], error)
 }
 
 // NewControlServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -490,10 +490,10 @@ func NewControlServiceHandler(svc ControlServiceHandler, opts ...connect.Handler
 		connect.WithSchema(controlServiceMethods.ByName("List")),
 		connect.WithHandlerOptions(opts...),
 	)
-	controlServiceApplyKinControlHandler := connect.NewUnaryHandler(
-		ControlServiceApplyKinControlProcedure,
-		svc.ApplyKinControl,
-		connect.WithSchema(controlServiceMethods.ByName("ApplyKinControl")),
+	controlServiceApplyAppControlHandler := connect.NewUnaryHandler(
+		ControlServiceApplyAppControlProcedure,
+		svc.ApplyAppControl,
+		connect.WithSchema(controlServiceMethods.ByName("ApplyAppControl")),
 		connect.WithHandlerOptions(opts...),
 	)
 	return "/laenenai.agentruntime.v1.ControlService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -504,8 +504,8 @@ func NewControlServiceHandler(svc ControlServiceHandler, opts ...connect.Handler
 			controlServiceResumeHandler.ServeHTTP(w, r)
 		case ControlServiceListProcedure:
 			controlServiceListHandler.ServeHTTP(w, r)
-		case ControlServiceApplyKinControlProcedure:
-			controlServiceApplyKinControlHandler.ServeHTTP(w, r)
+		case ControlServiceApplyAppControlProcedure:
+			controlServiceApplyAppControlHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -527,6 +527,6 @@ func (UnimplementedControlServiceHandler) List(context.Context, *connect.Request
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ControlService.List is not implemented"))
 }
 
-func (UnimplementedControlServiceHandler) ApplyKinControl(context.Context, *connect.Request[v1.ApplyKinControlRequest]) (*connect.Response[v1.ApplyKinControlResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ControlService.ApplyKinControl is not implemented"))
+func (UnimplementedControlServiceHandler) ApplyAppControl(context.Context, *connect.Request[v1.ApplyAppControlRequest]) (*connect.Response[v1.ApplyAppControlResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.ControlService.ApplyAppControl is not implemented"))
 }

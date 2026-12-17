@@ -30,55 +30,55 @@ const (
 )
 
 // Result is the command's disposition.
-type ApplyKinControlResponse_Result int32
+type ApplyAppControlResponse_Result int32
 
 const (
 	// RESULT_UNSPECIFIED is the zero value and is never returned.
-	ApplyKinControlResponse_RESULT_UNSPECIFIED ApplyKinControlResponse_Result = 0
+	ApplyAppControlResponse_RESULT_UNSPECIFIED ApplyAppControlResponse_Result = 0
 	// RESULT_APPLIED means the command's seq was newer and it was applied.
-	ApplyKinControlResponse_RESULT_APPLIED ApplyKinControlResponse_Result = 1
+	ApplyAppControlResponse_RESULT_APPLIED ApplyAppControlResponse_Result = 1
 	// RESULT_STALE means the command's seq was not newer, so nothing changed.
-	ApplyKinControlResponse_RESULT_STALE ApplyKinControlResponse_Result = 2
+	ApplyAppControlResponse_RESULT_STALE ApplyAppControlResponse_Result = 2
 )
 
-// Enum value maps for ApplyKinControlResponse_Result.
+// Enum value maps for ApplyAppControlResponse_Result.
 var (
-	ApplyKinControlResponse_Result_name = map[int32]string{
+	ApplyAppControlResponse_Result_name = map[int32]string{
 		0: "RESULT_UNSPECIFIED",
 		1: "RESULT_APPLIED",
 		2: "RESULT_STALE",
 	}
-	ApplyKinControlResponse_Result_value = map[string]int32{
+	ApplyAppControlResponse_Result_value = map[string]int32{
 		"RESULT_UNSPECIFIED": 0,
 		"RESULT_APPLIED":     1,
 		"RESULT_STALE":       2,
 	}
 )
 
-func (x ApplyKinControlResponse_Result) Enum() *ApplyKinControlResponse_Result {
-	p := new(ApplyKinControlResponse_Result)
+func (x ApplyAppControlResponse_Result) Enum() *ApplyAppControlResponse_Result {
+	p := new(ApplyAppControlResponse_Result)
 	*p = x
 	return p
 }
 
-func (x ApplyKinControlResponse_Result) String() string {
+func (x ApplyAppControlResponse_Result) String() string {
 	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
 }
 
-func (ApplyKinControlResponse_Result) Descriptor() protoreflect.EnumDescriptor {
+func (ApplyAppControlResponse_Result) Descriptor() protoreflect.EnumDescriptor {
 	return file_laenenai_agentruntime_v1_runtime_proto_enumTypes[0].Descriptor()
 }
 
-func (ApplyKinControlResponse_Result) Type() protoreflect.EnumType {
+func (ApplyAppControlResponse_Result) Type() protoreflect.EnumType {
 	return &file_laenenai_agentruntime_v1_runtime_proto_enumTypes[0]
 }
 
-func (x ApplyKinControlResponse_Result) Number() protoreflect.EnumNumber {
+func (x ApplyAppControlResponse_Result) Number() protoreflect.EnumNumber {
 	return protoreflect.EnumNumber(x)
 }
 
-// Deprecated: Use ApplyKinControlResponse_Result.Descriptor instead.
-func (ApplyKinControlResponse_Result) EnumDescriptor() ([]byte, []int) {
+// Deprecated: Use ApplyAppControlResponse_Result.Descriptor instead.
+func (ApplyAppControlResponse_Result) EnumDescriptor() ([]byte, []int) {
 	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{27, 0}
 }
 
@@ -212,9 +212,9 @@ type Continuation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// PrevRunId is the run id of the run that ended awaiting approval.
 	PrevRunId string `protobuf:"bytes,1,opt,name=prev_run_id,json=prevRunId,proto3" json:"prev_run_id,omitempty"`
-	// KinApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+	// AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
 	// on that run's pending approval.
-	KinApproval   string `protobuf:"bytes,2,opt,name=kin_approval,json=kinApproval,proto3" json:"kin_approval,omitempty"`
+	AppApproval   string `protobuf:"bytes,2,opt,name=app_approval,json=appApproval,proto3" json:"app_approval,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -256,9 +256,9 @@ func (x *Continuation) GetPrevRunId() string {
 	return ""
 }
 
-func (x *Continuation) GetKinApproval() string {
+func (x *Continuation) GetAppApproval() string {
 	if x != nil {
-		return x.KinApproval
+		return x.AppApproval
 	}
 	return ""
 }
@@ -957,10 +957,10 @@ type ApproveRequest struct {
 	// It is required for a destructive tool's approved=true answer and is
 	// ignored otherwise. The phrase comes from the runtime, never the model.
 	Confirmation string `protobuf:"bytes,4,opt,name=confirmation,proto3" json:"confirmation,omitempty"`
-	// KinApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+	// AppApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
 	// decision (§9). RunId, ApprovalId and Approved must then match it. A
 	// non-empty value is currently refused as unimplemented.
-	KinApproval   string `protobuf:"bytes,5,opt,name=kin_approval,json=kinApproval,proto3" json:"kin_approval,omitempty"`
+	AppApproval   string `protobuf:"bytes,5,opt,name=app_approval,json=appApproval,proto3" json:"app_approval,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1023,9 +1023,9 @@ func (x *ApproveRequest) GetConfirmation() string {
 	return ""
 }
 
-func (x *ApproveRequest) GetKinApproval() string {
+func (x *ApproveRequest) GetAppApproval() string {
 	if x != nil {
-		return x.KinApproval
+		return x.AppApproval
 	}
 	return ""
 }
@@ -1722,8 +1722,8 @@ func (x *ListResponse) GetSwitches() []*Switch {
 	return nil
 }
 
-// ApplyKinControlRequest carries one Kin-signed control command.
-type ApplyKinControlRequest struct {
+// ApplyAppControlRequest carries one Kin-signed control command.
+type ApplyAppControlRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Command is the compact JWS (typ "kin-control+jwt") (§10).
 	Command       string `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
@@ -1731,20 +1731,20 @@ type ApplyKinControlRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *ApplyKinControlRequest) Reset() {
-	*x = ApplyKinControlRequest{}
+func (x *ApplyAppControlRequest) Reset() {
+	*x = ApplyAppControlRequest{}
 	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *ApplyKinControlRequest) String() string {
+func (x *ApplyAppControlRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*ApplyKinControlRequest) ProtoMessage() {}
+func (*ApplyAppControlRequest) ProtoMessage() {}
 
-func (x *ApplyKinControlRequest) ProtoReflect() protoreflect.Message {
+func (x *ApplyAppControlRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1756,41 +1756,41 @@ func (x *ApplyKinControlRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use ApplyKinControlRequest.ProtoReflect.Descriptor instead.
-func (*ApplyKinControlRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use ApplyAppControlRequest.ProtoReflect.Descriptor instead.
+func (*ApplyAppControlRequest) Descriptor() ([]byte, []int) {
 	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{26}
 }
 
-func (x *ApplyKinControlRequest) GetCommand() string {
+func (x *ApplyAppControlRequest) GetCommand() string {
 	if x != nil {
 		return x.Command
 	}
 	return ""
 }
 
-// ApplyKinControlResponse reports whether a control command was applied.
-type ApplyKinControlResponse struct {
+// ApplyAppControlResponse reports whether a control command was applied.
+type ApplyAppControlResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Result is the command's disposition.
-	Result        ApplyKinControlResponse_Result `protobuf:"varint,1,opt,name=result,proto3,enum=laenenai.agentruntime.v1.ApplyKinControlResponse_Result" json:"result,omitempty"`
+	Result        ApplyAppControlResponse_Result `protobuf:"varint,1,opt,name=result,proto3,enum=laenenai.agentruntime.v1.ApplyAppControlResponse_Result" json:"result,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *ApplyKinControlResponse) Reset() {
-	*x = ApplyKinControlResponse{}
+func (x *ApplyAppControlResponse) Reset() {
+	*x = ApplyAppControlResponse{}
 	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *ApplyKinControlResponse) String() string {
+func (x *ApplyAppControlResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*ApplyKinControlResponse) ProtoMessage() {}
+func (*ApplyAppControlResponse) ProtoMessage() {}
 
-func (x *ApplyKinControlResponse) ProtoReflect() protoreflect.Message {
+func (x *ApplyAppControlResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_laenenai_agentruntime_v1_runtime_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1802,16 +1802,16 @@ func (x *ApplyKinControlResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use ApplyKinControlResponse.ProtoReflect.Descriptor instead.
-func (*ApplyKinControlResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use ApplyAppControlResponse.ProtoReflect.Descriptor instead.
+func (*ApplyAppControlResponse) Descriptor() ([]byte, []int) {
 	return file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP(), []int{27}
 }
 
-func (x *ApplyKinControlResponse) GetResult() ApplyKinControlResponse_Result {
+func (x *ApplyAppControlResponse) GetResult() ApplyAppControlResponse_Result {
 	if x != nil {
 		return x.Result
 	}
-	return ApplyKinControlResponse_RESULT_UNSPECIFIED
+	return ApplyAppControlResponse_RESULT_UNSPECIFIED
 }
 
 // Switch is one switch in force. It mirrors controls.Switch.
@@ -1940,7 +1940,7 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\fcontinuation\x18\t \x01(\v2&.laenenai.agentruntime.v1.ContinuationR\fcontinuationJ\x04\b\x02\x10\x03R\amessage\"Q\n" +
 	"\fContinuation\x12\x1e\n" +
 	"\vprev_run_id\x18\x01 \x01(\tR\tprevRunId\x12!\n" +
-	"\fkin_approval\x18\x02 \x01(\tR\vkinApproval\"\x83\x01\n" +
+	"\fapp_approval\x18\x02 \x01(\tR\vappApproval\"\x83\x01\n" +
 	"\tInputFile\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
 	"\x03url\x18\x02 \x01(\tR\x03url\x12\x16\n" +
@@ -1992,7 +1992,7 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"approvalId\x12\x1a\n" +
 	"\bapproved\x18\x03 \x01(\bR\bapproved\x12\"\n" +
 	"\fconfirmation\x18\x04 \x01(\tR\fconfirmation\x12!\n" +
-	"\fkin_approval\x18\x05 \x01(\tR\vkinApproval\"\x11\n" +
+	"\fapp_approval\x18\x05 \x01(\tR\vappApproval\"\x11\n" +
 	"\x0fApproveResponse\"/\n" +
 	"\x10EndThreadRequest\x12\x1b\n" +
 	"\tthread_id\x18\x01 \x01(\tR\bthreadId\"\x13\n" +
@@ -2032,10 +2032,10 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\x06issuer\x18\x02 \x01(\tR\x06issuer\"L\n" +
 	"\fListResponse\x12<\n" +
 	"\bswitches\x18\x01 \x03(\v2 .laenenai.agentruntime.v1.SwitchR\bswitches\"2\n" +
-	"\x16ApplyKinControlRequest\x12\x18\n" +
+	"\x16ApplyAppControlRequest\x12\x18\n" +
 	"\acommand\x18\x01 \x01(\tR\acommand\"\xb3\x01\n" +
-	"\x17ApplyKinControlResponse\x12P\n" +
-	"\x06result\x18\x01 \x01(\x0e28.laenenai.agentruntime.v1.ApplyKinControlResponse.ResultR\x06result\"F\n" +
+	"\x17ApplyAppControlResponse\x12P\n" +
+	"\x06result\x18\x01 \x01(\x0e28.laenenai.agentruntime.v1.ApplyAppControlResponse.ResultR\x06result\"F\n" +
 	"\x06Result\x12\x16\n" +
 	"\x12RESULT_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eRESULT_APPLIED\x10\x01\x12\x10\n" +
@@ -2064,7 +2064,7 @@ const file_laenenai_agentruntime_v1_runtime_proto_rawDesc = "" +
 	"\x04Stop\x12%.laenenai.agentruntime.v1.StopRequest\x1a&.laenenai.agentruntime.v1.StopResponse\x12[\n" +
 	"\x06Resume\x12'.laenenai.agentruntime.v1.ResumeRequest\x1a(.laenenai.agentruntime.v1.ResumeResponse\x12U\n" +
 	"\x04List\x12%.laenenai.agentruntime.v1.ListRequest\x1a&.laenenai.agentruntime.v1.ListResponse\x12v\n" +
-	"\x0fApplyKinControl\x120.laenenai.agentruntime.v1.ApplyKinControlRequest\x1a1.laenenai.agentruntime.v1.ApplyKinControlResponseBRZPgithub.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1b\x06proto3"
+	"\x0fApplyAppControl\x120.laenenai.agentruntime.v1.ApplyAppControlRequest\x1a1.laenenai.agentruntime.v1.ApplyAppControlResponseBRZPgithub.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1b\x06proto3"
 
 var (
 	file_laenenai_agentruntime_v1_runtime_proto_rawDescOnce sync.Once
@@ -2081,7 +2081,7 @@ func file_laenenai_agentruntime_v1_runtime_proto_rawDescGZIP() []byte {
 var file_laenenai_agentruntime_v1_runtime_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_laenenai_agentruntime_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
 var file_laenenai_agentruntime_v1_runtime_proto_goTypes = []any{
-	(ApplyKinControlResponse_Result)(0), // 0: laenenai.agentruntime.v1.ApplyKinControlResponse.Result
+	(ApplyAppControlResponse_Result)(0), // 0: laenenai.agentruntime.v1.ApplyAppControlResponse.Result
 	(*SendMessageRequest)(nil),          // 1: laenenai.agentruntime.v1.SendMessageRequest
 	(*Continuation)(nil),                // 2: laenenai.agentruntime.v1.Continuation
 	(*InputFile)(nil),                   // 3: laenenai.agentruntime.v1.InputFile
@@ -2108,8 +2108,8 @@ var file_laenenai_agentruntime_v1_runtime_proto_goTypes = []any{
 	(*ResumeResponse)(nil),              // 24: laenenai.agentruntime.v1.ResumeResponse
 	(*ListRequest)(nil),                 // 25: laenenai.agentruntime.v1.ListRequest
 	(*ListResponse)(nil),                // 26: laenenai.agentruntime.v1.ListResponse
-	(*ApplyKinControlRequest)(nil),      // 27: laenenai.agentruntime.v1.ApplyKinControlRequest
-	(*ApplyKinControlResponse)(nil),     // 28: laenenai.agentruntime.v1.ApplyKinControlResponse
+	(*ApplyAppControlRequest)(nil),      // 27: laenenai.agentruntime.v1.ApplyAppControlRequest
+	(*ApplyAppControlResponse)(nil),     // 28: laenenai.agentruntime.v1.ApplyAppControlResponse
 	(*Switch)(nil),                      // 29: laenenai.agentruntime.v1.Switch
 	nil,                                 // 30: laenenai.agentruntime.v1.OutputGrant.FieldsEntry
 	(*timestamppb.Timestamp)(nil),       // 31: google.protobuf.Timestamp
@@ -2125,7 +2125,7 @@ var file_laenenai_agentruntime_v1_runtime_proto_depIdxs = []int32{
 	6,  // 7: laenenai.agentruntime.v1.Message.tool_calls:type_name -> laenenai.agentruntime.v1.ToolCall
 	31, // 8: laenenai.agentruntime.v1.RunEvent.ts:type_name -> google.protobuf.Timestamp
 	29, // 9: laenenai.agentruntime.v1.ListResponse.switches:type_name -> laenenai.agentruntime.v1.Switch
-	0,  // 10: laenenai.agentruntime.v1.ApplyKinControlResponse.result:type_name -> laenenai.agentruntime.v1.ApplyKinControlResponse.Result
+	0,  // 10: laenenai.agentruntime.v1.ApplyAppControlResponse.result:type_name -> laenenai.agentruntime.v1.ApplyAppControlResponse.Result
 	31, // 11: laenenai.agentruntime.v1.Switch.at:type_name -> google.protobuf.Timestamp
 	31, // 12: laenenai.agentruntime.v1.Switch.until:type_name -> google.protobuf.Timestamp
 	1,  // 13: laenenai.agentruntime.v1.ThreadService.SendMessage:input_type -> laenenai.agentruntime.v1.SendMessageRequest
@@ -2138,7 +2138,7 @@ var file_laenenai_agentruntime_v1_runtime_proto_depIdxs = []int32{
 	21, // 20: laenenai.agentruntime.v1.ControlService.Stop:input_type -> laenenai.agentruntime.v1.StopRequest
 	23, // 21: laenenai.agentruntime.v1.ControlService.Resume:input_type -> laenenai.agentruntime.v1.ResumeRequest
 	25, // 22: laenenai.agentruntime.v1.ControlService.List:input_type -> laenenai.agentruntime.v1.ListRequest
-	27, // 23: laenenai.agentruntime.v1.ControlService.ApplyKinControl:input_type -> laenenai.agentruntime.v1.ApplyKinControlRequest
+	27, // 23: laenenai.agentruntime.v1.ControlService.ApplyAppControl:input_type -> laenenai.agentruntime.v1.ApplyAppControlRequest
 	10, // 24: laenenai.agentruntime.v1.ThreadService.SendMessage:output_type -> laenenai.agentruntime.v1.SendMessageResponse
 	8,  // 25: laenenai.agentruntime.v1.ThreadService.ListModels:output_type -> laenenai.agentruntime.v1.ListModelsResponse
 	17, // 26: laenenai.agentruntime.v1.ThreadService.EndThread:output_type -> laenenai.agentruntime.v1.EndThreadResponse
@@ -2149,7 +2149,7 @@ var file_laenenai_agentruntime_v1_runtime_proto_depIdxs = []int32{
 	22, // 31: laenenai.agentruntime.v1.ControlService.Stop:output_type -> laenenai.agentruntime.v1.StopResponse
 	24, // 32: laenenai.agentruntime.v1.ControlService.Resume:output_type -> laenenai.agentruntime.v1.ResumeResponse
 	26, // 33: laenenai.agentruntime.v1.ControlService.List:output_type -> laenenai.agentruntime.v1.ListResponse
-	28, // 34: laenenai.agentruntime.v1.ControlService.ApplyKinControl:output_type -> laenenai.agentruntime.v1.ApplyKinControlResponse
+	28, // 34: laenenai.agentruntime.v1.ControlService.ApplyAppControl:output_type -> laenenai.agentruntime.v1.ApplyAppControlResponse
 	24, // [24:35] is the sub-list for method output_type
 	13, // [13:24] is the sub-list for method input_type
 	13, // [13:13] is the sub-list for extension type_name

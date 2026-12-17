@@ -83,9 +83,9 @@ message SendMessageRequest {
 message Continuation {
   // PrevRunId is the run id of the run that ended awaiting approval.
   string prev_run_id = 1;
-  // KinApproval is the compact JWS (typ "kin-approval+jwt") with the decision
+  // AppApproval is the compact JWS (typ "kin-approval+jwt") with the decision
   // on that run's pending approval.
-  string kin_approval = 2;
+  string app_approval = 2;
 }
 
 // InputFile is one presigned GET URL for a file the run should receive.
@@ -213,10 +213,10 @@ message ApproveRequest {
   // It is required for a destructive tool's approved=true answer and is
   // ignored otherwise. The phrase comes from the runtime, never the model.
   string confirmation = 4;
-  // KinApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
+  // AppApproval is the compact JWS (typ "kin-approval+jwt") carrying Kin's
   // decision (§9). RunId, ApprovalId and Approved must then match it. A
   // non-empty value is currently refused as unimplemented.
-  string kin_approval = 5;
+  string app_approval = 5;
 }
 
 // ApproveResponse is empty: the answer has reached the run.
@@ -284,10 +284,10 @@ service ControlService {
   rpc Resume(ResumeRequest) returns (ResumeResponse);
   // List returns the active switches for the requested scope.
   rpc List(ListRequest) returns (ListResponse);
-  // ApplyKinControl applies a Kin-signed control command (§10). It answers
+  // ApplyAppControl applies a Kin-signed control command (§10). It answers
   // applied or stale; a non-empty command is currently refused as
   // unimplemented.
-  rpc ApplyKinControl(ApplyKinControlRequest) returns (ApplyKinControlResponse);
+  rpc ApplyAppControl(ApplyAppControlRequest) returns (ApplyAppControlResponse);
 }
 
 // StopRequest sets one switch.
@@ -346,14 +346,14 @@ message ListResponse {
   repeated Switch switches = 1;
 }
 
-// ApplyKinControlRequest carries one Kin-signed control command.
-message ApplyKinControlRequest {
+// ApplyAppControlRequest carries one Kin-signed control command.
+message ApplyAppControlRequest {
   // Command is the compact JWS (typ "kin-control+jwt") (§10).
   string command = 1;
 }
 
-// ApplyKinControlResponse reports whether a control command was applied.
-message ApplyKinControlResponse {
+// ApplyAppControlResponse reports whether a control command was applied.
+message ApplyAppControlResponse {
   // Result is the command's disposition.
   enum Result {
     // RESULT_UNSPECIFIED is the zero value and is never returned.

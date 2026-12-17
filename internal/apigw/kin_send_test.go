@@ -753,7 +753,7 @@ func TestKinSendContinuationRefused(t *testing.T) {
 		ThreadId: "s1",
 		Continuation: &v1.Continuation{
 			PrevRunId:   "r0",
-			KinApproval: "compact-kin-approval-jws",
+			AppApproval: "compact-kin-approval-jws",
 		},
 	}))
 	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
