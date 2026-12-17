@@ -27,6 +27,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/authn/authtest"
+	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/kinauth"
@@ -203,10 +205,12 @@ func e2eRegistry(t *testing.T, kin *kinfake.Kin, deployment string) *kinauth.Reg
 }
 
 // e2eGateway is one apigw instance: the Kin-facing thread service and the
-// runtime API's thread service.
+// runtime API's thread, run and control services.
 type e2eGateway struct {
 	kin     threadsv1connect.ThreadServiceClient
 	threads agentruntimev1connect.ThreadServiceClient
+	runs    agentruntimev1connect.RunServiceClient
+	control agentruntimev1connect.ControlServiceClient
 }
 
 func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing *restatex.Ingress) e2eGateway {
@@ -217,22 +221,27 @@ func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing
 	return e2eGateway{
 		kin:     threadsv1connect.NewThreadServiceClient(hc, srv.URL),
 		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
+		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
+		control: agentruntimev1connect.NewControlServiceClient(hc, srv.URL),
 	}
 }
 
 // e2eWorld is the whole R1 slice: a fake Kin, the runtime's call-token signer,
 // NATS, Restate with the real Thread, ThreadIndex and Run, and gateways.
 type e2eWorld struct {
-	kin      *kinfake.Kin
-	signer   *toolauth.Signer
-	registry *kinauth.Registry
-	client   *kinclient.Client
-	llm      *e2eLLM
-	ing      restatex.Ingress
-	js       jetstream.JetStream
-	keys     keyring.KeyManager
-	replay   authn.ReplayCache
-	jtis     int
+	kin        *kinfake.Kin
+	signer     *toolauth.Signer
+	registry   *kinauth.Registry
+	client     *kinclient.Client
+	devIssuer  *authtest.Issuer
+	devJWKSURL string
+	llm        *e2eLLM
+	ing        restatex.Ingress
+	js         jetstream.JetStream
+	keys       keyring.KeyManager
+	replay     authn.ReplayCache
+	ctl        *controls.Watcher
+	jtis       int
 }
 
 func startE2EWorld(t *testing.T) *e2eWorld {
@@ -258,6 +267,21 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 		t.Fatalf("kin client: %v", err)
 	}
 
+	// The dev run-token issuer (issuer B in the tenant-isolation proof).
+	devIssuer, err := authtest.New()
+	if err != nil {
+		t.Fatalf("authtest.New: %v", err)
+	}
+	devJWKS, err := devIssuer.JWKS()
+	if err != nil {
+		t.Fatalf("dev issuer JWKS: %v", err)
+	}
+	devJWKSSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(devJWKS)
+	}))
+	t.Cleanup(devJWKSSrv.Close)
+
 	_, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -266,6 +290,18 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 		t.Fatalf("NewNATSReplayCache: %v", err)
 	}
 	keys := testenv.Keys(t)
+
+	ctlCtx, ctlCancel := context.WithCancel(context.Background())
+	t.Cleanup(ctlCancel)
+	ctl, err := controls.NewWatcher(ctlCtx, js)
+	if err != nil {
+		t.Fatalf("controls.NewWatcher: %v", err)
+	}
+	select {
+	case <-ctl.Ready():
+	case <-time.After(30 * time.Second):
+		t.Fatal("controls watcher never became ready")
+	}
 
 	model, llmSrv := newE2ELLM(t)
 	run := &agent.RunWorkflow{
@@ -278,6 +314,7 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 		Pub:          events.NewPublisher(js),
 		Audit:        js,
 		Keys:         keys,
+		Controls:     ctl,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(run),
@@ -286,15 +323,18 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 	)
 
 	return &e2eWorld{
-		kin:      kin,
-		signer:   signer,
-		registry: e2eRegistry(t, kin, e2eDeployment),
-		client:   client,
-		llm:      model,
-		ing:      ing,
-		js:       js,
-		keys:     keys,
-		replay:   replay,
+		kin:        kin,
+		signer:     signer,
+		registry:   e2eRegistry(t, kin, e2eDeployment),
+		client:     client,
+		devIssuer:  devIssuer,
+		devJWKSURL: devJWKSSrv.URL,
+		llm:        model,
+		ing:        ing,
+		js:         js,
+		keys:       keys,
+		replay:     replay,
+		ctl:        ctl,
 	}
 }
 
@@ -303,6 +343,9 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 func (w *e2eWorld) gateway(t *testing.T) e2eGateway {
 	t.Helper()
 	return startE2EGateway(t, apigw.Config{
+		DevAuth:      true,
+		JWKSURL:      w.devJWKSURL,
+		Issuer:       authtest.DefaultIssuer,
 		Kin:          w.registry,
 		DeploymentID: e2eDeployment,
 		KinClient:    w.client,

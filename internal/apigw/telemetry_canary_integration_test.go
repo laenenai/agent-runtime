@@ -42,12 +42,12 @@ func canaryStrings() []string {
 	}
 }
 
-// checkCanaries fails for every canary found in text.
-func checkCanaries(t *testing.T, where, text string) {
+// checkForbiddenStrings fails for every forbidden string found in text.
+func checkForbiddenStrings(t *testing.T, where, text string, forbidden []string) {
 	t.Helper()
-	for _, canary := range canaryStrings() {
-		if strings.Contains(text, canary) {
-			t.Errorf("%s contains canary %q: %q", where, canary, text)
+	for _, marker := range forbidden {
+		if strings.Contains(text, marker) {
+			t.Errorf("%s contains forbidden string %q: %q", where, marker, text)
 		}
 	}
 }
@@ -200,6 +200,61 @@ func spanAttr(s tracetest.SpanStub, key string) (string, bool) {
 	return "", false
 }
 
+// assertNoTelemetryLeaks checks every telemetry sink collected during a test:
+// no span name, attribute, event, status, metric name or label, or log line may
+// carry any forbidden string, and no sink may carry a MustNeverAppear key.
+func assertNoTelemetryLeaks(t *testing.T, exp *tracetest.InMemoryExporter, points []telemetry.TestMetricPoint, logText string, forbidden ...string) {
+	t.Helper()
+
+	spans := exp.GetSpans()
+	for _, s := range spans {
+		checkForbiddenStrings(t, "span name", s.Name, forbidden)
+		for _, kv := range s.Attributes {
+			key, value := string(kv.Key), kv.Value.String()
+			checkForbiddenStrings(t, "span attribute key", key, forbidden)
+			checkForbiddenStrings(t, "span attribute "+key, value, forbidden)
+			if slices.Contains(telemetry.MustNeverAppear, key) {
+				t.Errorf("span %q carries forbidden key %q", s.Name, key)
+			}
+		}
+		for _, ev := range s.Events {
+			checkForbiddenStrings(t, "span event name", ev.Name, forbidden)
+			for _, kv := range ev.Attributes {
+				key, value := string(kv.Key), kv.Value.String()
+				checkForbiddenStrings(t, "span event attribute key", key, forbidden)
+				checkForbiddenStrings(t, "span event attribute value", value, forbidden)
+				if slices.Contains(telemetry.MustNeverAppear, key) {
+					t.Errorf("span %q event %q carries forbidden key %q", s.Name, ev.Name, key)
+				}
+			}
+		}
+		checkForbiddenStrings(t, "span status", s.Status.Description, forbidden)
+	}
+
+	for _, p := range points {
+		checkForbiddenStrings(t, "metric name", p.Name, forbidden)
+		for key, value := range p.Labels {
+			checkForbiddenStrings(t, "metric label key", key, forbidden)
+			checkForbiddenStrings(t, "metric label value", value, forbidden)
+			if slices.Contains(telemetry.MustNeverAppear, key) {
+				t.Errorf("metric %q carries forbidden label %q", p.Name, key)
+			}
+		}
+	}
+
+	checkForbiddenStrings(t, "log capture", logText, forbidden)
+	for _, line := range strings.Split(strings.TrimSuffix(logText, "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var doc any
+		if err := json.Unmarshal([]byte(line), &doc); err != nil {
+			t.Fatalf("decode captured log line: %v", err)
+		}
+		checkForbiddenKeys(t, "captured log", doc)
+	}
+}
+
 // assertNoCanaryLeaks checks every telemetry sink collected during the canary
 // run: spans must carry the MustAppear keys (with rpc.method on the gateway's
 // RPC span, as the verifier expects), the run span must carry the run id,
@@ -208,33 +263,16 @@ func spanAttr(s tracetest.SpanStub, key string) (string, bool) {
 func assertNoCanaryLeaks(t *testing.T, exp *tracetest.InMemoryExporter, points []telemetry.TestMetricPoint, logText, runID, jti, ktID string) {
 	t.Helper()
 
+	assertNoTelemetryLeaks(t, exp, points, logText, canaryStrings()...)
+
 	spans := exp.GetSpans()
 	seenAttrs := make(map[string]bool)
 	var runSpan tracetest.SpanStub
 	foundRun := false
 	for _, s := range spans {
-		checkCanaries(t, "span name", s.Name)
 		for _, kv := range s.Attributes {
-			key, value := string(kv.Key), kv.Value.String()
-			seenAttrs[key] = true
-			checkCanaries(t, "span attribute key", key)
-			checkCanaries(t, "span attribute value", value)
-			if slices.Contains(telemetry.MustNeverAppear, key) {
-				t.Errorf("span %q carries forbidden key %q", s.Name, key)
-			}
+			seenAttrs[string(kv.Key)] = true
 		}
-		for _, ev := range s.Events {
-			checkCanaries(t, "span event name", ev.Name)
-			for _, kv := range ev.Attributes {
-				key, value := string(kv.Key), kv.Value.String()
-				checkCanaries(t, "span event attribute key", key)
-				checkCanaries(t, "span event attribute value", value)
-				if slices.Contains(telemetry.MustNeverAppear, key) {
-					t.Errorf("span %q event %q carries forbidden key %q", s.Name, ev.Name, key)
-				}
-			}
-		}
-		checkCanaries(t, "span status", s.Status.Description)
 		if s.Name == "run" {
 			if id, ok := spanAttr(s, telemetry.AttrRunID); ok && id == runID {
 				runSpan, foundRun = s, true
@@ -276,28 +314,5 @@ func assertNoCanaryLeaks(t *testing.T, exp *tracetest.InMemoryExporter, points [
 	}
 	if !sawKT {
 		t.Error("no exported span carries a kt_ thread id")
-	}
-
-	for _, p := range points {
-		checkCanaries(t, "metric name", p.Name)
-		for key, value := range p.Labels {
-			checkCanaries(t, "metric label key", key)
-			checkCanaries(t, "metric label value", value)
-			if slices.Contains(telemetry.MustNeverAppear, key) {
-				t.Errorf("metric %q carries forbidden label %q", p.Name, key)
-			}
-		}
-	}
-
-	checkCanaries(t, "log capture", logText)
-	for _, line := range strings.Split(strings.TrimSuffix(logText, "\n"), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var doc any
-		if err := json.Unmarshal([]byte(line), &doc); err != nil {
-			t.Fatalf("decode captured log line: %v", err)
-		}
-		checkForbiddenKeys(t, "captured log", doc)
 	}
 }

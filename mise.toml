@@ -103,6 +103,10 @@ run = "bash scripts/dev.sh --infra-only"
 [tasks.dev-down]
 run = "docker compose -f deploy/dev/compose.yaml down"
 
+[tasks."dev:reset"]
+description = "Stop the dev stack and delete all dev data: the ws-* object stores, the controls KV, the RUN_EVENTS stream and Restate state. Refuses unless RUNTIME_ENV is empty or dev."
+run = "bash scripts/dev-reset.sh"
+
 [tasks.fc-vm]
 description = "Create/start the Lima VM that exposes /dev/kvm for Firecracker (macOS host)."
 run = "limactl start --name=agent-runtime-fc --tty=false deploy/lima/fc.yaml"

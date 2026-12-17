@@ -88,7 +88,12 @@ stores each one (`POST /input`) and returns a 15-minute presigned GET URL.
 a link.
 
 Ctrl+C stops the Go processes and leaves Restate and NATS running;
-`mise run dev-down` stops those too. The stack uses offset ports (NATS 14222,
+`mise run dev-down` stops those too. To discard all dev data and start clean
+(required after an addressing change such as tenant separation), run
+`mise run dev:reset` or `RESET=1 mise run dev`: it stops the dev stack, removes
+the `ws-*` object stores, the `controls` KV and the `RUN_EVENTS` stream, and
+clears Restate's state. It refuses unless `RUNTIME_ENV` is empty or `dev`. The
+stack uses offset ports (NATS 14222,
 Restate ingress 18080, admin 19070, runtime 9080, apigw 8088, gatewayctl
 health 9082) so it runs next to other local projects; override with
 `AR_NATS_PORT`, `AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT`,

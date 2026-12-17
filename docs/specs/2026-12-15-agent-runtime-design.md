@@ -602,6 +602,8 @@ The Preview Origin serves generated HTML from the app's storage.
 - **Roles:** platform admin, tenant admin, skill author, user, auditor.
 - **Tenant scoping everywhere:** Restate keys, Postgres rows including vectors (row-level security), NATS Object Store buckets and subjects, secrets, event streams.
 
+**Tenant separation by issuer** *(2026-12-17):* every address a tenant becomes — Restate keys and sandbox ids, `ws-<tenant key>` workspace buckets and `agent-runtime-<tenant key>` KEKs, audit subjects, controls keys and replay keys — derives from `(issuer, tenant)` through `tenancy.KeyFor`, never from the raw tenant id; the raw id stays only in claims and Kin settings documents. The rules, per-issuer profiles and the dev-reset migration stance (no dual reads) are in the [multi-app design](2026-12-17-multi-app-design.md) §4.
+
 ## 17a. Identity, spaces and the run token *(decided with the user, 2026-12-15)*
 
 - **Authentication:** Entra ID proves identity only, federated through **Dex** (dev: Dex directly). Our services validate Dex tokens; the stable user ID is Dex's `sub`, and email is for display only. Entra does not manage groups for us.

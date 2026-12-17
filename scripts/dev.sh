@@ -13,6 +13,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# RESET=1 discards all dev data before the stack starts; see mise run dev:reset.
+if [[ ${RESET:-} == 1 ]]; then
+  bash scripts/dev-reset.sh
+fi
+
 # --- development secrets ---------------------------------------------------
 #
 # Certificates and the Restate request-identity key are generated once under
