@@ -31,10 +31,12 @@ import (
 // Restate names the App thread handlers use. They address the registered
 // objects, not Go identifiers.
 const (
-	threadIndexService = "ThreadIndex"
-	threadIndexClaim   = "Claim"
-	threadIndexOwner   = "Owner"
-	putSettingsHandler = "PutSettings"
+	threadIndexService  = "ThreadIndex"
+	threadIndexClaim    = "Claim"
+	threadIndexOwner    = "Owner"
+	createThreadHandler = "CreateThread"
+	putSettingsHandler  = "PutSettings"
+	capabilitiesHandler = "Capabilities"
 )
 
 // peerTLSKey carries the TLS connection state from the HTTP layer into the
@@ -58,7 +60,7 @@ func (a *api) CreateThread(
 	ctx context.Context,
 	req *connect.Request[threadsv1.CreateThreadRequest],
 ) (*connect.Response[threadsv1.CreateThreadResponse], error) {
-	settings, err := a.verifyAppSettings(ctx, req.Msg.GetSettings())
+	settings, issuer, err := a.verifyAppSettings(ctx, req.Msg.GetSettings())
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +72,14 @@ func (a *api) CreateThread(
 	}
 	if a.sender == nil {
 		return nil, appUnavailable()
+	}
+
+	// The capability snapshot is taken at CreateThread (design §9a). Holding
+	// needs both signals and landing; an app missing either is refused a
+	// positive approval_hold_seconds (design §12.1).
+	snapshot := issuer.SnapshotCapabilities()
+	if settings.ApprovalHoldSeconds > 0 && !appauth.CapabilitiesAllowHold(snapshot) {
+		return nil, holdUnavailable()
 	}
 
 	// App's raw thread id may contain '.' and ':'; the Restate key may not. The
@@ -85,17 +95,30 @@ func (a *api) CreateThread(
 
 	var result agent.PutResult
 	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), internalID)
-	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
+	if err := a.sender.Call(ctx, threadService, key, createThreadHandler, agent.CreateThreadInput{
+		Settings:     settings,
+		Capabilities: snapshot,
+	}, &result); err != nil {
 		return nil, appIngressError(err, connect.CodeAlreadyExists,
 			"the thread already holds different settings")
 	}
 	if err := a.recordSettingsEnvelope(ctx, tenancy.KeyFor(settings.Iss, settings.Tenant), req.Msg.GetSettings()); err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&threadsv1.CreateThreadResponse{
+	response := &threadsv1.CreateThreadResponse{
 		ThreadId:        settings.Thread,
 		SettingsVersion: result.Version,
-	}), nil
+	}
+	if len(result.Capabilities) > 0 {
+		response.Capabilities = make(map[string]*threadsv1.CapabilityEndpoint, len(result.Capabilities))
+		for c, ep := range result.Capabilities {
+			response.Capabilities[string(c)] = &threadsv1.CapabilityEndpoint{
+				Endpoint: ep.URL,
+				Audience: ep.Audience,
+			}
+		}
+	}
+	return connect.NewResponse(response), nil
 }
 
 // UpdateThreadSettings verifies App's next settings document and stores it at
@@ -105,7 +128,7 @@ func (a *api) UpdateThreadSettings(
 	ctx context.Context,
 	req *connect.Request[threadsv1.UpdateThreadSettingsRequest],
 ) (*connect.Response[threadsv1.UpdateThreadSettingsResponse], error) {
-	settings, err := a.verifyAppSettings(ctx, req.Msg.GetSettings())
+	settings, issuer, err := a.verifyAppSettings(ctx, req.Msg.GetSettings())
 	if err != nil {
 		return nil, err
 	}
@@ -133,8 +156,22 @@ func (a *api) UpdateThreadSettings(
 		return nil, appUnavailable()
 	}
 
-	var result agent.PutResult
 	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), internalID)
+	var snapshot map[appauth.Capability]appauth.Endpoint
+	if err := a.sender.Call(ctx, threadService, key, capabilitiesHandler, nil, &snapshot); err != nil {
+		return nil, appIngressError(err, connect.CodeFailedPrecondition,
+			"the thread settings are unavailable")
+	}
+	// The live issuer entry tightens the thread's snapshot (design §12.2). A
+	// capability that was turned on after CreateThread is not in the snapshot,
+	// and one removed or suspended is absent from the effective set; holding
+	// needs both signals and landing in that set (design §12.1).
+	effective := appauth.EffectiveCapabilities(snapshot, issuer)
+	if settings.ApprovalHoldSeconds > 0 && !appauth.CapabilitiesAllowHold(effective) {
+		return nil, holdUnavailable()
+	}
+
+	var result agent.PutResult
 	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
 		return nil, appIngressError(err, connect.CodeFailedPrecondition,
 			"the settings version is not newer than the stored one")
@@ -278,11 +315,15 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 	if stored.Thread != token.Thread || stored.Iss != token.Iss {
 		return nil, unauthenticated("the thread was refused")
 	}
+	var snapshot map[appauth.Capability]appauth.Endpoint
+	if err := a.sender.Call(ctx, threadService, key, capabilitiesHandler, nil, &snapshot); err != nil {
+		return nil, unauthenticated("the thread was refused")
+	}
 
 	effective := stored
 	if token.SettingsVersion > stored.Version {
 		var raw string
-		effective, raw, err = a.newerSettings(ctx, token, stored)
+		effective, raw, err = a.newerSettings(ctx, token, stored, snapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -338,6 +379,10 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			errors.New("the message's inputs are above the thread's ceiling"))
 	}
+	// Caller-sent history counts at the thread's ceiling label (design §12.4):
+	// the run label starts at the join of the inputs and the ceiling, never
+	// lower. The ceiling covers the inputs, so the join is the ceiling.
+	start = effective.Ceiling
 
 	files, _, err := a.stageFiles(ctx, tenantKey, internalID, req.GetDevFiles(), req.GetInputFiles())
 	if err != nil {
@@ -371,7 +416,7 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 // newerSettings fetches the settings a message token names when they are newer
 // than the stored copy. App must answer a version at least as new, for the same
 // thread and identity, or the message is refused (README §2.8).
-func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, stored appauth.Settings) (appauth.Settings, string, error) {
+func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, stored appauth.Settings, snapshot map[appauth.Capability]appauth.Endpoint) (appauth.Settings, string, error) {
 	refused := unauthenticated("the newer settings were refused")
 	if a.app == nil || a.appSigner == nil || a.appDeployment == "" {
 		return appauth.Settings{}, "", refused
@@ -385,10 +430,11 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 		}
 		return appauth.Settings{}, "", refused
 	}
-	// With context off, the runtime must not call out; the app's earlier push is
-	// the only settings source.
-	endpoint, ok := issuer.Endpoint(appauth.CapContext)
-	if !ok {
+	// With context off — in the thread's snapshot and the current entry — the
+	// runtime must not call out; the app's earlier push is the only settings
+	// source (design §12.2).
+	endpoint, status := appauth.EffectiveCapability(snapshot, issuer, appauth.CapContext)
+	if status != appauth.CapabilityActive {
 		return appauth.Settings{}, "", refused
 	}
 	callToken, err := appauth.MintCall(a.appSigner, a.appDeployment, appauth.RunBinding{
@@ -531,34 +577,35 @@ func appInputEntries(req *v1.SendMessageRequest) ([]appauth.InputEntry, error) {
 
 // verifyAppSettings checks one compact settings document and its caller. Every
 // refusal is Unauthenticated and names no check: which one failed is not the
-// caller's to learn.
-func (a *api) verifyAppSettings(ctx context.Context, raw string) (appauth.Settings, error) {
+// caller's to learn. It returns the live issuer entry it read, so the caller
+// takes the capability snapshot from the same lookup.
+func (a *api) verifyAppSettings(ctx context.Context, raw string) (appauth.Settings, appauth.Issuer, error) {
 	if a.app == nil {
-		return appauth.Settings{}, unauthenticated("App is not configured")
+		return appauth.Settings{}, appauth.Issuer{}, unauthenticated("App is not configured")
 	}
 	settings, err := a.app.VerifySettings(ctx, raw, time.Now())
 	if err != nil {
-		return appauth.Settings{}, appAuthError(err, "the settings document was refused")
+		return appauth.Settings{}, appauth.Issuer{}, appAuthError(err, "the settings document was refused")
 	}
 	if a.appDeployment != "" && settings.Aud != a.appDeployment {
-		return appauth.Settings{}, unauthenticated("the settings document was refused")
+		return appauth.Settings{}, appauth.Issuer{}, unauthenticated("the settings document was refused")
 	}
-	if err := a.appClientCertOK(ctx, settings.Iss); err != nil {
-		return appauth.Settings{}, err
+	issuer, err := a.app.Current(ctx, settings.Iss)
+	if err != nil {
+		if errors.Is(err, appauth.ErrUnavailable) {
+			return appauth.Settings{}, appauth.Issuer{}, connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+		}
+		return appauth.Settings{}, appauth.Issuer{}, unauthenticated("the settings document was refused")
 	}
-	return settings, nil
+	if err := appClientCertOK(ctx, issuer); err != nil {
+		return appauth.Settings{}, appauth.Issuer{}, err
+	}
+	return settings, issuer, nil
 }
 
 // appClientCertOK enforces the issuer's client-certificate pin, if it has one.
 // The certificate is defence in depth: the signature remains the authority.
-func (a *api) appClientCertOK(ctx context.Context, iss string) error {
-	issuer, err := a.app.Current(ctx, iss)
-	if err != nil {
-		if errors.Is(err, appauth.ErrUnavailable) {
-			return connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
-		}
-		return unauthenticated("the settings document was refused")
-	}
+func appClientCertOK(ctx context.Context, issuer appauth.Issuer) error {
 	pin := strings.ToLower(strings.ReplaceAll(issuer.ClientCertSHA256, ":", ""))
 	if pin == "" {
 		return nil
@@ -606,6 +653,13 @@ func appAuthError(err error, refused string) error {
 // appUnavailable refuses when the gateway cannot reach the thread services.
 func appUnavailable() error {
 	return connect.NewError(connect.CodeUnavailable, errors.New("the thread service is not configured"))
+}
+
+// holdUnavailable refuses a settings document that asks for a positive approval
+// hold on an app lacking the signals or landing capability (design §12.1).
+func holdUnavailable() error {
+	return connect.NewError(connect.CodeFailedPrecondition,
+		errors.New("hold_unavailable: approval holding needs the signals and landing capabilities"))
 }
 
 // recordSettingsEnvelope appends an applied signed settings document to the

@@ -24,6 +24,8 @@ type registryDecision struct {
 	Removed bool
 	// Generation is the current entry's generation.
 	Generation uint64
+	// Capabilities is the current entry's capability map.
+	Capabilities map[appauth.Capability]appauth.Endpoint
 }
 
 // checkIssuerRegistry reads the issuer entry before a step. The read lives in a
@@ -46,13 +48,14 @@ func (d *durableRun) checkIssuerRegistry() (string, error) {
 			// proceed on a registry that cannot be trusted.
 			return registryDecision{Unavailable: true}, nil
 		default:
-			return registryDecision{Generation: iss.Generation}, nil
+			return registryDecision{Generation: iss.Generation, Capabilities: iss.Capabilities}, nil
 		}
 	})
 	if err != nil {
 		return "", err
 	}
 	d.registryGeneration = decision.Generation
+	d.issuerCapabilities = decision.Capabilities
 	if decision.Unavailable {
 		return stopRegistryUnavailable, nil
 	}

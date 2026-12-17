@@ -750,7 +750,9 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 			MaxRunSeconds:      14400,
 		},
 		ApprovalWaitSeconds: 600,
-		ApprovalHoldSeconds: 86400,
+		// The dev issuer entry has no signals or landing capability, so it cannot
+		// hold an approval (design §12.1); a positive hold would be refused.
+		ApprovalHoldSeconds: 0,
 		Ctx:                 req.Ctx,
 		ModelPolicy: devModelPolicy{
 			AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},

@@ -267,6 +267,69 @@ func cloneCapabilities(caps map[Capability]Endpoint) map[Capability]Endpoint {
 	return out
 }
 
+// SnapshotCapabilities returns a copy of the issuer's enabled capabilities for
+// storage in a thread record at CreateThread (design §9a). A capability that is
+// absent or missing its endpoint or audience is not part of the snapshot.
+func (i Issuer) SnapshotCapabilities() map[Capability]Endpoint {
+	if i.Capabilities == nil {
+		return nil
+	}
+	out := make(map[Capability]Endpoint, len(i.Capabilities))
+	for c := range i.Capabilities {
+		if ep, ok := i.Endpoint(c); ok {
+			out[c] = ep
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// EffectiveCapabilities returns the capabilities active for a thread under both
+// its snapshot and the current issuer entry (design §12.2). A capability whose
+// endpoint or audience changed is suspended, and a capability removed from the
+// current entry is removed; both are absent from the result, so the runtime
+// makes no call with them.
+func EffectiveCapabilities(snapshot map[Capability]Endpoint, current Issuer) map[Capability]Endpoint {
+	if len(snapshot) == 0 {
+		return nil
+	}
+	out := make(map[Capability]Endpoint, len(snapshot))
+	for c := range snapshot {
+		if ep, status := EffectiveCapability(snapshot, current, c); status == CapabilityActive {
+			out[c] = ep
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// CapabilitiesAllowHold reports whether the effective capabilities permit
+// approval holding: the app must provide both signals and landing (design §9a,
+// §12.1). Without either, a held run could never announce its state or landing.
+func CapabilitiesAllowHold(caps map[Capability]Endpoint) bool {
+	_, signals := caps[CapSignals]
+	_, landing := caps[CapLanding]
+	return signals && landing
+}
+
+// EffectiveHoldSeconds returns the approval_hold_seconds a live thread uses. A
+// thread whose effective capabilities lose signals or landing treats the hold as
+// 0 (design §9a(1), §12.1); only a thread whose app has both keeps the stored
+// value.
+func EffectiveHoldSeconds(hold uint32, snapshot map[Capability]Endpoint, current Issuer) uint32 {
+	if hold == 0 {
+		return 0
+	}
+	if !CapabilitiesAllowHold(EffectiveCapabilities(snapshot, current)) {
+		return 0
+	}
+	return hold
+}
+
 // Lookup returns the configuration for iss. It is safe on a nil Registry.
 func (r *Registry) Lookup(iss string) (Issuer, bool) {
 	if r == nil {

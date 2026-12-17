@@ -192,8 +192,8 @@ func e2eSettings(version uint64, ceiling labels.Label, modelCalls uint32) appaut
 func e2eRegistry(t *testing.T, app *appfake.App, deployment string) *appauth.Registry {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
-	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n    capabilities:\n      context:\n        endpoint: %q\n        audience: kin-skills\n",
-		deployment, e2eIss, app.JWKSURL(), app.Endpoint())
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n    capabilities:\n      context:\n        endpoint: %q\n        audience: kin-skills\n      signals:\n        endpoint: %q\n        audience: signals-aud\n      landing:\n        endpoint: %q\n        audience: landing-aud\n",
+		deployment, e2eIss, app.JWKSURL(), app.Endpoint(), app.Endpoint(), app.Endpoint())
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
 	}

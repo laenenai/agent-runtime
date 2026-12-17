@@ -117,10 +117,16 @@ func appTestJWKS(t *testing.T, signer *appTestSigner) string {
 	return srv.URL
 }
 
+type appCapabilityEntry struct {
+	Endpoint string `yaml:"endpoint"`
+	Audience string `yaml:"audience"`
+}
+
 type appIssuerEntry struct {
-	Iss              string `yaml:"iss"`
-	JWKSURL          string `yaml:"jwks_url"`
-	ClientCertSHA256 string `yaml:"client_cert_sha256,omitempty"`
+	Iss              string                        `yaml:"iss"`
+	JWKSURL          string                        `yaml:"jwks_url"`
+	ClientCertSHA256 string                        `yaml:"client_cert_sha256,omitempty"`
+	Capabilities     map[string]appCapabilityEntry `yaml:"capabilities,omitempty"`
 }
 
 type appIssuersFile struct {
@@ -137,6 +143,12 @@ func newAppTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin strin
 			Iss:              appTestIssuer,
 			JWKSURL:          jwksURL,
 			ClientCertSHA256: clientCertPin,
+			// Existing settings tests set approval_hold_seconds > 0, which
+			// requires both signals and landing (design §12.1).
+			Capabilities: map[string]appCapabilityEntry{
+				string(appauth.CapSignals): {Endpoint: appTestIssuer + "/svc", Audience: "signals-aud"},
+				string(appauth.CapLanding): {Endpoint: appTestIssuer + "/svc", Audience: "landing-aud"},
+			},
 		}},
 	}
 	data, err := yaml.Marshal(cfg)

@@ -89,12 +89,25 @@ message CreateThreadRequest {
   string settings = 1;
 }
 
+// CapabilityEndpoint is one capability's configured endpoint and audience in the
+// thread's capability snapshot.
+message CapabilityEndpoint {
+  // Endpoint is the capability's service base URL.
+  string endpoint = 1;
+  // Audience is the audience runtime call tokens carry for the capability.
+  string audience = 2;
+}
+
 // CreateThreadResponse confirms the stored thread.
 message CreateThreadResponse {
   // ThreadId is the thread id from the document.
   string thread_id = 1;
   // SettingsVersion is the version the runtime now holds.
   uint64 settings_version = 2;
+  // Capabilities is the thread's capability snapshot, taken at creation. Only
+  // capabilities enabled for the thread appear; a capability added later does not
+  // reach this thread (design §12.2, §12.7).
+  map<string, CapabilityEndpoint> capabilities = 3;
 }
 
 // UpdateThreadSettingsRequest carries the next settings document.

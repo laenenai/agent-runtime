@@ -127,6 +127,8 @@ type RunInput struct {
 	StartLabel labels.Label `json:"start_label,omitempty"`
 	// StartedSettings is the verified thread settings the run started from.
 	StartedSettings appauth.Settings `json:"started_settings,omitempty"`
+	// Capabilities is the thread's capability snapshot, taken at CreateThread.
+	Capabilities map[appauth.Capability]appauth.Endpoint `json:"capabilities,omitempty"`
 
 	// TraceContext is the W3C trace context of the request that started the
 	// run (the gateway's RPC span), carried through the Thread object:
@@ -357,6 +359,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		runLabel:        startLabel,
 		startedSettings: in.StartedSettings,
 		effective:       in.StartedSettings,
+		capabilities:    in.Capabilities,
 	}
 	if err := d.publish(events.RunStarted, correlation, runStarted{
 		Label: label,
@@ -724,6 +727,12 @@ func (d *durableRun) CheckStep(done int) (string, error) {
 	effective, err := d.effectiveSettings()
 	if err != nil {
 		return "", err
+	}
+	d.effectiveCapabilities = appauth.EffectiveCapabilities(d.capabilities, appauth.Issuer{Capabilities: d.issuerCapabilities})
+	// Holding needs both signals and landing in the effective set; a live thread
+	// that lost either treats approval_hold_seconds as 0 (design §9a(1), §12.1).
+	if !appauth.CapabilitiesAllowHold(d.effectiveCapabilities) {
+		effective.ApprovalHoldSeconds = 0
 	}
 	d.effective = effective
 	if !d.modelAllowed(effective.ModelPolicy) {
@@ -1152,6 +1161,12 @@ type durableRun struct {
 	runLabel        labels.Label
 	startedSettings appauth.Settings
 	effective       appauth.Settings
+	// capabilities is the thread's snapshot and issuerCapabilities is the
+	// current issuer entry's capabilities, read at the last step boundary. Their
+	// intersection is the effective set (design §12.2).
+	capabilities          map[appauth.Capability]appauth.Endpoint
+	issuerCapabilities    map[appauth.Capability]appauth.Endpoint
+	effectiveCapabilities map[appauth.Capability]appauth.Endpoint
 	// approvals counts the requests this run has asked, and approvalWait is
 	// the time spent waiting for people, which limits.seconds excludes.
 	approvals    int

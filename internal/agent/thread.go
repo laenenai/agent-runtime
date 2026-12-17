@@ -3,6 +3,7 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"time"
@@ -103,6 +104,11 @@ type threadSettings struct {
 	// tokens and audit need it; it is never used as a key, subject token or
 	// bucket name, and never written to a log, span, metric label or error.
 	App *appauth.Settings `json:"app,omitempty"`
+	// Capabilities is the thread's capability snapshot, taken once at
+	// CreateThread. Effective capabilities are this snapshot intersected with the
+	// current issuer entry (design §12.2); a capability turned on later never
+	// reaches an existing thread.
+	Capabilities map[appauth.Capability]appauth.Endpoint `json:"capabilities,omitempty"`
 }
 
 // ThreadObject is the Restate virtual object that owns one conversation's
@@ -203,6 +209,7 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		MJTI:            in.MJTI,
 		StartLabel:      in.StartLabel,
 		StartedSettings: in.StartedSettings,
+		Capabilities:    maps.Clone(settings.Capabilities),
 		// Forwarded from the journaled input, not injected from this handler's
 		// context: a replay must send the same payload.
 		TraceContext: telemetry.SanitizeTraceContext(in.TraceContext),
@@ -262,20 +269,44 @@ func (o *ThreadObject) SetIdleTimeout(ctx restate.ObjectContext, d time.Duration
 }
 
 // PutResult is the version a thread holds after PutSettings. Noop reports that
-// the document was the one already stored.
+// the document was the one already stored. Capabilities is the thread's
+// capability snapshot after the call.
 type PutResult struct {
-	Version uint64 `json:"version"`
-	Noop    bool   `json:"noop"`
+	Version      uint64                                  `json:"version"`
+	Noop         bool                                    `json:"noop"`
+	Capabilities map[appauth.Capability]appauth.Endpoint `json:"capabilities,omitempty"`
+}
+
+// CreateThreadInput is what the gateway passes to create a thread: the verified
+// first settings document and the capability snapshot of the issuer entry at
+// creation (design §9a).
+type CreateThreadInput struct {
+	Settings     appauth.Settings                        `json:"settings"`
+	Capabilities map[appauth.Capability]appauth.Endpoint `json:"capabilities,omitempty"`
+}
+
+// CreateThread stores App's first settings document and the issuer's capability
+// snapshot atomically. The gateway has already verified the document; the
+// snapshot is kept on the thread so a capability enabled later never reaches an
+// existing thread.
+func (o *ThreadObject) CreateThread(ctx restate.ObjectContext, in CreateThreadInput) (PutResult, error) {
+	return o.putSettings(ctx, in.Settings, in.Capabilities, true)
 }
 
 // PutSettings stores App's newest verified settings for the thread. The
 // gateway has already checked the signature, typ and aud; this handler owns the
 // part that needs the stored state: the identity may not change, and the
-// version must increase except for an identical repeat.
+// version must increase except for an identical repeat. The thread's capability
+// snapshot is unchanged; only CreateThread sets it.
 //
 // Restate runs one exclusive handler per object key at a time, so two racing
 // updates are ordered here and the highest version wins.
 func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s appauth.Settings) (PutResult, error) {
+	return o.putSettings(ctx, s, nil, false)
+}
+
+// putSettings is the shared body of CreateThread and PutSettings.
+func (o *ThreadObject) putSettings(ctx restate.ObjectContext, s appauth.Settings, snapshot map[appauth.Capability]appauth.Endpoint, create bool) (PutResult, error) {
 	tenantKey, threadID, err := parseThreadKey(restate.Key(ctx))
 	if err != nil {
 		return PutResult{}, err
@@ -299,6 +330,9 @@ func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s appauth.Settings
 	if settings.App == nil {
 		// First document: the thread is created under this owner, once.
 		restate.Set(ctx, stateOwner, s.Owner)
+		if create {
+			settings.Capabilities = maps.Clone(snapshot)
+		}
 	} else {
 		stored := *settings.App
 		owner, err := restate.Get[string](ctx, stateOwner)
@@ -320,7 +354,7 @@ func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s appauth.Settings
 			if !sameSettings(s, stored) {
 				return PutResult{}, staleSettings()
 			}
-			return PutResult{Version: stored.Version, Noop: true}, nil
+			return PutResult{Version: stored.Version, Noop: true, Capabilities: maps.Clone(settings.Capabilities)}, nil
 		}
 	}
 
@@ -329,7 +363,7 @@ func (o *ThreadObject) PutSettings(ctx restate.ObjectContext, s appauth.Settings
 	s.Raw = ""
 	settings.App = &s
 	restate.Set(ctx, stateSettings, settings)
-	return PutResult{Version: s.Version}, nil
+	return PutResult{Version: s.Version, Capabilities: maps.Clone(settings.Capabilities)}, nil
 }
 
 // staleSettings refuses a version at or below the stored one that is not an
@@ -346,6 +380,19 @@ func staleSettings() error {
 func sameSettings(a, b appauth.Settings) bool {
 	a.Raw, b.Raw = "", ""
 	return reflect.DeepEqual(a, b)
+}
+
+// Capabilities returns the thread's capability snapshot, taken at CreateThread.
+// A thread with no snapshot returns an empty map.
+func (o *ThreadObject) Capabilities(ctx restate.ObjectSharedContext) (map[appauth.Capability]appauth.Endpoint, error) {
+	if _, _, err := parseThreadKey(restate.Key(ctx)); err != nil {
+		return nil, err
+	}
+	settings, err := restate.Get[threadSettings](ctx, stateSettings)
+	if err != nil {
+		return nil, err
+	}
+	return maps.Clone(settings.Capabilities), nil
 }
 
 // Settings returns the newest verified App settings of the thread. A legacy

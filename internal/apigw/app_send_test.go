@@ -40,17 +40,18 @@ const (
 // appSender answers the two Thread handlers the App SendMessage path calls: it
 // serves the stored settings and records the SendInput a started run receives.
 type appSender struct {
-	mu          sync.Mutex
-	settings    appauth.Settings
-	settingsErr error
-	last        agent.SendInput
-	sent        bool
-	sends       int
-	settingsHit int
-	settingsKey string
-	sendKey     string
-	puts        []appauth.Settings
-	putKey      string
+	mu           sync.Mutex
+	settings     appauth.Settings
+	capabilities map[appauth.Capability]appauth.Endpoint
+	settingsErr  error
+	last         agent.SendInput
+	sent         bool
+	sends        int
+	settingsHit  int
+	settingsKey  string
+	sendKey      string
+	puts         []appauth.Settings
+	putKey       string
 }
 
 func (s *appSender) Call(_ context.Context, _ string, key, handler string, in, out any) error {
@@ -64,6 +65,9 @@ func (s *appSender) Call(_ context.Context, _ string, key, handler string, in, o
 			return s.settingsErr
 		}
 		*out = s.settings
+		return nil
+	case *map[appauth.Capability]appauth.Endpoint:
+		*out = s.capabilities
 		return nil
 	case *agent.PutResult:
 		put, ok := in.(appauth.Settings)
@@ -184,6 +188,11 @@ func newAppSendFixtureWithContext(t *testing.T, js jetstream.JetStream, stored a
 	}
 
 	sender := &appSender{settings: stored}
+	if contextCap {
+		sender.capabilities = map[appauth.Capability]appauth.Endpoint{
+			appauth.CapContext: {URL: app.Endpoint(), Audience: "kin-skills"},
+		}
+	}
 	c := newClients(t, apigw.Config{
 		DevAuth:      true,
 		App:          registry,

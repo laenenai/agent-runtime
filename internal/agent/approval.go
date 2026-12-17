@@ -59,6 +59,10 @@ const (
 	// approvalConfirmationResult answers a destructive call whose typed
 	// confirmation failed too often. It is a denial, not a transport error.
 	approvalConfirmationResult = "the confirmation did not match; the action was not performed"
+	// approvalUnavailableResult answers a tool that needs approval on a thread
+	// whose approval_wait_seconds is 0 (design §9a). It carries the declared
+	// code approval_unavailable.
+	approvalUnavailableResult = "approval_unavailable: this thread does not wait for approvals; the action was not performed"
 )
 
 // Event names of the approval exchange. They ride in a CUSTOM event's payload,
@@ -413,13 +417,13 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		return "", "", err
 	}
 
-	// approval_wait_seconds = 0 refuses at once: the person is never asked to
-	// wait for a decision.
+	// approval_wait_seconds = 0 refuses at once with approval_unavailable: the
+	// person is never asked to wait for a decision.
 	if wait <= 0 {
-		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout"); err != nil {
+		if err := d.publishApprovalResolved(stepID, approvalID, false, "approval_unavailable"); err != nil {
 			return "", "", err
 		}
-		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
+		return approvalOutcomeTimeout, approvalUnavailableResult, nil
 	}
 
 	first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, wait))

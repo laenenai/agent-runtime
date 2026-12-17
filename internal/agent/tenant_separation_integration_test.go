@@ -78,8 +78,8 @@ func testSandboxID(tenant, thread string) string {
 
 func separateAppRegistry(t *testing.T, app *appfake.App) *appauth.Registry {
 	t.Helper()
-	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n",
-		separateDeployment, separateAppIssuer, app.JWKSURL())
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n    capabilities:\n      signals:\n        endpoint: %s/svc\n        audience: signals-aud\n      landing:\n        endpoint: %s/svc\n        audience: landing-aud\n",
+		separateDeployment, separateAppIssuer, app.JWKSURL(), separateAppIssuer, separateAppIssuer)
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)

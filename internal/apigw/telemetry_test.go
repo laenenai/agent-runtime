@@ -183,12 +183,19 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		stored := storedSettings(tenant, thread, 1, labels.Label{Level: "public"})
 
 		var sentTraceparent, sentTracestate string
+		var app *appfake.App
 		ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			if strings.HasSuffix(r.URL.Path, "/Send") {
 				sentTraceparent = r.Header.Get("traceparent")
 				sentTracestate = r.Header.Get("tracestate")
 				_ = json.NewEncoder(w).Encode(agent.SendOutput{RunID: "r1"})
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/Capabilities") {
+				_ = json.NewEncoder(w).Encode(map[string]map[string]string{
+					"context": {"endpoint": app.Endpoint(), "audience": "kin-skills"},
+				})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(stored)
@@ -206,7 +213,7 @@ func TestInboundTraceContextBounded(t *testing.T) {
 		}))
 		t.Cleanup(jwks.Close)
 
-		app := appfake.Start(t, appfake.Options{
+		app = appfake.Start(t, appfake.Options{
 			Iss:            appSendIssuer,
 			DeploymentID:   appSendDeployment,
 			RuntimeJWKSURL: jwks.URL,
