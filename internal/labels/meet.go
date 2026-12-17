@@ -7,17 +7,20 @@ import "sort"
 // never raises it. When one side is a narrower label, Meet returns that side;
 // when neither covers the other, it keeps the tighter half of each.
 //
-// It fails closed like Join: if either level is unknown, the level is
-// restricted. Verified settings never reach that branch.
+// It fails closed toward the floor: if either level is unknown, the result is
+// public with no compartments, because for a ceiling the safe direction is down
+// (a restricted ceiling permits the most). Join stays fail-closed toward
+// restricted, because raising a run's label must never lower it.
 func Meet(a, b Label) Label {
-	level := "restricted"
 	ra, okA := rank[a.Level]
 	rb, okB := rank[b.Level]
-	if okA && okB {
-		level = a.Level
-		if rb < ra {
-			level = b.Level
-		}
+	if !okA || !okB {
+		return Label{Level: "public"}
+	}
+
+	level := a.Level
+	if rb < ra {
+		level = b.Level
 	}
 
 	inB := make(map[string]struct{}, len(b.Compartments))
