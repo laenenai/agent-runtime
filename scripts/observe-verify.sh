@@ -143,7 +143,7 @@ jq -n --arg thread "$thread" --arg canary "$canary" --arg name "${canary}.txt" \
 printf 'header = "Authorization: Bearer %s"\n' "$(jq -r '.token' "$tmp/message_resp.json")" >"$tmp/curl.cfg"
 send_status="$(curl -sS --max-time 60 -o "$tmp/send_resp.json" -w '%{http_code}' \
   -K "$tmp/curl.cfg" \
-  -X POST "${api}/laenenai.agentruntime.threads.v1.ThreadService/SendMessage" \
+  -X POST "${api}/laenenai.agentruntime.v1.ThreadService/SendMessage" \
   -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' \
   --data-binary @"$tmp/send_req.json")"
 rm -f "$tmp/curl.cfg" "$tmp/message_resp.json"

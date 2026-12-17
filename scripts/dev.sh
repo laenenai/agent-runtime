@@ -323,6 +323,15 @@ mise exec -- go build -o build/bin/ "${build_targets[@]}"
 
 echo "start: runtime, bridge, sandboxd, devissuer, apigw"
 
+# Kin threads only run a model whose class (local | public) is known. In dev
+# every LiteLLM model is classed public; override with AR_MODEL_CLASSES, e.g.
+# "qwen-local=local,deepseek-flash=public".
+model_classes=""
+IFS=',' read -r -a _models <<<"$models_csv"
+for _m in "${_models[@]}"; do
+  [ -n "$_m" ] && model_classes="${model_classes:+$model_classes,}${_m}=public"
+done
+
 # The key is exported in a subshell and the binary exec'd, so it reaches the
 # runtime process's environment and no other child's.
 (
@@ -335,6 +344,7 @@ echo "start: runtime, bridge, sandboxd, devissuer, apigw"
     LITELLM_API_KEY="$litellm_key" \
     MODEL="$model" \
     MODELS="$models_csv" \
+    MODEL_CLASSES="${AR_MODEL_CLASSES:-$model_classes}" \
     SANDBOX_IMAGES=base,docs \
     SANDBOX_TOOLS_DIR="$PWD/images" \
     SEARXNG_URL="$searxng_url" \
