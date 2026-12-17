@@ -2201,8 +2201,11 @@ entry. No claim, rule or refusal of an existing object changes.
   workspaces and their keys, events and run ownership, audit records,
   approvals, controls, connections, jobs and the replay store. Two issuers
   using the same tenant id never share any of them.
-- **Dev file.** The runtime's issuer file is `deploy/dev/issuers.yaml`;
-  `kin-issuers.yaml` stays as an alias for a transition period.
+- **Dev file.** Today the runtime's issuer file is
+  `deploy/dev/kin-issuers.yaml`. The lite-profile work renames it to
+  `deploy/dev/issuers.yaml`, keeping `kin-issuers.yaml` as an alias for a
+  transition period; `conformance/runtime-reference.md` is updated in the same
+  change.
 
 ## Appendix A. Disposition of Kin's reviews
 
