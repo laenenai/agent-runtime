@@ -219,6 +219,10 @@ type RunWorkflow struct {
 	// Keys unwraps the workspace DEKs for the export upload. The store returns
 	// plaintext; the raw sealed bytes are never read here.
 	Keys keyring.KeyManager
+	// Issuers is the accepted-app issuer registry. Every run step reads the
+	// issuer's generation from it before doing anything; nil skips the check for
+	// a legacy run or a test that does not configure one.
+	Issuers IssuerRegistry
 }
 
 // ServiceName pins the registered workflow name. A caller addresses "Run",
@@ -661,9 +665,11 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext) error {
 // limit_time are the contract's RunOutcome values; stopped is the fail-closed
 // answer for a tightened ceiling or a model policy that allows nothing.
 const (
-	stopLimitSteps = "limit_steps"
-	stopLimitTime  = "limit_time"
-	stopPolicy     = "stopped"
+	stopLimitSteps          = "limit_steps"
+	stopLimitTime           = "limit_time"
+	stopPolicy              = "stopped"
+	stopRegistryPolicy      = "policy"
+	stopRegistryUnavailable = "registry_unavailable"
 )
 
 // appStop ends a run that a App limit refuses. The loop turns it into a normal
@@ -711,6 +717,9 @@ func (d *durableRun) effectiveSettings() (appauth.Settings, error) {
 func (d *durableRun) CheckStep(done int) (string, error) {
 	if !d.appThread {
 		return "", nil
+	}
+	if reason, err := d.checkIssuerRegistry(); err != nil || reason != "" {
+		return reason, err
 	}
 	effective, err := d.effectiveSettings()
 	if err != nil {
@@ -1147,6 +1156,9 @@ type durableRun struct {
 	// the time spent waiting for people, which limits.seconds excludes.
 	approvals    int
 	approvalWait time.Duration
+	// registryGeneration is the last generation a step read from the issuer
+	// registry. It is journaled with the step decision.
+	registryGeneration uint64
 }
 
 // skillActivation is what choosing an activated skill's image changed: the

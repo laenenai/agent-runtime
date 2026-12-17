@@ -71,6 +71,16 @@ const (
 // which check failed.
 var ErrRefused = errors.New("appauth: refused")
 
+// ErrUnavailable is returned when the issuer registry cannot be reached. It
+// wraps ErrRefused, so callers that treat every refusal alike keep working,
+// and lets a caller return the contract's unavailable code instead.
+var ErrUnavailable = fmt.Errorf("%w: registry unavailable", ErrRefused)
+
+// ErrRemoved is returned when the issuer has no entry in the registry: an
+// operator removed it. It wraps ErrRefused and is what a run step turns into
+// the policy stop reason.
+var ErrRemoved = fmt.Errorf("%w: issuer removed", ErrRefused)
+
 // deploymentPattern is the configured deployment id's shape (contract §2.2).
 var deploymentPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
@@ -117,6 +127,10 @@ type Issuer struct {
 	SkillsDir        string
 	DefaultTools     []string
 	Capabilities     map[Capability]Endpoint
+	// Generation is the entry's generation in the NATS KV registry. It is zero
+	// for a registry loaded from an issuer file and increases whenever artctl
+	// writes a changed entry.
+	Generation uint64
 }
 
 // Has reports whether the issuer has the capability enabled. A capability is off
@@ -142,11 +156,17 @@ func (i Issuer) Endpoint(c Capability) (Endpoint, bool) {
 // Registry holds the configured issuers and their cached key sets. It is safe
 // for concurrent use.
 type Registry struct {
+	// mu guards issuers: a KV-backed registry's watcher replaces entries while
+	// verifications and lookups read them.
+	mu      sync.RWMutex
 	issuers map[string]*issuerEntry
 	// keyMu guards keyOwners, which records the issuer that first published each
 	// key thumbprint. Two entries in one registry may not share a signing key.
 	keyMu     sync.Mutex
 	keyOwners map[string]string
+	// kv is nil for a registry loaded from an operator file; a KV-backed
+	// registry reads the entry's generation authoritatively before each use.
+	kv *kvBackend
 }
 
 // issuerEntry is one issuer's configuration plus the state of its JWKS cache.
@@ -210,30 +230,41 @@ func LoadIssuers(path string, production bool) (*Registry, error) {
 		keyOwners: make(map[string]string),
 	}
 	for _, ic := range cfg.Issuers {
-		var caps map[Capability]Endpoint
-		if len(ic.Capabilities) > 0 {
-			caps = make(map[Capability]Endpoint, len(ic.Capabilities))
-			for c, ep := range ic.Capabilities {
-				caps[c] = ep
-			}
-		}
-		r.issuers[ic.Iss] = &issuerEntry{
-			registry: r,
-			Issuer: Issuer{
-				Iss:              ic.Iss,
-				JWKSURL:          ic.JWKSURL,
-				DeploymentID:     cfg.DeploymentID,
-				ClientCertSHA256: ic.ClientCertSHA256,
-				Dev:              ic.Dev,
-				Quotas:           ic.Quotas,
-				SkillsDir:        ic.SkillsDir,
-				DefaultTools:     append([]string(nil), ic.DefaultTools...),
-				Capabilities:     caps,
-			},
-			client: newJWKSClient(),
-		}
+		r.issuers[ic.Iss] = newIssuerEntry(r, Issuer{
+			Iss:              ic.Iss,
+			JWKSURL:          ic.JWKSURL,
+			DeploymentID:     cfg.DeploymentID,
+			ClientCertSHA256: ic.ClientCertSHA256,
+			Dev:              ic.Dev,
+			Quotas:           ic.Quotas,
+			SkillsDir:        ic.SkillsDir,
+			DefaultTools:     append([]string(nil), ic.DefaultTools...),
+			Capabilities:     cloneCapabilities(ic.Capabilities),
+		})
 	}
 	return r, nil
+}
+
+// newIssuerEntry wraps one issuer's configuration in its JWKS cache.
+func newIssuerEntry(r *Registry, iss Issuer) *issuerEntry {
+	return &issuerEntry{
+		registry: r,
+		Issuer:   iss,
+		client:   newJWKSClient(),
+	}
+}
+
+// cloneCapabilities copies a capability map so the returned value never shares
+// its map with configuration or a thread snapshot.
+func cloneCapabilities(caps map[Capability]Endpoint) map[Capability]Endpoint {
+	if len(caps) == 0 {
+		return nil
+	}
+	out := make(map[Capability]Endpoint, len(caps))
+	for c, ep := range caps {
+		out[c] = ep
+	}
+	return out
 }
 
 // Lookup returns the configuration for iss. It is safe on a nil Registry.
@@ -241,7 +272,9 @@ func (r *Registry) Lookup(iss string) (Issuer, bool) {
 	if r == nil {
 		return Issuer{}, false
 	}
+	r.mu.RLock()
 	e, ok := r.issuers[iss]
+	r.mu.RUnlock()
 	if !ok {
 		return Issuer{}, false
 	}

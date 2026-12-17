@@ -69,18 +69,6 @@ func run() error {
 	defer func() { _ = shutdownTelemetry(context.Background()) }()
 	telemetry.InstallLogger("runtime")
 
-	// The issuer registry is validated at start-up when configured, so a bad
-	// entry stops the runtime before it can serve a thread with it.
-	if issuersFile := os.Getenv("ISSUERS_FILE"); issuersFile != "" {
-		production, err := productionEnv()
-		if err != nil {
-			return err
-		}
-		if _, err := appauth.LoadIssuers(issuersFile, production); err != nil {
-			return fmt.Errorf("runtime: app issuers: %w", err)
-		}
-	}
-
 	natsURL := envOr("NATS_URL", nats.DefaultURL)
 	listen := envOr("LISTEN", ":9080")
 	models := agent.ParseModels(os.Getenv("MODELS"), os.Getenv("MODEL"))
@@ -176,6 +164,20 @@ func run() error {
 	}
 	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
 		return fmt.Errorf("runtime: ensure streams: %w", err)
+	}
+	// The issuer registry is loaded from the issuers KV bucket and watched: a
+	// bad entry stops the runtime at start-up and a later change reaches the run
+	// step before it uses an issuer.
+	var appIssuers *appauth.Registry
+	if os.Getenv("ISSUERS_FILE") != "" {
+		production, err := productionEnv()
+		if err != nil {
+			return err
+		}
+		appIssuers, err = appauth.LoadIssuersFromKV(ctx, js, production)
+		if err != nil {
+			return fmt.Errorf("runtime: app issuers: %w", err)
+		}
 	}
 	// The core holds the unwrap step: sandbox nodes only ever receive the
 	// plaintext DEK for the threads they were assigned.
@@ -290,6 +292,7 @@ func run() error {
 		Audit:            js,
 		JS:               js,
 		Keys:             keys,
+		Issuers:          appIssuers,
 	}
 	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
 

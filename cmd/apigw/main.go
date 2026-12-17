@@ -97,26 +97,6 @@ func run() error {
 	}
 	var app *appauth.Registry
 	var appSigner *toolauth.Signer
-	if appIssuersFile != "" {
-		production, err := productionEnv()
-		if err != nil {
-			return err
-		}
-		app, err = appauth.LoadIssuers(appIssuersFile, production)
-		if err != nil {
-			return fmt.Errorf("apigw: app issuers: %w", err)
-		}
-		// A version bump in a message token needs App's current settings, and
-		// that fetch is authorized by a runtime call token to the capability's
-		// configured endpoint. Production refuses to start without a signer.
-		appSigner, err = toolauth.LoadSignerFromEnv(ctx)
-		if err != nil {
-			return fmt.Errorf("apigw: app signer: %w", err)
-		}
-		if production && appSigner == nil {
-			return errors.New("apigw: production requires TOOL_SIGNING_KEY_FILE for App")
-		}
-	}
 	// The allowlist the gateway enforces is the runtime's, read from the same
 	// environment. When neither value is set the list is empty: a message may
 	// not choose a model, and the runtime's own default still applies.
@@ -141,6 +121,26 @@ func run() error {
 	js, err := jetstream.New(nc)
 	if err != nil {
 		return fmt.Errorf("apigw: jetstream: %w", err)
+	}
+	if appIssuersFile != "" {
+		production, err := productionEnv()
+		if err != nil {
+			return err
+		}
+		app, err = appauth.LoadIssuersFromKV(ctx, js, production)
+		if err != nil {
+			return fmt.Errorf("apigw: app issuers: %w", err)
+		}
+		// A version bump in a message token needs App's current settings, and
+		// that fetch is authorized by a runtime call token to the capability's
+		// configured endpoint. Production refuses to start without a signer.
+		appSigner, err = toolauth.LoadSignerFromEnv(ctx)
+		if err != nil {
+			return fmt.Errorf("apigw: app signer: %w", err)
+		}
+		if production && appSigner == nil {
+			return errors.New("apigw: production requires TOOL_SIGNING_KEY_FILE for App")
+		}
 	}
 	replay, err := authn.NewNATSReplayCache(ctx, js, 1)
 	if err != nil {

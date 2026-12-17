@@ -70,11 +70,15 @@ func (r *Registry) Verify(ctx context.Context, raw, typ string, maxLife time.Dur
 	if !ok {
 		return nil, Issuer{}, ErrRefused
 	}
-	entry, ok := r.issuers[issName]
-	if !ok {
-		return nil, Issuer{}, ErrRefused
+	// Read the entry's generation from the registry before touching the JWKS
+	// cache: the KV is authoritative, so a token from a removed issuer or one
+	// signed by a replaced JWKS is refused even on a stale node.
+	entry, err := r.currentEntry(ctx, issName)
+	if err != nil {
+		return nil, Issuer{}, err
 	}
-	if !allowsTyp(entry.Issuer, typ) {
+	issuer := entry.Issuer
+	if !allowsTyp(issuer, typ) {
 		return nil, Issuer{}, ErrRefused
 	}
 
@@ -91,10 +95,10 @@ func (r *Registry) Verify(ctx context.Context, raw, typ string, maxLife time.Dur
 	if err := json.Unmarshal(payload, &env); err != nil {
 		return nil, Issuer{}, ErrRefused
 	}
-	if !claimsOK(env, entry.Issuer, maxLife, now) {
+	if !claimsOK(env, issuer, maxLife, now) {
 		return nil, Issuer{}, ErrRefused
 	}
-	return payload, entry.Issuer, nil
+	return payload, issuer, nil
 }
 
 // jwsHeader is the part of a protected header this package checks. jku, x5u,

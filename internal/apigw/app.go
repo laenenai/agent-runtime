@@ -239,7 +239,7 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 
 	token, err := a.app.VerifyMessage(ctx, raw, time.Now(), a.replay)
 	if err != nil {
-		return nil, unauthenticated("the message token was refused")
+		return nil, appAuthError(err, "the message token was refused")
 	}
 	// The call token's jti is the run's mjti: one opaque id joins App's audit,
 	// this run's events and its logs. It is not a bearer credential.
@@ -347,11 +347,15 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 	if a.app == nil || a.appSigner == nil || a.appDeployment == "" {
 		return appauth.Settings{}, "", refused
 	}
-	issuer, ok := a.app.Lookup(token.Iss)
-	if !ok {
-		return appauth.Settings{}, "", refused
-	}
 	// GetThreadSettings is a runtime-to-app call owned by the context capability.
+	// The entry's generation is read authoritatively before using it.
+	issuer, err := a.app.Current(ctx, token.Iss)
+	if err != nil {
+		if errors.Is(err, appauth.ErrUnavailable) {
+			return appauth.Settings{}, connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+		}
+		return appauth.Settings{}, refused
+	}
 	// With context off, the runtime must not call out; the app's earlier push is
 	// the only settings source.
 	endpoint, ok := issuer.Endpoint(appauth.CapContext)
@@ -461,7 +465,7 @@ func (a *api) verifyAppSettings(ctx context.Context, raw string) (appauth.Settin
 	}
 	settings, err := a.app.VerifySettings(ctx, raw, time.Now())
 	if err != nil {
-		return appauth.Settings{}, unauthenticated("the settings document was refused")
+		return appauth.Settings{}, appAuthError(err, "the settings document was refused")
 	}
 	if a.appDeployment != "" && settings.Aud != a.appDeployment {
 		return appauth.Settings{}, unauthenticated("the settings document was refused")
@@ -475,8 +479,11 @@ func (a *api) verifyAppSettings(ctx context.Context, raw string) (appauth.Settin
 // appClientCertOK enforces the issuer's client-certificate pin, if it has one.
 // The certificate is defence in depth: the signature remains the authority.
 func (a *api) appClientCertOK(ctx context.Context, iss string) error {
-	issuer, ok := a.app.Lookup(iss)
-	if !ok {
+	issuer, err := a.app.Current(ctx, iss)
+	if err != nil {
+		if errors.Is(err, appauth.ErrUnavailable) {
+			return connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+		}
 		return unauthenticated("the settings document was refused")
 	}
 	pin := strings.ToLower(strings.ReplaceAll(issuer.ClientCertSHA256, ":", ""))
@@ -511,6 +518,16 @@ func appIngressError(err error, conflict connect.Code, reason string) error {
 			fmt.Errorf("thread ingress returned %d", httpErr.Status))
 	}
 	return connect.NewError(connect.CodeUnavailable, errors.New("thread call failed"))
+}
+
+// appAuthError maps an appauth refusal onto a Connect error. When the issuer
+// registry cannot be reached the code is unavailable, as the contract requires;
+// every other refusal keeps the fixed unauthenticated answer.
+func appAuthError(err error, refused string) error {
+	if errors.Is(err, appauth.ErrUnavailable) {
+		return connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+	}
+	return unauthenticated(refused)
 }
 
 // appUnavailable refuses when the gateway cannot reach the thread services.

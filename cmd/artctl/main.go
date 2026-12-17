@@ -21,10 +21,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	controlcli "github.com/laenenai/agent-runtime/internal/cli/control"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
 func main() {
@@ -49,6 +54,8 @@ func run(args []string) error {
 		return controlCmd(args[1:], controlcli.Resume)
 	case "controls":
 		return controlCmd(args[1:], controlcli.Controls)
+	case "issuers":
+		return issuersCmd(args[1:])
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return nil
@@ -67,6 +74,11 @@ commands:
   kill      stop a tool, skill, model or every run
   resume    remove a switch
   controls  list the switches in force
+  issuers   apply the issuer registry file to NATS KV
+
+issuer commands:
+  artctl issuers apply [--confirm]   print the diff and write ISSUERS_FILE;
+                                     --confirm is required to remove an entry or capability
 
 control commands:
   artctl kill <tool|skill|model> <name> [--tenant T] --reason R [--for D]
@@ -81,6 +93,86 @@ chat flags:
   --space               space the token names (default dev)
   --roles               comma-separated roles (default member)
 `)
+}
+
+// issuersCmd runs the issuers subcommand group. Today the only subcommand is
+// apply: it reads ISSUERS_FILE, validates it, prints the diff and writes the
+// entries to the issuers bucket in NATS KV. Removing an entry or a capability
+// needs --confirm.
+func issuersCmd(args []string) error {
+	if len(args) == 0 || args[0] != "apply" {
+		return errors.New("artctl: usage: artctl issuers apply [--confirm]")
+	}
+	fs := flag.NewFlagSet("artctl issuers apply", flag.ContinueOnError)
+	confirm := fs.Bool("confirm", false, "confirm capability and entry removals")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	path := os.Getenv("ISSUERS_FILE")
+	if path == "" {
+		return errors.New("artctl: ISSUERS_FILE is required")
+	}
+	production, err := productionEnv()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := interruptContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	nc, err := natsx.Connect(natsx.Options{
+		URL:       envOr("NATS_URL", nats.DefaultURL),
+		Name:      "artctl",
+		CAFile:    os.Getenv("NATS_CA"),
+		User:      os.Getenv("NATS_USER"),
+		Password:  os.Getenv("NATS_PASSWORD"),
+		CredsFile: os.Getenv("NATS_CREDS"),
+	})
+	if err != nil {
+		return fmt.Errorf("artctl: %w", err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("artctl: %w", err)
+	}
+	return applyIssuersFile(ctx, js, path, production, *confirm, os.Stdout)
+}
+
+// applyIssuersFile loads one operator issuer file, validates it and applies it
+// through appauth. It is separate so a test can exercise the diff and confirm
+// rule without starting the CLI process.
+func applyIssuersFile(ctx context.Context, js jetstream.JetStream, path string, production, confirm bool, out io.Writer) error {
+	desired, err := appauth.LoadIssuers(path, production)
+	if err != nil {
+		return fmt.Errorf("artctl: %w", err)
+	}
+	return appauth.ApplyIssuers(ctx, js, desired, confirm, out)
+}
+
+// productionEnv reads RUNTIME_ENV. An unknown value is a startup error, not a
+// silent fall back to development.
+func productionEnv() (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RUNTIME_ENV"))) {
+	case "", "dev", "development":
+		return false, nil
+	case "production":
+		return true, nil
+	default:
+		return false, errors.New("artctl: RUNTIME_ENV must be development or production")
+	}
+}
+
+// envOr reads key from the environment, keeping fallback when it is unset.
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
 
 // controlCmd runs one ControlService command with a bounded request context.

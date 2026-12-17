@@ -51,6 +51,7 @@ nats_runtime_password="dev-runtime-password"
 nats_apigw_password="dev-apigw-password"
 nats_bridge_password="dev-bridge-password"
 nats_node_password="dev-node-password"
+nats_artctl_password="dev-artctl-password"
 
 # --- telemetry -------------------------------------------------------------
 #
@@ -386,6 +387,20 @@ fi
 
 if ! RESTATE_ADMIN_URL="http://localhost:${admin_port}" deploy/dev/register.sh >>"$logs/register.log" 2>&1; then
   echo "dev: registering the runtime with Restate failed — see $logs/register.log" >&2
+  exit 1
+fi
+
+# The runtime creates the issuers bucket in EnsureStreams; apply the dev issuer
+# file through artctl, the only writer, so both processes load the same entries.
+if ! (
+  export ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
+    NATS_URL="$nats_url" \
+    NATS_CA="$nats_ca" \
+    NATS_USER=artctl \
+    NATS_PASSWORD="$nats_artctl_password"
+  build/bin/artctl issuers apply
+) >>"$logs/artctl.log" 2>&1; then
+  echo "dev: applying the issuer registry failed — see $logs/artctl.log" >&2
   exit 1
 fi
 

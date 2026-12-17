@@ -31,6 +31,7 @@ const (
 	StreamAuditEvents     = "AUDIT_EVENTS"
 	KVSandboxNodes        = "sandbox_nodes"
 	KVControls            = "controls"
+	KVIssuers             = "issuers"
 
 	// SandboxConsumer is the single durable pull consumer over
 	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
@@ -194,6 +195,16 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVControls, err)
+	}
+	// issuers holds the operator-managed issuer registry. Only artctl writes
+	// it; every node watches it. History 1 keeps just the current entry per key.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVIssuers,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVIssuers, err)
 	}
 	// The node identities may only fetch from this consumer, not create it.
 	// The runtime owns its lifecycle so a compromised node cannot redefine the
