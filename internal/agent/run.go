@@ -365,7 +365,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	}
 	// Runs are tracked under the empty tool name so a `runs` switch can reach
 	// this invocation through its existing Cancel handler.
-	doneRun := processInflight.Track(d.tenant, "", d.runID, "", nil)
+	doneRun := processInflight.Track(d.tenantKey.String(), "", d.runID, "", nil)
 	defer doneRun()
 
 	var out LoopOutput
@@ -1365,7 +1365,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 				// A sandbox call is aborted by the session's OpInterrupt handler,
 				// sent from outside the run; cancelling the local context would
 				// only abandon the client side of a durable request.
-				done := processInflight.Track(d.tenant, call.Name, d.runID, d.sandboxID, nil)
+				done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, d.sandboxID, nil)
 				result, err = d.w.Registry.Invoke(toolCtx, env, call)
 				done()
 			}
@@ -1390,7 +1390,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 			result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
 				callCtx, cancel := context.WithCancel(trace.ContextWithSpan(rc, toolSpan))
 				defer cancel()
-				done := processInflight.Track(d.tenant, call.Name, d.runID, "", cancel)
+				done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, "", cancel)
 				defer done()
 				res, invokeErr := d.w.Registry.Invoke(callCtx, env, call)
 				if invokeErr != nil && callCtx.Err() != nil {

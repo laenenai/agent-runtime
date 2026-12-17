@@ -72,7 +72,7 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 	}{
 		{
 			name: "a tenant tool for two hours",
-			args: []string{"tool", "python", "--tenant", "t1", "--reason", "INC-2041 duplicate bookings", "--for", "2h"},
+			args: []string{"tool", "python", "--tenant", "t1", "--issuer", "https://a.example", "--reason", "INC-2041 duplicate bookings", "--for", "2h"},
 			want: &v1.StopRequest{
 				Kind: "tool", Name: "python", Tenant: "t1",
 				Reason: "INC-2041 duplicate bookings", DurationSec: 7200,
@@ -89,7 +89,7 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 		},
 		{
 			name: "a model name with a slash and a tenant admin",
-			args: []string{"model", "zai-org/GLM-5.3", "--tenant", "t1", "--reason", "cost", "--user", "op", "--role", "tenant-admin"},
+			args: []string{"model", "zai-org/GLM-5.3", "--tenant", "t1", "--issuer", "https://a.example", "--reason", "cost", "--user", "op", "--role", "tenant-admin"},
 			want: &v1.StopRequest{
 				Kind: "model", Name: "zai-org/GLM-5.3", Tenant: "t1", Reason: "cost",
 			},
@@ -197,6 +197,27 @@ func TestReasonSecretWarning(t *testing.T) {
 				t.Errorf("warning %q repeats the reason", got)
 			}
 		})
+	}
+}
+
+// TestTenantRequiresIssuer proves a tenant-scoped stop cannot be validated
+// without the issuer the tenant key is derived from.
+func TestTenantRequiresIssuer(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeClient{}
+	var out bytes.Buffer
+	err := control.Kill(context.Background(), control.Config{API: "http://example.test"},
+		[]string{"tool", "python", "--tenant", "t1", "--reason", "x"}, &out,
+		func(string) control.Client { return fake })
+	if err == nil {
+		t.Fatal("want an error without --issuer")
+	}
+	if !strings.Contains(err.Error(), "issuer") {
+		t.Errorf("error = %q, want it to name the missing issuer", err)
+	}
+	if fake.stop != nil {
+		t.Errorf("sent a request despite the error: %+v", fake.stop)
 	}
 }
 

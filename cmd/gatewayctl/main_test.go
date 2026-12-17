@@ -22,6 +22,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -385,9 +386,13 @@ func startNATS(t *testing.T, storeDir string, port int) *natsserver.Server {
 
 func putSwitch(ctx context.Context, t *testing.T, kv jetstream.KeyValue, kind controls.Kind, name, tenant string, sw controls.Switch) {
 	t.Helper()
-	key, err := controls.Key(kind, name, tenant)
+	k := tenancy.Key{}
+	if tenant != "" {
+		k = tenancy.KeyFor("https://dev.example", tenant)
+	}
+	key, err := controls.Key(kind, name, k)
 	if err != nil {
-		t.Fatalf("controls.Key(%q, %q, %q): %v", kind, name, tenant, err)
+		t.Fatalf("controls.Key(%q, %q, %q): %v", kind, name, k, err)
 	}
 	b, err := json.Marshal(sw)
 	if err != nil {

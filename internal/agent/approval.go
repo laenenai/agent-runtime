@@ -625,7 +625,7 @@ func (d *durableRun) trackApproval(tool, approvalID string) func() {
 		return func() {}
 	}
 	ing := d.w.Ingress
-	return processInflight.Track(d.tenant, tool, d.runID, "", func() {
+	return processInflight.Track(d.tenantKey.String(), tool, d.runID, "", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 		defer cancel()
 		err := ing.ResolveAwakeable(ctx, approvalID, approvalDecision{

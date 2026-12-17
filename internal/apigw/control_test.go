@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -88,7 +89,7 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 
-	key, err := controls.Key(controls.KindTool, "python", "t1")
+	key, err := controls.Key(controls.KindTool, "python", tenancy.KeyFor(authtest.DefaultIssuer, "t1"))
 	if err != nil {
 		t.Fatalf("controls.Key: %v", err)
 	}
@@ -174,7 +175,7 @@ func TestResumeDeletes(t *testing.T) {
 		t.Fatalf("Resume: %v", err)
 	}
 
-	key, err := controls.Key(controls.KindSkill, "invoice-intake", "t1")
+	key, err := controls.Key(controls.KindSkill, "invoice-intake", tenancy.KeyFor(authtest.DefaultIssuer, "t1"))
 	if err != nil {
 		t.Fatalf("controls.Key: %v", err)
 	}
@@ -322,7 +323,7 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 		})
 	}
 
-	key, err := controls.Key(controls.KindTool, "fetch_url", "t2")
+	key, err := controls.Key(controls.KindTool, "fetch_url", tenancy.KeyFor(authtest.DefaultIssuer, "t2"))
 	if err != nil {
 		t.Fatalf("controls.Key: %v", err)
 	}

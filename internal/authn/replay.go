@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,27 +57,29 @@ func NewNATSReplayCache(ctx context.Context, js jetstream.JetStream, replicas in
 	return &NATSReplayCache{kv: kv}, nil
 }
 
-// Seen records jti and reports whether it was already there. The write is a
-// create, not a put, so two replicas racing on the same token cannot both see
-// "not seen": exactly one create succeeds and the other reads ErrKeyExists.
-func (c *NATSReplayCache) Seen(ctx context.Context, jti string, until time.Time) (bool, error) {
-	if !natsx.ValidID(jti) {
-		// The jti becomes a KV key. Verify already refuses one that is not an
-		// identifier; this keeps any other caller from writing an arbitrary one.
-		return false, fmt.Errorf("authn: jti: %w", natsx.ErrInvalidID)
+// Seen records a replay key and reports whether it was already there. The
+// write is a create, not a put, so two replicas racing on the same token cannot
+// both see "not seen": exactly one create succeeds and the other reads
+// ErrKeyExists.
+func (c *NATSReplayCache) Seen(ctx context.Context, key string, until time.Time) (bool, error) {
+	if !validReplayKey(key) {
+		// The key becomes a KV key. Verify already refuses a token whose jti
+		// is not an identifier; this keeps any other caller from writing an
+		// arbitrary one.
+		return false, fmt.Errorf("authn: replay key: %w", natsx.ErrInvalidID)
 	}
 	ttl := time.Until(until)
 	if ttl < minReplayTTL {
 		ttl = minReplayTTL
 	}
-	_, err := c.kv.Create(ctx, jti, []byte("1"), jetstream.KeyTTL(ttl))
+	_, err := c.kv.Create(ctx, key, []byte("1"), jetstream.KeyTTL(ttl))
 	if err == nil {
 		return false, nil
 	}
 	if errors.Is(err, jetstream.ErrKeyExists) {
 		return true, nil
 	}
-	return false, fmt.Errorf("authn: record jti: %w", err)
+	return false, fmt.Errorf("authn: record replay key: %w", err)
 }
 
 // MemoryReplayCache is an in-process ReplayCache. It is for a single process's
@@ -92,23 +95,44 @@ func NewMemoryReplayCache() *MemoryReplayCache {
 	return &MemoryReplayCache{seen: make(map[string]time.Time)}
 }
 
-// Seen records jti until the given time and reports whether it was live when
+// Seen records key until the given time and reports whether it was live when
 // asked.
-func (c *MemoryReplayCache) Seen(_ context.Context, jti string, until time.Time) (bool, error) {
-	if !natsx.ValidID(jti) {
-		return false, fmt.Errorf("authn: jti: %w", natsx.ErrInvalidID)
+func (c *MemoryReplayCache) Seen(_ context.Context, key string, until time.Time) (bool, error) {
+	if !validReplayKey(key) {
+		return false, fmt.Errorf("authn: replay key: %w", natsx.ErrInvalidID)
 	}
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, expiry := range c.seen {
+	for seen, expiry := range c.seen {
 		if !now.Before(expiry) {
-			delete(c.seen, key)
+			delete(c.seen, seen)
 		}
 	}
-	if expiry, ok := c.seen[jti]; ok && now.Before(expiry) {
+	if expiry, ok := c.seen[key]; ok && now.Before(expiry) {
 		return true, nil
 	}
-	c.seen[jti] = until
+	c.seen[key] = until
 	return false, nil
+}
+
+// validReplayKey accepts a plain identifier (the historical per-process test
+// and direct use) or the verifier's per-issuer "app-<sha256 hex>" key. Both are
+// safe KV keys; anything else is refused before it is written.
+func validReplayKey(key string) bool {
+	if natsx.ValidID(key) {
+		return true
+	}
+	const prefix = "app-"
+	if !strings.HasPrefix(key, prefix) || len(key) != len(prefix)+64 {
+		return false
+	}
+	for _, c := range key[len(prefix):] {
+		if c < '0' || c > '9' {
+			if c < 'a' || c > 'f' {
+				return false
+			}
+		}
+	}
+	return true
 }

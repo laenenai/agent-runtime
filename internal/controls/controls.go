@@ -8,9 +8,9 @@
 //
 // Only the API gateway's ControlService writes to the bucket. Every other
 // process, including everything in this package, is a reader. Keys are built
-// only through Key, which validates the tenant through natsx.ValidID and
-// escapes the rest so that a name with dots, slashes or unicode still obeys
-// NATS token rules.
+// only through Key, from a tenancy.Key derived from the verified issuer, and
+// the rest is escaped so that a name with dots, slashes or unicode still obeys
+// NATS token rules. A raw tenant id is never a key segment.
 package controls
 
 import (
@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // Kind is the sort of capability a switch stops.
@@ -38,9 +38,10 @@ const (
 // ErrInvalidKey is returned when a switch key cannot be built or parsed.
 var ErrInvalidKey = errors.New("controls: invalid key")
 
-// Switch is one operator stop. Tenant is empty for a global switch. Kind, Name
-// and Tenant are carried in the KV key, not in the stored value; the JSON tags
-// mirror the value documented in the kill-switch design (§3.3).
+// Switch is one operator stop. Tenant is empty for a global switch, and the
+// tenant key's wire form for a tenant switch. Kind, Name and Tenant are carried
+// in the KV key, not in the stored value; the JSON tags mirror the value
+// documented in the kill-switch design (§3.3).
 type Switch struct {
 	Kind   Kind       `json:"-"`
 	Name   string     `json:"-"`
@@ -53,9 +54,13 @@ type Switch struct {
 }
 
 // Key builds the KV key for a switch: "global.<kind>.<name>" for a global
-// switch, "tenant.<tenant>.<kind>.<name>" for a tenant one. Runs have no name,
-// so their keys are "global.runs" and "tenant.<tenant>.runs".
-func Key(kind Kind, name, tenant string) (string, error) {
+// switch, "tenant.<tenant key>.<kind>.<name>" for a tenant one. Runs have no
+// name, so their keys are "global.runs" and "tenant.<tenant key>.runs".
+//
+// A zero tenancy.Key is the global scope. A tenant switch is built only from a
+// key derived from the verified issuer, never from a raw tenant id, so two
+// apps with the same tenant id never share a switch.
+func Key(kind Kind, name string, k tenancy.Key) (string, error) {
 	if !kind.valid() {
 		return "", fmt.Errorf("%w: unknown kind %q", ErrInvalidKey, kind)
 	}
@@ -66,16 +71,13 @@ func Key(kind Kind, name, tenant string) (string, error) {
 	} else if name == "" {
 		return "", fmt.Errorf("%w: empty name for %s", ErrInvalidKey, kind)
 	}
-	if tenant != "" && !natsx.ValidID(tenant) {
-		return "", fmt.Errorf("controls: tenant: %w", natsx.ErrInvalidID)
-	}
 
 	var b strings.Builder
-	if tenant == "" {
+	if k.IsZero() {
 		b.WriteString("global")
 	} else {
 		b.WriteString("tenant.")
-		b.WriteString(tenant)
+		b.WriteString(k.String())
 	}
 	b.WriteByte('.')
 	b.WriteString(string(kind))
@@ -87,8 +89,9 @@ func Key(kind Kind, name, tenant string) (string, error) {
 }
 
 // ParseKey is the inverse of Key. It rejects a key that Key could not have
-// produced, including an invalid tenant or a malformed escape.
-func ParseKey(key string) (kind Kind, name, tenant string, err error) {
+// produced, including a tenant segment that is not a well-formed tenant key or
+// a malformed escape. The returned key is the zero value for a global switch.
+func ParseKey(key string) (kind Kind, name string, k tenancy.Key, err error) {
 	parts := strings.Split(key, ".")
 	switch parts[0] {
 	case "global":
@@ -97,7 +100,7 @@ func ParseKey(key string) (kind Kind, name, tenant string, err error) {
 			if Kind(parts[1]) != KindRuns {
 				break
 			}
-			return KindRuns, "", "", nil
+			return KindRuns, "", tenancy.Key{}, nil
 		case 3:
 			kind = Kind(parts[1])
 			if !kind.valid() || kind == KindRuns {
@@ -105,27 +108,27 @@ func ParseKey(key string) (kind Kind, name, tenant string, err error) {
 			}
 			name, err = unescapeName(parts[2])
 			if err != nil {
-				return "", "", "", err
+				return "", "", tenancy.Key{}, err
 			}
 			if name == "" {
 				break
 			}
-			return kind, name, "", nil
+			return kind, name, tenancy.Key{}, nil
 		}
 	case "tenant":
 		if len(parts) < 3 {
 			break
 		}
-		tenant = parts[1]
-		if !natsx.ValidID(tenant) {
-			return "", "", "", fmt.Errorf("controls: key tenant: %w", natsx.ErrInvalidID)
+		tenantKey, parseErr := tenancy.ParseKey(parts[1])
+		if parseErr != nil {
+			return "", "", tenancy.Key{}, fmt.Errorf("controls: key tenant: %w", parseErr)
 		}
 		switch len(parts) {
 		case 3:
 			if Kind(parts[2]) != KindRuns {
 				break
 			}
-			return KindRuns, "", tenant, nil
+			return KindRuns, "", tenantKey, nil
 		case 4:
 			kind = Kind(parts[2])
 			if !kind.valid() || kind == KindRuns {
@@ -133,15 +136,15 @@ func ParseKey(key string) (kind Kind, name, tenant string, err error) {
 			}
 			name, err = unescapeName(parts[3])
 			if err != nil {
-				return "", "", "", err
+				return "", "", tenancy.Key{}, err
 			}
 			if name == "" {
 				break
 			}
-			return kind, name, tenant, nil
+			return kind, name, tenantKey, nil
 		}
 	}
-	return "", "", "", fmt.Errorf("%w: %q", ErrInvalidKey, key)
+	return "", "", tenancy.Key{}, fmt.Errorf("%w: %q", ErrInvalidKey, key)
 }
 
 // Snapshot is an immutable view of the control switches at one instant. Its
@@ -150,34 +153,35 @@ type Snapshot struct {
 	switches map[string]Switch
 }
 
-// Stopped reports whether kind/name is stopped for tenant at now. It is true
-// when either the global switch or that tenant's switch exists and has not
-// expired; the global switch is returned when both exist. A tenant switch can
-// never override a global one.
-func (s Snapshot) Stopped(kind Kind, name, tenant string, now time.Time) (Switch, bool) {
-	if sw, ok := s.lookup(kind, name, ""); ok && !sw.expired(now) {
+// Stopped reports whether kind/name is stopped for the tenant addressed by k at
+// now. It is true when either the global switch or that tenant's switch exists
+// and has not expired; the global switch is returned when both exist. A tenant
+// switch can never override a global one. A zero k means the global scope only.
+func (s Snapshot) Stopped(kind Kind, name string, k tenancy.Key, now time.Time) (Switch, bool) {
+	if sw, ok := s.lookup(kind, name, tenancy.Key{}); ok && !sw.expired(now) {
 		return sw, true
 	}
-	if tenant != "" {
-		if sw, ok := s.lookup(kind, name, tenant); ok && !sw.expired(now) {
+	if !k.IsZero() {
+		if sw, ok := s.lookup(kind, name, k); ok && !sw.expired(now) {
 			return sw, true
 		}
 	}
 	return Switch{}, false
 }
 
-// RunsStopped reports whether every run of tenant is stopped at now.
-func (s Snapshot) RunsStopped(tenant string, now time.Time) (Switch, bool) {
-	return s.Stopped(KindRuns, "", tenant, now)
+// RunsStopped reports whether every run of the tenant addressed by k is stopped
+// at now.
+func (s Snapshot) RunsStopped(k tenancy.Key, now time.Time) (Switch, bool) {
+	return s.Stopped(KindRuns, "", k, now)
 }
 
-// Active returns the switches in force at now for tenant: every global one
-// plus that tenant's own. Expired switches are omitted. The result is sorted
-// by scope, kind and name.
-func (s Snapshot) Active(tenant string, now time.Time) []Switch {
+// Active returns the switches in force at now for the tenant addressed by k:
+// every global one plus that tenant's own. Expired switches are omitted. The
+// result is sorted by scope, kind and name.
+func (s Snapshot) Active(k tenancy.Key, now time.Time) []Switch {
 	out := make([]Switch, 0, len(s.switches))
 	for _, sw := range s.All(now) {
-		if sw.Tenant != "" && sw.Tenant != tenant {
+		if sw.Tenant != "" && sw.Tenant != k.String() {
 			continue
 		}
 		out = append(out, sw)
@@ -192,14 +196,14 @@ func (s Snapshot) Active(tenant string, now time.Time) []Switch {
 func (s Snapshot) All(now time.Time) []Switch {
 	out := make([]Switch, 0, len(s.switches))
 	for key, sw := range s.switches {
-		kind, name, tenant, err := ParseKey(key)
+		kind, name, k, err := ParseKey(key)
 		if err != nil {
 			continue
 		}
 		if sw.expired(now) {
 			continue
 		}
-		sw.Kind, sw.Name, sw.Tenant = kind, name, tenant
+		sw.Kind, sw.Name, sw.Tenant = kind, name, k.String()
 		out = append(out, sw)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -214,14 +218,14 @@ func (s Snapshot) All(now time.Time) []Switch {
 	return out
 }
 
-func (s Snapshot) lookup(kind Kind, name, tenant string) (Switch, bool) {
-	key, err := Key(kind, name, tenant)
+func (s Snapshot) lookup(kind Kind, name string, k tenancy.Key) (Switch, bool) {
+	key, err := Key(kind, name, k)
 	if err != nil {
 		return Switch{}, false
 	}
 	sw, ok := s.switches[key]
 	if ok {
-		sw.Kind, sw.Name, sw.Tenant = kind, name, tenant
+		sw.Kind, sw.Name, sw.Tenant = kind, name, k.String()
 	}
 	return sw, ok
 }

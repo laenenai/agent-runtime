@@ -30,6 +30,7 @@ import (
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 const (
@@ -46,6 +47,7 @@ const (
 // Config carries the defaults one command starts from; flags override them.
 type Config struct {
 	API    string
+	Issuer string
 	Tenant string
 	User   string
 	Role   string
@@ -79,8 +81,8 @@ func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Di
 		return errors.New("kill: --for must be between 0 and 30 days")
 	}
 
-	base, tenant, user, role := common.values()
-	if err := validateTarget(kind, name, tenant); err != nil {
+	base, tenant, issuer, user, role := common.values()
+	if err := validateTarget(kind, name, tenant, issuer); err != nil {
 		return fmt.Errorf("kill: %w", err)
 	}
 	if warning := SecretWarning(*reason); warning != "" {
@@ -117,8 +119,8 @@ func Resume(ctx context.Context, cfg Config, args []string, out io.Writer, dial 
 		return err
 	}
 
-	base, tenant, user, role := common.values()
-	if err := validateTarget(kind, name, tenant); err != nil {
+	base, tenant, issuer, user, role := common.values()
+	if err := validateTarget(kind, name, tenant, issuer); err != nil {
 		return fmt.Errorf("resume: %w", err)
 	}
 
@@ -148,11 +150,10 @@ func Controls(ctx context.Context, cfg Config, args []string, out io.Writer, dia
 		return err
 	}
 
-	base, tenant, user, role := common.values()
+	base, tenant, _, user, role := common.values()
 	if tenant != "" && !natsx.ValidID(tenant) {
 		return fmt.Errorf("controls: tenant: %w", natsx.ErrInvalidID)
 	}
-
 	client := dial(base)
 	req := connect.NewRequest(&v1.ListRequest{Tenant: tenant})
 	withDevHeaders(req, role, tenant, user)
@@ -184,6 +185,7 @@ func Controls(ctx context.Context, cfg Config, args []string, out io.Writer, dia
 // commonFlags holds the flags every control command shares.
 type commonFlags struct {
 	api    *string
+	issuer *string
 	tenant *string
 	user   *string
 	role   *string
@@ -192,14 +194,15 @@ type commonFlags struct {
 func registerCommon(fs *flag.FlagSet, cfg Config) commonFlags {
 	return commonFlags{
 		api:    fs.String("api", orDefault(cfg.API, DefaultAPI), "API gateway base URL"),
+		issuer: fs.String("issuer", cfg.Issuer, "verified issuer the tenant key is derived from (required with --tenant)"),
 		tenant: fs.String("tenant", cfg.Tenant, "tenant scope (empty means global)"),
 		user:   fs.String("user", orDefault(cfg.User, DefaultUser), "user sent as X-User"),
 		role:   fs.String("role", orDefault(cfg.Role, DefaultRole), "development role sent as X-Role"),
 	}
 }
 
-func (f commonFlags) values() (base, tenant, user, role string) {
-	return *f.api, *f.tenant, *f.user, *f.role
+func (f commonFlags) values() (base, tenant, issuer, user, role string) {
+	return *f.api, *f.tenant, *f.issuer, *f.user, *f.role
 }
 
 // parseTarget validates the positional kind and name. Runs has no name; every
@@ -230,12 +233,21 @@ func parseTarget(command string, positional []string) (controls.Kind, string, er
 }
 
 // validateTarget applies the server's own key rules before anything is sent:
-// the tenant passes natsx.ValidID and the kind/name pair builds a controls.Key.
-func validateTarget(kind controls.Kind, name, tenant string) error {
-	if tenant != "" && !natsx.ValidID(tenant) {
-		return fmt.Errorf("tenant: %w", natsx.ErrInvalidID)
+// the tenant passes natsx.ValidID, the kind/name pair builds a controls.Key, and
+// a tenant scope resolves to the tenant key with tenancy.KeyFor. A tenant key
+// exists only for an issuer, so --tenant requires --issuer.
+func validateTarget(kind controls.Kind, name, tenant, issuer string) error {
+	k := tenancy.Key{}
+	if tenant != "" {
+		if !natsx.ValidID(tenant) {
+			return fmt.Errorf("tenant: %w", natsx.ErrInvalidID)
+		}
+		if strings.TrimSpace(issuer) == "" {
+			return errors.New("tenant requires --issuer (the app's verified issuer)")
+		}
+		k = tenancy.KeyFor(issuer, tenant)
 	}
-	if _, err := controls.Key(kind, name, tenant); err != nil {
+	if _, err := controls.Key(kind, name, k); err != nil {
 		return err
 	}
 	return nil

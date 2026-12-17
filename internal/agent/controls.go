@@ -77,13 +77,13 @@ func (d *durableRun) stopped(kind controls.Kind, name string) (controls.Switch, 
 	if d.w.Controls == nil {
 		return controls.Switch{}, false, nil
 	}
-	key, err := controls.Key(kind, name, d.tenant)
+	key, err := controls.Key(kind, name, d.tenantKey)
 	if err != nil {
 		return controls.Switch{}, false, fmt.Errorf("agent: control key: %w", err)
 	}
 
 	decision, err := restate.Run(d.ctx, func(restate.RunContext) (stopDecision, error) {
-		sw, ok := d.w.Controls.Snapshot().Stopped(kind, name, d.tenant, time.Now().UTC())
+		sw, ok := d.w.Controls.Snapshot().Stopped(kind, name, d.tenantKey, time.Now().UTC())
 		if !ok {
 			return stopDecision{}, nil
 		}
@@ -122,7 +122,7 @@ func (d *durableRun) stopped(kind controls.Kind, name string) (controls.Switch, 
 
 	sw := controls.Switch{Kind: kind, Name: name, State: "stopped", Reason: decision.Reason}
 	if decision.Scope == "tenant" {
-		sw.Tenant = d.tenant
+		sw.Tenant = d.tenantKey.String()
 	}
 	return sw, true, nil
 }
@@ -142,7 +142,7 @@ func (d *durableRun) hiddenTools(stepID string) ([]string, error) {
 		applied := make([]appliedControl, 0)
 
 		add := func(kind controls.Kind, name string, sw controls.Switch) error {
-			key, err := controls.Key(kind, name, d.tenant)
+			key, err := controls.Key(kind, name, d.tenantKey)
 			if err != nil {
 				return fmt.Errorf("agent: control key: %w", err)
 			}
@@ -162,7 +162,7 @@ func (d *durableRun) hiddenTools(stepID string) ([]string, error) {
 		}
 
 		for _, spec := range d.w.Registry.Specs() {
-			sw, stopped := snapshot.Stopped(controls.KindTool, spec.Name, d.tenant, now)
+			sw, stopped := snapshot.Stopped(controls.KindTool, spec.Name, d.tenantKey, now)
 			if !stopped {
 				continue
 			}
@@ -173,7 +173,7 @@ func (d *durableRun) hiddenTools(stepID string) ([]string, error) {
 		}
 		if d.skills != nil {
 			for _, summary := range d.skills.List() {
-				sw, stopped := snapshot.Stopped(controls.KindSkill, summary.Name, d.tenant, now)
+				sw, stopped := snapshot.Stopped(controls.KindSkill, summary.Name, d.tenantKey, now)
 				if !stopped {
 					continue
 				}
@@ -241,7 +241,7 @@ func (d *durableRun) toolStopped(runtimeName, scope string) bool {
 	}
 	now := time.Now().UTC()
 	snapshot := d.w.Controls.Snapshot()
-	if _, stopped := snapshot.Stopped(controls.KindTool, runtimeName, d.tenant, now); stopped {
+	if _, stopped := snapshot.Stopped(controls.KindTool, runtimeName, d.tenantKey, now); stopped {
 		return true
 	}
 	if d.w.Skills == nil {
@@ -252,7 +252,7 @@ func (d *durableRun) toolStopped(runtimeName, scope string) bool {
 		if !ok || !containsString(skill.AllowedTools, scope) {
 			continue
 		}
-		if _, stopped := snapshot.Stopped(controls.KindSkill, name, d.tenant, now); stopped {
+		if _, stopped := snapshot.Stopped(controls.KindSkill, name, d.tenantKey, now); stopped {
 			return true
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // The control roles a verified run token may carry. platform_admin acts
@@ -47,6 +48,7 @@ const (
 type controlCaller struct {
 	role   controlRole
 	tenant string
+	issuer string
 	user   string
 }
 
@@ -60,9 +62,9 @@ func controlCallerFrom(ctx context.Context) (controlCaller, error) {
 	}
 	switch {
 	case hasRole(c.claims.Roles, rolePlatformAdmin):
-		return controlCaller{role: controlRolePlatform, user: c.user}, nil
+		return controlCaller{role: controlRolePlatform, issuer: c.claims.Issuer, user: c.user}, nil
 	case hasRole(c.claims.Roles, roleAdmin):
-		return controlCaller{role: controlRoleTenant, tenant: c.tenant, user: c.user}, nil
+		return controlCaller{role: controlRoleTenant, tenant: c.tenant, issuer: c.claims.Issuer, user: c.user}, nil
 	default:
 		return controlCaller{}, permissionDenied("a control role is required")
 	}
@@ -93,7 +95,7 @@ func (a *api) Stop(
 	if err != nil {
 		return nil, err
 	}
-	kind, name, tenant, key, err := controlTarget(req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant())
+	kind, name, tenant, key, err := controlTarget(req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), c.issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +167,7 @@ func (a *api) Resume(
 	if err != nil {
 		return nil, err
 	}
-	kind, name, tenant, key, err := controlTarget(req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant())
+	kind, name, tenant, key, err := controlTarget(req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), c.issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -230,6 +232,10 @@ func (a *api) List(
 	if err := c.authorize(tenant); err != nil {
 		return nil, err
 	}
+	tenantKey := tenancy.Key{}
+	if tenant != "" {
+		tenantKey = tenancy.KeyFor(c.issuer, tenant)
+	}
 
 	kv, err := a.controlKV(ctx)
 	if err != nil {
@@ -242,11 +248,11 @@ func (a *api) List(
 	now := time.Now().UTC()
 	out := make([]*v1.Switch, 0, len(keys))
 	for _, key := range keys {
-		kind, name, switchTenant, err := controls.ParseKey(key)
+		kind, name, switchKey, err := controls.ParseKey(key)
 		if err != nil {
 			continue
 		}
-		if switchTenant != "" && switchTenant != tenant {
+		if !switchKey.IsZero() && switchKey != tenantKey {
 			continue
 		}
 		entry, err := kv.Get(ctx, key)
@@ -263,8 +269,15 @@ func (a *api) List(
 		if sw.Until != nil && !now.Before(*sw.Until) {
 			continue
 		}
-		sw.Kind, sw.Name, sw.Tenant = kind, name, switchTenant
-		out = append(out, toControlSwitch(sw))
+		sw.Kind, sw.Name, sw.Tenant = kind, name, switchKey.String()
+		outSwitch := toControlSwitch(sw)
+		if !switchKey.IsZero() {
+			// The switch key is an address, not a label. The caller asked for
+			// this tenant by its raw id and is authorised for it, so report
+			// that scope back rather than the opaque key.
+			outSwitch.Tenant = tenant
+		}
+		out = append(out, outSwitch)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].GetTenant() != out[j].GetTenant() {
@@ -279,8 +292,10 @@ func (a *api) List(
 }
 
 // controlTarget validates a kind, name and tenant and builds the switch key
-// through controls.Key. Every value here comes from the request.
-func controlTarget(rawKind, rawName, tenant string) (controls.Kind, string, string, string, error) {
+// through controls.Key. The tenant scope is resolved to a tenant key from the
+// verified issuer, so a raw tenant id never becomes a key. Every value here
+// comes from the request except issuer, which comes from the verified token.
+func controlTarget(rawKind, rawName, tenant, issuer string) (controls.Kind, string, string, string, error) {
 	kind := controls.Kind(rawKind)
 	switch kind {
 	case controls.KindTool, controls.KindSkill, controls.KindModel, controls.KindRuns:
@@ -294,10 +309,17 @@ func controlTarget(rawKind, rawName, tenant string) (controls.Kind, string, stri
 	} else if rawName == "" {
 		return "", "", "", "", controlInvalid("name is required")
 	}
-	if tenant != "" && !natsx.ValidID(tenant) {
-		return "", "", "", "", invalidArgument("tenant")
+	k := tenancy.Key{}
+	if tenant != "" {
+		if !natsx.ValidID(tenant) {
+			return "", "", "", "", invalidArgument("tenant")
+		}
+		if issuer == "" {
+			return "", "", "", "", controlInvalid("tenant requires a verified issuer")
+		}
+		k = tenancy.KeyFor(issuer, tenant)
 	}
-	key, err := controls.Key(kind, rawName, tenant)
+	key, err := controls.Key(kind, rawName, k)
 	if err != nil {
 		return "", "", "", "", controlInvalid("switch key")
 	}

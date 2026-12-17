@@ -381,6 +381,66 @@ func TestVerifyRejectsReplayedToken(t *testing.T) {
 	}
 }
 
+// TestReplayKeysPerIssuer is the review-focus case for replay: two issuers
+// that mint the same jti get independent replay keys, so one app can neither
+// be refused because the other used the jti nor burn it for the other.
+func TestReplayKeysPerIssuer(t *testing.T) {
+	t.Parallel()
+
+	const (
+		issuerA = "https://a.example"
+		issuerB = "https://b.example"
+		jti     = "shared-jti"
+	)
+	issA, err := authtest.New()
+	if err != nil {
+		t.Fatalf("authtest.New (A): %v", err)
+	}
+	issB, err := authtest.New()
+	if err != nil {
+		t.Fatalf("authtest.New (B): %v", err)
+	}
+	jwksA, err := issA.JWKS()
+	if err != nil {
+		t.Fatalf("JWKS (A): %v", err)
+	}
+	jwksB, err := issB.JWKS()
+	if err != nil {
+		t.Fatalf("JWKS (B): %v", err)
+	}
+
+	cache := authn.NewMemoryReplayCache()
+	vA := authn.NewVerifier(newJWKS(t, jwksA).URL(), issuerA, authn.Audience, cache)
+	vB := authn.NewVerifier(newJWKS(t, jwksB).URL(), issuerB, authn.Audience, cache)
+
+	mint := func(t *testing.T, iss *authtest.Issuer, issuer string) string {
+		t.Helper()
+		c := claims()
+		c.Issuer = issuer
+		c.JTI = jti
+		raw, err := iss.Mint(c, authtest.Options{})
+		if err != nil {
+			t.Fatalf("Mint for %s: %v", issuer, err)
+		}
+		return raw
+	}
+	rawA := mint(t, issA, issuerA)
+	rawB := mint(t, issB, issuerB)
+
+	if _, err := vA.Verify(context.Background(), rawA); err != nil {
+		t.Fatalf("A's first Verify: %v", err)
+	}
+	if _, err := vB.Verify(context.Background(), rawB); err != nil {
+		t.Fatalf("B's first Verify with A's jti: %v", err)
+	}
+	if _, err := vA.Verify(context.Background(), rawA); !errors.Is(err, authn.ErrInvalidToken) {
+		t.Fatalf("A's second Verify error = %v, want ErrInvalidToken", err)
+	}
+	if _, err := vB.Verify(context.Background(), rawB); !errors.Is(err, authn.ErrInvalidToken) {
+		t.Fatalf("B's second Verify error = %v, want ErrInvalidToken", err)
+	}
+}
+
 // TestReplayRejectedAcrossReplicas is the review-focus case: two API gateway
 // replicas share the NATS KV bucket, so a token used at one is refused by the
 // other.

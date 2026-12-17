@@ -85,12 +85,14 @@ func TestKeyJSONRoundTrip(t *testing.T) {
 	if got != k {
 		t.Errorf("Unmarshal = %q, want %q", got, k)
 	}
-	var malformed tenancy.Key
-	if err := json.Unmarshal([]byte(`"t1"`), &malformed); err == nil {
-		t.Error("Unmarshal accepted a raw tenant id")
-	}
-	if !malformed.IsZero() {
-		t.Errorf("failed Unmarshal changed the key to %q", malformed)
+	for _, raw := range []string{`"t1"`, `"tenant.t1"`, `"tn_XYZ"`} {
+		var malformed tenancy.Key
+		if err := json.Unmarshal([]byte(raw), &malformed); err == nil {
+			t.Errorf("Unmarshal(%s) accepted a malformed key", raw)
+		}
+		if !malformed.IsZero() {
+			t.Errorf("failed Unmarshal changed the key to %q", malformed)
+		}
 	}
 }
 

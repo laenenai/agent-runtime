@@ -25,6 +25,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -84,7 +85,11 @@ func putControlSwitch(ctx context.Context, t *testing.T, js jetstream.JetStream,
 	kind controls.Kind, name, tenant, reason string,
 ) {
 	t.Helper()
-	key, err := controls.Key(kind, name, tenant)
+	k := tenancy.Key{}
+	if tenant != "" {
+		k = testTenantKey(tenant)
+	}
+	key, err := controls.Key(kind, name, k)
 	if err != nil {
 		t.Fatalf("controls.Key: %v", err)
 	}
@@ -559,7 +564,7 @@ func (t *flakyControlTool) Invoke(ctx context.Context, _ tools.Env, _ json.RawMe
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, stopped := t.watcher.Snapshot().Stopped(controls.KindTool, t.name, "t1", time.Now().UTC()); !stopped {
+		if _, stopped := t.watcher.Snapshot().Stopped(controls.KindTool, t.name, testTenantKey("t1"), time.Now().UTC()); !stopped {
 			return tools.Result{}, errors.New("flaky: planned failure after the switch was removed")
 		}
 		select {
@@ -583,7 +588,7 @@ func TestReplaySeesSameDecision(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	putControlSwitch(ctx, t, js, controls.KindTool, "guarded_tool", "t1", "replay reason")
 	watcher := controlsWatcher(ctx, t, js)
-	key, err := controls.Key(controls.KindTool, "guarded_tool", "t1")
+	key, err := controls.Key(controls.KindTool, "guarded_tool", testTenantKey("t1"))
 	if err != nil {
 		t.Fatalf("controls.Key: %v", err)
 	}

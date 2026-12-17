@@ -234,7 +234,7 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 }
 
 func decodeSwitch(key string, value []byte) (Switch, bool) {
-	kind, name, tenant, err := ParseKey(key)
+	kind, name, k, err := ParseKey(key)
 	if err != nil {
 		return Switch{}, false
 	}
@@ -242,7 +242,7 @@ func decodeSwitch(key string, value []byte) (Switch, bool) {
 	if err := json.Unmarshal(value, &sw); err != nil {
 		return Switch{}, false
 	}
-	sw.Kind, sw.Name, sw.Tenant = kind, name, tenant
+	sw.Kind, sw.Name, sw.Tenant = kind, name, k.String()
 	return sw, true
 }
 

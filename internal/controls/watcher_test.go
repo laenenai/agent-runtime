@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -27,7 +28,7 @@ func TestWatcherLoadsAndFollows(t *testing.T) {
 		t.Fatalf("open controls bucket: %v", err)
 	}
 
-	alpha := mustKey(t, KindTool, "alpha", "")
+	alpha := mustKey(t, KindTool, "alpha", tenancy.Key{})
 	putSwitch(opCtx, t, kv, alpha, Switch{State: "stopped", Reason: "before start", By: "operator", At: time.Now()})
 
 	ctx, stop := context.WithCancel(context.Background())
@@ -38,14 +39,15 @@ func TestWatcherLoadsAndFollows(t *testing.T) {
 	}
 	waitReady(t, w, 5*time.Second)
 
-	if sw, ok := w.Snapshot().Stopped(KindTool, "alpha", "", time.Now()); !ok || sw.Reason != "before start" {
+	if sw, ok := w.Snapshot().Stopped(KindTool, "alpha", tenancy.Key{}, time.Now()); !ok || sw.Reason != "before start" {
 		t.Fatalf("switch put before start: %+v, %v", sw, ok)
 	}
 
-	beta := mustKey(t, KindTool, "beta", "finance")
+	finance := tenancy.KeyFor("https://a.example", "finance")
+	beta := mustKey(t, KindTool, "beta", finance)
 	putSwitch(opCtx, t, kv, beta, Switch{State: "stopped", Reason: "after start", By: "operator", At: time.Now()})
 	waitFor(t, 200*time.Millisecond, func() bool {
-		_, ok := w.Snapshot().Stopped(KindTool, "beta", "finance", time.Now())
+		_, ok := w.Snapshot().Stopped(KindTool, "beta", finance, time.Now())
 		return ok
 	}, "switch put after start becomes visible")
 
@@ -53,7 +55,7 @@ func TestWatcherLoadsAndFollows(t *testing.T) {
 		t.Fatalf("delete alpha: %v", err)
 	}
 	waitFor(t, 200*time.Millisecond, func() bool {
-		_, ok := w.Snapshot().Stopped(KindTool, "alpha", "", time.Now())
+		_, ok := w.Snapshot().Stopped(KindTool, "alpha", tenancy.Key{}, time.Now())
 		return !ok
 	}, "deleted switch disappears")
 }
@@ -77,7 +79,7 @@ func TestWatcherKeepsLastKnownStateWhenDisconnected(t *testing.T) {
 		t.Fatalf("open controls bucket: %v", err)
 	}
 
-	alpha := mustKey(t, KindTool, "alpha", "")
+	alpha := mustKey(t, KindTool, "alpha", tenancy.Key{})
 	putSwitch(opCtx, t, kv, alpha, Switch{State: "stopped", Reason: "before outage", By: "operator", At: time.Now()})
 
 	ctx, stop := context.WithCancel(context.Background())
@@ -87,13 +89,13 @@ func TestWatcherKeepsLastKnownStateWhenDisconnected(t *testing.T) {
 		t.Fatalf("NewWatcher: %v", err)
 	}
 	waitReady(t, w, 5*time.Second)
-	if _, ok := w.Snapshot().Stopped(KindTool, "alpha", "", time.Now()); !ok {
+	if _, ok := w.Snapshot().Stopped(KindTool, "alpha", tenancy.Key{}, time.Now()); !ok {
 		t.Fatal("alpha missing before the outage")
 	}
 
 	srv.Shutdown()
 	waitFor(t, 10*time.Second, func() bool { return w.StaleSeconds() > 0 }, "staleness grows after disconnect")
-	if sw, ok := w.Snapshot().Stopped(KindTool, "alpha", "", time.Now()); !ok || sw.Reason != "before outage" {
+	if sw, ok := w.Snapshot().Stopped(KindTool, "alpha", tenancy.Key{}, time.Now()); !ok || sw.Reason != "before outage" {
 		t.Fatalf("last known state dropped while disconnected: %+v, %v", sw, ok)
 	}
 
@@ -105,17 +107,17 @@ func TestWatcherKeepsLastKnownStateWhenDisconnected(t *testing.T) {
 		t.Fatalf("open controls bucket after restart: %v", err)
 	}
 
-	beta := mustKey(t, KindTool, "beta", "")
+	beta := mustKey(t, KindTool, "beta", tenancy.Key{})
 	putSwitch(opCtx, t, kv2, beta, Switch{State: "stopped", Reason: "set during outage", By: "operator", At: time.Now()})
 	if w.StaleSeconds() == 0 {
 		t.Fatal("watcher reconnected before the switch was put; the test did not exercise an outage write")
 	}
 
 	waitFor(t, 10*time.Second, func() bool {
-		_, ok := w.Snapshot().Stopped(KindTool, "beta", "", time.Now())
+		_, ok := w.Snapshot().Stopped(KindTool, "beta", tenancy.Key{}, time.Now())
 		return ok
 	}, "switch set during the outage becomes visible after reconnect")
-	if _, ok := w.Snapshot().Stopped(KindTool, "alpha", "", time.Now()); !ok {
+	if _, ok := w.Snapshot().Stopped(KindTool, "alpha", tenancy.Key{}, time.Now()); !ok {
 		t.Fatal("alpha dropped after reconnect")
 	}
 	waitFor(t, 10*time.Second, func() bool { return w.StaleSeconds() == 0 }, "staleness returns to zero after reconnect")
@@ -160,11 +162,11 @@ func connectNATSWith(t *testing.T, url string, wait time.Duration) (*nats.Conn, 
 	return nc, js
 }
 
-func mustKey(t *testing.T, kind Kind, name, tenant string) string {
+func mustKey(t *testing.T, kind Kind, name string, k tenancy.Key) string {
 	t.Helper()
-	key, err := Key(kind, name, tenant)
+	key, err := Key(kind, name, k)
 	if err != nil {
-		t.Fatalf("Key(%q, %q, %q): %v", kind, name, tenant, err)
+		t.Fatalf("Key(%q, %q, %q): %v", kind, name, k, err)
 	}
 	return key
 }

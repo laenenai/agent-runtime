@@ -31,6 +31,8 @@ package authn
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,14 +82,15 @@ var ErrInvalidToken = errors.New("authn: invalid run token")
 // signature.
 var allowedAlgorithms = []jose.SignatureAlgorithm{jose.EdDSA, jose.ES256, jose.RS256}
 
-// ReplayCache records the jti of every token accepted, so the same token cannot
-// be used twice. The production implementation is a NATS KV bucket shared by
-// every gateway replica.
+// ReplayCache records the replay key of every token accepted, so the same
+// token cannot be used twice. The key is derived from the issuer and the jti,
+// so an app's jti never collides with another app's. The production
+// implementation is a NATS KV bucket shared by every gateway replica.
 type ReplayCache interface {
-	// Seen reports whether jti has been recorded, and records it until the
+	// Seen reports whether key has been recorded, and records it until the
 	// given time when it has not. A cache error must be treated as a refusal:
 	// a verifier that cannot check for replay must not accept the token.
-	Seen(ctx context.Context, jti string, until time.Time) (bool, error)
+	Seen(ctx context.Context, key string, until time.Time) (bool, error)
 }
 
 // SkillRef is one skill a run token allows, as the app approved it. Hash is the
@@ -252,7 +255,7 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (RunClaims, error) {
 		return RunClaims{}, ErrInvalidToken
 	}
 
-	seen, err := v.replay.Seen(ctx, claims.JTI, claims.ExpiresAt)
+	seen, err := v.replay.Seen(ctx, replayKey(claims.Issuer, claims.JTI), claims.ExpiresAt)
 	if err != nil {
 		// A cache failure is not the token's fault, but it is still a refusal:
 		// without the cache a replayed token would be indistinguishable from a
@@ -263,6 +266,20 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (RunClaims, error) {
 		return RunClaims{}, ErrInvalidToken
 	}
 	return claims, nil
+}
+
+// replayKey is the store key for one token identifier. It commits to the
+// issuer as well as the jti, so the same jti from two apps lands on two keys:
+// one app can neither have its token refused because another app used the jti,
+// nor burn another app's jti. The "app-" prefix names the namespace the lite
+// verifier shares with every other gateway replica.
+//
+// The design writes the separator as "app:", but a JetStream KV key may only
+// contain [-/_=.a-zA-Z0-9], so the wire form uses "-" and the per-issuer
+// property is unchanged.
+func replayKey(iss, jti string) string {
+	sum := sha256.Sum256([]byte(iss + "\x00" + jti))
+	return "app-" + hex.EncodeToString(sum[:])
 }
 
 // claimsFrom validates a decoded token and maps it onto RunClaims. It returns

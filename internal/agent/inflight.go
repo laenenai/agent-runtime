@@ -25,7 +25,8 @@ const operatorAbortedResult = "tool call aborted"
 // is set for a sandbox tool, whose abort is an OpInterrupt rather than a context
 // cancellation. cancel is the in-process way to abort an MCP or web request,
 // or to resolve a pending approval; a run is cancelled through the ingress
-// instead.
+// instead. Tenant is the tenant key's wire form, so it compares with the scope
+// a switch carries.
 type entry struct {
 	tenant    string
 	tool      string
