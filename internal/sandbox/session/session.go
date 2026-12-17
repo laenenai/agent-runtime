@@ -824,12 +824,15 @@ func (o *Object) request(ctx context.Context, subj string, body []byte) error {
 	rctx, cancel := context.WithTimeout(ctx, commandRequestTimeout)
 	defer cancel()
 
-	msg, err := o.NC.RequestWithContext(rctx, subj, body)
+	msg := nats.NewMsg(subj)
+	msg.Data = body
+	natsx.InjectTrace(ctx, msg.Header)
+	am, err := o.NC.RequestMsgWithContext(rctx, msg)
 	if err != nil {
 		return fmt.Errorf("request %s: %w", subj, err)
 	}
 	var ack proto.Ack
-	if err := json.Unmarshal(msg.Data, &ack); err != nil {
+	if err := json.Unmarshal(am.Data, &ack); err != nil {
 		return fmt.Errorf("decode ack: %w", err)
 	}
 	if !ack.Accepted {
@@ -885,7 +888,10 @@ func (o *Object) publishCreate(ctx context.Context, create proto.CreateMsg) erro
 	if !create.ExpiresAt.IsZero() {
 		msgID = fmt.Sprintf("%s-%d", create.SessionID, create.ExpiresAt.UnixNano())
 	}
-	if _, err := o.JS.Publish(ctx, proto.SubjCreate, body, jetstream.WithMsgID(msgID)); err != nil {
+	msg := nats.NewMsg(proto.SubjCreate)
+	msg.Data = body
+	natsx.InjectTrace(ctx, msg.Header)
+	if _, err := o.JS.PublishMsg(ctx, msg, jetstream.WithMsgID(msgID)); err != nil {
 		return fmt.Errorf("publish create message: %w", err)
 	}
 	return nil

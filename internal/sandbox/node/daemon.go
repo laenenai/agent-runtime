@@ -17,12 +17,16 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/keyring"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 const (
@@ -60,6 +64,12 @@ const (
 	// maxArchiveBytes caps a workspace archive at 500 MiB. A larger workspace
 	// is reported as not saved rather than uploaded.
 	maxArchiveBytes = 500 << 20
+
+	// Sandbox span names. The daemon opens server spans around the operations
+	// a session sends it.
+	spanEnsure  = "sandbox.ensure"
+	spanExec    = "sandbox.exec"
+	spanArchive = "sandbox.archive"
 )
 
 // backstopGrace is how long past a sandbox's idle or maximum lifetime the node
@@ -119,6 +129,37 @@ func New(cfg Config, nc *nats.Conn, js jetstream.JetStream, vms VMManager) *Daem
 		sessions: make(map[string]*session),
 		free:     make(chan struct{}, 1),
 	}
+}
+
+// backendNamer is an optional interface a VM manager implements to name its
+// backend for spans and metrics.
+type backendNamer interface{ Backend() string }
+
+// backendName returns the span and metric name of the backend behind vms.
+func backendName(vms VMManager) telemetry.Backend {
+	if n, ok := vms.(backendNamer); ok {
+		switch name := n.Backend(); name {
+		case string(telemetry.BackendLocal):
+			return telemetry.BackendLocal
+		case string(telemetry.BackendDocker):
+			return telemetry.BackendDocker
+		case string(telemetry.BackendFirecracker):
+			return telemetry.BackendFirecracker
+		}
+	}
+	return telemetry.Backend("unknown")
+}
+
+// startSpan opens one sandbox server span carrying the node, backend and image.
+func (d *Daemon) startSpan(ctx context.Context, name, image string) (context.Context, trace.Span) {
+	return otel.Tracer("agent-runtime/sandboxd").Start(ctx, name,
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(
+			attribute.String(telemetry.AttrNode, d.cfg.NodeID),
+			attribute.String(telemetry.AttrSandboxBackend, string(backendName(d.vms))),
+			attribute.String(telemetry.AttrImage, image),
+		),
+	)
 }
 
 // Run claims and serves sessions until ctx is cancelled. On the way out it
@@ -197,6 +238,9 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 		_ = msg.Term()
 		return
 	}
+	ctx = natsx.ExtractTrace(ctx, msg.Headers())
+	ctx, span := d.startSpan(ctx, spanEnsure, cm.Image)
+	defer span.End()
 
 	// A redelivery for a session this node already holds is still an
 	// assignment request: answer it with the new awakeable and keep the VM.
@@ -216,11 +260,13 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 	defer stopClaim()
 
 	startCtx, cancelStart := context.WithTimeout(ctx, startTimeout)
+	started := time.Now()
 	vm, err := d.vms.Start(startCtx, VMSpec{
 		SessionID: cm.SessionID,
 		Tenant:    cm.Tenant,
 		Image:     cm.Image,
 	})
+	telemetry.Metrics().SandboxStart.Record(ctx, backendName(d.vms), telemetry.Image(cm.Image), time.Since(started))
 	if err != nil {
 		cancelStart()
 		d.log.Warn("sandboxd: start vm", "session", cm.SessionID, "error", err)
@@ -247,6 +293,7 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 		id:           cm.SessionID,
 		tenant:       cm.Tenant,
 		thread:       cm.Thread,
+		image:        cm.Image,
 		dek:          dek,
 		wrapped:      wrapped,
 		vm:           vm,
@@ -412,6 +459,7 @@ func (d *Daemon) stage(ctx context.Context, vm VM, cm proto.CreateMsg, s *sessio
 // handleCommand answers a command and starts it. The reply is sent before any
 // work begins, so a caller that was accepted knows not to retry.
 func (d *Daemon) handleCommand(ctx context.Context, m *nats.Msg, s *session) {
+	ctx = natsx.ExtractTrace(ctx, m.Header)
 	cmd, err := proto.DecodeCommand(m.Data)
 	if err != nil {
 		d.reply(m, proto.Ack{Error: "invalid command"})
@@ -467,7 +515,9 @@ func (d *Daemon) runCommand(ctx context.Context, s *session, cmd proto.Command) 
 	}
 	switch cmd.Op {
 	case proto.OpExec:
-		d.runExec(ctx, s, cmd, &res)
+		ectx, span := d.startSpan(ctx, spanExec, s.image)
+		d.runExec(ectx, s, cmd, &res)
+		span.End()
 	case proto.OpWriteFile:
 		if err := s.vm.Envd().WriteFile(ctx, cmd.Path, bytes.NewReader(cmd.Data)); err != nil {
 			res.Error = operationError("write file", err)
@@ -486,7 +536,9 @@ func (d *Daemon) runCommand(ctx context.Context, s *session, cmd proto.Command) 
 	case proto.OpExport:
 		d.exportFile(ctx, s, cmd, &res)
 	case proto.OpArchive:
-		d.archiveWorkspace(ctx, s, &res)
+		actx, span := d.startSpan(ctx, spanArchive, s.image)
+		d.archiveWorkspace(actx, s, &res)
+		span.End()
 	case proto.OpInterrupt:
 		if err := s.vm.Envd().Interrupt(ctx); err != nil {
 			res.Error = "sandboxd: interrupt failed"
@@ -967,6 +1019,7 @@ type session struct {
 	id     string
 	tenant string
 	thread string
+	image  string
 	vm     VM
 
 	// dek is this thread's plaintext workspace key, and wrapped is the

@@ -87,6 +87,9 @@ func NewFirecrackerManager(cfg FirecrackerConfig) (VMManager, error) {
 	return &firecrackerManager{cfg: cfg}, nil
 }
 
+// Backend returns the backend name used in sandbox spans and metrics.
+func (m *firecrackerManager) Backend() string { return "firecracker" }
+
 type firecrackerManager struct {
 	cfg FirecrackerConfig
 }

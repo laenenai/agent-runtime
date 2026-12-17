@@ -28,6 +28,9 @@ type LocalManager struct {
 // session below baseDir.
 func NewLocalManager(baseDir string) VMManager { return &LocalManager{baseDir: baseDir} }
 
+// Backend returns the backend name used in sandbox spans and metrics.
+func (m *LocalManager) Backend() string { return "local" }
+
 // Start creates a workspace and an in-process envd for spec.SessionID.
 func (m *LocalManager) Start(ctx context.Context, spec VMSpec) (VM, error) {
 	if !natsx.ValidID(spec.SessionID) {

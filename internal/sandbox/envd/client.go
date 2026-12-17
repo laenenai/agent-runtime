@@ -33,7 +33,20 @@ func NewClient(dial func(ctx context.Context) (net.Conn, error)) *Client {
 		},
 		DisableKeepAlives: true,
 	}
-	return &Client{hc: &http.Client{Transport: tr}, base: "http://envd"}
+	return &Client{hc: &http.Client{Transport: noTraceTransport{next: tr}}, base: "http://envd"}
+}
+
+// noTraceTransport strips every trace-context header before a request reaches
+// envd. The sandbox is untrusted, so no traceparent, tracestate or baggage may
+// cross into it even when a caller or an HTTP instrumentation adds them.
+type noTraceTransport struct{ next http.RoundTripper }
+
+func (t noTraceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.Header.Del("traceparent")
+	r.Header.Del("tracestate")
+	r.Header.Del("baggage")
+	return t.next.RoundTrip(r)
 }
 
 // Exec runs req in the sandbox. Each output frame is passed to onFrame as it

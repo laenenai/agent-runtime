@@ -117,6 +117,9 @@ func NewDockerManager(cfg DockerConfig) (VMManager, error) {
 	return &dockerManager{cfg: cfg}, nil
 }
 
+// Backend returns the backend name used in sandbox spans and metrics.
+func (m *dockerManager) Backend() string { return "docker" }
+
 type dockerManager struct {
 	cfg DockerConfig
 }
