@@ -82,7 +82,8 @@ R3 implementations, marked `// R4:`.
 
 ## Order and parallelism
 
-1 ∥ 1b → (2 → 3) ∥ 4 ∥ 5 → 6 → 7 → 8 → 9 → 10.
+1 ∥ 1b → (2 → 3) ∥ 4 ∥ 5 ∥ 11 → 6 → 7 → 8 → 9 → 10.
+- 11 (run event durability, contract addendum W-1, pending the owner) is independent: it touches `internal/natsx/natsx.go` (stream config), `internal/apigw/server.go` (`WatchRun`, new `GetRunStatus`) and `proto/…/runtime.proto` plus its vendored copy. **Avoid conflicts with 4** (`Approve` in `internal/apigw/server.go`: 11 edits only `WatchRun` and adds `GetRunStatus` in a new file `internal/apigw/runstatus.go`) and with any task editing `runtime.proto` (none of 1–10 do). Whichever of 4 and 11 merges second rebases.
 - 1b (optional space in `kinauth/settings.go`) touches only `internal/kinauth/settings.go` and its tests; **avoid conflicts with 1** (`internal/kinauth/commands.go`, `registry.go`): 1b merges first if both are ready.
 - 2/3 touch only `internal/runkeys`, `internal/heldstate`.
 - 4 touches `internal/runrecord`, `internal/apigw/server.go`, `internal/apigw/kincred.go`, `internal/agent/approval.go`, `internal/agent/run.go` (one write at run start). **Avoid conflicts with 5:** 4 owns `kincred.go`; 5 imports it after 4 merges, so 5 merges after 4.
@@ -367,9 +368,35 @@ R3 implementations, marked `// R4:`.
 - Modify: `internal/conformance/list_test.go`, `docs/contracts/kin-skills-v1/conformance/tests.yaml` (+ `mise run conformance-json`)
 - [ ] **Step 1: Failing test** `TestR3RuntimeCovered`.
 - [ ] **Step 2: Run, expect FAIL** listing the uncovered IDs.
-- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, APNP-1..3 (Task 7; APNP-1 also `TestApproveAfterContinuationSameDecision`), SPC-2 and SPC-3 (Task 1b: `TestSpaceMoveAppliesNextStep`, `TestUpdateSpaceClearStopsMatching`), CTL-1..6, CAN-1, CAN-3..6, CAN-7 (cancel first: `TestCancelHeldRunThenContinuationRefused`), CAN-8 (`TestCancelFinalRunStale`), CAN-9 (continuation first: `TestContinuationThenCancelStale`), CON-1..5, SPC-1, NAM-1, NAM-2 to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
+- [ ] **Step 3: Map** DEP-4, REP-2, LIF-3, LIF-4, APR-1..3, APNP-1..3 (Task 7; APNP-1 also `TestApproveAfterContinuationSameDecision`), SPC-2 and SPC-3 (Task 1b: `TestSpaceMoveAppliesNextStep`, `TestUpdateSpaceClearStopsMatching`), CTL-1..6, CAN-1, CAN-3..6, CAN-7 (cancel first: `TestCancelHeldRunThenContinuationRefused`), CAN-8 (`TestCancelFinalRunStale`), CAN-9 (continuation first: `TestContinuationThenCancelStale`), WAT-1..4 (Task 11; WAT-5 is R5), CON-1..5, SPC-1, NAM-1, NAM-2 to the tests above; OBS-1..4 to the observability tests on main; SEP-1 to `TestTenantIsolationEndToEnd`. Kin-side IDs (RUN-1..3, CAN-2) have no runtime runner.
 - [ ] **Step 4: Run** `mise exec -- go test ./internal/conformance/ -count=1`, then `mise run check`.
 - [ ] **Step 5: Commit** `test(conformance): R3 runtime coverage`
+
+### Task 11: Run event durability (contract addendum W-1, §17)
+
+Contract addendum W-1 (branch `docs/contract-w1` at a05500f) is **pending the owner's approval**; this task merges only after it does.
+
+**Files:**
+- Modify: `internal/natsx/natsx.go` (`runEventsMaxAge`), `internal/natsx/natsx_test.go`, `internal/apigw/server.go` (`WatchRun`), `proto/laenenai/agentruntime/v1/runtime.proto`, regenerated `gen/go/…`, the vendored copy `docs/contracts/kin-skills-v1/laenenai/agentruntime/v1/runtime.proto` (byte-identical) and `docs/contracts/kin-skills-v1/VENDORED.md` (sha256)
+- Create: `internal/apigw/runstatus.go`, `internal/apigw/runstatus_test.go`, `internal/apigw/watch_durability_test.go`
+
+**Interfaces:**
+- Produces:
+  - `runEventsMaxAge = 1296000 * time.Second` (15 days = 604,800 + 604,800 + 86,400). `EnsureStreams` already uses `CreateOrUpdateStream`, which updates an existing deployment's `RUN_EVENTS` config in place; keep it that way.
+  - `WatchRun`: `after_seq` older than the oldest retained event of the run → `connect.CodeOutOfRange` with the error detail code `events_expired`, never an empty stream. The oldest retained seq for the run is the seq of the first stored message on the run's subject (`stream.GetMsg` by subject, first); when the run's subject has no message left but `after_seq` > 0, compare with the stream's `FirstSeq`.
+  - Heartbeat: while a `WatchRun` stream is idle, every 20 s it sends a wire-only `RunEvent{type: "HEARTBEAT", seq: 0, payload_json: {"latest_seq": N}}` (an additive value of the `type` string, documented in the proto comment). It is never published to `RUN_EVENTS` and never gets a seq. The clock is injectable for tests.
+  - `rpc GetRunStatus(GetRunStatusRequest{run_id}) returns (GetRunStatusResponse{state, latest_seq, held_until})` on `RunService`, POST only, read-only, idempotent (`NO_SIDE_EFFECTS`). `state` ∈ `running`, `awaiting_approval`, `held`, or the final outcome; `held_until` only when held. Same authentication and ownership as `WatchRun` (tenant-key compare; another tenant's run → `NotFound`, identical to absent). It returns no content and no id beyond the run id. State comes from the run record (Task 4) and the approval record; `latest_seq` from the last message on the run's subject.
+- [ ] **Step 1: Failing tests**
+  - `TestRunEventsRetention15Days`: after `EnsureStreams`, `RUN_EVENTS` has `MaxAge` 1,296,000 s; with an existing stream created at 24 h, a second `EnsureStreams` updates it to 15 days (WAT-1).
+  - `TestWatchRunEventsExpired`: `after_seq` below the run's first retained seq (and, separately, a run whose events were all removed) → `OutOfRange` with code `events_expired`, no events sent (WAT-2).
+  - `TestWatchRunHeartbeat`: with a fake clock, an idle stream gets a `HEARTBEAT` frame every 20 s carrying the latest stored seq; the stored stream gains no message and no seq is consumed (WAT-3).
+  - `TestGetRunStatus`: running, awaiting approval, held (with `held_until`) and a final outcome each reported; another tenant key's run → `NotFound` identical to absent; the response holds no field beyond state, latest seq, held_until and the run id (WAT-4).
+  - `TestShredMakesEventsUnreadable`: `// R5:` skipped with `t.Skip("R5: ShredRun/ShredThread")` (WAT-5).
+  - `TestRuntimeProtoVendored` (existing) stays green: the vendored copy is byte-identical and `VENDORED.md` has the new sha256.
+- [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/natsx/ ./internal/apigw/ ./internal/conformance/ -run 'RunEventsRetention|WatchRunEventsExpired|WatchRunHeartbeat|GetRunStatus|Shred|RuntimeProtoVendored' -count=1`.
+- [ ] **Step 3: Implement** — regenerate the code with the repo's generator and copy `runtime.proto` to the contract directory.
+- [ ] **Step 4: Run, expect PASS**, plus `./internal/apigw/ ./internal/natsx/` in full.
+- [ ] **Step 5: Commit** `feat(runs): 15-day run event retention, events_expired, heartbeat and GetRunStatus (addendum W-1, §17)`
 
 ---
 
