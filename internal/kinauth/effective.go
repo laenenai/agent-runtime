@@ -1,13 +1,22 @@
 package kinauth
 
 import (
+	"slices"
 	"time"
+
+	"github.com/laenenai/agent-runtime/internal/labels"
 )
 
 // Stricter returns the settings a running run must use: the settings it
 // started with, with each member §2.8 names replaced by whichever of started
-// and newest is stricter. A member of newest that is not stricter (a loosening)
-// leaves the started member in place, so a loosening applies from the next run.
+// and newest is stricter. A pure loosening leaves the started member in place,
+// so it applies from the next run.
+//
+// The ceiling and the model policy are lattice meets: even when neither side
+// covers the other, the run keeps the lower level, the shared compartments and
+// the intersection of the choices. An effective model policy with no allowed
+// classes permits nothing; the run must stop (fail closed) rather than treat an
+// empty list as "every model".
 //
 // The identity members, iat, version, ctx and raw stay the run's own: the
 // contract applies a ctx change from the next run, and the run is bound to the
@@ -15,15 +24,11 @@ import (
 // read newest directly.
 func Stricter(started, newest Settings) Settings {
 	effective := started
-	if started.Ceiling.Covers(newest.Ceiling) {
-		effective.Ceiling = newest.Ceiling
-	}
+	effective.Ceiling = labels.Meet(started.Ceiling, newest.Ceiling)
 	effective.Limits = stricterLimits(started.Limits, newest.Limits)
 	effective.ApprovalWaitSeconds = min(started.ApprovalWaitSeconds, newest.ApprovalWaitSeconds)
 	effective.ApprovalHoldSeconds = min(started.ApprovalHoldSeconds, newest.ApprovalHoldSeconds)
-	if policyCovers(started.ModelPolicy, newest.ModelPolicy) {
-		effective.ModelPolicy = newest.ModelPolicy
-	}
+	effective.ModelPolicy = intersectPolicy(started.ModelPolicy, newest.ModelPolicy)
 	return effective
 }
 
@@ -38,10 +43,12 @@ func stricterLimits(started, newest Limits) Limits {
 }
 
 // Tightened reports whether any member of next is stricter than old (§2.8): a
-// covered ceiling, a smaller limit or approval bound, or a model policy that
-// allows a subset. An equal member is not tighter.
+// ceiling whose meet is below old, a smaller limit or approval bound, or a
+// model policy whose intersection removes a choice. An equal member is not
+// tighter, and a loosening is not tighter; an incomparable member that removes
+// something is.
 func Tightened(old, next Settings) bool {
-	if old.Ceiling.Covers(next.Ceiling) && !next.Ceiling.Covers(old.Ceiling) {
+	if !sameLabel(labels.Meet(old.Ceiling, next.Ceiling), old.Ceiling) {
 		return true
 	}
 	ol, nl := old.Limits, next.Limits
@@ -55,8 +62,7 @@ func Tightened(old, next Settings) bool {
 		next.ApprovalHoldSeconds < old.ApprovalHoldSeconds {
 		return true
 	}
-	return policyCovers(old.ModelPolicy, next.ModelPolicy) &&
-		!policyCovers(next.ModelPolicy, old.ModelPolicy)
+	return !samePolicy(intersectPolicy(old.ModelPolicy, next.ModelPolicy), old.ModelPolicy)
 }
 
 // MaxRunEnd is the instant a run issued at msgIAT must stop: the message token's
@@ -66,35 +72,72 @@ func MaxRunEnd(msgIAT int64, started, newest Settings) time.Time {
 	return time.Unix(msgIAT, 0).Add(time.Duration(maxRun) * time.Second)
 }
 
-// policyCovers reports whether wide allows every class and model that narrow
-// allows, which is what makes narrow the tighter policy. An empty allowed_models
-// list means every alias of the allowed classes, so it is wider than any list.
-func policyCovers(wide, narrow ModelPolicy) bool {
-	for _, class := range narrow.AllowedClasses {
-		if !containsString(wide.AllowedClasses, class) {
-			return false
+// intersectPolicy returns the policy that allows exactly the choices both a and
+// b allow. An empty allowed_models list means every alias of the allowed
+// classes, so it is the wider side of that intersection. When the intersection
+// allows no class or no model, the result has no allowed classes: that is the
+// fail-closed marker for "nothing is allowed", and the run must stop.
+func intersectPolicy(a, b ModelPolicy) ModelPolicy {
+	classes := intersectStrings(a.AllowedClasses, b.AllowedClasses)
+	if len(classes) == 0 {
+		return ModelPolicy{}
+	}
+	models := intersectModels(a.AllowedModels, b.AllowedModels)
+	if len(a.AllowedModels) > 0 && len(b.AllowedModels) > 0 && len(models) == 0 {
+		return ModelPolicy{}
+	}
+	return ModelPolicy{AllowedClasses: classes, AllowedModels: models}
+}
+
+// intersectModels intersects the allowed model lists. An empty list is every
+// alias, so it absorbs into the other list rather than emptying the result.
+func intersectModels(a, b []string) []string {
+	switch {
+	case len(a) == 0:
+		return slices.Clone(b)
+	case len(b) == 0:
+		return slices.Clone(a)
+	default:
+		return intersectStrings(a, b)
+	}
+}
+
+// intersectStrings returns the members of a that are also in b, in a's order.
+func intersectStrings(a, b []string) []string {
+	out := make([]string, 0, min(len(a), len(b)))
+	for _, value := range a {
+		if slices.Contains(b, value) {
+			out = append(out, value)
 		}
 	}
-	if len(wide.AllowedModels) == 0 {
-		return true
-	}
-	if len(narrow.AllowedModels) == 0 {
+	return out
+}
+
+// samePolicy reports whether a and b allow the same choices, treating the
+// class and model lists as sets.
+func samePolicy(a, b ModelPolicy) bool {
+	return sameSet(a.AllowedClasses, b.AllowedClasses) &&
+		sameSet(a.AllowedModels, b.AllowedModels)
+}
+
+// sameSet reports whether a and b hold the same members, in any order. Two
+// empty lists are equal; one empty list is not a non-empty list, which keeps
+// "all models" distinct from a named set.
+func sameSet(a, b []string) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	for _, model := range narrow.AllowedModels {
-		if !containsString(wide.AllowedModels, model) {
+	for _, value := range a {
+		if !slices.Contains(b, value) {
 			return false
 		}
 	}
 	return true
 }
 
-// containsString reports whether values contains want.
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
+// sameLabel reports whether two labels are the same level and the same
+// compartment set. Compartments are canonical after verification, but a direct
+// construction need not sort them.
+func sameLabel(a, b labels.Label) bool {
+	return a.Level == b.Level && sameSet(a.Compartments, b.Compartments)
 }

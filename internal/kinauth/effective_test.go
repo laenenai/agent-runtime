@@ -48,22 +48,22 @@ func TestStricterCeiling(t *testing.T) {
 		{
 			name:   "lower_level_is_tighter",
 			newest: labels.Label{Level: "internal"},
-			want:   labels.Label{Level: "internal"},
+			want:   labels.Label{Level: "internal", Compartments: []string{}},
 		},
 		{
 			name:   "fewer_compartments_is_tighter",
 			newest: labels.Label{Level: "confidential"},
-			want:   labels.Label{Level: "confidential"},
+			want:   labels.Label{Level: "confidential", Compartments: []string{}},
 		},
 		{
-			name:   "higher_level_is_a_loosening",
+			name:   "higher_level_keeps_shared_compartments",
 			newest: labels.Label{Level: "restricted"},
-			want:   labels.Label{Level: "confidential", Compartments: []string{"hr"}},
+			want:   labels.Label{Level: "confidential", Compartments: []string{}},
 		},
 		{
-			name:   "other_compartment_is_not_covered",
+			name:   "other_compartment_meets_to_no_compartments",
 			newest: labels.Label{Level: "confidential", Compartments: []string{"legal"}},
-			want:   labels.Label{Level: "confidential", Compartments: []string{"hr"}},
+			want:   labels.Label{Level: "confidential", Compartments: []string{}},
 		},
 	}
 
@@ -72,6 +72,53 @@ func TestStricterCeiling(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			newest := started
+			newest.Ceiling = tc.newest
+			got := kinauth.Stricter(started, newest)
+			if !reflect.DeepEqual(got.Ceiling, tc.want) {
+				t.Fatalf("ceiling = %#v, want %#v", got.Ceiling, tc.want)
+			}
+		})
+	}
+}
+
+// TestStricterIncomparableCeiling covers labels where neither side covers the
+// other: the effective ceiling must still take the tighter half of each, not
+// keep the started label wholesale.
+func TestStricterIncomparableCeiling(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		started labels.Label
+		newest  labels.Label
+		want    labels.Label
+	}{
+		{
+			name:    "newest_drops_a_compartment_but_raises_the_level",
+			started: labels.Label{Level: "confidential", Compartments: []string{"hr"}},
+			newest:  labels.Label{Level: "restricted"},
+			want:    labels.Label{Level: "confidential", Compartments: []string{}},
+		},
+		{
+			name:    "each_side_has_a_compartment_the_other_lacks",
+			started: labels.Label{Level: "confidential", Compartments: []string{"hr", "legal"}},
+			newest:  labels.Label{Level: "internal", Compartments: []string{"legal", "finance"}},
+			want:    labels.Label{Level: "internal", Compartments: []string{"legal"}},
+		},
+		{
+			name:    "newest_lowers_the_level_but_adds_a_compartment",
+			started: labels.Label{Level: "restricted", Compartments: []string{"hr"}},
+			newest:  labels.Label{Level: "confidential", Compartments: []string{"hr", "legal"}},
+			want:    labels.Label{Level: "confidential", Compartments: []string{"hr"}},
+		},
+	}
+
+	base := runSettings()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			started := base
+			started.Ceiling = tc.started
+			newest := base
 			newest.Ceiling = tc.newest
 			got := kinauth.Stricter(started, newest)
 			if !reflect.DeepEqual(got.Ceiling, tc.want) {
@@ -150,15 +197,12 @@ func TestStricterModelPolicy(t *testing.T) {
 			},
 		},
 		{
-			name: "disjoint_models_keep_started",
+			name: "disjoint_models_allow_nothing",
 			newest: kinauth.ModelPolicy{
 				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
 				AllowedModels:  []string{"other-model"},
 			},
-			want: kinauth.ModelPolicy{
-				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
-				AllowedModels:  []string{"claude-sonnet", "local/llama"},
-			},
+			want: kinauth.ModelPolicy{},
 		},
 		{
 			name: "all_models_is_wider_than_a_list",
@@ -194,6 +238,113 @@ func TestStricterModelPolicy(t *testing.T) {
 	}
 	if got := kinauth.Stricter(narrow, wider); !reflect.DeepEqual(got.ModelPolicy, narrow.ModelPolicy) {
 		t.Fatalf("wider classes: model_policy = %#v, want the started %#v", got.ModelPolicy, narrow.ModelPolicy)
+	}
+}
+
+// TestStricterIncomparablePolicy covers policies where neither side is a
+// subset of the other: the effective policy must be their intersection.
+func TestStricterIncomparablePolicy(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		started kinauth.ModelPolicy
+		newest  kinauth.ModelPolicy
+		want    kinauth.ModelPolicy
+	}{
+		{
+			name: "classes_and_models_both_intersect",
+			started: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"claude-sonnet", "local/llama"},
+			},
+			newest: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"claude-sonnet", "other-model"},
+			},
+			want: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"claude-sonnet"},
+			},
+		},
+		{
+			name: "one_empty_model_list_keeps_the_other",
+			started: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"claude-sonnet", "local/llama"},
+			},
+			newest: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
+			},
+			want: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"claude-sonnet", "local/llama"},
+			},
+		},
+	}
+
+	base := runSettings()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			started := base
+			started.ModelPolicy = tc.started
+			newest := base
+			newest.ModelPolicy = tc.newest
+			got := kinauth.Stricter(started, newest)
+			if !reflect.DeepEqual(got.ModelPolicy, tc.want) {
+				t.Fatalf("model_policy = %#v, want %#v", got.ModelPolicy, tc.want)
+			}
+		})
+	}
+}
+
+// TestStricterEmptyPolicyIntersectionAllowsNothing pins the fail-closed marker:
+// when the intersection permits no class or no model, the effective policy has
+// no allowed classes and the run must stop rather than fall back to "all".
+func TestStricterEmptyPolicyIntersectionAllowsNothing(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		started kinauth.ModelPolicy
+		newest  kinauth.ModelPolicy
+	}{
+		{
+			name: "disjoint_classes",
+			started: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_LOCAL"},
+				AllowedModels:  []string{"claude-sonnet"},
+			},
+			newest: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"claude-sonnet"},
+			},
+		},
+		{
+			name: "disjoint_models",
+			started: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"claude-sonnet"},
+			},
+			newest: kinauth.ModelPolicy{
+				AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
+				AllowedModels:  []string{"other-model"},
+			},
+		},
+	}
+
+	base := runSettings()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			started := base
+			started.ModelPolicy = tc.started
+			newest := base
+			newest.ModelPolicy = tc.newest
+			got := kinauth.Stricter(started, newest)
+			if !reflect.DeepEqual(got.ModelPolicy, kinauth.ModelPolicy{}) {
+				t.Fatalf("model_policy = %#v, want the empty allows-nothing policy", got.ModelPolicy)
+			}
+		})
 	}
 }
 
@@ -267,9 +418,12 @@ func TestTightened(t *testing.T) {
 		{name: "lower_ceiling", mutate: func(s *kinauth.Settings) {
 			s.Ceiling = labels.Label{Level: "internal"}
 		}, want: true},
-		{name: "higher_ceiling", mutate: func(s *kinauth.Settings) {
-			s.Ceiling = labels.Label{Level: "restricted"}
+		{name: "higher_ceiling_is_a_loosening", mutate: func(s *kinauth.Settings) {
+			s.Ceiling = labels.Label{Level: "restricted", Compartments: []string{"hr"}}
 		}, want: false},
+		{name: "incomparable_ceiling_drops_a_compartment", mutate: func(s *kinauth.Settings) {
+			s.Ceiling = labels.Label{Level: "restricted"}
+		}, want: true},
 		{name: "fewer_model_calls", mutate: func(s *kinauth.Settings) { s.Limits.ModelCalls-- }, want: true},
 		{name: "fewer_seconds", mutate: func(s *kinauth.Settings) { s.Limits.Seconds-- }, want: true},
 		{name: "fewer_approvals", mutate: func(s *kinauth.Settings) { s.Limits.MaxApprovalsPerRun-- }, want: true},
@@ -281,7 +435,11 @@ func TestTightened(t *testing.T) {
 		}, want: true},
 		{name: "disjoint_model_policy", mutate: func(s *kinauth.Settings) {
 			s.ModelPolicy.AllowedModels = []string{"other-model"}
-		}, want: false},
+		}, want: true},
+		{name: "incomparable_model_policy_drops_a_choice", mutate: func(s *kinauth.Settings) {
+			s.ModelPolicy.AllowedClasses = []string{"MODEL_CLASS_LOCAL"}
+			s.ModelPolicy.AllowedModels = []string{"claude-sonnet", "other-model"}
+		}, want: true},
 		{name: "wider_model_policy", mutate: func(s *kinauth.Settings) {
 			s.ModelPolicy.AllowedModels = nil
 		}, want: false},
