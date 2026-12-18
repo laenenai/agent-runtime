@@ -2368,10 +2368,10 @@
     "/laenenai.agentruntime.v1.ThreadService/SendMessage": {
       "post": {
         "tags": [
-          "App protocol"
+          "Legacy (removed in R3)"
         ],
         "summary": "SendMessage",
-        "description": "SendMessage stages any uploaded files and starts a run for one user turn.\n\nApps call this with an app-message+jwt bearer; the run-token use is legacy and removed in R3.",
+        "description": "SendMessage stages any uploaded files and starts a run for one user turn.\n\nRemoved in R3 (one protocol); use laenenai.agentruntime.threads.v1.ThreadService/SendMessage (apps).",
         "operationId": "laenenai.agentruntime.v1.ThreadService.SendMessage",
         "parameters": [
           {
@@ -2424,7 +2424,8 @@
               }
             }
           }
-        }
+        },
+        "deprecated": true
       }
     }
   },

@@ -49,11 +49,6 @@ var operationGroups = []operationGroup{
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/SendMessage", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ShredThread", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ShredRun", tag: tagAppProtocol},
-	{
-		path:   "/laenenai.agentruntime.v1.ThreadService/SendMessage",
-		tag:    tagAppProtocol,
-		suffix: "Apps call this with an app-message+jwt bearer; the run-token use is legacy and removed in R3.",
-	},
 	{path: "/laenenai.agentruntime.v1.RunService/WatchRun", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.v1.ControlService/ApplyAppControl", tag: tagAppProtocol},
 
@@ -61,6 +56,11 @@ var operationGroups = []operationGroup{
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ListModels", tag: tagDeployment},
 
 	// Legacy: run-token or operator-only paths removed in R3.
+	{
+		path:   "/laenenai.agentruntime.v1.ThreadService/SendMessage",
+		tag:    tagLegacy,
+		suffix: "Removed in R3 (one protocol); use laenenai.agentruntime.threads.v1.ThreadService/SendMessage (apps).",
+	},
 	{
 		path:   "/laenenai.agentruntime.v1.ThreadService/ListModels",
 		tag:    tagLegacy,

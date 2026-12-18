@@ -488,8 +488,11 @@ func TestSpecCoversEveryRoute(t *testing.T) {
 		} else if deprecated, _ := op["deprecated"].(bool); deprecated {
 			t.Errorf("%s: non-legacy operation is deprecated", path)
 		}
-		if path == "/laenenai.agentruntime.v1.ThreadService/SendMessage" && stringOf(tags[0]) != tagAppProtocol {
+		if path == "/laenenai.agentruntime.threads.v1.ThreadService/SendMessage" && stringOf(tags[0]) != tagAppProtocol {
 			t.Errorf("%s: tag = %q, want %q (the app-send path)", path, tags[0], tagAppProtocol)
+		}
+		if path == "/laenenai.agentruntime.v1.ThreadService/SendMessage" && stringOf(tags[0]) != tagLegacy {
+			t.Errorf("%s: tag = %q, want %q (apps moved to threads.v1)", path, tags[0], tagLegacy)
 		}
 	}
 	for path := range paths {
@@ -500,8 +503,8 @@ func TestSpecCoversEveryRoute(t *testing.T) {
 	sendItem, _ := paths["/laenenai.agentruntime.v1.ThreadService/SendMessage"].(map[string]any)
 	sendOp, _ := sendItem["post"].(map[string]any)
 	if desc, _ := sendOp["description"].(string); !strings.Contains(desc,
-		"Apps call this with an app-message+jwt bearer; the run-token use is legacy and removed in R3.") {
-		t.Errorf("SendMessage description %q lacks the app-send note", desc)
+		"use laenenai.agentruntime.threads.v1.ThreadService/SendMessage") {
+		t.Errorf("v1 SendMessage description %q does not point apps to threads.v1", desc)
 	}
 
 	// Every route the spec lists, and every procedure the descriptors know,

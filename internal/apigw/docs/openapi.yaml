@@ -2431,12 +2431,12 @@ paths:
   /laenenai.agentruntime.v1.ThreadService/SendMessage:
     post:
       tags:
-        - App protocol
+        - Legacy (removed in R3)
       summary: SendMessage
       description: |-
         SendMessage stages any uploaded files and starts a run for one user turn.
 
-        Apps call this with an app-message+jwt bearer; the run-token use is legacy and removed in R3.
+        Removed in R3 (one protocol); use laenenai.agentruntime.threads.v1.ThreadService/SendMessage (apps).
       operationId: laenenai.agentruntime.v1.ThreadService.SendMessage
       parameters:
         - name: Connect-Protocol-Version
@@ -2470,6 +2470,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/laenenai.agentruntime.v1.SendMessageResponse'
+      deprecated: true
 tags:
   - name: App protocol
     description: Signed calls an integrating app makes.
