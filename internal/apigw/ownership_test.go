@@ -137,7 +137,7 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 
 	appB := appfake.Start(t, appfake.Options{Iss: issuerB, DeploymentID: "agent-runtime:test"})
 	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
-	issuersDoc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n", issuerB, appB.JWKSURL())
+	issuersDoc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: %s\n    name: app-b\n    jwks_url: %s\n    dev: true\n", issuerB, appB.JWKSURL())
 	if err := os.WriteFile(issuersPath, []byte(issuersDoc), 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
 	}
