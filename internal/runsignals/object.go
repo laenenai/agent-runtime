@@ -9,6 +9,8 @@
 package runsignals
 
 import (
+	"errors"
+	"net/http"
 	"strings"
 
 	restate "github.com/restatedev/sdk-go"
@@ -170,7 +172,12 @@ func approvalKeyForObject(tk tenancy.Key, run, key string) (string, error) {
 }
 
 // transportError turns a store failure into a Restate error without carrying
-// identifiers.
+// identifiers. A missing (or purged) approval record is a permanent conflict,
+// not a transient failure, so its ingress status is 4xx and callers such as the
+// capability watcher can skip it instead of retrying forever.
 func transportError(err error) error {
+	if errors.Is(err, approvalstate.ErrNotFound) {
+		return restate.ToTerminalError(errors.New("run signals: approval record is not found"), restate.WithErrorCode(http.StatusConflict))
+	}
 	return restate.ToTerminalError(err)
 }

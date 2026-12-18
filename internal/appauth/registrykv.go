@@ -99,6 +99,10 @@ type kvBackend struct {
 
 	subsMu sync.Mutex
 	subs   map[chan IssuerChange]struct{}
+
+	overflowMu sync.Mutex
+	overflowed bool
+	overflowCh chan struct{}
 }
 
 // registryReady is closed for every registry: LoadIssuersFromKV loads the
@@ -169,6 +173,7 @@ func LoadIssuersFromKV(ctx context.Context, js jetstream.JetStream, production b
 			js:         js,
 			production: production,
 			subs:       make(map[chan IssuerChange]struct{}),
+			overflowCh: make(chan struct{}, 1),
 		},
 	}
 	if len(records) > 0 {
@@ -348,15 +353,54 @@ func (r *Registry) Subscribe() (<-chan IssuerChange, func()) {
 	return ch, cancel
 }
 
-// publish fans one issuer change out without blocking the watcher.
+// Overflow returns a signal channel that becomes readable after at least one
+// issuer change was dropped because a subscriber's buffer was full. A consumer
+// must treat it as "the change stream is incomplete" and rebuild its view (for
+// the capability watcher: rerun the full lost-capability sweep).
+func (r *Registry) Overflow() <-chan struct{} {
+	if r == nil || r.kv == nil {
+		return nil
+	}
+	return r.kv.overflowCh
+}
+
+// Overflowed reports whether any change has been dropped since the registry
+// watcher started. The notification channel from Overflow is the edge trigger;
+// this is the sticky flag a consumer can inspect.
+func (r *Registry) Overflowed() bool {
+	if r == nil || r.kv == nil {
+		return false
+	}
+	r.kv.overflowMu.Lock()
+	defer r.kv.overflowMu.Unlock()
+	return r.kv.overflowed
+}
+
+// publish fans one issuer change out without blocking the watcher. A dropped
+// change sets the backend overflow flag and wakes any overflow watcher.
 func (b *kvBackend) publish(change IssuerChange) {
 	b.subsMu.Lock()
-	defer b.subsMu.Unlock()
+	dropped := false
 	for ch := range b.subs {
 		select {
 		case ch <- change:
 		default:
+			dropped = true
 		}
+	}
+	b.subsMu.Unlock()
+	if dropped {
+		b.markOverflow()
+	}
+}
+
+func (b *kvBackend) markOverflow() {
+	b.overflowMu.Lock()
+	b.overflowed = true
+	b.overflowMu.Unlock()
+	select {
+	case b.overflowCh <- struct{}{}:
+	default:
 	}
 }
 

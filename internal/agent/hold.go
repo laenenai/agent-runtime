@@ -2,10 +2,13 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -18,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runkeys"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
@@ -47,10 +51,20 @@ const (
 	// capabilityOffAuthor is the author stored on an approval transition driven
 	// by a capability removal (§9a, §12.3).
 	capabilityOffAuthor = "capability_off"
+
+	// capabilityRunMaxAttempts bounds how many times one held run is attempted
+	// in a sweep when its failure is transient. After that the watcher reruns
+	// the full lost-capability sweep (with backoff) instead of blocking the
+	// change loop forever on one run.
+	capabilityRunMaxAttempts = 5
 )
 
 // errHeldStateTooLarge marks a held state refused before sealing.
 var errHeldStateTooLarge = errors.New("agent: held state is too large")
+
+// errCapabilitySweepIncomplete marks a sweep where a transient per-run failure
+// exhausted its retry budget and the watcher must rerun the full sweep.
+var errCapabilitySweepIncomplete = errors.New("agent: capability expiry sweep incomplete")
 
 // beforeHoldRecordCASForTest is invoked after the approval pending -> held CAS
 // has won and before the run record moves running -> held. It exists only in
@@ -66,7 +80,10 @@ var beforeCapabilityExpiryForTest func(run string) error
 // capabilityRetryInitial and capabilityRetryMax bound the exponential backoff
 // between failed capability-expiry sweeps. capabilityRetryWait sleeps between
 // attempts; tests replace it to observe the schedule without waiting.
+// capabilityRetryMu guards them so a test restoring the values cannot race a
+// watcher goroutine shutting down.
 var (
+	capabilityRetryMu      sync.RWMutex
 	capabilityRetryInitial = 500 * time.Millisecond
 	capabilityRetryMax     = 30 * time.Second
 	capabilityRetryWait    = func(ctx context.Context, d time.Duration) error {
@@ -80,6 +97,21 @@ var (
 		}
 	}
 )
+
+type capabilityRetrySettings struct {
+	initial, max time.Duration
+	wait         func(context.Context, time.Duration) error
+}
+
+func loadCapabilityRetrySettings() capabilityRetrySettings {
+	capabilityRetryMu.RLock()
+	defer capabilityRetryMu.RUnlock()
+	return capabilityRetrySettings{
+		initial: capabilityRetryInitial,
+		max:     capabilityRetryMax,
+		wait:    capabilityRetryWait,
+	}
+}
 
 // timeoutHoldSeconds reads the live settings and capabilities at the timeout
 // decision and returns the approval_hold_seconds to use. Tightening applies
@@ -282,7 +314,10 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 		return "", "", errCancelled
 	}
 	if !heldWon {
-		return "", "", errors.New("agent: hold run record did not move to held")
+		// The approval CAS already won and the run is not cancelled, yet the
+		// run record is no longer running: retrying the invocation cannot
+		// produce a held run, so end it with this fixed terminal reason.
+		return "", "", restate.TerminalErrorf("agent: hold run record did not move to held")
 	}
 	if err := d.publishApprovalResolvedHeld(stepID, approvalID, heldUntil); err != nil {
 		return "", "", err
@@ -378,7 +413,8 @@ func (d *durableRun) landAwaitingApproval(p Pending) error {
 // record. It is driven by Registry.Subscribe: a capability removal is
 // destructive, while a changed endpoint or audience only suspends and leaves
 // held runs waiting until their held_until. One run's failure never stops the
-// rest of the sweep; the per-run errors are returned aggregated for a retry.
+// rest of the sweep; permanent per-run failures are skipped and counted, while
+// transient per-run errors are returned aggregated for a retry.
 func (w *RunWorkflow) ExpireOnCapabilityRemoval(ctx context.Context, issuer string) error {
 	if w.Records == nil {
 		return nil
@@ -390,58 +426,221 @@ func (w *RunWorkflow) ExpireOnCapabilityRemoval(ctx context.Context, issuer stri
 		return errors.New("agent: expire held approvals: ingress is not configured")
 	}
 	issuerKey := tenancy.IssuerKeyFor(issuer)
-	return w.expireHeldMatching(ctx, func(rec runrecord.Record) bool {
+	entries, err := w.listHeldMatching(ctx, func(rec runrecord.Record) bool {
 		return rec.IssuerKey == issuerKey
 	})
+	if err != nil {
+		return err
+	}
+	return w.expireEntriesOnce(ctx, entries, nil)
 }
 
 // sweepLostCapabilityHolds expires held runs whose issuer no longer has both
 // signals and landing, or whose entry disappeared while the process was down.
-// It is the startup sweep for capability removals missed during downtime.
-func (w *RunWorkflow) sweepLostCapabilityHolds(ctx context.Context, reg *appauth.Registry) error {
+// It retries transient per-run failures in place with backoff and returns an
+// error when a run's retries exhaust so the caller can rerun the full sweep.
+func (w *RunWorkflow) sweepLostCapabilityHolds(ctx context.Context, reg *appauth.Registry, logMsg string) error {
 	if w.Records == nil || reg == nil {
 		return nil
 	}
 	if w.Ingress == nil {
 		return errors.New("agent: expire held approvals: ingress is not configured")
 	}
+	return w.sweepMatchingWithRetry(ctx, lostCapabilityMatch(reg), capabilityAppNames(reg), logMsg)
+}
+
+// lostCapabilityMatch reports the held runs the startup/rebuild sweep must
+// expire: their issuer is gone or no longer has both signals and landing.
+func lostCapabilityMatch(reg *appauth.Registry) func(runrecord.Record) bool {
 	live := make(map[tenancy.IssuerKey]bool)
 	for _, iss := range reg.Issuers() {
 		live[tenancy.IssuerKeyFor(iss.Iss)] = appauth.CapabilitiesAllowHold(iss.Capabilities)
 	}
-	return w.expireHeldMatching(ctx, func(rec runrecord.Record) bool {
+	return func(rec runrecord.Record) bool {
 		allow, ok := live[rec.IssuerKey]
 		return !ok || !allow
-	})
+	}
 }
 
-// expireHeldMatching runs one capability-expiry sweep over the held run records
-// matching match. Every per-run error is collected and the loop continues; the
-// caller gets errors.Join of all failures.
-func (w *RunWorkflow) expireHeldMatching(ctx context.Context, match func(runrecord.Record) bool) error {
+// listHeldMatching reads the held run records matching match. The bucket scan is
+// bounded by capabilityExpiryTimeout.
+func (w *RunWorkflow) listHeldMatching(ctx context.Context, match func(runrecord.Record) bool) ([]runrecord.Entry, error) {
+	if w.Records == nil {
+		return nil, nil
+	}
 	opCtx, opCancel := context.WithTimeout(ctx, capabilityExpiryTimeout)
 	defer opCancel()
 	entries, err := w.Records.List(opCtx)
 	if err != nil {
-		return fmt.Errorf("agent: list held runs: %w", err)
+		return nil, fmt.Errorf("agent: list held runs: %w", err)
 	}
-	var errs []error
+	out := make([]runrecord.Entry, 0, len(entries))
 	for _, entry := range entries {
 		rec := entry.Record
 		if rec.State != runrecord.StateHeld || rec.PendingApproval == "" || !match(rec) {
 			continue
 		}
-		if beforeCapabilityExpiryForTest != nil {
-			if err := beforeCapabilityExpiryForTest(entry.Run); err != nil {
-				errs = append(errs, fmt.Errorf("agent: expire held approval: %w", err))
-				continue
-			}
-		}
-		if err := w.expireOneHeld(opCtx, entry); err != nil {
-			errs = append(errs, err)
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+// expireEntryOnce attempts one held run's expiry, running the test hook first.
+func (w *RunWorkflow) expireEntryOnce(ctx context.Context, entry runrecord.Entry) error {
+	if beforeCapabilityExpiryForTest != nil {
+		if err := beforeCapabilityExpiryForTest(entry.Run); err != nil {
+			return fmt.Errorf("agent: expire held approval: %w", err)
 		}
 	}
+	return w.expireOneHeld(ctx, entry)
+}
+
+// expireEntriesOnce attempts each entry once. A permanent per-run failure is
+// skipped and counted; transient failures are collected and returned joined.
+func (w *RunWorkflow) expireEntriesOnce(ctx context.Context, entries []runrecord.Entry, appNames map[tenancy.IssuerKey]telemetry.AppName) error {
+	var errs []error
+	for _, entry := range entries {
+		err := w.expireEntryOnce(ctx, entry)
+		if err == nil {
+			continue
+		}
+		if isPermanentCapabilityExpiryError(err) {
+			countCapabilitySkip(ctx, appNameForRecord(appNames, entry.Record))
+			slog.Warn(capabilityExpiryPermanentLog)
+			continue
+		}
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// sweepMatchingWithRetry lists the matching held runs and retries each
+// transient failure in place with backoff. Permanent failures are skipped and
+// counted. It returns an error when a sweep-level list failure occurs or a
+// run's retry budget is exhausted.
+func (w *RunWorkflow) sweepMatchingWithRetry(ctx context.Context, match func(runrecord.Record) bool, appNames map[tenancy.IssuerKey]telemetry.AppName, logMsg string) error {
+	if w.Ingress == nil {
+		slog.Warn(logMsg)
+		return errors.New("agent: expire held approvals: ingress is not configured")
+	}
+	entries, err := w.listHeldMatching(ctx, match)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn(logMsg)
+		}
+		return err
+	}
+	exhausted := false
+	for _, entry := range entries {
+		if w.expireEntryWithRetry(ctx, entry, appNameForRecord(appNames, entry.Record), logMsg) {
+			exhausted = true
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if exhausted {
+		return errCapabilitySweepIncomplete
+	}
+	return nil
+}
+
+// expireEntryWithRetry attempts one held run, retrying transient failures with
+// exponential backoff up to capabilityRunMaxAttempts. It reports whether the
+// retry budget was exhausted (the caller then reruns the full sweep).
+func (w *RunWorkflow) expireEntryWithRetry(ctx context.Context, entry runrecord.Entry, app telemetry.AppName, logMsg string) bool {
+	settings := loadCapabilityRetrySettings()
+	delay := settings.initial
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		err := w.expireEntryOnce(ctx, entry)
+		if err == nil {
+			return false
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if isPermanentCapabilityExpiryError(err) {
+			countCapabilitySkip(ctx, app)
+			slog.Warn(capabilityExpiryPermanentLog)
+			return false
+		}
+		slog.Warn(logMsg)
+		if attempt >= capabilityRunMaxAttempts {
+			return true
+		}
+		if err := settings.wait(ctx, delay); err != nil {
+			return false
+		}
+		delay *= 2
+		if delay > settings.max {
+			delay = settings.max
+		}
+	}
+}
+
+// isPermanentCapabilityExpiryError classifies one run's expiry failure. A
+// permanent error cannot be fixed by retrying the same transition: an invalid
+// record/key, a terminal error, an ingress 4xx (other than timeout/rate-limit),
+// or a missing/purged approval record. Everything else is transient.
+func isPermanentCapabilityExpiryError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, natsx.ErrInvalidID),
+		errors.Is(err, tenancy.ErrInvalidKey),
+		errors.Is(err, approvalstate.ErrNotFound),
+		errors.Is(err, jetstream.ErrKeyNotFound),
+		errors.Is(err, jetstream.ErrKeyDeleted),
+		errors.Is(err, runrecord.ErrInvalidRecord):
+		return true
+	}
+	if restate.AsTerminalError(err) != nil {
+		return true
+	}
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) {
+		if httpErr.Status >= 400 && httpErr.Status < 500 {
+			return httpErr.Status != http.StatusRequestTimeout && httpErr.Status != http.StatusTooManyRequests
+		}
+	}
+	return false
+}
+
+// countCapabilitySkip records a permanently failing held run that the
+// capability sweep skipped. The app label is the issuer's registry name when
+// known, otherwise the reserved unknown label.
+func countCapabilitySkip(ctx context.Context, app telemetry.AppName) {
+	if app.IsZero() {
+		app = telemetry.UnknownAppName()
+	}
+	telemetry.Metrics().AppRefusals.Add(ctx, app, telemetry.AppTyp("run"), telemetry.RefusalCapabilityOff)
+}
+
+// capabilityAppNames maps issuer keys to their registry app label for metric
+// attribution during a sweep.
+func capabilityAppNames(reg *appauth.Registry) map[tenancy.IssuerKey]telemetry.AppName {
+	if reg == nil {
+		return nil
+	}
+	out := make(map[tenancy.IssuerKey]telemetry.AppName)
+	for _, iss := range reg.Issuers() {
+		out[tenancy.IssuerKeyFor(iss.Iss)] = iss.AppName()
+	}
+	return out
+}
+
+func appNameForRecord(names map[tenancy.IssuerKey]telemetry.AppName, rec runrecord.Record) telemetry.AppName {
+	if app, ok := names[rec.IssuerKey]; ok && !app.IsZero() {
+		return app
+	}
+	return telemetry.UnknownAppName()
 }
 
 // expireOneHeld expires one held approval, discards its sealed state, publishes
@@ -524,16 +723,14 @@ func (w *RunWorkflow) publishCapabilityResolved(ctx context.Context, run string,
 	if err != nil {
 		return fmt.Errorf("agent: encode approval.resolved: %w", err)
 	}
-	eventID, err := newLocalEventID()
-	if err != nil {
-		return fmt.Errorf("agent: event id: %w", err)
-	}
+	eventID := capabilityOffEventID(rec.PendingApproval)
 	cctx, cancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
 	defer cancel()
 	if err := w.Pub.Publish(cctx, events.Event{
 		TenantKey:     rec.TenantKey,
 		RunID:         run,
 		EventID:       eventID,
+		MsgID:         eventID,
 		CorrelationID: rec.MJTI,
 		Type:          events.Custom,
 		Payload:       raw,
@@ -543,73 +740,141 @@ func (w *RunWorkflow) publishCapabilityResolved(ctx context.Context, run string,
 	return nil
 }
 
+// capabilityOffEventID returns the deterministic event id of one approval's
+// capability_off transition. Another replica or a retry that observes the
+// approval already expired derives the same id, so both consumers and the
+// stream's Nats-Msg-Id deduplication can collapse the duplicate.
+func capabilityOffEventID(approvalID string) string {
+	sum := sha256.Sum256([]byte("approval.resolved|capability_off|" + approvalID))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
 // The fixed watcher log messages. They never carry the ingress error, whose
 // path contains the tenant key and run id.
 const (
-	capabilityExpiryRemovalLog = "agent: expire held approvals after capability removal failed"
-	capabilityExpiryStartupLog = "agent: expire held approvals at startup failed"
+	capabilityExpiryRemovalLog   = "agent: expire held approvals after capability removal failed"
+	capabilityExpiryStartupLog   = "agent: expire held approvals at startup failed"
+	capabilityExpiryPermanentLog = "agent: expire held approvals skipped a permanently failing held run"
 )
 
-// retryCapabilityExpiry retries one expiry sweep with exponential backoff until
-// it succeeds or ctx ends. Each failed attempt logs a fixed line.
-func retryCapabilityExpiry(ctx context.Context, logMsg string, fn func(context.Context) error) error {
-	delay := capabilityRetryInitial
+// capabilityResweepLoop runs full lost-capability sweeps off the change loop.
+// A sweep that reports an exhausted per-run retry or list failure is retried
+// with exponential backoff; each start wakes on a trigger carrying its fixed
+// log message.
+func capabilityResweepLoop(ctx context.Context, reg *appauth.Registry, w *RunWorkflow, triggers <-chan string, completed chan<- struct{}) {
+	settings := loadCapabilityRetrySettings()
+	delay := settings.initial
 	if delay <= 0 {
 		delay = time.Millisecond
 	}
+	resetDelay := func() {
+		delay = settings.initial
+		if delay <= 0 {
+			delay = time.Millisecond
+		}
+	}
 	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		err := fn(ctx)
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		slog.Warn(logMsg)
-		if err := capabilityRetryWait(ctx, delay); err != nil {
-			return err
-		}
-		delay *= 2
-		if delay > capabilityRetryMax {
-			delay = capabilityRetryMax
+		select {
+		case <-ctx.Done():
+			return
+		case logMsg := <-triggers:
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				err := w.sweepLostCapabilityHolds(ctx, reg, logMsg)
+				if err == nil {
+					select {
+					case completed <- struct{}{}:
+					default:
+					}
+					resetDelay()
+					break
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if err := settings.wait(ctx, delay); err != nil {
+					return
+				}
+				delay *= 2
+				if delay > settings.max {
+					delay = settings.max
+				}
+			}
 		}
 	}
 }
 
-// WatchIssuerCapabilityRemovals runs the startup sweep and then subscribes to
-// Registry changes, expiring held approvals when an entry loses the signals or
-// landing capability (or the entry itself disappears). A suspension changes
-// only an endpoint or audience and leaves held approvals untouched until their
-// own held_until. A failed sweep is retried with backoff.
+// WatchIssuerCapabilityRemovals subscribes to Registry changes and expiring
+// held approvals when an entry loses the signals or landing capability (or the
+// entry itself disappears). A suspension changes only an endpoint or audience
+// and leaves held approvals untouched until their own held_until.
+//
+// The startup sweep and full resweeps run in a separate worker so the change
+// loop starts regardless of a slow or failing sweep. A dropped registry change
+// (subscription overflow) and an exhausted per-run retry both trigger a full
+// lost-capability sweep.
 func WatchIssuerCapabilityRemovals(ctx context.Context, reg *appauth.Registry, w *RunWorkflow) {
 	if reg == nil || w == nil {
 		return
 	}
 	changes, stop := reg.Subscribe()
 	defer stop()
-	if err := retryCapabilityExpiry(ctx, capabilityExpiryStartupLog, func(attemptCtx context.Context) error {
-		return w.sweepLostCapabilityHolds(attemptCtx, reg)
-	}); err != nil {
-		return
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+
+	resweeps := make(chan string, 1)
+	signalResweep := func(logMsg string) {
+		select {
+		case resweeps <- logMsg:
+		default:
+		}
 	}
+	completed := make(chan struct{}, 1)
+	resweepDone := make(chan struct{})
+	go func() {
+		defer close(resweepDone)
+		capabilityResweepLoop(watchCtx, reg, w, resweeps, completed)
+	}()
+	defer func() {
+		stopWatch()
+		<-resweepDone
+	}()
+
+	signalResweep(capabilityExpiryStartupLog)
 	for {
 		select {
-		case <-ctx.Done():
+		case <-watchCtx.Done():
 			return
+		case <-reg.Overflow():
+			signalResweep(capabilityExpiryRemovalLog)
 		case change, ok := <-changes:
 			if !ok {
+				// A file registry has no change stream: wait for its startup
+				// sweep to complete, as a synchronous caller expects. A closed
+				// KV subscription has nothing more to deliver.
+				if reg.Overflow() == nil {
+					select {
+					case <-completed:
+					case <-watchCtx.Done():
+					}
+				}
 				return
 			}
 			if !issuerLostHoldCapabilities(reg, change) {
 				continue
 			}
-			if err := retryCapabilityExpiry(ctx, capabilityExpiryRemovalLog, func(attemptCtx context.Context) error {
-				return w.ExpireOnCapabilityRemoval(attemptCtx, change.Issuer)
-			}); err != nil {
-				return
+			issuerKey := tenancy.IssuerKeyFor(change.Issuer)
+			err := w.sweepMatchingWithRetry(watchCtx, func(rec runrecord.Record) bool {
+				return rec.IssuerKey == issuerKey
+			}, capabilityAppNames(reg), capabilityExpiryRemovalLog)
+			if err != nil {
+				signalResweep(capabilityExpiryRemovalLog)
 			}
 		}
 	}

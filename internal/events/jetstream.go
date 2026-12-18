@@ -47,6 +47,9 @@ func (p *jsPublisher) Publish(ctx context.Context, e Event) error {
 	}
 	msg := nats.NewMsg(Subject(e.RunID))
 	msg.Data = b
+	if e.MsgID != "" {
+		msg.Header.Set("Nats-Msg-Id", e.MsgID)
+	}
 	natsx.InjectTrace(ctx, msg.Header)
 	if _, err := p.js.PublishMsg(ctx, msg); err != nil {
 		return fmt.Errorf("events: publish: %w", err)

@@ -69,13 +69,17 @@ func SetBeforeCapabilityExpiryForTest(fn func(run string) error) (restore func()
 // in the test binary so a test can observe retries without waiting out the
 // production backoff.
 func SetCapabilityRetryForTest(initial, ceiling time.Duration, wait func(context.Context, time.Duration) error) (restore func()) {
+	capabilityRetryMu.Lock()
 	prevInitial, prevCeiling, prevWait := capabilityRetryInitial, capabilityRetryMax, capabilityRetryWait
 	capabilityRetryInitial, capabilityRetryMax = initial, ceiling
 	if wait != nil {
 		capabilityRetryWait = wait
 	}
+	capabilityRetryMu.Unlock()
 	return func() {
+		capabilityRetryMu.Lock()
 		capabilityRetryInitial, capabilityRetryMax, capabilityRetryWait = prevInitial, prevCeiling, prevWait
+		capabilityRetryMu.Unlock()
 	}
 }
 

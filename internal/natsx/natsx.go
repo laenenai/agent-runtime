@@ -47,6 +47,7 @@ const (
 	workspaceBucketPrefix = "ws-"
 
 	runEventsMaxAge       = 24 * time.Hour
+	runEventsDuplicates   = 24 * time.Hour
 	sandboxResultsMaxAge  = time.Hour
 	sandboxNodesTTL       = 30 * time.Second
 	defaultAuditRetention = 720 * time.Hour
@@ -147,12 +148,13 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 	}
 	streams := []jetstream.StreamConfig{
 		{
-			Name:      StreamRunEvents,
-			Subjects:  []string{subjectRunEvents},
-			MaxAge:    runEventsMaxAge,
-			Storage:   jetstream.FileStorage,
-			Replicas:  replicas,
-			Retention: jetstream.LimitsPolicy,
+			Name:       StreamRunEvents,
+			Subjects:   []string{subjectRunEvents},
+			MaxAge:     runEventsMaxAge,
+			Duplicates: runEventsDuplicates,
+			Storage:    jetstream.FileStorage,
+			Replicas:   replicas,
+			Retention:  jetstream.LimitsPolicy,
 		},
 		{
 			Name:      StreamSandboxSessions,

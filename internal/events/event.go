@@ -57,6 +57,11 @@ type Event struct {
 	Type          Type            `json:"type"`
 	Payload       json.RawMessage `json:"payload,omitempty"`
 	TS            time.Time       `json:"ts"`
+
+	// MsgID, when non-empty, is sent as the JetStream Nats-Msg-Id header so
+	// the stream deduplicates a republished event within its duplicate window.
+	// It is transport metadata and never part of the event envelope.
+	MsgID string `json:"-"`
 }
 
 // Terminal reports whether e ends its run's event stream.
