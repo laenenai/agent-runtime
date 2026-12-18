@@ -204,9 +204,16 @@ type appThreadService struct{ *api }
 // default model. It is deployment info and carries no tenant data, so the issuer
 // is identified by the verified peer certificate alone and appClientCertOK
 // enforces its pin; no signed object is needed, and neither issuer capabilities
-// nor a thread's model_policy narrow the list. A missing or stale catalog falls
-// back to this gateway's MODELS/MODEL_CLASSES configuration with every model
-// unavailable and catalog_stale=true; an unreachable KV store is unavailable.
+// nor a thread's model_policy narrow the list.
+//
+// The gateway remembers the last catalog document it read. A missing, invalid
+// or stale catalog falls back to that document's names, classes and default
+// model, with every model marked unavailable and catalog_stale=true, so rolling
+// deploys do not flip between runtime and gateway configurations. Only when no
+// catalog document has ever been read does it fall back to this gateway's own
+// MODELS/MODEL_CLASSES configuration (also unavailable and stale); an
+// unreachable KV store is unavailable. Unclassified models are never returned as
+// MODEL_CLASS_UNSPECIFIED.
 func (a *appThreadService) ListModels(
 	ctx context.Context,
 	req *connect.Request[threadsv1.ListModelsRequest],
@@ -219,16 +226,21 @@ func (a *appThreadService) ListModels(
 		if !errors.Is(err, modelcatalog.ErrNotFound) && !errors.Is(err, modelcatalog.ErrInvalid) {
 			return nil, connect.NewError(connect.CodeUnavailable, errors.New("the model catalog is unavailable"))
 		}
-		return connect.NewResponse(a.staleModelList()), nil
+		return connect.NewResponse(a.staleModelList(a.lastCatalogDocument())), nil
 	}
+	a.rememberCatalog(doc)
 	if stale {
-		return connect.NewResponse(a.staleModelList()), nil
+		return connect.NewResponse(a.staleModelList(a.lastCatalogDocument())), nil
 	}
 	models := make([]*threadsv1.ModelInfo, 0, len(doc.Models))
 	for _, m := range doc.Models {
+		class, ok := modelClassProto(m.Class)
+		if !ok {
+			continue
+		}
 		models = append(models, &threadsv1.ModelInfo{
 			Name:          m.Name,
-			Class:         modelClassProto(m.Class),
+			Class:         class,
 			ContextWindow: int64(m.ContextWindow),
 			Available:     m.Available,
 		})
@@ -241,6 +253,29 @@ func (a *appThreadService) ListModels(
 		Models:       models,
 		DefaultModel: defaultModel,
 	}), nil
+}
+
+// rememberCatalog stores a copy of the catalog document ListModels just read so
+// later missing, invalid or stale reads can fall back to the same names,
+// classes and default.
+func (a *api) rememberCatalog(doc modelcatalog.Document) {
+	doc.Models = append([]modelcatalog.Model(nil), doc.Models...)
+	a.catalogMu.Lock()
+	a.lastCatalog = &doc
+	a.catalogMu.Unlock()
+}
+
+// lastCatalogDocument returns a copy of the last catalog document read, or nil
+// when ListModels has never read one.
+func (a *api) lastCatalogDocument() *modelcatalog.Document {
+	a.catalogMu.RLock()
+	defer a.catalogMu.RUnlock()
+	if a.lastCatalog == nil {
+		return nil
+	}
+	doc := *a.lastCatalog
+	doc.Models = append([]modelcatalog.Model(nil), doc.Models...)
+	return &doc
 }
 
 // authorizeListModels authenticates an app-protocol ListModels call. With a
@@ -295,14 +330,42 @@ func loopbackPeer(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// staleModelList is the fail-closed answer built from apigw's own allowlist and
-// class map: every model is listed in configuration order and unavailable.
-func (a *api) staleModelList() *threadsv1.ListModelsResponse {
+// staleModelList is the fail-closed answer: every model is unavailable and
+// catalog_stale is set. When doc is non-nil it uses the last catalog document's
+// names, classes and default; only a nil doc falls back to apigw's own
+// configuration.
+func (a *api) staleModelList(doc *modelcatalog.Document) *threadsv1.ListModelsResponse {
+	if doc != nil {
+		models := make([]*threadsv1.ModelInfo, 0, len(doc.Models))
+		for _, m := range doc.Models {
+			class, ok := modelClassProto(m.Class)
+			if !ok {
+				continue
+			}
+			models = append(models, &threadsv1.ModelInfo{
+				Name:  m.Name,
+				Class: class,
+			})
+		}
+		defaultModel := doc.DefaultModel
+		if defaultModel == "" {
+			defaultModel = a.defaultModel
+		}
+		return &threadsv1.ListModelsResponse{
+			Models:       models,
+			DefaultModel: defaultModel,
+			CatalogStale: true,
+		}
+	}
 	models := make([]*threadsv1.ModelInfo, 0, len(a.models))
 	for _, name := range a.models {
+		class, ok := modelClassProto(a.modelClasses[name])
+		if !ok {
+			continue
+		}
 		models = append(models, &threadsv1.ModelInfo{
 			Name:  name,
-			Class: modelClassProto(a.modelClasses[name]),
+			Class: class,
 		})
 	}
 	return &threadsv1.ListModelsResponse{
@@ -313,14 +376,16 @@ func (a *api) staleModelList() *threadsv1.ListModelsResponse {
 }
 
 // modelClassProto maps the configuration's model class onto the contract enum.
-func modelClassProto(class string) threadsv1.ModelClass {
+// The bool is false for an unclassified model, which callers omit so
+// MODEL_CLASS_UNSPECIFIED never appears in a response.
+func modelClassProto(class string) (threadsv1.ModelClass, bool) {
 	switch class {
 	case agent.ModelClassLocal:
-		return threadsv1.ModelClass_MODEL_CLASS_LOCAL
+		return threadsv1.ModelClass_MODEL_CLASS_LOCAL, true
 	case agent.ModelClassPublic:
-		return threadsv1.ModelClass_MODEL_CLASS_PUBLIC
+		return threadsv1.ModelClass_MODEL_CLASS_PUBLIC, true
 	default:
-		return threadsv1.ModelClass_MODEL_CLASS_UNSPECIFIED
+		return threadsv1.ModelClass_MODEL_CLASS_UNSPECIFIED, false
 	}
 }
 

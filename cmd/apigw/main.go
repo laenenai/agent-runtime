@@ -109,6 +109,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("apigw: %w", err)
 	}
+	if err := agent.ValidateModelSettings(models, modelClasses); err != nil {
+		return fmt.Errorf("apigw: %w", err)
+	}
 
 	nc, err := natsx.Connect(natsx.Options{
 		URL:       natsURL,

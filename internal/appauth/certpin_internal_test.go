@@ -62,3 +62,29 @@ func TestApplyIssuersRejectsDuplicateCertPins(t *testing.T) {
 		t.Fatalf("issuer keys after refused apply = %v, want none", keys)
 	}
 }
+
+// TestHasUnpinnedIssuerRefusesProductionRegistry proves the production guard
+// itself: even a production Registry whose in-memory entry has no pin never
+// reports an unpinned issuer and therefore never opens the loopback exception.
+func TestHasUnpinnedIssuerRefusesProductionRegistry(t *testing.T) {
+	t.Parallel()
+	issuer := Issuer{
+		Iss:          "https://app.example",
+		JWKSURL:      "https://app.example/jwks.json",
+		DeploymentID: "agent-runtime:test",
+	}
+	r := &Registry{
+		production: true,
+		issuers: map[string]*issuerEntry{
+			issuer.Iss: newIssuerEntry(nil, issuer),
+		},
+		keyOwners: map[string]string{},
+	}
+	unpinned, err := r.HasUnpinnedIssuer(context.Background())
+	if err != nil {
+		t.Fatalf("HasUnpinnedIssuer: %v", err)
+	}
+	if unpinned {
+		t.Fatal("production registry reported an unpinned issuer")
+	}
+}

@@ -29,6 +29,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -127,6 +128,36 @@ func putModelCatalog(t *testing.T, js jetstream.JetStream, doc modelcatalog.Docu
 	}
 }
 
+// deleteModelCatalog removes the catalog document from KV.
+func deleteModelCatalog(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	kv, err := js.KeyValue(ctx, natsx.KVModelCatalog)
+	if err != nil {
+		t.Fatalf("open catalog kv: %v", err)
+	}
+	if err := kv.Delete(ctx, modelcatalog.Key); err != nil {
+		t.Fatalf("delete catalog: %v", err)
+	}
+}
+
+// putRawIssuerRecord writes a raw issuer record straight into the issuer bucket.
+func putRawIssuerRecord(ctx context.Context, t *testing.T, js jetstream.JetStream, rec map[string]any) {
+	t.Helper()
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal issuer record: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVIssuers)
+	if err != nil {
+		t.Fatalf("open issuer kv: %v", err)
+	}
+	if _, err := kv.Put(ctx, tenancy.IssuerKeyFor(rec["iss"].(string)).String(), data); err != nil {
+		t.Fatalf("put issuer record: %v", err)
+	}
+}
+
 // TestAppListModels proves a fresh catalog is returned with each model's class,
 // context window and availability from the document, needing only the client
 // certificate.
@@ -173,20 +204,15 @@ func TestAppListModels(t *testing.T) {
 	}
 }
 
-// assertStaleFallback checks the fail-closed answer: every configured model in
-// configuration order, classes from apigw's config, all unavailable.
-func assertStaleFallback(t *testing.T, got *threadsv1.ListModelsResponse) {
+// assertStaleModels checks a fail-closed answer: the expected names and classes
+// in order, with every model unavailable, context window cleared and stale set.
+func assertStaleModels(t *testing.T, got *threadsv1.ListModelsResponse, defaultModel string, want []*threadsv1.ModelInfo) {
 	t.Helper()
 	if !got.GetCatalogStale() {
 		t.Error("catalog_stale = false, want true")
 	}
-	if got.GetDefaultModel() != "local-model" {
-		t.Errorf("default_model = %q, want local-model", got.GetDefaultModel())
-	}
-	want := []*threadsv1.ModelInfo{
-		{Name: "local-model", Class: threadsv1.ModelClass_MODEL_CLASS_LOCAL},
-		{Name: "public-model", Class: threadsv1.ModelClass_MODEL_CLASS_PUBLIC},
-		{Name: "offline-model", Class: threadsv1.ModelClass_MODEL_CLASS_PUBLIC},
+	if got.GetDefaultModel() != defaultModel {
+		t.Errorf("default_model = %q, want %q", got.GetDefaultModel(), defaultModel)
 	}
 	if len(got.GetModels()) != len(want) {
 		t.Fatalf("models = %v, want %v", got.GetModels(), want)
@@ -199,18 +225,32 @@ func assertStaleFallback(t *testing.T, got *threadsv1.ListModelsResponse) {
 			gotModel.GetAvailable() {
 			t.Errorf("models[%d] = %v, want %v", i, gotModel, m)
 		}
+		if gotModel.GetClass() == threadsv1.ModelClass_MODEL_CLASS_UNSPECIFIED {
+			t.Errorf("models[%d] class = UNSPECIFIED, must never appear in a response", i)
+		}
 	}
 }
 
-// TestAppListModelsStale proves an old catalog is never reported available: the
-// answer falls back to apigw's own configuration with catalog_stale set.
+// assertStaleFallback checks the fail-closed answer built from apigw's own
+// configuration: every configured model in order, all unavailable.
+func assertStaleFallback(t *testing.T, got *threadsv1.ListModelsResponse) {
+	t.Helper()
+	assertStaleModels(t, got, "local-model", []*threadsv1.ModelInfo{
+		{Name: "local-model", Class: threadsv1.ModelClass_MODEL_CLASS_LOCAL},
+		{Name: "public-model", Class: threadsv1.ModelClass_MODEL_CLASS_PUBLIC},
+		{Name: "offline-model", Class: threadsv1.ModelClass_MODEL_CLASS_PUBLIC},
+	})
+}
+
+// TestAppListModelsStale proves a stale catalog is never reported available and
+// its own names, classes and default are kept with every model unavailable.
 func TestAppListModelsStale(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	f := newListModelsFixture(t, js)
 	putModelCatalog(t, js, modelcatalog.Document{
 		V:            modelcatalog.Version,
-		UpdatedAt:    time.Now().UTC().Add(-5*time.Minute - time.Second),
+		UpdatedAt:    time.Now().UTC().Add(time.Hour),
 		DefaultModel: "other-default",
 		Models: []modelcatalog.Model{
 			{Name: "local-model", Class: "local", ContextWindow: 32768, Available: true},
@@ -224,7 +264,10 @@ func TestAppListModelsStale(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
-	assertStaleFallback(t, res.Msg)
+	assertStaleModels(t, res.Msg, "other-default", []*threadsv1.ModelInfo{
+		{Name: "local-model", Class: threadsv1.ModelClass_MODEL_CLASS_LOCAL},
+		{Name: "public-model", Class: threadsv1.ModelClass_MODEL_CLASS_PUBLIC},
+	})
 }
 
 // TestAppListModelsMissingCatalog proves a missing catalog document fails
@@ -241,6 +284,79 @@ func TestAppListModelsMissingCatalog(t *testing.T) {
 		t.Fatalf("ListModels: %v", err)
 	}
 	assertStaleFallback(t, res.Msg)
+}
+
+// TestAppListModelsFallbackUsesLastCatalog proves that after a catalog has been
+// read, a later missing document falls back to that last catalog's names,
+// classes and default rather than to apigw's own configuration.
+func TestAppListModelsFallbackUsesLastCatalog(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	f := newListModelsFixture(t, js)
+	putModelCatalog(t, js, modelcatalog.Document{
+		V:            modelcatalog.Version,
+		UpdatedAt:    time.Now().UTC(),
+		DefaultModel: "rollout-default",
+		Models: []modelcatalog.Model{
+			{Name: "rollout-model", Class: "public", ContextWindow: 64000, Available: true},
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	first, err := f.clientFor(&f.certA).ListModels(ctx, connect.NewRequest(&threadsv1.ListModelsRequest{}))
+	if err != nil {
+		t.Fatalf("ListModels fresh: %v", err)
+	}
+	if first.Msg.GetCatalogStale() || first.Msg.GetDefaultModel() != "rollout-default" {
+		t.Fatalf("fresh response = %v, want rollout-default fresh", first.Msg)
+	}
+	if len(first.Msg.GetModels()) != 1 ||
+		first.Msg.GetModels()[0].GetName() != "rollout-model" ||
+		first.Msg.GetModels()[0].GetClass() != threadsv1.ModelClass_MODEL_CLASS_PUBLIC {
+		t.Fatalf("fresh models = %v, want rollout-model public", first.Msg.GetModels())
+	}
+
+	deleteModelCatalog(t, js)
+	second, err := f.clientFor(&f.certA).ListModels(ctx, connect.NewRequest(&threadsv1.ListModelsRequest{}))
+	if err != nil {
+		t.Fatalf("ListModels after delete: %v", err)
+	}
+	assertStaleModels(t, second.Msg, "rollout-default", []*threadsv1.ModelInfo{
+		{Name: "rollout-model", Class: threadsv1.ModelClass_MODEL_CLASS_PUBLIC},
+	})
+}
+
+// TestAppListModelsNeverReturnsUnspecified proves an unclassified catalog model
+// is omitted rather than emitted as MODEL_CLASS_UNSPECIFIED.
+func TestAppListModelsNeverReturnsUnspecified(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	f := newListModelsFixture(t, js)
+	putModelCatalog(t, js, modelcatalog.Document{
+		V:            modelcatalog.Version,
+		UpdatedAt:    time.Now().UTC(),
+		DefaultModel: "local-model",
+		Models: []modelcatalog.Model{
+			{Name: "local-model", Class: "local", ContextWindow: 32768, Available: true},
+			{Name: "unclassified-model", Class: "", ContextWindow: 128000, Available: true},
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := f.clientFor(&f.certA).ListModels(ctx, connect.NewRequest(&threadsv1.ListModelsRequest{}))
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if len(res.Msg.GetModels()) != 1 || res.Msg.GetModels()[0].GetName() != "local-model" {
+		t.Fatalf("models = %v, want only local-model", res.Msg.GetModels())
+	}
+	for i, m := range res.Msg.GetModels() {
+		if m.GetClass() == threadsv1.ModelClass_MODEL_CLASS_UNSPECIFIED {
+			t.Errorf("models[%d] class = UNSPECIFIED, must never appear in a response", i)
+		}
+	}
 }
 
 // TestAppListModelsNeedsClientCert proves the pinned client certificate is the
@@ -318,5 +434,48 @@ func TestAppListModelsUnavailableWhenKVUnreachable(t *testing.T) {
 	defer cancel()
 	if _, err := f.clientFor(&f.certA).ListModels(ctx, connect.NewRequest(&threadsv1.ListModelsRequest{})); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("code = %v, want Unavailable (err: %v)", connect.CodeOf(err), err)
+	}
+}
+
+// TestAppListModelsDuplicatePinsInKVUnauthenticated proves a certificate that
+// matches two duplicate pins already in KV is refused as unauthenticated rather
+// than picking one issuer.
+func TestAppListModelsDuplicatePinsInKVUnauthenticated(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	certA, pinA := listModelsClientCert(t, "app-a")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	reg, err := appauth.LoadIssuersFromKV(ctx, js, false)
+	if err != nil {
+		t.Fatalf("LoadIssuersFromKV: %v", err)
+	}
+	for _, iss := range []string{"https://a.example", "https://b.example"} {
+		putRawIssuerRecord(ctx, t, js, map[string]any{
+			"deployment_id":      "agent-runtime:test",
+			"generation":         uint64(1),
+			"iss":                iss,
+			"jwks_url":           iss + "/jwks.json",
+			"client_cert_sha256": pinA,
+		})
+	}
+	srv := httptest.NewUnstartedServer(apigw.New(apigw.Config{
+		Models:       []string{"local-model"},
+		DefaultModel: "local-model",
+		ModelClasses: map[string]string{"local-model": "local"},
+		App:          reg,
+		DeploymentID: "agent-runtime:test",
+	}, js, refusingSender{}))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	tlsConfig := transport.TLSClientConfig.Clone()
+	tlsConfig.Certificates = []tls.Certificate{certA}
+	transport.TLSClientConfig = tlsConfig
+	c := threadsv1connect.NewThreadServiceClient(
+		&http.Client{Transport: transport, Timeout: 30 * time.Second}, srv.URL)
+	if _, err := c.ListModels(ctx, connect.NewRequest(&threadsv1.ListModelsRequest{})); connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
 	}
 }

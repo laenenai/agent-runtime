@@ -77,6 +77,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("runtime: %w", err)
 	}
+	if err := agent.ValidateModelSettings(models, modelClasses); err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
 	image := envOr("SANDBOX_IMAGE", agent.DefaultSandboxImage)
 	sandboxImages, err := parseSandboxImages(os.Getenv("SANDBOX_IMAGES"), image)
 	if err != nil {

@@ -7,8 +7,9 @@
 //
 // Invariant: a failed gateway read leaves the last written document untouched,
 // and no API key or gateway response body appears in an error or log line. A
-// missing, invalid or stale document is never treated as available: callers
-// fall back to their own allowlist with every model marked unavailable.
+// missing, invalid or stale document is never treated as available: the
+// gateway falls back to the last document it read (or its own allowlist when it
+// has never read one) with every model marked unavailable.
 package modelcatalog
 
 import (
@@ -28,8 +29,13 @@ const (
 	Key = "current"
 	// Version is the schema version carried in Document.V.
 	Version = 1
-	// StaleAfter is how old updated_at may be before the catalog is stale.
+	// StaleAfter is how old the KV entry's server timestamp may be before the
+	// catalog is stale.
 	StaleAfter = 5 * time.Minute
+
+	// maxFutureUpdatedAt is how far ahead of the reader's clock updated_at may
+	// be before the document is treated as stale, bounding writer clock skew.
+	maxFutureUpdatedAt = 30 * time.Second
 
 	kvOpTimeout = 5 * time.Second
 )
@@ -215,6 +221,10 @@ func (r *Reader) Read(ctx context.Context) (Document, bool, error) {
 	if doc.V != Version {
 		return Document{}, true, fmt.Errorf("%w: version %d", ErrInvalid, doc.V)
 	}
-	stale := doc.UpdatedAt.IsZero() || r.clock.Now().Sub(doc.UpdatedAt) > StaleAfter
+	now := r.clock.Now()
+	stale := entry.Created().IsZero() ||
+		now.Sub(entry.Created()) > StaleAfter ||
+		doc.UpdatedAt.IsZero() ||
+		doc.UpdatedAt.Sub(now) > maxFutureUpdatedAt
 	return doc, stale, nil
 }

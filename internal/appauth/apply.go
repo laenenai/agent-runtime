@@ -319,8 +319,8 @@ func (r *Registry) entries() map[string]Issuer {
 	return out
 }
 
-// readKVEntries reads every current issuer entry from the bucket.
-func readKVEntries(ctx context.Context, js jetstream.JetStream) (map[string]Issuer, error) {
+// readKVRecords reads every current issuer record from the bucket.
+func readKVRecords(ctx context.Context, js jetstream.JetStream) ([]issuerRecord, error) {
 	opCtx, cancel := context.WithTimeout(ctx, kvOpTimeout)
 	defer cancel()
 	kv, err := js.KeyValue(opCtx, natsx.KVIssuers)
@@ -330,11 +330,11 @@ func readKVEntries(ctx context.Context, js jetstream.JetStream) (map[string]Issu
 	keys, err := kv.Keys(opCtx)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrNoKeysFound) {
-			return map[string]Issuer{}, nil
+			return nil, nil
 		}
 		return nil, fmt.Errorf("%w: list kv %s", ErrUnavailable, natsx.KVIssuers)
 	}
-	out := make(map[string]Issuer, len(keys))
+	records := make([]issuerRecord, 0, len(keys))
 	for _, key := range keys {
 		entry, err := kv.Get(opCtx, key)
 		if err != nil {
@@ -347,6 +347,19 @@ func readKVEntries(ctx context.Context, js jetstream.JetStream) (map[string]Issu
 		if err != nil {
 			return nil, fmt.Errorf("appauth: decode issuer entry %s: %w", key, ErrRefused)
 		}
+		records = append(records, rec)
+	}
+	return records, nil
+}
+
+// readKVEntries reads every current issuer entry from the bucket as a map.
+func readKVEntries(ctx context.Context, js jetstream.JetStream) (map[string]Issuer, error) {
+	records, err := readKVRecords(ctx, js)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Issuer, len(records))
+	for _, rec := range records {
 		out[rec.Iss] = issuerFromRecord(rec)
 	}
 	return out, nil

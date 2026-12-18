@@ -160,8 +160,9 @@ func LoadIssuersFromKV(ctx context.Context, js jetstream.JetStream, production b
 	}
 
 	r := &Registry{
-		issuers:   make(map[string]*issuerEntry, len(records)),
-		keyOwners: make(map[string]string),
+		issuers:    make(map[string]*issuerEntry, len(records)),
+		keyOwners:  make(map[string]string),
+		production: production,
 		kv: &kvBackend{
 			js:         js,
 			production: production,
@@ -245,6 +246,23 @@ func validateRecords(records []issuerRecord, production bool) error {
 		})
 	}
 	return cfg.validate(production)
+}
+
+// readValidatedKVRecords reads the current records from KV and validates them
+// as a registry with the given production setting. An empty bucket is valid and
+// yields no records.
+func readValidatedKVRecords(ctx context.Context, js jetstream.JetStream, production bool) ([]issuerRecord, error) {
+	records, err := readKVRecords(ctx, js)
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+	if err := validateRecords(records, production); err != nil {
+		return nil, err
+	}
+	return records, nil
 }
 
 // issuerKey is the KV key for an issuer. It uses the opaque issuer key derived

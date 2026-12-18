@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -161,6 +162,9 @@ type Registry struct {
 	// verifications and lookups read them.
 	mu      sync.RWMutex
 	issuers map[string]*issuerEntry
+	// production is true when the registry was loaded with production checks.
+	// It is immutable after load and closes the loopback no-certificate path.
+	production bool
 	// keyMu guards keyOwners, which records the issuer that first published each
 	// key thumbprint. Two entries in one registry may not share a signing key.
 	keyMu     sync.Mutex
@@ -227,8 +231,9 @@ func LoadIssuers(path string, production bool) (*Registry, error) {
 	}
 
 	r := &Registry{
-		issuers:   make(map[string]*issuerEntry, len(cfg.Issuers)),
-		keyOwners: make(map[string]string),
+		issuers:    make(map[string]*issuerEntry, len(cfg.Issuers)),
+		keyOwners:  make(map[string]string),
+		production: production,
 	}
 	for _, ic := range cfg.Issuers {
 		r.issuers[ic.Iss] = newIssuerEntry(r, Issuer{
@@ -357,13 +362,22 @@ func (r *Registry) IssuerByClientCert(ctx context.Context, certSHA256 string) (I
 		return Issuer{}, ErrRemoved
 	}
 	if r.kv != nil {
-		entries, err := readKVEntries(ctx, r.kv.js)
+		records, err := readKVRecords(ctx, r.kv.js)
 		if err != nil {
 			return Issuer{}, err
 		}
-		for _, entry := range entries {
-			if normalizedCert(entry.ClientCertSHA256) == cert {
-				return entry, nil
+		if issuers := duplicatePinIssuers(records); len(issuers) > 0 {
+			slog.Warn("appauth: duplicate client certificate pins in issuer registry",
+				"issuers", strings.Join(issuers, ","))
+		}
+		if len(records) > 0 {
+			if err := validateRecords(records, r.kv.production); err != nil {
+				return Issuer{}, err
+			}
+		}
+		for _, rec := range records {
+			if normalizedCert(rec.ClientCertSHA256) == cert {
+				return issuerFromRecord(rec), nil
 			}
 		}
 		return Issuer{}, ErrRemoved
@@ -387,15 +401,21 @@ func (r *Registry) HasUnpinnedIssuer(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if r.kv != nil {
-		entries, err := readKVEntries(ctx, r.kv.js)
+		records, err := readValidatedKVRecords(ctx, r.kv.js, r.kv.production)
 		if err != nil {
 			return false, err
 		}
-		for _, entry := range entries {
-			if normalizedCert(entry.ClientCertSHA256) == "" {
+		if r.production || r.kv.production {
+			return false, nil
+		}
+		for _, rec := range records {
+			if normalizedCert(rec.ClientCertSHA256) == "" {
 				return true, nil
 			}
 		}
+		return false, nil
+	}
+	if r.production {
 		return false, nil
 	}
 	r.mu.RLock()
@@ -429,6 +449,34 @@ func validateCertPins(entries map[string]Issuer) error {
 		seen[cert] = iss
 	}
 	return nil
+}
+
+// duplicatePinIssuers returns the sorted issuer ids whose normalized
+// client-certificate pins collide, or nil when every pin is unique.
+func duplicatePinIssuers(records []issuerRecord) []string {
+	seen := make(map[string]string, len(records))
+	duplicates := make(map[string]struct{})
+	for _, rec := range records {
+		cert := normalizedCert(rec.ClientCertSHA256)
+		if cert == "" {
+			continue
+		}
+		if previous, dup := seen[cert]; dup {
+			duplicates[previous] = struct{}{}
+			duplicates[rec.Iss] = struct{}{}
+			continue
+		}
+		seen[cert] = rec.Iss
+	}
+	if len(duplicates) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(duplicates))
+	for iss := range duplicates {
+		out = append(out, iss)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // validate refuses a registry the runtime cannot safely run with. Configuration
@@ -470,7 +518,7 @@ func (c issuersConfig) validate(production bool) error {
 
 		if cert := normalizedCert(ic.ClientCertSHA256); cert != "" {
 			if prev, dup := seenCert[cert]; dup {
-				return fmt.Errorf("appauth: issuers[%d]: client_cert_sha256 is duplicated with %s: %w", i, prev, ErrRefused)
+				return fmt.Errorf("appauth: issuer %s: client_cert_sha256 is duplicated with %s: %w", ic.Iss, prev, ErrRefused)
 			}
 			seenCert[cert] = ic.Iss
 		}

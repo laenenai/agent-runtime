@@ -44,6 +44,29 @@ func ParseModelClasses(raw string) (map[string]string, error) {
 	return out, nil
 }
 
+// MaxModels is the largest allowlist ListModels can return, matching the
+// contract response's max_items of 64.
+const MaxModels = 64
+
+// ValidateModelSettings refuses a startup model configuration the catalog
+// contract cannot represent: every model in MODELS must have a class in
+// MODEL_CLASSES, and the allowlist may hold at most MaxModels models.
+func ValidateModelSettings(models []string, classes map[string]string) error {
+	if len(models) > MaxModels {
+		return fmt.Errorf("agent: MODELS: at most %d models are allowed, got %d", MaxModels, len(models))
+	}
+	for _, model := range models {
+		class, ok := classes[model]
+		if !ok || class == "" {
+			return fmt.Errorf("agent: MODEL_CLASSES: model %q has no class", model)
+		}
+		if class != ModelClassLocal && class != ModelClassPublic {
+			return fmt.Errorf("agent: MODEL_CLASSES: model %q has unknown class %q", model, class)
+		}
+	}
+	return nil
+}
+
 // DefaultContextWindow is the model window assumed when the gateway did not
 // report one. It is deliberately generous: a wrong smaller window would drop
 // conversation the model could have read.

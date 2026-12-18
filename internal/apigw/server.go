@@ -34,6 +34,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -57,6 +58,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -280,14 +282,17 @@ type api struct {
 	models          []string
 	defaultModel    string
 	modelClasses    map[string]string
-	inputIdentity   *age.X25519Identity
-	outputGrants    *outputgrant.Uploader
-	inputs          *inputfetch.Fetcher
-	app             *appauth.Registry
-	appDeployment   string
-	appSigner       *toolauth.Signer
-	replay          authn.ReplayCache
-	journal         *cmdjournal.Journal
+	// catalogMu guards lastCatalog, the last catalog document ListModels read.
+	catalogMu     sync.RWMutex
+	lastCatalog   *modelcatalog.Document
+	inputIdentity *age.X25519Identity
+	outputGrants  *outputgrant.Uploader
+	inputs        *inputfetch.Fetcher
+	app           *appauth.Registry
+	appDeployment string
+	appSigner     *toolauth.Signer
+	replay        authn.ReplayCache
+	journal       *cmdjournal.Journal
 	// liteIssuer is the iss the run-token verifier accepts (the dev/lite app).
 	// It is a known issuer for an operator tenant target even though it has no
 	// App registry entry.
