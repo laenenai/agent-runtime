@@ -12,11 +12,18 @@ license-files = ["LICENSE"]
 dependencies = ["cryptography>=42"]
 
 [project.optional-dependencies]
-client = ["connectrpc", "protobuf"]
-server = ["connectrpc", "protobuf"]
+# connectrpc is pre-1.0; pin it exactly (and the code generator in mise and
+# uv.lock) so generated code and runtime move together.
+client = ["connectrpc>=0.14.0,<=0.14.0", "protobuf"]
+server = ["connectrpc>=0.14.0,<=0.14.0", "protobuf"]
 
 [dependency-groups]
-dev = ["pytest>=8", "mypy>=1.11"]
+dev = [
+    "protoc-gen-connectrpc==0.14.0",
+    "protoc-gen-py==0.7.0",
+    "pytest>=8",
+    "mypy>=1.11",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_runtime_sdk"]
@@ -29,3 +36,10 @@ testpaths = ["tests"]
 strict = true
 mypy_path = "src"
 packages = ["agent_runtime_sdk"]
+
+# protoc-gen-py 0.7.0 emits deprecated-field __init__ overloads through a
+# typing.overload alias that mypy does not resolve as @overload. The module is
+# generated; every other generated module passes strict.
+[[tool.mypy.overrides]]
+module = "agent_runtime_sdk.gen.kin.options_pb"
+disable_error_code = ["no-redef"]

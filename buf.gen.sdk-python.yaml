@@ -1,0 +1,16 @@
+# Generated code for the Python SDK: the contract's protobuf messages and
+# Connect stubs, under the SDK package's own import prefix. The output is
+# committed; test_generated_matches_contract fails when stale.
+#
+# connectrpc 0.14 defaults to protobuf-py, whose generator emits
+# package-relative imports; google.protobuf's protoc-gen-python emits absolute
+# imports that cannot live under agent_runtime_sdk.gen.
+#
+#   mise exec -- buf generate docs/contracts/app-runtime-v1 --template buf.gen.sdk-python.yaml
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-py
+    out: sdk/python/src/agent_runtime_sdk/gen
+  - local: protoc-gen-connectrpc
+    out: sdk/python/src/agent_runtime_sdk/gen

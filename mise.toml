@@ -16,6 +16,14 @@ rust          = "1.100.1"
 # Pinned exactly: generated code is committed, so an unpinned generator turns
 # every developer's `mise run generate` into a diff.
 buf = "1.65.0"
+# Python SDK: exact toolchain and Connect generator pins. connectrpc is
+# pre-1.0, so the runtime and its code generator are pinned to the same
+# release; uv.lock pins the package graph. protoc-gen-py is connectrpc 0.14's
+# default protobuf-py message generator (package-relative imports).
+python = "3.13.18"
+uv = "0.13.6"
+"pypi:protoc-gen-connectrpc" = "0.14.0"
+"pypi:protoc-gen-py" = "0.7.0"
 "go:google.golang.org/protobuf/cmd/protoc-gen-go"        = "1.36.11"
 "go:connectrpc.com/connect/cmd/protoc-gen-connect-go"    = "1.21.1"
 # No tagged releases: pin the exact pseudo-version whose output is committed.

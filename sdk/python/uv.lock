@@ -29,13 +29,15 @@ server = [
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
+    { name = "protoc-gen-connectrpc" },
+    { name = "protoc-gen-py" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "connectrpc", marker = "extra == 'client'" },
-    { name = "connectrpc", marker = "extra == 'server'" },
+    { name = "connectrpc", marker = "extra == 'client'", specifier = "<=0.14.0,>=0.14.0" },
+    { name = "connectrpc", marker = "extra == 'server'", specifier = "<=0.14.0,>=0.14.0" },
     { name = "cryptography", specifier = ">=42" },
     { name = "protobuf", marker = "extra == 'client'" },
     { name = "protobuf", marker = "extra == 'server'" },
@@ -45,6 +47,8 @@ provides-extras = ["client", "server"]
 [package.metadata.requires-dev]
 dev = [
     { name = "mypy", specifier = ">=1.11" },
+    { name = "protoc-gen-connectrpc", specifier = "==0.14.0" },
+    { name = "protoc-gen-py", specifier = "==0.7.0" },
     { name = "pytest", specifier = ">=8" },
 ]
 
@@ -636,6 +640,31 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/dc/c7/a2db606c9d676390de993c027464f209fe0f1b039b1f82d8f22f0c7e283b/protobuf_py_pure-0.7.0.tar.gz", hash = "sha256:472ba30b4f1d8a95c82b88dc2aaba4964de3e183fd7593343845e44a92f78ede", size = 161918, upload-time = "2026-10-22T05:40:39.417Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f9/58/fa940f26fb1a01d85ccf1aac5193751b8507e2648a30936b5e99f605679a/protobuf_py_pure-0.7.0-py3-none-any.whl", hash = "sha256:9871a60800778e406d1378b589d2dd53da7c13cd644d16f6444d521443c99565", size = 214865, upload-time = "2026-10-22T05:40:34.332Z" },
+]
+
+[[package]]
+name = "protoc-gen-connectrpc"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "connectrpc" },
+    { name = "protobuf-py" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/fd/f3/6e8235ef07f9725736528c59e2d9c02cc2195aeea8b8dee773f7a71f6b15/protoc_gen_connectrpc-0.14.0.tar.gz", hash = "sha256:59f01898dbe0d4b1e540242d6bc84fdfeb6cdd8e07a4fe286e45dff1b2f3db5c", size = 10509, upload-time = "2026-12-10T16:18:52.727Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/45/10/c21e29086f447ea55e35925e8580369a42d2ab775a8f3d68c101a7716b66/protoc_gen_connectrpc-0.14.0-py3-none-any.whl", hash = "sha256:7c727f15f69040e54b30c03dc59d3a46c44ed37bcc48fe3197faf9333bc975f2", size = 11320, upload-time = "2026-12-10T16:18:50.762Z" },
+]
+
+[[package]]
+name = "protoc-gen-py"
+version = "0.7.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "protobuf-py" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d3/8f/61053ae3b8ef64b78d7d3d5607fc15113bc07c836137b07cffe1091a2976/protoc_gen_py-0.7.0.tar.gz", hash = "sha256:7c0a31581632ddb56172efb04ad6d2d5da11ecea0efdaadbda7bac7306f7e232", size = 12517, upload-time = "2026-10-22T05:40:40.412Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8c/6c/b1b8f89726437bbc08196314d392b7f4208879273fc9176d54a207d4a6ea/protoc_gen_py-0.7.0-py3-none-any.whl", hash = "sha256:37d651bd70d4384c73818aa06cc6496406eff3811b31f0efa69787ad7f1f3d2e", size = 13590, upload-time = "2026-10-22T05:40:35.916Z" },
 ]
 
 [[package]]
