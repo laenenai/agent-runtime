@@ -232,6 +232,49 @@ type CallTokenClaims struct {
 	Grant  string `json:"grant,omitempty"`
 }
 
+// JobCallTokenClaims is the payload of a runtime-job-call+jwt token (contract
+// §2.5, §12b): a job has no person, thread or run, so it names the job.
+type JobCallTokenClaims struct {
+	Iss    string `json:"iss"`
+	Aud    string `json:"aud"`
+	App    string `json:"app"`
+	Tenant string `json:"tenant"`
+	Job    string `json:"job"`
+	Act    Actor  `json:"act"`
+	Scope  string `json:"scope"`
+	JTI    string `json:"jti"`
+	IAT    int64  `json:"iat"`
+	EXP    int64  `json:"exp"`
+}
+
+// ConnectCallTokenClaims is the payload of a runtime-connect-call+jwt token
+// (contract §2.5, §12d.4): it names the connect intent.
+type ConnectCallTokenClaims struct {
+	Iss    string `json:"iss"`
+	Aud    string `json:"aud"`
+	App    string `json:"app"`
+	Tenant string `json:"tenant"`
+	Intent string `json:"intent"`
+	Act    Actor  `json:"act"`
+	Scope  string `json:"scope"`
+	JTI    string `json:"jti"`
+	IAT    int64  `json:"iat"`
+	EXP    int64  `json:"exp"`
+}
+
+// SyncCallTokenClaims is the payload of a runtime-sync-call+jwt token
+// (contract §2.5, §12d.6): it names no tenant, thread or run.
+type SyncCallTokenClaims struct {
+	Iss   string `json:"iss"`
+	Aud   string `json:"aud"`
+	App   string `json:"app"`
+	Act   Actor  `json:"act"`
+	Scope string `json:"scope"`
+	JTI   string `json:"jti"`
+	IAT   int64  `json:"iat"`
+	EXP   int64  `json:"exp"`
+}
+
 // ToolCallTokenClaims is the payload of a runtime-tool+jwt token (contract
 // §12f.1).
 type ToolCallTokenClaims struct {

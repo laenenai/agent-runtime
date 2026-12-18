@@ -1,0 +1,49 @@
+# Generated code for the Go SDK: the contract's app and runtime APIs, under
+# the SDK's own import prefix so the SDK module stays standalone. The output
+# is committed; TestGeneratedMatchesContract fails when it is stale.
+#
+#   mise exec -- buf generate docs/contracts/app-runtime-v1 --template buf.gen.sdk-go.yaml
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: sdk/go/gen
+    opt:
+      - paths=source_relative
+      - Mapp/agents/v1/agents.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1
+      - Mapp/connections/v1/connections.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/connections/v1
+      - Mapp/files/v1/files.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/files/v1
+      - Mapp/memory/v1/memory.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/memory/v1
+      - Mapp/skills/v1/skills.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/skills/v1
+      - Mapp/threads/v1/command_log.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/threads/v1
+      - Mapp/threads/v1/signed_documents.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/threads/v1
+      - Mapp/threads/v1/thread_settings.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/threads/v1
+      - Mapp/v1/errors.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/v1
+      - Mlaenenai/agentruntime/connections/v1/connections.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/connections/v1
+      - Mlaenenai/agentruntime/jobs/v1/jobs.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/jobs/v1
+      - Mlaenenai/agentruntime/threads/v1/threads.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/threads/v1
+      - Mlaenenai/agentruntime/v1/runtime.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1
+      - Mkin/options.proto=github.com/laenenai/agent-runtime/sdk/go/gen/kin/options
+    exclude_types:
+      - buf.validate
+      - kin
+  - local: protoc-gen-connect-go
+    out: sdk/go/gen
+    opt:
+      - paths=source_relative
+      - Mapp/agents/v1/agents.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1
+      - Mapp/connections/v1/connections.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/connections/v1
+      - Mapp/files/v1/files.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/files/v1
+      - Mapp/memory/v1/memory.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/memory/v1
+      - Mapp/skills/v1/skills.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/skills/v1
+      - Mapp/threads/v1/command_log.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/threads/v1
+      - Mapp/threads/v1/signed_documents.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/threads/v1
+      - Mapp/threads/v1/thread_settings.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/threads/v1
+      - Mapp/v1/errors.proto=github.com/laenenai/agent-runtime/sdk/go/gen/app/v1
+      - Mlaenenai/agentruntime/connections/v1/connections.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/connections/v1
+      - Mlaenenai/agentruntime/jobs/v1/jobs.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/jobs/v1
+      - Mlaenenai/agentruntime/threads/v1/threads.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/threads/v1
+      - Mlaenenai/agentruntime/v1/runtime.proto=github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1
+      - Mkin/options.proto=github.com/laenenai/agent-runtime/sdk/go/gen/kin/options
+    exclude_types:
+      - buf.validate
+      - kin

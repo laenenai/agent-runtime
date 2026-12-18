@@ -126,6 +126,147 @@ func VerifyCallToken(raw string, keys JWKSet, want CallExpect, now time.Time) (C
 	return claims, nil
 }
 
+// VerifyJobCallToken verifies a runtime-job-call+jwt token (contract §2.5,
+// §12b) against an already-fetched key set. It is pure: no I/O and no clock.
+func VerifyJobCallToken(raw string, keys JWKSet, want CallExpect, now time.Time) (JobCallTokenClaims, error) {
+	if want.Issuer == "" || want.Audience == "" || want.Scope == "" || want.app == "" {
+		return JobCallTokenClaims{}, verifyErr("expect")
+	}
+	payload, err := verifyCompact(raw, keys, "EdDSA", TypJobCall, MaxTokenBytes)
+	if err != nil {
+		return JobCallTokenClaims{}, err
+	}
+	if !hasMembers(payload, "app") {
+		return JobCallTokenClaims{}, verifyErr("app")
+	}
+	if !hasMembers(payload, "iss", "aud", "tenant", "job", "act", "scope", "jti", "iat", "exp") {
+		return JobCallTokenClaims{}, verifyErr("claims")
+	}
+	var claims JobCallTokenClaims
+	if err := decodeStrict(payload, &claims); err != nil {
+		return JobCallTokenClaims{}, verifyErr("claims")
+	}
+	if claims.Iss != want.Issuer {
+		return JobCallTokenClaims{}, verifyErr("iss")
+	}
+	if claims.Aud != want.Audience {
+		return JobCallTokenClaims{}, verifyErr("aud")
+	}
+	if claims.App != want.app || !issuerKeyRE.MatchString(claims.App) {
+		return JobCallTokenClaims{}, verifyErr("app")
+	}
+	if claims.Scope != want.Scope {
+		return JobCallTokenClaims{}, verifyErr("scope")
+	}
+	if !contractIDRE.MatchString(claims.Tenant) || !contractIDRE.MatchString(claims.Job) || !contractIDRE.MatchString(claims.JTI) {
+		return JobCallTokenClaims{}, verifyErr("claims")
+	}
+	if claims.Act != (Actor{Kind: "runtime", Name: "agent-runtime"}) {
+		return JobCallTokenClaims{}, verifyErr("act")
+	}
+	if want.ActKind != "" && claims.Act.Kind != want.ActKind {
+		return JobCallTokenClaims{}, verifyErr("act")
+	}
+	if err := checkLifetime(claims.IAT, claims.EXP, MaxCallLifetime, now); err != nil {
+		return JobCallTokenClaims{}, err
+	}
+	return claims, nil
+}
+
+// VerifyConnectCallToken verifies a runtime-connect-call+jwt token (contract
+// §2.5, §12d.4) against an already-fetched key set.
+func VerifyConnectCallToken(raw string, keys JWKSet, want CallExpect, now time.Time) (ConnectCallTokenClaims, error) {
+	if want.Issuer == "" || want.Audience == "" || want.Scope == "" || want.app == "" {
+		return ConnectCallTokenClaims{}, verifyErr("expect")
+	}
+	payload, err := verifyCompact(raw, keys, "EdDSA", TypConnectCall, MaxTokenBytes)
+	if err != nil {
+		return ConnectCallTokenClaims{}, err
+	}
+	if !hasMembers(payload, "app") {
+		return ConnectCallTokenClaims{}, verifyErr("app")
+	}
+	if !hasMembers(payload, "iss", "aud", "tenant", "intent", "act", "scope", "jti", "iat", "exp") {
+		return ConnectCallTokenClaims{}, verifyErr("claims")
+	}
+	var claims ConnectCallTokenClaims
+	if err := decodeStrict(payload, &claims); err != nil {
+		return ConnectCallTokenClaims{}, verifyErr("claims")
+	}
+	if claims.Iss != want.Issuer {
+		return ConnectCallTokenClaims{}, verifyErr("iss")
+	}
+	if claims.Aud != want.Audience {
+		return ConnectCallTokenClaims{}, verifyErr("aud")
+	}
+	if claims.App != want.app || !issuerKeyRE.MatchString(claims.App) {
+		return ConnectCallTokenClaims{}, verifyErr("app")
+	}
+	if claims.Scope != want.Scope {
+		return ConnectCallTokenClaims{}, verifyErr("scope")
+	}
+	if !contractIDRE.MatchString(claims.Tenant) || !contractIDRE.MatchString(claims.Intent) || !contractIDRE.MatchString(claims.JTI) {
+		return ConnectCallTokenClaims{}, verifyErr("claims")
+	}
+	if claims.Act != (Actor{Kind: "runtime", Name: "agent-runtime"}) {
+		return ConnectCallTokenClaims{}, verifyErr("act")
+	}
+	if want.ActKind != "" && claims.Act.Kind != want.ActKind {
+		return ConnectCallTokenClaims{}, verifyErr("act")
+	}
+	if err := checkLifetime(claims.IAT, claims.EXP, MaxCallLifetime, now); err != nil {
+		return ConnectCallTokenClaims{}, err
+	}
+	return claims, nil
+}
+
+// VerifySyncCallToken verifies a runtime-sync-call+jwt token (contract §2.5,
+// §12d.6) against an already-fetched key set.
+func VerifySyncCallToken(raw string, keys JWKSet, want CallExpect, now time.Time) (SyncCallTokenClaims, error) {
+	if want.Issuer == "" || want.Audience == "" || want.Scope == "" || want.app == "" {
+		return SyncCallTokenClaims{}, verifyErr("expect")
+	}
+	payload, err := verifyCompact(raw, keys, "EdDSA", TypSyncCall, MaxTokenBytes)
+	if err != nil {
+		return SyncCallTokenClaims{}, err
+	}
+	if !hasMembers(payload, "app") {
+		return SyncCallTokenClaims{}, verifyErr("app")
+	}
+	if !hasMembers(payload, "iss", "aud", "act", "scope", "jti", "iat", "exp") {
+		return SyncCallTokenClaims{}, verifyErr("claims")
+	}
+	var claims SyncCallTokenClaims
+	if err := decodeStrict(payload, &claims); err != nil {
+		return SyncCallTokenClaims{}, verifyErr("claims")
+	}
+	if claims.Iss != want.Issuer {
+		return SyncCallTokenClaims{}, verifyErr("iss")
+	}
+	if claims.Aud != want.Audience {
+		return SyncCallTokenClaims{}, verifyErr("aud")
+	}
+	if claims.App != want.app || !issuerKeyRE.MatchString(claims.App) {
+		return SyncCallTokenClaims{}, verifyErr("app")
+	}
+	if claims.Scope != want.Scope {
+		return SyncCallTokenClaims{}, verifyErr("scope")
+	}
+	if !contractIDRE.MatchString(claims.JTI) {
+		return SyncCallTokenClaims{}, verifyErr("claims")
+	}
+	if claims.Act != (Actor{Kind: "runtime", Name: "agent-runtime"}) {
+		return SyncCallTokenClaims{}, verifyErr("act")
+	}
+	if want.ActKind != "" && claims.Act.Kind != want.ActKind {
+		return SyncCallTokenClaims{}, verifyErr("act")
+	}
+	if err := checkLifetime(claims.IAT, claims.EXP, MaxCallLifetime, now); err != nil {
+		return SyncCallTokenClaims{}, err
+	}
+	return claims, nil
+}
+
 // VerifyToolCallToken verifies a runtime-tool+jwt token (contract §12f.1) and
 // returns its claims. The app checks the rest of §12f.3 live.
 func VerifyToolCallToken(raw string, keys JWKSet, want ToolExpect, now time.Time) (ToolCallTokenClaims, error) {

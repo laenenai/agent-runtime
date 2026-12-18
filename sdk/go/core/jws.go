@@ -30,6 +30,9 @@ const (
 	TypControl        = "app-control+jwt"
 	TypWatch          = "app-watch+jwt"
 	TypCall           = "runtime-call+jwt"
+	TypJobCall        = "runtime-job-call+jwt"
+	TypConnectCall    = "runtime-connect-call+jwt"
+	TypSyncCall       = "runtime-sync-call+jwt"
 	TypToolCall       = "runtime-tool+jwt"
 	TypToolList       = "runtime-tool-list+jwt"
 )
@@ -317,6 +320,12 @@ func allowedPayloadMembers(typ string) map[string]bool {
 	case TypCall:
 		return set("iss", "aud", "app", "sub", "tenant", "space", "thread", "mjti",
 			"act", "scope", "jti", "iat", "exp", "agent", "grant")
+	case TypJobCall:
+		return set("iss", "aud", "app", "tenant", "job", "act", "scope", "jti", "iat", "exp")
+	case TypConnectCall:
+		return set("iss", "aud", "app", "tenant", "intent", "act", "scope", "jti", "iat", "exp")
+	case TypSyncCall:
+		return set("iss", "aud", "app", "act", "scope", "jti", "iat", "exp")
 	case TypToolCall:
 		return set("iss", "aud", "app", "sub", "tenant", "space", "thread", "mjti",
 			"agent", "grant", "act", "scope", "args", "approval", "label", "jti", "iat", "exp")

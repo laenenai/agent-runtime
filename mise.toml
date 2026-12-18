@@ -28,14 +28,14 @@ buf = "1.65.0"
 [env]
 CGO_ENABLED = "0"
 
-# gen/ is pruned: its contents are buf's output, and generate-check is what keeps
-# them honest. Reformatting a generated file here would make every `mise run
-# generate` a diff.
+# gen/ and sdk/go/gen are pruned: their contents are buf's output, and the
+# generation checks keep them honest. Reformatting a generated file here would
+# make every `mise run generate` or `buf generate` a diff.
 [tasks.fmt]
-run = "gofumpt -l -w $(find . -path ./.claude -prune -o -path ./gen -prune -o -name '*.go' -print)"
+run = "gofumpt -l -w $(find . -path ./.claude -prune -o -path ./gen -prune -o -path ./sdk/go/gen -prune -o -name '*.go' -print)"
 
 [tasks.fmt-check]
-run = "test -z \"$(gofumpt -l $(find . -path ./.claude -prune -o -path ./gen -prune -o -name '*.go' -print))\""
+run = "test -z \"$(gofumpt -l $(find . -path ./.claude -prune -o -path ./gen -prune -o -path ./sdk/go/gen -prune -o -name '*.go' -print))\""
 
 [tasks.lint]
 run = """

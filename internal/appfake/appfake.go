@@ -25,6 +25,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 // The typ values and App identifiers this fake speaks. They mirror the
@@ -73,7 +74,7 @@ type Call struct {
 type App struct {
 	opts   Options
 	server *httptest.Server
-	key    *ecdsa.PrivateKey
+	signer *core.Signer
 	kid    string
 	jwks   []byte
 	appKey string
@@ -92,19 +93,18 @@ func Start(t *testing.T, opts Options) *App {
 	if err != nil {
 		t.Fatalf("appfake: generate ES256 key: %v", err)
 	}
+	signer, err := core.NewSigner(key, "app-fake")
+	if err != nil {
+		t.Fatalf("appfake: create signer: %v", err)
+	}
 	k := &App{
 		opts:     opts,
-		key:      key,
-		kid:      "app-fake",
+		signer:   signer,
+		kid:      signer.KeyID(),
 		appKey:   tenancy.IssuerKeyFor(opts.Iss).String(),
 		settings: make(map[string]string),
 	}
-	k.jwks, err = json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
-		Key:       &key.PublicKey,
-		KeyID:     k.kid,
-		Algorithm: string(jose.ES256),
-		Use:       "sig",
-	}}})
+	k.jwks, err = json.Marshal(signer.JWKS())
 	if err != nil {
 		t.Fatalf("appfake: marshal JWKS: %v", err)
 	}
@@ -318,27 +318,12 @@ func (k *App) signWithDefaults(typ string, claims map[string]any) string {
 	return k.sign(typ, doc)
 }
 
-// sign marshals claims and returns a compact JWS with alg ES256 and typ. The
-// fake builds every payload itself, so the only failure here is an invalid
-// key, which Start already ruled out; an empty string means the test's own
-// signature check will fail loudly.
+// sign signs claims with the SDK core's Signer: alg ES256 and typ, with the
+// fake's kid. The fake builds every payload itself, so the only failure here
+// is a claims or size refusal; an empty string means the test's own signature
+// check will fail loudly.
 func (k *App) sign(typ string, claims any) string {
-	payload, err := json.Marshal(claims)
-	if err != nil {
-		return ""
-	}
-	opts := (&jose.SignerOptions{}).
-		WithType(jose.ContentType(typ)).
-		WithHeader("kid", k.kid)
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: k.key}, opts)
-	if err != nil {
-		return ""
-	}
-	obj, err := signer.Sign(payload)
-	if err != nil {
-		return ""
-	}
-	raw, err := obj.CompactSerialize()
+	raw, err := k.signer.Sign(typ, claims)
 	if err != nil {
 		return ""
 	}
