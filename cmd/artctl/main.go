@@ -29,6 +29,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	controlcli "github.com/laenenai/agent-runtime/internal/cli/control"
+	toolscli "github.com/laenenai/agent-runtime/internal/cli/tools"
 	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
@@ -57,6 +58,8 @@ func run(args []string) error {
 		return controlCmd(args[1:], controlcli.Controls)
 	case "issuers":
 		return issuersCmd(args[1:])
+	case "tools":
+		return toolsCmd(args[1:])
 	case "tenancy-tag":
 		return tenancyTagCmd(args[1:])
 	case "help", "-h", "--help":
@@ -78,11 +81,17 @@ commands:
   resume    remove a switch
   controls  list the switches in force
   issuers   apply the issuer registry file to NATS KV
+  tools     apply the tool-provider file to NATS KV
   tenancy-tag  create or rotate the runtime-only tenancy-tag secret in OpenBao
 
 issuer commands:
   artctl issuers apply [--confirm]   print the diff and write ISSUERS_FILE;
                                      --confirm is required to remove an entry or capability
+
+tools commands:
+  artctl tools apply -f FILE [--confirm]  print the diff and write tool_providers;
+                                          --confirm is required for a removal, endpoint
+                                          or auth-mode change, or a widened grant
 
 tenancy-tag commands (OPENBAO_ADDR and an operator OPENBAO_TOKEN):
   artctl tenancy-tag init     create runtime/telemetry/tenancy-tag once (first setup)
@@ -177,6 +186,15 @@ func issuersCmd(args []string) error {
 		return fmt.Errorf("artctl: %w", err)
 	}
 	return applyIssuersFile(ctx, js, path, production, *confirm, os.Stdout)
+}
+
+// toolsCmd runs the tools subcommand group (today only apply).
+func toolsCmd(args []string) error {
+	ctx, stop := interruptContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return toolscli.Run(ctx, args, os.Stdout)
 }
 
 // applyIssuersFile loads one operator issuer file, validates it and applies it

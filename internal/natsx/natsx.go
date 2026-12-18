@@ -34,6 +34,7 @@ const (
 	KVIssuers             = "issuers"
 	KVModelCatalog        = "model_catalog"
 	KVWatchLeases         = "watch-leases"
+	KVToolProviders       = "tool_providers"
 
 	// SandboxConsumer is the single durable pull consumer over
 	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
@@ -214,6 +215,17 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVIssuers, err)
+	}
+	// tool_providers holds the operator-managed provider records. Only artctl
+	// writes it; every toolgw node watches it. History 5 keeps the last five
+	// values per provider for forensics.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVToolProviders,
+		History:  5,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVToolProviders, err)
 	}
 	// model_catalog holds one deployment-wide document under "current",
 	// written by the runtime and read by the gateway. History 1 keeps only the
