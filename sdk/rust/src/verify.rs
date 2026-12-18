@@ -443,6 +443,27 @@ pub struct ToolCallClaims {
 }
 
 /// Verify a `runtime-tool+jwt` for `tools/call` (contract §12f.1, §12f.3).
+///
+/// This function verifies what the token itself proves: the EdDSA signature
+/// against `keys`, exact `typ`, `iss`, `aud`, `app`, `scope`, the qualified
+/// tool `act`, the action-hash `args` against `expect.arguments_json`, claim
+/// shapes, lifetime and `agent`/`grant` pairing.
+///
+/// The caller still owes the rest of §12f.3:
+/// - bind the MCP method to this function (`tools/call`) and refuse every
+///   other MCP method;
+/// - consume each `jti` once through a replay store (kept until `exp` plus
+///   the leeway);
+/// - check that `mjti` names a run of a thread that has not ended;
+/// - check that `sub` has the right to the tool in `tenant` and `space`;
+/// - enforce the app's approval policy: when one is required, check that
+///   `approval` names a decided approval for this run and action hash;
+/// - check `label` against the tool's maximum sensitivity;
+/// - label the results returned to the run per §11.2.
+///
+/// The caller also pins the runtime JWKS per deployment id from its own
+/// configuration (`keys`) and supplies the expected deployment id, tools
+/// audience, app key and tool name.
 pub fn verify_tool_token(
     raw: &str,
     keys: &JwkSet,
@@ -539,7 +560,30 @@ pub struct ToolListClaims {
     pub exp: i64,
 }
 
-/// Verify a `runtime-tool-list+jwt` for `tools/list` (contract §12f.2).
+/// Verify a `runtime-tool-list+jwt` for `tools/list` (contract §12f.2,
+/// §12f.3).
+///
+/// This function verifies the EdDSA signature against `keys`, exact `typ`,
+/// `iss`, `aud`, `app`, `tenant`, `act {runtime, toolgw}`, `scope`
+/// `tools/list`, claim shapes and lifetime, and refuses every extra claim.
+///
+/// The caller still owes the rest of §12f.3:
+/// - bind the MCP method to this function (`tools/list`) and refuse every
+///   other MCP method;
+/// - consume each `jti` once through a replay store (kept until `exp` plus
+///   the leeway), for the list token too;
+/// - check that `tenant` is a known, not suspended tenant of the app.
+///
+/// The `tools/call` duties do not apply to this token: it carries no run,
+/// person, label, approval or result, so there is no `mjti`/thread live
+/// check, no `sub` rights in `tenant` and `space`, no approval policy to
+/// enforce, no `label` against the tool's maximum sensitivity, and no result
+/// labelling (§11.2); `tools/list` answers the static tenant-wide catalogue
+/// and every gate is applied at call time.
+///
+/// The caller also pins the runtime JWKS per deployment id from its own
+/// configuration (`keys`) and supplies the expected deployment id, tools
+/// audience, app key and tenant.
 pub fn verify_tool_list_token(
     raw: &str,
     keys: &JwkSet,
