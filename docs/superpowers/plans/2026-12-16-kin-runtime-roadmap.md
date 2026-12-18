@@ -160,6 +160,13 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
     outboxes;
   - `ShredThread` and `ShredRun` as `kin-control` `shred`: unreadable at once,
     physically removed within 24 h, irreversible;
+  - **a key-free "shredded" marker per thread** (Kin review): destroying a
+    thread key (`runkeys.DestroyThreadKey`) purges its record and tombstone,
+    so a later `ThreadKey` or `NewRunKey` would otherwise quietly mint a new
+    key. `ShredThread` therefore writes a marker that holds no key material,
+    only the (issuer, tenant) key, the thread key id and the time, and
+    `ThreadKey` and `NewRunKey` refuse a thread that carries it. Test:
+    `TestShreddedThreadRefusesNewKeys`.
   - `offboard_tenant`, which destroys the tenant key.
 - **Unblocks:** Kin's M5 (erasure), and what P12 relies on.
 - **Depends on:** R3's key hierarchy, R4, R6.

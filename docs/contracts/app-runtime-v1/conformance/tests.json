@@ -2531,6 +2531,14 @@
       "phase": "R3",
       "status": "stub",
       "then": "a tool named with the kin/ prefix (e.g. kin/memory_search) is refused like any unknown prefix; app/ tools are offered only with the matching capability (memory, files)"
+    },
+    {
+      "id": "CMD-1",
+      "section": "9",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "an approval command (§9) or a control command (§10) carrying nbf, or any other unknown member at the top level or at any depth, is refused as an unknown member"
     }
   ]
 }

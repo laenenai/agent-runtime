@@ -861,6 +861,8 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   in that tenant, that `action_hash` equals the pending action's, and the
   confirmation phrase for a destructive tool. It then **drops its own
   approver-role check** for Kin threads: the signature is the authority.
+- **No `nbf`.** Approval commands carry no `nbf`; app signers omit it, and a
+  command that contains one is refused as an unknown member (CMD-1).
 - **On a Kin thread, an `Approve` without `app_approval` is refused**, whatever
   role the caller has, so the role-based path cannot go around Kin's live
   decision. The runtime records the approver from Kin's signature.
@@ -1038,6 +1040,8 @@ Additive to §9. A run may wait for an approval longer than it may live.
 
 - **The runtime checks** the §2.7 rules, the signature, `typ`, `aud`, `jti`,
   and that a `thread`, `run` or `space` target belongs to `tenant`.
+- **No `nbf`.** Control commands carry no `nbf`; app signers omit it, and a
+  command that contains one is refused as an unknown member (CMD-1).
 - **Space-scoped stops.** A `skill` or `tool` target with `space` applies only
   to runs of threads whose settings name that `space`; it reaches no other
   space. On a `thread` or `run` target, `space`, when set, must equal that
