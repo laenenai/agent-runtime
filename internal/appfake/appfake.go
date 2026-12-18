@@ -24,6 +24,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // The typ values and App identifiers this fake speaks. They mirror the
@@ -59,9 +60,11 @@ type Options struct {
 }
 
 // Call is one request the runtime made to the fake: the App RPC name, the
-// scope the call token carried if it parsed, and the W3C trace context it sent.
+// scope and app claim the call token carried if it parsed, and the W3C trace
+// context it sent.
 type Call struct {
 	Method, Scope string
+	App           string
 	Traceparent   string
 	Tracestate    string
 }
@@ -73,6 +76,7 @@ type App struct {
 	key    *ecdsa.PrivateKey
 	kid    string
 	jwks   []byte
+	appKey string
 
 	mu       sync.Mutex
 	settings map[string]string
@@ -92,6 +96,7 @@ func Start(t *testing.T, opts Options) *App {
 		opts:     opts,
 		key:      key,
 		kid:      "app-fake",
+		appKey:   tenancy.IssuerKeyFor(opts.Iss).String(),
 		settings: make(map[string]string),
 	}
 	k.jwks, err = json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
@@ -405,10 +410,11 @@ func (k *App) handleGetThreadSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scope, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"), req.ThreadID)
+	scope, appClaim, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"), req.ThreadID)
 	k.record(Call{
 		Method:      getThreadSettings,
 		Scope:       scope,
+		App:         appClaim,
 		Traceparent: r.Header.Get("traceparent"),
 		Tracestate:  r.Header.Get("tracestate"),
 	})
@@ -439,27 +445,27 @@ type callHeader struct {
 // runtime's pinned JWKS, typ runtime-call+jwt, and every §2.5, §2.7 and §2.9
 // claim rule for a kin-skills GetThreadSettings call. It returns the scope it
 // read for Calls, and whether the request may proceed.
-func (k *App) verifyCall(ctx context.Context, authorization, thread string) (string, bool) {
+func (k *App) verifyCall(ctx context.Context, authorization, thread string) (string, string, bool) {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(authorization, prefix) {
-		return "", false
+		return "", "", false
 	}
 	raw := strings.TrimSpace(strings.TrimPrefix(authorization, prefix))
 	if raw == "" || k.opts.RuntimeJWKSURL == "" {
-		return "", false
+		return "", "", false
 	}
 
 	hdr, ok := parseCallHeader(raw)
 	if !ok || hdr.Alg != string(jose.EdDSA) || hdr.Typ != typCall || hdr.Kid == "" {
-		return "", false
+		return "", "", false
 	}
 	signed, err := jose.ParseSignedCompact(raw, []jose.SignatureAlgorithm{jose.EdDSA})
 	if err != nil || len(signed.Signatures) != 1 {
-		return "", false
+		return "", "", false
 	}
 	keys, err := k.runtimeKeys(ctx)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	var payload []byte
 	for _, key := range keys.Key(hdr.Kid) {
@@ -472,27 +478,27 @@ func (k *App) verifyCall(ctx context.Context, authorization, thread string) (str
 		}
 	}
 	if payload == nil {
-		return "", false
+		return "", "", false
 	}
 
 	var claims callClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return "", false
+		return "", "", false
 	}
-	if !callClaimsOK(claims, k.opts.Iss, k.opts.DeploymentID, thread, k.now()) {
-		return claims.Scope, false
+	if !callClaimsOK(claims, k.appKey, k.opts.DeploymentID, thread, k.now()) {
+		return claims.Scope, claims.App, false
 	}
-	return claims.Scope, true
+	return claims.Scope, claims.App, true
 }
 
 // callClaimsOK applies the call-token claim rules the fake can check without
 // App's registry: issuer, app, audience, scope, run binding, thread binding, the
 // actor for kin-skills, and the §2.7 time bounds.
-func callClaimsOK(claims callClaims, appIss, deploymentID, thread string, now time.Time) bool {
+func callClaimsOK(claims callClaims, appKey, deploymentID, thread string, now time.Time) bool {
 	if claims.Iss != deploymentID {
 		return false
 	}
-	if claims.App != appIss {
+	if claims.App != appKey {
 		return false
 	}
 	if claims.Aud != appSkillsAud || claims.Scope != scopeThreadsSettings {

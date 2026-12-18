@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -825,6 +826,61 @@ func TestAppSendNewerSettings(t *testing.T) {
 			t.Errorf("stored settings = %+v, want none", puts)
 		}
 	})
+}
+
+// keyVectorAppKey returns the app key vector from key-vectors.json for iss.
+func keyVectorAppKey(t *testing.T, iss string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "contracts", "app-runtime-v1", "conformance", "key-vectors.json"))
+	if err != nil {
+		t.Fatalf("read key-vectors.json: %v", err)
+	}
+	var doc struct {
+		Vectors []struct {
+			Iss string `json:"iss"`
+			AK  string `json:"ak"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("decode key-vectors.json: %v", err)
+	}
+	for _, v := range doc.Vectors {
+		if v.Iss == iss {
+			return v.AK
+		}
+	}
+	t.Fatalf("key-vectors.json has no vector for iss %q", iss)
+	return ""
+}
+
+// TestRuntimeCallTokenCarriesKeyVectorApp proves the call token the gateway
+// mints for App carries exactly the ap_ key of key-vectors.json for its iss
+// (contract change A-1).
+func TestRuntimeCallTokenCarriesKeyVectorApp(t *testing.T) {
+	t.Parallel()
+	ceiling := labels.Label{Level: "confidential", Compartments: []string{}}
+	stored := storedSettings("t1", "s1", 4, ceiling)
+	f := newAppSendFixture(t, nil, stored)
+	fresh := storedSettings("t1", "s1", 5, ceiling)
+	f.app.SetSettings("s1", f.app.SignSettings(fresh))
+	token := f.message("s1", "t1", 5, "", userMessages("hi")...)
+	ctx, cancel := appTestContext(t)
+	defer cancel()
+
+	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
+	})); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	calls := f.app.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("GetThreadSettings calls = %d, want 1", len(calls))
+	}
+	want := keyVectorAppKey(t, appSendIssuer)
+	if calls[0].App != want {
+		t.Fatalf("call token app claim = %q, want key-vector ap_ key %q", calls[0].App, want)
+	}
 }
 
 // TestSendMessageAfterSpaceMove proves a message token naming a newer settings

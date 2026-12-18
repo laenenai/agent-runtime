@@ -13,6 +13,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -63,7 +64,7 @@ func decodeCompact(t *testing.T, raw string) (map[string]any, map[string]any) {
 // callBinding is a complete run binding of the shape a App run carries.
 func callBinding() appauth.RunBinding {
 	return appauth.RunBinding{
-		App:    issuerID,
+		App:    tenancy.IssuerKeyFor(issuerID).String(),
 		Sub:    "idn_" + ulid,
 		Tenant: "org_" + ulid,
 		Thread: "thr_" + strings.Repeat("a", 64),
@@ -137,8 +138,8 @@ func TestMintCallShape(t *testing.T) {
 	if claims["aud"] != "kin-memory" {
 		t.Fatalf("aud = %v, want kin-memory", claims["aud"])
 	}
-	if claims["app"] != issuerID {
-		t.Fatalf("app = %v, want %s", claims["app"], issuerID)
+	if want := tenancy.IssuerKeyFor(issuerID).String(); claims["app"] != want {
+		t.Fatalf("app = %v, want %s", claims["app"], want)
 	}
 	if claims["sub"] != b.Sub || claims["tenant"] != b.Tenant ||
 		claims["thread"] != b.Thread || claims["space"] != b.Space ||
@@ -254,6 +255,12 @@ func TestCallTokenCarriesAppClaim(t *testing.T) {
 	if _, err := appauth.MintCall(signer, deploymentID, withoutApp, "app-aud", "run.context", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, now); err == nil {
 		t.Fatal("MintCall without an app claim succeeded")
 	}
+
+	issURL := b
+	issURL.App = issuerID
+	if _, err := appauth.MintCall(signer, deploymentID, issURL, "app-aud", "run.context", appauth.Act{Kind: "runtime", Name: "agent-runtime"}, now); !errors.Is(err, appauth.ErrRefused) {
+		t.Fatalf("MintCall with an iss URL as app: %v, want ErrRefused", err)
+	}
 }
 
 // TestActTableByScope proves the actor rules are keyed by scope, not by a fixed
@@ -299,7 +306,7 @@ func TestMintCallSize(t *testing.T) {
 	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
 
 	b := appauth.RunBinding{
-		App:    issuerID,
+		App:    tenancy.IssuerKeyFor(issuerID).String(),
 		Sub:    "idn_" + ulid,
 		Tenant: "org_" + ulid,
 		Thread: "thr_" + strings.Repeat("a", 64),

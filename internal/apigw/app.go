@@ -777,7 +777,7 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 		return appauth.Settings{}, "", refused
 	}
 	callToken, err := appauth.MintCall(a.appSigner, a.appDeployment, appauth.RunBinding{
-		App:    token.Iss,
+		App:    tenancy.IssuerKeyFor(token.Iss).String(),
 		Sub:    token.Sub,
 		Tenant: token.Tenant,
 		Thread: token.Thread,

@@ -621,7 +621,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 	// 4. A call token minted for GetThreadSettings is accepted by the fake App,
 	// and the document it answers verifies.
 	call, err := appauth.MintCall(w.signer, e2eDeployment, appauth.RunBinding{
-		App:    e2eIss,
+		App:    tenancy.IssuerKeyFor(e2eIss).String(),
 		Sub:    e2ePerson,
 		Tenant: e2eTenant,
 		Thread: e2eThread,
