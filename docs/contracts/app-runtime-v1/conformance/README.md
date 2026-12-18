@@ -27,7 +27,7 @@ assertions is split, so a failure names the exact behaviour.
 | `id` | `<AREA>-<n>`, area `[A-Z]{2,5}`; unique. R1's IDs are fixed by the R1 plan. |
 | `section` | The contract section that defines the behaviour, e.g. `2.2`, `12d.4`. |
 | `side` | `runtime`, `app` or `both`: which side runs the assertion (`app` is the app on the other side of the protocol, e.g. Kin). |
-| `phase` | `R1` … `R8`, from `docs/superpowers/plans/2026-12-16-kin-runtime-roadmap.md`. |
+| `phase` | `R1` … `R8`, from `docs/superpowers/plans/2026-12-16-kin-runtime-roadmap.md`; or `TG`, the toolgw plan (`docs/superpowers/plans/2026-12-18-toolgw.md`), for the TGW cases (§12f), covered by that plan's T9. |
 | `status` | `specified` (exact inputs and expected answer written down) or `stub` (ID and intent reserved for a later phase). |
 | `given` | The inputs, exact where R1 is `specified`. |
 | `when` | The operation under test. |
@@ -67,7 +67,7 @@ it, and neither is allowed to drift from the other silently.
 A `section` starting with `OP` (for example `OP 12.5`) refers to the
 one-protocol design, `docs/specs/2026-12-17-one-protocol-design.md`, not to
 the contract README. The CAP, HIS, END, RM, TEL and JRN groups come from it.
-They carry phase `R3`: the coverage check only knows R1–R8, and these cases
+They carry phase `R3`: these cases
 must be covered by the end of R3 (the migration's cases before R3 starts).
 JRN (the command journal) is distinct from RST (the contract's restore drill).
 

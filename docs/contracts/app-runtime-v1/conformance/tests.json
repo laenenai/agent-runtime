@@ -2680,7 +2680,7 @@
       "id": "TGW-1",
       "section": "12f.1",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a tool token without a valid app claim (absent, malformed, an unknown ap_) is refused for an app view"
     },
@@ -2688,7 +2688,7 @@
       "id": "TGW-2",
       "section": "12f.1",
       "side": "both",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "an app's tools endpoint receives a call token with exactly the §12f.1 claims (typ runtime-tool+jwt, aud = its tools audience, app = its own ap_ key, act {kind: tool, name: app/<tool>}, scope = the bare tool name, args, jti, mjti); the app refuses any other app"
     },
@@ -2696,7 +2696,7 @@
       "id": "TGW-3",
       "section": "2.2",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "app A's run cannot list or call app B's tools (not_found-shaped refusal, identical to an absent tool)"
     },
@@ -2704,7 +2704,7 @@
       "id": "TGW-4",
       "section": "2.2",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "an app stop of app/<tool> for tenant T hides and refuses the tool for T only"
     },
@@ -2712,7 +2712,7 @@
       "id": "TGW-5",
       "section": "2.2",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "an operator tool.<qualified> stop hides and refuses the tool for every app"
     },
@@ -2720,7 +2720,7 @@
       "id": "TGW-6",
       "section": "12f.4",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a provider with auth: none or a secret mode never receives the runtime tool token"
     },
@@ -2728,7 +2728,7 @@
       "id": "TGW-7",
       "section": "2.2",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a redirect from an upstream is not followed; a loopback or metadata address is refused at dial"
     },
@@ -2736,7 +2736,7 @@
       "id": "TGW-8",
       "section": "2.2",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "the operator's approval policy overrides an upstream readOnlyHint"
     },
@@ -2744,7 +2744,7 @@
       "id": "TGW-9",
       "section": "2.2",
       "side": "both",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "the app's tools policy in the issuer entry decides approval; the app's own annotations never do"
     },
@@ -2752,7 +2752,7 @@
       "id": "TGW-10",
       "section": "2.2",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "toolgw is not ready while a watch is stale; calls are refused, not served from old policy"
     },
@@ -2760,7 +2760,7 @@
       "id": "TGW-11",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "wrong typ (including runtime-call+jwt), an iss other than the thread's deployment, or a wrong aud is refused; a runtime-tool+jwt is refused at the §2.5 endpoints"
     },
@@ -2768,7 +2768,7 @@
       "id": "TGW-12",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "an expired token, or one whose exp − iat exceeds 60 s (beyond the §2.7 leeway), is refused"
     },
@@ -2776,7 +2776,7 @@
       "id": "TGW-13",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "an unknown kid triggers at most one JWKS refetch (pinned URL for that deployment id), then is refused"
     },
@@ -2784,7 +2784,7 @@
       "id": "TGW-14",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a reused jti is refused"
     },
@@ -2792,7 +2792,7 @@
       "id": "TGW-15",
       "section": "12f.3",
       "side": "both",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "arguments changed after minting (any byte of the canonical form) fail the args check; arguments forwarded unchanged by toolgw pass"
     },
@@ -2800,7 +2800,7 @@
       "id": "TGW-16",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "scope different from the called tool's name is refused"
     },
@@ -2808,7 +2808,7 @@
       "id": "TGW-17",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "an unknown mjti, or a thread that has ended, is refused"
     },
@@ -2816,7 +2816,7 @@
       "id": "TGW-18",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a sub without the right to the tool in that tenant and space is refused; a label the tool's maximum sensitivity does not cover is refused; results carry labels (§11.2)"
     },
@@ -2824,7 +2824,7 @@
       "id": "TGW-19",
       "section": "12f.3",
       "side": "both",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a tool whose policy requires approval is refused without an approval id, or with one that does not name a decided approval for that run and action hash"
     },
@@ -2832,7 +2832,7 @@
       "id": "TGW-20",
       "section": "12f.2",
       "side": "runtime",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "the list token carries typ runtime-tool-list+jwt and exactly the §12f.2 claims (no sub); the catalogue is cached per (app, tenant, generation); colliding and malformed names are dropped; app tools are intersected with allowed_tools"
     },
@@ -2840,7 +2840,7 @@
       "id": "TGW-21",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a list token (runtime-tool-list+jwt) presented on tools/call is refused"
     },
@@ -2848,7 +2848,7 @@
       "id": "TGW-22",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a call token (runtime-tool+jwt) presented on tools/list is refused; any MCP method other than tools/list and tools/call is refused"
     },
@@ -2856,7 +2856,7 @@
       "id": "TGW-23",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "a reused list-token jti is refused"
     },
@@ -2864,7 +2864,7 @@
       "id": "TGW-24",
       "section": "12f.3",
       "side": "app",
-      "phase": "R3",
+      "phase": "TG",
       "status": "stub",
       "then": "tools/list for a suspended or unknown tenant is refused"
     }
