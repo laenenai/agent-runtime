@@ -167,6 +167,40 @@ func ValidateStopKeyShape(key string) bool {
 	return true
 }
 
+// ParseStopKey is the inverse of StopKey: it returns the tenant key and the
+// target's unescaped kind, name, hash and space. The absent marker "_" decodes
+// to the empty string.
+func ParseStopKey(key string) (tk tenancy.Key, kind, name, hash, space string, ok bool) {
+	if !ValidateStopKeyShape(key) {
+		return tenancy.Key{}, "", "", "", "", false
+	}
+	parts := strings.Split(key, ".")
+	tk, err := tenancy.ParseKey(parts[1])
+	if err != nil {
+		return tenancy.Key{}, "", "", "", "", false
+	}
+	decode := func(seg string) (string, bool) {
+		if seg == "_" {
+			return "", true
+		}
+		s, err := unescapeSegment(seg)
+		return s, err == nil
+	}
+	name, ok = decode(parts[3])
+	if !ok {
+		return tenancy.Key{}, "", "", "", "", false
+	}
+	hash, ok = decode(parts[4])
+	if !ok {
+		return tenancy.Key{}, "", "", "", "", false
+	}
+	space, ok = decode(parts[5])
+	if !ok {
+		return tenancy.Key{}, "", "", "", "", false
+	}
+	return tk, parts[2], name, hash, space, true
+}
+
 func checkTenantKey(tk tenancy.Key) error {
 	if tk.IsZero() {
 		return fmt.Errorf("appcontrols: tenant key: %w", tenancy.ErrInvalidKey)
@@ -188,12 +222,15 @@ func stopKeyForCommand(tk tenancy.Key, cmd appauth.ControlCommand) (string, erro
 		if !natsx.ValidID(name) {
 			return "", fmt.Errorf("appcontrols: thread: %w", natsx.ErrInvalidID)
 		}
-		return StopKey(tk, "thread", name, "", t.Space), nil
+		// Space on a thread or run target is a check the gateway applies
+		// against the thread's current settings, never part of the key: the
+		// stop must survive the thread moving or clearing its space (§10).
+		return StopKey(tk, "thread", name, "", ""), nil
 	case "run":
 		if !natsx.ValidID(t.ID) {
 			return "", fmt.Errorf("appcontrols: run: %w", natsx.ErrInvalidID)
 		}
-		return StopKey(tk, "run", t.ID, "", t.Space), nil
+		return StopKey(tk, "run", t.ID, "", ""), nil
 	case "space":
 		if t.ID == "" {
 			return "", fmt.Errorf("appcontrols: space: %w", natsx.ErrInvalidID)
@@ -270,6 +307,40 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 		switch {
 		case errors.Is(getErr, jetstream.ErrKeyNotFound), errors.Is(getErr, jetstream.ErrKeyDeleted):
 			found = false
+			prior, markerRev, deleted, histErr := s.deletedPriorRecord(ctx, key)
+			if histErr != nil {
+				if errors.Is(histErr, errReadAgain) {
+					continue
+				}
+				return "", histErr
+			}
+			if deleted {
+				if prior.Seq >= cmd.Seq {
+					// Restore a tombstone holding the last seq so a later
+					// command still orders against it, then report stale.
+					tombstone := Record{
+						Seq:     prior.Seq,
+						State:   StateResumed,
+						Decided: prior.Decided,
+						Version: prior.Version,
+					}
+					raw, encErr := json.Marshal(tombstone)
+					if encErr != nil {
+						return "", fmt.Errorf("appcontrols: encode tombstone: %w", encErr)
+					}
+					if recordHook != nil {
+						recordHook(cmd.Seq)
+					}
+					if _, err := s.kv.Update(ctx, key, raw, markerRev); err != nil {
+						if errors.Is(err, jetstream.ErrKeyExists) {
+							continue
+						}
+						return "", fmt.Errorf("appcontrols: restore tombstone: %w", err)
+					}
+					return Stale, nil
+				}
+				next.Version = prior.Version + 1
+			}
 		case getErr != nil:
 			return "", fmt.Errorf("appcontrols: read record: %w", getErr)
 		default:
@@ -305,6 +376,45 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 	return "", ErrConflict
 }
 
+// errReadAgain makes ApplyStop retry when a concurrent write changed a deleted
+// key's history between the read and the delete-marker inspection.
+var errReadAgain = errors.New("appcontrols: read again")
+
+// deletedPriorRecord reads the last stored record from history when key's
+// latest entry is a delete marker. It returns the record, the revision of the
+// delete marker to replace, and whether a prior record was found.
+func (s *Store) deletedPriorRecord(ctx context.Context, key string) (Record, uint64, bool, error) {
+	entries, err := s.kv.History(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return Record{}, 0, false, nil
+	}
+	if err != nil {
+		return Record{}, 0, false, fmt.Errorf("appcontrols: read record history: %w", err)
+	}
+	if len(entries) == 0 {
+		return Record{}, 0, false, nil
+	}
+	last := entries[len(entries)-1]
+	if last.Operation() == jetstream.KeyValuePut {
+		// A write raced with the Get; retry so the latest value is read.
+		return Record{}, 0, false, errReadAgain
+	}
+	if last.Operation() != jetstream.KeyValueDelete && last.Operation() != jetstream.KeyValuePurge {
+		return Record{}, 0, false, nil
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Operation() != jetstream.KeyValuePut {
+			continue
+		}
+		rec, decErr := DecodeRecord(entries[i].Value())
+		if decErr != nil {
+			return Record{}, 0, false, decErr
+		}
+		return rec, last.Revision(), true, nil
+	}
+	return Record{}, 0, false, nil
+}
+
 const hexDigits = "0123456789abcdef"
 
 // escapeSegment turns any byte outside [A-Za-z0-9-] into "_xHH" (lowercase
@@ -325,4 +435,41 @@ func escapeSegment(s string) string {
 		b.WriteByte(hexDigits[c&0x0f])
 	}
 	return b.String()
+}
+
+// unescapeSegment is the inverse of escapeSegment. It refuses anything that is
+// not a sequence of plain [A-Za-z0-9-] bytes and _xHH escapes.
+func unescapeSegment(s string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+			continue
+		}
+		if c != '_' || i+3 >= len(s) || s[i+1] != 'x' {
+			return "", errors.New("appcontrols: malformed escaped segment")
+		}
+		hi, ok1 := hexValue(s[i+2])
+		lo, ok2 := hexValue(s[i+3])
+		if !ok1 || !ok2 {
+			return "", errors.New("appcontrols: malformed escaped segment")
+		}
+		b.WriteByte(hi<<4 | lo)
+		i += 3
+	}
+	return b.String(), nil
+}
+
+func hexValue(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
 }

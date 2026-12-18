@@ -67,36 +67,12 @@ func (s *Store) CheckRun(ctx context.Context, sc RunScope, now time.Time) (Stop,
 		return Stop{Kind: "space"}, true, nil
 	}
 
-	keys, err := s.tenantRecordKeys(ctx, sc.TK)
+	records, failClosed, err := s.loadRecords(ctx, sc.TK)
 	if err != nil {
 		return Stop{}, false, err
 	}
-	records := make(map[string]Record, len(keys))
-	for _, key := range keys {
-		entry, getErr := s.kv.Get(ctx, key)
-		if errors.Is(getErr, jetstream.ErrKeyNotFound) || errors.Is(getErr, jetstream.ErrKeyDeleted) {
-			continue
-		}
-		if getErr != nil {
-			return Stop{}, false, fmt.Errorf("appcontrols: read record: %w", getErr)
-		}
-		if strings.HasPrefix(key, appCancelPrefix) {
-			if !ValidStoredRecord(key, entry.Value()) {
-				recordUndecodable(ctx)
-				return Stop{Kind: "tenant"}, true, nil
-			}
-			continue
-		}
-		if !ValidStoredRecord(key, entry.Value()) {
-			recordUndecodable(ctx)
-			return Stop{Kind: "tenant"}, true, nil
-		}
-		rec, decErr := DecodeRecord(entry.Value())
-		if decErr != nil {
-			recordUndecodable(ctx)
-			return Stop{Kind: "tenant"}, true, nil
-		}
-		records[key] = rec
+	if failClosed {
+		return Stop{Kind: "tenant"}, true, nil
 	}
 
 	for _, c := range sc.candidates() {
@@ -115,6 +91,103 @@ func (s *Store) CheckRun(ctx context.Context, sc RunScope, now time.Time) (Stop,
 		}, true, nil
 	}
 	return Stop{}, false, nil
+}
+
+// loadRecords reads and validates every app/appcancel record of tk once. A
+// malformed record returns failClosed true after counting the refusal.
+func (s *Store) loadRecords(ctx context.Context, tk tenancy.Key) (map[string]Record, bool, error) {
+	keys, err := s.tenantRecordKeys(ctx, tk)
+	if err != nil {
+		return nil, false, err
+	}
+	records := make(map[string]Record, len(keys))
+	for _, key := range keys {
+		entry, getErr := s.kv.Get(ctx, key)
+		if errors.Is(getErr, jetstream.ErrKeyNotFound) || errors.Is(getErr, jetstream.ErrKeyDeleted) {
+			continue
+		}
+		if getErr != nil {
+			return nil, false, fmt.Errorf("appcontrols: read record: %w", getErr)
+		}
+		if strings.HasPrefix(key, appCancelPrefix) {
+			if !ValidStoredRecord(key, entry.Value()) {
+				recordUndecodable(ctx)
+				return nil, true, nil
+			}
+			continue
+		}
+		if !ValidStoredRecord(key, entry.Value()) {
+			recordUndecodable(ctx)
+			return nil, true, nil
+		}
+		rec, decErr := DecodeRecord(entry.Value())
+		if decErr != nil {
+			recordUndecodable(ctx)
+			return nil, true, nil
+		}
+		records[key] = rec
+	}
+	return records, false, nil
+}
+
+// StoppedTools loads the tenant's records once and reports which of tools have
+// an active tool stop covering sc. A stop of another kind that covers the run
+// (tenant, space, thread, run or skill) is returned as stopped with its Stop.
+func (s *Store) StoppedTools(ctx context.Context, sc RunScope, tools []string, now time.Time) (hidden []string, stop Stop, stopped bool, err error) {
+	if err := checkTenantKey(sc.TK); err != nil {
+		return nil, Stop{}, false, err
+	}
+	if !sc.SpaceKnown {
+		return nil, Stop{Kind: "space"}, true, nil
+	}
+	records, failClosed, err := s.loadRecords(ctx, sc.TK)
+	if err != nil {
+		return nil, Stop{}, false, err
+	}
+	if failClosed {
+		return nil, Stop{Kind: "tenant"}, true, nil
+	}
+	base := sc
+	base.Tools = nil
+	for _, c := range base.candidates() {
+		rec, ok := records[c.key]
+		if !ok || !rec.active(now) {
+			continue
+		}
+		return nil, Stop{
+			Kind:            c.kind,
+			Name:            c.name,
+			Hash:            c.hash,
+			Space:           c.space,
+			Reason:          rec.Reason,
+			Decided:         rec.Decided,
+			DurationSeconds: rec.DurationSeconds,
+		}, true, nil
+	}
+	hiddenSet := make(map[string]bool)
+	names := append([]string(nil), tools...)
+	sort.Strings(names)
+	for _, tool := range names {
+		if tool == "" {
+			continue
+		}
+		checks := []candidate{{key: StopKey(sc.TK, "tool", tool, "", "")}}
+		if sc.Space != "" {
+			checks = append(checks, candidate{key: StopKey(sc.TK, "tool", tool, "", sc.Space)})
+		}
+		for _, c := range checks {
+			if rec, ok := records[c.key]; ok && rec.active(now) {
+				hiddenSet[tool] = true
+				break
+			}
+		}
+	}
+	hidden = make([]string, 0, len(hiddenSet))
+	for name := range hiddenSet {
+		hidden = append(hidden, name)
+	}
+	sort.Strings(hidden)
+	return hidden, Stop{}, false, nil
 }
 
 func recordUndecodable(ctx context.Context) {
@@ -161,7 +234,8 @@ func validCancelRecord(raw []byte) bool {
 	return rec.Seq > 0 && rec.State != "" && rec.Decided > 0
 }
 
-func (r Record) active(now time.Time) bool {
+// Active reports whether the record is a stop in force at now.
+func (r Record) Active(now time.Time) bool {
 	if r.State != StateStopped {
 		return false
 	}
@@ -172,21 +246,37 @@ func (r Record) active(now time.Time) bool {
 	return now.Before(end)
 }
 
+func (r Record) active(now time.Time) bool { return r.Active(now) }
+
 // tenantRecordKeys lists every app/appcancel key belonging to tk. Missing keys
-// are not an error.
+// are not an error. The listing is filtered by the tenant key prefix, so a
+// growing bucket of other tenants' records is never scanned on every check.
 func (s *Store) tenantRecordKeys(ctx context.Context, tk tenancy.Key) ([]string, error) {
-	keys, err := s.kv.Keys(ctx)
+	filters := []string{
+		appPrefix + tk.String() + ".>",
+		appCancelPrefix + tk.String() + ".>",
+	}
+	lister, err := s.kv.ListKeysFiltered(ctx, filters...)
 	if errors.Is(err, jetstream.ErrNoKeysFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("appcontrols: list records: %w", err)
 	}
+	seen := make(map[string]bool)
 	out := make([]string, 0)
-	for _, key := range keys {
-		if keyTenant, ok := TenantKeyOfKey(key); ok && keyTenant == tk {
-			out = append(out, key)
+	for key := range lister.Keys() {
+		if keyTenant, ok := TenantKeyOfKey(key); !ok || keyTenant != tk {
+			continue
 		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("appcontrols: list records: %w", err)
 	}
 	sort.Strings(out)
 	return out, nil
@@ -214,15 +304,9 @@ func (sc RunScope) candidates() []candidate {
 	}
 	if sc.AT != "" {
 		add("thread", sc.AT, "", "")
-		if sc.Space != "" {
-			add("thread", sc.AT, "", sc.Space)
-		}
 	}
 	if sc.Run != "" {
 		add("run", sc.Run, "", "")
-		if sc.Space != "" {
-			add("run", sc.Run, "", sc.Space)
-		}
 	}
 	tools := append([]string(nil), sc.Tools...)
 	sort.Strings(tools)

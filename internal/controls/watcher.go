@@ -251,6 +251,15 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 					w.failed[key] = tenant.String()
 				}
 				w.mu.Unlock()
+				if valid {
+					if sw, ok := appStopEvent(key, entry.Value()); ok {
+						if loading {
+							pending = append(pending, sw)
+						} else {
+							w.publish(sw)
+						}
+					}
+				}
 				continue
 			}
 			sw, ok := decodeSwitch(key, entry.Value())
@@ -268,6 +277,39 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 			w.publish(sw)
 		}
 	}
+}
+
+// appStopEvent turns a newly stored app stop record into the event delivered to
+// subscribers. Resumed, expired and non-stop records publish nothing.
+func appStopEvent(key string, raw []byte) (Switch, bool) {
+	if !strings.HasPrefix(key, "app.") {
+		return Switch{}, false
+	}
+	tk, kind, name, hash, space, ok := appcontrols.ParseStopKey(key)
+	if !ok {
+		return Switch{}, false
+	}
+	rec, err := appcontrols.DecodeRecord(raw)
+	if err != nil || !rec.Active(time.Now().UTC()) {
+		return Switch{}, false
+	}
+	return Switch{
+		Tenant: tk.String(),
+		State:  "stopped",
+		Reason: rec.Reason,
+		At:     time.Unix(rec.Decided, 0).UTC(),
+		App: &AppStop{
+			Tenant:          tk,
+			Kind:            kind,
+			Name:            name,
+			Hash:            hash,
+			Space:           space,
+			Reason:          rec.Reason,
+			Seq:             rec.Seq,
+			Decided:         rec.Decided,
+			DurationSeconds: rec.DurationSeconds,
+		},
+	}, true
 }
 
 func decodeSwitch(key string, value []byte) (Switch, bool) {

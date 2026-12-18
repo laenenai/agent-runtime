@@ -143,89 +143,115 @@ func (d *durableRun) stopped(kind controls.Kind, name string) (controls.Switch, 
 	return sw, true, nil
 }
 
-// hiddenTools evaluates, in one journaled step, which of the registry's tools
-// must not be offered on this model step: stopped tools and the tools of
-// stopped skills. The hidden names are sorted so the decision is deterministic.
+// hiddenTools evaluates, in journaled steps, which of the registry's tools
+// must not be offered on this model step: operator-stopped tools, the tools of
+// operator-stopped skills, and app-stopped tools. The hidden names are sorted
+// so the decision is deterministic.
 func (d *durableRun) hiddenTools(stepID string) ([]string, error) {
-	if d.w.Controls == nil || d.w.Registry == nil {
+	if d.w.Registry == nil {
 		return nil, nil
 	}
+	hiddenSet := make(map[string]bool)
+	if d.w.Controls != nil {
+		decision, err := restate.Run(d.ctx, func(restate.RunContext) (hiddenDecision, error) {
+			now := time.Now().UTC()
+			snapshot := d.w.Controls.Snapshot()
+			hidden := make(map[string]bool)
+			applied := make([]appliedControl, 0)
 
-	decision, err := restate.Run(d.ctx, func(restate.RunContext) (hiddenDecision, error) {
-		now := time.Now().UTC()
-		snapshot := d.w.Controls.Snapshot()
-		hidden := make(map[string]bool)
-		applied := make([]appliedControl, 0)
+			add := func(kind controls.Kind, name string, sw controls.Switch) error {
+				key, err := controls.Key(kind, name, d.tenantKey)
+				if err != nil {
+					return fmt.Errorf("agent: control key: %w", err)
+				}
+				scope := "global"
+				if sw.Tenant != "" {
+					scope = "tenant"
+				}
+				applied = append(applied, appliedControl{
+					Key:    key,
+					Kind:   kind,
+					Name:   name,
+					Scope:  scope,
+					Reason: sw.Reason,
+					New:    !d.appliedSwitch(key),
+				})
+				return nil
+			}
 
-		add := func(kind controls.Kind, name string, sw controls.Switch) error {
-			key, err := controls.Key(kind, name, d.tenantKey)
-			if err != nil {
-				return fmt.Errorf("agent: control key: %w", err)
-			}
-			scope := "global"
-			if sw.Tenant != "" {
-				scope = "tenant"
-			}
-			applied = append(applied, appliedControl{
-				Key:    key,
-				Kind:   kind,
-				Name:   name,
-				Scope:  scope,
-				Reason: sw.Reason,
-				New:    !d.appliedSwitch(key),
-			})
-			return nil
-		}
-
-		for _, spec := range d.w.Registry.Specs() {
-			sw, stopped := snapshot.Stopped(controls.KindTool, spec.Name, d.tenantKey, now)
-			if !stopped {
-				continue
-			}
-			hidden[spec.Name] = true
-			if err := add(controls.KindTool, spec.Name, sw); err != nil {
-				return hiddenDecision{}, err
-			}
-		}
-		if d.skills != nil {
-			for _, summary := range d.skills.List() {
-				sw, stopped := snapshot.Stopped(controls.KindSkill, summary.Name, d.tenantKey, now)
+			for _, spec := range d.w.Registry.Specs() {
+				sw, stopped := snapshot.Stopped(controls.KindTool, spec.Name, d.tenantKey, now)
 				if !stopped {
 					continue
 				}
-				skill, ok := d.skills.Get(summary.Name)
-				if !ok {
-					continue
-				}
-				for _, tool := range skill.AllowedTools {
-					hidden[tool] = true
-				}
-				if err := add(controls.KindSkill, summary.Name, sw); err != nil {
+				hidden[spec.Name] = true
+				if err := add(controls.KindTool, spec.Name, sw); err != nil {
 					return hiddenDecision{}, err
 				}
 			}
-		}
+			if d.skills != nil {
+				for _, summary := range d.skills.List() {
+					sw, stopped := snapshot.Stopped(controls.KindSkill, summary.Name, d.tenantKey, now)
+					if !stopped {
+						continue
+					}
+					skill, ok := d.skills.Get(summary.Name)
+					if !ok {
+						continue
+					}
+					for _, tool := range skill.AllowedTools {
+						hidden[tool] = true
+					}
+					if err := add(controls.KindSkill, summary.Name, sw); err != nil {
+						return hiddenDecision{}, err
+					}
+				}
+			}
 
-		names := make([]string, 0, len(hidden))
-		for name := range hidden {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		return hiddenDecision{Hidden: names, Applied: applied}, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	for _, applied := range decision.Applied {
-		if applied.New {
-			d.markApplied(applied.Key)
-		}
-		if err := d.publishControlApplied(stepID, applied); err != nil {
+			names := make([]string, 0, len(hidden))
+			for name := range hidden {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			return hiddenDecision{Hidden: names, Applied: applied}, nil
+		})
+		if err != nil {
 			return nil, err
 		}
+		for _, applied := range decision.Applied {
+			if applied.New {
+				d.markApplied(applied.Key)
+			}
+			if err := d.publishControlApplied(stepID, applied); err != nil {
+				return nil, err
+			}
+		}
+		for _, name := range decision.Hidden {
+			hiddenSet[name] = true
+		}
 	}
-	return decision.Hidden, nil
+	if d.w.AppControls != nil {
+		names := d.registryToolNames()
+		decision, err := d.checkAppTools(d.appRunScope(names, nil), names)
+		if err != nil {
+			return nil, err
+		}
+		if decision.Unavailable {
+			return nil, &appStop{reason: stopControlsUnavailable}
+		}
+		if decision.Stopped {
+			return nil, &appStop{reason: stopAppStopped}
+		}
+		for _, name := range decision.Hidden {
+			hiddenSet[name] = true
+		}
+	}
+	names := make([]string, 0, len(hiddenSet))
+	for name := range hiddenSet {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 // mcpAuth is the tool router's authority for this run. The active skills are
@@ -351,6 +377,35 @@ func (d *durableRun) checkAppControls(scope appcontrols.RunScope) (appControlDec
 	return decision, nil
 }
 
+// appToolsDecision is the journaled answer to one app-control tool-set check.
+type appToolsDecision struct {
+	Hidden      []string
+	Stop        appcontrols.Stop
+	Stopped     bool
+	Unavailable bool
+}
+
+// checkAppTools reads the tenant's records once and finds every app-stopped
+// tool among tools, plus any other app stop covering the run.
+func (d *durableRun) checkAppTools(scope appcontrols.RunScope, tools []string) (appToolsDecision, error) {
+	if d.w.AppControls == nil {
+		return appToolsDecision{}, nil
+	}
+	decision, err := restate.Run(d.ctx, func(rc restate.RunContext) (appToolsDecision, error) {
+		cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
+		defer cancel()
+		hidden, stop, stopped, checkErr := d.w.AppControls.StoppedTools(cctx, scope, tools, time.Now().UTC())
+		if checkErr != nil {
+			return appToolsDecision{Unavailable: true}, nil
+		}
+		return appToolsDecision{Hidden: hidden, Stop: stop, Stopped: stopped}, nil
+	})
+	if err != nil {
+		return appToolsDecision{}, err
+	}
+	return decision, nil
+}
+
 // toolNamesOf returns the names of the offered tools for one app-control check.
 func toolNamesOf(specs []llm.ToolSpec) []string {
 	names := make([]string, 0, len(specs))
@@ -387,7 +442,9 @@ func (d *durableRun) checkRunStart() error {
 	if stopped {
 		return restate.TerminalErrorf("runs are stopped for this tenant: %s", sw.Reason)
 	}
-	decision, err := d.checkAppControls(d.appRunScope(d.registryToolNames(), nil))
+	// A tool stop hides that tool from the offered set; it never refuses the
+	// run. Run-start checks only run-scoped targets.
+	decision, err := d.checkAppControls(d.appRunScope(nil, nil))
 	if err != nil {
 		return err
 	}
@@ -401,8 +458,9 @@ func (d *durableRun) checkRunStart() error {
 }
 
 // checkModelStep refuses the model step when runs or this run's model are
-// stopped. There is no fallback to another model.
-func (d *durableRun) checkModelStep(tools []string) error {
+// stopped. There is no fallback to another model. A tool stop is not a run
+// stop: hiddenTools drops the stopped tools from the offered set instead.
+func (d *durableRun) checkModelStep() error {
 	if sw, stopped, err := d.stopped(controls.KindRuns, ""); err != nil {
 		return err
 	} else if stopped {
@@ -413,7 +471,7 @@ func (d *durableRun) checkModelStep(tools []string) error {
 	} else if stopped {
 		return restate.TerminalErrorf("model stopped: %s", sw.Reason)
 	}
-	decision, err := d.checkAppControls(d.appRunScope(tools, nil))
+	decision, err := d.checkAppControls(d.appRunScope(nil, nil))
 	if err != nil {
 		return err
 	}

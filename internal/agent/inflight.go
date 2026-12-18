@@ -3,11 +3,15 @@ package agent
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 )
 
@@ -33,6 +37,16 @@ type entry struct {
 	run       string
 	sandboxID string
 	cancel    context.CancelFunc
+	approval  *approvalWait
+}
+
+// approvalWait is the pending approval a tracked entry is waiting on. Its scope
+// lets an app stop event decide whether the stop covers this run or tool.
+type approvalWait struct {
+	id     string
+	thread string
+	space  string
+	skills []appcontrols.SkillRef
 }
 
 // inflight is the process-local registry of calls a control switch may
@@ -51,8 +65,28 @@ type inflight struct {
 // Track is called before the call starts, so a switch arriving while it runs
 // finds it; the returned function is safe to call more than once.
 func (r *inflight) Track(tenant, tool, run, sandboxID string, cancel context.CancelFunc) (done func()) {
-	e := &entry{tenant: tenant, tool: tool, run: run, sandboxID: sandboxID, cancel: cancel}
+	return r.track(&entry{tenant: tenant, tool: tool, run: run, sandboxID: sandboxID, cancel: cancel})
+}
 
+// TrackApproval registers a pending approval wait so an app stop covering its
+// run or tool can cancel the approval through RunSignals/Transition and resolve
+// the awakeable.
+func (r *inflight) TrackApproval(tenant, tool, run, thread, space string, skills []appcontrols.SkillRef, approvalID string, cancel context.CancelFunc) (done func()) {
+	return r.track(&entry{
+		tenant: tenant,
+		tool:   tool,
+		run:    run,
+		cancel: cancel,
+		approval: &approvalWait{
+			id:     approvalID,
+			thread: thread,
+			space:  space,
+			skills: append([]appcontrols.SkillRef(nil), skills...),
+		},
+	})
+}
+
+func (r *inflight) track(e *entry) (done func()) {
 	r.mu.Lock()
 	if r.entries == nil {
 		r.entries = make(map[*entry]struct{})
@@ -87,6 +121,70 @@ func (r *inflight) Match(sw controls.Switch) []entry {
 		out = append(out, *e)
 	}
 	return out
+}
+
+// MatchApp returns the pending-approval entries a stop covers.
+func (r *inflight) MatchApp(stop *controls.AppStop) []entry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []entry
+	for e := range r.entries {
+		if e.approval == nil {
+			continue
+		}
+		if stop != nil && stop.Decided > 0 && stop.DurationSeconds > 0 {
+			end := time.Unix(stop.Decided, 0).Add(time.Duration(stop.DurationSeconds) * time.Second)
+			if !time.Now().UTC().Before(end) {
+				continue
+			}
+		}
+		if matchesAppStop(stop, e) {
+			out = append(out, *e)
+		}
+	}
+	return out
+}
+
+// matchesAppStop applies an app stop's target to a pending approval entry.
+func matchesAppStop(stop *controls.AppStop, e *entry) bool {
+	if stop == nil || e.approval == nil {
+		return false
+	}
+	if stop.Tenant.IsZero() || e.tenant != stop.Tenant.String() {
+		return false
+	}
+	space := e.approval.space
+	switch stop.Kind {
+	case "tenant":
+		return true
+	case "space":
+		return stop.Name != "" && space == stop.Name
+	case "thread":
+		return e.approval.thread != "" && e.approval.thread == stop.Name
+	case "run":
+		return e.run == stop.Name
+	case "tool":
+		if e.tool != stop.Name {
+			return false
+		}
+		return stop.Space == "" || space == stop.Space
+	case "skill":
+		for _, skill := range e.approval.skills {
+			if skill.Name != stop.Name {
+				continue
+			}
+			if stop.Hash != "" && skill.Hash != stop.Hash {
+				continue
+			}
+			if stop.Space != "" && space != stop.Space {
+				continue
+			}
+			return true
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // matchesSwitch applies the switch's kind, name and tenant to one entry.
@@ -124,6 +222,10 @@ var processInflight = &inflight{}
 // A failure is logged and does not stop the remaining entries: one broken
 // ingress call must not leave the rest of the work running.
 func StopInFlight(ctx context.Context, sw controls.Switch, ing Ingress) {
+	if sw.App != nil {
+		stopAppInFlight(ctx, sw.App, ing)
+		return
+	}
 	for _, e := range processInflight.Match(sw) {
 		switch {
 		case e.tool == "":
@@ -133,6 +235,58 @@ func StopInFlight(ctx context.Context, sw controls.Switch, ing Ingress) {
 		case e.cancel != nil:
 			e.cancel()
 		}
+	}
+}
+
+// stopAppInFlight cancels every pending approval an app stop covers through
+// RunSignals/Transition (pending -> cancelled, outcome stopped_by_app) and then
+// resolves its awakeable with an app denial. A stop that loses to a decision is
+// left to the post-approval app check before the tool runs.
+func stopAppInFlight(ctx context.Context, stop *controls.AppStop, ing Ingress) {
+	if stop == nil || ing == nil {
+		return
+	}
+	for _, e := range processInflight.MatchApp(stop) {
+		if e.approval == nil || !natsx.ValidID(e.run) || !natsx.ValidID(e.approval.id) {
+			slog.Warn("agent: cancel app-stopped approval: invalid id", "error", natsx.ErrInvalidID)
+			continue
+		}
+		approvalKey, err := approvalstate.Key(stop.Tenant, e.run, e.approval.id)
+		if err != nil {
+			slog.Warn("agent: cancel app-stopped approval: approval key", "error", err)
+			continue
+		}
+		objKey, err := runsignals.ObjectKey(stop.Tenant, e.run)
+		if err != nil {
+			slog.Warn("agent: cancel app-stopped approval: run signals key", "error", err)
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
+		author := "appstop:" + stop.Tenant.String() + ":" + stop.Kind + ":" + strconv.FormatUint(stop.Seq, 10)
+		var res runsignals.TransitionResult
+		err = ing.Call(callCtx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+			ApprovalKey: approvalKey,
+			From:        approvalstate.StatePending,
+			To:          approvalstate.StateCancelled,
+			Author:      author,
+			Outcome:     stopAppStopped,
+		}, &res)
+		if err != nil {
+			cancel()
+			slog.Warn("agent: cancel app-stopped approval: transition", "error", err)
+			continue
+		}
+		if res.Won {
+			if err := ing.ResolveAwakeable(callCtx, e.approval.id, approvalDecision{
+				Approved:     false,
+				StoppedByApp: true,
+				StopKind:     stop.Kind,
+				StopReason:   stop.Reason,
+			}); err != nil {
+				slog.Warn("agent: cancel app-stopped approval: resolve awakeable", "error", err)
+			}
+		}
+		cancel()
 	}
 }
 

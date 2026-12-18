@@ -249,6 +249,11 @@ func TestThreadTargetSpaceMismatchRefused(t *testing.T) {
 	if res, err := applyControl(ctx, client, good); err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("matching thread space = %v, %v; want applied", res, err)
 	}
+	// The space was a check, not part of the target: the stored key ignores it.
+	want := appcontrols.StopKey(tenancy.KeyFor(controlAppIssuer, "t1"), "thread", appauth.InternalThreadID(controlAppIssuer, "s1"), "", "")
+	if keys := appControlKeys(ctx, t, f.js); len(keys) != 1 || keys[0] != want {
+		t.Fatalf("keys = %v, want [%q]", keys, want)
+	}
 }
 
 func TestTargetMustBelongToTenant(t *testing.T) {
@@ -336,6 +341,10 @@ func TestRunTargetSpaceMismatchRefused(t *testing.T) {
 	})
 	if res, err := applyControl(ctx, client, good); err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("matching run space = %v, %v; want applied", res, err)
+	}
+	want := appcontrols.StopKey(tenancy.KeyFor(controlAppIssuer, "t1"), "run", "r1", "", "")
+	if keys := appControlKeys(ctx, t, f.js); len(keys) != 1 || keys[0] != want {
+		t.Fatalf("keys = %v, want [%q]", keys, want)
 	}
 }
 

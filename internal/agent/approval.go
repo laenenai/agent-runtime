@@ -17,6 +17,7 @@ import (
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
@@ -105,6 +106,9 @@ type approvalDecision struct {
 	Approved     bool   `json:"approved"`
 	By           string `json:"by,omitempty"`
 	Stopped      bool   `json:"stopped,omitempty"`
+	StoppedByApp bool   `json:"stopped_by_app,omitempty"`
+	StopKind     string `json:"stop_kind,omitempty"`
+	StopReason   string `json:"stop_reason,omitempty"`
 	Reason       string `json:"reason,omitempty"`
 	Confirmation string `json:"confirmation,omitempty"`
 	// Approver is the app's opaque keyed approver id from the signed command.
@@ -722,6 +726,9 @@ func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approv
 			case approvalstate.StateExpired:
 				return approvalDecision{}, false, true, false, nil
 			case approvalstate.StateCancelled:
+				if rec.Outcome == stopAppStopped {
+					return approvalDecision{Approved: false, StoppedByApp: true}, true, false, false, nil
+				}
 				return approvalDecision{}, false, false, false, errCancelled
 			case approvalstate.StateHeld:
 				return approvalDecision{}, false, true, false, nil
@@ -759,6 +766,9 @@ func (d *durableRun) finishApprovalDecision(stepID, approvalID string, level too
 		reason := "denied"
 		content := approvalDeniedResult
 		switch {
+		case decision.StoppedByApp:
+			reason = stopAppStopped
+			content = appStoppedContent(appcontrols.Stop{Kind: decision.StopKind, Reason: decision.StopReason})
 		case decision.Stopped:
 			reason = "stopped by an operator"
 			content = approvalStoppedResult
@@ -994,7 +1004,18 @@ func (d *durableRun) trackApproval(tool, approvalID string) func() {
 		return func() {}
 	}
 	ing := d.w.Ingress
-	return processInflight.Track(d.tenantKey.String(), tool, d.runID, "", func() {
+	at := d.threadID
+	space := d.space
+	if d.appThread {
+		sc := d.appRunScope(nil, nil)
+		if sc.AT != "" {
+			at = sc.AT
+		}
+		if sc.SpaceKnown {
+			space = sc.Space
+		}
+	}
+	cancel := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 		defer cancel()
 		err := ing.ResolveAwakeable(ctx, approvalID, approvalDecision{
@@ -1005,5 +1026,22 @@ func (d *durableRun) trackApproval(tool, approvalID string) func() {
 		if err != nil {
 			slog.Warn("agent: deny stopped approval: ingress", "run", d.runID, "error", err)
 		}
-	})
+	}
+	return processInflight.TrackApproval(d.tenantKey.String(), tool, d.runID, at, space, d.approvalSkills(), approvalID, cancel)
+}
+
+// approvalSkills is the set of skills the run is subject to, for app stops that
+// target a skill while an approval waits.
+func (d *durableRun) approvalSkills() []appcontrols.SkillRef {
+	out := append([]appcontrols.SkillRef(nil), d.skillRefs...)
+	seen := make(map[string]bool, len(out))
+	for _, ref := range out {
+		seen[ref.Name] = true
+	}
+	for name := range d.active {
+		if !seen[name] {
+			out = append(out, appcontrols.SkillRef{Name: name})
+		}
+	}
+	return out
 }

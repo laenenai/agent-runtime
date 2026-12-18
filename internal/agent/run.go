@@ -1307,7 +1307,7 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	if err := d.stopIfCancelled(); err != nil {
 		return llm.Completion{}, err
 	}
-	if err := d.checkModelStep(toolNamesOf(req.Tools)); err != nil {
+	if err := d.checkModelStep(); err != nil {
 		return llm.Completion{}, err
 	}
 	hidden, err := d.hiddenTools(stepID)
@@ -1493,72 +1493,83 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		}
 	}
 	if approved {
-		switch {
-		case !ok:
-			// An unknown tool is the model's mistake: the registry turns it into
-			// an error result and the run continues. It still gets a start and a
-			// result event, so a viewer shows what the model tried.
-			result, err = d.w.Registry.Invoke(toolCtx, env, call)
-		case tool.Kind() == tools.KindSandbox:
-			// An activated skill's image is chosen before its files are
-			// staged, so they land in the sandbox of that image rather than in
-			// one the next call replaces.
-			if call.Name == "activate_skill" {
-				if err := d.chooseActivationImage(call); err != nil {
+		// A stop that landed while the approval was pending applies before the
+		// approved action runs. The app check is repeated after the decision,
+		// never only before the wait.
+		content, stopped, checkErr := d.checkToolCall(call)
+		if checkErr != nil {
+			return tools.Result{}, checkErr
+		}
+		if stopped {
+			result = tools.Result{IsError: true, Content: content}
+		} else {
+			switch {
+			case !ok:
+				// An unknown tool is the model's mistake: the registry turns it into
+				// an error result and the run continues. It still gets a start and a
+				// result event, so a viewer shows what the model tried.
+				result, err = d.w.Registry.Invoke(toolCtx, env, call)
+			case tool.Kind() == tools.KindSandbox:
+				// An activated skill's image is chosen before its files are
+				// staged, so they land in the sandbox of that image rather than in
+				// one the next call replaces.
+				if call.Name == "activate_skill" {
+					if err := d.chooseActivationImage(call); err != nil {
+						return tools.Result{}, err
+					}
+				}
+				sb := d.newSandbox()
+				env.Sandbox = sb
+				d.sandboxUsed = true
+				d.noteSandbox(sb)
+				var refused bool
+				result, refused, err = d.restageSkills(sb)
+				if err != nil {
 					return tools.Result{}, err
 				}
-			}
-			sb := d.newSandbox()
-			env.Sandbox = sb
-			d.sandboxUsed = true
-			d.noteSandbox(sb)
-			var refused bool
-			result, refused, err = d.restageSkills(sb)
-			if err != nil {
-				return tools.Result{}, err
-			}
-			if !refused {
-				// A sandbox call is aborted by the session's OpInterrupt handler,
-				// sent from outside the run; cancelling the local context would
-				// only abandon the client side of a durable request.
-				done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, d.sandboxID, nil)
-				result, err = d.w.Registry.Invoke(toolCtx, env, call)
-				done()
-			}
-			d.noteSandbox(sb)
-			if err == nil && !result.IsError && call.Name == "activate_skill" {
-				// The activated skill is staged in this sandbox, and so is
-				// every skill active before it.
-				if g, ok := sandboxGen(sb); ok && g > 0 {
-					d.stagedGen = g
+				if !refused {
+					// A sandbox call is aborted by the session's OpInterrupt handler,
+					// sent from outside the run; cancelling the local context would
+					// only abandon the client side of a durable request.
+					done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, d.sandboxID, nil)
+					result, err = d.w.Registry.Invoke(toolCtx, env, call)
+					done()
 				}
-			}
-			if err == nil {
-				if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
-					result.Content = restorePrefix + result.Content
-					d.restoredSeen = true
+				d.noteSandbox(sb)
+				if err == nil && !result.IsError && call.Name == "activate_skill" {
+					// The activated skill is staged in this sandbox, and so is
+					// every skill active before it.
+					if g, ok := sandboxGen(sb); ok && g > 0 {
+						d.stagedGen = g
+					}
 				}
-			}
-		case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
-			// A local tool and an MCP call both finish inside one journaled step.
-			// For MCP that also covers the retry: a replay reuses the journaled
-			// result, and a retry after a crash carries the same idempotency key.
-			result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
-				callCtx, cancel := context.WithCancel(trace.ContextWithSpan(rc, toolSpan))
-				defer cancel()
-				done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, "", cancel)
-				defer done()
-				res, invokeErr := d.w.Registry.Invoke(callCtx, env, call)
-				if invokeErr != nil && callCtx.Err() != nil {
-					// A switch cancelled the request. The operator check below
-					// turns this into the switch's reason instead of a
-					// transport failure.
-					return tools.Result{IsError: true, Content: operatorAbortedResult}, nil
+				if err == nil {
+					if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
+						result.Content = restorePrefix + result.Content
+						d.restoredSeen = true
+					}
 				}
-				return res, invokeErr
-			})
-		default:
-			return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
+			case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
+				// A local tool and an MCP call both finish inside one journaled step.
+				// For MCP that also covers the retry: a replay reuses the journaled
+				// result, and a retry after a crash carries the same idempotency key.
+				result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
+					callCtx, cancel := context.WithCancel(trace.ContextWithSpan(rc, toolSpan))
+					defer cancel()
+					done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, "", cancel)
+					defer done()
+					res, invokeErr := d.w.Registry.Invoke(callCtx, env, call)
+					if invokeErr != nil && callCtx.Err() != nil {
+						// A switch cancelled the request. The operator check below
+						// turns this into the switch's reason instead of a
+						// transport failure.
+						return tools.Result{IsError: true, Content: operatorAbortedResult}, nil
+					}
+					return res, invokeErr
+				})
+			default:
+				return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
+			}
 		}
 	}
 	if err != nil {

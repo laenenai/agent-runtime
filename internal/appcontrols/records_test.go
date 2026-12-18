@@ -395,6 +395,42 @@ func TestStopKeyEscapesDistinctTargets(t *testing.T) {
 	}
 }
 
+// TestOlderCommandCannotWinAfterDelete proves a deleted record leaves its last
+// seq behind as a tombstone: an older command stays stale and cannot replace a
+// newer decision after the key's value is gone.
+func TestOlderCommandCannotWinAfterDelete(t *testing.T) {
+	store, js, k := openRecordsStore(t)
+	ctx := recordsContext(t)
+	now := time.Now().UTC()
+	decided := now.Unix()
+	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
+	if got, err := store.ApplyStop(ctx, k, stopCmd(5, target, decided, 0, "newer"), now); err != nil || got != Applied {
+		t.Fatalf("stop seq 5 = %v, %v; want applied", got, err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	key := StopKey(k, "skill", "org/guarded", "", "")
+	if err := kv.Delete(ctx, key); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got, err := store.ApplyStop(ctx, k, stopCmd(3, target, decided, 0, "older"), now); err != nil || got != Stale {
+		t.Fatalf("older stop seq 3 after delete = %v, %v; want stale", got, err)
+	}
+	rec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
+	if rec.Seq != 5 {
+		t.Fatalf("tombstone record = %+v, want it to keep the last seq 5", rec)
+	}
+	if got, err := store.ApplyStop(ctx, k, stopCmd(6, target, decided, 0, "newer still"), now); err != nil || got != Applied {
+		t.Fatalf("stop seq 6 after delete = %v, %v; want applied", got, err)
+	}
+	rec = readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
+	if rec.Seq != 6 || rec.State != StateStopped {
+		t.Fatalf("record = %+v, want seq 6 stopped", rec)
+	}
+}
+
 // TestApplyStopValidatesTargets proves every target kind's required fields are
 // checked before a record is written.
 func TestApplyStopValidatesTargets(t *testing.T) {

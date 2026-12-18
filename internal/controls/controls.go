@@ -42,6 +42,10 @@ var ErrInvalidKey = errors.New("controls: invalid key")
 // tenant key's wire form for a tenant switch. Kind, Name and Tenant are carried
 // in the KV key, not in the stored value; the JSON tags mirror the value
 // documented in the kill-switch design (§3.3).
+//
+// App carries an app-signed stop the watcher observed when it is non-nil. Such
+// an event is not an operator switch and never enters Snapshot; Subscribe
+// delivers it so the runtime can deny pending approvals the stop covers.
 type Switch struct {
 	Kind   Kind       `json:"-"`
 	Name   string     `json:"-"`
@@ -51,6 +55,22 @@ type Switch struct {
 	By     string     `json:"by"`
 	At     time.Time  `json:"at"`
 	Until  *time.Time `json:"until,omitempty"`
+	App    *AppStop   `json:"-"`
+}
+
+// AppStop is one app-signed stop record as the watcher observed it. Kind, Name,
+// Hash and Space are the decoded target fields; Tenant is the tenant key the
+// record is scoped to.
+type AppStop struct {
+	Tenant          tenancy.Key
+	Kind            string
+	Name            string
+	Hash            string
+	Space           string
+	Reason          string
+	Seq             uint64
+	Decided         int64
+	DurationSeconds int64
 }
 
 // Key builds the KV key for a switch: "global.<kind>.<name>" for a global
