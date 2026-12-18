@@ -11,6 +11,7 @@ import (
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
@@ -21,7 +22,7 @@ import (
 // expiredHeldWorld starts a cancel world whose thread state expires after a
 // short TTL, runs one turn into a held approval and waits until the Thread
 // object's state is gone. It returns the world, the held run and its mjti.
-func expiredHeldWorld(t *testing.T) (*cancelWorld, string, string, approvalAsked) {
+func expiredHeldWorld(t *testing.T, configure ...func(*appauth.Settings)) (*cancelWorld, string, string, approvalAsked) {
 	t.Helper()
 	// Not parallel: overrides the process-global thread state TTL. Long enough
 	// that the run reaches held before its thread state expires.
@@ -29,10 +30,15 @@ func expiredHeldWorld(t *testing.T) (*cancelWorld, string, string, approvalAsked
 	t.Cleanup(restore)
 
 	tool := &approvalTool{}
+	var configureSettings func(*appauth.Settings)
+	if len(configure) > 0 {
+		configureSettings = configure[0]
+	}
 	w := newCancelWorld(t, cancelWorldOpts{
-		waitSecs: 1,
-		holdSecs: 600,
-		regTools: []tools.Tool{tool},
+		configureSettings: configureSettings,
+		waitSecs:          1,
+		holdSecs:          600,
+		regTools:          []tools.Tool{tool},
 		script: func(n int32) []string {
 			if n == 1 {
 				return toolCall("write_note", `{"title":"test"}`)
@@ -168,5 +174,94 @@ func TestCancelRunAfterThreadStateExpired(t *testing.T) {
 	}
 	if _, err := w.heldStore(t).Peek(w.ctx, w.at, runID, time.Now()); !errors.Is(err, heldstate.ErrExpired) {
 		t.Errorf("held state Peek after cancel = %v, want ErrExpired", err)
+	}
+}
+
+// expiredSpace is the thread's space in the space-carrying expiry tests.
+const expiredSpace = "spc_expired"
+
+func withExpiredSpace(s *appauth.Settings) { s.Space = expiredSpace }
+
+// signedControlCommand signs one control command for this world's app.
+func (w *cancelWorld) signedControlCommand(tenant, action string, seq uint64, target map[string]any) string {
+	w.t.Helper()
+	w.ctlSeq++
+	now := time.Now()
+	reason := ""
+	if action == "stop" {
+		reason = "stopped"
+	}
+	return w.app.SignControl(map[string]any{
+		"tenant":           tenant,
+		"action":           action,
+		"reason":           reason,
+		"seq":              seq,
+		"decided":          now.Unix(),
+		"duration_seconds": 0,
+		"jti":              fmt.Sprintf("ctl_%s_%d_%d", action, now.UnixNano(), w.ctlSeq),
+		"iat":              now.Unix(),
+		"exp":              now.Unix() + 300,
+		"target":           target,
+	})
+}
+
+// TestCancelRunWithSpaceAfterThreadStateExpired proves a cancel_run whose
+// thread target carries a space is still applied after the thread state
+// expired (the space cannot be checked then, E-4): the held run is cancelled
+// and its held state discarded. Another tenant still gets not found.
+func TestCancelRunWithSpaceAfterThreadStateExpired(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, runID, mjti, _ := expiredHeldWorld(t, withExpiredSpace)
+	target := map[string]any{"kind": "thread", "id": "s1", "mjti": mjti, "space": expiredSpace}
+
+	_, err := w.controlA.ApplyAppControl(w.ctx, connect.NewRequest(&v1.ApplyAppControlRequest{
+		Command: w.signedControlCommand("t2", "cancel_run", 1, target),
+	}))
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("other tenant cancel_run with space code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateHeld {
+		t.Fatalf("run state after refused cancel = %q, want held", rec.State)
+	}
+
+	res, err := w.controlA.ApplyAppControl(w.ctx, connect.NewRequest(&v1.ApplyAppControlRequest{
+		Command: w.signedControlCommand("t1", "cancel_run", 1, target),
+	}))
+	if err != nil || res.Msg.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("cancel_run with space after state expiry = %v, %v; want applied", res, err)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled {
+		t.Errorf("run state = %q, want cancelled", rec.State)
+	}
+	if _, err := w.heldStore(t).Peek(w.ctx, w.at, runID, time.Now()); !errors.Is(err, heldstate.ErrExpired) {
+		t.Errorf("held state Peek after cancel = %v, want ErrExpired", err)
+	}
+}
+
+// TestRunTargetWithSpaceAfterThreadStateExpired proves a run target that
+// carries a space is accepted after its thread's state expired: ownership is
+// proven by the run record and the ThreadIndex owner, and the space cannot be
+// checked (E-4). Another tenant still gets not found and writes nothing.
+func TestRunTargetWithSpaceAfterThreadStateExpired(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, runID, _, _ := expiredHeldWorld(t, withExpiredSpace)
+	target := map[string]any{"kind": "run", "id": runID, "space": expiredSpace}
+
+	_, err := w.controlA.ApplyAppControl(w.ctx, connect.NewRequest(&v1.ApplyAppControlRequest{
+		Command: w.signedControlCommand("t2", "stop", 1, target),
+	}))
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("other tenant run-target stop code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+	}
+
+	res, err := w.controlA.ApplyAppControl(w.ctx, connect.NewRequest(&v1.ApplyAppControlRequest{
+		Command: w.signedControlCommand("t1", "stop", 1, target),
+	}))
+	if err != nil || res.Msg.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("run-target stop with space after state expiry = %v, %v; want applied", res, err)
 	}
 }

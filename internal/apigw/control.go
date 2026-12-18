@@ -439,9 +439,9 @@ func (a *api) controlRecordStore(ctx context.Context) (*appcontrols.Store, error
 
 // authorizeControlTarget checks that a thread, run or space target belongs to
 // the command's tenant key and that a thread or run target's space matches the
-// thread's current settings. A thread target's ownership is read from the
-// ThreadIndex; when the thread's settings have expired its space is not
-// checked. Other target kinds are tenant-key scoped by their
+// thread's current settings. A thread target's ownership, and the thread of a
+// run target that names a space, is read from the ThreadIndex; when the
+// thread's settings have expired the space is not checked. Other target kinds are tenant-key scoped by their
 // key alone; an unknown space id is accepted.
 func (a *api) authorizeControlTarget(ctx context.Context, tk tenancy.Key, cmd appauth.ControlCommand) error {
 	switch cmd.Target.Kind {
@@ -452,7 +452,9 @@ func (a *api) authorizeControlTarget(ctx context.Context, tk tenancy.Key, cmd ap
 		// idleness; relying on them alone would answer not found for an idle
 		// thread, so end_thread would write no tombstone and a later replay
 		// could revive the thread.
-		if err := a.controlThreadOwner(ctx, at, cmd); err != nil {
+		if err := a.controlThreadOwner(ctx, at, cmd.Tenant, func(owner agent.ThreadOwner) bool {
+			return owner.Thread == cmd.Target.ID
+		}); err != nil {
 			return err
 		}
 		settings, found, err := a.controlThreadSettingsIfPresent(ctx, tk, at)
@@ -492,9 +494,21 @@ func (a *api) authorizeControlTarget(ctx context.Context, tk tenancy.Key, cmd ap
 			return runNotFound()
 		}
 		if cmd.Target.Space != "" {
-			settings, err := a.controlThreadSettings(ctx, tk, rec.AT)
+			// The run record proved the tenant; the ThreadIndex owner proves
+			// the run's thread, and does not expire with the thread state.
+			if err := a.controlThreadOwner(ctx, rec.AT, cmd.Tenant, func(owner agent.ThreadOwner) bool {
+				return appauth.ValidThreadID(owner.Thread) && appauth.InternalThreadID(cmd.Iss, owner.Thread) == rec.AT
+			}); err != nil {
+				return err
+			}
+			settings, found, err := a.controlThreadSettingsIfPresent(ctx, tk, rec.AT)
 			if err != nil {
 				return err
+			}
+			if !found {
+				// The thread's state expired: the space cannot be checked
+				// (space is not part of thread identity, erratum E-4).
+				return nil
 			}
 			if settings.Iss != cmd.Iss || settings.Tenant != cmd.Tenant {
 				return controlTargetNotFound()
@@ -511,11 +525,11 @@ func (a *api) authorizeControlTarget(ctx context.Context, tk tenancy.Key, cmd ap
 }
 
 // controlThreadOwner checks through ThreadIndex/Owner that the internal thread
-// id at belongs to the command's tenant and raw thread id. The index key is
-// derived from the issuer, so another app never sees this owner. An unknown
-// thread or a different owner answers not found, the same as an absent
-// thread.
-func (a *api) controlThreadOwner(ctx context.Context, at string, cmd appauth.ControlCommand) error {
+// id at belongs to tenant and that matchThread accepts the owner's raw thread
+// id. The index key is derived from the issuer, so another app never sees
+// this owner. An unknown thread or a different owner answers not found, the
+// same as an absent thread.
+func (a *api) controlThreadOwner(ctx context.Context, at, tenant string, matchThread func(agent.ThreadOwner) bool) error {
 	if !natsx.ValidID(at) {
 		return controlTargetNotFound()
 	}
@@ -540,7 +554,7 @@ func (a *api) controlThreadOwner(ctx context.Context, at string, cmd appauth.Con
 		}
 		return connect.NewError(connect.CodeUnavailable, errors.New("read the control target"))
 	}
-	if owner.Tenant != cmd.Tenant || owner.Thread != cmd.Target.ID {
+	if owner.Tenant != tenant || !matchThread(owner) {
 		return controlTargetNotFound()
 	}
 	return nil

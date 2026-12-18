@@ -278,6 +278,13 @@ func TestThreadTargetIndexOwnerIsolation(t *testing.T) {
 			},
 		},
 		{
+			name:   "no index entry for the same app and tenant",
+			owners: map[string]agent.ThreadOwner{},
+			sign: func(f *controlAppFixture, action string) string {
+				return f.threadCommand(f.app, "t1", action)
+			},
+		},
+		{
 			name:   "another app",
 			owners: expiredThreadOwners(),
 			sign: func(f *controlAppFixture, action string) string {
@@ -313,4 +320,63 @@ func (f *controlAppFixture) threadCommand(on *appfake.App, tenant, action string
 	return f.command(on, map[string]any{
 		"tenant": tenant, "action": action, "reason": "", "seq": 1, "target": target,
 	})
+}
+
+// seedExpiredRun writes run r1 of app A's tenant t1 on thread s1, whose Thread
+// settings are absent (expired) in the fixture.
+func seedExpiredRun(ctx context.Context, t *testing.T, f *controlAppFixture) {
+	t.Helper()
+	records, err := runrecord.Open(ctx, f.js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	if err := records.Put(ctx, "r1", runrecord.Record{
+		TenantKey: tenancy.KeyFor(controlAppIssuer, "t1"),
+		IssuerKey: tenancy.IssuerKeyFor(controlAppIssuer),
+		AT:        appauth.InternalThreadID(controlAppIssuer, "s1"),
+		MJTI:      "mjti1",
+		State:     runrecord.StateRunning,
+	}); err != nil {
+		t.Fatalf("runrecord.Put: %v", err)
+	}
+}
+
+// TestRunTargetSpaceAfterStateExpired proves a run target carrying a space is
+// accepted on the ThreadIndex proof once its thread's settings expired, and
+// that a missing or foreign index owner still answers not found and writes
+// nothing.
+func TestRunTargetSpaceAfterStateExpired(t *testing.T) {
+	at := appauth.InternalThreadID(controlAppIssuer, "s1")
+	cases := []struct {
+		name    string
+		owners  map[string]agent.ThreadOwner
+		applied bool
+	}{
+		{"owner present", expiredThreadOwners(), true},
+		{"no index entry", map[string]agent.ThreadOwner{}, false},
+		{"index owned by another tenant", map[string]agent.ThreadOwner{at: {Tenant: "t2", Thread: "s1"}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := controlTestContext(t)
+			f := newControlAppFixture(t, controlAppOpts{owners: tc.owners})
+			seedExpiredRun(ctx, t, f)
+			raw := f.command(f.app, map[string]any{
+				"target": map[string]any{"kind": "run", "id": "r1", "space": "spc_1"},
+			})
+			res, err := applyControl(ctx, f.clientWith(nil), raw)
+			if tc.applied {
+				if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+					t.Fatalf("run target with space = %v, %v; want applied", res, err)
+				}
+				return
+			}
+			if connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+			}
+			if keys := appControlKeys(ctx, t, f.js); len(keys) != 0 {
+				t.Fatalf("refused run target wrote %v", keys)
+			}
+		})
+	}
 }
