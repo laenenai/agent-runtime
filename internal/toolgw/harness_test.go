@@ -36,9 +36,9 @@ import (
 )
 
 const (
-	kinIss    = "http://kin.test"
+	appAIss   = "http://kin.test"
 	otherIss  = "http://other.test"
-	kinName   = "kin"
+	appAName  = "kin"
 	otherName = "other"
 )
 
@@ -133,7 +133,7 @@ issuers:
     name: %s
     jwks_url: https://other.example/jwks.json
     dev: true
-`, kinIss, kinName, otherIss, otherName)
+`, appAIss, appAName, otherIss, otherName)
 	if e.regFile == "" {
 		e.regFile = filepath.Join(e.t.TempDir(), "issuers.yaml")
 	}

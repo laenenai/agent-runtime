@@ -110,10 +110,10 @@ func TestTokensRefused(t *testing.T) {
 
 	now := time.Now().Unix()
 	other := newEnvSigner(t)
-	forgedApp := e.mintForeign("runtime-tool-list+jwt", e.baseClaims("toolgw", "tools/list", appKey(kinIss)))
+	forgedApp := e.mintForeign("runtime-tool-list+jwt", e.baseClaims("toolgw", "tools/list", appKey(appAIss)))
 	tamperedApp := tamperClaim(t,
 		e.mintTyped("runtime-tool-list+jwt", "toolgw", "tools/list", appKey(otherIss)),
-		"app", appKey(kinIss))
+		"app", appKey(appAIss))
 	cases := map[string]string{
 		"none":               "",
 		"garbage":            "not-a-token",
@@ -123,7 +123,7 @@ func TestTokensRefused(t *testing.T) {
 		"long-lived":         e.mintRaw("runtime-tool-list+jwt", withTimes(e.baseClaims("toolgw", "tools/list", ""), now, now+3600)),
 		"wrong issuer":       e.mintRaw("runtime-tool-list+jwt", withField(e.baseClaims("toolgw", "tools/list", ""), "iss", "kin")),
 		"wrong typ":          e.mintTyped("runtime-call+jwt", "toolgw", "tools/list", ""),
-		"missing typ":        e.mintRaw("", e.baseClaims("toolgw", "tools/list", appKey(kinIss))),
+		"missing typ":        e.mintRaw("", e.baseClaims("toolgw", "tools/list", appKey(appAIss))),
 		"unknown app":        e.mintTyped("runtime-tool-list+jwt", "toolgw", "tools/list", appKey("http://ghost.test")),
 		"forged app claim":   forgedApp,
 		"tampered app claim": tamperedApp,
@@ -198,7 +198,7 @@ func TestViewFromVerifiedAppClaim(t *testing.T) {
 			Risk:     toolgw.RiskRead,
 			Approval: toolgw.ApprovalNone,
 		},
-		Grants: []toolgw.Grant{{App: kinName, Tenants: []string{"*"}}},
+		Grants: []toolgw.Grant{{App: appAName, Tenants: []string{"*"}}},
 	})
 	e.putProvider(toolgw.Provider{
 		Name:     "team",
@@ -212,12 +212,12 @@ func TestViewFromVerifiedAppClaim(t *testing.T) {
 		Grants: []toolgw.Grant{{App: otherName, Tenants: []string{"*"}}},
 	})
 
-	kinToken := e.mintTyped("runtime-tool+jwt", "probe", "echo", appKey(kinIss))
+	appAToken := e.mintTyped("runtime-tool+jwt", "probe", "echo", appKey(appAIss))
 	otherToken := e.mintTyped("runtime-tool+jwt", "team", "ping", appKey(otherIss))
 	var res *mcp.CallToolResult
 	eventually(t, "kin calls probe", func() bool {
 		var err error
-		res, err = e.call(kinToken, "probe_echo", map[string]any{}, nil)
+		res, err = e.call(appAToken, "probe_echo", map[string]any{}, nil)
 		return err == nil && res != nil && !res.IsError
 	})
 	if textOf(res) != "result of echo" {
@@ -253,13 +253,13 @@ func TestViewFromVerifiedAppClaim(t *testing.T) {
 			Risk:     toolgw.RiskRead,
 			Approval: toolgw.ApprovalNone,
 		},
-		Grants: []toolgw.Grant{{App: kinName, Tenants: []string{"t2"}}},
+		Grants: []toolgw.Grant{{App: appAName, Tenants: []string{"t2"}}},
 	})
-	t1Call := e.mintTypedTenant("runtime-tool+jwt", "scoped", "echo", appKey(kinIss), "t1")
+	t1Call := e.mintTypedTenant("runtime-tool+jwt", "scoped", "echo", appKey(appAIss), "t1")
 	if res, err := e.call(t1Call, "scoped_echo", map[string]any{}, nil); err == nil && !res.IsError {
 		t.Fatal("t1 reached a provider granted only to t2")
 	}
-	t2Call := e.mintTypedTenant("runtime-tool+jwt", "scoped", "echo", appKey(kinIss), "t2")
+	t2Call := e.mintTypedTenant("runtime-tool+jwt", "scoped", "echo", appKey(appAIss), "t2")
 	eventually(t, "t2 reaches scoped", func() bool {
 		var err error
 		res, err = e.call(t2Call, "scoped_echo", map[string]any{}, nil)
@@ -268,20 +268,20 @@ func TestViewFromVerifiedAppClaim(t *testing.T) {
 	if textOf(res) != "result of echo" {
 		t.Fatalf("t2 scoped call = %q", textOf(res))
 	}
-	if got := e.list(e.mintTypedTenant("runtime-tool-list+jwt", "toolgw", "tools/list", appKey(kinIss), "t1")); got["scoped_echo"] != nil {
+	if got := e.list(e.mintTypedTenant("runtime-tool-list+jwt", "toolgw", "tools/list", appKey(appAIss), "t1")); got["scoped_echo"] != nil {
 		t.Fatal("t1 listed a provider granted only to t2")
 	}
-	if got := e.list(e.mintTypedTenant("runtime-tool-list+jwt", "toolgw", "tools/list", appKey(kinIss), "t2")); got["scoped_echo"] == nil {
+	if got := e.list(e.mintTypedTenant("runtime-tool-list+jwt", "toolgw", "tools/list", appKey(appAIss), "t2")); got["scoped_echo"] == nil {
 		t.Fatal("t2 did not list its granted provider")
 	}
 
 	// Another app's tool looks exactly like a tool that does not exist: the
 	// same bare refusal in the same view.
 	existingStatus, existingBody := e.rawPost(
-		e.mintTyped("runtime-tool+jwt", "team", "ping", appKey(kinIss)),
+		e.mintTyped("runtime-tool+jwt", "team", "ping", appKey(appAIss)),
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"team_ping"}}`)
 	absentStatus, absentBody := e.rawPost(
-		e.mintTyped("runtime-tool+jwt", "team", "ghost", appKey(kinIss)),
+		e.mintTyped("runtime-tool+jwt", "team", "ghost", appKey(appAIss)),
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"team_ghost"}}`)
 	if existingStatus != http.StatusForbidden ||
 		existingStatus != absentStatus || existingBody != absentBody {
@@ -290,8 +290,8 @@ func TestViewFromVerifiedAppClaim(t *testing.T) {
 	}
 
 	// Discovery with a list token is also selected by the verified app.
-	kinList := e.mintTyped("runtime-tool-list+jwt", "toolgw", "tools/list", appKey(kinIss))
-	got := e.list(kinList)
+	appAList := e.mintTyped("runtime-tool-list+jwt", "toolgw", "tools/list", appKey(appAIss))
+	got := e.list(appAList)
 	if got["probe_echo"] == nil || got["team_ping"] != nil {
 		t.Fatalf("kin list = %v, want only probe_echo", keys(got))
 	}
