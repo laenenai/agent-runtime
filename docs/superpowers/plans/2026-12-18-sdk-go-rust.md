@@ -1,5 +1,7 @@
 # SDKs for Go and Rust — Implementation Plan
 
+> **Approved by the owner on 2026-12-18** (native SDKs per language, shared contract vectors; licence MIT OR Apache-2.0).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** ready-made Go and Rust SDKs for app teams under `sdk/`, each with a pure signing core, generated clients and callback stubs, the shared contract vectors, two tested examples and a README; plus the outline of console phase C1, which builds on the Go SDK.
@@ -21,7 +23,7 @@
 - **No secret leaves the core in a printable form:** signing keys are opaque types whose `String()`/`Debug` print only the key id; errors name the failed rule (`typ`, `aud`, `exp`, `messages digest`), never a claim value, token, key or URL. Canary tests in both SDKs.
 - **Header and claim rules exactly as the contract** (§2.3, §2.7): ES256 for app-signed objects, EdDSA for runtime call tokens; `jku`, `x5u`, `x5c` and `jwk` ignored; unknown members refused; no `nbf` on commands; the lifetimes and the 2 KiB message-token cap.
 - **Versioning:** SDK versions follow the contract: `vX.Y.Z` where `X.Y` is the contract's version line and `Z` counts SDK releases on it. Git tags `sdk/go/vX.Y.Z` (a Go submodule tag) and `sdk/rust/vX.Y.Z`; Rust is consumed as a Cargo git dependency pinned by commit (or tag). No public registry while private.
-- **Licence:** dual **MIT OR Apache-2.0** for `sdk/go` and `sdk/rust` (`LICENSE-MIT`, `LICENSE-APACHE` in each). Kin's condition for adoption; the owner confirms before S3 merges (the repository itself has no licence file).
+- **Licence:** dual **MIT OR Apache-2.0** for `sdk/go` and `sdk/rust` (`LICENSE-MIT`, `LICENSE-APACHE` in each). Kin's condition for adoption; **confirmed by the owner on 2026-12-18** (the repository itself has no licence file).
 - Toolchains only through mise; nothing installed globally.
 
 **Rust crate (Kin's conditions for adopting the signing core; each Kin adoption still goes through Kin's own review and gate)**
