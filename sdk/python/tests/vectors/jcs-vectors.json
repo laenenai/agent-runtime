@@ -100,6 +100,107 @@
       "expect": {
         "refused": "lone_surrogate"
       }
+    },
+    {
+      "name": "exp-999998",
+      "what": "an exponent below Decimal's default Emax (999999): above 2^53 (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e999998}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "exp-999999",
+      "what": "exactly Decimal's default Emax (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e999999}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "exp-1000000",
+      "what": "just above the default Emax: formerly an uncaught decimal.Overflow in jcs.py (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e1000000}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "exp-1000001",
+      "what": "one above 10^6: the first exponent Go's big.Rat cannot read (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e1000001}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "exp-max-emax",
+      "what": "Decimal's MAX_EMAX (10^18 - 1): still a readable Decimal, outside the safe range (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e999999999999999999}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "exp-beyond-max-emax",
+      "what": "beyond MAX_EMAX: not readable as a Decimal (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e99999999999999999999}",
+      "expect": {
+        "refused": "invalid_json"
+      }
+    },
+    {
+      "name": "exp-neg-999998",
+      "what": "a tiny magnitude: reads as the double 0 (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e-999998}",
+      "expect": {
+        "canonical": "{\"n\":0}",
+        "sha256": "sha256:f3013f933b9fb80ab6d995e7ad9da36f683837ba1d81e950c943d40111eac2f0"
+      }
+    },
+    {
+      "name": "exp-neg-999999",
+      "what": "tiny, at -Emax (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e-999999}",
+      "expect": {
+        "canonical": "{\"n\":0}",
+        "sha256": "sha256:f3013f933b9fb80ab6d995e7ad9da36f683837ba1d81e950c943d40111eac2f0"
+      }
+    },
+    {
+      "name": "exp-neg-1000000",
+      "what": "tiny, below -Emax (Decimal underflow is not trapped) (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e-1000000}",
+      "expect": {
+        "canonical": "{\"n\":0}",
+        "sha256": "sha256:f3013f933b9fb80ab6d995e7ad9da36f683837ba1d81e950c943d40111eac2f0"
+      }
+    },
+    {
+      "name": "exp-neg-1000001",
+      "what": "tiny, one below -10^6: the first negative exponent Go's big.Rat cannot read (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e-1000001}",
+      "expect": {
+        "canonical": "{\"n\":0}",
+        "sha256": "sha256:f3013f933b9fb80ab6d995e7ad9da36f683837ba1d81e950c943d40111eac2f0"
+      }
+    },
+    {
+      "name": "exp-neg-max-emax",
+      "what": "tiny, at -MAX_EMAX (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e-999999999999999999}",
+      "expect": {
+        "canonical": "{\"n\":0}",
+        "sha256": "sha256:f3013f933b9fb80ab6d995e7ad9da36f683837ba1d81e950c943d40111eac2f0"
+      }
+    },
+    {
+      "name": "exp-neg-beyond-max-emax",
+      "what": "beyond Decimal's smallest readable exponent (expectation computed by reference/jcs.py)",
+      "input": "{\"n\":1e-99999999999999999999}",
+      "expect": {
+        "refused": "invalid_json"
+      }
     }
   ],
   "action_hash": [

@@ -27,7 +27,7 @@ def test_jcs_vectors() -> None:
     action_vectors = doc["action_hash"]
     assert isinstance(canonical_vectors, list)
     assert isinstance(action_vectors, list)
-    assert len(canonical_vectors) + len(action_vectors) == 15
+    assert len(canonical_vectors) + len(action_vectors) == 27
 
     for vector in canonical_vectors:
         name = vector["name"]

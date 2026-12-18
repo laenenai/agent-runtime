@@ -23,4 +23,4 @@ def test_key_vectors() -> None:
 
 
 def test_contract_commit() -> None:
-    assert CONTRACT_COMMIT == "2078da42cf6b511aef4f06865c4c13f7c7c5cfe1"
+    assert CONTRACT_COMMIT == "04ffc0cd337f909d2259ddaddc5525c1dd38c610"

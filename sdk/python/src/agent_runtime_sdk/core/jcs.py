@@ -35,7 +35,14 @@ def _number(text: str) -> float:
         exact = decimal.Decimal(text)
     except decimal.InvalidOperation as exc:
         raise JcsError("invalid_json") from exc
-    if abs(exact) > SAFE:
+    # copy_abs() and the comparison apply no decimal context, so an exponent
+    # above the default context's Emax (999999) is unsafe_number, not a
+    # decimal.Overflow crash (contract Fix R-1, matching reference/jcs.py).
+    try:
+        too_big = exact.copy_abs() > SAFE
+    except decimal.Overflow as exc:
+        raise JcsError("unsafe_number") from exc
+    if too_big:
         raise JcsError("unsafe_number")
     try:
         value = float(text)
