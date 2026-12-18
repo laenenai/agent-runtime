@@ -520,3 +520,36 @@ func TestAppNameOnlyFromRegistryNames(t *testing.T) {
 		t.Errorf("AppNameFromRegistry(kin) = %q, want kin", got)
 	}
 }
+
+// TestLegacyAppNameReserved proves the legacy run-token path's label is the
+// fixed name legacy, that no registry entry can produce it, and that a durable
+// run input carrying it still decodes.
+func TestLegacyAppNameReserved(t *testing.T) {
+	if got := telemetry.LegacyAppName().String(); got != "legacy" {
+		t.Fatalf("LegacyAppName() = %q, want legacy", got)
+	}
+	if !telemetry.IsReservedAppName("legacy") {
+		t.Error("legacy is not a reserved app name")
+	}
+	if got := telemetry.AppNameFromRegistry("legacy"); !got.IsZero() {
+		t.Errorf("AppNameFromRegistry(legacy) = %q, want the zero label: no registry entry may take it", got)
+	}
+	var a telemetry.AppName
+	if err := a.UnmarshalText([]byte("legacy")); err != nil || a != telemetry.LegacyAppName() {
+		t.Errorf("UnmarshalText(legacy) = (%q, %v), want the legacy label", a, err)
+	}
+}
+
+// TestNoInstrumentRecordsEmptyApp proves an empty app label is refused: an
+// instrument handed the zero AppName records nothing, so no data point ever
+// carries app="".
+func TestNoInstrumentRecordsEmptyApp(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	recordAll(t, telemetry.Metrics(), telemetry.AppName{})
+	for _, p := range collect() {
+		if v, ok := p.Labels["app"]; ok && v == "" {
+			t.Errorf("metric %s recorded app=\"\": %v", p.Name, p.Labels)
+		}
+	}
+}

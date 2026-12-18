@@ -112,6 +112,7 @@ func appRunInput(s appauth.Settings, runID string, msgIAT int64) agent.RunInput 
 		MessageIAT:      msgIAT,
 		StartLabel:      labels.Label{Level: "internal"},
 		StartedSettings: s,
+		AppName:         testAppName,
 	}
 }
 

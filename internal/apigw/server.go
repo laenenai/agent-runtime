@@ -499,7 +499,10 @@ func (a *api) SendMessage(
 		return nil, err
 	}
 
-	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, telemetry.AppName{}, req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
+	// The legacy run-token path has no issuer entry: its runs carry the
+	// reserved label legacy, use the deployment LiteLLM key and compute their
+	// tenancy tag with app legacy. TODO(R3 Task 12): remove with this path.
+	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, telemetry.LegacyAppName(), req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -519,6 +522,7 @@ func (a *api) SendMessage(
 			Tenant:      c.tenant,
 			TenantKey:   c.tenantKey,
 			Space:       c.claims.Space,
+			AppName:     telemetry.LegacyAppName(),
 			Roles:       c.claims.Roles,
 			Label:       c.claims.Label,
 			Skills:      c.claims.Skills,

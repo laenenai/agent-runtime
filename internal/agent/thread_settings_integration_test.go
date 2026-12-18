@@ -41,10 +41,15 @@ import (
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
+
+// testAppName is the registry name the gateway copies onto an app run (the
+// test issuer entries are named app).
+var testAppName = telemetry.AppNameFromRegistry("app")
 
 const (
 	appTestIssuer       = "https://app.example"
@@ -497,6 +502,7 @@ func TestCreateThreadLaterVersionFollowsUpdateRules(t *testing.T) {
 			MessageIAT:      time.Now().Unix(),
 			StartLabel:      labels.Label{Level: "internal"},
 			StartedSettings: s,
+			AppName:         testAppName,
 		}, &out)
 		if err != nil {
 			t.Fatalf("Send: %v", err)

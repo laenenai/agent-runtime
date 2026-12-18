@@ -749,6 +749,10 @@ func validateIssuerName(ic issuerConfig, index int, seen map[string]string) erro
 	if !telemetry.ValidAppName(ic.Name) {
 		return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: name is malformed", index)
 	}
+	if telemetry.IsReservedAppName(ic.Name) {
+		// legacy labels the legacy run-token path (until R3 Task 12).
+		return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: name is reserved", index)
+	}
 	if prev, dup := seen[ic.Name]; dup {
 		return issuerRefusal([]string{ic.Iss, prev}, "appauth: issuers[%d]: name is duplicated with %s", index, prev)
 	}

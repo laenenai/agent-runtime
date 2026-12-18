@@ -132,6 +132,10 @@ type litellmRequest struct {
 type keysLiteLLM struct {
 	mu   sync.Mutex
 	reqs []litellmRequest
+	// failStatus, when set, answers every request with that status and
+	// failBody instead of a completion.
+	failStatus int
+	failBody   string
 }
 
 func newKeysLiteLLMServer(t *testing.T) (*keysLiteLLM, *httptest.Server) {
@@ -147,7 +151,12 @@ func newKeysLiteLLMServer(t *testing.T) (*keysLiteLLM, *httptest.Server) {
 		_ = json.Unmarshal(raw, &body)
 		rec.mu.Lock()
 		rec.reqs = append(rec.reqs, litellmRequest{auth: r.Header.Get("Authorization"), body: body})
+		status, failBody := rec.failStatus, rec.failBody
 		rec.mu.Unlock()
+		if status != 0 {
+			http.Error(w, failBody, status)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		writeSSE(w, withUsage(text("done"))...)
 	}))
@@ -175,6 +184,13 @@ type keysHarness struct {
 // address (an unreachable one, for example); empty uses the fake.
 func newKeysHarness(t *testing.T, baoURL string) *keysHarness {
 	t.Helper()
+	return newKeysHarnessWith(t, baoURL, &appSettingsThread{})
+}
+
+// newKeysHarnessWith starts the endpoint with thread as the Thread object:
+// appSettingsThread for app runs, agent.ThreadObject for the legacy path.
+func newKeysHarnessWith(t *testing.T, baoURL string, thread any) *keysHarness {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("model key test needs Docker for Restate")
 	}
@@ -200,7 +216,7 @@ func newKeysHarness(t *testing.T, baoURL string) *keysHarness {
 		Audit:        js,
 		ModelKeys:    resolver,
 	}
-	ing := testenv.RestateEndpoint(t, restate.Reflect(w), restate.Reflect(&appSettingsThread{}))
+	ing := testenv.RestateEndpoint(t, restate.Reflect(w), restate.Reflect(thread))
 	return &keysHarness{ing: &ing, js: js, llm: rec, bao: bao, clk: clk}
 }
 
@@ -548,5 +564,226 @@ func TestModelKeyCanary(t *testing.T) {
 			}
 			check(name+" message", string(msg.Data))
 		}
+	}
+}
+
+// legacySend sends one legacy run-token message through the Thread object, as
+// apigw's legacy SendMessage does, and waits for the run's output.
+func (h *keysHarness) legacySend(t *testing.T, thread string, app telemetry.AppName) (string, agent.RunOutput) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	var send agent.SendOutput
+	if err := h.ing.Call(ctx, "Thread", testThreadKey("t1", thread), "Send",
+		agent.SendInput{Tenant: "t1", TenantKey: testTenantKey("t1"), Messages: userMessages("hello"), AppName: app}, &send); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, h.ing, send.RunID, &out); err != nil {
+		t.Fatalf("WorkflowOutput(%s): %v", send.RunID, err)
+	}
+	return send.RunID, out
+}
+
+// TestLegacySendWithModelKeys proves the legacy run-token path still runs with
+// ModelKeys configured: the run completes with the deployment key, its
+// LiteLLM metadata carries app legacy and the keyed tag computed for app
+// legacy, and every metric it records carries app="legacy", never app="".
+// TODO(R3 Task 12): remove with the legacy path.
+func TestLegacySendWithModelKeys(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	h := newKeysHarnessWith(t, "", &agent.ThreadObject{})
+	const secret = "tag-secret-fake"
+	h.bao.set(tagSecretPath, secret, 1)
+
+	// As apigw's legacy SendMessage sends it, and with no label at all (a
+	// legacy run input from before the label existed).
+	for i, app := range []telemetry.AppName{telemetry.LegacyAppName(), {}} {
+		if _, out := h.legacySend(t, fmt.Sprintf("legacy%d", i), app); out.StopReason != "final" {
+			t.Fatalf("legacy run %d StopReason = %q, want final", i, out.StopReason)
+		}
+	}
+	reqs := h.llm.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("LiteLLM requests = %d, want 2", len(reqs))
+	}
+	want := expectedTag(secret, 1, "legacy", testTenantKey("t1"))
+	for i, r := range reqs {
+		if r.auth != "Bearer "+deploymentKey {
+			t.Errorf("legacy run %d used %q, want the deployment key", i, r.auth)
+		}
+		md := metadataOf(t, r)
+		if md["app"] != "legacy" || md["tenancy"] != want {
+			t.Errorf("legacy run %d metadata = %v, want app legacy and tenancy %s", i, md, want)
+		}
+	}
+	runs := int64(0)
+	for _, p := range collect() {
+		v, ok := p.Labels["app"]
+		if ok && v == "" {
+			t.Errorf("metric %s recorded app=\"\"", p.Name)
+		}
+		if ok && v != "legacy" {
+			t.Errorf("metric %s app = %q, want legacy", p.Name, v)
+		}
+		if p.Name == "agentruntime.runs" && v == "legacy" {
+			runs += p.Value
+		}
+	}
+	if runs != 2 {
+		t.Errorf("agentruntime.runs{app=legacy} = %d, want 2", runs)
+	}
+}
+
+// TestModelAuthErrorBodyNotKept proves LiteLLM's answer to a refused per-app
+// key never travels on: the 401 body carries a key-like canary, and the canary
+// appears in no run output, log line, Restate journal entry or run event.
+func TestModelAuthErrorBodyNotKept(t *testing.T) {
+	const canary = "sk-CANARY-TAIL-4c1d"
+	sink := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(sink, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	h := newKeysHarness(t, "")
+	h.bao.set("model-keys/app-a", "app-a-key-fake", 1)
+	h.bao.set(tagSecretPath, "tag-secret-fake", 1)
+	h.llm.mu.Lock()
+	h.llm.failStatus = http.StatusUnauthorized
+	h.llm.failBody = `{"error":{"message":"Authentication Error, Invalid proxy server token passed. Received API Key = ` + canary + `, Key Hash (Token) = CANARYHASH4c1d"}}`
+	h.llm.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	settings := appLimitSettings("t1", "th-auth")
+	in := appRunInput(settings, "run-auth-401", time.Now().Unix())
+	in.AppName = appNameOf(t, "app-a")
+	in.LiteLLMKeyRef = "model-keys/app-a"
+	var put agent.PutResult
+	if err := h.ing.Call(ctx, "Thread", agent.ThreadKey(in.TenantKey, in.ThreadID), "PutSettings", settings, &put); err != nil {
+		t.Fatalf("seed thread settings: %v", err)
+	}
+	if err := h.ing.Send(ctx, "Run", in.RunID, "Run", in, nil); err != nil {
+		t.Fatalf("start run: %v", err)
+	}
+	var out agent.RunOutput
+	outErr := waitWorkflowOutput(ctx, t, h.ing, in.RunID, &out)
+	if outErr == nil {
+		t.Fatalf("a run refused by LiteLLM with 401 finished: %+v", out)
+	}
+	if len(h.llm.requests()) == 0 {
+		t.Fatal("LiteLLM saw no request: the test would prove nothing")
+	}
+
+	check := func(where, got string) {
+		t.Helper()
+		for _, c := range []string{"CANARY", "Received API Key", "Key Hash"} {
+			if strings.Contains(got, c) {
+				t.Errorf("%s carries LiteLLM's response body (%q)", where, c)
+			}
+		}
+	}
+	check("run output error", outErr.Error())
+	for _, line := range sink.lines(t) {
+		raw, _ := json.Marshal(line)
+		check("log line", string(raw))
+	}
+	journal := testenv.RestateQuery(t, *h.ing, "select entry_json from sys_journal")
+	if len(journal) == 0 {
+		t.Fatal("Restate holds no journal entries: the check would prove nothing")
+	}
+	for _, row := range journal {
+		raw, _ := row["entry_json"].(string)
+		check("journal entry", journalBytesText(t, raw))
+	}
+	stream, err := h.js.Stream(ctx, natsx.StreamRunEvents)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream info: %v", err)
+	}
+	if info.State.Msgs == 0 {
+		t.Fatal("no run events: the check would prove nothing")
+	}
+	for seq := uint64(1); seq <= info.State.LastSeq; seq++ {
+		if msg, err := stream.GetMsg(ctx, seq); err == nil {
+			check("run event", string(msg.Data))
+		}
+	}
+}
+
+// journalBytesText decodes a sys_journal entry_json, whose payloads are JSON
+// arrays of bytes, into readable text so a canary inside a payload is visible.
+func journalBytesText(t *testing.T, raw string) string {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return raw
+	}
+	var b strings.Builder
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case string:
+			b.WriteString(x)
+			b.WriteByte(' ')
+		case map[string]any:
+			for k, e := range x {
+				b.WriteString(k)
+				b.WriteByte(' ')
+				walk(e)
+			}
+		case []any:
+			bytesOK := len(x) > 0
+			buf := make([]byte, 0, len(x))
+			for _, e := range x {
+				n, ok := e.(float64)
+				if !ok || n < 0 || n > 255 || n != float64(int(n)) {
+					bytesOK = false
+					break
+				}
+				buf = append(buf, byte(n))
+			}
+			if bytesOK {
+				b.Write(buf)
+				b.WriteByte(' ')
+				return
+			}
+			for _, e := range x {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	return b.String()
+}
+
+// TestAppRunWithoutAppNameRefused proves an app run input without the
+// registry name is refused before any model call: it can never run unlabelled
+// or fall into the legacy label.
+func TestAppRunWithoutAppNameRefused(t *testing.T) {
+	h := newKeysHarness(t, "")
+	h.bao.set(tagSecretPath, "tag-secret-fake", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	settings := appLimitSettings("t1", "th-noname")
+	in := appRunInput(settings, "run-noname", time.Now().Unix())
+	in.AppName = telemetry.AppName{}
+	var put agent.PutResult
+	if err := h.ing.Call(ctx, "Thread", agent.ThreadKey(in.TenantKey, in.ThreadID), "PutSettings", settings, &put); err != nil {
+		t.Fatalf("seed thread settings: %v", err)
+	}
+	if err := h.ing.Send(ctx, "Run", in.RunID, "Run", in, nil); err != nil {
+		t.Fatalf("start run: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, h.ing, in.RunID, &out); err == nil {
+		t.Fatalf("an app run without an app name finished: %+v", out)
+	}
+	if n := len(h.llm.requests()); n != 0 {
+		t.Errorf("LiteLLM received %d requests, want none", n)
 	}
 }

@@ -321,6 +321,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if err := w.validate(runID, in); err != nil {
 		return RunOutput{}, err
 	}
+	in.AppName = runAppName(in)
 	correlation := runCorrelationID(in, runID)
 	ctx = restate.WrapContext(ctx, telemetry.WithCorrelation(ctx, correlation))
 	attempt := invocationAttempt(ctx)
@@ -619,6 +620,10 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("agent: App run input has no settings")
 	case appThreadInput(in) && in.StartLabel.Level == "":
 		return restate.TerminalErrorf("agent: App run input has no start label")
+	case appThreadInput(in) && in.AppName.IsZero():
+		// The gateway copies the verified issuer's registry name onto every
+		// app run; without it the run could not be labelled or tagged.
+		return restate.TerminalErrorf("agent: App run input has no app name")
 	case w.LLM == nil, w.Registry == nil, w.Pub == nil:
 		return restate.ToTerminalError(errors.New("agent: run workflow is missing a model client, registry or publisher"))
 	case w.Model == "":
@@ -995,6 +1000,18 @@ func runCorrelationID(in RunInput, runID string) string {
 		return in.MJTI
 	}
 	return runID
+}
+
+// runAppName is the run's app label: the registry name the gateway copied
+// for an app run (validate refuses one without), and the reserved legacy label
+// for a legacy run-token run, which may predate the label. No run records a
+// metric with an empty app. TODO(R3 Task 12): the legacy branch goes with the
+// legacy path.
+func runAppName(in RunInput) telemetry.AppName {
+	if in.AppName.IsZero() && !appThreadInput(in) {
+		return telemetry.LegacyAppName()
+	}
+	return in.AppName
 }
 
 // appThreadInput reports whether the run belongs to an app thread: every such

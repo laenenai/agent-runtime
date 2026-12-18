@@ -36,6 +36,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -1403,5 +1404,31 @@ func TestAuditInputRecord(t *testing.T) {
 		if strings.Contains(raw, forbidden) {
 			t.Errorf("input record contains %q: %s", forbidden, raw)
 		}
+	}
+}
+
+// TestLegacySendMessageLabelledLegacy proves the legacy run-token SendMessage
+// starts its run with the reserved app label legacy and no model-key
+// reference, so the run uses the deployment key and computes its tenancy tag
+// with app legacy (TODO(R3 Task 12): removed with the legacy path).
+func TestLegacySendMessageLabelledLegacy(t *testing.T) {
+	t.Parallel()
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs) //nolint:contextcheck // the test helper builds an in-memory key manager
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: userMessages("hello"),
+	}), "t1")); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	got := fs.snapshot()
+	if got.in.AppName != telemetry.LegacyAppName() {
+		t.Errorf("SendInput.AppName = %q, want legacy", got.in.AppName)
+	}
+	if got.in.LiteLLMKeyRef != "" {
+		t.Errorf("SendInput.LiteLLMKeyRef = %q, want none: the legacy path uses the deployment key", got.in.LiteLLMKeyRef)
 	}
 }

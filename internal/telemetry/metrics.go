@@ -111,13 +111,26 @@ func ValidAppName(name string) bool {
 
 // AppNameFromRegistry wraps the name of a loaded registry entry; appauth's
 // Issuer.AppName is its caller. It validates again, so a string that is not a
-// registry name (an iss URL, an id) becomes the zero label, never a value.
+// registry name (an iss URL, an id, a reserved name) becomes the zero label,
+// never a value.
 func AppNameFromRegistry(name string) AppName {
-	if !ValidAppName(name) {
+	if !ValidAppName(name) || IsReservedAppName(name) {
 		return AppName{}
 	}
 	return AppName{name: name}
 }
+
+// legacyAppName labels runs of the legacy run-token SendMessage path, which
+// has no issuer entry. TODO(R3 Task 12): remove with the legacy path.
+const legacyAppName = "legacy"
+
+// IsReservedAppName reports whether name is reserved for the runtime's own
+// use; no issuer entry may take it.
+func IsReservedAppName(name string) bool { return name == legacyAppName }
+
+// LegacyAppName is the fixed app label of the legacy run-token path.
+// TODO(R3 Task 12): remove with the legacy path.
+func LegacyAppName() AppName { return AppName{name: legacyAppName} }
 
 // NewAppName validates and wraps a registry name. Registry loaders validate
 // the entry first; UnmarshalText uses this so a durable RunInput cannot carry
@@ -377,7 +390,7 @@ type RunCounter struct{ c metric.Int64Counter }
 
 // Add records one run outcome.
 func (m RunCounter) Add(ctx context.Context, outcome Outcome, app AppName) {
-	if m.c == nil {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
@@ -391,7 +404,7 @@ type RunDurationHistogram struct{ h metric.Float64Histogram }
 
 // Record records one run duration.
 func (m RunDurationHistogram) Record(ctx context.Context, outcome Outcome, app AppName, d time.Duration) {
-	if m.h == nil {
+	if m.h == nil || app.IsZero() {
 		return
 	}
 	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(
@@ -405,7 +418,7 @@ type ModelCallsCounter struct{ c metric.Int64Counter }
 
 // Add records one model call.
 func (m ModelCallsCounter) Add(ctx context.Context, app AppName, model Model, class ModelClass, outcome Outcome) {
-	if m.c == nil {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
@@ -421,7 +434,7 @@ type ModelDurationHistogram struct{ h metric.Float64Histogram }
 
 // Record records one model call duration.
 func (m ModelDurationHistogram) Record(ctx context.Context, app AppName, class ModelClass, d time.Duration) {
-	if m.h == nil {
+	if m.h == nil || app.IsZero() {
 		return
 	}
 	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(
@@ -435,7 +448,7 @@ type ModelTokensCounter struct{ c metric.Int64Counter }
 
 // Add records one token count.
 func (m ModelTokensCounter) Add(ctx context.Context, app AppName, class ModelClass, direction Direction, n int64) {
-	if m.c == nil || n <= 0 {
+	if m.c == nil || n <= 0 || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, n, metric.WithAttributes(
@@ -450,7 +463,7 @@ type ToolCallsCounter struct{ c metric.Int64Counter }
 
 // Add records one tool call.
 func (m ToolCallsCounter) Add(ctx context.Context, app AppName, kind ToolKind, outcome Outcome) {
-	if m.c == nil {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
@@ -465,7 +478,7 @@ type SandboxStartHistogram struct{ h metric.Float64Histogram }
 
 // Record records one sandbox start duration.
 func (m SandboxStartHistogram) Record(ctx context.Context, app AppName, backend Backend, image Image, d time.Duration) {
-	if m.h == nil {
+	if m.h == nil || app.IsZero() {
 		return
 	}
 	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(
@@ -480,7 +493,7 @@ type ApprovalsCounter struct{ c metric.Int64Counter }
 
 // Add records one approval decision.
 func (m ApprovalsCounter) Add(ctx context.Context, app AppName, decision Decision) {
-	if m.c == nil {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
@@ -495,7 +508,7 @@ type AppRefusalsCounter struct{ c metric.Int64Counter }
 // Add records one App refusal. A reason outside the closed set is recorded as
 // other so a typo never creates a new label value.
 func (m AppRefusalsCounter) Add(ctx context.Context, app AppName, typ AppTyp, reason RefusalReason) {
-	if m.c == nil {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	if !knownRefusalReason(reason) {
@@ -513,7 +526,7 @@ type InputFetchBytesHistogram struct{ h metric.Int64Histogram }
 
 // Record records one fetched input's size.
 func (m InputFetchBytesHistogram) Record(ctx context.Context, app AppName, n int64) {
-	if m.h == nil {
+	if m.h == nil || app.IsZero() {
 		return
 	}
 	m.h.Record(ctx, n, metric.WithAttributes(attribute.String("app", app.String())))
@@ -524,7 +537,7 @@ type ModelErrorsCounter struct{ c metric.Int64Counter }
 
 // Add records one failed model call.
 func (m ModelErrorsCounter) Add(ctx context.Context, app AppName, class ModelClass, kind ModelErrorKind) {
-	if m.c == nil {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(

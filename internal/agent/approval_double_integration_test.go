@@ -204,6 +204,7 @@ func (r *destructiveRun) send(ctx context.Context, t *testing.T) {
 		MJTI:            destructiveMJTI,
 		StartLabel:      settings.Ceiling,
 		StartedSettings: settings,
+		AppName:         testAppName,
 	}, &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
