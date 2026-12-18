@@ -17,6 +17,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
@@ -94,13 +95,15 @@ func (a *MCPAuth) permits(catalog *skills.Catalog, runtimeName, scope string) bo
 	return false
 }
 
-// runClaimsOf narrows the Env's trusted context to the identity Mint needs. A
-// run started without a token has no space or roles, so no tool token is
-// minted: an MCP call without a verified identity is refused.
+// runClaimsOf narrows the Env's trusted context to the identity Mint needs.
+// The space may be empty (erratum E-4); a non-empty one must still be a valid
+// identifier, and a run started without a verified identity is refused.
 func runClaimsOf(env Env) (authn.RunClaims, bool) {
 	c := env.Context
-	if c.Claims == nil || c.Tenant == "" || c.User == "" || c.Thread == "" ||
-		env.RunID == "" || c.Claims.Space == "" {
+	if c.Claims == nil || c.Tenant == "" || c.User == "" || c.Thread == "" || env.RunID == "" {
+		return authn.RunClaims{}, false
+	}
+	if c.Claims.Space != "" && !natsx.ValidID(c.Claims.Space) {
 		return authn.RunClaims{}, false
 	}
 	if c.Run != "" && c.Run != env.RunID {

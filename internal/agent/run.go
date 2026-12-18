@@ -1281,13 +1281,10 @@ func (d *durableRun) context() toolctx.Context {
 }
 
 // tokenClaimsOf narrows the run token's identity to what a tool call carries:
-// the space, the roles and the skill names. A skill's hash and URL stay behind,
-// because a signed URL is a bearer credential and a tool context is a value
-// that may be rendered.
+// the space (which may be empty, erratum E-4), the roles and the skill names.
+// A skill's hash and URL stay behind, because a signed URL is a bearer
+// credential and a tool context is a value that may be rendered.
 func tokenClaimsOf(in RunInput) *toolctx.TokenClaims {
-	if in.Space == "" && len(in.Roles) == 0 && len(in.Skills) == 0 {
-		return nil
-	}
 	names := make([]string, 0, len(in.Skills))
 	for _, skill := range in.Skills {
 		names = append(names, skill.Name)

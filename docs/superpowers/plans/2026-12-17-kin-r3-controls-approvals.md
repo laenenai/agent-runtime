@@ -283,7 +283,7 @@ R3 implementations, marked `// R4:`.
 - [ ] **Step 1: Failing tests**
   - `TestApplyStale` (CTL-1); `TestApplySameSeqNewJTI` (CTL-2); `TestStopsSurviveRestart` (CTL-3); `TestTimedStopEndsAtDecided` (CTL-4); `TestResumeExactTarget` (CTL-5, CTL-6); `TestAppResumeLeavesOperatorStop`.
   - `TestApplyConcurrentStopResume` (finding 4): a hook between read and write interleaves stop seq 5 and resume seq 6 on two Stores; final state `resumed`, seq 6. `TestOneRecordPerTarget`: after apply, exactly one KV key exists for the target.
-  - `TestSpaceAndTenantStopsAreSeparateTargets`, `TestSpaceStopsPerSpace`, `TestSpaceStopNeverMatchesEmptySpace` (a run with space `""` is not stopped by an S1 stop), `TestSpaceUnknownFailsClosed` (finding 3, SPC-1).
+  - `TestSpaceAndTenantStopsAreSeparateTargets`, `TestSpaceStopsPerSpace`, `TestSpaceStopNeverMatchesEmptySpace` (a space stop never matches a thread with no space), `TestSpaceUnknownFailsClosed` (finding 3, SPC-1).
   - `TestSpaceStopThreeThreadKinds`: an S1 skill stop stops a space conversation in S1 and a private assistant thread whose source is in S1; it does not stop a direct conversation (no space) or a private thread under a direct conversation; a tenant-wide stop stops all four.
   - `TestPinnedVersionStop` (finding 11): stop `skill X@hashA` stops runs with X@hashA, not X@hashB; stop `skill X` stops both.
   - `TestThreadTargetSpaceMismatchRefused`, `TestTargetMustBelongToTenant`, `TestUnknownSpaceAccepted` (a space id unknown to the runtime is stored within the tenant key; it can match nothing until a thread carries it) (finding 12).

@@ -148,11 +148,14 @@ func FromToken(c toolauth.ToolClaims) (Context, error) {
 		{"token subject", ctx.User},
 		{"token thread", ctx.Thread},
 		{"token run", ctx.Run},
-		{"token space", c.Space},
 	} {
 		if !natsx.ValidID(f.value) {
 			return Context{}, fmt.Errorf("toolctx: %s: %w", f.name, natsx.ErrInvalidID)
 		}
+	}
+	// space is optional (erratum E-4); a non-empty value must still be valid.
+	if c.Space != "" && !natsx.ValidID(c.Space) {
+		return Context{}, fmt.Errorf("toolctx: token space: %w", natsx.ErrInvalidID)
 	}
 	ctx.Claims = &TokenClaims{
 		Space: c.Space,

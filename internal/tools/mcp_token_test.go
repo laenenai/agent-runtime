@@ -147,6 +147,60 @@ func TestMintRefusedWhenStopped(t *testing.T) {
 	}
 }
 
+// TestMCPCallSpaceLess proves a space-less run can call an MCP tool: the tool
+// token carries an empty space and verifies, while a malformed non-empty space
+// is refused before any request is sent.
+func TestMCPCallSpaceLess(t *testing.T) {
+	t.Parallel()
+
+	rec := &headerRecorder{}
+	ts := newMCPTestServer(t, rec.record)
+	discovered := discoverForTarget(t, ts.URL, "notes")
+	env, signer := mcpTestEnv(t, "notes.list")
+	env.Context.Claims = &toolctx.TokenClaims{}
+	rec.reset()
+
+	res, err := discovered["mcp_notes_list"].Invoke(context.Background(), env, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Invoke(mcp_notes_list) space-less: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("a space-less run's MCP call was refused: %s", res.Content)
+	}
+
+	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(signer.JWKS())
+	}))
+	t.Cleanup(jwks.Close)
+	verifier := toolauth.NewToolVerifier(jwks.URL, "notes")
+	calls := rec.headers()
+	if len(calls) == 0 {
+		t.Fatal("the MCP server saw no HTTP request")
+	}
+	raw := strings.TrimPrefix(calls[0].Get("Authorization"), "Bearer ")
+	claims, err := verifier.Verify(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("the space-less tool token did not verify: %v", err)
+	}
+	if claims.Space != "" {
+		t.Fatalf("tool token space = %q, want empty", claims.Space)
+	}
+
+	badEnv, _ := mcpTestEnv(t, "notes.list")
+	badEnv.Context.Claims = &toolctx.TokenClaims{Space: "bad space"}
+	rec.reset()
+	res, err = discovered["mcp_notes_list"].Invoke(context.Background(), badEnv, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Invoke with a malformed space: %v", err)
+	}
+	if !res.IsError {
+		t.Fatal("a malformed space was accepted")
+	}
+	if got := rec.headers(); len(got) != 0 {
+		t.Fatalf("%d requests reached the server for a malformed space", len(got))
+	}
+}
+
 func TestMCPCallSendsBearerNotHeaders(t *testing.T) {
 	t.Parallel()
 

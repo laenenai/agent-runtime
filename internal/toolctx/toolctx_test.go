@@ -141,6 +141,28 @@ func TestFromToken(t *testing.T) {
 	}
 }
 
+// TestFromTokenSpaceOptional proves FromToken accepts an empty space (erratum
+// E-4) and still refuses a malformed non-empty one.
+func TestFromTokenSpaceOptional(t *testing.T) {
+	t.Parallel()
+
+	claims := toolauth.ToolClaims{
+		Subject: "u1", Tenant: "t1", Space: "", Thread: "th1", Run: "r1",
+	}
+	got, err := toolctx.FromToken(claims)
+	if err != nil {
+		t.Fatalf("FromToken with an empty space: %v", err)
+	}
+	if got.Claims == nil || got.Claims.Space != "" {
+		t.Fatalf("claims = %+v, want empty space", got.Claims)
+	}
+
+	claims.Space = "bad space"
+	if _, err := toolctx.FromToken(claims); err == nil {
+		t.Fatal("FromToken accepted a malformed space")
+	}
+}
+
 func TestFromTokenRejectsIncompleteIdentity(t *testing.T) {
 	t.Parallel()
 
@@ -150,7 +172,7 @@ func TestFromTokenRejectsIncompleteIdentity(t *testing.T) {
 	tests := map[string]func(*toolauth.ToolClaims){
 		"tenant wildcard": func(c *toolauth.ToolClaims) { c.Tenant = "t.*" },
 		"empty subject":   func(c *toolauth.ToolClaims) { c.Subject = "" },
-		"empty space":     func(c *toolauth.ToolClaims) { c.Space = "" },
+		"malformed space": func(c *toolauth.ToolClaims) { c.Space = "bad space" },
 		"path in run":     func(c *toolauth.ToolClaims) { c.Run = "a/b" },
 		"empty thread":    func(c *toolauth.ToolClaims) { c.Thread = "" },
 	}
