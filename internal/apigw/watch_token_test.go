@@ -64,14 +64,14 @@ func newWatchFixture(t *testing.T, opts watchFixtureOpts) *watchFixture {
 	_, js := testenv.NATS(t)
 	app := appfake.Start(t, appfake.Options{Iss: watchIssuer, DeploymentID: watchDeployment})
 	cert := approvalClientCert(t, "watch-client")
-	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - name: watch-app\n    iss: %s\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
 		watchDeployment, watchIssuer, app.JWKSURL(), approvalCertPin(cert))
 	var appB *appfake.App
 	var certB tls.Certificate
 	if opts.secondIssuer {
 		appB = appfake.Start(t, appfake.Options{Iss: watchOtherIssuer, DeploymentID: watchDeployment})
 		certB = approvalClientCert(t, "watch-client-b")
-		doc += fmt.Sprintf("  - iss: %s\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
+		doc += fmt.Sprintf("  - name: watch-app-b\n    iss: %s\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
 			watchOtherIssuer, appB.JWKSURL(), approvalCertPin(certB))
 	}
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
