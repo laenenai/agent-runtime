@@ -256,6 +256,9 @@ func ApplyIssuers(ctx context.Context, js jetstream.JetStream, desired *Registry
 		return err
 	}
 	desiredMap := desired.entries()
+	if err := validateCertPins(desiredMap); err != nil {
+		return err
+	}
 	diff := DiffRegistries(current, desiredMap)
 	if out == nil {
 		out = io.Discard

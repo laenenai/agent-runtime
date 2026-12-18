@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -208,9 +209,9 @@ type appThreadService struct{ *api }
 // unavailable and catalog_stale=true; an unreachable KV store is unavailable.
 func (a *appThreadService) ListModels(
 	ctx context.Context,
-	_ *connect.Request[threadsv1.ListModelsRequest],
+	req *connect.Request[threadsv1.ListModelsRequest],
 ) (*connect.Response[threadsv1.ListModelsResponse], error) {
-	if _, err := a.appIssuerFromClientCert(ctx); err != nil {
+	if err := a.authorizeListModels(ctx, req.Peer().Addr); err != nil {
 		return nil, err
 	}
 	doc, stale, err := modelcatalog.NewReader(a.js, nil).Read(ctx)
@@ -242,30 +243,56 @@ func (a *appThreadService) ListModels(
 	}), nil
 }
 
-// appIssuerFromClientCert identifies the issuer by the verified peer
-// certificate's SHA-256 against the registry's pins, then runs appClientCertOK.
-// ListModels has no signed object to name an issuer, so a certificate without a
-// matching current entry is refused.
-func (a *api) appIssuerFromClientCert(ctx context.Context) (appauth.Issuer, error) {
+// authorizeListModels authenticates an app-protocol ListModels call. With a
+// client certificate it identifies the issuer by the certificate's SHA-256
+// against the registry's pins and runs appClientCertOK. Without a certificate
+// it allows only a loopback peer whose registry has at least one issuer without
+// a pin (the development case); a non-loopback peer without a certificate is
+// always refused.
+func (a *api) authorizeListModels(ctx context.Context, peerAddr string) error {
 	if a.app == nil {
-		return appauth.Issuer{}, unauthenticated("App is not configured")
+		return unauthenticated("App is not configured")
 	}
 	state, _ := ctx.Value(peerTLSKey{}).(*tls.ConnectionState)
-	if state == nil || len(state.PeerCertificates) == 0 {
-		return appauth.Issuer{}, unauthenticated("App's client certificate is required")
+	if state != nil && len(state.PeerCertificates) > 0 {
+		sum := sha256.Sum256(state.PeerCertificates[0].Raw)
+		issuer, err := a.app.IssuerByClientCert(ctx, hex.EncodeToString(sum[:]))
+		if err != nil {
+			if errors.Is(err, appauth.ErrUnavailable) {
+				return connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+			}
+			return unauthenticated("App's client certificate was refused")
+		}
+		return appClientCertOK(ctx, issuer)
 	}
-	sum := sha256.Sum256(state.PeerCertificates[0].Raw)
-	issuer, err := a.app.IssuerByClientCert(ctx, hex.EncodeToString(sum[:]))
+	if !loopbackPeer(peerAddr) {
+		return unauthenticated("App's client certificate is required")
+	}
+	unpinned, err := a.app.HasUnpinnedIssuer(ctx)
 	if err != nil {
 		if errors.Is(err, appauth.ErrUnavailable) {
-			return appauth.Issuer{}, connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+			return connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
 		}
-		return appauth.Issuer{}, unauthenticated("App's client certificate was refused")
+		return unauthenticated("the issuer registry was refused")
 	}
-	if err := appClientCertOK(ctx, issuer); err != nil {
-		return appauth.Issuer{}, err
+	if !unpinned {
+		return unauthenticated("App's client certificate is required")
 	}
-	return issuer, nil
+	return nil
+}
+
+// loopbackPeer reports whether addr is a loopback IP:port (or a bare loopback
+// IP).
+func loopbackPeer(addr string) bool {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // staleModelList is the fail-closed answer built from apigw's own allowlist and

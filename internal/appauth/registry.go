@@ -36,6 +36,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -375,6 +376,59 @@ func (r *Registry) IssuerByClientCert(ctx context.Context, certSHA256 string) (I
 		}
 	}
 	return Issuer{}, ErrRemoved
+}
+
+// HasUnpinnedIssuer reports whether the current registry has at least one issuer
+// without a client-certificate pin (the loopback development case). A
+// KV-backed registry reads the current entries from the bucket first;
+// ErrUnavailable means the registry could not be read.
+func (r *Registry) HasUnpinnedIssuer(ctx context.Context) (bool, error) {
+	if r == nil {
+		return false, nil
+	}
+	if r.kv != nil {
+		entries, err := readKVEntries(ctx, r.kv.js)
+		if err != nil {
+			return false, err
+		}
+		for _, entry := range entries {
+			if normalizedCert(entry.ClientCertSHA256) == "" {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, entry := range r.issuers {
+		if normalizedCert(entry.ClientCertSHA256) == "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// validateCertPins refuses two issuers whose client_cert_sha256 values collide
+// after normalization (lowercase, colons stripped), so a certificate pin always
+// identifies one issuer.
+func validateCertPins(entries map[string]Issuer) error {
+	keys := make([]string, 0, len(entries))
+	for iss := range entries {
+		keys = append(keys, iss)
+	}
+	sort.Strings(keys)
+	seen := make(map[string]string, len(entries))
+	for _, iss := range keys {
+		cert := normalizedCert(entries[iss].ClientCertSHA256)
+		if cert == "" {
+			continue
+		}
+		if prev, dup := seen[cert]; dup {
+			return fmt.Errorf("appauth: issuer %s: client_cert_sha256 is duplicated with %s: %w", iss, prev, ErrRefused)
+		}
+		seen[cert] = iss
+	}
+	return nil
 }
 
 // validate refuses a registry the runtime cannot safely run with. Configuration

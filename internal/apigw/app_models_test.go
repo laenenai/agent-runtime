@@ -266,6 +266,49 @@ func TestAppListModelsNeedsClientCert(t *testing.T) {
 	}
 }
 
+// TestAppListModelsDevLoopbackAllowsUnpinnedIssuer proves the development case:
+// on a loopback peer without a client certificate, ListModels is allowed when
+// the registry has an issuer with no certificate pin.
+func TestAppListModelsDevLoopbackAllowsUnpinnedIssuer(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	doc := `deployment_id: agent-runtime:test
+issuers:
+  - iss: https://app.example
+    jwks_url: https://app.example/jwks.json
+    dev: true
+`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write issuer file: %v", err)
+	}
+	reg, err := appauth.LoadIssuers(path, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
+	srv := httptest.NewServer(apigw.New(apigw.Config{
+		Models:       []string{"local-model", "public-model"},
+		DefaultModel: "local-model",
+		ModelClasses: map[string]string{"local-model": "local", "public-model": "public"},
+		App:          reg,
+		DeploymentID: "agent-runtime:test",
+	}, js, refusingSender{}))
+	t.Cleanup(srv.Close)
+	c := threadsv1connect.NewThreadServiceClient(srv.Client(), srv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := c.ListModels(ctx, connect.NewRequest(&threadsv1.ListModelsRequest{}))
+	if err != nil {
+		t.Fatalf("ListModels on loopback without a client certificate: %v", err)
+	}
+	if got := res.Msg.GetDefaultModel(); got != "local-model" {
+		t.Errorf("default_model = %q, want local-model", got)
+	}
+	if len(res.Msg.GetModels()) != 2 {
+		t.Errorf("models = %v, want the two configured models", res.Msg.GetModels())
+	}
+}
+
 // TestAppListModelsUnavailableWhenKVUnreachable proves an unreachable catalog
 // store answers unavailable rather than silently serving a stale fallback.
 func TestAppListModelsUnavailableWhenKVUnreachable(t *testing.T) {

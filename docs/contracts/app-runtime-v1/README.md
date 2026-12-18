@@ -451,11 +451,14 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
   under `current` on start and every 60 s, covering every model in the
   deployment's allowlist in configuration order. A LiteLLM error leaves the last
   document in place, so staleness covers the outage.
-- **Authentication:** the issuer's pinned client certificate only (`appClientCertOK`);
-  no signed object is carried or required. The issuer is identified by the
-  verified peer certificate against the registry's pins. The call is deployment
-  info with no tenant data, so the issuer's capabilities and a thread's
-  `model_policy` do not filter it.
+- **Authentication:** the issuer's pinned client certificate (`appClientCertOK`),
+  identified by the verified peer certificate against the registry's pins; no
+  signed object is carried or required. On a loopback peer a call without a
+  client certificate is allowed only when the registry has at least one issuer
+  without a pin (the development case); a non-loopback peer without a
+  certificate is always refused. The call is deployment info with no tenant
+  data, so the issuer's capabilities and a thread's `model_policy` do not filter
+  it.
 - **Staleness:** when the catalog document is missing or its `updated_at` is
   older than 5 minutes, every model in the allowlist is returned with
   `available: false` and `catalog_stale: true`; names, classes and the default
