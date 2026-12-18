@@ -64,7 +64,7 @@ R3 implementations, marked `// R4:`.
 
 ## Global Constraints
 
-- Approval and control commands: `typ` `app-approval+jwt` / `app-control+jwt` (no aliases: every `kin-…` typ is refused since the one-protocol migration), `alg` ES256, `exp − iat` ≤ 300 s, `aud` = this deployment id, replay-checked in the shared store (`kin:<iss>:<jti>`, hashed by `appauth`).
+- Approval and control commands: `typ` `app-approval+jwt` / `app-control+jwt` (no aliases: every `kin-…` typ is refused since the one-protocol migration), `alg` ES256, `exp − iat` ≤ 300 s, `aud` = this deployment id, replay-checked in the shared store (`app:<iss>:<jti>`, hashed by `appauth`).
 - One object type per endpoint: an object of another `typ` is refused with the same error as an unknown typ (§16, NAM-2). Every verifier goes through `Registry.Verify`, which reads the issuer's generation from the KV registry first (fail closed if it is unreachable: `unavailable`).
 - Action hash v1: `"sha256:" + hex(sha256(JCS({"v":1,"tool":…,"arguments":…})))` with `internal/jcs` (§9.1); a profile refusal refuses the approval request itself.
 - **Caller authentication (§2.2):** `Approve` with `app_approval` and `ApplyAppControl` require the pinned client certificate **of the command's issuer** (in dev, an issuer entry without a pin is accepted only when `RUNTIME_ENV` is not `production`); the tenant key is `tenancy.KeyFor(cmd.Iss, cmd.Tenant)` and must equal the run's/thread's owner key.
