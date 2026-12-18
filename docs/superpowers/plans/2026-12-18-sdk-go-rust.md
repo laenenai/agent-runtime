@@ -1,6 +1,6 @@
 # SDKs for Go and Rust — Implementation Plan
 
-> **Approved by the owner on 2026-12-18** (native SDKs per language, shared contract vectors; licence MIT OR Apache-2.0).
+> **Approved by the owner on 2026-12-18** (native SDKs per language, shared contract vectors; licence MIT).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -23,11 +23,11 @@
 - **No secret leaves the core in a printable form:** signing keys are opaque types whose `String()`/`Debug` print only the key id; errors name the failed rule (`typ`, `aud`, `exp`, `messages digest`), never a claim value, token, key or URL. Canary tests in both SDKs.
 - **Header and claim rules exactly as the contract** (§2.3, §2.7): ES256 for app-signed objects, EdDSA for runtime call tokens; `jku`, `x5u`, `x5c` and `jwk` ignored; unknown members refused; no `nbf` on commands; the lifetimes and the 2 KiB message-token cap.
 - **Versioning:** SDK versions follow the contract: `vX.Y.Z` where `X.Y` is the contract's version line and `Z` counts SDK releases on it. Git tags `sdk/go/vX.Y.Z` (a Go submodule tag) and `sdk/rust/vX.Y.Z`; Rust is consumed as a Cargo git dependency pinned by commit (or tag). No public registry while private.
-- **Licence:** dual **MIT OR Apache-2.0** for `sdk/go` and `sdk/rust` (`LICENSE-MIT`, `LICENSE-APACHE` in each). Kin's condition for adoption; **confirmed by the owner on 2026-12-18** (the repository itself has no licence file).
+- **Licence:** **MIT** for the whole repository (root `LICENSE`; `sdk/go` and `sdk/rust` carry a copy). Kin's condition for adoption; **confirmed by the owner on 2026-12-18** (the repository itself has no licence file).
 - Toolchains only through mise; nothing installed globally.
 
 **Rust crate (Kin's conditions for adopting the signing core; each Kin adoption still goes through Kin's own review and gate)**
-- Licence Apache-2.0 or dual MIT/Apache-2.0 (above). **MSRV 1.100**; the crate's toolchain is pinned in mise to **1.100.1** (Kin's pin), `rust-version = "1.100"` in `Cargo.toml`, and CI builds with exactly that toolchain.
+- Licence MIT (above; Kin accepts MIT). **MSRV 1.100**; the crate's toolchain is pinned in mise to **1.100.1** (Kin's pin), `rust-version = "1.100"` in `Cargo.toml`, and CI builds with exactly that toolchain.
 - **Types-agnostic core:** pure functions over `serde_json::Value` or bytes, plus small owned structs; **no prost in the core API**. Generated prost types, the Connect client and the callback server sit behind optional features (`client`, `server`), so Kin keeps its own types (prost 0.14 via kin-build).
 - **No async runtime and no I/O** in the signing and verifying helpers (`core` depends on no tokio, hyper, reqwest or std::net).
 - **Crypto on ring 0.17**, behind the default feature `ring`; no second ECDSA stack, no OpenSSL. **Decision:** ring directly for ES256 and Ed25519 compact JWS rather than jsonwebtoken, because the contract's header rules (exact `typ`, ignored `jku`/`x5u`/`x5c`/`jwk`, unknown members refused, `crit` refused) need the raw header, which jsonwebtoken's `Validation` does not expose; sha2 0.10 and hmac 0.12 as Kin uses (ring's digest is also acceptable; pick one per function and keep it).
@@ -50,7 +50,7 @@
 ### Task S1a: The Go signing core: JCS, digests and keys move into `sdk/go/core`
 
 **Files:**
-- Create: `sdk/go/go.mod` (module `github.com/laenenai/agent-runtime/sdk/go`, Go version as the root), `sdk/go/core/jcs.go` (moved from `internal/jcs`, unchanged behaviour), `sdk/go/core/digest.go` (`MessagesDigest`, `InputsDigest`, `OutputsDigest`, `ActionHash`, moved from `internal/appauth`), `sdk/go/core/keys.go` (`AppKey`, `TenancyKey`, `PersonKey`; the `ap_`/`tn_`/`ps_` derivations of §12d.2), `sdk/go/core/vectors_test.go`, `sdk/go/core/contract.go` (`ContractCommit`, generated), `sdk/go/LICENSE-MIT`, `LICENSE-APACHE`
+- Create: `sdk/go/go.mod` (module `github.com/laenenai/agent-runtime/sdk/go`, Go version as the root), `sdk/go/core/jcs.go` (moved from `internal/jcs`, unchanged behaviour), `sdk/go/core/digest.go` (`MessagesDigest`, `InputsDigest`, `OutputsDigest`, `ActionHash`, moved from `internal/appauth`), `sdk/go/core/keys.go` (`AppKey`, `TenancyKey`, `PersonKey`; the `ap_`/`tn_`/`ps_` derivations of §12d.2), `sdk/go/core/vectors_test.go`, `sdk/go/core/contract.go` (`ContractCommit`, generated), `sdk/go/LICENSE` (MIT)
 - Modify: root `go.mod` (`require` + `replace => ./sdk/go`), `internal/appauth/{actionhash,message,inputs}.go` and `internal/tenancy/tenancy.go` (call the core; keep their exported names as thin wrappers so call sites don't move), delete `internal/jcs/`
 - Create: `internal/conformance/sdk_boundary_test.go`
 
@@ -109,7 +109,7 @@
 ### Task S3a: Rust crate `agent-runtime-sdk`: the core
 
 **Files:**
-- Create: `sdk/rust/Cargo.toml` (package `agent-runtime-sdk`, edition 2024, `rust-version = "1.100"`, licence `MIT OR Apache-2.0`, features `default = ["ring"]`, `ring`, `client`, `server`), `sdk/rust/rust-toolchain.toml` is **not** used (mise pins), `sdk/rust/src/lib.rs` (`#![forbid(unsafe_code)]`, `pub const CONTRACT_COMMIT: &str` generated), `src/jcs.rs`, `src/digest.rs` (messages, inputs, outputs, action hash over `serde_json::Value`/bytes), `src/keys.rs` (`app_key`, `tenancy_key`, `person_key`), `src/jws.rs` (ES256 sign, ES256/EdDSA verify on ring; header rules), `src/objects.rs` (owned claim structs with serde; builders), `src/verify.rs` (`verify_call_token(raw, &JwkSet, &CallExpect, now)`), `src/secret.rs` (`SigningKey` with `ZeroizeOnDrop`, opaque `Debug`), `tests/vectors.rs`, `deny.toml`, `LICENSE-MIT`, `LICENSE-APACHE`
+- Create: `sdk/rust/Cargo.toml` (package `agent-runtime-sdk`, edition 2024, `rust-version = "1.100"`, licence `MIT`, features `default = ["ring"]`, `ring`, `client`, `server`), `sdk/rust/rust-toolchain.toml` is **not** used (mise pins), `sdk/rust/src/lib.rs` (`#![forbid(unsafe_code)]`, `pub const CONTRACT_COMMIT: &str` generated), `src/jcs.rs`, `src/digest.rs` (messages, inputs, outputs, action hash over `serde_json::Value`/bytes), `src/keys.rs` (`app_key`, `tenancy_key`, `person_key`), `src/jws.rs` (ES256 sign, ES256/EdDSA verify on ring; header rules), `src/objects.rs` (owned claim structs with serde; builders), `src/verify.rs` (`verify_call_token(raw, &JwkSet, &CallExpect, now)`), `src/secret.rs` (`SigningKey` with `ZeroizeOnDrop`, opaque `Debug`), `tests/vectors.rs`, `deny.toml`, `LICENSE` (MIT)
 
 - [ ] **Step 1: Failing tests:** `jcs_vectors` (every canonical, refused and action-hash vector; `unsafe_number` refusal identical to `reference/jcs.py`); `messages_vectors` (6 + output grant); `key_vectors`; `inputs_vector`; `verify_header_rules` (the same table as Go); `signed_objects_verify_in_runtime` (a fixture file of tokens the Rust core signed, checked by a Go test in the root module: `TestRustSignedObjectsVerify`); `no_secret_in_debug_or_errors`; `core_has_no_io` (a `cargo tree` check in `sdk-check`).
 - [ ] **Step 2–3:** FAIL, implement.
