@@ -417,6 +417,8 @@ func (s *AppControl) listEndedThreadRuns(ctx restate.Context, in EndThreadInput,
 	return restate.Run(ctx, func(rc restate.RunContext) ([]endThreadRun, error) {
 		cctx, cancel := context.WithTimeout(rc, endThreadListTimeout)
 		defer cancel()
+		// TODO(runrecord-index): List scans every tenant's run records to find
+		// this one thread's runs; index run records by thread instead.
 		entries, listErr := s.Records.List(cctx)
 		if listErr != nil {
 			return nil, listErr
