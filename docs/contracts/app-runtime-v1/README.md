@@ -249,6 +249,7 @@ Any app integrates through this contract as its own issuer (§2.2, §16). Kin, t
   | `files` | the run reads app files mid-run (`GetFileLink`, C1) and asks the app for upload grants (`GetOutputGrant`, C2) | files only through input links in the message (`input_files`), and outputs leave **only through the output grant in `SendMessage`** (`output_grant`, §2.4, bound by the token's `outputs` claim); nothing is fetched or granted mid-run |
   | `restore` | the restore sweep reads the app's `ListCommandsSince` | the runtime replays the app's applied commands from its own command journal, kept outside the restorable stores, under the four rules of §12.9 |
   | `jobs` | `RunJob` / `ReportJobResult` | no jobs |
+  | `tools` (change TG-1) | `tools: {endpoint, audience, policy?, limits?}`; the runtime offers the app's MCP tools (through toolgw) to that app's runs, as `app/<tool>` (§12f) | no app-hosted tools |
 - **Caller authentication, as defence in depth:** `CreateThread`,
   `UpdateThreadSettings`, `SendMessage` (§2.4), `Approve` with an app command
   and `ApplyAppControl` also require the app's service credential (mTLS with
@@ -494,6 +495,10 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
 `signals`, `skills`) and one whose scopes accept `skill` or `tool` (`memory`,
 `connections`); the runtime refuses such an issuer entry at load. Conformance AUD-5.
 
+- **The `tools` audience (change TG-1).** Its audience must be **unique across all capabilities** of every issuer entry (§2.6, AUD-5). Two explicit, narrowed exceptions:
+  - **to AUD-5's one-act-kind-per-audience rule:** the `tools` audience is the one audience that takes both `act` kinds, and only with the matching `typ`: `act.kind` `tool` only in a `runtime-tool+jwt` (`tools/call`), `act {runtime, toolgw}` only in a `runtime-tool-list+jwt` (`tools/list`);
+  - **to the rule that `act = runtime` tokens stay inside the runtime:** the list token (§12f.2) is the one `runtime`-act token sent to an app.
+
 | Scope | Accepted `act.kind` | Notes |
 |---|---|---|
 | `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
@@ -501,6 +506,8 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
 | `memory.*`, `data.*` (§12.4) | `skill` or `tool`, never `runtime` | see below |
 | `files.read`, `files.write` (§12a, §12b) | `skill` or `tool` | |
 | `jobs.report` (job call token), `connect.report` (connect call token), `commands.sync` and `connections.report` (sync call token) (§12d) | `runtime` only | run-less runtime reports bound to an app-issued object (§12d.4) |
+| a bare tool name (`runtime-tool+jwt`, `tools/call`, §12f.1) | `tool` only | `name` is the qualified name |
+| `tools/list` (`runtime-tool-list+jwt`, §12f.2) | `runtime` only, `name` `toolgw` | the one `runtime`-act token sent to an app |
 
 - **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
   Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
@@ -512,7 +519,8 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
 - **Names in `act`** are qualified names (§12c), for skills and tools alike.
 - **`act = runtime` tokens stay inside the runtime.** They never enter a skill
   or tool sandbox. Each sandboxed actor receives only tokens minted with its
-  own `act`.
+  own `act`. **Exception (change TG-1):** the list token (§12f.2) is the one
+  `runtime`-act token sent to an app.
 
 ### 2.7 Rules for all signed objects
 
@@ -532,6 +540,17 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
   `expires_at`, `written_at`) are `google.protobuf.Timestamp`, RFC 3339 in
   JSON; no signed object has an `_at` member.
 - **`typ` is checked everywhere**, so no object can stand in for another.
+  The object types:
+
+  | `typ` | Signed by | Object |
+  |---|---|---|
+  | `app-thread-settings+jwt`, `app-message+jwt`, `app-approval+jwt`, `app-control+jwt`, `app-watch+jwt`, `app-connect+jwt`, `app-connect-confirm+jwt`, `app-connection+jwt`, `app-job+jwt` | the app (ES256) | §2.3, §2.4, §9, §10, §2.2, §12d, §12b |
+  | `runtime-call+jwt` and its job, connect and sync variants | the runtime (EdDSA) | §2.5, §12b, §12d |
+  | `runtime-tool-context+jwt` | the runtime (EdDSA) | §12e |
+  | `runtime-tool+jwt` (change TG-2) | the runtime (EdDSA) | the tool call token, §12f.1 |
+  | `runtime-tool-list+jwt` (change TG-2) | the runtime (EdDSA) | the list token, §12f.2 |
+
+  Both tool `typ`s are refused at every §2.5 endpoint, and a `runtime-call+jwt` is refused at an app's `tools` endpoint (§12f.3).
 - **Unknown `kid`:** the verifier refetches the issuer's JWKS once, at most
   once per 60 s per issuer, then refuses.
 
@@ -1719,7 +1738,8 @@ characters.
 - **Skills:**
   `^(platform|org|space/spc_<id>|personal/idn_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
 - **Tools:**
-  `^(builtin|app|mcp/con_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
+  `^(builtin|app|mcp/con_<id>|<provider>)/[a-z0-9][a-z0-9._-]{0,62}$`
+  - **Change TG-3:** tool names gain `<provider>/<tool>` for operator-configured providers. `<provider>` is a provider name: `^[a-z][a-z0-9-]{1,30}$`, not `app`, `builtin`, `mcp` or `local` (toolgw design `docs/specs/2026-12-18-toolgw-design.md` §4.2).
 - **Kin ids** (`<id>` above, and in `agent`, `grant`, citations and file
   ids) are a prefix of 2 to 4 lowercase letters, `_`, then a 26-character
   uppercase Crockford base32 ULID (`[0-9A-HJKMNP-TV-Z]{26}`), for example
@@ -2235,6 +2255,58 @@ both per thread and per message.
   servers run on Node), and Envoy 60 KiB (`max_request_headers_kb`). So
   `Agent-Context` (≤ 2 KiB) plus a provider's `Authorization` token (often 1
   to 4 KiB) fits all three. The cap is not raised further.
+
+## 12f. Tool tokens (change TG-2)
+
+The tool tokens are contract objects on the §2.5 call-token model, because app tool servers verify them. toolgw, the runtime's MCP tool gateway, forwards them to an app's `tools` endpoint (§2.2, change TG-1); see the toolgw design `docs/specs/2026-12-18-toolgw-design.md`.
+
+### 12f.1 The tool call token
+
+One per `tools/call`:
+
+| Claim | Value |
+|---|---|
+| header `typ`, `alg`, `kid` | `runtime-tool+jwt`, `EdDSA`, a key from the runtime JWKS |
+| `iss` | the runtime's deployment id (the thread's deployment) |
+| `aud` | the app's `tools` audience (or, for a `runtime_token` provider, the provider's name; toolgw design `docs/specs/2026-12-18-toolgw-design.md` §4.2) |
+| `app` | the issuer's app key `ap_…` (§12d.2) |
+| `sub` | the run's person, whom the app authorises in `tenant` and `space` |
+| `tenant`, `space`, `thread` | copied from the run, as §2.5 |
+| `mjti` | the run's binding (§2.9) |
+| `agent`, `grant` | copied from the run's message token, as §2.5; absent when it has none (§2.10, §12.8) |
+| `act` | `{"kind": "tool", "name": "app/<tool>"}` (§2.6; the qualified name, `<provider>/<tool>` for a provider) |
+| `scope` | exactly the **bare upstream tool name** as the app lists it (no `app_` or provider prefix) |
+| `args` | the **action hash v1** (§9.1) over `{"v": 1, "tool": <act.name>, "arguments": <the call's arguments object>}` |
+| `approval` | the approval id, present exactly when the policy required an approval for this call |
+| `label` | the run's label in the §3.1 encoding: `{"level": …, "compartments": [sorted]}` |
+| `jti` | unique; **single use at the app** per `tools/call` |
+| `iat`, `exp` | `exp − iat` ≤ 60 s; no `nbf` |
+
+### 12f.2 The list token
+
+For `tools/list` only: an app+tenant service token with its own header `typ` **`runtime-tool-list+jwt`** (so `typ` separates the two tokens, §2.7) and exactly the claims `iss`, `aud` (the app's `tools` audience), `app`, `tenant`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, `jti`, `iat`, `exp` ≤ 60 s. No `sub`, `space`, `thread`, `mjti`, `agent`, `grant`, `label`, `args` or `approval`. The app answers with its **static, tenant-wide catalogue** (no person content); every gate is applied at call time.
+
+### 12f.3 What the app checks
+
+On every request:
+- **method bound to token kind:** `tools/list` requires `typ` `runtime-tool-list+jwt`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, and **no** `sub` or `mjti`; `tools/call` requires `typ` `runtime-tool+jwt` and `act.kind` `tool`; **any other MCP method is refused**. This binding, not the `/` in names, is what keeps the two tokens apart. A `runtime-call+jwt` is refused here, and both tool `typ`s are refused at every §2.5 endpoint;
+- the signature against the runtime JWKS **pinned per deployment id from the app's own configuration**, never from the token; one refetch on an unknown `kid`, then refused;
+- `iss` equals the deployment the app created the thread at (the list token: a deployment the app uses for that tenant);
+- `aud` is its `tools` audience and `app` is its own key;
+- the §2.7 rules: ±60 s leeway, lifetime from `iat`, maximum 60 s;
+- `jti` unused (kept until `exp` plus the leeway), then recorded; **for the list token too**;
+- on `tools/list`: `tenant` is a known, not suspended tenant of this app (otherwise refused);
+- `scope` equals the called tool's name in the JSON-RPC request;
+- `args` equals its own recomputation over the received arguments;
+- `mjti` names a run of a thread that has not ended (§2.9); `agent` and `grant` per §2.10 and §12.8;
+- `sub` has the right to the tool in `tenant` and `space`;
+- the tool's maximum sensitivity covers `label` (§3.1), otherwise refused;
+- `approval`, when the app's policy for the tool requires one, names a decided approval for this run and action hash;
+- **results** come back labelled per §11.2 (each item carries a `SensitivityLabel`; the runtime raises the run's label by the join).
+
+### 12f.4 What toolgw forwards
+
+The token unchanged and the JSON-RPC request unchanged (it reads only `method` and `params.name`; the `arguments` bytes are forwarded as received), so the app's `args` recomputation matches. toolgw holds no signing key (toolgw design `docs/specs/2026-12-18-toolgw-design.md` §5).
 
 ## 13. Kin obligations
 
@@ -3232,3 +3304,12 @@ subjects. Kin accepted this erratum with two additions.
 | Per-app model key | §2.2: optional `litellm_key_ref`, exactly `model-keys/<name>`; an unreadable key refuses the model call (`model_key_unavailable`), no fallback (MET-3, MET-5). |
 | Model-call metadata | §2.2: `{app, tenancy}` with a keyed, versioned tenancy tag (`tm<v>_…`, HMAC under the runtime-only secret `runtime/telemetry/tenancy-tag`), never the `tn_` key; fails closed (MET-4, MET-6, MET-7). LiteLLM is inside the trust boundary; no callback sends metadata out. |
 | What apps sign or send | Unchanged. |
+
+### Change TG-1..TG-3 (2026-12-18, approved by the owner; reviewed by the Kin lead): tool tokens and app-hosted tools
+
+| Item | Disposition |
+|---|---|
+| TG-1 `tools` capability | §2.2 (capability row), §2.6 (the `tools` audience: unique across all capabilities; the narrowed exceptions to AUD-5 and to "`act = runtime` tokens stay inside the runtime"). |
+| TG-2 tool tokens | §12f: the call token `runtime-tool+jwt` (§12f.1) and the list token `runtime-tool-list+jwt` (§12f.2) on the §2.5 call-token model; what the app checks (§12f.3) and what toolgw forwards (§12f.4); both `typ`s in §2.7. Conformance TGW-1..TGW-24. |
+| TG-3 qualified names | §12c: `<provider>/<tool>` for operator-configured providers. |
+| Source | toolgw design `docs/specs/2026-12-18-toolgw-design.md` §7.5 at `f57fea2`, carried over word for word except for headings, cross-references to the design, the §2.2 row and §2.6 placement of TG-1, the written-out provider-name rule of TG-3, and the new §2.7 `typ` table. |
