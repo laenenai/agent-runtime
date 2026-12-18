@@ -1,32 +1,52 @@
 #!/usr/bin/env bash
 # End-to-end verification of the dev telemetry export: send one Kin-style
 # SendMessage through the dev issuer and prove the trace, its span attributes and
-# its logs reached Kin's OpenObserve with no forbidden key or canary value.
+# its logs reached agent-runtime's own OpenObserve with no forbidden key or
+# canary value.
 #
-# It starts and stops nothing. It requires Kin's OpenObserve on 15080 and the
-# shared dev stack (`mise run dev`) already running; a missing OpenObserve exits
-# 2 with the start command, because it belongs to Kin's repository. The
-# presence/absence key lists come from internal/telemetry/cmd/keys, the same
-# lists the Go canary tests use.
+# It starts and stops nothing, and only reads from OpenObserve. By default it
+# checks our instance (127.0.0.1:${AR_OPENOBSERVE_PORT:-15180}, credentials from
+# the git-ignored deploy/dev/openobserve/.credentials). With
+# OBSERVE_FORWARD_KIN=1 (the stack started with the forward-kin collector) it
+# also checks that the same trace id reached Kin's instance (read-only, port
+# KIN_OPENOBSERVE_PORT, default 15080), so cross-boundary trace links can be
+# followed. The presence/absence key lists come from
+# internal/telemetry/cmd/keys, the same lists the Go canary tests use.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-obs_port="${OPENOBSERVE_HTTP_PORT:-15080}"
-obs_org="${OPENOBSERVE_ORG:-default}"
-obs_user="${OPENOBSERVE_ROOT_USER_EMAIL:-root@example.com}"
-obs_pass="${OPENOBSERVE_ROOT_PASSWORD:-Complexpass!123}"
+obs_port="${AR_OPENOBSERVE_PORT:-15180}"
+obs_org="${AR_OPENOBSERVE_ORG:-default}"
+obs_creds="deploy/dev/openobserve/.credentials"
+if [[ ! -r $obs_creds ]]; then
+  echo "observe: no ${obs_creds}; start the dev stack first: mise run dev" >&2
+  exit 2
+fi
+# shellcheck source=/dev/null
+source "$obs_creds"
+obs_user="$AR_OPENOBSERVE_USER"
+obs_pass="$AR_OPENOBSERVE_PASSWORD"
 obs_base="http://127.0.0.1:${obs_port}"
+if [[ $obs_port == 15080 ]]; then
+  echo "observe: AR_OPENOBSERVE_PORT=15080 is Kin's instance, not ours" >&2
+  exit 2
+fi
 
 issuer="${AR_DEV_ISSUER_URL:-http://127.0.0.1:${AR_DEV_ISSUER_PORT:-18095}}"
 api="${AR_APIGW_URL:-http://127.0.0.1:${AR_APIGW_PORT:-8088}}"
 bound_seconds="${OBSERVE_BOUND_SECONDS:-60}"
 
-if ! curl -fsS --max-time 5 -u "${obs_user}:${obs_pass}" "${obs_base}/healthz" >/dev/null 2>&1; then
-  echo "observe: OpenObserve is not answering on ${obs_base}" >&2
-  echo "observe: start Kin's observe profile from its repository:" >&2
-  echo "  (cd /Users/plaenen/Documents/github/rust-actor && docker compose --profile observe up -d openobserve)" >&2
+if ! curl -fsS --max-time 5 "${obs_base}/healthz" >/dev/null 2>&1; then
+  echo "observe: our OpenObserve is not answering on ${obs_base}; start the dev stack: mise run dev" >&2
   exit 2
+fi
+if [[ ${OBSERVE_FORWARD_KIN:-} == 1 ]]; then
+  kin_base="http://127.0.0.1:${KIN_OPENOBSERVE_PORT:-15080}"
+  if ! curl -fsS --max-time 5 "${kin_base}/healthz" >/dev/null 2>&1; then
+    echo "observe: OBSERVE_FORWARD_KIN=1 but Kin's OpenObserve is not answering on ${kin_base}" >&2
+    exit 2
+  fi
 fi
 
 if ! curl -fsS --max-time 5 "${issuer}/.well-known/jwks.json" >/dev/null 2>&1; then
@@ -165,7 +185,8 @@ export OBSERVE_BASE="$obs_base" OBSERVE_ORG="$obs_org" \
   OBSERVE_BOUND_SECONDS="$bound_seconds" \
   MUST_APPEAR="$(jq -r '.must_appear | join(",")' <<<"$keys_json")" \
   MUST_NEVER_APPEAR="$(jq -r '.must_never_appear | join(",")' <<<"$keys_json")" \
-  OBSERVE_JTI="$jti" OBSERVE_CANARY="$canary" OBSERVE_RUN_ID="$run_id"
+  OBSERVE_JTI="$jti" OBSERVE_CANARY="$canary" OBSERVE_RUN_ID="$run_id" \
+  OBSERVE_TRACE_FILE="$tmp/trace_id"
 python3 - <<'PY'
 import base64
 import json
@@ -387,9 +408,43 @@ forbidden_hits(linked, "linked logs")
 recent_logs = search_hits("logs", f"SELECT * FROM \"default\" WHERE service_name IN ({services_sql})")
 forbidden_hits(recent_logs, "recent logs")
 
+with open(os.environ["OBSERVE_TRACE_FILE"], "w") as f:
+    f.write(trace_id)
 print(
     f"observe: verified trace {trace_id} (run {run_id}, correlation {jti}) "
     f"with {len(trace_hits)} span(s), {len(linked)} linked log record(s) "
     f"and {len(recent_logs)} recent log record(s) checked"
 )
 PY
+
+# 7. With forwarding, the same trace id must be in Kin's instance too. Read-only:
+# one search, never a write.
+if [[ ${OBSERVE_FORWARD_KIN:-} == 1 ]]; then
+  KIN_BASE="$kin_base" KIN_ORG="${KIN_OPENOBSERVE_ORG:-default}" \
+    KIN_USER="${KIN_OPENOBSERVE_USER:-root@example.com}" \
+    KIN_PASS="${KIN_OPENOBSERVE_PASSWORD:-Complexpass!123}" \
+    TRACE_ID="$(cat "$tmp/trace_id")" OBSERVE_BOUND_SECONDS="$bound_seconds" python3 - <<'PY'
+import base64, json, os, time, urllib.request
+base, org, trace_id = os.environ["KIN_BASE"], os.environ["KIN_ORG"], os.environ["TRACE_ID"]
+auth = "Basic " + base64.b64encode(f"{os.environ['KIN_USER']}:{os.environ['KIN_PASS']}".encode()).decode()
+deadline = time.time() + int(os.environ["OBSERVE_BOUND_SECONDS"])
+while time.time() < deadline:
+    now = time.time_ns() // 1_000
+    body = json.dumps({"query": {"sql": f"SELECT trace_id FROM \"default\" WHERE trace_id = '{trace_id}'",
+                                 "start_time": now - 300_000_000, "end_time": now + 60_000_000,
+                                 "from": 0, "size": 1}, "search_type": "other"}).encode()
+    req = urllib.request.Request(f"{base}/api/{org}/_search?type=traces", data=body, method="POST",
+                                 headers={"content-type": "application/json", "authorization": auth})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as res:
+            if json.loads(res.read()).get("hits"):
+                print(f"observe: trace {trace_id} is also in Kin's OpenObserve")
+                raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+    time.sleep(1)
+raise SystemExit(f"observe: trace {trace_id} did not reach Kin's OpenObserve through the collector")
+PY
+fi

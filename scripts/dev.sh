@@ -13,6 +13,20 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# --- ports -----------------------------------------------------------------
+#
+# Every host port this stack binds, and Kin's reserved list, live in
+# scripts/ports.sh. A port in Kin's list, or held by a process that is not one
+# of this stack's own containers, refuses the start before anything runs.
+# shellcheck source=scripts/ports.sh
+source scripts/ports.sh
+if ! check_kin_ports; then
+  exit 1
+fi
+if ! check_ports_free; then
+  exit 1
+fi
+
 # RESET=1 discards all dev data before the stack starts; see mise run dev:reset.
 if [[ ${RESET:-} == 1 ]]; then
   bash scripts/dev-reset.sh
@@ -55,42 +69,87 @@ nats_artctl_password="dev-artctl-password"
 
 # --- telemetry -------------------------------------------------------------
 #
-# Export to Kin's OpenObserve only when it answers on 15080. The endpoint and
-# the Basic auth header come from the environment or Kin's dev defaults; neither
-# is ever printed or written to a file. The standard OTEL_* variables are for
-# the Go processes; agentgateway's exporter takes a full /v1/traces URL and a
-# CEL-quoted header value, so it gets its own pair.
-obs_port="${AR_OPENOBSERVE_PORT:-15080}"
-obs_org="${OPENOBSERVE_ORG:-default}"
-obs_email="${OPENOBSERVE_ROOT_USER_EMAIL:-root@example.com}"
-obs_pass="${OPENOBSERVE_ROOT_PASSWORD:-Complexpass!123}"
-otel_endpoint=""
-otel_headers=""
-otel_logs_exporter=""
-agentgateway_otel_endpoint=""
-agentgateway_otel_headers=""
-if curl -fsS --max-time 2 -u "${obs_email}:${obs_pass}" \
-  "http://127.0.0.1:${obs_port}/healthz" >/dev/null 2>&1; then
+# Telemetry goes to agent-runtime's own OpenObserve (compose service
+# openobserve, 127.0.0.1:${AR_OPENOBSERVE_PORT:-15180}). Its dev-only root
+# credentials are generated once into deploy/dev/openobserve/.credentials
+# (mode 0600, git-ignored) and never printed. With OBSERVE_FORWARD_KIN=1 every
+# exporter points at an OpenTelemetry Collector (profile forward-kin) that fans
+# each signal out to ours and to Kin's OpenObserve (KIN_OPENOBSERVE_*; Kin's dev
+# defaults otherwise). Without it nothing is sent to Kin's instance.
+#
+# The standard OTEL_* variables are for the Go processes; agentgateway's
+# exporter takes a full /v1/traces URL and a CEL-quoted header value, so it gets
+# its own pair.
+obs_port="$(ar_port AR_OPENOBSERVE_PORT)"
+obs_org="${AR_OPENOBSERVE_ORG:-default}"
+obs_creds="deploy/dev/openobserve/.credentials"
+if [[ ! -s $obs_creds ]]; then
+  mkdir -p "$(dirname "$obs_creds")"
+  (
+    umask 077
+    # OpenObserve wants upper, lower, digit and symbol; the random part is the
+    # secret.
+    obs_random="$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)"
+    printf 'AR_OPENOBSERVE_USER=%s\nAR_OPENOBSERVE_PASSWORD=%s\n' \
+      "dev@agent-runtime.local" "Ar1!${obs_random}" >"$obs_creds"
+  )
+fi
+chmod 600 "$obs_creds"
+# shellcheck source=/dev/null
+source "$obs_creds"
+export AR_OPENOBSERVE_USER AR_OPENOBSERVE_PASSWORD AR_OPENOBSERVE_ORG="$obs_org"
+obs_basic="$(printf '%s:%s' "$AR_OPENOBSERVE_USER" "$AR_OPENOBSERVE_PASSWORD" | base64 | tr -d '\n')"
+
+compose_profiles=()
+if [[ ${OBSERVE_FORWARD_KIN:-} == 1 ]]; then
+  compose_profiles=(--profile forward-kin)
+  kin_obs_port="${KIN_OPENOBSERVE_PORT:-15080}"
+  kin_obs_org="${KIN_OPENOBSERVE_ORG:-default}"
+  kin_basic="$(printf '%s:%s' "${KIN_OPENOBSERVE_USER:-root@example.com}" \
+    "${KIN_OPENOBSERVE_PASSWORD:-Complexpass!123}" | base64 | tr -d '\n')"
+  collector_port="$(ar_port AR_OTEL_COLLECTOR_PORT)"
+  export AR_OURS_AUTH="Basic ${obs_basic}" \
+    AR_KIN_AUTH="Basic ${kin_basic}" \
+    AR_KIN_ENDPOINT="http://host.docker.internal:${kin_obs_port}/api/${kin_obs_org}"
+  otel_endpoint="http://127.0.0.1:${collector_port}"
+  otel_headers=""
+  agentgateway_otel_endpoint="http://otel-collector:4318/v1/traces"
+  agentgateway_otel_headers=""
+  echo "telemetry: ours (127.0.0.1:${obs_port}) and Kin's (127.0.0.1:${kin_obs_port}) through the collector on 127.0.0.1:${collector_port}"
+else
   otel_endpoint="http://127.0.0.1:${obs_port}/api/${obs_org}"
-  otel_basic="$(printf '%s:%s' "$obs_email" "$obs_pass" | base64 | tr -d '\n')"
-  otel_headers="Authorization=Basic ${otel_basic}"
-  otel_logs_exporter="otlp"
-  agentgateway_otel_endpoint="http://host.docker.internal:${obs_port}/api/${obs_org}/v1/traces"
-  agentgateway_otel_headers="Authorization=\"Basic ${otel_basic}\""
+  otel_headers="Authorization=Basic ${obs_basic}"
+  agentgateway_otel_endpoint="http://openobserve:5080/api/${obs_org}/v1/traces"
+  agentgateway_otel_headers="Authorization=\"Basic ${obs_basic}\""
+  echo "telemetry: our OpenObserve on 127.0.0.1:${obs_port}"
 fi
 export OTEL_EXPORTER_OTLP_ENDPOINT="$otel_endpoint" \
   OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf" \
   OTEL_EXPORTER_OTLP_HEADERS="$otel_headers" \
-  OTEL_LOGS_EXPORTER="$otel_logs_exporter" \
+  OTEL_LOGS_EXPORTER="otlp" \
   AR_AGENTGATEWAY_OTEL_ENDPOINT="$agentgateway_otel_endpoint" \
   AR_AGENTGATEWAY_OTEL_HEADERS="$agentgateway_otel_headers"
+
+# await_openobserve: waits up to 60 s for our OpenObserve's /healthz.
+await_openobserve() {
+  local deadline=$((SECONDS + 60))
+  while ((SECONDS < deadline)); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${obs_port}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "dev: our OpenObserve did not answer /healthz on 127.0.0.1:${obs_port} within 60s — see: docker compose -f deploy/dev/compose.yaml logs openobserve" >&2
+  return 1
+}
 
 # `mise run dev-up` starts just the containers; it still needs the same
 # certificates and encryption key, so it comes through this path rather than
 # asking the developer to reproduce the generation by hand.
 if [[ ${1:-} == "--infra-only" ]]; then
   echo "infra: docker compose up -d --build"
-  docker compose -f deploy/dev/compose.yaml up -d --build
+  docker compose -f deploy/dev/compose.yaml ${compose_profiles[@]+"${compose_profiles[@]}"} up -d --build
+  await_openobserve
   exit 0
 fi
 
@@ -98,8 +157,10 @@ nats_port="${AR_NATS_PORT:-14222}"
 ingress_port="${AR_RESTATE_INGRESS_PORT:-18080}"
 admin_port="${AR_RESTATE_ADMIN_PORT:-19070}"
 searxng_port="${AR_SEARXNG_PORT:-18888}"
-runtime_addr=":9080"
-apigw_addr=":8088"
+runtime_port="$(ar_port AR_RUNTIME_PORT)"
+apigw_port="$(ar_port AR_APIGW_PORT)"
+runtime_addr=":${runtime_port}"
+apigw_addr=":${apigw_port}"
 logs="build/dev/logs"
 
 nats_url="nats://127.0.0.1:${nats_port}"
@@ -268,7 +329,10 @@ mise exec -- go run ./cmd/gatewayctl -baseline \
   -out deploy/dev/agentgateway/config.yaml
 
 echo "infra: docker compose up -d --build"
-docker compose -f deploy/dev/compose.yaml up -d --build
+docker compose -f deploy/dev/compose.yaml ${compose_profiles[@]+"${compose_profiles[@]}"} up -d --build
+if ! await_openobserve; then
+  exit 1
+fi
 # gatewayctl renders the gateway's config.yaml from config.tmpl.yaml at
 # start-up, and a running gateway only reloads a file whose contents changed.
 # Recreate both on every start so a changed template is rendered and applied.
@@ -291,13 +355,14 @@ fi
 # and a grep on the mount list is the readiness signal that says so.
 openbao_deadline=$((SECONDS + 30))
 while ((SECONDS < openbao_deadline)); do
-  if curl -fsS -H "X-Vault-Token: $openbao_token" "$openbao_url/v1/sys/mounts" 2>/dev/null | grep -q '"transit/"'; then
+  mounts="$(curl -fsS -H "X-Vault-Token: $openbao_token" "$openbao_url/v1/sys/mounts" 2>/dev/null || true)"
+  if grep -q '"transit/"' <<<"$mounts" && grep -q '"runtime/"' <<<"$mounts" && grep -q '"model-keys/"' <<<"$mounts"; then
     break
   fi
   sleep 0.3
 done
 if ((SECONDS >= openbao_deadline)); then
-  echo "dev: OpenBao never showed the transit mount — see: docker compose -f deploy/dev/compose.yaml logs openbao-init" >&2
+  echo "dev: OpenBao never showed the transit, runtime and model-keys mounts — see: docker compose -f deploy/dev/compose.yaml logs openbao-init" >&2
   exit 1
 fi
 # MCP is optional: the runtime retries discovery, so a slow gateway only delays
@@ -331,6 +396,17 @@ if [[ -d cmd/artctl ]]; then
   build_targets+=(./cmd/artctl)
 fi
 mise exec -- go build -o build/bin/ "${build_targets[@]}"
+
+# Every model call carries a keyed tenancy tag (contract T-1); its secret is
+# created once in OpenBao by artctl, the only writer, and never printed. A
+# runtime without it refuses every model call (model_key_unavailable).
+if ! (
+  export OPENBAO_ADDR="$openbao_url" OPENBAO_TOKEN="$openbao_token"
+  build/bin/artctl tenancy-tag init
+) >>"$logs/artctl.log" 2>&1; then
+  echo "dev: creating the tenancy-tag secret failed — see $logs/artctl.log" >&2
+  exit 1
+fi
 
 # --- start -----------------------------------------------------------------
 
@@ -380,12 +456,12 @@ done
 children+=("$!")
 names+=(runtime)
 
-if ! await_port 9080 30 runtime; then
+if ! await_port "$runtime_port" 30 runtime; then
   echo "dev: runtime did not listen on ${runtime_addr} within 30s — see $logs/runtime.log" >&2
   exit 1
 fi
 
-if ! RESTATE_ADMIN_URL="http://localhost:${admin_port}" deploy/dev/register.sh >>"$logs/register.log" 2>&1; then
+if ! RESTATE_ADMIN_URL="http://localhost:${admin_port}" RUNTIME_URL="http://host.docker.internal:${runtime_port}" deploy/dev/register.sh >>"$logs/register.log" 2>&1; then
   echo "dev: registering the runtime with Restate failed — see $logs/register.log" >&2
   exit 1
 fi
@@ -446,7 +522,7 @@ fi
 children+=("$!")
 names+=(apigw)
 
-if ! await_port 8088 30 apigw; then
+if ! await_port "$apigw_port" 30 apigw; then
   echo "dev: apigw did not listen on ${apigw_addr} within 30s — see $logs/apigw.log" >&2
   exit 1
 fi

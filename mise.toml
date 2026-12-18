@@ -89,7 +89,15 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
 
 [tasks.check]
 description = "The merge gate."
-depends = ["fmt-check", "lint", "build", "test-all", "generate-check", "vuln"]
+depends = ["fmt-check", "lint", "build", "test-all", "generate-check", "vuln", "observe:dashboards:check", "scripts-test"]
+
+[tasks.scripts-test]
+description = "Dev-script guards: default ports unique and outside Kin's list, the dashboard loader never targets Kin's OpenObserve, and (when LITELLM_URL/LITELLM_API_KEY are set) no LiteLLM callback leaves the trust boundary."
+run = """
+bash scripts/dev_ports_test.sh
+bash scripts/observe_dashboards_test.sh
+bash scripts/litellm_callbacks_check.sh
+"""
 
 [tasks.dev]
 description = "Start the whole dev stack against the opencode LiteLLM and supervise it (see README)."
@@ -127,8 +135,16 @@ description = "End-to-end smoke test against a running dev stack (see README)."
 run = "bash scripts/smoke.sh"
 
 [tasks."observe:verify"]
-description = "Send one Kin-style message through the dev stack and verify its telemetry reached Kin's OpenObserve."
+description = "Send one Kin-style message through the dev stack and verify its telemetry reached our OpenObserve (and, with OBSERVE_FORWARD_KIN=1, that the same trace reached Kin's, read-only)."
 run = "bash scripts/observe-verify.sh"
+
+[tasks."observe:dashboards:check"]
+description = "Offline: parse the OpenObserve dashboards and prove their metrics and labels exist and they are neutral."
+run = "bash scripts/observe-dashboards.sh check"
+
+[tasks."observe:dashboards:load"]
+description = "Import the dashboards into OpenObserve (default: our dev instance on 15180; never Kin's)."
+run = "bash scripts/observe-dashboards.sh load"
 
 [tasks.image-docker]
 description = "Build agent-sandbox-<variant>:dev for the local docker backend; arg: [variant], default base (e.g. docs)."
