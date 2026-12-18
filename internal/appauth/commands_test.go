@@ -401,6 +401,32 @@ func TestControlTargetShapes(t *testing.T) {
 	}
 }
 
+// TestControlToolNamePrefix refuses the former kin/ tool prefix: the one
+// protocol has no aliases, and qualified tool names use app/ (calltoken.go).
+// The qualified app/ form is accepted.
+func TestControlToolNamePrefix(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	appDoc := controlDoc(now)
+	appDoc["target"] = map[string]any{"kind": "tool", "name": "app/memory_search"}
+	got, err := verifyControl(t, r, iss, now, appDoc)
+	if err != nil {
+		t.Fatalf("VerifyControl app/ tool target: %v, want success", err)
+	}
+	if got.Target.Kind != "tool" || got.Target.Name != "app/memory_search" {
+		t.Fatalf("target = %#v, want tool app/memory_search", got.Target)
+	}
+
+	kinDoc := controlDoc(now)
+	kinDoc["target"] = map[string]any{"kind": "tool", "name": "kin/memory_search"}
+	_, err = verifyControl(t, r, iss, now, kinDoc)
+	requireRefused(t, err)
+}
+
 // TestApprovalClaimsValid checks the §9 approval claim rules beyond the shared
 // envelope checks.
 func TestApprovalClaimsValid(t *testing.T) {

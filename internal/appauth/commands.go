@@ -93,7 +93,7 @@ var (
 	sha256HashRE   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	connectionIDRE = regexp.MustCompile(`^con_[0-9A-HJKMNP-TV-Z]{26}$`)
 	skillNameRE    = regexp.MustCompile(`^(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$`)
-	toolNameRE     = regexp.MustCompile(`^(builtin|app|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$`)
+	toolNameRE     = regexp.MustCompile(`^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$`)
 )
 
 // VerifyApproval checks raw as an app-signed approval command, validates every
