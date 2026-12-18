@@ -296,11 +296,17 @@ Go native fuzzing, each target run 10 minutes in the security-review task and 30
 | TGW-17 | app | R3+ | an unknown `mjti`, or a thread that has ended, is refused |
 | TGW-18 | app | R3+ | a `sub` without the right to the tool in that tenant and space is refused; a label the tool's maximum sensitivity does not cover is refused; results carry labels (§11.2) |
 | TGW-19 | both | R3+ | a tool whose policy requires approval is refused without an `approval` id, or with one that does not name a decided approval for that run and action hash |
-| TGW-20 | runtime | R3+ | the list token carries exactly the §12f.2 claims (no `sub`); the catalogue is cached per (app, tenant, generation); colliding and malformed names are dropped; app tools are intersected with `allowed_tools` |
+| TGW-21 | app | R3+ | a list token (`runtime-tool-list+jwt`) presented on `tools/call` is refused |
+| TGW-22 | app | R3+ | a call token (`runtime-tool+jwt`) presented on `tools/list` is refused; any MCP method other than `tools/list` and `tools/call` is refused |
+| TGW-23 | app | R3+ | a reused list-token `jti` is refused |
+| TGW-24 | app | R3+ | `tools/list` for a suspended or unknown tenant is refused |
+| TGW-20 | runtime | R3+ | the list token carries `typ` `runtime-tool-list+jwt` and exactly the §12f.2 claims (no `sub`); the catalogue is cached per (app, tenant, generation); colliding and malformed names are dropped; app tools are intersected with `allowed_tools` |
 
 ### 7.5 Contract changes (Kin lead review required)
 
-- **TG-1, the `tools` capability** in the issuer entry (§2.2's table gains a row): `tools: {endpoint, audience, policy?, limits?}`; when declared, the runtime offers the app's MCP tools (through toolgw) to that app's runs, as `app/<tool>`; default: no app-hosted tools. Its audience accepts only `act` `tool` (§2.6), and must be **unique across all capabilities** of every issuer entry (§2.6, AUD-5). `act` kinds on that audience: `tool` for a tool call, `runtime` for `tools/list` only.
+- **TG-1, the `tools` capability** in the issuer entry (§2.2's table gains a row): `tools: {endpoint, audience, policy?, limits?}`; when declared, the runtime offers the app's MCP tools (through toolgw) to that app's runs, as `app/<tool>`; default: no app-hosted tools. Its audience must be **unique across all capabilities** of every issuer entry (§2.6, AUD-5). Two explicit, narrowed exceptions:
+  - **to AUD-5's one-act-kind-per-audience rule:** the `tools` audience is the one audience that takes both `act` kinds, and only with the matching `typ`: `act.kind` `tool` only in a `runtime-tool+jwt` (`tools/call`), `act {runtime, toolgw}` only in a `runtime-tool-list+jwt` (`tools/list`);
+  - **to the rule that `act = runtime` tokens stay inside the runtime:** the list token (§12f.2) is the one `runtime`-act token sent to an app.
 - **TG-2, the tool tokens** become contract objects (new §12f) on the §2.5 call-token model, because app tool servers verify them. (The first draft reused toolsd's internal token; the Kin lead's review replaced it.) The Kin lead confirmed as fine: the wire-name split (§3), `aud` preventing reuse across providers, and third parties never receiving the token.
 
   **§12f.1 The tool call token** (one per `tools/call`):
@@ -323,15 +329,16 @@ Go native fuzzing, each target run 10 minutes in the security-review task and 30
   | `jti` | unique; **single use at the app** per `tools/call` |
   | `iat`, `exp` | `exp − iat` ≤ 60 s; no `nbf` |
 
-  **§12f.2 The list token** (for `tools/list` only): an app+tenant service token with exactly `typ`, `iss`, `aud` (the app's `tools` audience), `app`, `tenant`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, `jti`, `iat`, `exp` ≤ 60 s. No `sub`, `space`, `thread`, `mjti`, `agent`, `grant`, `label`, `args` or `approval`. The app answers with its **static, tenant-wide catalogue** (no person content); every gate is applied at call time.
+  **§12f.2 The list token** (for `tools/list` only): an app+tenant service token with its own header `typ` **`runtime-tool-list+jwt`** (so `typ` separates the two tokens, §2.7) and exactly the claims `iss`, `aud` (the app's `tools` audience), `app`, `tenant`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, `jti`, `iat`, `exp` ≤ 60 s. No `sub`, `space`, `thread`, `mjti`, `agent`, `grant`, `label`, `args` or `approval`. The app answers with its **static, tenant-wide catalogue** (no person content); every gate is applied at call time.
 
   **§12f.3 What the app checks** on every request:
-  - `typ` exactly `runtime-tool+jwt` (a `runtime-call+jwt` is refused here, and a `runtime-tool+jwt` is refused at every §2.5 endpoint);
+  - **method bound to token kind:** `tools/list` requires `typ` `runtime-tool-list+jwt`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, and **no** `sub` or `mjti`; `tools/call` requires `typ` `runtime-tool+jwt` and `act.kind` `tool`; **any other MCP method is refused**. This binding, not the `/` in names, is what keeps the two tokens apart. A `runtime-call+jwt` is refused here, and both tool `typ`s are refused at every §2.5 endpoint;
   - the signature against the runtime JWKS **pinned per deployment id from the app's own configuration**, never from the token; one refetch on an unknown `kid`, then refused;
   - `iss` equals the deployment the app created the thread at (the list token: a deployment the app uses for that tenant);
   - `aud` is its `tools` audience and `app` is its own key;
   - the §2.7 rules: ±60 s leeway, lifetime from `iat`, maximum 60 s;
-  - `jti` unused (kept until `exp` plus the leeway), then recorded;
+  - `jti` unused (kept until `exp` plus the leeway), then recorded; **for the list token too**;
+  - on `tools/list`: `tenant` is a known, not suspended tenant of this app (otherwise refused);
   - `scope` equals the called tool's name in the JSON-RPC request;
   - `args` equals its own recomputation over the received arguments;
   - `mjti` names a run of a thread that has not ended (§2.9); `agent` and `grant` per §2.10 and §12.8;
