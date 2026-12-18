@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -178,6 +179,28 @@ func (t *policyTool) Level() tools.ApprovalLevel {
 func (t *policyTool) TargetArg() string { return t.target }
 func (t *policyTool) Invoke(context.Context, tools.Env, json.RawMessage) (tools.Result, error) {
 	return tools.Result{}, nil
+}
+
+// TestApprovalPollBound proves the delivery-backstop poll interval starts at
+// 60 s, doubles through 120, 240 and 480, and stays capped at 900 s.
+func TestApprovalPollBound(t *testing.T) {
+	t.Parallel()
+	got := []int{
+		int(approvalPollInitial / time.Second),
+		int(nextApprovalPollDelay(approvalPollInitial) / time.Second),
+	}
+	for i := 0; i < 4; i++ {
+		got = append(got, int(nextApprovalPollDelay(time.Duration(got[len(got)-1])*time.Second)/time.Second))
+	}
+	want := []int{60, 120, 240, 480, 900, 900}
+	if len(got) != len(want) {
+		t.Fatalf("poll delays = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("poll delays = %v, want %v", got, want)
+		}
+	}
 }
 
 // TestApprovalPolicyTenantOverrides proves DESTRUCTIVE_TOOLS and TARGET_ARGS

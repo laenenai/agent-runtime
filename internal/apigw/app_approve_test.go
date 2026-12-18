@@ -1,0 +1,675 @@
+package apigw_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/nats-io/nats.go/jetstream"
+
+	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+)
+
+const (
+	approvalIssuer     = "https://app.example"
+	approvalDeployment = "agent-runtime:test"
+	approvalTenant     = "t1"
+	approvalThread     = "s1"
+	approvalRun        = "r1"
+	approvalID         = "aw1"
+	approvalMJTI       = "mjti1"
+	approvalApprover   = "idn_approver_0000000000000001"
+)
+
+type approveSender struct {
+	mu             sync.Mutex
+	approvals      *approvalstate.Store
+	transitionIn   runsignals.TransitionInput
+	transitionKeys string
+	transitionHits int
+	transitionErr  error
+	transitionOut  runsignals.TransitionResult
+	deliverKey     string
+	deliverIdem    string
+	deliverHits    int
+	deliverErr     error
+	resolves       int
+}
+
+func (s *approveSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if handler == "Transition" {
+		s.transitionHits++
+		s.transitionKeys = service + "/" + key + "/" + handler
+		ti, _ := in.(runsignals.TransitionInput)
+		s.transitionIn = ti
+		if s.transitionErr != nil {
+			return s.transitionErr
+		}
+		result := s.transitionOut
+		if s.approvals != nil && ti.ApprovalKey != "" {
+			won, cur, err := s.approvals.Transition(ctx, ti.ApprovalKey,
+				approvalstate.Record{State: ti.From},
+				approvalstate.Record{
+					State: ti.To, Decision: ti.Decision, Approver: ti.Approver,
+					Author: ti.Author, Confirmation: ti.Confirmation,
+				})
+			if err != nil {
+				return err
+			}
+			result = runsignals.TransitionResult{Won: won, Current: cur}
+		}
+		if out != nil {
+			r, ok := out.(*runsignals.TransitionResult)
+			if !ok {
+				return fmt.Errorf("apigw_test: unexpected transition out %T", out)
+			}
+			*r = result
+		}
+		return nil
+	}
+	return nil
+}
+
+func (s *approveSender) ResolveAwakeable(context.Context, string, any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resolves++
+	return nil
+}
+
+func (s *approveSender) SendIdempotent(_ context.Context, service, key, handler, idempotencyKey string, _ any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deliverHits++
+	s.deliverKey = service + "/" + key + "/" + handler
+	s.deliverIdem = idempotencyKey
+	return s.deliverErr
+}
+
+type approveFixture struct {
+	t           *testing.T
+	js          jetstream.JetStream
+	app         *appfake.App
+	appB        *appfake.App
+	reg         *appauth.Registry
+	sender      *approveSender
+	runs        agentruntimev1connect.RunServiceClient
+	records     *runrecord.Store
+	approvals   *approvalstate.Store
+	approvalKey string
+	actionHash  string
+	jtiSeq      int
+	lastJTI     string
+}
+
+type approveFixtureOpts struct {
+	pin             string
+	wrongCert       bool
+	clientCert      tls.Certificate
+	noRecord        bool
+	corruptRec      bool
+	secondIssuer    bool
+	secondIssuerPin string
+	level           string
+	phrase          string
+}
+
+func newApproveFixture(t *testing.T, opts approveFixtureOpts) *approveFixture {
+	t.Helper()
+	_, js := testenv.NATS(t)
+	app := appfake.Start(t, appfake.Options{Iss: approvalIssuer, DeploymentID: approvalDeployment})
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n",
+		approvalDeployment, approvalIssuer, app.JWKSURL())
+	if opts.pin != "" {
+		doc = fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
+			approvalDeployment, approvalIssuer, app.JWKSURL(), opts.pin)
+	}
+	var appB *appfake.App
+	if opts.secondIssuer {
+		appB = appfake.Start(t, appfake.Options{Iss: "https://other.example", DeploymentID: approvalDeployment})
+		if opts.secondIssuerPin != "" {
+			doc += fmt.Sprintf("  - iss: https://other.example\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n", appB.JWKSURL(), opts.secondIssuerPin)
+		} else {
+			doc += fmt.Sprintf("  - iss: https://other.example\n    jwks_url: %s\n    dev: true\n", appB.JWKSURL())
+		}
+	}
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write issuers: %v", err)
+	}
+	reg, err := appauth.LoadIssuers(path, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
+	sender := &approveSender{transitionOut: runsignals.TransitionResult{
+		Won: true,
+		Current: approvalstate.Record{
+			State: approvalstate.StateDecided, Decision: "approve",
+			Approver: approvalApprover, Author: "approve:placeholder",
+		},
+	}}
+	cfg := apigw.Config{
+		DevAuth:      true,
+		App:          reg,
+		DeploymentID: approvalDeployment,
+		Replay:       authn.NewMemoryReplayCache(),
+	}
+	var runs agentruntimev1connect.RunServiceClient
+	if opts.pin != "" {
+		srv := httptest.NewUnstartedServer(apigw.New(cfg, js, sender))
+		srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		hc := srv.Client()
+		switch {
+		case len(opts.clientCert.Certificate) > 0:
+			hc = clientWithCert(t, srv, opts.clientCert)
+		case opts.wrongCert:
+			hc = clientWithCert(t, srv, approvalClientCert(t, "wrong"))
+		}
+		runs = agentruntimev1connect.NewRunServiceClient(hc, srv.URL)
+	} else {
+		runs = newApproveClients(t, cfg, js, sender)
+	}
+
+	f := &approveFixture{
+		t:      t,
+		js:     js,
+		app:    app,
+		appB:   appB,
+		reg:    reg,
+		sender: sender,
+		runs:   runs,
+		jtiSeq: 0,
+	}
+	f.actionHash, err = appauth.ActionHash("write_note", json.RawMessage(`{"title":"test"}`))
+	if err != nil {
+		t.Fatalf("ActionHash: %v", err)
+	}
+	if opts.noRecord {
+		f.publishApprovalRequested("single", "", "")
+		return f
+	}
+	ctx := context.Background()
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	f.records = records
+	tk := tenancy.KeyFor(approvalIssuer, approvalTenant)
+	if opts.corruptRec {
+		kv, err := js.KeyValue(ctx, runrecord.BucketRuns)
+		if err != nil {
+			t.Fatalf("open runs bucket: %v", err)
+		}
+		key, _ := runrecord.Key(tk, approvalRun)
+		if _, err := kv.Put(ctx, key, []byte("{not-json")); err != nil {
+			t.Fatalf("corrupt record: %v", err)
+		}
+		return f
+	}
+	at := appauth.InternalThreadID(approvalIssuer, approvalThread)
+	if err := records.Put(ctx, approvalRun, runrecord.Record{
+		TenantKey: tk,
+		IssuerKey: tenancy.IssuerKeyFor(approvalIssuer),
+		AT:        at,
+		MJTI:      approvalMJTI,
+		Space:     "sp1",
+		State:     runrecord.StateRunning,
+	}); err != nil {
+		t.Fatalf("runrecord.Put: %v", err)
+	}
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	f.approvals = approvals
+	key, err := approvalstate.Key(tk, approvalRun, approvalID)
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	f.approvalKey = key
+	if _, err := approvals.Create(ctx, key, "run:"+approvalRun); err != nil {
+		t.Fatalf("approvalstate.Create: %v", err)
+	}
+	sender.approvals = approvals
+	level := opts.level
+	if level == "" {
+		level = "single"
+	}
+	f.publishApprovalRequested(level, opts.phrase, "")
+	return f
+}
+
+func (f *approveFixture) publishApprovalRequested(level, phrase, actionHash string) {
+	f.t.Helper()
+	if actionHash == "" {
+		actionHash = f.actionHash
+	}
+	args := json.RawMessage(`{"title":"test"}`)
+	sum := sha256.Sum256(args)
+	payload, err := json.Marshal(struct {
+		Name       string          `json:"name"`
+		ApprovalID string          `json:"approval_id"`
+		Tool       string          `json:"tool"`
+		Level      string          `json:"level"`
+		Phrase     string          `json:"phrase,omitempty"`
+		Arguments  json.RawMessage `json:"arguments"`
+		Args       json.RawMessage `json:"args"`
+		ArgsSHA256 string          `json:"args_sha256"`
+		ActionHash string          `json:"action_hash"`
+		Label      *labels.Label   `json:"label,omitempty"`
+		TimeoutSec int             `json:"timeout_sec"`
+	}{
+		Name: "approval.requested", ApprovalID: approvalID, Tool: "write_note",
+		Level: level, Phrase: phrase, Arguments: args, Args: args,
+		ArgsSHA256: hex.EncodeToString(sum[:]), ActionHash: actionHash,
+		Label: &labels.Label{Level: "internal"}, TimeoutSec: 600,
+	})
+	if err != nil {
+		f.t.Fatalf("encode approval.requested: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := events.NewPublisher(f.js).Publish(ctx, events.Event{
+		TenantKey: tenancy.KeyFor(approvalIssuer, approvalTenant),
+		RunID:     approvalRun,
+		Type:      events.Custom,
+		Payload:   payload,
+	}); err != nil {
+		f.t.Fatalf("publish approval.requested: %v", err)
+	}
+}
+
+func (f *approveFixture) command() string {
+	f.t.Helper()
+	return f.commandWith(nil)
+}
+
+func (f *approveFixture) commandWith(overrides map[string]any) string {
+	f.t.Helper()
+	now := time.Now()
+	f.jtiSeq++
+	claims := map[string]any{
+		"tenant":       approvalTenant,
+		"thread":       approvalThread,
+		"mjti":         approvalMJTI,
+		"run":          approvalRun,
+		"approval":     approvalID,
+		"action_hash":  f.actionHash,
+		"approver":     approvalApprover,
+		"decision":     "approve",
+		"confirmation": "",
+		"jti":          fmt.Sprintf("cmd-jti-%d-%d", now.UnixNano(), f.jtiSeq),
+		"iat":          now.Unix(),
+		"exp":          now.Unix() + 300,
+	}
+	for key, value := range overrides {
+		claims[key] = value
+	}
+	f.lastJTI, _ = claims["jti"].(string)
+	return f.app.SignApproval(claims)
+}
+
+func approveRequest(runID, approval, command string, approved bool) *connect.Request[v1.ApproveRequest] {
+	return connect.NewRequest(&v1.ApproveRequest{
+		RunId:       runID,
+		ApprovalId:  approval,
+		Approved:    approved,
+		AppApproval: command,
+	})
+}
+
+func newApproveClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.ThreadSender) agentruntimev1connect.RunServiceClient {
+	t.Helper()
+	srv := httptest.NewServer(apigw.New(cfg, js, s))
+	t.Cleanup(srv.Close)
+	return agentruntimev1connect.NewRunServiceClient(srv.Client(), srv.URL)
+}
+
+func approvalClientCert(t *testing.T, name string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate client key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create client certificate: %v", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func approvalCertPin(cert tls.Certificate) string {
+	sum := sha256.Sum256(cert.Certificate[0])
+	return hex.EncodeToString(sum[:])
+}
+
+func clientWithCert(t *testing.T, srv *httptest.Server, cert tls.Certificate) *http.Client {
+	t.Helper()
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	tlsConfig := transport.TLSClientConfig.Clone()
+	tlsConfig.Certificates = []tls.Certificate{cert}
+	transport.TLSClientConfig = tlsConfig
+	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
+}
+
+func approveCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestAppApproveIDsMustMatch(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	raw := f.command()
+	for name, req := range map[string]*v1.ApproveRequest{
+		"run":      {RunId: "r2", ApprovalId: approvalID, Approved: true, AppApproval: raw},
+		"approval": {RunId: approvalRun, ApprovalId: "aw2", Approved: true, AppApproval: raw},
+		"approved": {RunId: approvalRun, ApprovalId: approvalID, Approved: false, AppApproval: raw},
+	} {
+		err := func() error {
+			_, err := f.runs.Approve(ctx, connect.NewRequest(req))
+			return err
+		}()
+		if err == nil {
+			t.Errorf("%s mismatch: Approve succeeded, want refusal", name)
+		}
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+func TestAppApproveMismatchHash(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	otherHash, err := appauth.ActionHash("write_note", json.RawMessage(`{"title":"other"}`))
+	if err != nil {
+		t.Fatalf("ActionHash: %v", err)
+	}
+	now := time.Now()
+	raw := f.app.SignApproval(map[string]any{
+		"tenant": approvalTenant, "thread": approvalThread, "mjti": approvalMJTI,
+		"run": approvalRun, "approval": approvalID, "action_hash": otherHash,
+		"approver": approvalApprover, "decision": "approve", "confirmation": "",
+		"jti": "cmd-mismatch-hash", "iat": now.Unix(), "exp": now.Unix() + 300,
+	})
+	if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true)); err == nil {
+		t.Fatal("Approve with a mismatched action hash succeeded")
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+func TestAppApproveBindings(t *testing.T) {
+	for _, field := range []string{"mjti", "thread", "tenant"} {
+		t.Run(field, func(t *testing.T) {
+			f := newApproveFixture(t, approveFixtureOpts{})
+			ctx := approveCtx(t)
+			now := time.Now()
+			claims := map[string]any{
+				"tenant": approvalTenant, "thread": approvalThread, "mjti": approvalMJTI,
+				"run": approvalRun, "approval": approvalID, "action_hash": f.actionHash,
+				"approver": approvalApprover, "decision": "approve", "confirmation": "",
+				"jti": "cmd-bind-" + field, "iat": now.Unix(), "exp": now.Unix() + 300,
+			}
+			switch field {
+			case "mjti":
+				claims["mjti"] = "mjti-other"
+			case "thread":
+				claims["thread"] = "other-thread"
+			case "tenant":
+				claims["tenant"] = "other-tenant"
+			}
+			raw := f.app.SignApproval(claims)
+			if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true)); err == nil {
+				t.Fatalf("Approve with mismatched %s succeeded", field)
+			}
+			if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+				t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+			}
+		})
+	}
+}
+
+func TestAppApproveOtherTenantKey(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{secondIssuer: true})
+	ctx := approveCtx(t)
+	// Publish a run event under the command issuer's tenant key so the gateway
+	// sees that the run belongs to another tenant key.
+	publishRunStarted(t, f.js, approvalTenant, approvalRun, "u1", "sp1")
+	now := time.Now()
+	raw := f.appB.SignApproval(map[string]any{
+		"tenant": approvalTenant, "thread": approvalThread, "mjti": approvalMJTI,
+		"run": approvalRun, "approval": approvalID, "action_hash": f.actionHash,
+		"approver": approvalApprover, "decision": "approve", "confirmation": "",
+		"jti": "cmd-other-tenant", "iat": now.Unix(), "exp": now.Unix() + 300,
+	})
+	_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("Approve for another tenant key code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+	}
+}
+
+func TestAppApproveOwnershipLookupErrorRefuses(t *testing.T) {
+	t.Run("missing record", func(t *testing.T) {
+		f := newApproveFixture(t, approveFixtureOpts{noRecord: true})
+		ctx := approveCtx(t)
+		raw := f.command()
+		_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+		if connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Fatalf("code = %v, want PermissionDenied (err: %v)", connect.CodeOf(err), err)
+		}
+		if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+			t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+		}
+	})
+	t.Run("decode error", func(t *testing.T) {
+		f := newApproveFixture(t, approveFixtureOpts{corruptRec: true})
+		ctx := approveCtx(t)
+		raw := f.command()
+		_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+		if connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Fatalf("code = %v, want PermissionDenied (err: %v)", connect.CodeOf(err), err)
+		}
+	})
+}
+
+func TestAppApproveRequiresServiceCredential(t *testing.T) {
+	cert := approvalClientCert(t, "good")
+	f := newApproveFixture(t, approveFixtureOpts{pin: approvalCertPin(cert), wrongCert: true})
+	ctx := approveCtx(t)
+	raw := f.command()
+	_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("wrong certificate code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+func TestAppApproveCredentialOfOtherIssuer(t *testing.T) {
+	// Issuer B's pinned certificate is presented for an issuer-A command. The
+	// gateway checks the pin of the command's issuer (A), so the command is
+	// refused even though the certificate belongs to another configured issuer.
+	certA := approvalClientCert(t, "issuer-a")
+	certB := approvalClientCert(t, "issuer-b")
+	f := newApproveFixture(t, approveFixtureOpts{
+		pin:             approvalCertPin(certA),
+		clientCert:      certB,
+		secondIssuer:    true,
+		secondIssuerPin: approvalCertPin(certB),
+	})
+	ctx := approveCtx(t)
+	raw := f.command()
+	_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+func TestApproveWithoutAppApprovalUnauthenticated(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	for _, header := range []string{"", "Bearer " + tokenFor(t, approvalTenant, approvalThread)} {
+		req := connect.NewRequest(&v1.ApproveRequest{
+			RunId:      approvalRun,
+			ApprovalId: approvalID,
+			Approved:   true,
+		})
+		if header != "" {
+			req.Header().Set("Authorization", header)
+		}
+		_, err := f.runs.Approve(ctx, req)
+		if connect.CodeOf(err) != connect.CodeUnauthenticated {
+			t.Errorf("Approve without app_approval (header=%q) code = %v, want Unauthenticated (err: %v)", header, connect.CodeOf(err), err)
+		}
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+func TestAppApproveConfirmation(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{level: "double", phrase: "delete 7"})
+	ctx := approveCtx(t)
+
+	now := time.Now()
+	wrong := f.app.SignApproval(map[string]any{
+		"tenant": approvalTenant, "thread": approvalThread, "mjti": approvalMJTI,
+		"run": approvalRun, "approval": approvalID, "action_hash": f.actionHash,
+		"approver": approvalApprover, "decision": "approve", "confirmation": "delete 8",
+		"jti": "cmd-wrong-confirmation", "iat": now.Unix(), "exp": now.Unix() + 300,
+	})
+	if _, err := f.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+		RunId: approvalRun, ApprovalId: approvalID, Approved: true,
+		Confirmation: "delete 8", AppApproval: wrong,
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("wrong confirmation code = %v, want InvalidArgument (err: %v)", connect.CodeOf(err), err)
+	}
+	if f.sender.transitionHits != 0 {
+		t.Fatalf("transition hits = %d, want 0 after wrong confirmation", f.sender.transitionHits)
+	}
+	right := f.app.SignApproval(map[string]any{
+		"tenant": approvalTenant, "thread": approvalThread, "mjti": approvalMJTI,
+		"run": approvalRun, "approval": approvalID, "action_hash": f.actionHash,
+		"approver": approvalApprover, "decision": "approve", "confirmation": "delete 7",
+		"jti": "cmd-right-confirmation", "iat": now.Unix(), "exp": now.Unix() + 300,
+	})
+	if _, err := f.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+		RunId: approvalRun, ApprovalId: approvalID, Approved: true,
+		Confirmation: "delete 7", AppApproval: right,
+	})); err != nil {
+		t.Fatalf("right confirmation: %v", err)
+	}
+}
+
+func TestAppApproveRequiresCommand(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	_, err := f.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+		RunId: approvalRun, ApprovalId: approvalID, Approved: true,
+	}))
+	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+		t.Fatalf("Approve without app_approval code = %v, want Unauthenticated (err: %v)", code, err)
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Fatalf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+func TestAppApproveRecordsApprover(t *testing.T) {
+	var logs bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prevLogger)
+
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	raw := f.command()
+	resp, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if resp.Msg == nil {
+		t.Fatal("Approve returned no response")
+	}
+	rec, err := f.approvals.Get(ctx, f.approvalKey)
+	if err != nil {
+		t.Fatalf("approvalstate.Get: %v", err)
+	}
+	if rec.Decision != "approve" || rec.Approver != approvalApprover || len(rec.Author) <= len("approve:") || rec.Author[:len("approve:")] != "approve:" {
+		t.Fatalf("approval record = %+v", rec)
+	}
+	if rec.Author != f.sender.transitionIn.Author {
+		t.Errorf("record Author = %q, want transition Author %q", rec.Author, f.sender.transitionIn.Author)
+	}
+	if want := "approve:" + f.lastJTI; rec.Author != want {
+		t.Errorf("record Author = %q, want the command jti %q", rec.Author, want)
+	}
+	if f.sender.transitionIn.Approver != approvalApprover || f.sender.transitionIn.Decision != "approve" {
+		t.Errorf("Transition input = %+v", f.sender.transitionIn)
+	}
+	if f.sender.transitionIn.ApprovalKey != f.approvalKey {
+		t.Errorf("Transition ApprovalKey = %q, want approval key", f.sender.transitionIn.ApprovalKey)
+	}
+	if f.sender.deliverKey != "ApprovalDelivery//Deliver" {
+		t.Errorf("delivery key = %q, want ApprovalDelivery/Deliver", f.sender.deliverKey)
+	}
+	if f.sender.deliverIdem != f.approvalKey {
+		t.Errorf("delivery idempotency key = %q, want approval key", f.sender.deliverIdem)
+	}
+	if strings.Contains(logs.String(), approvalApprover) {
+		t.Errorf("the approver id appeared in the gateway logs")
+	}
+}

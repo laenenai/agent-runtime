@@ -12,7 +12,9 @@ import (
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
@@ -101,6 +103,8 @@ type approvalAsked struct {
 	Arguments  json.RawMessage `json:"arguments"`
 	Args       json.RawMessage `json:"args"`
 	ArgsSHA256 string          `json:"args_sha256"`
+	ActionHash string          `json:"action_hash"`
+	Label      *labels.Label   `json:"label,omitempty"`
 	TimeoutSec int             `json:"timeout_sec"`
 }
 
@@ -264,6 +268,130 @@ func TestApprovalTimeout(t *testing.T) {
 	evs := replayEvents(ctx, t, r.js, r.runID)
 	if !hasResolved(evs, asked.ApprovalID, false, "timeout") {
 		t.Errorf("events lack a denied approval.resolved with reason timeout")
+	}
+}
+
+// TestApprovalRequestedCarriesActionHash proves an app-thread approval request
+// carries the action hash over the tool and its arguments, the run's label and
+// the runtime's confirmation phrase, and that a signed decision's jti becomes
+// the causation id of approval.resolved.
+func TestApprovalRequestedCarriesActionHash(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	tool := &destructiveTool{name: "mcp_notes_delete", target: "id"}
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		if n == 1 {
+			return toolCall("mcp_notes_delete", `{"id":"7"}`)
+		}
+		return text("done")
+	})
+	settings := appLimitSettings("t1", "s1")
+	settings.ApprovalHoldSeconds = 0
+	in := appRunInput(settings, "run-action-hash", time.Now().Unix())
+	w := appRunWorkflow(llmSrv, tools.NewRegistry(tool))
+	h := startAppLimitsRun(t, w, settings, in)
+
+	asked := waitApprovalRequest(ctx, t, h.js, in.RunID)
+	wantHash, err := appauth.ActionHash("mcp_notes_delete", json.RawMessage(`{"id":"7"}`))
+	if err != nil {
+		t.Fatalf("ActionHash: %v", err)
+	}
+	if asked.ActionHash != wantHash {
+		t.Errorf("approval.requested action_hash = %q, want %q", asked.ActionHash, wantHash)
+	}
+	if asked.Label == nil || asked.Label.Level != "internal" {
+		t.Errorf("approval.requested label = %+v, want internal", asked.Label)
+	}
+	if asked.Tool != "mcp_notes_delete" || string(asked.Arguments) != `{"id":"7"}` {
+		t.Errorf("approval.requested tool/arguments = %q / %s, want mcp_notes_delete / the model's arguments", asked.Tool, asked.Arguments)
+	}
+	if asked.Phrase != "delete 7" {
+		t.Errorf("approval.requested phrase = %q, want delete 7", asked.Phrase)
+	}
+
+	const commandJTI = "appr-command-jti-1"
+	if err := h.ing.ResolveAwakeable(ctx, asked.ApprovalID, map[string]any{
+		"approved": true, "by": "u1", "confirmation": "delete 7",
+		"approver": "idn_approver_1", "command_jti": commandJTI,
+	}); err != nil {
+		t.Fatalf("ResolveAwakeable: %v", err)
+	}
+	out := h.finish(ctx, t, in.RunID)
+	if out.Final != "done" {
+		t.Errorf("Final = %q, want done", out.Final)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("mcp_notes_delete ran %d times, want 1", got)
+	}
+	evs := replayEvents(ctx, t, h.js, in.RunID)
+	for _, e := range evs {
+		if e.Type != events.Custom {
+			continue
+		}
+		var resolved struct {
+			Name       string `json:"name"`
+			ApprovalID string `json:"approval_id"`
+			Approved   bool   `json:"approved"`
+		}
+		if json.Unmarshal(e.Payload, &resolved) == nil && resolved.Name == "approval.resolved" && resolved.ApprovalID == asked.ApprovalID {
+			if !resolved.Approved {
+				t.Errorf("approval.resolved approved = false, want true")
+			}
+			if e.CausationID != commandJTI {
+				t.Errorf("approval.resolved causation_id = %q, want command jti %q", e.CausationID, commandJTI)
+			}
+			return
+		}
+	}
+	t.Fatal("no approval.resolved event for the answered approval")
+}
+
+// TestActionProfileRefusal proves a tool call whose arguments fail the JCS
+// profile (unsafe_number here) refuses the approval request itself: no
+// approval.requested event is published and the tool never runs.
+func TestActionProfileRefusal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	tool := &approvalTool{}
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		if n == 1 {
+			return toolCall("write_note", `{"n":9007199254740993}`)
+		}
+		return text("done")
+	})
+	settings := appLimitSettings("t1", "s1")
+	settings.ApprovalHoldSeconds = 0
+	in := appRunInput(settings, "run-action-refusal", time.Now().Unix())
+	h := startAppLimitsRun(t, appRunWorkflow(llmSrv, tools.NewRegistry(tool)), settings, in)
+
+	out := h.finish(ctx, t, in.RunID)
+	if out.Final != "done" {
+		t.Errorf("Final = %q, want done", out.Final)
+	}
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("write_note ran %d times, want 0", got)
+	}
+	if !messagesContain(out.Messages, "unsafe_number") {
+		t.Errorf("the model was not told unsafe_number: %+v", out.Messages)
+	}
+	for _, e := range replayEvents(ctx, t, h.js, in.RunID) {
+		if e.Type != events.Custom {
+			continue
+		}
+		var payload struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(e.Payload, &payload) == nil && payload.Name == "approval.requested" {
+			t.Errorf("a profile-refused call published approval.requested")
+		}
 	}
 }
 

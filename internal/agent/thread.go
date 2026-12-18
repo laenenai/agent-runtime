@@ -66,6 +66,11 @@ type SendInput struct {
 	// Nil keeps them in temporary storage for /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
 
+	// RunID, when set, names the run the caller already reserved (the gateway
+	// writes the mjti index for it before starting the run). Empty lets the
+	// Thread generate one.
+	RunID string `json:"run_id,omitempty"`
+
 	// The fields below are the verified message's context; legacy runs leave
 	// them zero.
 	MessageIAT      int64            `json:"message_iat,omitempty"`
@@ -155,7 +160,10 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		)
 	}
 
-	runID := strings.ReplaceAll(restate.UUID(ctx).String(), "-", "")
+	runID := in.RunID
+	if runID == "" {
+		runID = strings.ReplaceAll(restate.UUID(ctx).String(), "-", "")
+	}
 	if !natsx.ValidID(runID) {
 		return SendOutput{}, restate.TerminalErrorf("run id: %v", natsx.ErrInvalidID)
 	}

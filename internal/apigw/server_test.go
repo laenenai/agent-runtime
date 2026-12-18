@@ -28,6 +28,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
@@ -593,86 +594,70 @@ func TestCancelRunUnknownRunNotFound(t *testing.T) {
 	}
 }
 
-// TestApproveOtherTenantNotFound proves the owner check is the run's events:
-// another tenant's approval learns nothing and never reaches the awakeable.
+// TestApproveOtherTenantNotFound proves a signed command naming another
+// tenant for the run learns nothing: the answer is the same NotFound as an
+// absent run and the decision is never recorded or delivered.
 func TestApproveOtherTenantNotFound(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err := c.runs.Approve(ctx, withDev(t, connect.NewRequest(&v1.ApproveRequest{
-		RunId:      "r1",
-		ApprovalId: "aw1",
-		Approved:   true,
-	}), "t2"))
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	raw := f.commandWith(map[string]any{"tenant": "t2"})
+	_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
 	if code := connect.CodeOf(err); code != connect.CodeNotFound {
 		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
 	}
-	if _, _, resolves := fs.resolved(); resolves != 0 {
-		t.Errorf("Approve resolved an awakeable for another tenant")
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
 	}
 }
 
 // TestApproveStaleApprovalFailedPrecondition proves an approval that was
-// already answered or timed out is refused as no longer pending, not as a
+// already answered differently is refused as no longer pending, not as a
 // transport failure the caller should retry.
 func TestApproveStaleApprovalFailedPrecondition(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{resolveErr: &restatex.HTTPError{Status: 404}}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-	publishRunStarted(t, js, "t1", "r1", "u1", "sp1")
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	won, _, err := f.approvals.Transition(ctx, f.approvalKey,
+		approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{
+			State:    approvalstate.StateDecided,
+			Decision: "reject",
+			Approver: "idn_other_approver",
+			Author:   "approve:earlier",
+		})
+	if err != nil || !won {
+		t.Fatalf("seed earlier decision: won=%v err=%v", won, err)
+	}
 
-	_, err := c.runs.Approve(ctx, withDev(t, connect.NewRequest(&v1.ApproveRequest{
-		RunId:      "r1",
-		ApprovalId: "aw1",
-		Approved:   false,
-	}), "t1"))
+	raw := f.command()
+	_, err = f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
 	if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
 		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", code, err)
 	}
 	if !strings.Contains(err.Error(), "approval is no longer pending") {
 		t.Errorf("error %q does not say the approval is no longer pending", err)
 	}
-	if id, payload, resolves := fs.resolved(); resolves != 1 || id != "aw1" {
-		t.Errorf("resolve calls = %d for %q, want 1 for aw1", resolves, id)
-	} else if answer, err := json.Marshal(payload); err != nil || string(answer) != `{"approved":false,"by":"u1"}` {
-		t.Errorf("resolved with %s (err %v), want the caller's denial", answer, err)
+	if f.sender.transitionHits != 1 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 1 transition and 0 deliveries", f.sender.transitionHits, f.sender.deliverHits)
 	}
 }
 
-// TestApproveRejectsInvalidApprovalID proves the approval ID, which reaches an
-// ingress path, is bounded and printable before the gateway uses it.
+// TestApproveRejectsInvalidApprovalID proves the request's approval ID must
+// match the signed command and is refused as invalid_argument, never reaching
+// the CAS or delivery.
 func TestApproveRejectsInvalidApprovalID(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
 
 	for _, id := range []string{"", "a b", "a\nb", strings.Repeat("a", 513)} {
-		_, err := c.runs.Approve(ctx, withDev(t, connect.NewRequest(&v1.ApproveRequest{
-			RunId:      "r1",
-			ApprovalId: id,
-			Approved:   true,
-		}), "t1"))
+		raw := f.command()
+		_, err := f.runs.Approve(ctx, approveRequest(approvalRun, id, raw, true))
 		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 			t.Errorf("Approve(%q) code = %v, want InvalidArgument (err: %v)", id, code, err)
 		}
 	}
-	if _, _, resolves := fs.resolved(); resolves != 0 {
-		t.Errorf("Approve resolved %d awakeables for invalid IDs, want 0", resolves)
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
 	}
 }
 

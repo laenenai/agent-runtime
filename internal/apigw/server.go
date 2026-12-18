@@ -52,6 +52,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/cmdjournal"
@@ -62,6 +63,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	sandboxproto "github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -544,158 +547,211 @@ func (a *api) CancelRun(
 	return connect.NewResponse(&v1.CancelRunResponse{}), nil
 }
 
-// Approve answers a run's pending approval request. The run's owner is read
-// from its events, the same rule CancelRun applies, so another tenant's run is
-// NotFound and its awakeable is never touched. An approval that is no longer
-// pending is refused: the answer arrived after the run timed out or already
-// used a different one.
+// Approve answers a run's pending approval request from an app-signed approval
+// command (§9). Every app requires app_approval and the issuer's pinned client
+// certificate; there is no role-based path, and a missing app_approval is
+// unauthenticated for every app (RM-2). The run record is the fail-closed
+// ownership source: a missing, undecodable or mismatched record refuses the
+// command. The decision is one CAS on the approval record through
+// RunSignals/Transition (W3-2), never written by the gateway directly; the
+// gateway then asks ApprovalDelivery to resolve the run's awakeable.
 func (a *api) Approve(
 	ctx context.Context,
 	req *connect.Request[v1.ApproveRequest],
 ) (*connect.Response[v1.ApproveResponse], error) {
-	c, err := callerFrom(ctx)
+	if req.Msg.GetAppApproval() == "" {
+		return nil, unauthenticated("an app approval command is required")
+	}
+	if a.app == nil {
+		return nil, unauthenticated("App is not configured")
+	}
+	cmd, err := a.app.VerifyApproval(ctx, req.Msg.GetAppApproval(), time.Now(), a.replay)
 	if err != nil {
+		return nil, appAuthError(err, "the approval command was refused")
+	}
+	if err := requireIssuerCert(ctx, cmd.Iss, a.app); err != nil {
 		return nil, err
 	}
-	if req.Msg.GetAppApproval() != "" {
-		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("app approval is not implemented"))
+	if req.Msg.GetRunId() != cmd.Run ||
+		req.Msg.GetApprovalId() != cmd.Approval ||
+		req.Msg.GetApproved() != (cmd.Decision == "approve") ||
+		req.Msg.GetConfirmation() != cmd.Confirmation {
+		return nil, invalidArgument("the request does not match the approval command")
 	}
-	runID := req.Msg.GetRunId()
-	if !natsx.ValidID(runID) {
-		return nil, invalidArgument("run id")
+	if !natsx.ValidID(cmd.Run) || !natsx.ValidID(cmd.Approval) || !appauth.ValidThreadID(cmd.Thread) {
+		return nil, permissionDenied("the approval command was refused")
 	}
-	approvalID := req.Msg.GetApprovalId()
-	if !validApprovalID(approvalID) {
-		return nil, invalidArgument("approval id")
-	}
-
-	tenantKey, err := a.runTenant(ctx, runID)
-	if err != nil {
+	tenantKey := tenancy.KeyFor(cmd.Iss, cmd.Tenant)
+	if _, err := a.approvalRunRecord(ctx, cmd, tenantKey); err != nil {
 		return nil, err
 	}
-	if tenantKey != c.tenantKey {
-		return nil, runNotFound()
-	}
-	ident, err := a.runIdentity(ctx, runID)
+	approvals, err := a.approvalStore(ctx)
 	if err != nil {
-		return nil, err
+		return nil, permissionDenied("the approval command was refused")
 	}
-	if !c.mayApprove(ident.User, ident.Space) {
-		return nil, permissionDenied("only the run's user or an approver for its space may answer")
+	approvalKey, err := approvalstate.Key(tenantKey, cmd.Run, cmd.Approval)
+	if err != nil {
+		return nil, permissionDenied("the approval command was refused")
 	}
-
+	objKey, err := runsignals.ObjectKey(tenantKey, cmd.Run)
+	if err != nil {
+		return nil, permissionDenied("the approval command was refused")
+	}
 	// A destructive action needs the runtime's phrase, not just a yes. The
-	// pending approval is read from the run's events, so its phrase cannot be
-	// supplied or altered by the caller. A mismatch is refused and leaves the
-	// approval pending; the third mismatch denies it.
-	if req.Msg.GetApproved() {
-		pending, err := agent.PendingApproval(ctx, a.js, runID, approvalID)
-		if err != nil {
-			if errors.Is(err, agent.ErrApprovalNotPending) {
-				return nil, approvalNotFound()
-			}
-			return nil, connect.NewError(connect.CodeUnavailable, errors.New("read the run's pending approval"))
+	// pending approval is read from the run's events, so its phrase and action
+	// hash cannot be supplied or altered by the caller.
+	pending, perr := agent.PendingApproval(ctx, a.js, cmd.Run, cmd.Approval)
+	if perr == nil {
+		if pending.ActionHash == "" || pending.ActionHash != cmd.ActionHash {
+			return nil, permissionDenied("the approval command was refused")
 		}
-		if pending.Exhausted() {
-			// The attempt limit is spent: deny it again rather than approve it.
-			// If the run already recorded the denial this is a no-op failure
-			// mapped to "no longer pending" below.
-			resolveErr := a.sender.ResolveAwakeable(ctx, approvalID, approvalAnswer{
-				Approved: false,
-				By:       c.user,
-				Reason:   agent.ReasonConfirmationFailed,
-			})
-			if resolveErr != nil {
-				return nil, approvalError(resolveErr)
-			}
-			return nil, approvalNotFound()
-		}
-		if err := pending.CheckConfirmation(req.Msg.GetConfirmation()); err != nil {
-			if !errors.Is(err, agent.ErrConfirmationMismatch) {
-				return nil, connect.NewError(connect.CodeUnavailable, errors.New("check the confirmation"))
-			}
-			if err := agent.RecordApprovalMismatch(ctx, a.js, tenantKey, runID, approvalID); err != nil {
-				return nil, connect.NewError(connect.CodeUnavailable, errors.New("record the failed confirmation"))
-			}
-			if pending.Mismatches+1 >= agent.MaxConfirmationAttempts {
-				resolveErr := a.sender.ResolveAwakeable(ctx, approvalID, approvalAnswer{
-					Approved: false,
-					By:       c.user,
-					Reason:   agent.ReasonConfirmationFailed,
-				})
-				if resolveErr != nil {
-					return nil, approvalError(resolveErr)
+		if cmd.Decision == "approve" {
+			if pending.Exhausted() {
+				// The attempt limit is spent: deny it through the same CAS and
+				// delivery path, then answer that it is no longer pending.
+				if err := a.decideApproval(ctx, cmd, approvalKey, objKey, approvals, "reject", agent.ReasonConfirmationFailed); err != nil {
+					return nil, err
 				}
+				return nil, approvalNotPending()
 			}
-			return nil, connect.NewError(connect.CodeInvalidArgument, agent.ErrConfirmationMismatch)
+			if err := pending.CheckConfirmation(cmd.Confirmation); err != nil {
+				if !errors.Is(err, agent.ErrConfirmationMismatch) {
+					return nil, connect.NewError(connect.CodeUnavailable, errors.New("check the confirmation"))
+				}
+				if err := agent.RecordApprovalMismatch(ctx, a.js, tenantKey, cmd.Run, cmd.Approval); err != nil {
+					return nil, connect.NewError(connect.CodeUnavailable, errors.New("record the failed confirmation"))
+				}
+				if pending.Mismatches+1 >= agent.MaxConfirmationAttempts {
+					if err := a.decideApproval(ctx, cmd, approvalKey, objKey, approvals, "reject", agent.ReasonConfirmationFailed); err != nil {
+						return nil, err
+					}
+				}
+				return nil, connect.NewError(connect.CodeInvalidArgument, agent.ErrConfirmationMismatch)
+			}
 		}
+	} else if !errors.Is(perr, agent.ErrApprovalNotPending) {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("read the run's pending approval"))
 	}
-
-	err = a.sender.ResolveAwakeable(ctx, approvalID, approvalAnswer{
-		Approved:     req.Msg.GetApproved(),
-		By:           c.user,
-		Confirmation: req.Msg.GetConfirmation(),
-	})
-	if err != nil {
-		return nil, approvalError(err)
+	if err := a.decideApproval(ctx, cmd, approvalKey, objKey, approvals, cmd.Decision, ""); err != nil {
+		return nil, err
 	}
 	return connect.NewResponse(&v1.ApproveResponse{}), nil
+}
+
+// decideApproval makes the one pending -> decided CAS through RunSignals and
+// asks ApprovalDelivery to resolve the run's awakeable. A re-signed copy of the
+// same successful decision takes E-3's original-success path and re-sends the
+// delivery (R4-3).
+func (a *api) decideApproval(ctx context.Context, cmd appauth.ApprovalCommand, approvalKey, objKey string, approvals *approvalstate.Store, decision, outcome string) error {
+	var result runsignals.TransitionResult
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := a.sender.Call(tctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey:  approvalKey,
+		From:         approvalstate.StatePending,
+		To:           approvalstate.StateDecided,
+		Author:       "approve:" + cmd.JTI,
+		Decision:     decision,
+		Approver:     cmd.Approver,
+		Confirmation: cmd.Confirmation,
+		Outcome:      outcome,
+	}, &result); err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("record the approval decision"))
+	}
+	if !result.Won {
+		// Erratum E-3: the same decision re-signed after success is the
+		// original success; re-send the delivery (R4-3).
+		cur, getErr := approvals.Get(ctx, approvalKey)
+		if getErr != nil || cur.State != approvalstate.StateDecided ||
+			cur.Decision != decision || cur.Approver != cmd.Approver {
+			return approvalNotPending()
+		}
+	}
+	if err := a.deliverApproval(ctx, approvalKey); err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("deliver the approval decision"))
+	}
+	return nil
+}
+
+// approvalRunRecord reads and binds the durable run record for a signed
+// approval command. Missing, undecodable or mismatched records fail closed
+// with PermissionDenied; a run known to belong to another tenant key is
+// NotFound, the same answer as an absent run.
+func (a *api) approvalRunRecord(ctx context.Context, cmd appauth.ApprovalCommand, tenantKey tenancy.Key) (runrecord.Record, error) {
+	records, err := a.runRecordStore(ctx)
+	if err != nil {
+		return runrecord.Record{}, permissionDenied("the approval command was refused")
+	}
+	rec, err := records.Get(ctx, tenantKey, cmd.Run)
+	if errors.Is(err, runrecord.ErrNotFound) {
+		if a.js != nil {
+			actual, terr := a.runTenant(ctx, cmd.Run)
+			if terr == nil && actual != tenantKey {
+				return runrecord.Record{}, runNotFound()
+			}
+			if terr != nil && connect.CodeOf(terr) == connect.CodeNotFound {
+				return runrecord.Record{}, runNotFound()
+			}
+		}
+		return runrecord.Record{}, permissionDenied("the approval command was refused")
+	}
+	if err != nil {
+		return runrecord.Record{}, permissionDenied("the approval command was refused")
+	}
+	internalThread := appauth.InternalThreadID(cmd.Iss, cmd.Thread)
+	if rec.TenantKey != tenantKey ||
+		rec.IssuerKey != tenancy.IssuerKeyFor(cmd.Iss) ||
+		rec.AT != internalThread ||
+		rec.MJTI != cmd.MJTI ||
+		(rec.PendingApproval != "" && rec.PendingApproval != cmd.Approval) {
+		return runrecord.Record{}, permissionDenied("the approval command was refused")
+	}
+	return rec, nil
+}
+
+// runRecordStore opens the runs KV for one gateway request.
+func (a *api) runRecordStore(ctx context.Context) (*runrecord.Store, error) {
+	if a.js == nil {
+		return nil, errors.New("apigw: jetstream is not configured")
+	}
+	return runrecord.Open(ctx, a.js)
+}
+
+// approvalStore opens the approvals KV for one gateway request.
+func (a *api) approvalStore(ctx context.Context) (*approvalstate.Store, error) {
+	if a.js == nil {
+		return nil, errors.New("apigw: jetstream is not configured")
+	}
+	return approvalstate.Open(ctx, a.js)
+}
+
+// deliverApproval sends the durable one-way Restate call that resolves the
+// run's awakeable, with idempotency key = the approval key. A transport that
+// supports idempotent one-way sends uses them; a test sender that only has
+// Call still works.
+func (a *api) deliverApproval(ctx context.Context, approvalKey string) error {
+	if s, ok := a.sender.(interface {
+		SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error
+	}); ok {
+		return s.SendIdempotent(ctx, "ApprovalDelivery", "", "Deliver", approvalKey, approvalKey)
+	}
+	if s, ok := a.sender.(interface {
+		Send(ctx context.Context, service, key, handler string, in any) error
+	}); ok {
+		return s.Send(ctx, "ApprovalDelivery", "", "Deliver", approvalKey)
+	}
+	return a.sender.Call(ctx, "ApprovalDelivery", "", "Deliver", approvalKey, nil)
 }
 
 // approvalNotFound is the one answer for an approval that is no longer pending,
 // because it was already answered or timed out.
 func approvalNotFound() error {
-	return connect.NewError(connect.CodeFailedPrecondition, errors.New("approval is no longer pending"))
+	return connect.NewError(connect.CodeFailedPrecondition, errors.New("approval_not_pending: approval is no longer pending"))
 }
 
-// approvalAnswer is the awakeable payload a run reads: the answer, who gave it,
-// the phrase the person typed and, when the typed confirmation failed too often,
-// why it was denied. The name is the contract with internal/agent's
-// approvalDecision.
-type approvalAnswer struct {
-	Approved     bool   `json:"approved"`
-	By           string `json:"by,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	Confirmation string `json:"confirmation,omitempty"`
-}
-
-// maxApprovalIDBytes bounds an approval ID before it is put in an ingress path.
-// Restate's IDs are short opaque strings; anything longer is not one.
-const maxApprovalIDBytes = 512
-
-// validApprovalID reports whether id may be sent to the ingress. It is not a
-// natsx ID (it never becomes a subject or key), but it comes from outside the
-// process, so it is bounded and must be printable: a control character has no
-// business in a URL path or an error line.
-func validApprovalID(id string) bool {
-	if id == "" || len(id) > maxApprovalIDBytes {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if id[i] <= ' ' || id[i] == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
-// approvalError maps an ingress failure onto a Connect code without forwarding
-// the ingress body. A 404 or 409 means the awakeable is unknown or was already
-// resolved: the approval is gone, and retrying the same answer cannot help.
-func approvalError(err error) error {
-	var httpErr *restatex.HTTPError
-	if errors.As(err, &httpErr) {
-		switch httpErr.Status {
-		case http.StatusNotFound, http.StatusConflict:
-			return connect.NewError(connect.CodeFailedPrecondition, errors.New("approval is no longer pending"))
-		}
-		return connect.NewError(
-			connect.CodeUnavailable,
-			fmt.Errorf("approval ingress returned %d", httpErr.Status),
-		)
-	}
-	return connect.NewError(connect.CodeUnavailable, errors.New("approval call failed"))
-}
+// approvalNotPending is the contract's §9 refusal name for a command whose
+// approval is held, expired, cancelled, unknown or already decided differently.
+func approvalNotPending() error { return approvalNotFound() }
 
 // EndThread archives the thread's workspace and destroys its sandbox. The
 // key is the caller's own tenant key plus the thread, so one tenant can never
@@ -1033,42 +1089,6 @@ func (a *api) runTenant(ctx context.Context, runID string) (tenancy.Key, error) 
 		return tenancy.Key{}, connect.NewError(connect.CodeInternal, errors.New("decode a run event"))
 	}
 	return key, nil
-}
-
-// runIdentity returns the tenant, owner user and space a run started with. The
-// runtime records the user and space in RUN_STARTED, which is the only place
-// the gateway can read them without a Restate call. A run with no events is
-// NotFound; a run whose RUN_STARTED predates those fields has no owner identity
-// and fails closed for anyone but an approver with a matching space.
-type runIdentity struct {
-	TenantKey tenancy.Key
-	User      string
-	Space     string
-}
-
-func (a *api) runIdentity(ctx context.Context, runID string) (runIdentity, error) {
-	history, err := events.History(ctx, a.js, runID)
-	if err != nil {
-		return runIdentity{}, connect.NewError(connect.CodeUnavailable, errors.New("read the run's events"))
-	}
-	if len(history) == 0 {
-		return runIdentity{}, runNotFound()
-	}
-	ident := runIdentity{TenantKey: history[0].TenantKey}
-	for _, e := range history {
-		if e.Type != events.RunStarted || len(e.Payload) == 0 {
-			continue
-		}
-		var started struct {
-			User  string `json:"user"`
-			Space string `json:"space"`
-		}
-		if json.Unmarshal(e.Payload, &started) == nil {
-			ident.User, ident.Space = started.User, started.Space
-		}
-		break
-	}
-	return ident, nil
 }
 
 // allowsModel reports whether the gateway may forward model to the runtime.

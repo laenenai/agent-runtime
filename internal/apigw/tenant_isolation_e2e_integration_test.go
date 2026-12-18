@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -19,7 +21,9 @@ import (
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
@@ -245,7 +249,34 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
 	w := startE2EWorld(t)
+	// Issuer B is also an App in this proof, so Approve can be exercised with a
+	// signed app_approval command from issuer B against issuer A's run.
+	appB := appfake.Start(t, appfake.Options{Iss: authtest.DefaultIssuer, DeploymentID: e2eDeployment})
+	regPath := filepath.Join(t.TempDir(), "issuers.yaml")
+	regDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n    capabilities:\n      context:\n        endpoint: %q\n        audience: kin-skills\n      signals:\n        endpoint: %q\n        audience: signals-aud\n      landing:\n        endpoint: %q\n        audience: landing-aud\n  - iss: %q\n    jwks_url: %q\n    dev: true\n",
+		e2eDeployment, e2eIss, w.app.JWKSURL(), w.app.Endpoint(), w.app.Endpoint(), w.app.Endpoint(),
+		authtest.DefaultIssuer, appB.JWKSURL())
+	if err := os.WriteFile(regPath, []byte(regDoc), 0o600); err != nil {
+		t.Fatalf("write issuers: %v", err)
+	}
+	combinedReg, err := appauth.LoadIssuers(regPath, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
 	gw := w.gateway(t)
+	// A second replica of the same deployment accepts signed approval commands
+	// from issuer B too, without turning issuer B's run tokens into App message
+	// tokens on the main gateway.
+	approveGW := startE2EGateway(t, apigw.Config{
+		DevAuth:      true,
+		JWKSURL:      w.devJWKSURL,
+		Issuer:       authtest.DefaultIssuer,
+		App:          combinedReg,
+		DeploymentID: e2eDeployment,
+		AppSigner:    w.signer,
+		Replay:       w.replay,
+		Keys:         w.keys,
+	}, w.js, &w.ing)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -366,10 +397,24 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 		_, err := gw.runs.CancelRun(ctx, withBearer(connect.NewRequest(&v1.CancelRunRequest{RunId: runID}), w.devToken(t)))
 		return err
 	}
+	isolatedApproveSeq := 0
 	approve := func(runID string) error {
-		_, err := gw.runs.Approve(ctx, withBearer(connect.NewRequest(&v1.ApproveRequest{
-			RunId: runID, ApprovalId: "aw1", Approved: true,
-		}), w.devToken(t)))
+		isolatedApproveSeq++
+		now := time.Now()
+		actionHash, err := appauth.ActionHash("write_note", json.RawMessage(`{"title":"test"}`))
+		if err != nil {
+			return err
+		}
+		raw := appB.SignApproval(map[string]any{
+			"tenant": isoTenant, "thread": isoThread, "mjti": "mjti-iso",
+			"run": runID, "approval": "aw1", "action_hash": actionHash,
+			"approver": "idn_approver_0000000000000001", "decision": "approve", "confirmation": "",
+			"jti": fmt.Sprintf("cmd-iso-%d-%d", now.UnixNano(), isolatedApproveSeq),
+			"iat": now.Unix(), "exp": now.Unix() + 300,
+		})
+		_, err = approveGW.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+			RunId: runID, ApprovalId: "aw1", Approved: true, AppApproval: raw,
+		}))
 		return err
 	}
 	getArtifact := func(runID string) error {

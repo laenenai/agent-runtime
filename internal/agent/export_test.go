@@ -21,6 +21,16 @@ func SetApprovalTimeoutForTest(d time.Duration) (restore func()) {
 	return func() { approvalTimeout = previous }
 }
 
+// SetApprovalPollForTest overrides the delivery-backstop poll schedule and the
+// consecutive-failure bound, and returns a function that restores them.
+func SetApprovalPollForTest(initial, ceiling time.Duration, failCap int) (restore func()) {
+	prevInitial, prevMax, prevCap := approvalPollInitial, approvalPollMax, approvalPollFailCap
+	approvalPollInitial, approvalPollMax, approvalPollFailCap = initial, ceiling, failCap
+	return func() {
+		approvalPollInitial, approvalPollMax, approvalPollFailCap = prevInitial, prevMax, prevCap
+	}
+}
+
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its
 // coordination state, and returns a function that restores the previous value.
 // It exists only in the test binary so an integration test can watch the state

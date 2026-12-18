@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -29,6 +30,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
@@ -225,11 +227,68 @@ type RunWorkflow struct {
 	// issuer's generation from it before doing anything; nil skips the check for
 	// a legacy run or a test that does not configure one.
 	Issuers IssuerRegistry
+	// Records is the durable run-record store. When set, the run writes its
+	// record at start and updates its state at the end.
+	Records *runrecord.Store
+	// Approvals is the approval state store. When set, every approval record
+	// change goes through RunSignals/Transition (W3-2).
+	Approvals ApprovalStore
+}
+
+// ApprovalStore is the read side of the approval state store the run polls
+// while waiting for a decision. RunSignals is the only writer (W3-2).
+type ApprovalStore interface {
+	Get(ctx context.Context, key string) (approvalstate.Record, error)
 }
 
 // ServiceName pins the registered workflow name. A caller addresses "Run",
 // not the Go type, so the name may not follow a rename of this struct.
 func (w *RunWorkflow) ServiceName() string { return "Run" }
+
+// putRunRecord writes the durable run record at start for an App run. Legacy
+// runs have no App issuer and never take signed approvals, so they have no
+// record. The write is journaled so a replay does not repeat it.
+func (w *RunWorkflow) putRunRecord(ctx restate.WorkflowContext, runID string, in RunInput) error {
+	if w.Records == nil || !appThreadInput(in) {
+		return nil
+	}
+	rec := runrecord.Record{
+		TenantKey: in.TenantKey,
+		IssuerKey: tenancy.IssuerKeyFor(in.StartedSettings.Iss),
+		AT:        in.ThreadID,
+		MJTI:      in.MJTI,
+		Space:     in.Space,
+		State:     runrecord.StateRunning,
+	}
+	if _, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
+		return struct{}{}, w.Records.Put(rc, runID, rec)
+	}); err != nil {
+		return fmt.Errorf("agent: write run record: %w", err)
+	}
+	return nil
+}
+
+// setRunState moves the run record to a terminal state. A run without a
+// record, or a legacy run, has nothing to update. The transition is journaled
+// and only wins from running, so a held or already-final record is not
+// overwritten.
+func (d *durableRun) setRunState(state string) error {
+	return d.setRunRecordState(runrecord.StateRunning, state)
+}
+
+// setRunRecordState moves the durable run record between two states through a
+// journaled CAS.
+func (d *durableRun) setRunRecordState(from, to string) error {
+	if d.w.Records == nil || !d.appThread {
+		return nil
+	}
+	if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+		return d.w.Records.SetState(rc, d.tenantKey, d.runID, from, to)
+	}); err != nil {
+		return fmt.Errorf("agent: update run record: %w", err)
+	}
+	return nil
+}
 
 // Run executes the loop, publishes the run's lifecycle events, archives the
 // thread's workspace and completes the Thread object. The sandbox is not
@@ -278,6 +337,9 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	}
 	// The Cancel shared handler reads this to release an in-flight command.
 	restate.Set(ctx, stateSandboxID, sandboxID)
+	if err := w.putRunRecord(ctx, runID, in); err != nil {
+		return RunOutput{}, err
+	}
 
 	image := w.Image
 	if image == "" {
@@ -424,6 +486,13 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
 			return RunOutput{}, err
 		}
+		state := runrecord.StateFinished
+		if cancelled {
+			state = runrecord.StateCancelled
+		}
+		if err := d.setRunState(state); err != nil {
+			return RunOutput{}, err
+		}
 		finishedAt, nowErr := journaledNow(ctx)
 		if nowErr != nil {
 			return RunOutput{}, nowErr
@@ -468,6 +537,9 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	result = RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
 	// Release the thread before announcing the end (see the error path).
 	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
+		return RunOutput{}, err
+	}
+	if err := d.setRunState(runrecord.StateFinished); err != nil {
 		return RunOutput{}, err
 	}
 	finishedAt, err := journaledNow(ctx)

@@ -6,8 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,12 +24,17 @@ import (
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -66,13 +74,34 @@ func (t *destructiveTool) Invoke(context.Context, tools.Env, json.RawMessage) (t
 
 // destructiveRun is one workflow, gateway and event stream a test drives.
 type destructiveRun struct {
-	ing   *restatex.Ingress
-	js    jetstream.JetStream
-	tool  *destructiveTool
-	iss   *authtest.Issuer
-	runs  v1connect.RunServiceClient
-	runID string
+	ing     *restatex.Ingress
+	js      jetstream.JetStream
+	tool    *destructiveTool
+	app     *appfake.App
+	runs    v1connect.RunServiceClient
+	runID   string
+	lastJTI string
 }
+
+// lateResolver lets the Restate endpoint bind ApprovalDelivery before the test
+// knows the ingress URL the resolver calls back through.
+type lateResolver struct {
+	ing atomic.Pointer[restatex.Ingress]
+}
+
+func (r *lateResolver) ResolveAwakeable(ctx context.Context, id string, payload any) error {
+	ing := r.ing.Load()
+	if ing == nil {
+		return errors.New("approval delivery: ingress is not ready")
+	}
+	return ing.ResolveAwakeable(ctx, id, payload)
+}
+
+const (
+	destructiveDeployment = "agent-runtime:test"
+	destructiveApprover   = "idn_approver_0000000000000001"
+	destructiveMJTI       = "mjti1"
+)
 
 // startDestructiveRun starts a run whose model follows script. The gateway is
 // the real one, so an approval goes through the same validation a caller sees.
@@ -81,73 +110,63 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 
 	llmSrv := scriptedLiteLLM(t, script)
 	nc, js := testenv.NATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	app := appfake.Start(t, appfake.Options{Iss: authtest.DefaultIssuer, DeploymentID: destructiveDeployment})
+	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
+	issuersDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n",
+		destructiveDeployment, authtest.DefaultIssuer, app.JWKSURL())
+	if err := os.WriteFile(issuersPath, []byte(issuersDoc), 0o600); err != nil {
+		t.Fatalf("write issuers: %v", err)
+	}
+	reg, err := appauth.LoadIssuers(issuersPath, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
 
 	w := &agent.RunWorkflow{
-		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
-		Model:    "test-model",
-		Models:   []string{"test-model"},
-		MaxSteps: 5,
-		Registry: tools.NewRegistry(tool),
-		Pub:      events.NewPublisher(js),
-		Audit:    js,
+		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:        "test-model",
+		Models:       []string{"test-model"},
+		ModelClasses: map[string]string{"test-model": agent.ModelClassLocal},
+		MaxSteps:     5,
+		Registry:     tools.NewRegistry(tool),
+		Pub:          events.NewPublisher(js),
+		Audit:        js,
+		Records:      records,
+		Approvals:    approvals,
 	}
+	resolver := &lateResolver{}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
-	iss := testRunIssuer(t)
+	resolver.ing.Store(&ing)
 	srv := httptest.NewServer(apigw.New(apigw.Config{
-		DevAuth: true,
-		JWKSURL: jwksServerFor(t, iss),
-		Issuer:  authtest.DefaultIssuer,
-		Replay:  authn.NewMemoryReplayCache(),
+		DevAuth:      true,
+		App:          reg,
+		DeploymentID: destructiveDeployment,
+		Replay:       authn.NewMemoryReplayCache(),
 	}, js, &ing))
 	t.Cleanup(srv.Close)
 	return &destructiveRun{
 		ing:  &ing,
 		js:   js,
 		tool: tool,
-		iss:  iss,
+		app:  app,
 		runs: v1connect.NewRunServiceClient(srv.Client(), srv.URL),
 	}
-}
-
-// testRunIssuer mints the run tokens the gateway accepts in these tests. Tokens
-// are minted per request because the gateway records every jti: a reused token
-// is refused as a replay.
-func testRunIssuer(t *testing.T) *authtest.Issuer {
-	t.Helper()
-	iss, err := authtest.New()
-	if err != nil {
-		t.Fatalf("run token issuer: %v", err)
-	}
-	return iss
-}
-
-// jwksServerFor publishes iss's public key and returns its URL.
-func jwksServerFor(t *testing.T, iss *authtest.Issuer) string {
-	t.Helper()
-	data, err := iss.JWKS()
-	if err != nil {
-		t.Fatalf("jwks: %v", err)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(data)
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
-
-// runToken mints one token for this test's tenant and thread.
-func (r *destructiveRun) runToken() (string, error) {
-	return r.iss.Mint(authn.RunClaims{
-		Subject: "u1",
-		Tenant:  "t1",
-		Space:   "sp1",
-		Thread:  "s1",
-	}, authtest.Options{})
 }
 
 // gatewayTenantKey is the tenant key of the gateway's callers in these tests:
@@ -155,37 +174,61 @@ func (r *destructiveRun) runToken() (string, error) {
 // reachable through the gateway.
 var gatewayTenantKey = tenancy.KeyFor(authtest.DefaultIssuer, "t1")
 
-// send starts the run and records its ID. User and Space are the identity the
-// gateway's approval token carries, so the run's own user may answer it.
+// send starts the run and records its ID as an App run with signed settings.
 func (r *destructiveRun) send(ctx context.Context, t *testing.T) {
 	t.Helper()
+	settings := appLimitSettings("t1", "s1")
+	settings.Iss = authtest.DefaultIssuer
+	settings.Aud = destructiveDeployment
+	settings.ApprovalWaitSeconds = 600
+	settings.ApprovalHoldSeconds = 0
+	internalID := appauth.InternalThreadID(authtest.DefaultIssuer, "s1")
+	threadKey := agent.ThreadKey(gatewayTenantKey, internalID)
+	var put agent.PutResult
+	if err := r.ing.Call(ctx, "Thread", threadKey, "PutSettings", settings, &put); err != nil {
+		t.Fatalf("PutSettings: %v", err)
+	}
 	var out agent.SendOutput
-	if err := r.ing.Call(ctx, "Thread", agent.ThreadKey(gatewayTenantKey, "s1"), "Send", agent.SendInput{
-		Tenant:   "t1",
-		Messages: userMessages("do it"),
-		User:     "u1",
-		Space:    "sp1",
-		Roles:    []string{"member"},
+	if err := r.ing.Call(ctx, "Thread", threadKey, "Send", agent.SendInput{
+		Tenant:          "t1",
+		TenantKey:       gatewayTenantKey,
+		Messages:        userMessages("do it"),
+		User:            "u1",
+		Space:           "sp1",
+		Roles:           []string{"member"},
+		MessageIAT:      time.Now().Unix(),
+		MJTI:            destructiveMJTI,
+		StartLabel:      settings.Ceiling,
+		StartedSettings: settings,
 	}, &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	r.runID = out.RunID
 }
 
-// approve answers the run's approval through the gateway.
-func (r *destructiveRun) approve(ctx context.Context, approvalID string, approved bool, confirmation string) error {
-	req := connect.NewRequest(&v1.ApproveRequest{
+// approve answers the run's approval with a signed app_approval command.
+func (r *destructiveRun) approve(ctx context.Context, approvalID string, approved bool, confirmation, actionHash string) error {
+	decision := "approve"
+	if !approved {
+		decision = "reject"
+	}
+	now := time.Now()
+	jti := fmt.Sprintf("cmd-double-%d", now.UnixNano())
+	r.lastJTI = jti
+	raw := r.app.SignApproval(map[string]any{
+		"tenant": "t1", "thread": "s1", "mjti": destructiveMJTI,
+		"run": r.runID, "approval": approvalID, "action_hash": actionHash,
+		"approver": destructiveApprover, "decision": decision, "confirmation": confirmation,
+		"jti": jti,
+		"iat": now.Unix(), "exp": now.Unix() + 300,
+	})
+	_, err := r.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
 		RunId:        r.runID,
 		ApprovalId:   approvalID,
 		Approved:     approved,
 		Confirmation: confirmation,
-	})
-	raw, err := r.runToken()
-	if err != nil {
-		return err
-	}
-	req.Header().Set("Authorization", "Bearer "+raw)
-	_, err = r.runs.Approve(ctx, req)
+		AppApproval:  raw,
+	}))
 	return err
 }
 
@@ -272,7 +315,7 @@ func TestDestructiveNeedsPhrase(t *testing.T) {
 
 	// The bare yes the old API accepted is now not enough, and the request is
 	// still waiting rather than resolved as a denial.
-	err := r.approve(ctx, asked.ApprovalID, true, "")
+	err := r.approve(ctx, asked.ApprovalID, true, "", asked.ActionHash)
 	if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 		t.Fatalf("Approve without confirmation code = %v, want InvalidArgument (err: %v)", code, err)
 	}
@@ -284,7 +327,7 @@ func TestDestructiveNeedsPhrase(t *testing.T) {
 	}
 
 	// Whitespace is trimmed and case folded before the comparison.
-	if err := r.approve(ctx, asked.ApprovalID, true, "  DELETE 7  "); err != nil {
+	if err := r.approve(ctx, asked.ApprovalID, true, "  DELETE 7  ", asked.ActionHash); err != nil {
 		t.Fatalf("Approve with the phrase: %v", err)
 	}
 	var out agent.RunOutput
@@ -304,6 +347,24 @@ func TestDestructiveNeedsPhrase(t *testing.T) {
 	evs := replayEvents(ctx, t, r.js, r.runID)
 	if !hasResolved(evs, asked.ApprovalID, true, "") {
 		t.Errorf("events lack an approved approval.resolved for %s", asked.ApprovalID)
+	}
+	causedByJTI := false
+	for _, e := range evs {
+		if e.Type != events.Custom {
+			continue
+		}
+		var resolved struct {
+			Name       string `json:"name"`
+			ApprovalID string `json:"approval_id"`
+		}
+		if json.Unmarshal(e.Payload, &resolved) == nil &&
+			resolved.Name == "approval.resolved" && resolved.ApprovalID == asked.ApprovalID &&
+			e.CausationID == r.lastJTI {
+			causedByJTI = true
+		}
+	}
+	if !causedByJTI {
+		t.Errorf("approval.resolved causation_id is not the command jti %q", r.lastJTI)
 	}
 
 	rec, raw := waitAuditRecord(ctx, t, r.js, gatewayTenantKey, r.runID)
@@ -380,7 +441,7 @@ func TestThreeMismatchesDeny(t *testing.T) {
 
 	asked := waitApprovals(ctx, t, r.js, r.runID, 1)[0]
 	for i := 0; i < 3; i++ {
-		err := r.approve(ctx, asked.ApprovalID, true, "delete wrong")
+		err := r.approve(ctx, asked.ApprovalID, true, "delete wrong", asked.ActionHash)
 		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 			t.Fatalf("mismatch %d code = %v, want InvalidArgument (err: %v)", i+1, code, err)
 		}
@@ -402,7 +463,7 @@ func TestThreeMismatchesDeny(t *testing.T) {
 		t.Errorf("events lack a denial with reason confirmation failed for %s", asked.ApprovalID)
 	}
 
-	err := r.approve(ctx, asked.ApprovalID, true, "delete 7")
+	err := r.approve(ctx, asked.ApprovalID, true, "delete 7", asked.ActionHash)
 	if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
 		t.Errorf("Approve after the denial code = %v, want FailedPrecondition (err: %v)", code, err)
 	}
@@ -436,7 +497,7 @@ func TestRetryWithDifferentArgsNeedsNewApproval(t *testing.T) {
 		t.Fatalf("first phrase = %q, want delete a", got)
 	}
 	// The person refuses the first call, so the model retries with another id.
-	if err := r.approve(ctx, asked[0].ApprovalID, false, ""); err != nil {
+	if err := r.approve(ctx, asked[0].ApprovalID, false, "", asked[0].ActionHash); err != nil {
 		t.Fatalf("deny the first approval: %v", err)
 	}
 
@@ -452,14 +513,14 @@ func TestRetryWithDifferentArgsNeedsNewApproval(t *testing.T) {
 		t.Error("the two approvals have the same args_sha256 despite different arguments")
 	}
 
-	err := r.approve(ctx, second.ApprovalID, true, "delete a")
+	err := r.approve(ctx, second.ApprovalID, true, "delete a", second.ActionHash)
 	if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 		t.Fatalf("approving the new call with the old phrase code = %v, want InvalidArgument (err: %v)", code, err)
 	}
 	if !workflowPending(ctx, r.ing, r.runID) {
 		t.Fatal("the new approval was not left pending after the old phrase was refused")
 	}
-	if err := r.approve(ctx, second.ApprovalID, true, "delete b"); err != nil {
+	if err := r.approve(ctx, second.ApprovalID, true, "delete b", second.ActionHash); err != nil {
 		t.Fatalf("approve with its own phrase: %v", err)
 	}
 

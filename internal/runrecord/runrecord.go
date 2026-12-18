@@ -1,0 +1,357 @@
+// Package runrecord stores the durable record of one run: which tenant key and
+// issuer key own it, its thread and message binding, and its lifecycle state.
+//
+// The record is the gateway's fail-closed ownership source for signed
+// approvals and controls: a missing or undecodable record refuses the command.
+// The tenant key and the internal thread id are the only addresses used; raw
+// tenant, thread and person ids never become KV keys. Every identifier that
+// reaches a NATS KV key passes natsx.ValidID first.
+package runrecord
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+)
+
+const (
+	// BucketRuns is the KV bucket holding run records.
+	BucketRuns = "runs"
+	// Retention is the buckets' MaxAge: maximum run life (7 days) + maximum
+	// hold (7 days) + one day of margin (R2-7).
+	Retention = (604800 + 604800 + 86400) * time.Second
+
+	// StateRunning is a run that is executing.
+	StateRunning = "running"
+	// StateFinished is a run that ended normally or failed.
+	StateFinished = "finished"
+	// StateHeld is a run waiting for a held approval.
+	StateHeld = "held"
+	// StateCancelled is a run that ended because it was cancelled.
+	StateCancelled = "cancelled"
+
+	mjtiPrefix = "appmjti."
+)
+
+// Errors returned for refused lookups.
+var (
+	ErrNotFound = errors.New("runrecord: not found")
+	ErrConflict = errors.New("runrecord: revision conflict")
+)
+
+// Record is one run's durable identity and state.
+type Record struct {
+	TenantKey tenancy.Key       `json:"tenant_key"`
+	IssuerKey tenancy.IssuerKey `json:"issuer_key"`
+	AT        string            `json:"at"`
+	MJTI      string            `json:"mjti"`
+	// Space is a start-time copy for audit only. Stop matching reads the
+	// thread's current settings, never this value (R4-4).
+	Space           string `json:"space,omitempty"`
+	State           string `json:"state"`
+	PendingApproval string `json:"pending_approval,omitempty"`
+}
+
+// wireRecord is the JSON shape stored in KV. tenancy.IssuerKey has no JSON
+// codec of its own; the wire form keeps its opaque string and validates it on
+// read.
+type wireRecord struct {
+	TenantKey       string `json:"tenant_key"`
+	IssuerKey       string `json:"issuer_key"`
+	AT              string `json:"at"`
+	MJTI            string `json:"mjti"`
+	Space           string `json:"space,omitempty"`
+	State           string `json:"state"`
+	PendingApproval string `json:"pending_approval,omitempty"`
+}
+
+// Store owns the runs bucket and its mjti index.
+type Store struct {
+	kv jetstream.KeyValue
+}
+
+// Open opens (creating on first use) the runs KV bucket with the retention
+// bound.
+func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
+	if js == nil {
+		return nil, errors.New("runrecord: jetstream is required")
+	}
+	kv, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   BucketRuns,
+		TTL:      Retention,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: 1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("runrecord: open %s: %w", BucketRuns, err)
+	}
+	return &Store{kv: kv}, nil
+}
+
+// Key returns the KV key of one run record inside its tenant key.
+func Key(tk tenancy.Key, run string) (string, error) {
+	if err := checkTenantKey(tk); err != nil {
+		return "", err
+	}
+	if !natsx.ValidID(run) {
+		return "", fmt.Errorf("runrecord: run: %w", natsx.ErrInvalidID)
+	}
+	return tk.String() + "." + run, nil
+}
+
+// MJTIKey returns the KV key of the mjti-to-run index entry.
+func MJTIKey(tk tenancy.Key, at, mjti string) (string, error) {
+	if err := checkTenantKey(tk); err != nil {
+		return "", err
+	}
+	if !natsx.ValidID(at) {
+		return "", fmt.Errorf("runrecord: thread: %w", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(mjti) {
+		return "", fmt.Errorf("runrecord: mjti: %w", natsx.ErrInvalidID)
+	}
+	return mjtiPrefix + tk.String() + "." + at + "." + mjti, nil
+}
+
+func checkTenantKey(tk tenancy.Key) error {
+	if tk.IsZero() {
+		return fmt.Errorf("runrecord: tenant key: %w", tenancy.ErrInvalidKey)
+	}
+	if _, err := tenancy.ParseKey(tk.String()); err != nil {
+		return fmt.Errorf("runrecord: tenant key: %w", err)
+	}
+	return nil
+}
+
+// Put writes rec at its run's key. A retry of the same write overwrites the
+// record with the same value.
+func (s *Store) Put(ctx context.Context, run string, rec Record) error {
+	if err := validateRecord(rec); err != nil {
+		return err
+	}
+	key, err := Key(rec.TenantKey, run)
+	if err != nil {
+		return err
+	}
+	raw, err := encodeRecord(rec)
+	if err != nil {
+		return err
+	}
+	if _, err := s.kv.Put(ctx, key, raw); err != nil {
+		return fmt.Errorf("runrecord: put run: %w", err)
+	}
+	return nil
+}
+
+func validateRecord(rec Record) error {
+	if err := checkTenantKey(rec.TenantKey); err != nil {
+		return err
+	}
+	if rec.IssuerKey.IsZero() {
+		return fmt.Errorf("runrecord: issuer key: %w", tenancy.ErrInvalidKey)
+	}
+	if _, err := tenancy.ParseIssuerKey(rec.IssuerKey.String()); err != nil {
+		return fmt.Errorf("runrecord: issuer key: %w", err)
+	}
+	if rec.AT != "" && !natsx.ValidID(rec.AT) {
+		return fmt.Errorf("runrecord: thread: %w", natsx.ErrInvalidID)
+	}
+	if rec.MJTI != "" && !natsx.ValidID(rec.MJTI) {
+		return fmt.Errorf("runrecord: mjti: %w", natsx.ErrInvalidID)
+	}
+	if rec.PendingApproval != "" && !natsx.ValidID(rec.PendingApproval) {
+		return fmt.Errorf("runrecord: approval: %w", natsx.ErrInvalidID)
+	}
+	return nil
+}
+
+func encodeRecord(rec Record) ([]byte, error) {
+	raw, err := json.Marshal(wireRecord{
+		TenantKey:       rec.TenantKey.String(),
+		IssuerKey:       rec.IssuerKey.String(),
+		AT:              rec.AT,
+		MJTI:            rec.MJTI,
+		Space:           rec.Space,
+		State:           rec.State,
+		PendingApproval: rec.PendingApproval,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("runrecord: encode: %w", err)
+	}
+	return raw, nil
+}
+
+func decodeRecord(raw []byte) (Record, error) {
+	var w wireRecord
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return Record{}, fmt.Errorf("runrecord: decode: %w", err)
+	}
+	tk, err := tenancy.ParseKey(w.TenantKey)
+	if err != nil {
+		return Record{}, fmt.Errorf("runrecord: decode tenant key: %w", err)
+	}
+	ik, err := tenancy.ParseIssuerKey(w.IssuerKey)
+	if err != nil {
+		return Record{}, fmt.Errorf("runrecord: decode issuer key: %w", err)
+	}
+	return Record{
+		TenantKey:       tk,
+		IssuerKey:       ik,
+		AT:              w.AT,
+		MJTI:            w.MJTI,
+		Space:           w.Space,
+		State:           w.State,
+		PendingApproval: w.PendingApproval,
+	}, nil
+}
+
+// Get reads one run record. A missing key is ErrNotFound.
+func (s *Store) Get(ctx context.Context, tk tenancy.Key, run string) (Record, error) {
+	key, err := Key(tk, run)
+	if err != nil {
+		return Record{}, err
+	}
+	entry, err := s.kv.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		return Record{}, ErrNotFound
+	}
+	if err != nil {
+		return Record{}, fmt.Errorf("runrecord: get run: %w", err)
+	}
+	return decodeRecord(entry.Value())
+}
+
+// getEntry reads a record together with its KV revision for CAS.
+func (s *Store) getEntry(ctx context.Context, tk tenancy.Key, run string) (Record, uint64, error) {
+	key, err := Key(tk, run)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	entry, err := s.kv.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		return Record{}, 0, ErrNotFound
+	}
+	if err != nil {
+		return Record{}, 0, fmt.Errorf("runrecord: get run: %w", err)
+	}
+	rec, err := decodeRecord(entry.Value())
+	if err != nil {
+		return Record{}, 0, err
+	}
+	return rec, entry.Revision(), nil
+}
+
+// SetState changes the run's state from one value to another with one CAS on
+// the KV revision. It returns false when the record is no longer in the from
+// state. A revision conflict is retried a bounded number of times.
+func (s *Store) SetState(ctx context.Context, tk tenancy.Key, run, from, to string) (bool, error) {
+	key, err := Key(tk, run)
+	if err != nil {
+		return false, err
+	}
+	for range 8 {
+		rec, rev, err := s.getEntry(ctx, tk, run)
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if rec.State != from {
+			return false, nil
+		}
+		rec.State = to
+		raw, err := encodeRecord(rec)
+		if err != nil {
+			return false, err
+		}
+		if _, err := s.kv.Update(ctx, key, raw, rev); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return false, fmt.Errorf("runrecord: update state: %w", err)
+		}
+		return true, nil
+	}
+	return false, ErrConflict
+}
+
+// SetPendingApproval records which approval is pending or held on a run. An
+// empty approval clears the field.
+func (s *Store) SetPendingApproval(ctx context.Context, tk tenancy.Key, run, approval string) error {
+	if approval != "" && !natsx.ValidID(approval) {
+		return fmt.Errorf("runrecord: approval: %w", natsx.ErrInvalidID)
+	}
+	key, err := Key(tk, run)
+	if err != nil {
+		return err
+	}
+	for range 8 {
+		rec, rev, err := s.getEntry(ctx, tk, run)
+		if err != nil {
+			return err
+		}
+		rec.PendingApproval = approval
+		raw, err := encodeRecord(rec)
+		if err != nil {
+			return err
+		}
+		if _, err := s.kv.Update(ctx, key, raw, rev); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return fmt.Errorf("runrecord: update pending approval: %w", err)
+		}
+		return nil
+	}
+	return ErrConflict
+}
+
+func isRevisionConflict(err error) bool {
+	return errors.Is(err, jetstream.ErrKeyExists)
+}
+
+// PutMJTIIndex writes the index entry an early cancel uses to find the run for
+// (tenant key, thread, mjti). It is written before the run starts (R2-2).
+func (s *Store) PutMJTIIndex(ctx context.Context, tk tenancy.Key, at, mjti, run string) error {
+	key, err := MJTIKey(tk, at, mjti)
+	if err != nil {
+		return err
+	}
+	if !natsx.ValidID(run) {
+		return fmt.Errorf("runrecord: run: %w", natsx.ErrInvalidID)
+	}
+	if _, err := s.kv.Put(ctx, key, []byte(run)); err != nil {
+		return fmt.Errorf("runrecord: put mjti index: %w", err)
+	}
+	return nil
+}
+
+// RunForMJTI resolves the run started for (tenant key, thread, mjti). A
+// missing entry is ErrNotFound.
+func (s *Store) RunForMJTI(ctx context.Context, tk tenancy.Key, at, mjti string) (string, error) {
+	key, err := MJTIKey(tk, at, mjti)
+	if err != nil {
+		return "", err
+	}
+	entry, err := s.kv.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("runrecord: get mjti index: %w", err)
+	}
+	run := string(entry.Value())
+	if !natsx.ValidID(run) {
+		return "", fmt.Errorf("runrecord: mjti index run: %w", natsx.ErrInvalidID)
+	}
+	return run, nil
+}

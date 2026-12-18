@@ -70,6 +70,14 @@ func (i *Ingress) Send(ctx context.Context, service, key, handler string, in, ou
 	return i.call(ctx, i.handlerPath(service, key, handler)+"/send", in, out)
 }
 
+// SendIdempotent invokes one handler one-way with an idempotency key. Restate
+// deduplicates retries carrying the same key, so a resent command does not
+// start a second delivery.
+func (i *Ingress) SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error {
+	return i.doWithHeaders(ctx, http.MethodPost, i.handlerPath(service, key, handler)+"/send", in, nil,
+		map[string]string{"idempotency-key": idempotencyKey})
+}
+
 // ResolveAwakeable completes an awakeable with payload. It is how the bridge
 // hands a sandbox result back to the suspended handler that asked for it.
 func (i *Ingress) ResolveAwakeable(ctx context.Context, id string, payload any) error {
@@ -97,6 +105,10 @@ func (i *Ingress) call(ctx context.Context, path string, in, out any) error {
 }
 
 func (i *Ingress) do(ctx context.Context, method, path string, in, out any) error {
+	return i.doWithHeaders(ctx, method, path, in, out, nil)
+}
+
+func (i *Ingress) doWithHeaders(ctx context.Context, method, path string, in, out any, headers map[string]string) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -118,6 +130,11 @@ func (i *Ingress) do(ctx context.Context, method, path string, in, out any) erro
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for name, value := range headers {
+		if value != "" {
+			req.Header.Set(name, value)
+		}
 	}
 
 	resp, err := i.client().Do(req)

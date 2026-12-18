@@ -28,9 +28,10 @@ func TestAppApplyControlUnimplemented(t *testing.T) {
 	}
 }
 
-// TestAppApproveUnimplemented proves an Approve carrying a App approval command
-// is refused until the App approval path lands, and never reaches the run.
-func TestAppApproveUnimplemented(t *testing.T) {
+// TestAppApproveMalformedCommandRefused proves an Approve carrying an
+// unverifiable app_approval command is refused with unauthenticated and never
+// reaches the run.
+func TestAppApproveMalformedCommandRefused(t *testing.T) {
 	t.Parallel()
 	fs := &fakeSender{}
 	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
@@ -43,8 +44,8 @@ func TestAppApproveUnimplemented(t *testing.T) {
 		Approved:    true,
 		AppApproval: "compact-app-approval-jws",
 	}), tokenFor(t, "t1", "s1")))
-	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
-		t.Fatalf("code = %v, want Unimplemented (err: %v)", code, err)
+	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 	}
 	if _, _, resolves := fs.resolved(); resolves != 0 {
 		t.Errorf("resolve calls = %d, want 0", resolves)

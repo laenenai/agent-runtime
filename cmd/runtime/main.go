@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -41,6 +42,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/netguard"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
@@ -282,6 +285,14 @@ func run() error {
 		windows = fetched
 	}
 	pub := events.NewPublisher(js)
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		return fmt.Errorf("runtime: run records: %w", err)
+	}
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		return fmt.Errorf("runtime: approval state: %w", err)
+	}
 	workflow := &agent.RunWorkflow{
 		LLM:              llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
 		Model:            models[0],
@@ -309,6 +320,8 @@ func run() error {
 		JS:               js,
 		Keys:             keys,
 		Issuers:          appIssuers,
+		Records:          records,
+		Approvals:        approvals,
 	}
 	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
 
@@ -321,6 +334,8 @@ func run() error {
 		Bind(restate.Reflect(workflow)).
 		Bind(restate.Reflect(&agent.ThreadObject{})).
 		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
+		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals})).
+		Bind(restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress})).
 		Bind(restate.Reflect(sandbox)).
 		Handler()
 	if err != nil {

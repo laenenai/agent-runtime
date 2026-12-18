@@ -1,0 +1,179 @@
+package runsignals_test
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	restate "github.com/restatedev/sdk-go"
+
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+)
+
+func TestTransitionIsSingleWriter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	ing := testenv.RestateEndpoint(t, restate.Reflect(&runsignals.Object{Approvals: approvals}))
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	objKey, err := runsignals.ObjectKey(tk, "run-1")
+	if err != nil {
+		t.Fatalf("runsignals.ObjectKey: %v", err)
+	}
+	approvalKey, err := approvalstate.Key(tk, "run-1", "aw_1")
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+
+	var created runsignals.TransitionResult
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey,
+		From:        "none",
+		To:          approvalstate.StatePending,
+		Author:      "run:run-1",
+	}, &created); err != nil {
+		t.Fatalf("Transition none->pending: %v", err)
+	}
+	if !created.Won || created.Current.State != approvalstate.StatePending || created.Current.Author != "run:run-1" {
+		t.Fatalf("created = %+v", created)
+	}
+
+	var decided runsignals.TransitionResult
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey,
+		From:        approvalstate.StatePending,
+		To:          approvalstate.StateDecided,
+		Author:      "approve:jti-1",
+		Decision:    "approve",
+		Approver:    "idn_1",
+	}, &decided); err != nil {
+		t.Fatalf("Transition pending->decided: %v", err)
+	}
+	if !decided.Won || decided.Current.State != approvalstate.StateDecided ||
+		decided.Current.Decision != "approve" || decided.Current.Approver != "idn_1" ||
+		decided.Current.Author != "approve:jti-1" {
+		t.Fatalf("decided = %+v", decided)
+	}
+
+	var replay runsignals.TransitionResult
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey,
+		From:        approvalstate.StatePending,
+		To:          approvalstate.StateDecided,
+		Author:      "approve:jti-1",
+		Decision:    "approve",
+		Approver:    "idn_1",
+	}, &replay); err != nil {
+		t.Fatalf("Transition replay: %v", err)
+	}
+	if !replay.Won || replay.Current.State != approvalstate.StateDecided {
+		t.Fatalf("replay = %+v, want won with decided record", replay)
+	}
+
+	rec, err := approvals.Get(ctx, approvalKey)
+	if err != nil {
+		t.Fatalf("approvals.Get: %v", err)
+	}
+	if rec.State != approvalstate.StateDecided || rec.Version != 2 {
+		t.Fatalf("stored record = %+v, want decided version 2", rec)
+	}
+}
+
+// TestDecideVsTimeoutRandom races the gateway's decision and the run's timeout
+// 200 times, released together by a barrier. Exactly one CAS wins each time,
+// the store keeps that winner, and no state is lost or overwritten.
+func TestDecideVsTimeoutRandom(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	ing := testenv.RestateEndpoint(t, restate.Reflect(&runsignals.Object{Approvals: approvals}))
+	tk := tenancy.KeyFor("https://iss", "tenant-race")
+
+	for i := 0; i < 200; i++ {
+		runID := fmt.Sprintf("run-race-%d", i)
+		approvalID := fmt.Sprintf("aw_%d", i)
+		objKey, err := runsignals.ObjectKey(tk, runID)
+		if err != nil {
+			t.Fatalf("ObjectKey: %v", err)
+		}
+		key, err := approvalstate.Key(tk, runID, approvalID)
+		if err != nil {
+			t.Fatalf("Key: %v", err)
+		}
+		var created runsignals.TransitionResult
+		if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+			ApprovalKey: key, From: runsignals.StateNone,
+			To: approvalstate.StatePending, Author: "run:" + runID,
+		}, &created); err != nil || !created.Won {
+			t.Fatalf("iteration %d create: won=%v err=%v", i, created.Won, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		results := make([]runsignals.TransitionResult, 2)
+		errs := make([]error, 2)
+		inputs := []runsignals.TransitionInput{
+			{
+				ApprovalKey: key, From: approvalstate.StatePending,
+				To: approvalstate.StateDecided, Author: fmt.Sprintf("approve:jti-%d", i),
+				Decision: "approve", Approver: "idn_race",
+			},
+			{
+				ApprovalKey: key, From: approvalstate.StatePending,
+				To: approvalstate.StateHeld, Author: "run:" + runID,
+			},
+		}
+		for side := range 2 {
+			wg.Add(1)
+			go func(side int) {
+				defer wg.Done()
+				<-start
+				errs[side] = ing.Call(ctx, "RunSignals", objKey, "Transition", inputs[side], &results[side])
+			}(side)
+		}
+		close(start)
+		wg.Wait()
+		for side := range 2 {
+			if errs[side] != nil {
+				t.Fatalf("iteration %d side %d: %v", i, side, errs[side])
+			}
+		}
+		winners := 0
+		finalState := ""
+		for side := range 2 {
+			if results[side].Won {
+				winners++
+				finalState = inputs[side].To
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("iteration %d: %d CAS winners (decided=%+v held=%+v), want exactly 1", i, winners, results[0], results[1])
+		}
+		rec, err := approvals.Get(ctx, key)
+		if err != nil {
+			t.Fatalf("iteration %d Get: %v", i, err)
+		}
+		if rec.State != finalState || rec.Version != 2 {
+			t.Fatalf("iteration %d stored = %+v, want state %q version 2", i, rec, finalState)
+		}
+	}
+}

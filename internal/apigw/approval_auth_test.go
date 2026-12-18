@@ -84,10 +84,10 @@ func publishPendingApproval(t *testing.T, js jetstream.JetStream, tenant, runID,
 	}
 }
 
-// TestApproveByApproverRoleAllowed proves a caller other than the run's user may
-// answer an approval when its token carries the approver role for the same
-// tenant and space.
-func TestApproveByApproverRoleAllowed(t *testing.T) {
+// TestApproveRoleDoesNotBypassSignedCommand proves the removed role-based
+// approval path stays closed: an approver-role run token without app_approval
+// is unauthenticated and never resolves the awakeable.
+func TestApproveRoleDoesNotBypassSignedCommand(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	fs := &fakeSender{}
@@ -105,22 +105,23 @@ func TestApproveByApproverRoleAllowed(t *testing.T) {
 		Thread:  "s1",
 		Roles:   []string{"approver"},
 	}, authtest.Options{})
-	if _, err := c.runs.Approve(ctx, withBearer(connect.NewRequest(&v1.ApproveRequest{
+	_, err := c.runs.Approve(ctx, withBearer(connect.NewRequest(&v1.ApproveRequest{
 		RunId:      "r1",
 		ApprovalId: "aw1",
 		Approved:   true,
-	}), raw)); err != nil {
-		t.Fatalf("Approve by approver: %v", err)
+	}), raw))
+	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 	}
-	if _, _, resolves := fs.resolved(); resolves != 1 {
-		t.Errorf("resolve calls = %d, want 1", resolves)
+	if _, _, resolves := fs.resolved(); resolves != 0 {
+		t.Errorf("resolve calls = %d, want 0", resolves)
 	}
 }
 
-// TestApproveByOtherUserWithoutRoleDenied proves a caller that is neither the
-// run's user nor an approver for its space is refused and never resolves the
-// awakeable.
-func TestApproveByOtherUserWithoutRoleDenied(t *testing.T) {
+// TestApproveOtherUserWithoutRoleRefused proves a caller without the approver
+// role is likewise refused when it carries no signed command, and never
+// resolves the awakeable.
+func TestApproveOtherUserWithoutRoleRefused(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	fs := &fakeSender{}
@@ -143,8 +144,8 @@ func TestApproveByOtherUserWithoutRoleDenied(t *testing.T) {
 		ApprovalId: "aw1",
 		Approved:   false,
 	}), raw))
-	if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
-		t.Fatalf("code = %v, want PermissionDenied (err: %v)", code, err)
+	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 	}
 	if _, _, resolves := fs.resolved(); resolves != 0 {
 		t.Errorf("resolve calls = %d, want 0", resolves)

@@ -1,0 +1,468 @@
+package agent_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/nats-io/nats.go/jetstream"
+	restate "github.com/restatedev/sdk-go"
+
+	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/authn/authtest"
+	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+	"github.com/laenenai/agent-runtime/internal/tools"
+)
+
+// toggleApprovalStore is the run's read side of the approval store. A test can
+// make every read fail to exercise the delivery-failure backstop while the real
+// record stays decided in the store.
+type toggleApprovalStore struct {
+	*approvalstate.Store
+	fail atomic.Bool
+}
+
+func (s *toggleApprovalStore) Get(ctx context.Context, key string) (approvalstate.Record, error) {
+	if s.fail.Load() {
+		return approvalstate.Record{}, errors.New("approval store unavailable")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// orderingSender forwards the gateway's calls to Restate and can drop the
+// one-way delivery, simulating a delivery that never reaches the run.
+type orderingSender struct {
+	ing          *restatex.Ingress
+	dropDelivery atomic.Bool
+	deliveries   atomic.Int32
+}
+
+func (s *orderingSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
+	return s.ing.Call(ctx, service, key, handler, in, out)
+}
+
+func (s *orderingSender) ResolveAwakeable(ctx context.Context, id string, payload any) error {
+	return s.ing.ResolveAwakeable(ctx, id, payload)
+}
+
+func (s *orderingSender) SendIdempotent(ctx context.Context, service, key, handler, idem string, in any) error {
+	s.deliveries.Add(1)
+	if s.dropDelivery.Load() {
+		return nil
+	}
+	return s.ing.SendIdempotent(ctx, service, key, handler, idem, in)
+}
+
+type orderingOpts struct {
+	waitSeconds  uint32
+	holdSeconds  uint32
+	caps         map[appauth.Capability]appauth.Endpoint
+	dropDelivery bool
+}
+
+type orderingHarness struct {
+	ing       *restatex.Ingress
+	js        jetstream.JetStream
+	app       *appfake.App
+	records   *runrecord.Store
+	approvals *approvalstate.Store
+	runReader *toggleApprovalStore
+	sender    *orderingSender
+	runs      v1connect.RunServiceClient
+	tool      *approvalTool
+	tk        tenancy.Key
+	runID     string
+	seq       int
+}
+
+func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
+	t.Helper()
+
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		if n == 1 {
+			return toolCall("write_note", `{"title":"test"}`)
+		}
+		return text("done")
+	})
+	nc, js := testenv.NATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	reader := &toggleApprovalStore{Store: approvals}
+	app := appfake.Start(t, appfake.Options{Iss: authtest.DefaultIssuer, DeploymentID: destructiveDeployment})
+	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
+	issuersDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n",
+		destructiveDeployment, authtest.DefaultIssuer, app.JWKSURL())
+	if err := os.WriteFile(issuersPath, []byte(issuersDoc), 0o600); err != nil {
+		t.Fatalf("write issuers: %v", err)
+	}
+	reg, err := appauth.LoadIssuers(issuersPath, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
+
+	tool := &approvalTool{}
+	w := &agent.RunWorkflow{
+		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:        "test-model",
+		Models:       []string{"test-model"},
+		ModelClasses: map[string]string{"test-model": agent.ModelClassLocal},
+		MaxSteps:     5,
+		Registry:     tools.NewRegistry(tool),
+		Pub:          events.NewPublisher(js),
+		Audit:        js,
+		Records:      records,
+		Approvals:    reader,
+	}
+	if len(opts.caps) > 0 {
+		w.Issuers = &scriptedIssuerSource{issuer: appauth.Issuer{
+			Iss:          authtest.DefaultIssuer,
+			DeploymentID: destructiveDeployment,
+			Capabilities: opts.caps,
+		}}
+	}
+	resolver := &lateResolver{}
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(w),
+		restate.Reflect(&appSettingsThread{}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+	)
+	resolver.ing.Store(&ing)
+
+	sender := &orderingSender{ing: &ing}
+	sender.dropDelivery.Store(opts.dropDelivery)
+	srv := httptest.NewServer(apigw.New(apigw.Config{
+		DevAuth:      true,
+		App:          reg,
+		DeploymentID: destructiveDeployment,
+		Replay:       authn.NewMemoryReplayCache(),
+	}, js, sender))
+	t.Cleanup(srv.Close)
+
+	tk := tenancy.KeyFor(authtest.DefaultIssuer, "t1")
+	settings := appLimitSettings("t1", "s1")
+	settings.Iss = authtest.DefaultIssuer
+	settings.Aud = destructiveDeployment
+	settings.ApprovalWaitSeconds = opts.waitSeconds
+	settings.ApprovalHoldSeconds = opts.holdSeconds
+	internalID := appauth.InternalThreadID(authtest.DefaultIssuer, "s1")
+	threadKey := agent.ThreadKey(tk, internalID)
+	var put agent.PutResult
+	if err := ing.Call(ctx, "Thread", threadKey, "PutSettings", settings, &put); err != nil {
+		t.Fatalf("PutSettings: %v", err)
+	}
+	const runID = "run-decide"
+	in := agent.RunInput{
+		Tenant:          "t1",
+		TenantKey:       tk,
+		ThreadID:        internalID,
+		RunID:           runID,
+		Model:           "test-model",
+		MessageIAT:      time.Now().Unix(),
+		MJTI:            "mjti-1",
+		StartLabel:      settings.Ceiling,
+		StartedSettings: settings,
+		Capabilities:    opts.caps,
+	}
+	if err := ing.Send(ctx, "Run", runID, "Run", in, nil); err != nil {
+		t.Fatalf("start run: %v", err)
+	}
+	return &orderingHarness{
+		ing:       &ing,
+		js:        js,
+		app:       app,
+		records:   records,
+		approvals: approvals,
+		runReader: reader,
+		sender:    sender,
+		runs:      v1connect.NewRunServiceClient(srv.Client(), srv.URL),
+		tool:      tool,
+		tk:        tk,
+		runID:     runID,
+	}
+}
+
+func (h *orderingHarness) approvalKey(t *testing.T, approvalID string) string {
+	t.Helper()
+	key, err := approvalstate.Key(h.tk, h.runID, approvalID)
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	return key
+}
+
+func (h *orderingHarness) approve(ctx context.Context, t *testing.T, approvalID string, actionHash string) error {
+	t.Helper()
+	h.seq++
+	now := time.Now()
+	raw := h.app.SignApproval(map[string]any{
+		"tenant": "t1", "thread": "s1", "mjti": "mjti-1",
+		"run": h.runID, "approval": approvalID, "action_hash": actionHash,
+		"approver": destructiveApprover, "decision": "approve", "confirmation": "",
+		"jti": fmt.Sprintf("cmd-order-%d-%d", now.UnixNano(), h.seq),
+		"iat": now.Unix(), "exp": now.Unix() + 300,
+	})
+	_, err := h.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+		RunId:       h.runID,
+		ApprovalId:  approvalID,
+		Approved:    true,
+		AppApproval: raw,
+	}))
+	return err
+}
+
+// TestDecideOrderings drives the R3-2 orderings between the run's timeout,
+// the gateway's decision, cancel and delivery failure. Every row asserts the
+// tool-call count, whether the run/approval is held, the Approve answer and the
+// approval record state.
+func TestDecideOrderings(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	restorePoll := agent.SetApprovalPollForTest(100*time.Millisecond, 400*time.Millisecond, 3)
+	t.Cleanup(restorePoll)
+
+	holdCaps := map[appauth.Capability]appauth.Endpoint{
+		appauth.CapSignals: {URL: "https://app.example/svc", Audience: "signals-aud"},
+		appauth.CapLanding: {URL: "https://app.example/svc", Audience: "landing-aud"},
+	}
+
+	t.Run("timeout wins", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 1, holdSeconds: 600, caps: holdCaps})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		var out agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+			t.Fatalf("WorkflowOutput: %v", err)
+		}
+		if got := h.tool.calls.Load(); got != 0 {
+			t.Errorf("tool calls = %d, want 0", got)
+		}
+		rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+		if err != nil {
+			t.Fatalf("approvalstate.Get: %v", err)
+		}
+		if rec.State != approvalstate.StateHeld {
+			t.Errorf("approval state = %q, want held", rec.State)
+		}
+		runRec, err := h.records.Get(ctx, h.tk, h.runID)
+		if err != nil {
+			t.Fatalf("runrecord.Get: %v", err)
+		}
+		if runRec.State != runrecord.StateHeld {
+			t.Errorf("run state = %q, want held", runRec.State)
+		}
+		err = h.approve(ctx, t, asked.ApprovalID, asked.ActionHash)
+		if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
+			t.Errorf("Approve after hold code = %v, want FailedPrecondition (err: %v)", code, err)
+		}
+		rec, err = h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+		if err != nil || rec.State != approvalstate.StateHeld {
+			t.Errorf("approval record after refused Approve = %+v (err %v), want held", rec, err)
+		}
+	})
+
+	t.Run("gateway wins then timer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 2, dropDelivery: true})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		var out agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+			t.Fatalf("WorkflowOutput: %v", err)
+		}
+		if got := h.tool.calls.Load(); got != 1 {
+			t.Errorf("tool calls = %d, want 1", got)
+		}
+		rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+		if err != nil || rec.State != approvalstate.StateDecided {
+			t.Errorf("approval record = %+v (err %v), want decided", rec, err)
+		}
+		runRec, err := h.records.Get(ctx, h.tk, h.runID)
+		if err != nil {
+			t.Fatalf("runrecord.Get: %v", err)
+		}
+		if runRec.State == runrecord.StateHeld {
+			t.Errorf("run state = %q, want not held", runRec.State)
+		}
+	})
+
+	t.Run("gateway wins delivery fails", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		started := time.Now()
+		if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		var out agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+			t.Fatalf("WorkflowOutput: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 20*time.Second {
+			t.Errorf("run took %s after the failed delivery; the poll backstop did not wake it", elapsed)
+		}
+		if got := h.tool.calls.Load(); got != 1 {
+			t.Errorf("tool calls = %d, want 1", got)
+		}
+		rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+		if err != nil || rec.State != approvalstate.StateDecided {
+			t.Errorf("approval record = %+v (err %v), want decided", rec, err)
+		}
+		runRec, err := h.records.Get(ctx, h.tk, h.runID)
+		if err != nil {
+			t.Fatalf("runrecord.Get: %v", err)
+		}
+		if runRec.State == runrecord.StateHeld {
+			t.Errorf("run state = %q, want not held", runRec.State)
+		}
+	})
+
+	t.Run("decision undeliverable", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		h.runReader.fail.Store(true)
+		var out agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+			t.Fatalf("WorkflowOutput: %v", err)
+		}
+		if out.StopReason != "stopped" {
+			t.Errorf("StopReason = %q, want stopped", out.StopReason)
+		}
+		if got := h.tool.calls.Load(); got != 0 {
+			t.Errorf("tool calls = %d, want 0", got)
+		}
+		rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+		if err != nil || rec.State != approvalstate.StateDecided {
+			t.Errorf("approval record = %+v (err %v), want decided", rec, err)
+		}
+	})
+
+	t.Run("cancel first", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		approvalKey := h.approvalKey(t, asked.ApprovalID)
+		objKey, err := runsignals.ObjectKey(h.tk, h.runID)
+		if err != nil {
+			t.Fatalf("runsignals.ObjectKey: %v", err)
+		}
+		var cancelled runsignals.TransitionResult
+		if err := h.ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+			ApprovalKey: approvalKey, From: approvalstate.StatePending,
+			To: approvalstate.StateCancelled, Author: "cancel:test:1",
+		}, &cancelled); err != nil || !cancelled.Won {
+			t.Fatalf("cancel transition: won=%v err=%v", cancelled.Won, err)
+		}
+		waitRunState(ctx, t, h.records, h.tk, h.runID, runrecord.StateCancelled)
+		if got := h.tool.calls.Load(); got != 0 {
+			t.Errorf("tool calls = %d, want 0", got)
+		}
+		err = h.approve(ctx, t, asked.ApprovalID, asked.ActionHash)
+		if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
+			t.Errorf("Approve after cancel code = %v, want FailedPrecondition (err: %v)", code, err)
+		}
+		rec, err := h.approvals.Get(ctx, approvalKey)
+		if err != nil || rec.State != approvalstate.StateCancelled {
+			t.Errorf("approval record = %+v (err %v), want cancelled", rec, err)
+		}
+	})
+
+	t.Run("decide first", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		approvalKey := h.approvalKey(t, asked.ApprovalID)
+		objKey, err := runsignals.ObjectKey(h.tk, h.runID)
+		if err != nil {
+			t.Fatalf("runsignals.ObjectKey: %v", err)
+		}
+		var cancelAttempt runsignals.TransitionResult
+		if err := h.ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+			ApprovalKey: approvalKey, From: approvalstate.StatePending,
+			To: approvalstate.StateCancelled, Author: "cancel:test:2",
+		}, &cancelAttempt); err != nil {
+			t.Fatalf("cancel attempt: %v", err)
+		}
+		if cancelAttempt.Won || cancelAttempt.Current.State != approvalstate.StateDecided {
+			t.Errorf("cancel after decide won=%v state=%q, want stale against decided", cancelAttempt.Won, cancelAttempt.Current.State)
+		}
+		if err := h.ing.Call(ctx, "Run", h.runID, "Cancel", nil, nil); err != nil {
+			t.Fatalf("Run/Cancel: %v", err)
+		}
+		waitRunState(ctx, t, h.records, h.tk, h.runID, runrecord.StateCancelled)
+		if got := h.tool.calls.Load(); got != 0 {
+			t.Errorf("tool calls = %d, want 0", got)
+		}
+		rec, err := h.approvals.Get(ctx, approvalKey)
+		if err != nil || rec.State != approvalstate.StateDecided {
+			t.Errorf("approval record = %+v (err %v), want decided", rec, err)
+		}
+	})
+}
+
+// waitRunState waits until the durable run record reaches want.
+func waitRunState(ctx context.Context, t *testing.T, records *runrecord.Store, tk tenancy.Key, runID, want string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, err := records.Get(ctx, tk, runID)
+		if err == nil && rec.State == want {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for run state %s: %v", want, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	t.Fatalf("run never reached state %s", want)
+}
+
+var _ = json.Marshal

@@ -2,6 +2,7 @@ package apigw
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -28,6 +29,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
@@ -677,8 +679,26 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 		return "", err
 	}
 
+	// The mjti index is written before the run starts so an early cancel can
+	// find the run (R2-2). A failed index write refuses the message and starts
+	// no run (R3-1 b).
+	runID, err := newAppRunID()
+	if err != nil {
+		return "", connect.NewError(connect.CodeInternal, errors.New("generate a run id"))
+	}
+	if a.js != nil {
+		records, err := runrecord.Open(ctx, a.js)
+		if err != nil {
+			return "", connect.NewError(connect.CodeUnavailable, errors.New("record the message index"))
+		}
+		if err := records.PutMJTIIndex(ctx, tenantKey, internalID, token.JTI, runID); err != nil {
+			return "", connect.NewError(connect.CodeUnavailable, errors.New("record the message index"))
+		}
+	}
+
 	out := agent.SendOutput{}
 	err = a.sender.Call(ctx, threadService, key, sendHandler, &agent.SendInput{
+		RunID:           runID,
 		Messages:        toLLMMessages(req.messages),
 		User:            token.Sub,
 		Files:           files,
@@ -700,6 +720,16 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 		return "", connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
 	}
 	return out.RunID, nil
+}
+
+// newAppRunID returns a fresh run id for the Thread to use, so the gateway can
+// write the mjti index before the run starts.
+func newAppRunID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // newerSettings fetches the settings a message token names when they are newer

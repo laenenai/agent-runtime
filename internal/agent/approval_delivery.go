@@ -1,0 +1,101 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	restate "github.com/restatedev/sdk-go"
+
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/restatex"
+)
+
+const (
+	// approvalDeliveryAttempts is how many times Deliver tries to resolve the
+	// run's awakeable before giving up: 10 attempts from 1 s doubling to a
+	// 60 s cap, about five minutes.
+	approvalDeliveryAttempts = 10
+	// approvalDeliveryTimeout bounds one ingress resolve call.
+	approvalDeliveryTimeout = 10 * time.Second
+)
+
+// AwakeableResolver completes a Restate awakeable through the ingress. The
+// production implementation is *restatex.Ingress; a test can substitute one.
+type AwakeableResolver interface {
+	ResolveAwakeable(ctx context.Context, id string, payload any) error
+}
+
+// ApprovalDelivery is the Restate service the gateway calls one-way after it
+// wins the approval decision CAS. Deliver reads the decided approval record
+// (never the gateway's request) and resolves the run's awakeable with the
+// stored decision, retrying 10 times with 1 s doubling to a 60 s cap.
+type ApprovalDelivery struct {
+	Approvals *approvalstate.Store
+	Resolver  AwakeableResolver
+}
+
+// ServiceName pins the registered service name.
+func (s *ApprovalDelivery) ServiceName() string { return "ApprovalDelivery" }
+
+// Deliver resolves the awakeable for approvalKey. It is idempotent: a 409 from
+// the ingress means the awakeable was already resolved and counts as success.
+func (s *ApprovalDelivery) Deliver(ctx restate.Context, approvalKey string) error {
+	if s.Approvals == nil || s.Resolver == nil {
+		return restate.TerminalErrorf("approval delivery is not configured")
+	}
+	if err := approvalstate.ValidateKey(approvalKey); err != nil {
+		return restate.TerminalErrorf("approval delivery: approval key is invalid")
+	}
+	approvalID := approvalKey[strings.LastIndexByte(approvalKey, '.')+1:]
+	if !natsx.ValidID(approvalID) {
+		return restate.TerminalErrorf("approval delivery: approval id is invalid")
+	}
+	rec, err := restate.Run(ctx, func(rc restate.RunContext) (approvalstate.Record, error) {
+		return s.Approvals.Get(rc, approvalKey)
+	})
+	if err != nil {
+		return restate.TerminalErrorf("approval delivery: approval record is unavailable")
+	}
+	if rec.State != approvalstate.StateDecided {
+		return restate.TerminalErrorf("approval delivery: approval is not decided")
+	}
+	payload := approvalDecision{
+		Approved:     rec.Decision == "approve",
+		Approver:     rec.Approver,
+		Reason:       rec.Outcome,
+		Confirmation: rec.Confirmation,
+		CommandJTI:   commandJTIOfAuthor(rec.Author),
+	}
+	_, err = restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
+		callCtx, cancel := context.WithTimeout(rc, approvalDeliveryTimeout)
+		defer cancel()
+		err := s.Resolver.ResolveAwakeable(callCtx, approvalID, payload)
+		var httpErr *restatex.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict {
+			return struct{}{}, nil
+		}
+		return struct{}{}, err
+	},
+		restate.WithMaxRetryAttempts(approvalDeliveryAttempts),
+		restate.WithInitialRetryInterval(time.Second),
+		restate.WithMaxRetryInterval(60*time.Second),
+	)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// commandJTIOfAuthor extracts the signed command's jti from an approval
+// record's author "approve:<jti>".
+func commandJTIOfAuthor(author string) string {
+	const prefix = "approve:"
+	if !strings.HasPrefix(author, prefix) {
+		return ""
+	}
+	return strings.TrimPrefix(author, prefix)
+}

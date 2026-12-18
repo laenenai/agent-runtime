@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,8 @@ import (
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -130,13 +134,25 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 	}))
 	t.Cleanup(jwksSrv.Close)
 
+	appB := appfake.Start(t, appfake.Options{Iss: issuerB, DeploymentID: "agent-runtime:test"})
+	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
+	issuersDoc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n", issuerB, appB.JWKSURL())
+	if err := os.WriteFile(issuersPath, []byte(issuersDoc), 0o600); err != nil {
+		t.Fatalf("write issuers: %v", err)
+	}
+	reg, err := appauth.LoadIssuers(issuersPath, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
 	sender := &ownershipSender{}
 	srv := httptest.NewServer(New(Config{
-		DevAuth: true,
-		JWKSURL: jwksSrv.URL,
-		Issuer:  issuerB,
-		Replay:  authn.NewMemoryReplayCache(),
-		Keys:    testenv.Keys(t),
+		DevAuth:      true,
+		JWKSURL:      jwksSrv.URL,
+		Issuer:       issuerB,
+		App:          reg,
+		DeploymentID: "agent-runtime:test",
+		Replay:       authn.NewMemoryReplayCache(),
+		Keys:         testenv.Keys(t),
 	}, js, sender))
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
@@ -168,12 +184,27 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 		}), token()))
 		return err
 	}
+	actionHash, err := appauth.ActionHash("write_note", json.RawMessage(`{"title":"test"}`))
+	if err != nil {
+		t.Fatalf("ActionHash: %v", err)
+	}
+	approveSeq := 0
 	approve := func(runID string) error {
-		_, err := runs.Approve(ctx, withOwnershipToken(connect.NewRequest(&v1.ApproveRequest{
-			RunId:      runID,
-			ApprovalId: "aw1",
-			Approved:   true,
-		}), token()))
+		approveSeq++
+		now := time.Now()
+		raw := appB.SignApproval(map[string]any{
+			"tenant": tenant, "thread": "th1", "mjti": "mjti1",
+			"run": runID, "approval": "aw1", "action_hash": actionHash,
+			"approver": "idn_approver_0000000000000001", "decision": "approve", "confirmation": "",
+			"jti": fmt.Sprintf("cmd-own-%d-%d", now.UnixNano(), approveSeq),
+			"iat": now.Unix(), "exp": now.Unix() + 300,
+		})
+		_, err := runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+			RunId:       runID,
+			ApprovalId:  "aw1",
+			Approved:    true,
+			AppApproval: raw,
+		}))
 		return err
 	}
 	getArtifact := func(runID string) error {

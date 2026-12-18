@@ -16,8 +16,13 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -28,6 +33,15 @@ import (
 // unanswered write must not happen. It is a variable so a test can shorten the
 // wait without waiting ten minutes.
 var approvalTimeout = 10 * time.Minute
+
+// Delivery-backstop poll intervals: the first poll after 60 s, doubling to a
+// 15-minute cap (60, 120, 240, 480, 900, 900, ...). They are variables so a
+// test can exercise the backstop without waiting minutes.
+var (
+	approvalPollInitial = 60 * time.Second
+	approvalPollMax     = 900 * time.Second
+	approvalPollFailCap = 3
+)
 
 // MaxConfirmationAttempts is how many wrong typed phrases deny a destructive
 // approval. The count lives in the run's event stream, so it survives a
@@ -88,6 +102,11 @@ type approvalDecision struct {
 	Stopped      bool   `json:"stopped,omitempty"`
 	Reason       string `json:"reason,omitempty"`
 	Confirmation string `json:"confirmation,omitempty"`
+	// Approver is the app's opaque keyed approver id from the signed command.
+	// CommandJTI is that command's jti, which becomes the causation id of the
+	// approval.resolved event (Observability §15).
+	Approver   string `json:"approver,omitempty"`
+	CommandJTI string `json:"command_jti,omitempty"`
 }
 
 // approvalRequest is the CUSTOM payload that asks a person to decide. Arguments
@@ -103,6 +122,8 @@ type approvalRequest struct {
 	Arguments  json.RawMessage `json:"arguments"`
 	Args       json.RawMessage `json:"args"`
 	ArgsSHA256 string          `json:"args_sha256"`
+	ActionHash string          `json:"action_hash"`
+	Label      *labels.Label   `json:"label,omitempty"`
 	TimeoutSec int             `json:"timeout_sec"`
 }
 
@@ -115,6 +136,7 @@ type Approval struct {
 	Level      tools.ApprovalLevel
 	Phrase     string
 	ArgsSHA256 string
+	ActionHash string
 	Mismatches int
 }
 
@@ -192,6 +214,7 @@ func PendingApproval(ctx context.Context, js jetstream.JetStream, runID, approva
 				Level:      level,
 				Phrase:     request.Phrase,
 				ArgsSHA256: request.ArgsSHA256,
+				ActionHash: request.ActionHash,
 			}
 			found = true
 		case approvalResolvedName:
@@ -365,6 +388,8 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	if approvalID == "" {
 		return "", "", fmt.Errorf("agent: approval for %s: awakeable has no id", call.Name)
 	}
+	approvalEnabled := d.approvalsEnabled()
+	runAuthor := "run:" + d.runID
 
 	// The model chose the arguments, and a malformed object must not stop the
 	// run before the person has seen the request: it becomes an empty object
@@ -377,6 +402,19 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	// derived from it. The phrase is journaled: a replay publishes the same
 	// request and never invents a second phrase.
 	canonical, sum := canonicalArguments(arguments)
+	// The action hash binds the approval to exactly this tool and these
+	// arguments (§9.1). A profile refusal (unsafe_number, duplicate_key, ...)
+	// refuses the approval request itself and ends the tool call with that
+	// reason code; no approval.requested event is published.
+	actionHash, err := appauth.ActionHash(call.Name, arguments)
+	if err != nil {
+		return approvalOutcomeDenied, err.Error(), nil
+	}
+	var labelPtr *labels.Label
+	if d.appThread {
+		label := d.runLabel
+		labelPtr = &label
+	}
 	phrase := ""
 	if level == tools.ApprovalDouble {
 		phrase, err = restate.Run(d.ctx, func(restate.RunContext) (string, error) {
@@ -403,6 +441,15 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		}
 	}
 
+	if approvalEnabled {
+		if _, err := d.transitionApproval(approvalID, runsignals.StateNone, approvalstate.StatePending, runAuthor, "", "", ""); err != nil {
+			return "", "", err
+		}
+		if err := d.setRunPendingApproval(approvalID); err != nil {
+			return "", "", err
+		}
+	}
+
 	if _, err := d.publishStep(stepID, "", events.Custom, approvalRequest{
 		Name:       approvalRequestedName,
 		ApprovalID: approvalID,
@@ -412,6 +459,8 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		Arguments:  arguments,
 		Args:       canonical,
 		ArgsSHA256: sum,
+		ActionHash: actionHash,
+		Label:      labelPtr,
 		TimeoutSec: int(wait / time.Second),
 	}); err != nil {
 		return "", "", err
@@ -420,10 +469,48 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	// approval_wait_seconds = 0 refuses at once with approval_unavailable: the
 	// person is never asked to wait for a decision.
 	if wait <= 0 {
-		if err := d.publishApprovalResolved(stepID, approvalID, false, "approval_unavailable"); err != nil {
+		if approvalEnabled {
+			if _, err := d.transitionApproval(approvalID, approvalstate.StatePending, approvalstate.StateExpired, runAuthor, "", "", ""); err != nil {
+				return "", "", err
+			}
+			if err := d.setRunPendingApproval(""); err != nil {
+				return "", "", err
+			}
+		}
+		if err := d.publishApprovalResolved(stepID, approvalID, false, "approval_unavailable", ""); err != nil {
 			return "", "", err
 		}
 		return approvalOutcomeTimeout, approvalUnavailableResult, nil
+	}
+
+	if approvalEnabled {
+		decision, got, timedOut, undeliverable, err := d.waitApprovalRecord(awakeable, approvalID, wait, waitStarted)
+		if err != nil {
+			return "", "", err
+		}
+		if undeliverable {
+			return "", "", &appStop{reason: stopPolicy}
+		}
+		if got {
+			return d.finishApprovalDecision(stepID, approvalID, level, phrase, decision, waitStarted)
+		}
+		if !timedOut {
+			return "", "", fmt.Errorf("agent: wait for approval of %s: no outcome", call.Name)
+		}
+		decision, decided, err := d.resolveApprovalTimeout(approvalID, runAuthor)
+		if err != nil {
+			return "", "", err
+		}
+		if decided {
+			return d.finishApprovalDecision(stepID, approvalID, level, phrase, decision, waitStarted)
+		}
+		if err := d.noteApprovalWait(waitStarted); err != nil {
+			return "", "", err
+		}
+		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout", ""); err != nil {
+			return "", "", err
+		}
+		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
 	}
 
 	first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, wait))
@@ -435,7 +522,12 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		if err := d.noteApprovalWait(waitStarted); err != nil {
 			return "", "", err
 		}
-		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout"); err != nil {
+		if approvalEnabled {
+			if err := d.setRunPendingApproval(""); err != nil {
+				return "", "", err
+			}
+		}
+		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout", ""); err != nil {
 			return "", "", err
 		}
 		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
@@ -445,8 +537,181 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	if terr != nil {
 		return "", "", fmt.Errorf("agent: approval of %s: %w", call.Name, terr)
 	}
+	return d.finishApprovalDecision(stepID, approvalID, level, phrase, decision, waitStarted)
+}
+
+// approvalsEnabled reports whether this run keeps an approval state record.
+func (d *durableRun) approvalsEnabled() bool {
+	return d.appThread && d.w.Approvals != nil
+}
+
+// approvalStateKey returns the approval record key for this run's approval.
+func (d *durableRun) approvalStateKey(approvalID string) (string, error) {
+	return approvalstate.Key(d.tenantKey, d.runID, approvalID)
+}
+
+// transitionApproval makes one approval state transition through the
+// RunSignals object, the only writer of approval records (W3-2). The call is
+// journaled by Restate as a call from the run's handler, never inside
+// restate.Run.
+func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, approver, confirmation string) (runsignals.TransitionResult, error) {
+	approvalKey, err := d.approvalStateKey(approvalID)
+	if err != nil {
+		return runsignals.TransitionResult{}, fmt.Errorf("agent: approval key: %w", err)
+	}
+	objKey, err := runsignals.ObjectKey(d.tenantKey, d.runID)
+	if err != nil {
+		return runsignals.TransitionResult{}, fmt.Errorf("agent: run signals key: %w", err)
+	}
+	res, err := restate.Object[runsignals.TransitionResult](d.ctx, "RunSignals", objKey, "Transition").Request(runsignals.TransitionInput{
+		ApprovalKey:  approvalKey,
+		From:         from,
+		To:           to,
+		Author:       author,
+		Decision:     decision,
+		Approver:     approver,
+		Confirmation: confirmation,
+	})
+	if err != nil {
+		return runsignals.TransitionResult{}, fmt.Errorf("agent: approval transition: %w", err)
+	}
+	return res, nil
+}
+
+// errApprovalUnreadable marks one failed approval-record poll read. The read
+// result is journaled as a value so a store failure counts toward the
+// delivery-failure bound instead of failing the invocation into retries.
+var errApprovalUnreadable = errors.New("approval record unreadable")
+
+// approvalRead is the journaled result of one poll read.
+type approvalRead struct {
+	Record approvalstate.Record
+	Failed bool
+}
+
+// readApprovalRecord reads the approval record through a journaled step, so a
+// replay sees the value the poll observed.
+func (d *durableRun) readApprovalRecord(approvalID string) (approvalstate.Record, error) {
+	approvalKey, err := d.approvalStateKey(approvalID)
+	if err != nil {
+		return approvalstate.Record{}, err
+	}
+	res, terr := restate.Run(d.ctx, func(rc restate.RunContext) (approvalRead, error) {
+		rec, err := d.w.Approvals.Get(rc, approvalKey)
+		if err != nil {
+			return approvalRead{Failed: true}, nil
+		}
+		return approvalRead{Record: rec}, nil
+	})
+	if terr != nil {
+		return approvalstate.Record{}, terr
+	}
+	if res.Failed {
+		return approvalstate.Record{}, errApprovalUnreadable
+	}
+	return res.Record, nil
+}
+
+// setRunPendingApproval updates the run record's pending approval field.
+func (d *durableRun) setRunPendingApproval(approvalID string) error {
+	if d.w.Records == nil || !d.appThread {
+		return nil
+	}
+	if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (struct{}, error) {
+		return struct{}{}, d.w.Records.SetPendingApproval(rc, d.tenantKey, d.runID, approvalID)
+	}); err != nil {
+		return fmt.Errorf("agent: update pending approval: %w", err)
+	}
+	return nil
+}
+
+// waitApprovalRecord waits for the awakeable, the timeout timer or a
+// delivery-backstop poll. The poll interval starts at 60 s and doubles to a
+// 15-minute cap; a decided record is acted on at once. Three consecutive
+// unreadable polls mean the decision cannot be delivered and the run stops.
+func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approvalDecision], approvalID string, wait time.Duration, waitStarted time.Time) (decision approvalDecision, got, timedOut, undeliverable bool, err error) {
+	deadline := waitStarted.Add(wait)
+	interval := approvalPollInitial
+	readFailures := 0
+	for {
+		now, terr := journaledNow(d.ctx)
+		if terr != nil {
+			return approvalDecision{}, false, false, false, terr
+		}
+		if !now.Before(deadline) {
+			return approvalDecision{}, false, true, false, nil
+		}
+		delay := interval
+		if remaining := deadline.Sub(now); remaining < delay {
+			delay = remaining
+		}
+		first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, delay))
+		if terr != nil {
+			return approvalDecision{}, false, false, false, fmt.Errorf("agent: wait for approval: %w", terr)
+		}
+		if err := d.stopIfCancelled(); err != nil {
+			return approvalDecision{}, false, false, false, err
+		}
+		if first == awakeable {
+			dec, terr := awakeable.Result()
+			if terr != nil {
+				return approvalDecision{}, false, false, false, fmt.Errorf("agent: approval: %w", terr)
+			}
+			return dec, true, false, false, nil
+		}
+		now, terr = journaledNow(d.ctx)
+		if terr != nil {
+			return approvalDecision{}, false, false, false, terr
+		}
+		if !now.Before(deadline) {
+			return approvalDecision{}, false, true, false, nil
+		}
+		rec, readErr := d.readApprovalRecord(approvalID)
+		if readErr != nil {
+			readFailures++
+			if readFailures >= approvalPollFailCap {
+				return approvalDecision{}, false, false, true, nil
+			}
+		} else {
+			readFailures = 0
+			switch rec.State {
+			case approvalstate.StateDecided:
+				return decisionFromRecord(rec), true, false, false, nil
+			case approvalstate.StateExpired:
+				return approvalDecision{}, false, true, false, nil
+			case approvalstate.StateCancelled:
+				return approvalDecision{}, false, false, false, errCancelled
+			case approvalstate.StateHeld:
+				return approvalDecision{}, false, true, false, nil
+			}
+		}
+		interval = nextApprovalPollDelay(interval)
+	}
+}
+
+// nextApprovalPollDelay doubles the poll interval up to the 15-minute cap.
+func nextApprovalPollDelay(current time.Duration) time.Duration {
+	if current <= 0 || current >= approvalPollMax {
+		return approvalPollMax
+	}
+	next := current * 2
+	if next > approvalPollMax {
+		return approvalPollMax
+	}
+	return next
+}
+
+// finishApprovalDecision records and returns one person's answer to an
+// approval. The gateway checks the confirmation phrase before resolving, but
+// the run is the last line and re-checks it.
+func (d *durableRun) finishApprovalDecision(stepID, approvalID string, level tools.ApprovalLevel, phrase string, decision approvalDecision, waitStarted time.Time) (outcome, denial string, err error) {
 	if err := d.noteApprovalWait(waitStarted); err != nil {
 		return "", "", err
+	}
+	if d.approvalsEnabled() {
+		if err := d.setRunPendingApproval(""); err != nil {
+			return "", "", err
+		}
 	}
 	if !decision.Approved {
 		reason := "denied"
@@ -459,26 +724,76 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 			reason = ReasonConfirmationFailed
 			content = approvalConfirmationResult
 		}
-		if err := d.publishApprovalResolved(stepID, approvalID, false, reason); err != nil {
+		if err := d.publishApprovalResolved(stepID, approvalID, false, reason, decision.CommandJTI); err != nil {
 			return "", "", err
 		}
 		return approvalOutcomeDenied, content, nil
 	}
-	// The gateway checks the phrase before resolving, but the run is the last
-	// line: an awakeable resolved by a path that skipped that check must not
-	// run a destructive action either.
 	if level == tools.ApprovalDouble && !strings.EqualFold(strings.TrimSpace(decision.Confirmation), phrase) {
-		if err := d.publishApprovalResolved(stepID, approvalID, false, ReasonConfirmationFailed); err != nil {
+		if err := d.publishApprovalResolved(stepID, approvalID, false, ReasonConfirmationFailed, decision.CommandJTI); err != nil {
 			return "", "", err
 		}
 		return approvalOutcomeDenied, approvalConfirmationResult, nil
 	}
 	// The approval is recorded before the side effect, so a viewer never sees a
-	// write that appears unapproved.
-	if err := d.publishApprovalResolved(stepID, approvalID, true, ""); err != nil {
+	// write that appears unapproved. The Event's causation id is the signing
+	// command's jti when the decision came from a signed app command.
+	if err := d.publishApprovalResolved(stepID, approvalID, true, "", decision.CommandJTI); err != nil {
 		return "", "", err
 	}
 	return approvalOutcomeApproved, "", nil
+}
+
+// resolveApprovalTimeout moves a pending approval out of pending when the
+// wait timer wins. If the gateway won the CAS first the stored decision is
+// returned and acted on.
+func (d *durableRun) resolveApprovalTimeout(approvalID, author string) (approvalDecision, bool, error) {
+	to := approvalstate.StateExpired
+	if d.effective.ApprovalHoldSeconds > 0 && appauth.CapabilitiesAllowHold(d.effectiveCapabilities) {
+		to = approvalstate.StateHeld
+	}
+	res, err := d.transitionApproval(approvalID, approvalstate.StatePending, to, author, "", "", "")
+	if err != nil {
+		return approvalDecision{}, false, err
+	}
+	if !res.Won {
+		if res.Current.State == approvalstate.StateDecided {
+			return decisionFromRecord(res.Current), true, nil
+		}
+		if res.Current.State != approvalstate.StateHeld {
+			if err := d.setRunPendingApproval(""); err != nil {
+				return approvalDecision{}, false, err
+			}
+		}
+		return approvalDecision{}, false, nil
+	}
+	if to == approvalstate.StateHeld {
+		if err := d.setRunRecordState(runrecord.StateRunning, runrecord.StateHeld); err != nil {
+			return approvalDecision{}, false, err
+		}
+		return approvalDecision{}, false, nil
+	}
+	if err := d.setRunPendingApproval(""); err != nil {
+		return approvalDecision{}, false, err
+	}
+	return approvalDecision{}, false, nil
+}
+
+// decisionFromRecord converts a stored approval decision into the awakeable
+// payload the run applies. The author "approve:<jti>" supplies the causation
+// id of approval.resolved.
+func decisionFromRecord(rec approvalstate.Record) approvalDecision {
+	jti := strings.TrimPrefix(rec.Author, "approve:")
+	if jti == rec.Author {
+		jti = ""
+	}
+	return approvalDecision{
+		Approved:     rec.Decision == "approve",
+		Approver:     rec.Approver,
+		Reason:       rec.Outcome,
+		Confirmation: rec.Confirmation,
+		CommandJTI:   jti,
+	}
 }
 
 // canonicalArguments marshals a tool call's arguments into the one form the
@@ -583,9 +898,11 @@ func truncateRunes(s string, n int) string {
 	return string(runes[:n])
 }
 
-// publishApprovalResolved journals one answered request.
-func (d *durableRun) publishApprovalResolved(stepID, approvalID string, approved bool, reason string) error {
-	_, err := d.publishStep(stepID, "", events.Custom, approvalResolved{
+// publishApprovalResolved journals one answered request. cause is the event's
+// causation id: the command jti when an app-signed decision caused it, empty
+// otherwise (the default previous-event chain applies).
+func (d *durableRun) publishApprovalResolved(stepID, approvalID string, approved bool, reason, cause string) error {
+	_, err := d.publishStep(stepID, cause, events.Custom, approvalResolved{
 		Name:       approvalResolvedName,
 		ApprovalID: approvalID,
 		Approved:   approved,
