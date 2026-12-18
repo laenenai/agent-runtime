@@ -457,6 +457,22 @@ func TestHeldAddressBinding(t *testing.T) {
 	requireExpired(t, err)
 }
 
+func TestHeldAddressBindingAlone(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-right"
+	wrongRun := "run-wrong"
+	st := sampleState(now)
+	if err := heldstate.ReSealWithAddressForTest(f.ctx, f.store, at, run, wrongRun, st); err != nil {
+		t.Fatalf("ReSealWithAddressForTest: %v", err)
+	}
+	_, err := f.store.Claim(f.ctx, at, run, "cont-1", now)
+	requireExpired(t, err)
+	_, err = f.store.Peek(f.ctx, at, run, now)
+	requireExpired(t, err)
+}
+
 func TestClaimRejectsTamperedMetadataHeldUntil(t *testing.T) {
 	f := newFixture(t)
 	now := time.Unix(1_800_000_000, 0)

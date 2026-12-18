@@ -1,9 +1,15 @@
 package heldstate
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"strconv"
 
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/agent-runtime/internal/seal"
 )
 
 // SetBeforeClaimCreateForTest installs a hook invoked in Claim immediately
@@ -35,4 +41,41 @@ func SetClaimsForTest(s *Store, claims jetstream.KeyValue) (restore func()) {
 	prev := s.claims
 	s.claims = claims
 	return func() { s.claims = prev }
+}
+
+// ReSealWithAddressForTest writes st for (at, run) under the right run key for
+// (at, run), but seals the state under the held-state address for addressRun.
+// Tests use it to isolate the held-state address binding from the run key
+// binding.
+func ReSealWithAddressForTest(ctx context.Context, s *Store, at, run, addressRun string, st State) error {
+	name, err := objectName(at, run)
+	if err != nil {
+		return err
+	}
+	plaintext, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	defer clear(plaintext)
+	dek, sealedKey, err := s.keys.NewRunKey(ctx, at, run)
+	if err != nil {
+		return err
+	}
+	defer dek.Destroy()
+	addr, err := s.stateAddress(at, addressRun)
+	if err != nil {
+		return err
+	}
+	ciphertext, err := seal.EncryptRecord(dek, addr, plaintext, seal.Limits{})
+	if err != nil {
+		return err
+	}
+	_, err = s.objects.Put(ctx, jetstream.ObjectMeta{
+		Name: name,
+		Metadata: map[string]string{
+			metadataSealedRunKey: base64.RawURLEncoding.EncodeToString(sealedKey),
+			metadataHeldUntil:    strconv.FormatInt(st.HeldUntil, 10),
+		},
+	}, bytes.NewReader(ciphertext))
+	return err
 }
