@@ -19,7 +19,12 @@ App teams need ready-made clients: signing the settings document, message tokens
 
 ## Alternatives considered
 
-- **One shared Rust core used through FFI by every language:** not chosen. The record states the decision for native SDKs with shared vectors; a fuller reason is not recorded.
+- **One shared Rust core used through FFI by every language:** rejected; the reasons were given to the owner and accepted before the SDK plan was approved (2026-12-18):
+  - the runtime itself verifies every signed request with this code, so cgo would make the gateway non-self-contained: harder cross-compiles and container builds, and a foreign-code boundary to secure and debug; the console inherits that;
+  - Python and TypeScript would need prebuilt native binaries per platform and architecture;
+  - app teams would debug signature mismatches across a language boundary;
+  - the shared part is small (JCS about 200 lines) and fully pinned by the contract vectors, and each language's standard crypto covers ES256 and SHA-256.
+  - **Kept open:** a binding to the Rust core, as an exception, for a language without good ES256 or JCS support.
 - **Publishing the protos to the Buf registry and letting teams generate:** not chosen by the owner (roadmap "SDK"); teams would still need the signing rules.
 
 ## Consequences

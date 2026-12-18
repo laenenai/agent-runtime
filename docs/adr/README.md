@@ -11,6 +11,7 @@ Short, immutable records of decisions that shape agent-runtime. A later ADR can 
 | [0005](0005-observability.md) | Observability: OTel with correlation and causation ids, no tenant ids, the app label, per-app model keys, our own OpenObserve | Accepted |
 | [0006](0006-app-tools.md) | App tools: apps host their own tools, reached through toolgw; agents suggest, people accept | Proposed |
 | [0007](0007-web-session-connections.md) | Web-session connections as a later feature | Accepted (later direction) |
+| [0008](0008-restate-nats-kv-otel.md) | Restate for durable execution, NATS KV for watched control state, OpenTelemetry for metrics | Accepted |
 
 ## The rule
 
