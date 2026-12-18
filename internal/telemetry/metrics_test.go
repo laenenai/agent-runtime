@@ -374,6 +374,22 @@ func TestRefusalReasonsClosed(t *testing.T) {
 			got[p.Labels["reason"]] += p.Value
 		}
 	}
+	// The closed set is exactly the plan's list plus Task 4's
+	// decision_delivery_failed and the controls' record_undecodable.
+	var names []string
+	for _, r := range telemetry.RefusalReasons() {
+		names = append(names, string(r))
+	}
+	want := []string{
+		"signature", "replay", "registry_stale", "registry_unavailable",
+		"unknown_typ", "unknown_member", "audience", "expired",
+		"digest_mismatch", "label_above_ceiling", "hold_unavailable",
+		"capability_off", "rate_limited", "decision_delivery_failed",
+		"record_undecodable", "other",
+	}
+	if !sameStrings(names, want) {
+		t.Errorf("RefusalReasons() = %v, want %v", names, want)
+	}
 	// "other" appears twice: once for the bogus reason and once verbatim.
 	if got["other"] != 2 {
 		t.Errorf("other recorded %d, want 2 (one bogus, one verbatim): %v", got["other"], got)

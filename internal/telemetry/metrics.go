@@ -201,7 +201,11 @@ const (
 	// RefusalDecisionDeliveryFailed counts a run stopped because its approval
 	// decision could not be delivered (R3 Task 4).
 	RefusalDecisionDeliveryFailed RefusalReason = "decision_delivery_failed"
-	RefusalOther                  RefusalReason = "other"
+	// RefusalRecordUndecodable counts an app./appcancel. control record that
+	// cannot be decoded and is treated as a stop of its whole tenant key
+	// (plan global constraints).
+	RefusalRecordUndecodable RefusalReason = "record_undecodable"
+	RefusalOther             RefusalReason = "other"
 )
 
 // RefusalReasons returns every reason in the closed set.
@@ -211,7 +215,8 @@ func RefusalReasons() []RefusalReason {
 		RefusalRegistryUnavailable, RefusalUnknownTyp, RefusalUnknownMember,
 		RefusalAudience, RefusalExpired, RefusalDigestMismatch,
 		RefusalLabelAboveCeiling, RefusalHoldUnavailable, RefusalCapabilityOff,
-		RefusalRateLimited, RefusalDecisionDeliveryFailed, RefusalOther,
+		RefusalRateLimited, RefusalDecisionDeliveryFailed, RefusalRecordUndecodable,
+		RefusalOther,
 	}
 }
 
