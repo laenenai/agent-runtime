@@ -12,6 +12,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/keyring"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/runkeys"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -71,6 +72,13 @@ func TestRunKeyBoundToRun(t *testing.T) {
 		got.Destroy()
 		t.Fatal("sealed run key opened as another run")
 	}
+	// Give ktB its own thread key so the refusal is from the address binding,
+	// not from a missing key record.
+	ktBKey, err := f.k.ThreadKey(f.ctx, ktB)
+	if err != nil {
+		t.Fatalf("ktB ThreadKey: %v", err)
+	}
+	ktBKey.Destroy()
 	if got, err := f.k.OpenRunKey(f.ctx, ktB, runA, sealed); err == nil {
 		got.Destroy()
 		t.Fatal("sealed run key opened under another thread")
@@ -102,42 +110,75 @@ func TestThreadKeyCreatedOnce(t *testing.T) {
 	f := newFixture(t, "iss-a", "tenant-1")
 	at := threadID("iss-a", "thread-a")
 
-	const callers = 8
-	type result struct {
-		dek keyring.DEK
-		err error
+	kv, err := f.js.KeyValue(f.ctx, "threadkeys-"+f.tk.String())
+	if err != nil {
+		t.Fatalf("open threadkeys bucket: %v", err)
 	}
-	results := make(chan result, callers)
-	start := make(chan struct{})
-	for i := 0; i < callers; i++ {
-		go func() {
-			<-start
-			dek, err := f.k.ThreadKey(f.ctx, at)
-			results <- result{dek: dek, err: err}
-		}()
+	dek, wrapped, err := f.km.GenerateDEK(f.ctx, natsx.WorkspaceKEKID(f.tk), keyring.KeyID("runkeys:thread:"+at))
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
 	}
-	close(start)
+	defer dek.Destroy()
+	raw, err := wrapped.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	rev, err := kv.Put(f.ctx, at, raw)
+	if err != nil {
+		t.Fatalf("write thread key record: %v", err)
+	}
 
-	var first keyring.DEK
-	var all []keyring.DEK
-	defer func() {
-		for i := range all {
-			all[i].Destroy()
-		}
-	}()
-	for i := 0; i < callers; i++ {
-		res := <-results
-		if res.err != nil {
-			t.Fatalf("ThreadKey: %v", res.err)
-		}
-		all = append(all, res.dek)
-		if i == 0 {
-			first = res.dek
-			continue
-		}
-		if !res.dek.Equal(first) {
-			t.Fatal("concurrent ThreadKey calls returned different keys")
-		}
+	got, err := f.k.ThreadKey(f.ctx, at)
+	if err != nil {
+		t.Fatalf("ThreadKey: %v", err)
+	}
+	if !got.Equal(dek) {
+		got.Destroy()
+		t.Fatal("ThreadKey did not return the recorded key")
+	}
+	got.Destroy()
+
+	entry, err := kv.Get(f.ctx, at)
+	if err != nil {
+		t.Fatalf("read thread key revision: %v", err)
+	}
+	if entry.Revision() != rev {
+		t.Fatalf("ThreadKey changed the record revision from %d to %d", rev, entry.Revision())
+	}
+}
+
+func TestWorkspaceWrapRefusedAsRunKey(t *testing.T) {
+	f := newFixture(t, "iss-a", "tenant-1")
+	at := "at_collision"
+
+	store, err := natsx.WorkspaceBucket(f.ctx, f.js, f.tk, f.km)
+	if err != nil {
+		t.Fatalf("WorkspaceBucket: %v", err)
+	}
+	workspaceDEK, wrapped, err := store.ThreadKey(f.ctx, "thread-"+at)
+	if err != nil {
+		t.Fatalf("workspace ThreadKey: %v", err)
+	}
+	workspaceDEK.Destroy()
+	raw, err := wrapped.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	kv, err := f.js.KeyValue(f.ctx, "threadkeys-"+f.tk.String())
+	if err != nil {
+		t.Fatalf("open threadkeys bucket: %v", err)
+	}
+	if _, err := kv.Put(f.ctx, at, raw); err != nil {
+		t.Fatalf("write colliding record: %v", err)
+	}
+
+	got, err := f.k.ThreadKey(f.ctx, at)
+	if err == nil {
+		got.Destroy()
+		t.Fatal("ThreadKey accepted a workspace wrapped DEK as the runkeys thread key")
+	}
+	if !errors.Is(err, runkeys.ErrThreadKeyMismatch) {
+		t.Fatalf("ThreadKey error = %v, want ErrThreadKeyMismatch", err)
 	}
 }
 

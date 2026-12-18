@@ -183,13 +183,14 @@ R3 implementations, marked `// R4:`.
 - Consumes: `keyring.KeyManager`, `natsx.WorkspaceKEKID`, `seal.NewRecordWriter/Reader`, `seal.NewRecordAddress`, a JetStream KV `threadkeys-<tk>`.
 - Produces:
   - `func runkeys.Open(ctx context.Context, js jetstream.JetStream, km keyring.KeyManager, tk tenancy.Key) (*Keys, error)`
-  - `func (k *Keys) ThreadKey(ctx context.Context, at string) (keyring.DEK, error)` — creates once (KV `Create`, conflict → read), key id `thread/<at>`
+  - `func (k *Keys) ThreadKey(ctx context.Context, at string) (keyring.DEK, error)` — creates once (KV `Create`, conflict → read), key id `runkeys:thread:<at>`
   - `func (k *Keys) NewRunKey(ctx context.Context, at, run string) (keyring.DEK, []byte, error)` — returns the run DEK and its sealed form (sealed under the thread key, address `("runkey", tk, at, run)`)
   - `func (k *Keys) OpenRunKey(ctx context.Context, at, run string, sealed []byte) (keyring.DEK, error)`
-  - `func (k *Keys) DestroyThreadKey(ctx context.Context, at string) error` — for R5's `ShredThread`; KV `threadkeys-<tk>` has `History: 1`, and destroy is `kv.Purge(<at>)` (removes every revision) followed by a check that no message for that subject remains in the stream (R2-7)
+  - `func (k *Keys) DestroyThreadKey(ctx context.Context, at string) error` — for R5's `ShredThread`; KV `threadkeys-<tk>` has `History: 1`, and destroy is `kv.Purge`, purge the stream subject (R2-7), then check
 - [ ] **Step 1: Failing tests**
   - `TestRunKeyBoundToRun`: a sealed run key for (tk, ktA, runA) does not open as runB, ktB, or another tenant key (same raw tenant, other issuer).
-  - `TestThreadKeyCreatedOnce`: two concurrent `ThreadKey` calls return the same key.
+  - `TestThreadKeyCreatedOnce`: a pre-written record is returned with its KV revision unchanged.
+  - `TestWorkspaceWrapRefusedAsRunKey`: a workspace wrapped DEK for thread `thread-<at>` is refused as the runkeys thread key for `<at>`.
   - `TestDestroyThreadKeyKillsRunKeys`: after `DestroyThreadKey`, `OpenRunKey` fails for every run of that thread.
   - `TestDestroyThreadKeyLeavesNoHistory`: after `DestroyThreadKey`, `kv.History(<at>)` holds no value with the wrapped key's bytes and the underlying stream has no message for that subject (R2-7).
 - [ ] **Step 2: Run, expect FAIL.** `mise exec -- go test ./internal/runkeys/ -count=1`

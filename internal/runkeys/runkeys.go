@@ -81,11 +81,12 @@ func Open(ctx context.Context, js jetstream.JetStream, km keyring.KeyManager, tk
 	return &Keys{js: js, km: km, tk: tk, bucket: bucket, kv: kv}, nil
 }
 
-// threadKeyID is the keyring key id bound into a thread's wrapped DEK. The
-// design names it "thread/<at>"; keyring identifiers forbid "/" as a path
-// separator, so it is encoded as the single-component "thread-<at>".
+// threadKeyID is the keyring key id bound into a thread's wrapped DEK:
+// "runkeys:thread:<at>". The ':' separator is allowed by keyring identifiers
+// and can never appear in an natsx.ValidID, so a workspace DEK wrapped under
+// the same tenant KEK with KeyID(thread) can never collide with a runkeys id.
 func threadKeyID(at string) keyring.KeyID {
-	return keyring.KeyID("thread-" + at)
+	return keyring.KeyID("runkeys:thread:" + at)
 }
 
 // checkID refuses an identifier that would become part of a KV key, NATS
