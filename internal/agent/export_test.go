@@ -122,13 +122,14 @@ func SetBeforeCancelApprovalCancelForTest(fn func(approvalID string) error) (res
 	return func() { beforeCancelApprovalCancelForTest = prev }
 }
 
-// SetBeforeEndThreadCancelForTest installs a hook invoked before EndThread
-// cancels one running or held run. It exists only in the test binary so a test
-// can check the tombstone is written only after all cancels.
-func SetBeforeEndThreadCancelForTest(fn func(run string)) (restore func()) {
-	prev := beforeEndThreadCancelForTest
-	beforeEndThreadCancelForTest = fn
-	return func() { beforeEndThreadCancelForTest = prev }
+// SetAfterEndThreadListForTest installs a hook invoked after EndThread's first
+// run listing. It exists only in the test binary so a test can start a run
+// between that listing and the tombstone in the old order and prove the second
+// listing cancels it.
+func SetAfterEndThreadListForTest(fn func()) (restore func()) {
+	prev := afterEndThreadListForTest
+	afterEndThreadListForTest = fn
+	return func() { afterEndThreadListForTest = prev }
 }
 
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its

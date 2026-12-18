@@ -46,10 +46,10 @@ var beforeCancelApplyForTest func() error
 // binary so a racing hold or approval can win the CAS deterministically.
 var beforeCancelApprovalCancelForTest func(approvalID string) error
 
-// beforeEndThreadCancelForTest is invoked before EndThread cancels one
-// running or held run. It exists only in the test binary so a test can prove
-// the tombstone is not written until every cancel has been attempted.
-var beforeEndThreadCancelForTest func(run string)
+// afterEndThreadListForTest is invoked after EndThread's first run listing. It
+// exists only in the test binary so a test can start a run between that listing
+// and the tombstone in the old order and prove the second listing cancels it.
+var afterEndThreadListForTest func()
 
 // CancelInput is the durable input of AppControl/Cancel. TK, AT (the internal
 // thread id) and MJTI name the target; Command is the verified cancel_run
@@ -357,13 +357,17 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 	return appcontrols.Applied, nil
 }
 
-// EndThread applies one verified end_thread command: it returns stale when the
-// thread already has a tombstone, otherwise it cancels every running and held
-// run of the thread and only then writes the permanent tombstone. A held run's
-// sealed state is removed with heldstate.Discard; a running run's pending
-// approval is cancelled through RunSignals/Transition and its awakeable
-// resolved, and the run's cancel promise is resolved. Every KV operation runs
-// in a journaled step.
+// EndThread applies one verified end_thread command: it writes the permanent
+// tombstone first so new messages and run starts are refused from then on, then
+// cancels every running and held run of the thread and lists again to cancel
+// any run that started in between (anything that passed its start check before
+// the tombstone). It answers only after that second pass: applied on the first
+// write, stale for a re-signed or repeated command. A retry after a partial
+// failure redoes both cancel passes and stays idempotent. A held run's sealed
+// state is removed with heldstate.Discard; a running run's pending approval is
+// cancelled through RunSignals/Transition and its awakeable resolved, and the
+// run's cancel promise is resolved. Every KV operation runs in a journaled
+// step.
 func (s *AppControl) EndThread(ctx restate.Context, in EndThreadInput) (appcontrols.Result, error) {
 	controls := s.controlsStore()
 	if controls == nil || s.Records == nil {
@@ -373,23 +377,39 @@ func (s *AppControl) EndThread(ctx restate.Context, in EndThreadInput) (appcontr
 		return "", err
 	}
 	issuerKey := tenancy.IssuerKeyFor(in.Command.Iss)
-	ended, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
+	result, err := restate.Run(ctx, func(rc restate.RunContext) (appcontrols.Result, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		ended, err := controls.Ended(cctx, issuerKey, in.AT)
+		res, err := controls.MarkEnded(cctx, issuerKey, in.AT, time.Now().UTC())
 		if errors.Is(err, appcontrols.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) || errors.Is(err, tenancy.ErrInvalidKey) {
-			return false, cancelTerminal(http.StatusConflict, "app control: thread tombstone is invalid")
+			return "", cancelTerminal(http.StatusConflict, "app control: thread tombstone is invalid")
 		}
-		return ended, err
+		return res, err
 	})
 	if err != nil {
 		return "", err
 	}
-	if ended {
-		return appcontrols.Stale, nil
-	}
 
-	runs, err := restate.Run(ctx, func(rc restate.RunContext) ([]endThreadRun, error) {
+	author := fmt.Sprintf("end_thread:%s.%s:%d", in.TK.String(), in.AT, in.Command.Seq)
+	for pass := 0; pass < 2; pass++ {
+		runs, err := s.listEndedThreadRuns(ctx, in, issuerKey)
+		if err != nil {
+			return "", err
+		}
+		if pass == 0 && afterEndThreadListForTest != nil {
+			afterEndThreadListForTest()
+		}
+		if err := s.cancelEndedThreadRuns(ctx, in, runs, author); err != nil {
+			return "", err
+		}
+	}
+	return result, nil
+}
+
+// listEndedThreadRuns reads the thread's running and held runs in a journaled
+// step.
+func (s *AppControl) listEndedThreadRuns(ctx restate.Context, in EndThreadInput, issuerKey tenancy.IssuerKey) ([]endThreadRun, error) {
+	return restate.Run(ctx, func(rc restate.RunContext) ([]endThreadRun, error) {
 		cctx, cancel := context.WithTimeout(rc, endThreadListTimeout)
 		defer cancel()
 		entries, listErr := s.Records.List(cctx)
@@ -413,28 +433,16 @@ func (s *AppControl) EndThread(ctx restate.Context, in EndThreadInput) (appcontr
 		sort.Slice(out, func(i, j int) bool { return out[i].Run < out[j].Run })
 		return out, nil
 	})
-	if err != nil {
-		return "", err
-	}
+}
 
-	author := fmt.Sprintf("end_thread:%s.%s:%d", in.TK.String(), in.AT, in.Command.Seq)
+// cancelEndedThreadRuns cancels each listed run in turn.
+func (s *AppControl) cancelEndedThreadRuns(ctx restate.Context, in EndThreadInput, runs []endThreadRun, author string) error {
 	for _, run := range runs {
-		if beforeEndThreadCancelForTest != nil {
-			beforeEndThreadCancelForTest(run.Run)
-		}
 		if err := s.cancelEndedThreadRun(ctx, in, run, author); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return restate.Run(ctx, func(rc restate.RunContext) (appcontrols.Result, error) {
-		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
-		defer cancel()
-		res, err := controls.MarkEnded(cctx, issuerKey, in.AT, time.Now().UTC())
-		if errors.Is(err, appcontrols.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) || errors.Is(err, tenancy.ErrInvalidKey) {
-			return "", cancelTerminal(http.StatusConflict, "app control: thread tombstone is invalid")
-		}
-		return res, err
-	})
+	return nil
 }
 
 // cancelEndedThreadRun cancels one running or held run after re-reading its
