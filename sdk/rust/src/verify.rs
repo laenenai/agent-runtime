@@ -9,12 +9,11 @@ pub const LEEWAY_SECONDS: i64 = 60;
 pub const CALL_MAX_LIFETIME_SECONDS: i64 = 60;
 const MAX_TOKEN_BYTES: usize = 2048;
 
-/// The expected endpoint context for a call token.
+/// The expected endpoint context for a call token (contract §2.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallExpect {
     pub iss: String,
     pub aud: String,
-    pub app: String,
     pub scope: String,
 }
 
@@ -37,8 +36,6 @@ pub enum VerifyError {
     Iss,
     #[error("aud")]
     Aud,
-    #[error("app")]
-    App,
     #[error("scope")]
     Scope,
     #[error("act")]
@@ -68,7 +65,6 @@ pub struct Actor {
 pub struct CallTokenClaims {
     pub iss: String,
     pub aud: String,
-    pub app: String,
     pub sub: String,
     pub tenant: String,
     pub space: String,
@@ -107,6 +103,9 @@ pub fn verify_call_token(
             JwsError::Key => VerifyError::Claims,
             JwsError::RingUnavailable => VerifyError::RingUnavailable,
         })?;
+    // Signed objects are I-JSON: duplicate members, lone surrogates and
+    // non-JSON input are refused before the claim view is decoded.
+    crate::jcs::canonicalize(&verified.payload).map_err(|_| VerifyError::Claims)?;
     let mut claims: CallTokenClaims =
         serde_json::from_slice(&verified.payload).map_err(|_| VerifyError::Claims)?;
 
@@ -115,9 +114,6 @@ pub fn verify_call_token(
     }
     if claims.aud != expect.aud {
         return Err(VerifyError::Aud);
-    }
-    if claims.app != expect.app {
-        return Err(VerifyError::App);
     }
     if claims.scope != expect.scope {
         return Err(VerifyError::Scope);
@@ -138,9 +134,6 @@ pub fn verify_call_token(
         }
     }
     if !claims.space.is_empty() && !valid_contract_id(&claims.space) {
-        return Err(VerifyError::Claims);
-    }
-    if !claims.app.is_empty() && !valid_call_app(&claims.app) {
         return Err(VerifyError::Claims);
     }
 
@@ -233,11 +226,6 @@ fn valid_contract_id(s: &str) -> bool {
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-}
-
-fn valid_call_app(s: &str) -> bool {
-    // The app claim is the issuer id; issuers are URLs or ids.
-    s.len() <= 2048 && !s.is_empty() && !s.chars().any(char::is_whitespace)
 }
 
 fn valid_sha256(s: &str) -> bool {

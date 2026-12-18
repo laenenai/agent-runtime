@@ -95,50 +95,120 @@ func TestRustSignedObjectsVerify(t *testing.T) {
 	}
 	ctx := context.Background()
 	now := time.Unix(fixture.Now, 0).UTC()
-
-	settings, err := reg.VerifySettings(ctx, fixture.Objects["settings"], now)
-	if err != nil {
-		t.Fatalf("VerifySettings: %v", err)
-	}
-	if settings.Iss != fixture.Issuer || settings.Aud != fixture.DeploymentID || settings.Version != 2 {
-		t.Fatalf("settings = %+v", settings)
-	}
-
-	message, err := reg.VerifyMessage(ctx, fixture.Objects["message"], now, authn.NewMemoryReplayCache())
-	if err != nil {
-		t.Fatalf("VerifyMessage: %v", err)
-	}
-	if message.Thread == "" || message.Messages == "" || message.Inputs == "" || message.Outputs == "" {
-		t.Fatalf("message claims incomplete: %+v", message)
-	}
-
-	approval, err := reg.VerifyApproval(ctx, fixture.Objects["approval"], now, authn.NewMemoryReplayCache())
-	if err != nil {
-		t.Fatalf("VerifyApproval: %v", err)
-	}
-	if approval.Approval != "apv_1" || approval.Decision != "approve" ||
-		approval.Confirmation != "delete report.md" {
-		t.Fatalf("approval = %+v", approval)
+	const (
+		tenant = "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+		owner  = "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+		space  = "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+		thread = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+		run    = "run_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+		agent  = "agt_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+		grant  = "grn_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+		prj    = "prj_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
+	)
+	for _, name := range []string{"settings", "message", "approval", "control", "watch"} {
+		if fixture.Objects[name] == "" {
+			t.Fatalf("fixture has no %s token", name)
+		}
 	}
 
-	control, err := reg.VerifyControl(ctx, fixture.Objects["control"], now, authn.NewMemoryReplayCache())
-	if err != nil {
-		t.Fatalf("VerifyControl: %v", err)
-	}
-	if control.Action != "stop" || control.Target.Kind != "thread" || control.Target.ID == "" ||
-		control.Reason != "maintenance" || control.Seq != 1 {
-		t.Fatalf("control = %+v", control)
-	}
+	t.Run("settings", func(t *testing.T) {
+		got, err := reg.VerifySettings(ctx, fixture.Objects["settings"], now)
+		if err != nil {
+			t.Fatalf("VerifySettings: %v", err)
+		}
+		if got.Iss != fixture.Issuer || got.Aud != fixture.DeploymentID ||
+			got.Thread != thread || got.Tenant != tenant || got.Space != space ||
+			got.Owner != owner || got.IAT != fixture.Now || got.Version != 2 {
+			t.Fatalf("settings = %+v", got)
+		}
+		if got.Ceiling.Level != "confidential" || len(got.Ceiling.Compartments) != 1 ||
+			got.Ceiling.Compartments[0] != "hr" {
+			t.Fatalf("ceiling = %+v", got.Ceiling)
+		}
+		if got.Limits != (appauth.Limits{ModelCalls: 20, Seconds: 600, MaxApprovalsPerRun: 5, MaxRunSeconds: 3600}) {
+			t.Fatalf("limits = %+v", got.Limits)
+		}
+		if got.ApprovalWaitSeconds != 300 || got.ApprovalHoldSeconds != 86400 ||
+			got.Ctx["project"] != prj ||
+			len(got.ModelPolicy.AllowedClasses) != 2 ||
+			got.ModelPolicy.AllowedClasses[0] != "MODEL_CLASS_LOCAL" ||
+			got.ModelPolicy.AllowedClasses[1] != "MODEL_CLASS_PUBLIC" ||
+			len(got.ModelPolicy.AllowedModels) != 1 ||
+			got.ModelPolicy.AllowedModels[0] != "local/llama" {
+			t.Fatalf("settings extras = %+v", got)
+		}
+	})
 
-	payload, _, err := reg.Verify(ctx, fixture.Objects["watch"], "app-watch+jwt", 60*time.Second, now)
-	if err != nil {
-		t.Fatalf("Verify watch: %v", err)
-	}
-	var watch map[string]any
-	if err := json.Unmarshal(payload, &watch); err != nil {
-		t.Fatalf("decode watch payload: %v", err)
-	}
-	if watch["iss"] != fixture.Issuer || watch["aud"] != fixture.DeploymentID {
-		t.Fatalf("watch claims = %v", watch)
-	}
+	t.Run("message", func(t *testing.T) {
+		got, err := reg.VerifyMessage(ctx, fixture.Objects["message"], now, authn.NewMemoryReplayCache())
+		if err != nil {
+			t.Fatalf("VerifyMessage: %v", err)
+		}
+		if got.Iss != fixture.Issuer || got.Sub != owner || got.Tenant != tenant ||
+			got.Thread != thread || got.JTI != "msg_1" || got.SettingsVersion != 2 ||
+			got.IAT != fixture.Now || got.EXP != fixture.Now+900 {
+			t.Fatalf("message = %+v", got)
+		}
+		for _, digest := range []string{got.Messages, got.Inputs, got.Outputs} {
+			if len(digest) != 71 || digest[:7] != "sha256:" {
+				t.Fatalf("digest = %q", digest)
+			}
+		}
+		if got.Agent != agent || got.Grant != grant || got.Ctx["project"] != prj {
+			t.Fatalf("message extras = %+v", got)
+		}
+	})
+
+	t.Run("approval", func(t *testing.T) {
+		got, err := reg.VerifyApproval(ctx, fixture.Objects["approval"], now, authn.NewMemoryReplayCache())
+		if err != nil {
+			t.Fatalf("VerifyApproval: %v", err)
+		}
+		if got.Iss != fixture.Issuer || got.Tenant != tenant || got.Thread != thread ||
+			got.MJTI != "msg_1" || got.Run != run || got.Approval != "apv_1" ||
+			got.ActionHash != "sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843" ||
+			got.Approver != owner || got.Decision != "approve" ||
+			got.Confirmation != "delete report.md" || got.JTI != "apv_jti_1" ||
+			got.IAT != fixture.Now || got.EXP != fixture.Now+300 {
+			t.Fatalf("approval = %+v", got)
+		}
+	})
+
+	t.Run("control", func(t *testing.T) {
+		got, err := reg.VerifyControl(ctx, fixture.Objects["control"], now, authn.NewMemoryReplayCache())
+		if err != nil {
+			t.Fatalf("VerifyControl: %v", err)
+		}
+		if got.Iss != fixture.Issuer || got.Tenant != tenant || got.Action != "stop" ||
+			got.Target.Kind != "thread" || got.Target.ID != thread ||
+			got.Reason != "maintenance" || got.Seq != 1 || got.Decided != fixture.Now ||
+			got.DurationSeconds != 0 || got.JTI != "ctl_jti_1" ||
+			got.IAT != fixture.Now || got.EXP != fixture.Now+300 {
+			t.Fatalf("control = %+v", got)
+		}
+	})
+
+	t.Run("watch", func(t *testing.T) {
+		payload, _, err := reg.Verify(ctx, fixture.Objects["watch"], "app-watch+jwt", 60*time.Second, now)
+		if err != nil {
+			t.Fatalf("Verify watch: %v", err)
+		}
+		var got struct {
+			Iss    string `json:"iss"`
+			Aud    string `json:"aud"`
+			Tenant string `json:"tenant"`
+			Run    string `json:"run"`
+			JTI    string `json:"jti"`
+			IAT    int64  `json:"iat"`
+			EXP    int64  `json:"exp"`
+		}
+		if err := json.Unmarshal(payload, &got); err != nil {
+			t.Fatalf("decode watch payload: %v", err)
+		}
+		if got.Iss != fixture.Issuer || got.Aud != fixture.DeploymentID || got.Tenant != tenant ||
+			got.Run != run || got.JTI != "watch_jti_1" ||
+			got.IAT != fixture.Now || got.EXP != fixture.Now+60 {
+			t.Fatalf("watch claims = %+v", got)
+		}
+	})
 }

@@ -222,21 +222,277 @@ fn inputs_vector() {
     assert!(digest::inputs_digest(&duplicate).is_err());
 }
 
+#[test]
+fn jcs_refusal_matrix() {
+    use jcs::JcsError;
+    let cases: &[(&str, &[u8], JcsError, &str)] = &[
+        ("empty", b"", JcsError::InvalidJson, "invalid_json"),
+        ("nan", b"NaN", JcsError::InvalidJson, "invalid_json"),
+        ("trailing", b"1 2", JcsError::InvalidJson, "invalid_json"),
+        ("leading zero", b"01", JcsError::InvalidJson, "invalid_json"),
+        (
+            "bad escape",
+            br#""\x""#,
+            JcsError::InvalidJson,
+            "invalid_json",
+        ),
+        (
+            "bad utf8",
+            b"\"\xff\"",
+            JcsError::InvalidJson,
+            "invalid_json",
+        ),
+        (
+            "duplicate nested",
+            br#"{"a":{"x":1,"x":2}}"#,
+            JcsError::DuplicateKey,
+            "duplicate_key",
+        ),
+        (
+            "lone high surrogate",
+            br#""\ud800""#,
+            JcsError::LoneSurrogate,
+            "lone_surrogate",
+        ),
+        (
+            "lone low surrogate",
+            br#""\udc00""#,
+            JcsError::LoneSurrogate,
+            "lone_surrogate",
+        ),
+        (
+            "bad surrogate pair",
+            br#""\ud800\u0041""#,
+            JcsError::LoneSurrogate,
+            "lone_surrogate",
+        ),
+        (
+            "unsafe positive",
+            b"9007199254740993",
+            JcsError::UnsafeNumber,
+            "unsafe_number",
+        ),
+        (
+            "unsafe negative",
+            b"-9007199254740993",
+            JcsError::UnsafeNumber,
+            "unsafe_number",
+        ),
+        (
+            "unsafe exponent",
+            b"1e21",
+            JcsError::UnsafeNumber,
+            "unsafe_number",
+        ),
+        (
+            "unsafe fraction",
+            b"9007199254740992.5",
+            JcsError::UnsafeNumber,
+            "unsafe_number",
+        ),
+        (
+            "overflow infinity",
+            b"1e400",
+            JcsError::UnsafeNumber,
+            "unsafe_number",
+        ),
+    ];
+    for (name, input, want, code) in cases {
+        let err = jcs::canonicalize(input).expect_err(name);
+        assert_eq!(err, *want, "{name}");
+        assert_eq!(err.code(), *code, "{name}");
+        assert_eq!(err.to_string(), *code, "{name}");
+    }
+    assert_eq!(
+        jcs::canonicalize(br#""\ud83d\ude00""#).unwrap(),
+        "\"😀\"".as_bytes()
+    );
+    assert_eq!(jcs::canonicalize(b"-0").unwrap(), b"0");
+    assert_eq!(jcs::canonicalize(b"1e-7").unwrap(), b"1e-7");
+    assert_eq!(
+        jcs::canonicalize(b"-9007199254740992").unwrap(),
+        b"-9007199254740992"
+    );
+}
+
+#[test]
+fn digest_refusals() {
+    use digest::DigestError;
+    let hex64 = "a".repeat(64);
+
+    assert_eq!(
+        digest::action_hash("t", br#"{"a":1,"a":2}"#).unwrap_err(),
+        DigestError::Jcs(jcs::JcsError::DuplicateKey)
+    );
+    assert_eq!(
+        digest::action_hash("t", br#"{"a":"\ud800"}"#).unwrap_err(),
+        DigestError::Jcs(jcs::JcsError::LoneSurrogate)
+    );
+    assert_eq!(
+        digest::action_hash("t", b"{").unwrap_err(),
+        DigestError::Jcs(jcs::JcsError::InvalidJson)
+    );
+    assert_eq!(
+        digest::action_hash("t", br#"{"a":9007199254740993}"#).unwrap_err(),
+        DigestError::Jcs(jcs::JcsError::UnsafeNumber)
+    );
+    assert_eq!(
+        digest::action_hash("t", b"[1]").unwrap_err(),
+        DigestError::Jcs(jcs::JcsError::InvalidJson)
+    );
+    assert_eq!(
+        digest::action_hash_value("t", &Value::from(1)).unwrap_err(),
+        DigestError::Jcs(jcs::JcsError::InvalidJson)
+    );
+
+    let valid = digest::InputEntry {
+        set: "input".into(),
+        name: "a.pdf".into(),
+        sha256: hex64.clone(),
+        label: digest::InputLabel {
+            level: "internal".into(),
+            compartments: vec![],
+        },
+    };
+    let bad_inputs: Vec<(&str, Vec<digest::InputEntry>)> = vec![
+        (
+            "unknown set",
+            vec![digest::InputEntry {
+                set: "other".into(),
+                ..valid.clone()
+            }],
+        ),
+        (
+            "uppercase sha",
+            vec![digest::InputEntry {
+                sha256: "A".repeat(64),
+                ..valid.clone()
+            }],
+        ),
+        (
+            "short sha",
+            vec![digest::InputEntry {
+                sha256: "a".repeat(63),
+                ..valid.clone()
+            }],
+        ),
+        (
+            "empty name",
+            vec![digest::InputEntry {
+                name: String::new(),
+                ..valid.clone()
+            }],
+        ),
+        (
+            "unknown level",
+            vec![digest::InputEntry {
+                label: digest::InputLabel {
+                    level: "secret".into(),
+                    compartments: vec![],
+                },
+                ..valid.clone()
+            }],
+        ),
+        (
+            "too many compartments",
+            vec![digest::InputEntry {
+                label: digest::InputLabel {
+                    level: "confidential".into(),
+                    compartments: (0..33).map(|i| format!("c{i}")).collect(),
+                },
+                ..valid.clone()
+            }],
+        ),
+        (
+            "invalid compartment",
+            vec![digest::InputEntry {
+                label: digest::InputLabel {
+                    level: "confidential".into(),
+                    compartments: vec!["Bad".into()],
+                },
+                ..valid.clone()
+            }],
+        ),
+        (
+            "unsorted compartments",
+            vec![digest::InputEntry {
+                label: digest::InputLabel {
+                    level: "confidential".into(),
+                    compartments: vec!["b".into(), "a".into()],
+                },
+                ..valid.clone()
+            }],
+        ),
+        (
+            "duplicate compartments",
+            vec![digest::InputEntry {
+                label: digest::InputLabel {
+                    level: "confidential".into(),
+                    compartments: vec!["a".into(), "a".into()],
+                },
+                ..valid.clone()
+            }],
+        ),
+        ("duplicate name in set", vec![valid.clone(), valid.clone()]),
+    ];
+    for (name, entries) in bad_inputs {
+        assert!(digest::inputs_digest(&entries).is_err(), "{name}");
+    }
+    // The same name in the two different sets is allowed and sorted by set.
+    let cross_set = vec![
+        digest::InputEntry {
+            set: "dev".into(),
+            name: "a.pdf".into(),
+            sha256: hex64.clone(),
+            label: digest::InputLabel {
+                level: "public".into(),
+                compartments: vec![],
+            },
+        },
+        digest::InputEntry {
+            set: "input".into(),
+            ..valid.clone()
+        },
+    ];
+    assert!(digest::inputs_digest(&cross_set).is_ok());
+
+    let grant = digest::DigestOutputGrant {
+        url: "https://s3.example/app".into(),
+        fields: vec![],
+        max_bytes: 0,
+        expires_unix: 1,
+        recipient: String::new(),
+    };
+    assert_eq!(
+        digest::outputs_digest(&grant).unwrap_err(),
+        DigestError::InvalidOutputGrant
+    );
+    assert!(digest::messages_digest(&[]).is_ok());
+}
+
 #[cfg(feature = "ring")]
 mod ring_tests {
     use super::*;
-    use agent_runtime_sdk::jws::{Algorithm, Jwk, JwkSet, verify_compact};
+    use agent_runtime_sdk::jws::{Algorithm, Jwk, JwkSet, JwsError, verify_compact};
     use agent_runtime_sdk::objects::{
         ApprovalCommand, ControlCommand, ControlTarget, Label, Limits, MessageToken, ModelPolicy,
         ObjectError, TYP_APPROVAL, TYP_CONTROL, TYP_MESSAGE, TYP_THREAD_SETTINGS, TYP_WATCH,
         ThreadSettings, WatchToken,
     };
     use agent_runtime_sdk::secret::SigningKey;
-    use agent_runtime_sdk::verify::{CallExpect, verify_call_token};
+    use agent_runtime_sdk::verify::{CallExpect, VerifyError, verify_call_token};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
+
+    fn tamper_sig(raw: &str) -> String {
+        let parts: Vec<&str> = raw.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let mut sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        sig[0] ^= 1;
+        format!("{}.{}.{}", parts[0], parts[1], URL_SAFE_NO_PAD.encode(sig))
+    }
 
     struct EsFixture {
         pair: EcdsaKeyPair,
@@ -295,7 +551,10 @@ mod ring_tests {
 
     impl EdFixture {
         fn new(kid: &str) -> Self {
-            let seed = [7u8; 32];
+            Self::with_seed(kid, [7u8; 32])
+        }
+
+        fn with_seed(kid: &str, seed: [u8; 32]) -> Self {
             let pair = Ed25519KeyPair::from_seed_unchecked(&seed).expect("ed25519 key");
             let public = pair.public_key().as_ref().to_vec();
             let jwk = Jwk {
@@ -475,7 +734,6 @@ mod ring_tests {
         serde_json::json!({
             "iss": "agent-runtime:test",
             "aud": "kin-skills",
-            "app": "https://app.example",
             "sub": "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
             "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
             "space": "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -493,7 +751,6 @@ mod ring_tests {
         CallExpect {
             iss: "agent-runtime:test".into(),
             aud: "kin-skills".into(),
-            app: "https://app.example".into(),
             scope: "threads.settings".into(),
         }
     }
@@ -530,14 +787,15 @@ mod ring_tests {
             ),
             ("aud", serde_json::json!({"aud":"other-aud"}), "Aud"),
             (
-                "app",
-                serde_json::json!({"app":"https://other.example"}),
-                "App",
-            ),
-            (
                 "scope",
                 serde_json::json!({"scope":"skills.fetch"}),
                 "Scope",
+            ),
+            (
+                // §2.5 does not list `app`; Versioning refuses unknown members.
+                "app claim is unknown",
+                serde_json::json!({"app":"https://app.example"}),
+                "Claims",
             ),
             (
                 "act",
@@ -668,10 +926,7 @@ mod ring_tests {
             ),
             "Alg"
         );
-        let mut tampered = raw.clone().into_bytes();
-        let last = tampered.len() - 1;
-        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
-        let tampered = String::from_utf8(tampered).unwrap();
+        let tampered = tamper_sig(&raw);
         assert_eq!(
             format!(
                 "{:?}",
@@ -694,6 +949,625 @@ mod ring_tests {
             verify_call_token(&ed_call(&ed, &skill_claims), &keys, &skill_expect, now).unwrap();
         assert_eq!(got.act.kind, "skill");
         assert_eq!(got.scope, "memory.search");
+    }
+
+    #[test]
+    fn verify_compact_refusals() {
+        let legit = EsFixture::new("kid");
+        let attacker = EsFixture::new("attacker");
+        let ed = EdFixture::new("ed-kid");
+        let keys = legit.keys();
+        let payload = r#"{"iss":"https://app.example","aud":"agent-runtime:test"}"#;
+        let header_es = |extra: &str| {
+            format!(r#"{{"alg":"ES256","kid":"kid","typ":"app-message+jwt"{extra}}}"#)
+        };
+
+        // EdDSA verifies when expected and is refused when ES256 is expected.
+        let ed_header = r#"{"alg":"EdDSA","kid":"ed-kid","typ":"app-message+jwt"}"#;
+        let ed_token = ed.sign_raw(ed_header, payload);
+        assert!(verify_compact(&ed_token, Algorithm::EdDsa, TYP_MESSAGE, &ed.keys()).is_ok());
+        assert_eq!(
+            verify_compact(&ed_token, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+            JwsError::Alg
+        );
+
+        for raw in [
+            "",
+            "abc",
+            "a.b",
+            "a.b.c.d",
+            "e30.e30.",
+            ".e30.AA",
+            "!!!.e30.AA",
+            "e30.!!!.AA",
+            "e30.e30.!!!",
+        ] {
+            assert_eq!(
+                verify_compact(raw, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+                JwsError::Format,
+                "format {raw:?}"
+            );
+        }
+
+        for header in [
+            r#"[]"#,
+            r#"{"alg":"ES256","typ":"app-message+jwt"}"#,
+            r#"{"alg":"ES256","kid":"","typ":"app-message+jwt"}"#,
+            r#"{"alg":"ES256","kid":1,"typ":"app-message+jwt"}"#,
+            r#"{"alg":"ES256","kid":"kid"}"#,
+            r#"{"kid":"kid","typ":"app-message+jwt"}"#,
+            r#"{"alg":"ES256","kid":"kid","typ":"app-message+jwt","crit":["exp"]}"#,
+            r#"{"alg":"ES256","kid":"kid","typ":"app-message+jwt","unknown":true}"#,
+            r#"{"alg":"ES256","kid":"kid","kid":"kid","typ":"app-message+jwt"}"#,
+        ] {
+            let raw = legit.sign_raw(header, payload);
+            assert_eq!(
+                verify_compact(&raw, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+                JwsError::Header,
+                "header {header}"
+            );
+        }
+
+        for header in [
+            r#"{"alg":"none","kid":"kid","typ":"app-message+jwt"}"#,
+            r#"{"alg":"HS256","kid":"kid","typ":"app-message+jwt"}"#,
+            r#"{"alg":"RS256","kid":"kid","typ":"app-message+jwt"}"#,
+        ] {
+            let raw = legit.sign_raw(header, payload);
+            assert_eq!(
+                verify_compact(&raw, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+                JwsError::Alg,
+                "alg {header}"
+            );
+        }
+
+        let wrong_typ = legit.sign_raw(
+            r#"{"alg":"ES256","kid":"kid","typ":"app-thread-settings+jwt"}"#,
+            payload,
+        );
+        assert_eq!(
+            verify_compact(&wrong_typ, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+            JwsError::Typ
+        );
+
+        let unknown_kid = legit.sign_raw(
+            r#"{"alg":"ES256","kid":"other","typ":"app-message+jwt"}"#,
+            payload,
+        );
+        assert_eq!(
+            verify_compact(&unknown_kid, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+            JwsError::Kid
+        );
+
+        let wrong_key = attacker.sign_raw(&header_es(""), payload);
+        assert_eq!(
+            verify_compact(&wrong_key, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+            JwsError::Signature
+        );
+        let good = legit.sign_raw(&header_es(""), payload);
+        let tampered = tamper_sig(&good);
+        assert_eq!(
+            verify_compact(&tampered, Algorithm::Es256, TYP_MESSAGE, &keys).unwrap_err(),
+            JwsError::Signature
+        );
+
+        let bad_keys = JwkSet {
+            keys: vec![Jwk {
+                kty: "RSA".into(),
+                crv: None,
+                kid: Some("kid".into()),
+                alg: Some("ES256".into()),
+                x: Some("AAAA".into()),
+                y: None,
+            }],
+        };
+        assert_eq!(
+            verify_compact(&good, Algorithm::Es256, TYP_MESSAGE, &bad_keys).unwrap_err(),
+            JwsError::Key
+        );
+        let bad_curve = JwkSet {
+            keys: vec![Jwk {
+                crv: Some("P-384".into()),
+                ..legit.jwk.clone()
+            }],
+        };
+        assert_eq!(
+            verify_compact(&good, Algorithm::Es256, TYP_MESSAGE, &bad_curve).unwrap_err(),
+            JwsError::Key
+        );
+        let missing_y = JwkSet {
+            keys: vec![Jwk {
+                y: None,
+                ..legit.jwk.clone()
+            }],
+        };
+        assert_eq!(
+            verify_compact(&good, Algorithm::Es256, TYP_MESSAGE, &missing_y).unwrap_err(),
+            JwsError::Key
+        );
+        let alg_mismatch = JwkSet {
+            keys: vec![Jwk {
+                alg: Some("EdDSA".into()),
+                ..legit.jwk.clone()
+            }],
+        };
+        assert_eq!(
+            verify_compact(&good, Algorithm::Es256, TYP_MESSAGE, &alg_mismatch).unwrap_err(),
+            JwsError::Signature
+        );
+    }
+
+    #[test]
+    fn verify_call_token_refusals() {
+        let ed = EdFixture::new("ed-kid");
+        let other = EdFixture::with_seed("ed-kid", [9u8; 32]);
+        let keys = ed.keys();
+        let now = 1_700_000_000i64;
+        let expect = call_expect();
+        let header = r#"{"alg":"EdDSA","kid":"ed-kid","typ":"runtime-call+jwt"}"#;
+        let good_payload = serde_json::to_string(&call_claims(now)).unwrap();
+        let good = ed.sign_raw(header, &good_payload);
+        assert!(verify_call_token(&good, &keys, &expect, now).is_ok());
+
+        let assert_err = |raw: &str, want: VerifyError, name: &str| {
+            assert_eq!(
+                verify_call_token(raw, &keys, &expect, now).unwrap_err(),
+                want,
+                "{name}"
+            );
+        };
+        let mutate = |f: &dyn Fn(&mut Value)| {
+            let mut c = call_claims(now);
+            f(&mut c);
+            ed.sign_raw(header, &serde_json::to_string(&c).unwrap())
+        };
+
+        // Format and token size.
+        assert_err("", VerifyError::Format, "empty");
+        assert_err("a.b", VerifyError::Format, "two parts");
+        assert_err("a.b.c.d", VerifyError::Format, "four parts");
+        assert_err(&"a".repeat(2049), VerifyError::Format, "over 2 KiB");
+        let overlong_signed = mutate(&|v| {
+            v["pad"] = Value::from("a".repeat(1500));
+        });
+        assert_eq!(
+            verify_call_token(&overlong_signed, &keys, &expect, now).unwrap_err(),
+            VerifyError::Format,
+            "signed token over 2 KiB"
+        );
+
+        // Header refusals.
+        let assert_header_err = |h: &str, want: VerifyError, name: &str| {
+            assert_eq!(
+                verify_call_token(&ed.sign_raw(h, &good_payload), &keys, &expect, now).unwrap_err(),
+                want,
+                "{name}"
+            );
+        };
+        assert_header_err(
+            r#"{"alg":"EdDSA","kid":"ed-kid","typ":"runtime-call+jwt","crit":["exp"]}"#,
+            VerifyError::Header,
+            "crit",
+        );
+        assert_header_err(
+            r#"{"alg":"EdDSA","kid":"ed-kid","typ":"runtime-call+jwt","x":1}"#,
+            VerifyError::Header,
+            "unknown header member",
+        );
+        assert_header_err(
+            r#"{"alg":"EdDSA","kid":"ed-kid","kid":"ed-kid","typ":"runtime-call+jwt"}"#,
+            VerifyError::Header,
+            "duplicate header member",
+        );
+        assert_header_err(
+            r#"{"alg":"EdDSA","typ":"runtime-call+jwt"}"#,
+            VerifyError::Header,
+            "missing kid",
+        );
+        assert_header_err(
+            r#"{"alg":"none","kid":"ed-kid","typ":"runtime-call+jwt"}"#,
+            VerifyError::Alg,
+            "alg none",
+        );
+        assert_header_err(
+            r#"{"alg":"HS256","kid":"ed-kid","typ":"runtime-call+jwt"}"#,
+            VerifyError::Alg,
+            "alg HS256",
+        );
+        let es = EsFixture::new("es-kid");
+        let es_header = r#"{"alg":"ES256","kid":"es-kid","typ":"runtime-call+jwt"}"#;
+        assert_eq!(
+            verify_call_token(&es.sign_raw(es_header, &good_payload), &keys, &expect, now)
+                .unwrap_err(),
+            VerifyError::Alg,
+            "alg ES256"
+        );
+        assert_header_err(
+            r#"{"alg":"EdDSA","kid":"ed-kid","typ":"app-message+jwt"}"#,
+            VerifyError::Typ,
+            "wrong typ",
+        );
+        assert_header_err(
+            r#"{"alg":"EdDSA","kid":"other","typ":"runtime-call+jwt"}"#,
+            VerifyError::Kid,
+            "unknown kid",
+        );
+
+        // Signature: tampered and signed with another key sharing the kid.
+        let tampered = tamper_sig(&good);
+        assert_err(&tampered, VerifyError::Signature, "tampered signature");
+        let wrong_key = other.sign_raw(header, &good_payload);
+        assert_err(&wrong_key, VerifyError::Signature, "wrong signing key");
+
+        // iss/aud/scope must match the endpoint expectation.
+        assert_err(
+            &mutate(&|v| v["iss"] = Value::from("agent-runtime:other")),
+            VerifyError::Iss,
+            "wrong iss",
+        );
+        assert_err(
+            &mutate(&|v| v["aud"] = Value::from("other-audience")),
+            VerifyError::Aud,
+            "wrong aud",
+        );
+        assert_err(
+            &mutate(&|v| v["scope"] = Value::from("skills.fetch")),
+            VerifyError::Scope,
+            "wrong scope",
+        );
+
+        // Actor rules per scope.
+        assert_err(
+            &mutate(
+                &|v| v["act"] = serde_json::json!({"kind":"skill","name":"space/spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3/pdf-extractor","hash":format!("sha256:{}", "b".repeat(64))}),
+            ),
+            VerifyError::Act,
+            "skill act on runtime scope",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v["act"] = serde_json::json!({"kind":"runtime","name":"not-runtime","hash":""})
+            }),
+            VerifyError::Act,
+            "runtime act wrong name",
+        );
+        assert_err(
+            &mutate(
+                &|v| v["act"] = serde_json::json!({"kind":"runtime","name":"agent-runtime","hash":format!("sha256:{}", "b".repeat(64))}),
+            ),
+            VerifyError::Act,
+            "runtime act with hash",
+        );
+        assert_err(
+            &mutate(&|v| v["scope"] = Value::from("not.a.scope")),
+            VerifyError::Scope,
+            "unknown scope against expectation",
+        );
+        let mut unknown_scope = call_claims(now);
+        unknown_scope["scope"] = Value::from("not.a.scope");
+        let mut unknown_expect = call_expect();
+        unknown_expect.scope = "not.a.scope".into();
+        assert_eq!(
+            verify_call_token(
+                &ed.sign_raw(header, &serde_json::to_string(&unknown_scope).unwrap()),
+                &keys,
+                &unknown_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Act,
+            "unknown scope"
+        );
+
+        // Time rules: exp - iat <= 60, iat <= now + 60, exp <= now + 120,
+        // now <= exp + 60.
+        assert_err(
+            &mutate(&|v| v["exp"] = Value::from(now - 10 + 61)),
+            VerifyError::Exp,
+            "lifetime over 60 s",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v["iat"] = Value::from(now - 150);
+                v["exp"] = Value::from(now - 90);
+            }),
+            VerifyError::Exp,
+            "expired beyond leeway",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v["iat"] = Value::from(now - 91);
+                v["exp"] = Value::from(now - 61);
+            }),
+            VerifyError::Exp,
+            "expired beyond leeway by 1 s",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v["iat"] = Value::from(now + 61);
+                v["exp"] = Value::from(now + 121);
+            }),
+            VerifyError::Iat,
+            "iat too far in future",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v["iat"] = Value::from(0);
+            }),
+            VerifyError::Iat,
+            "zero iat",
+        );
+        assert_err(
+            &mutate(&|v| v["exp"] = Value::from(now - 10)),
+            VerifyError::Exp,
+            "exp not after iat",
+        );
+        // Exact boundary token is accepted: iat = now + 60, exp = now + 120.
+        let mut boundary = call_claims(now);
+        boundary["iat"] = Value::from(now + 60);
+        boundary["exp"] = Value::from(now + 120);
+        assert!(
+            verify_call_token(
+                &ed.sign_raw(header, &serde_json::to_string(&boundary).unwrap()),
+                &keys,
+                &expect,
+                now
+            )
+            .is_ok()
+        );
+        // Accepted until exp + 60 s.
+        let mut at_edge = call_claims(now);
+        at_edge["iat"] = Value::from(now - 120);
+        at_edge["exp"] = Value::from(now - 60);
+        assert!(
+            verify_call_token(
+                &ed.sign_raw(header, &serde_json::to_string(&at_edge).unwrap()),
+                &keys,
+                &expect,
+                now
+            )
+            .is_ok()
+        );
+
+        // Claims: no nbf, no unknown members, no app claim; fields and shapes.
+        assert_err(
+            &mutate(&|v| v["nbf"] = Value::from(now - 10)),
+            VerifyError::Claims,
+            "nbf present",
+        );
+        assert_err(
+            &mutate(&|v| v["app"] = Value::from("https://app.example")),
+            VerifyError::Claims,
+            "app is not a §2.5 claim",
+        );
+        assert_err(
+            &mutate(&|v| v["unknown"] = Value::from(true)),
+            VerifyError::Claims,
+            "unknown claim",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v.as_object_mut().unwrap().remove("space");
+            }),
+            VerifyError::Claims,
+            "missing space",
+        );
+        assert_err(
+            &mutate(&|v| v["tenant"] = Value::from("bad tenant")),
+            VerifyError::Claims,
+            "invalid contract id",
+        );
+        assert_err(
+            &mutate(&|v| v["space"] = Value::from("bad space")),
+            VerifyError::Claims,
+            "invalid space",
+        );
+        assert_err(
+            &mutate(&|v| v["agent"] = Value::from("bad-agent")),
+            VerifyError::Claims,
+            "bad agent id",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v["grant"] = Value::from("grn_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
+            }),
+            VerifyError::Claims,
+            "grant without agent",
+        );
+        assert_err(
+            &mutate(&|v| {
+                v["agent"] = Value::from("agt_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
+                v["grant"] = Value::from("bad-grant");
+            }),
+            VerifyError::Claims,
+            "bad grant id",
+        );
+
+        // Non-canonical payloads: duplicate members and lone surrogates are
+        // refused before claim decoding.
+        let dup_top =
+            good_payload.replacen("\"iss\":", "\"iss\":\"agent-runtime:test\",\"iss\":", 1);
+        assert_eq!(dup_top.matches("\"iss\"").count(), 2);
+        assert_err(
+            &ed.sign_raw(header, &dup_top),
+            VerifyError::Claims,
+            "duplicate top-level member",
+        );
+        let dup_act = good_payload.replacen(
+            "\"kind\":\"runtime\"",
+            "\"kind\":\"runtime\",\"kind\":\"runtime\"",
+            1,
+        );
+        assert_err(
+            &ed.sign_raw(header, &dup_act),
+            VerifyError::Claims,
+            "duplicate nested member",
+        );
+        let lone = good_payload.replacen("agent-runtime:test", "agent-runtime\\ud800:test", 1);
+        assert_err(
+            &ed.sign_raw(header, &lone),
+            VerifyError::Claims,
+            "lone surrogate",
+        );
+        assert_err(
+            &ed.sign_raw(header, "[]"),
+            VerifyError::Claims,
+            "payload not an object",
+        );
+        assert_err(
+            &ed.sign_raw(header, "not json"),
+            VerifyError::Claims,
+            "payload not json",
+        );
+        let unsafe_payload = good_payload.replacen(
+            &format!("\"iat\":{}", now - 10),
+            "\"iat\":9007199254740993",
+            1,
+        );
+        assert_err(
+            &ed.sign_raw(header, &unsafe_payload),
+            VerifyError::Claims,
+            "unsafe number payload",
+        );
+    }
+
+    #[test]
+    fn signed_objects_have_no_nbf_and_enforce_lifetimes() {
+        use std::collections::BTreeMap;
+        let key = SigningKey::generate("nbf-kid").unwrap();
+        let keys = JwkSet {
+            keys: vec![key.public_jwk().unwrap()],
+        };
+        let iss = "https://app.example";
+        let aud = "agent-runtime:test";
+        let tenant = "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3";
+        let owner = "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3";
+        let thread = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3";
+        let run = "run_01JFQ7Z8K3M9X2C4V6B8N0P1R3";
+        let now = 1_790_000_000i64;
+        let messages = vec![digest::DigestMessage {
+            id: "m1".into(),
+            role: "user".into(),
+            content: "hello".into(),
+            tool_calls: vec![],
+            tool_call_id: String::new(),
+            label: String::new(),
+        }];
+
+        let settings = ThreadSettings::new(
+            iss,
+            aud,
+            now,
+            thread,
+            tenant,
+            owner,
+            1,
+            Label {
+                level: "internal".into(),
+                compartments: vec![],
+            },
+            Limits {
+                model_calls: 1,
+                seconds: 1,
+                max_approvals_per_run: 0,
+                max_run_seconds: 60,
+            },
+            0,
+            0,
+            ModelPolicy {
+                allowed_classes: vec!["MODEL_CLASS_LOCAL".into()],
+                allowed_models: vec![],
+            },
+        );
+        let message = MessageToken::new(
+            iss, aud, owner, tenant, thread, 1, "msg_nbf", now, &messages,
+        )
+        .unwrap();
+        let approval = ApprovalCommand::new(
+            iss,
+            aud,
+            tenant,
+            thread,
+            "msg_nbf",
+            run,
+            "apv_nbf",
+            format!("sha256:{}", "a".repeat(64)),
+            owner,
+            "approve",
+            "apv_nbf_jti",
+            now,
+        )
+        .with_confirmation("");
+        let control = ControlCommand::new(
+            iss,
+            aud,
+            tenant,
+            "end_thread",
+            ControlTarget {
+                kind: "thread".into(),
+                id: thread.into(),
+                ..Default::default()
+            },
+            "",
+            1,
+            now,
+            "ctl_nbf_jti",
+            now,
+        );
+        let watch = WatchToken::new(iss, aud, tenant, run, "watch_nbf_jti", now);
+
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "settings",
+                settings.sign(&key).unwrap(),
+                TYP_THREAD_SETTINGS,
+            ),
+            ("message", message.sign(&key).unwrap(), TYP_MESSAGE),
+            ("approval", approval.sign(&key).unwrap(), TYP_APPROVAL),
+            ("control", control.sign(&key).unwrap(), TYP_CONTROL),
+            ("watch", watch.sign(&key).unwrap(), TYP_WATCH),
+        ];
+        for (name, raw, typ) in &cases {
+            let verified = verify_compact(raw, Algorithm::Es256, typ, &keys).unwrap();
+            let claims: Value = serde_json::from_slice(&verified.payload).unwrap();
+            assert!(claims.get("nbf").is_none(), "{name} must not carry nbf");
+            assert_eq!(claims["iss"], iss, "{name}");
+            assert_eq!(claims["aud"], aud, "{name}");
+            if *name == "settings" {
+                assert!(claims.get("exp").is_none(), "settings carry no exp");
+            } else {
+                let iat = claims["iat"].as_i64().unwrap();
+                let exp = claims["exp"].as_i64().unwrap();
+                assert_eq!(iat, now, "{name}");
+                let max = match *name {
+                    "message" => 900,
+                    "approval" | "control" => 300,
+                    "watch" => 60,
+                    _ => unreachable!(),
+                };
+                assert_eq!(exp, now + max, "{name}");
+            }
+        }
+
+        let mut too_long = message.clone();
+        too_long.exp = too_long.iat + 901;
+        assert_eq!(too_long.sign(&key).unwrap_err(), ObjectError::Lifetime);
+        let mut no_life = message.clone();
+        no_life.exp = no_life.iat;
+        assert_eq!(no_life.sign(&key).unwrap_err(), ObjectError::Lifetime);
+        let mut too_long = approval.clone();
+        too_long.exp = too_long.iat + 301;
+        assert_eq!(too_long.sign(&key).unwrap_err(), ObjectError::Lifetime);
+        let mut too_long = control.clone();
+        too_long.exp = too_long.iat + 301;
+        assert_eq!(too_long.sign(&key).unwrap_err(), ObjectError::Lifetime);
+        let mut too_long = watch.clone();
+        too_long.exp = too_long.iat + 61;
+        assert_eq!(too_long.sign(&key).unwrap_err(), ObjectError::Lifetime);
+
+        let mut oversized = message;
+        oversized.ctx = Some(BTreeMap::from([("k".into(), "a".repeat(3000))]));
+        assert_eq!(oversized.sign(&key).unwrap_err(), ObjectError::TooLarge);
     }
 
     #[test]
