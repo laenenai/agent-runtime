@@ -411,6 +411,13 @@ func TestOlderCommandCannotWinAfterDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("KeyValue: %v", err)
 	}
+	st, err := kv.Status(ctx)
+	if err != nil {
+		t.Fatalf("controls bucket status: %v", err)
+	}
+	if st.History() != 10 {
+		t.Fatalf("controls bucket history = %d, want 10 from natsx.EnsureStreams", st.History())
+	}
 	key := StopKey(k, "skill", "org/guarded", "", "")
 	if err := kv.Delete(ctx, key); err != nil {
 		t.Fatalf("Delete: %v", err)
