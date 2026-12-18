@@ -165,20 +165,42 @@
 - **Change T-1 (2026-12-18, approved by the owner): app name and model key.**
   Every issuer entry also has:
   - a required **`name`**, `^[a-z][a-z0-9-]{1,30}$`, unique across entries and
-    not shaped like an id, chosen by the operator with the app (Kin picks
-    its own, for example `kin`). It is the **`app` label** on the runtime's
+    **not id-shaped**, chosen by the operator with the app (Kin picks its
+    own, for example `kin`). "Id-shaped" means the runtime's `LooksLikeID`
+    matches it: a `con_`, `at_`, `run_`, `tn_`, `ap_`, `pw_`, `th_` or
+    `tm_` prefix after a non-alphanumeric or at the start; a 26-character
+    ULID; or a run of 32 or more hex digits. The name must **never be
+    derived from a tenant, person or organisation**; choosing it is the
+    operator's duty, and the runtime cannot check that. It is the **`app` label** on the runtime's
     metrics and an attribute on its spans and logs. It is the only app
     identity in telemetry: never the `iss` URL, a tenant, person, thread or
     run id (TEL-1). It is shown in `artctl issuers apply`'s diff, and
     changing it needs `--confirm`.
-  - an optional **`litellm_key_ref`**, naming a secret in the runtime's
-    OpenBao (never the key itself in the file or the registry). When set, the
-    runtime makes that app's model calls with that key; otherwise with the
-    deployment key. A configured key that cannot be read refuses the model
-    call (stop reason `model_key_unavailable`); there is no fallback to the
-    deployment key.
-  - Every model call carries LiteLLM metadata `{app: <name>, tenancy: <tn_…
-    tenancy key>}`: pseudonymous, with no raw tenant or person id.
+  - an optional **`litellm_key_ref`**, naming the app's model key in the
+    runtime's OpenBao (never the key itself in the file or the registry). It
+    is confined to a fixed prefix: it must be exactly `model-keys/<name>`
+    with the entry's own `name` (one segment under `model-keys/`), so it is
+    unique per app and can never name a `conn/` (§12d.2), a former
+    `kin-conn/` or any other path; anything else is refused at load and at
+    apply. When set, the runtime makes that app's model calls with that key;
+    otherwise with the deployment key. A configured key that cannot be read
+    refuses the model call (stop reason `model_key_unavailable`); there is no
+    fallback to the deployment key.
+  - **Model-call metadata.** Every model call carries LiteLLM metadata
+    `{app: <name>, tenancy: <tm_…>}` and nothing else. `tm_…` is a **keyed**
+    per-app value: `tm_` + the first 32 lowercase hex characters of
+    HMAC-SHA256 under a runtime secret held in OpenBao, over the
+    length-prefixed (`u32` big-endian length ‖ UTF-8, as in §12d.2)
+    `"tenancy-metadata"`, the app `name` and the tenancy key (`tn_…` string).
+    It is **not** the tenancy key: `tn_…` is an unkeyed hash that a
+    dictionary can confirm and that addresses the runtime's stores and keys,
+    so it never leaves the runtime. `tm_…` is never used as an address
+    (no store, subject or key is named by it); rotating the secret changes
+    every value.
+  - **LiteLLM is inside the trust boundary.** Its database (SpendLogs, which
+    stores this metadata) is the operator's, and no LiteLLM
+    `success_callback` or `failure_callback` may send metadata outside it; a
+    deployment must configure none that leave the boundary.
   Nothing an app signs or sends changes.
   `typs` is gone: every app accepts exactly the neutral names (§4), and which
   objects an app may sign follows from its capabilities (for example
