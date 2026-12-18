@@ -103,10 +103,55 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
   dashboards.
 - **Built on the Go SDK where possible**, so the console exercises the same
   client app teams use; operator-only calls get their own small service.
+- **Test chat and file upload, as a normal app on the one protocol** (owner,
+  2026-12-18). Not a side door:
+  - **Its own issuer entry** (`name: console`), with its own signing key in
+    OpenBao and its own client certificate, and minimal capabilities: none,
+    or `files` to exercise that path. Tenant separation is per issuer, so the
+    console can never see another app's threads.
+  - **The real calls:** `CreateThread` with a signed settings document, the
+    app `SendMessage` with the `messages` digest, and `WatchRun` with a
+    watch token.
+  - **Files:** uploads go to the console's own test bucket and travel as
+    signed input links; results come back through a signed output grant.
+    This replaces the legacy `dev_files` path.
+  - **"Show me what was signed":** a view of the decoded claims and digests
+    of each signed object, never a key.
+  - **Guardrails:**
+    - chat is **off by default in production**; when on, it is limited to
+      the test tenants listed in the YAML;
+    - small limits on file size, model calls and retention;
+    - its own YAML section: `enabled`, `models`, `test_tenants`, `limits`;
+    - operator login, and every message or upload audited (who, when, test
+      thread), never the content.
+  - **Starting point:** the dev chat CLI (`internal/cli/chat`); built on the
+    Go SDK.
+- **UI: an embedded React SPA** (owner, 2026-12-18):
+  - TypeScript and Vite, built into static assets that are `go:embed`ded in
+    the binary and served on the operator listener, the same way `/docs`
+    serves Scalar: on-premises, no CDN.
+  - **Strict CSP:** `default-src 'self'`, no inline scripts, no `eval`.
+  - **Backend-for-frontend:** the browser never holds a signing key or an
+    app token. The SPA calls a small Connect **operator API** on the console
+    backend (typed TypeScript client generated with buf); the backend signs
+    as the console app through the Go SDK.
+  - **Session:** an `HttpOnly`, `Secure`, `SameSite=Strict` cookie after
+    operator login, plus a CSRF token on every mutating call.
+  - **Streaming chat** over Connect server-streaming.
+  - **Supply chain:** few dependencies, a pinned lockfile, the Node
+    toolchain through mise, a dependency audit in the gate, and built assets
+    reproducible from the lockfile.
+  - **Tests:** component tests, plus one end-to-end Playwright test against
+    a local runtime: log in, start a chat, upload a file, see the answer.
 - **Proof:** login required on every route; every action leaves an audit
   record; a content canary never appears in any page or response; the
   operator listener refuses app credentials and the app listener refuses
-  operator sessions.
+  operator sessions; the console's issuer cannot read another issuer's
+  thread (`not_found`, identical to absent); production starts with chat off
+  and refuses a chat request for a tenant not in `test_tenants`; the CSP
+  header is present on every response and the built bundle contains no
+  inline script; the browser receives no key or token (checked in the
+  Playwright run); the SPA build from the lockfile is byte-identical twice.
 
 ### R4 Conversation and memory
 - **Delivers:**
