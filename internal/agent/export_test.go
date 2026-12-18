@@ -132,6 +132,15 @@ func SetAfterEndThreadListForTest(fn func()) (restore func()) {
 	return func() { afterEndThreadListForTest = prev }
 }
 
+// SetBeforeEndThreadHeldCancelForTest installs a hook invoked just before
+// EndThread moves a held run with no pending approval to cancelled. It exists
+// only in the test binary so a test can make that transition lose.
+func SetBeforeEndThreadHeldCancelForTest(fn func(run string) error) (restore func()) {
+	prev := beforeEndThreadHeldCancelForTest
+	beforeEndThreadHeldCancelForTest = fn
+	return func() { beforeEndThreadHeldCancelForTest = prev }
+}
+
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its
 // coordination state, and returns a function that restores the previous value.
 // It exists only in the test binary so an integration test can watch the state

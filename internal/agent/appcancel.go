@@ -51,6 +51,11 @@ var beforeCancelApprovalCancelForTest func(approvalID string) error
 // and the tombstone in the old order and prove the second listing cancels it.
 var afterEndThreadListForTest func()
 
+// beforeEndThreadHeldCancelForTest is invoked just before EndThread moves a
+// held run with no pending approval to cancelled. It exists only in the test
+// binary so a test can move the run on first and make that transition lose.
+var beforeEndThreadHeldCancelForTest func(run string) error
+
 // CancelInput is the durable input of AppControl/Cancel. TK, AT (the internal
 // thread id) and MJTI name the target; Command is the verified cancel_run
 // control command.
@@ -466,12 +471,24 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 	switch current.State {
 	case runrecord.StateHeld:
 		if pending == "" {
-			if _, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
+			if beforeEndThreadHeldCancelForTest != nil {
+				if err := beforeEndThreadHeldCancelForTest(run.Run); err != nil {
+					return err
+				}
+			}
+			won, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
 				cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 				defer cancel()
 				return s.Records.SetState(cctx, in.TK, run.Run, runrecord.StateHeld, runrecord.StateCancelled)
-			}); err != nil {
+			})
+			if err != nil {
 				return fmt.Errorf("app control: cancel held run record: %w", err)
+			}
+			if !won {
+				// The run moved on (a continuation claimed it, or it
+				// finished) between the re-read and the CAS. Its held state
+				// is no longer this cancel's to discard.
+				return nil
 			}
 			return s.discardHeld(ctx, in.TK, in.AT, run.Run)
 		}

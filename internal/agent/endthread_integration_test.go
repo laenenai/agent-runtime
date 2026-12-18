@@ -10,6 +10,7 @@ import (
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
@@ -110,4 +111,70 @@ func seedRacedRun(w *cancelWorld) error {
 		Space:     w.settings.Space,
 		State:     runrecord.StateHeld,
 	})
+}
+
+// TestEndThreadHeldTransitionLostKeepsHeldState proves EndThread discards a
+// held run's sealed state only when its own held -> cancelled transition wins.
+// The run moves on just before that CAS; the CAS loses, so the held state (no
+// longer this cancel's to remove) stays.
+func TestEndThreadHeldTransitionLostKeepsHeldState(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	const (
+		runID = "run_moved_on"
+		mjti  = "mjti_moved_on"
+	)
+	w.seedRun(t, runID, mjti, runrecord.StateHeld, "")
+	hs := w.heldStore(t)
+	if err := hs.Put(w.ctx, w.at, runID, heldstate.State{
+		PrevRunID:  runID,
+		MJTI:       mjti,
+		ApprovalID: "apr_moved_on",
+		Tool:       "write_note",
+		HeldUntil:  time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("heldstate.Put: %v", err)
+	}
+
+	var once sync.Once
+	var hookErr error
+	restore := agent.SetBeforeEndThreadHeldCancelForTest(func(run string) error {
+		once.Do(func() {
+			_, hookErr = w.records.SetState(w.ctx, w.tk, run, runrecord.StateHeld, runrecord.StateFinished)
+		})
+		return nil
+	})
+	t.Cleanup(restore)
+
+	now := time.Now()
+	raw := w.app.SignControl(map[string]any{
+		"tenant":           "t1",
+		"action":           "end_thread",
+		"reason":           "",
+		"seq":              1,
+		"decided":          now.Unix(),
+		"duration_seconds": 0,
+		"jti":              fmt.Sprintf("end_lost_%d", now.UnixNano()),
+		"iat":              now.Unix(),
+		"exp":              now.Unix() + 300,
+		"target":           map[string]any{"kind": "thread", "id": "s1"},
+	})
+	res, err := w.controlA.ApplyAppControl(w.ctx, connect.NewRequest(&v1.ApplyAppControlRequest{Command: raw}))
+	if err != nil {
+		t.Fatalf("ApplyAppControl(end_thread): %v", err)
+	}
+	if got := res.Msg.GetResult(); got != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("end_thread result = %v, want applied", got)
+	}
+	if hookErr != nil {
+		t.Fatalf("moving the run on: %v", hookErr)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished {
+		t.Fatalf("run state = %q, want finished (the end_thread CAS lost)", rec.State)
+	}
+	if _, err := hs.Peek(w.ctx, w.at, runID, time.Now()); err != nil {
+		t.Errorf("held state Peek after a lost transition = %v, want present: only a winning cancel discards it", err)
+	}
 }
