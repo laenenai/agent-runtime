@@ -1,6 +1,6 @@
 # toolgw: our own MCP tool gateway — Design
 
-- **Status:** draft for the owner's review. Nothing is built until the owner approves it. The contract changes in §7.5 also need the Kin lead's review, because Kin's tool servers verify the tokens toolgw forwards.
+- **Status:** **approved by the owner on 2026-12-18.** The contract changes in §7.5 also need the Kin lead's review, because Kin's tool servers verify the tokens toolgw forwards.
 - **Owner decision (2026-12-18, first-hand):** build our own tool gateway (toolgw) instead of agentgateway, for more control; plan the features properly; design the configuration so multiple MCP servers hook in easily.
 - **Inputs:** spike `spike/toolgw` (`df23122`): report `docs/spikes/2026-12-toolgw.md`, code `internal/toolgw`, `cmd/toolgw`, `deploy/dev/tool-providers.yaml`; the binaries plan (`2026-12-18-binaries.md`: toolgw becomes `agent-runtime serve toolgw`); contract §12.3 (allowed tools), §12c (qualified names), §12d (credentials), §12e (tool context); the kill-switch design (`2026-12-15-kill-switch-design.md`); `internal/toolauth`.
 - **Plan:** `docs/superpowers/plans/2026-12-18-toolgw.md`.
