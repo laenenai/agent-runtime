@@ -32,6 +32,7 @@ toolgw is the single entry point for **MCP tool calls from the runtime** to tool
 | F15 | **Global rate limits** through NATS (KV counters or split budgets, per tenant) | Later | Needed only with several nodes and shared upstream quotas. |
 | F16 | **A2A and OpenAPI-to-MCP translation** | Never, unless the owner reopens it | Out of scope (§1); agentgateway's strength, not our need. |
 | F17 | Upstream session reuse and pooling | Later | Optimisation; three round trips per call is today's cost too. |
+| F18 | **Web session connections** (§4.7): a person's own browser login to a site with no API or OAuth, used by a separate browser-tool provider | Later (R7+; config and trust model fixed now, no tasks yet) | Real need (paywalled content a person pays for), but the remote login view is large and the legal and injection risks need the owner's site allow-list first. |
 
 ## 3. Routing and naming
 
@@ -133,6 +134,7 @@ providers:
   | `mtls` | client certificate on the TLS connection | `client_cert_ref`, `client_key_ref` (and optional `ca_ref`) in OpenBao |
   | `oauth_client_credentials` | a cached access token from `token_url` (RFC 6749 §4.4), refreshed before expiry | `client_secret_ref` in OpenBao (or `private_key_jwt` with `client_key_ref`) |
   | `person` (R7) | the per-person token from the broker (§12d), plus `Agent-Context` | the broker's vault paths (§12d.2); configured per connection descriptor, not here |
+  | `web_session` (**reserved, not implemented**; §4.7) | nothing from toolgw to the browser provider but the person's session reference; the cookies are applied inside the browser provider | the person's sealed session cookies (§4.7) |
 
   A `*_ref` is `path#field` under toolgw's own OpenBao mount `toolgw/` (KV v2). **A secret value never appears in YAML or KV**; a field named like a secret (`token`, `secret`, `key`, `password`) with an inline value is refused.
 - **Lists and policy:** `allow` (if present, only these exist), `deny` (never exist; wins over allow), `tools.<name>` overrides, `default_policy` for unlisted tools. Risk is `read | write | destructive`; approval `none | single | double`. Consistency: `write` needs at least `single`, `destructive` needs `double`. The operator's policy always wins over server annotations.
@@ -159,6 +161,61 @@ providers:
 
 - **Dev:** `deploy/dev/tool-providers.yaml`, applied by `scripts/dev.sh` with `artctl tools apply` (dev allows `--confirm` automatically only for its own file).
 - **Production:** the infra repository, one file per environment, delivered by Flux as a ConfigMap to a Kubernetes Job that runs `artctl tools apply --confirm` with the operator's NATS write credential, after review in the infra repository's merge request. The diff is printed into the Job's log. Secrets live only in OpenBao.
+
+### 4.7 Web session connections (later; R7+)
+
+**Use.** Sites with only a browser login and no API or OAuth, for example paywalled content a person pays for.
+
+**Order of preference** (stated policy): an official API, MCP server or licensed feed as a configured provider → an OAuth connection (R7, §12d) → a **web session** → **never stored passwords**. A web session is offered only when the earlier options do not exist for that site.
+
+**Flow.**
+1. The person connects the site from the app. The app opens a **controlled remote-browser view** (pixels streamed to the app; the browser runs on our side) on the site's login page. The person types their own password and second factor **themselves**; the runtime never sees, logs or stores the password (keystrokes go straight to the remote browser, which is reset after login and has no recording).
+2. When the session is established, the login service captures **only the resulting session cookies** for the locked domain, with their expiry, and seals them **per person in OpenBao**, like refresh tokens (§12d.2: `conn/<ak>/data/<tk>/<con>/<pk>`, transit key `conn-<ak>-<tk>-<pk>`).
+3. On expiry (or a site answering "logged out") the tool fails with `session_expired`, and the app asks the person to log in again. **Disconnect** deletes the sealed cookies and, where the site offers it, calls its logout.
+
+**The browser-tool provider.** A **separate service** (`browser-tools`, a headless browser) behind toolgw, configured like any provider, with its own process, image and NATS/OpenBao identities. It is **never the code sandbox** (which has no network). Per call it loads the person's cookies for the connection, opens only the locked domain, extracts what the tool asks for, and discards the browser context.
+
+**Domain lock.** A session is bound to one site (`domain`, plus explicitly listed sub-domains); the browser's egress is allow-listed to those hosts only (netguard rules plus a per-call egress policy); cookies for other domains are dropped at capture and never set; downloads go through file grants (§12a), never to a path the model chooses.
+
+**Labels and untrusted content.** Results are labelled **private to that person** (`level` at least `confidential`, a per-person compartment), so they never enter a team space or another person's run. Page text is **untrusted**: it is returned as tool output with an untrusted marker, and never treated as instructions (the runtime's prompt-injection rules for tool output apply).
+
+**Approved sites only, off by default.** A site needs an entry on an operator allow-list that the owner or legal approves after a per-service terms check (the site's terms must permit automated access on the person's behalf). With no entry, `web_session` is refused at apply time.
+
+**Config sketch (reserved now; apply refuses `web_session` until it is implemented):**
+
+```yaml
+web_sites:                         # the approved-site allow-list (owner or legal)
+  - id: example-news               # ^[a-z][a-z0-9-]{1,30}$
+    domain: news.example.com
+    extra_hosts: [cdn.news.example.com]
+    login_url: https://news.example.com/login
+    terms_check: {approved_by: legal, at: 2027-01-10, ref: LEGAL-123}
+    session_max_age: 720h          # cap, even if the cookie claims longer
+    label: {level: confidential, per_person: true}
+
+providers:
+  - name: browser
+    endpoint: https://browser-tools.internal:8443/mcp
+    auth:
+      mode: web_session            # RESERVED: refused until implemented
+      sites: [example-news]        # only allow-listed sites
+    tools:
+      read_article: {risk: read, approval: none}
+    default_policy: {risk: write, approval: single}
+    grants:
+      - {app: kin, tenants: ["*"]}
+```
+
+**Trust boundary: who holds the cookies.**
+
+| Process | Holds |
+|---|---|
+| login service (part of `browser-tools`, its own identity) | the cookies only between capture and sealing; writes them sealed with the broker's transit key; no read access to stored sessions |
+| `browser-tools` | per call, the person's unsealed cookies for the one connection, in memory, discarded after the call; its OpenBao role decrypts only `conn-*` keys for web-session connections |
+| toolgw | a session **reference** (connection id and person key) passed to `browser-tools`, never the cookies |
+| runtime, apps | nothing |
+
+**Size and dependencies.** The remote login view (browser streaming, input relay, isolation and reset) is the large part, with a headless browser image to keep patched. It is an **R7+** item, after the broker exists; no tasks are planned yet.
 
 ## 5. Process and trust model
 
@@ -193,6 +250,7 @@ providers:
 | Stale policy after a watch failure | not ready when stale; invalid records dropped; stops fail closed (F6, F12) |
 | Config tampering | NATS write only for the operator credential; strict validation; diff and `--confirm` |
 | Credential theft from toolgw | its own OpenBao role and process; secrets cached in memory only, sealed for per-person tokens (R7); no secret in logs, spans, audit or errors (canary tests) |
+| Web sessions (later, §4.7): password capture, cookie theft, cross-domain use, injected page text, terms violations | the person types into the remote browser only, no recording, browser reset after login; cookies sealed per person, unsealed only in `browser-tools` per call; domain lock on capture and egress; results private to the person and marked untrusted; approved-site allow-list after a terms check, off by default |
 | Name confusion (`app_x` vs a provider named `app`) | reserved names; `_` not allowed in provider names; fuzzed split |
 
 ### 7.2 Fuzzing plan
