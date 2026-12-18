@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 650" width="900" height="650" role="img" aria-labelledby="t d">
+  <title id="t">Lifecycle of a message</title>
+  <desc id="d">Sequence diagram with three lifelines: the app, the runtime behind apigw, and the app's callback endpoints. 1: the app calls CreateThread with a signed thread settings document and gets the thread id, settings version and capability snapshot. 2: the app calls SendMessage with a signed message token and gets a run id. 3: with the context capability the runtime calls GetRunContext. The run then makes model calls, tool calls and sandbox calls; with the signals capability it pushes run signals. 4: the app watches the run with WatchRun and a watch token, or polls GetRunStatus, and receives the run events up to RUN_FINISHED. 5: with the landing capability the runtime lands the run with LandRun.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1d4ed8"/>
+    </marker>
+    <marker id="arrg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#15803d"/>
+    </marker>
+    <marker id="arrp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="898" height="648" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <g font-family="system-ui, sans-serif" fill="#0f172a">
+    <text x="24" y="34" font-size="17" font-weight="700">Lifecycle of a message</text>
+
+    <!-- lifeline heads -->
+    <g text-anchor="middle">
+      <rect x="45" y="52" width="170" height="40" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+      <text x="130" y="77" font-size="14" font-weight="700">App</text>
+      <rect x="365" y="52" width="170" height="40" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+      <text x="450" y="77" font-size="14" font-weight="700">apigw + runtime</text>
+      <rect x="685" y="52" width="170" height="40" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 4"/>
+      <text x="770" y="70" font-size="13" font-weight="700">App callbacks</text>
+      <text x="770" y="85" font-size="11">(only if declared)</text>
+    </g>
+    <g stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 5">
+      <line x1="130" y1="92" x2="130" y2="612"/>
+      <line x1="450" y1="92" x2="450" y2="612"/>
+      <line x1="770" y1="92" x2="770" y2="612"/>
+    </g>
+
+    <!-- 1 CreateThread -->
+    <line x1="130" y1="140" x2="447" y2="140" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr)"/>
+    <text x="142" y="132" font-size="12" font-weight="700">1. CreateThread</text>
+    <text x="250" y="132" font-size="11" fill="#334155">settings: app-thread-settings+jwt</text>
+    <line x1="450" y1="176" x2="133" y2="176" stroke="#15803d" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrg)"/>
+    <text x="142" y="169" font-size="11" fill="#15803d">thread_id, settings_version, capabilities (snapshot)</text>
+
+    <!-- 2 SendMessage -->
+    <line x1="130" y1="224" x2="447" y2="224" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr)"/>
+    <text x="142" y="216" font-size="12" font-weight="700">2. SendMessage</text>
+    <text x="250" y="216" font-size="11" fill="#334155">Bearer app-message+jwt</text>
+    <text x="142" y="241" font-size="11" fill="#334155">without context: full history + history digest</text>
+    <text x="142" y="256" font-size="11" fill="#334155">with context: the new message only</text>
+    <line x1="450" y1="286" x2="133" y2="286" stroke="#15803d" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrg)"/>
+    <text x="142" y="279" font-size="11" fill="#15803d">run_id</text>
+
+    <!-- 3 GetRunContext -->
+    <line x1="450" y1="322" x2="767" y2="322" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#arrp)"/>
+    <text x="462" y="314" font-size="12" font-weight="700" fill="#6d28d9">3. GetRunContext</text>
+    <text x="580" y="314" font-size="11" fill="#6d28d9">(context · R4)</text>
+
+    <!-- run box -->
+    <rect x="345" y="340" width="210" height="76" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+    <g text-anchor="middle" font-size="11">
+      <text x="450" y="358" font-size="12" font-weight="700">the run (Restate)</text>
+      <text x="450" y="375">model steps via LiteLLM</text>
+      <text x="450" y="390">tools via agentgateway</text>
+      <text x="450" y="405">code in sandboxd</text>
+    </g>
+    <line x1="555" y1="378" x2="767" y2="378" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#arrp)"/>
+    <text x="566" y="370" font-size="11" font-weight="700" fill="#6d28d9">ReportRunSignal</text>
+    <text x="566" y="396" font-size="11" fill="#6d28d9">(signals · R3)</text>
+
+    <!-- 4 WatchRun -->
+    <line x1="130" y1="462" x2="447" y2="462" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr)"/>
+    <text x="142" y="454" font-size="12" font-weight="700">4. WatchRun</text>
+    <text x="232" y="454" font-size="11" fill="#334155">Bearer app-watch+jwt (R3)</text>
+    <text x="142" y="479" font-size="11" fill="#334155">or GetRunStatus, mTLS only (R3)</text>
+    <line x1="450" y1="516" x2="133" y2="516" stroke="#15803d" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrg)"/>
+    <text x="142" y="509" font-size="11" fill="#15803d">events … RUN_FINISHED / RUN_ERROR</text>
+
+    <!-- 5 LandRun -->
+    <line x1="450" y1="562" x2="767" y2="562" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#arrp)"/>
+    <text x="462" y="554" font-size="12" font-weight="700" fill="#6d28d9">5. LandRun</text>
+    <text x="545" y="554" font-size="11" fill="#6d28d9">(landing · R4)</text>
+    <text x="462" y="579" font-size="11" fill="#6d28d9">answers, artifacts, transcript</text>
+    <text x="142" y="562" font-size="11" fill="#334155">without landing: results stay</text>
+    <text x="142" y="577" font-size="11" fill="#334155">in run events and the output grant</text>
+
+    <text x="24" y="636" font-size="11" fill="#334155">Solid blue: app → runtime. Dashed green: responses. Dashed purple: runtime → app, only for capabilities the app declares.</text>
+  </g>
+</svg>

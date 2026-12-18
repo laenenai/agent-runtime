@@ -1,5 +1,94 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" role="img" aria-labelledby="title">
-  <title id="title">Agent Runtime API overview</title>
-  <rect width="640" height="200" fill="#f8fafc"/>
-  <text x="320" y="105" text-anchor="middle" font-family="sans-serif" font-size="24" fill="#0f172a">Agent Runtime API</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 450" width="900" height="450" role="img" aria-labelledby="t d">
+  <title id="t">agent-runtime overview</title>
+  <desc id="d">An app such as Kin calls apigw with mTLS and signed objects. apigw drives the runtime, which runs threads and runs as Restate workflows. The runtime calls LiteLLM for model calls, agentgateway for connected MCP tools and sandboxd for Firecracker or Kata sandboxes. For each capability the app declares, the runtime also calls the app's own callback endpoint with a short runtime call token.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#334155"/>
+    </marker>
+    <marker id="arrp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="898" height="448" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <g font-family="system-ui, sans-serif" fill="#0f172a">
+    <text x="24" y="36" font-size="17" font-weight="700">agent-runtime: who calls what</text>
+
+    <!-- app -->
+    <rect x="30" y="70" width="200" height="130" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+    <g text-anchor="middle" font-size="12">
+      <text x="130" y="98" font-size="15" font-weight="700">Your app</text>
+      <text x="130" y="118" fill="#334155">(Kin, or any platform)</text>
+      <text x="130" y="145">signs thread settings,</text>
+      <text x="130" y="162">messages, approvals,</text>
+      <text x="130" y="179">controls, watch tokens</text>
+    </g>
+
+    <!-- callbacks -->
+    <rect x="30" y="285" width="200" height="115" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 4"/>
+    <g text-anchor="middle" font-size="12">
+      <text x="130" y="310" font-size="14" font-weight="700">App callback endpoints</text>
+      <text x="130" y="332">optional: one per declared</text>
+      <text x="130" y="349">capability (context, skills,</text>
+      <text x="130" y="366">memory, landing, signals,</text>
+      <text x="130" y="383">connections, jobs, files, restore)</text>
+    </g>
+
+    <!-- apigw -->
+    <rect x="310" y="90" width="150" height="90" rx="10" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+    <g text-anchor="middle" font-size="12">
+      <text x="385" y="120" font-size="15" font-weight="700">apigw</text>
+      <text x="385" y="141">Connect API, /docs</text>
+      <text x="385" y="158">verifies every object</text>
+    </g>
+
+    <!-- runtime -->
+    <rect x="530" y="70" width="160" height="330" rx="10" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+    <g text-anchor="middle" font-size="12">
+      <text x="610" y="98" font-size="15" font-weight="700">runtime</text>
+      <text x="610" y="118" fill="#334155">Restate workflows</text>
+      <text x="610" y="148">threads and runs</text>
+      <text x="610" y="165">approvals, controls</text>
+      <text x="610" y="182">run-signal outbox</text>
+      <text x="610" y="212">state sealed per</text>
+      <text x="610" y="229">tenant, thread, run</text>
+      <text x="610" y="259">tenant key =</text>
+      <text x="610" y="276">(issuer, tenant)</text>
+    </g>
+
+    <!-- services -->
+    <g text-anchor="middle">
+      <rect x="745" y="70" width="135" height="80" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+      <text x="812" y="102" font-size="14" font-weight="700">LiteLLM</text>
+      <text x="812" y="122" font-size="12">model calls</text>
+      <rect x="745" y="195" width="135" height="80" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+      <text x="812" y="227" font-size="14" font-weight="700">agentgateway</text>
+      <text x="812" y="247" font-size="11">connected MCP tools</text>
+      <rect x="745" y="320" width="135" height="80" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+      <text x="812" y="348" font-size="14" font-weight="700">sandboxd</text>
+      <text x="812" y="366" font-size="11">Firecracker / Kata</text>
+      <text x="812" y="382" font-size="11">sandboxes</text>
+    </g>
+
+    <!-- arrows -->
+    <g stroke="#334155" stroke-width="2" fill="none" marker-end="url(#arr)">
+      <line x1="230" y1="135" x2="307" y2="135"/>
+      <line x1="460" y1="135" x2="527" y2="135"/>
+      <line x1="690" y1="110" x2="742" y2="110"/>
+      <line x1="690" y1="235" x2="742" y2="235"/>
+      <line x1="690" y1="360" x2="742" y2="360"/>
+    </g>
+    <g font-size="10" fill="#334155" text-anchor="middle">
+      <text x="270" y="126">mTLS +</text>
+      <text x="270" y="153">signed</text>
+      <text x="270" y="165">objects</text>
+      <text x="494" y="126">runs</text>
+    </g>
+    <line x1="530" y1="342" x2="233" y2="342" stroke="#6d28d9" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#arrp)"/>
+    <g font-size="11" fill="#6d28d9" text-anchor="middle">
+      <text x="380" y="333">runtime-call+jwt (EdDSA, 60 s)</text>
+      <text x="380" y="360">only for declared capabilities</text>
+    </g>
+
+    <text x="24" y="432" font-size="11" fill="#334155">Solid: calls every app makes, or the runtime's own services. Dashed: runtime → app callbacks, only for capabilities the app declares.</text>
+  </g>
 </svg>
