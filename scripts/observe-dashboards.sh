@@ -100,7 +100,7 @@ auth = "Basic " + base64.b64encode(
     f"{os.environ['OBSERVE_USER']}:{os.environ['OBSERVE_PASS']}".encode()).decode()
 
 
-def call(method, path, body=None):
+def call(method, path, body=None, missing_ok=False):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(base + path, data=data, method=method, headers={
         "authorization": auth, "content-type": "application/json"})
@@ -109,6 +109,8 @@ def call(method, path, body=None):
             raw = res.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as err:
+        if missing_ok and err.code == 404:
+            return None
         # The body is OpenObserve's error message; it carries no credential.
         detail = err.read().decode(errors="replace")[:300]
         sys.exit(f"dashboards: {method} {path} answered {err.code}: {detail}")
@@ -116,10 +118,17 @@ def call(method, path, body=None):
         sys.exit(f"dashboards: {method} {path} failed: {err.reason}")
 
 
-folders = call("GET", f"/api/{org}/folders").get("list", [])
+# OpenObserve v0.14+ serves dashboard folders at /api/v2/{org}/folders/dashboards;
+# older versions at /api/{org}/folders.
+folders_path = f"/api/v2/{org}/folders/dashboards"
+listing = call("GET", folders_path, missing_ok=True)
+if listing is None:
+    folders_path = f"/api/{org}/folders"
+    listing = call("GET", folders_path)
+folders = (listing or {}).get("list", [])
 folder = next((f for f in folders if f.get("name") == folder_name), None)
 if folder is None:
-    folder = call("POST", f"/api/{org}/folders", {"name": folder_name, "description": "agent-runtime dashboards"})
+    folder = call("POST", folders_path, {"name": folder_name, "description": "agent-runtime dashboards"})
     print(f"dashboards: created folder {folder_name}")
 folder_id = folder.get("folderId") or folder.get("folder_id")
 if not folder_id:

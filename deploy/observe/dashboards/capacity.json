@@ -1,11 +1,7 @@
 {
   "version": 5,
-  "dashboardId": "",
   "title": "agent-runtime: capacity",
   "description": "Sandboxes, start times and dependency health.",
-  "role": "",
-  "owner": "",
-  "created": "",
   "tabs": [
     {
       "tabId": "default",

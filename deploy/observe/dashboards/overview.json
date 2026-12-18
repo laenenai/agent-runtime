@@ -1,11 +1,7 @@
 {
   "version": 5,
-  "dashboardId": "",
   "title": "agent-runtime: overview",
   "description": "Runs, model and tool calls by app. Filters only on service agent-runtime* and the runtime's own labels.",
-  "role": "",
-  "owner": "",
-  "created": "",
   "tabs": [
     {
       "tabId": "default",

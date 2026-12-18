@@ -1,11 +1,7 @@
 {
   "version": 5,
-  "dashboardId": "",
   "title": "agent-runtime: safety",
   "description": "Refusals, approvals and the issuer registry's health.",
-  "role": "",
-  "owner": "",
-  "created": "",
   "tabs": [
     {
       "tabId": "default",

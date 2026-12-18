@@ -1,11 +1,7 @@
 {
   "version": 5,
-  "dashboardId": "",
   "title": "agent-runtime: cost",
   "description": "Model tokens and calls by app and model class.",
-  "role": "",
-  "owner": "",
-  "created": "",
   "tabs": [
     {
       "tabId": "default",

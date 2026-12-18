@@ -55,8 +55,8 @@ func TestIssuerNameRequiredAndUnique(t *testing.T) {
 	t.Parallel()
 
 	missing := writeNameTestRegistry(t, issuerDoc("https://app.example", "", ""))
-	if _, err := LoadIssuers(missing, false); !errors.Is(err, ErrRefused) {
-		t.Fatalf("missing name: err = %v, want ErrRefused", err)
+	if _, err := LoadIssuers(missing, false); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "name is required") {
+		t.Fatalf("missing name: err = %v, want ErrRefused naming the missing name", err)
 	}
 
 	badNames := map[string]string{
