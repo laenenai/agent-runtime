@@ -392,19 +392,32 @@ func TestAppRecordUndecodableFailsClosed(t *testing.T) {
 			if _, err := kv.Put(ctx, tc.key, []byte("{not-json")); err != nil {
 				t.Fatalf("put bad record: %v", err)
 			}
-			sc := RunScope{TK: k, AT: "at_1", Run: "run-1", SpaceKnown: true}
+			sc := RunScope{TK: k, AT: "at_1", Run: "run-1", SpaceKnown: true, App: "app"}
 			stop, stopped, err := store.CheckRun(ctx, sc, now)
 			if err != nil || !stopped {
 				t.Fatalf("CheckRun with undecodable record = %+v, %v, %v; want stopped", stop, stopped, err)
 			}
+			// Without a registry name the run still fails closed, and nothing
+			// is recorded: no metric carries an empty app.
+			unnamed := sc
+			unnamed.App = ""
+			if stop, stopped, err := store.CheckRun(ctx, unnamed, now); err != nil || !stopped {
+				t.Fatalf("CheckRun without an app = %+v, %v, %v; want stopped", stop, stopped, err)
+			}
 			var count int64
 			for _, p := range collect() {
-				if p.Name == "agentruntime.app.refusals" && p.Labels["reason"] == "record_undecodable" {
+				if p.Name != "agentruntime.app.refusals" {
+					continue
+				}
+				if p.Labels["app"] != "app" {
+					t.Errorf("refusal app = %q, want the run's registry name app", p.Labels["app"])
+				}
+				if p.Labels["reason"] == "record_undecodable" {
 					count += p.Value
 				}
 			}
-			if count == 0 {
-				t.Fatal("record_undecodable refusal was not counted")
+			if count != 1 {
+				t.Fatalf("record_undecodable refusals = %d, want 1 (the named run's)", count)
 			}
 		})
 	}

@@ -20,8 +20,10 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -601,5 +603,66 @@ func TestAppViewNotReadyRefusesStart(t *testing.T) {
 	last := runErrorEvent(ctx, t, h.ing, js, in.RunID)
 	if got, want := errorMessage(t, last), "controls not loaded yet"; got != want {
 		t.Errorf("RUN_ERROR = %q, want %q", got, want)
+	}
+}
+
+// TestUndecodableRecordCountedUnderRunApp proves the run carries its registry
+// name into the app-control check: an undecodable app record for its tenancy
+// key stops the run before any model call and is counted on
+// agentruntime.app.refusals{reason="record_undecodable"} under the run's app,
+// never under an empty app.
+func TestUndecodableRecordCountedUnderRunApp(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := appcontrols.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("appcontrols.Open: %v", err)
+	}
+	settings := appLimitSettings("t1", "s1")
+	in := appRunInput(settings, "run-app-undecodable", time.Now().Unix())
+	in.ThreadID = appauth.InternalThreadID(settings.Iss, settings.Thread)
+	tk := tenancy.KeyFor(settings.Iss, settings.Tenant)
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if _, err := kv.Put(ctx, appcontrols.StopKey(tk, "tool", "other", "", ""), []byte("{not-json")); err != nil {
+		t.Fatalf("put undecodable record: %v", err)
+	}
+	var modelCalls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		modelCalls.Add(1)
+		return text("should not run")
+	})
+	w := appRunWorkflow(llmSrv, tools.NewRegistry(&appNoopTool{}))
+	w.Pub = events.NewPublisher(js)
+	w.Audit = js
+	w.AppControls = store
+	h := startAppLimitsRun(t, w, settings, in)
+	out := h.finish(ctx, t, in.RunID)
+	if out.StopReason != "stopped_by_app" {
+		t.Errorf("StopReason = %q, want stopped_by_app", out.StopReason)
+	}
+	if got := modelCalls.Load(); got != 0 {
+		t.Errorf("model calls = %d, want 0", got)
+	}
+	var count int64
+	for _, p := range collect() {
+		if p.Name != "agentruntime.app.refusals" || p.Labels["reason"] != "record_undecodable" {
+			continue
+		}
+		if p.Labels["app"] != testAppName.String() {
+			t.Errorf("record_undecodable app = %q, want the run's registry name %q", p.Labels["app"], testAppName)
+		}
+		count += p.Value
+	}
+	if count == 0 {
+		t.Error("record_undecodable was not counted under the run's app")
 	}
 }

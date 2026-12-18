@@ -339,6 +339,7 @@ func (d *durableRun) appRunScope(extraTools []string, extraSkills []appcontrols.
 		SpaceKnown: spaceKnown,
 		Skills:     append([]appcontrols.SkillRef(nil), d.skillRefs...),
 		Tools:      append([]string(nil), extraTools...),
+		App:        d.appName.String(),
 	}
 	for _, extra := range extraSkills {
 		seen := false

@@ -34,6 +34,9 @@ type RunScope struct {
 	SpaceKnown bool        `json:"space_known"`
 	Skills     []SkillRef  `json:"skills,omitempty"`
 	Tools      []string    `json:"tools,omitempty"`
+	// App is the run's issuer registry name, the app label on the refusal
+	// metric. A plain string because RunScope is journaled.
+	App string `json:"app,omitempty"`
 }
 
 // Stop describes the app control stop that applies to a run, if any.
@@ -67,7 +70,7 @@ func (s *Store) CheckRun(ctx context.Context, sc RunScope, now time.Time) (Stop,
 		return Stop{Kind: "space"}, true, nil
 	}
 
-	records, failClosed, err := s.loadRecords(ctx, sc.TK)
+	records, failClosed, err := s.loadRecords(ctx, sc)
 	if err != nil {
 		return Stop{}, false, err
 	}
@@ -95,8 +98,8 @@ func (s *Store) CheckRun(ctx context.Context, sc RunScope, now time.Time) (Stop,
 
 // loadRecords reads and validates every app/appcancel record of tk once. A
 // malformed record returns failClosed true after counting the refusal.
-func (s *Store) loadRecords(ctx context.Context, tk tenancy.Key) (map[string]Record, bool, error) {
-	keys, err := s.tenantRecordKeys(ctx, tk)
+func (s *Store) loadRecords(ctx context.Context, sc RunScope) (map[string]Record, bool, error) {
+	keys, err := s.tenantRecordKeys(ctx, sc.TK)
 	if err != nil {
 		return nil, false, err
 	}
@@ -111,18 +114,18 @@ func (s *Store) loadRecords(ctx context.Context, tk tenancy.Key) (map[string]Rec
 		}
 		if strings.HasPrefix(key, appCancelPrefix) {
 			if !ValidStoredRecord(key, entry.Value()) {
-				recordUndecodable(ctx)
+				recordUndecodable(ctx, sc.App)
 				return nil, true, nil
 			}
 			continue
 		}
 		if !ValidStoredRecord(key, entry.Value()) {
-			recordUndecodable(ctx)
+			recordUndecodable(ctx, sc.App)
 			return nil, true, nil
 		}
 		rec, decErr := DecodeRecord(entry.Value())
 		if decErr != nil {
-			recordUndecodable(ctx)
+			recordUndecodable(ctx, sc.App)
 			return nil, true, nil
 		}
 		records[key] = rec
@@ -140,7 +143,7 @@ func (s *Store) StoppedTools(ctx context.Context, sc RunScope, tools []string, n
 	if !sc.SpaceKnown {
 		return nil, Stop{Kind: "space"}, true, nil
 	}
-	records, failClosed, err := s.loadRecords(ctx, sc.TK)
+	records, failClosed, err := s.loadRecords(ctx, sc)
 	if err != nil {
 		return nil, Stop{}, false, err
 	}
@@ -190,8 +193,11 @@ func (s *Store) StoppedTools(ctx context.Context, sc RunScope, tools []string, n
 	return hidden, Stop{}, false, nil
 }
 
-func recordUndecodable(ctx context.Context) {
-	telemetry.Metrics().AppRefusals.Add(ctx, telemetry.AppTyp("control"), telemetry.RefusalReason("record_undecodable"))
+// recordUndecodable counts an undecodable record under the run's app label.
+// A run without a registry name records nothing: no metric carries an empty
+// app (counting under a reserved unknown label is Task 14b).
+func recordUndecodable(ctx context.Context, app string) {
+	telemetry.Metrics().AppRefusals.Add(ctx, telemetry.AppNameFromRegistry(app), telemetry.AppTyp("control"), telemetry.RefusalRecordUndecodable)
 }
 
 // ValidStoredRecord reports whether key names an app or appcancel record with a
