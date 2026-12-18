@@ -2426,7 +2426,13 @@ type (
 	}
 )
 
+// finalPayload builds RUN_FINISHED's payload. The outcome field is carried only
+// for a run that ended awaiting_approval (§9a); every other run's RUN_FINISHED
+// stays byte-identical to the pre-hold payload with no outcome field.
 func finalPayload(final, outcome string, unexported []string, artifacts []outputgrant.Artifact, newMessages []newMessage) any {
+	if outcome != stopAwaitingApproval {
+		outcome = ""
+	}
 	return finalEvent{Final: final, Outcome: outcome, Unexported: unexported, Artifacts: artifacts, NewMessages: newMessages}
 }
 
