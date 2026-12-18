@@ -13,8 +13,10 @@ import (
 
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
@@ -198,4 +200,117 @@ func TestIndexWriteFailureNoRun(t *testing.T) {
 	if got := f.sender.sendCount(); got != 0 {
 		t.Errorf("Thread/Send calls = %d, want 0: no run may start when the index write fails", got)
 	}
+}
+
+// expiredThreadOwners seeds only the ThreadIndex owner of app A's thread s1:
+// the Thread object's settings are gone, as after threadStateTTL of idleness.
+func expiredThreadOwners() map[string]agent.ThreadOwner {
+	return map[string]agent.ThreadOwner{
+		appauth.InternalThreadID(controlAppIssuer, "s1"): {Tenant: "t1", Thread: "s1"},
+	}
+}
+
+// TestThreadTargetControlsAfterStateExpired proves cancel_run and end_thread
+// find a thread through its ThreadIndex owner, which never expires, after the
+// Thread object's settings were cleared. Without this an idle thread answers
+// not found and end_thread never writes its tombstone.
+func TestThreadTargetControlsAfterStateExpired(t *testing.T) {
+	ctx := controlTestContext(t)
+	f := newControlAppFixture(t, controlAppOpts{owners: expiredThreadOwners()})
+	f.sender.appCancelResult = appcontrols.Applied
+	client := f.clientWith(nil)
+
+	res, err := applyControl(ctx, client, f.cancelCommand("mjti1", 1, nil))
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("cancel_run on an expired thread = %v, %v; want applied", res, err)
+	}
+	if len(f.sender.cancelCalls) != 1 {
+		t.Fatalf("AppControl/Cancel calls = %d, want 1", len(f.sender.cancelCalls))
+	}
+
+	end := f.command(f.app, map[string]any{
+		"action": "end_thread", "reason": "", "seq": 1,
+		"target": map[string]any{"kind": "thread", "id": "s1"},
+	})
+	res, err = applyControl(ctx, client, end)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("end_thread on an expired thread = %v, %v; want applied", res, err)
+	}
+	if len(f.sender.endThreadCalls) != 1 {
+		t.Fatalf("AppControl/EndThread calls = %d, want 1", len(f.sender.endThreadCalls))
+	}
+	if got := f.sender.endThreadCalls[0]; got.TK != tenancy.KeyFor(controlAppIssuer, "t1") ||
+		got.AT != appauth.InternalThreadID(controlAppIssuer, "s1") {
+		t.Errorf("EndThread input = %+v, want app A's tenant key and thread", got)
+	}
+}
+
+// TestThreadTargetIndexOwnerIsolation proves the ThreadIndex ownership check
+// keeps tenant isolation: another tenant of the same app, an index owned by
+// another tenant and another app's command all answer not found, exactly as
+// an absent thread does, and nothing reaches AppControl.
+func TestThreadTargetIndexOwnerIsolation(t *testing.T) {
+	at := appauth.InternalThreadID(controlAppIssuer, "s1")
+	cases := []struct {
+		name   string
+		owners map[string]agent.ThreadOwner
+		sign   func(f *controlAppFixture, action string) string
+	}{
+		{
+			name:   "same app, other tenant",
+			owners: expiredThreadOwners(),
+			sign: func(f *controlAppFixture, action string) string {
+				return f.threadCommand(f.app, "t2", action)
+			},
+		},
+		{
+			name:   "index owned by another tenant",
+			owners: map[string]agent.ThreadOwner{at: {Tenant: "t2", Thread: "s1"}},
+			sign: func(f *controlAppFixture, action string) string {
+				return f.threadCommand(f.app, "t1", action)
+			},
+		},
+		{
+			name:   "index names another raw thread",
+			owners: map[string]agent.ThreadOwner{at: {Tenant: "t1", Thread: "s2"}},
+			sign: func(f *controlAppFixture, action string) string {
+				return f.threadCommand(f.app, "t1", action)
+			},
+		},
+		{
+			name:   "another app",
+			owners: expiredThreadOwners(),
+			sign: func(f *controlAppFixture, action string) string {
+				return f.threadCommand(f.appB, "t1", action)
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, action := range []string{"cancel_run", "end_thread"} {
+			t.Run(tc.name+"/"+action, func(t *testing.T) {
+				ctx := controlTestContext(t)
+				f := newControlAppFixture(t, controlAppOpts{withOtherApp: true, owners: tc.owners})
+				f.sender.appCancelResult = appcontrols.Applied
+				_, err := applyControl(ctx, f.clientWith(nil), tc.sign(f, action))
+				if connect.CodeOf(err) != connect.CodeNotFound {
+					t.Fatalf("code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+				}
+				if n := len(f.sender.cancelCalls) + len(f.sender.endThreadCalls); n != 0 {
+					t.Errorf("AppControl calls = %d, want 0", n)
+				}
+			})
+		}
+	}
+}
+
+// threadCommand signs a cancel_run or end_thread for thread s1 under tenant.
+func (f *controlAppFixture) threadCommand(on *appfake.App, tenant, action string) string {
+	f.t.Helper()
+	target := map[string]any{"kind": "thread", "id": "s1"}
+	if action == "cancel_run" {
+		target["mjti"] = "mjti1"
+	}
+	return f.command(on, map[string]any{
+		"tenant": tenant, "action": action, "reason": "", "seq": 1, "target": target,
+	})
 }

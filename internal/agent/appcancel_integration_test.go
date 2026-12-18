@@ -225,6 +225,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(signals),
 		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
@@ -246,6 +247,10 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 	tk := tenancy.KeyFor(appTestIssuer, "t1")
 	at := appauth.InternalThreadID(appTestIssuer, "s1")
 	threadKey := agent.ThreadKey(tk, at)
+	var owner agent.ThreadOwner
+	if err := ing.Call(ctx, "ThreadIndex", at, "Claim", agent.ThreadOwner{Tenant: "t1", Thread: "s1"}, &owner); err != nil {
+		t.Fatalf("ThreadIndex/Claim: %v", err)
+	}
 	var put agent.PutResult
 	if err := ing.Call(ctx, "Thread", threadKey, "CreateThread", agent.CreateThreadInput{
 		Settings:     settings,

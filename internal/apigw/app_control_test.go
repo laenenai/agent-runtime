@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -44,12 +46,17 @@ type appCancelCall struct {
 }
 
 type controlSender struct {
-	mu              sync.Mutex
-	settings        map[string]appauth.Settings
+	mu       sync.Mutex
+	settings map[string]appauth.Settings
+	// owners answers ThreadIndex/Owner by internal thread id. A missing
+	// entry falls back to the owner implied by a settings entry, so fixtures
+	// that only seed settings keep working.
+	owners          map[string]agent.ThreadOwner
 	err             error
 	appCancelResult appcontrols.Result
 	appCancelErr    error
 	cancelCalls     []appCancelCall
+	endThreadCalls  []agent.EndThreadInput
 }
 
 func (s *controlSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
@@ -80,10 +87,44 @@ func (s *controlSender) Call(ctx context.Context, service, key, handler string, 
 		*result = s.appCancelResult
 		return nil
 	}
+	if service == "AppControl" && handler == "EndThread" {
+		input, ok := in.(agent.EndThreadInput)
+		if !ok {
+			return fmt.Errorf("apigw_test: unexpected end_thread input %T", in)
+		}
+		s.endThreadCalls = append(s.endThreadCalls, input)
+		if s.appCancelErr != nil {
+			return s.appCancelErr
+		}
+		result, ok := out.(*appcontrols.Result)
+		if !ok {
+			return fmt.Errorf("apigw_test: unexpected end_thread output %T", out)
+		}
+		*result = s.appCancelResult
+		return nil
+	}
+	if service == "ThreadIndex" && handler == "Owner" {
+		owner, ok := s.owners[key]
+		if !ok {
+			for threadKey, settings := range s.settings {
+				if _, at, found := strings.Cut(threadKey, "/"); found && at == key {
+					owner, ok = agent.ThreadOwner{Tenant: settings.Tenant, Thread: settings.Thread}, true
+					break
+				}
+			}
+		}
+		if !ok {
+			return &restatex.HTTPError{Status: http.StatusNotFound, Body: "thread id is not known"}
+		}
+		if out, isOwner := out.(*agent.ThreadOwner); isOwner {
+			*out = owner
+		}
+		return nil
+	}
 	if service == "Thread" && handler == "Settings" {
 		got, ok := s.settings[key]
 		if !ok {
-			return fmt.Errorf("apigw_test: no thread settings for %s", key)
+			return &restatex.HTTPError{Status: http.StatusNotFound, Body: "thread has no App settings"}
 		}
 		if out, ok := out.(*appauth.Settings); ok {
 			*out = got
@@ -99,6 +140,7 @@ type controlAppOpts struct {
 	pinA         string
 	pinB         string
 	settings     map[string]appauth.Settings
+	owners       map[string]agent.ThreadOwner
 	withOtherApp bool
 }
 
@@ -139,7 +181,7 @@ func newControlAppFixture(t *testing.T, opts controlAppOpts) *controlAppFixture 
 	if err != nil {
 		t.Fatalf("LoadIssuers: %v", err)
 	}
-	sender := &controlSender{settings: opts.settings}
+	sender := &controlSender{settings: opts.settings, owners: opts.owners}
 	if sender.settings == nil {
 		sender.settings = map[string]appauth.Settings{}
 	}

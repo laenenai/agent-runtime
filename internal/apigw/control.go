@@ -439,14 +439,31 @@ func (a *api) controlRecordStore(ctx context.Context) (*appcontrols.Store, error
 
 // authorizeControlTarget checks that a thread, run or space target belongs to
 // the command's tenant key and that a thread or run target's space matches the
-// thread's current settings. Other target kinds are tenant-key scoped by their
+// thread's current settings. A thread target's ownership is read from the
+// ThreadIndex; when the thread's settings have expired its space is not
+// checked. Other target kinds are tenant-key scoped by their
 // key alone; an unknown space id is accepted.
 func (a *api) authorizeControlTarget(ctx context.Context, tk tenancy.Key, cmd appauth.ControlCommand) error {
 	switch cmd.Target.Kind {
 	case "thread":
-		settings, err := a.controlThreadSettings(ctx, tk, appauth.InternalThreadID(cmd.Iss, cmd.Target.ID))
+		at := appauth.InternalThreadID(cmd.Iss, cmd.Target.ID)
+		// Ownership comes from the ThreadIndex, which never expires. The
+		// Thread object's settings are cleared after threadStateTTL of
+		// idleness; relying on them alone would answer not found for an idle
+		// thread, so end_thread would write no tombstone and a later replay
+		// could revive the thread.
+		if err := a.controlThreadOwner(ctx, at, cmd); err != nil {
+			return err
+		}
+		settings, found, err := a.controlThreadSettingsIfPresent(ctx, tk, at)
 		if err != nil {
 			return err
+		}
+		if !found {
+			// The thread's state expired: the index proved ownership and the
+			// space cannot be checked (space is not part of thread identity,
+			// erratum E-4).
+			return nil
 		}
 		if settings.Iss != cmd.Iss || settings.Tenant != cmd.Tenant || settings.Thread != cmd.Target.ID {
 			return controlTargetNotFound()
@@ -491,6 +508,56 @@ func (a *api) authorizeControlTarget(ctx context.Context, tk tenancy.Key, cmd ap
 		return invalidArgument("target")
 	}
 	return nil
+}
+
+// controlThreadOwner checks through ThreadIndex/Owner that the internal thread
+// id at belongs to the command's tenant and raw thread id. The index key is
+// derived from the issuer, so another app never sees this owner. An unknown
+// thread or a different owner answers not found, the same as an absent
+// thread.
+func (a *api) controlThreadOwner(ctx context.Context, at string, cmd appauth.ControlCommand) error {
+	if !natsx.ValidID(at) {
+		return controlTargetNotFound()
+	}
+	if a.sender == nil {
+		return appUnavailable()
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var owner agent.ThreadOwner
+	if err := a.sender.Call(cctx, threadIndexService, at, threadIndexOwner, nil, &owner); err != nil {
+		var httpErr *restatex.HTTPError
+		if errors.As(err, &httpErr) {
+			switch httpErr.Status {
+			case http.StatusNotFound:
+				return controlTargetNotFound()
+			case http.StatusBadRequest, http.StatusForbidden, http.StatusUnprocessableEntity:
+				return permissionDenied("the control target was refused")
+			}
+		}
+		if terminal := restate.AsTerminalError(err); terminal != nil && int(terminal.Code()) == http.StatusNotFound {
+			return controlTargetNotFound()
+		}
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the control target"))
+	}
+	if owner.Tenant != cmd.Tenant || owner.Thread != cmd.Target.ID {
+		return controlTargetNotFound()
+	}
+	return nil
+}
+
+// controlThreadSettingsIfPresent reads a thread's current settings like
+// controlThreadSettings but reports a thread whose state is gone (expired or
+// never written) as found == false instead of an error.
+func (a *api) controlThreadSettingsIfPresent(ctx context.Context, tk tenancy.Key, at string) (appauth.Settings, bool, error) {
+	settings, err := a.controlThreadSettings(ctx, tk, at)
+	if connect.CodeOf(err) == connect.CodeNotFound {
+		return appauth.Settings{}, false, nil
+	}
+	if err != nil {
+		return appauth.Settings{}, false, err
+	}
+	return settings, true, nil
 }
 
 // controlThreadSettings reads a thread's current settings authoritatively
