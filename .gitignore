@@ -1,6 +1,7 @@
 # Build and test artifacts
 /dist/
 /build/
+/sdk/rust/target/
 *.test
 *.out
 coverage.*

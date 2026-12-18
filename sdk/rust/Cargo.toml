@@ -1,0 +1,24 @@
+[package]
+name = "agent-runtime-sdk"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Signing and verifying core for the app-runtime-v1 protocol"
+repository = "https://github.com/laenenai/agent-runtime"
+
+[features]
+default = ["ring"]
+ring = ["dep:ring"]
+client = []
+server = []
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+ring = { version = "0.17.14", optional = true }
+sha2 = "0.10.9"
+hmac = "0.12.1"
+base64 = "0.22.1"
+zeroize = "1.9.2"
+thiserror = "2.0.21"

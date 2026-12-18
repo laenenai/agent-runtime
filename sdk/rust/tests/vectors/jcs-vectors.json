@@ -1,0 +1,133 @@
+{
+  "profile": "kin-skills-v1 JCS (RFC 8785 + input rules, README §9.1)",
+  "canonical": [
+    {
+      "name": "rfc8785-key-order",
+      "what": "RFC 8785 §3.2.3 example: keys sorted by UTF-16 code units, so U+1F600 (D83D DE00) sorts before U+FB33",
+      "input": "{\"€\":\"Euro Sign\",\"\\r\":\"Carriage Return\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\",\"1\":\"One\",\"😀\":\"Emoji: Grinning Face\",\"\\u0080\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\"}",
+      "expect": {
+        "canonical": "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}",
+        "sha256": "sha256:5e321556d22018a9656991a9e94f77ec175fa193e52a2429d312f8419ec8b08c"
+      }
+    },
+    {
+      "name": "nested-non-ascii-keys",
+      "what": "key order at every depth; non-ASCII keys after ASCII ones; arrays keep their order",
+      "input": "{\"b\":{\"z\":1,\"é\":2,\"a\":3},\"a\":[{\"y\":true,\"x\":null}],\"É\":\"cap\"}",
+      "expect": {
+        "canonical": "{\"a\":[{\"x\":null,\"y\":true}],\"b\":{\"a\":3,\"z\":1,\"é\":2},\"É\":\"cap\"}",
+        "sha256": "sha256:cf508ad4aa8eceb3acd0787b7c671ad15329b2014cb5558426d8288fdcc20e64"
+      }
+    },
+    {
+      "name": "string-escapes",
+      "what": "escapes are decoded and re-emitted minimally: only \\\" \\\\ \\b \\f \\n \\r \\t and \\u00xx below U+0020; '/', U+2028 and non-BMP stay literal",
+      "input": "{\"s\":\"é😀\\t\\u0001\\\"\\\\\\/ x\"}",
+      "expect": {
+        "canonical": "{\"s\":\"é😀\\t\\u0001\\\"\\\\/ x\"}",
+        "sha256": "sha256:8ec52a3a51095560b01b5f5acc59bb867fceb58f39427198c3186015a84406ab"
+      }
+    },
+    {
+      "name": "number-forms",
+      "what": "ECMAScript number serialisation: 1.0, 1e3, -0, 0.1+0.2, fractions, small exponents, 2^53 itself",
+      "input": "{\"a\":1.0,\"b\":1e3,\"c\":-0,\"d\":0.30000000000000004,\"e\":1.5,\"f\":1e-7,\"g\":0.000001,\"h\":-1E+2,\"i\":9007199254740992,\"j\":4.50,\"k\":2e-3,\"l\":333333333.33333329,\"m\":-0.0}",
+      "expect": {
+        "canonical": "{\"a\":1,\"b\":1000,\"c\":0,\"d\":0.30000000000000004,\"e\":1.5,\"f\":1e-7,\"g\":0.000001,\"h\":-100,\"i\":9007199254740992,\"j\":4.5,\"k\":0.002,\"l\":333333333.3333333,\"m\":0}",
+        "sha256": "sha256:729f5f88b1ac76748defca5a170772d9e356716c3bd19a75fccbd22af8a2bd69"
+      }
+    },
+    {
+      "name": "integer-above-2^53",
+      "what": "an integer beyond +2^53",
+      "input": "{\"n\":9007199254740993}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "integer-below-minus-2^53",
+      "what": "an integer beyond -2^53",
+      "input": "{\"n\":-9007199254740993}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "exponent-1e21",
+      "what": "1e21 is finite but its magnitude exceeds 2^53",
+      "input": "{\"n\":1e21}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "fraction-above-2^53",
+      "what": "the written value 9007199254740992.5 exceeds 2^53 (as a double it would round to 2^53)",
+      "input": "{\"n\":9007199254740992.5}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "overflow-to-infinity",
+      "what": "1e400 is not finite as a double",
+      "input": "{\"n\":1e400}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    },
+    {
+      "name": "nan-literal",
+      "what": "NaN is not JSON",
+      "input": "{\"n\":NaN}",
+      "expect": {
+        "refused": "invalid_json"
+      }
+    },
+    {
+      "name": "duplicate-key",
+      "what": "I-JSON: no duplicate keys",
+      "input": "{\"a\":1,\"a\":2}",
+      "expect": {
+        "refused": "duplicate_key"
+      }
+    },
+    {
+      "name": "lone-surrogate",
+      "what": "I-JSON: no lone surrogates",
+      "input": "{\"s\":\"\\ud800\"}",
+      "expect": {
+        "refused": "lone_surrogate"
+      }
+    }
+  ],
+  "action_hash": [
+    {
+      "name": "write-file",
+      "tool": "write_file",
+      "arguments": "{\"path\":\"report.md\",\"overwrite\":true,\"lines\":3}",
+      "expect": {
+        "canonical": "{\"arguments\":{\"lines\":3,\"overwrite\":true,\"path\":\"report.md\"},\"tool\":\"write_file\",\"v\":1}",
+        "action_hash": "sha256:101089334341e13f0be543f69d8de49edfd5f0c3ce4bd1e6473529e8ff1c8843"
+      }
+    },
+    {
+      "name": "non-ascii-and-fraction",
+      "tool": "send_report",
+      "arguments": "{\"títle\":\"Q4 €\",\"amount\":1234.50,\"tags\":[\"b\",\"a\"],\"ratio\":1.5e-7}",
+      "expect": {
+        "canonical": "{\"arguments\":{\"amount\":1234.5,\"ratio\":1.5e-7,\"tags\":[\"b\",\"a\"],\"títle\":\"Q4 €\"},\"tool\":\"send_report\",\"v\":1}",
+        "action_hash": "sha256:a566d20249c1b57d2189e4a265d8237a77613dd328e0010287865d0b59e74ff6"
+      }
+    },
+    {
+      "name": "unsafe-integer",
+      "tool": "transfer",
+      "arguments": "{\"amount\":9007199254740993}",
+      "expect": {
+        "refused": "unsafe_number"
+      }
+    }
+  ]
+}
