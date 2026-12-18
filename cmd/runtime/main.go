@@ -36,6 +36,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/netguard"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -165,6 +166,18 @@ func run() error {
 	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
 		return fmt.Errorf("runtime: ensure streams: %w", err)
 	}
+	catalogWriter, err := modelcatalog.NewWriter(js, modelcatalog.WriterConfig{
+		Models:       models,
+		Classes:      modelClasses,
+		DefaultModel: models[0],
+		Fetch: func(ctx context.Context) (map[string]int, error) {
+			return modelcatalog.FetchLiteLLM(ctx, litellmURL, os.Getenv("LITELLM_API_KEY"))
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("runtime: model catalog: %w", err)
+	}
+	go runModelCatalog(ctx, catalogWriter, modelCatalogInterval, slog.Default())
 	// The issuer registry is loaded from the issuers KV bucket and watched: a
 	// bad entry stops the runtime at start-up and a later change reaches the run
 	// step before it uses an issuer.

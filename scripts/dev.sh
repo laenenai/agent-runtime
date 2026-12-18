@@ -430,6 +430,7 @@ fi
     OPENBAO_ADDR="$openbao_url" \
     OPENBAO_TOKEN="$openbao_token" \
     MODELS="$models_csv" \
+    MODEL_CLASSES="${AR_MODEL_CLASSES:-$model_classes}" \
     OUTPUT_URL_HOSTS=127.0.0.1 \
     OUTPUT_ALLOW_PRIVATE=true \
     MAX_DEV_FILE_BYTES=$((200 << 20)) \

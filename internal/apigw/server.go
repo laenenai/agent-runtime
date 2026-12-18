@@ -131,6 +131,9 @@ type Config struct {
 	// DefaultModel is the model a message that names none gets. Empty means
 	// the first entry of Models.
 	DefaultModel string
+	// ModelClasses maps each model to "local" or "public". It is the fail-closed
+	// fallback class for ListModels when the catalog is missing or stale.
+	ModelClasses map[string]string
 	// Keys is the tenant key manager this gateway uses to unwrap a thread's
 	// workspace DEK when it stages an upload or streams an artifact. It is
 	// required by every call that touches the workspace: without it the
@@ -181,6 +184,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		maxDevFileBytes: maxBytes,
 		models:          cfg.Models,
 		defaultModel:    cfg.DefaultModel,
+		modelClasses:    cloneModelClasses(cfg.ModelClasses),
 		inputIdentity:   cfg.InputIdentity,
 		outputGrants:    cfg.OutputGrants,
 		inputs:          cfg.Inputs,
@@ -217,7 +221,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	// run token, so it deliberately has no run-token interceptor. The handler
 	// verifies the document and, when the issuer pins one, the client
 	// certificate.
-	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(api, otelOpts...)
+	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(&appThreadService{api}, otelOpts...)
 	mux.Handle(appPath, appPeerTLS(appHandler))
 	if cfg.Docs {
 		registerDocs(mux)
@@ -275,6 +279,7 @@ type api struct {
 	maxDevFileBytes int64
 	models          []string
 	defaultModel    string
+	modelClasses    map[string]string
 	inputIdentity   *age.X25519Identity
 	outputGrants    *outputgrant.Uploader
 	inputs          *inputfetch.Fetcher

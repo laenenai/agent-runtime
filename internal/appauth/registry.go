@@ -344,6 +344,39 @@ func (r *Registry) Lookup(iss string) (Issuer, bool) {
 	return e.Issuer, true
 }
 
+// IssuerByClientCert returns the issuer whose client-certificate pin matches
+// certSHA256 (hex, colons allowed). A registry backed by NATS KV reads the
+// current entries from the bucket first, so a removed or re-pinned issuer is
+// never accepted from a stale cache. ErrUnavailable means the registry could not
+// be read; every other error, including ErrRemoved, means no current issuer
+// pins the certificate.
+func (r *Registry) IssuerByClientCert(ctx context.Context, certSHA256 string) (Issuer, error) {
+	cert := normalizedCert(certSHA256)
+	if r == nil || cert == "" {
+		return Issuer{}, ErrRemoved
+	}
+	if r.kv != nil {
+		entries, err := readKVEntries(ctx, r.kv.js)
+		if err != nil {
+			return Issuer{}, err
+		}
+		for _, entry := range entries {
+			if normalizedCert(entry.ClientCertSHA256) == cert {
+				return entry, nil
+			}
+		}
+		return Issuer{}, ErrRemoved
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, entry := range r.issuers {
+		if normalizedCert(entry.ClientCertSHA256) == cert {
+			return entry.Issuer, nil
+		}
+	}
+	return Issuer{}, ErrRemoved
+}
+
 // validate refuses a registry the runtime cannot safely run with. Configuration
 // errors are operator-facing, but they still wrap ErrRefused so a caller that
 // treats every refusal alike keeps working.

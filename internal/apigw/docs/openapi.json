@@ -1962,7 +1962,7 @@
           "Deployment"
         ],
         "summary": "ListModels",
-        "description": "ListModels returns the models a run may use and the one it gets when the\n request names none.",
+        "description": "ListModels returns the models a run may use and the one it gets when the\n request names none. Legacy: use\n laenenai.agentruntime.threads.v1.ThreadService/ListModels.",
         "operationId": "laenenai.agentruntime.v1.ThreadService.ListModels",
         "parameters": [
           {

@@ -8,12 +8,13 @@ package laenenai.agentruntime.threads.v1;
 
 import "buf/validate/validate.proto";
 
-// ThreadService creates threads and changes their settings. Each request
-// carries a Kin-signed settings document (compact JWS, typ
-// "app-thread-settings+jwt", ES256, verified against Kin's JWKS) whose aud is
-// this runtime's deployment id; any other aud is refused. The signature is
-// the authority; the caller is also authenticated with Kin's service
-// credential (mTLS) as defence in depth. POST only.
+// ThreadService creates threads, changes their settings and reports the
+// deployment's model catalog. Each settings request carries a Kin-signed
+// settings document (compact JWS, typ "app-thread-settings+jwt", ES256,
+// verified against Kin's JWKS) whose aud is this runtime's deployment id; any
+// other aud is refused. The signature is the authority; the caller is also
+// authenticated with Kin's service credential (mTLS) as defence in depth. POST
+// only.
 service ThreadService {
   // CreateThread creates the thread named in the document and stores the
   // settings with it. Repeating it with the same document is a no-op that
@@ -29,6 +30,17 @@ service ThreadService {
   // run (README §2.8).
   rpc UpdateThreadSettings(UpdateThreadSettingsRequest) returns (UpdateThreadSettingsResponse) {
     option idempotency_level = IDEMPOTENT;
+  }
+  // ListModels returns the deployment's model catalog: every allowlisted model
+  // in configuration order with its class, context window and availability,
+  // plus the default model. It is deployment info with no tenant data, so the
+  // caller is authenticated by the issuer's pinned client certificate only; no
+  // signed object is needed, and neither the issuer's capabilities nor a
+  // thread's model_policy narrows the list. When the catalog is missing or
+  // older than 5 minutes, every model is answered available=false and
+  // catalog_stale=true.
+  rpc ListModels(ListModelsRequest) returns (ListModelsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
   }
   // ShredThread makes everything the runtime holds about a thread unreadable
   // at once, by destroying the thread's key, and removes it physically within
@@ -141,4 +153,46 @@ message UpdateThreadSettingsRequest {
 message UpdateThreadSettingsResponse {
   // SettingsVersion is the version the runtime now holds.
   uint64 settings_version = 1;
+}
+
+// ModelClass says where a model runs.
+enum ModelClass {
+  // Not classified; the model is missing from MODEL_CLASSES.
+  MODEL_CLASS_UNSPECIFIED = 0;
+  // A model the organisation runs itself.
+  MODEL_CLASS_LOCAL = 1;
+  // A model at an outside provider.
+  MODEL_CLASS_PUBLIC = 2;
+}
+
+// ListModelsRequest asks for the deployment's model catalog. It has no fields;
+// the caller is identified by the pinned client certificate.
+message ListModelsRequest {}
+
+// ModelInfo describes one model in the deployment's allowlist.
+message ModelInfo {
+  // Name is the model's alias in MODELS.
+  string name = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 128
+  }];
+  // Class is where the model runs, from MODEL_CLASSES.
+  ModelClass class = 2 [(buf.validate.field).enum = {defined_only: true}];
+  // ContextWindow is the model's input context window in tokens, from LiteLLM;
+  // 0 when unknown or unavailable.
+  int64 context_window = 3 [(buf.validate.field).int64 = {gte: 0}];
+  // Available reports whether LiteLLM currently lists the model and the
+  // catalog is fresh.
+  bool available = 4;
+}
+
+// ListModelsResponse is the deployment's model catalog.
+message ListModelsResponse {
+  // Models are the allowlisted models in configuration order.
+  repeated ModelInfo models = 1 [(buf.validate.field).repeated = {max_items: 64}];
+  // DefaultModel is the model a run that names none gets.
+  string default_model = 2 [(buf.validate.field).string = {max_len: 128}];
+  // CatalogStale is true when the catalog document was missing or older than
+  // 5 minutes; every model is then available=false.
+  bool catalog_stale = 3;
 }

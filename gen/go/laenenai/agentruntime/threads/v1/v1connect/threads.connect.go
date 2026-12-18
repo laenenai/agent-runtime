@@ -44,6 +44,9 @@ const (
 	// ThreadServiceUpdateThreadSettingsProcedure is the fully-qualified name of the ThreadService's
 	// UpdateThreadSettings RPC.
 	ThreadServiceUpdateThreadSettingsProcedure = "/laenenai.agentruntime.threads.v1.ThreadService/UpdateThreadSettings"
+	// ThreadServiceListModelsProcedure is the fully-qualified name of the ThreadService's ListModels
+	// RPC.
+	ThreadServiceListModelsProcedure = "/laenenai.agentruntime.threads.v1.ThreadService/ListModels"
 	// ThreadServiceShredThreadProcedure is the fully-qualified name of the ThreadService's ShredThread
 	// RPC.
 	ThreadServiceShredThreadProcedure = "/laenenai.agentruntime.threads.v1.ThreadService/ShredThread"
@@ -64,6 +67,15 @@ type ThreadServiceClient interface {
 	// from the next step, even in a running run; loosened ones from the next
 	// run (README §2.8).
 	UpdateThreadSettings(context.Context, *connect.Request[v1.UpdateThreadSettingsRequest]) (*connect.Response[v1.UpdateThreadSettingsResponse], error)
+	// ListModels returns the deployment's model catalog: every allowlisted model
+	// in configuration order with its class, context window and availability,
+	// plus the default model. It is deployment info with no tenant data, so the
+	// caller is authenticated by the issuer's pinned client certificate only; no
+	// signed object is needed, and neither the issuer's capabilities nor a
+	// thread's model_policy narrows the list. When the catalog is missing or
+	// older than 5 minutes, every model is answered available=false and
+	// catalog_stale=true.
+	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 	// ShredThread makes everything the runtime holds about a thread unreadable
 	// at once, by destroying the thread's key, and removes it physically within
 	// 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
@@ -100,6 +112,13 @@ func NewThreadServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithIdempotency(connect.IdempotencyIdempotent),
 			connect.WithClientOptions(opts...),
 		),
+		listModels: connect.NewClient[v1.ListModelsRequest, v1.ListModelsResponse](
+			httpClient,
+			baseURL+ThreadServiceListModelsProcedure,
+			connect.WithSchema(threadServiceMethods.ByName("ListModels")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
 		shredThread: connect.NewClient[v1.ShredThreadRequest, v1.ShredThreadResponse](
 			httpClient,
 			baseURL+ThreadServiceShredThreadProcedure,
@@ -121,6 +140,7 @@ func NewThreadServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 type threadServiceClient struct {
 	createThread         *connect.Client[v1.CreateThreadRequest, v1.CreateThreadResponse]
 	updateThreadSettings *connect.Client[v1.UpdateThreadSettingsRequest, v1.UpdateThreadSettingsResponse]
+	listModels           *connect.Client[v1.ListModelsRequest, v1.ListModelsResponse]
 	shredThread          *connect.Client[v1.ShredThreadRequest, v1.ShredThreadResponse]
 	shredRun             *connect.Client[v1.ShredRunRequest, v1.ShredRunResponse]
 }
@@ -133,6 +153,11 @@ func (c *threadServiceClient) CreateThread(ctx context.Context, req *connect.Req
 // UpdateThreadSettings calls laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings.
 func (c *threadServiceClient) UpdateThreadSettings(ctx context.Context, req *connect.Request[v1.UpdateThreadSettingsRequest]) (*connect.Response[v1.UpdateThreadSettingsResponse], error) {
 	return c.updateThreadSettings.CallUnary(ctx, req)
+}
+
+// ListModels calls laenenai.agentruntime.threads.v1.ThreadService.ListModels.
+func (c *threadServiceClient) ListModels(ctx context.Context, req *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
+	return c.listModels.CallUnary(ctx, req)
 }
 
 // ShredThread calls laenenai.agentruntime.threads.v1.ThreadService.ShredThread.
@@ -159,6 +184,15 @@ type ThreadServiceHandler interface {
 	// from the next step, even in a running run; loosened ones from the next
 	// run (README §2.8).
 	UpdateThreadSettings(context.Context, *connect.Request[v1.UpdateThreadSettingsRequest]) (*connect.Response[v1.UpdateThreadSettingsResponse], error)
+	// ListModels returns the deployment's model catalog: every allowlisted model
+	// in configuration order with its class, context window and availability,
+	// plus the default model. It is deployment info with no tenant data, so the
+	// caller is authenticated by the issuer's pinned client certificate only; no
+	// signed object is needed, and neither the issuer's capabilities nor a
+	// thread's model_policy narrows the list. When the catalog is missing or
+	// older than 5 minutes, every model is answered available=false and
+	// catalog_stale=true.
+	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 	// ShredThread makes everything the runtime holds about a thread unreadable
 	// at once, by destroying the thread's key, and removes it physically within
 	// 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
@@ -191,6 +225,13 @@ func NewThreadServiceHandler(svc ThreadServiceHandler, opts ...connect.HandlerOp
 		connect.WithIdempotency(connect.IdempotencyIdempotent),
 		connect.WithHandlerOptions(opts...),
 	)
+	threadServiceListModelsHandler := connect.NewUnaryHandler(
+		ThreadServiceListModelsProcedure,
+		svc.ListModels,
+		connect.WithSchema(threadServiceMethods.ByName("ListModels")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
 	threadServiceShredThreadHandler := connect.NewUnaryHandler(
 		ThreadServiceShredThreadProcedure,
 		svc.ShredThread,
@@ -211,6 +252,8 @@ func NewThreadServiceHandler(svc ThreadServiceHandler, opts ...connect.HandlerOp
 			threadServiceCreateThreadHandler.ServeHTTP(w, r)
 		case ThreadServiceUpdateThreadSettingsProcedure:
 			threadServiceUpdateThreadSettingsHandler.ServeHTTP(w, r)
+		case ThreadServiceListModelsProcedure:
+			threadServiceListModelsHandler.ServeHTTP(w, r)
 		case ThreadServiceShredThreadProcedure:
 			threadServiceShredThreadHandler.ServeHTTP(w, r)
 		case ThreadServiceShredRunProcedure:
@@ -230,6 +273,10 @@ func (UnimplementedThreadServiceHandler) CreateThread(context.Context, *connect.
 
 func (UnimplementedThreadServiceHandler) UpdateThreadSettings(context.Context, *connect.Request[v1.UpdateThreadSettingsRequest]) (*connect.Response[v1.UpdateThreadSettingsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings is not implemented"))
+}
+
+func (UnimplementedThreadServiceHandler) ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.threads.v1.ThreadService.ListModels is not implemented"))
 }
 
 func (UnimplementedThreadServiceHandler) ShredThread(context.Context, *connect.Request[v1.ShredThreadRequest]) (*connect.Response[v1.ShredThreadResponse], error) {

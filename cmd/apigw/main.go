@@ -105,6 +105,10 @@ func run() error {
 	if len(models) > 0 {
 		defaultModel = models[0]
 	}
+	modelClasses, err := agent.ParseModelClasses(os.Getenv("MODEL_CLASSES"))
+	if err != nil {
+		return fmt.Errorf("apigw: %w", err)
+	}
 
 	nc, err := natsx.Connect(natsx.Options{
 		URL:       natsURL,
@@ -200,6 +204,7 @@ func run() error {
 			Replay:        replay,
 			Models:        models,
 			DefaultModel:  defaultModel,
+			ModelClasses:  modelClasses,
 			Keys:          keys,
 			InputIdentity: inputIdentity,
 			OutputGrants:  grants,

@@ -29,6 +29,18 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
+// fakeAppThreads adapts fakeThreads to the App ThreadService, whose ListModels
+// has its own request and response types.
+type fakeAppThreads struct{ *fakeThreads }
+
+// ListModels implements the App ThreadService's deployment-catalog call.
+func (f *fakeAppThreads) ListModels(
+	context.Context,
+	*connect.Request[threadsv1.ListModelsRequest],
+) (*connect.Response[threadsv1.ListModelsResponse], error) {
+	return connect.NewResponse(&threadsv1.ListModelsResponse{}), nil
+}
+
 // fakeThreads records every SendMessage request.
 type fakeThreads struct {
 	mu           sync.Mutex
@@ -545,7 +557,7 @@ func newClients(
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(runs)
 	mux.Handle(runPath, runHandler)
-	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(threads)
+	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(&fakeAppThreads{threads})
 	mux.Handle(appPath, appHandler)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)

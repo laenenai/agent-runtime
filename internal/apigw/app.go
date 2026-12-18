@@ -23,6 +23,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
@@ -190,6 +191,120 @@ func (a *api) UpdateThreadSettings(
 	return connect.NewResponse(&threadsv1.UpdateThreadSettingsResponse{
 		SettingsVersion: result.Version,
 	}), nil
+}
+
+// appThreadService is the App-facing ThreadService implementation. It embeds
+// api so the app protocol and the legacy v1 service can each have their own
+// ListModels (the legacy one on api serves laenenai.agentruntime.v1).
+type appThreadService struct{ *api }
+
+// ListModels returns the deployment's model catalog: every allowlisted model in
+// configuration order with its class, context window and availability, plus the
+// default model. It is deployment info and carries no tenant data, so the issuer
+// is identified by the verified peer certificate alone and appClientCertOK
+// enforces its pin; no signed object is needed, and neither issuer capabilities
+// nor a thread's model_policy narrow the list. A missing or stale catalog falls
+// back to this gateway's MODELS/MODEL_CLASSES configuration with every model
+// unavailable and catalog_stale=true; an unreachable KV store is unavailable.
+func (a *appThreadService) ListModels(
+	ctx context.Context,
+	_ *connect.Request[threadsv1.ListModelsRequest],
+) (*connect.Response[threadsv1.ListModelsResponse], error) {
+	if _, err := a.appIssuerFromClientCert(ctx); err != nil {
+		return nil, err
+	}
+	doc, stale, err := modelcatalog.NewReader(a.js, nil).Read(ctx)
+	if err != nil {
+		if !errors.Is(err, modelcatalog.ErrNotFound) && !errors.Is(err, modelcatalog.ErrInvalid) {
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("the model catalog is unavailable"))
+		}
+		return connect.NewResponse(a.staleModelList()), nil
+	}
+	if stale {
+		return connect.NewResponse(a.staleModelList()), nil
+	}
+	models := make([]*threadsv1.ModelInfo, 0, len(doc.Models))
+	for _, m := range doc.Models {
+		models = append(models, &threadsv1.ModelInfo{
+			Name:          m.Name,
+			Class:         modelClassProto(m.Class),
+			ContextWindow: int64(m.ContextWindow),
+			Available:     m.Available,
+		})
+	}
+	defaultModel := doc.DefaultModel
+	if defaultModel == "" {
+		defaultModel = a.defaultModel
+	}
+	return connect.NewResponse(&threadsv1.ListModelsResponse{
+		Models:       models,
+		DefaultModel: defaultModel,
+	}), nil
+}
+
+// appIssuerFromClientCert identifies the issuer by the verified peer
+// certificate's SHA-256 against the registry's pins, then runs appClientCertOK.
+// ListModels has no signed object to name an issuer, so a certificate without a
+// matching current entry is refused.
+func (a *api) appIssuerFromClientCert(ctx context.Context) (appauth.Issuer, error) {
+	if a.app == nil {
+		return appauth.Issuer{}, unauthenticated("App is not configured")
+	}
+	state, _ := ctx.Value(peerTLSKey{}).(*tls.ConnectionState)
+	if state == nil || len(state.PeerCertificates) == 0 {
+		return appauth.Issuer{}, unauthenticated("App's client certificate is required")
+	}
+	sum := sha256.Sum256(state.PeerCertificates[0].Raw)
+	issuer, err := a.app.IssuerByClientCert(ctx, hex.EncodeToString(sum[:]))
+	if err != nil {
+		if errors.Is(err, appauth.ErrUnavailable) {
+			return appauth.Issuer{}, connect.NewError(connect.CodeUnavailable, errors.New("the issuer registry is unavailable"))
+		}
+		return appauth.Issuer{}, unauthenticated("App's client certificate was refused")
+	}
+	if err := appClientCertOK(ctx, issuer); err != nil {
+		return appauth.Issuer{}, err
+	}
+	return issuer, nil
+}
+
+// staleModelList is the fail-closed answer built from apigw's own allowlist and
+// class map: every model is listed in configuration order and unavailable.
+func (a *api) staleModelList() *threadsv1.ListModelsResponse {
+	models := make([]*threadsv1.ModelInfo, 0, len(a.models))
+	for _, name := range a.models {
+		models = append(models, &threadsv1.ModelInfo{
+			Name:  name,
+			Class: modelClassProto(a.modelClasses[name]),
+		})
+	}
+	return &threadsv1.ListModelsResponse{
+		Models:       models,
+		DefaultModel: a.defaultModel,
+		CatalogStale: true,
+	}
+}
+
+// modelClassProto maps the configuration's model class onto the contract enum.
+func modelClassProto(class string) threadsv1.ModelClass {
+	switch class {
+	case agent.ModelClassLocal:
+		return threadsv1.ModelClass_MODEL_CLASS_LOCAL
+	case agent.ModelClassPublic:
+		return threadsv1.ModelClass_MODEL_CLASS_PUBLIC
+	default:
+		return threadsv1.ModelClass_MODEL_CLASS_UNSPECIFIED
+	}
+}
+
+// cloneModelClasses copies a class map so the gateway never shares it with
+// caller configuration.
+func cloneModelClasses(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for model, class := range in {
+		out[model] = class
+	}
+	return out
 }
 
 // ShredThread refuses until the shredding control path lands.

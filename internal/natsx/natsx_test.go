@@ -76,7 +76,7 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 			t.Errorf("stream %s: %v", name, err)
 		}
 	}
-	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls} {
+	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls, natsx.KVIssuers, natsx.KVModelCatalog} {
 		if _, err := js.KeyValue(context.Background(), bucket); err != nil {
 			t.Errorf("kv %s: %v", bucket, err)
 		}

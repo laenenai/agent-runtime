@@ -77,7 +77,8 @@ type ThreadServiceClient interface {
 	// SendMessage stages any uploaded files and starts a run for one user turn.
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ListModels returns the models a run may use and the one it gets when the
-	// request names none.
+	// request names none. Legacy: use
+	// laenenai.agentruntime.threads.v1.ThreadService/ListModels.
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 	// EndThread archives the thread's workspace and destroys its sandbox. The
 	// archive is kept for the tenant's workspace TTL.
@@ -158,7 +159,8 @@ type ThreadServiceHandler interface {
 	// SendMessage stages any uploaded files and starts a run for one user turn.
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ListModels returns the models a run may use and the one it gets when the
-	// request names none.
+	// request names none. Legacy: use
+	// laenenai.agentruntime.threads.v1.ThreadService/ListModels.
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 	// EndThread archives the thread's workspace and destroys its sandbox. The
 	// archive is kept for the tenant's workspace TTL.

@@ -441,6 +441,30 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
   `mjti`, the call token's `jti`, `scope`, the ref and the outcome; never
   payloads or query text.
 
+### 2.11 Deployment model catalog (`ListModels`)
+
+- **`ListModels`** (runtime API, `laenenai.agentruntime.threads.v1.ThreadService`)
+  returns the deployment's model catalog: `models` (at most 64), each with
+  `name`, `class` (`MODEL_CLASS_LOCAL` or `MODEL_CLASS_PUBLIC`), `context_window`
+  and `available`, plus `default_model` and `catalog_stale`. The runtime writes
+  it from LiteLLM's `GET /model/info` into the `model_catalog` NATS KV bucket
+  under `current` on start and every 60 s, covering every model in the
+  deployment's allowlist in configuration order. A LiteLLM error leaves the last
+  document in place, so staleness covers the outage.
+- **Authentication:** the issuer's pinned client certificate only (`appClientCertOK`);
+  no signed object is carried or required. The issuer is identified by the
+  verified peer certificate against the registry's pins. The call is deployment
+  info with no tenant data, so the issuer's capabilities and a thread's
+  `model_policy` do not filter it.
+- **Staleness:** when the catalog document is missing or its `updated_at` is
+  older than 5 minutes, every model in the allowlist is returned with
+  `available: false` and `catalog_stale: true`; names, classes and the default
+  still come from the runtime's `MODELS` and `MODEL_CLASSES` configuration, so
+  the list is never empty. When KV itself cannot be read the call answers
+  `unavailable`.
+- **Legacy:** `laenenai.agentruntime.v1.ThreadService/ListModels` stays until R3
+  Task 12, with its run-token authentication and flat name list.
+
 ## 3. Endpoints and security
 
 ### 3.1 Sensitivity levels
@@ -2233,6 +2257,9 @@ Kin's.
   unless listed; two connections receive different `sub` values for one
   person; a runtime-operated connection receives the full set; `ctx` with a
   reserved key is refused.
+- **Model catalog (runtime, §2.11):** a stale or missing catalog answers every
+  model with `available: false` and `catalog_stale: true`; `ListModels` needs
+  the pinned client certificate only, with no signed object.
 - **Tool context token (Kin):** every Kin API refuses a
   `runtime-tool-context+jwt`.
 - **IdP token (runtime, §12d.1):** where the IdP supports DPoP or mTLS

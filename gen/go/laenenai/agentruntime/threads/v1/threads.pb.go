@@ -26,6 +26,59 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// ModelClass says where a model runs.
+type ModelClass int32
+
+const (
+	// Not classified; the model is missing from MODEL_CLASSES.
+	ModelClass_MODEL_CLASS_UNSPECIFIED ModelClass = 0
+	// A model the organisation runs itself.
+	ModelClass_MODEL_CLASS_LOCAL ModelClass = 1
+	// A model at an outside provider.
+	ModelClass_MODEL_CLASS_PUBLIC ModelClass = 2
+)
+
+// Enum value maps for ModelClass.
+var (
+	ModelClass_name = map[int32]string{
+		0: "MODEL_CLASS_UNSPECIFIED",
+		1: "MODEL_CLASS_LOCAL",
+		2: "MODEL_CLASS_PUBLIC",
+	}
+	ModelClass_value = map[string]int32{
+		"MODEL_CLASS_UNSPECIFIED": 0,
+		"MODEL_CLASS_LOCAL":       1,
+		"MODEL_CLASS_PUBLIC":      2,
+	}
+)
+
+func (x ModelClass) Enum() *ModelClass {
+	p := new(ModelClass)
+	*p = x
+	return p
+}
+
+func (x ModelClass) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ModelClass) Descriptor() protoreflect.EnumDescriptor {
+	return file_laenenai_agentruntime_threads_v1_threads_proto_enumTypes[0].Descriptor()
+}
+
+func (ModelClass) Type() protoreflect.EnumType {
+	return &file_laenenai_agentruntime_threads_v1_threads_proto_enumTypes[0]
+}
+
+func (x ModelClass) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ModelClass.Descriptor instead.
+func (ModelClass) EnumDescriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_threads_v1_threads_proto_rawDescGZIP(), []int{0}
+}
+
 // ShredThreadRequest carries the signed shred command.
 type ShredThreadRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -545,6 +598,184 @@ func (x *UpdateThreadSettingsResponse) GetSettingsVersion() uint64 {
 	return 0
 }
 
+// ListModelsRequest asks for the deployment's model catalog. It has no fields;
+// the caller is identified by the pinned client certificate.
+type ListModelsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListModelsRequest) Reset() {
+	*x = ListModelsRequest{}
+	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListModelsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListModelsRequest) ProtoMessage() {}
+
+func (x *ListModelsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListModelsRequest.ProtoReflect.Descriptor instead.
+func (*ListModelsRequest) Descriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_threads_v1_threads_proto_rawDescGZIP(), []int{10}
+}
+
+// ModelInfo describes one model in the deployment's allowlist.
+type ModelInfo struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Name is the model's alias in MODELS.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Class is where the model runs, from MODEL_CLASSES.
+	Class ModelClass `protobuf:"varint,2,opt,name=class,proto3,enum=laenenai.agentruntime.threads.v1.ModelClass" json:"class,omitempty"`
+	// ContextWindow is the model's input context window in tokens, from LiteLLM;
+	// 0 when unknown or unavailable.
+	ContextWindow int64 `protobuf:"varint,3,opt,name=context_window,json=contextWindow,proto3" json:"context_window,omitempty"`
+	// Available reports whether LiteLLM currently lists the model and the
+	// catalog is fresh.
+	Available     bool `protobuf:"varint,4,opt,name=available,proto3" json:"available,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ModelInfo) Reset() {
+	*x = ModelInfo{}
+	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ModelInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ModelInfo) ProtoMessage() {}
+
+func (x *ModelInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ModelInfo.ProtoReflect.Descriptor instead.
+func (*ModelInfo) Descriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_threads_v1_threads_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ModelInfo) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ModelInfo) GetClass() ModelClass {
+	if x != nil {
+		return x.Class
+	}
+	return ModelClass_MODEL_CLASS_UNSPECIFIED
+}
+
+func (x *ModelInfo) GetContextWindow() int64 {
+	if x != nil {
+		return x.ContextWindow
+	}
+	return 0
+}
+
+func (x *ModelInfo) GetAvailable() bool {
+	if x != nil {
+		return x.Available
+	}
+	return false
+}
+
+// ListModelsResponse is the deployment's model catalog.
+type ListModelsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Models are the allowlisted models in configuration order.
+	Models []*ModelInfo `protobuf:"bytes,1,rep,name=models,proto3" json:"models,omitempty"`
+	// DefaultModel is the model a run that names none gets.
+	DefaultModel string `protobuf:"bytes,2,opt,name=default_model,json=defaultModel,proto3" json:"default_model,omitempty"`
+	// CatalogStale is true when the catalog document was missing or older than
+	// 5 minutes; every model is then available=false.
+	CatalogStale  bool `protobuf:"varint,3,opt,name=catalog_stale,json=catalogStale,proto3" json:"catalog_stale,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListModelsResponse) Reset() {
+	*x = ListModelsResponse{}
+	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListModelsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListModelsResponse) ProtoMessage() {}
+
+func (x *ListModelsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListModelsResponse.ProtoReflect.Descriptor instead.
+func (*ListModelsResponse) Descriptor() ([]byte, []int) {
+	return file_laenenai_agentruntime_threads_v1_threads_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListModelsResponse) GetModels() []*ModelInfo {
+	if x != nil {
+		return x.Models
+	}
+	return nil
+}
+
+func (x *ListModelsResponse) GetDefaultModel() string {
+	if x != nil {
+		return x.DefaultModel
+	}
+	return ""
+}
+
+func (x *ListModelsResponse) GetCatalogStale() bool {
+	if x != nil {
+		return x.CatalogStale
+	}
+	return false
+}
+
 var File_laenenai_agentruntime_threads_v1_threads_proto protoreflect.FileDescriptor
 
 const file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc = "" +
@@ -574,10 +805,27 @@ const file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc = "" +
 	"\x1bUpdateThreadSettingsRequest\x12\x1a\n" +
 	"\bsettings\x18\x01 \x01(\tR\bsettings\"I\n" +
 	"\x1cUpdateThreadSettingsResponse\x12)\n" +
-	"\x10settings_version\x18\x01 \x01(\x04R\x0fsettingsVersion2\xaa\x04\n" +
+	"\x10settings_version\x18\x01 \x01(\x04R\x0fsettingsVersion\"\x13\n" +
+	"\x11ListModelsRequest\"\xa8\x01\n" +
+	"\tModelInfo\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12B\n" +
+	"\x05class\x18\x02 \x01(\x0e2,.laenenai.agentruntime.threads.v1.ModelClassR\x05class\x12%\n" +
+	"\x0econtext_window\x18\x03 \x01(\x03R\rcontextWindow\x12\x1c\n" +
+	"\tavailable\x18\x04 \x01(\bR\tavailable\"\xa3\x01\n" +
+	"\x12ListModelsResponse\x12C\n" +
+	"\x06models\x18\x01 \x03(\v2+.laenenai.agentruntime.threads.v1.ModelInfoR\x06models\x12#\n" +
+	"\rdefault_model\x18\x02 \x01(\tR\fdefaultModel\x12#\n" +
+	"\rcatalog_stale\x18\x03 \x01(\bR\fcatalogStale*X\n" +
+	"\n" +
+	"ModelClass\x12\x1b\n" +
+	"\x17MODEL_CLASS_UNSPECIFIED\x10\x00\x12\x15\n" +
+	"\x11MODEL_CLASS_LOCAL\x10\x01\x12\x16\n" +
+	"\x12MODEL_CLASS_PUBLIC\x10\x022\xa8\x05\n" +
 	"\rThreadService\x12\x82\x01\n" +
 	"\fCreateThread\x125.laenenai.agentruntime.threads.v1.CreateThreadRequest\x1a6.laenenai.agentruntime.threads.v1.CreateThreadResponse\"\x03\x90\x02\x02\x12\x9a\x01\n" +
-	"\x14UpdateThreadSettings\x12=.laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest\x1a>.laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse\"\x03\x90\x02\x02\x12\x7f\n" +
+	"\x14UpdateThreadSettings\x12=.laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest\x1a>.laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse\"\x03\x90\x02\x02\x12|\n" +
+	"\n" +
+	"ListModels\x123.laenenai.agentruntime.threads.v1.ListModelsRequest\x1a4.laenenai.agentruntime.threads.v1.ListModelsResponse\"\x03\x90\x02\x01\x12\x7f\n" +
 	"\vShredThread\x124.laenenai.agentruntime.threads.v1.ShredThreadRequest\x1a5.laenenai.agentruntime.threads.v1.ShredThreadResponse\"\x03\x90\x02\x02\x12v\n" +
 	"\bShredRun\x121.laenenai.agentruntime.threads.v1.ShredRunRequest\x1a2.laenenai.agentruntime.threads.v1.ShredRunResponse\"\x03\x90\x02\x02b\x06proto3"
 
@@ -593,34 +841,43 @@ func file_laenenai_agentruntime_threads_v1_threads_proto_rawDescGZIP() []byte {
 	return file_laenenai_agentruntime_threads_v1_threads_proto_rawDescData
 }
 
-var file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_laenenai_agentruntime_threads_v1_threads_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_laenenai_agentruntime_threads_v1_threads_proto_goTypes = []any{
-	(*ShredThreadRequest)(nil),           // 0: laenenai.agentruntime.threads.v1.ShredThreadRequest
-	(*ShredThreadResponse)(nil),          // 1: laenenai.agentruntime.threads.v1.ShredThreadResponse
-	(*ShredRunRequest)(nil),              // 2: laenenai.agentruntime.threads.v1.ShredRunRequest
-	(*ShredRunResponse)(nil),             // 3: laenenai.agentruntime.threads.v1.ShredRunResponse
-	(*Continuation)(nil),                 // 4: laenenai.agentruntime.threads.v1.Continuation
-	(*CreateThreadRequest)(nil),          // 5: laenenai.agentruntime.threads.v1.CreateThreadRequest
-	(*CapabilityGrant)(nil),              // 6: laenenai.agentruntime.threads.v1.CapabilityGrant
-	(*CreateThreadResponse)(nil),         // 7: laenenai.agentruntime.threads.v1.CreateThreadResponse
-	(*UpdateThreadSettingsRequest)(nil),  // 8: laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest
-	(*UpdateThreadSettingsResponse)(nil), // 9: laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse
+	(ModelClass)(0),                      // 0: laenenai.agentruntime.threads.v1.ModelClass
+	(*ShredThreadRequest)(nil),           // 1: laenenai.agentruntime.threads.v1.ShredThreadRequest
+	(*ShredThreadResponse)(nil),          // 2: laenenai.agentruntime.threads.v1.ShredThreadResponse
+	(*ShredRunRequest)(nil),              // 3: laenenai.agentruntime.threads.v1.ShredRunRequest
+	(*ShredRunResponse)(nil),             // 4: laenenai.agentruntime.threads.v1.ShredRunResponse
+	(*Continuation)(nil),                 // 5: laenenai.agentruntime.threads.v1.Continuation
+	(*CreateThreadRequest)(nil),          // 6: laenenai.agentruntime.threads.v1.CreateThreadRequest
+	(*CapabilityGrant)(nil),              // 7: laenenai.agentruntime.threads.v1.CapabilityGrant
+	(*CreateThreadResponse)(nil),         // 8: laenenai.agentruntime.threads.v1.CreateThreadResponse
+	(*UpdateThreadSettingsRequest)(nil),  // 9: laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest
+	(*UpdateThreadSettingsResponse)(nil), // 10: laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse
+	(*ListModelsRequest)(nil),            // 11: laenenai.agentruntime.threads.v1.ListModelsRequest
+	(*ModelInfo)(nil),                    // 12: laenenai.agentruntime.threads.v1.ModelInfo
+	(*ListModelsResponse)(nil),           // 13: laenenai.agentruntime.threads.v1.ListModelsResponse
 }
 var file_laenenai_agentruntime_threads_v1_threads_proto_depIdxs = []int32{
-	6, // 0: laenenai.agentruntime.threads.v1.CreateThreadResponse.capabilities:type_name -> laenenai.agentruntime.threads.v1.CapabilityGrant
-	5, // 1: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:input_type -> laenenai.agentruntime.threads.v1.CreateThreadRequest
-	8, // 2: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:input_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest
-	0, // 3: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:input_type -> laenenai.agentruntime.threads.v1.ShredThreadRequest
-	2, // 4: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:input_type -> laenenai.agentruntime.threads.v1.ShredRunRequest
-	7, // 5: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:output_type -> laenenai.agentruntime.threads.v1.CreateThreadResponse
-	9, // 6: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:output_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse
-	1, // 7: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:output_type -> laenenai.agentruntime.threads.v1.ShredThreadResponse
-	3, // 8: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:output_type -> laenenai.agentruntime.threads.v1.ShredRunResponse
-	5, // [5:9] is the sub-list for method output_type
-	1, // [1:5] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	7,  // 0: laenenai.agentruntime.threads.v1.CreateThreadResponse.capabilities:type_name -> laenenai.agentruntime.threads.v1.CapabilityGrant
+	0,  // 1: laenenai.agentruntime.threads.v1.ModelInfo.class:type_name -> laenenai.agentruntime.threads.v1.ModelClass
+	12, // 2: laenenai.agentruntime.threads.v1.ListModelsResponse.models:type_name -> laenenai.agentruntime.threads.v1.ModelInfo
+	6,  // 3: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:input_type -> laenenai.agentruntime.threads.v1.CreateThreadRequest
+	9,  // 4: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:input_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest
+	11, // 5: laenenai.agentruntime.threads.v1.ThreadService.ListModels:input_type -> laenenai.agentruntime.threads.v1.ListModelsRequest
+	1,  // 6: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:input_type -> laenenai.agentruntime.threads.v1.ShredThreadRequest
+	3,  // 7: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:input_type -> laenenai.agentruntime.threads.v1.ShredRunRequest
+	8,  // 8: laenenai.agentruntime.threads.v1.ThreadService.CreateThread:output_type -> laenenai.agentruntime.threads.v1.CreateThreadResponse
+	10, // 9: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings:output_type -> laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse
+	13, // 10: laenenai.agentruntime.threads.v1.ThreadService.ListModels:output_type -> laenenai.agentruntime.threads.v1.ListModelsResponse
+	2,  // 11: laenenai.agentruntime.threads.v1.ThreadService.ShredThread:output_type -> laenenai.agentruntime.threads.v1.ShredThreadResponse
+	4,  // 12: laenenai.agentruntime.threads.v1.ThreadService.ShredRun:output_type -> laenenai.agentruntime.threads.v1.ShredRunResponse
+	8,  // [8:13] is the sub-list for method output_type
+	3,  // [3:8] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_laenenai_agentruntime_threads_v1_threads_proto_init() }
@@ -633,13 +890,14 @@ func file_laenenai_agentruntime_threads_v1_threads_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc), len(file_laenenai_agentruntime_threads_v1_threads_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   10,
+			NumEnums:      1,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_laenenai_agentruntime_threads_v1_threads_proto_goTypes,
 		DependencyIndexes: file_laenenai_agentruntime_threads_v1_threads_proto_depIdxs,
+		EnumInfos:         file_laenenai_agentruntime_threads_v1_threads_proto_enumTypes,
 		MessageInfos:      file_laenenai_agentruntime_threads_v1_threads_proto_msgTypes,
 	}.Build()
 	File_laenenai_agentruntime_threads_v1_threads_proto = out.File

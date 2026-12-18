@@ -32,6 +32,7 @@ const (
 	KVSandboxNodes        = "sandbox_nodes"
 	KVControls            = "controls"
 	KVIssuers             = "issuers"
+	KVModelCatalog        = "model_catalog"
 
 	// SandboxConsumer is the single durable pull consumer over
 	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
@@ -205,6 +206,17 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVIssuers, err)
+	}
+	// model_catalog holds one deployment-wide document under "current",
+	// written by the runtime and read by the gateway. History 1 keeps only the
+	// current snapshot; staleness is judged from the document's updated_at.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVModelCatalog,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVModelCatalog, err)
 	}
 	// The node identities may only fetch from this consumer, not create it.
 	// The runtime owns its lifecycle so a compromised node cannot redefine the
