@@ -1000,9 +1000,15 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
     its own for this; it never logs the approver id, puts it in telemetry or
     uses it as a metric label. The audit
     record of the decision follows the rule above ("records the approver from
-    Kin's signature"), in the access-controlled audit stream only.
+    the app's signature"), in the access-controlled audit stream only.
 - **Limits:** each approval waits at most `approval_wait_seconds`; a run may
   request at most `max_approvals_per_run`, and the next request ends the run.
+- **`approval_unavailable` is a tool result, not an RPC error.** With
+  `approval_wait_seconds` = 0, a tool call that needs approval is refused at
+  once inside the run: the model receives a tool result whose text starts
+  `approval_unavailable:` and the action is not performed; the run goes on
+  (the event stream records `approval.resolved` with that reason). No RPC
+  returns it, no approval is created and no signal is pushed.
 
 ### 9.1 Action hash v1
 
@@ -2465,6 +2471,14 @@ matters to that app's API.
   applies. **Only removal** of the capability (confirmed by the operator) drops
   pending signals or expires held approvals (above). A registry that cannot be
   read is treated like suspension for delivery: no call, retried later.
+- **A normal finish pushes no signal.** `run_stopped` covers only the
+  outcomes in its closed list below; a run that completes normally emits
+  none, and there is no completion signal. An app learns of completion:
+  - **with `landing`:** from `LandRun`, which **is** the completion (retried
+    until it answers, §12.5);
+  - **with `signals` but without `landing`:** from `WatchRun`'s final event or
+    from `GetRunStatus`;
+  - **with neither:** the same, from `WatchRun` or `GetRunStatus`.
 
 - **Pushed signals.** The runtime delivers run signals from a durable outbox
   (a Restate virtual object keyed by run) to the app's
@@ -2635,6 +2649,49 @@ matters to that app's API.
     `ended` → wait for the landing.
 - **Scale.** One `WatchRun` stream per run in v1. A tenant-level or
   multiplexed watch is a non-goal for v1.
+
+## 18. Open: runtime error codes on the wire
+
+**Status: proposal, needs the owner's and the Kin lead's approval.** Nothing
+in this section changes behaviour yet; the runtime keeps today's form until
+it is approved. Typed SDKs depend on it, so it should be settled before the
+SDK phase.
+
+- **The gap.** §3.3 defines the wire form of the app's errors to the runtime
+  (a Connect code plus an `app.v1.DomainError` detail whose `code` is the
+  lowercase suffix). The **runtime's** reason codes to apps have no defined
+  wire form: today the gateway puts the code as a prefix of the Connect error
+  message (for example `failed_precondition` with message
+  `hold_unavailable: approval holding needs …`), and a client can only match
+  on text.
+- **Proposal.** Every runtime refusal that has a reason code carries:
+  1. the Connect code named in the section that defines the reason;
+  2. an `app.v1.DomainError` detail (the §3.3 shape) whose `code` is the
+     reason code, the field clients and SDKs match on;
+  3. the same `code:` prefix kept in the message, for humans and logs only;
+     clients must not parse it.
+  The detail never carries a value from the request, a token, a link or a
+  key (the same rule as `ValidationError`).
+- **Code set** (runtime → app RPC refusals):
+
+  | Code | Connect code | Where |
+  |---|---|---|
+  | `hold_unavailable` | `failed_precondition` | §9a, §17: `approval_hold_seconds > 0` without `signals` and `landing` |
+  | `label_above_ceiling` | `failed_precondition` | §11: a message or input above the thread's ceiling |
+  | `approval_not_pending` | `failed_precondition` | §9: an approval that is not pending |
+  | `approval_mismatch` | `failed_precondition` | §9a: a continuation whose approval does not match the held one |
+  | `continuation_expired` | `failed_precondition` | §9a: a continuation after `held_until` |
+  | `thread_ended` | `failed_precondition` | §10: `CreateThread`, `UpdateThreadSettings`, `SendMessage` on an ended thread |
+  | `events_expired` | `out_of_range` | §17: `WatchRun` after event retention |
+  | `registry_unavailable` | `unavailable` | the issuer registry cannot be read: signed objects are refused (fail closed, one-protocol design §12.2); today the gateway answers plain `unavailable` and a running run stops with this reason |
+
+  `unauthenticated`, `invalid_argument` (with `ValidationError`), `not_found`
+  and `already_exists` keep their plain Connect codes and need no detail.
+  `approval_unavailable` is not in the set: it is a tool result inside the
+  run, not an RPC error (§9).
+- **Conformance (once approved):** one case per code that the refusal carries
+  a `DomainError` detail with that `code`, and that no detail echoes a
+  request value.
 
 ## Appendix A. Disposition of Kin's reviews
 
