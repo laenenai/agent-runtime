@@ -188,7 +188,7 @@ const CONNECT = [
   { t: "Alice signs in and approves the scopes. The provider redirects back with a code.", m: [["idp", "broker", "/callback/<connection_id>?code&state"]], tok: "none", st: "agreed",
     checks: ["A top-level GET with a state naming an unused intent for this connection, plus the matching cookie", "RFC 9207 iss must equal the descriptor's issuer (mix-up defence)"] },
   { t: "The broker redeems the code and stores the token as pending: sealed under Alice's key, usable by nothing yet.", m: [["broker", "idp", "token (code + verifier)"], ["broker", "broker", "pending token, 10 min"]], tok: "none", st: "agreed",
-    checks: ["Not confirmed within 10 minutes → deleted and revoked", "Path kin-conn/<tenant>/<connection>/<person>, per-person transit key"] },
+    checks: ["Not confirmed within 10 minutes → deleted and revoked", "Path conn/<tenancy key>/<connection>/<person key>, per-person transit key"] },
   { t: "The broker sends Alice back to Kin's fixed return URL with the intent's jti. Kin checks it is her own session.", m: [["broker", "kin", "return (intent jti)"]], tok: "none", st: "agreed",
     checks: ["The return URL comes from configuration, never the request", "The nonce never travels back; only the jti", "Kin's session must be the one that started the intent, for the intent's person"] },
   { t: "Kin confirms with a signed connect confirm. The broker activates the token, then reports back.", m: [["kin", "gw", "ConfirmConnect + connect confirm"], ["broker", "kapi", "ReportConnectCompleted"]], tok: "confirm", st: "agreed",

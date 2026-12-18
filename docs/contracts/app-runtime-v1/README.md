@@ -1698,19 +1698,41 @@ supports.
 - **The broker** is the runtime's credential service, an `ext_authz`
   service beside agentgateway. It is the only reader of the vault, and it
   writes too (it refreshes tokens).
-- **Layout:** one KV v2 mount per tenant, `kin-conn/<tenant>`.
-  - `kin-conn/<tenant>/<connection_id>`: the connection's own secret: the
+- **Names (runtime-internal, issuer-scoped; changed 2026-12-18 before R7 was
+  built, so no data moves).** No vault path or key name carries a raw tenant
+  or person id, or an app's name:
+  - `<tk>` is the **tenancy key** of (issuer, tenant): `tn_` + the first 32
+    lowercase hex characters of `sha256(u32(len("tenant")) ‖ "tenant" ‖
+    u32(len(iss)) ‖ iss ‖ u32(len(tenant)) ‖ tenant)`, each `u32` a 4-byte
+    big-endian byte length of the UTF-8 string that follows; it already
+    separates issuers (§16). Pattern `^tn_[0-9a-f]{32}$`.
+  - `<pk>` is the **person key** of (tenancy key, person): `ps_` + the first
+    32 lowercase hex characters of `sha256(u32 ‖ "person" ‖ u32 ‖ <tk> ‖ u32 ‖
+    sub)` in the same form, where `sub` is the message token's `sub`. Pattern
+    `^ps_[0-9a-f]{32}$`.
+  - `<connection_id>` stays as signed (`^con_[0-9A-HJKMNP-TV-Z]{26}$`): an
+    opaque id that names no person or tenant.
+  - Every segment is therefore `[A-Za-z0-9_]` only: a valid OpenBao mount
+    path, KV path segment and transit key name, with no escaping.
+  - **Vector:** `iss` `https://app.example`, `tenant`
+    `org_01J9Z8K3M4N5P6Q7R8S9T0V1W2` → `tn_286f1fbf3d4b24511bf36531fa04132a`;
+    with `sub` `usr_01J9Z8K3M4N5P6Q7R8S9T0V1W3` →
+    `ps_260cd3512ac15ff5c81a8b61464502f8`.
+  - The app computes `<tk>` itself (it knows its `iss` and `tenant`) to write
+    a connection secret, before it sends the descriptor (§12d.3).
+- **Layout:** one KV v2 mount per tenancy key, `conn/<tk>`.
+  - `conn/<tk>/<connection_id>`: the connection's own secret: the
     static key (`static_key`), or the broker's OAuth client secret at the
     provider when `private_key_jwt` is not available. **Kin is write-only
     here** (`create`, `update`, `delete`; no `read`, no `list`; cert auth per
     runtime deployment; the policy matches one path segment, so it never
     reaches a person's entry). Kin's events hold only the path and the KV
     version.
-  - `kin-conn/<tenant>/<connection_id>/<person>`: the person's token
+  - `conn/<tk>/<connection_id>/<pk>`: the person's token
     (refresh token and current access token), active or pending (§12d.4).
     **Kin never touches these.**
 - **Encrypted per person.** Each person's entries are encrypted with a
-  **per-person transit key** (`kin-conn-<tenant>-<person>`) before they are
+  **per-person transit key** (`conn-<tk>-<pk>`) before they are
   written. Destroying that key makes all of the person's tokens unreadable,
   not only one KV entry. **Kin's OpenBao identity has no transit policy at
   all**, so it can neither decrypt nor use these keys.
@@ -1743,7 +1765,7 @@ broker's `client_id`, `shared` (true for `static_key`), `operator`
 `iat`, `exp` (≤ 300 s).
 
 - **`secret_version`.** Every Kin write of the connection's secret at
-  `kin-conn/<tenant>/<connection_id>` carries Kin's own strictly increasing
+  `conn/<tk>/<connection_id>` carries Kin's own strictly increasing
   counter, stored inside the entry beside the secret and recorded by Kin;
   Kin then sends a descriptor version with the same `secret_version` (the
   descriptor carries it because it is the Kin-signed object the sweep
@@ -1885,7 +1907,7 @@ bound to runs through the `mjti` (§2.9).
   shred (§12.7).
 - **Offboarding a tenant:** Kin deletes its connections and sends a
   Kin-signed `app-control+jwt` with `action: offboard_tenant` and `target:
-  {kind: "tenant"}`. The runtime removes the `kin-conn/<tenant>` mount and
+  {kind: "tenant"}`. The runtime removes the `conn/<tk>` mount and
   **destroys the tenant key** (transit) and the tenant's per-person transit
   keys, which makes every thread, run and person key of the tenant
   unreadable in one step (§12.7), then answers `applied`.
@@ -2144,7 +2166,7 @@ both per thread and per message.
     the minimal scopes to the administrator at connect time; `shared`
     labelled on runs, cards and audit for `static_key`;
   - **write-only static secrets:** Kin's OpenBao policy matches only
-    `kin-conn/<tenant>/<connection_id>` (one segment), never a person's
+    `conn/<tk>/<connection_id>` (one segment), never a person's
     entry; Kin never holds the sign-in IdP token;
   - **connect intents:** signed for the signed-in person only, single use,
     `exp` ≤ 10 minutes, requested scopes ⊆ the descriptor's, delivered by a
@@ -2804,7 +2826,7 @@ Kin lead accepted the review under the product owner's delegation.
 | C5 memory and conversation | Done (§12), with B1 to B4, S1 and S2. |
 | C6 space on control targets | Done (§10): optional `target.space`, matched against the thread settings' space. |
 | C7 qualified names | Done (§12c): Kin's patterns (≤ 128); the name is not in skill hash v1 (fixtures unchanged, confirmed by Kin); the bundle path as one segment with `%2F`; model-facing aliases runtime-internal. |
-| OpenBao credentials | Done (§12d) with all conditions: KV v2 mount per tenant, `kin-conn/<tenant>/<connection_id>`; Kin create/update/delete only, cert auth per deployment; path and version in events; egress-only reads; static secrets in v1; runtime-side HA and backup; offboarding. Pending the owner (§8 item 4). |
+| OpenBao credentials | Done (§12d) with all conditions: KV v2 mount per tenant, `kin-conn/<tenant>/<connection_id>` (renamed 2026-12-18 to `conn/<tk>/<connection_id>`, §12d.2); Kin create/update/delete only, cert auth per deployment; path and version in events; egress-only reads; static secrets in v1; runtime-side HA and backup; offboarding. Pending the owner (§8 item 4). |
 
 **Choices made in drafting** (not discussed in round 4; for the Kin lead's
 review):
@@ -2867,7 +2889,7 @@ conditions; draft 7 writes them.
 | §8 item 5 | Confirmed: approval hold up to 7 days (§8, §9a). |
 | §8 item 4 | Decided in the new form (§8, §12d): per-person refresh tokens for outside and inside services in the runtime's OpenBao. |
 | `auth_mode` order | Done (§12d.1): `token_exchange`, `person_consent`, `id_jag`, `static_key` (labelled shared identity); the inbound token never passes through. |
-| Vault paths and rules | Done (§12d.2): `kin-conn/<tenant>/<connection_id>/<person>` and the static path; per-person transit key; minimal scopes shown to the administrator; 90-day idle default; every mint audited without token material; the broker reads and writes, Kin is write-only for static secrets and never touches per-person tokens. |
+| Vault paths and rules | Done (§12d.2): `kin-conn/<tenant>/<connection_id>/<person>` (renamed 2026-12-18 to `conn/<tk>/<connection_id>/<pk>`) and the static path; per-person transit key; minimal scopes shown to the administrator; 90-day idle default; every mint audited without token material; the broker reads and writes, Kin is write-only for static secrets and never touches per-person tokens. |
 | Disconnect and erasure | Done (§12d.5): delete and revoke (RFC 7009), retried best-effort and audited; `erase_subject` (`app-control+jwt`, target `{kind: person, person}`, §10 rules) answered `applied` only once the person's key is destroyed; added to the action list. |
 | Consent flow | Done (§12d.4) as a numbered sequence; `app-connect+jwt` with `nonce`, single-use `jti`, `exp` ≤ 10 minutes; `/callback` only with a valid unused intent whose nonce is the OAuth `state`; the broker redeems with its verifier; `ReportConnectCompleted` with `act` runtime and scope `connect.report`. Kin never sees a code or a token. |
 | `connect.report` audience | `kin-files` (§2.6, §12d.4): the audience that already accepts run-less `runtime` tokens bound to a Kin-issued object; `kin-agents` binds through the `mjti`. |
