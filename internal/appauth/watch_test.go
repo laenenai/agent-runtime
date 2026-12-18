@@ -105,7 +105,7 @@ func TestWatchRefusals(t *testing.T) {
 	}
 }
 
-func TestWatchFormerKinTypRefused(t *testing.T) {
+func TestWatchFormerTypRefused(t *testing.T) {
 	t.Parallel()
 	iss := newTestIssuer(t)
 	srv := newJWKS(t, iss.jwks(t))

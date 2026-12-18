@@ -573,7 +573,7 @@ Contract addendum W-1, redrafted and revised after its review (W1-1..W1-8): `doc
   - `TestWatchOtherTenantRun`: a valid token whose run belongs to another tenant key → `NotFound`, identical bytes to an absent run (WAT-7).
   - `TestWatchJTIReuseRefused` (WAT-8).
   - `TestWatchExpiredAtOpenRefused` and `TestWatchStreamOutlivesExp` (a stream opened in time keeps receiving events after `exp`, with a fake clock) (WAT-9).
-  - `TestWatchTokenLifetime`: `exp − iat` = 60 accepted, 61 refused; `TestWatchFormerKinTypRefused` (CUT-1: a `kin-watch+jwt` is refused like an unknown typ).
+  - `TestWatchTokenLifetime`: `exp − iat` = 60 accepted, 61 refused; `TestWatchFormerTypRefused` (CUT-1: a `kin-watch+jwt` is refused like an unknown typ).
 - [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/appauth/ ./internal/apigw/ -run 'Watch' -count=1`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run, expect PASS.**
