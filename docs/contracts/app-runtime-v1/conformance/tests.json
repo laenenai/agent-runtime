@@ -46,7 +46,7 @@
       "side": "both",
       "phase": "R1",
       "status": "specified",
-      "given": "a app-thread-settings+jwt, app-message+jwt, app-approval+jwt or app-control+jwt presented where another typ is expected",
+      "given": "an app-thread-settings+jwt, app-message+jwt, app-approval+jwt or app-control+jwt presented where another typ is expected",
       "when": "the typ header is checked",
       "then": "refused"
     },

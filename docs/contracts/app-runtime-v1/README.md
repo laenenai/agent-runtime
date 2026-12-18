@@ -129,7 +129,7 @@ Any app integrates through this contract as its own issuer (§2.2, §16). Kin, t
 
 ### 2.1 The model
 
-- **Settings are set once per thread** in a app-signed document (§2.3) that
+- **Settings are set once per thread** in an app-signed document (§2.3) that
   Kin hands to the runtime with `CreateThread`, and changes with
   `UpdateThreadSettings` (§2.8).
 - **Tokens carry context only:** who (person), where (tenant, space, thread),
@@ -1041,7 +1041,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 - **Kin shows the card only to approvers cleared for that label**: the
   arguments may carry data at the run's label, so a person whose access does
   not cover it never sees them.
-- **The decision reaches the runtime as a app-signed approval command**
+- **The decision reaches the runtime as an app-signed approval command**
   through the runtime's `Approve` RPC (a new field
   `ApproveRequest.app_approval = 5`, the compact JWS; `run_id`, `approval_id`
   and `approved` must then match the command). Claims (`ApprovalCommand`):
@@ -1303,7 +1303,7 @@ to §10.
 
 1. **Run ids.** `SendMessage`'s response returns the runtime's `run_id` (it
    does today). Kin records `(message jti ↔ run_id)` for audit and display.
-2. **The command** is a app-signed `app-control+jwt` (§10) with
+2. **The command** is an app-signed `app-control+jwt` (§10) with
    `action: cancel_run` and `target: {kind: "thread", id: <thread>, mjti}`, under the same `seq`,
    `decided`, 300 s life and outbox re-signing rules. `ApplyAppControl`
    answers `applied | stale`. Kin's door decides who may cancel (the asker or
@@ -1584,7 +1584,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   sealed under a per-job key; the job's sandbox and staged inputs are deleted
   when the job ends.
 - **`ShredThread`** and **`ShredRun`** (runtime API,
-  `laenenai.agentruntime.threads.v1`) carry a app-signed `app-control+jwt`
+  `laenenai.agentruntime.threads.v1`) carry an app-signed `app-control+jwt`
   with `action: shred` and a `thread` or `run` target, under the §10 rules
   (signature, `aud`, `jti`, tenant, `seq` per target, mTLS as defence in
   depth). `ShredThread` destroys the thread key (so every run key under it)
@@ -1963,7 +1963,7 @@ The descriptor decides where tokens go, so it may not move them:
 
 1. **Intent.** Kin's UI starts the flow for the signed-in person by sending
    the browser, with a form POST (never a URL query), to the broker's
-   `/connect/start` with a app-signed **connect intent** (`typ:
+   `/connect/start` with an app-signed **connect intent** (`typ:
    app-connect+jwt`, ES256, `app.connections.v1.ConnectIntentClaims`):
    `iss`, `aud` (the deployment), `tenant`, `person`, `connection_id`,
    requested `scopes` (⊆ the descriptor's), a `nonce` (128 to 256 random
@@ -1999,7 +1999,7 @@ The descriptor decides where tokens go, so it may not move them:
    checks, on its own site, that the browser's Kin session is the one that
    asked for that intent (step 1) and belongs to the intent's `person`.
 7. **Confirm.** Kin then calls the broker's
-   `ConnectionService.ConfirmConnect` with a app-signed **connect confirm**
+   `ConnectionService.ConfirmConnect` with an app-signed **connect confirm**
    (`typ: app-connect-confirm+jwt`, ES256,
    `app.connections.v1.ConnectConfirmClaims`: `iss`, `aud`, `tenant`,
    `intent` = the intent's `jti`, `person` = Kin's session person,
@@ -2035,7 +2035,7 @@ bound to runs through the `mjti` (§2.9).
 
 ### 12d.5 Disconnect, erasure and offboarding
 
-- **Disconnect** is a app-signed command, so it is in the app's command log
+- **Disconnect** is an app-signed command, so it is in the app's command log
   (§12d.6): a `app-control+jwt` with `action: disconnect` and `target:
   {kind: "person", person, connection_id}`, under the §10 rules (`seq` per
   target, outbox, 300 s life, `applied | stale`). A whole connection is
@@ -2046,7 +2046,7 @@ bound to runs through the `mjti` (§2.9).
   Disconnecting the IdP connection also revokes the IdP refresh token. A
   later consent for the same person and connection is a new connect flow;
   no command lifts a disconnect.
-- **Erasure of a person:** a app-signed `app-control+jwt` with `action:
+- **Erasure of a person:** an app-signed `app-control+jwt` with `action:
   erase_subject` and `target: {kind: "person", person}` in the command's
   `tenant`, under the §10 rules (`seq` per target, outbox, 300 s life,
   `applied | stale`). The broker:
@@ -2589,7 +2589,7 @@ Agreed by both leads; the owner approved the runtime's observability design on
   carried as the unprefixed attribute `correlation_id`. Kin keeps its own
   per-request id under a separate key.
 - **Causation.** `causation_id` (unprefixed) is the id of the directly
-  causing event; for an event caused by a app-signed token or command, it is
+  causing event; for an event caused by an app-signed token or command, it is
   that object's `jti`.
 - **No identities in telemetry.** No tenant, thread, run-owner, person or
   organisation id appears in any span attribute, log field or metric label on
