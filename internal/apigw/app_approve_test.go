@@ -156,19 +156,19 @@ func newApproveFixture(t *testing.T, opts approveFixtureOpts) *approveFixture {
 	_, js := testenv.NATS(t)
 	app := appfake.Start(t, appfake.Options{Iss: approvalIssuer, DeploymentID: approvalDeployment})
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
-	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n",
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    name: app\n    jwks_url: %s\n    dev: true\n",
 		approvalDeployment, approvalIssuer, app.JWKSURL())
 	if opts.pin != "" {
-		doc = fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
+		doc = fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    name: app\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
 			approvalDeployment, approvalIssuer, app.JWKSURL(), opts.pin)
 	}
 	var appB *appfake.App
 	if opts.secondIssuer {
 		appB = appfake.Start(t, appfake.Options{Iss: "https://other.example", DeploymentID: approvalDeployment})
 		if opts.secondIssuerPin != "" {
-			doc += fmt.Sprintf("  - iss: https://other.example\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n", appB.JWKSURL(), opts.secondIssuerPin)
+			doc += fmt.Sprintf("  - iss: https://other.example\n    name: other-app\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n", appB.JWKSURL(), opts.secondIssuerPin)
 		} else {
-			doc += fmt.Sprintf("  - iss: https://other.example\n    jwks_url: %s\n    dev: true\n", appB.JWKSURL())
+			doc += fmt.Sprintf("  - iss: https://other.example\n    name: other-app\n    jwks_url: %s\n    dev: true\n", appB.JWKSURL())
 		}
 	}
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
