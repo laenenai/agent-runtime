@@ -208,7 +208,10 @@
       the first rotation). Old values in LiteLLM's SpendLogs keep their
       version, so a report can tell versions apart and group within one;
       tags of different versions never compare equal, and no dated boundary
-      needs recording. The runtime always uses the current version.
+      needs recording. The runtime always uses the current version, which
+      it re-reads every 5 minutes (the same refresh as model keys), so for
+      up to 5 minutes after a rotation calls may still carry the previous
+      version.
     - **Fails closed:** if the secret cannot be read (never read, or last
       read more than 15 minutes ago, the model-key rule), the model call is
       refused (`model_key_unavailable`). There is no call without metadata
