@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +52,32 @@ func TestRustVectorsMatchContract(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Errorf("%s differs from %s; copy the contract vector verbatim", pair.copy, pair.contract)
 		}
+	}
+}
+
+// TestRustDefaultFeaturesNoArbitraryPrecision proves the SDK's default
+// feature set does not enable serde_json's arbitrary_precision: Cargo unifies
+// features across a workspace, and Kin's workspace must keep serde_json's
+// normal number handling.
+func TestRustDefaultFeaturesNoArbitraryPrecision(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	dir := filepath.Join("..", "..", "sdk", "rust")
+	cmd := exec.CommandContext(ctx, "cargo", "tree", "-e", "features") // #nosec G204 -- fixed tool and arguments.
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cargo tree -e features: %v\n%s", err, out)
+	}
+	tree := string(out)
+	if !strings.Contains(tree, "serde_json feature \"") {
+		t.Fatalf("cargo tree output has no serde_json features:\n%s", tree)
+	}
+	if strings.Contains(tree, "serde_json feature \"arbitrary_precision\"") {
+		t.Fatalf("default features enable serde_json arbitrary_precision:\n%s", tree)
 	}
 }
 

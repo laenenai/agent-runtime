@@ -58,10 +58,17 @@ fn jcs_vectors() {
     ] {
         let err = jcs::canonicalize(input.as_bytes()).expect_err(input);
         assert_eq!(err.code(), "unsafe_number", "{input}");
-        let value: Value = serde_json::from_str(input).unwrap();
-        let err = jcs::canonicalize_value(&value).expect_err(input);
-        assert_eq!(err.code(), "unsafe_number", "{input}");
+        // A Value parsed without `arbitrary_precision` has already rounded
+        // `9007199254740992.5` to 2^53; only the byte API can see its written
+        // form, so check the remaining values through `canonicalize_value`.
+        if input != "9007199254740992.5" {
+            let value: Value = serde_json::from_str(input).unwrap();
+            let err = jcs::canonicalize_value(&value).expect_err(input);
+            assert_eq!(err.code(), "unsafe_number", "{input}");
+        }
     }
+    let err = jcs::canonicalize_value(&Value::from(9_007_199_254_740_994u64)).unwrap_err();
+    assert_eq!(err.code(), "unsafe_number");
 
     for v in doc["action_hash"].as_array().unwrap() {
         let name = v["name"].as_str().unwrap();
@@ -316,6 +323,48 @@ fn jcs_refusal_matrix() {
 }
 
 #[test]
+fn jcs_extreme_exponents() {
+    // A positive exponent far beyond i64 must still be classified by value:
+    // the written magnitude exceeds 2^53, so it is unsafe_number.
+    assert_eq!(
+        jcs::canonicalize(b"1e99999999999999999999").unwrap_err(),
+        jcs::JcsError::UnsafeNumber
+    );
+    assert_eq!(
+        jcs::canonicalize(b"-1e99999999999999999999").unwrap_err(),
+        jcs::JcsError::UnsafeNumber
+    );
+    // Exponents just past i64 and past i128 are classified by magnitude, not
+    // rejected by integer parsing.
+    for input in [
+        "1e9223372036854775808",
+        "1e9999999999999999999999999999999999999999",
+        "-1e9999999999999999999999999999999999999999",
+    ] {
+        assert_eq!(
+            jcs::canonicalize(input.as_bytes()).unwrap_err(),
+            jcs::JcsError::UnsafeNumber,
+            "{input}"
+        );
+    }
+    // An exponent at i64::MIN with a fraction used to overflow
+    // explicit_exp - frac_len; saturating arithmetic keeps it tiny and finite.
+    for input in [
+        "1.5e-9223372036854775808",
+        "0.1e-9223372036854775808",
+        "1e-9223372036854775809",
+        "1.5e-99999999999999999999",
+        "1.5e-9999999999999999999999999999999999999999",
+    ] {
+        assert_eq!(
+            jcs::canonicalize(input.as_bytes()).unwrap(),
+            b"0",
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn digest_refusals() {
     use digest::DigestError;
     let hex64 = "a".repeat(64);
@@ -479,8 +528,13 @@ mod ring_tests {
         ObjectError, TYP_APPROVAL, TYP_CONTROL, TYP_MESSAGE, TYP_THREAD_SETTINGS, TYP_WATCH,
         ThreadSettings, WatchToken,
     };
-    use agent_runtime_sdk::secret::SigningKey;
-    use agent_runtime_sdk::verify::{CallExpect, VerifyError, verify_call_token};
+    use agent_runtime_sdk::secret::{KeyError, SigningKey};
+    use agent_runtime_sdk::verify::{
+        CallExpect, ConnectCallExpect, JobCallExpect, SyncCallExpect, TYP_RUNTIME_CONNECT_CALL,
+        TYP_RUNTIME_JOB_CALL, TYP_RUNTIME_SYNC_CALL, TYP_RUNTIME_TOOL, TYP_RUNTIME_TOOL_LIST,
+        ToolCallExpect, ToolListExpect, VerifyError, verify_call_token, verify_connect_call_token,
+        verify_job_call_token, verify_sync_call_token, verify_tool_list_token, verify_tool_token,
+    };
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::rand::SystemRandom;
@@ -1692,6 +1746,684 @@ mod ring_tests {
         verify_compact(&raw, Algorithm::Es256, TYP_WATCH, &keys).unwrap();
     }
 
+    fn pem_encode(der: &[u8], label: &str) -> String {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let encoded = STANDARD.encode(der);
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out
+    }
+
+    #[test]
+    fn pem_loader_p256_and_ed25519() {
+        // EC P-256 PKCS#8 PEM.
+        let rng = SystemRandom::new();
+        let p256_der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let key = SigningKey::from_pem("pem-p256", &pem_encode(&p256_der, "PRIVATE KEY")).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Es256);
+        let jwk = key.public_jwk().unwrap();
+        assert_eq!(
+            (jwk.kty.as_str(), jwk.crv.as_deref(), jwk.alg.as_deref()),
+            ("EC", Some("P-256"), Some("ES256"))
+        );
+        let keys = JwkSet { keys: vec![jwk] };
+        let token = key.sign_raw(TYP_MESSAGE, b"{\"ok\":true}").unwrap();
+        assert!(verify_compact(&token, Algorithm::Es256, TYP_MESSAGE, &keys).is_ok());
+        // A second signature also works with the stored parsed key pair.
+        let token2 = key.sign_raw(TYP_MESSAGE, b"{\"ok\":true}").unwrap();
+        assert!(verify_compact(&token2, Algorithm::Es256, TYP_MESSAGE, &keys).is_ok());
+
+        // Ed25519 PKCS#8 PEM.
+        let ed_der = Ed25519KeyPair::generate_pkcs8(&rng)
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let key = SigningKey::from_pem("pem-ed", &pem_encode(&ed_der, "PRIVATE KEY")).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::EdDsa);
+        let jwk = key.public_jwk().unwrap();
+        assert_eq!(
+            (jwk.kty.as_str(), jwk.crv.as_deref(), jwk.alg.as_deref()),
+            ("OKP", Some("Ed25519"), Some("EdDSA"))
+        );
+        assert!(jwk.y.is_none());
+        let keys = JwkSet { keys: vec![jwk] };
+        let token = key.sign_raw(TYP_RUNTIME_TOOL, b"{\"ok\":true}").unwrap();
+        assert!(verify_compact(&token, Algorithm::EdDsa, TYP_RUNTIME_TOOL, &keys).is_ok());
+
+        // Malformed PEMs and wrong labels are refused.
+        for bad in [
+            "",
+            "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+            "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n",
+            "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END OTHER-----\n",
+        ] {
+            assert_eq!(
+                SigningKey::from_pem("kid", bad).unwrap_err(),
+                KeyError::InvalidKey,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            SigningKey::from_pem("", &pem_encode(&p256_der, "PRIVATE KEY")).unwrap_err(),
+            KeyError::EmptyKid
+        );
+    }
+
+    fn tool_app_key() -> String {
+        keys::app_key("https://app.example")
+    }
+
+    fn tool_call_claims(now: i64) -> Value {
+        let args = br#"{"city":"Ghent"}"#;
+        serde_json::json!({
+            "iss": "agent-runtime:test",
+            "aud": "tools-aud",
+            "app": tool_app_key(),
+            "sub": "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "space": "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "thread": "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "mjti": "jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "act": {"kind": "tool", "name": "app/weather", "hash": ""},
+            "scope": "weather",
+            "args": digest::action_hash("app/weather", args).unwrap(),
+            "label": {"level": "internal", "compartments": ["hr"]},
+            "jti": "tool_jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "iat": now - 10,
+            "exp": now + 50
+        })
+    }
+
+    fn tool_call_expect() -> ToolCallExpect {
+        ToolCallExpect {
+            iss: "agent-runtime:test".into(),
+            aud: "tools-aud".into(),
+            app: tool_app_key(),
+            scope: "weather".into(),
+            arguments_json: br#"{"city":"Ghent"}"#.to_vec(),
+        }
+    }
+
+    fn ed_typed(ed: &EdFixture, typ: &str, claims: &Value) -> String {
+        let header = format!(r#"{{"alg":"EdDSA","kid":"ed-kid","typ":"{typ}"}}"#);
+        ed.sign_raw(&header, &serde_json::to_string(claims).unwrap())
+    }
+
+    #[test]
+    fn verify_tool_token_rules() {
+        let ed = EdFixture::new("ed-kid");
+        let keys = ed.keys();
+        let now = 1_700_000_000i64;
+        let expect = tool_call_expect();
+        let raw = ed_typed(&ed, TYP_RUNTIME_TOOL, &tool_call_claims(now));
+        let claims = verify_tool_token(&raw, &keys, &expect, now).unwrap();
+        assert_eq!(claims.act.kind, "tool");
+        assert_eq!(claims.act.name, "app/weather");
+        assert_eq!(claims.scope, "weather");
+        assert_eq!(claims.app, tool_app_key());
+        assert_eq!(claims.label.level, "internal");
+        assert_eq!(claims.label.compartments, vec!["hr".to_string()]);
+
+        // Provider-prefixed tool names (contract §12c).
+        let mut provider = tool_call_claims(now);
+        provider["act"] = serde_json::json!({"kind": "tool", "name": "acme/weather", "hash": ""});
+        provider["args"] =
+            Value::from(digest::action_hash("acme/weather", br#"{"city":"Ghent"}"#).unwrap());
+        assert!(
+            verify_tool_token(
+                &ed_typed(&ed, TYP_RUNTIME_TOOL, &provider),
+                &keys,
+                &expect,
+                now
+            )
+            .is_ok()
+        );
+        let mut mcp = tool_call_claims(now);
+        mcp["act"] = serde_json::json!({"kind": "tool", "name": "mcp/con_01JFQ7Z8K3M9X2C4V6B8N0P1R3/weather", "hash": ""});
+        mcp["args"] = Value::from(
+            digest::action_hash(
+                "mcp/con_01JFQ7Z8K3M9X2C4V6B8N0P1R3/weather",
+                br#"{"city":"Ghent"}"#,
+            )
+            .unwrap(),
+        );
+        assert!(
+            verify_tool_token(&ed_typed(&ed, TYP_RUNTIME_TOOL, &mcp), &keys, &expect, now).is_ok()
+        );
+        // Provider names reserved for built-ins and malformed provider names
+        // are refused. `app/weather` and `builtin/weather` are valid in their
+        // own categories and are checked separately.
+        for bad_name in ["local/weather", "mcp/weather", "x/weather", "1acme/weather"] {
+            let mut bad = tool_call_claims(now);
+            bad["act"] = serde_json::json!({"kind": "tool", "name": bad_name, "hash": ""});
+            bad["args"] =
+                Value::from(digest::action_hash(bad_name, br#"{"city":"Ghent"}"#).unwrap());
+            let err =
+                verify_tool_token(&ed_typed(&ed, TYP_RUNTIME_TOOL, &bad), &keys, &expect, now)
+                    .unwrap_err();
+            assert!(matches!(err, VerifyError::Act), "{bad_name}: got {err:?}");
+        }
+        let mut builtin = tool_call_claims(now);
+        builtin["act"] = serde_json::json!({"kind": "tool", "name": "builtin/weather", "hash": ""});
+        builtin["args"] =
+            Value::from(digest::action_hash("builtin/weather", br#"{"city":"Ghent"}"#).unwrap());
+        assert!(
+            verify_tool_token(
+                &ed_typed(&ed, TYP_RUNTIME_TOOL, &builtin),
+                &keys,
+                &expect,
+                now
+            )
+            .is_ok()
+        );
+
+        // Approval and agent/grant.
+        let mut approved = tool_call_claims(now);
+        approved["approval"] = Value::from("apv_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
+        let got = verify_tool_token(
+            &ed_typed(&ed, TYP_RUNTIME_TOOL, &approved),
+            &keys,
+            &expect,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            got.approval.as_deref(),
+            Some("apv_01JFQ7Z8K3M9X2C4V6B8N0P1R3")
+        );
+        let mut with_agent = tool_call_claims(now);
+        with_agent["agent"] = Value::from("agt_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
+        with_agent["grant"] = Value::from("grn_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
+        let got = verify_tool_token(
+            &ed_typed(&ed, TYP_RUNTIME_TOOL, &with_agent),
+            &keys,
+            &expect,
+            now,
+        )
+        .unwrap();
+        assert_eq!(got.agent.as_deref(), Some("agt_01JFQ7Z8K3M9X2C4V6B8N0P1R3"));
+        assert_eq!(got.grant.as_deref(), Some("grn_01JFQ7Z8K3M9X2C4V6B8N0P1R3"));
+
+        // Method/typ binding: a list token or call token is refused at tools/call.
+        let list_payload = serde_json::json!({
+            "iss": "agent-runtime:test",
+            "aud": "tools-aud",
+            "app": tool_app_key(),
+            "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "act": {"kind": "runtime", "name": "toolgw", "hash": ""},
+            "scope": "tools/list",
+            "jti": "list_jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "iat": now - 10,
+            "exp": now + 50
+        });
+        assert_eq!(
+            verify_tool_token(
+                &ed_typed(&ed, TYP_RUNTIME_TOOL_LIST, &list_payload),
+                &keys,
+                &expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Typ
+        );
+        assert_eq!(
+            verify_tool_token(
+                &ed_typed(&ed, "runtime-call+jwt", &tool_call_claims(now)),
+                &keys,
+                &expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Typ
+        );
+
+        // Claim refusal paths for tools/call.
+        let assert_err = |claims: &Value, want: VerifyError, name: &str| {
+            assert_eq!(
+                verify_tool_token(
+                    &ed_typed(&ed, TYP_RUNTIME_TOOL, claims),
+                    &keys,
+                    &expect,
+                    now
+                )
+                .unwrap_err(),
+                want,
+                "{name}"
+            );
+        };
+        let mut bad = tool_call_claims(now);
+        bad["iss"] = Value::from("agent-runtime:other");
+        assert_err(&bad, VerifyError::Iss, "iss");
+        let mut bad = tool_call_claims(now);
+        bad["aud"] = Value::from("other-aud");
+        assert_err(&bad, VerifyError::Aud, "aud");
+        let mut bad = tool_call_claims(now);
+        bad["app"] = Value::from("ap_00000000000000000000000000000000");
+        assert_err(&bad, VerifyError::App, "app mismatch");
+        // The app claim's own format is checked too, even when it matches the
+        // expected value.
+        let mut bad_app = tool_call_claims(now);
+        bad_app["app"] = Value::from("not-an-app-key");
+        let mut bad_app_expect = tool_call_expect();
+        bad_app_expect.app = "not-an-app-key".into();
+        assert_eq!(
+            verify_tool_token(
+                &ed_typed(&ed, TYP_RUNTIME_TOOL, &bad_app),
+                &keys,
+                &bad_app_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
+        // The scope must be the bare leaf of the qualified act name.
+        let mut bad_scope = tool_call_claims(now);
+        bad_scope["scope"] = Value::from("forecast");
+        let mut forecast_expect = tool_call_expect();
+        forecast_expect.scope = "forecast".into();
+        assert_eq!(
+            verify_tool_token(
+                &ed_typed(&ed, TYP_RUNTIME_TOOL, &bad_scope),
+                &keys,
+                &forecast_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Act
+        );
+        let mut bad = tool_call_claims(now);
+        bad["scope"] = Value::from("search");
+        assert_err(&bad, VerifyError::Scope, "scope");
+        let mut bad = tool_call_claims(now);
+        bad["args"] =
+            Value::from(digest::action_hash("app/weather", br#"{"city":"Paris"}"#).unwrap());
+        assert_err(&bad, VerifyError::Args, "tampered args");
+        let mut bad = tool_call_claims(now);
+        bad["args"] = Value::from("not-a-digest");
+        assert_err(&bad, VerifyError::Args, "malformed args claim");
+        let mut bad = tool_call_claims(now);
+        bad.as_object_mut().unwrap().remove("args");
+        assert_err(&bad, VerifyError::Claims, "missing args");
+        let mut bad = tool_call_claims(now);
+        bad["act"] = serde_json::json!({"kind": "runtime", "name": "agent-runtime", "hash": ""});
+        assert_err(&bad, VerifyError::Act, "runtime act");
+        let mut bad = tool_call_claims(now);
+        bad["act"] = serde_json::json!({"kind": "skill", "name": "app/weather", "hash": format!("sha256:{}", "b".repeat(64))});
+        assert_err(&bad, VerifyError::Act, "skill act");
+        let mut bad = tool_call_claims(now);
+        bad["label"] = serde_json::json!({"level": "secret", "compartments": []});
+        assert_err(&bad, VerifyError::Claims, "bad label");
+        let mut bad = tool_call_claims(now);
+        bad["nbf"] = Value::from(now);
+        assert_err(&bad, VerifyError::Claims, "nbf");
+        let mut bad = tool_call_claims(now);
+        bad["approval"] = Value::from("");
+        assert_err(&bad, VerifyError::Claims, "empty approval");
+        let mut bad = tool_call_claims(now);
+        bad["exp"] = Value::from(now - 10);
+        assert_err(&bad, VerifyError::Exp, "expired");
+        // Changed arguments bytes fail the action-hash check.
+        let mut expect_changed = tool_call_expect();
+        expect_changed.arguments_json = br#"{"city":"Paris"}"#.to_vec();
+        assert_eq!(
+            verify_tool_token(&raw, &keys, &expect_changed, now).unwrap_err(),
+            VerifyError::Args
+        );
+    }
+
+    #[test]
+    fn verify_tool_list_token_rules() {
+        let ed = EdFixture::new("ed-kid");
+        let keys = ed.keys();
+        let now = 1_700_000_000i64;
+        let expect = ToolListExpect {
+            iss: "agent-runtime:test".into(),
+            aud: "tools-aud".into(),
+            app: tool_app_key(),
+            tenant: "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
+        };
+        let claims = serde_json::json!({
+            "iss": "agent-runtime:test",
+            "aud": "tools-aud",
+            "app": tool_app_key(),
+            "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "act": {"kind": "runtime", "name": "toolgw", "hash": ""},
+            "scope": "tools/list",
+            "jti": "list_jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "iat": now - 10,
+            "exp": now + 50
+        });
+        let got = verify_tool_list_token(
+            &ed_typed(&ed, TYP_RUNTIME_TOOL_LIST, &claims),
+            &keys,
+            &expect,
+            now,
+        )
+        .unwrap();
+        assert_eq!(got.act.name, "toolgw");
+        assert_eq!(got.scope, "tools/list");
+
+        // A call token is refused at tools/list.
+        assert_eq!(
+            verify_tool_list_token(
+                &ed_typed(&ed, TYP_RUNTIME_TOOL, &claims),
+                &keys,
+                &expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Typ
+        );
+        let assert_err = |patch: &Value, want: VerifyError, name: &str| {
+            let mut c = claims.clone();
+            for (k, v) in patch.as_object().unwrap() {
+                if v.is_null() {
+                    c.as_object_mut().unwrap().remove(k);
+                } else {
+                    c[k] = v.clone();
+                }
+            }
+            assert_eq!(
+                verify_tool_list_token(
+                    &ed_typed(&ed, TYP_RUNTIME_TOOL_LIST, &c),
+                    &keys,
+                    &expect,
+                    now
+                )
+                .unwrap_err(),
+                want,
+                "{name}"
+            );
+        };
+        assert_err(
+            &serde_json::json!({"scope":"tools/call"}),
+            VerifyError::Scope,
+            "scope",
+        );
+        assert_err(
+            &serde_json::json!({"act":{"kind":"runtime","name":"agent-runtime","hash":""}}),
+            VerifyError::Act,
+            "act",
+        );
+        assert_err(
+            &serde_json::json!({"sub":"idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3"}),
+            VerifyError::Claims,
+            "sub",
+        );
+        assert_err(
+            &serde_json::json!({"mjti":"jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3"}),
+            VerifyError::Claims,
+            "mjti",
+        );
+        assert_err(
+            &serde_json::json!({"label":{"level":"internal","compartments":[]}}),
+            VerifyError::Claims,
+            "label",
+        );
+        assert_err(
+            &serde_json::json!({"args":format!("sha256:{}", "a".repeat(64))}),
+            VerifyError::Claims,
+            "args",
+        );
+        assert_err(
+            &serde_json::json!({"approval":"apv_01JFQ7Z8K3M9X2C4V6B8N0P1R3"}),
+            VerifyError::Claims,
+            "approval",
+        );
+        assert_err(&serde_json::json!({"nbf":now}), VerifyError::Claims, "nbf");
+        assert_err(
+            &serde_json::json!({"iss":"agent-runtime:other"}),
+            VerifyError::Iss,
+            "iss",
+        );
+        assert_err(
+            &serde_json::json!({"aud":"other-aud"}),
+            VerifyError::Aud,
+            "aud",
+        );
+        assert_err(
+            &serde_json::json!({"tenant":"org_other"}),
+            VerifyError::Claims,
+            "tenant",
+        );
+        assert_err(
+            &serde_json::json!({"app":"ap_00000000000000000000000000000000"}),
+            VerifyError::App,
+            "app",
+        );
+        let mut expired = claims.clone();
+        expired["exp"] = Value::from(now - 10);
+        assert_eq!(
+            verify_tool_list_token(
+                &ed_typed(&ed, TYP_RUNTIME_TOOL_LIST, &expired),
+                &keys,
+                &expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Exp
+        );
+    }
+
+    #[test]
+    fn verify_runless_call_tokens() {
+        let ed = EdFixture::new("ed-kid");
+        let keys = ed.keys();
+        let now = 1_700_000_000i64;
+
+        // Job call token (§2.5, §12b).
+        let job_expect = JobCallExpect {
+            iss: "agent-runtime:test".into(),
+            aud: "kin-files".into(),
+            tenant: "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
+            job: "job_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
+        };
+        let job_claims = serde_json::json!({
+            "iss": "agent-runtime:test",
+            "aud": "kin-files",
+            "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "job": "job_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "act": {"kind": "runtime", "name": "agent-runtime", "hash": ""},
+            "scope": "jobs.report",
+            "jti": "job_jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "iat": now - 10,
+            "exp": now + 50
+        });
+        let raw = ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &job_claims);
+        let got = verify_job_call_token(&raw, &keys, &job_expect, now).unwrap();
+        assert_eq!(got.job, job_expect.job);
+        assert_eq!(got.scope, "jobs.report");
+        // A real job token has no sub/thread/mjti and is refused as a base call
+        // token; the base typ is refused as a job token.
+        assert_eq!(
+            verify_call_token(
+                &raw,
+                &keys,
+                &CallExpect {
+                    iss: job_expect.iss.clone(),
+                    aud: job_expect.aud.clone(),
+                    scope: "jobs.report".into(),
+                },
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Typ
+        );
+        assert_eq!(
+            verify_job_call_token(
+                &ed_typed(&ed, "runtime-call+jwt", &job_claims),
+                &keys,
+                &job_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Typ
+        );
+        // A base call token cannot carry a run-less scope.
+        let base_claims = serde_json::json!({
+            "iss": "agent-runtime:test",
+            "aud": "kin-files",
+            "sub": "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "space": "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "thread": "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "mjti": "jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "act": {"kind": "runtime", "name": "agent-runtime", "hash": ""},
+            "scope": "jobs.report",
+            "jti": "base_jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "iat": now - 10,
+            "exp": now + 50
+        });
+        assert_eq!(
+            verify_call_token(
+                &ed_typed(&ed, "runtime-call+jwt", &base_claims),
+                &keys,
+                &CallExpect {
+                    iss: job_expect.iss.clone(),
+                    aud: job_expect.aud.clone(),
+                    scope: "jobs.report".into(),
+                },
+                now,
+            )
+            .unwrap_err(),
+            VerifyError::Act
+        );
+        let mut bad_job = job_claims.clone();
+        bad_job["scope"] = Value::from("connect.report");
+        assert_eq!(
+            verify_job_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &bad_job),
+                &keys,
+                &job_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Scope
+        );
+        let mut bad_job = job_claims.clone();
+        bad_job["sub"] = Value::from("idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
+        assert_eq!(
+            verify_job_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &bad_job),
+                &keys,
+                &job_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Claims
+        );
+        let mut bad_expect = job_expect.clone();
+        bad_expect.job = "job_other".into();
+        assert_eq!(
+            verify_job_call_token(&raw, &keys, &bad_expect, now).unwrap_err(),
+            VerifyError::Claims
+        );
+
+        // Connect call token (§2.5, §12d.4).
+        let connect_expect = ConnectCallExpect {
+            iss: "agent-runtime:test".into(),
+            aud: "kin-files".into(),
+            tenant: "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
+            intent: "int_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
+        };
+        let connect_claims = serde_json::json!({
+            "iss": "agent-runtime:test",
+            "aud": "kin-files",
+            "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "intent": "int_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "act": {"kind": "runtime", "name": "agent-runtime", "hash": ""},
+            "scope": "connect.report",
+            "jti": "conn_jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "iat": now - 10,
+            "exp": now + 50
+        });
+        let raw = ed_typed(&ed, TYP_RUNTIME_CONNECT_CALL, &connect_claims);
+        let got = verify_connect_call_token(&raw, &keys, &connect_expect, now).unwrap();
+        assert_eq!(got.intent, connect_expect.intent);
+        assert_eq!(
+            verify_connect_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &connect_claims),
+                &keys,
+                &connect_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Typ
+        );
+        let mut bad_connect = connect_claims.clone();
+        bad_connect["scope"] = Value::from("jobs.report");
+        assert_eq!(
+            verify_connect_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_CONNECT_CALL, &bad_connect),
+                &keys,
+                &connect_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::Scope
+        );
+
+        // Sync call token (§2.5, §12d.6), both scopes.
+        for scope in ["commands.sync", "connections.report"] {
+            let expect = SyncCallExpect {
+                iss: "agent-runtime:test".into(),
+                aud: "kin-files".into(),
+                scope: scope.into(),
+            };
+            let claims = serde_json::json!({
+                "iss": "agent-runtime:test",
+                "aud": "kin-files",
+                "act": {"kind": "runtime", "name": "agent-runtime", "hash": ""},
+                "scope": scope,
+                "jti": "sync_jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+                "iat": now - 10,
+                "exp": now + 50
+            });
+            let raw = ed_typed(&ed, TYP_RUNTIME_SYNC_CALL, &claims);
+            assert_eq!(
+                verify_sync_call_token(&raw, &keys, &expect, now)
+                    .unwrap()
+                    .scope,
+                scope
+            );
+            let mut with_tenant = claims.clone();
+            with_tenant["tenant"] = Value::from("org_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
+            assert_eq!(
+                verify_sync_call_token(
+                    &ed_typed(&ed, TYP_RUNTIME_SYNC_CALL, &with_tenant),
+                    &keys,
+                    &expect,
+                    now
+                )
+                .unwrap_err(),
+                VerifyError::Claims
+            );
+            let mut bad_scope = claims.clone();
+            bad_scope["scope"] = Value::from("not.a.scope");
+            assert_eq!(
+                verify_sync_call_token(
+                    &ed_typed(&ed, TYP_RUNTIME_SYNC_CALL, &bad_scope),
+                    &keys,
+                    &expect,
+                    now
+                )
+                .unwrap_err(),
+                VerifyError::Scope
+            );
+        }
+    }
+
     #[test]
     fn signed_objects_verify_in_runtime() {
         let fixture: Value =
@@ -1724,7 +2456,7 @@ mod ring_tests {
         }
         assert_eq!(
             agent_runtime_sdk::CONTRACT_COMMIT,
-            "b3f9fd4df80891a22bb2253a06c1cb27cd460115"
+            "2078da42cf6b511aef4f06865c4c13f7c7c5cfe1"
         );
     }
 
@@ -1744,6 +2476,14 @@ mod ring_tests {
             .sign_raw(TYP_MESSAGE, b"{\"canary\":\"token\"}")
             .unwrap();
 
+        assert_eq!(
+            format!("{:?}", f.signer),
+            "SigningKey { kid: \"canary-kid\" }"
+        );
+        assert_eq!(
+            format!("{:#?}", f.signer),
+            "SigningKey {\n    kid: \"canary-kid\",\n}"
+        );
         let renderings = [
             format!("{:?}", f.signer),
             format!("{:#?}", f.signer),

@@ -33,3 +33,28 @@ jobs:
 
       - name: check
         run: mise run check
+
+  sdk-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: sdk/rust
+    steps:
+      # Pinned by commit; Renovate updates the comment and SHA together.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # mise.toml pins Rust, cargo-deny and cargo-audit.
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
+        with:
+          install: true
+          cache: true
+
+      - name: cargo test
+        run: cargo test
+
+      - name: cargo test (ring only)
+        run: cargo test --no-default-features --features ring
+
+      - name: cargo deny
+        run: cargo deny check

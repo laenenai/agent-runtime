@@ -49,8 +49,10 @@ pub fn canonicalize(raw: &[u8]) -> Result<Vec<u8>, JcsError> {
 
 /// Canonicalize an owned `serde_json::Value`.
 ///
-/// Numbers are validated from their exact written form when parsed with
-/// `serde_json`'s `arbitrary_precision` feature, which this crate enables.
+/// The default `serde_json` build has `arbitrary_precision` off, so a `Value`
+/// carries an already-parsed number (a float above 2^53 has been rounded).
+/// Callers that need the written form checked exactly use `canonicalize` on
+/// bytes instead.
 pub fn canonicalize_value(value: &Value) -> Result<Vec<u8>, JcsError> {
     match value {
         Value::Null => Ok(b"null".to_vec()),
@@ -391,9 +393,9 @@ fn canonical_number(text: &str) -> Result<Vec<u8>, JcsError> {
     let mut digits: Vec<u8> = Vec::with_capacity(int_part.len() + frac_part.len());
     digits.extend(int_part.bytes().map(|b| b - b'0'));
     digits.extend(frac_part.bytes().map(|b| b - b'0'));
-    let explicit_exp: i64 = match exp_part {
-        Some(e) => e.parse().map_err(|_| JcsError::InvalidJson)?,
-        None => 0,
+    let exp = match exp_part {
+        Some(e) => parse_exponent(e),
+        None => Exponent::Finite(0),
     };
     // Strip leading zero digits; value = digits * 10^scale.
     let mut first = 0;
@@ -401,36 +403,37 @@ fn canonical_number(text: &str) -> Result<Vec<u8>, JcsError> {
         first += 1;
     }
     let digits = &digits[first..];
-    let scale = explicit_exp - frac_part.len() as i64;
-    if !digits.is_empty() {
-        let int_digits = digits.len() as i64 + scale;
-        let safe_digits: [u8; 16] = [9, 0, 0, 7, 1, 9, 9, 2, 5, 4, 7, 4, 0, 9, 9, 2]; // 2^53
-        if int_digits > safe_digits.len() as i64 {
+    if digits.is_empty() {
+        return Ok(b"0".to_vec());
+    }
+    let scale = match exp {
+        Exponent::PositiveHuge => return Err(JcsError::UnsafeNumber),
+        Exponent::NegativeHuge => return Ok(b"0".to_vec()),
+        Exponent::Finite(e) => e.saturating_sub(frac_part.len() as i128),
+    };
+    let int_digits = (digits.len() as i128).saturating_add(scale);
+    let safe_digits: [u8; 16] = [9, 0, 0, 7, 1, 9, 9, 2, 5, 4, 7, 4, 0, 9, 9, 2]; // 2^53
+    if int_digits > safe_digits.len() as i128 {
+        return Err(JcsError::UnsafeNumber);
+    }
+    if int_digits == safe_digits.len() as i128 && scale >= 0 {
+        let mut compared = digits.to_vec();
+        let zeros = usize::try_from(scale).map_err(|_| JcsError::UnsafeNumber)?;
+        compared.extend(std::iter::repeat_n(0u8, zeros));
+        if compared.as_slice() > safe_digits.as_slice() {
             return Err(JcsError::UnsafeNumber);
         }
-        if int_digits == safe_digits.len() as i64 && scale >= 0 {
-            let mut compared = digits.to_vec();
-            compared.extend(std::iter::repeat_n(0u8, scale as usize));
-            if compared.as_slice() > safe_digits.as_slice() {
-                return Err(JcsError::UnsafeNumber);
-            }
-        } else if int_digits == safe_digits.len() as i64 && scale < 0 {
-            // Compare the integer digits; if they equal 2^53, any non-zero
-            // fraction makes the written magnitude strictly larger.
-            let int_len = (int_digits) as usize;
-            let int_part_digits = &digits[..int_len];
-            if int_part_digits > safe_digits.as_slice() {
-                return Err(JcsError::UnsafeNumber);
-            }
-            if int_part_digits == safe_digits.as_slice()
-                && digits[int_len..].iter().any(|&d| d != 0)
-            {
-                return Err(JcsError::UnsafeNumber);
-            }
+    } else if int_digits == safe_digits.len() as i128 && scale < 0 {
+        // Compare the integer digits; if they equal 2^53, any non-zero
+        // fraction makes the written magnitude strictly larger.
+        let int_len = int_digits as usize;
+        let int_part_digits = &digits[..int_len];
+        if int_part_digits > safe_digits.as_slice() {
+            return Err(JcsError::UnsafeNumber);
         }
-        // If int_digits is negative the value is below 1 and safe; if it is
-        // less than 16, a 16-digit or shorter integer is below 2^53? Not
-        // necessarily for 16 digits with int_digits < 16: those are < 10^15.
+        if int_part_digits == safe_digits.as_slice() && digits[int_len..].iter().any(|&d| d != 0) {
+            return Err(JcsError::UnsafeNumber);
+        }
     }
     let x: f64 = text.parse().map_err(|_| JcsError::InvalidJson)?;
     if !x.is_finite() {
@@ -478,6 +481,35 @@ fn canonical_number(text: &str) -> Result<Vec<u8>, JcsError> {
         out.push_str(&e.abs().to_string());
     }
     Ok(out.into_bytes())
+}
+
+enum Exponent {
+    Finite(i128),
+    PositiveHuge,
+    NegativeHuge,
+}
+
+fn parse_exponent(text: &str) -> Exponent {
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let mut magnitude: u128 = 0;
+    for b in digits.bytes() {
+        // The scanner guarantees ASCII digits here.
+        let digit = u128::from(b - b'0');
+        magnitude = magnitude.saturating_mul(10).saturating_add(digit);
+        if magnitude > i128::MAX as u128 {
+            return if negative {
+                Exponent::NegativeHuge
+            } else {
+                Exponent::PositiveHuge
+            };
+        }
+    }
+    let signed = magnitude as i128;
+    Exponent::Finite(if negative { -signed } else { signed })
 }
 
 fn shortest_digits(repr: &str) -> Result<(String, i64), JcsError> {

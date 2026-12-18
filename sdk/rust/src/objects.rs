@@ -39,6 +39,7 @@ pub enum ObjectError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Label {
     pub level: String,
     pub compartments: Vec<String>,

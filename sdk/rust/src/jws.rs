@@ -240,24 +240,26 @@ fn verify_with_jwk(
     Err(JwsError::RingUnavailable)
 }
 
+fn signing_header(alg: Algorithm, kid: &str, typ: &str) -> Result<Vec<u8>, JwsError> {
+    let header_value = serde_json::json!({
+        "alg": alg.as_str(),
+        "kid": kid,
+        "typ": typ,
+    });
+    serde_json::to_vec(&header_value).map_err(|_| JwsError::Header)
+}
+
 /// Sign payload bytes as a compact ES256 JWS with `typ`.
 #[cfg(feature = "ring")]
 pub fn sign_es256(key: &SigningKey, typ: &str, payload: &[u8]) -> Result<String, JwsError> {
     use ring::rand::SystemRandom;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 
-    let header_value = serde_json::json!({
-        "alg": Algorithm::Es256.as_str(),
-        "kid": key.kid(),
-        "typ": typ,
-    });
-    let header = serde_json::to_vec(&header_value).map_err(|_| JwsError::Header)?;
+    let pair = key.ecdsa_pair()?;
+    let header = signing_header(Algorithm::Es256, key.kid(), typ)?;
     let h64 = URL_SAFE_NO_PAD.encode(&header);
     let p64 = URL_SAFE_NO_PAD.encode(payload);
     let signing_input = format!("{h64}.{p64}");
     let rng = SystemRandom::new();
-    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, key.pkcs8(), &rng)
-        .map_err(|_| JwsError::Key)?;
     let sig = pair
         .sign(&rng, signing_input.as_bytes())
         .map_err(|_| JwsError::Signature)?;
@@ -269,5 +271,25 @@ pub fn sign_es256(key: &SigningKey, typ: &str, payload: &[u8]) -> Result<String,
 
 #[cfg(not(feature = "ring"))]
 pub fn sign_es256(_key: &SigningKey, _typ: &str, _payload: &[u8]) -> Result<String, JwsError> {
+    Err(JwsError::RingUnavailable)
+}
+
+/// Sign payload bytes as a compact EdDSA JWS with `typ`.
+#[cfg(feature = "ring")]
+pub fn sign_eddsa(key: &SigningKey, typ: &str, payload: &[u8]) -> Result<String, JwsError> {
+    let pair = key.ed25519_pair()?;
+    let header = signing_header(Algorithm::EdDsa, key.kid(), typ)?;
+    let h64 = URL_SAFE_NO_PAD.encode(&header);
+    let p64 = URL_SAFE_NO_PAD.encode(payload);
+    let signing_input = format!("{h64}.{p64}");
+    let sig = pair.sign(signing_input.as_bytes());
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(sig.as_ref())
+    ))
+}
+
+#[cfg(not(feature = "ring"))]
+pub fn sign_eddsa(_key: &SigningKey, _typ: &str, _payload: &[u8]) -> Result<String, JwsError> {
     Err(JwsError::RingUnavailable)
 }

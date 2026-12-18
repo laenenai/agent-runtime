@@ -1,10 +1,27 @@
-//! Verification of the runtime's `runtime-call+jwt` call tokens.
+//! Verification of the runtime's EdDSA tokens: call tokens (§2.5, §12b,
+//! §12d), tool call and list tokens (§12f), and the typed run-less tokens.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::jcs;
 use crate::jws::{Algorithm, JwkSet, JwsError, verify_compact};
+use crate::objects::Label;
 
 pub const TYP_RUNTIME_CALL: &str = "runtime-call+jwt";
+pub const TYP_RUNTIME_JOB_CALL: &str = "runtime-job-call+jwt";
+pub const TYP_RUNTIME_CONNECT_CALL: &str = "runtime-connect-call+jwt";
+pub const TYP_RUNTIME_SYNC_CALL: &str = "runtime-sync-call+jwt";
+pub const TYP_RUNTIME_TOOL: &str = "runtime-tool+jwt";
+pub const TYP_RUNTIME_TOOL_LIST: &str = "runtime-tool-list+jwt";
+
+pub const METHOD_TOOLS_CALL: &str = "tools/call";
+pub const METHOD_TOOLS_LIST: &str = "tools/list";
+pub const SCOPE_JOBS_REPORT: &str = "jobs.report";
+pub const SCOPE_CONNECT_REPORT: &str = "connect.report";
+pub const SCOPE_COMMANDS_SYNC: &str = "commands.sync";
+pub const SCOPE_CONNECTIONS_REPORT: &str = "connections.report";
+
 pub const LEEWAY_SECONDS: i64 = 60;
 pub const CALL_MAX_LIFETIME_SECONDS: i64 = 60;
 const MAX_TOKEN_BYTES: usize = 2048;
@@ -17,7 +34,7 @@ pub struct CallExpect {
     pub scope: String,
 }
 
-/// Refusals from call-token verification. Each names a rule, never a value.
+/// Refusals from runtime-token verification. Each names a rule, never a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyError {
     #[error("format")]
@@ -36,10 +53,14 @@ pub enum VerifyError {
     Iss,
     #[error("aud")]
     Aud,
+    #[error("app")]
+    App,
     #[error("scope")]
     Scope,
     #[error("act")]
     Act,
+    #[error("args")]
+    Args,
     #[error("iat")]
     Iat,
     #[error("exp")]
@@ -89,25 +110,7 @@ pub fn verify_call_token(
     expect: &CallExpect,
     now: i64,
 ) -> Result<CallTokenClaims, VerifyError> {
-    if raw.len() > MAX_TOKEN_BYTES {
-        return Err(VerifyError::Format);
-    }
-    let verified =
-        verify_compact(raw, Algorithm::EdDsa, TYP_RUNTIME_CALL, keys).map_err(|e| match e {
-            JwsError::Format => VerifyError::Format,
-            JwsError::Header => VerifyError::Header,
-            JwsError::Alg => VerifyError::Alg,
-            JwsError::Kid => VerifyError::Kid,
-            JwsError::Typ => VerifyError::Typ,
-            JwsError::Signature => VerifyError::Signature,
-            JwsError::Key => VerifyError::Claims,
-            JwsError::RingUnavailable => VerifyError::RingUnavailable,
-        })?;
-    // Signed objects are I-JSON: duplicate members, lone surrogates and
-    // non-JSON input are refused before the claim view is decoded.
-    crate::jcs::canonicalize(&verified.payload).map_err(|_| VerifyError::Claims)?;
-    let mut claims: CallTokenClaims =
-        serde_json::from_slice(&verified.payload).map_err(|_| VerifyError::Claims)?;
+    let mut claims: CallTokenClaims = verify_eddsa(raw, keys, TYP_RUNTIME_CALL)?;
 
     if claims.iss != expect.iss {
         return Err(VerifyError::Iss);
@@ -137,40 +140,79 @@ pub fn verify_call_token(
         return Err(VerifyError::Claims);
     }
 
-    // Time rules of §2.7: ±60 s leeway, lifetime measured from iat.
-    if claims.iat <= 0 || claims.exp <= 0 {
-        return Err(VerifyError::Iat);
-    }
-    if claims.iat > now + LEEWAY_SECONDS {
-        return Err(VerifyError::Iat);
-    }
-    if claims.exp <= claims.iat || claims.exp - claims.iat > CALL_MAX_LIFETIME_SECONDS {
-        return Err(VerifyError::Exp);
-    }
-    if claims.exp > now + CALL_MAX_LIFETIME_SECONDS + LEEWAY_SECONDS {
-        return Err(VerifyError::Exp);
-    }
-    if now > claims.exp + LEEWAY_SECONDS {
-        return Err(VerifyError::Exp);
-    }
-
+    check_time(claims.iat, claims.exp, now)?;
     validate_act(&claims.scope, &claims.act)?;
+    let (agent, grant) = normalize_agent_grant(claims.agent, claims.grant)?;
+    claims.agent = agent;
+    claims.grant = grant;
+    Ok(claims)
+}
 
-    let agent = claims.agent.as_deref().filter(|s| !s.is_empty());
-    let grant = claims.grant.as_deref().filter(|s| !s.is_empty());
-    if let Some(agent) = agent {
+fn verify_eddsa<T: DeserializeOwned>(
+    raw: &str,
+    keys: &JwkSet,
+    expected_typ: &str,
+) -> Result<T, VerifyError> {
+    if raw.len() > MAX_TOKEN_BYTES {
+        return Err(VerifyError::Format);
+    }
+    let verified =
+        verify_compact(raw, Algorithm::EdDsa, expected_typ, keys).map_err(map_jws_error)?;
+    // Signed objects are I-JSON: duplicate members, lone surrogates and
+    // non-JSON input are refused before the claim view is decoded.
+    jcs::canonicalize(&verified.payload).map_err(|_| VerifyError::Claims)?;
+    serde_json::from_slice(&verified.payload).map_err(|_| VerifyError::Claims)
+}
+
+fn map_jws_error(err: JwsError) -> VerifyError {
+    match err {
+        JwsError::Format => VerifyError::Format,
+        JwsError::Header => VerifyError::Header,
+        JwsError::Alg => VerifyError::Alg,
+        JwsError::Kid => VerifyError::Kid,
+        JwsError::Typ => VerifyError::Typ,
+        JwsError::Signature => VerifyError::Signature,
+        JwsError::Key => VerifyError::Claims,
+        JwsError::RingUnavailable => VerifyError::RingUnavailable,
+    }
+}
+
+fn check_time(iat: i64, exp: i64, now: i64) -> Result<(), VerifyError> {
+    if iat <= 0 || exp <= 0 {
+        return Err(VerifyError::Iat);
+    }
+    if iat > now + LEEWAY_SECONDS {
+        return Err(VerifyError::Iat);
+    }
+    if exp <= iat || exp - iat > CALL_MAX_LIFETIME_SECONDS {
+        return Err(VerifyError::Exp);
+    }
+    if exp > now + CALL_MAX_LIFETIME_SECONDS + LEEWAY_SECONDS {
+        return Err(VerifyError::Exp);
+    }
+    if now > exp + LEEWAY_SECONDS {
+        return Err(VerifyError::Exp);
+    }
+    Ok(())
+}
+
+fn normalize_agent_grant(
+    agent: Option<String>,
+    grant: Option<String>,
+) -> Result<(Option<String>, Option<String>), VerifyError> {
+    let agent = agent.filter(|s| !s.is_empty());
+    let grant = grant.filter(|s| !s.is_empty());
+    if let Some(agent) = agent.as_deref() {
         if !valid_agent_id(agent) {
             return Err(VerifyError::Claims);
         }
     }
-    if let Some(grant) = grant {
+    if let Some(grant) = grant.as_deref() {
         if agent.is_none() || !valid_agent_id(grant) {
             return Err(VerifyError::Claims);
         }
     }
-    claims.agent = agent.map(ToOwned::to_owned);
-    claims.grant = grant.map(ToOwned::to_owned);
-    Ok(claims)
+    Ok((agent, grant))
 }
 
 fn validate_act(scope: &str, act: &Actor) -> Result<(), VerifyError> {
@@ -182,11 +224,7 @@ fn validate_act(scope: &str, act: &Actor) -> Result<(), VerifyError> {
         | "run.context"
         | "run.land"
         | "run.transcript_grant"
-        | "run.signal"
-        | "jobs.report"
-        | "connect.report"
-        | "commands.sync"
-        | "connections.report" => &["runtime"][..],
+        | "run.signal" => &["runtime"][..],
         "memory.search"
         | "memory.write"
         | "memory.forget"
@@ -201,24 +239,29 @@ fn validate_act(scope: &str, act: &Actor) -> Result<(), VerifyError> {
         return Err(VerifyError::Act);
     }
     match act.kind.as_str() {
-        "runtime" => {
-            if act.name != "agent-runtime" || !act.hash.is_empty() {
-                return Err(VerifyError::Act);
-            }
-        }
+        "runtime" => validate_runtime_act(act, "agent-runtime"),
         "skill" => {
-            if !valid_qualified_name(&act.name) || !valid_sha256(&act.hash) {
+            if !valid_skill_name(&act.name) || !valid_sha256(&act.hash) {
                 return Err(VerifyError::Act);
             }
+            Ok(())
         }
         "tool" => {
-            if !valid_qualified_name(&act.name) || !act.hash.is_empty() {
+            if !valid_tool_name(&act.name) || !act.hash.is_empty() {
                 return Err(VerifyError::Act);
             }
+            Ok(())
         }
-        _ => return Err(VerifyError::Act),
+        _ => Err(VerifyError::Act),
     }
-    Ok(())
+}
+
+fn validate_runtime_act(act: &Actor, name: &str) -> Result<(), VerifyError> {
+    if act.kind == "runtime" && act.name == name && act.hash.is_empty() {
+        Ok(())
+    } else {
+        Err(VerifyError::Act)
+    }
 }
 
 fn valid_contract_id(s: &str) -> bool {
@@ -226,6 +269,14 @@ fn valid_contract_id(s: &str) -> bool {
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn valid_app_key(s: &str) -> bool {
+    s.len() == 35
+        && s.starts_with("ap_")
+        && s[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn valid_sha256(s: &str) -> bool {
@@ -253,65 +304,452 @@ fn valid_agent_id(s: &str) -> bool {
         && is_crockford_ulid(id)
 }
 
-fn valid_qualified_name(s: &str) -> bool {
-    if s == "agent-runtime" {
-        return true;
+fn valid_tool_leaf(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
     }
-    let rest = if let Some(r) = s.strip_prefix("platform/") {
-        r
-    } else if let Some(r) = s.strip_prefix("org/") {
-        r
-    } else if let Some(r) = s.strip_prefix("builtin/") {
-        r
-    } else if let Some(r) = s.strip_prefix("app/") {
-        r
-    } else if let Some(r) = s.strip_prefix("space/spc_") {
-        let Some((id, r)) = split_id_and_tail(r) else {
-            return false;
-        };
-        if !is_crockford_ulid(id) {
-            return false;
-        }
-        r
-    } else if let Some(r) = s.strip_prefix("personal/idn_") {
-        let Some((id, r)) = split_id_and_tail(r) else {
-            return false;
-        };
-        if !is_crockford_ulid(id) {
-            return false;
-        }
-        r
-    } else if let Some(r) = s.strip_prefix("mcp/con_") {
-        let Some((id, r)) = split_id_and_tail(r) else {
-            return false;
-        };
-        if !is_crockford_ulid(id) {
-            return false;
-        }
-        r
-    } else {
-        return false;
-    };
-    let Some(tail) = rest.strip_prefix('/') else {
-        return false;
-    };
-    let mut bytes = tail.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return false;
-    }
-    tail.len() >= 1
-        && tail.len() <= 63
+    (1..=63).contains(&s.len())
         && bytes.all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
 }
 
-fn split_id_and_tail(s: &str) -> Option<(&str, &str)> {
-    if s.len() < 26 {
+fn valid_provider_name(s: &str) -> bool {
+    if matches!(s, "app" | "builtin" | "mcp" | "local") {
+        return false;
+    }
+    let mut bytes = s.bytes();
+    matches!(bytes.next(), Some(first) if first.is_ascii_lowercase())
+        && (2..=31).contains(&s.len())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn strip_ulid_segment<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(prefix)?;
+    if rest.len() < 27 {
         return None;
     }
-    Some((&s[..26], &s[26..]))
+    let (id, tail) = rest.split_at(26);
+    if !is_crockford_ulid(id) {
+        return None;
+    }
+    tail.strip_prefix('/')
+}
+
+fn valid_skill_name(s: &str) -> bool {
+    if s.len() > 128 {
+        return false;
+    }
+    let tail = if let Some(t) = s.strip_prefix("platform/") {
+        t
+    } else if let Some(t) = s.strip_prefix("org/") {
+        t
+    } else if let Some(t) = strip_ulid_segment(s, "space/spc_") {
+        t
+    } else if let Some(t) = strip_ulid_segment(s, "personal/idn_") {
+        t
+    } else {
+        return false;
+    };
+    valid_tool_leaf(tail)
+}
+
+fn valid_tool_name(s: &str) -> bool {
+    if s.len() > 128 {
+        return false;
+    }
+    let tail = if let Some(t) = s.strip_prefix("builtin/") {
+        t
+    } else if let Some(t) = s.strip_prefix("app/") {
+        t
+    } else if let Some(t) = strip_ulid_segment(s, "mcp/con_") {
+        t
+    } else if let Some((provider, t)) = s.split_once('/') {
+        if !valid_provider_name(provider) {
+            return false;
+        }
+        t
+    } else {
+        return false;
+    };
+    valid_tool_leaf(tail)
+}
+
+fn valid_label(label: &Label) -> bool {
+    if !matches!(
+        label.level.as_str(),
+        "public" | "internal" | "confidential" | "restricted"
+    ) {
+        return false;
+    }
+    if label.compartments.len() > 32 {
+        return false;
+    }
+    for pair in label.compartments.windows(2) {
+        if pair[0] >= pair[1] {
+            return false;
+        }
+    }
+    label.compartments.iter().all(|c| {
+        !c.is_empty()
+            && c.len() <= 64
+            && c.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !c.starts_with('-')
+            && !c.ends_with('-')
+            && !c.contains("--")
+    })
+}
+
+/// The expected endpoint context for a `runtime-tool+jwt` (`tools/call`,
+/// contract §12f.1). `arguments_json` is the call's arguments object exactly
+/// as received; the verifier recomputes the action hash v1 over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallExpect {
+    pub iss: String,
+    pub aud: String,
+    pub app: String,
+    pub scope: String,
+    pub arguments_json: Vec<u8>,
+}
+
+/// The verified claims of `runtime-tool+jwt` (contract §12f.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallClaims {
+    pub iss: String,
+    pub aud: String,
+    pub app: String,
+    pub sub: String,
+    pub tenant: String,
+    pub space: String,
+    pub thread: String,
+    pub mjti: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    pub act: Actor,
+    pub scope: String,
+    pub args: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+    pub label: Label,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Verify a `runtime-tool+jwt` for `tools/call` (contract §12f.1, §12f.3).
+pub fn verify_tool_token(
+    raw: &str,
+    keys: &JwkSet,
+    expect: &ToolCallExpect,
+    now: i64,
+) -> Result<ToolCallClaims, VerifyError> {
+    let mut claims: ToolCallClaims = verify_eddsa(raw, keys, TYP_RUNTIME_TOOL)?;
+    if claims.iss != expect.iss {
+        return Err(VerifyError::Iss);
+    }
+    if claims.aud != expect.aud {
+        return Err(VerifyError::Aud);
+    }
+    if claims.app != expect.app {
+        return Err(VerifyError::App);
+    }
+    if claims.scope != expect.scope {
+        return Err(VerifyError::Scope);
+    }
+    if !valid_app_key(&claims.app) {
+        return Err(VerifyError::App);
+    }
+    for id in [
+        &claims.iss,
+        &claims.aud,
+        &claims.sub,
+        &claims.tenant,
+        &claims.thread,
+        &claims.mjti,
+        &claims.jti,
+    ] {
+        if !valid_contract_id(id) {
+            return Err(VerifyError::Claims);
+        }
+    }
+    if !claims.space.is_empty() && !valid_contract_id(&claims.space) {
+        return Err(VerifyError::Claims);
+    }
+    if !valid_tool_leaf(&claims.scope) {
+        return Err(VerifyError::Scope);
+    }
+    if claims.act.kind != "tool"
+        || !claims.act.hash.is_empty()
+        || !valid_tool_name(&claims.act.name)
+        || claims.act.name.rsplit_once('/').map(|(_, leaf)| leaf) != Some(claims.scope.as_str())
+    {
+        return Err(VerifyError::Act);
+    }
+    if !valid_sha256(&claims.args) {
+        return Err(VerifyError::Args);
+    }
+    let expected_args = crate::digest::action_hash(&claims.act.name, &expect.arguments_json)
+        .map_err(|_| VerifyError::Args)?;
+    if expected_args != claims.args {
+        return Err(VerifyError::Args);
+    }
+    if let Some(approval) = claims.approval.as_deref() {
+        if !valid_contract_id(approval) {
+            return Err(VerifyError::Claims);
+        }
+    }
+    if !valid_label(&claims.label) {
+        return Err(VerifyError::Claims);
+    }
+    check_time(claims.iat, claims.exp, now)?;
+    let (agent, grant) = normalize_agent_grant(claims.agent, claims.grant)?;
+    claims.agent = agent;
+    claims.grant = grant;
+    Ok(claims)
+}
+
+/// The expected endpoint context for a `runtime-tool-list+jwt` (`tools/list`,
+/// contract §12f.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolListExpect {
+    pub iss: String,
+    pub aud: String,
+    pub app: String,
+    pub tenant: String,
+}
+
+/// The verified claims of `runtime-tool-list+jwt` (contract §12f.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolListClaims {
+    pub iss: String,
+    pub aud: String,
+    pub app: String,
+    pub tenant: String,
+    pub act: Actor,
+    pub scope: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Verify a `runtime-tool-list+jwt` for `tools/list` (contract §12f.2).
+pub fn verify_tool_list_token(
+    raw: &str,
+    keys: &JwkSet,
+    expect: &ToolListExpect,
+    now: i64,
+) -> Result<ToolListClaims, VerifyError> {
+    let claims: ToolListClaims = verify_eddsa(raw, keys, TYP_RUNTIME_TOOL_LIST)?;
+    if claims.iss != expect.iss {
+        return Err(VerifyError::Iss);
+    }
+    if claims.aud != expect.aud {
+        return Err(VerifyError::Aud);
+    }
+    if claims.app != expect.app {
+        return Err(VerifyError::App);
+    }
+    if claims.tenant != expect.tenant {
+        return Err(VerifyError::Claims);
+    }
+    if !valid_app_key(&claims.app) {
+        return Err(VerifyError::App);
+    }
+    for id in [&claims.iss, &claims.aud, &claims.tenant, &claims.jti] {
+        if !valid_contract_id(id) {
+            return Err(VerifyError::Claims);
+        }
+    }
+    validate_runtime_act(&claims.act, "toolgw")?;
+    if claims.scope != METHOD_TOOLS_LIST {
+        return Err(VerifyError::Scope);
+    }
+    check_time(claims.iat, claims.exp, now)?;
+    Ok(claims)
+}
+
+/// The expected endpoint context for a `runtime-job-call+jwt` (contract §2.5,
+/// §12b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobCallExpect {
+    pub iss: String,
+    pub aud: String,
+    pub tenant: String,
+    pub job: String,
+}
+
+/// The verified claims of `runtime-job-call+jwt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobCallTokenClaims {
+    pub iss: String,
+    pub aud: String,
+    pub tenant: String,
+    pub job: String,
+    pub act: Actor,
+    pub scope: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Verify a `runtime-job-call+jwt` for `jobs.report` (contract §2.5, §12b).
+pub fn verify_job_call_token(
+    raw: &str,
+    keys: &JwkSet,
+    expect: &JobCallExpect,
+    now: i64,
+) -> Result<JobCallTokenClaims, VerifyError> {
+    let claims: JobCallTokenClaims = verify_eddsa(raw, keys, TYP_RUNTIME_JOB_CALL)?;
+    if claims.iss != expect.iss {
+        return Err(VerifyError::Iss);
+    }
+    if claims.aud != expect.aud {
+        return Err(VerifyError::Aud);
+    }
+    if claims.tenant != expect.tenant || claims.job != expect.job {
+        return Err(VerifyError::Claims);
+    }
+    for id in [
+        &claims.iss,
+        &claims.aud,
+        &claims.tenant,
+        &claims.job,
+        &claims.jti,
+    ] {
+        if !valid_contract_id(id) {
+            return Err(VerifyError::Claims);
+        }
+    }
+    validate_runtime_act(&claims.act, "agent-runtime")?;
+    if claims.scope != SCOPE_JOBS_REPORT {
+        return Err(VerifyError::Scope);
+    }
+    check_time(claims.iat, claims.exp, now)?;
+    Ok(claims)
+}
+
+/// The expected endpoint context for a `runtime-connect-call+jwt` (contract
+/// §2.5, §12d.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectCallExpect {
+    pub iss: String,
+    pub aud: String,
+    pub tenant: String,
+    pub intent: String,
+}
+
+/// The verified claims of `runtime-connect-call+jwt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectCallTokenClaims {
+    pub iss: String,
+    pub aud: String,
+    pub tenant: String,
+    pub intent: String,
+    pub act: Actor,
+    pub scope: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Verify a `runtime-connect-call+jwt` for `connect.report` (contract §2.5,
+/// §12d.4).
+pub fn verify_connect_call_token(
+    raw: &str,
+    keys: &JwkSet,
+    expect: &ConnectCallExpect,
+    now: i64,
+) -> Result<ConnectCallTokenClaims, VerifyError> {
+    let claims: ConnectCallTokenClaims = verify_eddsa(raw, keys, TYP_RUNTIME_CONNECT_CALL)?;
+    if claims.iss != expect.iss {
+        return Err(VerifyError::Iss);
+    }
+    if claims.aud != expect.aud {
+        return Err(VerifyError::Aud);
+    }
+    if claims.tenant != expect.tenant || claims.intent != expect.intent {
+        return Err(VerifyError::Claims);
+    }
+    for id in [
+        &claims.iss,
+        &claims.aud,
+        &claims.tenant,
+        &claims.intent,
+        &claims.jti,
+    ] {
+        if !valid_contract_id(id) {
+            return Err(VerifyError::Claims);
+        }
+    }
+    validate_runtime_act(&claims.act, "agent-runtime")?;
+    if claims.scope != SCOPE_CONNECT_REPORT {
+        return Err(VerifyError::Scope);
+    }
+    check_time(claims.iat, claims.exp, now)?;
+    Ok(claims)
+}
+
+/// The expected endpoint context for a `runtime-sync-call+jwt` (contract
+/// §2.5, §12d.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncCallExpect {
+    pub iss: String,
+    pub aud: String,
+    pub scope: String,
+}
+
+/// The verified claims of `runtime-sync-call+jwt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncCallTokenClaims {
+    pub iss: String,
+    pub aud: String,
+    pub act: Actor,
+    pub scope: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Verify a `runtime-sync-call+jwt` for `commands.sync` or
+/// `connections.report` (contract §2.5, §12d.6).
+pub fn verify_sync_call_token(
+    raw: &str,
+    keys: &JwkSet,
+    expect: &SyncCallExpect,
+    now: i64,
+) -> Result<SyncCallTokenClaims, VerifyError> {
+    let claims: SyncCallTokenClaims = verify_eddsa(raw, keys, TYP_RUNTIME_SYNC_CALL)?;
+    if claims.iss != expect.iss {
+        return Err(VerifyError::Iss);
+    }
+    if claims.aud != expect.aud {
+        return Err(VerifyError::Aud);
+    }
+    if claims.scope != expect.scope {
+        return Err(VerifyError::Scope);
+    }
+    for id in [&claims.iss, &claims.aud, &claims.scope, &claims.jti] {
+        if !valid_contract_id(id) {
+            return Err(VerifyError::Claims);
+        }
+    }
+    if !matches!(
+        claims.scope.as_str(),
+        SCOPE_COMMANDS_SYNC | SCOPE_CONNECTIONS_REPORT
+    ) {
+        return Err(VerifyError::Scope);
+    }
+    validate_runtime_act(&claims.act, "agent-runtime")?;
+    check_time(claims.iat, claims.exp, now)?;
+    Ok(claims)
 }
