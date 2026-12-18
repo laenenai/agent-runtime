@@ -50,6 +50,16 @@ func SetBeforeApprovalTimeoutTransitionForTest(fn func(approvalID string)) (rest
 	return func() { beforeApprovalTimeoutTransition = prev }
 }
 
+// SetAfterCancelApplyForTest installs a hook invoked after the AppControl/Cancel
+// handler durably writes the cancel record and before it changes any approval
+// record or resolves an awakeable. Returning a non-nil error fails the attempt
+// so Restate retries it, exercising crash recovery.
+func SetAfterCancelApplyForTest(fn func() error) (restore func()) {
+	prev := afterCancelApplyForTest
+	afterCancelApplyForTest = fn
+	return func() { afterCancelApplyForTest = prev }
+}
+
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its
 // coordination state, and returns a function that restores the previous value.
 // It exists only in the test binary so an integration test can watch the state

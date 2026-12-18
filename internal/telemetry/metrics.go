@@ -230,7 +230,10 @@ const (
 	// cannot be decoded and is treated as a stop of its whole tenant key
 	// (plan global constraints).
 	RefusalRecordUndecodable RefusalReason = "record_undecodable"
-	RefusalOther             RefusalReason = "other"
+	// RefusalCancelled counts a message or command refused because its mjti is
+	// cancelled (plan Task 6, §10a).
+	RefusalCancelled RefusalReason = "cancelled"
+	RefusalOther     RefusalReason = "other"
 )
 
 // RefusalReasons returns every reason in the closed set.
@@ -241,7 +244,7 @@ func RefusalReasons() []RefusalReason {
 		RefusalAudience, RefusalExpired, RefusalDigestMismatch,
 		RefusalLabelAboveCeiling, RefusalHoldUnavailable, RefusalCapabilityOff,
 		RefusalRateLimited, RefusalDecisionDeliveryFailed, RefusalRecordUndecodable,
-		RefusalOther,
+		RefusalCancelled, RefusalOther,
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appclient"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -558,6 +559,22 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 
 	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
 	internalID := appauth.InternalThreadID(token.Iss, token.Thread)
+	if a.js != nil {
+		controls, err := appcontrols.Open(ctx, a.js)
+		if err != nil {
+			return "", connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+		}
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		cancelled, readErr := controls.Cancelled(cctx, tenantKey, internalID, token.JTI, time.Now().UTC())
+		cancel()
+		if readErr != nil {
+			return "", connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+		}
+		if cancelled {
+			telemetry.Metrics().AppRefusals.Add(ctx, appName, telemetry.AppTyp("run"), telemetry.RefusalCancelled)
+			return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("the message's mjti was cancelled"))
+		}
+	}
 	key := agent.ThreadKey(tenantKey, internalID)
 	var stored appauth.Settings
 	if err := a.sender.Call(ctx, threadService, key, settingsHandler, nil, &stored); err != nil {

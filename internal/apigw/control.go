@@ -294,8 +294,8 @@ func (a *api) ApplyAppControl(
 	}
 	switch cmd.Action {
 	case "stop", "resume":
-	case "shred", "erase_subject", "disconnect", "offboard_tenant",
-		"cancel_run", "end_thread":
+	case "cancel_run":
+	case "shred", "erase_subject", "disconnect", "offboard_tenant", "end_thread":
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("control action is not implemented"))
 	default:
 		return nil, invalidArgument("action")
@@ -304,6 +304,9 @@ func (a *api) ApplyAppControl(
 	tenantKey := tenancy.KeyFor(cmd.Iss, cmd.Tenant)
 	if err := a.authorizeControlTarget(ctx, tenantKey, cmd); err != nil {
 		return nil, err
+	}
+	if cmd.Action == "cancel_run" {
+		return a.applyCancel(ctx, tenantKey, cmd)
 	}
 	store, err := a.controlRecordStore(ctx)
 	if err != nil {
@@ -318,6 +321,40 @@ func (a *api) ApplyAppControl(
 	out := v1.ApplyAppControlResponse_RESULT_STALE
 	if result == appcontrols.Applied {
 		out = v1.ApplyAppControlResponse_RESULT_APPLIED
+	}
+	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
+}
+
+// applyCancel routes cancel_run to the durable Restate service AppControl/Cancel
+// as a request-response call. There is no idempotency key: the CAS cancel
+// record decides applied vs stale (R2-2). Restate unavailable or a timeout
+// answers Unavailable, never applied.
+func (a *api) applyCancel(ctx context.Context, tenantKey tenancy.Key, cmd appauth.ControlCommand) (*connect.Response[v1.ApplyAppControlResponse], error) {
+	if a.sender == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the control service is unavailable"))
+	}
+	at := appauth.InternalThreadID(cmd.Iss, cmd.Target.ID)
+	if !natsx.ValidID(at) {
+		return nil, invalidArgument("thread id")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var result appcontrols.Result
+	if err := a.sender.Call(callCtx, "AppControl", "", "Cancel", agent.CancelInput{
+		TK:      tenantKey,
+		AT:      at,
+		MJTI:    cmd.Target.MJTI,
+		Command: cmd,
+	}, &result); err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
+	}
+	out := v1.ApplyAppControlResponse_RESULT_STALE
+	switch result {
+	case appcontrols.Applied:
+		out = v1.ApplyAppControlResponse_RESULT_APPLIED
+	case appcontrols.Stale:
+	default:
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 	}
 	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
 }

@@ -2,7 +2,6 @@ package appcontrols
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
@@ -225,20 +223,12 @@ func ValidateCancelKeyShape(key string) bool {
 	if _, err := tenancy.ParseKey(parts[1]); err != nil {
 		return false
 	}
-	return parts[2] != "" && parts[3] != "" && natsx.ValidID(parts[2]) && natsx.ValidID(parts[3])
+	return validCancelKeySegment(parts[2]) && validCancelKeySegment(parts[3])
 }
 
 func validCancelRecord(raw []byte) bool {
-	var rec struct {
-		Seq     uint64 `json:"seq"`
-		State   string `json:"state"`
-		Decided int64  `json:"decided"`
-		Until   int64  `json:"until"`
-	}
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return false
-	}
-	return rec.Seq > 0 && rec.State != "" && rec.Decided > 0
+	_, err := decodeCancelRecord(raw)
+	return err == nil
 }
 
 // Active reports whether the record is a stop in force at now.

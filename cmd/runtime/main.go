@@ -357,6 +357,17 @@ func run() error {
 		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
 		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals})).
 		Bind(restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress})).
+		Bind(restate.Reflect(&agent.AppControl{
+			Controls: appControls,
+			Records:  records,
+			JS:       js,
+			Keys:     keys,
+		}).ConfigureHandler("Cancel", restate.WithInvocationRetryPolicy(
+			restate.WithInitialRetryInterval(200*time.Millisecond),
+			restate.WithRetryIntervalFactor(2),
+			restate.WithMaxRetryInterval(30*time.Second),
+			restate.WithMaxRetryAttempts(30),
+		))).
 		Bind(restate.Reflect(sandbox)).
 		Handler()
 	if err != nil {

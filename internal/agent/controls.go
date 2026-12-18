@@ -16,6 +16,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -27,9 +28,21 @@ const (
 	stopControlsUnavailable = "controls_unavailable"
 	// appControlCheckTimeout bounds one authoritative app-control KV read.
 	appControlCheckTimeout = 2 * time.Second
+	// cancelCheckAttempts and cancelCheckRetry bound the run's retries of one
+	// authoritative cancel read before it stops as controls_unavailable.
+	cancelCheckAttempts = 3
+	cancelCheckRetry    = 500 * time.Millisecond
 	// appControlUntrustedSource labels the stop reason shown to the model.
 	appControlUntrustedSource = "app-control"
 )
+
+// AppControlStore is the authoritative app-control reader a run consults: stop
+// checks and the per-mjti cancel check. *appcontrols.Store implements it.
+type AppControlStore interface {
+	CheckRun(ctx context.Context, sc appcontrols.RunScope, now time.Time) (appcontrols.Stop, bool, error)
+	StoppedTools(ctx context.Context, sc appcontrols.RunScope, tools []string, now time.Time) ([]string, appcontrols.Stop, bool, error)
+	Cancelled(ctx context.Context, tk tenancy.Key, at, mjti string, now time.Time) (bool, error)
+}
 
 // Controls is the runtime's view of the operator's kill switches: a live
 // snapshot plus the signal that the first snapshot has loaded. Production
@@ -356,6 +369,55 @@ func (d *durableRun) appRunScope(extraTools []string, extraSkills []appcontrols.
 	return sc
 }
 
+// cancelCheckDecision is the journaled answer to one authoritative cancel read.
+// Unavailable is returned as a value so a KV error stops the run with
+// controls_unavailable instead of making restate.Run retry forever (R2-5).
+type cancelCheckDecision struct {
+	Cancelled   bool
+	Unavailable bool
+}
+
+// checkCancelled reads the authoritative cancel record for this run's mjti in
+// one journaled step, retrying a failed read three times 500 ms apart. A
+// cancelled mjti is returned as true; an unavailable store ends the step with
+// &appStop{controls_unavailable}.
+func (d *durableRun) checkCancelled() (bool, error) {
+	if d.w.AppControls == nil || !d.appThread || d.mjti == "" {
+		return false, nil
+	}
+	at := d.threadID
+	if d.startedSettings.Thread != "" && at == d.startedSettings.Thread {
+		at = appauth.InternalThreadID(d.startedSettings.Iss, at)
+	}
+	decision, err := restate.Run(d.ctx, func(rc restate.RunContext) (cancelCheckDecision, error) {
+		for attempt := 0; attempt < cancelCheckAttempts; attempt++ {
+			if attempt > 0 {
+				timer := time.NewTimer(cancelCheckRetry)
+				select {
+				case <-rc.Done():
+					timer.Stop()
+					return cancelCheckDecision{}, rc.Err()
+				case <-timer.C:
+				}
+			}
+			cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
+			cancelled, checkErr := d.w.AppControls.Cancelled(cctx, d.tenantKey, at, d.mjti, time.Now().UTC())
+			cancel()
+			if checkErr == nil {
+				return cancelCheckDecision{Cancelled: cancelled}, nil
+			}
+		}
+		return cancelCheckDecision{Unavailable: true}, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if decision.Unavailable {
+		return false, &appStop{reason: stopControlsUnavailable}
+	}
+	return decision.Cancelled, nil
+}
+
 // checkAppControls reads the authoritative app-control records in one Restate
 // step with a 2 s timeout. Any read error is returned as Unavailable so the
 // caller can refuse or stop the run instead of proceeding blind.
@@ -443,6 +505,13 @@ func (d *durableRun) checkRunStart() error {
 	if stopped {
 		return restate.TerminalErrorf("runs are stopped for this tenant: %s", sw.Reason)
 	}
+	// A cancel record from the authoritative KV is checked before any model
+	// call; a cancelled start ends cancelled without landing.
+	if cancelled, err := d.checkCancelled(); err != nil {
+		return err
+	} else if cancelled {
+		return errCancelled
+	}
 	// A tool stop hides that tool from the offered set; it never refuses the
 	// run. Run-start checks only run-scoped targets.
 	decision, err := d.checkAppControls(d.appRunScope(nil, nil))
@@ -471,6 +540,11 @@ func (d *durableRun) checkModelStep() error {
 		return err
 	} else if stopped {
 		return restate.TerminalErrorf("model stopped: %s", sw.Reason)
+	}
+	if cancelled, err := d.checkCancelled(); err != nil {
+		return err
+	} else if cancelled {
+		return errCancelled
 	}
 	decision, err := d.checkAppControls(d.appRunScope(nil, nil))
 	if err != nil {

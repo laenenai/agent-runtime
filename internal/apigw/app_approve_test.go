@@ -505,6 +505,23 @@ func TestApproveRecordActionHashMismatch(t *testing.T) {
 	}
 }
 
+// TestApproveEmptyActionHashRefused proves a stored approval record with an
+// empty ActionHash is refused at Approve, before any CAS or delivery: a record
+// without its binding hash can never be decided.
+func TestApproveEmptyActionHashRefused(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	f.setApprovalRecordHash(t, "")
+	ctx := approveCtx(t)
+	raw := f.command()
+	_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("code = %v, want PermissionDenied (err: %v)", connect.CodeOf(err), err)
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
 // TestApproveWithoutRequestEventRefused proves a pending approval record with
 // no approval.requested event is refused as approval_not_pending with ZERO
 // Transition calls: the gateway may not let a command win the CAS on a record

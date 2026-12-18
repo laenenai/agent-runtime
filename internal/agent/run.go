@@ -212,9 +212,10 @@ type RunWorkflow struct {
 	// Skills catalogue remains for tests and the in-process path.
 	SkillSource skills.Source
 	Controls    Controls
-	// AppControls holds the app-signed stop and resume records. Nil skips the
-	// app-control checks (legacy tests and deployments without app controls).
-	AppControls *appcontrols.Store
+	// AppControls holds the app-signed stop, resume and cancel records. Nil
+	// skips the app-control checks (legacy tests and deployments without app
+	// controls).
+	AppControls AppControlStore
 	// Ingress makes the out-of-run Restate calls an operator switch needs:
 	// resolving a pending approval awakeable. Production always sets it; nil
 	// leaves a pending approval waiting for its own timeout.
@@ -1575,6 +1576,11 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	if err := d.stopIfCancelled(); err != nil {
 		return tools.Result{}, err
 	}
+	if cancelled, err := d.checkCancelled(); err != nil {
+		return tools.Result{}, err
+	} else if cancelled {
+		return tools.Result{}, errCancelled
+	}
 	var parent context.Context = d.ctx
 	if d.stepSpan.IsValid() {
 		parent = trace.ContextWithSpanContext(d.ctx, d.stepSpan)
@@ -1631,9 +1637,14 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		}
 	}
 	if approved {
-		// A stop that landed while the approval was pending applies before the
-		// approved action runs. The app check is repeated after the decision,
-		// never only before the wait.
+		// A cancel or stop that landed while the approval was pending applies
+		// before the approved action runs; both checks are repeated after the
+		// decision, never only before the wait.
+		if cancelled, err := d.checkCancelled(); err != nil {
+			return tools.Result{}, err
+		} else if cancelled {
+			return tools.Result{}, errCancelled
+		}
 		content, stopped, checkErr := d.checkToolCall(call)
 		if checkErr != nil {
 			return tools.Result{}, checkErr

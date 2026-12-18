@@ -495,16 +495,46 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	if approvalEnabled {
 		decision, got, timedOut, undeliverable, err := d.waitApprovalRecord(awakeable, approvalID, wait, waitStarted)
 		if err != nil {
+			if errors.Is(err, errCancelled) {
+				if pubErr := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); pubErr != nil {
+					return "", "", pubErr
+				}
+			}
 			return "", "", err
 		}
+		// A cancel that landed during the wait wins before any decision or hold.
+		if cancelled, cerr := d.checkCancelled(); cerr != nil {
+			return "", "", cerr
+		} else if cancelled {
+			if err := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); err != nil {
+				return "", "", err
+			}
+			return "", "", errCancelled
+		}
 		if undeliverable {
-			if _, err := d.transitionApproval(approvalID, approvalstate.StatePending, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
+			// The decision is undeliverable. Try the cancel transition so the
+			// record does not stay pending; if the store is down, leave it for
+			// the sweeper and stop normally rather than failing the run
+			// terminally. The refusal metric is counted inside a journaled
+			// step so a replay cannot double-count it.
+			transitioned := false
+			for attempt := 0; attempt < 2; attempt++ {
+				if _, err := d.transitionApproval(approvalID, approvalstate.StatePending, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err == nil {
+					transitioned = true
+					break
+				}
+			}
+			if transitioned {
+				// A failure clearing the run's pending field also leaves the
+				// approval record for the sweeper; it must not fail the run.
+				_ = d.setRunPendingApproval("")
+			}
+			if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (struct{}, error) {
+				telemetry.Metrics().AppRefusals.Add(rc, d.appName, telemetry.AppTyp("run"), telemetry.RefusalDecisionDeliveryFailed)
+				return struct{}{}, nil
+			}); err != nil {
 				return "", "", err
 			}
-			if err := d.setRunPendingApproval(""); err != nil {
-				return "", "", err
-			}
-			telemetry.Metrics().AppRefusals.Add(d.ctx, d.appName, telemetry.AppTyp("run"), telemetry.RefusalDecisionDeliveryFailed)
 			return "", "", &appStop{reason: stopDecisionDeliveryFailed}
 		}
 		if got {
@@ -545,6 +575,14 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	}
 	if first != awakeable {
 		// The timer won: an unanswered request is a denial, not a failure.
+		if cancelled, cerr := d.checkCancelled(); cerr != nil {
+			return "", "", cerr
+		} else if cancelled {
+			if err := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); err != nil {
+				return "", "", err
+			}
+			return "", "", errCancelled
+		}
 		if err := d.noteApprovalWait(waitStarted); err != nil {
 			return "", "", err
 		}
@@ -562,6 +600,14 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	decision, terr := awakeable.Result()
 	if terr != nil {
 		return "", "", fmt.Errorf("agent: approval of %s: %w", call.Name, terr)
+	}
+	if cancelled, cerr := d.checkCancelled(); cerr != nil {
+		return "", "", cerr
+	} else if cancelled {
+		if err := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); err != nil {
+			return "", "", err
+		}
+		return "", "", errCancelled
 	}
 	return d.finishApprovalDecision(stepID, approvalID, level, phrase, decision, waitStarted)
 }

@@ -35,17 +35,50 @@ const (
 	controlAppDeployment = "agent-runtime:test"
 )
 
-type controlSender struct {
-	mu       sync.Mutex
-	settings map[string]appauth.Settings
-	err      error
+type appCancelCall struct {
+	service   string
+	key       string
+	handler   string
+	input     agent.CancelInput
+	remaining time.Duration
 }
 
-func (s *controlSender) Call(_ context.Context, service, key, handler string, _ any, out any) error {
+type controlSender struct {
+	mu              sync.Mutex
+	settings        map[string]appauth.Settings
+	err             error
+	appCancelResult appcontrols.Result
+	appCancelErr    error
+	cancelCalls     []appCancelCall
+}
+
+func (s *controlSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return s.err
+	}
+	if service == "AppControl" && handler == "Cancel" {
+		input, ok := in.(agent.CancelInput)
+		if !ok {
+			return fmt.Errorf("apigw_test: unexpected cancel input %T", in)
+		}
+		var remaining time.Duration
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining = time.Until(deadline)
+		}
+		s.cancelCalls = append(s.cancelCalls, appCancelCall{
+			service: service, key: key, handler: handler, input: input, remaining: remaining,
+		})
+		if s.appCancelErr != nil {
+			return s.appCancelErr
+		}
+		result, ok := out.(*appcontrols.Result)
+		if !ok {
+			return fmt.Errorf("apigw_test: unexpected cancel output %T", out)
+		}
+		*result = s.appCancelResult
+		return nil
 	}
 	if service == "Thread" && handler == "Settings" {
 		got, ok := s.settings[key]

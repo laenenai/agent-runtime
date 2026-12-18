@@ -412,6 +412,11 @@ func (s *Store) deletedPriorRecord(ctx context.Context, key string) (Record, uin
 		}
 		return rec, last.Revision(), true, nil
 	}
+	if last.Operation() == jetstream.KeyValuePurge {
+		// A manual purge removed the history: there is no seq to order
+		// against, so the write is refused rather than resetting the sequence.
+		return Record{}, 0, false, ErrPurged
+	}
 	return Record{}, 0, false, nil
 }
 
