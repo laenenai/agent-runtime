@@ -247,13 +247,27 @@ func (k *App) SignMessage(m appauth.MessageToken) string {
 // SignControl signs an R3 control command. Missing iss and aud are filled in
 // from the fake's configuration; every other claim is the caller's.
 func (k *App) SignControl(claims map[string]any) string {
-	return k.signWithDefaults(typControl, claims)
+	return k.SignControlAs(typControl, claims)
+}
+
+// SignControlAs signs a control command under an explicit typ. Tests use it to
+// present a control-shaped object at another endpoint (NAM-2); missing iss and
+// aud are filled in from the fake's configuration.
+func (k *App) SignControlAs(typ string, claims map[string]any) string {
+	return k.signWithDefaults(typ, claims)
 }
 
 // SignApproval signs an R3 approval command. Missing iss and aud are filled in
 // from the fake's configuration; every other claim is the caller's.
 func (k *App) SignApproval(claims map[string]any) string {
-	return k.signWithDefaults(typApproval, claims)
+	return k.SignApprovalAs(typApproval, claims)
+}
+
+// SignApprovalAs signs an approval command under an explicit typ. Tests use it
+// to present an approval-shaped object at another endpoint (NAM-2); missing iss
+// and aud are filled in from the fake's configuration.
+func (k *App) SignApprovalAs(typ string, claims map[string]any) string {
+	return k.signWithDefaults(typ, claims)
 }
 
 // signWithDefaults copies claims and adds the envelope members App always

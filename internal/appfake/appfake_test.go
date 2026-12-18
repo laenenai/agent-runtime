@@ -105,6 +105,29 @@ func TestFakeSignsVerifiable(t *testing.T) {
 	}
 }
 
+// TestFakeSignsUnderChosenTyp proves SignControlAs and SignApprovalAs put the
+// chosen typ in the header, which tests need to present an object at another
+// endpoint (NAM-2).
+func TestFakeSignsUnderChosenTyp(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	ctx := context.Background()
+	k := appfake.Start(t, appfake.Options{Iss: testIss, DeploymentID: testDeploymentID})
+	r := registryFor(t, k)
+	claims := map[string]any{
+		"iat": now.Unix(), "exp": now.Unix() + 300, "jti": "cmd_as_1",
+	}
+
+	controlAs := k.SignControlAs("app-approval+jwt", claims)
+	if _, _, err := r.Verify(ctx, controlAs, "app-approval+jwt", 300*time.Second, now); err != nil {
+		t.Fatalf("Verify control as approval typ: %v, want success", err)
+	}
+	approvalAs := k.SignApprovalAs("app-control+jwt", claims)
+	if _, _, err := r.Verify(ctx, approvalAs, "app-control+jwt", 300*time.Second, now); err != nil {
+		t.Fatalf("Verify approval as control typ: %v, want success", err)
+	}
+}
+
 func TestFakeRefusesWrongCallToken(t *testing.T) {
 	t.Parallel()
 	key, signer, runtimeJWKS := runtimeSigner(t)
