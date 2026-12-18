@@ -238,6 +238,27 @@ Owner decision (2026-12-18): ship ready-made clients in this repo under `sdk/`, 
 - **Done when:** per language, a sample app with no capabilities and one with all nine pass the conformance tests against a local runtime.
 - **Kin** may adopt the Rust SDK; that's the Kin lead's call. Kin's own generator stays supported.
 - **CI:** one job per language; a contract change that breaks a vector or a generated SDK fails the gate.
+- **Documentation (owner, 2026-12-18), part of each SDK's done-check:**
+  - **A README per SDK, with the same sections in every language:**
+    1. install from the git tag;
+    2. a 5-minute quickstart;
+    3. keys and the issuer (registry) entry;
+    4. one short section per capability: what to implement and which generated server stub to use;
+    5. errors and retries;
+    6. compatibility with the contract version.
+  - **An API reference in each language's own tool** (godoc, TypeDoc, pdoc, rustdoc), with doc comments carried over from the contract protos.
+  - **Links both ways:** the `/docs` guide ("Integrating with agent-runtime") links to each SDK and its examples, and each README links back to the guide and the contract.
+- **Examples, the same two in every language,** under `sdk/<lang>/examples/`:
+  1. `minimal`: an app with no capabilities, about 50 lines. It creates a thread with signed settings, sends a message with its digest, watches the run and prints the answer.
+  2. `signals`: a small server that receives `approval_requested` and answers with a signed approval.
+  - CI runs the examples against a local runtime; it doesn't just compile them.
+  - README snippets are tested too: Go example tests, Rust doc tests, Python doctest and a TypeScript test file.
+  - No large sample application.
+- **Toolchains through mise (owner, 2026-12-18):**
+  - **Pinned in `mise.toml`:** Node and pnpm, Python and uv, Rust, Go, buf, the per-language protoc plugins, TypeDoc and pdoc. Nothing is installed globally.
+  - **Tasks:** `sdk-generate`, `sdk-test` (unit tests, the shared vectors, the README snippets), `sdk-examples` (both examples against a local runtime) and `sdk-docs`.
+  - **The gate:** `sdk-check` joins `mise run check`, so a contract change that breaks any SDK, example or snippet can't merge.
+  - **App teams:** one `mise install` gives an app team the exact toolchain CI uses.
 
 ## Infrastructure (independent of the R-phases)
 
