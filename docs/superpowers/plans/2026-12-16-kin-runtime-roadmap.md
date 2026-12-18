@@ -218,6 +218,27 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
 - **Proof (§14):** the restore drill, the command log scope (Kin's part),
   and the post-restore tests.
 
+### SDK: clients for app teams (after R3's contract changes land)
+
+Owner decision (2026-12-18): ship ready-made clients in this repo under `sdk/`, instead of publishing the protos to the Buf registry.
+
+- **Layout:** `sdk/go`, `sdk/typescript`, `sdk/python`, `sdk/rust`, each generated from the contract protos in `docs/contracts/app-runtime-v1/` with `buf generate` and local plugins (no registry). Each SDK is its own package: `sdk/go` has its own `go.mod`, so apps don't pull the runtime's dependencies.
+- **Contents per language:**
+  - generated typed clients (app → runtime) and server stubs (the callbacks an app implements per capability);
+  - hand-written signing helpers: the settings document, `app-message+jwt` with its digests, approvals, controls and watch tokens, plus verification of the runtime's call tokens on callback endpoints;
+  - the shared conformance vectors (JCS, history/messages digests, action hash), run in each SDK's CI;
+  - the `.proto` files, so a team on another language can generate its own code.
+- **Distribution while private:** git tags, one per SDK release, matching the contract version:
+  - Go: a submodule tag `sdk/go/vX.Y.Z`;
+  - Rust: a Cargo git dependency;
+  - Python: pip from git with `#subdirectory=sdk/python`;
+  - TypeScript: GitHub Packages.
+  Public registries only if outside teams need them.
+- **Order:** Go first (grown from `internal/appfake`), then TypeScript, Python and Rust.
+- **Done when:** per language, a sample app with no capabilities and one with all nine pass the conformance tests against a local runtime.
+- **Kin** may adopt the Rust SDK; that's the Kin lead's call. Kin's own generator stays supported.
+- **CI:** one job per language; a contract change that breaks a vector or a generated SDK fails the gate.
+
 ## Infrastructure (independent of the R-phases)
 
 - **Design:** `docs/specs/2026-12-17-infra-design.md` (OpenTofu with
