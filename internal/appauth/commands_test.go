@@ -261,6 +261,49 @@ func TestCommandReplayAcrossNodes(t *testing.T) {
 	})
 }
 
+// failingReplayCache is a replay store that cannot answer; a verifier must
+// treat that as a refusal, never as a fresh jti.
+type failingReplayCache struct{}
+
+func (failingReplayCache) Seen(context.Context, string, time.Time) (bool, error) {
+	return false, errors.New("replay store unavailable")
+}
+
+// TestCommandReplayStoreFailure requires both command verifiers to fail closed
+// when the replay store is absent or returns an error.
+func TestCommandReplayStoreFailure(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+	ctx := context.Background()
+
+	approvalRaw := iss.mint(t, typApproval, iss.kid, approvalDoc(now))
+	controlRaw := iss.mint(t, typControl, iss.kid, controlDoc(now))
+
+	t.Run("approval_nil_store", func(t *testing.T) {
+		t.Parallel()
+		_, err := r.VerifyApproval(ctx, approvalRaw, now, nil)
+		requireRefused(t, err)
+	})
+	t.Run("control_nil_store", func(t *testing.T) {
+		t.Parallel()
+		_, err := r.VerifyControl(ctx, controlRaw, now, nil)
+		requireRefused(t, err)
+	})
+	t.Run("approval_store_error", func(t *testing.T) {
+		t.Parallel()
+		_, err := r.VerifyApproval(ctx, approvalRaw, now, failingReplayCache{})
+		requireRefused(t, err)
+	})
+	t.Run("control_store_error", func(t *testing.T) {
+		t.Parallel()
+		_, err := r.VerifyControl(ctx, controlRaw, now, failingReplayCache{})
+		requireRefused(t, err)
+	})
+}
+
 // TestControlAtApprovalEndpointRefused is NAM-2: an app-control+jwt presented
 // at the approval endpoint is refused with the same error as an unknown typ.
 func TestControlAtApprovalEndpointRefused(t *testing.T) {
@@ -285,6 +328,46 @@ func TestControlAtApprovalEndpointRefused(t *testing.T) {
 	}
 }
 
+// TestOldCommandTypsRefused is NAM-2: the former kin-approval+jwt and
+// kin-control+jwt types are refused at their endpoints like an unknown typ.
+func TestOldCommandTypsRefused(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+	ctx := context.Background()
+
+	table := []struct {
+		name   string
+		typ    string
+		doc    map[string]any
+		verify func(raw string) error
+	}{
+		{
+			name: "kin_approval", typ: "kin-approval+jwt", doc: approvalDoc(now),
+			verify: func(raw string) error {
+				_, err := r.VerifyApproval(ctx, raw, now, authn.NewMemoryReplayCache())
+				return err
+			},
+		},
+		{
+			name: "kin_control", typ: "kin-control+jwt", doc: controlDoc(now),
+			verify: func(raw string) error {
+				_, err := r.VerifyControl(ctx, raw, now, authn.NewMemoryReplayCache())
+				return err
+			},
+		},
+	}
+	for _, tc := range table {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := iss.mint(t, tc.typ, iss.kid, tc.doc)
+			requireRefused(t, tc.verify(raw))
+		})
+	}
+}
+
 // TestControlClaimsValid covers the claim rules of §10 and the proto.
 func TestControlClaimsValid(t *testing.T) {
 	t.Parallel()
@@ -299,6 +382,10 @@ func TestControlClaimsValid(t *testing.T) {
 		mutate func(map[string]any)
 	}{
 		{"unknown_action", func(d map[string]any) { d["action"] = "pause" }},
+		{"missing_tenant", func(d map[string]any) { delete(d, "tenant") }},
+		{"malformed_tenant", func(d map[string]any) { d["tenant"] = "bad tenant" }},
+		{"missing_jti", func(d map[string]any) { delete(d, "jti") }},
+		{"malformed_jti", func(d map[string]any) { d["jti"] = "bad jti" }},
 		{"stop_without_reason", func(d map[string]any) { delete(d, "reason") }},
 		{"stop_empty_reason", func(d map[string]any) { d["reason"] = "" }},
 		{"reason_over_200", func(d map[string]any) { d["reason"] = strings.Repeat("a", 201) }},
@@ -308,6 +395,7 @@ func TestControlClaimsValid(t *testing.T) {
 		{"unknown_member", func(d map[string]any) { d["extra"] = true }},
 		{"unknown_target_member", func(d map[string]any) { target(d)["extra"] = true }},
 		{"target_missing", func(d map[string]any) { delete(d, "target") }},
+		{"target_without_kind", func(d map[string]any) { delete(target(d), "kind") }},
 	}
 	for _, tc := range table {
 		t.Run(tc.name, func(t *testing.T) {
@@ -389,6 +477,39 @@ func TestControlTargetShapes(t *testing.T) {
 		{"hash_on_non_skill", func(d map[string]any) {
 			d["target"] = map[string]any{"kind": "tool", "name": "builtin/echo", "hash": commandHash}
 		}},
+		{"unknown_kind", func(d map[string]any) {
+			d["target"] = map[string]any{"kind": "widget", "id": commandThread}
+		}},
+		{"malformed_id", func(d map[string]any) {
+			d["target"] = map[string]any{"kind": "thread", "id": "bad id"}
+		}},
+		{"malformed_space", func(d map[string]any) {
+			d["target"] = map[string]any{"kind": "skill", "name": "org/assistant", "space": "bad space"}
+		}},
+		{"malformed_mjti", func(d map[string]any) {
+			d["action"] = "cancel_run"
+			d["target"] = map[string]any{"kind": "thread", "id": commandThread, "mjti": "bad mjti"}
+		}},
+		{"malformed_person", func(d map[string]any) {
+			d["action"] = "erase_subject"
+			d["target"] = map[string]any{"kind": "person", "person": "bad person"}
+		}},
+		{"person_without_person", func(d map[string]any) {
+			d["action"] = "erase_subject"
+			d["target"] = map[string]any{"kind": "person"}
+		}},
+		{"stop_person_kind", func(d map[string]any) {
+			d["target"] = map[string]any{"kind": "person", "person": commandApprover}
+		}},
+		{"malformed_connection_id", func(d map[string]any) {
+			d["action"] = "disconnect"
+			d["target"] = map[string]any{
+				"kind": "person", "person": commandApprover, "connection_id": "con_bad",
+			}
+		}},
+		{"malformed_skill_hash", func(d map[string]any) {
+			d["target"] = map[string]any{"kind": "skill", "name": "org/assistant", "hash": "sha256:xyz"}
+		}},
 	}
 	for _, tc := range table {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,6 +518,163 @@ func TestControlTargetShapes(t *testing.T) {
 			tc.mutate(doc)
 			_, err := verifyControl(t, r, iss, now, doc)
 			requireRefused(t, err)
+		})
+	}
+}
+
+// TestControlActionShapes covers each action's target rules and the positive
+// shapes: qualified builtin/ and mcp/con_<id>/ tool targets are accepted, as
+// are the actions that R3 verifies for R5/R7.
+func TestControlActionShapes(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	const (
+		connID = "con_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+		space  = "spc_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	)
+	table := []struct {
+		name     string
+		action   string
+		target   map[string]any
+		accepted bool
+	}{
+		{
+			"builtin_tool_target", "stop",
+			map[string]any{"kind": "tool", "name": "builtin/echo"},
+			true,
+		},
+		{
+			"mcp_tool_target", "stop",
+			map[string]any{"kind": "tool", "name": "mcp/con_01ARZ3NDEKTSV4RRFFQ69G5FAV/read"},
+			true,
+		},
+		{
+			"skill_with_hash", "stop",
+			map[string]any{"kind": "skill", "name": "org/assistant", "hash": commandHash},
+			true,
+		},
+		{
+			"space_stop", "stop",
+			map[string]any{"kind": "space", "id": space},
+			true,
+		},
+		{
+			"tenant_stop", "stop",
+			map[string]any{"kind": "tenant"},
+			true,
+		},
+		{
+			"cancel_run", "cancel_run",
+			map[string]any{"kind": "thread", "id": commandThread, "mjti": commandMJTI},
+			true,
+		},
+		{
+			"end_thread", "end_thread",
+			map[string]any{"kind": "thread", "id": commandThread},
+			true,
+		},
+		{
+			"end_thread_wrong_kind", "end_thread",
+			map[string]any{"kind": "run", "id": commandRun},
+			false,
+		},
+		{
+			"end_thread_without_id", "end_thread",
+			map[string]any{"kind": "thread"},
+			false,
+		},
+		{
+			"end_thread_with_mjti", "end_thread",
+			map[string]any{"kind": "thread", "id": commandThread, "mjti": commandMJTI},
+			false,
+		},
+		{
+			"shred_thread", "shred",
+			map[string]any{"kind": "thread", "id": commandThread},
+			true,
+		},
+		{
+			"shred_run", "shred",
+			map[string]any{"kind": "run", "id": commandRun},
+			true,
+		},
+		{
+			"shred_wrong_kind", "shred",
+			map[string]any{"kind": "skill", "name": "org/assistant"},
+			false,
+		},
+		{
+			"shred_without_id", "shred",
+			map[string]any{"kind": "thread"},
+			false,
+		},
+		{
+			"shred_with_mjti", "shred",
+			map[string]any{"kind": "thread", "id": commandThread, "mjti": commandMJTI},
+			false,
+		},
+		{
+			"erase_subject", "erase_subject",
+			map[string]any{"kind": "person", "person": commandApprover},
+			true,
+		},
+		{
+			"erase_subject_with_connection", "erase_subject",
+			map[string]any{"kind": "person", "person": commandApprover, "connection_id": connID},
+			false,
+		},
+		{
+			"erase_subject_wrong_kind", "erase_subject",
+			map[string]any{"kind": "tenant"},
+			false,
+		},
+		{
+			"disconnect", "disconnect",
+			map[string]any{"kind": "person", "person": commandApprover, "connection_id": connID},
+			true,
+		},
+		{
+			"disconnect_without_connection", "disconnect",
+			map[string]any{"kind": "person", "person": commandApprover},
+			false,
+		},
+		{
+			"disconnect_wrong_kind", "disconnect",
+			map[string]any{"kind": "tenant"},
+			false,
+		},
+		{
+			"offboard_tenant", "offboard_tenant",
+			map[string]any{"kind": "tenant"},
+			true,
+		},
+		{
+			"offboard_tenant_wrong_kind", "offboard_tenant",
+			map[string]any{"kind": "thread", "id": commandThread},
+			false,
+		},
+	}
+	for _, tc := range table {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc := controlDoc(now)
+			doc["action"] = tc.action
+			doc["target"] = tc.target
+			got, err := verifyControl(t, r, iss, now, doc)
+			if !tc.accepted {
+				requireRefused(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("VerifyControl %s: %v, want success", tc.action, err)
+			}
+			if got.Action != tc.action {
+				t.Fatalf("action = %q, want %q", got.Action, tc.action)
+			}
 		})
 	}
 }
@@ -440,12 +718,25 @@ func TestApprovalClaimsValid(t *testing.T) {
 		name   string
 		mutate func(map[string]any)
 	}{
+		{"missing_tenant", func(d map[string]any) { delete(d, "tenant") }},
+		{"malformed_tenant", func(d map[string]any) { d["tenant"] = "bad tenant" }},
+		{"missing_thread", func(d map[string]any) { delete(d, "thread") }},
+		{"malformed_thread", func(d map[string]any) { d["thread"] = "bad thread" }},
+		{"missing_mjti", func(d map[string]any) { delete(d, "mjti") }},
+		{"malformed_mjti", func(d map[string]any) { d["mjti"] = "bad mjti" }},
+		{"missing_run", func(d map[string]any) { delete(d, "run") }},
+		{"malformed_run", func(d map[string]any) { d["run"] = "bad run" }},
+		{"missing_approval", func(d map[string]any) { delete(d, "approval") }},
+		{"malformed_approval", func(d map[string]any) { d["approval"] = "bad approval" }},
+		{"missing_jti", func(d map[string]any) { delete(d, "jti") }},
+		{"malformed_jti", func(d map[string]any) { d["jti"] = "bad jti" }},
 		{"bad_decision", func(d map[string]any) { d["decision"] = "maybe" }},
 		{"missing_decision", func(d map[string]any) { delete(d, "decision") }},
 		{"missing_action_hash", func(d map[string]any) { delete(d, "action_hash") }},
 		{"malformed_action_hash", func(d map[string]any) { d["action_hash"] = "sha256:xyz" }},
 		{"confirmation_over_200", func(d map[string]any) { d["confirmation"] = strings.Repeat("a", 201) }},
 		{"missing_approver", func(d map[string]any) { delete(d, "approver") }},
+		{"malformed_approver", func(d map[string]any) { d["approver"] = "bad approver" }},
 		{"unknown_member", func(d map[string]any) { d["extra"] = true }},
 	}
 	for _, tc := range table {
