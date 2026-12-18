@@ -14,13 +14,13 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/tools"
+	restate "github.com/restatedev/sdk-go"
 )
 
 // capabilityDocIssuer is one issuer entry rendered into a capability registry
@@ -120,9 +120,9 @@ func TestCapabilityWatcherSkipsPermanentFailure(t *testing.T) {
 		mu.Unlock()
 		switch run {
 		case run4xx:
-			return &restatex.HTTPError{Status: http.StatusNotFound, Body: `{"message":"approval not found"}`}
+			return &restatex.HTTPError{Status: http.StatusConflict, Body: `{"message":"approval not found"}`}
 		case runPurged:
-			return fmt.Errorf("run signals: %w", approvalstate.ErrNotFound)
+			return restate.TerminalErrorf("run signals: approval record is not found")
 		}
 		return nil
 	}
@@ -183,6 +183,52 @@ func TestCapabilityWatcherSkipsPermanentFailure(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("capability watcher did not stop")
+	}
+}
+
+// TestCapabilityExpiry404IsRetried proves an ingress 404 (for example a service
+// not registered yet during startup or redeploy) is transient: the run is
+// retried and later succeeds instead of being skipped as permanent.
+func TestCapabilityExpiry404IsRetried(t *testing.T) {
+	h := newCapabilityHarness(t)
+	h.seedHeld("run_404", "aw_404", "mjti_404")
+	var mu sync.Mutex
+	calls := 0
+	h.ing.fail = func(_, key string) error {
+		if !strings.HasSuffix(key, "/run_404") {
+			return nil
+		}
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			return &restatex.HTTPError{Status: http.StatusNotFound, Body: `{"message":"service not found"}`}
+		}
+		return nil
+	}
+	restoreRetry := agent.SetCapabilityRetryForTest(5*time.Millisecond, 10*time.Millisecond, func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	})
+	t.Cleanup(restoreRetry)
+
+	reg := newCapabilityRegistry(t, appTestIssuer+"/jwks.json", appauth.CapLanding)
+	agent.WatchIssuerCapabilityRemovals(h.ctx, reg, h.w)
+	if got := h.state("run_404"); got != runrecord.StateFinished {
+		t.Fatalf("run_404 state = %q, want finished after retrying the 404", got)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls < 2 {
+		t.Errorf("Transition calls = %d, want at least 2 (the 404 was retried)", gotCalls)
 	}
 }
 

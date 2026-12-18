@@ -584,33 +584,23 @@ func (w *RunWorkflow) expireEntryWithRetry(ctx context.Context, entry runrecord.
 	}
 }
 
-// isPermanentCapabilityExpiryError classifies one run's expiry failure. A
-// permanent error cannot be fixed by retrying the same transition: an invalid
-// record/key, a terminal error, an ingress 4xx (other than timeout/rate-limit),
-// or a missing/purged approval record. Everything else is transient.
+// isPermanentCapabilityExpiryError classifies one run's expiry failure. Only an
+// invalid key/id, a terminal Restate error, or the 409 conflict that
+// RunSignals emits for a missing approval is permanent. Every other ingress
+// error, including a 404 while a service is not registered yet during startup
+// or redeploy, is transient and must be retried.
 func isPermanentCapabilityExpiryError(err error) bool {
 	if err == nil {
 		return false
 	}
-	switch {
-	case errors.Is(err, natsx.ErrInvalidID),
-		errors.Is(err, tenancy.ErrInvalidKey),
-		errors.Is(err, approvalstate.ErrNotFound),
-		errors.Is(err, jetstream.ErrKeyNotFound),
-		errors.Is(err, jetstream.ErrKeyDeleted),
-		errors.Is(err, runrecord.ErrInvalidRecord):
+	if errors.Is(err, natsx.ErrInvalidID) || errors.Is(err, tenancy.ErrInvalidKey) {
 		return true
 	}
 	if restate.AsTerminalError(err) != nil {
 		return true
 	}
 	var httpErr *restatex.HTTPError
-	if errors.As(err, &httpErr) {
-		if httpErr.Status >= 400 && httpErr.Status < 500 {
-			return httpErr.Status != http.StatusRequestTimeout && httpErr.Status != http.StatusTooManyRequests
-		}
-	}
-	return false
+	return errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict
 }
 
 // countCapabilitySkip records a permanently failing held run that the
