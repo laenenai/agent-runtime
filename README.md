@@ -18,6 +18,7 @@ LLM-generated code running in network-isolated sandboxes.
 | `docs/superpowers/plans/` | Implementation plans; the order is in `2026-12-16-kin-runtime-roadmap.md` (also the operator console), current work in `2026-12-17-kin-r3-controls-approvals.md` |
 | `docs/superpowers/plans/2026-12-18-sdk-go-rust.md` | Go and Rust SDKs (planned) |
 | `docs/superpowers/plans/2026-12-18-binaries.md` | Ten commands into three binaries (planned) |
+| `docs/adr/` | Architecture decision records: the owner's decisions of architectural weight, with context, alternatives and consequences |
 | `docs/spikes/` | Spike findings (e.g. agentgateway authorization) |
 | `AGENTS.md` | Rules for coding agents working in this repo |
 | `CONVENTIONS.md` | laenen-ai Go conventions (binding) |
