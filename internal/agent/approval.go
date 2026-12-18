@@ -562,6 +562,10 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		}
 		holdSecs, err := d.timeoutHoldSeconds()
 		if err != nil {
+			var stop *appStop
+			if errors.As(err, &stop) {
+				return d.refuseHoldAtTimeout(stepID, approvalID, level, phrase, stop.reason, false)
+			}
 			return "", "", err
 		}
 		if holdSecs > 0 {

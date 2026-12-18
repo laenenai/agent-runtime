@@ -253,6 +253,13 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 			return appcontrols.Stale, nil
 		}
 	}
+	if _, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
+		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
+		defer cancel()
+		return s.Records.SetState(cctx, tk, runID, runrecord.StateHeld, runrecord.StateCancelled)
+	}); err != nil {
+		return "", fmt.Errorf("app control: cancel held run record: %w", err)
+	}
 	if err := s.discardHeld(ctx, tk, at, runID); err != nil {
 		return "", err
 	}

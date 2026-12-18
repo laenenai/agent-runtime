@@ -375,8 +375,8 @@ func TestRefusalReasonsClosed(t *testing.T) {
 		}
 	}
 	// The closed set is exactly the plan's list plus Task 4's
-	// decision_delivery_failed, the controls' record_undecodable and Task 6's
-	// cancelled.
+	// decision_delivery_failed, the controls' record_undecodable, Task 6's
+	// cancelled and Task 7's hold_state_too_large.
 	var names []string
 	for _, r := range telemetry.RefusalReasons() {
 		names = append(names, string(r))
@@ -386,7 +386,7 @@ func TestRefusalReasonsClosed(t *testing.T) {
 		"unknown_typ", "unknown_member", "audience", "expired",
 		"digest_mismatch", "label_above_ceiling", "hold_unavailable",
 		"capability_off", "rate_limited", "decision_delivery_failed",
-		"record_undecodable", "cancelled", "other",
+		"record_undecodable", "cancelled", "hold_state_too_large", "other",
 	}
 	if !sameStrings(names, want) {
 		t.Errorf("RefusalReasons() = %v, want %v", names, want)

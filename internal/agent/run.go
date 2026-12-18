@@ -299,21 +299,24 @@ func (w *RunWorkflow) putRunRecord(ctx restate.WorkflowContext, runID string, in
 // and only wins from running, so a held or already-final record is not
 // overwritten.
 func (d *durableRun) setRunState(state string) error {
-	return d.setRunRecordState(runrecord.StateRunning, state)
+	_, err := d.setRunRecordState(runrecord.StateRunning, state)
+	return err
 }
 
 // setRunRecordState moves the durable run record between two states through a
-// journaled CAS.
-func (d *durableRun) setRunRecordState(from, to string) error {
+// journaled CAS. It reports whether the CAS won; a run without a record, or a
+// legacy run, has nothing to update and counts as won.
+func (d *durableRun) setRunRecordState(from, to string) (bool, error) {
 	if d.w.Records == nil || !d.appThread {
-		return nil
+		return true, nil
 	}
-	if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
 		return d.w.Records.SetState(rc, d.tenantKey, d.runID, from, to)
-	}); err != nil {
-		return fmt.Errorf("agent: update run record: %w", err)
+	})
+	if err != nil {
+		return false, fmt.Errorf("agent: update run record: %w", err)
 	}
-	return nil
+	return won, nil
 }
 
 // Run executes the loop, publishes the run's lifecycle events, archives the
@@ -1114,6 +1117,10 @@ func runOutcome(stopReason string, err error) telemetry.Outcome {
 		return telemetry.OutcomeLimitTime
 	case stopAwaitingApproval:
 		return telemetry.OutcomeAwaitingApproval
+	case stopHoldStateTooLarge:
+		// The refusal reason is recorded on agentruntime.app.refusals; the run
+		// outcome remains stopped.
+		return telemetry.OutcomeStopped
 	default:
 		return telemetry.OutcomeStopped
 	}

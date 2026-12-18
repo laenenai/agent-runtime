@@ -1,6 +1,9 @@
 package agent
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // SetModelMaxAttemptsForTest overrides the model-step retry budget and returns
 // a function that restores the previous value. It exists only in the test
@@ -39,6 +42,40 @@ func SetApprovalDeliveryRetryForTest(attempts uint, initial, ceiling time.Durati
 	approvalDeliveryAttempts, approvalDeliveryInitialInterval, approvalDeliveryMaxInterval = attempts, initial, ceiling
 	return func() {
 		approvalDeliveryAttempts, approvalDeliveryInitialInterval, approvalDeliveryMaxInterval = prevAttempts, prevInitial, prevMax
+	}
+}
+
+// SetBeforeHoldRecordCASForTest installs a hook invoked after the hold's
+// approval pending -> held CAS has won and before the run record moves
+// running -> held. It exists only in the test binary so a test can cancel the
+// run in between the two CASes deterministically.
+func SetBeforeHoldRecordCASForTest(fn func(approvalID string) error) (restore func()) {
+	prev := beforeHoldRecordCASForTest
+	beforeHoldRecordCASForTest = fn
+	return func() { beforeHoldRecordCASForTest = prev }
+}
+
+// SetBeforeCapabilityExpiryForTest installs a hook invoked before one held run
+// is expired for a capability removal. It exists only in the test binary so a
+// test can fail one run without stopping the rest of the sweep.
+func SetBeforeCapabilityExpiryForTest(fn func(run string) error) (restore func()) {
+	prev := beforeCapabilityExpiryForTest
+	beforeCapabilityExpiryForTest = fn
+	return func() { beforeCapabilityExpiryForTest = prev }
+}
+
+// SetCapabilityRetryForTest overrides the capability-expiry retry backoff and
+// the wait function, and returns a function that restores them. It exists only
+// in the test binary so a test can observe retries without waiting out the
+// production backoff.
+func SetCapabilityRetryForTest(initial, ceiling time.Duration, wait func(context.Context, time.Duration) error) (restore func()) {
+	prevInitial, prevCeiling, prevWait := capabilityRetryInitial, capabilityRetryMax, capabilityRetryWait
+	capabilityRetryInitial, capabilityRetryMax = initial, ceiling
+	if wait != nil {
+		capabilityRetryWait = wait
+	}
+	return func() {
+		capabilityRetryInitial, capabilityRetryMax, capabilityRetryWait = prevInitial, prevCeiling, prevWait
 	}
 }
 

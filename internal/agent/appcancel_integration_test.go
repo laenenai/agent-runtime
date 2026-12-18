@@ -230,6 +230,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
+	w.Ingress = &ing
 	resolver.ing.Store(&ing)
 
 	settings := appLimitSettings("t1", "s1")
@@ -1112,6 +1113,90 @@ func TestCancelHeldRun(t *testing.T) {
 	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateCancelled {
 		t.Errorf("approval state = %q, want cancelled", rec.State)
 	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled {
+		t.Errorf("run record state = %q, want cancelled", rec.State)
+	}
+}
+
+// TestCancelBetweenHoldCASes proves a cancel landing between the approval's
+// pending -> held CAS and the run record's running -> held CAS still wins: the
+// run notices the cancel, records held -> cancelled, publishes cancelled and
+// never publishes held or calls the Lander.
+func TestCancelBetweenHoldCASes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	lander := &recordingLander{}
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{tool},
+		lander:   lander,
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+	})
+	mjti := w.newMJTI()
+	type betweenResult struct {
+		approvalID string
+		err        error
+	}
+	hookDone := make(chan betweenResult, 1)
+	var once sync.Once
+	restore := agent.SetBeforeHoldRecordCASForTest(func(approvalID string) error {
+		once.Do(func() {
+			res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+			if err != nil {
+				hookDone <- betweenResult{approvalID: approvalID, err: err}
+				return
+			}
+			if res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+				hookDone <- betweenResult{approvalID: approvalID, err: fmt.Errorf("cancel between hold CASes = %v, want applied", res.GetResult())}
+				return
+			}
+			hookDone <- betweenResult{approvalID: approvalID}
+		})
+		return nil
+	})
+	t.Cleanup(restore)
+	runID := w.start(mjti)
+	var got betweenResult
+	select {
+	case got = <-hookDone:
+		if got.err != nil {
+			t.Fatalf("between-CAS cancel: %v", got.err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the before-record-CAS hook never ran")
+	}
+	w.waitRunCancelled(t, runID)
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("write_note ran %d times, want 0", got)
+	}
+	if got := len(lander.snapshot()); got != 0 {
+		t.Errorf("Lander calls = %d, want 0 after the cancel", got)
+	}
+	approvalKey := w.approvalKey(t, runID, got.approvalID)
+	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateCancelled {
+		t.Errorf("approval state = %q, want cancelled", rec.State)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled {
+		t.Errorf("run record state = %q, want cancelled", rec.State)
+	}
+	if _, err := w.heldStore(t).Peek(w.ctx, w.at, runID, time.Now()); !errors.Is(err, heldstate.ErrExpired) {
+		t.Errorf("held state Peek = %v, want ErrExpired after the cancel", err)
+	}
+	evs := resolvedEvents(w.ctx, t, w.js, runID)
+	if !hasResolvedReason(evs, got.approvalID, "cancelled") {
+		t.Errorf("events lack approval.resolved reason cancelled: %+v", evs)
+	}
+	if hasResolvedReason(evs, got.approvalID, "held") {
+		t.Errorf("events published approval.resolved reason held after the cancel: %+v", evs)
+	}
 }
 
 func TestCancelHeldRunDecidedStale(t *testing.T) {
@@ -1186,6 +1271,9 @@ func TestCancelHeldRunDiscardsState(t *testing.T) {
 	}
 	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateCancelled {
 		t.Errorf("approval state = %q, want cancelled", rec.State)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled {
+		t.Errorf("run record state = %q, want cancelled", rec.State)
 	}
 	if _, err := hs.Peek(w.ctx, w.at, runID, time.Now()); !errors.Is(err, heldstate.ErrExpired) {
 		t.Errorf("held state peek = %v, want ErrExpired after Discard", err)

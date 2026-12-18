@@ -19,6 +19,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
@@ -331,8 +332,10 @@ type Entry struct {
 	Record Record
 }
 
-// List reads every run record in the bucket. A missing or malformed record fails
-// closed with ErrInvalidRecord; index entries are skipped.
+// List reads every run record in the bucket. A malformed record is skipped and
+// counted on agentruntime.app.refusals{app="unknown", typ="run",
+// reason="record_undecodable"} instead of failing the whole scan; index entries
+// are skipped. A bucket read failure is still returned so the caller retries.
 func (s *Store) List(ctx context.Context) ([]Entry, error) {
 	keys, err := s.kv.Keys(ctx)
 	if errors.Is(err, jetstream.ErrNoKeysFound) {
@@ -354,14 +357,20 @@ func (s *Store) List(ctx context.Context) ([]Entry, error) {
 			return nil, fmt.Errorf("runrecord: read run: %w", err)
 		}
 		rec, err := decodeRecord(entry.Value())
-		if err != nil {
-			return nil, err
+		if err == nil {
+			if verr := validateRecord(rec); verr != nil {
+				err = fmt.Errorf("%w: %w", ErrInvalidRecord, verr)
+			}
 		}
-		cut := strings.LastIndexByte(key, '.')
-		if cut <= 0 || !natsx.ValidID(key[cut+1:]) {
-			return nil, fmt.Errorf("runrecord: run key: %w", natsx.ErrInvalidID)
+		run := ""
+		if cut := strings.LastIndexByte(key, '.'); cut > 0 {
+			run = key[cut+1:]
 		}
-		out = append(out, Entry{Run: key[cut+1:], Record: rec})
+		if err != nil || !natsx.ValidID(run) {
+			telemetry.Metrics().AppRefusals.Add(ctx, telemetry.UnknownAppName(), telemetry.AppTyp("run"), telemetry.RefusalRecordUndecodable)
+			continue
+		}
+		out = append(out, Entry{Run: run, Record: rec})
 	}
 	return out, nil
 }

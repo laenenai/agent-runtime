@@ -353,6 +353,23 @@ func (r *Registry) entries() map[string]Issuer {
 	return out
 }
 
+// Issuers returns a copy of the registry's loaded issuer entries, sorted by Iss.
+// A KV-backed registry keeps this view current with the bucket watcher, so a
+// startup sweep can find issues that lost hold capabilities while the process
+// was down.
+func (r *Registry) Issuers() []Issuer {
+	if r == nil {
+		return nil
+	}
+	entries := r.entries()
+	out := make([]Issuer, 0, len(entries))
+	for _, iss := range entries {
+		out = append(out, iss)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Iss < out[j].Iss })
+	return out
+}
+
 // readKVRecords reads every current issuer record from the bucket.
 func readKVRecords(ctx context.Context, js jetstream.JetStream) ([]issuerRecord, error) {
 	opCtx, cancel := context.WithTimeout(ctx, kvOpTimeout)

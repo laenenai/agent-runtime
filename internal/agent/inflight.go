@@ -273,7 +273,9 @@ func stopAppInFlight(ctx context.Context, stop *controls.AppStop, ing Ingress) {
 		}, &res)
 		if err != nil {
 			cancel()
-			slog.Warn("agent: cancel app-stopped approval: transition", "error", err)
+			// The ingress error path carries the tenant key and run id; log only
+			// a fixed message.
+			slog.Warn("agent: cancel app-stopped approval: transition failed")
 			continue
 		}
 		if res.Won {

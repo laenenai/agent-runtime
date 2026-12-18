@@ -227,14 +227,18 @@ const (
 	// RefusalDecisionDeliveryFailed counts a run stopped because its approval
 	// decision could not be delivered (R3 Task 4).
 	RefusalDecisionDeliveryFailed RefusalReason = "decision_delivery_failed"
-	// RefusalRecordUndecodable counts an app./appcancel. control record that
-	// cannot be decoded and is treated as a stop of its whole tenant key
-	// (plan global constraints).
+	// RefusalRecordUndecodable counts a stored app-control or run record that
+	// cannot be decoded. An undecodable control record stops its whole tenant
+	// key (plan global constraints); an undecodable run record is skipped by the
+	// capability sweep and counted under app unknown.
 	RefusalRecordUndecodable RefusalReason = "record_undecodable"
 	// RefusalCancelled counts a message or command refused because its mjti is
 	// cancelled (plan Task 6, §10a).
 	RefusalCancelled RefusalReason = "cancelled"
-	RefusalOther     RefusalReason = "other"
+	// RefusalHoldStateTooLarge counts a hold refused because its sealed state
+	// would exceed the held-state limit (Task 7, §9a).
+	RefusalHoldStateTooLarge RefusalReason = "hold_state_too_large"
+	RefusalOther             RefusalReason = "other"
 )
 
 // RefusalReasons returns every reason in the closed set.
@@ -245,7 +249,7 @@ func RefusalReasons() []RefusalReason {
 		RefusalAudience, RefusalExpired, RefusalDigestMismatch,
 		RefusalLabelAboveCeiling, RefusalHoldUnavailable, RefusalCapabilityOff,
 		RefusalRateLimited, RefusalDecisionDeliveryFailed, RefusalRecordUndecodable,
-		RefusalCancelled, RefusalOther,
+		RefusalCancelled, RefusalHoldStateTooLarge, RefusalOther,
 	}
 }
 

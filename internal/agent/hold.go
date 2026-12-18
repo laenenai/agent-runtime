@@ -21,17 +21,19 @@ import (
 	"github.com/laenenai/agent-runtime/internal/runkeys"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/seal"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
 const (
 	// MaxHeldStateBytes is the largest plaintext held state the runtime will
-	// seal. It equals heldstate's compact-record ceiling (seal's default 1 MiB
-	// plaintext limit): a state above it cannot be sealed at all. Checking the
-	// size before Put makes the refusal deterministic (hold_state_too_large)
-	// instead of failing inside encryption, and the state is never truncated.
-	MaxHeldStateBytes = 1 << 20
+	// seal. It equals seal.DefaultMaxPlaintext (heldstate's compact-record
+	// ceiling): a state above it cannot be sealed at all. Checking the size
+	// before Put makes the refusal deterministic (hold_state_too_large) instead
+	// of failing inside encryption, and the state is never truncated.
+	MaxHeldStateBytes = int(seal.DefaultMaxPlaintext)
 
 	// heldStoreTimeout bounds one held-state store open or write step.
 	heldStoreTimeout = 10 * time.Second
@@ -49,6 +51,35 @@ const (
 
 // errHeldStateTooLarge marks a held state refused before sealing.
 var errHeldStateTooLarge = errors.New("agent: held state is too large")
+
+// beforeHoldRecordCASForTest is invoked after the approval pending -> held CAS
+// has won and before the run record moves running -> held. It exists only in
+// the test binary so a test can cancel the run between the two CASes
+// deterministically.
+var beforeHoldRecordCASForTest func(approvalID string) error
+
+// beforeCapabilityExpiryForTest is invoked before one held run is expired for a
+// capability removal. It exists only in the test binary so a test can fail one
+// run without stopping the rest of the sweep.
+var beforeCapabilityExpiryForTest func(run string) error
+
+// capabilityRetryInitial and capabilityRetryMax bound the exponential backoff
+// between failed capability-expiry sweeps. capabilityRetryWait sleeps between
+// attempts; tests replace it to observe the schedule without waiting.
+var (
+	capabilityRetryInitial = 500 * time.Millisecond
+	capabilityRetryMax     = 30 * time.Second
+	capabilityRetryWait    = func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+)
 
 // timeoutHoldSeconds reads the live settings and capabilities at the timeout
 // decision and returns the approval_hold_seconds to use. Tightening applies
@@ -220,8 +251,38 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 		}
 		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
 	}
-	if err := d.setRunRecordState(runrecord.StateRunning, runrecord.StateHeld); err != nil {
+	if beforeHoldRecordCASForTest != nil {
+		if err := beforeHoldRecordCASForTest(approvalID); err != nil {
+			return "", "", err
+		}
+	}
+	heldWon, err := d.setRunRecordState(runrecord.StateRunning, runrecord.StateHeld)
+	if err != nil {
 		return "", "", err
+	}
+	// A cancel that landed during or after the hold CAS is authoritative even
+	// after the approval moved to held. Check it before announcing the hold.
+	cancelled, err := d.checkCancelled()
+	if err != nil {
+		return "", "", err
+	}
+	if cancelled {
+		if _, err := d.setRunRecordState(runrecord.StateHeld, runrecord.StateCancelled); err != nil {
+			return "", "", err
+		}
+		if _, err := d.transitionApproval(approvalID, approvalstate.StateHeld, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
+			return "", "", err
+		}
+		if err := d.discardHeldState(d.threadID); err != nil {
+			return "", "", err
+		}
+		if err := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); err != nil {
+			return "", "", err
+		}
+		return "", "", errCancelled
+	}
+	if !heldWon {
+		return "", "", errors.New("agent: hold run record did not move to held")
 	}
 	if err := d.publishApprovalResolvedHeld(stepID, approvalID, heldUntil); err != nil {
 		return "", "", err
@@ -241,9 +302,18 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 
 // refuseOversizeHold refuses a hold whose state would exceed the limit: the
 // approval expires through RunSignals/Transition (no approval_resolved expired
-// is faked), the tool is refused with hold_state_too_large, and the run ends
-// with that outcome.
+// is faked), the tool is refused with hold_state_too_large, the refusal is
+// counted on agentruntime.app.refusals and the run ends with that outcome.
 func (d *durableRun) refuseOversizeHold(stepID, approvalID string, level tools.ApprovalLevel, phrase string) (string, string, error) {
+	return d.refuseHoldAtTimeout(stepID, approvalID, level, phrase, stopHoldStateTooLarge, true)
+}
+
+// refuseHoldAtTimeout ends a hold decision the timeout path resolved to a stop
+// reason (an oversize hold or an issuer refusal): the pending approval is first
+// expired and its pending field cleared, then approval.resolved carries the stop
+// reason and the run stops with it. countRefusal counts the refusal once in a
+// journaled step.
+func (d *durableRun) refuseHoldAtTimeout(stepID, approvalID string, level tools.ApprovalLevel, phrase, reason string, countRefusal bool) (string, string, error) {
 	decision, decided, winnerState, err := d.resolveApprovalTimeout(approvalID, "run:"+d.runID, approvalstate.StateExpired)
 	if err != nil {
 		return "", "", err
@@ -257,10 +327,18 @@ func (d *durableRun) refuseOversizeHold(stepID, approvalID string, level tools.A
 		}
 		return "", "", errCancelled
 	}
-	if err := d.publishApprovalResolved(stepID, approvalID, false, stopHoldStateTooLarge, ""); err != nil {
+	if countRefusal {
+		if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (struct{}, error) {
+			telemetry.Metrics().AppRefusals.Add(rc, d.appName, telemetry.AppTyp("run"), telemetry.RefusalHoldStateTooLarge)
+			return struct{}{}, nil
+		}); err != nil {
+			return "", "", err
+		}
+	}
+	if err := d.publishApprovalResolved(stepID, approvalID, false, reason, ""); err != nil {
 		return "", "", err
 	}
-	return "", "", &appStop{reason: stopHoldStateTooLarge}
+	return "", "", &appStop{reason: reason}
 }
 
 // publishApprovalResolvedHeld journals the held event in the same timeout path
@@ -295,10 +373,12 @@ func (d *durableRun) landAwaitingApproval(p Pending) error {
 }
 
 // ExpireOnCapabilityRemoval moves every held approval of issuer to expired
-// through RunSignals/Transition (author capability_off). It is driven by
-// Registry.Subscribe: a capability removal is destructive, while a changed
-// endpoint or audience only suspends and leaves held runs waiting until their
-// held_until. A run whose held approval expired is ended.
+// through RunSignals/Transition (author capability_off), discards its sealed
+// state, publishes approval.resolved{reason: capability_off} and ends the run
+// record. It is driven by Registry.Subscribe: a capability removal is
+// destructive, while a changed endpoint or audience only suspends and leaves
+// held runs waiting until their held_until. One run's failure never stops the
+// rest of the sweep; the per-run errors are returned aggregated for a retry.
 func (w *RunWorkflow) ExpireOnCapabilityRemoval(ctx context.Context, issuer string) error {
 	if w.Records == nil {
 		return nil
@@ -309,63 +389,212 @@ func (w *RunWorkflow) ExpireOnCapabilityRemoval(ctx context.Context, issuer stri
 	if w.Ingress == nil {
 		return errors.New("agent: expire held approvals: ingress is not configured")
 	}
+	issuerKey := tenancy.IssuerKeyFor(issuer)
+	return w.expireHeldMatching(ctx, func(rec runrecord.Record) bool {
+		return rec.IssuerKey == issuerKey
+	})
+}
+
+// sweepLostCapabilityHolds expires held runs whose issuer no longer has both
+// signals and landing, or whose entry disappeared while the process was down.
+// It is the startup sweep for capability removals missed during downtime.
+func (w *RunWorkflow) sweepLostCapabilityHolds(ctx context.Context, reg *appauth.Registry) error {
+	if w.Records == nil || reg == nil {
+		return nil
+	}
+	if w.Ingress == nil {
+		return errors.New("agent: expire held approvals: ingress is not configured")
+	}
+	live := make(map[tenancy.IssuerKey]bool)
+	for _, iss := range reg.Issuers() {
+		live[tenancy.IssuerKeyFor(iss.Iss)] = appauth.CapabilitiesAllowHold(iss.Capabilities)
+	}
+	return w.expireHeldMatching(ctx, func(rec runrecord.Record) bool {
+		allow, ok := live[rec.IssuerKey]
+		return !ok || !allow
+	})
+}
+
+// expireHeldMatching runs one capability-expiry sweep over the held run records
+// matching match. Every per-run error is collected and the loop continues; the
+// caller gets errors.Join of all failures.
+func (w *RunWorkflow) expireHeldMatching(ctx context.Context, match func(runrecord.Record) bool) error {
 	opCtx, opCancel := context.WithTimeout(ctx, capabilityExpiryTimeout)
 	defer opCancel()
-	issuerKey := tenancy.IssuerKeyFor(issuer)
 	entries, err := w.Records.List(opCtx)
 	if err != nil {
 		return fmt.Errorf("agent: list held runs: %w", err)
 	}
+	var errs []error
 	for _, entry := range entries {
 		rec := entry.Record
-		if rec.IssuerKey != issuerKey || rec.State != runrecord.StateHeld || rec.PendingApproval == "" {
+		if rec.State != runrecord.StateHeld || rec.PendingApproval == "" || !match(rec) {
 			continue
 		}
-		if !natsx.ValidID(entry.Run) || !natsx.ValidID(rec.PendingApproval) {
-			return fmt.Errorf("agent: expire held approval: %w", natsx.ErrInvalidID)
-		}
-		approvalKey, err := approvalstate.Key(rec.TenantKey, entry.Run, rec.PendingApproval)
-		if err != nil {
-			return fmt.Errorf("agent: expire held approval: %w", err)
-		}
-		objKey, err := runsignals.ObjectKey(rec.TenantKey, entry.Run)
-		if err != nil {
-			return fmt.Errorf("agent: expire held approval: %w", err)
-		}
-		callCtx, cancel := context.WithTimeout(opCtx, capabilityTransitionTimeout)
-		var result runsignals.TransitionResult
-		err = w.Ingress.Call(callCtx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
-			ApprovalKey: approvalKey,
-			From:        approvalstate.StateHeld,
-			To:          approvalstate.StateExpired,
-			Author:      capabilityOffAuthor,
-		}, &result)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("agent: expire held approval: %w", err)
-		}
-		if result.Won || result.Current.State == approvalstate.StateExpired {
-			stateCtx, stateCancel := context.WithTimeout(opCtx, capabilityTransitionTimeout)
-			_, stateErr := w.Records.SetState(stateCtx, rec.TenantKey, entry.Run, runrecord.StateHeld, runrecord.StateFinished)
-			stateCancel()
-			if stateErr != nil {
-				return fmt.Errorf("agent: end expired held run: %w", stateErr)
+		if beforeCapabilityExpiryForTest != nil {
+			if err := beforeCapabilityExpiryForTest(entry.Run); err != nil {
+				errs = append(errs, fmt.Errorf("agent: expire held approval: %w", err))
+				continue
 			}
 		}
+		if err := w.expireOneHeld(opCtx, entry); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// expireOneHeld expires one held approval, discards its sealed state, publishes
+// approval.resolved{reason: capability_off} and ends its run record. Every step
+// is idempotent so a retry after a partial failure can finish it.
+func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry) error {
+	rec := entry.Record
+	if !natsx.ValidID(entry.Run) || !natsx.ValidID(rec.PendingApproval) {
+		return fmt.Errorf("agent: expire held approval: %w", natsx.ErrInvalidID)
+	}
+	approvalKey, err := approvalstate.Key(rec.TenantKey, entry.Run, rec.PendingApproval)
+	if err != nil {
+		return fmt.Errorf("agent: expire held approval: %w", err)
+	}
+	objKey, err := runsignals.ObjectKey(rec.TenantKey, entry.Run)
+	if err != nil {
+		return fmt.Errorf("agent: expire held approval: %w", err)
+	}
+	callCtx, callCancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
+	var result runsignals.TransitionResult
+	err = w.Ingress.Call(callCtx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey,
+		From:        approvalstate.StateHeld,
+		To:          approvalstate.StateExpired,
+		Author:      capabilityOffAuthor,
+	}, &result)
+	callCancel()
+	if err != nil {
+		return fmt.Errorf("agent: expire held approval: %w", err)
+	}
+	if !result.Won && result.Current.State != approvalstate.StateExpired {
+		return nil
+	}
+	if err := w.discardHeldForCapability(ctx, rec, entry.Run); err != nil {
+		return err
+	}
+	if err := w.publishCapabilityResolved(ctx, entry.Run, rec); err != nil {
+		return err
+	}
+	stateCtx, stateCancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
+	_, stateErr := w.Records.SetState(stateCtx, rec.TenantKey, entry.Run, runrecord.StateHeld, runrecord.StateFinished)
+	stateCancel()
+	if stateErr != nil {
+		return fmt.Errorf("agent: end expired held run: %w", stateErr)
 	}
 	return nil
 }
 
-// WatchIssuerCapabilityRemovals subscribes to Registry changes and expires held
-// approvals when an entry loses the signals or landing capability (or the entry
-// itself disappears). A suspension changes only an endpoint or audience and
-// leaves held approvals untouched until their own held_until.
+// discardHeldForCapability removes the sealed state of an expired held run with
+// the owner-free Discard.
+func (w *RunWorkflow) discardHeldForCapability(ctx context.Context, rec runrecord.Record, run string) error {
+	if w.JS == nil || w.Keys == nil {
+		return errors.New("agent: expire held approval: held state store is not configured")
+	}
+	cctx, cancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
+	defer cancel()
+	store, err := openHeldStore(cctx, w.JS, w.Keys, rec.TenantKey)
+	if err != nil {
+		return fmt.Errorf("agent: open held state: %w", err)
+	}
+	if err := store.Discard(cctx, rec.AT, run); err != nil {
+		return fmt.Errorf("agent: discard held state: %w", err)
+	}
+	return nil
+}
+
+// publishCapabilityResolved emits approval.resolved{reason: capability_off} on
+// the run's event stream. The run is no longer executing, so the event id is
+// generated outside a Restate handler.
+func (w *RunWorkflow) publishCapabilityResolved(ctx context.Context, run string, rec runrecord.Record) error {
+	if w.Pub == nil {
+		return errors.New("agent: publish approval.resolved: publisher is not configured")
+	}
+	raw, err := encodePayload(approvalResolved{
+		Name:       approvalResolvedName,
+		ApprovalID: rec.PendingApproval,
+		Approved:   false,
+		Reason:     capabilityOffAuthor,
+	})
+	if err != nil {
+		return fmt.Errorf("agent: encode approval.resolved: %w", err)
+	}
+	eventID, err := newLocalEventID()
+	if err != nil {
+		return fmt.Errorf("agent: event id: %w", err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
+	defer cancel()
+	if err := w.Pub.Publish(cctx, events.Event{
+		TenantKey:     rec.TenantKey,
+		RunID:         run,
+		EventID:       eventID,
+		CorrelationID: rec.MJTI,
+		Type:          events.Custom,
+		Payload:       raw,
+	}); err != nil {
+		return fmt.Errorf("agent: publish approval.resolved: %w", err)
+	}
+	return nil
+}
+
+// The fixed watcher log messages. They never carry the ingress error, whose
+// path contains the tenant key and run id.
+const (
+	capabilityExpiryRemovalLog = "agent: expire held approvals after capability removal failed"
+	capabilityExpiryStartupLog = "agent: expire held approvals at startup failed"
+)
+
+// retryCapabilityExpiry retries one expiry sweep with exponential backoff until
+// it succeeds or ctx ends. Each failed attempt logs a fixed line.
+func retryCapabilityExpiry(ctx context.Context, logMsg string, fn func(context.Context) error) error {
+	delay := capabilityRetryInitial
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := fn(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Warn(logMsg)
+		if err := capabilityRetryWait(ctx, delay); err != nil {
+			return err
+		}
+		delay *= 2
+		if delay > capabilityRetryMax {
+			delay = capabilityRetryMax
+		}
+	}
+}
+
+// WatchIssuerCapabilityRemovals runs the startup sweep and then subscribes to
+// Registry changes, expiring held approvals when an entry loses the signals or
+// landing capability (or the entry itself disappears). A suspension changes
+// only an endpoint or audience and leaves held approvals untouched until their
+// own held_until. A failed sweep is retried with backoff.
 func WatchIssuerCapabilityRemovals(ctx context.Context, reg *appauth.Registry, w *RunWorkflow) {
 	if reg == nil || w == nil {
 		return
 	}
 	changes, stop := reg.Subscribe()
 	defer stop()
+	if err := retryCapabilityExpiry(ctx, capabilityExpiryStartupLog, func(attemptCtx context.Context) error {
+		return w.sweepLostCapabilityHolds(attemptCtx, reg)
+	}); err != nil {
+		return
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -377,11 +606,10 @@ func WatchIssuerCapabilityRemovals(ctx context.Context, reg *appauth.Registry, w
 			if !issuerLostHoldCapabilities(reg, change) {
 				continue
 			}
-			callCtx, cancel := context.WithTimeout(ctx, capabilityExpiryTimeout)
-			err := w.ExpireOnCapabilityRemoval(callCtx, change.Issuer)
-			cancel()
-			if err != nil {
-				slog.Warn("agent: expire held approvals after capability removal", "error", err)
+			if err := retryCapabilityExpiry(ctx, capabilityExpiryRemovalLog, func(attemptCtx context.Context) error {
+				return w.ExpireOnCapabilityRemoval(attemptCtx, change.Issuer)
+			}); err != nil {
+				return
 			}
 		}
 	}
