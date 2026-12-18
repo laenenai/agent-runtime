@@ -2523,6 +2523,14 @@
       "phase": "R3",
       "status": "stub",
       "then": "the act table is keyed by scope, whatever the audience: run.context, run.land, run.transcript_grant and run.signal accept act runtime only; skills.fetch, skills.status, skills.search and threads.settings accept runtime only; memory.* and data.* accept skill or tool, never runtime; files.read and files.write accept skill or tool; jobs.report, connect.report, commands.sync and connections.report accept runtime only; an issuer entry sharing one audience between a runtime-act capability and a skill- or tool-act capability is refused at load"
+    },
+    {
+      "id": "QN-4",
+      "section": "12.3",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a tool named with the kin/ prefix (e.g. kin/memory_search) is refused like any unknown prefix; app/ tools are offered only with the matching capability (memory, files)"
     }
   ]
 }

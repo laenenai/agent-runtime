@@ -247,7 +247,7 @@ message GetRunContextResponse {
       items: {
         string: {
           max_len: 128
-          pattern: "^(builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+          pattern: "^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
         }
       }
     }
@@ -420,7 +420,7 @@ message PendingAction {
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^(builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+      pattern: "^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
     }
   ];
   // ActionHash is the action hash v1 (README §9.1).

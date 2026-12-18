@@ -147,7 +147,7 @@ message Actor {
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^(agent-runtime|(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})$"
+      pattern: "^(agent-runtime|(platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})$"
     }
   ];
   // Hash is the skill hash v1 for kind skill, and empty otherwise.
@@ -735,7 +735,7 @@ message ControlTarget {
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^((platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|kin|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})?$"
+      pattern: "^((platform|org|space/spc_[0-9A-HJKMNP-TV-Z]{26}|personal/idn_[0-9A-HJKMNP-TV-Z]{26}|builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62})?$"
     }
   ];
   // Hash narrows a skill target to one version; empty means every version.

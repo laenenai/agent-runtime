@@ -1236,16 +1236,19 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   | `builtin/list_files` | lists workspace files |
   | `builtin/export_artifact` | exports a workspace file through an output grant (§12a) |
 
-- **Kin tools**, in Kin's catalogue, gated by `allowed_tools` and decided
-  live by Kin: `kin/memory_search`, `kin/memory_write`, `kin/memory_forget`,
-  `kin/document_search`, `kin/document_read`, `kin/space_search` (§12.4) and
-  `kin/file_get` (§12a).
+- **App tools**, hosted by the app, in its catalogue, gated by
+  `allowed_tools` and decided live by the app: `app/memory_search`,
+  `app/memory_write`, `app/memory_forget`, `app/document_search`,
+  `app/document_read`, `app/space_search` (§12.4; offered only when the app
+  has the `memory` capability) and `app/file_get` (§12a; only with the
+  `files` capability). A `kin/…` tool name is refused like any unknown
+  prefix.
 - **Connected tools** are `mcp/<con id>/<tool>` (§12c), reached through the
   runtime's tool gateway with credentials from §12d.
 - **Model-facing names** are runtime-internal aliases: model function names
   cannot contain `/`. The contract, events, approvals, controls and audit use
   only qualified names.
-- The runtime caches nothing from the Kin tools beyond the run (§12.7).
+- The runtime caches nothing from the app tools beyond the run (§12.7).
 
 ### 12.4 Memory and data tools
 
@@ -1399,7 +1402,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   - The label is joined into the run's label (§11.2) **before** the file
     enters the workspace; a label the ceiling does not cover is not fetched.
   - The edge host is in the runtime's `INPUT_URL_HOSTS`.
-  - The model reaches this through the `kin/file_get` tool, with a file id
+  - The model reaches this through the `app/file_get` tool, with a file id
     from a context item or a hit.
 - **`GetOutputGrant`** (scope `files.write`, `NO_SIDE_EFFECTS`): an upload
   grant (§12.5) for up to 16 files the run exports, in the call token's
@@ -1485,7 +1488,7 @@ characters.
 - **Skills:**
   `^(platform|org|space/spc_<id>|personal/idn_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
 - **Tools:**
-  `^(builtin|kin|mcp/con_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
+  `^(builtin|app|mcp/con_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
 - **Kin ids** (`<id>` above, and in `agent`, `grant`, citations and file
   ids) are a prefix of 2 to 4 lowercase letters, `_`, then a 26-character
   uppercase Crockford base32 ULID (`[0-9A-HJKMNP-TV-Z]{26}`), for example
@@ -2522,7 +2525,7 @@ about.
 | 6 | Done: `STATE_ACTIVE`, `STATE_STOPPED`; `buf lint` clean with Kin's settings plus COMMENTS. |
 | 7 | Done: all bounds as `buf.validate` rules; names allow no leading, trailing or double hyphen. `max_classification` is a `SensitivityLabel` whose level has an `in:` list. |
 | 8 | Done: `SearchSkills` is `IDEMPOTENT`; the listener is POST only (§3.4). |
-| 9 | Done: `(kin.field).sensitivity` on every string in the `kin.*` packages, comments on every element (lint-enforced), `kin/options.proto` vendored. |
+| 9 | Done: `(kin.field).sensitivity` on every string in the `app.*` packages (formerly `kin.*`; the `kin.field` option and `kin/options.proto` stay, as Kin's generator annotations), comments on every element (lint-enforced), `kin/options.proto` vendored. |
 | 10 | Done: `SkillDeliveryError` / `ThreadSettingsError` with `(kin.errors)`, per-RPC `errors`, GET body and status codes (§3.2, §3.3). |
 | 11 | Done: `int32 page_size`; above 50 is **refused**, not clamped (Kin's proposal), because comment 7 makes it a validation bound; unknown states fail closed; duplicates answered once, order unspecified; superseded versions stay active (§6). |
 | 12 | Done with one change: **simple** folding (C + S), not full (C + F) as Kin proposed (§4.1); key defined without renormalisation; Unicode 16.0.0 pinned; unassigned code points refused; fixtures for ß/ss, Greek iota subscript, final sigma, capital sharp s and U+0378. |
@@ -2624,7 +2627,7 @@ review):
 | D2 | A separate job call token (`runtime-job-call+jwt`) for `ReportJobResult`, since a job has no `sub`, `thread` or `mjti`. The signed objects become eight. |
 | D3 | `ControlCommand.action` gains `cancel_run` (it was in §10a but missing from the proto) and `shred`; the cancel target is `{kind: "thread", id, mjti}` (new `target.mjti`). `ShredThread` and `ShredRun` carry a `shred` control command rather than a new signed type. |
 | D4 | `UploadGrant.key_prefix`: the runtime picks the rest of the key, and the full key is the `blob_id` it reports. Grants live ≤ 1 hour. |
-| D5 | `kin/file_get` as the tool that stages a Kin file through `GetFileLink`; `builtin/write_file` in the built-in list. |
+| D5 | `app/file_get` as the tool that stages an app file through `GetFileLink`; `builtin/write_file` in the built-in list. |
 | D6 | Initial job tools `scan.malware`, `convert.document`, `embed.chunks`; `params` ≤ 16; inputs ≤ 64; `time_limit_seconds` ≤ 3,600; job document ≤ 32 KiB; outcomes `succeeded`, `failed`, `timed_out`, `refused` with a fixed reason code. |
 | D7 | Rate limits for the new scopes (§3.5). |
 | D8 | Request fields named `run_state` (as in `app.skills.v1`), not `run`. Shapes of `DataTools` messages (`DataHit`, `DocumentReadResponse`), default limits (10 hits, 4,000 tokens). |
