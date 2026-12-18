@@ -23,14 +23,35 @@ const (
 	maxErrorExcerpt = 512
 )
 
-// StatusError is a non-2xx response from the endpoint. Body is a bounded
-// excerpt of the response, never the request.
+// StatusError is a non-2xx response from the endpoint. It carries the status
+// code only, never the response body: LiteLLM's answer to a refused key (401,
+// 403) can echo the key's last characters and its hash, and other error bodies
+// can echo the request. The error is journaled and can reach run events.
 type StatusError struct {
 	Code int
-	Body string
 }
 
-func (e *StatusError) Error() string { return fmt.Sprintf("llm: status %d: %s", e.Code, e.Body) }
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("llm: status %d (%s)", e.Code, statusClass(e.Code))
+}
+
+// statusClass names a status by its class, a fixed string per code range.
+func statusClass(code int) string {
+	switch {
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return "authentication refused"
+	case code == http.StatusRequestTimeout:
+		return "timeout"
+	case code == http.StatusTooManyRequests:
+		return "rate limited"
+	case code >= 400 && code < 500:
+		return "request refused"
+	case code >= 500:
+		return "upstream error"
+	default:
+		return "unexpected status"
+	}
+}
 
 // Permanent reports whether retrying the same request cannot succeed: a 4xx
 // other than 408 (timeout) and 429 (rate limit) means the request itself is
@@ -247,8 +268,10 @@ func (c *openAICompatible) Stream(ctx context.Context, req CompletionRequest, on
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
-		excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorExcerpt))
-		return Completion{}, &StatusError{Code: resp.StatusCode, Body: strings.TrimSpace(string(excerpt))}
+		// Drain a bounded amount so the connection can be reused; the body is
+		// never kept (see StatusError).
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorExcerpt))
+		return Completion{}, &StatusError{Code: resp.StatusCode}
 	}
 	return accumulate(resp.Body, onDelta)
 }

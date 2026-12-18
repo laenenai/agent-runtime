@@ -201,3 +201,34 @@ func TestStreamHTTPErrorIsStatusError(t *testing.T) {
 		}
 	}
 }
+
+// TestStatusErrorCarriesNoResponseBody proves a non-2xx answer never puts
+// LiteLLM's response body in the error: a 401 or 403 for a bad per-app key can
+// echo the key's last characters or its hash, and other bodies can echo the
+// request. Only the status code and its class remain.
+func TestStatusErrorCarriesNoResponseBody(t *testing.T) {
+	t.Parallel()
+	const canary = "sk-CANARY-KEY-TAIL-7f3a hash=CANARYHASH9b2c"
+	for _, code := range []int{400, 401, 403, 404, 408, 422, 429, 500, 502, 503} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, `{"error":{"message":"Authentication Error, Invalid proxy server token passed. Received API Key = `+canary+`"}}`, code)
+			}))
+			t.Cleanup(srv.Close)
+			_, err := llm.NewOpenAICompatible(srv.URL, "k", nil).Stream(context.Background(), req, func(llm.Delta) {})
+			var se *llm.StatusError
+			if !errors.As(err, &se) || se.Code != code {
+				t.Fatalf("err = %v, want *llm.StatusError with code %d", err, code)
+			}
+			for _, part := range []string{"CANARY", "Received API Key", "Authentication Error"} {
+				if strings.Contains(err.Error(), part) {
+					t.Errorf("error %q carries the response body (%q)", err.Error(), part)
+				}
+			}
+			if !strings.Contains(err.Error(), fmt.Sprint(code)) {
+				t.Errorf("error %q lost the status code", err.Error())
+			}
+		})
+	}
+}
