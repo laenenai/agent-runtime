@@ -754,6 +754,147 @@ class ApproveResponse(Message_[_ApproveResponseFields]):
         ) -> None:
             pass
 
+_GetRunStatusRequestFields: TypeAlias = Literal["tenant", "run_id"]
+
+class GetRunStatusRequest(Message_[_GetRunStatusRequestFields]):
+    """
+    GetRunStatusRequest names one run of the calling app.
+
+    ```proto
+    message laenenai.agentruntime.v1.GetRunStatusRequest
+    ```
+
+    Attributes:
+        tenant:
+            Tenant is the app's opaque organisation id the run belongs to, as in the
+            run's message token and an app-watch+jwt's tenant claim. The run must
+            belong to it (by tenant key, issuer included); otherwise the answer is
+            not_found.
+
+            ```proto
+            string tenant = 1;
+            ```
+        run_id:
+            RunId names the run, as SendMessage returned it. The server validates it.
+
+            ```proto
+            string run_id = 2;
+            ```
+    """
+
+    __slots__ = ("tenant", "run_id")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            tenant: str = "",
+            run_id: str = "",
+        ) -> None:
+            pass
+
+        tenant: str
+        run_id: str
+
+_GetRunStatusResponseFields: TypeAlias = Literal["state", "held_until"]
+
+class GetRunStatusResponse(Message_[_GetRunStatusResponseFields]):
+    """
+    GetRunStatusResponse is the run's state (README §17).
+
+    ```proto
+    message laenenai.agentruntime.v1.GetRunStatusResponse
+    ```
+
+    Attributes:
+        state:
+            State is where the run is.
+
+            ```proto
+            laenenai.agentruntime.v1.GetRunStatusResponse.State state = 1;
+            ```
+        held_until:
+            HeldUntil is when the runtime drops the held run. It is set only when
+            state is STATE_HELD.
+
+            ```proto
+            optional google.protobuf.Timestamp held_until = 2;
+            ```
+    """
+
+    __slots__ = ("state", "held_until")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            state: GetRunStatusResponse.State | None = None,
+            held_until: Timestamp | None = None,
+        ) -> None:
+            pass
+
+        state: GetRunStatusResponse.State
+        held_until: Timestamp | None
+
+    class State(Enum):
+        """
+        State is where the run is.
+
+        ```proto
+        enum laenenai.agentruntime.v1.GetRunStatusResponse.State
+        ```
+
+        Attributes:
+            UNSPECIFIED:
+                STATE_UNSPECIFIED is the zero value and is never returned.
+
+                ```proto
+                STATE_UNSPECIFIED = 0
+                ```
+            RUNNING:
+                STATE_RUNNING means the run is executing.
+
+                ```proto
+                STATE_RUNNING = 1
+                ```
+            AWAITING_APPROVAL:
+                STATE_AWAITING_APPROVAL means the running run waits on a pending
+                approval.
+
+                ```proto
+                STATE_AWAITING_APPROVAL = 2
+                ```
+            HELD:
+                STATE_HELD means the run landed awaiting approval and is held until
+                held_until (README §9a).
+
+                ```proto
+                STATE_HELD = 3
+                ```
+            ENDED:
+                STATE_ENDED means the run has ended.
+
+                ```proto
+                STATE_ENDED = 4
+                ```
+            UNKNOWN:
+                STATE_UNKNOWN means the runtime cannot tell, for example because the
+                record has aged out. An app handles it like not_found.
+
+                ```proto
+                STATE_UNKNOWN = 5
+                ```
+        """
+
+        UNSPECIFIED = 0
+        RUNNING = 1
+        AWAITING_APPROVAL = 2
+        HELD = 3
+        ENDED = 4
+        UNKNOWN = 5
+
 _EndThreadRequestFields: TypeAlias = Literal["thread_id"]
 
 class EndThreadRequest(Message_[_EndThreadRequestFields]):
@@ -1415,7 +1556,7 @@ class Switch(Message_[_SwitchFields]):
 
 
 _DESC = file_desc(
-    b'\n&laenenai/agentruntime/v1/runtime.proto\x12\x18laenenai.agentruntime.v1\x1a\x1fgoogle/protobuf/timestamp.proto"\xea\x03\n\x12SendMessageRequest\x12\x1b\n\tthread_id\x18\x01 \x01(\tR\x08threadId\x12>\n\tdev_files\x18\x03 \x03(\x0b2!.laenenai.agentruntime.v1.DevFileR\x08devFiles\x12=\n\x08messages\x18\x04 \x03(\x0b2!.laenenai.agentruntime.v1.MessageR\x08messages\x12\x14\n\x05model\x18\x05 \x01(\tR\x05model\x127\n\x18sandbox_idle_timeout_sec\x18\x06 \x01(\x03R\x15sandboxIdleTimeoutSec\x12H\n\x0coutput_grant\x18\x07 \x01(\x0b2%.laenenai.agentruntime.v1.OutputGrantR\x0boutputGrant\x12D\n\x0binput_files\x18\x08 \x03(\x0b2#.laenenai.agentruntime.v1.InputFileR\ninputFiles\x12J\n\x0ccontinuation\x18\t \x01(\x0b2&.laenenai.agentruntime.v1.ContinuationR\x0ccontinuationJ\x04\x08\x02\x10\x03R\x07message"Q\n\x0cContinuation\x12\x1e\n\x0bprev_run_id\x18\x01 \x01(\tR\tprevRunId\x12!\n\x0capp_approval\x18\x02 \x01(\tR\x0bappApproval"\x83\x01\n\tInputFile\x12\x12\n\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n\x03url\x18\x02 \x01(\tR\x03url\x12\x16\n\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x14\n\x05level\x18\x04 \x01(\tR\x05level\x12"\n\x0ccompartments\x18\x05 \x03(\tR\x0ccompartments"\x96\x02\n\x0bOutputGrant\x12\x10\n\x03url\x18\x01 \x01(\tR\x03url\x12I\n\x06fields\x18\x02 \x03(\x0b21.laenenai.agentruntime.v1.OutputGrant.FieldsEntryR\x06fields\x12\x1b\n\tmax_bytes\x18\x03 \x01(\x03R\x08maxBytes\x124\n\x07expires\x18\x04 \x01(\x0b2\x1a.google.protobuf.TimestampR\x07expires\x12\x1c\n\trecipient\x18\x05 \x01(\tR\trecipient\x1a9\n\x0bFieldsEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x028\x01"\xc2\x01\n\x07Message\x12\x0e\n\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n\x04role\x18\x02 \x01(\tR\x04role\x12\x18\n\x07content\x18\x03 \x01(\tR\x07content\x12A\n\ntool_calls\x18\x04 \x03(\x0b2".laenenai.agentruntime.v1.ToolCallR\ttoolCalls\x12 \n\x0ctool_call_id\x18\x05 \x01(\tR\ntoolCallId\x12\x14\n\x05label\x18\x06 \x01(\tR\x05label"U\n\x08ToolCall\x12\x0e\n\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12%\n\x0earguments_json\x18\x03 \x01(\tR\rargumentsJson"\x13\n\x11ListModelsRequest"Q\n\x12ListModelsResponse\x12\x16\n\x06models\x18\x01 \x03(\tR\x06models\x12#\n\rdefault_model\x18\x02 \x01(\tR\x0cdefaultModel"q\n\x07DevFile\x12\x12\n\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n\x07content\x18\x02 \x01(\x0cR\x07content\x12\x14\n\x05level\x18\x03 \x01(\tR\x05level\x12"\n\x0ccompartments\x18\x04 \x03(\tR\x0ccompartments",\n\x13SendMessageResponse\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId"E\n\x0fWatchRunRequest\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1b\n\tafter_seq\x18\x02 \x01(\x04R\x08afterSeq")\n\x10CancelRunRequest\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId"\x13\n\x11CancelRunResponse"\xab\x01\n\x0eApproveRequest\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1f\n\x0bapproval_id\x18\x02 \x01(\tR\napprovalId\x12\x1a\n\x08approved\x18\x03 \x01(\x08R\x08approved\x12"\n\x0cconfirmation\x18\x04 \x01(\tR\x0cconfirmation\x12!\n\x0capp_approval\x18\x05 \x01(\tR\x0bappApproval"\x11\n\x0fApproveResponse"/\n\x10EndThreadRequest\x12\x1b\n\tthread_id\x18\x01 \x01(\tR\x08threadId"\x13\n\x11EndThreadResponse"\\\n\x12GetArtifactRequest\x12\x1b\n\tthread_id\x18\x01 \x01(\tR\x08threadId\x12\x15\n\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x12\n\x04path\x18\x03 \x01(\tR\x04path"V\n\rArtifactChunk\x12\x12\n\x04data\x18\x01 \x01(\x0cR\x04data\x12\x1d\n\ntotal_size\x18\x02 \x01(\x03R\ttotalSize\x12\x12\n\x04name\x18\x03 \x01(\tR\x04name"\xb2\x01\n\x08RunEvent\x12\x10\n\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x12\n\x04type\x18\x02 \x01(\tR\x04type\x12\x17\n\x07step_id\x18\x03 \x01(\tR\x06stepId\x12\x18\n\x07attempt\x18\x04 \x01(\tR\x07attempt\x12!\n\x0cpayload_json\x18\x05 \x01(\tR\x0bpayloadJson\x12*\n\x02ts\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\x02ts"\xa0\x01\n\x0bStopRequest\x12\x12\n\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\x12!\n\x0cduration_sec\x18\x05 \x01(\x03R\x0bdurationSec\x12\x16\n\x06issuer\x18\x06 \x01(\tR\x06issuer"\x0e\n\x0cStopResponse"g\n\rResumeRequest\x12\x12\n\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x16\n\x06issuer\x18\x04 \x01(\tR\x06issuer"\x10\n\x0eResumeResponse"=\n\x0bListRequest\x12\x16\n\x06tenant\x18\x01 \x01(\tR\x06tenant\x12\x16\n\x06issuer\x18\x02 \x01(\tR\x06issuer"L\n\x0cListResponse\x12<\n\x08switches\x18\x01 \x03(\x0b2 .laenenai.agentruntime.v1.SwitchR\x08switches"2\n\x16ApplyAppControlRequest\x12\x18\n\x07command\x18\x01 \x01(\tR\x07command"\xb3\x01\n\x17ApplyAppControlResponse\x12P\n\x06result\x18\x01 \x01(\x0e28.laenenai.agentruntime.v1.ApplyAppControlResponse.ResultR\x06result"F\n\x06Result\x12\x16\n\x12RESULT_UNSPECIFIED\x10\x00\x12\x12\n\x0eRESULT_APPLIED\x10\x01\x12\x10\n\x0cRESULT_STALE\x10\x02"\xe4\x01\n\x06Switch\x12\x12\n\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x14\n\x05state\x18\x04 \x01(\tR\x05state\x12\x16\n\x06reason\x18\x05 \x01(\tR\x06reason\x12\x0e\n\x02by\x18\x06 \x01(\tR\x02by\x12*\n\x02at\x18\x07 \x01(\x0b2\x1a.google.protobuf.TimestampR\x02at\x120\n\x05until\x18\x08 \x01(\x0b2\x1a.google.protobuf.TimestampR\x05until2\xb2\x03\n\rThreadService\x12j\n\x0bSendMessage\x12,.laenenai.agentruntime.v1.SendMessageRequest\x1a-.laenenai.agentruntime.v1.SendMessageResponse\x12g\n\nListModels\x12+.laenenai.agentruntime.v1.ListModelsRequest\x1a,.laenenai.agentruntime.v1.ListModelsResponse\x12d\n\tEndThread\x12*.laenenai.agentruntime.v1.EndThreadRequest\x1a+.laenenai.agentruntime.v1.EndThreadResponse\x12f\n\x0bGetArtifact\x12,.laenenai.agentruntime.v1.GetArtifactRequest\x1a\'.laenenai.agentruntime.v1.ArtifactChunk0\x012\xaf\x02\n\nRunService\x12[\n\x08WatchRun\x12).laenenai.agentruntime.v1.WatchRunRequest\x1a".laenenai.agentruntime.v1.RunEvent0\x01\x12d\n\tCancelRun\x12*.laenenai.agentruntime.v1.CancelRunRequest\x1a+.laenenai.agentruntime.v1.CancelRunResponse\x12^\n\x07Approve\x12(.laenenai.agentruntime.v1.ApproveRequest\x1a).laenenai.agentruntime.v1.ApproveResponse2\x93\x03\n\x0eControlService\x12U\n\x04Stop\x12%.laenenai.agentruntime.v1.StopRequest\x1a&.laenenai.agentruntime.v1.StopResponse\x12[\n\x06Resume\x12\'.laenenai.agentruntime.v1.ResumeRequest\x1a(.laenenai.agentruntime.v1.ResumeResponse\x12U\n\x04List\x12%.laenenai.agentruntime.v1.ListRequest\x1a&.laenenai.agentruntime.v1.ListResponse\x12v\n\x0fApplyAppControl\x120.laenenai.agentruntime.v1.ApplyAppControlRequest\x1a1.laenenai.agentruntime.v1.ApplyAppControlResponseBRZPgithub.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1b\x06proto3',
+    b'\n&laenenai/agentruntime/v1/runtime.proto\x12\x18laenenai.agentruntime.v1\x1a\x1fgoogle/protobuf/timestamp.proto"\xea\x03\n\x12SendMessageRequest\x12\x1b\n\tthread_id\x18\x01 \x01(\tR\x08threadId\x12>\n\tdev_files\x18\x03 \x03(\x0b2!.laenenai.agentruntime.v1.DevFileR\x08devFiles\x12=\n\x08messages\x18\x04 \x03(\x0b2!.laenenai.agentruntime.v1.MessageR\x08messages\x12\x14\n\x05model\x18\x05 \x01(\tR\x05model\x127\n\x18sandbox_idle_timeout_sec\x18\x06 \x01(\x03R\x15sandboxIdleTimeoutSec\x12H\n\x0coutput_grant\x18\x07 \x01(\x0b2%.laenenai.agentruntime.v1.OutputGrantR\x0boutputGrant\x12D\n\x0binput_files\x18\x08 \x03(\x0b2#.laenenai.agentruntime.v1.InputFileR\ninputFiles\x12J\n\x0ccontinuation\x18\t \x01(\x0b2&.laenenai.agentruntime.v1.ContinuationR\x0ccontinuationJ\x04\x08\x02\x10\x03R\x07message"Q\n\x0cContinuation\x12\x1e\n\x0bprev_run_id\x18\x01 \x01(\tR\tprevRunId\x12!\n\x0capp_approval\x18\x02 \x01(\tR\x0bappApproval"\x83\x01\n\tInputFile\x12\x12\n\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n\x03url\x18\x02 \x01(\tR\x03url\x12\x16\n\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x14\n\x05level\x18\x04 \x01(\tR\x05level\x12"\n\x0ccompartments\x18\x05 \x03(\tR\x0ccompartments"\x96\x02\n\x0bOutputGrant\x12\x10\n\x03url\x18\x01 \x01(\tR\x03url\x12I\n\x06fields\x18\x02 \x03(\x0b21.laenenai.agentruntime.v1.OutputGrant.FieldsEntryR\x06fields\x12\x1b\n\tmax_bytes\x18\x03 \x01(\x03R\x08maxBytes\x124\n\x07expires\x18\x04 \x01(\x0b2\x1a.google.protobuf.TimestampR\x07expires\x12\x1c\n\trecipient\x18\x05 \x01(\tR\trecipient\x1a9\n\x0bFieldsEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x028\x01"\xc2\x01\n\x07Message\x12\x0e\n\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n\x04role\x18\x02 \x01(\tR\x04role\x12\x18\n\x07content\x18\x03 \x01(\tR\x07content\x12A\n\ntool_calls\x18\x04 \x03(\x0b2".laenenai.agentruntime.v1.ToolCallR\ttoolCalls\x12 \n\x0ctool_call_id\x18\x05 \x01(\tR\ntoolCallId\x12\x14\n\x05label\x18\x06 \x01(\tR\x05label"U\n\x08ToolCall\x12\x0e\n\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12%\n\x0earguments_json\x18\x03 \x01(\tR\rargumentsJson"\x13\n\x11ListModelsRequest"Q\n\x12ListModelsResponse\x12\x16\n\x06models\x18\x01 \x03(\tR\x06models\x12#\n\rdefault_model\x18\x02 \x01(\tR\x0cdefaultModel"q\n\x07DevFile\x12\x12\n\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n\x07content\x18\x02 \x01(\x0cR\x07content\x12\x14\n\x05level\x18\x03 \x01(\tR\x05level\x12"\n\x0ccompartments\x18\x04 \x03(\tR\x0ccompartments",\n\x13SendMessageResponse\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId"E\n\x0fWatchRunRequest\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1b\n\tafter_seq\x18\x02 \x01(\x04R\x08afterSeq")\n\x10CancelRunRequest\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId"\x13\n\x11CancelRunResponse"\xab\x01\n\x0eApproveRequest\x12\x15\n\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1f\n\x0bapproval_id\x18\x02 \x01(\tR\napprovalId\x12\x1a\n\x08approved\x18\x03 \x01(\x08R\x08approved\x12"\n\x0cconfirmation\x18\x04 \x01(\tR\x0cconfirmation\x12!\n\x0capp_approval\x18\x05 \x01(\tR\x0bappApproval"\x11\n\x0fApproveResponse"D\n\x13GetRunStatusRequest\x12\x16\n\x06tenant\x18\x01 \x01(\tR\x06tenant\x12\x15\n\x06run_id\x18\x02 \x01(\tR\x05runId"\xa2\x02\n\x14GetRunStatusResponse\x12J\n\x05state\x18\x01 \x01(\x0e24.laenenai.agentruntime.v1.GetRunStatusResponse.StateR\x05state\x129\n\nheld_until\x18\x02 \x01(\x0b2\x1a.google.protobuf.TimestampR\theldUntil"\x82\x01\n\x05State\x12\x15\n\x11STATE_UNSPECIFIED\x10\x00\x12\x11\n\rSTATE_RUNNING\x10\x01\x12\x1b\n\x17STATE_AWAITING_APPROVAL\x10\x02\x12\x0e\n\nSTATE_HELD\x10\x03\x12\x0f\n\x0bSTATE_ENDED\x10\x04\x12\x11\n\rSTATE_UNKNOWN\x10\x05"/\n\x10EndThreadRequest\x12\x1b\n\tthread_id\x18\x01 \x01(\tR\x08threadId"\x13\n\x11EndThreadResponse"\\\n\x12GetArtifactRequest\x12\x1b\n\tthread_id\x18\x01 \x01(\tR\x08threadId\x12\x15\n\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x12\n\x04path\x18\x03 \x01(\tR\x04path"V\n\rArtifactChunk\x12\x12\n\x04data\x18\x01 \x01(\x0cR\x04data\x12\x1d\n\ntotal_size\x18\x02 \x01(\x03R\ttotalSize\x12\x12\n\x04name\x18\x03 \x01(\tR\x04name"\xb2\x01\n\x08RunEvent\x12\x10\n\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x12\n\x04type\x18\x02 \x01(\tR\x04type\x12\x17\n\x07step_id\x18\x03 \x01(\tR\x06stepId\x12\x18\n\x07attempt\x18\x04 \x01(\tR\x07attempt\x12!\n\x0cpayload_json\x18\x05 \x01(\tR\x0bpayloadJson\x12*\n\x02ts\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\x02ts"\xa0\x01\n\x0bStopRequest\x12\x12\n\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\x12!\n\x0cduration_sec\x18\x05 \x01(\x03R\x0bdurationSec\x12\x16\n\x06issuer\x18\x06 \x01(\tR\x06issuer"\x0e\n\x0cStopResponse"g\n\rResumeRequest\x12\x12\n\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x16\n\x06issuer\x18\x04 \x01(\tR\x06issuer"\x10\n\x0eResumeResponse"=\n\x0bListRequest\x12\x16\n\x06tenant\x18\x01 \x01(\tR\x06tenant\x12\x16\n\x06issuer\x18\x02 \x01(\tR\x06issuer"L\n\x0cListResponse\x12<\n\x08switches\x18\x01 \x03(\x0b2 .laenenai.agentruntime.v1.SwitchR\x08switches"2\n\x16ApplyAppControlRequest\x12\x18\n\x07command\x18\x01 \x01(\tR\x07command"\xb3\x01\n\x17ApplyAppControlResponse\x12P\n\x06result\x18\x01 \x01(\x0e28.laenenai.agentruntime.v1.ApplyAppControlResponse.ResultR\x06result"F\n\x06Result\x12\x16\n\x12RESULT_UNSPECIFIED\x10\x00\x12\x12\n\x0eRESULT_APPLIED\x10\x01\x12\x10\n\x0cRESULT_STALE\x10\x02"\xe4\x01\n\x06Switch\x12\x12\n\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x14\n\x05state\x18\x04 \x01(\tR\x05state\x12\x16\n\x06reason\x18\x05 \x01(\tR\x06reason\x12\x0e\n\x02by\x18\x06 \x01(\tR\x02by\x12*\n\x02at\x18\x07 \x01(\x0b2\x1a.google.protobuf.TimestampR\x02at\x120\n\x05until\x18\x08 \x01(\x0b2\x1a.google.protobuf.TimestampR\x05until2\xb2\x03\n\rThreadService\x12j\n\x0bSendMessage\x12,.laenenai.agentruntime.v1.SendMessageRequest\x1a-.laenenai.agentruntime.v1.SendMessageResponse\x12g\n\nListModels\x12+.laenenai.agentruntime.v1.ListModelsRequest\x1a,.laenenai.agentruntime.v1.ListModelsResponse\x12d\n\tEndThread\x12*.laenenai.agentruntime.v1.EndThreadRequest\x1a+.laenenai.agentruntime.v1.EndThreadResponse\x12f\n\x0bGetArtifact\x12,.laenenai.agentruntime.v1.GetArtifactRequest\x1a\'.laenenai.agentruntime.v1.ArtifactChunk0\x012\xa3\x03\n\nRunService\x12[\n\x08WatchRun\x12).laenenai.agentruntime.v1.WatchRunRequest\x1a".laenenai.agentruntime.v1.RunEvent0\x01\x12d\n\tCancelRun\x12*.laenenai.agentruntime.v1.CancelRunRequest\x1a+.laenenai.agentruntime.v1.CancelRunResponse\x12^\n\x07Approve\x12(.laenenai.agentruntime.v1.ApproveRequest\x1a).laenenai.agentruntime.v1.ApproveResponse\x12r\n\x0cGetRunStatus\x12-.laenenai.agentruntime.v1.GetRunStatusRequest\x1a..laenenai.agentruntime.v1.GetRunStatusResponse"\x03\x90\x02\x012\x93\x03\n\x0eControlService\x12U\n\x04Stop\x12%.laenenai.agentruntime.v1.StopRequest\x1a&.laenenai.agentruntime.v1.StopResponse\x12[\n\x06Resume\x12\'.laenenai.agentruntime.v1.ResumeRequest\x1a(.laenenai.agentruntime.v1.ResumeResponse\x12U\n\x04List\x12%.laenenai.agentruntime.v1.ListRequest\x1a&.laenenai.agentruntime.v1.ListResponse\x12v\n\x0fApplyAppControl\x120.laenenai.agentruntime.v1.ApplyAppControlRequest\x1a1.laenenai.agentruntime.v1.ApplyAppControlResponseBRZPgithub.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1b\x06proto3',
     [
         timestamp_pb.desc(),
     ],
@@ -1435,6 +1576,9 @@ _DESC = file_desc(
         "CancelRunResponse": CancelRunResponse,
         "ApproveRequest": ApproveRequest,
         "ApproveResponse": ApproveResponse,
+        "GetRunStatusRequest": GetRunStatusRequest,
+        "GetRunStatusResponse": GetRunStatusResponse,
+        "GetRunStatusResponse.State": GetRunStatusResponse.State,
         "EndThreadRequest": EndThreadRequest,
         "EndThreadResponse": EndThreadResponse,
         "GetArtifactRequest": GetArtifactRequest,

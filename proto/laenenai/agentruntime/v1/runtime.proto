@@ -28,7 +28,8 @@ service ThreadService {
   rpc GetArtifact(GetArtifactRequest) returns (stream ArtifactChunk);
 }
 
-// RunService streams a run's events to a viewer and stops a run on request.
+// RunService streams a run's events to a viewer, stops a run on request and
+// answers a run's state.
 service RunService {
   // WatchRun replays the run's events after after_seq, then follows them live
   // and ends after the terminal event.
@@ -39,6 +40,17 @@ service RunService {
   // Approve answers a run's pending approval request. An approval that is no
   // longer pending, because it was already answered or timed out, is refused.
   rpc Approve(ApproveRequest) returns (ApproveResponse);
+  // GetRunStatus answers a run's state and nothing else (README §17): no
+  // content, no seq and no id beyond the run id. It is for an app's
+  // reconciliation: once past its deadline with the signals capability, or by
+  // polling without it. The caller is authenticated by the app's service
+  // credential alone (mTLS with the client certificate pinned in its issuer
+  // entry); there is no signed object. The run must belong to that issuer and
+  // to the request's tenant; any other run answers not_found, byte-identical
+  // to an absent run. Read-only and idempotent; the listener is POST only.
+  rpc GetRunStatus(GetRunStatusRequest) returns (GetRunStatusResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 // SendMessageRequest is one user turn, carrying the full conversation the
@@ -222,6 +234,44 @@ message ApproveRequest {
 
 // ApproveResponse is empty: the answer has reached the run.
 message ApproveResponse {}
+
+// GetRunStatusRequest names one run of the calling app.
+message GetRunStatusRequest {
+  // Tenant is the app's opaque organisation id the run belongs to, as in the
+  // run's message token and an app-watch+jwt's tenant claim. The run must
+  // belong to it (by tenant key, issuer included); otherwise the answer is
+  // not_found.
+  string tenant = 1;
+  // RunId names the run, as SendMessage returned it. The server validates it.
+  string run_id = 2;
+}
+
+// GetRunStatusResponse is the run's state (README §17).
+message GetRunStatusResponse {
+  // State is where the run is.
+  enum State {
+    // STATE_UNSPECIFIED is the zero value and is never returned.
+    STATE_UNSPECIFIED = 0;
+    // STATE_RUNNING means the run is executing.
+    STATE_RUNNING = 1;
+    // STATE_AWAITING_APPROVAL means the running run waits on a pending
+    // approval.
+    STATE_AWAITING_APPROVAL = 2;
+    // STATE_HELD means the run landed awaiting approval and is held until
+    // held_until (README §9a).
+    STATE_HELD = 3;
+    // STATE_ENDED means the run has ended.
+    STATE_ENDED = 4;
+    // STATE_UNKNOWN means the runtime cannot tell, for example because the
+    // record has aged out. An app handles it like not_found.
+    STATE_UNKNOWN = 5;
+  }
+  // State is where the run is.
+  State state = 1;
+  // HeldUntil is when the runtime drops the held run. It is set only when
+  // state is STATE_HELD.
+  google.protobuf.Timestamp held_until = 2;
+}
 
 // EndThreadRequest ends one thread.
 message EndThreadRequest {

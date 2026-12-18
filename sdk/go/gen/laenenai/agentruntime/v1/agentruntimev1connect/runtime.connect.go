@@ -61,6 +61,8 @@ const (
 	RunServiceCancelRunProcedure = "/laenenai.agentruntime.v1.RunService/CancelRun"
 	// RunServiceApproveProcedure is the fully-qualified name of the RunService's Approve RPC.
 	RunServiceApproveProcedure = "/laenenai.agentruntime.v1.RunService/Approve"
+	// RunServiceGetRunStatusProcedure is the fully-qualified name of the RunService's GetRunStatus RPC.
+	RunServiceGetRunStatusProcedure = "/laenenai.agentruntime.v1.RunService/GetRunStatus"
 	// ControlServiceStopProcedure is the fully-qualified name of the ControlService's Stop RPC.
 	ControlServiceStopProcedure = "/laenenai.agentruntime.v1.ControlService/Stop"
 	// ControlServiceResumeProcedure is the fully-qualified name of the ControlService's Resume RPC.
@@ -247,6 +249,15 @@ type RunServiceClient interface {
 	// Approve answers a run's pending approval request. An approval that is no
 	// longer pending, because it was already answered or timed out, is refused.
 	Approve(context.Context, *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error)
+	// GetRunStatus answers a run's state and nothing else (README §17): no
+	// content, no seq and no id beyond the run id. It is for an app's
+	// reconciliation: once past its deadline with the signals capability, or by
+	// polling without it. The caller is authenticated by the app's service
+	// credential alone (mTLS with the client certificate pinned in its issuer
+	// entry); there is no signed object. The run must belong to that issuer and
+	// to the request's tenant; any other run answers not_found, byte-identical
+	// to an absent run. Read-only and idempotent; the listener is POST only.
+	GetRunStatus(context.Context, *connect.Request[v1.GetRunStatusRequest]) (*connect.Response[v1.GetRunStatusResponse], error)
 }
 
 // NewRunServiceClient constructs a client for the laenenai.agentruntime.v1.RunService service. By
@@ -278,14 +289,22 @@ func NewRunServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...
 			connect.WithSchema(runServiceMethods.ByName("Approve")),
 			connect.WithClientOptions(opts...),
 		),
+		getRunStatus: connect.NewClient[v1.GetRunStatusRequest, v1.GetRunStatusResponse](
+			httpClient,
+			baseURL+RunServiceGetRunStatusProcedure,
+			connect.WithSchema(runServiceMethods.ByName("GetRunStatus")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // runServiceClient implements RunServiceClient.
 type runServiceClient struct {
-	watchRun  *connect.Client[v1.WatchRunRequest, v1.RunEvent]
-	cancelRun *connect.Client[v1.CancelRunRequest, v1.CancelRunResponse]
-	approve   *connect.Client[v1.ApproveRequest, v1.ApproveResponse]
+	watchRun     *connect.Client[v1.WatchRunRequest, v1.RunEvent]
+	cancelRun    *connect.Client[v1.CancelRunRequest, v1.CancelRunResponse]
+	approve      *connect.Client[v1.ApproveRequest, v1.ApproveResponse]
+	getRunStatus *connect.Client[v1.GetRunStatusRequest, v1.GetRunStatusResponse]
 }
 
 // WatchRun calls laenenai.agentruntime.v1.RunService.WatchRun.
@@ -303,6 +322,11 @@ func (c *runServiceClient) Approve(ctx context.Context, req *connect.Request[v1.
 	return c.approve.CallUnary(ctx, req)
 }
 
+// GetRunStatus calls laenenai.agentruntime.v1.RunService.GetRunStatus.
+func (c *runServiceClient) GetRunStatus(ctx context.Context, req *connect.Request[v1.GetRunStatusRequest]) (*connect.Response[v1.GetRunStatusResponse], error) {
+	return c.getRunStatus.CallUnary(ctx, req)
+}
+
 // RunServiceHandler is an implementation of the laenenai.agentruntime.v1.RunService service.
 type RunServiceHandler interface {
 	// WatchRun replays the run's events after after_seq, then follows them live
@@ -314,6 +338,15 @@ type RunServiceHandler interface {
 	// Approve answers a run's pending approval request. An approval that is no
 	// longer pending, because it was already answered or timed out, is refused.
 	Approve(context.Context, *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error)
+	// GetRunStatus answers a run's state and nothing else (README §17): no
+	// content, no seq and no id beyond the run id. It is for an app's
+	// reconciliation: once past its deadline with the signals capability, or by
+	// polling without it. The caller is authenticated by the app's service
+	// credential alone (mTLS with the client certificate pinned in its issuer
+	// entry); there is no signed object. The run must belong to that issuer and
+	// to the request's tenant; any other run answers not_found, byte-identical
+	// to an absent run. Read-only and idempotent; the listener is POST only.
+	GetRunStatus(context.Context, *connect.Request[v1.GetRunStatusRequest]) (*connect.Response[v1.GetRunStatusResponse], error)
 }
 
 // NewRunServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -341,6 +374,13 @@ func NewRunServiceHandler(svc RunServiceHandler, opts ...connect.HandlerOption) 
 		connect.WithSchema(runServiceMethods.ByName("Approve")),
 		connect.WithHandlerOptions(opts...),
 	)
+	runServiceGetRunStatusHandler := connect.NewUnaryHandler(
+		RunServiceGetRunStatusProcedure,
+		svc.GetRunStatus,
+		connect.WithSchema(runServiceMethods.ByName("GetRunStatus")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/laenenai.agentruntime.v1.RunService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case RunServiceWatchRunProcedure:
@@ -349,6 +389,8 @@ func NewRunServiceHandler(svc RunServiceHandler, opts ...connect.HandlerOption) 
 			runServiceCancelRunHandler.ServeHTTP(w, r)
 		case RunServiceApproveProcedure:
 			runServiceApproveHandler.ServeHTTP(w, r)
+		case RunServiceGetRunStatusProcedure:
+			runServiceGetRunStatusHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -368,6 +410,10 @@ func (UnimplementedRunServiceHandler) CancelRun(context.Context, *connect.Reques
 
 func (UnimplementedRunServiceHandler) Approve(context.Context, *connect.Request[v1.ApproveRequest]) (*connect.Response[v1.ApproveResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.RunService.Approve is not implemented"))
+}
+
+func (UnimplementedRunServiceHandler) GetRunStatus(context.Context, *connect.Request[v1.GetRunStatusRequest]) (*connect.Response[v1.GetRunStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.v1.RunService.GetRunStatus is not implemented"))
 }
 
 // ControlServiceClient is a client for the laenenai.agentruntime.v1.ControlService service.

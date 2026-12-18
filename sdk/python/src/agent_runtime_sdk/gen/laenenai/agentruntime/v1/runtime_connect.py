@@ -19,7 +19,7 @@ from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, DE
 from protobuf import DescService
 
 from . import runtime_pb
-from .runtime_pb import ApplyAppControlRequest, ApplyAppControlResponse, ApproveRequest, ApproveResponse, ArtifactChunk, CancelRunRequest, CancelRunResponse, EndThreadRequest, EndThreadResponse, GetArtifactRequest, ListModelsRequest, ListModelsResponse, ListRequest, ListResponse, ResumeRequest, ResumeResponse, RunEvent, SendMessageRequest, SendMessageResponse, StopRequest, StopResponse, WatchRunRequest
+from .runtime_pb import ApplyAppControlRequest, ApplyAppControlResponse, ApproveRequest, ApproveResponse, ArtifactChunk, CancelRunRequest, CancelRunResponse, EndThreadRequest, EndThreadResponse, GetArtifactRequest, GetRunStatusRequest, GetRunStatusResponse, ListModelsRequest, ListModelsResponse, ListRequest, ListResponse, ResumeRequest, ResumeResponse, RunEvent, SendMessageRequest, SendMessageResponse, StopRequest, StopResponse, WatchRunRequest
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -357,7 +357,8 @@ class ThreadServiceClientSync(ConnectClientSync):
         )
 class RunService(Protocol):
     """
-    RunService streams a run's events to a viewer and stops a run on request.
+    RunService streams a run's events to a viewer, stops a run on request and
+    answers a run's state.
     """
     def watch_run(self, request: WatchRunRequest, ctx: RequestContext[WatchRunRequest, RunEvent], /) -> AsyncIterator[RunEvent]:
         """
@@ -377,6 +378,19 @@ class RunService(Protocol):
         """
         Approve answers a run's pending approval request. An approval that is no
         longer pending, because it was already answered or timed out, is refused.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def get_run_status(self, request: GetRunStatusRequest, ctx: RequestContext[GetRunStatusRequest, GetRunStatusResponse], /) -> GetRunStatusResponse:
+        """
+        GetRunStatus answers a run's state and nothing else (README §17): no
+        content, no seq and no id beyond the run id. It is for an app's
+        reconciliation: once past its deadline with the signals capability, or by
+        polling without it. The caller is authenticated by the app's service
+        credential alone (mTLS with the client certificate pinned in its issuer
+        entry); there is no signed object. The run must belong to that issuer and
+        to the request's tenant; any other run answers not_found, byte-identical
+        to an absent run. Read-only and idempotent; the listener is POST only.
         """
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -415,7 +429,8 @@ class RunServiceASGIApplication(ConnectASGIApplication[RunService]):
 
 class RunServiceClient(ConnectClient):
     """
-    RunService streams a run's events to a viewer and stops a run on request.
+    RunService streams a run's events to a viewer, stops a run on request and
+    answers a run's state.
     """
     def watch_run(
         self,
@@ -489,10 +504,43 @@ class RunServiceClient(ConnectClient):
             headers=headers,
             timeout_ms=timeout_ms,
         )
+    async def get_run_status(
+        self,
+        request: GetRunStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetRunStatusResponse:
+        """
+        GetRunStatus answers a run's state and nothing else (README §17): no
+        content, no seq and no id beyond the run id. It is for an app's
+        reconciliation: once past its deadline with the signals capability, or by
+        polling without it. The caller is authenticated by the app's service
+        credential alone (mTLS with the client certificate pinned in its issuer
+        entry); there is no signed object. The run must belong to that issuer and
+        to the request's tenant; any other run answers not_found, byte-identical
+        to an absent run. Read-only and idempotent; the listener is POST only.
+        """
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetRunStatus",
+                service_name="laenenai.agentruntime.v1.RunService",
+                input=GetRunStatusRequest,
+                output=GetRunStatusResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                stream_type=StreamType.UNARY,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
 
 class RunServiceSync(Protocol):
     """
-    RunService streams a run's events to a viewer and stops a run on request.
+    RunService streams a run's events to a viewer, stops a run on request and
+    answers a run's state.
     """
     def watch_run(self, request: WatchRunRequest, ctx: RequestContext[WatchRunRequest, RunEvent], /) -> Iterator[RunEvent]:
         """
@@ -512,6 +560,19 @@ class RunServiceSync(Protocol):
         """
         Approve answers a run's pending approval request. An approval that is no
         longer pending, because it was already answered or timed out, is refused.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def get_run_status(self, request: GetRunStatusRequest, ctx: RequestContext[GetRunStatusRequest, GetRunStatusResponse], /) -> GetRunStatusResponse:
+        """
+        GetRunStatus answers a run's state and nothing else (README §17): no
+        content, no seq and no id beyond the run id. It is for an app's
+        reconciliation: once past its deadline with the signals capability, or by
+        polling without it. The caller is authenticated by the app's service
+        credential alone (mTLS with the client certificate pinned in its issuer
+        entry); there is no signed object. The run must belong to that issuer and
+        to the request's tenant; any other run answers not_found, byte-identical
+        to an absent run. Read-only and idempotent; the listener is POST only.
         """
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -544,7 +605,8 @@ class RunServiceWSGIApplication(ConnectWSGIApplication[RunServiceSync]):
 
 class RunServiceClientSync(ConnectClientSync):
     """
-    RunService streams a run's events to a viewer and stops a run on request.
+    RunService streams a run's events to a viewer, stops a run on request and
+    answers a run's state.
     """
     def watch_run(
         self,
@@ -617,6 +679,38 @@ class RunServiceClientSync(ConnectClientSync):
             ),
             headers=headers,
             timeout_ms=timeout_ms,
+        )
+    def get_run_status(
+        self,
+        request: GetRunStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetRunStatusResponse:
+        """
+        GetRunStatus answers a run's state and nothing else (README §17): no
+        content, no seq and no id beyond the run id. It is for an app's
+        reconciliation: once past its deadline with the signals capability, or by
+        polling without it. The caller is authenticated by the app's service
+        credential alone (mTLS with the client certificate pinned in its issuer
+        entry); there is no signed object. The run must belong to that issuer and
+        to the request's tenant; any other run answers not_found, byte-identical
+        to an absent run. Read-only and idempotent; the listener is POST only.
+        """
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetRunStatus",
+                service_name="laenenai.agentruntime.v1.RunService",
+                input=GetRunStatusRequest,
+                output=GetRunStatusResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                stream_type=StreamType.UNARY,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
         )
 class ControlService(Protocol):
     """

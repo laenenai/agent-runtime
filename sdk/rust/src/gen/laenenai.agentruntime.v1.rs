@@ -226,6 +226,91 @@ pub struct ApproveRequest {
 /// ApproveResponse is empty: the answer has reached the run.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ApproveResponse {}
+/// GetRunStatusRequest names one run of the calling app.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetRunStatusRequest {
+    /// Tenant is the app's opaque organisation id the run belongs to, as in the
+    /// run's message token and an app-watch+jwt's tenant claim. The run must
+    /// belong to it (by tenant key, issuer included); otherwise the answer is
+    /// not_found.
+    #[prost(string, tag = "1")]
+    pub tenant: ::prost::alloc::string::String,
+    /// RunId names the run, as SendMessage returned it. The server validates it.
+    #[prost(string, tag = "2")]
+    pub run_id: ::prost::alloc::string::String,
+}
+/// GetRunStatusResponse is the run's state (README §17).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetRunStatusResponse {
+    /// State is where the run is.
+    #[prost(enumeration = "get_run_status_response::State", tag = "1")]
+    pub state: i32,
+    /// HeldUntil is when the runtime drops the held run. It is set only when
+    /// state is STATE_HELD.
+    #[prost(message, optional, tag = "2")]
+    pub held_until: ::core::option::Option<::prost_types::Timestamp>,
+}
+/// Nested message and enum types in `GetRunStatusResponse`.
+pub mod get_run_status_response {
+    /// State is where the run is.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum State {
+        /// STATE_UNSPECIFIED is the zero value and is never returned.
+        Unspecified = 0,
+        /// STATE_RUNNING means the run is executing.
+        Running = 1,
+        /// STATE_AWAITING_APPROVAL means the running run waits on a pending
+        /// approval.
+        AwaitingApproval = 2,
+        /// STATE_HELD means the run landed awaiting approval and is held until
+        /// held_until (README §9a).
+        Held = 3,
+        /// STATE_ENDED means the run has ended.
+        Ended = 4,
+        /// STATE_UNKNOWN means the runtime cannot tell, for example because the
+        /// record has aged out. An app handles it like not_found.
+        Unknown = 5,
+    }
+    impl State {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "STATE_UNSPECIFIED",
+                Self::Running => "STATE_RUNNING",
+                Self::AwaitingApproval => "STATE_AWAITING_APPROVAL",
+                Self::Held => "STATE_HELD",
+                Self::Ended => "STATE_ENDED",
+                Self::Unknown => "STATE_UNKNOWN",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "STATE_UNSPECIFIED" => Some(Self::Unspecified),
+                "STATE_RUNNING" => Some(Self::Running),
+                "STATE_AWAITING_APPROVAL" => Some(Self::AwaitingApproval),
+                "STATE_HELD" => Some(Self::Held),
+                "STATE_ENDED" => Some(Self::Ended),
+                "STATE_UNKNOWN" => Some(Self::Unknown),
+                _ => None,
+            }
+        }
+    }
+}
 /// EndThreadRequest ends one thread.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EndThreadRequest {

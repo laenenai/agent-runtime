@@ -583,6 +583,15 @@ func (a *api) ListModels(
 	}), nil
 }
 
+// GetRunStatus answers a run's state to the app that owns it (contract §17).
+// It is refused as unimplemented until R3 Task 11a implements it.
+func (a *api) GetRunStatus(
+	context.Context,
+	*connect.Request[v1.GetRunStatusRequest],
+) (*connect.Response[v1.GetRunStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("run status is not implemented"))
+}
+
 // CancelRun asks a run's workflow to stop. The run's owner is read from its
 // events, the same rule WatchRun applies, so another tenant's run is NotFound
 // and its workflow is never called.

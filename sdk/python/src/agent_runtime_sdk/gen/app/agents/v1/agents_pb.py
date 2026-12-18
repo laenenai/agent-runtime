@@ -23,7 +23,7 @@ from ...skills.v1 import skills_pb
 from ...threads.v1 import thread_settings_pb
 
 if TYPE_CHECKING:
-    from protobuf import DescFile
+    from protobuf import DescFile, Oneof
     from protobuf.wkt.google.protobuf.timestamp_pb import Timestamp
 
     from ...files.v1.files_pb import UploadGrant
@@ -680,6 +680,337 @@ class LandRunResponse(Message[_LandRunResponseFields]):
 
         state: str
 
+_ReportRunSignalRequestFields: TypeAlias = Literal["signal_id", "run_id", "mjti", "seq", "approval_requested", "approval_resolved", "run_stopped"]
+
+class ReportRunSignalRequest(Message[_ReportRunSignalRequestFields]):
+    """
+    ReportRunSignalRequest is one run signal (README §17). Pending signals are
+    sealed under the run key in the runtime; the app stores them sealed, and
+    neither side puts a field of this message in a log, span or metric label.
+
+    ```proto
+    message app.agents.v1.ReportRunSignalRequest
+    ```
+
+    Attributes:
+        signal_id:
+            SignalId is "sg_" + the first 32 lowercase hex characters of
+            sha256(run_id || 0x00 || transition), where transition is
+            "approval_requested/<approval_id>",
+            "approval_resolved/<approval_id>/<outcome>" or "run_stopped". It is
+            stable across retries, replays and re-enqueues.
+
+            ```proto
+            string signal_id = 1;
+            ```
+        run_id:
+            RunId is the runtime's run id. A signal can arrive before the app has
+            the SendMessage response; the app then binds the run id from the first
+            signal it accepts for the call token's mjti.
+
+            ```proto
+            string run_id = 2;
+            ```
+        mjti:
+            Mjti is the jti of the message token that started the run; it must equal
+            the call token's mjti.
+
+            ```proto
+            string mjti = 3;
+            ```
+        seq:
+            Seq is the signal's per-run sequence, assigned by the run's outbox:
+            strictly increasing per run, with gaps, in the order the states changed.
+            The app compares it as "greater than the last applied", never "the next
+            one".
+
+            ```proto
+            uint64 seq = 4;
+            ```
+        body:
+            Body is the signal. Exactly one is set.
+
+            ```proto
+            oneof body
+            ```
+    """
+
+    __slots__ = ("signal_id", "run_id", "mjti", "seq", "body")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            signal_id: str = "",
+            run_id: str = "",
+            mjti: str = "",
+            seq: int = 0,
+            body: Oneof[Literal["approval_requested"], ApprovalRequestedSignal] | Oneof[Literal["approval_resolved"], ApprovalResolvedSignal] | Oneof[Literal["run_stopped"], RunStoppedSignal] | None = None,
+        ) -> None:
+            pass
+
+        signal_id: str
+        run_id: str
+        mjti: str
+        seq: int
+        body: Oneof[Literal["approval_requested"], ApprovalRequestedSignal] | Oneof[Literal["approval_resolved"], ApprovalResolvedSignal] | Oneof[Literal["run_stopped"], RunStoppedSignal] | None
+
+_ApprovalRequestedSignalFields: TypeAlias = Literal["approval_id", "tool", "arguments_json", "action_hash", "label", "confirmation", "expires_at"]
+
+class ApprovalRequestedSignal(Message[_ApprovalRequestedSignalFields]):
+    """
+    ApprovalRequestedSignal is a pending approval (README §9, §17). The same
+    content is in the run's approval.requested event for live viewing. The app
+    shows the card only to approvers cleared for label.
+
+    ```proto
+    message app.agents.v1.ApprovalRequestedSignal
+    ```
+
+    Attributes:
+        approval_id:
+            ApprovalId is the pending approval's id, as approval.requested carries it
+            and as an app-approval+jwt names it in its approval claim.
+
+            ```proto
+            string approval_id = 1;
+            ```
+        tool:
+            Tool is the tool's qualified name (README §12c), exactly the string
+            action_hash covers. No pattern is declared: until the runtime's phase R2
+            maps qualified names, it carries the runtime's own tool name (README
+            §17, interim).
+
+            ```proto
+            string tool = 2;
+            ```
+        arguments_json:
+            ArgumentsJson is the tool call's arguments object as JSON text: its JCS
+            form under the README §9.1 profile, exactly the arguments action_hash
+            covers. It is a string, not a google.protobuf.Struct, so the value
+            reaches the app byte for byte: a Struct reorders nothing it must keep
+            but drops what the §9.1 profile must refuse (duplicate keys, lone
+            surrogates, unsafe numbers) and may re-render numbers, so the app could
+            not recompute the hash over what the runtime hashed. The app recomputes
+            action_hash by parsing this text under the §9.1 profile and
+            canonicalising {"v":1,"tool":tool,"arguments":<it>}; a mismatch is not
+            shown. The arguments may carry data at the run's label.
+
+            ```proto
+            string arguments_json = 3;
+            ```
+        action_hash:
+            ActionHash is the action hash v1 (README §9.1) over exactly tool and
+            arguments_json.
+
+            ```proto
+            string action_hash = 4;
+            ```
+        label:
+            Label is the run's current label.
+
+            ```proto
+            optional app.threads.v1.SensitivityLabel label = 5;
+            ```
+        confirmation:
+            Confirmation is the phrase a person must type to approve a destructive
+            tool, generated by the runtime, never by the model; empty for any other
+            tool. An approving app-approval+jwt carries it in its confirmation claim.
+
+            ```proto
+            string confirmation = 6;
+            ```
+        expires_at:
+            ExpiresAt is when the pending approval stops waiting
+            (approval_wait_seconds after the request).
+
+            ```proto
+            optional google.protobuf.Timestamp expires_at = 7;
+            ```
+    """
+
+    __slots__ = ("approval_id", "tool", "arguments_json", "action_hash", "label", "confirmation", "expires_at")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            approval_id: str = "",
+            tool: str = "",
+            arguments_json: str = "",
+            action_hash: str = "",
+            label: SensitivityLabel | None = None,
+            confirmation: str = "",
+            expires_at: Timestamp | None = None,
+        ) -> None:
+            pass
+
+        approval_id: str
+        tool: str
+        arguments_json: str
+        action_hash: str
+        label: SensitivityLabel | None
+        confirmation: str
+        expires_at: Timestamp | None
+
+_ApprovalResolvedSignalFields: TypeAlias = Literal["approval_id", "outcome"]
+
+class ApprovalResolvedSignal(Message[_ApprovalResolvedSignalFields]):
+    """
+    ApprovalResolvedSignal is an approval's change of state (README §17).
+
+    ```proto
+    message app.agents.v1.ApprovalResolvedSignal
+    ```
+
+    Attributes:
+        approval_id:
+            ApprovalId is the approval's id, as approval_requested carried it.
+
+            ```proto
+            string approval_id = 1;
+            ```
+        outcome:
+            Outcome is the state the approval moved to.
+
+            ```proto
+            app.agents.v1.ApprovalOutcome outcome = 2;
+            ```
+    """
+
+    __slots__ = ("approval_id", "outcome")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            approval_id: str = "",
+            outcome: ApprovalOutcome | None = None,
+        ) -> None:
+            pass
+
+        approval_id: str
+        outcome: ApprovalOutcome
+
+_RunStoppedSignalFields: TypeAlias = Literal["outcome", "reason"]
+
+class RunStoppedSignal(Message[_RunStoppedSignalFields]):
+    """
+    RunStoppedSignal is a run that ended other than by a normal finish (README
+    §17). A pending approval of the run is always resolved, by an
+    approval_resolved with a lower seq, before it.
+
+    ```proto
+    message app.agents.v1.RunStoppedSignal
+    ```
+
+    Attributes:
+        outcome:
+            Outcome is how the run ended.
+
+            ```proto
+            app.agents.v1.RunStopOutcome outcome = 1;
+            ```
+        reason:
+            Reason is why it ended.
+
+            ```proto
+            app.agents.v1.RunStopReason reason = 2;
+            ```
+    """
+
+    __slots__ = ("outcome", "reason")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            outcome: RunStopOutcome | None = None,
+            reason: RunStopReason | None = None,
+        ) -> None:
+            pass
+
+        outcome: RunStopOutcome
+        reason: RunStopReason
+
+_ReportRunSignalResponseFields: TypeAlias = Literal["result"]
+
+class ReportRunSignalResponse(Message[_ReportRunSignalResponseFields]):
+    """
+    ReportRunSignalResponse is the app's acknowledgement. Every result ends the
+    signal's delivery; the runtime then sends the run's next signal.
+
+    ```proto
+    message app.agents.v1.ReportRunSignalResponse
+    ```
+
+    Attributes:
+        result:
+            Result is what the app did with the signal.
+
+            ```proto
+            app.agents.v1.ReportRunSignalResponse.Result result = 1;
+            ```
+    """
+
+    __slots__ = ("result",)
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            result: ReportRunSignalResponse.Result | None = None,
+        ) -> None:
+            pass
+
+        result: ReportRunSignalResponse.Result
+
+    class Result(Enum):
+        """
+        Result is what the app did with the signal.
+
+        ```proto
+        enum app.agents.v1.ReportRunSignalResponse.Result
+        ```
+
+        Attributes:
+            UNSPECIFIED:
+                Not set; the runtime treats it as a failed attempt and retries.
+
+                ```proto
+                RESULT_UNSPECIFIED = 0
+                ```
+            ACCEPTED:
+                The signal was new and its seq greater than the last applied: applied.
+
+                ```proto
+                RESULT_ACCEPTED = 1
+                ```
+            DUPLICATE:
+                The signal_id is already known (checked before seq): nothing changed.
+
+                ```proto
+                RESULT_DUPLICATE = 2
+                ```
+            STALE:
+                The seq is not greater than one already applied: nothing changed; the
+                app counts and audits it as an anomaly.
+
+                ```proto
+                RESULT_STALE = 3
+                ```
+        """
+
+        UNSPECIFIED = 0
+        ACCEPTED = 1
+        DUPLICATE = 2
+        STALE = 3
+
 class AgentsError(Enum):
     """
     AgentsError lists every documented refusal of this package. A refusal
@@ -706,7 +1037,8 @@ class AgentsError(Enum):
             AGENTS_ERROR_UNAUTHENTICATED = 1
             ```
         INVALID_ARGUMENT:
-            The request breaks a declared bound.
+            The request breaks a declared bound. For ReportRunSignal also: the body's
+            mjti or run_id differs from the call token's run binding (README §17).
 
             ```proto
             AGENTS_ERROR_INVALID_ARGUMENT = 2
@@ -749,7 +1081,7 @@ class AgentsError(Enum):
             ```
         UNAVAILABLE:
             Kin cannot answer now. GetRunContext fails the run start closed;
-            LandRun is retried.
+            LandRun and ReportRunSignal are retried.
 
             ```proto
             AGENTS_ERROR_UNAVAILABLE = 9
@@ -961,9 +1293,183 @@ class RunOutcome(Enum):
     AWAITING_APPROVAL = 8
     FAILED = 9
 
+class ApprovalOutcome(Enum):
+    """
+    ApprovalOutcome is the state an approval moved to (README §17).
+
+    ```proto
+    enum app.agents.v1.ApprovalOutcome
+    ```
+
+    Attributes:
+        UNSPECIFIED:
+            Not set; refused.
+
+            ```proto
+            APPROVAL_OUTCOME_UNSPECIFIED = 0
+            ```
+        DECIDED:
+            An app-approval+jwt decided it (pending or held to decided).
+
+            ```proto
+            APPROVAL_OUTCOME_DECIDED = 1
+            ```
+        HELD:
+            The run landed awaiting it and holds it (pending to held, README §9a).
+
+            ```proto
+            APPROVAL_OUTCOME_HELD = 2
+            ```
+        CANCELLED:
+            A cancel, an end_thread or another final outcome of the run withdrew it
+            (pending or held to cancelled).
+
+            ```proto
+            APPROVAL_OUTCOME_CANCELLED = 3
+            ```
+        EXPIRED:
+            Its wait or hold ran out, or the signals capability was removed
+            (pending or held to expired).
+
+            ```proto
+            APPROVAL_OUTCOME_EXPIRED = 4
+            ```
+    """
+
+    UNSPECIFIED = 0
+    DECIDED = 1
+    HELD = 2
+    CANCELLED = 3
+    EXPIRED = 4
+
+class RunStopOutcome(Enum):
+    """
+    RunStopOutcome is how a stopped run ended (README §17). A normal finish
+    pushes no signal, so it has no value here.
+
+    ```proto
+    enum app.agents.v1.RunStopOutcome
+    ```
+
+    Attributes:
+        UNSPECIFIED:
+            Not set; refused.
+
+            ```proto
+            RUN_STOP_OUTCOME_UNSPECIFIED = 0
+            ```
+        CANCELLED:
+            The run ended cancelled and does not land (README §10a, §12.5): reasons
+            stopped_by_app, thread_ended and stopped_by_operator.
+
+            ```proto
+            RUN_STOP_OUTCOME_CANCELLED = 1
+            ```
+        STOPPED:
+            The runtime stopped the run: reasons limit_steps, limit_time, policy,
+            controls_unavailable and decision_delivery_failed.
+
+            ```proto
+            RUN_STOP_OUTCOME_STOPPED = 2
+            ```
+        FAILED:
+            The run failed: reason failed.
+
+            ```proto
+            RUN_STOP_OUTCOME_FAILED = 3
+            ```
+    """
+
+    UNSPECIFIED = 0
+    CANCELLED = 1
+    STOPPED = 2
+    FAILED = 3
+
+class RunStopReason(Enum):
+    """
+    RunStopReason is why a run stopped: README §17's closed list.
+
+    ```proto
+    enum app.agents.v1.RunStopReason
+    ```
+
+    Attributes:
+        UNSPECIFIED:
+            Not set; refused.
+
+            ```proto
+            RUN_STOP_REASON_UNSPECIFIED = 0
+            ```
+        STOPPED_BY_APP:
+            The app's cancel_run (README §10a).
+
+            ```proto
+            RUN_STOP_REASON_STOPPED_BY_APP = 1
+            ```
+        THREAD_ENDED:
+            The app's end_thread.
+
+            ```proto
+            RUN_STOP_REASON_THREAD_ENDED = 2
+            ```
+        STOPPED_BY_OPERATOR:
+            An operator's kill.
+
+            ```proto
+            RUN_STOP_REASON_STOPPED_BY_OPERATOR = 3
+            ```
+        LIMIT_STEPS:
+            The run used its model_calls.
+
+            ```proto
+            RUN_STOP_REASON_LIMIT_STEPS = 4
+            ```
+        LIMIT_TIME:
+            The run reached limits.seconds or max_run_seconds.
+
+            ```proto
+            RUN_STOP_REASON_LIMIT_TIME = 5
+            ```
+        POLICY:
+            A policy stopped the run.
+
+            ```proto
+            RUN_STOP_REASON_POLICY = 6
+            ```
+        CONTROLS_UNAVAILABLE:
+            The runtime could not read the controls in force, so it stopped closed.
+
+            ```proto
+            RUN_STOP_REASON_CONTROLS_UNAVAILABLE = 7
+            ```
+        DECISION_DELIVERY_FAILED:
+            An approval decision could not be delivered to the run.
+
+            ```proto
+            RUN_STOP_REASON_DECISION_DELIVERY_FAILED = 8
+            ```
+        FAILED:
+            Any other failure.
+
+            ```proto
+            RUN_STOP_REASON_FAILED = 9
+            ```
+    """
+
+    UNSPECIFIED = 0
+    STOPPED_BY_APP = 1
+    THREAD_ENDED = 2
+    STOPPED_BY_OPERATOR = 3
+    LIMIT_STEPS = 4
+    LIMIT_TIME = 5
+    POLICY = 6
+    CONTROLS_UNAVAILABLE = 7
+    DECISION_DELIVERY_FAILED = 8
+    FAILED = 9
+
 
 _DESC = file_desc(
-    b'\n\x1aapp/agents/v1/agents.proto\x12\rapp.agents.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x18app/files/v1/files.proto\x1a\x1aapp/memory/v1/memory.proto\x1a\x11kin/options.proto\x1a\x1aapp/skills/v1/skills.proto\x1a$app/threads/v1/thread_settings.proto"\xf5\x01\n\x14GetRunContextRequest\x12B\n\tthread_id\x18\x01 \x01(\tR\x08threadIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12+\n\nmax_tokens\x18\x02 \x01(\x05R\tmaxTokensB\x0c\xbaH\t\x1a\x07\x18\x80\xf4\x03(\x80\x02\x12=\n\trun_state\x18\x03 \x01(\x0b2\x18.app.threads.v1.RunStateR\x08runStateB\x06\xbaH\x03\xc8\x01\x01\x12-\n\x06resume\x18\x04 \x01(\x0b2\x15.app.agents.v1.ResumeR\x06resume"O\n\x06Resume\x12E\n\x0bprev_run_id\x18\x01 \x01(\tR\tprevRunIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03"\x9c\x02\n\x0bContextItem\x12B\n\x02id\x18\x01 \x01(\tR\x02idB2\xbaH)r\'\x18\x1f2#^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$\xb2\xd4\x18\x02\x08\x03\x128\n\x04kind\x18\x02 \x01(\x0e2\x1a.app.agents.v1.ContextKindR\x04kindB\x08\xbaH\x05\x82\x01\x02\x10\x01\x12#\n\x04text\x18\x03 \x01(\tR\x04textB\x0f\xbaH\x06r\x04\x18\x80\xd0\x0f\xb2\xd4\x18\x02\x08\x01\x12>\n\x05label\x18\x04 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01\x12*\n\x02at\x18\x05 \x01(\x0b2\x1a.google.protobuf.TimestampR\x02at"\xdf\x02\n\x15GetRunContextResponse\x12;\n\x05items\x18\x01 \x03(\x0b2\x1a.app.agents.v1.ContextItemR\x05itemsB\t\xbaH\x06\x92\x01\x03\x10\xd0\x0f\x12\x86\x01\n\rallowed_tools\x18\x02 \x03(\tR\x0callowedToolsBa\xbaHX\x92\x01U\x10@\x18\x01"OrM\x18\x80\x012H^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$\xb2\xd4\x18\x02\x08\x03\x122\n\x10estimated_tokens\x18\x03 \x01(\x05R\x0festimatedTokensB\x07\xbaH\x04\x1a\x02(\x00\x12L\n\x10transcript_grant\x18\x04 \x01(\x0b2\x19.app.files.v1.UploadGrantR\x0ftranscriptGrantB\x06\xbaH\x03\xc8\x01\x01"Y\n\x19GetTranscriptGrantRequest\x12<\n\x06run_id\x18\x01 \x01(\tR\x05runIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03"U\n\x1aGetTranscriptGrantResponse\x127\n\x05grant\x18\x01 \x01(\x0b2\x19.app.files.v1.UploadGrantR\x05grantB\x06\xbaH\x03\xc8\x01\x01"\xce\x04\n\x0eLandRunRequest\x12<\n\x06run_id\x18\x01 \x01(\tR\x05runIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12@\n\x07outcome\x18\x02 \x01(\x0e2\x19.app.agents.v1.RunOutcomeR\x07outcomeB\x0b\xbaH\x08\xc8\x01\x01\x82\x01\x02\x10\x01\x12B\n\x08messages\x18\x03 \x03(\x0b2\x1c.app.agents.v1.LandedMessageR\x08messagesB\x08\xbaH\x05\x92\x01\x02\x10\x10\x125\n\x05usage\x18\x04 \x01(\x0b2\x17.app.agents.v1.RunUsageR\x05usageB\x06\xbaH\x03\xc8\x01\x01\x12>\n\x12transcript_blob_id\x18\x05 \x01(\tR\x10transcriptBlobIdB\x10\xbaH\x07r\x05\x10\x01\x18\x80\x04\xb2\xd4\x18\x02\x08\x03\x126\n\x07pending\x18\x06 \x01(\x0b2\x1c.app.agents.v1.PendingActionR\x07pending\x12B\n\x0bskills_used\x18\x07 \x03(\x0b2\x17.app.skills.v1.SkillRefR\nskillsUsedB\x08\xbaH\x05\x92\x01\x02\x10\x10\x12E\n\tartifacts\x18\x08 \x03(\x0b2\x1d.app.agents.v1.LandedArtifactR\tartifactsB\x08\xbaH\x05\x92\x01\x02\x10\x10\x12>\n\x05label\x18\t \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01"\xb6\x01\n\rLandedMessage\x12$\n\x04text\x18\x01 \x01(\tR\x04textB\x10\xbaH\x07r\x05\x10\x01\x18\x80}\xb2\xd4\x18\x02\x08\x01\x12>\n\x05label\x18\x02 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01\x12?\n\tcitations\x18\x03 \x03(\x0b2\x17.app.memory.v1.CitationR\tcitationsB\x08\xbaH\x05\x92\x01\x02\x10 "\xf5\x01\n\x0eLandedArtifact\x12$\n\x04name\x18\x01 \x01(\tR\x04nameB\x10\xbaH\x07r\x05\x10\x01\x18\xff\x01\xb2\xd4\x18\x02\x08\x01\x12)\n\x07blob_id\x18\x02 \x01(\tR\x06blobIdB\x10\xbaH\x07r\x05\x10\x01\x18\x80\x04\xb2\xd4\x18\x02\x08\x03\x125\n\x06sha256\x18\x03 \x01(\tR\x06sha256B\x1d\xbaH\x14r\x12\x18@2\x0e^[0-9a-f]{64}$\xb2\xd4\x18\x02\x08\x03\x12\x1b\n\x04size\x18\x04 \x01(\x03R\x04sizeB\x07\xbaH\x04"\x02(\x00\x12>\n\x05label\x18\x05 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01"\x8d\x01\n\x08RunUsage\x12\x1f\n\x0bmodel_calls\x18\x01 \x01(\rR\nmodelCalls\x12!\n\x0cinput_tokens\x18\x02 \x01(\x04R\x0binputTokens\x12#\n\routput_tokens\x18\x03 \x01(\x04R\x0coutputTokens\x12\x18\n\x07seconds\x18\x04 \x01(\rR\x07seconds"\x92\x03\n\rPendingAction\x12F\n\x0bapproval_id\x18\x01 \x01(\tR\napprovalIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12o\n\x04tool\x18\x02 \x01(\tR\x04toolB[\xbaHR\xc8\x01\x01rM\x18\x80\x012H^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$\xb2\xd4\x18\x02\x08\x03\x12E\n\x0baction_hash\x18\x03 \x01(\tR\nactionHashB$\xbaH\x1br\x19\x18G2\x15^sha256:[0-9a-f]{64}$\xb2\xd4\x18\x02\x08\x03\x12>\n\x05label\x18\x04 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01\x12A\n\nheld_until\x18\x05 \x01(\x0b2\x1a.google.protobuf.TimestampR\theldUntilB\x06\xbaH\x03\xc8\x01\x01"H\n\x0fLandRunResponse\x125\n\x05state\x18\x01 \x01(\tR\x05stateB\x1f\xbaH\x16r\x14R\tcompletedR\x07pending\xb2\xd4\x18\x02\x08\x03*\x9c\t\n\x0bAgentsError\x12\x1c\n\x18AGENTS_ERROR_UNSPECIFIED\x10\x00\x12r\n\x1cAGENTS_ERROR_UNAUTHENTICATED\x10\x01\x1aP\xd2\xd4\x18L\n\x0funauthenticated\x129Mint a fresh call token with the scope this method names.\x12\x90\x01\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\x10\x02\x1am\xd2\xd4\x18i\n\x10invalid_argument\x12=Fix the field named in the detail; the value is never echoed.\x1a\x16app.v1.ValidationError\x12w\n AGENTS_ERROR_LABEL_ABOVE_CEILING\x10\x03\x1aQ\xd2\xd4\x18M\n\x13failed_precondition\x126Stop the run: its label is above the thread\'s ceiling.\x12s\n\x1fAGENTS_ERROR_NOT_YET_CONSISTENT\x10\x04\x1aN\xd2\xd4\x18J\n\x0bunavailable\x12;Retry with backoff for up to 10 seconds, then fail the run.\x12R\n\x1aAGENTS_ERROR_RUN_NOT_FOUND\x10\x05\x1a2\xd2\xd4\x18.\n\tnot_found\x12!Stop retrying and raise an alert.\x12d\n\'AGENTS_ERROR_ALREADY_LANDED_DIFFERENTLY\x10\x06\x1a7\xd2\xd4\x183\n\x0ealready_exists\x12!Stop retrying and raise an alert.\x12f\n\x1bAGENTS_ERROR_BLOB_NOT_FOUND\x10\x07\x1aE\xd2\xd4\x18A\n\x13failed_precondition\x12*Upload the blob again, then retry LandRun.\x12i\n\x19AGENTS_ERROR_RATE_LIMITED\x10\x08\x1aJ\xd2\xd4\x18F\n\x12resource_exhausted\x120Retry after the delay in the Retry-After header.\x12i\n\x18AGENTS_ERROR_UNAVAILABLE\x10\t\x1aK\xd2\xd4\x18G\n\x0bunavailable\x128GetRunContext: fail closed. LandRun: retry with backoff.\x12|\n\x1cAGENTS_ERROR_CONTEXT_REVOKED\x10\n\x1aZ\xd2\xd4\x18V\n\x13failed_precondition\x12?End the continuation and tell the person; Kin offers Try again.\x1a\x04\xc8\xd4\x18\x01*\x9f\x03\n\x0bContextKind\x12\x1c\n\x18CONTEXT_KIND_UNSPECIFIED\x10\x00\x12\x1e\n\x1aCONTEXT_KIND_FOCUS_OUTLINE\x10\x01\x12\x1e\n\x1aCONTEXT_KIND_FOCUS_SECTION\x10\x02\x12 \n\x1cCONTEXT_KIND_FOCUS_SELECTION\x10\x03\x12\x1b\n\x17CONTEXT_KIND_FOCUS_FILE\x10\x04\x12\x18\n\x14CONTEXT_KIND_MENTION\x10\x05\x12\x1f\n\x1bCONTEXT_KIND_PINNED_PROFILE\x10\x06\x12 \n\x1cCONTEXT_KIND_PINNED_BRIEFING\x10\x07\x12\x18\n\x14CONTEXT_KIND_SUMMARY\x10\x08\x12\x1e\n\x1aCONTEXT_KIND_MESSAGE_ASKER\x10\t\x12\x1e\n\x1aCONTEXT_KIND_MESSAGE_OTHER\x10\n\x12\x1e\n\x1aCONTEXT_KIND_MESSAGE_AGENT\x10\x0b\x12\x1c\n\x18CONTEXT_KIND_PLACEHOLDER\x10\x0c*\xb1\x02\n\nRunOutcome\x12\x1b\n\x17RUN_OUTCOME_UNSPECIFIED\x10\x00\x12\x18\n\x14RUN_OUTCOME_ANSWERED\x10\x01\x12\x17\n\x13RUN_OUTCOME_STOPPED\x10\x02\x12\x1b\n\x17RUN_OUTCOME_LIMIT_STEPS\x10\x03\x12\x1a\n\x16RUN_OUTCOME_LIMIT_TIME\x10\x04\x12\x1c\n\x18RUN_OUTCOME_MODEL_FAILED\x10\x05\x12 \n\x1cRUN_OUTCOME_MODEL_MISBEHAVED\x10\x06\x12\x1f\n\x1bRUN_OUTCOME_OUTCOME_UNKNOWN\x10\x07\x12!\n\x1dRUN_OUTCOME_AWAITING_APPROVAL\x10\x08\x12\x16\n\x12RUN_OUTCOME_FAILED\x10\t2\xc9\x02\n\x0cAgentContext\x12\xb8\x02\n\rGetRunContext\x12#.app.agents.v1.GetRunContextRequest\x1a$.app.agents.v1.GetRunContextResponse"\xdb\x01\x90\x02\x01\xba\xd4\x18\xd3\x01\n\x1cAGENTS_ERROR_UNAUTHENTICATED\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\n AGENTS_ERROR_LABEL_ABOVE_CEILING\n\x1fAGENTS_ERROR_NOT_YET_CONSISTENT\n\x1cAGENTS_ERROR_CONTEXT_REVOKED\n\x19AGENTS_ERROR_RATE_LIMITED\n\x18AGENTS_ERROR_UNAVAILABLE2\x9d\x04\n\nRunLanding\x12\xa7\x02\n\x07LandRun\x12\x1d.app.agents.v1.LandRunRequest\x1a\x1e.app.agents.v1.LandRunResponse"\xdc\x01\x90\x02\x02\xba\xd4\x18\xd4\x01\n\x1cAGENTS_ERROR_UNAUTHENTICATED\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\n\x1aAGENTS_ERROR_RUN_NOT_FOUND\n\'AGENTS_ERROR_ALREADY_LANDED_DIFFERENTLY\n\x1bAGENTS_ERROR_BLOB_NOT_FOUND\n\x19AGENTS_ERROR_RATE_LIMITED\n\x18AGENTS_ERROR_UNAVAILABLE\x12\xe4\x01\n\x12GetTranscriptGrant\x12(.app.agents.v1.GetTranscriptGrantRequest\x1a).app.agents.v1.GetTranscriptGrantResponse"y\x90\x02\x01\xba\xd4\x18r\n\x1cAGENTS_ERROR_UNAUTHENTICATED\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\n\x19AGENTS_ERROR_RATE_LIMITED\n\x18AGENTS_ERROR_UNAVAILABLEb\x06proto3',
+    b'\n\x1aapp/agents/v1/agents.proto\x12\rapp.agents.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x18app/files/v1/files.proto\x1a\x1aapp/memory/v1/memory.proto\x1a\x11kin/options.proto\x1a\x1aapp/skills/v1/skills.proto\x1a$app/threads/v1/thread_settings.proto"\xf5\x01\n\x14GetRunContextRequest\x12B\n\tthread_id\x18\x01 \x01(\tR\x08threadIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12+\n\nmax_tokens\x18\x02 \x01(\x05R\tmaxTokensB\x0c\xbaH\t\x1a\x07\x18\x80\xf4\x03(\x80\x02\x12=\n\trun_state\x18\x03 \x01(\x0b2\x18.app.threads.v1.RunStateR\x08runStateB\x06\xbaH\x03\xc8\x01\x01\x12-\n\x06resume\x18\x04 \x01(\x0b2\x15.app.agents.v1.ResumeR\x06resume"O\n\x06Resume\x12E\n\x0bprev_run_id\x18\x01 \x01(\tR\tprevRunIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03"\x9c\x02\n\x0bContextItem\x12B\n\x02id\x18\x01 \x01(\tR\x02idB2\xbaH)r\'\x18\x1f2#^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$\xb2\xd4\x18\x02\x08\x03\x128\n\x04kind\x18\x02 \x01(\x0e2\x1a.app.agents.v1.ContextKindR\x04kindB\x08\xbaH\x05\x82\x01\x02\x10\x01\x12#\n\x04text\x18\x03 \x01(\tR\x04textB\x0f\xbaH\x06r\x04\x18\x80\xd0\x0f\xb2\xd4\x18\x02\x08\x01\x12>\n\x05label\x18\x04 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01\x12*\n\x02at\x18\x05 \x01(\x0b2\x1a.google.protobuf.TimestampR\x02at"\xdf\x02\n\x15GetRunContextResponse\x12;\n\x05items\x18\x01 \x03(\x0b2\x1a.app.agents.v1.ContextItemR\x05itemsB\t\xbaH\x06\x92\x01\x03\x10\xd0\x0f\x12\x86\x01\n\rallowed_tools\x18\x02 \x03(\tR\x0callowedToolsBa\xbaHX\x92\x01U\x10@\x18\x01"OrM\x18\x80\x012H^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$\xb2\xd4\x18\x02\x08\x03\x122\n\x10estimated_tokens\x18\x03 \x01(\x05R\x0festimatedTokensB\x07\xbaH\x04\x1a\x02(\x00\x12L\n\x10transcript_grant\x18\x04 \x01(\x0b2\x19.app.files.v1.UploadGrantR\x0ftranscriptGrantB\x06\xbaH\x03\xc8\x01\x01"Y\n\x19GetTranscriptGrantRequest\x12<\n\x06run_id\x18\x01 \x01(\tR\x05runIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03"U\n\x1aGetTranscriptGrantResponse\x127\n\x05grant\x18\x01 \x01(\x0b2\x19.app.files.v1.UploadGrantR\x05grantB\x06\xbaH\x03\xc8\x01\x01"\xce\x04\n\x0eLandRunRequest\x12<\n\x06run_id\x18\x01 \x01(\tR\x05runIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12@\n\x07outcome\x18\x02 \x01(\x0e2\x19.app.agents.v1.RunOutcomeR\x07outcomeB\x0b\xbaH\x08\xc8\x01\x01\x82\x01\x02\x10\x01\x12B\n\x08messages\x18\x03 \x03(\x0b2\x1c.app.agents.v1.LandedMessageR\x08messagesB\x08\xbaH\x05\x92\x01\x02\x10\x10\x125\n\x05usage\x18\x04 \x01(\x0b2\x17.app.agents.v1.RunUsageR\x05usageB\x06\xbaH\x03\xc8\x01\x01\x12>\n\x12transcript_blob_id\x18\x05 \x01(\tR\x10transcriptBlobIdB\x10\xbaH\x07r\x05\x10\x01\x18\x80\x04\xb2\xd4\x18\x02\x08\x03\x126\n\x07pending\x18\x06 \x01(\x0b2\x1c.app.agents.v1.PendingActionR\x07pending\x12B\n\x0bskills_used\x18\x07 \x03(\x0b2\x17.app.skills.v1.SkillRefR\nskillsUsedB\x08\xbaH\x05\x92\x01\x02\x10\x10\x12E\n\tartifacts\x18\x08 \x03(\x0b2\x1d.app.agents.v1.LandedArtifactR\tartifactsB\x08\xbaH\x05\x92\x01\x02\x10\x10\x12>\n\x05label\x18\t \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01"\xb6\x01\n\rLandedMessage\x12$\n\x04text\x18\x01 \x01(\tR\x04textB\x10\xbaH\x07r\x05\x10\x01\x18\x80}\xb2\xd4\x18\x02\x08\x01\x12>\n\x05label\x18\x02 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01\x12?\n\tcitations\x18\x03 \x03(\x0b2\x17.app.memory.v1.CitationR\tcitationsB\x08\xbaH\x05\x92\x01\x02\x10 "\xf5\x01\n\x0eLandedArtifact\x12$\n\x04name\x18\x01 \x01(\tR\x04nameB\x10\xbaH\x07r\x05\x10\x01\x18\xff\x01\xb2\xd4\x18\x02\x08\x01\x12)\n\x07blob_id\x18\x02 \x01(\tR\x06blobIdB\x10\xbaH\x07r\x05\x10\x01\x18\x80\x04\xb2\xd4\x18\x02\x08\x03\x125\n\x06sha256\x18\x03 \x01(\tR\x06sha256B\x1d\xbaH\x14r\x12\x18@2\x0e^[0-9a-f]{64}$\xb2\xd4\x18\x02\x08\x03\x12\x1b\n\x04size\x18\x04 \x01(\x03R\x04sizeB\x07\xbaH\x04"\x02(\x00\x12>\n\x05label\x18\x05 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01"\x8d\x01\n\x08RunUsage\x12\x1f\n\x0bmodel_calls\x18\x01 \x01(\rR\nmodelCalls\x12!\n\x0cinput_tokens\x18\x02 \x01(\x04R\x0binputTokens\x12#\n\routput_tokens\x18\x03 \x01(\x04R\x0coutputTokens\x12\x18\n\x07seconds\x18\x04 \x01(\rR\x07seconds"\x92\x03\n\rPendingAction\x12F\n\x0bapproval_id\x18\x01 \x01(\tR\napprovalIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12o\n\x04tool\x18\x02 \x01(\tR\x04toolB[\xbaHR\xc8\x01\x01rM\x18\x80\x012H^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$\xb2\xd4\x18\x02\x08\x03\x12E\n\x0baction_hash\x18\x03 \x01(\tR\nactionHashB$\xbaH\x1br\x19\x18G2\x15^sha256:[0-9a-f]{64}$\xb2\xd4\x18\x02\x08\x03\x12>\n\x05label\x18\x04 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01\x12A\n\nheld_until\x18\x05 \x01(\x0b2\x1a.google.protobuf.TimestampR\theldUntilB\x06\xbaH\x03\xc8\x01\x01"H\n\x0fLandRunResponse\x125\n\x05state\x18\x01 \x01(\tR\x05stateB\x1f\xbaH\x16r\x14R\tcompletedR\x07pending\xb2\xd4\x18\x02\x08\x03"\xf0\x03\n\x16ReportRunSignalRequest\x12@\n\tsignal_id\x18\x01 \x01(\tR\x08signalIdB#\xbaH\x1a\xc8\x01\x01r\x15\x18#2\x11^sg_[0-9a-f]{32}$\xb2\xd4\x18\x02\x08\x03\x12<\n\x06run_id\x18\x02 \x01(\tR\x05runIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x129\n\x04mjti\x18\x03 \x01(\tR\x04mjtiB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12\x19\n\x03seq\x18\x04 \x01(\x04R\x03seqB\x07\xbaH\x042\x02 \x00\x12W\n\x12approval_requested\x18\x05 \x01(\x0b2&.app.agents.v1.ApprovalRequestedSignalH\x00R\x11approvalRequested\x12T\n\x11approval_resolved\x18\x06 \x01(\x0b2%.app.agents.v1.ApprovalResolvedSignalH\x00R\x10approvalResolved\x12B\n\x0brun_stopped\x18\x07 \x01(\x0b2\x1f.app.agents.v1.RunStoppedSignalH\x00R\nrunStoppedB\r\n\x04body\x12\x05\xbaH\x02\x08\x01"\xbe\x03\n\x17ApprovalRequestedSignal\x12F\n\x0bapproval_id\x18\x01 \x01(\tR\napprovalIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12$\n\x04tool\x18\x02 \x01(\tR\x04toolB\x10\xbaH\x07r\x05\x10\x01\x18\x80\x01\xb2\xd4\x18\x02\x08\x03\x124\n\x0earguments_json\x18\x03 \x01(\tR\rargumentsJsonB\r\xbaH\x04r\x02\x10\x02\xb2\xd4\x18\x02\x08\x01\x12H\n\x0baction_hash\x18\x04 \x01(\tR\nactionHashB\'\xbaH\x1e\xc8\x01\x01r\x19\x18G2\x15^sha256:[0-9a-f]{64}$\xb2\xd4\x18\x02\x08\x03\x12>\n\x05label\x18\x05 \x01(\x0b2 .app.threads.v1.SensitivityLabelR\x05labelB\x06\xbaH\x03\xc8\x01\x01\x122\n\x0cconfirmation\x18\x06 \x01(\tR\x0cconfirmationB\x0e\xbaH\x05r\x03\x18\xc8\x01\xb2\xd4\x18\x02\x08\x03\x12A\n\nexpires_at\x18\x07 \x01(\x0b2\x1a.google.protobuf.TimestampR\texpiresAtB\x06\xbaH\x03\xc8\x01\x01"\xa7\x01\n\x16ApprovalResolvedSignal\x12F\n\x0bapproval_id\x18\x01 \x01(\tR\napprovalIdB%\xbaH\x1c\xc8\x01\x01r\x17\x18\x80\x012\x12^[A-Za-z0-9._:-]+$\xb2\xd4\x18\x02\x08\x03\x12E\n\x07outcome\x18\x02 \x01(\x0e2\x1e.app.agents.v1.ApprovalOutcomeR\x07outcomeB\x0b\xbaH\x08\xc8\x01\x01\x82\x01\x02\x10\x01"\x9b\x01\n\x10RunStoppedSignal\x12D\n\x07outcome\x18\x01 \x01(\x0e2\x1d.app.agents.v1.RunStopOutcomeR\x07outcomeB\x0b\xbaH\x08\xc8\x01\x01\x82\x01\x02\x10\x01\x12A\n\x06reason\x18\x02 \x01(\x0e2\x1c.app.agents.v1.RunStopReasonR\x06reasonB\x0b\xbaH\x08\xc8\x01\x01\x82\x01\x02\x10\x01"\xcc\x01\n\x17ReportRunSignalResponse\x12R\n\x06result\x18\x01 \x01(\x0e2-.app.agents.v1.ReportRunSignalResponse.ResultR\x06resultB\x0b\xbaH\x08\xc8\x01\x01\x82\x01\x02\x10\x01"]\n\x06Result\x12\x16\n\x12RESULT_UNSPECIFIED\x10\x00\x12\x13\n\x0fRESULT_ACCEPTED\x10\x01\x12\x14\n\x10RESULT_DUPLICATE\x10\x02\x12\x10\n\x0cRESULT_STALE\x10\x03*\xad\t\n\x0bAgentsError\x12\x1c\n\x18AGENTS_ERROR_UNSPECIFIED\x10\x00\x12r\n\x1cAGENTS_ERROR_UNAUTHENTICATED\x10\x01\x1aP\xd2\xd4\x18L\n\x0funauthenticated\x129Mint a fresh call token with the scope this method names.\x12\x90\x01\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\x10\x02\x1am\xd2\xd4\x18i\n\x10invalid_argument\x12=Fix the field named in the detail; the value is never echoed.\x1a\x16app.v1.ValidationError\x12w\n AGENTS_ERROR_LABEL_ABOVE_CEILING\x10\x03\x1aQ\xd2\xd4\x18M\n\x13failed_precondition\x126Stop the run: its label is above the thread\'s ceiling.\x12s\n\x1fAGENTS_ERROR_NOT_YET_CONSISTENT\x10\x04\x1aN\xd2\xd4\x18J\n\x0bunavailable\x12;Retry with backoff for up to 10 seconds, then fail the run.\x12R\n\x1aAGENTS_ERROR_RUN_NOT_FOUND\x10\x05\x1a2\xd2\xd4\x18.\n\tnot_found\x12!Stop retrying and raise an alert.\x12d\n\'AGENTS_ERROR_ALREADY_LANDED_DIFFERENTLY\x10\x06\x1a7\xd2\xd4\x183\n\x0ealready_exists\x12!Stop retrying and raise an alert.\x12f\n\x1bAGENTS_ERROR_BLOB_NOT_FOUND\x10\x07\x1aE\xd2\xd4\x18A\n\x13failed_precondition\x12*Upload the blob again, then retry LandRun.\x12i\n\x19AGENTS_ERROR_RATE_LIMITED\x10\x08\x1aJ\xd2\xd4\x18F\n\x12resource_exhausted\x120Retry after the delay in the Retry-After header.\x12z\n\x18AGENTS_ERROR_UNAVAILABLE\x10\t\x1a\\\xd2\xd4\x18X\n\x0bunavailable\x12IGetRunContext: fail closed. LandRun, ReportRunSignal: retry with backoff.\x12|\n\x1cAGENTS_ERROR_CONTEXT_REVOKED\x10\n\x1aZ\xd2\xd4\x18V\n\x13failed_precondition\x12?End the continuation and tell the person; Kin offers Try again.\x1a\x04\xc8\xd4\x18\x01*\x9f\x03\n\x0bContextKind\x12\x1c\n\x18CONTEXT_KIND_UNSPECIFIED\x10\x00\x12\x1e\n\x1aCONTEXT_KIND_FOCUS_OUTLINE\x10\x01\x12\x1e\n\x1aCONTEXT_KIND_FOCUS_SECTION\x10\x02\x12 \n\x1cCONTEXT_KIND_FOCUS_SELECTION\x10\x03\x12\x1b\n\x17CONTEXT_KIND_FOCUS_FILE\x10\x04\x12\x18\n\x14CONTEXT_KIND_MENTION\x10\x05\x12\x1f\n\x1bCONTEXT_KIND_PINNED_PROFILE\x10\x06\x12 \n\x1cCONTEXT_KIND_PINNED_BRIEFING\x10\x07\x12\x18\n\x14CONTEXT_KIND_SUMMARY\x10\x08\x12\x1e\n\x1aCONTEXT_KIND_MESSAGE_ASKER\x10\t\x12\x1e\n\x1aCONTEXT_KIND_MESSAGE_OTHER\x10\n\x12\x1e\n\x1aCONTEXT_KIND_MESSAGE_AGENT\x10\x0b\x12\x1c\n\x18CONTEXT_KIND_PLACEHOLDER\x10\x0c*\xb1\x02\n\nRunOutcome\x12\x1b\n\x17RUN_OUTCOME_UNSPECIFIED\x10\x00\x12\x18\n\x14RUN_OUTCOME_ANSWERED\x10\x01\x12\x17\n\x13RUN_OUTCOME_STOPPED\x10\x02\x12\x1b\n\x17RUN_OUTCOME_LIMIT_STEPS\x10\x03\x12\x1a\n\x16RUN_OUTCOME_LIMIT_TIME\x10\x04\x12\x1c\n\x18RUN_OUTCOME_MODEL_FAILED\x10\x05\x12 \n\x1cRUN_OUTCOME_MODEL_MISBEHAVED\x10\x06\x12\x1f\n\x1bRUN_OUTCOME_OUTCOME_UNKNOWN\x10\x07\x12!\n\x1dRUN_OUTCOME_AWAITING_APPROVAL\x10\x08\x12\x16\n\x12RUN_OUTCOME_FAILED\x10\t*\xaa\x01\n\x0fApprovalOutcome\x12 \n\x1cAPPROVAL_OUTCOME_UNSPECIFIED\x10\x00\x12\x1c\n\x18APPROVAL_OUTCOME_DECIDED\x10\x01\x12\x19\n\x15APPROVAL_OUTCOME_HELD\x10\x02\x12\x1e\n\x1aAPPROVAL_OUTCOME_CANCELLED\x10\x03\x12\x1c\n\x18APPROVAL_OUTCOME_EXPIRED\x10\x04*\x8d\x01\n\x0eRunStopOutcome\x12 \n\x1cRUN_STOP_OUTCOME_UNSPECIFIED\x10\x00\x12\x1e\n\x1aRUN_STOP_OUTCOME_CANCELLED\x10\x01\x12\x1c\n\x18RUN_STOP_OUTCOME_STOPPED\x10\x02\x12\x1b\n\x17RUN_STOP_OUTCOME_FAILED\x10\x03*\xf0\x02\n\rRunStopReason\x12\x1f\n\x1bRUN_STOP_REASON_UNSPECIFIED\x10\x00\x12"\n\x1eRUN_STOP_REASON_STOPPED_BY_APP\x10\x01\x12 \n\x1cRUN_STOP_REASON_THREAD_ENDED\x10\x02\x12\'\n#RUN_STOP_REASON_STOPPED_BY_OPERATOR\x10\x03\x12\x1f\n\x1bRUN_STOP_REASON_LIMIT_STEPS\x10\x04\x12\x1e\n\x1aRUN_STOP_REASON_LIMIT_TIME\x10\x05\x12\x1a\n\x16RUN_STOP_REASON_POLICY\x10\x06\x12(\n$RUN_STOP_REASON_CONTROLS_UNAVAILABLE\x10\x07\x12,\n(RUN_STOP_REASON_DECISION_DELIVERY_FAILED\x10\x08\x12\x1a\n\x16RUN_STOP_REASON_FAILED\x10\t2\xc9\x02\n\x0cAgentContext\x12\xb8\x02\n\rGetRunContext\x12#.app.agents.v1.GetRunContextRequest\x1a$.app.agents.v1.GetRunContextResponse"\xdb\x01\x90\x02\x01\xba\xd4\x18\xd3\x01\n\x1cAGENTS_ERROR_UNAUTHENTICATED\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\n AGENTS_ERROR_LABEL_ABOVE_CEILING\n\x1fAGENTS_ERROR_NOT_YET_CONSISTENT\n\x1cAGENTS_ERROR_CONTEXT_REVOKED\n\x19AGENTS_ERROR_RATE_LIMITED\n\x18AGENTS_ERROR_UNAVAILABLE2\x9d\x04\n\nRunLanding\x12\xa7\x02\n\x07LandRun\x12\x1d.app.agents.v1.LandRunRequest\x1a\x1e.app.agents.v1.LandRunResponse"\xdc\x01\x90\x02\x02\xba\xd4\x18\xd4\x01\n\x1cAGENTS_ERROR_UNAUTHENTICATED\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\n\x1aAGENTS_ERROR_RUN_NOT_FOUND\n\'AGENTS_ERROR_ALREADY_LANDED_DIFFERENTLY\n\x1bAGENTS_ERROR_BLOB_NOT_FOUND\n\x19AGENTS_ERROR_RATE_LIMITED\n\x18AGENTS_ERROR_UNAVAILABLE\x12\xe4\x01\n\x12GetTranscriptGrant\x12(.app.agents.v1.GetTranscriptGrantRequest\x1a).app.agents.v1.GetTranscriptGrantResponse"y\x90\x02\x01\xba\xd4\x18r\n\x1cAGENTS_ERROR_UNAUTHENTICATED\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\n\x19AGENTS_ERROR_RATE_LIMITED\n\x18AGENTS_ERROR_UNAVAILABLE2\xea\x01\n\nRunSignals\x12\xdb\x01\n\x0fReportRunSignal\x12%.app.agents.v1.ReportRunSignalRequest\x1a&.app.agents.v1.ReportRunSignalResponse"y\x90\x02\x02\xba\xd4\x18r\n\x1cAGENTS_ERROR_UNAUTHENTICATED\n\x1dAGENTS_ERROR_INVALID_ARGUMENT\n\x19AGENTS_ERROR_RATE_LIMITED\n\x18AGENTS_ERROR_UNAVAILABLEb\x06proto3',
     [
         validate_pb.desc(),
         timestamp_pb.desc(),
@@ -986,9 +1492,18 @@ _DESC = file_desc(
         "RunUsage": RunUsage,
         "PendingAction": PendingAction,
         "LandRunResponse": LandRunResponse,
+        "ReportRunSignalRequest": ReportRunSignalRequest,
+        "ApprovalRequestedSignal": ApprovalRequestedSignal,
+        "ApprovalResolvedSignal": ApprovalResolvedSignal,
+        "RunStoppedSignal": RunStoppedSignal,
+        "ReportRunSignalResponse": ReportRunSignalResponse,
+        "ReportRunSignalResponse.Result": ReportRunSignalResponse.Result,
         "AgentsError": AgentsError,
         "ContextKind": ContextKind,
         "RunOutcome": RunOutcome,
+        "ApprovalOutcome": ApprovalOutcome,
+        "RunStopOutcome": RunStopOutcome,
+        "RunStopReason": RunStopReason,
     },
 )
 

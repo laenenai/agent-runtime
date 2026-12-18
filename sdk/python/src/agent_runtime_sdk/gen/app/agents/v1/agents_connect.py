@@ -19,7 +19,7 @@ from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, DE
 from protobuf import DescService
 
 from . import agents_pb
-from .agents_pb import GetRunContextRequest, GetRunContextResponse, GetTranscriptGrantRequest, GetTranscriptGrantResponse, LandRunRequest, LandRunResponse
+from .agents_pb import GetRunContextRequest, GetRunContextResponse, GetTranscriptGrantRequest, GetTranscriptGrantResponse, LandRunRequest, LandRunResponse, ReportRunSignalRequest, ReportRunSignalResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -409,4 +409,195 @@ class RunLandingClientSync(ConnectClientSync):
             headers=headers,
             timeout_ms=timeout_ms,
             use_get=use_get,
+        )
+class RunSignals(Protocol):
+    """
+    RunSignals receives a run's pushed signals (README §17). Only an app whose
+    issuer entry has the signals capability implements it; the runtime pushes
+    to no other app.
+    """
+    async def report_run_signal(self, request: ReportRunSignalRequest, ctx: RequestContext[ReportRunSignalRequest, ReportRunSignalResponse], /) -> ReportRunSignalResponse:
+        """
+        ReportRunSignal delivers one signal of a run from the runtime's durable
+        outbox, at least once and in seq order, at most one in flight per run
+        (README §17). The app checks signal_id before seq: a known signal_id
+        answers DUPLICATE, a seq not greater than the last one applied for the
+        run answers STALE, anything else is applied and answers ACCEPTED; all
+        three end that signal's delivery. The app deduplicates on (deployment,
+        run, signal_id), never on the call token's jti, so a re-send changes
+        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
+        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        unknown, out-of-window or shredded run's mjti fails the call token
+        (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
+        max(the run's maximum life, held_until) plus 24 hours (README §2.9),
+        also after a cancel (README §10a). Scope: run.signal.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    @classmethod
+    def desc(cls) -> DescService:
+        """Returns the descriptor for this service."""
+        return next(s for s in agents_pb.desc().services if s.type_name == 'app.agents.v1.RunSignals')
+
+class RunSignalsASGIApplication(ConnectASGIApplication[RunSignals]):
+    def __init__(
+        self,
+        service: RunSignals | AsyncGenerator[RunSignals],
+        *,
+        interceptors: Iterable[Interceptor] = (),
+        read_max_bytes: int | None = DEFAULT_READ_MAX_BYTES,
+        compressions: Iterable[Compression] | None = None,
+        codecs: Iterable[Codec] | None = None,
+        timeout: float | None = None,
+        websocket: bool = False,
+        websocket_allowed_origins: Iterable[str] = (),
+        websocket_allowed_headers: Iterable[str] = (),
+    ) -> None:
+        super().__init__(
+            service=service,
+            desc=RunSignals.desc(),
+            interceptors=interceptors,
+            read_max_bytes=read_max_bytes,
+            compressions=compressions,
+            codecs=codecs,
+            timeout=timeout,
+            websocket=websocket,
+            websocket_allowed_origins=websocket_allowed_origins,
+            websocket_allowed_headers=websocket_allowed_headers,
+        )
+
+
+class RunSignalsClient(ConnectClient):
+    """
+    RunSignals receives a run's pushed signals (README §17). Only an app whose
+    issuer entry has the signals capability implements it; the runtime pushes
+    to no other app.
+    """
+    async def report_run_signal(
+        self,
+        request: ReportRunSignalRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportRunSignalResponse:
+        """
+        ReportRunSignal delivers one signal of a run from the runtime's durable
+        outbox, at least once and in seq order, at most one in flight per run
+        (README §17). The app checks signal_id before seq: a known signal_id
+        answers DUPLICATE, a seq not greater than the last one applied for the
+        run answers STALE, anything else is applied and answers ACCEPTED; all
+        three end that signal's delivery. The app deduplicates on (deployment,
+        run, signal_id), never on the call token's jti, so a re-send changes
+        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
+        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        unknown, out-of-window or shredded run's mjti fails the call token
+        (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
+        max(the run's maximum life, held_until) plus 24 hours (README §2.9),
+        also after a cancel (README §10a). Scope: run.signal.
+        """
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportRunSignal",
+                service_name="app.agents.v1.RunSignals",
+                input=ReportRunSignalRequest,
+                output=ReportRunSignalResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                stream_type=StreamType.UNARY,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+class RunSignalsSync(Protocol):
+    """
+    RunSignals receives a run's pushed signals (README §17). Only an app whose
+    issuer entry has the signals capability implements it; the runtime pushes
+    to no other app.
+    """
+    def report_run_signal(self, request: ReportRunSignalRequest, ctx: RequestContext[ReportRunSignalRequest, ReportRunSignalResponse], /) -> ReportRunSignalResponse:
+        """
+        ReportRunSignal delivers one signal of a run from the runtime's durable
+        outbox, at least once and in seq order, at most one in flight per run
+        (README §17). The app checks signal_id before seq: a known signal_id
+        answers DUPLICATE, a seq not greater than the last one applied for the
+        run answers STALE, anything else is applied and answers ACCEPTED; all
+        three end that signal's delivery. The app deduplicates on (deployment,
+        run, signal_id), never on the call token's jti, so a re-send changes
+        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
+        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        unknown, out-of-window or shredded run's mjti fails the call token
+        (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
+        max(the run's maximum life, held_until) plus 24 hours (README §2.9),
+        also after a cancel (README §10a). Scope: run.signal.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    @classmethod
+    def desc(cls) -> DescService:
+        """Returns the descriptor for this service."""
+        return next(s for s in agents_pb.desc().services if s.type_name == 'app.agents.v1.RunSignals')
+
+class RunSignalsWSGIApplication(ConnectWSGIApplication[RunSignalsSync]):
+    def __init__(
+        self,
+        service: RunSignalsSync,
+        *,
+        interceptors: Iterable[InterceptorSync] = (),
+        read_max_bytes: int | None = DEFAULT_READ_MAX_BYTES,
+        compressions: Iterable[Compression] | None = None,
+        codecs: Iterable[Codec] | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        super().__init__(
+            service=service,
+            desc=RunSignalsSync.desc(),
+            interceptors=interceptors,
+            read_max_bytes=read_max_bytes,
+            compressions=compressions,
+            codecs=codecs,
+            timeout=timeout,
+        )
+
+
+class RunSignalsClientSync(ConnectClientSync):
+    """
+    RunSignals receives a run's pushed signals (README §17). Only an app whose
+    issuer entry has the signals capability implements it; the runtime pushes
+    to no other app.
+    """
+    def report_run_signal(
+        self,
+        request: ReportRunSignalRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportRunSignalResponse:
+        """
+        ReportRunSignal delivers one signal of a run from the runtime's durable
+        outbox, at least once and in seq order, at most one in flight per run
+        (README §17). The app checks signal_id before seq: a known signal_id
+        answers DUPLICATE, a seq not greater than the last one applied for the
+        run answers STALE, anything else is applied and answers ACCEPTED; all
+        three end that signal's delivery. The app deduplicates on (deployment,
+        run, signal_id), never on the call token's jti, so a re-send changes
+        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
+        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        unknown, out-of-window or shredded run's mjti fails the call token
+        (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
+        max(the run's maximum life, held_until) plus 24 hours (README §2.9),
+        also after a cancel (README §10a). Scope: run.signal.
+        """
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportRunSignal",
+                service_name="app.agents.v1.RunSignals",
+                input=ReportRunSignalRequest,
+                output=ReportRunSignalResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                stream_type=StreamType.UNARY,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
         )

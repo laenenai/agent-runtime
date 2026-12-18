@@ -257,8 +257,10 @@ Any app integrates through this contract as its own issuer (§2.2, §16). Kin, t
   stays the authority.
 - **An app's read calls on runs** (§17) use that same service credential
   (mTLS with the app's client certificate, pinned in its issuer entry):
-  - `GetRunStatus` is authenticated by the credential alone (it returns no
-    content); the run must be owned by that issuer.
+  - `GetRunStatus` (`laenenai.agentruntime.v1.RunService.GetRunStatus`,
+    messages `GetRunStatusRequest` and `GetRunStatusResponse`) is
+    authenticated by the credential alone (it returns no content); the run
+    must be owned by that issuer.
   - `WatchRun` (for **every** app, from runtime phase R3) **also** requires an
     app-signed **watch token**: `typ: app-watch+jwt`,
     `alg` ES256, `aud` = the deployment id, claims `tenant`, `run` (the run
@@ -2756,7 +2758,9 @@ matters to that app's API.
   - audience: the app's `signals` audience (Kin's: `kin-agents`), `act = runtime`, scope `run.signal`, with a call
     token (§2.5) minted fresh for each attempt, accepted in the window of §2.9;
   - the request carries `signal_id`, the run id, the run's `mjti`, the signal
-    `seq`, and one of the bodies below. **`signal_id`** is deterministic:
+    `seq`, and one of the bodies below (`ReportRunSignalRequest`, with
+    `ApprovalRequestedSignal`, `ApprovalResolvedSignal` or `RunStoppedSignal`;
+    the answer is `ReportRunSignalResponse`). **`signal_id`** is deterministic:
     `"sg_"` + the first 32 hex characters of
     `sha256(run_id ‖ 0x00 ‖ transition)`, where `transition` is
     `approval_requested/<approval_id>`,
@@ -2895,7 +2899,8 @@ matters to that app's API.
     §12.7) and purges them.
 - **The app's safety net.** An app with `signals` keeps a per-run deadline at
   the run's maximum end (§2.9) plus a margin; past it with no landing, it
-  calls the runtime's `RunService.GetRunStatus(run_id)` **once**. An app
+  calls the runtime's `RunService.GetRunStatus(run_id)` **once**
+  (`GetRunStatusRequest`, `GetRunStatusResponse`). An app
   **without** `signals` has no pushed signals, so `GetRunStatus` is its
   reconciliation: it polls it for each run it started (no more often than
   once per 10 s per run) until `ended`, and
@@ -3339,3 +3344,12 @@ subjects. Kin accepted this erratum with two additions.
 | Vectors | `fixtures/jcs-vectors.json` gains 12 boundary vectors (`exp-*`: ±999998, ±999999, ±1000000, ±1000001, ±(10^18 − 1), ±10^20), their expectations computed by the fixed `jcs.py`. |
 | Rules | **No rule change** (§9.1 is unchanged): a reference-implementation fix only. |
 
+### Change P-1 (2026-12-18): protos for GetRunStatus and ReportRunSignal
+
+| Item | Disposition |
+|---|---|
+| The gap | §2.2 and §17 define `RunService.GetRunStatus` and `app.agents.v1.RunSignals.ReportRunSignal` in prose, but no proto defined either, so neither side could generate a client or server for them. |
+| The change | `laenenai/agentruntime/v1/runtime.proto`: `RunService.GetRunStatus` (`NO_SIDE_EFFECTS`) with `GetRunStatusRequest {tenant, run_id}` and `GetRunStatusResponse {state, held_until}`, `state` a closed enum (`running`, `awaiting_approval`, `held`, `ended`, `unknown`). `tenant` is a field because the call carries no signed object and another tenant's run must answer `not_found`; it is named as the watch token's `tenant` claim. `app/agents/v1/agents.proto`: service `RunSignals.ReportRunSignal` (`IDEMPOTENT`; errors `UNAUTHENTICATED`, `INVALID_ARGUMENT`, `RATE_LIMITED`, `UNAVAILABLE`, no new `AgentsError` value) with `ReportRunSignalRequest {signal_id, run_id, mjti, seq, oneof body}`, the bodies `ApprovalRequestedSignal`, `ApprovalResolvedSignal` and `RunStoppedSignal`, the enums `ApprovalOutcome`, `RunStopOutcome` and `RunStopReason`, and `ReportRunSignalResponse.Result` (`ACCEPTED`, `DUPLICATE`, `STALE`). The arguments travel as `arguments_json`, the JCS text of the arguments object (§9.1), so the app recomputes `action_hash` over exactly what the runtime hashed; the label is `app.threads.v1.SensitivityLabel`; `tool` declares no pattern because of §17's interim runtime tool names. |
+| Wire | Additive: one new method on the runtime's `RunService` and one new service in `app.agents.v1`; no existing field, number or name changes. |
+| Conformance | No new case: SIG-1..25, CAP-9 and the §17 prose already cover both calls; SIG-5 and SIG-23 read `GetRunStatusResponse`, SIG-1 and SIG-11 read `ApprovalRequestedSignal`. |
+| Rules | **No rule change:** the protos carry exactly §17's fields. |

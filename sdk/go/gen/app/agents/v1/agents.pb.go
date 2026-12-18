@@ -44,7 +44,8 @@ const (
 	// wrong audience, scope or act, a failed run binding, a cancelled run or an
 	// ended grant.
 	AgentsError_AGENTS_ERROR_UNAUTHENTICATED AgentsError = 1
-	// The request breaks a declared bound.
+	// The request breaks a declared bound. For ReportRunSignal also: the body's
+	// mjti or run_id differs from the call token's run binding (README §17).
 	AgentsError_AGENTS_ERROR_INVALID_ARGUMENT AgentsError = 2
 	// RunState.label is not covered by the thread's ceiling.
 	AgentsError_AGENTS_ERROR_LABEL_ABOVE_CEILING AgentsError = 3
@@ -59,7 +60,7 @@ const (
 	// The caller exceeded a rate limit (README §3.5).
 	AgentsError_AGENTS_ERROR_RATE_LIMITED AgentsError = 8
 	// Kin cannot answer now. GetRunContext fails the run start closed;
-	// LandRun is retried.
+	// LandRun and ReportRunSignal are retried.
 	AgentsError_AGENTS_ERROR_UNAVAILABLE AgentsError = 9
 	// GetRunContext in resume mode only: the asker's rights, the grant, or an
 	// item of the held run's read set changed since the run was held (README
@@ -296,6 +297,268 @@ func (x RunOutcome) Number() protoreflect.EnumNumber {
 // Deprecated: Use RunOutcome.Descriptor instead.
 func (RunOutcome) EnumDescriptor() ([]byte, []int) {
 	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{2}
+}
+
+// ApprovalOutcome is the state an approval moved to (README §17).
+type ApprovalOutcome int32
+
+const (
+	// Not set; refused.
+	ApprovalOutcome_APPROVAL_OUTCOME_UNSPECIFIED ApprovalOutcome = 0
+	// An app-approval+jwt decided it (pending or held to decided).
+	ApprovalOutcome_APPROVAL_OUTCOME_DECIDED ApprovalOutcome = 1
+	// The run landed awaiting it and holds it (pending to held, README §9a).
+	ApprovalOutcome_APPROVAL_OUTCOME_HELD ApprovalOutcome = 2
+	// A cancel, an end_thread or another final outcome of the run withdrew it
+	// (pending or held to cancelled).
+	ApprovalOutcome_APPROVAL_OUTCOME_CANCELLED ApprovalOutcome = 3
+	// Its wait or hold ran out, or the signals capability was removed
+	// (pending or held to expired).
+	ApprovalOutcome_APPROVAL_OUTCOME_EXPIRED ApprovalOutcome = 4
+)
+
+// Enum value maps for ApprovalOutcome.
+var (
+	ApprovalOutcome_name = map[int32]string{
+		0: "APPROVAL_OUTCOME_UNSPECIFIED",
+		1: "APPROVAL_OUTCOME_DECIDED",
+		2: "APPROVAL_OUTCOME_HELD",
+		3: "APPROVAL_OUTCOME_CANCELLED",
+		4: "APPROVAL_OUTCOME_EXPIRED",
+	}
+	ApprovalOutcome_value = map[string]int32{
+		"APPROVAL_OUTCOME_UNSPECIFIED": 0,
+		"APPROVAL_OUTCOME_DECIDED":     1,
+		"APPROVAL_OUTCOME_HELD":        2,
+		"APPROVAL_OUTCOME_CANCELLED":   3,
+		"APPROVAL_OUTCOME_EXPIRED":     4,
+	}
+)
+
+func (x ApprovalOutcome) Enum() *ApprovalOutcome {
+	p := new(ApprovalOutcome)
+	*p = x
+	return p
+}
+
+func (x ApprovalOutcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ApprovalOutcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_app_agents_v1_agents_proto_enumTypes[3].Descriptor()
+}
+
+func (ApprovalOutcome) Type() protoreflect.EnumType {
+	return &file_app_agents_v1_agents_proto_enumTypes[3]
+}
+
+func (x ApprovalOutcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ApprovalOutcome.Descriptor instead.
+func (ApprovalOutcome) EnumDescriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{3}
+}
+
+// RunStopOutcome is how a stopped run ended (README §17). A normal finish
+// pushes no signal, so it has no value here.
+type RunStopOutcome int32
+
+const (
+	// Not set; refused.
+	RunStopOutcome_RUN_STOP_OUTCOME_UNSPECIFIED RunStopOutcome = 0
+	// The run ended cancelled and does not land (README §10a, §12.5): reasons
+	// stopped_by_app, thread_ended and stopped_by_operator.
+	RunStopOutcome_RUN_STOP_OUTCOME_CANCELLED RunStopOutcome = 1
+	// The runtime stopped the run: reasons limit_steps, limit_time, policy,
+	// controls_unavailable and decision_delivery_failed.
+	RunStopOutcome_RUN_STOP_OUTCOME_STOPPED RunStopOutcome = 2
+	// The run failed: reason failed.
+	RunStopOutcome_RUN_STOP_OUTCOME_FAILED RunStopOutcome = 3
+)
+
+// Enum value maps for RunStopOutcome.
+var (
+	RunStopOutcome_name = map[int32]string{
+		0: "RUN_STOP_OUTCOME_UNSPECIFIED",
+		1: "RUN_STOP_OUTCOME_CANCELLED",
+		2: "RUN_STOP_OUTCOME_STOPPED",
+		3: "RUN_STOP_OUTCOME_FAILED",
+	}
+	RunStopOutcome_value = map[string]int32{
+		"RUN_STOP_OUTCOME_UNSPECIFIED": 0,
+		"RUN_STOP_OUTCOME_CANCELLED":   1,
+		"RUN_STOP_OUTCOME_STOPPED":     2,
+		"RUN_STOP_OUTCOME_FAILED":      3,
+	}
+)
+
+func (x RunStopOutcome) Enum() *RunStopOutcome {
+	p := new(RunStopOutcome)
+	*p = x
+	return p
+}
+
+func (x RunStopOutcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RunStopOutcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_app_agents_v1_agents_proto_enumTypes[4].Descriptor()
+}
+
+func (RunStopOutcome) Type() protoreflect.EnumType {
+	return &file_app_agents_v1_agents_proto_enumTypes[4]
+}
+
+func (x RunStopOutcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RunStopOutcome.Descriptor instead.
+func (RunStopOutcome) EnumDescriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{4}
+}
+
+// RunStopReason is why a run stopped: README §17's closed list.
+type RunStopReason int32
+
+const (
+	// Not set; refused.
+	RunStopReason_RUN_STOP_REASON_UNSPECIFIED RunStopReason = 0
+	// The app's cancel_run (README §10a).
+	RunStopReason_RUN_STOP_REASON_STOPPED_BY_APP RunStopReason = 1
+	// The app's end_thread.
+	RunStopReason_RUN_STOP_REASON_THREAD_ENDED RunStopReason = 2
+	// An operator's kill.
+	RunStopReason_RUN_STOP_REASON_STOPPED_BY_OPERATOR RunStopReason = 3
+	// The run used its model_calls.
+	RunStopReason_RUN_STOP_REASON_LIMIT_STEPS RunStopReason = 4
+	// The run reached limits.seconds or max_run_seconds.
+	RunStopReason_RUN_STOP_REASON_LIMIT_TIME RunStopReason = 5
+	// A policy stopped the run.
+	RunStopReason_RUN_STOP_REASON_POLICY RunStopReason = 6
+	// The runtime could not read the controls in force, so it stopped closed.
+	RunStopReason_RUN_STOP_REASON_CONTROLS_UNAVAILABLE RunStopReason = 7
+	// An approval decision could not be delivered to the run.
+	RunStopReason_RUN_STOP_REASON_DECISION_DELIVERY_FAILED RunStopReason = 8
+	// Any other failure.
+	RunStopReason_RUN_STOP_REASON_FAILED RunStopReason = 9
+)
+
+// Enum value maps for RunStopReason.
+var (
+	RunStopReason_name = map[int32]string{
+		0: "RUN_STOP_REASON_UNSPECIFIED",
+		1: "RUN_STOP_REASON_STOPPED_BY_APP",
+		2: "RUN_STOP_REASON_THREAD_ENDED",
+		3: "RUN_STOP_REASON_STOPPED_BY_OPERATOR",
+		4: "RUN_STOP_REASON_LIMIT_STEPS",
+		5: "RUN_STOP_REASON_LIMIT_TIME",
+		6: "RUN_STOP_REASON_POLICY",
+		7: "RUN_STOP_REASON_CONTROLS_UNAVAILABLE",
+		8: "RUN_STOP_REASON_DECISION_DELIVERY_FAILED",
+		9: "RUN_STOP_REASON_FAILED",
+	}
+	RunStopReason_value = map[string]int32{
+		"RUN_STOP_REASON_UNSPECIFIED":              0,
+		"RUN_STOP_REASON_STOPPED_BY_APP":           1,
+		"RUN_STOP_REASON_THREAD_ENDED":             2,
+		"RUN_STOP_REASON_STOPPED_BY_OPERATOR":      3,
+		"RUN_STOP_REASON_LIMIT_STEPS":              4,
+		"RUN_STOP_REASON_LIMIT_TIME":               5,
+		"RUN_STOP_REASON_POLICY":                   6,
+		"RUN_STOP_REASON_CONTROLS_UNAVAILABLE":     7,
+		"RUN_STOP_REASON_DECISION_DELIVERY_FAILED": 8,
+		"RUN_STOP_REASON_FAILED":                   9,
+	}
+)
+
+func (x RunStopReason) Enum() *RunStopReason {
+	p := new(RunStopReason)
+	*p = x
+	return p
+}
+
+func (x RunStopReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RunStopReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_app_agents_v1_agents_proto_enumTypes[5].Descriptor()
+}
+
+func (RunStopReason) Type() protoreflect.EnumType {
+	return &file_app_agents_v1_agents_proto_enumTypes[5]
+}
+
+func (x RunStopReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RunStopReason.Descriptor instead.
+func (RunStopReason) EnumDescriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{5}
+}
+
+// Result is what the app did with the signal.
+type ReportRunSignalResponse_Result int32
+
+const (
+	// Not set; the runtime treats it as a failed attempt and retries.
+	ReportRunSignalResponse_RESULT_UNSPECIFIED ReportRunSignalResponse_Result = 0
+	// The signal was new and its seq greater than the last applied: applied.
+	ReportRunSignalResponse_RESULT_ACCEPTED ReportRunSignalResponse_Result = 1
+	// The signal_id is already known (checked before seq): nothing changed.
+	ReportRunSignalResponse_RESULT_DUPLICATE ReportRunSignalResponse_Result = 2
+	// The seq is not greater than one already applied: nothing changed; the
+	// app counts and audits it as an anomaly.
+	ReportRunSignalResponse_RESULT_STALE ReportRunSignalResponse_Result = 3
+)
+
+// Enum value maps for ReportRunSignalResponse_Result.
+var (
+	ReportRunSignalResponse_Result_name = map[int32]string{
+		0: "RESULT_UNSPECIFIED",
+		1: "RESULT_ACCEPTED",
+		2: "RESULT_DUPLICATE",
+		3: "RESULT_STALE",
+	}
+	ReportRunSignalResponse_Result_value = map[string]int32{
+		"RESULT_UNSPECIFIED": 0,
+		"RESULT_ACCEPTED":    1,
+		"RESULT_DUPLICATE":   2,
+		"RESULT_STALE":       3,
+	}
+)
+
+func (x ReportRunSignalResponse_Result) Enum() *ReportRunSignalResponse_Result {
+	p := new(ReportRunSignalResponse_Result)
+	*p = x
+	return p
+}
+
+func (x ReportRunSignalResponse_Result) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ReportRunSignalResponse_Result) Descriptor() protoreflect.EnumDescriptor {
+	return file_app_agents_v1_agents_proto_enumTypes[6].Descriptor()
+}
+
+func (ReportRunSignalResponse_Result) Type() protoreflect.EnumType {
+	return &file_app_agents_v1_agents_proto_enumTypes[6]
+}
+
+func (x ReportRunSignalResponse_Result) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ReportRunSignalResponse_Result.Descriptor instead.
+func (ReportRunSignalResponse_Result) EnumDescriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{16, 0}
 }
 
 // GetRunContextRequest asks for the starting context. The focus is Kin's own
@@ -1145,6 +1408,436 @@ func (x *LandRunResponse) GetState() string {
 	return ""
 }
 
+// ReportRunSignalRequest is one run signal (README §17). Pending signals are
+// sealed under the run key in the runtime; the app stores them sealed, and
+// neither side puts a field of this message in a log, span or metric label.
+type ReportRunSignalRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SignalId is "sg_" + the first 32 lowercase hex characters of
+	// sha256(run_id || 0x00 || transition), where transition is
+	// "approval_requested/<approval_id>",
+	// "approval_resolved/<approval_id>/<outcome>" or "run_stopped". It is
+	// stable across retries, replays and re-enqueues.
+	SignalId string `protobuf:"bytes,1,opt,name=signal_id,json=signalId,proto3" json:"signal_id,omitempty"`
+	// RunId is the runtime's run id. A signal can arrive before the app has
+	// the SendMessage response; the app then binds the run id from the first
+	// signal it accepts for the call token's mjti.
+	RunId string `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Mjti is the jti of the message token that started the run; it must equal
+	// the call token's mjti.
+	Mjti string `protobuf:"bytes,3,opt,name=mjti,proto3" json:"mjti,omitempty"`
+	// Seq is the signal's per-run sequence, assigned by the run's outbox:
+	// strictly increasing per run, with gaps, in the order the states changed.
+	// The app compares it as "greater than the last applied", never "the next
+	// one".
+	Seq uint64 `protobuf:"varint,4,opt,name=seq,proto3" json:"seq,omitempty"`
+	// Body is the signal. Exactly one is set.
+	//
+	// Types that are valid to be assigned to Body:
+	//
+	//	*ReportRunSignalRequest_ApprovalRequested
+	//	*ReportRunSignalRequest_ApprovalResolved
+	//	*ReportRunSignalRequest_RunStopped
+	Body          isReportRunSignalRequest_Body `protobuf_oneof:"body"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportRunSignalRequest) Reset() {
+	*x = ReportRunSignalRequest{}
+	mi := &file_app_agents_v1_agents_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportRunSignalRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportRunSignalRequest) ProtoMessage() {}
+
+func (x *ReportRunSignalRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_app_agents_v1_agents_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportRunSignalRequest.ProtoReflect.Descriptor instead.
+func (*ReportRunSignalRequest) Descriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ReportRunSignalRequest) GetSignalId() string {
+	if x != nil {
+		return x.SignalId
+	}
+	return ""
+}
+
+func (x *ReportRunSignalRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *ReportRunSignalRequest) GetMjti() string {
+	if x != nil {
+		return x.Mjti
+	}
+	return ""
+}
+
+func (x *ReportRunSignalRequest) GetSeq() uint64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *ReportRunSignalRequest) GetBody() isReportRunSignalRequest_Body {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
+func (x *ReportRunSignalRequest) GetApprovalRequested() *ApprovalRequestedSignal {
+	if x != nil {
+		if x, ok := x.Body.(*ReportRunSignalRequest_ApprovalRequested); ok {
+			return x.ApprovalRequested
+		}
+	}
+	return nil
+}
+
+func (x *ReportRunSignalRequest) GetApprovalResolved() *ApprovalResolvedSignal {
+	if x != nil {
+		if x, ok := x.Body.(*ReportRunSignalRequest_ApprovalResolved); ok {
+			return x.ApprovalResolved
+		}
+	}
+	return nil
+}
+
+func (x *ReportRunSignalRequest) GetRunStopped() *RunStoppedSignal {
+	if x != nil {
+		if x, ok := x.Body.(*ReportRunSignalRequest_RunStopped); ok {
+			return x.RunStopped
+		}
+	}
+	return nil
+}
+
+type isReportRunSignalRequest_Body interface {
+	isReportRunSignalRequest_Body()
+}
+
+type ReportRunSignalRequest_ApprovalRequested struct {
+	// ApprovalRequested is a new pending approval.
+	ApprovalRequested *ApprovalRequestedSignal `protobuf:"bytes,5,opt,name=approval_requested,json=approvalRequested,proto3,oneof"`
+}
+
+type ReportRunSignalRequest_ApprovalResolved struct {
+	// ApprovalResolved is an approval's change of state.
+	ApprovalResolved *ApprovalResolvedSignal `protobuf:"bytes,6,opt,name=approval_resolved,json=approvalResolved,proto3,oneof"`
+}
+
+type ReportRunSignalRequest_RunStopped struct {
+	// RunStopped is a run that ended other than by a normal finish.
+	RunStopped *RunStoppedSignal `protobuf:"bytes,7,opt,name=run_stopped,json=runStopped,proto3,oneof"`
+}
+
+func (*ReportRunSignalRequest_ApprovalRequested) isReportRunSignalRequest_Body() {}
+
+func (*ReportRunSignalRequest_ApprovalResolved) isReportRunSignalRequest_Body() {}
+
+func (*ReportRunSignalRequest_RunStopped) isReportRunSignalRequest_Body() {}
+
+// ApprovalRequestedSignal is a pending approval (README §9, §17). The same
+// content is in the run's approval.requested event for live viewing. The app
+// shows the card only to approvers cleared for label.
+type ApprovalRequestedSignal struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ApprovalId is the pending approval's id, as approval.requested carries it
+	// and as an app-approval+jwt names it in its approval claim.
+	ApprovalId string `protobuf:"bytes,1,opt,name=approval_id,json=approvalId,proto3" json:"approval_id,omitempty"`
+	// Tool is the tool's qualified name (README §12c), exactly the string
+	// action_hash covers. No pattern is declared: until the runtime's phase R2
+	// maps qualified names, it carries the runtime's own tool name (README
+	// §17, interim).
+	Tool string `protobuf:"bytes,2,opt,name=tool,proto3" json:"tool,omitempty"`
+	// ArgumentsJson is the tool call's arguments object as JSON text: its JCS
+	// form under the README §9.1 profile, exactly the arguments action_hash
+	// covers. It is a string, not a google.protobuf.Struct, so the value
+	// reaches the app byte for byte: a Struct reorders nothing it must keep
+	// but drops what the §9.1 profile must refuse (duplicate keys, lone
+	// surrogates, unsafe numbers) and may re-render numbers, so the app could
+	// not recompute the hash over what the runtime hashed. The app recomputes
+	// action_hash by parsing this text under the §9.1 profile and
+	// canonicalising {"v":1,"tool":tool,"arguments":<it>}; a mismatch is not
+	// shown. The arguments may carry data at the run's label.
+	ArgumentsJson string `protobuf:"bytes,3,opt,name=arguments_json,json=argumentsJson,proto3" json:"arguments_json,omitempty"`
+	// ActionHash is the action hash v1 (README §9.1) over exactly tool and
+	// arguments_json.
+	ActionHash string `protobuf:"bytes,4,opt,name=action_hash,json=actionHash,proto3" json:"action_hash,omitempty"`
+	// Label is the run's current label.
+	Label *v1.SensitivityLabel `protobuf:"bytes,5,opt,name=label,proto3" json:"label,omitempty"`
+	// Confirmation is the phrase a person must type to approve a destructive
+	// tool, generated by the runtime, never by the model; empty for any other
+	// tool. An approving app-approval+jwt carries it in its confirmation claim.
+	Confirmation string `protobuf:"bytes,6,opt,name=confirmation,proto3" json:"confirmation,omitempty"`
+	// ExpiresAt is when the pending approval stops waiting
+	// (approval_wait_seconds after the request).
+	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApprovalRequestedSignal) Reset() {
+	*x = ApprovalRequestedSignal{}
+	mi := &file_app_agents_v1_agents_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApprovalRequestedSignal) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApprovalRequestedSignal) ProtoMessage() {}
+
+func (x *ApprovalRequestedSignal) ProtoReflect() protoreflect.Message {
+	mi := &file_app_agents_v1_agents_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApprovalRequestedSignal.ProtoReflect.Descriptor instead.
+func (*ApprovalRequestedSignal) Descriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ApprovalRequestedSignal) GetApprovalId() string {
+	if x != nil {
+		return x.ApprovalId
+	}
+	return ""
+}
+
+func (x *ApprovalRequestedSignal) GetTool() string {
+	if x != nil {
+		return x.Tool
+	}
+	return ""
+}
+
+func (x *ApprovalRequestedSignal) GetArgumentsJson() string {
+	if x != nil {
+		return x.ArgumentsJson
+	}
+	return ""
+}
+
+func (x *ApprovalRequestedSignal) GetActionHash() string {
+	if x != nil {
+		return x.ActionHash
+	}
+	return ""
+}
+
+func (x *ApprovalRequestedSignal) GetLabel() *v1.SensitivityLabel {
+	if x != nil {
+		return x.Label
+	}
+	return nil
+}
+
+func (x *ApprovalRequestedSignal) GetConfirmation() string {
+	if x != nil {
+		return x.Confirmation
+	}
+	return ""
+}
+
+func (x *ApprovalRequestedSignal) GetExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
+// ApprovalResolvedSignal is an approval's change of state (README §17).
+type ApprovalResolvedSignal struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ApprovalId is the approval's id, as approval_requested carried it.
+	ApprovalId string `protobuf:"bytes,1,opt,name=approval_id,json=approvalId,proto3" json:"approval_id,omitempty"`
+	// Outcome is the state the approval moved to.
+	Outcome       ApprovalOutcome `protobuf:"varint,2,opt,name=outcome,proto3,enum=app.agents.v1.ApprovalOutcome" json:"outcome,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApprovalResolvedSignal) Reset() {
+	*x = ApprovalResolvedSignal{}
+	mi := &file_app_agents_v1_agents_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApprovalResolvedSignal) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApprovalResolvedSignal) ProtoMessage() {}
+
+func (x *ApprovalResolvedSignal) ProtoReflect() protoreflect.Message {
+	mi := &file_app_agents_v1_agents_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApprovalResolvedSignal.ProtoReflect.Descriptor instead.
+func (*ApprovalResolvedSignal) Descriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *ApprovalResolvedSignal) GetApprovalId() string {
+	if x != nil {
+		return x.ApprovalId
+	}
+	return ""
+}
+
+func (x *ApprovalResolvedSignal) GetOutcome() ApprovalOutcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return ApprovalOutcome_APPROVAL_OUTCOME_UNSPECIFIED
+}
+
+// RunStoppedSignal is a run that ended other than by a normal finish (README
+// §17). A pending approval of the run is always resolved, by an
+// approval_resolved with a lower seq, before it.
+type RunStoppedSignal struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Outcome is how the run ended.
+	Outcome RunStopOutcome `protobuf:"varint,1,opt,name=outcome,proto3,enum=app.agents.v1.RunStopOutcome" json:"outcome,omitempty"`
+	// Reason is why it ended.
+	Reason        RunStopReason `protobuf:"varint,2,opt,name=reason,proto3,enum=app.agents.v1.RunStopReason" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RunStoppedSignal) Reset() {
+	*x = RunStoppedSignal{}
+	mi := &file_app_agents_v1_agents_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunStoppedSignal) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunStoppedSignal) ProtoMessage() {}
+
+func (x *RunStoppedSignal) ProtoReflect() protoreflect.Message {
+	mi := &file_app_agents_v1_agents_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunStoppedSignal.ProtoReflect.Descriptor instead.
+func (*RunStoppedSignal) Descriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *RunStoppedSignal) GetOutcome() RunStopOutcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return RunStopOutcome_RUN_STOP_OUTCOME_UNSPECIFIED
+}
+
+func (x *RunStoppedSignal) GetReason() RunStopReason {
+	if x != nil {
+		return x.Reason
+	}
+	return RunStopReason_RUN_STOP_REASON_UNSPECIFIED
+}
+
+// ReportRunSignalResponse is the app's acknowledgement. Every result ends the
+// signal's delivery; the runtime then sends the run's next signal.
+type ReportRunSignalResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Result is what the app did with the signal.
+	Result        ReportRunSignalResponse_Result `protobuf:"varint,1,opt,name=result,proto3,enum=app.agents.v1.ReportRunSignalResponse_Result" json:"result,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportRunSignalResponse) Reset() {
+	*x = ReportRunSignalResponse{}
+	mi := &file_app_agents_v1_agents_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportRunSignalResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportRunSignalResponse) ProtoMessage() {}
+
+func (x *ReportRunSignalResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_app_agents_v1_agents_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportRunSignalResponse.ProtoReflect.Descriptor instead.
+func (*ReportRunSignalResponse) Descriptor() ([]byte, []int) {
+	return file_app_agents_v1_agents_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *ReportRunSignalResponse) GetResult() ReportRunSignalResponse_Result {
+	if x != nil {
+		return x.Result
+	}
+	return ReportRunSignalResponse_RESULT_UNSPECIFIED
+}
+
 var File_app_agents_v1_agents_proto protoreflect.FileDescriptor
 
 const file_app_agents_v1_agents_proto_rawDesc = "" +
@@ -1210,7 +1903,42 @@ const file_app_agents_v1_agents_proto_rawDesc = "" +
 	"\n" +
 	"held_until\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\theldUntil\"'\n" +
 	"\x0fLandRunResponse\x12\x14\n" +
-	"\x05state\x18\x01 \x01(\tR\x05state*\x88\x03\n" +
+	"\x05state\x18\x01 \x01(\tR\x05state\"\xed\x02\n" +
+	"\x16ReportRunSignalRequest\x12\x1b\n" +
+	"\tsignal_id\x18\x01 \x01(\tR\bsignalId\x12\x15\n" +
+	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x12\n" +
+	"\x04mjti\x18\x03 \x01(\tR\x04mjti\x12\x10\n" +
+	"\x03seq\x18\x04 \x01(\x04R\x03seq\x12W\n" +
+	"\x12approval_requested\x18\x05 \x01(\v2&.app.agents.v1.ApprovalRequestedSignalH\x00R\x11approvalRequested\x12T\n" +
+	"\x11approval_resolved\x18\x06 \x01(\v2%.app.agents.v1.ApprovalResolvedSignalH\x00R\x10approvalResolved\x12B\n" +
+	"\vrun_stopped\x18\a \x01(\v2\x1f.app.agents.v1.RunStoppedSignalH\x00R\n" +
+	"runStoppedB\x06\n" +
+	"\x04body\"\xad\x02\n" +
+	"\x17ApprovalRequestedSignal\x12\x1f\n" +
+	"\vapproval_id\x18\x01 \x01(\tR\n" +
+	"approvalId\x12\x12\n" +
+	"\x04tool\x18\x02 \x01(\tR\x04tool\x12%\n" +
+	"\x0earguments_json\x18\x03 \x01(\tR\rargumentsJson\x12\x1f\n" +
+	"\vaction_hash\x18\x04 \x01(\tR\n" +
+	"actionHash\x126\n" +
+	"\x05label\x18\x05 \x01(\v2 .app.threads.v1.SensitivityLabelR\x05label\x12\"\n" +
+	"\fconfirmation\x18\x06 \x01(\tR\fconfirmation\x129\n" +
+	"\n" +
+	"expires_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"s\n" +
+	"\x16ApprovalResolvedSignal\x12\x1f\n" +
+	"\vapproval_id\x18\x01 \x01(\tR\n" +
+	"approvalId\x128\n" +
+	"\aoutcome\x18\x02 \x01(\x0e2\x1e.app.agents.v1.ApprovalOutcomeR\aoutcome\"\x81\x01\n" +
+	"\x10RunStoppedSignal\x127\n" +
+	"\aoutcome\x18\x01 \x01(\x0e2\x1d.app.agents.v1.RunStopOutcomeR\aoutcome\x124\n" +
+	"\x06reason\x18\x02 \x01(\x0e2\x1c.app.agents.v1.RunStopReasonR\x06reason\"\xbf\x01\n" +
+	"\x17ReportRunSignalResponse\x12E\n" +
+	"\x06result\x18\x01 \x01(\x0e2-.app.agents.v1.ReportRunSignalResponse.ResultR\x06result\"]\n" +
+	"\x06Result\x12\x16\n" +
+	"\x12RESULT_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fRESULT_ACCEPTED\x10\x01\x12\x14\n" +
+	"\x10RESULT_DUPLICATE\x10\x02\x12\x10\n" +
+	"\fRESULT_STALE\x10\x03*\x88\x03\n" +
 	"\vAgentsError\x12\x1c\n" +
 	"\x18AGENTS_ERROR_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cAGENTS_ERROR_UNAUTHENTICATED\x10\x01\x12!\n" +
@@ -1250,13 +1978,38 @@ const file_app_agents_v1_agents_proto_rawDesc = "" +
 	"\x1cRUN_OUTCOME_MODEL_MISBEHAVED\x10\x06\x12\x1f\n" +
 	"\x1bRUN_OUTCOME_OUTCOME_UNKNOWN\x10\a\x12!\n" +
 	"\x1dRUN_OUTCOME_AWAITING_APPROVAL\x10\b\x12\x16\n" +
-	"\x12RUN_OUTCOME_FAILED\x10\t2o\n" +
+	"\x12RUN_OUTCOME_FAILED\x10\t*\xaa\x01\n" +
+	"\x0fApprovalOutcome\x12 \n" +
+	"\x1cAPPROVAL_OUTCOME_UNSPECIFIED\x10\x00\x12\x1c\n" +
+	"\x18APPROVAL_OUTCOME_DECIDED\x10\x01\x12\x19\n" +
+	"\x15APPROVAL_OUTCOME_HELD\x10\x02\x12\x1e\n" +
+	"\x1aAPPROVAL_OUTCOME_CANCELLED\x10\x03\x12\x1c\n" +
+	"\x18APPROVAL_OUTCOME_EXPIRED\x10\x04*\x8d\x01\n" +
+	"\x0eRunStopOutcome\x12 \n" +
+	"\x1cRUN_STOP_OUTCOME_UNSPECIFIED\x10\x00\x12\x1e\n" +
+	"\x1aRUN_STOP_OUTCOME_CANCELLED\x10\x01\x12\x1c\n" +
+	"\x18RUN_STOP_OUTCOME_STOPPED\x10\x02\x12\x1b\n" +
+	"\x17RUN_STOP_OUTCOME_FAILED\x10\x03*\xf0\x02\n" +
+	"\rRunStopReason\x12\x1f\n" +
+	"\x1bRUN_STOP_REASON_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eRUN_STOP_REASON_STOPPED_BY_APP\x10\x01\x12 \n" +
+	"\x1cRUN_STOP_REASON_THREAD_ENDED\x10\x02\x12'\n" +
+	"#RUN_STOP_REASON_STOPPED_BY_OPERATOR\x10\x03\x12\x1f\n" +
+	"\x1bRUN_STOP_REASON_LIMIT_STEPS\x10\x04\x12\x1e\n" +
+	"\x1aRUN_STOP_REASON_LIMIT_TIME\x10\x05\x12\x1a\n" +
+	"\x16RUN_STOP_REASON_POLICY\x10\x06\x12(\n" +
+	"$RUN_STOP_REASON_CONTROLS_UNAVAILABLE\x10\a\x12,\n" +
+	"(RUN_STOP_REASON_DECISION_DELIVERY_FAILED\x10\b\x12\x1a\n" +
+	"\x16RUN_STOP_REASON_FAILED\x10\t2o\n" +
 	"\fAgentContext\x12_\n" +
 	"\rGetRunContext\x12#.app.agents.v1.GetRunContextRequest\x1a$.app.agents.v1.GetRunContextResponse\"\x03\x90\x02\x012\xcb\x01\n" +
 	"\n" +
 	"RunLanding\x12M\n" +
 	"\aLandRun\x12\x1d.app.agents.v1.LandRunRequest\x1a\x1e.app.agents.v1.LandRunResponse\"\x03\x90\x02\x02\x12n\n" +
-	"\x12GetTranscriptGrant\x12(.app.agents.v1.GetTranscriptGrantRequest\x1a).app.agents.v1.GetTranscriptGrantResponse\"\x03\x90\x02\x01b\x06proto3"
+	"\x12GetTranscriptGrant\x12(.app.agents.v1.GetTranscriptGrantRequest\x1a).app.agents.v1.GetTranscriptGrantResponse\"\x03\x90\x02\x012s\n" +
+	"\n" +
+	"RunSignals\x12e\n" +
+	"\x0fReportRunSignal\x12%.app.agents.v1.ReportRunSignalRequest\x1a&.app.agents.v1.ReportRunSignalResponse\"\x03\x90\x02\x02b\x06proto3"
 
 var (
 	file_app_agents_v1_agents_proto_rawDescOnce sync.Once
@@ -1270,63 +2023,83 @@ func file_app_agents_v1_agents_proto_rawDescGZIP() []byte {
 	return file_app_agents_v1_agents_proto_rawDescData
 }
 
-var file_app_agents_v1_agents_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_app_agents_v1_agents_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_app_agents_v1_agents_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_app_agents_v1_agents_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_app_agents_v1_agents_proto_goTypes = []any{
-	(AgentsError)(0),                   // 0: app.agents.v1.AgentsError
-	(ContextKind)(0),                   // 1: app.agents.v1.ContextKind
-	(RunOutcome)(0),                    // 2: app.agents.v1.RunOutcome
-	(*GetRunContextRequest)(nil),       // 3: app.agents.v1.GetRunContextRequest
-	(*Resume)(nil),                     // 4: app.agents.v1.Resume
-	(*ContextItem)(nil),                // 5: app.agents.v1.ContextItem
-	(*GetRunContextResponse)(nil),      // 6: app.agents.v1.GetRunContextResponse
-	(*GetTranscriptGrantRequest)(nil),  // 7: app.agents.v1.GetTranscriptGrantRequest
-	(*GetTranscriptGrantResponse)(nil), // 8: app.agents.v1.GetTranscriptGrantResponse
-	(*LandRunRequest)(nil),             // 9: app.agents.v1.LandRunRequest
-	(*LandedMessage)(nil),              // 10: app.agents.v1.LandedMessage
-	(*LandedArtifact)(nil),             // 11: app.agents.v1.LandedArtifact
-	(*RunUsage)(nil),                   // 12: app.agents.v1.RunUsage
-	(*PendingAction)(nil),              // 13: app.agents.v1.PendingAction
-	(*LandRunResponse)(nil),            // 14: app.agents.v1.LandRunResponse
-	(*v1.RunState)(nil),                // 15: app.threads.v1.RunState
-	(*v1.SensitivityLabel)(nil),        // 16: app.threads.v1.SensitivityLabel
-	(*timestamppb.Timestamp)(nil),      // 17: google.protobuf.Timestamp
-	(*v11.UploadGrant)(nil),            // 18: app.files.v1.UploadGrant
-	(*v12.SkillRef)(nil),               // 19: app.skills.v1.SkillRef
-	(*v13.Citation)(nil),               // 20: app.memory.v1.Citation
+	(AgentsError)(0),                    // 0: app.agents.v1.AgentsError
+	(ContextKind)(0),                    // 1: app.agents.v1.ContextKind
+	(RunOutcome)(0),                     // 2: app.agents.v1.RunOutcome
+	(ApprovalOutcome)(0),                // 3: app.agents.v1.ApprovalOutcome
+	(RunStopOutcome)(0),                 // 4: app.agents.v1.RunStopOutcome
+	(RunStopReason)(0),                  // 5: app.agents.v1.RunStopReason
+	(ReportRunSignalResponse_Result)(0), // 6: app.agents.v1.ReportRunSignalResponse.Result
+	(*GetRunContextRequest)(nil),        // 7: app.agents.v1.GetRunContextRequest
+	(*Resume)(nil),                      // 8: app.agents.v1.Resume
+	(*ContextItem)(nil),                 // 9: app.agents.v1.ContextItem
+	(*GetRunContextResponse)(nil),       // 10: app.agents.v1.GetRunContextResponse
+	(*GetTranscriptGrantRequest)(nil),   // 11: app.agents.v1.GetTranscriptGrantRequest
+	(*GetTranscriptGrantResponse)(nil),  // 12: app.agents.v1.GetTranscriptGrantResponse
+	(*LandRunRequest)(nil),              // 13: app.agents.v1.LandRunRequest
+	(*LandedMessage)(nil),               // 14: app.agents.v1.LandedMessage
+	(*LandedArtifact)(nil),              // 15: app.agents.v1.LandedArtifact
+	(*RunUsage)(nil),                    // 16: app.agents.v1.RunUsage
+	(*PendingAction)(nil),               // 17: app.agents.v1.PendingAction
+	(*LandRunResponse)(nil),             // 18: app.agents.v1.LandRunResponse
+	(*ReportRunSignalRequest)(nil),      // 19: app.agents.v1.ReportRunSignalRequest
+	(*ApprovalRequestedSignal)(nil),     // 20: app.agents.v1.ApprovalRequestedSignal
+	(*ApprovalResolvedSignal)(nil),      // 21: app.agents.v1.ApprovalResolvedSignal
+	(*RunStoppedSignal)(nil),            // 22: app.agents.v1.RunStoppedSignal
+	(*ReportRunSignalResponse)(nil),     // 23: app.agents.v1.ReportRunSignalResponse
+	(*v1.RunState)(nil),                 // 24: app.threads.v1.RunState
+	(*v1.SensitivityLabel)(nil),         // 25: app.threads.v1.SensitivityLabel
+	(*timestamppb.Timestamp)(nil),       // 26: google.protobuf.Timestamp
+	(*v11.UploadGrant)(nil),             // 27: app.files.v1.UploadGrant
+	(*v12.SkillRef)(nil),                // 28: app.skills.v1.SkillRef
+	(*v13.Citation)(nil),                // 29: app.memory.v1.Citation
 }
 var file_app_agents_v1_agents_proto_depIdxs = []int32{
-	15, // 0: app.agents.v1.GetRunContextRequest.run_state:type_name -> app.threads.v1.RunState
-	4,  // 1: app.agents.v1.GetRunContextRequest.resume:type_name -> app.agents.v1.Resume
+	24, // 0: app.agents.v1.GetRunContextRequest.run_state:type_name -> app.threads.v1.RunState
+	8,  // 1: app.agents.v1.GetRunContextRequest.resume:type_name -> app.agents.v1.Resume
 	1,  // 2: app.agents.v1.ContextItem.kind:type_name -> app.agents.v1.ContextKind
-	16, // 3: app.agents.v1.ContextItem.label:type_name -> app.threads.v1.SensitivityLabel
-	17, // 4: app.agents.v1.ContextItem.at:type_name -> google.protobuf.Timestamp
-	5,  // 5: app.agents.v1.GetRunContextResponse.items:type_name -> app.agents.v1.ContextItem
-	18, // 6: app.agents.v1.GetRunContextResponse.transcript_grant:type_name -> app.files.v1.UploadGrant
-	18, // 7: app.agents.v1.GetTranscriptGrantResponse.grant:type_name -> app.files.v1.UploadGrant
+	25, // 3: app.agents.v1.ContextItem.label:type_name -> app.threads.v1.SensitivityLabel
+	26, // 4: app.agents.v1.ContextItem.at:type_name -> google.protobuf.Timestamp
+	9,  // 5: app.agents.v1.GetRunContextResponse.items:type_name -> app.agents.v1.ContextItem
+	27, // 6: app.agents.v1.GetRunContextResponse.transcript_grant:type_name -> app.files.v1.UploadGrant
+	27, // 7: app.agents.v1.GetTranscriptGrantResponse.grant:type_name -> app.files.v1.UploadGrant
 	2,  // 8: app.agents.v1.LandRunRequest.outcome:type_name -> app.agents.v1.RunOutcome
-	10, // 9: app.agents.v1.LandRunRequest.messages:type_name -> app.agents.v1.LandedMessage
-	12, // 10: app.agents.v1.LandRunRequest.usage:type_name -> app.agents.v1.RunUsage
-	13, // 11: app.agents.v1.LandRunRequest.pending:type_name -> app.agents.v1.PendingAction
-	19, // 12: app.agents.v1.LandRunRequest.skills_used:type_name -> app.skills.v1.SkillRef
-	11, // 13: app.agents.v1.LandRunRequest.artifacts:type_name -> app.agents.v1.LandedArtifact
-	16, // 14: app.agents.v1.LandRunRequest.label:type_name -> app.threads.v1.SensitivityLabel
-	16, // 15: app.agents.v1.LandedMessage.label:type_name -> app.threads.v1.SensitivityLabel
-	20, // 16: app.agents.v1.LandedMessage.citations:type_name -> app.memory.v1.Citation
-	16, // 17: app.agents.v1.LandedArtifact.label:type_name -> app.threads.v1.SensitivityLabel
-	16, // 18: app.agents.v1.PendingAction.label:type_name -> app.threads.v1.SensitivityLabel
-	17, // 19: app.agents.v1.PendingAction.held_until:type_name -> google.protobuf.Timestamp
-	3,  // 20: app.agents.v1.AgentContext.GetRunContext:input_type -> app.agents.v1.GetRunContextRequest
-	9,  // 21: app.agents.v1.RunLanding.LandRun:input_type -> app.agents.v1.LandRunRequest
-	7,  // 22: app.agents.v1.RunLanding.GetTranscriptGrant:input_type -> app.agents.v1.GetTranscriptGrantRequest
-	6,  // 23: app.agents.v1.AgentContext.GetRunContext:output_type -> app.agents.v1.GetRunContextResponse
-	14, // 24: app.agents.v1.RunLanding.LandRun:output_type -> app.agents.v1.LandRunResponse
-	8,  // 25: app.agents.v1.RunLanding.GetTranscriptGrant:output_type -> app.agents.v1.GetTranscriptGrantResponse
-	23, // [23:26] is the sub-list for method output_type
-	20, // [20:23] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	14, // 9: app.agents.v1.LandRunRequest.messages:type_name -> app.agents.v1.LandedMessage
+	16, // 10: app.agents.v1.LandRunRequest.usage:type_name -> app.agents.v1.RunUsage
+	17, // 11: app.agents.v1.LandRunRequest.pending:type_name -> app.agents.v1.PendingAction
+	28, // 12: app.agents.v1.LandRunRequest.skills_used:type_name -> app.skills.v1.SkillRef
+	15, // 13: app.agents.v1.LandRunRequest.artifacts:type_name -> app.agents.v1.LandedArtifact
+	25, // 14: app.agents.v1.LandRunRequest.label:type_name -> app.threads.v1.SensitivityLabel
+	25, // 15: app.agents.v1.LandedMessage.label:type_name -> app.threads.v1.SensitivityLabel
+	29, // 16: app.agents.v1.LandedMessage.citations:type_name -> app.memory.v1.Citation
+	25, // 17: app.agents.v1.LandedArtifact.label:type_name -> app.threads.v1.SensitivityLabel
+	25, // 18: app.agents.v1.PendingAction.label:type_name -> app.threads.v1.SensitivityLabel
+	26, // 19: app.agents.v1.PendingAction.held_until:type_name -> google.protobuf.Timestamp
+	20, // 20: app.agents.v1.ReportRunSignalRequest.approval_requested:type_name -> app.agents.v1.ApprovalRequestedSignal
+	21, // 21: app.agents.v1.ReportRunSignalRequest.approval_resolved:type_name -> app.agents.v1.ApprovalResolvedSignal
+	22, // 22: app.agents.v1.ReportRunSignalRequest.run_stopped:type_name -> app.agents.v1.RunStoppedSignal
+	25, // 23: app.agents.v1.ApprovalRequestedSignal.label:type_name -> app.threads.v1.SensitivityLabel
+	26, // 24: app.agents.v1.ApprovalRequestedSignal.expires_at:type_name -> google.protobuf.Timestamp
+	3,  // 25: app.agents.v1.ApprovalResolvedSignal.outcome:type_name -> app.agents.v1.ApprovalOutcome
+	4,  // 26: app.agents.v1.RunStoppedSignal.outcome:type_name -> app.agents.v1.RunStopOutcome
+	5,  // 27: app.agents.v1.RunStoppedSignal.reason:type_name -> app.agents.v1.RunStopReason
+	6,  // 28: app.agents.v1.ReportRunSignalResponse.result:type_name -> app.agents.v1.ReportRunSignalResponse.Result
+	7,  // 29: app.agents.v1.AgentContext.GetRunContext:input_type -> app.agents.v1.GetRunContextRequest
+	13, // 30: app.agents.v1.RunLanding.LandRun:input_type -> app.agents.v1.LandRunRequest
+	11, // 31: app.agents.v1.RunLanding.GetTranscriptGrant:input_type -> app.agents.v1.GetTranscriptGrantRequest
+	19, // 32: app.agents.v1.RunSignals.ReportRunSignal:input_type -> app.agents.v1.ReportRunSignalRequest
+	10, // 33: app.agents.v1.AgentContext.GetRunContext:output_type -> app.agents.v1.GetRunContextResponse
+	18, // 34: app.agents.v1.RunLanding.LandRun:output_type -> app.agents.v1.LandRunResponse
+	12, // 35: app.agents.v1.RunLanding.GetTranscriptGrant:output_type -> app.agents.v1.GetTranscriptGrantResponse
+	23, // 36: app.agents.v1.RunSignals.ReportRunSignal:output_type -> app.agents.v1.ReportRunSignalResponse
+	33, // [33:37] is the sub-list for method output_type
+	29, // [29:33] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_app_agents_v1_agents_proto_init() }
@@ -1334,15 +2107,20 @@ func file_app_agents_v1_agents_proto_init() {
 	if File_app_agents_v1_agents_proto != nil {
 		return
 	}
+	file_app_agents_v1_agents_proto_msgTypes[12].OneofWrappers = []any{
+		(*ReportRunSignalRequest_ApprovalRequested)(nil),
+		(*ReportRunSignalRequest_ApprovalResolved)(nil),
+		(*ReportRunSignalRequest_RunStopped)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_agents_v1_agents_proto_rawDesc), len(file_app_agents_v1_agents_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   12,
+			NumEnums:      7,
+			NumMessages:   17,
 			NumExtensions: 0,
-			NumServices:   2,
+			NumServices:   3,
 		},
 		GoTypes:           file_app_agents_v1_agents_proto_goTypes,
 		DependencyIndexes: file_app_agents_v1_agents_proto_depIdxs,

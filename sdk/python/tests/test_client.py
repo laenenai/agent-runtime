@@ -134,6 +134,12 @@ class RunService:
         del request, ctx
         return runtime_pb.ApproveResponse()
 
+    async def get_run_status(
+        self, request: runtime_pb.GetRunStatusRequest, ctx: Any
+    ) -> runtime_pb.GetRunStatusResponse:
+        del request, ctx
+        return runtime_pb.GetRunStatusResponse()
+
 
 def routing_app(threads: ThreadService, runs: RunService) -> RoutingApp:
     return RoutingApp(

@@ -293,6 +293,13 @@ func (f *fakeRuns) WatchRun(
 	return nil
 }
 
+func (f *fakeRuns) GetRunStatus(
+	context.Context,
+	*connect.Request[v1.GetRunStatusRequest],
+) (*connect.Response[v1.GetRunStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("not implemented"))
+}
+
 func (f *fakeRuns) CancelRun(
 	_ context.Context,
 	req *connect.Request[v1.CancelRunRequest],

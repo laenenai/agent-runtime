@@ -31,6 +31,8 @@ const (
 	AgentContextName = "app.agents.v1.AgentContext"
 	// RunLandingName is the fully-qualified name of the RunLanding service.
 	RunLandingName = "app.agents.v1.RunLanding"
+	// RunSignalsName is the fully-qualified name of the RunSignals service.
+	RunSignalsName = "app.agents.v1.RunSignals"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -49,6 +51,9 @@ const (
 	// RunLandingGetTranscriptGrantProcedure is the fully-qualified name of the RunLanding's
 	// GetTranscriptGrant RPC.
 	RunLandingGetTranscriptGrantProcedure = "/app.agents.v1.RunLanding/GetTranscriptGrant"
+	// RunSignalsReportRunSignalProcedure is the fully-qualified name of the RunSignals's
+	// ReportRunSignal RPC.
+	RunSignalsReportRunSignalProcedure = "/app.agents.v1.RunSignals/ReportRunSignal"
 )
 
 // AgentContextClient is a client for the app.agents.v1.AgentContext service.
@@ -249,4 +254,102 @@ func (UnimplementedRunLandingHandler) LandRun(context.Context, *connect.Request[
 
 func (UnimplementedRunLandingHandler) GetTranscriptGrant(context.Context, *connect.Request[v1.GetTranscriptGrantRequest]) (*connect.Response[v1.GetTranscriptGrantResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("app.agents.v1.RunLanding.GetTranscriptGrant is not implemented"))
+}
+
+// RunSignalsClient is a client for the app.agents.v1.RunSignals service.
+type RunSignalsClient interface {
+	// ReportRunSignal delivers one signal of a run from the runtime's durable
+	// outbox, at least once and in seq order, at most one in flight per run
+	// (README §17). The app checks signal_id before seq: a known signal_id
+	// answers DUPLICATE, a seq not greater than the last one applied for the
+	// run answers STALE, anything else is applied and answers ACCEPTED; all
+	// three end that signal's delivery. The app deduplicates on (deployment,
+	// run, signal_id), never on the call token's jti, so a re-send changes
+	// nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
+	// token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+	// unknown, out-of-window or shredded run's mjti fails the call token
+	// (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
+	// max(the run's maximum life, held_until) plus 24 hours (README §2.9),
+	// also after a cancel (README §10a). Scope: run.signal.
+	ReportRunSignal(context.Context, *connect.Request[v1.ReportRunSignalRequest]) (*connect.Response[v1.ReportRunSignalResponse], error)
+}
+
+// NewRunSignalsClient constructs a client for the app.agents.v1.RunSignals service. By default, it
+// uses the Connect protocol with the binary Protobuf Codec, asks for gzipped responses, and sends
+// uncompressed requests. To use the gRPC or gRPC-Web protocols, supply the connect.WithGRPC() or
+// connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewRunSignalsClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) RunSignalsClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	runSignalsMethods := v1.File_app_agents_v1_agents_proto.Services().ByName("RunSignals").Methods()
+	return &runSignalsClient{
+		reportRunSignal: connect.NewClient[v1.ReportRunSignalRequest, v1.ReportRunSignalResponse](
+			httpClient,
+			baseURL+RunSignalsReportRunSignalProcedure,
+			connect.WithSchema(runSignalsMethods.ByName("ReportRunSignal")),
+			connect.WithIdempotency(connect.IdempotencyIdempotent),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// runSignalsClient implements RunSignalsClient.
+type runSignalsClient struct {
+	reportRunSignal *connect.Client[v1.ReportRunSignalRequest, v1.ReportRunSignalResponse]
+}
+
+// ReportRunSignal calls app.agents.v1.RunSignals.ReportRunSignal.
+func (c *runSignalsClient) ReportRunSignal(ctx context.Context, req *connect.Request[v1.ReportRunSignalRequest]) (*connect.Response[v1.ReportRunSignalResponse], error) {
+	return c.reportRunSignal.CallUnary(ctx, req)
+}
+
+// RunSignalsHandler is an implementation of the app.agents.v1.RunSignals service.
+type RunSignalsHandler interface {
+	// ReportRunSignal delivers one signal of a run from the runtime's durable
+	// outbox, at least once and in seq order, at most one in flight per run
+	// (README §17). The app checks signal_id before seq: a known signal_id
+	// answers DUPLICATE, a seq not greater than the last one applied for the
+	// run answers STALE, anything else is applied and answers ACCEPTED; all
+	// three end that signal's delivery. The app deduplicates on (deployment,
+	// run, signal_id), never on the call token's jti, so a re-send changes
+	// nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
+	// token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+	// unknown, out-of-window or shredded run's mjti fails the call token
+	// (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
+	// max(the run's maximum life, held_until) plus 24 hours (README §2.9),
+	// also after a cancel (README §10a). Scope: run.signal.
+	ReportRunSignal(context.Context, *connect.Request[v1.ReportRunSignalRequest]) (*connect.Response[v1.ReportRunSignalResponse], error)
+}
+
+// NewRunSignalsHandler builds an HTTP handler from the service implementation. It returns the path
+// on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewRunSignalsHandler(svc RunSignalsHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	runSignalsMethods := v1.File_app_agents_v1_agents_proto.Services().ByName("RunSignals").Methods()
+	runSignalsReportRunSignalHandler := connect.NewUnaryHandler(
+		RunSignalsReportRunSignalProcedure,
+		svc.ReportRunSignal,
+		connect.WithSchema(runSignalsMethods.ByName("ReportRunSignal")),
+		connect.WithIdempotency(connect.IdempotencyIdempotent),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/app.agents.v1.RunSignals/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case RunSignalsReportRunSignalProcedure:
+			runSignalsReportRunSignalHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedRunSignalsHandler returns CodeUnimplemented from all methods.
+type UnimplementedRunSignalsHandler struct{}
+
+func (UnimplementedRunSignalsHandler) ReportRunSignal(context.Context, *connect.Request[v1.ReportRunSignalRequest]) (*connect.Response[v1.ReportRunSignalResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("app.agents.v1.RunSignals.ReportRunSignal is not implemented"))
 }
