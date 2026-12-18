@@ -82,7 +82,7 @@ The loader refuses a target on port 15080 or equal to Kin's configured address
 ## Metric labels
 
 Labels are bounded: `app` (the issuer entry's registry `name`, contract §2.2
-T-1), `outcome`, `reason` (the closed `RefusalReasons()` set; anything else is
+T-1, or the reserved `legacy` for the legacy run-token path), `outcome`, `reason` (the closed `RefusalReasons()` set; anything else is
 `other`), `kind`, `model`, `model_class`, `direction`, `tool_kind`, `backend`,
 `image`, `decision`, `typ`, `state`. Never a tenant, person, thread or run id,
 and never an `iss` URL.
@@ -98,6 +98,26 @@ Create the secret once with `artctl tenancy-tag init` and rotate it with
 policy (`deploy/openbao/runtime-policy.hcl`) may read it; no app policy names
 it. If the secret or an app's configured model key cannot be read, the model
 call is refused (`model_key_unavailable`).
+
+Secrets are cached for 5 minutes and used for at most 15 minutes after their
+last successful read. **A first read that fails, with nothing cached, ends the
+run** at its first model step with stop reason `model_key_unavailable`: the
+refusal is terminal and is not retried, as the contract requires (no call
+without metadata, no fallback key). An OpenBao outage longer than 15 minutes
+does the same to every run. Watch `agentruntime.model.errors{kind="key_unavailable"}`
+and `agentruntime.dependency.errors{kind="openbao"}`.
+
+LiteLLM's error answers are never kept: a failed call's error carries the HTTP
+status and its class only, never the response body, which for a refused key
+(401, 403) can echo the key's last characters and its hash.
+
+### The legacy label
+
+Runs started through the legacy run-token `SendMessage` (no issuer entry)
+carry the reserved app label `legacy`: they use the deployment key and compute
+their tenancy tag with app `legacy`. No issuer entry may be named `legacy`.
+The path, and with it the label, goes away with R3 Task 12. No metric is ever
+recorded with an empty `app`.
 
 **Production requirement:** LiteLLM is inside the trust boundary; its database
 (SpendLogs) holds the metadata. A deployment must configure **no**

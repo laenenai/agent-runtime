@@ -10,7 +10,9 @@ configured, and how the telemetry allow-list is governed.
   `scripts/dev.sh` starts it, generates its dev-only root credentials once into
   `deploy/dev/openobserve/.credentials` (mode 0600, git-ignored, never
   printed) and waits for its `/healthz`. Kin's OpenObserve on 15080 is only an
-  opt-in second destination: with `OBSERVE_FORWARD_KIN=1` every exporter
+  opt-in second destination. The `forward-kin` compose profile is **opt-in,
+  dev-only and off by default**: nothing is sent to Kin's instance unless you
+  start the stack with `OBSERVE_FORWARD_KIN=1`. Then every exporter
   points at an OpenTelemetry Collector (compose profile `forward-kin`,
   `127.0.0.1:14318`) that fans each signal out to both instances. Never stop
   or reset Kin's containers or volumes.
