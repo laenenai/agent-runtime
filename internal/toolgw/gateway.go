@@ -50,6 +50,14 @@ type Config struct {
 	// StaleAfter is how long a watch may be disconnected before the gateway
 	// reports not ready. Zero means the design's 10 s.
 	StaleAfter time.Duration
+	// Production drops provider records marked dev: true on read.
+	Production bool
+	// OpenBaoAddress and OpenBaoToken are the toolgw role's OpenBao identity
+	// for reading provider secrets under toolgw/providers/*.
+	OpenBaoAddress string
+	OpenBaoToken   string
+	// Now returns the current time. Tests inject a clock; nil means time.Now.
+	Now func() time.Time
 }
 
 // Gateway is the tool gateway.
@@ -57,6 +65,8 @@ type Gateway struct {
 	cfg       Config
 	providers *ProviderSet
 	transport http.RoundTripper
+	secrets   *secretCache
+	oauth     *oauthCache
 
 	vmu       sync.Mutex
 	verifiers map[string]*toolauth.ToolVerifier
@@ -73,12 +83,22 @@ func New(ctx context.Context, js jetstream.JetStream, cfg Config) (*Gateway, err
 	if cfg.MaxRequestBytes <= 0 {
 		cfg.MaxRequestBytes = 1 << 20
 	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	secrets, err := newSecretCache(cfg.OpenBaoAddress, cfg.OpenBaoToken, nil, now)
+	if err != nil {
+		return nil, err
+	}
 	g := &Gateway{
 		cfg:       cfg,
 		transport: newUpstreamTransport(cfg.AllowLocal),
+		secrets:   secrets,
+		oauth:     newOAuthCache(now),
 		verifiers: map[string]*toolauth.ToolVerifier{},
 	}
-	ps, err := WatchProviders(ctx, js, nil)
+	ps, err := WatchProviders(ctx, js, nil, cfg.Production)
 	if err != nil {
 		return nil, err
 	}
@@ -499,7 +519,7 @@ type listed struct {
 func (g *Gateway) listView(ctx context.Context, p *principal) []listed {
 	var out []listed
 	if p.view == viewApp && p.appEP.URL != "" {
-		tools, err := g.catalogue(ctx, p.appEP.URL, g.appHeaders(p), defaultTimeout, defaultMaxResponseBytes, p.issDev)
+		tools, err := g.catalogue(ctx, nil, p.appEP.URL, g.appHeaders(p), defaultTimeout, defaultMaxResponseBytes, p.issDev)
 		if err == nil {
 			for _, t := range tools {
 				if !toolNamePattern.MatchString(t.Name) {
@@ -527,11 +547,11 @@ func (g *Gateway) listView(ctx context.Context, p *principal) []listed {
 		if !prov.granted(grantApp, p.claims.Tenant) {
 			continue
 		}
-		h, err := g.providerHeaders(p, prov, false)
+		h, base, err := g.providerHeaders(ctx, p, prov, false)
 		if err != nil {
 			continue
 		}
-		tools, err := g.catalogue(ctx, prov.Endpoint, h, prov.timeout(), prov.responseCap(), prov.Dev)
+		tools, err := g.catalogue(ctx, base, prov.Endpoint, h, prov.timeout(), prov.responseCap(), prov.Dev)
 		if err != nil {
 			continue
 		}
@@ -561,13 +581,17 @@ func (g *Gateway) listView(ctx context.Context, p *principal) []listed {
 
 // catalogue returns an upstream's tools/list without caching. TODO(T4): add the
 // per-(provider, generation) cache and invalidation.
-func (g *Gateway) catalogue(ctx context.Context, endpoint string, h callHeaders, timeout time.Duration, capBytes int64, allowHTTP bool) ([]*mcp.Tool, error) {
+func (g *Gateway) catalogue(ctx context.Context, base http.RoundTripper, endpoint string, h callHeaders, timeout time.Duration, capBytes int64, allowHTTP bool) ([]*mcp.Tool, error) {
 	if err := checkEndpoint(endpoint, allowHTTP); err != nil {
 		return nil, err
 	}
+	if base == nil {
+		base = g.transport
+	}
+	defer closeOwnedTransport(base, g.transport)()
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	sess, _, err := connect(callCtx, g.transport, endpoint, h, timeout, capBytes)
+	sess, _, err := connect(callCtx, base, endpoint, h, timeout, capBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -575,33 +599,19 @@ func (g *Gateway) catalogue(ctx context.Context, endpoint string, h callHeaders,
 	return listAll(callCtx, sess)
 }
 
+func closeOwnedTransport(base, shared http.RoundTripper) func() {
+	if base == nil || base == shared {
+		return func() {}
+	}
+	if tr, ok := base.(*http.Transport); ok {
+		return tr.CloseIdleConnections
+	}
+	return func() {}
+}
+
 // appHeaders forwards the runtime token unchanged to an app's tools endpoint.
 func (g *Gateway) appHeaders(p *principal) callHeaders {
 	return callHeaders{authorization: "Bearer " + p.raw, agentContext: p.agentCtx, idempotency: p.idem}
-}
-
-// providerHeaders builds the outbound headers for a provider from its auth mode.
-// The runtime token is forwarded only to a runtime_token provider whose name is
-// the token's aud (design review focus 2); for a metadata list request with a
-// gateway-audience token it is omitted.
-func (g *Gateway) providerHeaders(p *principal, prov Provider, forCall bool) (callHeaders, error) {
-	h := callHeaders{idempotency: p.idem}
-	switch prov.Auth.Mode {
-	case AuthNone:
-		return h, nil
-	case AuthRuntimeToken:
-		if p.claims.Target != prov.Name {
-			if forCall {
-				return callHeaders{}, errors.New("toolgw: runtime token audience mismatch")
-			}
-			return h, nil
-		}
-		h.authorization = "Bearer " + p.raw
-		h.agentContext = p.agentCtx
-		return h, nil
-	default:
-		return callHeaders{}, errors.New("toolgw: unsupported auth mode")
-	}
 }
 
 func errorResult(text string) *mcp.CallToolResult {
@@ -613,11 +623,12 @@ func (g *Gateway) callHandler(p *principal, t target) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		endpoint := p.appEP.URL
 		h := g.appHeaders(p)
+		var base http.RoundTripper
 		timeout, capBytes := defaultTimeout, int64(defaultMaxResponseBytes)
 		allowHTTP := p.issDev
 		if t.provider != nil {
 			var err error
-			if h, err = g.providerHeaders(p, *t.provider, true); err != nil {
+			if h, base, err = g.providerHeaders(ctx, p, *t.provider, true); err != nil {
 				return errorResult("tool credential unavailable"), nil
 			}
 			endpoint = t.provider.Endpoint
@@ -627,10 +638,14 @@ func (g *Gateway) callHandler(p *principal, t target) mcp.ToolHandler {
 		if err := checkEndpoint(endpoint, allowHTTP); err != nil {
 			return errorResult(upstreamMessage("upstream_error")), nil
 		}
+		if base == nil {
+			base = g.transport
+		}
+		defer closeOwnedTransport(base, g.transport)()
 
 		callCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		sess, st, err := connect(callCtx, g.transport, endpoint, h, timeout, capBytes)
+		sess, st, err := connect(callCtx, base, endpoint, h, timeout, capBytes)
 		if err != nil {
 			outcome := classify(callCtx, st)
 			return errorResult(upstreamMessage(outcome)), nil

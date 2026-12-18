@@ -108,6 +108,75 @@ func TestInvalidProviderRecordDroppedOnRead(t *testing.T) {
 	}
 }
 
+// TestDevProviderDroppedInProduction proves the node's production flag reaches
+// WatchProviders' read-time validation: a record with dev: true is loaded in
+// development and dropped, counted and never exposed in production.
+func TestDevProviderDroppedInProduction(t *testing.T) {
+	devProvider := toolgw.Provider{
+		Name:     "devup",
+		Endpoint: "https://devup.example/mcp",
+		Dev:      true,
+		Auth:     toolgw.Auth{Mode: toolgw.AuthNone},
+		DefaultPolicy: &toolgw.ToolPolicy{
+			Risk:     toolgw.RiskRead,
+			Approval: toolgw.ApprovalNone,
+		},
+		Grants:     []toolgw.Grant{{App: toolgw.LocalApp, Tenants: []string{"*"}}},
+		Generation: 1,
+	}
+	raw, err := toolgw.EncodeProviderRecord(devProvider)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		production bool
+		wantLoaded bool
+	}{
+		{name: "production", production: true, wantLoaded: false},
+		{name: "development", production: false, wantLoaded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collect, restore := telemetry.InstallTestMetricReader()
+			t.Cleanup(restore)
+
+			_, js := testenv.NATS(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			kv, err := js.KeyValue(ctx, toolgw.KVProviders)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := kv.Put(ctx, devProvider.Name, raw); err != nil {
+				t.Fatal(err)
+			}
+			watchCtx, stopWatch := context.WithCancel(ctx)
+			defer stopWatch()
+			ps, err := toolgw.WatchProviders(watchCtx, js, nil, tc.production)
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-ps.Ready():
+			case <-ctx.Done():
+				t.Fatal("providers watch not ready")
+			}
+
+			eventually(t, "watch settled", func() bool {
+				_, ok := ps.Get(devProvider.Name)
+				if tc.wantLoaded {
+					return ok
+				}
+				return !ok && invalidCount(collect) >= 1
+			})
+			if _, ok := ps.Get(devProvider.Name); ok != tc.wantLoaded {
+				t.Fatalf("provider loaded = %v, want %v", ok, tc.wantLoaded)
+			}
+		})
+	}
+}
+
 func invalidCount(collect func() []telemetry.TestMetricPoint) int64 {
 	var total int64
 	for _, point := range collect() {

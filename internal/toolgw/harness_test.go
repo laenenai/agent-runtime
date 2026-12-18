@@ -60,8 +60,12 @@ type env struct {
 }
 
 type envOpts struct {
-	allowLocal bool
-	staleAfter time.Duration
+	allowLocal     bool
+	staleAfter     time.Duration
+	production     bool
+	openBaoAddress string
+	openBaoToken   string
+	now            func() time.Time
 }
 
 func newEnv(t *testing.T, o envOpts) *env {
@@ -103,11 +107,15 @@ func newEnv(t *testing.T, o envOpts) *env {
 		t.Fatal(ctx.Err())
 	}
 	gw, err := toolgw.New(ctx, js, toolgw.Config{
-		JWKSURL:    e.jwks.URL,
-		Registry:   reg,
-		Controls:   watcher,
-		AllowLocal: o.allowLocal,
-		StaleAfter: o.staleAfter,
+		JWKSURL:        e.jwks.URL,
+		Registry:       reg,
+		Controls:       watcher,
+		AllowLocal:     o.allowLocal,
+		StaleAfter:     o.staleAfter,
+		Production:     o.production,
+		OpenBaoAddress: o.openBaoAddress,
+		OpenBaoToken:   o.openBaoToken,
+		Now:            o.now,
 	})
 	if err != nil {
 		t.Fatal(err)

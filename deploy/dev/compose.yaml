@@ -88,6 +88,11 @@ services:
         if ! bao secrets list -address=http://openbao:8200 -format=json | grep -q '"runtime/"'; then
           bao secrets enable -address=http://openbao:8200 -path=runtime kv-v2
         fi
+        # KV v2 mount for toolgw's upstream provider secrets
+        # (toolgw/providers/<name>, read by the toolgw role only).
+        if ! bao secrets list -address=http://openbao:8200 -format=json | grep -q '"toolgw/"'; then
+          bao secrets enable -address=http://openbao:8200 -path=toolgw kv-v2
+        fi
     environment:
       BAO_TOKEN: dev-root-token
     depends_on:

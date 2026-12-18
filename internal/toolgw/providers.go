@@ -572,11 +572,15 @@ func decodeProviderRecord(data []byte) (Provider, error) {
 
 // DecodeProviderRecord strictly decodes and validates one KV provider record.
 func DecodeProviderRecord(data []byte) (Provider, error) {
+	return decodeProviderRecordFor(data, false)
+}
+
+func decodeProviderRecordFor(data []byte, production bool) (Provider, error) {
 	p, err := decodeProviderRecord(data)
 	if err != nil {
 		return Provider{}, err
 	}
-	if err := validateProvider(p, false); err != nil {
+	if err := validateProvider(p, production); err != nil {
 		return Provider{}, fmt.Errorf("toolgw: invalid provider record: %w", err)
 	}
 	return p, nil
@@ -604,7 +608,8 @@ const (
 // ProviderSet is a live view of the providers bucket. Every node watches the
 // bucket, so an apply reaches all of them within the watch latency.
 type ProviderSet struct {
-	js jetstream.JetStream
+	js         jetstream.JetStream
+	production bool
 
 	mu         sync.RWMutex
 	providers  map[string]Provider
@@ -617,12 +622,17 @@ type ProviderSet struct {
 
 // WatchProviders starts a watcher on the providers bucket. changed is called
 // after each applied change. Every record is validated with the same rules the
-// apply path uses; an invalid record is dropped and counted (fail closed: its
+// apply path uses, and an optional production argument applies the dev: true
+// rule on read; an invalid record is dropped and counted (fail closed: its
 // tools disappear) without its contents or secret references entering a log or
 // metric. It waits for the first complete snapshot.
-func WatchProviders(ctx context.Context, js jetstream.JetStream, changed func(name string)) (*ProviderSet, error) {
+func WatchProviders(ctx context.Context, js jetstream.JetStream, changed func(name string), production ...bool) (*ProviderSet, error) {
 	if js == nil {
 		return nil, errors.New("toolgw: nil JetStream")
+	}
+	prod := false
+	if len(production) > 0 {
+		prod = production[0]
 	}
 	opCtx, cancel := context.WithTimeout(ctx, providersAPITimeout)
 	defer cancel()
@@ -630,10 +640,11 @@ func WatchProviders(ctx context.Context, js jetstream.JetStream, changed func(na
 		return nil, fmt.Errorf("toolgw: open kv %s: %w", KVProviders, err)
 	}
 	s := &ProviderSet{
-		js:        js,
-		providers: make(map[string]Provider),
-		ready:     make(chan struct{}),
-		changed:   changed,
+		js:         js,
+		production: prod,
+		providers:  make(map[string]Provider),
+		ready:      make(chan struct{}),
+		changed:    changed,
 	}
 	go s.run(ctx)
 	select {
@@ -737,7 +748,7 @@ func (s *ProviderSet) consume(ctx context.Context, kw jetstream.KeyWatcher, stat
 				}
 				continue
 			}
-			p, err := DecodeProviderRecord(entry.Value())
+			p, err := decodeProviderRecordFor(entry.Value(), s.production)
 			if err != nil || p.Name != name || p.Name == "" {
 				telemetry.RecordProviderInvalid(ctx)
 				if loading {

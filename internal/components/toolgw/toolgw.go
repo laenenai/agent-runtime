@@ -30,6 +30,8 @@ type Config struct {
 	AllowLocal      bool
 	StaleAfter      time.Duration
 	MaxRequestBytes int64
+	OpenBaoAddress  string
+	OpenBaoToken    string
 }
 
 // Component is the toolgw serve component.
@@ -137,6 +139,9 @@ func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Runnin
 		AllowLocal:      c.cfg.AllowLocal,
 		StaleAfter:      c.cfg.StaleAfter,
 		MaxRequestBytes: c.cfg.MaxRequestBytes,
+		Production:      c.cfg.Production,
+		OpenBaoAddress:  c.cfg.OpenBaoAddress,
+		OpenBaoToken:    c.cfg.OpenBaoToken,
 	})
 	if err != nil {
 		cancel()
