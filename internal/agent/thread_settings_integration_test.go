@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,11 +35,13 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
+	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
 const (
@@ -267,6 +270,15 @@ func (h *appHarness) sign(t *testing.T, s appauth.Settings) string {
 	return h.signer.sign(t, appSettingsTyp, appTestPayload(s))
 }
 
+// signWithoutSpace renders and signs one settings document with the optional
+// space member absent.
+func (h *appHarness) signWithoutSpace(t *testing.T, s appauth.Settings) string {
+	t.Helper()
+	payload := appTestPayload(s)
+	delete(payload, "space")
+	return h.signer.sign(t, appSettingsTyp, payload)
+}
+
 // appContext bounds one test's RPCs.
 func appContext(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
@@ -368,6 +380,241 @@ func TestCreateThreadIdempotent(t *testing.T) {
 
 	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Version != 1 {
 		t.Errorf("stored version = %d, want 1", got.Version)
+	}
+}
+
+// TestCreateThreadRetryAfterSpaceMove proves a delayed retry of the original
+// CreateThread document still succeeds after an update moved the space, and
+// the thread keeps the newer document (R5-1).
+func TestCreateThreadRetryAfterSpaceMove(t *testing.T) {
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
+	defer cancel()
+
+	original := appTestSettings("t1", "s1", "sp1", "o1", 1)
+	raw := h.sign(t, original)
+	if _, err := createThread(ctx, h.client, raw); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	moved := appTestSettings("t1", "s1", "sp2", "o1", 2)
+	if _, err := updateThread(ctx, h.client, h.sign(t, moved)); err != nil {
+		t.Fatalf("UpdateThreadSettings moving space: %v", err)
+	}
+
+	retry, err := createThread(ctx, h.client, raw)
+	if err != nil {
+		t.Fatalf("CreateThread retry after the space moved: %v, want idempotent success", err)
+	}
+	if retry.GetThreadId() != "s1" || retry.GetSettingsVersion() != 2 {
+		t.Fatalf("CreateThread retry answered thread %q version %d, want s1 version 2",
+			retry.GetThreadId(), retry.GetSettingsVersion())
+	}
+	got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1"))
+	if got.Version != 2 || got.Space != "sp2" {
+		t.Fatalf("stored = version %d space %q, want version 2 space sp2", got.Version, got.Space)
+	}
+}
+
+// TestCreateThreadLaterVersionFollowsUpdateRules proves CreateThread with a
+// version later than the stored one applies the §2.8 update rules: a loosening
+// waits for the next run, a different owner is refused, and a lower or equal
+// differing version is refused.
+func TestCreateThreadLaterVersionFollowsUpdateRules(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+	ctx, cancel := appContext(t)
+	defer cancel()
+
+	signer := newAppTestSigner(t)
+	reg := newAppTestRegistry(t, appTestJWKS(t, signer), appTestDeploymentID, "")
+	_, js := testenv.NATS(t)
+
+	var calls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		if calls.Add(1) == 1 {
+			return toolCall("noop", "{}")
+		}
+		return text("done")
+	})
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	tool := &appNoopTool{started: started, release: release}
+	run := appRunWorkflow(llmSrv, tools.NewRegistry(tool))
+	run.Pub = events.NewPublisher(js)
+	run.Audit = js
+
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(run),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadIndexObject{}),
+	)
+	client := appGateway(t, reg, ing)
+
+	sign := func(s appauth.Settings) string {
+		return signer.sign(t, appSettingsTyp, appTestPayload(s))
+	}
+	startRun := func(s appauth.Settings) string {
+		t.Helper()
+		var out agent.SendOutput
+		err := ing.Call(ctx, "Thread", appInternalKey(s.Tenant, s.Thread), "Send", &agent.SendInput{
+			Messages:        []llm.Message{{Role: "user", Content: "hi"}},
+			User:            "u1",
+			Tenant:          s.Tenant,
+			TenantKey:       tenancy.KeyFor(s.Iss, s.Tenant),
+			Model:           "test-model",
+			MessageIAT:      time.Now().Unix(),
+			StartLabel:      labels.Label{Level: "internal"},
+			StartedSettings: s,
+		}, &out)
+		if err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		return out.RunID
+	}
+
+	t.Run("loosening waits for the next run", func(t *testing.T) {
+		v1 := appTestSettings("t1", "s1", "sp1", "o1", 1)
+		v1.Limits.ModelCalls = 1
+		if _, err := createThread(ctx, client, sign(v1)); err != nil {
+			t.Fatalf("CreateThread v1: %v", err)
+		}
+		runID := startRun(v1)
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatalf("the tool never started: %v", ctx.Err())
+		}
+		v2 := v1
+		v2.Version = 2
+		v2.Limits.ModelCalls = 5
+		created, err := createThread(ctx, client, sign(v2))
+		if err != nil {
+			t.Fatalf("CreateThread v2: %v", err)
+		}
+		if created.GetSettingsVersion() != 2 {
+			t.Fatalf("CreateThread v2 answered version %d, want 2", created.GetSettingsVersion())
+		}
+		close(release)
+
+		var out agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, &ing, runID, &out); err != nil {
+			t.Fatalf("first WorkflowOutput: %v", err)
+		}
+		if out.StopReason != "limit_steps" {
+			t.Fatalf("first run StopReason = %q, want limit_steps", out.StopReason)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("first run model calls = %d, want 1: the raised limit waits for the next run", got)
+		}
+
+		calls.Store(0)
+		runID2 := startRun(v2)
+		var out2 agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, &ing, runID2, &out2); err != nil {
+			t.Fatalf("second WorkflowOutput: %v", err)
+		}
+		if out2.StopReason != "final" {
+			t.Fatalf("second run StopReason = %q, want final: the raised limit applies to the next run", out2.StopReason)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("second run model calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("later version with a different owner is refused", func(t *testing.T) {
+		v1 := appTestSettings("t1", "s2", "sp1", "o1", 1)
+		if _, err := createThread(ctx, client, sign(v1)); err != nil {
+			t.Fatalf("CreateThread v1: %v", err)
+		}
+		v2 := appTestSettings("t1", "s2", "sp1", "o2", 2)
+		_, err := createThread(ctx, client, sign(v2))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("different owner code = %v, want InvalidArgument (err: %v)", connect.CodeOf(err), err)
+		}
+		if got := storedSettings(ctx, t, &ing, appInternalKey("t1", "s2")); got.Version != 1 || got.Owner != "o1" {
+			t.Fatalf("stored = version %d owner %q, want version 1 owner o1", got.Version, got.Owner)
+		}
+	})
+
+	t.Run("lower version is refused", func(t *testing.T) {
+		v2 := appTestSettings("t1", "s3", "sp1", "o1", 2)
+		if _, err := createThread(ctx, client, sign(v2)); err != nil {
+			t.Fatalf("CreateThread v2: %v", err)
+		}
+		v1 := appTestSettings("t1", "s3", "sp1", "o1", 1)
+		_, err := createThread(ctx, client, sign(v1))
+		if connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("lower version code = %v, want AlreadyExists (err: %v)", connect.CodeOf(err), err)
+		}
+		if got := storedSettings(ctx, t, &ing, appInternalKey("t1", "s3")); got.Version != 2 {
+			t.Fatalf("stored version = %d, want 2", got.Version)
+		}
+	})
+
+	t.Run("equal version with different content is refused", func(t *testing.T) {
+		v1 := appTestSettings("t1", "s4", "sp1", "o1", 1)
+		if _, err := createThread(ctx, client, sign(v1)); err != nil {
+			t.Fatalf("CreateThread v1: %v", err)
+		}
+		changed := v1
+		changed.Limits.ModelCalls = 3
+		_, err := createThread(ctx, client, sign(changed))
+		if connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("equal differing version code = %v, want AlreadyExists (err: %v)", connect.CodeOf(err), err)
+		}
+		if got := storedSettings(ctx, t, &ing, appInternalKey("t1", "s4")); got.Limits.ModelCalls != 5 {
+			t.Fatalf("stored model_calls = %d, want 5", got.Limits.ModelCalls)
+		}
+	})
+}
+
+// TestUpdateSpaceMayChange proves erratum E-4 and Kin's ruling R3-3: an update
+// may set, change or clear the thread's space, and a malformed non-empty space
+// is refused.
+func TestUpdateSpaceMayChange(t *testing.T) {
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
+	defer cancel()
+
+	initial := appTestSettings("t1", "s1", "", "o1", 1)
+	if _, err := createThread(ctx, h.client, h.sign(t, initial)); err != nil {
+		t.Fatalf("CreateThread without a space: %v", err)
+	}
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Space != "" {
+		t.Fatalf("stored space = %q, want empty", got.Space)
+	}
+
+	set := appTestSettings("t1", "s1", "spc_1", "o1", 2)
+	if _, err := updateThread(ctx, h.client, h.sign(t, set)); err != nil {
+		t.Fatalf("UpdateThreadSettings setting space: %v", err)
+	}
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Space != "spc_1" {
+		t.Fatalf("stored space = %q, want spc_1", got.Space)
+	}
+
+	change := appTestSettings("t1", "s1", "spc_2", "o1", 3)
+	if _, err := updateThread(ctx, h.client, h.sign(t, change)); err != nil {
+		t.Fatalf("UpdateThreadSettings changing space: %v", err)
+	}
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Space != "spc_2" {
+		t.Fatalf("stored space = %q, want spc_2", got.Space)
+	}
+
+	cleared := appTestSettings("t1", "s1", "", "o1", 4)
+	if _, err := updateThread(ctx, h.client, h.signWithoutSpace(t, cleared)); err != nil {
+		t.Fatalf("UpdateThreadSettings clearing space: %v", err)
+	}
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Space != "" || got.Version != 4 {
+		t.Fatalf("stored = version %d space %q, want version 4 with no space", got.Version, got.Space)
+	}
+
+	bad := appTestSettings("t1", "s1", "bad space", "o1", 5)
+	if _, err := updateThread(ctx, h.client, h.sign(t, bad)); connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("malformed space code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+	}
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Version != 4 {
+		t.Fatalf("stored version = %d, want 4 after a refused update", got.Version)
 	}
 }
 
@@ -497,7 +744,7 @@ func TestUpdateIdenticalNoop(t *testing.T) {
 }
 
 // TestUpdateIdentityChangeRefused proves a newer document may not move a
-// thread to another thread id, tenant, space or owner.
+// thread to another thread id, tenant or owner. Space is not identity (E-4).
 func TestUpdateIdentityChangeRefused(t *testing.T) {
 	h := newAppHarness(t)
 	ctx, cancel := appContext(t)
@@ -513,7 +760,6 @@ func TestUpdateIdentityChangeRefused(t *testing.T) {
 	}{
 		{name: "thread", settings: appTestSettings("t1", "s2", "sp1", "o1", 2)},
 		{name: "tenant", settings: appTestSettings("t2", "s1", "sp1", "o1", 2)},
-		{name: "space", settings: appTestSettings("t1", "s1", "sp2", "o1", 2)},
 		{name: "owner", settings: appTestSettings("t1", "s1", "sp1", "o2", 2)},
 	}
 	for _, tc := range tests {
@@ -659,4 +905,20 @@ func appSelfSignedClientCert(t *testing.T, name string) (tls.Certificate, string
 	}
 	sum := sha256.Sum256(der)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, hex.EncodeToString(sum[:])
+}
+
+// TestUpdateSpaceClearStopsMatching (SPC-3, clearing half): an S1 stop stops a
+// run in S1; an update clears the space; from the next step the S1 stop no
+// longer matches, while a tenant-wide stop still does. It waits for Task 5's
+// CheckRun.
+func TestUpdateSpaceClearStopsMatching(t *testing.T) {
+	t.Skip("needs Task 5")
+}
+
+// TestSpaceMoveAppliesNextStep (SPC-3, moving half): an S2 skill stop is in
+// force; a running run in S1 is not stopped; UpdateThreadSettings moves the
+// thread to S2; the run is stopped at its next step; an S1 stop no longer
+// matches it. It waits for Task 5's CheckRun.
+func TestSpaceMoveAppliesNextStep(t *testing.T) {
+	t.Skip("needs Task 5")
 }

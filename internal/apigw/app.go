@@ -56,7 +56,7 @@ func appPeerTLS(next http.Handler) http.Handler {
 }
 
 // CreateThread verifies App's first settings document and creates the thread
-// it names. The same thread id under another tenant or space is already_exists.
+// it names. The same thread id under another tenant is already_exists.
 func (a *api) CreateThread(
 	ctx context.Context,
 	req *connect.Request[threadsv1.CreateThreadRequest],
@@ -89,9 +89,9 @@ func (a *api) CreateThread(
 	internalID := appauth.InternalThreadID(settings.Iss, settings.Thread)
 	var owner agent.ThreadOwner
 	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexClaim,
-		agent.ThreadOwner{Tenant: settings.Tenant, Space: settings.Space, Thread: settings.Thread}, &owner); err != nil {
+		agent.ThreadOwner{Tenant: settings.Tenant, Thread: settings.Thread}, &owner); err != nil {
 		return nil, appIngressError(err, connect.CodeAlreadyExists,
-			"the thread id already belongs to another tenant or space")
+			"the thread id already belongs to another tenant")
 	}
 
 	var result agent.PutResult
@@ -154,7 +154,7 @@ func (a *api) UpdateThreadSettings(
 		return nil, appIngressError(err, connect.CodeInvalidArgument,
 			"the thread id is not known")
 	}
-	if owner.Tenant != settings.Tenant || owner.Space != settings.Space || owner.Thread != settings.Thread {
+	if owner.Tenant != settings.Tenant || owner.Thread != settings.Thread {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("the settings change the thread identity"))
 	}
@@ -476,7 +476,6 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 	if settings.Iss != token.Iss ||
 		settings.Thread != token.Thread ||
 		settings.Tenant != stored.Tenant ||
-		settings.Space != stored.Space ||
 		settings.Owner != stored.Owner {
 		return appauth.Settings{}, "", refused
 	}

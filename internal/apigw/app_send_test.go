@@ -726,6 +726,39 @@ func TestAppSendNewerSettings(t *testing.T) {
 	})
 }
 
+// TestSendMessageAfterSpaceMove proves a message token naming a newer settings
+// version whose space moved is accepted, the fetched document is stored, and
+// the run starts in the new space (R5-1).
+func TestSendMessageAfterSpaceMove(t *testing.T) {
+	t.Parallel()
+	ceiling := labels.Label{Level: "confidential", Compartments: []string{}}
+	stored := storedSettings("t1", "s1", 4, ceiling)
+	f := newAppSendFixture(t, nil, stored)
+	fresh := storedSettings("t1", "s1", 5, ceiling)
+	fresh.Space = "sp2"
+	f.app.SetSettings("s1", f.app.SignSettings(fresh))
+	token := f.message("s1", "t1", 5, "")
+	ctx, cancel := appTestContext(t)
+	defer cancel()
+
+	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
+	})); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if got := f.sender.sentInput().StartedSettings.Space; got != "sp2" {
+		t.Fatalf("started space = %q, want sp2", got)
+	}
+	if got := f.sender.sentInput().Space; got != "sp2" {
+		t.Fatalf("run space = %q, want sp2", got)
+	}
+	puts, _ := f.sender.stored()
+	if len(puts) != 1 || puts[0].Version != 5 || puts[0].Space != "sp2" {
+		t.Fatalf("stored settings = %+v, want one put of version 5 in sp2", puts)
+	}
+}
+
 // TestAppSendOneMessageOnly proves a App thread accepts exactly the new
 // message: no history until R4.
 func TestAppSendOneMessageOnly(t *testing.T) {

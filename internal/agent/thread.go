@@ -109,6 +109,10 @@ type threadSettings struct {
 	// current issuer entry (design §12.2); a capability turned on later never
 	// reaches an existing thread.
 	Capabilities map[appauth.Capability]appauth.Endpoint `json:"capabilities,omitempty"`
+	// Origin is the first settings document CreateThread stored. A delayed
+	// retry of that same document stays idempotent after later updates, even
+	// though its version is now below App's newest one (R5-1).
+	Origin *appauth.Settings `json:"origin,omitempty"`
 }
 
 // ThreadObject is the Restate virtual object that owns one conversation's
@@ -333,14 +337,17 @@ func (o *ThreadObject) putSettings(ctx restate.ObjectContext, s appauth.Settings
 		if create {
 			settings.Capabilities = maps.Clone(snapshot)
 		}
+		origin := s
+		origin.Raw = ""
+		settings.Origin = &origin
 	} else {
 		stored := *settings.App
 		owner, err := restate.Get[string](ctx, stateOwner)
 		if err != nil {
 			return PutResult{}, err
 		}
-		if s.Tenant != stored.Tenant || s.Thread != stored.Thread ||
-			s.Space != stored.Space || s.Owner != stored.Owner ||
+		if s.Iss != stored.Iss || s.Tenant != stored.Tenant ||
+			s.Thread != stored.Thread || s.Owner != stored.Owner ||
 			(owner != "" && owner != s.Owner) {
 			return PutResult{}, restate.ToTerminalError(
 				errors.New("settings change the thread identity"),
@@ -349,6 +356,9 @@ func (o *ThreadObject) putSettings(ctx restate.ObjectContext, s appauth.Settings
 		}
 		switch {
 		case s.Version < stored.Version:
+			if create && settings.Origin != nil && sameSettings(s, *settings.Origin) {
+				return PutResult{Version: stored.Version, Noop: true, Capabilities: maps.Clone(settings.Capabilities)}, nil
+			}
 			return PutResult{}, staleSettings()
 		case s.Version == stored.Version:
 			if !sameSettings(s, stored) {
@@ -542,20 +552,20 @@ func parseThreadKey(key string) (tenantKey tenancy.Key, threadID string, err err
 	return tenantKey, threadID, nil
 }
 
-// ThreadIndexObject records which tenant and space own a App thread id. The
-// Thread object is keyed tenant key/thread, so without this index a second
-// CreateThread for the same thread id under another tenant would create a
-// second, unrelated thread instead of answering already_exists.
+// ThreadIndexObject records which tenant and App thread id own an internal
+// thread id. The Thread object is keyed tenant key/thread, so without this
+// index a second CreateThread for the same thread id under another tenant would
+// create a second, unrelated thread instead of answering already_exists. Space
+// is not part of ownership identity (erratum E-4).
 type ThreadIndexObject struct{}
 
 // ServiceName pins the registered object name.
 func (o *ThreadIndexObject) ServiceName() string { return "ThreadIndex" }
 
-// ThreadOwner is the tenant, space and App thread id an internal thread id was
+// ThreadOwner is the tenant and App thread id an internal thread id was
 // created for.
 type ThreadOwner struct {
 	Tenant string `json:"tenant"`
-	Space  string `json:"space"`
 	// Thread is App's raw thread id. The index key is the derived internal id;
 	// this member keeps the original for identity checks, call tokens and
 	// audit. It is never used as a key, subject token or bucket name, and never
@@ -586,22 +596,22 @@ func (o *ThreadIndexObject) Claim(ctx restate.ObjectContext, owner ThreadOwner) 
 	if err != nil {
 		return ThreadOwner{}, err
 	}
-	if stored.Tenant == "" && stored.Space == "" && stored.Thread == "" {
+	if stored.Tenant == "" && stored.Thread == "" {
 		restate.Set(ctx, stateThreadOwner, owner)
 		return owner, nil
 	}
-	if stored.Tenant != owner.Tenant || stored.Space != owner.Space || stored.Thread != owner.Thread {
+	if stored.Tenant != owner.Tenant || stored.Thread != owner.Thread {
 		return ThreadOwner{}, restate.ToTerminalError(
-			errors.New("thread id already belongs to another tenant or space"),
+			errors.New("thread id already belongs to another tenant"),
 			restate.WithErrorCode(409),
 		)
 	}
 	return stored, nil
 }
 
-// Owner returns the tenant and space bound to threadID. An unknown thread is a
-// terminal 404: an UpdateThreadSettings for it names a thread that was never
-// created.
+// Owner returns the tenant and App thread id bound to threadID. An unknown
+// thread is a terminal 404: an UpdateThreadSettings for it names a thread that
+// was never created.
 func (o *ThreadIndexObject) Owner(ctx restate.ObjectSharedContext) (ThreadOwner, error) {
 	if !natsx.ValidID(restate.Key(ctx)) {
 		return ThreadOwner{}, restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
@@ -610,7 +620,7 @@ func (o *ThreadIndexObject) Owner(ctx restate.ObjectSharedContext) (ThreadOwner,
 	if err != nil {
 		return ThreadOwner{}, err
 	}
-	if stored.Tenant == "" && stored.Space == "" {
+	if stored.Tenant == "" && stored.Thread == "" {
 		return ThreadOwner{}, restate.ToTerminalError(
 			errors.New("thread id is not known"),
 			restate.WithErrorCode(404),

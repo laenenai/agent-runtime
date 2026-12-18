@@ -231,10 +231,19 @@ func (w settingsWire) settings() (Settings, bool) {
 	if w.Iss == nil || *w.Iss == "" || w.Aud == nil || *w.Aud == "" {
 		return Settings{}, false
 	}
-	for _, id := range []*string{w.Thread, w.Tenant, w.Space, w.Owner} {
+	for _, id := range []*string{w.Thread, w.Tenant, w.Owner} {
 		if id == nil || !validContractID(*id) {
 			return Settings{}, false
 		}
+	}
+	// space is optional (erratum E-4): absent or empty means the thread has no
+	// space; a non-empty value must still be a well-formed id.
+	space := ""
+	if w.Space != nil && *w.Space != "" {
+		if !validContractID(*w.Space) {
+			return Settings{}, false
+		}
+		space = *w.Space
 	}
 
 	iat, ok := w.IAT.intIn(1, int64(maxSafeInteger))
@@ -290,7 +299,7 @@ func (w settingsWire) settings() (Settings, bool) {
 		Aud:                 *w.Aud,
 		Thread:              *w.Thread,
 		Tenant:              *w.Tenant,
-		Space:               *w.Space,
+		Space:               space,
 		Owner:               *w.Owner,
 		IAT:                 iat,
 		Version:             version,

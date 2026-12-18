@@ -123,6 +123,46 @@ func TestSettingsValid(t *testing.T) {
 	}
 }
 
+// TestSettingsSpaceOptional proves erratum E-4: space is optional and, when
+// present, must be well-formed.
+func TestSettingsSpaceOptional(t *testing.T) {
+	t.Parallel()
+	iss := newTestIssuer(t)
+	srv := newJWKS(t, iss.jwks(t))
+	r := newRegistry(t, srv.URL())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	for _, tc := range []struct {
+		name    string
+		mutate  func(map[string]any)
+		want    string
+		refused bool
+	}{
+		{name: "absent", mutate: func(d map[string]any) { delete(d, "space") }, want: ""},
+		{name: "empty", mutate: func(d map[string]any) { d["space"] = "" }, want: ""},
+		{name: "malformed", mutate: func(d map[string]any) { d["space"] = "bad space" }, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := settingsDoc(now)
+			tc.mutate(doc)
+			raw := iss.mint(t, typSettings, iss.kid, doc)
+			got, err := r.VerifySettings(context.Background(), raw, now)
+			if tc.refused {
+				if !errors.Is(err, appauth.ErrRefused) {
+					t.Fatalf("VerifySettings = %v, want ErrRefused", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("VerifySettings: %v, want success", err)
+			}
+			if got.Space != tc.want {
+				t.Fatalf("space = %q, want %q", got.Space, tc.want)
+			}
+		})
+	}
+}
+
 func TestSettingsRefusals(t *testing.T) {
 	t.Parallel()
 	iss := newTestIssuer(t)
