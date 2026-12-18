@@ -13,8 +13,8 @@
 // A continuation claims the state exactly once: the first claimant writes a
 // marker to the tenant's "heldclaim-<tenant key>" KV bucket with Create, and
 // every other claimant receives ErrExpired. The same claimant may retry its
-// Claim idempotently. State past HeldUntil is refused on every read, objects
-// are swept one hour later, and the bucket's MaxAge is the final backstop.
+// Claim idempotently. Both buckets share the same MaxAge backstop; state past
+// HeldUntil is refused on every read and swept one hour later.
 package heldstate
 
 import (
@@ -25,10 +25,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -49,15 +51,26 @@ const (
 	// metadataSealedRunKey is the object metadata key holding the base64url
 	// sealed run key that the state ciphertext is encrypted under.
 	metadataSealedRunKey = "ar-sealed-run-key"
+	// metadataHeldUntil is the object metadata key carrying HeldUntil in
+	// seconds, so Sweep does not need to decrypt every state. It is verified
+	// against the sealed value when the state is read.
+	metadataHeldUntil = "ar-held-until"
 	// stateRecordType names the seal record address component binding held
 	// state to its tenant key, thread and run.
 	stateRecordType = "held"
 )
 
-// ErrExpired is returned when held state is absent, past HeldUntil, unreadable
-// (including under another tenant key) or already claimed by another
-// continuation. It carries no identifiers or content.
-var ErrExpired = errors.New("heldstate: held state is expired or unavailable")
+// Errors returned for refused reads. Neither carries identifiers or content.
+var (
+	// ErrExpired is returned when held state is absent, past HeldUntil,
+	// unreadable by design (including under another tenant key, or after its
+	// thread key was destroyed) or already claimed by another continuation.
+	ErrExpired = errors.New("heldstate: held state is expired or unavailable")
+	// ErrUnavailable is returned when the keyring, KV or object store cannot
+	// be reached, so the caller may retry instead of treating the state as
+	// expired.
+	ErrUnavailable = errors.New("heldstate: held state store is temporarily unavailable")
+)
 
 // State is the durable state of a run held awaiting an approval.
 type State struct {
@@ -81,6 +94,10 @@ type Store struct {
 	tk      tenancy.Key
 	objects jetstream.ObjectStore
 	claims  jetstream.KeyValue
+
+	// Test seams, set only from export_test.go.
+	beforeClaimCreate func(ctx context.Context, at, run string)
+	afterClaimRead    func(ctx context.Context, at, run string)
 }
 
 // Open opens the tenant's held-state object store and claim bucket, creating
@@ -112,6 +129,7 @@ func Open(ctx context.Context, js jetstream.JetStream, keys *runkeys.Keys, tk te
 	claims, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
 		Bucket:   claimBucket,
 		History:  1,
+		TTL:      heldBucketTTL,
 		Storage:  jetstream.FileStorage,
 		Replicas: 1,
 	})
@@ -178,29 +196,71 @@ func decodeMetadata(encoded string) ([]byte, error) {
 	return raw, nil
 }
 
+func parseHeldUntil(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	heldUntil, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return heldUntil, true
+}
+
+// unavailable wraps an infrastructure failure so callers can retry rather than
+// treat held state as expired.
+func unavailable(err error) error {
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// openRunKeyError classifies a failure to open the run key: unreadable-by-design
+// cases are ErrExpired, while an unreachable keyring or KV is ErrUnavailable.
+func openRunKeyError(err error) error {
+	switch {
+	case errors.Is(err, runkeys.ErrThreadKeyMismatch),
+		errors.Is(err, runkeys.ErrThreadKeyMissing),
+		errors.Is(err, keyring.ErrUnwrapFailed),
+		errors.Is(err, keyring.ErrKEKDestroyed),
+		errors.Is(err, keyring.ErrKEKNotFound),
+		errors.Is(err, keyring.ErrInvalidWrappedDEK),
+		errors.Is(err, seal.ErrCorrupt),
+		errors.Is(err, seal.ErrInvalidDEK),
+		errors.Is(err, seal.ErrLimitExceeded),
+		errors.Is(err, seal.ErrUnknownLength):
+		return ErrExpired
+	default:
+		return unavailable(err)
+	}
+}
+
 // readState loads and decrypts a held state. A missing object, missing or bad
 // metadata, a run key that does not open under this tenant key, or a record
-// that fails to decrypt all fail closed as ErrExpired.
+// that fails to decrypt all fail closed as ErrExpired. An unreachable keyring
+// or object store is ErrUnavailable.
 func (s *Store) readState(ctx context.Context, name, at, run string) (State, error) {
 	obj, err := s.objects.Get(ctx, name)
 	if errors.Is(err, jetstream.ErrObjectNotFound) {
 		return State{}, ErrExpired
 	}
 	if err != nil {
-		return State{}, fmt.Errorf("heldstate: read object: %w", err)
+		return State{}, unavailable(err)
 	}
 	info, infoErr := obj.Info()
 	if infoErr != nil {
 		_ = obj.Close()
-		return State{}, ErrExpired
+		return State{}, unavailable(infoErr)
 	}
 	ciphertext, readErr := io.ReadAll(obj)
 	closeErr := obj.Close()
 	if readErr != nil {
-		return State{}, fmt.Errorf("heldstate: read object bytes: %w", readErr)
+		return State{}, unavailable(readErr)
 	}
 	if closeErr != nil {
-		return State{}, fmt.Errorf("heldstate: close object: %w", closeErr)
+		return State{}, unavailable(closeErr)
+	}
+	heldUntilMeta, ok := parseHeldUntil(info.Metadata[metadataHeldUntil])
+	if !ok {
+		return State{}, ErrExpired
 	}
 	sealedKey, err := decodeMetadata(info.Metadata[metadataSealedRunKey])
 	if err != nil {
@@ -208,10 +268,7 @@ func (s *Store) readState(ctx context.Context, name, at, run string) (State, err
 	}
 	dek, err := s.keys.OpenRunKey(ctx, at, run, sealedKey)
 	if err != nil {
-		if ctx.Err() != nil {
-			return State{}, ctx.Err()
-		}
-		return State{}, ErrExpired
+		return State{}, openRunKeyError(err)
 	}
 	defer dek.Destroy()
 	addr, err := s.stateAddress(at, run)
@@ -225,6 +282,9 @@ func (s *Store) readState(ctx context.Context, name, at, run string) (State, err
 	defer clear(plaintext)
 	var st State
 	if err := json.Unmarshal(plaintext, &st); err != nil {
+		return State{}, ErrExpired
+	}
+	if st.HeldUntil != heldUntilMeta {
 		return State{}, ErrExpired
 	}
 	return st, nil
@@ -257,8 +317,11 @@ func (s *Store) Put(ctx context.Context, at, run string, st State) error {
 		return fmt.Errorf("heldstate: seal state: %w", err)
 	}
 	_, err = s.objects.Put(ctx, jetstream.ObjectMeta{
-		Name:     name,
-		Metadata: map[string]string{metadataSealedRunKey: encodeMetadata(sealedKey)},
+		Name: name,
+		Metadata: map[string]string{
+			metadataSealedRunKey: encodeMetadata(sealedKey),
+			metadataHeldUntil:    strconv.FormatInt(st.HeldUntil, 10),
+		},
 	}, bytes.NewReader(ciphertext))
 	if err != nil {
 		return fmt.Errorf("heldstate: put object: %w", err)
@@ -270,10 +333,12 @@ func isExpired(st State, now time.Time) bool {
 	return now.Unix() >= st.HeldUntil
 }
 
-// Claim reads the held state for (at, run) and marks it claimed by claimant.
-// The first claimant wins with a KV Create; the same claimant may retry and
-// receives the state again. Another claimant, an absent state, or state past
-// HeldUntil receives ErrExpired.
+// Claim marks the held state for (at, run) claimed by claimant FIRST, then
+// reads and decrypts it. Creating the marker before reading closes the
+// claim/Release/Create race: a marker whose object has been released cannot be
+// recreated after a purge and run the held action twice. If the read fails or
+// the state is past HeldUntil the marker is left for Sweep. The same claimant
+// may retry and receives the state again; another claimant receives ErrExpired.
 func (s *Store) Claim(ctx context.Context, at, run, claimant string, now time.Time) (State, error) {
 	key, err := claimKey(at, run)
 	if err != nil {
@@ -286,6 +351,26 @@ func (s *Store) Claim(ctx context.Context, at, run, claimant string, now time.Ti
 	if err != nil {
 		return State{}, err
 	}
+	if s.beforeClaimCreate != nil {
+		s.beforeClaimCreate(ctx, at, run)
+	}
+	_, createErr := s.claims.Create(ctx, key, []byte(claimant))
+	switch {
+	case createErr == nil:
+	case errors.Is(createErr, jetstream.ErrKeyExists):
+		entry, err := s.claims.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			return State{}, ErrExpired
+		}
+		if err != nil {
+			return State{}, unavailable(err)
+		}
+		if string(entry.Value()) != claimant {
+			return State{}, ErrExpired
+		}
+	default:
+		return State{}, unavailable(createErr)
+	}
 	st, err := s.readState(ctx, name, at, run)
 	if err != nil {
 		return State{}, err
@@ -293,22 +378,14 @@ func (s *Store) Claim(ctx context.Context, at, run, claimant string, now time.Ti
 	if isExpired(st, now) {
 		return State{}, ErrExpired
 	}
-	_, err = s.claims.Create(ctx, key, []byte(claimant))
-	if err == nil {
-		return st, nil
+	if s.afterClaimRead != nil {
+		s.afterClaimRead(ctx, at, run)
 	}
-	if !errors.Is(err, jetstream.ErrKeyExists) {
-		return State{}, fmt.Errorf("heldstate: create claim: %w", err)
-	}
-	entry, err := s.claims.Get(ctx, key)
-	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
-		return State{}, ErrExpired
-	}
-	if err != nil {
-		return State{}, fmt.Errorf("heldstate: read claim: %w", err)
-	}
-	if string(entry.Value()) != claimant {
-		return State{}, ErrExpired
+	if _, err := s.objects.GetInfo(ctx, name); err != nil {
+		if errors.Is(err, jetstream.ErrObjectNotFound) {
+			return State{}, ErrExpired
+		}
+		return State{}, unavailable(err)
 	}
 	return st, nil
 }
@@ -334,7 +411,7 @@ func (s *Store) Peek(ctx context.Context, at, run string, now time.Time) (State,
 	if _, err := s.claims.Get(ctx, key); err == nil {
 		return State{}, ErrExpired
 	} else if !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
-		return State{}, fmt.Errorf("heldstate: read claim: %w", err)
+		return State{}, unavailable(err)
 	}
 	return st, nil
 }
@@ -354,7 +431,7 @@ func (s *Store) Release(ctx context.Context, at, run, claimant string) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("heldstate: read claim: %w", err)
+		return unavailable(err)
 	}
 	if string(entry.Value()) != claimant {
 		return ErrExpired
@@ -364,12 +441,35 @@ func (s *Store) Release(ctx context.Context, at, run, claimant string) error {
 		return err
 	}
 	if err := s.objects.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
-		return fmt.Errorf("heldstate: delete object: %w", err)
+		return unavailable(err)
 	}
 	if err := s.claims.Purge(ctx, key); err != nil &&
 		!errors.Is(err, jetstream.ErrKeyNotFound) &&
 		!errors.Is(err, jetstream.ErrKeyDeleted) {
-		return fmt.Errorf("heldstate: delete claim: %w", err)
+		return unavailable(err)
+	}
+	return nil
+}
+
+// Discard removes the held-state object and any claim for (at, run) without
+// requiring a claimant. It is idempotent and is used when a held run is
+// cancelled or shredded.
+func (s *Store) Discard(ctx context.Context, at, run string) error {
+	key, err := claimKey(at, run)
+	if err != nil {
+		return err
+	}
+	name, err := objectName(at, run)
+	if err != nil {
+		return err
+	}
+	if err := s.objects.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+		return unavailable(err)
+	}
+	if err := s.claims.Purge(ctx, key); err != nil &&
+		!errors.Is(err, jetstream.ErrKeyNotFound) &&
+		!errors.Is(err, jetstream.ErrKeyDeleted) {
+		return unavailable(err)
 	}
 	return nil
 }

@@ -114,6 +114,25 @@ func requireExpired(t *testing.T, err error) {
 	}
 }
 
+func TestBucketMaxAge(t *testing.T) {
+	f := newFixture(t)
+	want := (604800 + 7200) * time.Second
+	osStatus, err := f.objectStore().Status(f.ctx)
+	if err != nil {
+		t.Fatalf("object store status: %v", err)
+	}
+	if osStatus.TTL() != want {
+		t.Fatalf("held bucket MaxAge = %s, want %s", osStatus.TTL(), want)
+	}
+	kvStatus, err := f.claimKV().Status(f.ctx)
+	if err != nil {
+		t.Fatalf("claim bucket status: %v", err)
+	}
+	if kvStatus.TTL() != want {
+		t.Fatalf("heldclaim bucket MaxAge = %s, want %s", kvStatus.TTL(), want)
+	}
+}
+
 func TestHeldRoundTrip(t *testing.T) {
 	f := newFixture(t)
 	now := time.Unix(1_800_000_000, 0)
@@ -334,6 +353,246 @@ func TestReleaseDeletesStateAndClaim(t *testing.T) {
 	requireExpired(t, err)
 }
 
+func TestClaimRaceWithRelease(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-claim-race"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	var inHook bool
+	restore := heldstate.SetBeforeClaimCreateForTest(f.store, func(ctx context.Context, gotAt, gotRun string) {
+		if inHook {
+			return
+		}
+		inHook = true
+		defer func() { inHook = false }()
+		if _, err := f.store.Claim(ctx, gotAt, gotRun, "cont-a", now); err != nil {
+			t.Fatalf("A Claim: %v", err)
+		}
+		if err := f.store.Release(ctx, gotAt, gotRun, "cont-a"); err != nil {
+			t.Fatalf("A Release: %v", err)
+		}
+	})
+	defer restore()
+
+	_, err := f.store.Claim(f.ctx, at, run, "cont-b", now)
+	requireExpired(t, err)
+	entry, err := f.claimKV().Get(f.ctx, at+"."+run)
+	if err != nil {
+		t.Fatalf("B claim marker was not left for Sweep: %v", err)
+	}
+	if string(entry.Value()) != "cont-b" {
+		t.Fatalf("claim marker = %q, want cont-b", entry.Value())
+	}
+}
+
+func TestClaimRejectsObjectDeletedAfterRead(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-deleted-after-read"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	restore := heldstate.SetAfterClaimReadForTest(f.store, func(ctx context.Context, gotAt, gotRun string) {
+		if err := f.objectStore().Delete(ctx, gotAt+"/"+gotRun); err != nil {
+			t.Fatalf("delete object after read: %v", err)
+		}
+	})
+	defer restore()
+	_, err := f.store.Claim(f.ctx, at, run, "cont-1", now)
+	requireExpired(t, err)
+}
+
+func TestShredMakesHeldExpired(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-shred"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := f.keys.DestroyThreadKey(f.ctx, at); err != nil {
+		t.Fatalf("DestroyThreadKey: %v", err)
+	}
+	_, err := f.store.Claim(f.ctx, at, run, "cont-1", now)
+	requireExpired(t, err)
+	_, err = f.store.Peek(f.ctx, at, run, now)
+	requireExpired(t, err)
+}
+
+func TestHeldAddressBinding(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	runA := "run-a"
+	runB := "run-b"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, runA, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	os := f.objectStore()
+	info, err := os.GetInfo(f.ctx, at+"/"+runA)
+	if err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	raw, err := os.GetBytes(f.ctx, at+"/"+runA)
+	if err != nil {
+		t.Fatalf("GetBytes: %v", err)
+	}
+	if _, err := os.Put(f.ctx, jetstream.ObjectMeta{
+		Name:     at + "/" + runB,
+		Metadata: info.Metadata,
+	}, bytes.NewReader(raw)); err != nil {
+		t.Fatalf("copy object to another run name: %v", err)
+	}
+	_, err = f.store.Claim(f.ctx, at, runB, "cont-1", now)
+	requireExpired(t, err)
+	_, err = f.store.Peek(f.ctx, at, runB, now)
+	requireExpired(t, err)
+}
+
+func TestClaimRejectsTamperedMetadataHeldUntil(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-tampered-metadata"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	info, err := f.objectStore().GetInfo(f.ctx, at+"/"+run)
+	if err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	meta := make(map[string]string, len(info.Metadata))
+	for k, v := range info.Metadata {
+		meta[k] = v
+	}
+	meta["ar-held-until"] = "9999999999"
+	if err := f.objectStore().UpdateMeta(f.ctx, at+"/"+run, jetstream.ObjectMeta{
+		Name:     at + "/" + run,
+		Metadata: meta,
+	}); err != nil {
+		t.Fatalf("tamper metadata: %v", err)
+	}
+	_, err = f.store.Claim(f.ctx, at, run, "cont-1", now)
+	requireExpired(t, err)
+	_, err = f.store.Peek(f.ctx, at, run, now)
+	requireExpired(t, err)
+}
+
+func TestDiscardDeletesStateAndClaim(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-discard"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if err := f.store.Discard(f.ctx, at, run); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	if _, err := f.objectStore().GetInfo(f.ctx, at+"/"+run); !errors.Is(err, jetstream.ErrObjectNotFound) {
+		t.Fatalf("object still present after Discard: %v", err)
+	}
+	if _, err := f.claimKV().Get(f.ctx, at+"."+run); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("claim still present after Discard: %v", err)
+	}
+	if err := f.store.Discard(f.ctx, at, run); err != nil {
+		t.Fatalf("idempotent Discard: %v", err)
+	}
+	_, err := f.store.Claim(f.ctx, at, run, "cont-1", now)
+	requireExpired(t, err)
+}
+
+type failingUnwrapKM struct {
+	keyring.KeyManager
+}
+
+func (failingUnwrapKM) UnwrapDEK(context.Context, keyring.WrappedDEK) (keyring.DEK, error) {
+	return keyring.DEK{}, errors.New("fake keyring unavailable")
+}
+
+func TestKeyringUnreachableIsUnavailable(t *testing.T) {
+	_, js := testenv.NATS(t)
+	km := failingUnwrapKM{KeyManager: testenv.Keys(t)}
+	f := newFixtureOn(t, js, km, "iss-a", "tenant-1")
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-keyring-down"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); !errors.Is(err, heldstate.ErrUnavailable) || errors.Is(err, heldstate.ErrExpired) {
+		t.Fatalf("Claim error = %v, want ErrUnavailable only", err)
+	}
+	if _, err := f.store.Peek(f.ctx, at, run, now); !errors.Is(err, heldstate.ErrUnavailable) || errors.Is(err, heldstate.ErrExpired) {
+		t.Fatalf("Peek error = %v, want ErrUnavailable only", err)
+	}
+}
+
+type failingClaimKV struct {
+	jetstream.KeyValue
+}
+
+func (failingClaimKV) Create(context.Context, string, []byte, ...jetstream.KVCreateOpt) (uint64, error) {
+	return 0, errors.New("fake claim KV unavailable")
+}
+
+func TestKVUnreachableIsUnavailable(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-kv-down"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	restore := heldstate.SetClaimsForTest(f.store, failingClaimKV{KeyValue: f.claimKV()})
+	defer restore()
+	if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); !errors.Is(err, heldstate.ErrUnavailable) || errors.Is(err, heldstate.ErrExpired) {
+		t.Fatalf("Claim error = %v, want ErrUnavailable only", err)
+	}
+}
+
+type failingObjectStore struct {
+	jetstream.ObjectStore
+}
+
+func (failingObjectStore) Get(context.Context, string, ...jetstream.GetObjectOpt) (jetstream.ObjectResult, error) {
+	return nil, errors.New("fake object store unavailable")
+}
+
+func TestObjectStoreUnreachableIsUnavailable(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-objects-down"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	restore := heldstate.SetObjectsForTest(f.store, failingObjectStore{ObjectStore: f.objectStore()})
+	defer restore()
+	if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); !errors.Is(err, heldstate.ErrUnavailable) || errors.Is(err, heldstate.ErrExpired) {
+		t.Fatalf("Claim error = %v, want ErrUnavailable only", err)
+	}
+	if _, err := f.store.Peek(f.ctx, at, run, now); !errors.Is(err, heldstate.ErrUnavailable) || errors.Is(err, heldstate.ErrExpired) {
+		t.Fatalf("Peek error = %v, want ErrUnavailable only", err)
+	}
+}
+
 func TestRejectsInvalidIDs(t *testing.T) {
 	_, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -369,6 +628,12 @@ func TestRejectsInvalidIDs(t *testing.T) {
 		}
 		if err := f.store.Release(f.ctx, id, "run-1", "cont"); err == nil {
 			t.Fatalf("Release accepted thread %q", id)
+		}
+		if err := f.store.Discard(f.ctx, id, "run-1"); err == nil {
+			t.Fatalf("Discard accepted thread %q", id)
+		}
+		if err := f.store.Discard(f.ctx, "at_ok", id); err == nil {
+			t.Fatalf("Discard accepted run %q", id)
 		}
 	}
 }

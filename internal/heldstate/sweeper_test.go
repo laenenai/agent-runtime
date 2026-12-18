@@ -73,6 +73,30 @@ func TestHeldStateSweptAfterHeldUntil(t *testing.T) {
 	}
 }
 
+func TestSweepUsesMetadataHeldUntil(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-sweep-metadata"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := f.keys.DestroyThreadKey(f.ctx, at); err != nil {
+		t.Fatalf("DestroyThreadKey: %v", err)
+	}
+	removed, err := f.store.Sweep(f.ctx, time.Unix(st.HeldUntil+3601, 0))
+	if err != nil {
+		t.Fatalf("Sweep without thread key: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("Sweep removed %d, want 1", removed)
+	}
+	if _, err := f.objectStore().GetInfo(f.ctx, at+"/"+run); !errors.Is(err, jetstream.ErrObjectNotFound) {
+		t.Fatalf("object still present after Sweep: %v", err)
+	}
+}
+
 func TestSweepRemovesExpiredClaimAndOrphanClaim(t *testing.T) {
 	f := newFixture(t)
 	now := time.Unix(1_800_000_000, 0)

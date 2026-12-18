@@ -40,8 +40,8 @@ var (
 	// ErrThreadKeyMismatch is returned when a stored wrapped DEK names another
 	// tenant's KEK or another thread's key id.
 	ErrThreadKeyMismatch = errors.New("runkeys: wrapped thread key does not belong to this tenant and thread")
-	// errThreadKeyMissing is returned internally when the thread has no key.
-	errThreadKeyMissing = errors.New("runkeys: thread key is missing")
+	// ErrThreadKeyMissing is returned when the thread has no key record.
+	ErrThreadKeyMissing = errors.New("runkeys: thread key is missing")
 )
 
 // Keys owns one tenant key's thread and run keys.
@@ -130,7 +130,7 @@ func (k *Keys) ThreadKey(ctx context.Context, at string) (keyring.DEK, error) {
 	}
 	if dek, err := k.readThreadKey(ctx, at); err == nil {
 		return dek, nil
-	} else if !errors.Is(err, errThreadKeyMissing) {
+	} else if !errors.Is(err, ErrThreadKeyMissing) {
 		return keyring.DEK{}, err
 	}
 
@@ -170,7 +170,7 @@ func (k *Keys) ThreadKey(ctx context.Context, at string) (keyring.DEK, error) {
 func (k *Keys) readThreadKey(ctx context.Context, at string) (keyring.DEK, error) {
 	entry, err := k.kv.Get(ctx, at)
 	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
-		return keyring.DEK{}, errThreadKeyMissing
+		return keyring.DEK{}, ErrThreadKeyMissing
 	}
 	if err != nil {
 		return keyring.DEK{}, fmt.Errorf("runkeys: read thread key: %w", err)
