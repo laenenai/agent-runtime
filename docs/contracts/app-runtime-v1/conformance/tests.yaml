@@ -113,7 +113,7 @@ tests:
   - {id: RCX-2, section: "12.2", side: runtime, phase: R4, status: stub, then: "the run's label after GetRunContext is the join of the items' labels"}
   - {id: RCX-3, section: "12.2", side: runtime, phase: R4, status: stub, then: "only allowed_tools and the mechanics are offered"}
   - {id: RCX-4, section: "12.2", side: runtime, phase: R4, status: stub, then: "a skill activation narrows its tools to allowed_tools ∩ policy.tools ∩ allowed-tools"}
-  - {id: SND-1, section: "12.6", side: runtime, phase: R4, status: stub, then: "a history on a Kin thread is refused"}
+  - {id: SND-1, section: "12.6", side: runtime, phase: R4, status: stub, then: "for an app with context, a SendMessage carrying earlier messages (more than the one new message) is refused"}
   - {id: LND-1, section: "12.5", side: runtime, phase: R4, status: stub, then: "LandRun is retried until completed"}
   - {id: LND-2, section: "12.5", side: runtime, phase: R4, status: stub, then: "a cancelled run does not land"}
   - {id: LND-3, section: "12.5", side: runtime, phase: R4, status: stub, then: "the transcript holds no link, grant or token (a canary URL and token placed in a tool result never appear in it)"}

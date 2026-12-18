@@ -116,6 +116,15 @@
 
 ## 2. Threads, settings and tokens
 
+> **Every app, not only Kin (2026-12-18).** This contract was written with
+> Kin as its first app, and many sections still name Kin as the example. A
+> runtime rule stated for "Kin", a "Kin thread" or a "Kin-signed" object
+> applies to **every app issuer** and its threads and signed objects (§16);
+> audiences and endpoints are per-app configuration from the issuer entry
+> (§2.2, §2.6). Kin's values (for example `kin-agents`) are given only as
+> Kin's configuration. Sections that describe Kin's own obligations (§13) or
+> Kin's product (§12.8) stay Kin's.
+
 ### 2.1 The model
 
 - **Settings are set once per thread** in a Kin-signed document (§2.3) that
@@ -147,15 +156,15 @@
 - **A runtime deployment** is one runtime installation with one replay store,
   named by a configured **deployment id** (for example
   `agent-runtime:prod-eu-1`; `^[A-Za-z0-9._:-]{1,128}$`).
-  - Every Kin-signed object (settings document, message token, approval
-    command, control command) has `aud` = the deployment id of the runtime
-    that holds the thread, and `iss` = Kin's issuer id.
+  - Every app-signed object (settings document, message token, approval
+    command, control command, watch token) has `aud` = the deployment id of
+    the runtime that holds the thread, and `iss` = the app's issuer id.
   - The runtime refuses any of them whose `aud` is not its own deployment id.
     So a settings document or token leaked from one deployment cannot create
     or drive a thread at another.
-  - The runtime's call tokens have `iss` = its deployment id. Kin records, per
-    thread, the deployment it created the thread at, and refuses call tokens
-    from any other.
+  - The runtime's call tokens have `iss` = its deployment id. The app records,
+    per thread, the deployment it created the thread at, and refuses call
+    tokens from any other.
 - **Per-issuer configuration in the runtime:** each accepted issuer `iss` maps
   to a pinned JWKS URL, the deployment id it must use as `aud`, the pinned
   client certificate in production, and its `capabilities`. Every capability
@@ -239,11 +248,12 @@
   | `restore` | the restore sweep reads the app's `ListCommandsSince` | the runtime replays the app's applied commands from its own command journal, kept outside the restorable stores, under the four rules of §12.9 |
   | `jobs` | `RunJob` / `ReportJobResult` | no jobs |
 - **Caller authentication, as defence in depth:** `CreateThread`,
-  `UpdateThreadSettings`, `Approve` with a Kin command and `ApplyAppControl`
-  also require Kin's service credential (mTLS with Kin's client certificate,
-  pinned in the issuer's entry). The signature stays the authority.
-- **Kin's read calls on runs** (§17) use that same service credential (mTLS
-  with Kin's client certificate, pinned in the issuer's entry):
+  `UpdateThreadSettings`, `SendMessage` (§2.4), `Approve` with an app command
+  and `ApplyAppControl` also require the app's service credential (mTLS with
+  the app's client certificate, pinned in its issuer entry). The signature
+  stays the authority.
+- **An app's read calls on runs** (§17) use that same service credential
+  (mTLS with the app's client certificate, pinned in its issuer entry):
   - `GetRunStatus` is authenticated by the credential alone (it returns no
     content); the run must be owned by that issuer.
   - `WatchRun` (for **every** app, from runtime phase R3) **also** requires an
@@ -255,6 +265,10 @@
     belong to that tenant (by tenant key, issuer included), otherwise
     `not_found`, identical to an absent run. mTLS without a watch token is
     refused (`unauthenticated`). There is no run-token path for `WatchRun`.
+  - **(R3)** The watch token arrives with runtime phase R3 (R3 Task 11b).
+    Before it, an app thread **cannot be watched**: `WatchRun` has no app
+    path, and an app learns a run's state from `GetRunStatus` (R3 Task 11a),
+    from `LandRun` with `landing`, or from signals with `signals`.
 
 ### 2.3 Thread settings document
 
@@ -266,7 +280,7 @@
 
   | Member | Meaning |
   |---|---|
-  | `iss` | Kin's issuer id |
+  | `iss` | the app's issuer id |
   | `aud` | the deployment id of the runtime that holds the thread (§2.2) |
   | `iat` | when Kin signed this version |
   | `thread` | Kin's opaque thread id; the runtime creates the thread under it |
@@ -310,12 +324,12 @@ refused for apps from R3 Task 12. Claims (`MessageTokenClaims`):
 | Claim | Meaning |
 |---|---|
 | header `typ` | `app-message+jwt` |
-| `iss` | Kin's issuer id |
+| `iss` | the app's issuer id |
 | `aud` | the deployment id of the runtime that holds the thread |
 | `sub` | opaque id of the person sending the message |
-| `tenant` | Kin's opaque organisation id |
+| `tenant` | the app's opaque organisation id |
 | `thread` | the thread id |
-| `settings_version` | the thread's settings version when Kin issued the token |
+| `settings_version` | the thread's settings version when the app issued the token |
 | `inputs` | `sha256:<hex>` of the canonical input manifest (§11.1); present exactly when the message carries input or dev files |
 | `messages` | **required for every app**: `"sha256:" + hex(sha256(JCS({"v":1,"messages":[…]})))` over exactly the messages in the request: the one new message for an app with `context`, the full history for an app without it, the empty list for a continuation (vectors: `conformance/messages-vectors.json`). The former `history` claim is gone: a token carrying it is refused as an unknown member |
 | `jti` | one-time; it becomes the run's `mjti` |
@@ -346,14 +360,14 @@ refused for apps from R3 Task 12. Claims (`MessageTokenClaims`):
 
 ### 2.5 Runtime call token
 
-The runtime signs it; Kin verifies it on every call in §3. Claims
-(`CallTokenClaims`):
+The runtime signs it; the app verifies it on every call it receives (§3,
+§12, §12a, §17). Claims (`CallTokenClaims`):
 
 | Claim | Meaning |
 |---|---|
 | header `typ` | `runtime-call+jwt` |
 | `iss` | the runtime's deployment id |
-| `aud` | `kin-skills`, `kin-agents`, `kin-memory` or `kin-files` (§2.6) |
+| `aud` | the `audience` of the capability the call belongs to, from the app's issuer entry (§2.2, §2.6, §16): per-app configuration, not a fixed value (Kin's are `kin-skills`, `kin-agents`, `kin-memory` and `kin-files`) |
 | `sub`, `tenant`, `thread` | copied from the run's message token |
 | `space` | copied from the thread settings |
 | `mjti` | the `jti` of the message token that started the run |
@@ -376,7 +390,7 @@ The runtime signs it; Kin verifies it on every call in §3. Claims
   data; only `aud`, `scope` and `act` differ.
 - **The job call token** (`typ: runtime-job-call+jwt`, `JobCallTokenClaims`)
   is the one exception: a job (§12b) has no person, thread or run, so it
-  carries `iss`, `aud` (`kin-files`), `tenant`, `job`, `act` (`runtime`),
+  carries `iss`, `aud` (the `jobs` capability's audience; Kin's: `kin-files`), `tenant`, `job`, `act` (`runtime`),
   `scope` (`jobs.report`), `jti`, `iat` and `exp` (≤ 60 s), and nothing else.
 - **Verifiers before signers:** Kin's verifiers accept `agent` and `grant`
   before the runtime copies them, and the runtime's verifier accepts them
@@ -857,7 +871,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 
 ## 6. Runtime behaviour
 
-- **Run start, on a Kin thread:** after the message checks (§2.4, §11.1) the
+- **Run start, on an app thread with `context`:** after the message checks (§2.4, §11.1) the
   runtime calls `GetRunContext` (§12.2) and joins the items' labels into the
   run's label; then it calls `GetSuggestedSkills` with that run state and
   lists the suggestions in the system prompt. When `total_available` exceeds
@@ -946,7 +960,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   | Claim | Meaning |
   |---|---|
   | header `typ` | `app-approval+jwt`, `alg` `ES256` |
-  | `iss`, `aud` | Kin's issuer id; the deployment id that holds the thread |
+  | `iss`, `aud` | the app's issuer id; the deployment id that holds the thread |
   | `tenant`, `thread`, `mjti` | the run's context and run binding |
   | `run`, `approval` | the run id and pending approval id from the event |
   | `action_hash` | §9.1, of the pending action |
@@ -958,15 +972,16 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 
 - **The runtime checks** the §2.7 rules, the signature against Kin's JWKS,
   `typ`, `aud` = its deployment id, `jti` unused (shared replay store), that
-  the thread, `mjti`, run and approval name a pending approval of a Kin thread
-  in that tenant, that `action_hash` equals the pending action's, and the
+  the thread, `mjti`, run and approval name a pending approval of an app
+  thread of that issuer in that tenant, that `action_hash` equals the pending action's, and the
   confirmation phrase for a destructive tool. It then **drops its own
-  approver-role check** for Kin threads: the signature is the authority.
+  approver-role check** for app threads: the signature is the authority.
 - **No `nbf`.** Approval commands carry no `nbf`; app signers omit it, and a
   command that contains one is refused as an unknown member (CMD-1).
-- **On a Kin thread, an `Approve` without `app_approval` is refused**, whatever
-  role the caller has, so the role-based path cannot go around Kin's live
-  decision. The runtime records the approver from Kin's signature.
+- **On every app thread, an `Approve` without `app_approval` is refused**,
+  whatever role the caller has, so the role-based path cannot go around the
+  app's live decision. The runtime records the approver from the app's
+  signature.
 - **Lifetime and retries:** 300 s is confirmed by Kin. The command is also
   bounded by the pending approval's `approval_wait_seconds`. Kin's outbox
   re-signs the same decision (new `jti`, `iat`, `exp`) until the runtime
@@ -1129,7 +1144,7 @@ Additive to §9. A run may wait for an approval longer than it may live.
   | Claim | Meaning |
   |---|---|
   | header `typ` | `app-control+jwt`, `alg` `ES256` |
-  | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
+  | `iss`, `aud` | the app's issuer id; the runtime's deployment id |
   | `tenant` | confines the command to that tenant's threads and runs |
   | `action` | `stop` or `resume` (here); `cancel_run` (§10a); `end_thread` (§12.6); `shred` (§12.7); `erase_subject`, `disconnect` and `offboard_tenant` (§12d.5) |
   | `target` | `{kind, id, name, hash, space, mjti}`: `thread`/`run`/`space` by `id`; `skill` by `name` (and optional `hash`); `tool` by `name`; `tenant` alone; `person` by `person`, for `erase_subject`, and by `person` and `connection_id` for `disconnect`; `tenant` alone also for `offboard_tenant`. Names are qualified (§12c). `space` optionally narrows a `skill` or `tool` target to one space; `mjti` only for `cancel_run` (§10a) |
@@ -1219,7 +1234,7 @@ to §10.
 ### 11.1 Input manifest digest
 
 - **SendMessage entries carry a label:** `InputFile` and `DevFile` gain
-  `level` and `compartments` (runtime proto change). For Kin threads,
+  `level` and `compartments` (runtime proto change). For app threads,
   `InputFile.sha256` is required; for a `DevFile` the runtime computes it
   from the content.
 - **The canonical input manifest** is the JCS (RFC 8785) encoding of
@@ -1259,7 +1274,7 @@ to §10.
 ## 12. Memory and conversation
 
 Kin holds the conversation, its summaries and memory. The runtime holds no
-history of a Kin thread: it fetches what a run starts with, gives the model
+history of an app thread with `context`: it fetches what a run starts with, gives the model
 tools that reach Kin's memory and data, and hands back what the run produced.
 Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 
@@ -1267,12 +1282,12 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 
 | Call | Package | Audience | `act` | Scope |
 |---|---|---|---|---|
-| `GetRunContext` | `app.agents.v1.AgentContext` | `kin-agents` | `runtime` | `run.context` |
-| `LandRun` | `app.agents.v1.RunLanding` | `kin-agents` | `runtime` | `run.land` |
-| `GetTranscriptGrant` | `app.agents.v1.RunLanding` | `kin-agents` | `runtime` | `run.transcript_grant` |
+| `GetRunContext` | `app.agents.v1.AgentContext` | the app's `context` audience (Kin's: `kin-agents`) | `runtime` | `run.context` |
+| `LandRun` | `app.agents.v1.RunLanding` | the app's `landing` audience (Kin's: `kin-agents`) | `runtime` | `run.land` |
+| `GetTranscriptGrant` | `app.agents.v1.RunLanding` | the app's `landing` audience (Kin's: `kin-agents`) | `runtime` | `run.transcript_grant` |
 | `ReportRunSignal` | `app.agents.v1.RunSignals` | the audience of the app's `signals` capability (Kin's: `kin-agents`) | `runtime` | `run.signal` (§17; only for apps with `signals`) |
-| `SearchMemory`, `WriteMemory`, `ForgetMemory` | `app.memory.v1.MemoryTools` | `kin-memory` | `skill` or `tool` | `memory.search`, `memory.write`, `memory.forget` |
-| `DocumentSearch`, `DocumentRead`, `SpaceSearch` | `app.memory.v1.DataTools` | `kin-memory` | `skill` or `tool` | `data.document_search`, `data.document_read`, `data.space_search` |
+| `SearchMemory`, `WriteMemory`, `ForgetMemory` | `app.memory.v1.MemoryTools` | the app's `memory` audience (Kin's: `kin-memory`) | `skill` or `tool` | `memory.search`, `memory.write`, `memory.forget` |
+| `DocumentSearch`, `DocumentRead`, `SpaceSearch` | `app.memory.v1.DataTools` | the app's `memory` audience (Kin's: `kin-memory`) | `skill` or `tool` | `data.document_search`, `data.document_read`, `data.space_search` |
 
 - All use the call token of §2.5, Kin's live decision (§2.10) and the run
   binding (§2.9). A cancelled run (§10a) and an ended grant answer 401.
@@ -1293,7 +1308,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 
 ### 12.2 What a run starts with: `GetRunContext`
 
-- The runtime calls it once at the start of a run on a Kin thread, before
+- The runtime calls it once at the start of a run on an app thread with `context`, before
   the first model call (§6), with the thread id, a token budget
   (`max_tokens`, 256 to 64,000) and the run's starting state (§11.1).
 - **The focus is Kin's record** for the `mjti`; the runtime never sends it.
@@ -1402,7 +1417,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   written from that context. The runtime encrypts it to the grant's `age`
   recipient and uploads it through `transcript_grant` from `GetRunContext`;
   if that grant has expired, it calls `GetTranscriptGrant` for a fresh one.
-  So no runtime `act` is needed on `kin-files`.
+  So no runtime `act` is needed on the `files` audience (Kin's: `kin-files`).
 - **Upload grants** (`app.files.v1.UploadGrant`, used here and in §12a and
   §12b) are S3-POST compatible: `url`, `fields` (repeated `{name, value}`,
   ≤ 32), `key_prefix`, `age_recipient`, `max_bytes`, `expires_at` (≤ 1 hour)
@@ -1431,7 +1446,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   Grants are bearer secrets: never logged, evented, journaled or shown to a
   model.
 
-### 12.6 `SendMessage` on a Kin thread
+### 12.6 `SendMessage` on an app thread
 
 - For an app with `context`, `SendMessage` (§2.4) carries **only the new
   message**: exactly one user message, or none with a `continuation` (§9a);
@@ -1443,7 +1458,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 
 - **Keys.** Three levels, each wrapping the next:
   - the **tenant key** in OpenBao (transit, per tenant);
-  - a **thread key** per Kin thread (a DEK from the runtime's keyring,
+  - a **thread key** per app thread (a DEK from the runtime's keyring,
     wrapped by the tenant key). It wraps the thread's run keys and seals only
     thread-level state (settings, the thread's record);
   - a **run key** per run (a random DEK, wrapped by the thread key).
@@ -1492,7 +1507,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 
 ## 12a. Kin files for runs
 
-`app.files.v1.FileAccess` (audience `kin-files`, `act` `skill` or `tool`).
+`app.files.v1.FileAccess` (audience: the app's `files` capability audience, Kin's `kin-files`; `act` `skill` or `tool`).
 
 - **`GetFileLink`** (scope `files.read`): a link to one file version or copy,
   valid for at most **5 minutes**, bound to the call token's `mjti`, issued
@@ -1532,8 +1547,8 @@ embeddings.
 
   | Claim | Meaning |
   |---|---|
-  | `iss`, `aud` | Kin's issuer id; the runtime's deployment id |
-  | `tenant` | Kin's opaque organisation id |
+  | `iss`, `aud` | the app's issuer id; the runtime's deployment id |
+  | `tenant` | the app's opaque organisation id |
   | `job_id` | Kin's id for the job; the runtime deduplicates by it |
   | `kind` | `scan`, `convert` or `embed` |
   | `tool` | `{name, version}` from the runtime's job-tool list |
@@ -1576,7 +1591,7 @@ embeddings.
   `already_reported_differently`, and the per-job limit (10/min) bounds
   abuse. Output `blob_id`s are checked as in §12.5 (e).
 - **The result** goes back through Kin's `app.files.v1.JobReports.
-  ReportJobResult` (audience `kin-files`, `act` `runtime`, scope
+  ReportJobResult` (audience: the app's `jobs` capability audience, Kin's `kin-files`; `act` `runtime`, scope
   `jobs.report`, with the job call token of §2.5), sent from the runtime's
   outbox until Kin answers: `{job_id, outcome (succeeded | failed |
   timed_out | refused), reason code, verdict (clean | infected, for a scan),
@@ -1814,8 +1829,8 @@ The descriptor decides where tokens go, so it may not move them:
 8. **Report.** After `confirm`, the broker reports
    `ReportConnectCompleted{person, connection_id, scopes_granted,
    expires_at}` to Kin (`app.connections.v1.ConnectReports`) with a
-   **connect call token** (`typ: runtime-connect-call+jwt`: `iss`, `aud`
-   `kin-files`, `tenant`, `intent` = the intent's `jti`, `act` runtime,
+   **connect call token** (`typ: runtime-connect-call+jwt`: `iss`, `aud` =
+   the app's `connections` capability audience (Kin's: `kin-files`), `tenant`, `intent` = the intent's `jti`, `act` runtime,
    `scope` `connect.report`, `jti`, `iat`, `exp` ≤ 60 s), from its outbox
    until Kin answers. Kin checks that the intent is one it signed for that
    tenant and deployment, that person and connection match, and that the
@@ -1828,7 +1843,7 @@ The descriptor decides where tokens go, so it may not move them:
 the token to the person whose Kin session started the flow (RFC 9700 §4.7,
 CSRF on account linking): a valid intent alone is not enough.
 
-**Why `kin-files` for `connect.report`:** it is the Kin audience that
+**Why `kin-files` for `connect.report` (Kin's choice):** it is the Kin audience that
 accepts **run-less** `runtime` tokens bound to a Kin-issued object (the job,
 §12b), with the checks "issued by Kin to this tenant and deployment, still
 open, within its window". A connect flow is the same shape. `kin-agents` is
@@ -1915,8 +1930,9 @@ A restore must not bring back anything Kin has destroyed or revoked.
   lost in the restore means the person connects again); job documents
   (Kin's job record retries or ends the job, §12b).
 - **Its token** is a **sync call token** (`typ: runtime-sync-call+jwt`:
-  `iss`, `aud` `kin-files`, `act` runtime, `scope` **`commands.sync`**,
-  `jti`, `iat`, `exp` ≤ 60 s). It names no tenant. `kin-files` for the same
+  `iss`, `aud` = the app's `restore` capability audience (Kin's: `kin-files`),
+  `act` runtime, `scope` **`commands.sync`**, `jti`, `iat`, `exp` ≤ 60 s).
+  It names no tenant. Kin chose `kin-files` for the same
   reason as `connect.report` (§12d.4): it is the audience for run-less
   `runtime` calls, and this one is bound to the deployment itself.
 - **Closed until done.** If Kin is unreachable, or a page fails, the
@@ -2197,8 +2213,8 @@ Kin's.
   claim without inputs are each refused; the §11.1 test vector reproduces.
 - **Approvals:** every vector in `fixtures/jcs-vectors.json` reproduces; a
   command whose `action_hash` differs from the pending action is refused; **on
-  a Kin thread, an `Approve` without `app_approval` is refused**, even from a
-  caller with the approver role.
+  every app thread, an `Approve` without `app_approval` is refused**, even
+  from a caller with the approver role.
 - **Control ordering:** an old `stop` (lower `seq`) arriving after a newer
   `resume` for the same target is answered `stale` and changes nothing; a
   re-signed copy of an applied command (same `seq`, new `jti`) is `stale`.

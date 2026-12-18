@@ -1050,7 +1050,7 @@
       "side": "runtime",
       "phase": "R4",
       "status": "stub",
-      "then": "a history on a Kin thread is refused"
+      "then": "for an app with context, a SendMessage carrying earlier messages (more than the one new message) is refused"
     },
     {
       "id": "LND-1",
