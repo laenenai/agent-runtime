@@ -24,6 +24,7 @@ python = "3.13.18"
 uv = "0.13.6"
 "pypi:protoc-gen-connectrpc" = "0.14.0"
 "pypi:protoc-gen-py" = "0.7.0"
+protoc = "37.0"
 "go:google.golang.org/protobuf/cmd/protoc-gen-go"        = "1.36.11"
 "go:connectrpc.com/connect/cmd/protoc-gen-connect-go"    = "1.21.1"
 # No tagged releases: pin the exact pseudo-version whose output is committed.

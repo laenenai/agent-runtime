@@ -2724,13 +2724,54 @@ mod ring_tests {
     #[test]
     fn core_has_no_io() {
         let manifest = include_str!("../Cargo.toml");
-        for banned in ["tokio", "hyper", "reqwest", "prost", "openssl"] {
-            assert!(!manifest.contains(banned), "Cargo.toml mentions {banned}");
+        assert!(!manifest.contains("openssl"), "Cargo.toml mentions openssl");
+        let mut section = "";
+        for line in manifest.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                section = trimmed;
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if section == "[dev-dependencies]" {
+                continue;
+            }
+            for banned in ["tokio", "hyper", "reqwest", "prost"] {
+                if trimmed.starts_with(banned) {
+                    assert!(
+                        trimmed.contains("optional = true"),
+                        "non-optional dependency {banned} in {section}"
+                    );
+                }
+            }
+        }
+        let lib = include_str!("../src/lib.rs");
+        for (gated, declaration) in [
+            ("connect", "pub mod connect;"),
+            ("client", "pub mod client;"),
+            ("server", "pub mod server;"),
+            ("proto", "pub mod proto {"),
+        ] {
+            assert!(
+                lib.contains(&format!("#[cfg(feature = \"{gated}\")]\n{declaration}"))
+                    || lib.contains(&format!(
+                        "#[cfg(any(feature = \"client\", feature = \"server\"))]\n{declaration}"
+                    )),
+                "lib.rs does not gate {gated}"
+            );
         }
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("client.rs" | "server.rs")
+            ) {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
