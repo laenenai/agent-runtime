@@ -699,9 +699,9 @@ func TestControlToolNamePrefix(t *testing.T) {
 		t.Fatalf("target = %#v, want tool app/memory_search", got.Target)
 	}
 
-	kinDoc := controlDoc(now)
-	kinDoc["target"] = map[string]any{"kind": "tool", "name": "kin/memory_search"}
-	_, err = verifyControl(t, r, iss, now, kinDoc)
+	legacyDoc := controlDoc(now)
+	legacyDoc["target"] = map[string]any{"kind": "tool", "name": "kin/memory_search"}
+	_, err = verifyControl(t, r, iss, now, legacyDoc)
 	requireRefused(t, err)
 }
 
