@@ -2258,7 +2258,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "every model call's LiteLLM metadata is exactly {app, tenancy}: app the registry name, tenancy a keyed tm_ value (^tm_[0-9a-f]{32}$) that differs between apps for the same tenant and never equals or contains the tn_ tenancy key"
+      "then": "every model call's LiteLLM metadata is exactly {app, tenancy}: app the registry name, tenancy a keyed tag (^tm[1-9][0-9]*_[0-9a-f]{32}$) that differs between apps for the same tenant and never equals or contains the tn_ tenancy key"
     },
     {
       "id": "MET-5",
@@ -2267,6 +2267,22 @@
       "phase": "R3",
       "status": "stub",
       "then": "litellm_key_ref other than exactly model-keys/<the entry's own name> (another name, two segments, empty, conn/..., kin-conn/..., a relative or absolute path) is refused at file load and at KV apply"
+    },
+    {
+      "id": "MET-6",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "when the tenancy-tag secret at runtime/telemetry/tenancy-tag cannot be read (never read, or last read more than 15 minutes ago), the model call is refused with model_key_unavailable; LiteLLM receives no request, neither without metadata nor with a fallback tag"
+    },
+    {
+      "id": "MET-7",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "after the tenancy-tag secret is rotated (KV v2 version N to N+1), new model calls carry tm<N+1>_ tags, earlier calls kept tm<N>_, and the two tags of the same app and tenancy differ; no app identity can read runtime/telemetry/tenancy-tag"
     },
     {
       "id": "JRN-1",

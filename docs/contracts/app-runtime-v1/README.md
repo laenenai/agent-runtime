@@ -167,8 +167,9 @@
   - a required **`name`**, `^[a-z][a-z0-9-]{1,30}$`, unique across entries and
     **not id-shaped**, chosen by the operator with the app (Kin picks its
     own, for example `kin`). "Id-shaped" means the runtime's `LooksLikeID`
-    matches it: a `con_`, `at_`, `run_`, `tn_`, `ap_`, `pw_`, `th_` or
-    `tm_` prefix after a non-alphanumeric or at the start; a 26-character
+    matches it: a `con_`, `at_`, `run_`, `tn_`, `ap_`, `pw_` or `th_`
+    prefix, or `tm` followed by optional digits and `_` (`tm_`, `tm1_`,
+    `tm12_`), after a non-alphanumeric or at the start; a 26-character
     ULID; or a run of 32 or more hex digits. The name must **never be
     derived from a tenant, person or organisation**; choosing it is the
     operator's duty, and the runtime cannot check that. It is the **`app` label** on the runtime's
@@ -187,16 +188,31 @@
     refuses the model call (stop reason `model_key_unavailable`); there is no
     fallback to the deployment key.
   - **Model-call metadata.** Every model call carries LiteLLM metadata
-    `{app: <name>, tenancy: <tm_…>}` and nothing else. `tm_…` is a **keyed**
-    per-app value: `tm_` + the first 32 lowercase hex characters of
-    HMAC-SHA256 under a runtime secret held in OpenBao, over the
+    `{app: <name>, tenancy: <tm<v>_…>}` and nothing else. The tenancy tag is
+    a **keyed** per-app value: `tm<v>_` + the first 32 lowercase hex
+    characters of HMAC-SHA256 under the tenancy-tag secret, over the
     length-prefixed (`u32` big-endian length ‖ UTF-8, as in §12d.2)
     `"tenancy-metadata"`, the app `name` and the tenancy key (`tn_…` string).
-    It is **not** the tenancy key: `tn_…` is an unkeyed hash that a
-    dictionary can confirm and that addresses the runtime's stores and keys,
-    so it never leaves the runtime. `tm_…` is never used as an address
-    (no store, subject or key is named by it); rotating the secret changes
-    every value.
+    Pattern `^tm[1-9][0-9]*_[0-9a-f]{32}$`.
+    - It is **not** the tenancy key: `tn_…` is an unkeyed hash that a
+      dictionary can confirm and that addresses the runtime's stores and
+      keys, so it never leaves the runtime. The tag is never used as an
+      address (no store, subject or key is named by it).
+    - **The secret** lives at the runtime-only OpenBao path
+      **`runtime/telemetry/tenancy-tag`** (KV v2 mount `runtime`, field
+      `key`), outside `model-keys/` and `conn/`. Only the runtime's own
+      OpenBao identity can read it; **no app identity, Kin's included, has
+      any policy on it**.
+    - **Rotation: the tag carries the key version.** `<v>` is the KV v2
+      version of the secret that computed it (`tm1_…`, then `tm2_…` after
+      the first rotation). Old values in LiteLLM's SpendLogs keep their
+      version, so a report can tell versions apart and group within one;
+      tags of different versions never compare equal, and no dated boundary
+      needs recording. The runtime always uses the current version.
+    - **Fails closed:** if the secret cannot be read (never read, or last
+      read more than 15 minutes ago, the model-key rule), the model call is
+      refused (`model_key_unavailable`). There is no call without metadata
+      and no fallback tag (MET-6).
   - **LiteLLM is inside the trust boundary.** Its database (SpendLogs, which
     stores this metadata) is the operator's, and no LiteLLM
     `success_callback` or `failure_callback` may send metadata outside it; a
