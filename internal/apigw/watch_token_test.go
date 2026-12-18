@@ -676,3 +676,60 @@ func TestWatchLeaseKeyDeletionClosesStream(t *testing.T) {
 			connect.CodeOf(streamErr), streamErr)
 	}
 }
+
+func TestWatchHeartbeatFailureEndsStream(t *testing.T) {
+	t.Parallel()
+	f := newWatchFixture(t, watchFixtureOpts{})
+	tk := f.seedRun(watchIssuer, watchTenantID, watchRunID, events.RunStarted)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Shorten the bucket TTL so the heartbeat runs within the test's timeout.
+	const ttl = 2 * time.Second
+	if _, err := f.js.UpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   natsx.KVWatchLeases,
+		TTL:      ttl,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: 1,
+	}); err != nil {
+		t.Fatalf("shorten watch lease TTL: %v", err)
+	}
+
+	stream, err := f.runs.WatchRun(ctx, watchReq(watchRunID,
+		f.token(f.app, watchIssuer, watchTenantID, watchRunID)))
+	if err != nil {
+		t.Fatalf("WatchRun: %v", err)
+	}
+	if !stream.Receive() {
+		t.Fatalf("first event: %v", stream.Err())
+	}
+
+	// Overwrite the lease with the same id. The watcher sees no ownership
+	// change, but the revision moves, so the next heartbeat Update fails.
+	kv, err := f.js.KeyValue(ctx, natsx.KVWatchLeases)
+	if err != nil {
+		t.Fatalf("watch lease bucket: %v", err)
+	}
+	key := testWatchLeaseKey(tk, watchRunID)
+	entry, err := kv.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("read lease: %v", err)
+	}
+	if _, err := kv.Put(ctx, key, entry.Value()); err != nil {
+		t.Fatalf("overwrite lease: %v", err)
+	}
+
+	for stream.Receive() {
+	}
+	streamErr := stream.Err()
+	if connect.CodeOf(streamErr) != connect.CodeAborted {
+		t.Fatalf("stream after heartbeat failure code = %v, want Aborted (err: %v)",
+			connect.CodeOf(streamErr), streamErr)
+	}
+	var connectErr *connect.Error
+	if !errors.As(streamErr, &connectErr) || connectErr.Message() != "replaced by a newer watch" {
+		t.Fatalf("stream after heartbeat failure error = %v, want message %q",
+			streamErr, "replaced by a newer watch")
+	}
+}

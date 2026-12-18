@@ -1324,11 +1324,24 @@ func (a *api) WatchRun(
 					return runNotFound()
 				}
 			}
-			if err := stream.Send(toRunEvent(e)); err != nil {
+			if err := deliverWatchEvent(lease.Lost(), e, stream.Send); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// deliverWatchEvent sends one event unless this stream's lease was lost first.
+// The non-blocking check sits immediately before the send: the inner select can
+// have picked this event over a ready lost-lease case, so without it one event
+// could go out after the stream was replaced.
+func deliverWatchEvent(lost <-chan struct{}, e events.Event, send func(*v1.RunEvent) error) error {
+	select {
+	case <-lost:
+		return watchReplaced()
+	default:
+	}
+	return send(toRunEvent(e))
 }
 
 // watchReplaced is the one answer for a stream displaced by a newer watch on the
