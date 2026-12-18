@@ -33,9 +33,9 @@ const (
 	// catalog is stale.
 	StaleAfter = 5 * time.Minute
 
-	// maxFutureUpdatedAt is how far ahead of the reader's clock updated_at may
-	// be before the document is treated as stale, bounding writer clock skew.
-	maxFutureUpdatedAt = 30 * time.Second
+	// maxFutureSkew is how far ahead of the reader's clock updated_at or the KV
+	// entry's server timestamp may be before the catalog is treated as stale.
+	maxFutureSkew = 30 * time.Second
 
 	kvOpTimeout = 5 * time.Second
 )
@@ -222,9 +222,11 @@ func (r *Reader) Read(ctx context.Context) (Document, bool, error) {
 		return Document{}, true, fmt.Errorf("%w: version %d", ErrInvalid, doc.V)
 	}
 	now := r.clock.Now()
-	stale := entry.Created().IsZero() ||
-		now.Sub(entry.Created()) > StaleAfter ||
+	created := entry.Created()
+	stale := created.IsZero() ||
+		now.Sub(created) > StaleAfter ||
+		created.Sub(now) > maxFutureSkew ||
 		doc.UpdatedAt.IsZero() ||
-		doc.UpdatedAt.Sub(now) > maxFutureUpdatedAt
+		doc.UpdatedAt.Sub(now) > maxFutureSkew
 	return doc, stale, nil
 }

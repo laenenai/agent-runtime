@@ -44,6 +44,8 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"gopkg.in/yaml.v3"
+
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 const (
@@ -67,6 +69,9 @@ const (
 	jwksMaxAge   = 60 * time.Minute
 	jwksMaxBytes = 1 << 20
 	jwksTimeout  = 10 * time.Second
+	// operatorLogInterval is how often one operator warning or error may be
+	// logged for the same issuer set.
+	operatorLogInterval = time.Minute
 )
 
 // ErrRefused is returned for every object this package refuses. It never names
@@ -169,6 +174,11 @@ type Registry struct {
 	// key thumbprint. Two entries in one registry may not share a signing key.
 	keyMu     sync.Mutex
 	keyOwners map[string]string
+	// logMu guards loggedAt, the per-issuer-set rate limiter for operator log
+	// lines. logNow is nil in production and injectable by tests.
+	logMu    sync.Mutex
+	loggedAt map[string]time.Time
+	logNow   func() time.Time
 	// kv is nil for a registry loaded from an operator file; a KV-backed
 	// registry reads the entry's generation authoritatively before each use.
 	kv *kvBackend
@@ -362,18 +372,9 @@ func (r *Registry) IssuerByClientCert(ctx context.Context, certSHA256 string) (I
 		return Issuer{}, ErrRemoved
 	}
 	if r.kv != nil {
-		records, err := readKVRecords(ctx, r.kv.js)
+		records, err := r.lookupKVRecords(ctx)
 		if err != nil {
 			return Issuer{}, err
-		}
-		if issuers := duplicatePinIssuers(records); len(issuers) > 0 {
-			slog.Warn("appauth: duplicate client certificate pins in issuer registry",
-				"issuers", strings.Join(issuers, ","))
-		}
-		if len(records) > 0 {
-			if err := validateRecords(records, r.kv.production); err != nil {
-				return Issuer{}, err
-			}
 		}
 		for _, rec := range records {
 			if normalizedCert(rec.ClientCertSHA256) == cert {
@@ -401,7 +402,7 @@ func (r *Registry) HasUnpinnedIssuer(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if r.kv != nil {
-		records, err := readValidatedKVRecords(ctx, r.kv.js, r.kv.production)
+		records, err := r.lookupKVRecords(ctx)
 		if err != nil {
 			return false, err
 		}
@@ -426,6 +427,133 @@ func (r *Registry) HasUnpinnedIssuer(ctx context.Context) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// lookupKVRecords reads the current issuer records for a lookup, logs a
+// rate-limited duplicate-pin warning, and validates the whole set. Any
+// validation failure is counted and reported as an operator error before the
+// lookup refuses.
+func (r *Registry) lookupKVRecords(ctx context.Context) ([]issuerRecord, error) {
+	records, err := readKVRecords(ctx, r.kv.js)
+	if err != nil {
+		if errors.Is(err, ErrRefused) {
+			r.reportInvalidRegistry(ctx, err)
+		}
+		return nil, err
+	}
+	if issuers := duplicatePinIssuers(records); len(issuers) > 0 {
+		r.warnDuplicatePins(issuers)
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+	if err := validateRecords(records, r.kv.production); err != nil {
+		r.reportInvalidRegistry(ctx, err)
+		return nil, err
+	}
+	return records, nil
+}
+
+// shouldLog reports whether an operator log line may be emitted now for key.
+// The same key is limited to one line per minute.
+func (r *Registry) shouldLog(key string) bool {
+	if r == nil {
+		return true
+	}
+	now := time.Now()
+	if r.logNow != nil {
+		now = r.logNow()
+	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	if r.loggedAt == nil {
+		r.loggedAt = make(map[string]time.Time)
+	}
+	if last, ok := r.loggedAt[key]; ok && now.Sub(last) < operatorLogInterval {
+		return false
+	}
+	r.loggedAt[key] = now
+	return true
+}
+
+// warnDuplicatePins emits the rate-limited duplicate-pin warning.
+func (r *Registry) warnDuplicatePins(issuers []string) {
+	key := "duplicate:" + strings.Join(uniqueSortedIssuers(issuers), "\x00")
+	if !r.shouldLog(key) {
+		return
+	}
+	slog.Warn("appauth: duplicate client certificate pins in issuer registry for " + issuerLogNames(issuers))
+}
+
+// reportInvalidRegistry counts one invalid KV record refusal and emits a
+// rate-limited operator error naming the involved issuer ids, never a cert pin.
+func (r *Registry) reportInvalidRegistry(ctx context.Context, err error) {
+	telemetry.RecordRegistryInvalid(ctx)
+	var issuers []string
+	var validationErr *issuerValidationError
+	if errors.As(err, &validationErr) {
+		issuers = validationErr.issuers
+	}
+	key := "invalid:" + strings.Join(uniqueSortedIssuers(issuers), "\x00")
+	if !r.shouldLog(key) {
+		return
+	}
+	slog.Error("appauth: invalid issuer registry record for "+issuerLogNames(issuers),
+		"err", err.Error())
+}
+
+// issuerValidationError carries the issuer ids an operator log may name while
+// preserving the underlying ErrRefused error.
+type issuerValidationError struct {
+	issuers []string
+	err     error
+}
+
+// Error returns the underlying refusal message.
+func (e *issuerValidationError) Error() string { return e.err.Error() }
+
+// Unwrap preserves errors.Is(err, ErrRefused) for callers.
+func (e *issuerValidationError) Unwrap() error { return e.err }
+
+// issuerRefusal wraps a refusal with the issuer ids it concerns.
+func issuerRefusal(issuers []string, format string, args ...any) error {
+	return &issuerValidationError{
+		issuers: append([]string(nil), issuers...),
+		err:     fmt.Errorf(format+": %w", append(args, ErrRefused)...),
+	}
+}
+
+// uniqueSortedIssuers returns the sorted unique issuer ids; an empty id is
+// kept as the empty string so distinct bad records keep distinct log keys.
+func uniqueSortedIssuers(issuers []string) []string {
+	seen := make(map[string]struct{}, len(issuers))
+	out := make([]string, 0, len(issuers))
+	for _, iss := range issuers {
+		if _, ok := seen[iss]; ok {
+			continue
+		}
+		seen[iss] = struct{}{}
+		out = append(out, iss)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// issuerLogNames renders the issuer ids for an operator log line.
+func issuerLogNames(issuers []string) string {
+	if len(issuers) == 0 {
+		return "<unknown>"
+	}
+	unique := uniqueSortedIssuers(issuers)
+	out := make([]string, len(unique))
+	for i, iss := range unique {
+		if iss == "" {
+			out[i] = "<empty>"
+			continue
+		}
+		out[i] = iss
+	}
+	return strings.Join(out, ",")
 }
 
 // validateCertPins refuses two issuers whose client_cert_sha256 values collide
@@ -484,10 +612,10 @@ func duplicatePinIssuers(records []issuerRecord) []string {
 // treats every refusal alike keeps working.
 func (c issuersConfig) validate(production bool) error {
 	if !deploymentPattern.MatchString(c.DeploymentID) {
-		return fmt.Errorf("appauth: deployment_id is invalid: %w", ErrRefused)
+		return issuerRefusal(firstIssuerIDs(c.Issuers), "appauth: deployment_id is invalid")
 	}
 	if len(c.Issuers) == 0 {
-		return fmt.Errorf("appauth: no issuers configured: %w", ErrRefused)
+		return issuerRefusal(nil, "appauth: no issuers configured")
 	}
 	seenIss := make(map[string]struct{}, len(c.Issuers))
 	seenJWKS := make(map[string]string, len(c.Issuers))
@@ -496,43 +624,43 @@ func (c issuersConfig) validate(production bool) error {
 	seenOrigin := make(map[string]string)
 	for i, ic := range c.Issuers {
 		if ic.Iss == "" {
-			return fmt.Errorf("appauth: issuers[%d]: iss is empty: %w", i, ErrRefused)
+			return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: iss is empty", i)
 		}
 		if _, dup := seenIss[ic.Iss]; dup {
-			return fmt.Errorf("appauth: issuers[%d]: iss is duplicated: %w", i, ErrRefused)
+			return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: iss is duplicated", i)
 		}
 		seenIss[ic.Iss] = struct{}{}
 		issOrigin, ok := urlOrigin(ic.Iss)
 		if !ok {
-			return fmt.Errorf("appauth: issuers[%d]: iss must be an http or https URL: %w", i, ErrRefused)
+			return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: iss must be an http or https URL", i)
 		}
 
 		if !validJWKSURL(ic.JWKSURL) {
-			return fmt.Errorf("appauth: issuers[%d]: jwks_url must be https, or http to a loopback host: %w", i, ErrRefused)
+			return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: jwks_url must be https, or http to a loopback host", i)
 		}
 		jwksKey := canonicalURLKey(ic.JWKSURL)
 		if prev, dup := seenJWKS[jwksKey]; dup {
-			return fmt.Errorf("appauth: issuers[%d]: jwks_url is duplicated with %s: %w", i, prev, ErrRefused)
+			return issuerRefusal([]string{ic.Iss, prev}, "appauth: issuers[%d]: jwks_url is duplicated with %s", i, prev)
 		}
 		seenJWKS[jwksKey] = ic.Iss
 
 		if cert := normalizedCert(ic.ClientCertSHA256); cert != "" {
 			if prev, dup := seenCert[cert]; dup {
-				return fmt.Errorf("appauth: issuer %s: client_cert_sha256 is duplicated with %s: %w", ic.Iss, prev, ErrRefused)
+				return issuerRefusal([]string{ic.Iss, prev}, "appauth: issuer %s: client_cert_sha256 is duplicated with %s", ic.Iss, prev)
 			}
 			seenCert[cert] = ic.Iss
 		}
 
 		if ic.Quotas.RunsPerMinute < 0 || ic.Quotas.ConcurrentRuns < 0 {
-			return fmt.Errorf("appauth: issuers[%d]: quotas must not be negative: %w", i, ErrRefused)
+			return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: quotas must not be negative", i)
 		}
 
 		if production {
 			if ic.Dev {
-				return fmt.Errorf("appauth: issuers[%d]: dev issuer in production: %w", i, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: dev issuer in production", i)
 			}
 			if ic.ClientCertSHA256 == "" {
-				return fmt.Errorf("appauth: issuers[%d]: production requires client_cert_sha256: %w", i, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: production requires client_cert_sha256", i)
 			}
 		}
 
@@ -541,30 +669,30 @@ func (c issuersConfig) validate(production bool) error {
 		actClasses := make(map[string]map[string]bool)
 		for cap, ep := range ic.Capabilities {
 			if !knownCapability(cap) {
-				return fmt.Errorf("appauth: issuers[%d]: unknown capability %q: %w", i, cap, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: unknown capability %q", i, cap)
 			}
 			if ep.URL == "" || ep.Audience == "" {
-				return fmt.Errorf("appauth: issuers[%d]: capability %q needs an endpoint and audience: %w", i, cap, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: capability %q needs an endpoint and audience", i, cap)
 			}
 			if !validEndpointURL(ep.URL) {
-				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint must be https, or http to a loopback host: %w", i, cap, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: capability %q endpoint must be https, or http to a loopback host", i, cap)
 			}
 			epOrigin, ok := urlOrigin(ep.URL)
 			if !ok {
-				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint is not a URL: %w", i, cap, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: capability %q endpoint is not a URL", i, cap)
 			}
 			// A dev entry may point a capability at another loopback origin; a
 			// production registry refuses that override because it refuses dev
 			// entries outright.
 			if epOrigin != issOrigin && (!ic.Dev || production) {
-				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint origin must match iss: %w", i, cap, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: capability %q endpoint origin must match iss", i, cap)
 			}
 			if prev, dup := seenAudience[ep.Audience]; dup && prev != ic.Iss {
-				return fmt.Errorf("appauth: issuers[%d]: capability %q audience is duplicated with %s: %w", i, cap, prev, ErrRefused)
+				return issuerRefusal([]string{ic.Iss, prev}, "appauth: issuers[%d]: capability %q audience is duplicated with %s", i, cap, prev)
 			}
 			seenAudience[ep.Audience] = ic.Iss
 			if prev, dup := seenOrigin[epOrigin]; dup && prev != ic.Iss {
-				return fmt.Errorf("appauth: issuers[%d]: capability %q endpoint origin is duplicated with %s: %w", i, cap, prev, ErrRefused)
+				return issuerRefusal([]string{ic.Iss, prev}, "appauth: issuers[%d]: capability %q endpoint origin is duplicated with %s", i, cap, prev)
 			}
 			seenOrigin[epOrigin] = ic.Iss
 
@@ -578,11 +706,19 @@ func (c issuersConfig) validate(production bool) error {
 		}
 		for _, kinds := range actClasses {
 			if kinds["runtime"] && (kinds["skill"] || kinds["tool"]) {
-				return fmt.Errorf("appauth: issuers[%d]: an audience is shared by runtime-act and skill/tool-act capabilities: %w", i, ErrRefused)
+				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: an audience is shared by runtime-act and skill/tool-act capabilities", i)
 			}
 		}
 	}
 	return nil
+}
+
+// firstIssuerIDs returns the first issuer id for a registry-wide error.
+func firstIssuerIDs(issuers []issuerConfig) []string {
+	if len(issuers) == 0 {
+		return nil
+	}
+	return []string{issuers[0].Iss}
 }
 
 // knownCapability reports whether c is one of the protocol's capabilities.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -149,5 +150,97 @@ func TestIssuerByClientCertRefusesDuplicatePinsInKV(t *testing.T) {
 	}
 	if strings.Contains(logged, strings.Repeat("a", 64)) || strings.Contains(logged, pin) {
 		t.Fatalf("duplicate-pin log leaked the certificate pin: %q", logged)
+	}
+}
+
+// TestInvalidKVRecordLogsAndCounts proves an invalid KV record refuses both
+// certificate lookups while logging a rate-limited operator error naming the bad
+// issuer without its certificate, and counting agentruntime.registry.invalid on
+// every refused lookup.
+func TestInvalidKVRecordLogsAndCounts(t *testing.T) {
+	lookups := []struct {
+		name string
+		call func(context.Context, *appauth.Registry, string) error
+	}{
+		{
+			name: "IssuerByClientCert",
+			call: func(ctx context.Context, reg *appauth.Registry, pin string) error {
+				_, err := reg.IssuerByClientCert(ctx, pin)
+				return err
+			},
+		},
+		{
+			name: "HasUnpinnedIssuer",
+			call: func(ctx context.Context, reg *appauth.Registry, _ string) error {
+				_, err := reg.HasUnpinnedIssuer(ctx)
+				return err
+			},
+		},
+	}
+	for _, lookup := range lookups {
+		t.Run(lookup.name, func(t *testing.T) {
+			previous := slog.Default()
+			var logs bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			collect, restore := telemetry.InstallTestMetricReader()
+			t.Cleanup(restore)
+
+			_, js := testenv.NATS(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			reg, err := appauth.LoadIssuersFromKV(ctx, js, false)
+			if err != nil {
+				t.Fatalf("LoadIssuersFromKV: %v", err)
+			}
+			goodPin := strings.Repeat("a", 64)
+			badPin := strings.Repeat("b", 64)
+			putIssuerRecord(ctx, t, js, map[string]any{
+				"deployment_id":      deploymentID,
+				"generation":         uint64(1),
+				"iss":                "https://good.example",
+				"jwks_url":           "https://good.example/jwks.json",
+				"client_cert_sha256": goodPin,
+			})
+			putIssuerRecord(ctx, t, js, map[string]any{
+				"deployment_id":      deploymentID,
+				"generation":         uint64(1),
+				"iss":                "https://bad.example",
+				"jwks_url":           "http://bad.example/jwks.json",
+				"client_cert_sha256": badPin,
+			})
+
+			for i := 0; i < 2; i++ {
+				if err := lookup.call(ctx, reg, goodPin); !errors.Is(err, appauth.ErrRefused) {
+					t.Fatalf("lookup %d error = %v, want ErrRefused", i+1, err)
+				}
+			}
+			logged := logs.String()
+			if got := strings.Count(logged, "invalid issuer registry record"); got != 1 {
+				t.Fatalf("invalid-record log lines = %d, want 1: %q", got, logged)
+			}
+			if !strings.Contains(logged, "https://bad.example") {
+				t.Fatalf("invalid-record log lacks bad issuer: %q", logged)
+			}
+			if strings.Contains(logged, goodPin) || strings.Contains(logged, badPin) {
+				t.Fatalf("invalid-record log leaked a certificate pin: %q", logged)
+			}
+
+			var total int64
+			for _, point := range collect() {
+				if point.Name != "agentruntime.registry.invalid" {
+					continue
+				}
+				for key := range point.Labels {
+					if key != "reason" {
+						t.Errorf("agentruntime.registry.invalid label %q is not allowed", key)
+					}
+				}
+				total += point.Value
+			}
+			if total != 2 {
+				t.Fatalf("agentruntime.registry.invalid = %d, want 2", total)
+			}
+		})
 	}
 }

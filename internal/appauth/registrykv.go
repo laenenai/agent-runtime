@@ -227,12 +227,12 @@ func issuerRecordFromIssuer(iss Issuer, generation uint64) issuerRecord {
 // capability with an endpoint and audience.
 func validateRecords(records []issuerRecord, production bool) error {
 	if len(records) == 0 {
-		return fmt.Errorf("appauth: no issuers configured: %w", ErrRefused)
+		return issuerRefusal(nil, "appauth: no issuers configured")
 	}
 	cfg := issuersConfig{DeploymentID: records[0].DeploymentID}
 	for i, rec := range records {
 		if rec.DeploymentID != cfg.DeploymentID {
-			return fmt.Errorf("appauth: issuers[%d]: deployment_id differs from the registry: %w", i, ErrRefused)
+			return issuerRefusal([]string{rec.Iss}, "appauth: issuers[%d]: deployment_id differs from the registry", i)
 		}
 		cfg.Issuers = append(cfg.Issuers, issuerConfig{
 			Iss:              rec.Iss,
@@ -246,23 +246,6 @@ func validateRecords(records []issuerRecord, production bool) error {
 		})
 	}
 	return cfg.validate(production)
-}
-
-// readValidatedKVRecords reads the current records from KV and validates them
-// as a registry with the given production setting. An empty bucket is valid and
-// yields no records.
-func readValidatedKVRecords(ctx context.Context, js jetstream.JetStream, production bool) ([]issuerRecord, error) {
-	records, err := readKVRecords(ctx, js)
-	if err != nil {
-		return nil, err
-	}
-	if len(records) == 0 {
-		return nil, nil
-	}
-	if err := validateRecords(records, production); err != nil {
-		return nil, err
-	}
-	return records, nil
 }
 
 // issuerKey is the KV key for an issuer. It uses the opaque issuer key derived

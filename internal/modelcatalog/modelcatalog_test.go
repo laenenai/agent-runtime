@@ -245,6 +245,40 @@ func TestReaderFutureUpdatedAtIsStale(t *testing.T) {
 	}
 }
 
+// TestReaderFutureKVEntryIsStale proves a KV entry whose server timestamp is
+// more than 30 seconds ahead of the reader's clock is stale, so a NATS clock
+// running ahead cannot keep a stopped catalog fresh.
+func TestReaderFutureKVEntryIsStale(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	base := time.Now().UTC()
+	putCatalogDocument(t, js, modelcatalog.Document{
+		V:            modelcatalog.Version,
+		UpdatedAt:    base.Add(-time.Hour),
+		DefaultModel: "local-model",
+		Models:       []modelcatalog.Model{{Name: "local-model", Class: "local", Available: true}},
+	})
+	created := catalogCreated(t, js)
+	for _, tc := range []struct {
+		name   string
+		behind time.Duration
+		stale  bool
+	}{
+		{name: "at 30 seconds behind", behind: 30 * time.Second, stale: false},
+		{name: "31 seconds behind", behind: 31 * time.Second, stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, stale, err := modelcatalog.NewReader(js, &fixedClock{now: created.Add(-tc.behind)}).Read(context.Background())
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if stale != tc.stale {
+				t.Fatalf("stale = %v, want %v", stale, tc.stale)
+			}
+		})
+	}
+}
+
 // TestReaderOldKVEntryIsStaleDespiteFreshUpdatedAt proves the KV entry's
 // server timestamp, not the document's updated_at, decides age: an old entry is
 // stale even when updated_at equals the reader's clock.
