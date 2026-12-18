@@ -360,6 +360,9 @@ data is reset with `mise run dev:reset`.
   `iss` (a dev-only override exists and is refused in production).
 - Runtime call tokens gain an `app` claim (the entry's `iss`), so the
   receiving app checks the token is meant for it.
+  **Superseded (2026-12-18, contract change A-1):** `app` is the issuer's app
+  key `ap_…`, not the `iss` URL, in every runtime token that carries it;
+  see contract §2.5 and Appendix A, Change A-1.
 - The §2.6 `act` table is keyed **by scope**, not by audience; one audience
   may not be shared between a runtime-act capability (`context`, `landing`,
   `signals`, `skills`) and a skill- or tool-act one (`memory`,
@@ -491,5 +494,5 @@ These vectors are in `conformance/messages-vectors.json` (renamed from `history-
 | R2-3 | Tombstone retention | Permanent, keyed (issuer, thread key), no tenant data, survives `shred` and `offboard_tenant`; checked at `CreateThread`, `UpdateThreadSettings`, `SendMessage` and atomically at run start (§12.6). |
 | R2-4 | Thin history vectors; `label` | Three more vectors (tool calls, escapes, non-BMP) from `reference/jcs.py`; `label` included as sent, ceiling is the floor, above the ceiling refused, unknown refused (§12.8). |
 | R2-6 | Which capability owns each runtime→app call (coordinator clarification) | Every runtime→app call now has an owner, so an app without capabilities receives no callbacks at all: `GetThreadSettings` → `context` (default: the app pushes `UpdateThreadSettings` first, otherwise a newer `settings_version` is refused); `GetTranscriptGrant` → `landing`; `ReportSecretOutdated` → `connections`; **new `files` capability** for `GetFileLink` and `GetOutputGrant` (default: input links and an output grant in the message); **new `restore` capability** for `ListCommandsSince` (default: the runtime's own off-backup command journal). Confirmed by Kin, with four conditions on the `restore` default, now §12.9 (envelopes only, sealed per tenant with per-person sub-keys, 31-day retention, erased by `offboard_tenant` and `erase_subject`) and conformance JRN-1…5. Erasure stays core regardless (§12.3). |
-| R2-5 | Kin P4 notes | Recorded for Kin's side: the call-token verifier accepts and checks the `app` claim before the runtime emits it (verifiers before signers); the settings outbox treats `thread_ended` as terminal. |
+| R2-5 | Kin P4 notes | Recorded for Kin's side: the call-token verifier accepts and checks the `app` claim before the runtime emits it (verifiers before signers); the settings outbox treats `thread_ended` as terminal. **Superseded for the `app` value (2026-12-18, contract change A-1):** `app` is the `ap_` key, not the `iss` URL. |
 

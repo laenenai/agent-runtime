@@ -457,6 +457,7 @@ The runtime signs it; the app verifies it on every call it receives (§3,
 |---|---|
 | header `typ` | `runtime-call+jwt` |
 | `iss` | the runtime's deployment id |
+| `app` | **required:** the issuer's app key `ap_…` (§12d.2), derived from the entry's `iss`. **This is the single definition of `app` for every runtime-minted token** (§2.7 says which carry it). The app checks it equals its own key, computed once from its own `iss` with the public recipe of §12d.2; a missing `app`, another app's key, or an `iss` URL in its place is refused (APP-1..3; change A-1) |
 | `aud` | the `audience` of the capability the call belongs to, from the app's issuer entry (§2.2, §2.6, §16): per-app configuration, not a fixed value (Kin's are `kin-skills`, `kin-agents`, `kin-memory` and `kin-files`) |
 | `sub`, `tenant`, `thread` | copied from the run's message token |
 | `space` | copied from the thread settings |
@@ -480,7 +481,7 @@ The runtime signs it; the app verifies it on every call it receives (§3,
   data; only `aud`, `scope` and `act` differ.
 - **The job call token** (`typ: runtime-job-call+jwt`, `JobCallTokenClaims`)
   is the one exception: a job (§12b) has no person, thread or run, so it
-  carries `iss`, `aud` (the `jobs` capability's audience; Kin's: `kin-files`), `tenant`, `job`, `act` (`runtime`),
+  carries `iss`, `app` (as above), `aud` (the `jobs` capability's audience; Kin's: `kin-files`), `tenant`, `job`, `act` (`runtime`),
   `scope` (`jobs.report`), `jti`, `iat` and `exp` (≤ 60 s), and nothing else.
 - **Verifiers before signers:** Kin's verifiers accept `agent` and `grant`
   before the runtime copies them, and the runtime's verifier accepts them
@@ -545,10 +546,15 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
   | `typ` | Signed by | Object |
   |---|---|---|
   | `app-thread-settings+jwt`, `app-message+jwt`, `app-approval+jwt`, `app-control+jwt`, `app-watch+jwt`, `app-connect+jwt`, `app-connect-confirm+jwt`, `app-connection+jwt`, `app-job+jwt` | the app (ES256) | §2.3, §2.4, §9, §10, §2.2, §12d, §12b |
-  | `runtime-call+jwt` and its job, connect and sync variants | the runtime (EdDSA) | §2.5, §12b, §12d |
-  | `runtime-tool-context+jwt` | the runtime (EdDSA) | §12e |
-  | `runtime-tool+jwt` (change TG-2) | the runtime (EdDSA) | the tool call token, §12f.1 |
-  | `runtime-tool-list+jwt` (change TG-2) | the runtime (EdDSA) | the list token, §12f.2 |
+  | `runtime-call+jwt` | the runtime (EdDSA) | §2.5; **carries `app`** (§2.5) |
+  | `runtime-job-call+jwt` | the runtime (EdDSA) | §2.5, §12b; **carries `app`** |
+  | `runtime-connect-call+jwt` | the runtime (EdDSA) | §12d.4; **carries `app`** |
+  | `runtime-sync-call+jwt` | the runtime (EdDSA) | §12d.6; **carries `app`** (it names no tenant, but is still meant for one app) |
+  | `runtime-tool-context+jwt` | the runtime (EdDSA) | §12e; **does not carry `app`**: it goes to a connected tool (`aud` = the connection, `mcp/con_<id>`), possibly an outside service, which needs no app identity and should not learn one; the connection already belongs to one app |
+  | `runtime-tool+jwt` (change TG-2) | the runtime (EdDSA) | the tool call token, §12f.1; **carries `app`** |
+  | `runtime-tool-list+jwt` (change TG-2) | the runtime (EdDSA) | the list token, §12f.2; **carries `app`** |
+
+  The app-signed `typ`s above carry no `app` claim (their `iss` is the app). The watch token (`app-watch+jwt`) is app-signed; the runtime mints no watch-related token.
 
   Both tool `typ`s are refused at every §2.5 endpoint, and a `runtime-call+jwt` is refused at an app's `tools` endpoint (§12f.3).
 - **Unknown `kid`:** the verifier refetches the issuer's JWKS once, at most
@@ -2033,7 +2039,7 @@ The descriptor decides where tokens go, so it may not move them:
 8. **Report.** After `confirm`, the broker reports
    `ReportConnectCompleted{person, connection_id, scopes_granted,
    expires_at}` to Kin (`app.connections.v1.ConnectReports`) with a
-   **connect call token** (`typ: runtime-connect-call+jwt`: `iss`, `aud` =
+   **connect call token** (`typ: runtime-connect-call+jwt`: `iss`, `app` (§2.5), `aud` =
    the app's `connections` capability audience (Kin's: `kin-files`), `tenant`, `intent` = the intent's `jti`, `act` runtime,
    `scope` `connect.report`, `jti`, `iat`, `exp` ≤ 60 s), from its outbox
    until Kin answers. Kin checks that the intent is one it signed for that
@@ -2148,7 +2154,7 @@ A restore must not bring back anything Kin has destroyed or revoked.
   lost in the restore means the person connects again); job documents
   (Kin's job record retries or ends the job, §12b).
 - **Its token** is a **sync call token** (`typ: runtime-sync-call+jwt`:
-  `iss`, `aud` = the app's `restore` capability audience (Kin's: `kin-files`),
+  `iss`, `app` (§2.5), `aud` = the app's `restore` capability audience (Kin's: `kin-files`),
   `act` runtime, `scope` **`commands.sync`**, `jti`, `iat`, `exp` ≤ 60 s).
   It names no tenant. Kin chose `kin-files` for the same
   reason as `connect.report` (§12d.4): it is the audience for run-less
@@ -2269,7 +2275,7 @@ One per `tools/call`:
 | header `typ`, `alg`, `kid` | `runtime-tool+jwt`, `EdDSA`, a key from the runtime JWKS |
 | `iss` | the runtime's deployment id (the thread's deployment) |
 | `aud` | the app's `tools` audience (or, for a `runtime_token` provider, the provider's name; toolgw design `docs/specs/2026-12-18-toolgw-design.md` §4.2) |
-| `app` | the issuer's app key `ap_…` (§12d.2) |
+| `app` | as defined in §2.5 (the issuer's app key; change A-1) |
 | `sub` | the run's person, whom the app authorises in `tenant` and `space` |
 | `tenant`, `space`, `thread` | copied from the run, as §2.5 |
 | `mjti` | the run's binding (§2.9) |
@@ -2284,7 +2290,7 @@ One per `tools/call`:
 
 ### 12f.2 The list token
 
-For `tools/list` only: an app+tenant service token with its own header `typ` **`runtime-tool-list+jwt`** (so `typ` separates the two tokens, §2.7) and exactly the claims `iss`, `aud` (the app's `tools` audience), `app`, `tenant`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, `jti`, `iat`, `exp` ≤ 60 s. No `sub`, `space`, `thread`, `mjti`, `agent`, `grant`, `label`, `args` or `approval`. The app answers with its **static, tenant-wide catalogue** (no person content); every gate is applied at call time.
+For `tools/list` only: an app+tenant service token with its own header `typ` **`runtime-tool-list+jwt`** (so `typ` separates the two tokens, §2.7) and exactly the claims `iss`, `aud` (the app's `tools` audience), `app` (as defined in §2.5), `tenant`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, `jti`, `iat`, `exp` ≤ 60 s. No `sub`, `space`, `thread`, `mjti`, `agent`, `grant`, `label`, `args` or `approval`. The app answers with its **static, tenant-wide catalogue** (no person content); every gate is applied at call time.
 
 ### 12f.3 What the app checks
 
@@ -3313,3 +3319,14 @@ subjects. Kin accepted this erratum with two additions.
 | TG-2 tool tokens | §12f: the call token `runtime-tool+jwt` (§12f.1) and the list token `runtime-tool-list+jwt` (§12f.2) on the §2.5 call-token model; what the app checks (§12f.3) and what toolgw forwards (§12f.4); both `typ`s in §2.7. Conformance TGW-1..TGW-24. |
 | TG-3 qualified names | §12c: `<provider>/<tool>` for operator-configured providers. |
 | Source | toolgw design `docs/specs/2026-12-18-toolgw-design.md` §7.5 at `f57fea2`, carried over word for word except for headings, cross-references to the design, the §2.2 row and §2.6 placement of TG-1, the written-out provider-name rule of TG-3, the new §2.7 `typ` table, and phase `TG` (the toolgw plan) for the TGW cases. |
+
+### Change A-1 (2026-12-18, agreed with the Kin lead): one meaning of `app` in every runtime token
+
+| Item | Disposition |
+|---|---|
+| The gap | The runtime has emitted `app` in `runtime-call+jwt` since `51152f9` (`internal/appauth/calltoken.go`) as the entry's `iss` URL (one-protocol design §12.5, R2-5), but §2.5's claim table had no row; §12f defined `app` as the `ap_` key. |
+| The decision | **Unify:** `app` is the issuer's app key `ap_…` (§12d.2) in every runtime-minted token that carries it; §2.5 holds the single definition, and §12f refers to it. The app checks it against its own key, computed once from its `iss`. |
+| Which tokens | §2.7's table: `runtime-call+jwt`, `runtime-job-call+jwt`, `runtime-connect-call+jwt`, `runtime-sync-call+jwt`, `runtime-tool+jwt`, `runtime-tool-list+jwt` carry it; `runtime-tool-context+jwt` does not (it goes to connected tools, possibly outside services). |
+| Conformance | APP-1 (missing), APP-2 (another app's key), APP-3 (an `iss` URL instead of the key): each refused; side both. |
+| Runtime code | The runtime must change its call token from the `iss` URL to the `ap_` key (and add `app` to the job, connect and sync call tokens) before an app enforces APP-3. The pin date is the owner's call. |
+

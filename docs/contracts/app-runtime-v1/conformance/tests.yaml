@@ -341,3 +341,6 @@ tests:
   - {id: TGW-22, section: "12f.3", side: app, phase: TG, status: stub, then: "a call token (runtime-tool+jwt) presented on tools/list is refused; any MCP method other than tools/list and tools/call is refused"}
   - {id: TGW-23, section: "12f.3", side: app, phase: TG, status: stub, then: "a reused list-token jti is refused"}
   - {id: TGW-24, section: "12f.3", side: app, phase: TG, status: stub, then: "tools/list for a suspended or unknown tenant is refused"}
+  - {id: APP-1, section: "2.5", side: both, phase: R3, status: stub, then: "a runtime token that must carry app (runtime-call+jwt and its job, connect and sync variants, runtime-tool+jwt, runtime-tool-list+jwt) without an app claim is refused"}
+  - {id: APP-2, section: "2.5", side: both, phase: R3, status: stub, then: "app set to another issuer's ap_ key is refused; the app compares against its own key computed once from its iss with the §12d.2 recipe"}
+  - {id: APP-3, section: "2.5", side: both, phase: R3, status: stub, then: "app given as an iss URL (the form the runtime emitted before change A-1) is refused"}
