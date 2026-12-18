@@ -70,3 +70,13 @@ the contract README. The CAP, HIS, END, RM, TEL and JRN groups come from it.
 They carry phase `R3`: the coverage check only knows R1–R8, and these cases
 must be covered by the end of R3 (the migration's cases before R3 starts).
 JRN (the command journal) is distinct from RST (the contract's restore drill).
+
+## Vector files
+
+Both sides reproduce these with the contract's reference scripts (run from
+the contract directory, `python3 -I reference/<script>`):
+
+| File | Script | Cases |
+|---|---|---|
+| `messages-vectors.json` (README §2.4) | `check_messages.py` | HIS-4 |
+| `key-vectors.json` (README §12d.2) | `check_keys.py` | KEY-1 |

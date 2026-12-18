@@ -170,9 +170,10 @@ tests:
   - {id: CNS-5, section: "12d.4", side: runtime, phase: R7, status: stub, then: "a replayed intent is refused"}
   - {id: CNS-6, section: "12d.4", side: runtime, phase: R7, status: stub, then: "the broker redeems with its own verifier"}
   - {id: CNS-7, section: "12d.4", side: runtime, phase: R7, status: stub, then: "Kin's test client sees no code or token at any point"}
-  - {id: VLT-1, section: "12d.2", side: runtime, phase: R7, status: stub, then: "Kin's identity cannot read, list or write a person's entry"}
+  - {id: VLT-1, section: "12d.2", side: runtime, phase: R7, status: stub, then: "an app's identity cannot read, list or write a person's entry"}
   - {id: VLT-2, section: "12d.2", side: runtime, phase: R7, status: stub, then: "a token idle for max_idle_days is revoked and deleted"}
   - {id: VLT-3, section: "12d.2", side: runtime, phase: R7, status: stub, then: "every mint writes an audit record with no token material"}
+  - {id: VLT-4, section: "12d.2", side: runtime, phase: R7, status: stub, then: "an app's OpenBao identity cannot write, read or list outside conn/<ak>/ (its own app key): another app's conn/<ak'>/<tk>/<connection_id> is refused; and the transit key name conn-<ak>-<tk>-<pk> is accepted by a real OpenBao"}
   - {id: ERS-1, section: "12d.5", side: runtime, phase: R7, status: stub, then: "after erase_subject answers applied, the person's transit key is gone and their entries cannot be decrypted"}
   - {id: ERS-2, section: "12d.5", side: runtime, phase: R7, status: stub, then: "revocation was attempted at a provider with an RFC 7009 endpoint"}
   - {id: ERS-3, section: "12d.5", side: runtime, phase: R7, status: stub, then: "a re-signed erase_subject copy answers stale"}
@@ -249,7 +250,7 @@ tests:
   - {id: HIS-2, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "for an app with context, the messages digest covers exactly the one new message; a request carrying earlier messages is refused"}
   - {id: HIS-3, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a messages digest that does not match the request's messages is refused"}
   - {id: HIS-4, section: "OP 12.8", side: both, phase: R3, status: stub, then: "every vector in messages-vectors.json hashes to its digest"}
-  - {id: HIS-5, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "a continuation (no new message) signs and is accepted with the pinned empty-list digest"}
+  - {id: HIS-5, section: "OP 12.8", side: both, phase: R3, status: stub, then: "a continuation (no new message) signs and is accepted with the pinned empty-list digest"}
   - {id: HIS-6, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a message token with a messages claim stays within the 2 KiB cap"}
   - {id: HIS-7, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "caller-sent history counts at the thread's ceiling; a message label above the ceiling is refused label_above_ceiling; an unknown level is refused"}
   - {id: END-1, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "end_thread cancels running and held runs, emitting approval_resolved{cancelled} before run_stopped with reason thread_ended"}
@@ -311,3 +312,5 @@ tests:
   - {id: CMD-1, section: "9", side: runtime, phase: R3, status: stub, then: "an approval command (§9) or a control command (§10) carrying nbf, or any other unknown member at the top level or at any depth, is refused as an unknown member"}
   - {id: HIS-8, section: "2.4", side: runtime, phase: R3, status: stub, then: "a message token carrying the former history claim is refused as an unknown member"}
   - {id: SND-2, section: "2.4", side: runtime, phase: R3, status: stub, then: "an app message token sent to laenenai.agentruntime.v1.ThreadService/SendMessage is refused once R3 Task 12 lands; the app path is laenenai.agentruntime.threads.v1.ThreadService/SendMessage"}
+  - {id: HIS-9, section: "2.4", side: both, phase: R3, status: stub, then: "for every app, a SendMessage with no messages and no continuation is refused, and a continuation that carries any message or any input_files is refused (invalid_argument); the app never sends either"}
+  - {id: KEY-1, section: "12d.2", side: both, phase: R7, status: stub, then: "every vector in key-vectors.json reproduces: ak, tk (from iss and tenant), pk (from tk as its tn_ string and sub), the mount path and the transit key name"}

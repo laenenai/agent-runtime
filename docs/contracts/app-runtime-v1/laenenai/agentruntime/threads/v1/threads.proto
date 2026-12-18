@@ -9,13 +9,15 @@ package laenenai.agentruntime.threads.v1;
 import "buf/validate/validate.proto";
 import "laenenai/agentruntime/v1/runtime.proto";
 
-// ThreadService creates threads, changes their settings and reports the
-// deployment's model catalog. Each settings request carries a Kin-signed
-// settings document (compact JWS, typ "app-thread-settings+jwt", ES256,
-// verified against Kin's JWKS) whose aud is this runtime's deployment id; any
-// other aud is refused. The signature is the authority; the caller is also
-// authenticated with Kin's service credential (mTLS) as defence in depth. POST
-// only.
+// ThreadService is an app's API to its threads on this runtime: it creates
+// threads, changes their settings, reports the deployment's model catalog,
+// starts runs (SendMessage) and shreds threads and runs. Each request carries
+// an app-signed object (compact JWS, ES256, verified against the app's pinned
+// JWKS): a settings document (typ "app-thread-settings+jwt"), a message token
+// ("app-message+jwt") or a control command ("app-control+jwt"), whose aud is
+// this runtime's deployment id; any other aud is refused. The signature is the
+// authority; the caller is also authenticated with the app's service
+// credential (mTLS) as defence in depth. POST only.
 service ThreadService {
   // CreateThread creates the thread named in the document and stores the
   // settings with it. Repeating it with the same document is a no-op that
@@ -95,9 +97,10 @@ message ShredRunResponse {
 }
 
 // Continuation continues a run that ended awaiting approval (README §9a). It
-// travels as SendMessageRequest.continuation (field 9 of
-// laenenai.agentruntime.v1.SendMessageRequest), with a fresh message token
-// and no new message.
+// travels as SendMessageRequest.continuation (field 4 of
+// laenenai.agentruntime.threads.v1.SendMessageRequest), with a fresh message
+// token whose messages digest is over the empty list, no messages and no
+// input files (README §2.4).
 message Continuation {
   // PrevRunId is the run id of the run that ended awaiting approval.
   string prev_run_id = 1;
@@ -223,8 +226,10 @@ message SendMessageRequest {
   // InputFiles are files the runtime fetches by link before the run starts
   // (README §11.1); the token's `inputs` digest covers them.
   repeated laenenai.agentruntime.v1.InputFile input_files = 3 [(buf.validate.field).repeated = {max_items: 64}];
-  // Continuation continues a run held awaiting approval (README §9a); it
-  // carries no new message.
+  // Continuation continues a run held awaiting approval (README §9a). A
+  // request carries messages or a continuation, never both and never
+  // neither, and a continuation carries no input_files (README §2.4); the
+  // token does not bind this, so the runtime enforces it.
   Continuation continuation = 4;
 }
 

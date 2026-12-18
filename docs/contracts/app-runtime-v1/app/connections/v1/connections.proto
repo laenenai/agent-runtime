@@ -417,7 +417,7 @@ message ConnectionDescriptorClaims {
     }
   ];
   // ClientId is the broker's OAuth client id at the provider. The client
-  // secret, if any, is stored by the app at conn/<tk>/<connection_id>, <tk>
+  // secret, if any, is stored by the app at conn/<ak>/<tk>/<connection_id>, <tk>
   // being the tenancy key (README §12d.2).
   string client_id = 16 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
@@ -452,7 +452,7 @@ message ConnectionDescriptorClaims {
     }
   ];
   // SecretVersion is Kin's own strictly increasing counter of writes to the
-  // connection's secret at conn/<tk>/<connection_id> (README §12d.2); Kin writes the
+  // connection's secret at conn/<ak>/<tk>/<connection_id> (README §12d.2); Kin writes the
   // same number inside the entry. 0 means the connection has no secret. The
   // broker uses the secret only when the entry's number is at least this one
   // (README §12d.6).

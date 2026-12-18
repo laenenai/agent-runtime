@@ -452,7 +452,7 @@ Contract change approved by the owner on 2026-12-18 (`docs/app-send`): every app
 - Modify: `internal/appauth/message.go` — `messageWire.History`/`MessageToken.History` → `Messages` (json `messages`, required); rename `HistoryDigest`/`HistoryMessage` → `MessagesDigest`/`DigestMessage`; a token with a `history` member is refused by the existing unknown-member check
 - Modify: `internal/apigw/app.go` — a `threads.v1` `SendMessage` handler that verifies `app-message+jwt` and checks **one** digest for every app: `token.Messages == MessagesDigest(req.messages)`; with `context`, `len(messages) ≤ 1` (0 only with `continuation`); no `dev_files`, no model (from settings), no sandbox timeout; it calls the same run start as today
 - Modify: `internal/appfake/appfake.go` (`claims["messages"]`, always), `cmd/devissuer/main.go` (request field `messages`, required), `internal/cli/chat/` (sign the digest of the messages it sends, call the `threads.v1` path)
-- Modify: all fixtures and tests that set `history` (`internal/apigw/app_history_test.go`, `app_send_test.go`, `two_apps_integration_test.go`, `internal/appauth/history_test.go`, `internal/cli/chat/chat_test.go`, `cmd/devissuer/main_test.go`), `internal/conformance/migration_test.go` (HIS-8 from pending to covered)
+- Modify: all fixtures and tests that set `history` (`internal/apigw/app_history_test.go`, `app_send_test.go`, `two_apps_integration_test.go`, `internal/appauth/history_test.go`, `internal/cli/chat/chat_test.go`, `cmd/devissuer/main_test.go`), `internal/conformance/migration_test.go` (HIS-8 and HIS-9 from pending to covered)
 
 **Interfaces:**
 - Consumes: `Registry.VerifyMessage`, the capability snapshot (Task 1 of the migration), the run start used by v1 `SendMessage`.
@@ -467,10 +467,11 @@ Contract change approved by the owner on 2026-12-18 (`docs/app-send`): every app
   - `TestContinuationSignsEmptyList` (HIS-5) — a continuation with the `empty-continuation` digest is accepted; with any other digest refused.
   - `TestHistoryClaimRefusedAsUnknown` (HIS-8) — a token carrying `history` (with or without `messages`) → `unauthenticated`, reason unknown member.
   - `TestAppSendMessageNoModelNoDevFiles` — the request type has no such fields (compile-time); the run uses the settings' model.
-  - `TestMessagesVectors` (HIS-4) — every vector in `messages-vectors.json` (6).
+  - `TestMessagesVectors` (HIS-4) — every vector in `messages-vectors.json` (6), built in the exact §2.4 form (snake_case, every field present), not protojson.
+  - `TestSendMessageRequestShape` (HIS-9) — for an app with and an app without `context`: no messages and no `continuation` → `invalid_argument`; a `continuation` with a message → `invalid_argument`; a `continuation` with `input_files` → `invalid_argument`.
 - [ ] **Step 2: Run, expect FAIL.**
 - [ ] **Step 3: Implement** the rename, the handler and the signers; delete the separate "required without context / refused with context" branches (one check now).
-- [ ] **Step 4: Mutations** — each must turn a test red, then revert: (a) skip the digest comparison → `TestMessagesDigestMismatch`; (b) accept a missing `messages` → `TestMessagesClaimRequired`; (c) allow two messages with `context` → `TestMessagesDigestSingleNewMessage`; (d) leave `label` out of the digest input → `TestMessagesDigestMismatch`; (e) accept `history` as an alias → `TestHistoryClaimRefusedAsUnknown`; (f) digest a continuation over anything but `[]` → `TestContinuationSignsEmptyList`.
+- [ ] **Step 4: Mutations** — each must turn a test red, then revert: (a) skip the digest comparison → `TestMessagesDigestMismatch`; (b) accept a missing `messages` → `TestMessagesClaimRequired`; (c) allow two messages with `context` → `TestMessagesDigestSingleNewMessage`; (d) leave `label` out of the digest input → `TestMessagesDigestMismatch`; (e) accept `history` as an alias → `TestHistoryClaimRefusedAsUnknown`; (f) digest a continuation over anything but `[]` → `TestContinuationSignsEmptyList`; (g) accept a continuation carrying `input_files` → `TestSendMessageRequestShape`; (h) accept an empty request → `TestSendMessageRequestShape`.
 - [ ] **Step 5: Run, expect PASS**, plus `proto.TestContractProtoCopy`, `appauth.TestDriftAgainstProto`, `mise exec -- go test ./internal/conformance/ -count=1` and `mise run check`.
 - [ ] **Step 6: Commit** `feat(gateway): app SendMessage on threads.v1 and the required messages digest (contract M-1)`
 

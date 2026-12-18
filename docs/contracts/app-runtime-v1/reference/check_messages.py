@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Checks conformance/history-vectors.json against reference/jcs.py.
+"""Checks conformance/messages-vectors.json (README §2.4) against reference/jcs.py.
 
-  python3 -I reference/check_history.py
+  python3 -I reference/check_messages.py
 
 Each vector's messages are encoded as {"v":1,"messages":[...]}, canonicalized
 with the contract's JCS profile (§9.1) and hashed; the result must equal both the
@@ -15,7 +15,7 @@ import sys
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
-VECTORS = os.path.join(os.path.dirname(HERE), "conformance", "history-vectors.json")
+VECTORS = os.path.join(os.path.dirname(HERE), "conformance", "messages-vectors.json")
 
 
 def _load():

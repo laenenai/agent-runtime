@@ -1506,7 +1506,7 @@
       "side": "runtime",
       "phase": "R7",
       "status": "stub",
-      "then": "Kin's identity cannot read, list or write a person's entry"
+      "then": "an app's identity cannot read, list or write a person's entry"
     },
     {
       "id": "VLT-2",
@@ -1523,6 +1523,14 @@
       "phase": "R7",
       "status": "stub",
       "then": "every mint writes an audit record with no token material"
+    },
+    {
+      "id": "VLT-4",
+      "section": "12d.2",
+      "side": "runtime",
+      "phase": "R7",
+      "status": "stub",
+      "then": "an app's OpenBao identity cannot write, read or list outside conn/<ak>/ (its own app key): another app's conn/<ak'>/<tk>/<connection_id> is refused; and the transit key name conn-<ak>-<tk>-<pk> is accepted by a real OpenBao"
     },
     {
       "id": "ERS-1",
@@ -2135,7 +2143,7 @@
     {
       "id": "HIS-5",
       "section": "OP 12.8",
-      "side": "runtime",
+      "side": "both",
       "phase": "R3",
       "status": "stub",
       "then": "a continuation (no new message) signs and is accepted with the pinned empty-list digest"
@@ -2627,6 +2635,22 @@
       "phase": "R3",
       "status": "stub",
       "then": "an app message token sent to laenenai.agentruntime.v1.ThreadService/SendMessage is refused once R3 Task 12 lands; the app path is laenenai.agentruntime.threads.v1.ThreadService/SendMessage"
+    },
+    {
+      "id": "HIS-9",
+      "section": "2.4",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "for every app, a SendMessage with no messages and no continuation is refused, and a continuation that carries any message or any input_files is refused (invalid_argument); the app never sends either"
+    },
+    {
+      "id": "KEY-1",
+      "section": "12d.2",
+      "side": "both",
+      "phase": "R7",
+      "status": "stub",
+      "then": "every vector in key-vectors.json reproduces: ak, tk (from iss and tenant), pk (from tk as its tn_ string and sub), the mount path and the transit key name"
     }
   ]
 }
