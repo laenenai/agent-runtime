@@ -769,6 +769,7 @@ mod ring_tests {
     fn call_claims(now: i64) -> Value {
         serde_json::json!({
             "iss": "agent-runtime:test",
+            "app": keys::app_key("https://app.example"),
             "aud": "kin-skills",
             "sub": "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
             "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -784,11 +785,12 @@ mod ring_tests {
     }
 
     fn call_expect() -> CallExpect {
-        CallExpect {
-            iss: "agent-runtime:test".into(),
-            aud: "kin-skills".into(),
-            scope: "threads.settings".into(),
-        }
+        CallExpect::new(
+            "agent-runtime:test",
+            "https://app.example",
+            "kin-skills",
+            "threads.settings",
+        )
     }
 
     fn ed_call(ed: &EdFixture, claims: &Value) -> String {
@@ -807,6 +809,7 @@ mod ring_tests {
         let raw = ed_call(&ed, &call_claims(now));
         let claims = verify_call_token(&raw, &keys, &expect, now).unwrap();
         assert_eq!(claims.iss, "agent-runtime:test");
+        assert_eq!(claims.app, keys::app_key("https://app.example"));
         assert_eq!(claims.thread, "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
         assert_eq!(claims.act.kind, "runtime");
 
@@ -828,10 +831,9 @@ mod ring_tests {
                 "Scope",
             ),
             (
-                // §2.5 does not list `app`; Versioning refuses unknown members.
-                "app claim is unknown",
+                "app is an iss URL",
                 serde_json::json!({"app":"https://app.example"}),
-                "Claims",
+                "App",
             ),
             (
                 "act",
@@ -985,6 +987,55 @@ mod ring_tests {
             verify_call_token(&ed_call(&ed, &skill_claims), &keys, &skill_expect, now).unwrap();
         assert_eq!(got.act.kind, "skill");
         assert_eq!(got.scope, "memory.search");
+    }
+
+    #[test]
+    fn verify_call_token_app_claim() {
+        let ed = EdFixture::new("ed-kid");
+        let keys = ed.keys();
+        let now = 1_700_000_000i64;
+        let expect = call_expect();
+        let own_key = keys::app_key("https://app.example");
+        assert_eq!(expect.app, own_key);
+
+        // Valid case: the token carries the verifying app's own ap_ key.
+        let valid = ed_call(&ed, &call_claims(now));
+        let got = verify_call_token(&valid, &keys, &expect, now).unwrap();
+        assert_eq!(got.app, own_key);
+
+        // APP-1: missing app.
+        let mut missing = call_claims(now);
+        missing.as_object_mut().unwrap().remove("app");
+        assert_eq!(
+            verify_call_token(&ed_call(&ed, &missing), &keys, &expect, now).unwrap_err(),
+            VerifyError::App
+        );
+
+        // APP-2: another issuer's ap_ key.
+        let mut other = call_claims(now);
+        other["app"] = Value::from(keys::app_key("https://other.example"));
+        assert_eq!(
+            verify_call_token(&ed_call(&ed, &other), &keys, &expect, now).unwrap_err(),
+            VerifyError::App
+        );
+        let wrong_app_expect = CallExpect::new(
+            "agent-runtime:test",
+            "https://other.example",
+            "kin-skills",
+            "threads.settings",
+        );
+        assert_eq!(
+            verify_call_token(&valid, &keys, &wrong_app_expect, now).unwrap_err(),
+            VerifyError::App
+        );
+
+        // APP-3: an iss URL in place of the key (the pre-A-1 form).
+        let mut iss_url = call_claims(now);
+        iss_url["app"] = Value::from("https://app.example");
+        assert_eq!(
+            verify_call_token(&ed_call(&ed, &iss_url), &keys, &expect, now).unwrap_err(),
+            VerifyError::App
+        );
     }
 
     #[test]
@@ -1373,8 +1424,8 @@ mod ring_tests {
         );
         assert_err(
             &mutate(&|v| v["app"] = Value::from("https://app.example")),
-            VerifyError::Claims,
-            "app is not a §2.5 claim",
+            VerifyError::App,
+            "app is an iss URL",
         );
         assert_err(
             &mutate(&|v| v["unknown"] = Value::from(true)),
@@ -1828,13 +1879,13 @@ mod ring_tests {
     }
 
     fn tool_call_expect() -> ToolCallExpect {
-        ToolCallExpect {
-            iss: "agent-runtime:test".into(),
-            aud: "tools-aud".into(),
-            app: tool_app_key(),
-            scope: "weather".into(),
-            arguments_json: br#"{"city":"Ghent"}"#.to_vec(),
-        }
+        ToolCallExpect::new(
+            "agent-runtime:test",
+            "https://app.example",
+            "tools-aud",
+            "weather",
+            br#"{"city":"Ghent"}"#.to_vec(),
+        )
     }
 
     fn ed_typed(ed: &EdFixture, typ: &str, claims: &Value) -> String {
@@ -1992,7 +2043,13 @@ mod ring_tests {
         assert_err(&bad, VerifyError::Aud, "aud");
         let mut bad = tool_call_claims(now);
         bad["app"] = Value::from("ap_00000000000000000000000000000000");
-        assert_err(&bad, VerifyError::App, "app mismatch");
+        assert_err(&bad, VerifyError::App, "APP-2 another app key");
+        let mut missing_app = tool_call_claims(now);
+        missing_app.as_object_mut().unwrap().remove("app");
+        assert_err(&missing_app, VerifyError::App, "APP-1 missing app");
+        let mut iss_url = tool_call_claims(now);
+        iss_url["app"] = Value::from("https://app.example");
+        assert_err(&iss_url, VerifyError::App, "APP-3 iss URL");
         // The app claim's own format is checked too, even when it matches the
         // expected value.
         let mut bad_app = tool_call_claims(now);
@@ -2069,12 +2126,12 @@ mod ring_tests {
         let ed = EdFixture::new("ed-kid");
         let keys = ed.keys();
         let now = 1_700_000_000i64;
-        let expect = ToolListExpect {
-            iss: "agent-runtime:test".into(),
-            aud: "tools-aud".into(),
-            app: tool_app_key(),
-            tenant: "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
-        };
+        let expect = ToolListExpect::new(
+            "agent-runtime:test",
+            "https://app.example",
+            "tools-aud",
+            "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+        );
         let claims = serde_json::json!({
             "iss": "agent-runtime:test",
             "aud": "tools-aud",
@@ -2182,7 +2239,17 @@ mod ring_tests {
         assert_err(
             &serde_json::json!({"app":"ap_00000000000000000000000000000000"}),
             VerifyError::App,
-            "app",
+            "APP-2 another app key",
+        );
+        assert_err(
+            &serde_json::json!({"app":null}),
+            VerifyError::App,
+            "APP-1 missing app",
+        );
+        assert_err(
+            &serde_json::json!({"app":"https://app.example"}),
+            VerifyError::App,
+            "APP-3 iss URL",
         );
         let mut expired = claims.clone();
         expired["exp"] = Value::from(now - 10);
@@ -2205,14 +2272,16 @@ mod ring_tests {
         let now = 1_700_000_000i64;
 
         // Job call token (§2.5, §12b).
-        let job_expect = JobCallExpect {
-            iss: "agent-runtime:test".into(),
-            aud: "kin-files".into(),
-            tenant: "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
-            job: "job_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
-        };
+        let job_expect = JobCallExpect::new(
+            "agent-runtime:test",
+            "https://app.example",
+            "kin-files",
+            "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "job_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+        );
         let job_claims = serde_json::json!({
             "iss": "agent-runtime:test",
+            "app": keys::app_key("https://app.example"),
             "aud": "kin-files",
             "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
             "job": "job_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -2226,17 +2295,55 @@ mod ring_tests {
         let got = verify_job_call_token(&raw, &keys, &job_expect, now).unwrap();
         assert_eq!(got.job, job_expect.job);
         assert_eq!(got.scope, "jobs.report");
+        assert_eq!(got.app, keys::app_key("https://app.example"));
+        let mut missing = job_claims.clone();
+        missing.as_object_mut().unwrap().remove("app");
+        assert_eq!(
+            verify_job_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &missing),
+                &keys,
+                &job_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
+        let mut other = job_claims.clone();
+        other["app"] = Value::from(keys::app_key("https://other.example"));
+        assert_eq!(
+            verify_job_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &other),
+                &keys,
+                &job_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
+        let mut iss_url = job_claims.clone();
+        iss_url["app"] = Value::from("https://app.example");
+        assert_eq!(
+            verify_job_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &iss_url),
+                &keys,
+                &job_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
         // A real job token has no sub/thread/mjti and is refused as a base call
         // token; the base typ is refused as a job token.
         assert_eq!(
             verify_call_token(
                 &raw,
                 &keys,
-                &CallExpect {
-                    iss: job_expect.iss.clone(),
-                    aud: job_expect.aud.clone(),
-                    scope: "jobs.report".into(),
-                },
+                &CallExpect::new(
+                    "agent-runtime:test",
+                    "https://app.example",
+                    "kin-files",
+                    "jobs.report",
+                ),
                 now
             )
             .unwrap_err(),
@@ -2255,6 +2362,7 @@ mod ring_tests {
         // A base call token cannot carry a run-less scope.
         let base_claims = serde_json::json!({
             "iss": "agent-runtime:test",
+            "app": keys::app_key("https://app.example"),
             "aud": "kin-files",
             "sub": "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
             "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -2271,11 +2379,12 @@ mod ring_tests {
             verify_call_token(
                 &ed_typed(&ed, "runtime-call+jwt", &base_claims),
                 &keys,
-                &CallExpect {
-                    iss: job_expect.iss.clone(),
-                    aud: job_expect.aud.clone(),
-                    scope: "jobs.report".into(),
-                },
+                &CallExpect::new(
+                    "agent-runtime:test",
+                    "https://app.example",
+                    "kin-files",
+                    "jobs.report",
+                ),
                 now,
             )
             .unwrap_err(),
@@ -2313,14 +2422,16 @@ mod ring_tests {
         );
 
         // Connect call token (§2.5, §12d.4).
-        let connect_expect = ConnectCallExpect {
-            iss: "agent-runtime:test".into(),
-            aud: "kin-files".into(),
-            tenant: "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
-            intent: "int_01JFQ7Z8K3M9X2C4V6B8N0P1R3".into(),
-        };
+        let connect_expect = ConnectCallExpect::new(
+            "agent-runtime:test",
+            "https://app.example",
+            "kin-files",
+            "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+            "int_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+        );
         let connect_claims = serde_json::json!({
             "iss": "agent-runtime:test",
+            "app": keys::app_key("https://app.example"),
             "aud": "kin-files",
             "tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
             "intent": "int_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
@@ -2333,6 +2444,43 @@ mod ring_tests {
         let raw = ed_typed(&ed, TYP_RUNTIME_CONNECT_CALL, &connect_claims);
         let got = verify_connect_call_token(&raw, &keys, &connect_expect, now).unwrap();
         assert_eq!(got.intent, connect_expect.intent);
+        assert_eq!(got.app, keys::app_key("https://app.example"));
+        let mut missing = connect_claims.clone();
+        missing.as_object_mut().unwrap().remove("app");
+        assert_eq!(
+            verify_connect_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_CONNECT_CALL, &missing),
+                &keys,
+                &connect_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
+        let mut other = connect_claims.clone();
+        other["app"] = Value::from(keys::app_key("https://other.example"));
+        assert_eq!(
+            verify_connect_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_CONNECT_CALL, &other),
+                &keys,
+                &connect_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
+        let mut iss_url = connect_claims.clone();
+        iss_url["app"] = Value::from("https://app.example");
+        assert_eq!(
+            verify_connect_call_token(
+                &ed_typed(&ed, TYP_RUNTIME_CONNECT_CALL, &iss_url),
+                &keys,
+                &connect_expect,
+                now
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
         assert_eq!(
             verify_connect_call_token(
                 &ed_typed(&ed, TYP_RUNTIME_JOB_CALL, &connect_claims),
@@ -2358,13 +2506,15 @@ mod ring_tests {
 
         // Sync call token (§2.5, §12d.6), both scopes.
         for scope in ["commands.sync", "connections.report"] {
-            let expect = SyncCallExpect {
-                iss: "agent-runtime:test".into(),
-                aud: "kin-files".into(),
-                scope: scope.into(),
-            };
+            let expect = SyncCallExpect::new(
+                "agent-runtime:test",
+                "https://app.example",
+                "kin-files",
+                scope,
+            );
             let claims = serde_json::json!({
                 "iss": "agent-runtime:test",
+                "app": keys::app_key("https://app.example"),
                 "aud": "kin-files",
                 "act": {"kind": "runtime", "name": "agent-runtime", "hash": ""},
                 "scope": scope,
@@ -2373,11 +2523,44 @@ mod ring_tests {
                 "exp": now + 50
             });
             let raw = ed_typed(&ed, TYP_RUNTIME_SYNC_CALL, &claims);
+            let got = verify_sync_call_token(&raw, &keys, &expect, now).unwrap();
+            assert_eq!(got.scope, scope);
+            assert_eq!(got.app, keys::app_key("https://app.example"));
+            let mut missing = claims.clone();
+            missing.as_object_mut().unwrap().remove("app");
             assert_eq!(
-                verify_sync_call_token(&raw, &keys, &expect, now)
-                    .unwrap()
-                    .scope,
-                scope
+                verify_sync_call_token(
+                    &ed_typed(&ed, TYP_RUNTIME_SYNC_CALL, &missing),
+                    &keys,
+                    &expect,
+                    now
+                )
+                .unwrap_err(),
+                VerifyError::App
+            );
+            let mut other = claims.clone();
+            other["app"] = Value::from(keys::app_key("https://other.example"));
+            assert_eq!(
+                verify_sync_call_token(
+                    &ed_typed(&ed, TYP_RUNTIME_SYNC_CALL, &other),
+                    &keys,
+                    &expect,
+                    now
+                )
+                .unwrap_err(),
+                VerifyError::App
+            );
+            let mut iss_url = claims.clone();
+            iss_url["app"] = Value::from("https://app.example");
+            assert_eq!(
+                verify_sync_call_token(
+                    &ed_typed(&ed, TYP_RUNTIME_SYNC_CALL, &iss_url),
+                    &keys,
+                    &expect,
+                    now
+                )
+                .unwrap_err(),
+                VerifyError::App
             );
             let mut with_tenant = claims.clone();
             with_tenant["tenant"] = Value::from("org_01JFQ7Z8K3M9X2C4V6B8N0P1R3");
@@ -2404,6 +2587,47 @@ mod ring_tests {
                 VerifyError::Scope
             );
         }
+    }
+
+    #[test]
+    fn go_minted_call_token_verifies() {
+        // The fixture is minted by the Go runtime's appauth.MintCall (and the
+        // iss-URL form by the same Go signer); the Go conformance test passes a
+        // fresh copy through AR_GO_CALL_TOKEN_FIXTURE.
+        let fixture: Value = match std::env::var("AR_GO_CALL_TOKEN_FIXTURE") {
+            Ok(path) => {
+                let text = std::fs::read_to_string(path).expect("read Go call-token fixture");
+                serde_json::from_str(&text).expect("decode Go call-token fixture")
+            }
+            Err(_) => serde_json::from_str(include_str!("fixtures/go-call-token.json"))
+                .expect("decode checked-in Go call-token fixture"),
+        };
+        let keys: JwkSet = serde_json::from_value(fixture["jwks"].clone()).unwrap();
+        let now = fixture["now"].as_i64().unwrap();
+        let deployment = fixture["deployment_id"].as_str().unwrap();
+        let issuer = fixture["issuer"].as_str().unwrap();
+        let aud = fixture["aud"].as_str().unwrap();
+        let scope = fixture["scope"].as_str().unwrap();
+        let expect = CallExpect::new(deployment, issuer, aud, scope);
+
+        let got =
+            verify_call_token(fixture["token"].as_str().unwrap(), &keys, &expect, now).unwrap();
+        assert_eq!(got.iss, deployment);
+        assert_eq!(got.app, keys::app_key(issuer));
+        assert_eq!(got.aud, aud);
+        assert_eq!(got.scope, scope);
+
+        // The pre-A-1 iss-URL form is refused.
+        assert_eq!(
+            verify_call_token(
+                fixture["iss_url_token"].as_str().unwrap(),
+                &keys,
+                &expect,
+                now,
+            )
+            .unwrap_err(),
+            VerifyError::App
+        );
     }
 
     #[test]
@@ -2438,7 +2662,7 @@ mod ring_tests {
         }
         assert_eq!(
             agent_runtime_sdk::CONTRACT_COMMIT,
-            "2078da42cf6b511aef4f06865c4c13f7c7c5cfe1"
+            "090b9b6a36dcc3cee6fb3168ce4a3aed21be03e1"
         );
     }
 

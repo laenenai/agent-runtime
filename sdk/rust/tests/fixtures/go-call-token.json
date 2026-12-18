@@ -1,0 +1,21 @@
+{
+  "deployment_id": "agent-runtime:test",
+  "issuer": "https://app.example",
+  "aud": "kin-skills",
+  "scope": "threads.settings",
+  "now": 1700000000,
+  "jwks": {
+    "keys": [
+      {
+        "use": "sig",
+        "kty": "OKP",
+        "kid": "go-runtime-kid",
+        "crv": "Ed25519",
+        "alg": "EdDSA",
+        "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+      }
+    ]
+  },
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImdvLXJ1bnRpbWUta2lkIiwidHlwIjoicnVudGltZS1jYWxsK2p3dCJ9.eyJpc3MiOiJhZ2VudC1ydW50aW1lOnRlc3QiLCJhdWQiOiJraW4tc2tpbGxzIiwiYXBwIjoiYXBfYTE5ZTdmYzJmN2ViMjE0ODFiZmVhMTMyNDFlOWI1ZjciLCJzdWIiOiJpZG5fMDFKRlE3WjhLM005WDJDNFY2QjhOMFAxUjMiLCJ0ZW5hbnQiOiJvcmdfMDFKRlE3WjhLM005WDJDNFY2QjhOMFAxUjMiLCJzcGFjZSI6InNwY18wMUpGUTdaOEszTTlYMkM0VjZCOE4wUDFSMyIsInRocmVhZCI6InRocl8wMUpGUTdaOEszTTlYMkM0VjZCOE4wUDFSMyIsIm1qdGkiOiJqdGlfMDFKRlE3WjhLM005WDJDNFY2QjhOMFAxUjMiLCJhY3QiOnsia2luZCI6InJ1bnRpbWUiLCJuYW1lIjoiYWdlbnQtcnVudGltZSIsImhhc2giOiIifSwic2NvcGUiOiJ0aHJlYWRzLnNldHRpbmdzIiwianRpIjoiNGYwNzIyNjI3NzdlMzllYTFiY2I2M2EzYjJhNTk2YzkiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMDA2MH0.po_Eu7-81yM7ilmp6ywnOu6yrMz-9sGUm4tuh0yICjy2NEqpMC_0qRnKentaIimFqTrR1ret2F-ynyHpw-4mBw",
+  "iss_url_token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImdvLXJ1bnRpbWUta2lkIiwidHlwIjoicnVudGltZS1jYWxsK2p3dCJ9.eyJhY3QiOnsiaGFzaCI6IiIsImtpbmQiOiJydW50aW1lIiwibmFtZSI6ImFnZW50LXJ1bnRpbWUifSwiYXBwIjoiaHR0cHM6Ly9hcHAuZXhhbXBsZSIsImF1ZCI6Imtpbi1za2lsbHMiLCJleHAiOjE3MDAwMDAwNjAsImlhdCI6MTcwMDAwMDAwMCwiaXNzIjoiYWdlbnQtcnVudGltZTp0ZXN0IiwianRpIjoiaXNzX3VybF9qdGkiLCJtanRpIjoianRpXzAxSkZRN1o4SzNNOVgyQzRWNkI4TjBQMVIzIiwic2NvcGUiOiJ0aHJlYWRzLnNldHRpbmdzIiwic3BhY2UiOiJzcGNfMDFKRlE3WjhLM005WDJDNFY2QjhOMFAxUjMiLCJzdWIiOiJpZG5fMDFKRlE3WjhLM005WDJDNFY2QjhOMFAxUjMiLCJ0ZW5hbnQiOiJvcmdfMDFKRlE3WjhLM005WDJDNFY2QjhOMFAxUjMiLCJ0aHJlYWQiOiJ0aHJfMDFKRlE3WjhLM005WDJDNFY2QjhOMFAxUjMifQ.bsXXnopxRAO3eJ2QD3WmYOI8tv84TnHD1pDuDjTQZAW48L6VxxGwESEoPkwcLgvfn7RJFyVCxt9zhlfS0F1yCw"
+}

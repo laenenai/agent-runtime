@@ -29,9 +29,36 @@ const MAX_TOKEN_BYTES: usize = 2048;
 /// The expected endpoint context for a call token (contract §2.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallExpect {
+    /// The runtime's deployment id expected in the token's `iss`.
     pub iss: String,
+    /// The verifying app's own `ap_` key, derived from its issuer URL by
+    /// [`CallExpect::new`] with the §12d.2 recipe.
+    pub app: String,
     pub aud: String,
     pub scope: String,
+}
+
+impl CallExpect {
+    /// Build an expectation for a verifying app. `iss` is the runtime
+    /// deployment id the token must carry; `issuer` is the verifying app's own
+    /// issuer URL (the entry `iss` in its configuration), from which the
+    /// expected `app` key is derived once with [`crate::keys::app_key`].
+    pub fn new(
+        iss: impl Into<String>,
+        issuer: impl Into<String>,
+        aud: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        let iss = iss.into();
+        let issuer = issuer.into();
+        let app = crate::keys::app_key(&issuer);
+        Self {
+            iss,
+            app,
+            aud: aud.into(),
+            scope: scope.into(),
+        }
+    }
 }
 
 /// Refusals from runtime-token verification. Each names a rule, never a value.
@@ -85,6 +112,8 @@ pub struct Actor {
 #[serde(deny_unknown_fields)]
 pub struct CallTokenClaims {
     pub iss: String,
+    #[serde(default)]
+    pub app: String,
     pub aud: String,
     pub sub: String,
     pub tenant: String,
@@ -118,6 +147,7 @@ pub fn verify_call_token(
     if claims.aud != expect.aud {
         return Err(VerifyError::Aud);
     }
+    check_app_claim(&claims.app, &expect.app)?;
     if claims.scope != expect.scope {
         return Err(VerifyError::Scope);
     }
@@ -125,6 +155,7 @@ pub fn verify_call_token(
     for id in [
         &claims.iss,
         &claims.aud,
+        &claims.app,
         &claims.sub,
         &claims.tenant,
         &claims.thread,
@@ -279,6 +310,13 @@ fn valid_app_key(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn check_app_claim(claims: &str, expected: &str) -> Result<(), VerifyError> {
+    if claims.is_empty() || claims != expected || !valid_app_key(claims) {
+        return Err(VerifyError::App);
+    }
+    Ok(())
+}
+
 fn valid_sha256(s: &str) -> bool {
     s.len() == 71
         && s.starts_with("sha256:")
@@ -408,11 +446,37 @@ fn valid_label(label: &Label) -> bool {
 /// as received; the verifier recomputes the action hash v1 over it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallExpect {
+    /// The runtime deployment id expected in the token's `iss`.
     pub iss: String,
-    pub aud: String,
+    /// The verifying app's own `ap_` key, derived from its issuer URL by
+    /// [`ToolCallExpect::new`] with the §12d.2 recipe.
     pub app: String,
+    pub aud: String,
     pub scope: String,
     pub arguments_json: Vec<u8>,
+}
+
+impl ToolCallExpect {
+    /// Build an expectation for a verifying app. `iss` is the runtime
+    /// deployment id; `issuer` is the verifying app's own issuer URL, from
+    /// which the expected `app` key is derived once.
+    pub fn new(
+        iss: impl Into<String>,
+        issuer: impl Into<String>,
+        aud: impl Into<String>,
+        scope: impl Into<String>,
+        arguments_json: impl Into<Vec<u8>>,
+    ) -> Self {
+        let iss = iss.into();
+        let issuer = issuer.into();
+        Self {
+            iss,
+            app: crate::keys::app_key(&issuer),
+            aud: aud.into(),
+            scope: scope.into(),
+            arguments_json: arguments_json.into(),
+        }
+    }
 }
 
 /// The verified claims of `runtime-tool+jwt` (contract §12f.1).
@@ -420,8 +484,9 @@ pub struct ToolCallExpect {
 #[serde(deny_unknown_fields)]
 pub struct ToolCallClaims {
     pub iss: String,
-    pub aud: String,
+    #[serde(default)]
     pub app: String,
+    pub aud: String,
     pub sub: String,
     pub tenant: String,
     pub space: String,
@@ -477,18 +542,14 @@ pub fn verify_tool_token(
     if claims.aud != expect.aud {
         return Err(VerifyError::Aud);
     }
-    if claims.app != expect.app {
-        return Err(VerifyError::App);
-    }
+    check_app_claim(&claims.app, &expect.app)?;
     if claims.scope != expect.scope {
         return Err(VerifyError::Scope);
-    }
-    if !valid_app_key(&claims.app) {
-        return Err(VerifyError::App);
     }
     for id in [
         &claims.iss,
         &claims.aud,
+        &claims.app,
         &claims.sub,
         &claims.tenant,
         &claims.thread,
@@ -539,10 +600,34 @@ pub fn verify_tool_token(
 /// contract §12f.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolListExpect {
+    /// The runtime deployment id expected in the token's `iss`.
     pub iss: String,
-    pub aud: String,
+    /// The verifying app's own `ap_` key, derived from its issuer URL by
+    /// [`ToolListExpect::new`] with the §12d.2 recipe.
     pub app: String,
+    pub aud: String,
     pub tenant: String,
+}
+
+impl ToolListExpect {
+    /// Build an expectation for a verifying app. `iss` is the runtime
+    /// deployment id; `issuer` is the verifying app's own issuer URL, from
+    /// which the expected `app` key is derived once.
+    pub fn new(
+        iss: impl Into<String>,
+        issuer: impl Into<String>,
+        aud: impl Into<String>,
+        tenant: impl Into<String>,
+    ) -> Self {
+        let iss = iss.into();
+        let issuer = issuer.into();
+        Self {
+            iss,
+            app: crate::keys::app_key(&issuer),
+            aud: aud.into(),
+            tenant: tenant.into(),
+        }
+    }
 }
 
 /// The verified claims of `runtime-tool-list+jwt` (contract §12f.2).
@@ -550,8 +635,9 @@ pub struct ToolListExpect {
 #[serde(deny_unknown_fields)]
 pub struct ToolListClaims {
     pub iss: String,
-    pub aud: String,
+    #[serde(default)]
     pub app: String,
+    pub aud: String,
     pub tenant: String,
     pub act: Actor,
     pub scope: String,
@@ -597,16 +683,17 @@ pub fn verify_tool_list_token(
     if claims.aud != expect.aud {
         return Err(VerifyError::Aud);
     }
-    if claims.app != expect.app {
-        return Err(VerifyError::App);
-    }
+    check_app_claim(&claims.app, &expect.app)?;
     if claims.tenant != expect.tenant {
         return Err(VerifyError::Claims);
     }
-    if !valid_app_key(&claims.app) {
-        return Err(VerifyError::App);
-    }
-    for id in [&claims.iss, &claims.aud, &claims.tenant, &claims.jti] {
+    for id in [
+        &claims.iss,
+        &claims.aud,
+        &claims.app,
+        &claims.tenant,
+        &claims.jti,
+    ] {
         if !valid_contract_id(id) {
             return Err(VerifyError::Claims);
         }
@@ -623,10 +710,37 @@ pub fn verify_tool_list_token(
 /// §12b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCallExpect {
+    /// The runtime deployment id expected in the token's `iss`.
     pub iss: String,
+    /// The verifying app's own `ap_` key, derived from its issuer URL by
+    /// [`JobCallExpect::new`] with the §12d.2 recipe.
+    pub app: String,
     pub aud: String,
     pub tenant: String,
     pub job: String,
+}
+
+impl JobCallExpect {
+    /// Build an expectation for a verifying app. `iss` is the runtime
+    /// deployment id; `issuer` is the verifying app's own issuer URL, from
+    /// which the expected `app` key is derived once.
+    pub fn new(
+        iss: impl Into<String>,
+        issuer: impl Into<String>,
+        aud: impl Into<String>,
+        tenant: impl Into<String>,
+        job: impl Into<String>,
+    ) -> Self {
+        let iss = iss.into();
+        let issuer = issuer.into();
+        Self {
+            iss,
+            app: crate::keys::app_key(&issuer),
+            aud: aud.into(),
+            tenant: tenant.into(),
+            job: job.into(),
+        }
+    }
 }
 
 /// The verified claims of `runtime-job-call+jwt`.
@@ -634,6 +748,8 @@ pub struct JobCallExpect {
 #[serde(deny_unknown_fields)]
 pub struct JobCallTokenClaims {
     pub iss: String,
+    #[serde(default)]
+    pub app: String,
     pub aud: String,
     pub tenant: String,
     pub job: String,
@@ -658,12 +774,14 @@ pub fn verify_job_call_token(
     if claims.aud != expect.aud {
         return Err(VerifyError::Aud);
     }
+    check_app_claim(&claims.app, &expect.app)?;
     if claims.tenant != expect.tenant || claims.job != expect.job {
         return Err(VerifyError::Claims);
     }
     for id in [
         &claims.iss,
         &claims.aud,
+        &claims.app,
         &claims.tenant,
         &claims.job,
         &claims.jti,
@@ -684,10 +802,37 @@ pub fn verify_job_call_token(
 /// §2.5, §12d.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectCallExpect {
+    /// The runtime deployment id expected in the token's `iss`.
     pub iss: String,
+    /// The verifying app's own `ap_` key, derived from its issuer URL by
+    /// [`ConnectCallExpect::new`] with the §12d.2 recipe.
+    pub app: String,
     pub aud: String,
     pub tenant: String,
     pub intent: String,
+}
+
+impl ConnectCallExpect {
+    /// Build an expectation for a verifying app. `iss` is the runtime
+    /// deployment id; `issuer` is the verifying app's own issuer URL, from
+    /// which the expected `app` key is derived once.
+    pub fn new(
+        iss: impl Into<String>,
+        issuer: impl Into<String>,
+        aud: impl Into<String>,
+        tenant: impl Into<String>,
+        intent: impl Into<String>,
+    ) -> Self {
+        let iss = iss.into();
+        let issuer = issuer.into();
+        Self {
+            iss,
+            app: crate::keys::app_key(&issuer),
+            aud: aud.into(),
+            tenant: tenant.into(),
+            intent: intent.into(),
+        }
+    }
 }
 
 /// The verified claims of `runtime-connect-call+jwt`.
@@ -695,6 +840,8 @@ pub struct ConnectCallExpect {
 #[serde(deny_unknown_fields)]
 pub struct ConnectCallTokenClaims {
     pub iss: String,
+    #[serde(default)]
+    pub app: String,
     pub aud: String,
     pub tenant: String,
     pub intent: String,
@@ -720,12 +867,14 @@ pub fn verify_connect_call_token(
     if claims.aud != expect.aud {
         return Err(VerifyError::Aud);
     }
+    check_app_claim(&claims.app, &expect.app)?;
     if claims.tenant != expect.tenant || claims.intent != expect.intent {
         return Err(VerifyError::Claims);
     }
     for id in [
         &claims.iss,
         &claims.aud,
+        &claims.app,
         &claims.tenant,
         &claims.intent,
         &claims.jti,
@@ -746,9 +895,34 @@ pub fn verify_connect_call_token(
 /// §2.5, §12d.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncCallExpect {
+    /// The runtime deployment id expected in the token's `iss`.
     pub iss: String,
+    /// The verifying app's own `ap_` key, derived from its issuer URL by
+    /// [`SyncCallExpect::new`] with the §12d.2 recipe.
+    pub app: String,
     pub aud: String,
     pub scope: String,
+}
+
+impl SyncCallExpect {
+    /// Build an expectation for a verifying app. `iss` is the runtime
+    /// deployment id; `issuer` is the verifying app's own issuer URL, from
+    /// which the expected `app` key is derived once.
+    pub fn new(
+        iss: impl Into<String>,
+        issuer: impl Into<String>,
+        aud: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        let iss = iss.into();
+        let issuer = issuer.into();
+        Self {
+            iss,
+            app: crate::keys::app_key(&issuer),
+            aud: aud.into(),
+            scope: scope.into(),
+        }
+    }
 }
 
 /// The verified claims of `runtime-sync-call+jwt`.
@@ -756,6 +930,8 @@ pub struct SyncCallExpect {
 #[serde(deny_unknown_fields)]
 pub struct SyncCallTokenClaims {
     pub iss: String,
+    #[serde(default)]
+    pub app: String,
     pub aud: String,
     pub act: Actor,
     pub scope: String,
@@ -779,10 +955,17 @@ pub fn verify_sync_call_token(
     if claims.aud != expect.aud {
         return Err(VerifyError::Aud);
     }
+    check_app_claim(&claims.app, &expect.app)?;
     if claims.scope != expect.scope {
         return Err(VerifyError::Scope);
     }
-    for id in [&claims.iss, &claims.aud, &claims.scope, &claims.jti] {
+    for id in [
+        &claims.iss,
+        &claims.aud,
+        &claims.app,
+        &claims.scope,
+        &claims.jti,
+    ] {
         if !valid_contract_id(id) {
             return Err(VerifyError::Claims);
         }

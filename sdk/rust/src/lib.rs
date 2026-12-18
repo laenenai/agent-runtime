@@ -15,4 +15,4 @@ pub mod secret;
 pub mod verify;
 
 /// The commit of the contract tree the crate's vectors were copied from.
-pub const CONTRACT_COMMIT: &str = "2078da42cf6b511aef4f06865c4c13f7c7c5cfe1";
+pub const CONTRACT_COMMIT: &str = "090b9b6a36dcc3cee6fb3168ce4a3aed21be03e1";

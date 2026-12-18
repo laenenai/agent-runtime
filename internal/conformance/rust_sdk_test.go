@@ -3,6 +3,7 @@ package conformance_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
 // TestRustVectorsMatchContract keeps the self-contained copies under
@@ -81,6 +84,107 @@ func TestRustDefaultFeaturesNoArbitraryPrecision(t *testing.T) {
 	}
 }
 
+// TestGoCallTokenVerifiesInRust proves a runtime-call+jwt minted by the Go
+// runtime's appauth.MintCall verifies in the Rust SDK with the issuer's ap_ key,
+// and that the pre-A-1 iss-URL form is refused by the Rust verifier.
+func TestGoCallTokenVerifiesInRust(t *testing.T) {
+	t.Parallel()
+
+	seed := bytes.Repeat([]byte{7}, ed25519.SeedSize)
+	signer := toolauth.NewSigner(ed25519.NewKeyFromSeed(seed), "go-runtime-kid")
+	now := time.Unix(1_700_000_000, 0).UTC()
+	const (
+		issuerID     = "https://app.example"
+		deploymentID = "agent-runtime:test"
+	)
+	binding := appauth.RunBinding{
+		App:    tenancy.IssuerKeyFor(issuerID).String(),
+		Sub:    "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		Tenant: "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		Thread: "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		Space:  "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+		MJTI:   "jti_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
+	}
+	token, err := appauth.MintCall(
+		signer,
+		deploymentID,
+		binding,
+		"kin-skills",
+		"threads.settings",
+		appauth.Act{Kind: "runtime", Name: "agent-runtime"},
+		now,
+	)
+	if err != nil {
+		t.Fatalf("MintCall: %v", err)
+	}
+
+	// The same claims with app set to the issuer URL (the pre-A-1 form), signed
+	// with the same runtime key.
+	issURLClaims, err := json.Marshal(map[string]any{
+		"iss":    deploymentID,
+		"app":    issuerID,
+		"aud":    "kin-skills",
+		"sub":    binding.Sub,
+		"tenant": binding.Tenant,
+		"space":  binding.Space,
+		"thread": binding.Thread,
+		"mjti":   binding.MJTI,
+		"act":    map[string]any{"kind": "runtime", "name": "agent-runtime", "hash": ""},
+		"scope":  "threads.settings",
+		"jti":    "iss_url_jti",
+		"iat":    now.Unix(),
+		"exp":    now.Unix() + 60,
+	})
+	if err != nil {
+		t.Fatalf("marshal iss-URL claims: %v", err)
+	}
+	issURLToken, err := signer.SignCompact("runtime-call+jwt", issURLClaims)
+	if err != nil {
+		t.Fatalf("sign iss-URL call token: %v", err)
+	}
+
+	fixture, err := json.Marshal(struct {
+		DeploymentID string          `json:"deployment_id"`
+		Issuer       string          `json:"issuer"`
+		Aud          string          `json:"aud"`
+		Scope        string          `json:"scope"`
+		Now          int64           `json:"now"`
+		JWKS         json.RawMessage `json:"jwks"`
+		Token        string          `json:"token"`
+		IssURLToken  string          `json:"iss_url_token"`
+	}{
+		DeploymentID: deploymentID,
+		Issuer:       issuerID,
+		Aud:          "kin-skills",
+		Scope:        "threads.settings",
+		Now:          now.Unix(),
+		JWKS:         signer.JWKS(),
+		Token:        token,
+		IssURLToken:  issURLToken,
+	})
+	if err != nil {
+		t.Fatalf("marshal fixture: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "go-call-token.json")
+	if err := os.WriteFile(path, fixture, 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	rustDir := filepath.Join("..", "..", "sdk", "rust")
+	cmd := exec.CommandContext(ctx, "cargo", "test", "--test", "vectors", "go_minted_call_token") // #nosec G204 -- fixed tool and arguments.
+	cmd.Dir = rustDir
+	cmd.Env = append(os.Environ(), "AR_GO_CALL_TOKEN_FIXTURE="+path)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Rust SDK go_minted_call_token_verifies: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "go_minted_call_token_verifies") {
+		t.Fatalf("Rust test filter did not run:\n%s", out)
+	}
+}
+
 // TestRustSignedObjectsVerify proves the objects the Rust core signed are
 // accepted by the runtime's real verifiers.
 func TestRustSignedObjectsVerify(t *testing.T) {
@@ -112,6 +216,7 @@ func TestRustSignedObjectsVerify(t *testing.T) {
 	cfg := "deployment_id: " + fixture.DeploymentID + "\n" +
 		"issuers:\n" +
 		"  - iss: " + fixture.Issuer + "\n" +
+		"    name: example-app\n" +
 		"    jwks_url: " + srv.URL + "\n" +
 		"    dev: true\n"
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
