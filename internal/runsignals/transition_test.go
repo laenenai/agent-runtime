@@ -2,6 +2,7 @@ package runsignals_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -88,6 +89,45 @@ func TestTransitionIsSingleWriter(t *testing.T) {
 	}
 	if rec.State != approvalstate.StateDecided || rec.Version != 2 {
 		t.Fatalf("stored record = %+v, want decided version 2", rec)
+	}
+}
+
+// TestTransitionRejectsAnotherRunsApprovalKey proves the object only writes
+// approval records belonging to its own run, so a Transition cannot change
+// another run's approval by naming its key.
+func TestTransitionRejectsAnotherRunsApprovalKey(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	ing := testenv.RestateEndpoint(t, restate.Reflect(&runsignals.Object{Approvals: approvals}))
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	objKey, err := runsignals.ObjectKey(tk, "run-1")
+	if err != nil {
+		t.Fatalf("runsignals.ObjectKey: %v", err)
+	}
+	otherKey, err := approvalstate.Key(tk, "run-2", "aw_2")
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	var out runsignals.TransitionResult
+	err = ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: otherKey,
+		From:        runsignals.StateNone,
+		To:          approvalstate.StatePending,
+		Author:      "run:run-1",
+	}, &out)
+	if err == nil {
+		t.Fatalf("Transition with another run's approval key succeeded: %+v", out)
+	}
+	if _, err := approvals.Get(ctx, otherKey); !errors.Is(err, approvalstate.ErrNotFound) {
+		t.Fatalf("other run's approval = %v, want ErrNotFound", err)
 	}
 }
 

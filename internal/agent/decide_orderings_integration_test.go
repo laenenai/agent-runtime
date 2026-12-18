@@ -41,11 +41,13 @@ import (
 // record stays decided in the store.
 type toggleApprovalStore struct {
 	*approvalstate.Store
-	fail atomic.Bool
+	fail  atomic.Bool
+	reads atomic.Int32
 }
 
 func (s *toggleApprovalStore) Get(ctx context.Context, key string) (approvalstate.Record, error) {
 	if s.fail.Load() {
+		s.reads.Add(1)
 		return approvalstate.Record{}, errors.New("approval store unavailable")
 	}
 	return s.Store.Get(ctx, key)
@@ -369,6 +371,10 @@ func TestDecideOrderings(t *testing.T) {
 		}
 		if out.StopReason != "stopped" {
 			t.Errorf("StopReason = %q, want stopped", out.StopReason)
+		}
+		const wantFailedReads = 3
+		if got := h.runReader.reads.Load(); got != wantFailedReads {
+			t.Errorf("failed approval reads = %d, want %d before stopping", got, wantFailedReads)
 		}
 		if got := h.tool.calls.Load(); got != 0 {
 			t.Errorf("tool calls = %d, want 0", got)

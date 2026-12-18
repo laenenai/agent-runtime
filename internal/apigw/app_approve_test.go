@@ -29,6 +29,7 @@ import (
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
@@ -406,18 +407,21 @@ func approveCtx(t *testing.T) context.Context {
 func TestAppApproveIDsMustMatch(t *testing.T) {
 	f := newApproveFixture(t, approveFixtureOpts{})
 	ctx := approveCtx(t)
-	raw := f.command()
-	for name, req := range map[string]*v1.ApproveRequest{
-		"run":      {RunId: "r2", ApprovalId: approvalID, Approved: true, AppApproval: raw},
-		"approval": {RunId: approvalRun, ApprovalId: "aw2", Approved: true, AppApproval: raw},
-		"approved": {RunId: approvalRun, ApprovalId: approvalID, Approved: false, AppApproval: raw},
-	} {
-		err := func() error {
-			_, err := f.runs.Approve(ctx, connect.NewRequest(req))
-			return err
-		}()
-		if err == nil {
-			t.Errorf("%s mismatch: Approve succeeded, want refusal", name)
+	cases := []struct {
+		name   string
+		mutate func(*v1.ApproveRequest)
+	}{
+		{name: "run", mutate: func(r *v1.ApproveRequest) { r.RunId = "r2" }},
+		{name: "approval", mutate: func(r *v1.ApproveRequest) { r.ApprovalId = "aw2" }},
+		{name: "approved", mutate: func(r *v1.ApproveRequest) { r.Approved = false }},
+		{name: "confirmation", mutate: func(r *v1.ApproveRequest) { r.Confirmation = "other" }},
+	}
+	for _, tc := range cases {
+		raw := f.command()
+		req := approveRequest(approvalRun, approvalID, raw, true)
+		tc.mutate(req.Msg)
+		if _, err := f.runs.Approve(ctx, req); err == nil {
+			t.Errorf("%s mismatch: Approve succeeded, want refusal", tc.name)
 		}
 	}
 	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
@@ -476,6 +480,73 @@ func TestAppApproveBindings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppApproveRecordBindings(t *testing.T) {
+	at := appauth.InternalThreadID(approvalIssuer, approvalThread)
+	base := runrecord.Record{
+		TenantKey: tenancy.KeyFor(approvalIssuer, approvalTenant),
+		IssuerKey: tenancy.IssuerKeyFor(approvalIssuer),
+		AT:        at,
+		MJTI:      approvalMJTI,
+		State:     runrecord.StateRunning,
+	}
+	refused := func(t *testing.T, f *approveFixture) {
+		t.Helper()
+		ctx := approveCtx(t)
+		raw := f.command()
+		_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+		if connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Fatalf("Approve code = %v, want PermissionDenied (err: %v)", connect.CodeOf(err), err)
+		}
+		if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+			t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+		}
+	}
+	t.Run("issuer", func(t *testing.T) {
+		f := newApproveFixture(t, approveFixtureOpts{})
+		rec := base
+		rec.IssuerKey = tenancy.IssuerKeyFor("https://other.example")
+		if err := f.records.Put(approveCtx(t), approvalRun, rec); err != nil {
+			t.Fatalf("runrecord.Put: %v", err)
+		}
+		refused(t, f)
+	})
+	t.Run("tenant", func(t *testing.T) {
+		f := newApproveFixture(t, approveFixtureOpts{})
+		ctx := approveCtx(t)
+		kv, err := f.js.KeyValue(ctx, runrecord.BucketRuns)
+		if err != nil {
+			t.Fatalf("open runs bucket: %v", err)
+		}
+		key, err := runrecord.Key(base.TenantKey, approvalRun)
+		if err != nil {
+			t.Fatalf("runrecord.Key: %v", err)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"tenant_key": tenancy.KeyFor(approvalIssuer, "other-tenant").String(),
+			"issuer_key": base.IssuerKey.String(),
+			"at":         base.AT,
+			"mjti":       base.MJTI,
+			"state":      base.State,
+		})
+		if err != nil {
+			t.Fatalf("encode record: %v", err)
+		}
+		if _, err := kv.Put(ctx, key, raw); err != nil {
+			t.Fatalf("put record: %v", err)
+		}
+		refused(t, f)
+	})
+	t.Run("pending approval", func(t *testing.T) {
+		f := newApproveFixture(t, approveFixtureOpts{})
+		rec := base
+		rec.PendingApproval = "aw-other"
+		if err := f.records.Put(approveCtx(t), approvalRun, rec); err != nil {
+			t.Fatalf("runrecord.Put: %v", err)
+		}
+		refused(t, f)
+	})
 }
 
 func TestAppApproveOtherTenantKey(t *testing.T) {
@@ -571,8 +642,9 @@ func TestApproveWithoutAppApprovalUnauthenticated(t *testing.T) {
 			req.Header().Set("Authorization", header)
 		}
 		_, err := f.runs.Approve(ctx, req)
-		if connect.CodeOf(err) != connect.CodeUnauthenticated {
-			t.Errorf("Approve without app_approval (header=%q) code = %v, want Unauthenticated (err: %v)", header, connect.CodeOf(err), err)
+		if connect.CodeOf(err) != connect.CodeUnauthenticated || err == nil ||
+			!strings.Contains(err.Error(), "app approval") {
+			t.Errorf("Approve without app_approval (header=%q) code = %v, err = %v; want Unauthenticated naming the missing app approval", header, connect.CodeOf(err), err)
 		}
 	}
 	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
@@ -611,6 +683,36 @@ func TestAppApproveConfirmation(t *testing.T) {
 		Confirmation: "delete 7", AppApproval: right,
 	})); err != nil {
 		t.Fatalf("right confirmation: %v", err)
+	}
+}
+
+func TestAppApproveConfirmationMismatchLimit(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{level: "double", phrase: "delete 7"})
+	ctx := approveCtx(t)
+	for i := 0; i < agent.MaxConfirmationAttempts; i++ {
+		raw := f.commandWith(map[string]any{"confirmation": "delete wrong"})
+		_, err := f.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+			RunId: approvalRun, ApprovalId: approvalID, Approved: true,
+			Confirmation: "delete wrong", AppApproval: raw,
+		}))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("mismatch %d code = %v, want InvalidArgument (err: %v)", i+1, connect.CodeOf(err), err)
+		}
+		if i+1 < agent.MaxConfirmationAttempts {
+			if f.sender.transitionHits != 0 {
+				t.Fatalf("transition hits after mismatch %d = %d, want 0", i+1, f.sender.transitionHits)
+			}
+			continue
+		}
+		if f.sender.transitionHits != 1 {
+			t.Fatalf("transition hits after the last mismatch = %d, want 1", f.sender.transitionHits)
+		}
+		if f.sender.transitionIn.Decision != "reject" || f.sender.transitionIn.Outcome != agent.ReasonConfirmationFailed {
+			t.Errorf("transition input = %+v, want reject with confirmation failed", f.sender.transitionIn)
+		}
+		if f.sender.deliverHits != 1 {
+			t.Errorf("delivery hits = %d, want 1", f.sender.deliverHits)
+		}
 	}
 }
 
@@ -662,6 +764,13 @@ func TestAppApproveRecordsApprover(t *testing.T) {
 	}
 	if f.sender.transitionIn.ApprovalKey != f.approvalKey {
 		t.Errorf("Transition ApprovalKey = %q, want approval key", f.sender.transitionIn.ApprovalKey)
+	}
+	objKey, err := runsignals.ObjectKey(tenancy.KeyFor(approvalIssuer, approvalTenant), approvalRun)
+	if err != nil {
+		t.Fatalf("runsignals.ObjectKey: %v", err)
+	}
+	if want := "RunSignals/" + objKey + "/Transition"; f.sender.transitionKeys != want {
+		t.Errorf("transition call = %q, want %q", f.sender.transitionKeys, want)
 	}
 	if f.sender.deliverKey != "ApprovalDelivery//Deliver" {
 		t.Errorf("delivery key = %q, want ApprovalDelivery/Deliver", f.sender.deliverKey)
