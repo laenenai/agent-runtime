@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 // Client speaks the envd HTTP API over any stream the caller can dial: a
@@ -51,8 +51,8 @@ func (t noTraceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // Exec runs req in the sandbox. Each output frame is passed to onFrame as it
 // arrives; onFrame may be nil. The returned ExitInfo is the final frame's.
-func (c *Client) Exec(ctx context.Context, req proto.ExecRequest, onFrame func(proto.OutputFrame)) (proto.ExitInfo, error) {
-	var exit proto.ExitInfo
+func (c *Client) Exec(ctx context.Context, req wire.ExecRequest, onFrame func(wire.OutputFrame)) (wire.ExitInfo, error) {
+	var exit wire.ExitInfo
 
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -76,7 +76,7 @@ func (c *Client) Exec(ctx context.Context, req proto.ExecRequest, onFrame func(p
 	dec := json.NewDecoder(resp.Body)
 	seenExit := false
 	for {
-		var f proto.OutputFrame
+		var f wire.OutputFrame
 		err := dec.Decode(&f)
 		if errors.Is(err, io.EOF) {
 			break
@@ -137,7 +137,7 @@ func (c *Client) ReadFile(ctx context.Context, path string) (io.ReadCloser, erro
 
 // List returns the entries below path, recursively, as paths relative to the
 // workspace root.
-func (c *Client) List(ctx context.Context, path string) ([]proto.FileInfo, error) {
+func (c *Client) List(ctx context.Context, path string) ([]wire.FileInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/list/"+escapePath(path), nil)
 	if err != nil {
 		return nil, fmt.Errorf("list: build request: %w", err)
@@ -150,7 +150,7 @@ func (c *Client) List(ctx context.Context, path string) ([]proto.FileInfo, error
 	if err := statusError(resp); err != nil {
 		return nil, fmt.Errorf("list: %w", err)
 	}
-	var infos []proto.FileInfo
+	var infos []wire.FileInfo
 	if err := json.NewDecoder(resp.Body).Decode(&infos); err != nil {
 		return nil, fmt.Errorf("list: decode response: %w", err)
 	}

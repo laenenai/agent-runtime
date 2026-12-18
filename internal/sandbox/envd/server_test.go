@@ -14,13 +14,13 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 func TestExecBash(t *testing.T) {
 	c := startEnvd(t)
 	var out, errs string
-	exit, err := c.Exec(context.Background(), proto.ExecRequest{
+	exit, err := c.Exec(context.Background(), wire.ExecRequest{
 		Lang: "bash",
 		Code: "echo hi; echo err >&2; exit 3",
 	}, collectFrames(&out, &errs))
@@ -45,7 +45,7 @@ func TestExecEnvIsMinimal(t *testing.T) {
 	t.Setenv("ENVD_TEST_SECRET", "s3cr3t")
 	c, root := startEnvdRoot(t)
 	var out, errs string
-	exit, err := c.Exec(context.Background(), proto.ExecRequest{
+	exit, err := c.Exec(context.Background(), wire.ExecRequest{
 		Lang: "bash",
 		Code: "env",
 	}, collectFrames(&out, &errs))
@@ -66,7 +66,7 @@ func TestExecEnvIsMinimal(t *testing.T) {
 func TestExecTimeoutKillsGroup(t *testing.T) {
 	c, root := startEnvdRoot(t)
 	start := time.Now()
-	exit, err := c.Exec(context.Background(), proto.ExecRequest{
+	exit, err := c.Exec(context.Background(), wire.ExecRequest{
 		Lang:       "bash",
 		Code:       "sleep 300 & echo $! > child.pid; wait",
 		TimeoutSec: 1,
@@ -178,8 +178,8 @@ func startEnvdRoot(t *testing.T) (*envd.Client, string) {
 	return c, root
 }
 
-func collectFrames(out, errs *string) func(proto.OutputFrame) {
-	return func(f proto.OutputFrame) {
+func collectFrames(out, errs *string) func(wire.OutputFrame) {
+	return func(f wire.OutputFrame) {
 		switch f.Stream {
 		case "stdout":
 			*out += f.Data

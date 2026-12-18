@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 func TestPythonStatePersists(t *testing.T) {
@@ -83,17 +83,17 @@ func requirePython(t *testing.T) {
 }
 
 // run executes one cell and returns stdout and how it ended.
-func run(t *testing.T, c *envd.Client, lang, code string) (string, proto.ExitInfo) {
+func run(t *testing.T, c *envd.Client, lang, code string) (string, wire.ExitInfo) {
 	t.Helper()
 	out, _, exit := runFull(t, c, lang, code)
 	return out, exit
 }
 
 // runFull executes one cell and returns both streams and how it ended.
-func runFull(t *testing.T, c *envd.Client, lang, code string) (string, string, proto.ExitInfo) {
+func runFull(t *testing.T, c *envd.Client, lang, code string) (string, string, wire.ExitInfo) {
 	t.Helper()
 	var out, errs string
-	exit, err := c.Exec(context.Background(), proto.ExecRequest{Lang: lang, Code: code}, collectFrames(&out, &errs))
+	exit, err := c.Exec(context.Background(), wire.ExecRequest{Lang: lang, Code: code}, collectFrames(&out, &errs))
 	if err != nil {
 		t.Fatalf("Exec(%s): %v", lang, err)
 	}
@@ -101,9 +101,9 @@ func runFull(t *testing.T, c *envd.Client, lang, code string) (string, string, p
 }
 
 // runTimeout executes one python cell with an explicit timeout.
-func runTimeout(t *testing.T, c *envd.Client, code string, timeoutSec int) proto.ExitInfo {
+func runTimeout(t *testing.T, c *envd.Client, code string, timeoutSec int) wire.ExitInfo {
 	t.Helper()
-	exit, err := c.Exec(context.Background(), proto.ExecRequest{
+	exit, err := c.Exec(context.Background(), wire.ExecRequest{
 		Lang:       "python",
 		Code:       code,
 		TimeoutSec: timeoutSec,

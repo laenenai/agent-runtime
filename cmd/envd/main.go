@@ -22,7 +22,7 @@ import (
 	"syscall"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 func main() {
@@ -34,7 +34,7 @@ func main() {
 
 func run() error {
 	var (
-		vsockPort = flag.Uint("vsock-port", proto.EnvdVsockPort, "vsock port to listen on")
+		vsockPort = flag.Uint("vsock-port", wire.EnvdVsockPort, "vsock port to listen on")
 		root      = flag.String("root", "/workspace", "workspace root envd may touch")
 		unixPath  = flag.String("unix", "", "listen on this unix socket instead of vsock (development)")
 		connect   = flag.String("connect", "", "relay stdin and stdout to this unix socket (used by docker exec)")

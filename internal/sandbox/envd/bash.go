@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 // runBash runs code as `bash -c` with its working directory at root, emitting
@@ -21,7 +21,7 @@ import (
 // outlive its call — cannot keep running, and cannot hold the output pipes open
 // past the deadline. A shell that exits normally takes its group with it for the
 // same reason.
-func runBash(ctx context.Context, root, code string, timeout time.Duration, track func(int) func(), emit func(proto.OutputFrame)) (proto.ExitInfo, error) {
+func runBash(ctx context.Context, root, code string, timeout time.Duration, track func(int) func(), emit func(wire.OutputFrame)) (wire.ExitInfo, error) {
 	// Running caller-supplied code is the entire purpose of envd; the caller
 	// is sandboxd, and this process only ever runs inside the sandbox VM.
 	cmd := exec.CommandContext(ctx, "bash", "-c", code) // #nosec G204 G702 -- see above.
@@ -40,13 +40,13 @@ func runBash(ctx context.Context, root, code string, timeout time.Duration, trac
 
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		return proto.ExitInfo{Code: -1}, fmt.Errorf("bash: stdout pipe: %w", err)
+		return wire.ExitInfo{Code: -1}, fmt.Errorf("bash: stdout pipe: %w", err)
 	}
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
-		return proto.ExitInfo{Code: -1}, fmt.Errorf("bash: stderr pipe: %w", err)
+		return wire.ExitInfo{Code: -1}, fmt.Errorf("bash: stderr pipe: %w", err)
 	}
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
@@ -56,7 +56,7 @@ func runBash(ctx context.Context, root, code string, timeout time.Duration, trac
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
-		return proto.ExitInfo{Code: -1}, fmt.Errorf("bash: start: %w", err)
+		return wire.ExitInfo{Code: -1}, fmt.Errorf("bash: start: %w", err)
 	}
 	// The child holds its own copies of the write ends; keeping ours open would
 	// stop the readers ever seeing EOF.
@@ -81,7 +81,7 @@ func runBash(ctx context.Context, root, code string, timeout time.Duration, trac
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
-	exit := proto.ExitInfo{Code: -1}
+	exit := wire.ExitInfo{Code: -1}
 	select {
 	case <-waitCh:
 		// The shell is gone; anything it left behind belongs to this call.
@@ -94,7 +94,7 @@ func runBash(ctx context.Context, root, code string, timeout time.Duration, trac
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-waitCh
 		drain(&wg, stdoutR, stderrR)
-		return proto.ExitInfo{Code: -1}, ctx.Err()
+		return wire.ExitInfo{Code: -1}, ctx.Err()
 	}
 
 	drain(&wg, stdoutR, stderrR)
@@ -106,13 +106,13 @@ func runBash(ctx context.Context, root, code string, timeout time.Duration, trac
 }
 
 // pump copies one stream into frames until EOF or an error.
-func pump(wg *sync.WaitGroup, r io.Reader, stream string, emit func(proto.OutputFrame)) {
+func pump(wg *sync.WaitGroup, r io.Reader, stream string, emit func(wire.OutputFrame)) {
 	defer wg.Done()
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			emit(proto.OutputFrame{Stream: stream, Data: string(buf[:n])})
+			emit(wire.OutputFrame{Stream: stream, Data: string(buf[:n])})
 		}
 		if err != nil {
 			return
