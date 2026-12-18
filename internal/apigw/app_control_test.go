@@ -3,6 +3,7 @@ package apigw_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -294,6 +295,134 @@ func TestTargetMustBelongToTenant(t *testing.T) {
 	})
 	if res, err := applyControl(ctx, client, ownRun); err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("own run target = %v, %v; want applied", res, err)
+	}
+}
+
+// TestRunTargetSpaceMismatchRefused proves a run target's optional space must
+// equal its thread's current space, exactly as for a thread target.
+func TestRunTargetSpaceMismatchRefused(t *testing.T) {
+	ctx := controlTestContext(t)
+	key := threadSettingsKey(controlAppIssuer, "t1", "s1")
+	f := newControlAppFixture(t, controlAppOpts{
+		settings: map[string]appauth.Settings{
+			key: {Iss: controlAppIssuer, Tenant: "t1", Thread: "s1", Space: "spc_1"},
+		},
+	})
+	records, err := runrecord.Open(ctx, f.js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	if err := records.Put(ctx, "r1", runrecord.Record{
+		TenantKey: tenancy.KeyFor(controlAppIssuer, "t1"),
+		IssuerKey: tenancy.IssuerKeyFor(controlAppIssuer),
+		AT:        appauth.InternalThreadID(controlAppIssuer, "s1"),
+		MJTI:      "mjti1",
+		State:     runrecord.StateRunning,
+	}); err != nil {
+		t.Fatalf("runrecord.Put: %v", err)
+	}
+	client := f.clientWith(nil)
+	bad := f.command(f.app, map[string]any{
+		"target": map[string]any{"kind": "run", "id": "r1", "space": "spc_2"},
+	})
+	if _, err := applyControl(ctx, client, bad); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("mismatched run space code = %v, want InvalidArgument (err: %v)", connect.CodeOf(err), err)
+	}
+	if keys := appControlKeys(ctx, t, f.js); len(keys) != 0 {
+		t.Fatalf("mismatched run target wrote %v", keys)
+	}
+	good := f.command(f.app, map[string]any{
+		"target": map[string]any{"kind": "run", "id": "r1", "space": "spc_1"},
+	})
+	if res, err := applyControl(ctx, client, good); err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("matching run space = %v, %v; want applied", res, err)
+	}
+}
+
+// TestThreadTargetOwnershipChecked proves the settings returned for a thread
+// target must carry the command's issuer, tenant and raw thread id.
+func TestThreadTargetOwnershipChecked(t *testing.T) {
+	base := appauth.Settings{Iss: controlOtherIssuer, Tenant: "t1", Thread: "s1", Space: "spc_1"}
+	cases := []struct {
+		name     string
+		settings appauth.Settings
+	}{
+		{"other issuer", func() appauth.Settings { s := base; s.Iss = controlAppIssuer; return s }()},
+		{"other tenant", func() appauth.Settings { s := base; s.Tenant = "t2"; return s }()},
+		{"other thread", func() appauth.Settings { s := base; s.Thread = "s2"; return s }()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := controlTestContext(t)
+			key := threadSettingsKey(controlOtherIssuer, "t1", "s1")
+			f := newControlAppFixture(t, controlAppOpts{
+				withOtherApp: true,
+				settings:     map[string]appauth.Settings{key: tc.settings},
+			})
+			raw := f.command(f.appB, map[string]any{
+				"target": map[string]any{"kind": "thread", "id": "s1"},
+			})
+			if _, err := applyControl(ctx, f.clientWith(nil), raw); connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+			}
+			if keys := appControlKeys(ctx, t, f.js); len(keys) != 0 {
+				t.Fatalf("mismatched settings wrote %v", keys)
+			}
+		})
+	}
+}
+
+// TestRunTargetOwnershipChecked proves a run record returned for a run target
+// must carry the command's tenant key and issuer key.
+func TestRunTargetOwnershipChecked(t *testing.T) {
+	tkA := tenancy.KeyFor(controlAppIssuer, "t1")
+	tkB := tenancy.KeyFor(controlOtherIssuer, "t1")
+	cases := []struct {
+		name      string
+		tenantKey string
+		issuerKey string
+	}{
+		{"other tenant key", tkA.String(), tenancy.IssuerKeyFor(controlOtherIssuer).String()},
+		{"other issuer key", tkB.String(), tenancy.IssuerKeyFor(controlAppIssuer).String()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := controlTestContext(t)
+			f := newControlAppFixture(t, controlAppOpts{withOtherApp: true})
+			if _, err := runrecord.Open(ctx, f.js); err != nil {
+				t.Fatalf("runrecord.Open: %v", err)
+			}
+			kv, err := f.js.KeyValue(ctx, runrecord.BucketRuns)
+			if err != nil {
+				t.Fatalf("runs bucket: %v", err)
+			}
+			rawRecord, err := json.Marshal(map[string]any{
+				"tenant_key": tc.tenantKey,
+				"issuer_key": tc.issuerKey,
+				"at":         appauth.InternalThreadID(controlOtherIssuer, "s1"),
+				"mjti":       "mjti1",
+				"state":      runrecord.StateRunning,
+			})
+			if err != nil {
+				t.Fatalf("encode run record: %v", err)
+			}
+			runKey, err := runrecord.Key(tkB, "r1")
+			if err != nil {
+				t.Fatalf("runrecord.Key: %v", err)
+			}
+			if _, err := kv.Put(ctx, runKey, rawRecord); err != nil {
+				t.Fatalf("put run record: %v", err)
+			}
+			raw := f.command(f.appB, map[string]any{
+				"target": map[string]any{"kind": "run", "id": "r1"},
+			})
+			if _, err := applyControl(ctx, f.clientWith(nil), raw); connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+			}
+			if keys := appControlKeys(ctx, t, f.js); len(keys) != 0 {
+				t.Fatalf("mismatched run record wrote %v", keys)
+			}
+		})
 	}
 }
 

@@ -268,6 +268,9 @@ func TestApplyConcurrentStopResume(t *testing.T) {
 	now := time.Now().UTC()
 	decided := now.Unix()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
+	if got, err := storeA.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "seed"), now); err != nil || got != Applied {
+		t.Fatalf("seed stop seq 1 = %v, %v; want applied", got, err)
+	}
 
 	stopRead := make(chan struct{})
 	resumeDone := make(chan struct{})
@@ -336,5 +339,159 @@ func TestOneRecordPerTarget(t *testing.T) {
 	want := StopKey(k, "skill", "org/guarded", "", "")
 	if len(appKeys) != 1 || appKeys[0] != want {
 		t.Fatalf("app keys = %v, want exactly %q", appKeys, want)
+	}
+	rec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
+	if rec.Seq != 2 || rec.State != StateResumed || rec.Version != 2 {
+		t.Fatalf("record = %+v, want seq 2 resumed version 2", rec)
+	}
+}
+
+// TestStopKeyEscapesDistinctTargets proves each segment is escaped and the
+// absent marker can never collide with a literal value, so two distinct targets
+// cannot share a KV key.
+func TestStopKeyEscapesDistinctTargets(t *testing.T) {
+	k := tenancy.KeyFor(testIssuer, testTenant)
+	prefix := "app." + k.String() + "."
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{
+			"qualified name slash and dot",
+			StopKey(k, "skill", "a_b.c", "", ""),
+			prefix + "skill.a_x5fb_x2ec._._",
+		},
+		{
+			"tool name slash",
+			StopKey(k, "tool", "app/guarded", "", ""),
+			prefix + "tool.app_x2fguarded._._",
+		},
+		{
+			"literal underscore space",
+			StopKey(k, "tool", "app/guarded", "", "_"),
+			prefix + "tool.app_x2fguarded._._x5f",
+		},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Errorf("%s: StopKey = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	keys := []string{
+		StopKey(k, "tool", "app/guarded", "", "_"),
+		StopKey(k, "tool", "app/guarded", "", ""),
+		StopKey(k, "skill", "a.b", "c", ""),
+		StopKey(k, "skill", "a", "b.c", ""),
+		StopKey(k, "skill", "a_b.c", "", ""),
+		StopKey(k, "skill", "a_x5fb_x2ec", "", ""),
+	}
+	seen := make(map[string]int, len(keys))
+	for i, key := range keys {
+		if prev, ok := seen[key]; ok {
+			t.Errorf("targets %d and %d share key %q", prev, i, key)
+		}
+		seen[key] = i
+	}
+}
+
+// TestApplyStopValidatesTargets proves every target kind's required fields are
+// checked before a record is written.
+func TestApplyStopValidatesTargets(t *testing.T) {
+	store, js, k := openRecordsStore(t)
+	ctx := recordsContext(t)
+	now := time.Now().UTC()
+	decided := now.Unix()
+	cases := []struct {
+		name   string
+		target appauth.ControlTarget
+	}{
+		{"thread empty id", appauth.ControlTarget{Kind: "thread"}},
+		{"thread invalid id", appauth.ControlTarget{Kind: "thread", ID: "bad/id"}},
+		{"run empty id", appauth.ControlTarget{Kind: "run"}},
+		{"run invalid id", appauth.ControlTarget{Kind: "run", ID: "bad.run"}},
+		{"space empty id", appauth.ControlTarget{Kind: "space"}},
+		{"skill empty name", appauth.ControlTarget{Kind: "skill"}},
+		{"tool empty name", appauth.ControlTarget{Kind: "tool"}},
+		{"unsupported kind", appauth.ControlTarget{Kind: "person", Person: "idn_person1"}},
+	}
+	for i, tc := range cases {
+		cmd := stopCmd(uint64(i+1), tc.target, decided, 0, "reason")
+		if _, err := store.ApplyStop(ctx, k, cmd, now); err == nil {
+			t.Errorf("%s: ApplyStop accepted target %+v", tc.name, tc.target)
+		}
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if keys, err := kv.Keys(ctx); err == nil && len(keys) != 0 {
+		t.Fatalf("invalid targets wrote %v", keys)
+	}
+}
+
+// TestApplyStopTargetKinds proves each supported target kind maps onto the exact
+// stop key shape the contract defines.
+func TestApplyStopTargetKinds(t *testing.T) {
+	store, js, k := openRecordsStore(t)
+	ctx := recordsContext(t)
+	now := time.Now().UTC()
+	decided := now.Unix()
+	const hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cases := []struct {
+		name   string
+		target appauth.ControlTarget
+		want   string
+	}{
+		{
+			"tenant",
+			appauth.ControlTarget{Kind: "tenant"},
+			StopKey(k, "tenant", "", "", ""),
+		},
+		{
+			"space",
+			appauth.ControlTarget{Kind: "space", ID: "spc_1"},
+			StopKey(k, "space", "spc_1", "", ""),
+		},
+		{
+			"thread",
+			appauth.ControlTarget{Kind: "thread", ID: "s1"},
+			StopKey(k, "thread", appauth.InternalThreadID(testIssuer, "s1"), "", ""),
+		},
+		{
+			"run",
+			appauth.ControlTarget{Kind: "run", ID: "r1"},
+			StopKey(k, "run", "r1", "", ""),
+		},
+		{
+			"skill",
+			appauth.ControlTarget{Kind: "skill", Name: "org/guarded", Hash: hash, Space: "spc_1"},
+			StopKey(k, "skill", "org/guarded", hash, "spc_1"),
+		},
+		{
+			"tool",
+			appauth.ControlTarget{Kind: "tool", Name: "app/guarded", Space: "spc_1"},
+			StopKey(k, "tool", "app/guarded", "", "spc_1"),
+		},
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	for _, tc := range cases {
+		if got, err := store.ApplyStop(ctx, k, stopCmd(1, tc.target, decided, 0, "reason"), now); err != nil || got != Applied {
+			t.Fatalf("%s: ApplyStop = %v, %v; want applied", tc.name, got, err)
+		}
+		entry, err := kv.Get(ctx, tc.want)
+		if err != nil {
+			t.Fatalf("%s: expected key %q was not written: %v", tc.name, tc.want, err)
+		}
+		var rec Record
+		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
+			t.Fatalf("%s: decode %q: %v", tc.name, tc.want, err)
+		}
+		if rec.Seq != 1 || rec.State != StateStopped {
+			t.Errorf("%s: stored %+v, want seq 1 stopped", tc.name, rec)
+		}
 	}
 }

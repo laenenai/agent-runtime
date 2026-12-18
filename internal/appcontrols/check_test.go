@@ -8,6 +8,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 func TestSpaceAndTenantStopsAreSeparateTargets(t *testing.T) {
@@ -186,32 +187,43 @@ func TestUnknownSpaceAccepted(t *testing.T) {
 }
 
 func TestAppRecordUndecodableFailsClosed(t *testing.T) {
-	collect, restore := telemetry.InstallTestMetricReader()
-	defer restore()
-	store, js, k := openRecordsStore(t)
-	ctx := recordsContext(t)
-	now := time.Now().UTC()
-	kv, err := js.KeyValue(ctx, natsx.KVControls)
-	if err != nil {
-		t.Fatalf("KeyValue: %v", err)
+	k := tenancy.KeyFor(testIssuer, testTenant)
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"app record", StopKey(k, "tool", "other", "", "")},
+		{"appcancel record", "appcancel." + k.String() + ".at_1.mjti_1"},
 	}
-	badKey := StopKey(k, "tool", "other", "", "")
-	if _, err := kv.Put(ctx, badKey, []byte("{not-json")); err != nil {
-		t.Fatalf("put bad record: %v", err)
-	}
-	sc := RunScope{TK: k, AT: "at_1", Run: "run-1", SpaceKnown: true}
-	stop, stopped, err := store.CheckRun(ctx, sc, now)
-	if err != nil || !stopped {
-		t.Fatalf("CheckRun with undecodable record = %+v, %v, %v; want stopped", stop, stopped, err)
-	}
-	var count int64
-	for _, p := range collect() {
-		if p.Name == "agentruntime.app.refusals" && p.Labels["reason"] == "record_undecodable" {
-			count += p.Value
-		}
-	}
-	if count == 0 {
-		t.Fatal("record_undecodable refusal was not counted")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			collect, restore := telemetry.InstallTestMetricReader()
+			defer restore()
+			store, js, k := openRecordsStore(t)
+			ctx := recordsContext(t)
+			now := time.Now().UTC()
+			kv, err := js.KeyValue(ctx, natsx.KVControls)
+			if err != nil {
+				t.Fatalf("KeyValue: %v", err)
+			}
+			if _, err := kv.Put(ctx, tc.key, []byte("{not-json")); err != nil {
+				t.Fatalf("put bad record: %v", err)
+			}
+			sc := RunScope{TK: k, AT: "at_1", Run: "run-1", SpaceKnown: true}
+			stop, stopped, err := store.CheckRun(ctx, sc, now)
+			if err != nil || !stopped {
+				t.Fatalf("CheckRun with undecodable record = %+v, %v, %v; want stopped", stop, stopped, err)
+			}
+			var count int64
+			for _, p := range collect() {
+				if p.Name == "agentruntime.app.refusals" && p.Labels["reason"] == "record_undecodable" {
+					count += p.Value
+				}
+			}
+			if count == 0 {
+				t.Fatal("record_undecodable refusal was not counted")
+			}
+		})
 	}
 }
 

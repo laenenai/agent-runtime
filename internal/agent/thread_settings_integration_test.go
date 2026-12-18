@@ -598,7 +598,7 @@ func TestCreateThreadLaterVersionFollowsUpdateRules(t *testing.T) {
 	})
 }
 
-// TestUpdateSpaceMayChange proves erratum E-4 and Kin's ruling R3-3: an update
+// TestUpdateSpaceMayChange proves erratum E-4 and ruling R3-3: an update
 // may set, change or clear the thread's space, and a malformed non-empty space
 // is refused.
 func TestUpdateSpaceMayChange(t *testing.T) {

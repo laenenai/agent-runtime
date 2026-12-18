@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,8 +109,108 @@ func TestStopAppliesNextStep(t *testing.T) {
 	}
 }
 
+// TestStopDuringToolStopsNextModel proves a stop applied while a tool is
+// running prevents the next model call: the step check reads the authoritative
+// record before the model is invoked.
+func TestStopDuringToolStopsNextModel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := appcontrols.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("appcontrols.Open: %v", err)
+	}
+	settings := appLimitSettings("t1", "s1")
+	in := appRunInput(settings, "run-app-stop-next-model", time.Now().Unix())
+	in.ThreadID = appauth.InternalThreadID(settings.Iss, settings.Thread)
+	tk := tenancy.KeyFor(settings.Iss, settings.Tenant)
+
+	var modelCalls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		modelCalls.Add(1)
+		return toolCall("noop", "{}")
+	})
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	tool := &appNoopTool{started: started, release: release}
+	w := appRunWorkflow(llmSrv, tools.NewRegistry(tool))
+	w.Pub = events.NewPublisher(js)
+	w.Audit = js
+	w.AppControls = store
+	h := startAppLimitsRun(t, w, settings, in)
+
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatalf("the tool never started: %v", ctx.Err())
+	}
+	cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "thread", ID: settings.Thread}, "stop after tool")
+	if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+		t.Fatalf("ApplyStop: %v", err)
+	}
+	close(release)
+	out := h.finish(ctx, t, in.RunID)
+
+	if got := modelCalls.Load(); got != 1 {
+		t.Errorf("model calls = %d, want 1: the stop prevents the next model step", got)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("tool calls = %d, want 1", got)
+	}
+	if out.StopReason != "stopped_by_app" {
+		t.Errorf("StopReason = %q, want stopped_by_app", out.StopReason)
+	}
+}
+
+// TestStopAtStartRefusesBeforeModelPolicy proves the run-start app-control
+// check runs before the model policy check: an app stop in force at start yields
+// stopped_by_app even when the thread's model policy would stop the run.
+func TestStopAtStartRefusesBeforeModelPolicy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := appcontrols.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("appcontrols.Open: %v", err)
+	}
+	settings := appLimitSettings("t1", "s1")
+	settings.ModelPolicy = appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_PUBLIC"}}
+	in := appRunInput(settings, "run-app-stop-policy", time.Now().Unix())
+	in.ThreadID = appauth.InternalThreadID(settings.Iss, settings.Thread)
+	tk := tenancy.KeyFor(settings.Iss, settings.Tenant)
+	cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "thread", ID: settings.Thread}, "stop wins")
+	if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+		t.Fatalf("ApplyStop: %v", err)
+	}
+	var modelCalls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(int32) []string {
+		modelCalls.Add(1)
+		return text("should not run")
+	})
+	w := appRunWorkflow(llmSrv, tools.NewRegistry(&appNoopTool{}))
+	w.Pub = events.NewPublisher(js)
+	w.Audit = js
+	w.AppControls = store
+	h := startAppLimitsRun(t, w, settings, in)
+	out := h.finish(ctx, t, in.RunID)
+
+	if out.StopReason != "stopped_by_app" {
+		t.Errorf("StopReason = %q, want stopped_by_app", out.StopReason)
+	}
+	if got := modelCalls.Load(); got != 0 {
+		t.Errorf("model calls = %d, want 0", got)
+	}
+}
+
 // TestAppViewNotReadyRefusesStart proves an App run does not start when the
-// controls view that carries the Kin keys has not loaded its first snapshot.
+// controls view that carries the app-control keys has not loaded its first
+// snapshot.
 func TestAppViewNotReadyRefusesStart(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
