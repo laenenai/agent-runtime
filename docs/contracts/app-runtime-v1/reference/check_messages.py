@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Checks conformance/messages-vectors.json (README §2.4) against reference/jcs.py.
+"""Checks conformance/messages-vectors.json (README §2.4: the messages and
+outputs digests) against reference/jcs.py.
 
   python3 -I reference/check_messages.py
 
@@ -29,10 +30,14 @@ def main():
     jcs = _load()
     with open(VECTORS, encoding="utf-8") as f:
         doc = json.load(f)
-    vectors = doc["vectors"]
+    vectors = doc["vectors"] + doc.get("output_grant_vectors", [])
     fails = 0
     for v in vectors:
-        raw = json.dumps({"v": 1, "messages": v["messages"]}, ensure_ascii=False).encode("utf-8")
+        if "grant" in v:
+            body = dict(v["grant"], v=1)
+        else:
+            body = {"v": 1, "messages": v["messages"]}
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         try:
             canonical = jcs.canonical(raw)
             digest = "sha256:" + hashlib.sha256(canonical).hexdigest()

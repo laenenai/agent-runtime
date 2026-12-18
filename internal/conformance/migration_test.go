@@ -54,6 +54,7 @@ var migrationPending = map[string]string{
 	"CAP-11": "erasure and disconnect after connections is R3/R5",
 	"HIS-8":  "the history→messages claim rename is R3 Task 13",
 	"HIS-9":  "the request-shape rule is R3 Task 13",
+	"HIS-10": "the outputs claim and threads.v1 output_grant are R3 Task 13",
 }
 
 // TestMigrationRuntimeCovered proves every one-protocol migration conformance

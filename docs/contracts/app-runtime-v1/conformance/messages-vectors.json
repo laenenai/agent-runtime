@@ -112,5 +112,33 @@
       "canonical": "{\"messages\":[{\"content\":\"Rocket 🚀 and math 𝐀\",\"id\":\"m1\",\"label\":\"\",\"role\":\"user\",\"tool_call_id\":\"\",\"tool_calls\":[]}],\"v\":1}",
       "digest": "sha256:b5e788daf411d2c4544daefb6f02b194362cc0e13541f4de531bd066e20eaefe"
     }
+  ],
+  "output_grant_profile": "app-runtime-v1 outputs digest (README §2.4): sha256 over the JCS form of {\"v\":1,\"url\",\"fields\":[{\"name\",\"value\"}...] in request order,\"max_bytes\",\"expires_unix\",\"recipient\"}",
+  "output_grant_vectors": [
+    {
+      "name": "output-grant",
+      "grant": {
+        "url": "https://s3.example/app-artifacts",
+        "fields": [
+          {
+            "name": "key",
+            "value": "runs/r1/${filename}"
+          },
+          {
+            "name": "policy",
+            "value": "eyJleHBpcmF0aW9uIjoiMjAyNi0xMi0xOFQxMjowMDowMFoifQ=="
+          },
+          {
+            "name": "x-amz-signature",
+            "value": "0f1e2d3c"
+          }
+        ],
+        "max_bytes": 10485760,
+        "expires_unix": 1797508800,
+        "recipient": "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq"
+      },
+      "canonical": "{\"expires_unix\":1797508800,\"fields\":[{\"name\":\"key\",\"value\":\"runs/r1/${filename}\"},{\"name\":\"policy\",\"value\":\"eyJleHBpcmF0aW9uIjoiMjAyNi0xMi0xOFQxMjowMDowMFoifQ==\"},{\"name\":\"x-amz-signature\",\"value\":\"0f1e2d3c\"}],\"max_bytes\":10485760,\"recipient\":\"age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq\",\"url\":\"https://s3.example/app-artifacts\",\"v\":1}",
+      "digest": "sha256:f011fb60405497134b89dcaba92e2875b73d197692d2712c4eced6401dbbf482"
+    }
   ]
 }

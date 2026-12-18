@@ -244,7 +244,7 @@
   | `landing` | `LandRun` and `GetTranscriptGrant` (the transcript upload is part of landing) | results stay in run events (`WatchRun`) and output grants; no transcript upload |
   | `signals` | the runtime pushes `ReportRunSignal` from its outbox | none pushed; the app learns state through `GetRunStatus` and `WatchRun` |
   | `connections` | per-person credentials, the broker, connection descriptors, context tokens, and `ReportSecretOutdated` | no outside tool credentials; outside tools need none or are not offered |
-  | `files` | the run reads app files mid-run (`GetFileLink`, C1) and asks the app for upload grants (`GetOutputGrant`, C2) | files only through input links in the message (`input_files`); **no output grant**: an output grant comes only from `GetOutputGrant`, and the app path (`threads.v1` `SendMessage`, §2.4) has no grant field, so a run's exports stay in the runtime's sealed temporary storage and are reported in run events (the legacy `laenenai.agentruntime.v1` `SendMessageRequest.output_grant` is not an app path); nothing is fetched or granted mid-run |
+  | `files` | the run reads app files mid-run (`GetFileLink`, C1) and asks the app for upload grants (`GetOutputGrant`, C2) | files only through input links in the message (`input_files`), and outputs leave **only through the output grant in `SendMessage`** (`output_grant`, §2.4, bound by the token's `outputs` claim); nothing is fetched or granted mid-run |
   | `restore` | the restore sweep reads the app's `ListCommandsSince` | the runtime replays the app's applied commands from its own command journal, kept outside the restorable stores, under the four rules of §12.9 |
   | `jobs` | `RunJob` / `ReportJobResult` | no jobs |
 - **Caller authentication, as defence in depth:** `CreateThread`,
@@ -316,8 +316,8 @@
 
 The app signs it; the runtime verifies it at the app's start-run call,
 `laenenai.agentruntime.threads.v1.ThreadService/SendMessage` (request:
-`thread_id`, `messages`, `input_files`, `continuation`; no dev files, no model:
-the model comes from the signed thread settings). The legacy
+`thread_id`, `messages`, `input_files`, `continuation`, `output_grant`; no dev
+files, no model: the model comes from the signed thread settings). The legacy
 `laenenai.agentruntime.v1.ThreadService/SendMessage` is not an app path and is
 refused for apps from R3 Task 12. Claims (`MessageTokenClaims`):
 
@@ -332,6 +332,7 @@ refused for apps from R3 Task 12. Claims (`MessageTokenClaims`):
 | `settings_version` | the thread's settings version when the app issued the token |
 | `inputs` | `sha256:<hex>` of the canonical input manifest (§11.1); present exactly when the message carries input or dev files |
 | `messages` | **required for every app**: `"sha256:" + hex(sha256(JCS({"v":1,"messages":[…]})))` over exactly the messages in the request: the one new message for an app with `context`, the full history for an app without it, the empty list for a continuation (vectors: `conformance/messages-vectors.json`). The former `history` claim is gone: a token carrying it is refused as an unknown member |
+| `outputs` | `"sha256:" + hex(sha256(JCS(…)))` of the request's `output_grant` (form below); **present exactly when the request carries an output grant** |
 | `jti` | one-time; it becomes the run's `mjti` |
 | `iat`, `exp` | `exp − iat` ≤ 15 minutes |
 | `agent` | optional: Kin's id of the agent that answers (`^[a-z]{2,4}_` + 26 Crockford base32 characters) |
@@ -352,6 +353,11 @@ refused for apps from R3 Task 12. Claims (`MessageTokenClaims`):
 - `sub` is present and `settings_version` ≥ 1 (§2.8 for a newer version);
 - `grant` is absent unless `agent` is present;
 - `inputs` matches the message's input manifest (§11.1);
+- `outputs` is present exactly when the request carries `output_grant`, and
+  equals its digest: a grant without the claim, a claim without a grant, and
+  a mismatch are each refused (`unauthenticated`, HIS-10). The `grant` claim
+  is unrelated: it is the agent's standing grant id (§12.8), never an output
+  grant;
 - `messages` is present and equals the digest of the request's messages, for
   every app; the 2 KiB token cap still holds (one digest). A `history` member
   is refused as unknown.
@@ -382,12 +388,31 @@ written out**:
   `single-new-message` and `empty-continuation`); `reference/check_messages.py`
   reproduces them with `reference/jcs.py`.
 
+**The `outputs` digest, exactly.** `outputs` = `"sha256:"` + lowercase hex
+of SHA-256 over the JCS profile (§9.1) of
+
+```
+{"v": 1, "url": string,
+ "fields": [{"name": string, "value": string}, …],
+ "max_bytes": integer, "expires_unix": integer, "recipient": string}
+```
+
+with every member present, `fields` in request order, `expires_unix` the
+grant's `expires` in whole Unix seconds (a grant whose `expires` has non-zero
+nanos is refused), and an empty `recipient` written as `""`. Vector:
+`output_grant_vectors` in `conformance/messages-vectors.json`, reproduced by
+`reference/check_messages.py`. The digest names the grant without carrying
+it; the grant itself never enters the token.
+
 **Request shape, for every app** (with or without `context`):
 
 - a request with **no messages and no `continuation`** is refused
   (`invalid_argument`);
 - a request with a `continuation` that also carries **any message or any
-  `input_files`** is refused (`invalid_argument`).
+  `input_files`** is refused (`invalid_argument`);
+- a `continuation` **may** carry an `output_grant` (with its `outputs`
+  claim): the resumed run may export, and a grant sent with the first message
+  (≤ 1 hour) has often expired by then. It applies to the continued run.
 The token does not bind whether a request is a continuation, so these two
 rules are the only guard against turning one into the other (conformance
 HIS-9).
@@ -1489,8 +1514,8 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 ### 12.6 `SendMessage` on an app thread
 
 - For **every app**, a request carries messages or a `continuation`, never
-  both and never neither, and a continuation carries no `input_files` (§2.4,
-  HIS-9).
+  both and never neither, and a continuation carries no `input_files` but may
+  carry an `output_grant` (§2.4, HIS-9).
 - For an app with `context`, `SendMessage` (§2.4) carries **only the new
   message**: exactly one user message, or none with a `continuation` (§9a);
   the token's `messages` digest covers that one message (or the empty list).
@@ -3105,5 +3130,5 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | `messages` digest | §2.4: the optional `history` claim becomes the required `messages` claim for every app, over exactly the request's messages (one new message with `context`, the full history without, the empty list for a continuation). A token carrying `history` is refused as an unknown member (HIS-8). Vectors: `conformance/messages-vectors.json` (adds `single-new-message`). |
-| App start-run call | §2.4: `laenenai.agentruntime.threads.v1.ThreadService/SendMessage` with `thread_id`, `messages`, `input_files`, `continuation`; bearer `app-message+jwt`. The legacy v1 `SendMessage` is not an app path and is refused for apps from R3 Task 12 (SND-2). |
+| App start-run call | §2.4: `laenenai.agentruntime.threads.v1.ThreadService/SendMessage` with `thread_id`, `messages`, `input_files`, `continuation`, `output_grant`; bearer `app-message+jwt`; the output grant is bound by the new `outputs` claim (HIS-10). The legacy v1 `SendMessage` is not an app path and is refused for apps from R3 Task 12 (SND-2). |
 

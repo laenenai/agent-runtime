@@ -2642,7 +2642,7 @@
       "side": "both",
       "phase": "R3",
       "status": "stub",
-      "then": "for every app, a SendMessage with no messages and no continuation is refused, and a continuation that carries any message or any input_files is refused (invalid_argument); the app never sends either"
+      "then": "for every app, a SendMessage with no messages and no continuation is refused, and a continuation that carries any message or any input_files is refused (invalid_argument); a continuation carrying an output_grant (with its outputs claim) is accepted; the app never sends a refused shape"
     },
     {
       "id": "KEY-1",
@@ -2651,6 +2651,14 @@
       "phase": "R7",
       "status": "stub",
       "then": "every vector in key-vectors.json reproduces: ak, tk (from iss and tenant), pk (from tk as its tn_ string and sub), the mount path and the transit key name"
+    },
+    {
+      "id": "HIS-10",
+      "section": "2.4",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "an output_grant is bound by the outputs claim: a grant without the claim, a claim without a grant, and a mismatched digest are each refused; the output_grant_vectors reproduce; a granted export lands in the app's bucket"
     }
   ]
 }

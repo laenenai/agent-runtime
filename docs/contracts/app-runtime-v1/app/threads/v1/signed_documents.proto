@@ -129,6 +129,17 @@ message MessageTokenClaims {
       pattern: "^sha256:[0-9a-f]{64}$"
     }
   ];
+  // Outputs is "sha256:<hex>" of the request's output grant (README §2.4):
+  // JCS over {"v":1,"url","fields":[{"name","value"}...] in request order,
+  // "max_bytes","expires_unix","recipient"}. Present exactly when the request
+  // carries an output_grant.
+  string outputs = 15 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 71
+      pattern: "^(sha256:[0-9a-f]{64})?$"
+    }
+  ];
 }
 
 // Actor is the party a call token acts through (README §2.6).

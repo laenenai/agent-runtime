@@ -7,6 +7,7 @@ syntax = "proto3";
 package laenenai.agentruntime.threads.v1;
 
 import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
 import "laenenai/agentruntime/v1/runtime.proto";
 
 // ThreadService is an app's API to its threads on this runtime: it creates
@@ -231,6 +232,62 @@ message SendMessageRequest {
   // neither, and a continuation carries no input_files (README §2.4); the
   // token does not bind this, so the runtime enforces it.
   Continuation continuation = 4;
+  // OutputGrant, when present, is the app's presigned POST policy that
+  // receives every file the run exports (README §2.4, §12a). Without the
+  // files capability it is the only way a run's outputs leave the runtime.
+  // A continuation may carry one (the resumed run may export). It is bound
+  // by the message token's `outputs` claim: a grant without the claim, a
+  // claim without a grant, or a mismatch is refused. It is a bearer
+  // credential: the runtime never logs it, events it or shows it to the
+  // model.
+  OutputGrant output_grant = 5;
+}
+
+// OutputGrant is one S3 presigned POST policy for a run's exports. It mirrors
+// laenenai.agentruntime.v1.OutputGrant with the form fields as an ordered
+// list instead of a map. The app owns the bucket and the policy; S3 enforces
+// the key prefix, the size and the expiry.
+message OutputGrant {
+  // Url is the bucket's POST endpoint, for example
+  // https://s3.example/app-artifacts.
+  string url = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^https://[^\\s]+$"
+    }
+  ];
+  // Fields are the signed form fields, in the order they are posted; names
+  // are unique. The "key" field contains the literal ${filename}, which the
+  // runtime replaces with each export's base name.
+  repeated FormField fields = 2 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 32
+  }];
+  // MaxBytes is the largest export the policy accepts.
+  int64 max_bytes = 3 [(buf.validate.field).int64 = {gt: 0}];
+  // Expires is when the policy stops accepting uploads; whole seconds
+  // (nanos 0), because the `outputs` digest carries it as Unix seconds.
+  google.protobuf.Timestamp expires = 4 [(buf.validate.field).required = true];
+  // Recipient is the app's age X25519 public key ("age1..."). The runtime
+  // encrypts every export to it while uploading; an empty recipient is
+  // refused unless the tenant explicitly opts out of output encryption.
+  string recipient = 5 [(buf.validate.field).string = {
+    max_len: 128
+    pattern: "^(age1[02-9ac-hj-np-z]{58})?$"
+  }];
+}
+
+// FormField is one form field of an output grant. Both parts may be secret:
+// the policy and its signature are among them.
+message FormField {
+  // Name is the form field name.
+  string name = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {max_len: 256}
+  ];
+  // Value is the form field value.
+  string value = 2 [(buf.validate.field).string = {max_len: 8192}];
 }
 
 // SendMessageResponse names the run the message started.
