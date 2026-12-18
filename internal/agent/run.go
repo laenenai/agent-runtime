@@ -693,6 +693,31 @@ func clampIdleTimeout(d, maximum time.Duration) time.Duration {
 	}
 }
 
+// DeliveryExhausted is the shared handler ApprovalDelivery calls once its retry
+// budget for an approval decision is spent. It resolves the approval's durable
+// promise; the waiting run stops only when its record reads are also failing.
+func (w *RunWorkflow) DeliveryExhausted(ctx restate.WorkflowSharedContext, in ApprovalDeliveryExhausted) error {
+	runID := restate.Key(ctx)
+	if !natsx.ValidID(runID) {
+		return restate.TerminalErrorf("run id: %v", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(in.ApprovalID) {
+		return restate.TerminalErrorf("approval id: %v", natsx.ErrInvalidID)
+	}
+	promise := restate.Promise[*approvalDeliveryExhausted](ctx, approvalDeliveryExhaustedPromise(in.ApprovalID))
+	resolved, err := promise.Peek()
+	if err != nil {
+		return fmt.Errorf("agent: approval delivery exhausted: %w", err)
+	}
+	if resolved != nil {
+		return nil
+	}
+	if err := promise.Resolve(&approvalDeliveryExhausted{}); err != nil {
+		return fmt.Errorf("agent: approval delivery exhausted: %w", err)
+	}
+	return nil
+}
+
 // Cancel asks the run to stop. It resolves the durable cancel promise the loop
 // peeks before every step, then releases a sandbox command that is waiting on a
 // node so a long exec does not delay the stop. Cancelling twice is a no-op.
@@ -745,6 +770,9 @@ const (
 	stopPolicy              = "stopped"
 	stopRegistryPolicy      = "policy"
 	stopRegistryUnavailable = "registry_unavailable"
+	// stopDecisionDeliveryFailed is the contract's reason for a run whose
+	// approval decision could not be delivered and whose record is unreadable.
+	stopDecisionDeliveryFailed = "decision_delivery_failed"
 )
 
 // appStop ends a run that a App limit refuses. The loop turns it into a normal

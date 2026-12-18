@@ -87,6 +87,7 @@ func (s *approveSender) Call(ctx context.Context, service, key, handler string, 
 				approvalstate.Record{
 					State: ti.To, Decision: ti.Decision, Approver: ti.Approver,
 					Author: ti.Author, Confirmation: ti.Confirmation,
+					ActionHash: ti.ActionHash,
 				})
 			if err != nil {
 				return err
@@ -143,6 +144,7 @@ type approveFixtureOpts struct {
 	clientCert      tls.Certificate
 	noRecord        bool
 	corruptRec      bool
+	noRequestEvent  bool
 	secondIssuer    bool
 	secondIssuerPin string
 	level           string
@@ -264,10 +266,13 @@ func newApproveFixture(t *testing.T, opts approveFixtureOpts) *approveFixture {
 		t.Fatalf("approvalstate.Key: %v", err)
 	}
 	f.approvalKey = key
-	if _, err := approvals.Create(ctx, key, "run:"+approvalRun); err != nil {
+	if _, err := approvals.Create(ctx, key, "run:"+approvalRun, f.actionHash); err != nil {
 		t.Fatalf("approvalstate.Create: %v", err)
 	}
 	sender.approvals = approvals
+	if opts.noRequestEvent {
+		return f
+	}
 	level := opts.level
 	if level == "" {
 		level = "single"
@@ -448,6 +453,185 @@ func TestAppApproveMismatchHash(t *testing.T) {
 	}
 	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
 		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+// setApprovalRecordHash rewrites the stored approval record's action hash,
+// preserving the rest of the record and its revision.
+func (f *approveFixture) setApprovalRecordHash(t *testing.T, hash string) {
+	t.Helper()
+	ctx := approveCtx(t)
+	kv, err := f.js.KeyValue(ctx, approvalstate.BucketApprovals)
+	if err != nil {
+		t.Fatalf("open approvals bucket: %v", err)
+	}
+	entry, err := kv.Get(ctx, f.approvalKey)
+	if err != nil {
+		t.Fatalf("get approval record: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(entry.Value(), &raw); err != nil {
+		t.Fatalf("decode approval record: %v", err)
+	}
+	raw["action_hash"] = hash
+	data, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatalf("encode approval record: %v", err)
+	}
+	if _, err := kv.Update(ctx, f.approvalKey, data, entry.Revision()); err != nil {
+		t.Fatalf("update approval record: %v", err)
+	}
+}
+
+// TestApproveRecordActionHashMismatch proves the gateway checks the signed
+// action hash against the approval RECORD's hash, not only the event's: a
+// record whose hash differs from the matching event and command is refused
+// before any CAS or delivery.
+func TestApproveRecordActionHashMismatch(t *testing.T) {
+	otherHash, err := appauth.ActionHash("write_note", json.RawMessage(`{"title":"other"}`))
+	if err != nil {
+		t.Fatalf("ActionHash: %v", err)
+	}
+	f := newApproveFixture(t, approveFixtureOpts{})
+	f.setApprovalRecordHash(t, otherHash)
+	ctx := approveCtx(t)
+	raw := f.command() // matches the event's hash, not the record's
+	_, err = f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("code = %v, want PermissionDenied (err: %v)", connect.CodeOf(err), err)
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+// TestApproveWithoutRequestEventRefused proves a pending approval record with
+// no approval.requested event is refused as approval_not_pending with ZERO
+// Transition calls: the gateway may not let a command win the CAS on a record
+// whose hash the event did not bind.
+func TestApproveWithoutRequestEventRefused(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{noRequestEvent: true})
+	ctx := approveCtx(t)
+	raw := f.command()
+	_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "approval is no longer pending") {
+		t.Errorf("error %q does not say the approval is no longer pending", err)
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+		t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+	}
+	rec, err := f.approvals.Get(ctx, f.approvalKey)
+	if err != nil || rec.State != approvalstate.StatePending {
+		t.Errorf("approval record = %+v (err %v), want pending", rec, err)
+	}
+}
+
+// TestApproveWithoutRequestEventDecidedOtherRefused proves only E-3 re-delivery
+// is allowed without a request event: a decided record with a different
+// decision or approver still gets approval_not_pending with zero Transition
+// calls.
+func TestApproveWithoutRequestEventDecidedOtherRefused(t *testing.T) {
+	cases := []struct {
+		name     string
+		decision string
+		approver string
+	}{
+		{name: "other decision", decision: "reject", approver: approvalApprover},
+		{name: "other approver", decision: "approve", approver: "idn_other_approver"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApproveFixture(t, approveFixtureOpts{noRequestEvent: true})
+			ctx := approveCtx(t)
+			won, _, err := f.approvals.Transition(ctx, f.approvalKey,
+				approvalstate.Record{State: approvalstate.StatePending},
+				approvalstate.Record{
+					State:    approvalstate.StateDecided,
+					Decision: tc.decision,
+					Approver: tc.approver,
+					Author:   "approve:earlier",
+				})
+			if err != nil || !won {
+				t.Fatalf("seed decision: won=%v err=%v", won, err)
+			}
+			raw := f.command()
+			_, err = f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+			}
+			if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+				t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+			}
+		})
+	}
+}
+
+// TestApproveWithoutRequestEventRedelivery proves the E-3 path without a
+// request event: an already-decided record with the same decision and approver
+// answers the original success and re-sends the delivery without a Transition.
+func TestApproveWithoutRequestEventRedelivery(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{noRequestEvent: true})
+	ctx := approveCtx(t)
+	won, _, err := f.approvals.Transition(ctx, f.approvalKey,
+		approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{
+			State:    approvalstate.StateDecided,
+			Decision: "approve",
+			Approver: approvalApprover,
+			Author:   "approve:earlier",
+		})
+	if err != nil || !won {
+		t.Fatalf("seed decision: won=%v err=%v", won, err)
+	}
+	raw := f.command()
+	if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true)); err != nil {
+		t.Fatalf("E-3 re-delivery: %v", err)
+	}
+	if f.sender.transitionHits != 0 || f.sender.deliverHits != 1 {
+		t.Errorf("transition=%d deliver=%d, want 0 transitions and 1 delivery", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+// TestAppApproveReplayedCommandRefused proves the exact same signed command
+// cannot be replayed: the second delivery is refused by the replay cache and
+// reaches neither the CAS nor ApprovalDelivery again.
+func TestAppApproveReplayedCommandRefused(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	raw := f.command()
+	if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true)); err != nil {
+		t.Fatalf("first Approve: %v", err)
+	}
+	_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+	if connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("replayed Approve code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+	}
+	if f.sender.transitionHits != 1 || f.sender.deliverHits != 1 {
+		t.Errorf("transition=%d deliver=%d, want 1 and 1", f.sender.transitionHits, f.sender.deliverHits)
+	}
+}
+
+// TestAppApproveRedeliverySameDecision proves E-3: a freshly re-signed copy of
+// the same decision answers the original success and re-sends the delivery. The
+// CAS loses, the stored decision matches, and the gateway answers OK.
+func TestAppApproveRedeliverySameDecision(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, f.command(), true)); err != nil {
+		t.Fatalf("first Approve: %v", err)
+	}
+	if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, f.command(), true)); err != nil {
+		t.Fatalf("re-signed same decision: %v", err)
+	}
+	if f.sender.transitionHits != 2 || f.sender.deliverHits != 2 {
+		t.Errorf("transition=%d deliver=%d, want 2 and 2", f.sender.transitionHits, f.sender.deliverHits)
+	}
+	rec, err := f.approvals.Get(ctx, f.approvalKey)
+	if err != nil || rec.State != approvalstate.StateDecided || rec.Decision != "approve" || rec.Approver != approvalApprover {
+		t.Errorf("approval record = %+v (err %v), want decided approve by approver", rec, err)
 	}
 }
 

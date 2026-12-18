@@ -31,6 +31,25 @@ func SetApprovalPollForTest(initial, ceiling time.Duration, failCap int) (restor
 	}
 }
 
+// SetApprovalDeliveryRetryForTest overrides ApprovalDelivery's retry budget
+// and intervals, and returns a function that restores them. It exists only in
+// the test binary so an integration test can exhaust delivery quickly.
+func SetApprovalDeliveryRetryForTest(attempts uint, initial, ceiling time.Duration) (restore func()) {
+	prevAttempts, prevInitial, prevMax := approvalDeliveryAttempts, approvalDeliveryInitialInterval, approvalDeliveryMaxInterval
+	approvalDeliveryAttempts, approvalDeliveryInitialInterval, approvalDeliveryMaxInterval = attempts, initial, ceiling
+	return func() {
+		approvalDeliveryAttempts, approvalDeliveryInitialInterval, approvalDeliveryMaxInterval = prevAttempts, prevInitial, prevMax
+	}
+}
+
+// SetBeforeApprovalTimeoutTransitionForTest installs a hook invoked just
+// before the timeout path's pending -> expired|held CAS.
+func SetBeforeApprovalTimeoutTransitionForTest(fn func(approvalID string)) (restore func()) {
+	prev := beforeApprovalTimeoutTransition
+	beforeApprovalTimeoutTransition = fn
+	return func() { beforeApprovalTimeoutTransition = prev }
+}
+
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its
 // coordination state, and returns a function that restores the previous value.
 // It exists only in the test binary so an integration test can watch the state

@@ -65,7 +65,11 @@ type Record struct {
 	// Confirmation is the typed phrase a destructive approval needs, carried
 	// with the decision so a run woken by the delivery backstop can check it.
 	Confirmation string `json:"confirmation,omitempty"`
-	Version      int    `json:"version"`
+	// ActionHash is the action hash the approval was created for (§9.1). The
+	// gateway verifies a signed command against the record, so a missing
+	// approval.requested event cannot let a different action win the CAS.
+	ActionHash string `json:"action_hash,omitempty"`
+	Version    int    `json:"version"`
 }
 
 // Store owns the approvals bucket.
@@ -159,16 +163,20 @@ func decode(raw []byte) (Record, error) {
 }
 
 // Create builds the first pending record for an approval. The approval's author
-// is the actor that created it (the run's request step). A replay that finds
-// the same pending record by the same author returns it unchanged.
-func (s *Store) Create(ctx context.Context, key, author string) (Record, error) {
+// is the actor that created it (the run's request step) and actionHash binds
+// the record to the action the person is asked to approve. A replay that finds
+// the same pending record by the same author and hash returns it unchanged.
+func (s *Store) Create(ctx context.Context, key, author, actionHash string) (Record, error) {
 	if err := ValidateKey(key); err != nil {
 		return Record{}, err
 	}
 	if author == "" {
 		return Record{}, errors.New("approvalstate: create: author is required")
 	}
-	rec := Record{State: StatePending, Author: author, Version: 1}
+	if actionHash == "" {
+		return Record{}, errors.New("approvalstate: create: action hash is required")
+	}
+	rec := Record{State: StatePending, Author: author, ActionHash: actionHash, Version: 1}
 	raw, err := encode(rec)
 	if err != nil {
 		return Record{}, err
@@ -181,7 +189,7 @@ func (s *Store) Create(ctx context.Context, key, author string) (Record, error) 
 		if readErr != nil {
 			return Record{}, readErr
 		}
-		if existing.State == StatePending && existing.Author == author {
+		if existing.State == StatePending && existing.Author == author && existing.ActionHash == actionHash {
 			return existing, nil
 		}
 		return existing, fmt.Errorf("approvalstate: create: %w", ErrConflict)
@@ -230,6 +238,8 @@ func (s *Store) Transition(ctx context.Context, key string, from, to Record) (wo
 		return false, cur, nil
 	}
 	next := to
+	// The action hash is fixed at creation and never changes across transitions.
+	next.ActionHash = cur.ActionHash
 	next.Version = cur.Version + 1
 	raw, err := encode(next)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -82,6 +84,7 @@ type orderingOpts struct {
 	holdSeconds  uint32
 	caps         map[appauth.Capability]appauth.Endpoint
 	dropDelivery bool
+	failDelivery bool
 }
 
 type orderingHarness struct {
@@ -91,6 +94,7 @@ type orderingHarness struct {
 	records   *runrecord.Store
 	approvals *approvalstate.Store
 	runReader *toggleApprovalStore
+	resolver  *lateResolver
 	sender    *orderingSender
 	runs      v1connect.RunServiceClient
 	tool      *approvalTool
@@ -153,6 +157,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		}}
 	}
 	resolver := &lateResolver{}
+	resolver.fail.Store(opts.failDelivery)
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&appSettingsThread{}),
@@ -207,6 +212,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		records:   records,
 		approvals: approvals,
 		runReader: reader,
+		resolver:  resolver,
 		sender:    sender,
 		runs:      v1connect.NewRunServiceClient(srv.Client(), srv.URL),
 		tool:      tool,
@@ -254,6 +260,8 @@ func TestDecideOrderings(t *testing.T) {
 	}
 	restorePoll := agent.SetApprovalPollForTest(100*time.Millisecond, 400*time.Millisecond, 3)
 	t.Cleanup(restorePoll)
+	restoreDelivery := agent.SetApprovalDeliveryRetryForTest(1, 10*time.Millisecond, 10*time.Millisecond)
+	t.Cleanup(restoreDelivery)
 
 	holdCaps := map[appauth.Capability]appauth.Endpoint{
 		appauth.CapSignals: {URL: "https://app.example/svc", Audience: "signals-aud"},
@@ -359,18 +367,20 @@ func TestDecideOrderings(t *testing.T) {
 	t.Run("decision undeliverable", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true})
+		collect, restoreMetrics := telemetry.InstallTestMetricReader()
+		defer restoreMetrics()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, failDelivery: true})
 		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		h.runReader.fail.Store(true)
 		if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
 			t.Fatalf("Approve: %v", err)
 		}
-		h.runReader.fail.Store(true)
 		var out agent.RunOutput
 		if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
 			t.Fatalf("WorkflowOutput: %v", err)
 		}
-		if out.StopReason != "stopped" {
-			t.Errorf("StopReason = %q, want stopped", out.StopReason)
+		if out.StopReason != "decision_delivery_failed" {
+			t.Errorf("StopReason = %q, want decision_delivery_failed", out.StopReason)
 		}
 		const wantFailedReads = 3
 		if got := h.runReader.reads.Load(); got != wantFailedReads {
@@ -382,6 +392,77 @@ func TestDecideOrderings(t *testing.T) {
 		rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
 		if err != nil || rec.State != approvalstate.StateDecided {
 			t.Errorf("approval record = %+v (err %v), want decided", rec, err)
+		}
+		if got := metricRefusalCount(collect(), "decision_delivery_failed"); got == 0 {
+			t.Errorf("agentruntime.app.refusals{reason=\"decision_delivery_failed\"} = %d, want > 0", got)
+		}
+	})
+
+	t.Run("decision undeliverable cancels pending approval", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		collect, restoreMetrics := telemetry.InstallTestMetricReader()
+		defer restoreMetrics()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		h.runReader.fail.Store(true)
+		if err := h.ing.Call(ctx, "Run", h.runID, "DeliveryExhausted",
+			agent.ApprovalDeliveryExhausted{ApprovalID: asked.ApprovalID}, nil); err != nil {
+			t.Fatalf("DeliveryExhausted: %v", err)
+		}
+		var out agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+			t.Fatalf("WorkflowOutput: %v", err)
+		}
+		if out.StopReason != "decision_delivery_failed" {
+			t.Errorf("StopReason = %q, want decision_delivery_failed", out.StopReason)
+		}
+		rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+		if err != nil || rec.State != approvalstate.StateCancelled {
+			t.Errorf("approval record = %+v (err %v), want cancelled", rec, err)
+		}
+		err = h.approve(ctx, t, asked.ApprovalID, asked.ActionHash)
+		if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
+			t.Errorf("Approve after undeliverable stop code = %v, want FailedPrecondition (err: %v)", code, err)
+		}
+		if got := h.tool.calls.Load(); got != 0 {
+			t.Errorf("tool calls = %d, want 0", got)
+		}
+		if got := metricRefusalCount(collect(), "decision_delivery_failed"); got == 0 {
+			t.Errorf("decision_delivery_failed count = %d, want > 0", got)
+		}
+	})
+
+	t.Run("reads fail without exhausted delivery", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		collect, restoreMetrics := telemetry.InstallTestMetricReader()
+		defer restoreMetrics()
+		h := startOrderingHarness(t, orderingOpts{waitSeconds: 2})
+		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+		h.runReader.fail.Store(true)
+		var out agent.RunOutput
+		if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+			t.Fatalf("WorkflowOutput: %v", err)
+		}
+		if out.StopReason == "decision_delivery_failed" {
+			t.Fatalf("StopReason = decision_delivery_failed after read failures alone; want the run to wait or time out normally")
+		}
+		if out.StopReason != "final" {
+			t.Errorf("StopReason = %q, want final after the normal timeout", out.StopReason)
+		}
+		if got := h.tool.calls.Load(); got != 0 {
+			t.Errorf("tool calls = %d, want 0", got)
+		}
+		if got := h.runReader.reads.Load(); got < 3 {
+			t.Errorf("failed approval reads = %d, want at least 3 before the timeout", got)
+		}
+		rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+		if err != nil || rec.State != approvalstate.StateExpired {
+			t.Errorf("approval record = %+v (err %v), want expired", rec, err)
+		}
+		if got := metricRefusalCount(collect(), "decision_delivery_failed"); got != 0 {
+			t.Errorf("decision_delivery_failed count = %d, want 0 when delivery never exhausted", got)
 		}
 	})
 
@@ -451,6 +532,96 @@ func TestDecideOrderings(t *testing.T) {
 			t.Errorf("approval record = %+v (err %v), want decided", rec, err)
 		}
 	})
+}
+
+// TestApprovalTimeoutLosesToCancelledPublishesCancelled proves the timeout
+// path publishes the CAS WINNER's reason: when pending -> expired loses to a
+// cancel that already moved the record to cancelled, approval.resolved says
+// cancelled (never timeout) and the run ends cancelled.
+func TestApprovalTimeoutLosesToCancelledPublishesCancelled(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	restorePoll := agent.SetApprovalPollForTest(30*time.Second, 30*time.Second, 3)
+	t.Cleanup(restorePoll)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var h *orderingHarness
+	hookErrs := make(chan error, 1)
+	var once sync.Once
+	restoreHook := agent.SetBeforeApprovalTimeoutTransitionForTest(func(approvalID string) {
+		once.Do(func() {
+			approvalKey, err := approvalstate.Key(h.tk, h.runID, approvalID)
+			if err != nil {
+				hookErrs <- err
+				return
+			}
+			objKey, err := runsignals.ObjectKey(h.tk, h.runID)
+			if err != nil {
+				hookErrs <- err
+				return
+			}
+			cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer ccancel()
+			var out runsignals.TransitionResult
+			if err := h.ing.Call(cctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+				ApprovalKey: approvalKey,
+				From:        approvalstate.StatePending,
+				To:          approvalstate.StateCancelled,
+				Author:      "cancel:test:timeout",
+			}, &out); err != nil {
+				hookErrs <- err
+				return
+			}
+			if !out.Won {
+				hookErrs <- fmt.Errorf("cancel transition lost to %q, want won", out.Current.State)
+				return
+			}
+			hookErrs <- nil
+		})
+	})
+	t.Cleanup(restoreHook)
+
+	h = startOrderingHarness(t, orderingOpts{waitSeconds: 2})
+	asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+	waitRunState(ctx, t, h.records, h.tk, h.runID, runrecord.StateCancelled)
+	select {
+	case err := <-hookErrs:
+		if err != nil {
+			t.Fatalf("cancel hook: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the timeout hook never ran")
+	}
+	if got := h.tool.calls.Load(); got != 0 {
+		t.Errorf("tool calls = %d, want 0", got)
+	}
+	rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+	if err != nil || rec.State != approvalstate.StateCancelled {
+		t.Errorf("approval record = %+v (err %v), want cancelled", rec, err)
+	}
+	evs := replayEvents(ctx, t, h.js, h.runID)
+	if !hasResolved(evs, asked.ApprovalID, false, "cancelled") {
+		t.Errorf("events lack approval.resolved with the winner's reason cancelled")
+	}
+	if hasResolved(evs, asked.ApprovalID, false, "timeout") {
+		t.Errorf("events published approval.resolved with reason timeout after the CAS lost to cancelled")
+	}
+}
+
+// metricRefusalCount returns the sum of agentruntime.app.refusals points whose
+// reason label matches want.
+func metricRefusalCount(points []telemetry.TestMetricPoint, want string) int64 {
+	var total int64
+	for _, p := range points {
+		if p.Name != "agentruntime.app.refusals" || p.Labels["reason"] != want {
+			continue
+		}
+		total += p.Value
+	}
+	return total
 }
 
 // waitRunState waits until the durable run record reaches want.

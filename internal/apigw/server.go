@@ -597,11 +597,31 @@ func (a *api) Approve(
 	if err != nil {
 		return nil, permissionDenied("the approval command was refused")
 	}
+	// The approval RECORD is the authority for the action hash and state. It is
+	// written before approval.requested is published, so checking it covers the
+	// window where the record exists and the event does not.
+	rec, recErr := approvals.Get(ctx, approvalKey)
+	switch {
+	case recErr == nil:
+		if rec.ActionHash == "" || rec.ActionHash != cmd.ActionHash {
+			return nil, permissionDenied("the approval command was refused")
+		}
+	case errors.Is(recErr, approvalstate.ErrNotFound):
+		// An absent record can never be decided; a pending event alone is not
+		// enough to act on.
+	default:
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("read the approval record"))
+	}
+
 	// A destructive action needs the runtime's phrase, not just a yes. The
 	// pending approval is read from the run's events, so its phrase and action
 	// hash cannot be supplied or altered by the caller.
 	pending, perr := agent.PendingApproval(ctx, a.js, cmd.Run, cmd.Approval)
-	if perr == nil {
+	switch {
+	case perr == nil:
+		if recErr != nil {
+			return nil, approvalNotPending()
+		}
 		if pending.ActionHash == "" || pending.ActionHash != cmd.ActionHash {
 			return nil, permissionDenied("the approval command was refused")
 		}
@@ -629,7 +649,23 @@ func (a *api) Approve(
 				return nil, connect.NewError(connect.CodeInvalidArgument, agent.ErrConfirmationMismatch)
 			}
 		}
-	} else if !errors.Is(perr, agent.ErrApprovalNotPending) {
+	case errors.Is(perr, agent.ErrApprovalNotPending):
+		if recErr != nil {
+			return nil, approvalNotPending()
+		}
+		// Erratum E-3: only a re-delivery of an already-decided record with the
+		// same decision and approver is allowed; a pending, held, cancelled,
+		// expired or differently-decided record is refused. The hash was
+		// verified against the record above.
+		if rec.State == approvalstate.StateDecided &&
+			rec.Decision == cmd.Decision && rec.Approver == cmd.Approver {
+			if err := a.deliverApproval(ctx, approvalKey); err != nil {
+				return nil, connect.NewError(connect.CodeUnavailable, errors.New("deliver the approval decision"))
+			}
+			return connect.NewResponse(&v1.ApproveResponse{}), nil
+		}
+		return nil, approvalNotPending()
+	default:
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("read the run's pending approval"))
 	}
 	if err := a.decideApproval(ctx, cmd, approvalKey, objKey, approvals, cmd.Decision, ""); err != nil {
@@ -663,6 +699,7 @@ func (a *api) decideApproval(ctx context.Context, cmd appauth.ApprovalCommand, a
 		// original success; re-send the delivery (R4-3).
 		cur, getErr := approvals.Get(ctx, approvalKey)
 		if getErr != nil || cur.State != approvalstate.StateDecided ||
+			cur.ActionHash == "" || cur.ActionHash != cmd.ActionHash ||
 			cur.Decision != decision || cur.Approver != cmd.Approver {
 			return approvalNotPending()
 		}

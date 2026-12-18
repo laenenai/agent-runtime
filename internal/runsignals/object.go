@@ -45,6 +45,7 @@ type TransitionInput struct {
 	Approver     string   `json:"approver,omitempty"`
 	Confirmation string   `json:"confirmation,omitempty"`
 	Outcome      string   `json:"outcome,omitempty"`
+	ActionHash   string   `json:"action_hash,omitempty"`
 	Signals      []Signal `json:"signals,omitempty"`
 }
 
@@ -103,7 +104,9 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 		if in.To != approvalstate.StatePending {
 			return TransitionResult{}, restate.TerminalErrorf("run signals: creation must move to pending")
 		}
-		created, err := o.Approvals.Create(ctx, approvalKey, in.Author)
+		// TODO(Task 11): move the approval-store KV I/O in this handler inside
+		// restate.Run so a crash or retry cannot re-run it outside the journal.
+		created, err := o.Approvals.Create(ctx, approvalKey, in.Author, in.ActionHash)
 		if err != nil {
 			return TransitionResult{}, transportError(err)
 		}
@@ -122,6 +125,8 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 		Author:       in.Author,
 		Outcome:      in.Outcome,
 	}
+	// TODO(Task 11): move the approval-store KV I/O in this handler inside
+	// restate.Run so a crash or retry cannot re-run it outside the journal.
 	won, current, err := o.Approvals.Transition(ctx, approvalKey, from, to)
 	if err != nil {
 		return TransitionResult{}, transportError(err)

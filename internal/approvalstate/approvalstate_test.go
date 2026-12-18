@@ -26,12 +26,14 @@ func TestCreateAndTransitionCAS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Key: %v", err)
 	}
-	rec, err := store.Create(ctx, key, "run:run-1")
+	const actionHash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	rec, err := store.Create(ctx, key, "run:run-1", actionHash)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if rec.State != approvalstate.StatePending || rec.Author != "run:run-1" || rec.Version != 1 {
-		t.Fatalf("Create = %+v, want pending author run:run-1 version 1", rec)
+	if rec.State != approvalstate.StatePending || rec.Author != "run:run-1" ||
+		rec.ActionHash != actionHash || rec.Version != 1 {
+		t.Fatalf("Create = %+v, want pending author run:run-1 action hash version 1", rec)
 	}
 	won, cur, err := store.Transition(ctx, key,
 		approvalstate.Record{State: approvalstate.StatePending},
@@ -40,8 +42,9 @@ func TestCreateAndTransitionCAS(t *testing.T) {
 		t.Fatalf("Transition pending->decided = %v, %v; want true, nil", won, err)
 	}
 	if cur.State != approvalstate.StateDecided || cur.Decision != "approve" ||
-		cur.Approver != "idn_1" || cur.Author != "approve:jti-1" || cur.Version != 2 {
-		t.Fatalf("Transition record = %+v", cur)
+		cur.Approver != "idn_1" || cur.Author != "approve:jti-1" ||
+		cur.ActionHash != actionHash || cur.Version != 2 {
+		t.Fatalf("Transition record = %+v, want decided with the creation hash", cur)
 	}
 	won, cur, err = store.Transition(ctx, key,
 		approvalstate.Record{State: approvalstate.StatePending},
@@ -64,7 +67,7 @@ func TestTransitionConcurrentOneWins(t *testing.T) {
 	}
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	key, _ := approvalstate.Key(tk, "run-1", "aw_1")
-	if _, err := store.Create(ctx, key, "run:run-1"); err != nil {
+	if _, err := store.Create(ctx, key, "run:run-1", "sha256:01"); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	const n = 8

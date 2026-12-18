@@ -44,6 +44,7 @@ func TestTransitionIsSingleWriter(t *testing.T) {
 		From:        "none",
 		To:          approvalstate.StatePending,
 		Author:      "run:run-1",
+		ActionHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}, &created); err != nil {
 		t.Fatalf("Transition none->pending: %v", err)
 	}
@@ -122,6 +123,7 @@ func TestTransitionRejectsAnotherRunsApprovalKey(t *testing.T) {
 		From:        runsignals.StateNone,
 		To:          approvalstate.StatePending,
 		Author:      "run:run-1",
+		ActionHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}, &out)
 	if err == nil {
 		t.Fatalf("Transition with another run's approval key succeeded: %+v", out)
@@ -163,6 +165,7 @@ func TestDecideVsTimeoutRandom(t *testing.T) {
 		if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
 			ApprovalKey: key, From: runsignals.StateNone,
 			To: approvalstate.StatePending, Author: "run:" + runID,
+			ActionHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		}, &created); err != nil || !created.Won {
 			t.Fatalf("iteration %d create: won=%v err=%v", i, created.Won, err)
 		}

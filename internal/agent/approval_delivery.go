@@ -14,19 +14,32 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 )
 
-const (
+// Delivery-retry parameters. They are variables so a test can exhaust the
+// delivery budget without waiting five minutes.
+var (
 	// approvalDeliveryAttempts is how many times Deliver tries to resolve the
 	// run's awakeable before giving up: 10 attempts from 1 s doubling to a
 	// 60 s cap, about five minutes.
-	approvalDeliveryAttempts = 10
-	// approvalDeliveryTimeout bounds one ingress resolve call.
-	approvalDeliveryTimeout = 10 * time.Second
+	approvalDeliveryAttempts uint = 10
+	// approvalDeliveryInitialInterval is the first retry delay.
+	approvalDeliveryInitialInterval = time.Second
+	// approvalDeliveryMaxInterval caps the retry delay.
+	approvalDeliveryMaxInterval = 60 * time.Second
 )
+
+// approvalDeliveryTimeout bounds one ingress resolve call.
+const approvalDeliveryTimeout = 10 * time.Second
 
 // AwakeableResolver completes a Restate awakeable through the ingress. The
 // production implementation is *restatex.Ingress; a test can substitute one.
 type AwakeableResolver interface {
 	ResolveAwakeable(ctx context.Context, id string, payload any) error
+}
+
+// ApprovalDeliveryExhausted is the input of Run's DeliveryExhausted shared
+// handler: the approval whose delivery attempts were spent.
+type ApprovalDeliveryExhausted struct {
+	ApprovalID string `json:"approval_id"`
 }
 
 // ApprovalDelivery is the Restate service the gateway calls one-way after it
@@ -81,11 +94,20 @@ func (s *ApprovalDelivery) Deliver(ctx restate.Context, approvalKey string) erro
 		return struct{}{}, err
 	},
 		restate.WithMaxRetryAttempts(approvalDeliveryAttempts),
-		restate.WithInitialRetryInterval(time.Second),
-		restate.WithMaxRetryInterval(60*time.Second),
+		restate.WithInitialRetryInterval(approvalDeliveryInitialInterval),
+		restate.WithMaxRetryInterval(approvalDeliveryMaxInterval),
 	)
 	if err != nil {
-		return err
+		// Delivery is exhausted. Tell the run's shared handler; the run stops
+		// only when its own approval-record reads are also failing. The sender
+		// is journaled, so a retry of this invocation re-sends it and the
+		// handler treats a second notification as a no-op.
+		parts := strings.Split(approvalKey, ".")
+		if len(parts) == 3 && natsx.ValidID(parts[1]) {
+			restate.WorkflowSend(ctx, "Run", parts[1], "DeliveryExhausted").
+				Send(ApprovalDeliveryExhausted{ApprovalID: approvalID})
+		}
+		return restate.TerminalErrorf("approval delivery: attempts exhausted")
 	}
 	return nil
 }

@@ -43,6 +43,11 @@ var (
 	approvalPollFailCap = 3
 )
 
+// beforeApprovalTimeoutTransition is a test seam invoked immediately before
+// the timeout path's pending -> expired|held CAS. It exists only in the test
+// binary so a test can make the CAS lose to a deterministic winner.
+var beforeApprovalTimeoutTransition func(approvalID string)
+
 // MaxConfirmationAttempts is how many wrong typed phrases deny a destructive
 // approval. The count lives in the run's event stream, so it survives a
 // gateway restart and is the same for every gateway replica.
@@ -442,7 +447,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	}
 
 	if approvalEnabled {
-		if _, err := d.transitionApproval(approvalID, runsignals.StateNone, approvalstate.StatePending, runAuthor, "", "", ""); err != nil {
+		if _, err := d.transitionApproval(approvalID, runsignals.StateNone, approvalstate.StatePending, runAuthor, "", "", "", actionHash); err != nil {
 			return "", "", err
 		}
 		if err := d.setRunPendingApproval(approvalID); err != nil {
@@ -470,7 +475,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	// person is never asked to wait for a decision.
 	if wait <= 0 {
 		if approvalEnabled {
-			if _, err := d.transitionApproval(approvalID, approvalstate.StatePending, approvalstate.StateExpired, runAuthor, "", "", ""); err != nil {
+			if _, err := d.transitionApproval(approvalID, approvalstate.StatePending, approvalstate.StateExpired, runAuthor, "", "", "", ""); err != nil {
 				return "", "", err
 			}
 			if err := d.setRunPendingApproval(""); err != nil {
@@ -489,7 +494,14 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 			return "", "", err
 		}
 		if undeliverable {
-			return "", "", &appStop{reason: stopPolicy}
+			if _, err := d.transitionApproval(approvalID, approvalstate.StatePending, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
+				return "", "", err
+			}
+			if err := d.setRunPendingApproval(""); err != nil {
+				return "", "", err
+			}
+			telemetry.Metrics().AppRefusals.Add(d.ctx, telemetry.AppTyp("run"), telemetry.RefusalReason(stopDecisionDeliveryFailed))
+			return "", "", &appStop{reason: stopDecisionDeliveryFailed}
 		}
 		if got {
 			return d.finishApprovalDecision(stepID, approvalID, level, phrase, decision, waitStarted)
@@ -497,7 +509,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		if !timedOut {
 			return "", "", fmt.Errorf("agent: wait for approval of %s: no outcome", call.Name)
 		}
-		decision, decided, err := d.resolveApprovalTimeout(approvalID, runAuthor)
+		decision, decided, winnerState, err := d.resolveApprovalTimeout(approvalID, runAuthor)
 		if err != nil {
 			return "", "", err
 		}
@@ -507,8 +519,18 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		if err := d.noteApprovalWait(waitStarted); err != nil {
 			return "", "", err
 		}
-		if err := d.publishApprovalResolved(stepID, approvalID, false, "timeout", ""); err != nil {
+		reason := "timeout"
+		switch winnerState {
+		case approvalstate.StateCancelled:
+			reason = "cancelled"
+		case approvalstate.StateHeld:
+			reason = "held"
+		}
+		if err := d.publishApprovalResolved(stepID, approvalID, false, reason, ""); err != nil {
 			return "", "", err
+		}
+		if winnerState == approvalstate.StateCancelled {
+			return "", "", errCancelled
 		}
 		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
 	}
@@ -554,7 +576,7 @@ func (d *durableRun) approvalStateKey(approvalID string) (string, error) {
 // RunSignals object, the only writer of approval records (W3-2). The call is
 // journaled by Restate as a call from the run's handler, never inside
 // restate.Run.
-func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, approver, confirmation string) (runsignals.TransitionResult, error) {
+func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, approver, confirmation, actionHash string) (runsignals.TransitionResult, error) {
 	approvalKey, err := d.approvalStateKey(approvalID)
 	if err != nil {
 		return runsignals.TransitionResult{}, fmt.Errorf("agent: approval key: %w", err)
@@ -571,6 +593,7 @@ func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, 
 		Decision:     decision,
 		Approver:     approver,
 		Confirmation: confirmation,
+		ActionHash:   actionHash,
 	})
 	if err != nil {
 		return runsignals.TransitionResult{}, fmt.Errorf("agent: approval transition: %w", err)
@@ -625,14 +648,26 @@ func (d *durableRun) setRunPendingApproval(approvalID string) error {
 	return nil
 }
 
+// approvalDeliveryExhausted is the durable promise value DeliveryExhausted
+// resolves and the run waits on beside the awakeable and the poll timer.
+type approvalDeliveryExhausted struct{}
+
+// approvalDeliveryExhaustedPromise names one approval's exhaustion promise.
+func approvalDeliveryExhaustedPromise(approvalID string) string {
+	return "approval_delivery_exhausted_" + approvalID
+}
+
 // waitApprovalRecord waits for the awakeable, the timeout timer or a
 // delivery-backstop poll. The poll interval starts at 60 s and doubles to a
-// 15-minute cap; a decided record is acted on at once. Three consecutive
-// unreadable polls mean the decision cannot be delivered and the run stops.
+// 15-minute cap; a decided record is acted on at once. The run stops as
+// undeliverable only when delivery is exhausted AND three consecutive poll
+// reads failed.
 func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approvalDecision], approvalID string, wait time.Duration, waitStarted time.Time) (decision approvalDecision, got, timedOut, undeliverable bool, err error) {
 	deadline := waitStarted.Add(wait)
 	interval := approvalPollInitial
 	readFailures := 0
+	exhausted := false
+	exhaustedPromise := restate.Promise[*approvalDeliveryExhausted](d.ctx, approvalDeliveryExhaustedPromise(approvalID))
 	for {
 		now, terr := journaledNow(d.ctx)
 		if terr != nil {
@@ -645,7 +680,11 @@ func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approv
 		if remaining := deadline.Sub(now); remaining < delay {
 			delay = remaining
 		}
-		first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, delay))
+		futs := []restate.Future{awakeable, restate.After(d.ctx, delay)}
+		if !exhausted {
+			futs = append(futs, exhaustedPromise)
+		}
+		first, terr := restate.WaitFirst(d.ctx, futs...)
 		if terr != nil {
 			return approvalDecision{}, false, false, false, fmt.Errorf("agent: wait for approval: %w", terr)
 		}
@@ -659,6 +698,9 @@ func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approv
 			}
 			return dec, true, false, false, nil
 		}
+		if !exhausted && first == exhaustedPromise {
+			exhausted = true
+		}
 		now, terr = journaledNow(d.ctx)
 		if terr != nil {
 			return approvalDecision{}, false, false, false, terr
@@ -669,7 +711,7 @@ func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approv
 		rec, readErr := d.readApprovalRecord(approvalID)
 		if readErr != nil {
 			readFailures++
-			if readFailures >= approvalPollFailCap {
+			if exhausted && readFailures >= approvalPollFailCap {
 				return approvalDecision{}, false, false, true, nil
 			}
 		} else {
@@ -746,37 +788,43 @@ func (d *durableRun) finishApprovalDecision(stepID, approvalID string, level too
 
 // resolveApprovalTimeout moves a pending approval out of pending when the
 // wait timer wins. If the gateway won the CAS first the stored decision is
-// returned and acted on.
-func (d *durableRun) resolveApprovalTimeout(approvalID, author string) (approvalDecision, bool, error) {
+// returned and acted on; otherwise winnerState names the record state that won
+// so the timeout path publishes the winner's reason.
+func (d *durableRun) resolveApprovalTimeout(approvalID, author string) (approvalDecision, bool, string, error) {
 	to := approvalstate.StateExpired
 	if d.effective.ApprovalHoldSeconds > 0 && appauth.CapabilitiesAllowHold(d.effectiveCapabilities) {
 		to = approvalstate.StateHeld
 	}
-	res, err := d.transitionApproval(approvalID, approvalstate.StatePending, to, author, "", "", "")
+	if beforeApprovalTimeoutTransition != nil {
+		beforeApprovalTimeoutTransition(approvalID)
+	}
+	res, err := d.transitionApproval(approvalID, approvalstate.StatePending, to, author, "", "", "", "")
 	if err != nil {
-		return approvalDecision{}, false, err
+		return approvalDecision{}, false, "", err
 	}
 	if !res.Won {
 		if res.Current.State == approvalstate.StateDecided {
-			return decisionFromRecord(res.Current), true, nil
+			return decisionFromRecord(res.Current), true, "", nil
 		}
 		if res.Current.State != approvalstate.StateHeld {
 			if err := d.setRunPendingApproval(""); err != nil {
-				return approvalDecision{}, false, err
+				return approvalDecision{}, false, "", err
 			}
 		}
-		return approvalDecision{}, false, nil
+		return approvalDecision{}, false, res.Current.State, nil
 	}
 	if to == approvalstate.StateHeld {
+		// TODO(Task 7): complete the run record that the hold path leaves
+		// "held" (landing and the held-state continuation).
 		if err := d.setRunRecordState(runrecord.StateRunning, runrecord.StateHeld); err != nil {
-			return approvalDecision{}, false, err
+			return approvalDecision{}, false, "", err
 		}
-		return approvalDecision{}, false, nil
+		return approvalDecision{}, false, "", nil
 	}
 	if err := d.setRunPendingApproval(""); err != nil {
-		return approvalDecision{}, false, err
+		return approvalDecision{}, false, "", err
 	}
-	return approvalDecision{}, false, nil
+	return approvalDecision{}, false, "", nil
 }
 
 // decisionFromRecord converts a stored approval decision into the awakeable

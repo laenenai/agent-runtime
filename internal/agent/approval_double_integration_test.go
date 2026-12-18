@@ -86,10 +86,14 @@ type destructiveRun struct {
 // lateResolver lets the Restate endpoint bind ApprovalDelivery before the test
 // knows the ingress URL the resolver calls back through.
 type lateResolver struct {
-	ing atomic.Pointer[restatex.Ingress]
+	ing  atomic.Pointer[restatex.Ingress]
+	fail atomic.Bool
 }
 
 func (r *lateResolver) ResolveAwakeable(ctx context.Context, id string, payload any) error {
+	if r.fail.Load() {
+		return errors.New("approval delivery: test resolver unavailable")
+	}
 	ing := r.ing.Load()
 	if ing == nil {
 		return errors.New("approval delivery: ingress is not ready")
