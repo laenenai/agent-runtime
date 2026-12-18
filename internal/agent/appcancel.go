@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -25,6 +26,9 @@ import (
 // cancelKVTimeout bounds one KV read or write inside the cancel handler's
 // journaled steps.
 const cancelKVTimeout = 2 * time.Second
+
+// endThreadListTimeout bounds the run-record scan inside AppControl/EndThread.
+const endThreadListTimeout = 10 * time.Second
 
 // afterCancelApplyForTest is invoked after the handler has durably written the
 // cancel record and before it changes any approval record or resolves an
@@ -50,6 +54,21 @@ type CancelInput struct {
 	AT      string                 `json:"at"`
 	MJTI    string                 `json:"mjti"`
 	Command appauth.ControlCommand `json:"command"`
+}
+
+// EndThreadInput is the durable input of AppControl/EndThread. TK and AT name
+// the thread; Command is the verified end_thread control command.
+type EndThreadInput struct {
+	TK      tenancy.Key            `json:"tk"`
+	AT      string                 `json:"at"`
+	Command appauth.ControlCommand `json:"command"`
+}
+
+// endThreadRun is one running or held run of the ended thread, read in a
+// journaled step before cancellation.
+type endThreadRun struct {
+	Run             string `json:"run"`
+	PendingApproval string `json:"pending_approval,omitempty"`
 }
 
 // AppControl is the Restate service ("AppControl") whose Cancel handler applies
@@ -331,6 +350,173 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 		}
 	}
 	return appcontrols.Applied, nil
+}
+
+// EndThread applies one verified end_thread command: it writes the permanent
+// tombstone first, so no new message can start a run, then cancels every
+// running and held run of the thread. A held run's sealed state is removed with
+// heldstate.Discard; a running run's pending approval is cancelled through
+// RunSignals/Transition and its awakeable resolved, and the run's cancel
+// promise is resolved. Every KV operation runs in a journaled step.
+func (s *AppControl) EndThread(ctx restate.Context, in EndThreadInput) (appcontrols.Result, error) {
+	controls := s.controlsStore()
+	if controls == nil || s.Records == nil {
+		return "", cancelTerminal(http.StatusConflict, "app control: store is not configured")
+	}
+	if err := validateEndThreadInput(in); err != nil {
+		return "", err
+	}
+	issuerKey := tenancy.IssuerKeyFor(in.Command.Iss)
+	result, err := restate.Run(ctx, func(rc restate.RunContext) (appcontrols.Result, error) {
+		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
+		defer cancel()
+		res, err := controls.MarkEnded(cctx, issuerKey, in.AT, time.Now().UTC())
+		if errors.Is(err, appcontrols.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) || errors.Is(err, tenancy.ErrInvalidKey) {
+			return "", cancelTerminal(http.StatusConflict, "app control: thread tombstone is invalid")
+		}
+		return res, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if result == appcontrols.Stale {
+		return appcontrols.Stale, nil
+	}
+
+	runs, err := restate.Run(ctx, func(rc restate.RunContext) ([]endThreadRun, error) {
+		cctx, cancel := context.WithTimeout(rc, endThreadListTimeout)
+		defer cancel()
+		entries, listErr := s.Records.List(cctx)
+		if listErr != nil {
+			return nil, listErr
+		}
+		out := make([]endThreadRun, 0)
+		for _, entry := range entries {
+			rec := entry.Record
+			if rec.TenantKey != in.TK || rec.IssuerKey != issuerKey || rec.AT != in.AT {
+				continue
+			}
+			if rec.State != runrecord.StateRunning && rec.State != runrecord.StateHeld {
+				continue
+			}
+			out = append(out, endThreadRun{
+				Run:             entry.Run,
+				PendingApproval: rec.PendingApproval,
+			})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Run < out[j].Run })
+		return out, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	author := fmt.Sprintf("end_thread:%s.%s:%d", in.TK.String(), in.AT, in.Command.Seq)
+	for _, run := range runs {
+		if err := s.cancelEndedThreadRun(ctx, in, run, author); err != nil {
+			return "", err
+		}
+	}
+	return result, nil
+}
+
+// cancelEndedThreadRun cancels one running or held run after re-reading its
+// record in a journaled step. A run that already finished is skipped.
+func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput, run endThreadRun, author string) error {
+	current, err := s.readCancelRunState(ctx, in.TK, run.Run)
+	if err != nil {
+		return err
+	}
+	if !current.Found || (current.State != runrecord.StateRunning && current.State != runrecord.StateHeld) {
+		return nil
+	}
+	objKey, err := runsignals.ObjectKey(in.TK, run.Run)
+	if err != nil {
+		return cancelTerminal(http.StatusConflict, "app control: run key is invalid")
+	}
+	pending := current.PendingApproval
+	if pending == "" {
+		pending = run.PendingApproval
+	}
+	switch current.State {
+	case runrecord.StateHeld:
+		if pending == "" {
+			if _, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
+				cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
+				defer cancel()
+				return s.Records.SetState(cctx, in.TK, run.Run, runrecord.StateHeld, runrecord.StateCancelled)
+			}); err != nil {
+				return fmt.Errorf("app control: cancel held run record: %w", err)
+			}
+			return s.discardHeld(ctx, in.TK, in.AT, run.Run)
+		}
+		if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, pending); err != nil {
+			return err
+		}
+		return nil
+	case runrecord.StateRunning:
+		if pending != "" {
+			if !natsx.ValidID(pending) {
+				return cancelTerminal(http.StatusConflict, "app control: approval id is invalid")
+			}
+			approvalKey, keyErr := approvalstate.Key(in.TK, run.Run, pending)
+			if keyErr != nil {
+				return cancelTerminal(http.StatusConflict, "app control: approval key is invalid")
+			}
+			transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
+				Request(runsignals.TransitionInput{
+					ApprovalKey: approvalKey,
+					From:        approvalstate.StatePending,
+					To:          approvalstate.StateCancelled,
+					Author:      author,
+				})
+			if err != nil {
+				return err
+			}
+			switch {
+			case transition.Won || transition.Current.State == approvalstate.StateCancelled:
+				restate.ResolveAwakeable(ctx, pending, approvalDecision{
+					Approved: false,
+					By:       "app",
+				})
+			case transition.Current.State == approvalstate.StateHeld:
+				if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, pending); err != nil {
+					return err
+				}
+				return nil
+			default:
+				// The approval was decided or the transition lost: the tombstone
+				// and the run's cancel promise stop the run before the action.
+			}
+		}
+		if _, err := restate.Workflow[restate.Void](ctx, "Run", run.Run, "Cancel").Request(restate.Void{}); err != nil {
+			return fmt.Errorf("app control: cancel running run: %w", err)
+		}
+		return nil
+	}
+	return nil
+}
+
+// validateEndThreadInput checks every id and binding before any store write.
+func validateEndThreadInput(in EndThreadInput) error {
+	cmd := in.Command
+	switch {
+	case cmd.Action != "end_thread":
+		return cancelTerminal(http.StatusBadRequest, "app control: action is not end_thread")
+	case cmd.Target.Kind != "thread" || cmd.Target.ID == "" || cmd.Target.MJTI != "":
+		return cancelTerminal(http.StatusBadRequest, "app control: end_thread target is invalid")
+	case in.AT == "" || !natsx.ValidID(in.AT):
+		return cancelTerminal(http.StatusBadRequest, "app control: thread id is invalid")
+	case cmd.Iss == "" || cmd.Tenant == "" || tenancy.KeyFor(cmd.Iss, cmd.Tenant) != in.TK:
+		return cancelTerminal(http.StatusBadRequest, "app control: tenant key does not match the command")
+	case !appauth.ValidThreadID(cmd.Target.ID):
+		return cancelTerminal(http.StatusBadRequest, "app control: thread id is invalid")
+	case appauth.InternalThreadID(cmd.Iss, cmd.Target.ID) != in.AT:
+		return cancelTerminal(http.StatusBadRequest, "app control: thread id does not match the command")
+	case cmd.Seq == 0:
+		return cancelTerminal(http.StatusBadRequest, "app control: seq must be positive")
+	}
+	return nil
 }
 
 func (s *AppControl) controlsStore() *appcontrols.Store {

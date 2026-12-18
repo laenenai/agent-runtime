@@ -31,6 +31,7 @@ const (
 	StreamAuditEvents     = "AUDIT_EVENTS"
 	KVSandboxNodes        = "sandbox_nodes"
 	KVControls            = "controls"
+	KVThreadEnds          = "threadends"
 	KVIssuers             = "issuers"
 	KVModelCatalog        = "model_catalog"
 	KVWatchLeases         = "watch-leases"
@@ -205,6 +206,17 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVControls, err)
+	}
+	// threadends holds permanent end_thread tombstones, keyed by issuer key and
+	// derived thread id. They never expire and carry no tenant data, so the
+	// bucket has no MaxAge and keeps one value per key (§12.6).
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVThreadEnds,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVThreadEnds, err)
 	}
 	// issuers holds the operator-managed issuer registry. Only artctl writes
 	// it; every node watches it. History 1 keeps just the current entry per key.

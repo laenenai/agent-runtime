@@ -296,7 +296,8 @@ func (a *api) ApplyAppControl(
 	switch cmd.Action {
 	case "stop", "resume":
 	case "cancel_run":
-	case "shred", "erase_subject", "disconnect", "offboard_tenant", "end_thread":
+	case "end_thread":
+	case "shred", "erase_subject", "disconnect", "offboard_tenant":
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("control action is not implemented"))
 	default:
 		return nil, invalidArgument("action")
@@ -308,6 +309,9 @@ func (a *api) ApplyAppControl(
 	}
 	if cmd.Action == "cancel_run" {
 		return a.applyCancel(ctx, tenantKey, cmd)
+	}
+	if cmd.Action == "end_thread" {
+		return a.applyEndThread(ctx, tenantKey, cmd)
 	}
 	store, err := a.controlRecordStore(ctx)
 	if err != nil {
@@ -347,7 +351,7 @@ func (a *api) applyCancel(ctx context.Context, tenantKey tenancy.Key, cmd appaut
 		MJTI:    cmd.Target.MJTI,
 		Command: cmd,
 	}, &result); err != nil {
-		return nil, cancelControlError(err)
+		return nil, controlHandlerError(err)
 	}
 	out := v1.ApplyAppControlResponse_RESULT_STALE
 	switch result {
@@ -360,27 +364,60 @@ func (a *api) applyCancel(ctx context.Context, tenantKey tenancy.Key, cmd appaut
 	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
 }
 
-// cancelControlError maps an AppControl/Cancel ingress failure onto a Connect
-// code without forwarding the ingress body. A bad request (bad ids) is the
-// caller's InvalidArgument; a conflict or permanent record error is
-// FailedPrecondition so an app's outbox does not retry forever. Transport
-// failures and timeouts stay Unavailable.
-func cancelControlError(err error) error {
+// applyEndThread routes end_thread to the durable Restate service
+// AppControl/EndThread, which writes the permanent tombstone and cancels the
+// thread's running and held runs. Restate unavailable or a timeout answers
+// Unavailable, never applied.
+func (a *api) applyEndThread(ctx context.Context, tenantKey tenancy.Key, cmd appauth.ControlCommand) (*connect.Response[v1.ApplyAppControlResponse], error) {
+	if a.sender == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the control service is unavailable"))
+	}
+	at := appauth.InternalThreadID(cmd.Iss, cmd.Target.ID)
+	if !natsx.ValidID(at) {
+		return nil, invalidArgument("thread id")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var result appcontrols.Result
+	if err := a.sender.Call(callCtx, "AppControl", "", "EndThread", agent.EndThreadInput{
+		TK:      tenantKey,
+		AT:      at,
+		Command: cmd,
+	}, &result); err != nil {
+		return nil, controlHandlerError(err)
+	}
+	out := v1.ApplyAppControlResponse_RESULT_STALE
+	switch result {
+	case appcontrols.Applied:
+		out = v1.ApplyAppControlResponse_RESULT_APPLIED
+	case appcontrols.Stale:
+	default:
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
+	}
+	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
+}
+
+// controlHandlerError maps an AppControl ingress failure onto a Connect code
+// without forwarding the ingress body. A bad request (bad ids) is the caller's
+// InvalidArgument; a conflict or permanent record error is FailedPrecondition so
+// an app's outbox does not retry forever. Transport failures and timeouts stay
+// Unavailable.
+func controlHandlerError(err error) error {
 	var httpErr *restatex.HTTPError
 	if errors.As(err, &httpErr) {
 		switch httpErr.Status {
 		case http.StatusBadRequest:
-			return connect.NewError(connect.CodeInvalidArgument, errors.New("the cancel command was refused"))
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("the control command was refused"))
 		case http.StatusConflict, http.StatusUnprocessableEntity:
-			return connect.NewError(connect.CodeFailedPrecondition, errors.New("the cancel command cannot be applied"))
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("the control command cannot be applied"))
 		}
 	}
 	if terminal := restate.AsTerminalError(err); terminal != nil {
 		switch int(terminal.Code()) {
 		case http.StatusBadRequest:
-			return connect.NewError(connect.CodeInvalidArgument, errors.New("the cancel command was refused"))
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("the control command was refused"))
 		case http.StatusConflict, http.StatusUnprocessableEntity:
-			return connect.NewError(connect.CodeFailedPrecondition, errors.New("the cancel command cannot be applied"))
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("the control command cannot be applied"))
 		}
 	}
 	return connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))

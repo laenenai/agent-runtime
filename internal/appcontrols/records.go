@@ -74,9 +74,11 @@ type Record struct {
 	Version       int    `json:"version"`
 }
 
-// Store owns the app-control records inside the controls KV bucket.
+// Store owns the app-control records inside the controls KV bucket and the
+// permanent end_thread tombstones inside the threadends bucket.
 type Store struct {
-	kv jetstream.KeyValue
+	kv   jetstream.KeyValue
+	ends jetstream.KeyValue
 }
 
 // recordHook is an unexported test seam called after the read and before the
@@ -94,7 +96,11 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("appcontrols: open %s: %w", natsx.KVControls, err)
 	}
-	return &Store{kv: kv}, nil
+	ends, err := js.KeyValue(ctx, natsx.KVThreadEnds)
+	if err != nil {
+		return nil, fmt.Errorf("appcontrols: open %s: %w", natsx.KVThreadEnds, err)
+	}
+	return &Store{kv: kv, ends: ends}, nil
 }
 
 // StopKey builds the KV key of one stop target:

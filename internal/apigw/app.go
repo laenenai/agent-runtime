@@ -93,6 +93,9 @@ func (a *api) CreateThread(
 	// derived id is what both the index and the Thread object are keyed by, and
 	// it is the only form allowed in telemetry.
 	internalID := appauth.InternalThreadID(settings.Iss, settings.Thread)
+	if err := a.checkThreadEnded(ctx, tenancy.IssuerKeyFor(settings.Iss), internalID); err != nil {
+		return nil, err
+	}
 	var owner agent.ThreadOwner
 	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexClaim,
 		agent.ThreadOwner{Tenant: settings.Tenant, Thread: settings.Thread}, &owner); err != nil {
@@ -154,6 +157,9 @@ func (a *api) UpdateThreadSettings(
 	}
 
 	internalID := appauth.InternalThreadID(settings.Iss, settings.Thread)
+	if err := a.checkThreadEnded(ctx, tenancy.IssuerKeyFor(settings.Iss), internalID); err != nil {
+		return nil, err
+	}
 	var owner agent.ThreadOwner
 	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexOwner, nil, &owner); err != nil {
 		// An unknown thread id names a thread that was never created.
@@ -559,6 +565,9 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 
 	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
 	internalID := appauth.InternalThreadID(token.Iss, token.Thread)
+	if err := a.checkThreadEnded(ctx, tenancy.IssuerKeyFor(token.Iss), internalID); err != nil {
+		return "", err
+	}
 	if a.js != nil {
 		controls, err := appcontrols.Open(ctx, a.js)
 		if err != nil {
@@ -1042,6 +1051,35 @@ func appUnavailable() error {
 func holdUnavailable() error {
 	return connect.NewError(connect.CodeFailedPrecondition,
 		errors.New("hold_unavailable: approval holding needs the signals and landing capabilities"))
+}
+
+// threadEndedError is the fixed failed_precondition refusal for an ended thread.
+func threadEndedError() error {
+	return connect.NewError(connect.CodeFailedPrecondition,
+		errors.New("thread_ended: the thread has ended"))
+}
+
+// checkThreadEnded reads the permanent end_thread tombstone authoritatively. A
+// read error fails closed with Unavailable; an ended thread is refused with
+// failed_precondition thread_ended (§12.6).
+func (a *api) checkThreadEnded(ctx context.Context, issuerKey tenancy.IssuerKey, at string) error {
+	if a.js == nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	store, err := appcontrols.Open(cctx, a.js)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+	}
+	ended, err := store.Ended(cctx, issuerKey, at)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+	}
+	if ended {
+		return threadEndedError()
+	}
+	return nil
 }
 
 // recordSettingsEnvelope appends an applied signed settings document to the

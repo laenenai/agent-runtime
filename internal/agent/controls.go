@@ -42,6 +42,7 @@ type AppControlStore interface {
 	CheckRun(ctx context.Context, sc appcontrols.RunScope, now time.Time) (appcontrols.Stop, bool, error)
 	StoppedTools(ctx context.Context, sc appcontrols.RunScope, tools []string, now time.Time) ([]string, appcontrols.Stop, bool, error)
 	Cancelled(ctx context.Context, tk tenancy.Key, at, mjti string, now time.Time) (bool, error)
+	Ended(ctx context.Context, issuer tenancy.IssuerKey, at string) (bool, error)
 }
 
 // Controls is the runtime's view of the operator's kill switches: a live
@@ -377,18 +378,20 @@ type cancelCheckDecision struct {
 	Unavailable bool
 }
 
-// checkCancelled reads the authoritative cancel record for this run's mjti in
-// one journaled step, retrying a failed read three times 500 ms apart. A
-// cancelled mjti is returned as true; an unavailable store ends the step with
+// checkCancelled reads the authoritative cancel record for this run's mjti and
+// the permanent end_thread tombstone of its thread in one journaled step,
+// retrying a failed read three times 500 ms apart. A cancelled mjti or an ended
+// thread is returned as true; an unavailable store ends the step with
 // &appStop{controls_unavailable}.
 func (d *durableRun) checkCancelled() (bool, error) {
-	if d.w.AppControls == nil || !d.appThread || d.mjti == "" {
+	if d.w.AppControls == nil || !d.appThread {
 		return false, nil
 	}
 	at := d.threadID
 	if d.startedSettings.Thread != "" && at == d.startedSettings.Thread {
 		at = appauth.InternalThreadID(d.startedSettings.Iss, at)
 	}
+	issuerKey := tenancy.IssuerKeyFor(d.startedSettings.Iss)
 	decision, err := restate.Run(d.ctx, func(rc restate.RunContext) (cancelCheckDecision, error) {
 		for attempt := 0; attempt < cancelCheckAttempts; attempt++ {
 			if attempt > 0 {
@@ -401,7 +404,18 @@ func (d *durableRun) checkCancelled() (bool, error) {
 				}
 			}
 			cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
-			cancelled, checkErr := d.w.AppControls.Cancelled(cctx, d.tenantKey, at, d.mjti, time.Now().UTC())
+			var cancelled bool
+			var checkErr error
+			if d.mjti != "" {
+				cancelled, checkErr = d.w.AppControls.Cancelled(cctx, d.tenantKey, at, d.mjti, time.Now().UTC())
+			}
+			if checkErr == nil && d.startedSettings.Iss != "" {
+				var ended bool
+				ended, checkErr = d.w.AppControls.Ended(cctx, issuerKey, at)
+				if ended {
+					cancelled = true
+				}
+			}
 			cancel()
 			if checkErr == nil {
 				return cancelCheckDecision{Cancelled: cancelled}, nil
