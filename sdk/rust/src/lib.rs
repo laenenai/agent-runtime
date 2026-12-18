@@ -21,11 +21,10 @@ pub mod connect;
 #[cfg(feature = "server")]
 pub mod server;
 
-/// Generated Protobuf types for the contract's messages.
+/// Committed Protobuf types generated from the contract (`src/gen/`).
+#[path = "gen/mod.rs"]
 #[cfg(any(feature = "client", feature = "server"))]
-pub mod proto {
-    include!(concat!(env!("OUT_DIR"), "/_includes.rs"));
-}
+pub mod proto;
 
 /// The commit of the contract tree the crate's vectors were copied from.
 pub const CONTRACT_COMMIT: &str = "04ffc0cd337f909d2259ddaddc5525c1dd38c610";

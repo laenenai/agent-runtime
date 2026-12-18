@@ -6,15 +6,15 @@ rust-version = "1.100"
 license = "MIT"
 description = "Signing and verifying core for the app-runtime-v1 protocol"
 repository = "https://github.com/laenenai/agent-runtime"
+exclude = ["tools"]
 
 [features]
 default = ["ring"]
 ring = ["dep:ring"]
-client = ["dep:prost", "dep:prost-types", "dep:prost-build", "dep:reqwest"]
+client = ["dep:prost", "dep:prost-types", "dep:reqwest"]
 server = [
     "dep:prost",
     "dep:prost-types",
-    "dep:prost-build",
     "dep:hyper",
     "dep:hyper-util",
     "dep:http-body-util",
@@ -39,8 +39,10 @@ http-body-util = { version = "0.1.5", optional = true }
 bytes = { version = "1.12.1", optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"], optional = true }
 
-[build-dependencies]
-prost-build = { version = "0.14.6", optional = true }
-
 [dev-dependencies]
+prost-build = "0.14.6"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+
+[[test]]
+name = "generate"
+path = "tools/generate.rs"

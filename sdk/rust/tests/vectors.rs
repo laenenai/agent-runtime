@@ -2752,7 +2752,7 @@ mod ring_tests {
             ("connect", "pub mod connect;"),
             ("client", "pub mod client;"),
             ("server", "pub mod server;"),
-            ("proto", "pub mod proto {"),
+            ("proto", "pub mod proto;"),
         ] {
             assert!(
                 lib.contains(&format!("#[cfg(feature = \"{gated}\")]\n{declaration}"))
