@@ -324,44 +324,26 @@ fn jcs_refusal_matrix() {
 
 #[test]
 fn jcs_extreme_exponents() {
-    // A positive exponent far beyond i64 must still be classified by value:
-    // the written magnitude exceeds 2^53, so it is unsafe_number.
-    assert_eq!(
-        jcs::canonicalize(b"1e99999999999999999999").unwrap_err(),
-        jcs::JcsError::UnsafeNumber
-    );
-    assert_eq!(
-        jcs::canonicalize(b"-1e99999999999999999999").unwrap_err(),
-        jcs::JcsError::UnsafeNumber
-    );
-    // Exponents just past i64 and past i128 are classified by magnitude, not
-    // rejected by integer parsing.
+    // reference/jcs.py's Decimal constructor raises InvalidOperation (mapped
+    // to invalid_json) when the written exponent is outside decimal.MAX_EMAX
+    // (999999999999999999). The crate matches the reference exactly, and the
+    // exponent arithmetic stays checked/saturating so nothing panics or wraps.
     for input in [
-        "1e9223372036854775808",
-        "1e9999999999999999999999999999999999999999",
-        "-1e9999999999999999999999999999999999999999",
+        "1e99999999999999999999",
+        "-1e99999999999999999999",
+        "1.5e-9223372036854775808",
+        "1e-9223372036854775808",
+        "1e9999999999999999999",
+        "1e-9999999999999999999",
     ] {
         assert_eq!(
             jcs::canonicalize(input.as_bytes()).unwrap_err(),
-            jcs::JcsError::UnsafeNumber,
+            jcs::JcsError::InvalidJson,
             "{input}"
         );
     }
-    // An exponent at i64::MIN with a fraction used to overflow
-    // explicit_exp - frac_len; saturating arithmetic keeps it tiny and finite.
-    for input in [
-        "1.5e-9223372036854775808",
-        "0.1e-9223372036854775808",
-        "1e-9223372036854775809",
-        "1.5e-99999999999999999999",
-        "1.5e-9999999999999999999999999999999999999999",
-    ] {
-        assert_eq!(
-            jcs::canonicalize(input.as_bytes()).unwrap(),
-            b"0",
-            "{input}"
-        );
-    }
+    // The boundary exponent is accepted by the reference and stays finite.
+    assert_eq!(jcs::canonicalize(b"1.5e-999999999999999999").unwrap(), b"0");
 }
 
 #[test]

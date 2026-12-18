@@ -378,6 +378,10 @@ fn encode_string(s: &str) -> Vec<u8> {
     out
 }
 
+// CPython's decimal.MAX_EMAX / MIN_EMIN, which bound what reference/jcs.py's
+// Decimal constructor accepts. An exponent beyond it is invalid_json there.
+const DECIMAL_EXPONENT_LIMIT: i128 = 999_999_999_999_999_999;
+
 fn canonical_number(text: &str) -> Result<Vec<u8>, JcsError> {
     // First reject any written magnitude above 2^53 using decimal arithmetic.
     let negative = text.starts_with('-');
@@ -393,9 +397,9 @@ fn canonical_number(text: &str) -> Result<Vec<u8>, JcsError> {
     let mut digits: Vec<u8> = Vec::with_capacity(int_part.len() + frac_part.len());
     digits.extend(int_part.bytes().map(|b| b - b'0'));
     digits.extend(frac_part.bytes().map(|b| b - b'0'));
-    let exp = match exp_part {
-        Some(e) => parse_exponent(e),
-        None => Exponent::Finite(0),
+    let exp: i128 = match exp_part {
+        Some(e) => parse_exponent(e)?,
+        None => 0,
     };
     // Strip leading zero digits; value = digits * 10^scale.
     let mut first = 0;
@@ -406,12 +410,10 @@ fn canonical_number(text: &str) -> Result<Vec<u8>, JcsError> {
     if digits.is_empty() {
         return Ok(b"0".to_vec());
     }
-    let scale = match exp {
-        Exponent::PositiveHuge => return Err(JcsError::UnsafeNumber),
-        Exponent::NegativeHuge => return Ok(b"0".to_vec()),
-        Exponent::Finite(e) => e.saturating_sub(frac_part.len() as i128),
-    };
-    let int_digits = (digits.len() as i128).saturating_add(scale);
+    let frac_len = i128::try_from(frac_part.len()).map_err(|_| JcsError::InvalidJson)?;
+    let scale = exp.saturating_sub(frac_len);
+    let digit_len = i128::try_from(digits.len()).map_err(|_| JcsError::InvalidJson)?;
+    let int_digits = digit_len.saturating_add(scale);
     let safe_digits: [u8; 16] = [9, 0, 0, 7, 1, 9, 9, 2, 5, 4, 7, 4, 0, 9, 9, 2]; // 2^53
     if int_digits > safe_digits.len() as i128 {
         return Err(JcsError::UnsafeNumber);
@@ -483,33 +485,25 @@ fn canonical_number(text: &str) -> Result<Vec<u8>, JcsError> {
     Ok(out.into_bytes())
 }
 
-enum Exponent {
-    Finite(i128),
-    PositiveHuge,
-    NegativeHuge,
-}
-
-fn parse_exponent(text: &str) -> Exponent {
+fn parse_exponent(text: &str) -> Result<i128, JcsError> {
     let (negative, digits) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),
         Some(b'+') => (false, &text[1..]),
         _ => (false, text),
     };
-    let mut magnitude: u128 = 0;
+    let mut magnitude: i128 = 0;
     for b in digits.bytes() {
         // The scanner guarantees ASCII digits here.
-        let digit = u128::from(b - b'0');
-        magnitude = magnitude.saturating_mul(10).saturating_add(digit);
-        if magnitude > i128::MAX as u128 {
-            return if negative {
-                Exponent::NegativeHuge
-            } else {
-                Exponent::PositiveHuge
-            };
+        let digit = i128::from(b - b'0');
+        magnitude = magnitude
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or(JcsError::InvalidJson)?;
+        if magnitude > DECIMAL_EXPONENT_LIMIT {
+            return Err(JcsError::InvalidJson);
         }
     }
-    let signed = magnitude as i128;
-    Exponent::Finite(if negative { -signed } else { signed })
+    Ok(if negative { -magnitude } else { magnitude })
 }
 
 fn shortest_digits(repr: &str) -> Result<(String, i64), JcsError> {
