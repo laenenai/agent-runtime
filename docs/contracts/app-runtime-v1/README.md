@@ -1599,7 +1599,9 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   Kin's to erase, as are copies outside the runtime (model providers, gateway
   caches), which Kin's erase action names.
 - **Tenant offboarding** destroys the tenant key in OpenBao, which makes every
-  thread and run key of the tenant unreadable in one step (§12d).
+  thread and run key of the tenant unreadable in one step; the tenant's
+  connection entries and person keys follow in the ordered, retried steps of
+  §12d.5 (OFF-1).
 
 ### 12.8 Agents and grants
 
@@ -1869,6 +1871,11 @@ supports.
   - The policy names the app's own `<ak>` literally; no app policy has a
     wildcard in the `<ak>` segment, so it never reaches another app's
     `conn/<ak'>`.
+- **Within its own mount, an app reaches every one of its tenancies:** it can
+  overwrite or delete the connection secret of any `<tk>` under its `<ak>`.
+  That is accepted: the app already signs commands for all its tenants, so
+  the policy gives it nothing it could not do anyway. It still never reaches
+  a person entry or another app's mount.
 - **Confinement rests only on the certificate binding.** The `<ak>`, `<tk>`
   and `<pk>` recipes are public (anyone who knows an `iss` can compute
   `<ak>`); they are names, not secrets. What keeps an app inside `conn/<ak>`
@@ -2054,11 +2061,24 @@ bound to runs through the `mjti` (§2.9).
   shred (§12.7).
 - **Offboarding a tenant:** Kin deletes its connections and sends a
   Kin-signed `app-control+jwt` with `action: offboard_tenant` and `target:
-  {kind: "tenant"}`. The runtime deletes every entry under `conn/<ak>`'s
-  `<tk>/` prefix (all versions, through `metadata`) and
-  **destroys the tenant key** (transit) and the tenant's per-person transit
-  keys, which makes every thread, run and person key of the tenant
-  unreadable in one step (§12.7), then answers `applied`.
+  {kind: "tenant"}`. KV v2 has no recursive delete, so this is several
+  steps, in this order, each idempotent on retry (a crash at any point is
+  finished by the next attempt, OFF-1):
+  1. **Destroy the transit keys first.** The runtime lists the transit keys
+     whose name starts with `conn-<ak>-<tk>-` (found from the transit
+     listing, **not** from KV paths, so a person entry already deleted
+     cannot leave its key behind) and destroys each one, then destroys the
+     tenant key (§12.7). From here every person token and every thread, run
+     and person key of the tenant is unreadable.
+  2. **Delete the entries.** It repeats `LIST conn/<ak>/metadata/<tk>/`
+     (recursing into each listed folder) and deletes each listed entry
+     through `metadata` (all versions), until the listing is empty.
+  3. **Answer `applied` only after a final, empty LIST** under `<tk>/` and an
+     empty transit listing for the prefix. Until then the command is not
+     applied and the app's outbox retries it.
+  The connection secrets at `<tk>/<connection_id>` are **not**
+  transit-encrypted (the app writes them as they are), so deleting them is
+  their only erasure; the final empty LIST is what proves it.
 - **Unavailable.** If OpenBao or the provider is unreachable, the tool
   answers `unavailable` as a tool result; nothing falls back to another
   credential or mode.
