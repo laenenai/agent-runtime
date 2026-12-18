@@ -174,6 +174,10 @@ type Config struct {
 	// (design §12.9). Nil disables journaling, for callers that do not exercise
 	// the command journal.
 	Journal *cmdjournal.Journal
+	// Clock supplies the current time for WatchRun's watch-token check. Nil uses
+	// time.Now; tests inject a fake clock to advance past exp while a stream is
+	// open.
+	Clock func() time.Time
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -199,6 +203,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		replay:          cfg.Replay,
 		journal:         cfg.Journal,
 		liteIssuer:      cfg.Issuer,
+		clock:           cfg.Clock,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
@@ -217,7 +222,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
-	mux.Handle(runPath, runHandler)
+	mux.Handle(runPath, appPeerTLS(runHandler))
 	// ControlService shares the run-token verifier: its roles come from the
 	// token, never from a request header.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
@@ -300,6 +305,17 @@ type api struct {
 	// It is a known issuer for an operator tenant target even though it has no
 	// App registry entry.
 	liteIssuer string
+	// clock supplies the current time for watch-token verification; nil means
+	// time.Now.
+	clock func() time.Time
+}
+
+// now returns the gateway's current time, using the injected clock when set.
+func (a *api) now() time.Time {
+	if a.clock != nil {
+		return a.clock()
+	}
+	return time.Now()
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
@@ -1168,18 +1184,56 @@ func cancelError(err error) error {
 // WatchRun replays a run's events after the requested sequence and follows them
 // live. The stream ends after RUN_FINISHED or RUN_ERROR, which events.Replay
 // closes the channel on.
+//
+// Every app authenticates with a fresh watch token in Authorization: Bearer and
+// mTLS with the issuer's pinned certificate (§2.2). The token is checked once,
+// when the stream opens; an open stream is not cut at exp. The run must belong
+// to the tenant key of the token's (iss, tenant), otherwise the answer is the
+// same NotFound as for an absent run. There is no run-token path.
 func (a *api) WatchRun(
 	ctx context.Context,
 	req *connect.Request[v1.WatchRunRequest],
 	stream *connect.ServerStream[v1.RunEvent],
 ) error {
-	c, err := callerFrom(ctx)
+	if a.app == nil {
+		return unauthenticated("App is not configured")
+	}
+	raw, ok := bearerToken(req.Header())
+	if !ok {
+		return unauthenticated("a watch token is required")
+	}
+	token, err := a.app.VerifyWatch(ctx, raw, a.now(), a.replay)
 	if err != nil {
+		return appAuthError(err, "the watch token was refused")
+	}
+	if err := requireIssuerCert(ctx, token.Iss, a.app); err != nil {
 		return err
+	}
+	if !natsx.ValidID(token.Tenant) {
+		return unauthenticated("the watch token was refused")
 	}
 	runID := req.Msg.GetRunId()
 	if !natsx.ValidID(runID) {
 		return invalidArgument("run id")
+	}
+	if token.Run != runID {
+		return runNotFound()
+	}
+
+	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
+	records, err := a.runRecordStore(ctx)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the run's record"))
+	}
+	rec, err := records.Get(ctx, tenantKey, runID)
+	if errors.Is(err, runrecord.ErrNotFound) {
+		return runNotFound()
+	}
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the run's record"))
+	}
+	if rec.TenantKey != tenantKey || rec.IssuerKey != tenancy.IssuerKeyFor(token.Iss) {
+		return runNotFound()
 	}
 
 	ch, err := events.Replay(ctx, a.js, runID, req.Msg.GetAfterSeq())
@@ -1199,11 +1253,11 @@ func (a *api) WatchRun(
 			if !ok {
 				return nil
 			}
-			// The run's owner is decided by its first event: nothing is
+			// The run's owner is decided by its record and its events: nothing is
 			// sent to a caller from another tenant.
 			if first {
 				first = false
-				if e.TenantKey != c.tenantKey {
+				if e.TenantKey != tenantKey {
 					return runNotFound()
 				}
 			}

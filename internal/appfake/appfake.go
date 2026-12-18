@@ -33,6 +33,7 @@ const (
 	typMessage        = "app-message+jwt"
 	typApproval       = "app-approval+jwt"
 	typControl        = "app-control+jwt"
+	typWatch          = "app-watch+jwt" //nolint:gosec // a JWT typ header value, not a credential
 	typCall           = "runtime-call+jwt"
 
 	appSkillsAud         = "kin-skills"
@@ -250,6 +251,24 @@ func (k *App) SignMessage(m appauth.MessageToken) string {
 // absent. Tests use it to omit a required member or add an unknown one.
 func (k *App) SignMessageClaims(claims map[string]any) string {
 	return k.signWithDefaults(typMessage, claims)
+}
+
+// SignWatch signs a watch token for WatchRun. Missing Iss is filled in from the
+// fake's configuration; the audience is always the fake's deployment id.
+func (k *App) SignWatch(w appauth.WatchToken) string {
+	iss := w.Iss
+	if iss == "" {
+		iss = k.opts.Iss
+	}
+	return k.sign(typWatch, map[string]any{
+		"iss":    iss,
+		"aud":    k.opts.DeploymentID,
+		"tenant": w.Tenant,
+		"run":    w.Run,
+		"jti":    w.JTI,
+		"iat":    w.IAT,
+		"exp":    w.EXP,
+	})
 }
 
 // SignControl signs an R3 control command. Missing iss and aud are filled in

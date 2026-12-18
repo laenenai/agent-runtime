@@ -990,18 +990,15 @@ func drainArtifact(stream *connect.ServerStreamForClient[v1.ArtifactChunk], err 
 // sequence the client already has.
 func TestWatchRunReplayAndResume(t *testing.T) {
 	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
-	publishAll(t, events.NewPublisher(js), "t1", "r1",
+	f := newWatchFixture(t, watchFixtureOpts{})
+	f.seedRun(watchIssuer, watchTenantID, "r1",
 		events.RunStarted, events.TextMessageContent, events.RunFinished)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
-		RunId: "r1",
-	}), "t1"))
-	got, err := drainStream(stream, err)
+	got, err := watchEvents(ctx, f.runs, "r1",
+		f.token(f.app, watchIssuer, watchTenantID, "r1"))
 	if err != nil {
 		t.Fatalf("WatchRun: %v", err)
 	}
@@ -1021,11 +1018,9 @@ func TestWatchRunReplayAndResume(t *testing.T) {
 		}
 	}
 
-	stream, err = c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
-		RunId:    "r1",
-		AfterSeq: 2,
-	}), "t1"))
-	got, err = drainStream(stream, err)
+	req := watchReq("r1", f.token(f.app, watchIssuer, watchTenantID, "r1"))
+	req.Msg.AfterSeq = 2
+	got, err = drainStream(f.runs.WatchRun(ctx, req))
 	if err != nil {
 		t.Fatalf("WatchRun after seq 2: %v", err)
 	}
@@ -1036,18 +1031,15 @@ func TestWatchRunReplayAndResume(t *testing.T) {
 
 func TestWatchRunOtherTenantRejected(t *testing.T) {
 	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
-	publishAll(t, events.NewPublisher(js), "t1", "r1",
+	f := newWatchFixture(t, watchFixtureOpts{})
+	f.seedRun(watchIssuer, watchTenantID, "r1",
 		events.RunStarted, events.TextMessageContent, events.RunFinished)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
-		RunId: "r1",
-	}), "t2"))
-	got, err := drainStream(stream, err)
+	got, err := watchEvents(ctx, f.runs, "r1",
+		f.token(f.app, watchIssuer, "t2", "r1"))
 	if len(got) != 0 {
 		t.Fatalf("received %d events for another tenant, want none", len(got))
 	}

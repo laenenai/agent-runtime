@@ -21,6 +21,7 @@ const (
 	typMessage        = "app-message+jwt"
 	typApproval       = "app-approval+jwt"
 	typControl        = "app-control+jwt"
+	typWatch          = "app-watch+jwt" //nolint:gosec // a JWT typ header value, not a credential
 )
 
 // Verify checks raw as one App-signed object of the given typ and returns its
@@ -203,7 +204,7 @@ func allowsTyp(iss Issuer, typ string) bool {
 // coreTyp reports whether typ is one of the core object types every app signs.
 func coreTyp(typ string) bool {
 	switch typ {
-	case typThreadSettings, typMessage, typApproval, typControl, "app-watch+jwt":
+	case typThreadSettings, typMessage, typApproval, typControl, typWatch:
 		return true
 	default:
 		return false

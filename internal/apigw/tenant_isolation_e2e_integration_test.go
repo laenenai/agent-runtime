@@ -428,8 +428,19 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 		}
 		return err
 	}
+	watchSeq := 0
 	watchRun := func(runID string) error {
-		stream, err := gw.runs.WatchRun(ctx, withBearer(connect.NewRequest(&v1.WatchRunRequest{RunId: runID}), w.devToken(t)))
+		watchSeq++
+		now := time.Now()
+		raw := appB.SignWatch(appauth.WatchToken{
+			Iss:    authtest.DefaultIssuer,
+			Tenant: isoTenant,
+			Run:    runID,
+			JTI:    fmt.Sprintf("watch-iso-%d-%d", now.UnixNano(), watchSeq),
+			IAT:    now.Unix(),
+			EXP:    now.Unix() + 60,
+		})
+		stream, err := approveGW.runs.WatchRun(ctx, withBearer(connect.NewRequest(&v1.WatchRunRequest{RunId: runID}), raw))
 		if err == nil {
 			for stream.Receive() {
 			}

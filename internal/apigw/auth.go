@@ -149,6 +149,12 @@ func (i *authInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) 
 // WrapStreamingHandler implements connect.Interceptor.
 func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
 	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		// WatchRun authenticates itself: a watch token plus the issuer's pinned
+		// certificate (§2.2). There is no run-token path for WatchRun, so the
+		// handler owns every refusal.
+		if conn.Spec().Procedure == v1connect.RunServiceWatchRunProcedure {
+			return next(ctx, conn)
+		}
 		ctx, err := i.authenticate(ctx, conn.RequestHeader())
 		if err != nil {
 			return err

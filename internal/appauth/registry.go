@@ -1,7 +1,7 @@
 // Package appauth verifies the objects App signs for a runtime deployment: the
-// thread settings document, the message token, approval commands and control
-// commands. This file holds the checks every one of them shares; later
-// increments add each object's own claim rules.
+// thread settings document, the message token, approval commands, control
+// commands and watch tokens. This file holds the checks every one of them
+// shares; later increments add each object's own claim rules.
 //
 // The runtime is always the verifier: it holds no App signing key, only the
 // pinned JWKS URL of each configured issuer. Every check fails closed:
