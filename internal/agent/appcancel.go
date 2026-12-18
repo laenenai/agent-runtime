@@ -42,7 +42,7 @@ type CancelInput struct {
 }
 
 // AppControl is the Restate service ("AppControl") whose Cancel handler applies
-// one Kin-signed cancel_run durably: it records the cancel, cancels a pending
+// one app-signed cancel_run durably: it records the cancel, cancels a pending
 // or held approval through RunSignals/Transition, resolves the waiting run's
 // awakeable and discards held state.
 type AppControl struct {
