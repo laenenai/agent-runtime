@@ -32,6 +32,23 @@ var (
 // maxSafe is 2^53, the largest magnitude the profile accepts.
 var maxSafe = new(big.Rat).SetInt64(1 << 53)
 
+// The reference classifies a number with Python's decimal.Decimal before
+// comparing it with 2^53. Decimal accepts a stored exponent down to MIN_ETINY
+// and an adjusted exponent (stored exponent + significant digits - 1) up to
+// MAX_EMAX; beyond those bounds it raises InvalidOperation, which the
+// reference reports as invalid_json. math/big's decimal reader refuses
+// exponents above ±1,000,000, so numbers outside that range are classified
+// here instead of being handed to it.
+var (
+	maxDecimalEmax  = big.NewInt(999999999999999999)
+	minDecimalEtiny = big.NewInt(-1999999999999999997)
+	maxRatExponent  = big.NewInt(1_000_000)
+	minRatExponent  = big.NewInt(-1_000_000)
+	safeDigitsCount = big.NewInt(16) // len(maxSafeDigits)
+)
+
+const maxSafeDigits = "9007199254740992" // 2^53
+
 // Canonicalize returns the RFC 8785 canonical form of v.
 func Canonicalize(v []byte) ([]byte, error) {
 	if !utf8.Valid(v) {
@@ -417,6 +434,22 @@ func isDigit(c byte) bool {
 }
 
 func canonicalNumber(tok string) ([]byte, error) {
+	digits, effExp, zero, ok := splitNumberToken(tok)
+	if !ok {
+		return nil, ErrInvalidJSON
+	}
+	if zero {
+		return []byte("0"), nil
+	}
+	if magnitudeExceedsSafe(digits, effExp) {
+		return nil, ErrUnsafeNumber
+	}
+	if effExp.Cmp(maxRatExponent) > 0 || effExp.Cmp(minRatExponent) < 0 {
+		// Outside math/big's decimal exponent range. The value is already
+		// known to be safe (zero and unsafe values were handled above), so it
+		// is tiny and ParseFloat reads it without constructing a giant Rat.
+		return formatFloatToken(tok)
+	}
 	written, ok := new(big.Rat).SetString(tok)
 	if !ok {
 		return nil, ErrInvalidJSON
@@ -424,6 +457,10 @@ func canonicalNumber(tok string) ([]byte, error) {
 	if written.Abs(written).Cmp(maxSafe) > 0 {
 		return nil, ErrUnsafeNumber
 	}
+	return formatFloatToken(tok)
+}
+
+func formatFloatToken(tok string) ([]byte, error) {
 	f, err := strconv.ParseFloat(tok, 64)
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return nil, ErrInvalidJSON
@@ -432,6 +469,103 @@ func canonicalNumber(tok string) ([]byte, error) {
 		return nil, ErrUnsafeNumber
 	}
 	return []byte(formatNumber(f)), nil
+}
+
+// splitNumberToken returns the significant digits of tok's mantissa (leading
+// zeros removed), the exponent as Decimal stores it (written exponent minus
+// fractional digits), whether the value is zero, and whether Decimal could
+// parse the exponent at all.
+func splitNumberToken(tok string) (digits string, effExp *big.Int, zero, ok bool) {
+	mant := tok
+	if mant[0] == '-' {
+		mant = mant[1:]
+	}
+	expText := ""
+	if i := strings.IndexAny(mant, "eE"); i >= 0 {
+		expText = mant[i+1:]
+		mant = mant[:i]
+	}
+	fracLen := 0
+	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		fracLen = len(mant) - dot - 1
+		mant = mant[:dot] + mant[dot+1:]
+	}
+	digits = strings.TrimLeft(mant, "0")
+	effExp = new(big.Int)
+	if expText != "" {
+		if _, set := effExp.SetString(expText, 10); !set {
+			return "", nil, false, false
+		}
+	}
+	effExp.Sub(effExp, big.NewInt(int64(fracLen)))
+
+	// Decimal's string parser accepts a stored exponent down to MIN_ETINY and
+	// an adjusted exponent up to MAX_EMAX. For zero, Decimal keeps a single
+	// digit (0), so the digit count is one.
+	sigLen := len(digits)
+	if sigLen == 0 {
+		sigLen = 1
+	}
+	adjusted := new(big.Int).Add(effExp, big.NewInt(int64(sigLen-1)))
+	if adjusted.Cmp(maxDecimalEmax) > 0 || effExp.Cmp(minDecimalEtiny) < 0 {
+		return "", nil, false, false
+	}
+	return digits, effExp, len(digits) == 0, true
+}
+
+// magnitudeExceedsSafe reports whether |digits × 10^effExp| is greater than
+// 2^53. digits has no leading zeros and is non-empty. Both bounds are compared
+// as digit strings, so an exponent of 10^18 never allocates a huge integer.
+func magnitudeExceedsSafe(digits string, effExp *big.Int) bool {
+	d := len(digits)
+	if effExp.Sign() >= 0 {
+		if effExp.Cmp(safeDigitsCount) > 0 {
+			return true
+		}
+		e := int(effExp.Int64())
+		total := d + e
+		if total != len(maxSafeDigits) {
+			return total > len(maxSafeDigits)
+		}
+		for i := 0; i < len(maxSafeDigits); i++ {
+			c := byte('0')
+			if i < d {
+				c = digits[i]
+			}
+			if c != maxSafeDigits[i] {
+				return c > maxSafeDigits[i]
+			}
+		}
+		return false
+	}
+
+	// effExp is negative: compare digits against 2^53 × 10^k, k = -effExp.
+	kBig := new(big.Int).Neg(effExp)
+	if !kBig.IsInt64() {
+		return false
+	}
+	k64 := kBig.Int64()
+	if k64 >= int64(d) {
+		// digits < 10^d <= 10^k, so the value is below 1.
+		return false
+	}
+	k := int(k64)
+	thresholdDigits := len(maxSafeDigits) + k
+	if d != thresholdDigits {
+		return d > thresholdDigits
+	}
+	// Same digit count: compare with 2^53 followed by k zeros.
+	for i := 0; i < len(maxSafeDigits); i++ {
+		if digits[i] != maxSafeDigits[i] {
+			return digits[i] > maxSafeDigits[i]
+		}
+	}
+	for i := len(maxSafeDigits); i < d; i++ {
+		if digits[i] != '0' {
+			return true
+		}
+	}
+	return false
 }
 
 // formatNumber follows ECMAScript's Number::toString, which RFC 8785 mandates.

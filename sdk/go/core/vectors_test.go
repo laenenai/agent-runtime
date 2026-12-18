@@ -13,7 +13,7 @@ import (
 	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
-func contractPath(t *testing.T, parts ...string) string {
+func contractPath(t testing.TB, parts ...string) string {
 	t.Helper()
 	all := append([]string{"..", "..", "..", "docs", "contracts", "app-runtime-v1"}, parts...)
 	return filepath.Join(all...)
@@ -65,7 +65,7 @@ type jcsVectorFile struct {
 	ActionHash []actionVector    `json:"action_hash"`
 }
 
-func loadJCSVectors(t *testing.T) jcsVectorFile {
+func loadJCSVectors(t testing.TB) jcsVectorFile {
 	t.Helper()
 	raw, err := os.ReadFile(contractPath(t, "fixtures", "jcs-vectors.json")) // #nosec G304 -- a fixed contract path, not request input.
 	if err != nil {
@@ -81,8 +81,8 @@ func loadJCSVectors(t *testing.T) jcsVectorFile {
 func TestJCSVectors(t *testing.T) {
 	t.Parallel()
 	f := loadJCSVectors(t)
-	if got := len(f.Canonical) + len(f.ActionHash); got != 15 {
-		t.Fatalf("vectors: got %d, want 15", got)
+	if got := len(f.Canonical) + len(f.ActionHash); got != 27 {
+		t.Fatalf("vectors: got %d, want 27", got)
 	}
 	for _, v := range f.Canonical {
 		v := v
@@ -243,6 +243,53 @@ func TestMessagesVectors(t *testing.T) {
 		if want := digestHex([]byte(canonical)); got != want {
 			t.Fatalf("OutputsDigest = %s, want %s", got, want)
 		}
+	})
+}
+
+func TestJCSExponentBoundaries(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		input   string
+		refused error
+		want    string
+	}{
+		{name: "at-max-emax", input: `{"n":1e999999999999999999}`, refused: core.ErrUnsafeNumber},
+		{name: "above-max-emax", input: `{"n":1e1000000000000000000}`, refused: core.ErrInvalidJSON},
+		{name: "at-min-etiny", input: `{"n":1e-1999999999999999997}`, want: `{"n":0}`},
+		{name: "below-min-etiny", input: `{"n":1e-1999999999999999998}`, refused: core.ErrInvalidJSON},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := core.Canonicalize([]byte(tc.input))
+			if tc.refused != nil {
+				if !errors.Is(err, tc.refused) {
+					t.Fatalf("canonicalize %s: got (%s, %v), want %v", tc.input, got, err, tc.refused)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("canonicalize %s: %v", tc.input, err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("canonicalize %s = %s, want %s", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func FuzzCanonicalizeNoPanic(f *testing.F) {
+	vectors := loadJCSVectors(f)
+	for _, v := range vectors.Canonical {
+		f.Add([]byte(v.Input))
+	}
+	for _, v := range vectors.ActionHash {
+		f.Add([]byte(v.Arguments))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		_, _ = core.Canonicalize(data)
 	})
 }
 
