@@ -1,15 +1,18 @@
 {
-  "profile": "app-runtime-v1 vault key names (README §12d.2): prefix + the first 32 lowercase hex characters of sha256 over the domain and the parts, each written as a 4-byte big-endian byte length followed by its UTF-8 bytes. ak = ap_(\"issuer\", iss); tk = tn_(\"tenant\", iss, tenant); pk = ps_(\"person\", tk as its tn_ string, sub).",
+  "profile": "app-runtime-v1 vault key names (README §12d.2): prefix + the first 32 lowercase hex characters of sha256 over the domain and the parts, each written as a 4-byte big-endian byte length followed by its UTF-8 bytes. ak = ap_(\"issuer\", iss); tk = tn_(\"tenant\", iss, tenant); pk = ps_(\"person\", tk as its tn_ string, sub). One KV v2 mount per app at conn/<ak>; entries <tk>/<connection_id> and <tk>/<connection_id>/<pk> (API paths with data/ after the mount).",
   "vectors": [
     {
       "name": "example-app",
       "iss": "https://app.example",
       "tenant": "org_01J9Z8K3M4N5P6Q7R8S9T0V1W2",
       "sub": "usr_01J9Z8K3M4N5P6Q7R8S9T0V1W3",
+      "connection_id": "con_01J9Z8K3M4N5P6Q7R8S9T0V1W4",
       "ak": "ap_a19e7fc2f7eb21481bfea13241e9b5f7",
       "tk": "tn_286f1fbf3d4b24511bf36531fa04132a",
       "pk": "ps_260cd3512ac15ff5c81a8b61464502f8",
-      "mount": "conn/ap_a19e7fc2f7eb21481bfea13241e9b5f7/tn_286f1fbf3d4b24511bf36531fa04132a",
+      "mount": "conn/ap_a19e7fc2f7eb21481bfea13241e9b5f7",
+      "secret_api_path": "conn/ap_a19e7fc2f7eb21481bfea13241e9b5f7/data/tn_286f1fbf3d4b24511bf36531fa04132a/con_01J9Z8K3M4N5P6Q7R8S9T0V1W4",
+      "person_api_path": "conn/ap_a19e7fc2f7eb21481bfea13241e9b5f7/data/tn_286f1fbf3d4b24511bf36531fa04132a/con_01J9Z8K3M4N5P6Q7R8S9T0V1W4/ps_260cd3512ac15ff5c81a8b61464502f8",
       "transit_key": "conn-ap_a19e7fc2f7eb21481bfea13241e9b5f7-tn_286f1fbf3d4b24511bf36531fa04132a-ps_260cd3512ac15ff5c81a8b61464502f8"
     }
   ]

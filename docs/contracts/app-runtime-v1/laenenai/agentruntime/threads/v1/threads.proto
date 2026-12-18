@@ -233,8 +233,10 @@ message SendMessageRequest {
   // token does not bind this, so the runtime enforces it.
   Continuation continuation = 4;
   // OutputGrant, when present, is the app's presigned POST policy that
-  // receives every file the run exports (README §2.4, §12a). Without the
-  // files capability it is the only way a run's outputs leave the runtime.
+  // receives every file the run exports (README §2.4, §12a). Only for an app
+  // without the files capability, for which it is the only way a run's
+  // outputs leave the runtime; an app with files that sends one is refused
+  // (invalid_argument), never ignored.
   // A continuation may carry one (the resumed run may export). It is bound
   // by the message token's `outputs` claim: a grant without the claim, a
   // claim without a grant, or a mismatch is refused. It is a bearer
@@ -249,12 +251,18 @@ message SendMessageRequest {
 // the key prefix, the size and the expiry.
 message OutputGrant {
   // Url is the bucket's POST endpoint, for example
-  // https://s3.example/app-artifacts.
+  // https://s3.example/app-artifacts. https only, no userinfo (plain http
+  // only on a development deployment with OUTPUT_ALLOW_PRIVATE, as for input
+  // links; the pattern admits it so the dev CLI validates). Its host must
+  // be on the runtime's OUTPUT_URL_HOSTS allowlist, and every address it
+  // resolves to must pass the same address policy as input links (README
+  // §2.4): no loopback, link-local, unspecified or multicast address; the
+  // upload connects to the checked address and follows no redirect.
   string url = 1 [
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 2048
-      pattern: "^https://[^\\s]+$"
+      pattern: "^https?://[^\\s]+$"
     }
   ];
   // Fields are the signed form fields, in the order they are posted; names
@@ -264,8 +272,14 @@ message OutputGrant {
     min_items: 1
     max_items: 32
   }];
-  // MaxBytes is the largest export the policy accepts.
-  int64 max_bytes = 3 [(buf.validate.field).int64 = {gt: 0}];
+  // MaxBytes is the largest export the policy accepts: at most 5 GiB
+  // (5368709120, the S3 POST object maximum and the contract's UploadGrant
+  // bound; well below 2^53 − 1, so the outputs digest never sees an
+  // out-of-range number). The runtime has no smaller export cap of its own.
+  int64 max_bytes = 3 [(buf.validate.field).int64 = {
+    gt: 0
+    lte: 5368709120
+  }];
   // Expires is when the policy stops accepting uploads; whole seconds
   // (nanos 0), because the `outputs` digest carries it as Unix seconds.
   google.protobuf.Timestamp expires = 4 [(buf.validate.field).required = true];

@@ -265,9 +265,12 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
   - the consent flow with the connect intent, PKCE (S256), the pending
     token, `ConfirmConnect` and `ReportConnectCompleted` (§12d.4);
   - the per-person vault with a transit key per person, under issuer-scoped
-    neutral names with no raw tenant or person id (`conn/<ak>/<tk>` mount,
-    `conn/<ak>/<tk>/<connection_id>/<pk>`, transit key `conn-<ak>-<tk>-<pk>`;
-    each app's OpenBao policy only on `conn/<ak>/*`; contract §12d.2, vectors
+    neutral names with no raw tenant or person id (one KV v2 mount per app
+    at `conn/<ak>`, created by `artctl issuers apply` with the app's policy
+    and certificate binding; entries `<tk>/<connection_id>` and
+    `<tk>/<connection_id>/<pk>`; transit key `conn-<ak>-<tk>-<pk>`; the
+    app's policy exactly `conn/<ak>/data/+/+` create/update/delete and
+    `conn/<ak>/metadata/+/+` delete; offboarding deletes the `<tk>/` prefix; contract §12d.2, vectors
     in `conformance/key-vectors.json`; built from `internal/tenancy`
     `IssuerKeyFor`/`KeyFor`; VLT-4 proves the confinement and the transit
     key name against a real OpenBao), `disconnect`,

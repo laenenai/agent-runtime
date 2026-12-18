@@ -4,7 +4,8 @@
   python3 -I reference/check_keys.py
 
 Recomputes the app key (ap_), tenancy key (tn_) and person key (ps_) of every
-vector, and the mount path and transit key name built from them. Exits
+vector, and the mount, the secret and person API paths and the transit key
+name built from them. Exits
 non-zero on any mismatch.
 """
 import hashlib
@@ -37,10 +38,14 @@ def main():
         ak = derive("ap_", "issuer", v["iss"])
         tk = derive("tn_", "tenant", v["iss"], v["tenant"])
         pk = derive("ps_", "person", tk, v["sub"])
-        mount = "conn/%s/%s" % (ak, tk)
+        cid = v["connection_id"]
+        mount = "conn/%s" % ak
+        secret = "%s/data/%s/%s" % (mount, tk, cid)
+        person = "%s/data/%s/%s/%s" % (mount, tk, cid, pk)
         transit = "conn-%s-%s-%s" % (ak, tk, pk)
-        ok = (ak, tk, pk, mount, transit) == (
-            v["ak"], v["tk"], v["pk"], v["mount"], v["transit_key"]
+        ok = (ak, tk, pk, mount, secret, person, transit) == (
+            v["ak"], v["tk"], v["pk"], v["mount"], v["secret_api_path"],
+            v["person_api_path"], v["transit_key"]
         ) and NAME.match(transit) is not None
         fails += not ok
         print("%s %s: %s %s %s" % ("ok  " if ok else "FAIL", v["name"], ak, tk, pk))

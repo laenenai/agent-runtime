@@ -404,6 +404,34 @@ nanos is refused), and an empty `recipient` written as `""`. Vector:
 `reference/check_messages.py`. The digest names the grant without carrying
 it; the grant itself never enters the token.
 
+**The output grant: what the runtime accepts and where it posts.**
+
+- Only for an app **without** `files`. An app with `files` gets upload
+  grants from `GetOutputGrant` (§12a); an `output_grant` in its `SendMessage`
+  is refused (`invalid_argument`), never ignored (HIS-10).
+- **https only**, no userinfo (plain `http` only on a development
+  deployment with `OUTPUT_ALLOW_PRIVATE=true`, refused otherwise, as for
+  input links); `max_bytes` > 0 and ≤ 5 GiB (5,368,709,120:
+  the S3 POST object maximum and the `UploadGrant` bound of §12a; below
+  2^53 − 1, so the digest never sees an out-of-range number); `expires` in
+  whole seconds and in the future; a `key` field containing `${filename}`;
+  `recipient` an age X25519 key (empty only for a tenant that opted out of
+  output encryption).
+- **Destination policy (SSRF), the same as input links (§11.1, "Input
+  links"):**
+  - the URL's host must be on the runtime's `OUTPUT_URL_HOSTS` allowlist
+    (exact host, optionally with port; empty refuses every grant), as input
+    links must be on `INPUT_URL_HOSTS`;
+  - every address the host resolves to is checked **after** DNS resolution
+    and the connection goes to the checked address (no second lookup):
+    loopback, link-local (including `169.254.169.254` and `fe80::/10`),
+    unspecified, `0.0.0.0/8` and multicast addresses, and their IPv4-mapped
+    forms, are refused;
+  - private RFC 1918 and ULA addresses are **allowed only because the host
+    is allowlisted** (on-premises object storage), exactly as for inputs;
+  - **no redirects**: a 3xx answer is a failed upload, never followed.
+  Conformance OGR-1.
+
 **Request shape, for every app** (with or without `context`):
 
 - a request with **no messages and no `continuation`** is refused
@@ -1312,6 +1340,15 @@ to §10.
   entry, `sha256` in lowercase hex, `compartments` sorted and without
   duplicates, and entries sorted by `set`, then by `name` (UTF-8 bytes).
   Names are unique within a set.
+- **Input links** (the runtime fetches `InputFile` URLs) follow one
+  destination policy, shared with output grants (§2.4): https only (plain
+  `http` only on a development deployment with `INPUT_ALLOW_PRIVATE=true`), no
+  userinfo; the host on the runtime's `INPUT_URL_HOSTS` allowlist (empty
+  refuses every link); every resolved address checked after DNS resolution
+  and the connection made to that address (loopback, link-local including
+  `169.254.169.254` and `fe80::/10`, unspecified, `0.0.0.0/8`, multicast and
+  their IPv4-mapped forms refused; private RFC 1918 and ULA reachable only
+  because the host is allowlisted); no redirects.
 - **The digest** is `"sha256:" + lowercase hex(sha256(manifest bytes))`, in the
   message token's `inputs` claim. The runtime recomputes it and refuses the
   message on a mismatch, or when the claim and the inputs are not both present
@@ -1788,23 +1825,55 @@ supports.
     reproduces it (KEY-1).
   - The app computes `<ak>` and `<tk>` itself (it knows its `iss` and
     `tenant`) to write a connection secret, before it sends the descriptor
-    (§12d.3).
-- **Layout:** one KV v2 mount per tenancy key, `conn/<ak>/<tk>`; the app
-  segment comes first so each app's policy is a plain prefix.
-  - `conn/<ak>/<tk>/<connection_id>`: the connection's own secret: the
-    static key (`static_key`), or the broker's OAuth client secret at the
-    provider when `private_key_jwt` is not available. **The app is
-    write-only here** (`create`, `update`, `delete`; no `read`, no `list`;
-    cert auth per runtime deployment). Kin's events hold only the path and
-    the KV version.
-  - **Confinement.** Each app's OpenBao identity has a policy on
-    `conn/<ak>/*` **only**, its own `<ak>`; within it the policy matches one
-    segment below `<tk>` (the connection secret), so it never reaches a
-    person's entry, and it never matches another app's `conn/<ak'>/…`
-    (VLT-4). No app policy uses a wildcard in the `<ak>` segment.
-  - `conn/<ak>/<tk>/<connection_id>/<pk>`: the person's token
-    (refresh token and current access token), active or pending (§12d.4).
-    **Kin never touches these.**
+    (§12d.3). The runtime derives them from the verified issuer entry and
+    token, never from a path the app sends.
+- **Layout:** one KV v2 mount **per app**, at `conn/<ak>`. Inside it, each
+  tenancy is a path prefix `<tk>/`:
+  - `<tk>/<connection_id>`: the connection's own secret: the static key
+    (`static_key`), or the broker's OAuth client secret at the provider when
+    `private_key_jwt` is not available. On the API this is
+    `conn/<ak>/data/<tk>/<connection_id>` (KV v2 puts `data/` and
+    `metadata/` after the mount). **The app is write-only here.** Kin's
+    events hold only the path and the KV version.
+  - `<tk>/<connection_id>/<pk>`: the person's token (refresh token and
+    current access token), active or pending (§12d.4). **No app touches
+    these;** only the broker reads and writes them.
+- **Why one mount per app, not per tenancy** (changed 2026-12-18; the earlier
+  text had one mount per tenant). The app writes a connection's secret
+  **before** it sends the descriptor (§12d.3, §12d.6), so the mount must exist
+  before the runtime has seen anything from that tenancy. A per-app mount can
+  be created ahead of time, when the issuer entry is applied; a per-tenancy
+  mount could only be created on first use, which the write-first order rules
+  out. Offboarding a tenancy deletes its prefix instead of a mount (below).
+- **Who creates what.** The runtime operator, through `artctl issuers
+  apply` for an entry with the `connections` capability (and before the
+  entry becomes effective), creates the `conn/<ak>` mount, the app's policy
+  below and the binding of that policy to the app's client certificate
+  (`client_cert_sha256` of the entry, cert auth per runtime deployment).
+  `<ak>` is derived from the entry's `iss`, **never from anything the app
+  sends**. Removing the capability or the entry removes the binding; the
+  mount's data follows the §12d.5 rules.
+- **The app's policy, exactly** (one per app, nothing else):
+
+  ```
+  path "conn/<ak>/data/+/+"     { capabilities = ["create", "update", "delete"] }
+  path "conn/<ak>/metadata/+/+" { capabilities = ["delete"] }
+  ```
+
+  - `+` matches exactly one segment, so `+/+` is `<tk>/<connection_id>`
+    and never `<tk>/<connection_id>/<pk>`: the app cannot reach a person's
+    entry. A `*` glob is never used: it would match person entries too.
+  - No `read`, no `list`, no `patch`, no transit, no `sys/`; `metadata`
+    only for `delete` (removing every version when the app deletes a
+    connection).
+  - The policy names the app's own `<ak>` literally; no app policy has a
+    wildcard in the `<ak>` segment, so it never reaches another app's
+    `conn/<ak'>`.
+- **Confinement rests only on the certificate binding.** The `<ak>`, `<tk>`
+  and `<pk>` recipes are public (anyone who knows an `iss` can compute
+  `<ak>`); they are names, not secrets. What keeps an app inside `conn/<ak>`
+  is that its OpenBao identity, bound to its pinned client certificate, holds
+  only the policy above (VLT-4).
 - **Encrypted per person.** Each person's entries are encrypted with a
   **per-person transit key** (`conn-<ak>-<tk>-<pk>`: 112 characters,
   `[a-z0-9_-]` only, starting and ending with an alphanumeric, which matches
@@ -1843,7 +1912,7 @@ broker's `client_id`, `shared` (true for `static_key`), `operator`
 `iat`, `exp` (≤ 300 s).
 
 - **`secret_version`.** Every Kin write of the connection's secret at
-  `conn/<ak>/<tk>/<connection_id>` carries Kin's own strictly increasing
+  `conn/<ak>` entry `<tk>/<connection_id>` carries Kin's own strictly increasing
   counter, stored inside the entry beside the secret and recorded by Kin;
   Kin then sends a descriptor version with the same `secret_version` (the
   descriptor carries it because it is the Kin-signed object the sweep
@@ -1985,7 +2054,8 @@ bound to runs through the `mjti` (§2.9).
   shred (§12.7).
 - **Offboarding a tenant:** Kin deletes its connections and sends a
   Kin-signed `app-control+jwt` with `action: offboard_tenant` and `target:
-  {kind: "tenant"}`. The runtime removes the `conn/<ak>/<tk>` mount and
+  {kind: "tenant"}`. The runtime deletes every entry under `conn/<ak>`'s
+  `<tk>/` prefix (all versions, through `metadata`) and
   **destroys the tenant key** (transit) and the tenant's per-person transit
   keys, which makes every thread, run and person key of the tenant
   unreadable in one step (§12.7), then answers `applied`.
@@ -2244,7 +2314,7 @@ both per thread and per message.
     the minimal scopes to the administrator at connect time; `shared`
     labelled on runs, cards and audit for `static_key`;
   - **write-only static secrets:** Kin's OpenBao policy matches only
-    `conn/<ak>/<tk>/<connection_id>` under its own `conn/<ak>/` (one segment below `<tk>`), never a person's
+    `conn/<ak>/data/+/+` and `conn/<ak>/metadata/+/+` (§12d.2: `<tk>/<connection_id>`), never a person's
     entry; Kin never holds the sign-in IdP token;
   - **connect intents:** signed for the signed-in person only, single use,
     `exp` ≤ 10 minutes, requested scopes ⊆ the descriptor's, delivered by a
@@ -2904,7 +2974,7 @@ Kin lead accepted the review under the product owner's delegation.
 | C5 memory and conversation | Done (§12), with B1 to B4, S1 and S2. |
 | C6 space on control targets | Done (§10): optional `target.space`, matched against the thread settings' space. |
 | C7 qualified names | Done (§12c): Kin's patterns (≤ 128); the name is not in skill hash v1 (fixtures unchanged, confirmed by Kin); the bundle path as one segment with `%2F`; model-facing aliases runtime-internal. |
-| OpenBao credentials | Done (§12d) with all conditions: KV v2 mount per tenant, `kin-conn/<tenant>/<connection_id>` (renamed 2026-12-18 to `conn/<ak>/<tk>/<connection_id>`, §12d.2); Kin create/update/delete only, cert auth per deployment; path and version in events; egress-only reads; static secrets in v1; runtime-side HA and backup; offboarding. Pending the owner (§8 item 4). |
+| OpenBao credentials | Done (§12d) with all conditions: KV v2 mount per tenant, `kin-conn/<tenant>/<connection_id>` (changed 2026-12-18: one mount per app at `conn/<ak>`, entries `<tk>/<connection_id>`, §12d.2); Kin create/update/delete only, cert auth per deployment; path and version in events; egress-only reads; static secrets in v1; runtime-side HA and backup; offboarding. Pending the owner (§8 item 4). |
 
 **Choices made in drafting** (not discussed in round 4; for the Kin lead's
 review):
@@ -2967,7 +3037,7 @@ conditions; draft 7 writes them.
 | §8 item 5 | Confirmed: approval hold up to 7 days (§8, §9a). |
 | §8 item 4 | Decided in the new form (§8, §12d): per-person refresh tokens for outside and inside services in the runtime's OpenBao. |
 | `auth_mode` order | Done (§12d.1): `token_exchange`, `person_consent`, `id_jag`, `static_key` (labelled shared identity); the inbound token never passes through. |
-| Vault paths and rules | Done (§12d.2): `kin-conn/<tenant>/<connection_id>/<person>` (renamed 2026-12-18 to `conn/<ak>/<tk>/<connection_id>/<pk>`) and the static path; per-person transit key; minimal scopes shown to the administrator; 90-day idle default; every mint audited without token material; the broker reads and writes, Kin is write-only for static secrets and never touches per-person tokens. |
+| Vault paths and rules | Done (§12d.2): `kin-conn/<tenant>/<connection_id>/<person>` (changed 2026-12-18 to `conn/<ak>` entry `<tk>/<connection_id>/<pk>`) and the static path; per-person transit key; minimal scopes shown to the administrator; 90-day idle default; every mint audited without token material; the broker reads and writes, Kin is write-only for static secrets and never touches per-person tokens. |
 | Disconnect and erasure | Done (§12d.5): delete and revoke (RFC 7009), retried best-effort and audited; `erase_subject` (`app-control+jwt`, target `{kind: person, person}`, §10 rules) answered `applied` only once the person's key is destroyed; added to the action list. |
 | Consent flow | Done (§12d.4) as a numbered sequence; `app-connect+jwt` with `nonce`, single-use `jti`, `exp` ≤ 10 minutes; `/callback` only with a valid unused intent whose nonce is the OAuth `state`; the broker redeems with its verifier; `ReportConnectCompleted` with `act` runtime and scope `connect.report`. Kin never sees a code or a token. |
 | `connect.report` audience | `kin-files` (§2.6, §12d.4): the audience that already accepts run-less `runtime` tokens bound to a Kin-issued object; `kin-agents` binds through the `mjti`. |
