@@ -5,26 +5,20 @@ configured, and how the telemetry allow-list is governed.
 
 ## Where the data goes
 
-- **Dev:** directly to Kin's OpenObserve on `127.0.0.1:15080`, org `default`.
-  There is no OpenObserve or collector of ours. Start it from the rust-actor
-  repository with:
-
-  ```bash
-  docker compose --profile observe up -d openobserve
-  ```
-
-  Never stop or reset Kin's containers or volumes; the observe profile is shared.
-- **Production:** any OTLP/HTTP endpoint (OpenObserve is the shared choice) over
-  TLS, with credentials from `OTEL_EXPORTER_OTLP_HEADERS` or a client
-  certificate. `RUNTIME_ENV=production` refuses a plain-`http` endpoint that is
-  not loopback (`127.0.0.1`, `::1`, `localhost`).
-
-`scripts/dev.sh` exports the OTLP endpoint, protocol and Basic auth header only
-when OpenObserve answers its `/healthz` on 15080. The credentials come from
-`OPENOBSERVE_ROOT_USER_EMAIL` / `OPENOBSERVE_ROOT_PASSWORD` (Kin's dev
-defaults) and are never printed or written to a repository file. When OpenObserve
-is not up, telemetry stays off (`OTEL_EXPORTER_OTLP_ENDPOINT` unset means the
-no-op providers).
+- **Dev:** to agent-runtime's own OpenObserve, the compose service
+  `openobserve` on `127.0.0.1:15180` (`AR_OPENOBSERVE_PORT`), org `default`.
+  `scripts/dev.sh` starts it, generates its dev-only root credentials once into
+  `deploy/dev/openobserve/.credentials` (mode 0600, git-ignored, never
+  printed) and waits for its `/healthz`. Kin's OpenObserve on 15080 is only an
+  opt-in second destination: with `OBSERVE_FORWARD_KIN=1` every exporter
+  points at an OpenTelemetry Collector (compose profile `forward-kin`,
+  `127.0.0.1:14318`) that fans each signal out to both instances. Never stop
+  or reset Kin's containers or volumes.
+- **Production:** wherever the deployment's `OTEL_EXPORTER_OTLP_*` says; the
+  runtime ships no default destination. See
+  [`docs/operations/observability.md`](../operations/observability.md).
+  `RUNTIME_ENV=production` refuses a plain-`http` endpoint that is not
+  loopback (`127.0.0.1`, `::1`, `localhost`).
 
 Our signals are named by `service.name`:
 
@@ -48,8 +42,8 @@ Resource attributes carry `service.version`, `deployment.environment.name`
 
 ## Find a run
 
-1. Open OpenObserve at <http://127.0.0.1:15080> and sign in with the dev
-   root credentials (default `root@example.com`).
+1. Open our OpenObserve at <http://127.0.0.1:15180> and sign in with the
+   generated dev credentials in `deploy/dev/openobserve/.credentials`.
 2. Choose **Traces** (or **Logs**) and query by the run's correlation id:
 
    ```sql

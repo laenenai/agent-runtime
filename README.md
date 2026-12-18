@@ -294,9 +294,12 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
 mise run smoke
 ```
 
-With Kin's OpenObserve running on 15080, `mise run dev` exports telemetry to it
-and `mise run observe:verify` checks that one Kin-style message's trace and logs
-arrived with no forbidden key or canary value.
+`mise run dev` starts agent-runtime's own OpenObserve on 127.0.0.1:15180 and
+exports telemetry to it; `mise run observe:dashboards:load` imports the
+dashboards and `mise run observe:verify` checks that one Kin-style message's
+trace and logs arrived with no forbidden key or canary value. Forwarding a copy
+to Kin's OpenObserve (15080) is opt-in: `OBSERVE_FORWARD_KIN=1 mise run dev`.
+See `docs/operations/observability.md`.
 
 ### Firecracker on macOS
 
