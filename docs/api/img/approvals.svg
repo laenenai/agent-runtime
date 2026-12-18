@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" role="img" aria-labelledby="t d">
+  <title id="t">Approvals and holds</title>
+  <desc id="d">Two flows side by side. Left, the in-run approval every app has: a tool call needs approval; the app learns of it from WatchRun's approval.requested event or GetRunStatus awaiting_approval; it signs an app-approval+jwt and calls Approve within approval_wait_seconds; an answer in time runs or rejects the action, no answer refuses it. Right, the hold for apps with both signals and landing: the runtime pushes approval_requested with ReportRunSignal; if the in-run wait passes, the run ends awaiting approval, its state is sealed and held for up to approval_hold_seconds, at most seven days; the app later sends SendMessage with a continuation carrying a signed approval; the run resumes once and runs the held action exactly as hashed, or the continuation is refused as expired. Both arrive in runtime phase R3; LandRun arrives in R4.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#334155"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="958" height="658" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <g font-family="system-ui, sans-serif" fill="#0f172a">
+    <text x="24" y="36" font-size="17" font-weight="700">Approvals: in-run for every app, held only with signals + landing (R3)</text>
+
+    <!-- ===== left: in-run ===== -->
+    <rect x="20" y="56" width="450" height="584" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="245" y="84" font-size="15" font-weight="700" text-anchor="middle">In-run approval (every app)</text>
+
+    <g text-anchor="middle" font-size="11">
+      <rect x="55" y="100" width="380" height="50" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+      <text x="245" y="120" font-size="12" font-weight="700">A tool call needs approval</text>
+      <text x="245" y="139" fill="#334155">approval_wait_seconds = 0: refused at once (approval_unavailable)</text>
+
+      <rect x="55" y="180" width="380" height="62" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+      <text x="245" y="200" font-size="12" font-weight="700">The app learns of it</text>
+      <text x="245" y="217">WatchRun: CUSTOM approval.requested (tool, action_hash)</text>
+      <text x="245" y="233">or GetRunStatus: awaiting_approval (no content)</text>
+
+      <rect x="55" y="272" width="380" height="62" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+      <text x="245" y="292" font-size="12" font-weight="700">The app decides and signs app-approval+jwt</text>
+      <text x="245" y="309">Approve: run_id, approval_id, approved, app_approval</text>
+      <text x="245" y="325">within approval_wait_seconds (≤ 86,400 s)</text>
+
+      <rect x="55" y="380" width="183" height="84" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+      <text x="146" y="402" font-size="12" font-weight="700">Answered in time</text>
+      <text x="146" y="421">approve: the action runs</text>
+      <text x="146" y="437">exactly as hashed</text>
+      <text x="146" y="453">reject: the model is told</text>
+
+      <rect x="252" y="380" width="183" height="84" rx="8" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+      <text x="343" y="402" font-size="12" font-weight="700">No answer in time</text>
+      <text x="343" y="421">the action is refused</text>
+      <text x="343" y="437">never held, never run</text>
+    </g>
+    <g stroke="#334155" stroke-width="2" marker-end="url(#arr)">
+      <line x1="245" y1="150" x2="245" y2="177"/>
+      <line x1="245" y1="242" x2="245" y2="269"/>
+      <line x1="200" y1="334" x2="160" y2="377"/>
+      <line x1="290" y1="334" x2="330" y2="377"/>
+    </g>
+    <g font-size="11" fill="#334155">
+      <text x="40" y="500">A re-signed copy of the same decision answers the</text>
+      <text x="40" y="516">original success; a different decision, or an</text>
+      <text x="40" y="532">approval that is no longer pending:</text>
+      <text x="40" y="548" font-weight="700">failed_precondition approval_not_pending.</text>
+      <text x="40" y="576">At most max_approvals_per_run per run; the next</text>
+      <text x="40" y="592">request ends the run.</text>
+    </g>
+
+    <!-- ===== right: held ===== -->
+    <rect x="490" y="56" width="450" height="584" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="715" y="84" font-size="15" font-weight="700" text-anchor="middle">Held approval (signals + landing)</text>
+
+    <g text-anchor="middle" font-size="11">
+      <rect x="525" y="100" width="380" height="50" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+      <text x="715" y="120" font-size="12" font-weight="700">A tool call needs approval</text>
+      <text x="715" y="139" fill="#6d28d9">ReportRunSignal: approval_requested (pushed)</text>
+
+      <rect x="525" y="180" width="380" height="50" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+      <text x="715" y="200" font-size="12" font-weight="700">In-run wait: approval_wait_seconds</text>
+      <text x="715" y="218">a signed Approve in time works as on the left</text>
+
+      <rect x="525" y="260" width="380" height="86" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+      <text x="715" y="280" font-size="12" font-weight="700">No answer in time: the run is held</text>
+      <text x="715" y="297">run ends awaiting_approval; its state is sealed under the run key</text>
+      <text x="715" y="313">kept until held_until = landing + approval_hold_seconds (≤ 7 days)</text>
+      <text x="715" y="329" fill="#6d28d9">approval_resolved{held}; LandRun AWAITING_APPROVAL (R4)</text>
+
+      <rect x="525" y="376" width="380" height="62" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+      <text x="715" y="396" font-size="12" font-weight="700">Later: the app signs app-approval+jwt</text>
+      <text x="715" y="413">SendMessage with a fresh message token, no new message,</text>
+      <text x="715" y="429">continuation = {prev_run_id, app_approval}</text>
+
+      <rect x="525" y="484" width="183" height="84" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+      <text x="616" y="506" font-size="12" font-weight="700">Resumed, once</text>
+      <text x="616" y="525">approve: the held action</text>
+      <text x="616" y="541">runs exactly as hashed,</text>
+      <text x="616" y="557">then the model goes on</text>
+
+      <rect x="722" y="484" width="183" height="84" rx="8" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+      <text x="813" y="506" font-size="12" font-weight="700">Refused</text>
+      <text x="813" y="525">expired, cancelled or</text>
+      <text x="813" y="541">already continued:</text>
+      <text x="813" y="557">continuation_expired</text>
+    </g>
+    <g stroke="#334155" stroke-width="2" marker-end="url(#arr)">
+      <line x1="715" y1="150" x2="715" y2="177"/>
+      <line x1="715" y1="230" x2="715" y2="257"/>
+      <line x1="715" y1="346" x2="715" y2="373"/>
+      <line x1="670" y1="438" x2="630" y2="481"/>
+      <line x1="760" y1="438" x2="800" y2="481"/>
+    </g>
+    <g font-size="11" fill="#334155">
+      <text x="510" y="596">Without signals or landing, approval_hold_seconds &gt; 0 is</text>
+      <text x="510" y="612">refused at CreateThread and UpdateThreadSettings:</text>
+      <text x="510" y="628" font-weight="700">failed_precondition hold_unavailable.</text>
+    </g>
+  </g>
+</svg>
