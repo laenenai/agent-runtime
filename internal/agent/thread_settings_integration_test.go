@@ -1022,6 +1022,7 @@ func (f *spaceControlsFixture) start(s appauth.Settings, runID string) string {
 		MessageIAT:      time.Now().Unix(),
 		StartLabel:      labels.Label{Level: "internal"},
 		StartedSettings: s,
+		AppName:         testAppName,
 		Skills:          []authn.SkillRef{{Name: "guarded", Hash: "sha256:guarded"}},
 	}, &out)
 	if err != nil {

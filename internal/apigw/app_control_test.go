@@ -84,7 +84,7 @@ func newControlAppFixture(t *testing.T, opts controlAppOpts) *controlAppFixture 
 	_, js := testenv.NATS(t)
 	app := appfake.Start(t, appfake.Options{Iss: controlAppIssuer, DeploymentID: controlAppDeployment})
 	var appB *appfake.App
-	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n",
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    name: app\n    jwks_url: %s\n",
 		controlAppDeployment, controlAppIssuer, app.JWKSURL())
 	if opts.pinA != "" {
 		doc += fmt.Sprintf("    client_cert_sha256: %q\n", opts.pinA)
@@ -92,7 +92,7 @@ func newControlAppFixture(t *testing.T, opts controlAppOpts) *controlAppFixture 
 	doc += "    dev: true\n"
 	if opts.withOtherApp {
 		appB = appfake.Start(t, appfake.Options{Iss: controlOtherIssuer, DeploymentID: controlAppDeployment})
-		doc += fmt.Sprintf("  - iss: %s\n    jwks_url: %s\n", controlOtherIssuer, appB.JWKSURL())
+		doc += fmt.Sprintf("  - iss: %s\n    name: other-app\n    jwks_url: %s\n", controlOtherIssuer, appB.JWKSURL())
 		if opts.pinB != "" {
 			doc += fmt.Sprintf("    client_cert_sha256: %q\n", opts.pinB)
 		}
