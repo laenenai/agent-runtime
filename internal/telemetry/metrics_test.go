@@ -553,3 +553,22 @@ func TestNoInstrumentRecordsEmptyApp(t *testing.T) {
 		}
 	}
 }
+
+// TestUnknownAppNameReserved proves the label for a refusal whose app cannot
+// be known is the fixed name unknown, that no registry entry can produce it,
+// and that it decodes.
+func TestUnknownAppNameReserved(t *testing.T) {
+	if got := telemetry.UnknownAppName().String(); got != "unknown" {
+		t.Fatalf("UnknownAppName() = %q, want unknown", got)
+	}
+	if !telemetry.IsReservedAppName("unknown") {
+		t.Error("unknown is not a reserved app name")
+	}
+	if got := telemetry.AppNameFromRegistry("unknown"); !got.IsZero() {
+		t.Errorf("AppNameFromRegistry(unknown) = %q, want the zero label: no registry entry may take it", got)
+	}
+	var a telemetry.AppName
+	if err := a.UnmarshalText([]byte("unknown")); err != nil || a != telemetry.UnknownAppName() {
+		t.Errorf("UnmarshalText(unknown) = (%q, %v), want the unknown label", a, err)
+	}
+}

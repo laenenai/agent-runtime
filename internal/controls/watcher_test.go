@@ -160,14 +160,20 @@ func TestWatcherFailClosesOnUndecodableAppRecord(t *testing.T) {
 	if sw, ok := w.Snapshot().Stopped(KindRuns, "", tk, time.Now()); !ok {
 		t.Fatalf("runs stop for the failed tenant = %+v, %v", sw, ok)
 	}
-	// The watcher knows the record's tenancy key but no app, so it records no
-	// refusal (no metric carries an empty app); the run's own check counts it
-	// under the run's app (appcontrols TestAppRecordUndecodableFailsClosed).
-	// A watcher-side count under a reserved unknown label is Task 14b.
+	// The watcher knows the record's tenancy key but no app, so it counts the
+	// refusal under the reserved label unknown, never an empty app.
+	var count int64
 	for _, p := range collect() {
-		if p.Name == "agentruntime.app.refusals" && p.Labels["app"] == "" {
-			t.Errorf("the watcher recorded a refusal with an empty app: %v", p.Labels)
+		if p.Name != "agentruntime.app.refusals" || p.Labels["reason"] != "record_undecodable" {
+			continue
 		}
+		if p.Labels["app"] != "unknown" {
+			t.Errorf("record_undecodable app = %q, want unknown", p.Labels["app"])
+		}
+		count += p.Value
+	}
+	if count == 0 {
+		t.Fatal("record_undecodable was not counted with app=unknown")
 	}
 }
 

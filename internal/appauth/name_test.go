@@ -69,6 +69,7 @@ func TestIssuerNameRequiredAndUnique(t *testing.T) {
 		"leading dig": "1app",
 		"empty-ish":   "-",
 		"reserved":    "legacy",
+		"reserved 2":  "unknown",
 	}
 	for label, name := range badNames {
 		t.Run("malformed/"+label, func(t *testing.T) {
@@ -111,16 +112,18 @@ func TestIssuerNameRequiredAndUnique(t *testing.T) {
 		}
 	})
 
-	t.Run("KV apply refuses the reserved legacy name", func(t *testing.T) {
+	t.Run("KV apply refuses the reserved names", func(t *testing.T) {
 		_, js := testenv.NATS(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		reserved := unvalidatedRegistry(Issuer{
-			Iss: "https://app.example", Name: "legacy", JWKSURL: "https://app.example/jwks.json",
-			DeploymentID: "agent-runtime:test", Dev: true,
-		})
-		if err := ApplyIssuers(ctx, js, reserved, false, io.Discard); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "reserved") {
-			t.Fatalf("ApplyIssuers(name legacy) = %v, want ErrRefused naming the reserved name", err)
+		for _, name := range []string{"legacy", "unknown"} {
+			reserved := unvalidatedRegistry(Issuer{
+				Iss: "https://app.example", Name: name, JWKSURL: "https://app.example/jwks.json",
+				DeploymentID: "agent-runtime:test", Dev: true,
+			})
+			if err := ApplyIssuers(ctx, js, reserved, false, io.Discard); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "reserved") {
+				t.Fatalf("ApplyIssuers(name %s) = %v, want ErrRefused naming the reserved name", name, err)
+			}
 		}
 	})
 

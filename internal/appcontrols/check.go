@@ -194,8 +194,9 @@ func (s *Store) StoppedTools(ctx context.Context, sc RunScope, tools []string, n
 }
 
 // recordUndecodable counts an undecodable record under the run's app label.
-// A run without a registry name records nothing: no metric carries an empty
-// app (counting under a reserved unknown label is Task 14b).
+// A run without a registry name records nothing here: no metric carries an
+// empty app, and the controls watcher counts the same record under the
+// reserved label unknown.
 func recordUndecodable(ctx context.Context, app string) {
 	telemetry.Metrics().AppRefusals.Add(ctx, telemetry.AppNameFromRegistry(app), telemetry.AppTyp("control"), telemetry.RefusalRecordUndecodable)
 }

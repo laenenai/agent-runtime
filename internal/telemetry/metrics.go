@@ -124,9 +124,21 @@ func AppNameFromRegistry(name string) AppName {
 // has no issuer entry. TODO(R3 Task 12): remove with the legacy path.
 const legacyAppName = "legacy"
 
+// unknownAppName labels a refusal whose app cannot be known: only where the
+// runtime sees nothing but a tenancy key, such as the controls watcher reading
+// an undecodable app-control record.
+const unknownAppName = "unknown"
+
 // IsReservedAppName reports whether name is reserved for the runtime's own
-// use; no issuer entry may take it.
-func IsReservedAppName(name string) bool { return name == legacyAppName }
+// use (legacy, unknown); no issuer entry may take it.
+func IsReservedAppName(name string) bool {
+	return name == legacyAppName || name == unknownAppName
+}
+
+// UnknownAppName is the fixed app label for a refusal whose app cannot be
+// known. Use it only where no app is known: never in place of a run's own
+// registry name.
+func UnknownAppName() AppName { return AppName{name: unknownAppName} }
 
 // LegacyAppName is the fixed app label of the legacy run-token path.
 // TODO(R3 Task 12): remove with the legacy path.

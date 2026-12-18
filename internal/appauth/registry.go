@@ -750,7 +750,8 @@ func validateIssuerName(ic issuerConfig, index int, seen map[string]string) erro
 		return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: name is malformed", index)
 	}
 	if telemetry.IsReservedAppName(ic.Name) {
-		// legacy labels the legacy run-token path (until R3 Task 12).
+		// legacy labels the legacy run-token path (until R3 Task 12) and
+		// unknown a refusal whose app cannot be known.
 		return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: name is reserved", index)
 	}
 	if prev, dup := seen[ic.Name]; dup {

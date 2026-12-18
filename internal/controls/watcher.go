@@ -14,6 +14,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 const (
@@ -235,11 +236,13 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 				// is counted.
 				valid := appcontrols.ValidStoredRecord(key, entry.Value())
 				tenant, attributed := appcontrols.TenantKeyOfKey(key)
-				// The watcher sees only the record key, which names a tenancy
-				// key and no app, so it cannot label the refusal: no metric
-				// carries an empty app. The run's own check counts it under
-				// the run's app (appcontrols.CheckRun); a watcher-side count
-				// under a reserved unknown label is Task 14b.
+				if !valid {
+					// The record key names a tenancy key and no app, so the
+					// refusal is counted under the reserved label unknown,
+					// never an empty app; a run's own check counts it under
+					// the run's app (appcontrols.CheckRun).
+					telemetry.Metrics().AppRefusals.Add(ctx, telemetry.UnknownAppName(), telemetry.AppTyp("control"), telemetry.RefusalRecordUndecodable)
+				}
 				w.mu.Lock()
 				switch {
 				case loading && valid:

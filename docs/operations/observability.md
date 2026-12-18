@@ -82,7 +82,9 @@ The loader refuses a target on port 15080 or equal to Kin's configured address
 ## Metric labels
 
 Labels are bounded: `app` (the issuer entry's registry `name`, contract §2.2
-T-1, or the reserved `legacy` for the legacy run-token path), `outcome`, `reason` (the closed `RefusalReasons()` set; anything else is
+T-1; or a reserved label: `legacy` for the legacy run-token path, `unknown`
+only where no app can be known, today the controls watcher counting an
+undecodable app-control record it sees by tenancy key alone), `outcome`, `reason` (the closed `RefusalReasons()` set; anything else is
 `other`), `kind`, `model`, `model_class`, `direction`, `tool_kind`, `backend`,
 `image`, `decision`, `typ`, `state`. Never a tenant, person, thread or run id,
 and never an `iss` URL.
@@ -115,7 +117,8 @@ status and its class only, never the response body, which for a refused key
 
 Runs started through the legacy run-token `SendMessage` (no issuer entry)
 carry the reserved app label `legacy`: they use the deployment key and compute
-their tenancy tag with app `legacy`. No issuer entry may be named `legacy`.
+their tenancy tag with app `legacy`. No issuer entry may be named `legacy` or
+`unknown`; both are reserved.
 The path, and with it the label, goes away with R3 Task 12. No metric is ever
 recorded with an empty `app`.
 
