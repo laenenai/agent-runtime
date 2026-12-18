@@ -3330,3 +3330,12 @@ subjects. Kin accepted this erratum with two additions.
 | Conformance | APP-1 (missing), APP-2 (another app's key), APP-3 (an `iss` URL instead of the key): each refused; side both. |
 | Runtime code | The runtime must change its call token from the `iss` URL to the `ap_` key (and add `app` to the job, connect and sync call tokens) before an app enforces APP-3. The pin date is the owner's call. |
 
+### Fix R-1 (2026-12-18, found by the Kin lead's review): reference JCS at Decimal's exponent limits
+
+| Item | Disposition |
+|---|---|
+| The bug | `reference/jcs.py` raised an uncaught `decimal.Overflow` (a crash, not a refusal) for numbers with an exponent from about `1e1000000` to `1e999999999999999999`: `abs()` applied Python's default decimal context (`Emax` 999999). |
+| The fix | the magnitude check uses `copy_abs()`, which applies no context, and a `decimal.Overflow` is caught as `unsafe_number`. Such a number is valid JSON outside I-JSON's safe range, so `unsafe_number`; an exponent beyond `decimal.MAX_EMAX` (about 10^18) stays `invalid_json` (not readable). Tiny magnitudes (large negative exponents): `decimal` does not trap underflow, so they read as the double 0 and canonicalise to `0`, as before; beyond the smallest exponent `decimal` can read, `invalid_json`. |
+| Vectors | `fixtures/jcs-vectors.json` gains 12 boundary vectors (`exp-*`: ±999998, ±999999, ±1000000, ±1000001, ±(10^18 − 1), ±10^20), their expectations computed by the fixed `jcs.py`. |
+| Rules | **No rule change** (§9.1 is unchanged): a reference-implementation fix only. |
+

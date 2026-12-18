@@ -5,7 +5,8 @@
 
 The expected canonical strings in the vectors were written by hand from
 RFC 8785 (its §3.2.3 sorting example and ECMAScript number rules), not
-produced by jcs.py. Exits non-zero on any mismatch.
+produced by jcs.py. Exception: the exponent-boundary vectors (exp-*, added
+2026-12-18) record what the fixed jcs.py returns at Decimal's limits. Exits non-zero on any mismatch.
 """
 import hashlib
 import importlib.util

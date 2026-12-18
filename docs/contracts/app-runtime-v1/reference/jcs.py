@@ -32,8 +32,19 @@ def _number(text):
     try:
         exact = decimal.Decimal(text)
     except decimal.InvalidOperation:
+        # An exponent beyond Decimal's MAX_EMAX (about 10^18) cannot be read:
+        # invalid_json, as before.
         raise Refused("invalid_json", text)
-    if abs(exact) > SAFE:
+    # copy_abs() and the comparison apply no context, so an exponent above the
+    # default context's Emax (999999) no longer raises decimal.Overflow: it is
+    # valid JSON outside I-JSON's safe range, so unsafe_number. A tiny
+    # magnitude (a large negative exponent) is not refused: it reads as the
+    # double 0 and canonicalises to "0", as before.
+    try:
+        too_big = exact.copy_abs() > SAFE
+    except decimal.Overflow:
+        raise Refused("unsafe_number", text)
+    if too_big:
         raise Refused("unsafe_number", text)
     x = float(text)
     if x != x or x in (float("inf"), float("-inf")):
