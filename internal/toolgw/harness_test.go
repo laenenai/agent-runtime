@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -185,24 +186,69 @@ func (e *env) mint(tenant, aud, scope string) string {
 // act includes the fields the pre-T1 verifier requires plus the §12f shape.
 func (e *env) mintRaw(typ string, claims map[string]any) string {
 	e.t.Helper()
-	opts := (&jose.SignerOptions{}).WithHeader("kid", e.kid)
+	return signRaw(e.t, e.key, e.kid, typ, claims)
+}
+
+func (e *env) mintRawWith(key ed25519.PrivateKey, kid, typ string, claims map[string]any) string {
+	e.t.Helper()
+	return signRaw(e.t, key, kid, typ, claims)
+}
+
+func signRaw(t *testing.T, key ed25519.PrivateKey, kid, typ string, claims map[string]any) string {
+	t.Helper()
+	opts := (&jose.SignerOptions{}).WithHeader("kid", kid)
 	if typ != "" {
 		opts = opts.WithType(jose.ContentType(typ))
 	}
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: e.key}, opts)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: key}, opts)
 	if err != nil {
-		e.t.Fatal(err)
+		t.Fatal(err)
 	}
 	payload, _ := json.Marshal(claims)
 	signed, err := signer.Sign(payload)
 	if err != nil {
-		e.t.Fatal(err)
+		t.Fatal(err)
 	}
 	raw, err := signed.CompactSerialize()
 	if err != nil {
-		e.t.Fatal(err)
+		t.Fatal(err)
 	}
 	return raw
+}
+
+// mintForeign signs claims under a key the runtime never published.
+func (e *env) mintForeign(typ string, claims map[string]any) string {
+	e.t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	kid, _ := toolauth.KeyID(pub)
+	return e.mintRawWith(priv, kid, typ, claims)
+}
+
+// tamperClaim changes one payload claim without re-signing, leaving the
+// original header and signature bytes in place.
+func tamperClaim(t *testing.T, token, claim string, value any) string {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("token has %d parts", len(parts))
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatal(err)
+	}
+	claims[claim] = value
+	payload, err = json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parts[0] + "." + base64.RawURLEncoding.EncodeToString(payload) + "." + parts[2]
 }
 
 func (e *env) baseClaims(aud, scope, app string) map[string]any {
@@ -232,6 +278,13 @@ func (e *env) baseClaims(aud, scope, app string) map[string]any {
 func (e *env) mintTyped(typ, aud, scope, app string) string {
 	e.t.Helper()
 	return e.mintRaw(typ, e.baseClaims(aud, scope, app))
+}
+
+func (e *env) mintTypedTenant(typ, aud, scope, app, tenant string) string {
+	e.t.Helper()
+	claims := e.baseClaims(aud, scope, app)
+	claims["tenant"] = tenant
+	return e.mintRaw(typ, claims)
 }
 
 // newEnvSigner returns a minter under a key the runtime never published.
@@ -334,6 +387,25 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("not within 5s: %s", what)
 }
 
+// rawPost sends a bare JSON-RPC request to toolgw, without the MCP client
+// handshake, and returns the HTTP status and body.
+func (e *env) rawPost(token, body string) (int, string) {
+	e.t.Helper()
+	req, err := http.NewRequestWithContext(e.ctx, http.MethodPost, e.gwURL, strings.NewReader(body))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(raw)
+}
+
 func textOf(res *mcp.CallToolResult) string {
 	if res == nil {
 		return ""
@@ -347,12 +419,15 @@ func textOf(res *mcp.CallToolResult) string {
 	return b.String()
 }
 
-// fakeProvider is a third-party MCP server that records incoming headers.
+// fakeProvider is a third-party MCP server that records incoming requests and
+// headers.
 type fakeProvider struct {
-	srv    *httptest.Server
-	mu     sync.Mutex
-	auth   []string
-	ctxHdr []string
+	srv      *httptest.Server
+	mu       sync.Mutex
+	requests int
+	auth     []string
+	ctxHdr   []string
+	headers  []http.Header
 }
 
 func newFakeProvider(t *testing.T, tools ...string) *fakeProvider {
@@ -373,6 +448,8 @@ func newFakeProvider(t *testing.T, tools ...string) *fakeProvider {
 	p := &fakeProvider{}
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
+		p.requests++
+		p.headers = append(p.headers, r.Header.Clone())
 		if v := r.Header.Get("Authorization"); v != "" {
 			p.auth = append(p.auth, v)
 		}
@@ -384,6 +461,12 @@ func newFakeProvider(t *testing.T, tools ...string) *fakeProvider {
 	}))
 	t.Cleanup(p.srv.Close)
 	return p
+}
+
+func (p *fakeProvider) snapshot() (requests int, auth []string, headers []http.Header) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.requests, append([]string(nil), p.auth...), append([]http.Header(nil), p.headers...)
 }
 
 // verifyingCalls requires a valid tool token with aud on every tools/call

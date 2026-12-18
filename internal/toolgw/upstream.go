@@ -111,7 +111,15 @@ func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	req.Header.Del("Authorization")
+	req.Header.Del("Proxy-Authorization")
+	for _, name := range []string{
+		"Connection", "Keep-Alive", "Proxy-Connection",
+		"TE", "Trailer", "Transfer-Encoding", "Upgrade",
+	} {
+		req.Header.Del(name)
+	}
 	req.Header.Del(HeaderAgentContext)
+	req.Header.Del("Idempotency-Key")
 	if t.h.authorization != "" {
 		req.Header.Set("Authorization", t.h.authorization)
 	}

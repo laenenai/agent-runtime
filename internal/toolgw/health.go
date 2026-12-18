@@ -26,14 +26,16 @@ func (g *Gateway) Ready() bool {
 }
 
 // watchFresh reports whether one watch has loaded its initial snapshot and has
-// not been disconnected for longer than after.
+// not been disconnected for longer than after. A nil ready channel means the
+// watch was never started, which is not ready.
 func watchFresh(ready <-chan struct{}, staleSeconds float64, after time.Duration) bool {
-	if ready != nil {
-		select {
-		case <-ready:
-		default:
-			return false
-		}
+	if ready == nil {
+		return false
+	}
+	select {
+	case <-ready:
+	default:
+		return false
 	}
 	return staleSeconds <= after.Seconds()
 }
