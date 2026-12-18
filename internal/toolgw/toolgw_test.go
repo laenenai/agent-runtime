@@ -420,7 +420,9 @@ func TestUpstreamGuards(t *testing.T) {
 		},
 		Grants: []toolgw.Grant{{App: toolgw.LocalApp, Tenants: []string{"*"}}},
 	})
-	// A non-dev provider must use https, not plain http.
+	// A non-dev provider must use https, not plain http. The provider record
+	// fails validation on read, so it is dropped: the tool is absent and the
+	// call fails closed without reaching the upstream.
 	e.putProvider(toolgw.Provider{
 		Name:     "plain",
 		Endpoint: big.srv.URL + "/mcp",
@@ -439,7 +441,7 @@ func TestUpstreamGuards(t *testing.T) {
 		Name:     "bearer",
 		Endpoint: bearerProv.srv.URL,
 		Dev:      true,
-		Auth:     toolgw.Auth{Mode: "bearer"},
+		Auth:     toolgw.Auth{Mode: toolgw.AuthBearer, TokenRef: "toolgw/providers/bearer#token"},
 		DefaultPolicy: &toolgw.ToolPolicy{
 			Risk:     toolgw.RiskRead,
 			Approval: toolgw.ApprovalNone,
@@ -451,7 +453,12 @@ func TestUpstreamGuards(t *testing.T) {
 		Name:     "secret",
 		Endpoint: secretProv.srv.URL,
 		Dev:      true,
-		Auth:     toolgw.Auth{Mode: "oauth_client_credentials"},
+		Auth: toolgw.Auth{ //nolint:gosec // OpenBao references, not secret values
+			Mode:            toolgw.AuthOAuthClientCredentials,
+			TokenURL:        "https://auth.example/token",
+			ClientID:        "client",
+			ClientSecretRef: "toolgw/providers/secret#client_secret",
+		},
 		DefaultPolicy: &toolgw.ToolPolicy{
 			Risk:     toolgw.RiskRead,
 			Approval: toolgw.ApprovalNone,
@@ -489,9 +496,12 @@ func TestUpstreamGuards(t *testing.T) {
 		t.Fatalf("runtime token sent to an auth:none provider %d times", leaked)
 	}
 
-	// Plain http without dev is refused before dialing, with a clean message.
-	if res := callAs(e, "plain", "ok"); !res.IsError || strings.Contains(textOf(res), "http") {
-		t.Fatalf("http upstream without dev: %+v", res)
+	// Plain http without dev is an invalid record dropped on read: the
+	// provider is absent, so the call is refused before any upstream result.
+	if res, err := e.call(e.mint("t1", "plain", "ok"), "plain_ok", map[string]any{}, nil); err == nil {
+		t.Fatalf("dropped http provider call was not refused: %+v", res)
+	} else if strings.Contains(err.Error(), "http") {
+		t.Fatalf("http upstream refusal leaked endpoint detail: %v", err)
 	}
 	if got := e.list(e.mint("t1", "toolgw", "tools/list")); got["plain_ok"] != nil {
 		t.Fatal("http upstream without dev was listed")

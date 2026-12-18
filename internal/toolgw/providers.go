@@ -616,8 +616,10 @@ type ProviderSet struct {
 }
 
 // WatchProviders starts a watcher on the providers bucket. changed is called
-// after each applied change. A record that does not decode is dropped (fail
-// closed: its tools disappear). It waits for the first complete snapshot.
+// after each applied change. Every record is validated with the same rules the
+// apply path uses; an invalid record is dropped and counted (fail closed: its
+// tools disappear) without its contents or secret references entering a log or
+// metric. It waits for the first complete snapshot.
 func WatchProviders(ctx context.Context, js jetstream.JetStream, changed func(name string)) (*ProviderSet, error) {
 	if js == nil {
 		return nil, errors.New("toolgw: nil JetStream")
@@ -735,8 +737,9 @@ func (s *ProviderSet) consume(ctx context.Context, kw jetstream.KeyWatcher, stat
 				}
 				continue
 			}
-			p, err := decodeProviderRecord(entry.Value())
+			p, err := DecodeProviderRecord(entry.Value())
 			if err != nil || p.Name != name || p.Name == "" {
+				telemetry.RecordProviderInvalid(ctx)
 				if loading {
 					delete(fresh, name)
 				} else {
