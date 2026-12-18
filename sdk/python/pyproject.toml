@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-runtime-sdk"
+version = "1.0.0"
+description = "Signing and verifying core for the app-runtime-v1 contract"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+client = ["connectrpc", "protobuf"]
+server = ["connectrpc", "protobuf"]
+
+[dependency-groups]
+dev = ["pytest>=8", "mypy>=1.11"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_runtime_sdk"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+mypy_path = "src"
+packages = ["agent_runtime_sdk"]
