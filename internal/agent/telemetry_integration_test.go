@@ -349,9 +349,13 @@ func TestToolTelemetryCarriesNoIDs(t *testing.T) {
 		}
 		if p.Name == "agentruntime.tool.calls" {
 			toolCalls[p.Labels["tool_kind"]] += p.Value
-			for k := range p.Labels {
-				if k != "tool_kind" && k != "outcome" {
+			for k, v := range p.Labels {
+				if k != "tool_kind" && k != "outcome" && k != "app" {
 					t.Errorf("agentruntime.tool.calls has label %q", k)
+				}
+				// The app label is the registry name the run carries (TEL-1).
+				if k == "app" && v != "dev" {
+					t.Errorf("agentruntime.tool.calls app = %q, want the registry name dev", v)
 				}
 			}
 		}

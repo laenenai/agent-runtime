@@ -129,6 +129,7 @@ type appCapabilityEntry struct {
 
 type appIssuerEntry struct {
 	Iss              string                        `yaml:"iss"`
+	Name             string                        `yaml:"name"`
 	JWKSURL          string                        `yaml:"jwks_url"`
 	ClientCertSHA256 string                        `yaml:"client_cert_sha256,omitempty"`
 	Capabilities     map[string]appCapabilityEntry `yaml:"capabilities,omitempty"`
@@ -146,6 +147,7 @@ func newAppTestRegistry(t *testing.T, jwksURL, deploymentID, clientCertPin strin
 		DeploymentID: deploymentID,
 		Issuers: []appIssuerEntry{{
 			Iss:              appTestIssuer,
+			Name:             "app",
 			JWKSURL:          jwksURL,
 			ClientCertSHA256: clientCertPin,
 			// Existing settings tests set approval_hold_seconds > 0, which
