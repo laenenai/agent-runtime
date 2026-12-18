@@ -6,15 +6,13 @@
 //
 // Invariant: no secret (private key, token, presigned URL or file content)
 // appears in an error string. Errors are generic or wrap a core rule name.
+// GetRunStatus and the RunSignals callback arrive with the contract protos.
 package client
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -31,11 +29,9 @@ import (
 )
 
 var (
-	errConfig      = errors.New("client: invalid configuration")
-	errSign        = errors.New("client: signing failed")
-	errRequest     = errors.New("client: invalid request")
-	errRunStatus   = errors.New("client: run status request failed")
-	getRunStatusOp = "/laenenai.agentruntime.v1.RunService/GetRunStatus"
+	errConfig  = errors.New("client: invalid configuration")
+	errSign    = errors.New("client: signing failed")
+	errRequest = errors.New("client: invalid request")
 )
 
 type options struct {
@@ -84,8 +80,6 @@ func WithClientCertificate(cert tls.Certificate) Option {
 
 // Client is the typed app-runtime client. It is safe for concurrent use.
 type Client struct {
-	baseURL string
-	http    connect.HTTPClient
 	threads threadsconnect.ThreadServiceClient
 	runs    runtimeconnect.RunServiceClient
 	control runtimeconnect.ControlServiceClient
@@ -124,8 +118,6 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 		hc = &http.Client{Transport: transport}
 	}
 	return &Client{
-		baseURL: baseURL,
-		http:    hc,
 		threads: threadsconnect.NewThreadServiceClient(hc, baseURL),
 		runs:    runtimeconnect.NewRunServiceClient(hc, baseURL),
 		control: runtimeconnect.NewControlServiceClient(hc, baseURL),
@@ -463,84 +455,4 @@ func (c *Client) WatchRunWithSigner(ctx context.Context, signer *core.Signer, wa
 		return nil, err
 	}
 	return c.WatchRun(ctx, raw, watch.Run, afterSeq)
-}
-
-// RunStatus is the content-free answer of GetRunStatus (contract §17).
-type RunStatus struct {
-	State     string
-	HeldUntil *time.Time
-}
-
-// GetRunStatus asks the runtime for a run's state. The contract's proto has
-// not yet generated this R3 method, so the client speaks the Connect unary
-// JSON protocol directly at the contract's RunService procedure. It is
-// authenticated by mTLS alone and returns no content.
-func (c *Client) GetRunStatus(ctx context.Context, runID string) (*RunStatus, error) {
-	if runID == "" {
-		return nil, errRequest
-	}
-	body, err := json.Marshal(struct {
-		RunID string `json:"runId"`
-	}{RunID: runID})
-	if err != nil {
-		return nil, errRunStatus
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+getRunStatusOp, bytes.NewReader(body))
-	if err != nil {
-		return nil, errRunStatus
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	res, err := c.http.Do(req)
-	if err != nil {
-		return nil, errRunStatus
-	}
-	defer func() { _ = res.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return nil, errRunStatus
-	}
-	if res.StatusCode != http.StatusOK {
-		return nil, connectError(data)
-	}
-	var out struct {
-		State          string `json:"state"`
-		HeldUntil      string `json:"heldUntil"`
-		HeldUntilSnake string `json:"held_until"`
-	}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, errRunStatus
-	}
-	status := &RunStatus{State: out.State}
-	held := out.HeldUntil
-	if held == "" {
-		held = out.HeldUntilSnake
-	}
-	if held != "" {
-		t, err := time.Parse(time.RFC3339Nano, held)
-		if err != nil {
-			return nil, errRunStatus
-		}
-		status.HeldUntil = &t
-	}
-	return status, nil
-}
-
-func connectError(data []byte) error {
-	var wire struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return errors.New("client: request failed")
-	}
-	code := connect.CodeUnknown
-	if wire.Code != "" {
-		_ = code.UnmarshalText([]byte(wire.Code))
-	}
-	msg := wire.Message
-	if msg == "" {
-		msg = "request failed"
-	}
-	return connect.NewError(code, errors.New(msg))
 }

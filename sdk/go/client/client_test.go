@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -209,47 +208,5 @@ func TestClientSendMessageSignsDigests(t *testing.T) {
 	}
 	if _, present := claims["outputs"]; present {
 		t.Fatal("token carries outputs without an output grant")
-	}
-}
-
-func TestClientGetRunStatus(t *testing.T) {
-	t.Parallel()
-
-	const heldUntil = "2026-12-18T12:00:00Z"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/laenenai.agentruntime.v1.RunService/GetRunStatus" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost || r.Header.Get("Connect-Protocol-Version") != "1" {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
-		}
-		var body struct {
-			RunID string `json:"runId"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RunID != "run_1" {
-			http.Error(w, "bad body", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"state":"held","heldUntil":"` + heldUntil + `"}`))
-	}))
-	t.Cleanup(srv.Close)
-
-	c, err := client.New(srv.URL)
-	if err != nil {
-		t.Fatalf("client.New: %v", err)
-	}
-	status, err := c.GetRunStatus(context.Background(), "run_1")
-	if err != nil {
-		t.Fatalf("GetRunStatus: %v", err)
-	}
-	if status.State != "held" {
-		t.Fatalf("State = %q, want held", status.State)
-	}
-	want, _ := time.Parse(time.RFC3339, heldUntil)
-	if status.HeldUntil == nil || !status.HeldUntil.Equal(want) {
-		t.Fatalf("HeldUntil = %v, want %v", status.HeldUntil, want)
 	}
 }
