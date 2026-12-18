@@ -122,6 +122,15 @@ func SetBeforeCancelApprovalCancelForTest(fn func(approvalID string) error) (res
 	return func() { beforeCancelApprovalCancelForTest = prev }
 }
 
+// SetBeforeEndThreadCancelForTest installs a hook invoked before EndThread
+// cancels one running or held run. It exists only in the test binary so a test
+// can check the tombstone is written only after all cancels.
+func SetBeforeEndThreadCancelForTest(fn func(run string)) (restore func()) {
+	prev := beforeEndThreadCancelForTest
+	beforeEndThreadCancelForTest = fn
+	return func() { beforeEndThreadCancelForTest = prev }
+}
+
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its
 // coordination state, and returns a function that restores the previous value.
 // It exists only in the test binary so an integration test can watch the state

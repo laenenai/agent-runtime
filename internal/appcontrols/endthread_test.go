@@ -85,13 +85,28 @@ func TestEndThreadTombstoneKeyAndEnded(t *testing.T) {
 	}
 
 	// The tombstone is keyed by issuer and thread: another thread of the same
-	// issuer, and the same thread id under another issuer, are not ended.
+	// issuer, and the same thread id under another issuer, are not ended. The
+	// derived thread id is issuer-scoped, and the tenant key never reaches the
+	// tombstone (plan: appended.<issuer key>.<at>).
 	if ended, err := store.Ended(ctx, issuer, "at_01JTENDTHREAD000000000000002"); err != nil || ended {
 		t.Errorf("Ended for another thread = %v, %v; want false", ended, err)
 	}
 	otherIssuer := tenancy.IssuerKeyFor("https://other.example")
 	if ended, err := store.Ended(ctx, otherIssuer, at); err != nil || ended {
 		t.Errorf("Ended for another issuer = %v, %v; want false", ended, err)
+	}
+	otherKey, err := EndKey(otherIssuer, at)
+	if err != nil {
+		t.Fatalf("EndKey for other issuer: %v", err)
+	}
+	if otherKey == key {
+		t.Errorf("tombstone key is not issuer-scoped: both %q", key)
+	}
+	if res, err := store.MarkEnded(ctx, otherIssuer, at, now); err != nil || res != Applied {
+		t.Errorf("MarkEnded for other issuer = %v, %v; want applied", res, err)
+	}
+	if ended, err := store.Ended(ctx, issuer, at); err != nil || !ended {
+		t.Errorf("Ended for the original issuer after ending the other = %v, %v; want true", ended, err)
 	}
 
 	// The tombstone survives reopening the store.

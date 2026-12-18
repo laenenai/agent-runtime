@@ -40,6 +40,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -254,6 +255,50 @@ func (w *endThreadWorld) messageToken(version uint64, mjti, content string) stri
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
 	})
+}
+
+// continuationToken signs a continuation's empty message list (README §2.4:
+// a continuation carries no new message).
+func (w *endThreadWorld) continuationToken(version uint64, mjti string) string {
+	w.t.Helper()
+	const emptyContinuation = "sha256:f4c58647ca26dc59ce0cd08d2f55ecf9d9cff4cce9b050e98b7f641d3a16b822"
+	digest, err := appauth.MessagesDigest(nil)
+	if err != nil {
+		w.t.Fatalf("MessagesDigest(nil): %v", err)
+	}
+	if digest != emptyContinuation {
+		w.t.Fatalf("empty continuation digest = %s, want %s", digest, emptyContinuation)
+	}
+	now := time.Now()
+	return w.app.SignMessage(appauth.MessageToken{
+		Iss:             e2eIss,
+		Sub:             e2ePerson,
+		Tenant:          e2eTenant,
+		Thread:          e2eThread,
+		SettingsVersion: version,
+		Messages:        digest,
+		JTI:             mjti,
+		IAT:             now.Unix(),
+		EXP:             now.Unix() + 900,
+	})
+}
+
+// tombstoneRaw returns the stored tombstone bytes for the test thread.
+func (w *endThreadWorld) tombstoneRaw() []byte {
+	w.t.Helper()
+	key, err := appcontrols.EndKey(w.issuerKey, w.at)
+	if err != nil {
+		w.t.Fatalf("appcontrols.EndKey: %v", err)
+	}
+	kv, err := w.js.KeyValue(w.ctx, appcontrols.BucketThreadEnds)
+	if err != nil {
+		w.t.Fatalf("KeyValue(%s): %v", appcontrols.BucketThreadEnds, err)
+	}
+	entry, err := kv.Get(w.ctx, key)
+	if err != nil {
+		w.t.Fatalf("Get(%q): %v", key, err)
+	}
+	return entry.Value()
 }
 
 // send starts one run through the given app gateway.
@@ -489,13 +534,35 @@ func TestEndThreadTombstoneRefuses(t *testing.T) {
 	if _, err := w.records.RunForMJTI(w.ctx, w.tk, w.at, mjti); !errors.Is(err, runrecord.ErrNotFound) {
 		t.Errorf("RunForMJTI after refused SendMessage = %v, want ErrNotFound", err)
 	}
+
+	// A continuation on the ended thread is refused with the same code before
+	// the continuation path is reached (Task 8).
+	const continuationMJTI = "mjti_ended_continuation"
+	contReq := connect.NewRequest(&threadsv1.SendMessageRequest{
+		ThreadId: e2eThread,
+		Continuation: &threadsv1.Continuation{
+			PrevRunId:   "run_prev",
+			AppApproval: "compact-app-approval-jws",
+		},
+	})
+	contReq.Header().Set("Authorization", "Bearer "+w.continuationToken(1, continuationMJTI))
+	_, err = w.gw.app.SendMessage(w.ctx, contReq)
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "thread_ended") {
+		t.Errorf("SendMessage continuation code = %v, err = %v; want FailedPrecondition thread_ended", connect.CodeOf(err), err)
+	}
+	if _, err := w.records.RunForMJTI(w.ctx, w.tk, w.at, continuationMJTI); !errors.Is(err, runrecord.ErrNotFound) {
+		t.Errorf("RunForMJTI after refused continuation = %v, want ErrNotFound", err)
+	}
 	if got := w.model.count(); got != 0 {
 		t.Errorf("model calls = %d, want 0", got)
 	}
 }
 
-// TestEndThreadResigned proves END-5: a re-signed end_thread command answers
-// applied or stale and never changes the tombstone.
+// TestEndThreadResigned proves END-5. README §10 says: "Any other command,
+// including the same seq with a different jti, is not applied and is answered
+// stale", and the conformance list says: "a re-signed copy of an applied
+// command (same seq, new jti) is stale." A re-signed end_thread therefore
+// answers stale and never changes the tombstone.
 func TestEndThreadResigned(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end-to-end test needs Docker for Restate")
@@ -507,18 +574,81 @@ func TestEndThreadResigned(t *testing.T) {
 	if err != nil || first.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("first end_thread = %v, %v; want applied", first, err)
 	}
+	before := append([]byte(nil), w.tombstoneRaw()...)
 	second, err := w.applyEndThread(w.ctx, w.gw.control, 1)
 	if err != nil {
 		t.Fatalf("re-signed end_thread: %v", err)
 	}
-	switch second.GetResult() {
-	case v1.ApplyAppControlResponse_RESULT_APPLIED, v1.ApplyAppControlResponse_RESULT_STALE:
-	default:
-		t.Fatalf("re-signed end_thread result = %v, want applied or stale", second.GetResult())
+	if got := second.GetResult(); got != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("re-signed end_thread result = %v, want stale (README §10: same seq with a different jti is stale)", got)
+	}
+	if after := w.tombstoneRaw(); string(after) != string(before) {
+		t.Errorf("tombstone changed on a re-signed end_thread: before %s, after %s", before, after)
 	}
 	ended, err := w.store.Ended(w.ctx, w.issuerKey, w.at)
 	if err != nil || !ended {
 		t.Errorf("Ended after re-signed end_thread = %v, %v; want true", ended, err)
+	}
+}
+
+// TestEndThreadAlreadyEndedIdempotent proves a repeated end_thread on an
+// already-ended thread (even with a newer seq) answers stale, leaves the
+// tombstone byte-identical, and changes no run or approval state again.
+func TestEndThreadAlreadyEndedIdempotent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end test needs Docker for Restate")
+	}
+	w := newEndThreadWorld(t)
+	w.createThread(endThreadSettings(1, 1, 600))
+	w.model.script(func(call int) []string {
+		if call == 1 {
+			return e2eToolCall("write_note")
+		}
+		return e2eText("done")
+	})
+	runID, err := w.send(w.ctx, w.gw.app, 1, "mjti_end_twice")
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	approvalID := w.waitHeld(runID)
+	if out := w.waitRunOutput(runID); out.StopReason != "awaiting_approval" {
+		t.Fatalf("StopReason = %q, want awaiting_approval", out.StopReason)
+	}
+
+	first, err := w.applyEndThread(w.ctx, w.gw.control, 1)
+	if err != nil || first.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("first end_thread = %v, %v; want applied", first, err)
+	}
+	before := append([]byte(nil), w.tombstoneRaw()...)
+	approvalBefore := w.approvalRecord(runID, approvalID)
+	runBefore, err := w.records.Get(w.ctx, w.tk, runID)
+	if err != nil {
+		t.Fatalf("records.Get before repeat: %v", err)
+	}
+	if approvalBefore.State != approvalstate.StateCancelled || runBefore.State != runrecord.StateCancelled {
+		t.Fatalf("state after first end_thread = approval %q run %q, want both cancelled", approvalBefore.State, runBefore.State)
+	}
+
+	second, err := w.applyEndThread(w.ctx, w.gw.control, 2)
+	if err != nil {
+		t.Fatalf("second end_thread: %v", err)
+	}
+	if got := second.GetResult(); got != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("second end_thread result = %v, want stale (idempotent)", got)
+	}
+	if after := w.tombstoneRaw(); string(after) != string(before) {
+		t.Errorf("tombstone changed on a repeated end_thread: before %s, after %s", before, after)
+	}
+	approvalAfter := w.approvalRecord(runID, approvalID)
+	if approvalAfter.State != approvalBefore.State || approvalAfter.Author != approvalBefore.Author || approvalAfter.Version != approvalBefore.Version {
+		t.Errorf("approval changed on a repeated end_thread: before %+v, after %+v", approvalBefore, approvalAfter)
+	}
+	runAfter, err := w.records.Get(w.ctx, w.tk, runID)
+	if err != nil {
+		t.Fatalf("records.Get after repeat: %v", err)
+	}
+	if runAfter.State != runBefore.State {
+		t.Errorf("run state changed on a repeated end_thread: before %q, after %q", runBefore.State, runAfter.State)
 	}
 }
 
@@ -535,6 +665,7 @@ func TestEndThreadResumeNeverRevives(t *testing.T) {
 	if res, err := w.applyEndThread(w.ctx, w.gw.control, 1); err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("end_thread = %v, %v; want applied", res, err)
 	}
+	before := append([]byte(nil), w.tombstoneRaw()...)
 	for _, seq := range []uint64{2, 99} {
 		raw := w.signedControl(w.app, e2eTenant, "resume", seq, map[string]any{
 			"kind": "thread", "id": e2eThread,
@@ -547,6 +678,9 @@ func TestEndThreadResumeNeverRevives(t *testing.T) {
 		} else if res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED && res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
 			t.Fatalf("resume seq %d result = %v, want applied or stale", seq, res.GetResult())
 		}
+	}
+	if after := w.tombstoneRaw(); string(after) != string(before) {
+		t.Fatalf("tombstone changed after resume: before %s, after %s", before, after)
 	}
 	ended, err := w.store.Ended(w.ctx, w.issuerKey, w.at)
 	if err != nil || !ended {
@@ -620,13 +754,60 @@ func TestEndThreadOtherTenant(t *testing.T) {
 		t.Errorf("other issuer Ended = %v, %v; want false", ended, err)
 	}
 
-	// The thread still works.
+	// The thread still works after the refused end_thread.
 	runID, err := w.send(w.ctx, w.gw.app, 1, "mjti_other_tenant_still_live")
 	if err != nil {
 		t.Fatalf("SendMessage after refused end_thread: %v", err)
 	}
 	if out := w.waitRunOutput(runID); out.StopReason != "final" {
 		t.Errorf("StopReason = %q, want final", out.StopReason)
+	}
+
+	// Another app's thread with the same raw thread id, and another tenant's
+	// own thread of the same app, exist before the original thread ends.
+	settingsB := endThreadSettings(1, 10, 0)
+	settingsB.Iss = otherIss
+	rawB := appB.SignSettings(settingsB)
+	appB.SetSettings(e2eThread, rawB)
+	if _, err := gw2.app.CreateThread(w.ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: rawB})); err != nil {
+		t.Fatalf("CreateThread other issuer, same thread id: %v", err)
+	}
+	const otherTenantThread = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R9"
+	settingsT2 := endThreadSettings(1, 10, 0)
+	settingsT2.Tenant = "t2"
+	settingsT2.Thread = otherTenantThread
+	rawT2 := w.app.SignSettings(settingsT2)
+	w.app.SetSettings(otherTenantThread, rawT2)
+	if _, err := w.gw.app.CreateThread(w.ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: rawT2})); err != nil {
+		t.Fatalf("CreateThread other tenant: %v", err)
+	}
+
+	// End the original thread.
+	if res, err := w.applyEndThread(w.ctx, w.gw.control, 1); err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("end_thread original = %v, %v; want applied", res, err)
+	}
+	if ended, err := w.store.Ended(w.ctx, w.issuerKey, w.at); err != nil || !ended {
+		t.Fatalf("original Ended = %v, %v; want true", ended, err)
+	}
+	// The other app with the same raw thread id is unaffected: its derived
+	// thread and issuer key are its own.
+	if ended, err := w.store.Ended(w.ctx, otherKey, otherAT); err != nil || ended {
+		t.Errorf("other app Ended after original end_thread = %v, %v; want false", ended, err)
+	}
+	settingsB2 := endThreadSettings(2, 10, 0)
+	settingsB2.Iss = otherIss
+	rawB2 := appB.SignSettings(settingsB2)
+	appB.SetSettings(e2eThread, rawB2)
+	if _, err := gw2.app.UpdateThreadSettings(w.ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{Settings: rawB2})); err != nil {
+		t.Errorf("UpdateThreadSettings for other app with the same thread id: %v", err)
+	}
+	// Another tenant of the same app is unaffected for its own thread.
+	settingsT2v2 := settingsT2
+	settingsT2v2.Version = 2
+	rawT2v2 := w.app.SignSettings(settingsT2v2)
+	w.app.SetSettings(otherTenantThread, rawT2v2)
+	if _, err := w.gw.app.UpdateThreadSettings(w.ctx, connect.NewRequest(&threadsv1.UpdateThreadSettingsRequest{Settings: rawT2v2})); err != nil {
+		t.Errorf("UpdateThreadSettings for another tenant's thread: %v", err)
 	}
 }
 
@@ -702,6 +883,8 @@ func TestEndThreadCancelsRunningAndHeld(t *testing.T) {
 		t.Skip("end-to-end test needs Docker for Restate")
 	}
 	w := newEndThreadWorld(t)
+	collectMetrics, restoreMetrics := telemetry.InstallTestMetricReader()
+	t.Cleanup(restoreMetrics)
 	w.createThread(endThreadSettings(1, 1, 600))
 
 	// First run: times out into a held run.
@@ -739,8 +922,11 @@ func TestEndThreadCancelsRunningAndHeld(t *testing.T) {
 	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("end_thread = %v, %v; want applied", res, err)
 	}
-	w.waitRunState(runningRun, runrecord.StateCancelled)
-	w.waitRunState(heldRun, runrecord.StateCancelled)
+	if ended, err := w.store.Ended(w.ctx, w.issuerKey, w.at); err != nil || !ended {
+		t.Fatalf("Ended after end_thread = %v, %v; want true", ended, err)
+	}
+	// The handler cancels both approvals synchronously before answering, so a
+	// missing approval cancel fails here without waiting out the run timeout.
 	for _, tc := range []struct {
 		name, run, approval string
 	}{
@@ -748,14 +934,46 @@ func TestEndThreadCancelsRunningAndHeld(t *testing.T) {
 		{"running", runningRun, runningApproval},
 	} {
 		if rec := w.approvalRecord(tc.run, tc.approval); rec.State != approvalstate.StateCancelled {
-			t.Errorf("%s approval state = %q, want cancelled", tc.name, rec.State)
+			t.Fatalf("%s approval state = %q, want cancelled", tc.name, rec.State)
 		}
 	}
 	if _, err := w.heldStore().Peek(w.ctx, w.at, heldRun, time.Now()); !errors.Is(err, heldstate.ErrExpired) {
 		t.Errorf("held state Peek after end_thread = %v, want ErrExpired", err)
 	}
+	w.waitRunState(runningRun, runrecord.StateCancelled)
+	w.waitRunState(heldRun, runrecord.StateCancelled)
 	if got := w.tool.calls.Load(); got != 0 {
 		t.Errorf("write_note ran %d times, want 0", got)
+	}
+
+	// The cancelled run's metrics carry the app label: the issuer's registry
+	// name, never an issuer URL or id (TEL-1).
+	deadline := time.Now().Add(15 * time.Second)
+	var cancelledRuns, cancelledDuration int64
+	for {
+		for _, p := range collectMetrics() {
+			if p.Name != "agentruntime.runs" && p.Name != "agentruntime.run.duration" {
+				continue
+			}
+			if p.Labels["outcome"] != string(telemetry.OutcomeCancelled) {
+				continue
+			}
+			if p.Labels["app"] != "app" || len(p.Labels) != 2 {
+				t.Errorf("%s cancelled labels = %v, want only app=app and outcome=cancelled", p.Name, p.Labels)
+			}
+			if p.Name == "agentruntime.runs" {
+				cancelledRuns += p.Value
+			} else {
+				cancelledDuration += p.Value
+			}
+		}
+		if cancelledRuns >= 1 && cancelledDuration >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancelled run metrics = runs %d, duration %d; want both >= 1 with app=app", cancelledRuns, cancelledDuration)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	t.Run("signal_order_pending_task_11", func(t *testing.T) {
