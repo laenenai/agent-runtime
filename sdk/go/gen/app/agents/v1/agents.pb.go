@@ -375,7 +375,8 @@ const (
 	// The runtime stopped the run: reasons limit_steps, limit_time, policy,
 	// controls_unavailable and decision_delivery_failed.
 	RunStopOutcome_RUN_STOP_OUTCOME_STOPPED RunStopOutcome = 2
-	// The run failed: reason failed.
+	// The run failed: reason failed. A receiver refuses an outcome that does
+	// not match the reason (AGENTS_ERROR_INVALID_ARGUMENT).
 	RunStopOutcome_RUN_STOP_OUTCOME_FAILED RunStopOutcome = 3
 )
 

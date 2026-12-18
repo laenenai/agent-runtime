@@ -2780,6 +2780,10 @@ matters to that app's API.
     - `run_stopped`: the outcome and a reason from this closed list:
       `stopped_by_app`, `thread_ended`, `stopped_by_operator`, `limit_steps`, `limit_time`,
       `policy`, `controls_unavailable`, `decision_delivery_failed`, `failed`.
+      The outcome follows from the reason (Change P-1): `cancelled` for
+      `stopped_by_app`, `thread_ended` and `stopped_by_operator`; `failed`
+      for `failed`; `stopped` for every other reason. A receiver refuses a
+      signal whose outcome does not match its reason (`invalid_argument`).
       A run that ends `cancelled` **does** emit `run_stopped`: reason
       `stopped_by_app` for the app's `cancel_run`, `thread_ended` for its
       `end_thread`, `stopped_by_operator` for an
@@ -3352,4 +3356,4 @@ subjects. Kin accepted this erratum with two additions.
 | The change | `laenenai/agentruntime/v1/runtime.proto`: `RunService.GetRunStatus` (`NO_SIDE_EFFECTS`) with `GetRunStatusRequest {tenant, run_id}` and `GetRunStatusResponse {state, held_until}`, `state` a closed enum (`running`, `awaiting_approval`, `held`, `ended`, `unknown`). `tenant` is a field because the call carries no signed object and another tenant's run must answer `not_found`; it is named as the watch token's `tenant` claim. `app/agents/v1/agents.proto`: service `RunSignals.ReportRunSignal` (`IDEMPOTENT`; errors `UNAUTHENTICATED`, `INVALID_ARGUMENT`, `RATE_LIMITED`, `UNAVAILABLE`, no new `AgentsError` value) with `ReportRunSignalRequest {signal_id, run_id, mjti, seq, oneof body}`, the bodies `ApprovalRequestedSignal`, `ApprovalResolvedSignal` and `RunStoppedSignal`, the enums `ApprovalOutcome`, `RunStopOutcome` and `RunStopReason`, and `ReportRunSignalResponse.Result` (`ACCEPTED`, `DUPLICATE`, `STALE`). The arguments travel as `arguments_json`, the JCS text of the arguments object (§9.1), so the app recomputes `action_hash` over exactly what the runtime hashed; the label is `app.threads.v1.SensitivityLabel`; `tool` declares no pattern because of §17's interim runtime tool names. |
 | Wire | Additive: one new method on the runtime's `RunService` and one new service in `app.agents.v1`; no existing field, number or name changes. |
 | Conformance | No new case: SIG-1..25, CAP-9 and the §17 prose already cover both calls; SIG-5 and SIG-23 read `GetRunStatusResponse`, SIG-1 and SIG-11 read `ApprovalRequestedSignal`. |
-| Rules | **No rule change:** the protos carry exactly §17's fields. |
+| Rules | **One rule added:** §17 named `run_stopped`'s outcome without its values. The outcome is now the closed set `cancelled`, `stopped`, `failed`, fixed by the reason (`cancelled` for `stopped_by_app`, `thread_ended`, `stopped_by_operator`; `failed` for `failed`; `stopped` otherwise), and a mismatched pair is `invalid_argument`. `RunOutcome` is not reused: it has no `cancelled` (a cancelled run does not land) and has values `run_stopped` never sends. Otherwise the protos carry exactly §17's fields. |

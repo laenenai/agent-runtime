@@ -1373,7 +1373,8 @@ class RunStopOutcome(Enum):
             RUN_STOP_OUTCOME_STOPPED = 2
             ```
         FAILED:
-            The run failed: reason failed.
+            The run failed: reason failed. A receiver refuses an outcome that does
+            not match the reason (AGENTS_ERROR_INVALID_ARGUMENT).
 
             ```proto
             RUN_STOP_OUTCOME_FAILED = 3
