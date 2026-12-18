@@ -34,6 +34,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runkeys"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
@@ -390,6 +391,47 @@ func (w *cancelWorld) cancelInput(mjti string, seq uint64) agent.CancelInput {
 			EXP:     now.Unix() + 300,
 		},
 	}
+}
+
+// approveOnGateway signs and sends one approval through the real gateway, so
+// the decision goes through RunSignals/Transition and the delivery path.
+func (w *cancelWorld) approveOnGateway(ctx context.Context, runID, mjti string, asked approvalAsked) error {
+	now := time.Now()
+	raw := w.app.SignApproval(map[string]any{
+		"tenant": "t1", "thread": "s1", "mjti": mjti,
+		"run": runID, "approval": asked.ApprovalID, "action_hash": asked.ActionHash,
+		"approver": destructiveApprover, "decision": "approve", "confirmation": "",
+		"jti": fmt.Sprintf("approval_%d", now.UnixNano()),
+		"iat": now.Unix(), "exp": now.Unix() + 300,
+	})
+	_, err := w.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
+		RunId:       runID,
+		ApprovalId:  asked.ApprovalID,
+		Approved:    true,
+		AppApproval: raw,
+	}))
+	return err
+}
+
+// waitRunPendingApprovalChange waits until the run record names a pending
+// approval other than old and returns that new approval id.
+func (w *cancelWorld) waitRunPendingApprovalChange(ctx context.Context, runID, old string) (string, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, err := w.records.Get(ctx, w.tk, runID)
+		if err == nil && rec.PendingApproval != "" && rec.PendingApproval != old {
+			return rec.PendingApproval, nil
+		}
+		if err != nil && !errors.Is(err, runrecord.ErrNotFound) {
+			return "", err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return "", errors.New("run did not move to a new pending approval")
 }
 
 func (w *cancelWorld) cancelStoreCommand(mjti string, seq uint64) appauth.ControlCommand {
@@ -1143,6 +1185,373 @@ func TestCancelHeldRunDiscardsState(t *testing.T) {
 	}
 	if _, err := os.GetInfo(w.ctx, w.at+"/"+runID); err == nil {
 		t.Errorf("held object still present after cancel")
+	}
+}
+
+func TestCancelRacesIntoHeld(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	mjti := w.newMJTI()
+	runID := "race_held_run"
+	approvalID := "aw_race_held"
+	w.seedRun(t, runID, mjti, runrecord.StateRunning, approvalID)
+	approvalKey, err := approvalstate.Key(w.tk, runID, approvalID)
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	actionHash, err := appauth.ActionHash("write_note", json.RawMessage(`{"title":"test"}`))
+	if err != nil {
+		t.Fatalf("ActionHash: %v", err)
+	}
+	if _, err := w.approvals.Create(w.ctx, approvalKey, "run:"+runID, actionHash); err != nil {
+		t.Fatalf("approval Create: %v", err)
+	}
+	hs := w.heldStore(t)
+	var once sync.Once
+	raceErr := make(chan error, 1)
+	restore := agent.SetBeforeCancelApprovalCancelForTest(func(got string) error {
+		once.Do(func() {
+			if got != approvalID {
+				raceErr <- fmt.Errorf("hook approval = %q, want %q", got, approvalID)
+				return
+			}
+			won, cur, err := w.approvals.Transition(w.ctx, approvalKey,
+				approvalstate.Record{State: approvalstate.StatePending},
+				approvalstate.Record{State: approvalstate.StateHeld, Author: "run:" + runID})
+			if err != nil || !won || cur.State != approvalstate.StateHeld {
+				raceErr <- fmt.Errorf("approval pending->held: won %v state %q: %w", won, cur.State, err)
+				return
+			}
+			won, err = w.records.SetState(w.ctx, w.tk, runID, runrecord.StateRunning, runrecord.StateHeld)
+			if err != nil || !won {
+				raceErr <- fmt.Errorf("run running->held: won %v: %w", won, err)
+				return
+			}
+			if err := hs.Put(w.ctx, w.at, runID, heldstate.State{
+				PrevRunID:  runID,
+				MJTI:       mjti,
+				ApprovalID: approvalID,
+				Tool:       "write_note",
+				ActionHash: actionHash,
+				Arguments:  json.RawMessage(`{"title":"test"}`),
+				HeldUntil:  time.Now().Add(time.Hour).Unix(),
+			}); err != nil {
+				raceErr <- fmt.Errorf("heldstate.Put: %w", err)
+				return
+			}
+			raceErr <- nil
+		})
+		return nil
+	})
+	t.Cleanup(restore)
+
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("cancel racing into held = %v, %v; want applied", res, err)
+	}
+	select {
+	case err := <-raceErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("before-cancel approval hook was not called")
+	}
+	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateCancelled {
+		t.Errorf("approval state = %q, want cancelled", rec.State)
+	}
+	if _, err := hs.Peek(w.ctx, w.at, runID, time.Now()); !errors.Is(err, heldstate.ErrExpired) {
+		t.Errorf("held state peek = %v, want ErrExpired after the racing cancel", err)
+	}
+	if _, err := hs.Claim(w.ctx, w.at, runID, "continuation_race", time.Now()); !errors.Is(err, heldstate.ErrExpired) {
+		t.Errorf("held state claim after racing cancel = %v, want ErrExpired", err)
+	}
+}
+
+func TestApproveThenCancelAnswersMatchOutcome(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{tool},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	asked := waitApprovalRequest(w.ctx, t, w.js, runID)
+	approvalKey, err := approvalstate.Key(w.tk, runID, asked.ApprovalID)
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	var once sync.Once
+	approveResult := make(chan error, 1)
+	restore := agent.SetBeforeCancelApprovalCancelForTest(func(got string) error {
+		if got != asked.ApprovalID {
+			approveResult <- fmt.Errorf("hook approval = %q, want %q", got, asked.ApprovalID)
+			return nil
+		}
+		once.Do(func() {
+			approveResult <- w.approveOnGateway(w.ctx, runID, mjti, asked)
+		})
+		return nil
+	})
+	t.Cleanup(restore)
+
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("cancel after Approve = %v, %v; want applied", res, err)
+	}
+	select {
+	case err := <-approveResult:
+		if err != nil {
+			t.Fatalf("Approve = %v, want success", err)
+		}
+	default:
+		t.Fatal("before-cancel approval hook was not called")
+	}
+	w.waitRunCancelled(t, runID)
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("write_note ran %d times, want 0: the cancel ends the run before the approved tool", got)
+	}
+	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateDecided {
+		t.Errorf("approval state = %q, want decided (Approve won the record)", rec.State)
+	}
+}
+
+func TestCancelCancelsNewPendingApprovalAfterLookup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{tool},
+		script: func(n int32) []string {
+			if n <= 2 {
+				return toolCall("write_note", fmt.Sprintf(`{"title":"test-%d"}`, n))
+			}
+			return text("done")
+		},
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	first := waitApprovalRequest(w.ctx, t, w.js, runID)
+	type hookResult struct {
+		approvalID string
+		err        error
+	}
+	hookOut := make(chan hookResult, 1)
+	var once sync.Once
+	restore := agent.SetBeforeCancelApplyForTest(func() error {
+		once.Do(func() {
+			if err := w.approveOnGateway(w.ctx, runID, mjti, first); err != nil {
+				hookOut <- hookResult{err: fmt.Errorf("Approve: %w", err)}
+				return
+			}
+			second, err := w.waitRunPendingApprovalChange(w.ctx, runID, first.ApprovalID)
+			hookOut <- hookResult{approvalID: second, err: err}
+		})
+		return nil
+	})
+	t.Cleanup(restore)
+
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("cancel with new pending approval = %v, %v; want applied", res, err)
+	}
+	var out hookResult
+	select {
+	case out = <-hookOut:
+	default:
+		t.Fatal("before-apply hook was not called")
+	}
+	if out.err != nil {
+		t.Fatal(out.err)
+	}
+	if out.approvalID == "" || out.approvalID == first.ApprovalID {
+		t.Fatalf("second approval = %q, want a new approval id", out.approvalID)
+	}
+	w.waitRunCancelled(t, runID)
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want 1: the first approved call ran, the second did not", got)
+	}
+	firstKey, err := approvalstate.Key(w.tk, runID, first.ApprovalID)
+	if err != nil {
+		t.Fatalf("approvalstate.Key(first): %v", err)
+	}
+	if rec := w.approvalRecord(t, firstKey); rec.State != approvalstate.StateDecided {
+		t.Errorf("first approval state = %q, want decided", rec.State)
+	}
+	secondKey, err := approvalstate.Key(w.tk, runID, out.approvalID)
+	if err != nil {
+		t.Fatalf("approvalstate.Key(second): %v", err)
+	}
+	if rec := w.approvalRecord(t, secondKey); rec.State != approvalstate.StateCancelled {
+		t.Errorf("second approval state = %q, want cancelled", rec.State)
+	}
+}
+
+func TestCancelInvalidBindingTerminal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	mjti := w.newMJTI()
+	in := w.cancelInput(mjti, 1)
+	in.AT = "bad.thread"
+	var result appcontrols.Result
+	err := w.ing.Call(w.ctx, "AppControl", "", "Cancel", in, &result)
+	var httpErr *restatex.HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("AppControl/Cancel bad binding error = %v, want *restatex.HTTPError", err)
+	}
+	if httpErr.Status != 400 {
+		t.Errorf("bad binding ingress status = %d, want 400", httpErr.Status)
+	}
+}
+
+func TestCancelPurgedRecordTerminal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	mjti := w.newMJTI()
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("first cancel = %v, %v; want applied", res, err)
+	}
+	kv, err := w.js.KeyValue(w.ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue(controls): %v", err)
+	}
+	if err := kv.Purge(w.ctx, appcontrols.CancelKey(w.tk, w.at, mjti)); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	_, err = w.applyCancel(w.ctx, w.controlA, mjti, 2)
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("cancel after purge code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+	}
+}
+
+func TestCancelUndecodableRecordsTerminal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	t.Run("run record", func(t *testing.T) {
+		mjti := w.newMJTI()
+		runID := "corrupt_run_record"
+		if err := w.records.PutMJTIIndex(w.ctx, w.tk, w.at, mjti, runID); err != nil {
+			t.Fatalf("PutMJTIIndex: %v", err)
+		}
+		key, err := runrecord.Key(w.tk, runID)
+		if err != nil {
+			t.Fatalf("runrecord.Key: %v", err)
+		}
+		runsKV, err := w.js.KeyValue(w.ctx, runrecord.BucketRuns)
+		if err != nil {
+			t.Fatalf("KeyValue(runs): %v", err)
+		}
+		if _, err := runsKV.Put(w.ctx, key, []byte("not a run record")); err != nil {
+			t.Fatalf("Put corrupt run record: %v", err)
+		}
+		_, err = w.applyCancel(w.ctx, w.controlA, mjti, 1)
+		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("cancel with undecodable run record code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+		}
+	})
+	t.Run("cancel record", func(t *testing.T) {
+		mjti := w.newMJTI()
+		ky, err := w.js.KeyValue(w.ctx, natsx.KVControls)
+		if err != nil {
+			t.Fatalf("KeyValue(controls): %v", err)
+		}
+		if _, err := ky.Put(w.ctx, appcontrols.CancelKey(w.tk, w.at, mjti), []byte("not a cancel record")); err != nil {
+			t.Fatalf("Put corrupt cancel record: %v", err)
+		}
+		_, err = w.applyCancel(w.ctx, w.controlA, mjti, 1)
+		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("cancel with undecodable cancel record code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+		}
+	})
+}
+
+func TestSweeperToleratesStalePendingField(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	restorePoll := agent.SetApprovalPollForTest(100*time.Millisecond, 400*time.Millisecond, 3)
+	t.Cleanup(restorePoll)
+	restoreDelivery := agent.SetApprovalDeliveryRetryForTest(1, 10*time.Millisecond, 10*time.Millisecond)
+	t.Cleanup(restoreDelivery)
+
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{tool},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	asked := waitApprovalRequest(w.ctx, t, w.js, runID)
+	w.reader.fail.Store(true)
+	w.signals.failCancel.Store(true)
+	if err := w.ing.Call(w.ctx, "Run", runID, "DeliveryExhausted",
+		agent.ApprovalDeliveryExhausted{ApprovalID: asked.ApprovalID}, nil); err != nil {
+		t.Fatalf("DeliveryExhausted: %v", err)
+	}
+	out := w.waitRunOutput(t, runID)
+	if out.StopReason != "decision_delivery_failed" {
+		t.Fatalf("StopReason = %q, want decision_delivery_failed", out.StopReason)
+	}
+	rec := w.runRecord(t, runID)
+	if rec.State != runrecord.StateFinished || rec.PendingApproval == "" {
+		t.Fatalf("run record = %+v, want finished with the stale pending field left by the undeliverable path", rec)
+	}
+	// The cancel sweeper and the held-state sweeper both tolerate the stale
+	// pending field: they neither fail on it nor keep expired records because
+	// of it.
+	expiredMJTI := w.newMJTI()
+	if _, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(expiredMJTI, 1), time.Now().UTC()); err != nil {
+		t.Fatalf("ApplyCancel for sweeper: %v", err)
+	}
+	removedCancels, err := w.store.SweepCancels(w.ctx, time.Now().Add(appcontrols.CancelWindow+time.Hour))
+	if err != nil {
+		t.Fatalf("SweepCancels with stale pending field: %v", err)
+	}
+	if removedCancels != 1 {
+		t.Errorf("SweepCancels removed %d, want 1", removedCancels)
+	}
+	hs := w.heldStore(t)
+	if err := hs.Put(w.ctx, w.at, runID, heldstate.State{
+		PrevRunID:  runID,
+		MJTI:       mjti,
+		ApprovalID: asked.ApprovalID,
+		Tool:       "write_note",
+		HeldUntil:  time.Now().Add(-2 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("heldstate.Put: %v", err)
+	}
+	removedHeld, err := hs.Sweep(w.ctx, time.Now())
+	if err != nil {
+		t.Fatalf("heldstate.Sweep with stale pending field: %v", err)
+	}
+	if removedHeld != 1 {
+		t.Errorf("heldstate.Sweep removed %d, want 1", removedHeld)
 	}
 }
 

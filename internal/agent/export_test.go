@@ -60,6 +60,27 @@ func SetAfterCancelApplyForTest(fn func() error) (restore func()) {
 	return func() { afterCancelApplyForTest = prev }
 }
 
+// SetBeforeCancelApplyForTest installs a hook invoked after the cancel
+// handler's step-1 lookup and before its step-2 CAS. Returning a non-nil error
+// fails the attempt so Restate retries it. It exists only in the test binary
+// so a test can make the run move to a new pending approval between the two
+// steps.
+func SetBeforeCancelApplyForTest(fn func() error) (restore func()) {
+	prev := beforeCancelApplyForTest
+	beforeCancelApplyForTest = fn
+	return func() { beforeCancelApplyForTest = prev }
+}
+
+// SetBeforeCancelApprovalCancelForTest installs a hook invoked just before the
+// running-run branch changes a pending approval to cancelled. It exists only in
+// the test binary so a test can make a racing hold or approval win the CAS
+// deterministically instead of relying on timing.
+func SetBeforeCancelApprovalCancelForTest(fn func(approvalID string) error) (restore func()) {
+	prev := beforeCancelApprovalCancelForTest
+	beforeCancelApprovalCancelForTest = fn
+	return func() { beforeCancelApprovalCancelForTest = prev }
+}
+
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its
 // coordination state, and returns a function that restores the previous value.
 // It exists only in the test binary so an integration test can watch the state

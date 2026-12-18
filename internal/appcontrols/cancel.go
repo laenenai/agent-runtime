@@ -43,11 +43,11 @@ type cancelRecord struct {
 func decodeCancelRecord(raw []byte) (cancelRecord, error) {
 	var rec cancelRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return cancelRecord{}, fmt.Errorf("appcontrols: decode cancel record: %w", err)
+		return cancelRecord{}, fmt.Errorf("%w: decode cancel record: %w", ErrInvalidRecord, err)
 	}
 	if rec.Seq == 0 || rec.State != StateCancelled || rec.Decided <= 0 ||
 		rec.Until <= rec.Decided || rec.Until > rec.Decided+cancelWindowSeconds {
-		return cancelRecord{}, errors.New("appcontrols: invalid cancel record")
+		return cancelRecord{}, fmt.Errorf("%w: invalid cancel record", ErrInvalidRecord)
 	}
 	return rec, nil
 }

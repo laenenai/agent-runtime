@@ -12,6 +12,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go/jetstream"
+	restate "github.com/restatedev/sdk-go"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
@@ -346,7 +347,7 @@ func (a *api) applyCancel(ctx context.Context, tenantKey tenancy.Key, cmd appaut
 		MJTI:    cmd.Target.MJTI,
 		Command: cmd,
 	}, &result); err != nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
+		return nil, cancelControlError(err)
 	}
 	out := v1.ApplyAppControlResponse_RESULT_STALE
 	switch result {
@@ -357,6 +358,32 @@ func (a *api) applyCancel(ctx context.Context, tenantKey tenancy.Key, cmd appaut
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 	}
 	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
+}
+
+// cancelControlError maps an AppControl/Cancel ingress failure onto a Connect
+// code without forwarding the ingress body. A bad request (bad ids) is the
+// caller's InvalidArgument; a conflict or permanent record error is
+// FailedPrecondition so an app's outbox does not retry forever. Transport
+// failures and timeouts stay Unavailable.
+func cancelControlError(err error) error {
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusBadRequest:
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("the cancel command was refused"))
+		case http.StatusConflict, http.StatusUnprocessableEntity:
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("the cancel command cannot be applied"))
+		}
+	}
+	if terminal := restate.AsTerminalError(err); terminal != nil {
+		switch int(terminal.Code()) {
+		case http.StatusBadRequest:
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("the cancel command was refused"))
+		case http.StatusConflict, http.StatusUnprocessableEntity:
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("the cancel command cannot be applied"))
+		}
+	}
+	return connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 }
 
 // controlRecordStore opens the app-control record store for one request.

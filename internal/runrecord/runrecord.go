@@ -44,6 +44,10 @@ const (
 var (
 	ErrNotFound = errors.New("runrecord: not found")
 	ErrConflict = errors.New("runrecord: revision conflict")
+	// ErrInvalidRecord is returned when a stored run record cannot be decoded
+	// or does not carry valid keys, ids or identifiers. It is permanent: the
+	// reader fails closed instead of treating the record as a transient error.
+	ErrInvalidRecord = errors.New("runrecord: invalid record")
 )
 
 // Record is one run's durable identity and state.
@@ -192,15 +196,15 @@ func encodeRecord(rec Record) ([]byte, error) {
 func decodeRecord(raw []byte) (Record, error) {
 	var w wireRecord
 	if err := json.Unmarshal(raw, &w); err != nil {
-		return Record{}, fmt.Errorf("runrecord: decode: %w", err)
+		return Record{}, fmt.Errorf("%w: decode: %w", ErrInvalidRecord, err)
 	}
 	tk, err := tenancy.ParseKey(w.TenantKey)
 	if err != nil {
-		return Record{}, fmt.Errorf("runrecord: decode tenant key: %w", err)
+		return Record{}, fmt.Errorf("%w: decode tenant key: %w", ErrInvalidRecord, err)
 	}
 	ik, err := tenancy.ParseIssuerKey(w.IssuerKey)
 	if err != nil {
-		return Record{}, fmt.Errorf("runrecord: decode issuer key: %w", err)
+		return Record{}, fmt.Errorf("%w: decode issuer key: %w", ErrInvalidRecord, err)
 	}
 	return Record{
 		TenantKey:       tk,

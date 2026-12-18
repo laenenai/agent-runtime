@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -30,6 +31,16 @@ const cancelKVTimeout = 2 * time.Second
 // awakeable. It exists only in the test binary so a test can simulate an
 // invocation crash between the two and let Restate's retry recover.
 var afterCancelApplyForTest func() error
+
+// beforeCancelApplyForTest is invoked after the step-1 lookup and before the
+// step-2 CAS. It exists only in the test binary so a test can move a run to a
+// new pending approval between the two steps.
+var beforeCancelApplyForTest func() error
+
+// beforeCancelApprovalCancelForTest is invoked just before the running-run
+// branch changes a pending approval to cancelled. It exists only in the test
+// binary so a racing hold or approval can win the CAS deterministically.
+var beforeCancelApprovalCancelForTest func(approvalID string) error
 
 // CancelInput is the durable input of AppControl/Cancel. TK, AT (the internal
 // thread id) and MJTI name the target; Command is the verified cancel_run
@@ -68,12 +79,49 @@ type cancelLookup struct {
 	PendingApproval string
 }
 
+// cancelRunState is one journaled read of the run record.
+type cancelRunState struct {
+	Found           bool
+	State           string
+	PendingApproval string
+}
+
+// cancelTerminal builds a permanent handler error. The HTTP status travels
+// through Restate's ingress so the gateway can answer InvalidArgument or
+// FailedPrecondition instead of making the app retry forever.
+func cancelTerminal(status restate.Code, message string) error {
+	return restate.ToTerminalError(errors.New(message), restate.WithErrorCode(status))
+}
+
+func cancelRunRecordError(err error) error {
+	if errors.Is(err, runrecord.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) {
+		return cancelTerminal(http.StatusConflict, "app control: run record is invalid")
+	}
+	return err
+}
+
+// readCancelRunState re-reads the durable run record in a journaled step.
+func (s *AppControl) readCancelRunState(ctx restate.Context, tk tenancy.Key, runID string) (cancelRunState, error) {
+	return restate.Run(ctx, func(rc restate.RunContext) (cancelRunState, error) {
+		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
+		defer cancel()
+		rec, err := s.Records.Get(cctx, tk, runID)
+		if errors.Is(err, runrecord.ErrNotFound) {
+			return cancelRunState{}, nil
+		}
+		if err != nil {
+			return cancelRunState{}, cancelRunRecordError(err)
+		}
+		return cancelRunState{Found: true, State: rec.State, PendingApproval: rec.PendingApproval}, nil
+	})
+}
+
 // Cancel applies one verified cancel_run command. Each KV operation runs in a
 // journaled step; approval-record changes go through RunSignals/Transition.
 func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Result, error) {
 	controls := s.controlsStore()
 	if controls == nil || s.Records == nil {
-		return "", restate.TerminalErrorf("app control: store is not configured")
+		return "", cancelTerminal(http.StatusConflict, "app control: store is not configured")
 	}
 	if err := validateCancelInput(in); err != nil {
 		return "", err
@@ -88,7 +136,7 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 			return cancelLookup{NotStarted: true}, nil
 		}
 		if err != nil {
-			return cancelLookup{}, err
+			return cancelLookup{}, cancelRunRecordError(err)
 		}
 		rec, err := s.Records.Get(cctx, in.TK, runID)
 		if errors.Is(err, runrecord.ErrNotFound) {
@@ -96,7 +144,7 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 			return cancelLookup{NotStarted: true, RunID: runID}, nil
 		}
 		if err != nil {
-			return cancelLookup{}, err
+			return cancelLookup{}, cancelRunRecordError(err)
 		}
 		return cancelLookup{RunID: runID, State: rec.State, PendingApproval: rec.PendingApproval}, nil
 	})
@@ -109,7 +157,12 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 			return appcontrols.Stale, nil
 		case runrecord.StateRunning, runrecord.StateHeld:
 		default:
-			return "", restate.TerminalErrorf("app control: run state is invalid")
+			return "", cancelTerminal(http.StatusConflict, "app control: run state is invalid")
+		}
+		if beforeCancelApplyForTest != nil {
+			if err := beforeCancelApplyForTest(); err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -119,7 +172,10 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 		defer cancel()
 		res, err := controls.ApplyCancel(cctx, in.TK, in.AT, in.Command, time.Now().UTC())
 		if errors.Is(err, appcontrols.ErrPurged) {
-			return "", restate.TerminalErrorf("app control: record cannot be ordered")
+			return "", cancelTerminal(http.StatusConflict, "app control: record cannot be ordered")
+		}
+		if errors.Is(err, appcontrols.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) {
+			return "", cancelTerminal(http.StatusConflict, "app control: cancel record is invalid")
 		}
 		return res, err
 	})
@@ -130,7 +186,7 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 		return appcontrols.Stale, nil
 	}
 	if result != appcontrols.Applied {
-		return "", restate.TerminalErrorf("app control: unexpected apply result")
+		return "", cancelTerminal(http.StatusConflict, "app control: unexpected apply result")
 	}
 	if afterCancelApplyForTest != nil {
 		if err := afterCancelApplyForTest(); err != nil {
@@ -144,41 +200,87 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 	author := fmt.Sprintf("cancel:%s.%s.%s:%d", in.TK.String(), in.AT, in.MJTI, in.Command.Seq)
 	objKey, objErr := runsignals.ObjectKey(in.TK, lookup.RunID)
 	if objErr != nil {
-		return "", restate.TerminalErrorf("app control: run key is invalid")
+		return "", cancelTerminal(http.StatusConflict, "app control: run key is invalid")
 	}
 
-	if lookup.State == runrecord.StateHeld {
-		if lookup.PendingApproval != "" {
-			approvalKey, keyErr := approvalstate.Key(in.TK, lookup.RunID, lookup.PendingApproval)
-			if keyErr != nil {
-				return "", restate.TerminalErrorf("app control: approval key is invalid")
-			}
-			transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
-				Request(runsignals.TransitionInput{
-					ApprovalKey: approvalKey,
-					From:        approvalstate.StateHeld,
-					To:          approvalstate.StateCancelled,
-					Author:      author,
-				})
-			if err != nil {
-				return "", err
-			}
-			if !transition.Won && transition.Current.State != approvalstate.StateCancelled {
-				return appcontrols.Stale, nil
-			}
-		}
-		if err := s.discardHeld(ctx, in.TK, in.AT, lookup.RunID); err != nil {
-			return "", err
-		}
+	// Step 3: re-read the run record after the cancel is written. The run may
+	// have moved on to a new pending approval between the lookup and now; that
+	// approval must be cancelled too rather than left open until its timeout.
+	current, stateErr := s.readCancelRunState(ctx, in.TK, lookup.RunID)
+	if stateErr != nil {
+		return "", stateErr
+	}
+	if !current.Found {
 		return appcontrols.Applied, nil
 	}
+	switch current.State {
+	case runrecord.StateFinished:
+		return appcontrols.Stale, nil
+	case runrecord.StateCancelled:
+		return appcontrols.Applied, nil
+	case runrecord.StateHeld:
+		pending := current.PendingApproval
+		if pending == "" {
+			pending = lookup.PendingApproval
+		}
+		return s.cancelHeld(ctx, in.TK, in.AT, lookup.RunID, objKey, author, pending)
+	case runrecord.StateRunning:
+		return s.cancelRunning(ctx, in.TK, in.AT, lookup.RunID, objKey, author, current.PendingApproval, lookup.PendingApproval)
+	default:
+		return "", cancelTerminal(http.StatusConflict, "app control: run state is invalid")
+	}
+}
 
-	// Running run: cancel its pending approval, then wake the waiting run so
-	// the cancel check after the wait returns can end it as cancelled.
-	if lookup.PendingApproval != "" {
-		approvalKey, keyErr := approvalstate.Key(in.TK, lookup.RunID, lookup.PendingApproval)
+// cancelHeld cancels a held run's approval (held -> cancelled through
+// Transition) and discards its sealed state with the owner-free Discard.
+func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, objKey, author, approvalID string) (appcontrols.Result, error) {
+	if approvalID != "" {
+		approvalKey, keyErr := approvalstate.Key(tk, runID, approvalID)
 		if keyErr != nil {
-			return "", restate.TerminalErrorf("app control: approval key is invalid")
+			return "", cancelTerminal(http.StatusConflict, "app control: approval key is invalid")
+		}
+		transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
+			Request(runsignals.TransitionInput{
+				ApprovalKey: approvalKey,
+				From:        approvalstate.StateHeld,
+				To:          approvalstate.StateCancelled,
+				Author:      author,
+			})
+		if err != nil {
+			return "", err
+		}
+		if !transition.Won && transition.Current.State != approvalstate.StateCancelled {
+			return appcontrols.Stale, nil
+		}
+	}
+	if err := s.discardHeld(ctx, tk, at, runID); err != nil {
+		return "", err
+	}
+	return appcontrols.Applied, nil
+}
+
+// cancelRunning cancels the pending approvals of a running run and wakes it.
+// pending lists the re-read current approval first and the step-1 lookup
+// approval second, so a new approval started in between is also cancelled.
+func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runID, objKey, author string, pending ...string) (appcontrols.Result, error) {
+	seen := make(map[string]bool, len(pending))
+	lost := false
+	for _, approvalID := range pending {
+		if approvalID == "" || seen[approvalID] {
+			continue
+		}
+		seen[approvalID] = true
+		if !natsx.ValidID(approvalID) {
+			return "", cancelTerminal(http.StatusConflict, "app control: approval id is invalid")
+		}
+		approvalKey, keyErr := approvalstate.Key(tk, runID, approvalID)
+		if keyErr != nil {
+			return "", cancelTerminal(http.StatusConflict, "app control: approval key is invalid")
+		}
+		if beforeCancelApprovalCancelForTest != nil {
+			if err := beforeCancelApprovalCancelForTest(approvalID); err != nil {
+				return "", err
+			}
 		}
 		transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
 			Request(runsignals.TransitionInput{
@@ -190,19 +292,36 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 		if err != nil {
 			return "", err
 		}
-		// Whatever the author, an already-cancelled record counts as done
-		// (W4-1); a decided or otherwise different record makes the cancel
-		// stale.
-		if !transition.Won && transition.Current.State != approvalstate.StateCancelled {
+		switch {
+		case transition.Won || transition.Current.State == approvalstate.StateCancelled:
+			// Whatever the author, an already-cancelled record counts as done
+			// (W4-1). Wake the waiting run so its post-wait cancel check ends
+			// it as cancelled, and resolve any awakeable this cancel woke.
+			restate.ResolveAwakeable(ctx, approvalID, approvalDecision{
+				Approved: false,
+				By:       "app",
+			})
+		case transition.Current.State == approvalstate.StateHeld:
+			// The approval timer moved the approval to held between the
+			// lookup and this CAS. Take the held branch so the held state and
+			// its claim do not survive an acknowledged cancel.
+			return s.cancelHeld(ctx, tk, at, runID, objKey, author, approvalID)
+		default:
+			// The approval won (for example Approve moved it to decided). The
+			// cancel record is written; the run's post-decision checks end it
+			// cancelled and the action never runs. Answer applied unless the
+			// run has already finished.
+			lost = true
+		}
+	}
+	if lost {
+		current, err := s.readCancelRunState(ctx, tk, runID)
+		if err != nil {
+			return "", err
+		}
+		if current.Found && current.State == runrecord.StateFinished {
 			return appcontrols.Stale, nil
 		}
-		if !natsx.ValidID(lookup.PendingApproval) {
-			return "", restate.TerminalErrorf("app control: approval id is invalid")
-		}
-		restate.ResolveAwakeable(ctx, lookup.PendingApproval, approvalDecision{
-			Approved: false,
-			By:       "app",
-		})
 	}
 	return appcontrols.Applied, nil
 }
@@ -254,21 +373,21 @@ func validateCancelInput(in CancelInput) error {
 	cmd := in.Command
 	switch {
 	case cmd.Action != "cancel_run":
-		return restate.TerminalErrorf("app control: action is not cancel_run")
+		return cancelTerminal(http.StatusBadRequest, "app control: action is not cancel_run")
 	case cmd.Target.Kind != "thread" || cmd.Target.ID == "" || cmd.Target.MJTI == "":
-		return restate.TerminalErrorf("app control: cancel target is invalid")
+		return cancelTerminal(http.StatusBadRequest, "app control: cancel target is invalid")
 	case in.AT == "" || !natsx.ValidID(in.AT):
-		return restate.TerminalErrorf("app control: thread id is invalid")
+		return cancelTerminal(http.StatusBadRequest, "app control: thread id is invalid")
 	case in.MJTI == "" || !natsx.ValidID(in.MJTI):
-		return restate.TerminalErrorf("app control: mjti is invalid")
+		return cancelTerminal(http.StatusBadRequest, "app control: mjti is invalid")
 	case cmd.Target.MJTI != in.MJTI:
-		return restate.TerminalErrorf("app control: mjti does not match the command")
+		return cancelTerminal(http.StatusBadRequest, "app control: mjti does not match the command")
 	case cmd.Iss == "" || cmd.Tenant == "" || tenancy.KeyFor(cmd.Iss, cmd.Tenant) != in.TK:
-		return restate.TerminalErrorf("app control: tenant key does not match the command")
+		return cancelTerminal(http.StatusBadRequest, "app control: tenant key does not match the command")
 	case !appauth.ValidThreadID(cmd.Target.ID):
-		return restate.TerminalErrorf("app control: thread id is invalid")
+		return cancelTerminal(http.StatusBadRequest, "app control: thread id is invalid")
 	case appauth.InternalThreadID(cmd.Iss, cmd.Target.ID) != in.AT:
-		return restate.TerminalErrorf("app control: thread id does not match the command")
+		return cancelTerminal(http.StatusBadRequest, "app control: thread id does not match the command")
 	}
 	return nil
 }

@@ -57,6 +57,10 @@ const (
 // ErrConflict is returned when the compare-and-swap retry budget is exhausted.
 var ErrConflict = errors.New("appcontrols: revision conflict")
 
+// ErrInvalidRecord is returned when a stored control record cannot be decoded
+// or fails validation. It is permanent and must not be retried.
+var ErrInvalidRecord = errors.New("appcontrols: invalid record")
+
 // Record is the one durable record per stop target.
 type Record struct {
 	Seq             uint64 `json:"seq"`

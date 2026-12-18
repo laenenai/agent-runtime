@@ -9,12 +9,14 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go/jetstream"
+	restate "github.com/restatedev/sdk-go"
 
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -103,6 +105,55 @@ func TestCancelRestateDownNotApplied(t *testing.T) {
 	}
 	if keys := appControlKeys(ctx, t, f.js); len(keys) != 0 {
 		t.Fatalf("a failed cancel wrote %v", keys)
+	}
+}
+
+func TestCancelPermanentErrorsNotUnavailable(t *testing.T) {
+	ctx := controlTestContext(t)
+	f := newControlAppFixture(t, controlAppOpts{settings: cancelThreadSettings()})
+	cases := []struct {
+		name string
+		err  error
+		want connect.Code
+	}{
+		{
+			name: "bad ids",
+			err:  &restatex.HTTPError{Status: 400, Body: `{"code":400,"message":"bad ids"}`},
+			want: connect.CodeInvalidArgument,
+		},
+		{
+			name: "terminal bad request",
+			err:  restate.ToTerminalError(errors.New("bad ids"), restate.WithErrorCode(400)),
+			want: connect.CodeInvalidArgument,
+		},
+		{
+			name: "purged or undecodable record",
+			err:  &restatex.HTTPError{Status: 409, Body: `{"code":409,"message":"record cannot be ordered"}`},
+			want: connect.CodeFailedPrecondition,
+		},
+		{
+			name: "unprocessable record",
+			err:  &restatex.HTTPError{Status: 422, Body: `{"code":422,"message":"bad record"}`},
+			want: connect.CodeFailedPrecondition,
+		},
+		{
+			name: "restate unavailable",
+			err:  &restatex.HTTPError{Status: 503, Body: `{"code":503,"message":"unavailable"}`},
+			want: connect.CodeUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.sender.appCancelErr = tc.err
+			before := len(f.sender.cancelCalls)
+			_, err := applyControl(ctx, f.clientWith(nil), f.cancelCommand("mjti-perm", 10+uint64(before), nil))
+			if got := connect.CodeOf(err); got != tc.want {
+				t.Fatalf("code = %v, want %v (err: %v)", got, tc.want, err)
+			}
+			if got := len(f.sender.cancelCalls); got != before+1 {
+				t.Errorf("AppControl calls = %d, want %d", got, before+1)
+			}
+		})
 	}
 }
 
