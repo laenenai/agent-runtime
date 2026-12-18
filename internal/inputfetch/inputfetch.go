@@ -36,6 +36,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/netguard"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
@@ -242,6 +243,12 @@ func (f *Fetcher) Validate(files []File) error {
 // prefix + <random> + "/" + name. On any failure it deletes every object this
 // call stored and returns an *Error; nothing is left staged.
 func (f *Fetcher) Fetch(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, thread, prefix string, files []File) ([]Stored, error) {
+	return f.FetchForApp(ctx, telemetry.AppName{}, store, tenantKey, thread, prefix, files)
+}
+
+// FetchForApp is Fetch with the verified app's label for the input fetch
+// metric. The label is recorded per successfully fetched file.
+func (f *Fetcher) FetchForApp(ctx context.Context, app telemetry.AppName, store *natsx.SealedStore, tenantKey tenancy.Key, thread, prefix string, files []File) ([]Stored, error) {
 	if err := f.Validate(files); err != nil {
 		return nil, err
 	}
@@ -253,7 +260,7 @@ func (f *Fetcher) Fetch(ctx context.Context, store *natsx.SealedStore, tenantKey
 	keys := make([]string, 0, len(files))
 	var total int64
 	for _, file := range files {
-		one, err := f.fetchOne(ctx, store, tenantKey, thread, prefix, file, total)
+		one, err := f.fetchOne(ctx, app, store, tenantKey, thread, prefix, file, total)
 		if err != nil {
 			f.cleanup(ctx, store, tenantKey, thread, keys)
 			return nil, err
@@ -269,6 +276,7 @@ func (f *Fetcher) Fetch(ctx context.Context, store *natsx.SealedStore, tenantKey
 // hash checked and its size inside both budgets.
 func (f *Fetcher) fetchOne(
 	ctx context.Context,
+	app telemetry.AppName,
 	store *natsx.SealedStore,
 	tenantKey tenancy.Key,
 	thread, prefix string,
@@ -339,6 +347,7 @@ func (f *Fetcher) fetchOne(
 		f.delete(ctx, store, tenantKey, thread, key)
 		return Stored{}, &Error{File: file.Name, Kind: KindHashMismatch}
 	}
+	telemetry.Metrics().InputFetchBytes.Record(ctx, app, size)
 	return Stored{Name: file.Name, ObjectKey: key, SHA256: digest, Size: size}, nil
 }
 

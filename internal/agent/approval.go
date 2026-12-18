@@ -504,7 +504,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 			if err := d.setRunPendingApproval(""); err != nil {
 				return "", "", err
 			}
-			telemetry.Metrics().AppRefusals.Add(d.ctx, telemetry.AppTyp("run"), telemetry.RefusalReason(stopDecisionDeliveryFailed))
+			telemetry.Metrics().AppRefusals.Add(d.ctx, d.appName, telemetry.AppTyp("run"), telemetry.RefusalDecisionDeliveryFailed)
 			return "", "", &appStop{reason: stopDecisionDeliveryFailed}
 		}
 		if got {

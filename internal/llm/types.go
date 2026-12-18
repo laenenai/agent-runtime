@@ -44,11 +44,22 @@ type ToolSpec struct {
 	Parameters  json.RawMessage
 }
 
-// CompletionRequest is one chat completion call.
+// Metadata is the LiteLLM metadata object every model call carries. It names
+// the app and a keyed tenancy tag and nothing else (never a tenant, person,
+// thread or run id, and never the tn_ tenancy key).
+type Metadata struct {
+	App     string `json:"app"`
+	Tenancy string `json:"tenancy"`
+}
+
+// CompletionRequest is one chat completion call. APIKey overrides the client's
+// deployment key for this call only; it is never logged or put in an error.
 type CompletionRequest struct {
 	Model    string
 	Messages []Message
 	Tools    []ToolSpec
+	APIKey   string
+	Metadata Metadata
 }
 
 // Usage is the token accounting the endpoint reported.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"path"
 	"slices"
 	"sort"
@@ -112,10 +113,16 @@ type RunInput struct {
 	History        []llm.Message     `json:"history,omitempty"`
 	Files          []proto.StageFile `json:"files,omitempty"`
 
-	Space  string           `json:"space,omitempty"`
-	Roles  []string         `json:"roles,omitempty"`
-	Label  string           `json:"label,omitempty"`
-	Skills []authn.SkillRef `json:"skills,omitempty"`
+	Space string `json:"space,omitempty"`
+	// AppName is the verified issuer's registry name, the app label on every
+	// instrument, span and log line. It is copied once from the gateway's
+	// issuer lookup and never re-derived from a token.
+	AppName telemetry.AppName `json:"app_name,omitempty"`
+	// LiteLLMKeyRef is the issuer's optional OpenBao model-key reference.
+	LiteLLMKeyRef string           `json:"litellm_key_ref,omitempty"`
+	Roles         []string         `json:"roles,omitempty"`
+	Label         string           `json:"label,omitempty"`
+	Skills        []authn.SkillRef `json:"skills,omitempty"`
 	// OutputGrant is the app's presigned POST policy for this run's exports.
 	// Nil keeps them in temporary storage and reachable through /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
@@ -237,12 +244,23 @@ type RunWorkflow struct {
 	// Approvals is the approval state store. When set, every approval record
 	// change goes through RunSignals/Transition (W3-2).
 	Approvals ApprovalStore
+	// ModelKeys resolves the per-app LiteLLM key and the keyed tenancy tag.
+	// Nil is the legacy/test path (no key override, no metadata); production
+	// always sets it, and an app with litellm_key_ref fails closed without it.
+	ModelKeys ModelKeys
 }
 
 // ApprovalStore is the read side of the approval state store the run polls
 // while waiting for a decision. RunSignals is the only writer (W3-2).
 type ApprovalStore interface {
 	Get(ctx context.Context, key string) (approvalstate.Record, error)
+}
+
+// ModelKeys is the runtime's resolver for per-app model keys and the keyed
+// tenancy tag. modelkeys.Resolver implements it.
+type ModelKeys interface {
+	ModelKey(ctx context.Context, ref string) (string, error)
+	TenancyTag(ctx context.Context, app telemetry.AppName, tk tenancy.Key) (string, error)
 }
 
 // ServiceName pins the registered workflow name. A caller addresses "Run",
@@ -327,8 +345,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// A transient fault is retried; only a finished attempt is a run.
 		if retErr == nil || restate.IsTerminalError(retErr) {
 			m := telemetry.Metrics()
-			m.Runs.Add(ctx, outcome, appThreadInput(in))
-			m.RunDuration.Record(ctx, outcome, time.Since(runStartedAt))
+			m.Runs.Add(ctx, outcome, in.AppName)
+			m.RunDuration.Record(ctx, outcome, in.AppName, time.Since(runStartedAt))
 			runLog(ctx, ctx, "run finished", append(slices.Clip(idAttrs), slog.String(telemetry.AttrOutcome, string(outcome)))...)
 		} else {
 			runLog(ctx, ctx, "run attempt failed; Restate retries it", idAttrs...)
@@ -399,6 +417,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		model:           w.runModel(in),
 		label:           label,
 		space:           in.Space,
+		appName:         in.AppName,
+		keyRef:          in.LiteLLMKeyRef,
 		roles:           append([]string(nil), in.Roles...),
 		skills:          runSkills,
 		skillsVerified:  skillsVerified,
@@ -786,6 +806,7 @@ const (
 	// stopDecisionDeliveryFailed is the contract's reason for a run whose
 	// approval decision could not be delivered and whose record is unreadable.
 	stopDecisionDeliveryFailed = "decision_delivery_failed"
+	stopModelKeyUnavailable    = "model_key_unavailable"
 )
 
 // appStop ends a run that a App limit refuses. The loop turns it into a normal
@@ -1012,6 +1033,9 @@ func runLogAttrs(runID string, in RunInput) []slog.Attr {
 	if appThreadInput(in) {
 		attrs = append(attrs, slog.String("at", in.ThreadID))
 	}
+	if !in.AppName.IsZero() {
+		attrs = append(attrs, slog.String("app", in.AppName.String()))
+	}
 	return attrs
 }
 
@@ -1024,6 +1048,9 @@ func runSpanAttrs(runID, correlation, attempt string, in RunInput) []attribute.K
 	}
 	if appThreadInput(in) {
 		attrs = append(attrs, attribute.String(telemetry.AttrThread, in.ThreadID))
+	}
+	if !in.AppName.IsZero() {
+		attrs = append(attrs, attribute.String(telemetry.AttrApp, in.AppName.String()))
 	}
 	if attempt != "" {
 		attrs = append(attrs, attribute.String(telemetry.AttrAttempt, attempt))
@@ -1205,6 +1232,10 @@ type durableRun struct {
 	model      string
 	label      string
 	tokensUsed int
+	// appName and keyRef are the verified issuer's registry name and optional
+	// model-key reference, fixed for the run.
+	appName telemetry.AppName
+	keyRef  string
 	// space and roles are the verified token's, carried into the audit record.
 	// skills is this run's catalogue: exactly the token's skills, fetched and
 	// hash-verified through SkillSource when one is configured, otherwise
@@ -1346,7 +1377,13 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	runLog(stepCtx, d.ctx, "run step started", stepAttrs...)
 	stepStarted := time.Now()
 	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
-		c, err := StreamModelStep(trace.ContextWithSpan(rc, stepSpan), d.w.LLM, d.w.Pub, meta, req)
+		// The per-app key and the tenancy tag are resolved inside the step, so
+		// the key lives only in this attempt's request and never in the journal.
+		callReq, err := d.authorizeModelCall(rc, req)
+		if err != nil {
+			return llm.Completion{}, err
+		}
+		c, err := StreamModelStep(trace.ContextWithSpan(rc, stepSpan), d.w.LLM, d.w.Pub, meta, callReq)
 		var se *llm.StatusError
 		if errors.As(err, &se) && se.Permanent() {
 			// The request itself is wrong (e.g. a 400); retrying cannot help.
@@ -1360,24 +1397,108 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	)
 	class := telemetryModelClass(d.w.ModelClasses[d.model])
 	m := telemetry.Metrics()
+	if modelKeyUnavailable(err) {
+		// Fail closed (T-1): no call was sent, neither with the deployment key
+		// nor without metadata.
+		stepSpan.SetStatus(codes.Error, "error")
+		m.ModelErrors.Add(d.ctx, d.appName, class, telemetry.ModelErrorKeyUnavailable)
+		m.DependencyErrors.Add(d.ctx, telemetry.DependencyOpenBao)
+		runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, stopModelKeyUnavailable))...)
+		return llm.Completion{}, &appStop{reason: stopModelKeyUnavailable}
+	}
 	if err != nil {
 		stepSpan.SetStatus(codes.Error, "error")
-		m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeError)
-		m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
+		m.ModelCalls.Add(d.ctx, d.appName, telemetry.Model(d.model), class, telemetry.OutcomeError)
+		m.ModelDuration.Record(d.ctx, d.appName, class, time.Since(stepStarted))
+		m.ModelErrors.Add(d.ctx, d.appName, class, classifyModelError(err))
+		m.DependencyErrors.Add(d.ctx, telemetry.DependencyLiteLLM)
 		runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeError)))...)
 		return c, err
 	}
 	runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeSuccess)))...)
-	m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeSuccess)
-	m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
-	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionInput, int64(c.Usage.PromptTokens))
-	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionOutput, int64(c.Usage.CompletionTokens))
+	m.ModelCalls.Add(d.ctx, d.appName, telemetry.Model(d.model), class, telemetry.OutcomeSuccess)
+	m.ModelDuration.Record(d.ctx, d.appName, class, time.Since(stepStarted))
+	m.ModelTokens.Add(d.ctx, d.appName, class, telemetry.DirectionInput, int64(c.Usage.PromptTokens))
+	m.ModelTokens.Add(d.ctx, d.appName, class, telemetry.DirectionOutput, int64(c.Usage.CompletionTokens))
 	d.lastEventID = finishedID
 	d.lastStepFinished = finishedID
 	d.lastStepStarted = startedID
 	d.tokensUsed = c.Usage.PromptTokens + c.Usage.CompletionTokens
 	d.recordModel(c)
 	return c, nil
+}
+
+// codeModelKeyUnavailable is the terminal code of a model step refused because
+// the app's model key or the tenancy-tag secret could not be read. Restate
+// rebuilds a journaled failure from its code and message only, so the code is
+// what survives a replay.
+const codeModelKeyUnavailable restate.Code = 424
+
+// errModelKeyUnavailable is the fixed refusal; it never carries a key, a tag
+// or an OpenBao response.
+var errModelKeyUnavailable = errors.New("agent: model key unavailable")
+
+// modelKeyUnavailable reports whether err is the model step's key refusal.
+func modelKeyUnavailable(err error) bool {
+	te := restate.AsTerminalError(err)
+	return te != nil && te.Code() == codeModelKeyUnavailable
+}
+
+// authorizeModelCall returns req with the app's model key (when its issuer
+// entry names one) and the LiteLLM metadata {app, tenancy}. A key or tag that
+// cannot be read refuses the call with a terminal codeModelKeyUnavailable:
+// there is no fallback to the deployment key and no call without metadata.
+// A workflow without ModelKeys (tests and legacy runs; production always sets
+// it) sends no metadata and refuses an entry that names a key.
+func (d *durableRun) authorizeModelCall(rc restate.RunContext, req llm.CompletionRequest) (llm.CompletionRequest, error) {
+	refuse := func(cause error) (llm.CompletionRequest, error) {
+		if cause != nil {
+			// The resolver's error names no secret value; it is logged for the
+			// operator and never returned.
+			rc.Log().LogAttrs(rc, slog.LevelWarn, "model key unavailable", slog.String("run", d.runID), slog.String("err", cause.Error()))
+		}
+		return llm.CompletionRequest{}, restate.ToTerminalError(errModelKeyUnavailable, restate.WithErrorCode(codeModelKeyUnavailable))
+	}
+	if d.w.ModelKeys == nil {
+		if d.keyRef != "" {
+			return refuse(nil)
+		}
+		return req, nil
+	}
+	if d.keyRef != "" {
+		key, err := d.w.ModelKeys.ModelKey(rc, d.keyRef)
+		if err != nil || key == "" {
+			return refuse(err)
+		}
+		req.APIKey = key
+	}
+	tag, err := d.w.ModelKeys.TenancyTag(rc, d.appName, d.tenantKey)
+	if err != nil || tag == "" {
+		return refuse(err)
+	}
+	req.Metadata = llm.Metadata{App: d.appName.String(), Tenancy: tag}
+	return req, nil
+}
+
+// classifyModelError maps one failed model call onto the bounded model error
+// kinds: timeout, rate_limited, upstream_5xx, refused.
+func classifyModelError(err error) telemetry.ModelErrorKind {
+	var se *llm.StatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.Code == 429:
+			return telemetry.ModelErrorRateLimited
+		case se.Code >= 500:
+			return telemetry.ModelErrorUpstream5xx
+		default:
+			return telemetry.ModelErrorRefused
+		}
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &ne) && ne.Timeout() {
+		return telemetry.ModelErrorTimeout
+	}
+	return telemetry.ModelErrorRefused
 }
 
 // context is the trusted context every tool call of this run carries. It is
@@ -1599,7 +1720,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		toolSpan.SetStatus(codes.Error, "error")
 	}
 	toolSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, string(outcome)))
-	telemetry.Metrics().ToolCalls.Add(d.ctx, toolKind, outcome)
+	telemetry.Metrics().ToolCalls.Add(d.ctx, d.appName, toolKind, outcome)
 	// A cancelled run does not report the interrupted call as the tool's
 	// answer: the model never continues, so the result would only be a stale
 	// tool message on a viewer that stayed open.
@@ -1671,6 +1792,7 @@ func (d *durableRun) newSandbox() tools.Sandbox {
 		TenantKey:   d.tenantKey,
 		Thread:      d.threadID,
 		Image:       d.image,
+		AppName:     d.appName,
 		IdleTimeout: d.idleTimeout,
 		MaxLifetime: d.maxLifetime,
 		Files:       d.files,

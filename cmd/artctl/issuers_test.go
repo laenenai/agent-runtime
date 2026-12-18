@@ -16,6 +16,7 @@ import (
 const testIssuersFile = `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     dev: true
     capabilities:
@@ -23,6 +24,7 @@ issuers:
         endpoint: https://app.example/svc
         audience: app-context
   - iss: https://second.example
+    name: second-example
     jwks_url: https://second.example/jwks.json
     dev: true
 `
@@ -98,6 +100,7 @@ func TestApplyNeedsConfirmForRemoval(t *testing.T) {
 	issuerRemoval := `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     dev: true
 `

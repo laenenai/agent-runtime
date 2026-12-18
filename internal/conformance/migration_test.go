@@ -53,7 +53,7 @@ var migrationCovered = map[string][]string{
 		"internal/apigw.TestGrantedExportLands",
 		"internal/appauth.TestOutputsVector",
 	},
-	"TEL-1": {"internal/telemetry.TestNoAppNameInMetricLabels"},
+	"TEL-1": {"internal/telemetry.TestAppLabelIsRegistryNameOnly"},
 	"JRN-1": {"internal/cmdjournal.TestOffboardTenantLeavesNothingReadable"},
 	"JRN-2": {"internal/cmdjournal.TestEraseSubjectErasesOnlyThatPerson"},
 	"JRN-3": {"internal/cmdjournal.TestJournalHoldsOnlyEnvelopes"},

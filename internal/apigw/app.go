@@ -539,6 +539,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	if err != nil {
 		return "", appAuthError(err, "the message token was refused")
 	}
+	appName := issuer.AppName()
 	hasContext := issuer.Has(appauth.CapContext)
 	if req.hasContinuation && len(req.messages) != 0 {
 		return "", invalidMessage("a continuation carries no new message")
@@ -674,7 +675,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	// lower. The ceiling covers the inputs, so the join is the ceiling.
 	start = effective.Ceiling
 
-	files, _, err := a.stageFiles(ctx, tenantKey, internalID, req.devFiles, req.inputFiles)
+	files, _, err := a.stageFiles(ctx, tenantKey, internalID, appName, req.devFiles, req.inputFiles)
 	if err != nil {
 		return "", err
 	}
@@ -705,6 +706,8 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 		Tenant:          token.Tenant,
 		TenantKey:       tenantKey,
 		Space:           effective.Space,
+		AppName:         appName,
+		LiteLLMKeyRef:   issuer.LiteLLMKeyRef,
 		Label:           start.Level,
 		MessageIAT:      token.IAT,
 		MJTI:            token.JTI,

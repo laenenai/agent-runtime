@@ -161,6 +161,8 @@ func (s *jwksServer) down() { s.status.Store(http.StatusInternalServerError) }
 
 type issuerConfig struct {
 	Iss              string                                  `yaml:"iss"`
+	Name             string                                  `yaml:"name,omitempty"`
+	LiteLLMKeyRef    string                                  `yaml:"litellm_key_ref,omitempty"`
 	JWKSURL          string                                  `yaml:"jwks_url"`
 	ClientCertSHA256 string                                  `yaml:"client_cert_sha256,omitempty"`
 	Dev              bool                                    `yaml:"dev,omitempty"`
@@ -177,6 +179,11 @@ type registryConfig struct {
 
 func writeRegistryFile(t *testing.T, cfg registryConfig) string {
 	t.Helper()
+	for i := range cfg.Issuers {
+		if cfg.Issuers[i].Name == "" {
+			cfg.Issuers[i].Name = fmt.Sprintf("app-%d", i)
+		}
+	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)

@@ -22,6 +22,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 const (
@@ -205,6 +206,7 @@ func (r *Reader) Read(ctx context.Context) (Document, bool, error) {
 	defer cancel()
 	kv, err := r.js.KeyValue(opCtx, natsx.KVModelCatalog)
 	if err != nil {
+		telemetry.Metrics().DependencyErrors.Add(ctx, telemetry.DependencyNATS)
 		return Document{}, true, fmt.Errorf("modelcatalog: open kv %s: %w", natsx.KVModelCatalog, err)
 	}
 	entry, err := kv.Get(opCtx, Key)
@@ -212,6 +214,7 @@ func (r *Reader) Read(ctx context.Context) (Document, bool, error) {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return Document{}, true, ErrNotFound
 		}
+		telemetry.Metrics().DependencyErrors.Add(ctx, telemetry.DependencyNATS)
 		return Document{}, true, fmt.Errorf("modelcatalog: read %s: %w", Key, err)
 	}
 	var doc Document
@@ -223,6 +226,9 @@ func (r *Reader) Read(ctx context.Context) (Document, bool, error) {
 	}
 	now := r.clock.Now()
 	created := entry.Created()
+	if !created.IsZero() {
+		telemetry.Metrics().ModelCatalogAge.Record(ctx, now.Sub(created).Seconds())
+	}
 	stale := created.IsZero() ||
 		now.Sub(created) > StaleAfter ||
 		created.Sub(now) > maxFutureSkew ||

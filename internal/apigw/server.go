@@ -499,7 +499,7 @@ func (a *api) SendMessage(
 		return nil, err
 	}
 
-	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
+	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, telemetry.AppName{}, req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -1561,6 +1561,7 @@ func (a *api) stageFiles(
 	ctx context.Context,
 	tenantKey tenancy.Key,
 	threadID string,
+	appName telemetry.AppName,
 	dev []*v1.DevFile,
 	inputFiles []*v1.InputFile,
 ) ([]sandboxproto.StageFile, []inputfetch.Stored, error) {
@@ -1613,7 +1614,7 @@ func (a *api) stageFiles(
 	if len(requested) == 0 {
 		return staged, nil, nil
 	}
-	stored, err := a.inputs.Fetch(ctx, store, tenantKey, threadID, uploadsPrefix+threadID+"/", requested)
+	stored, err := a.inputs.FetchForApp(ctx, appName, store, tenantKey, threadID, uploadsPrefix+threadID+"/", requested)
 	if err != nil {
 		deleteStaged(ctx, store, tenantKey, threadID, devKeys)
 		return nil, nil, inputError(err)

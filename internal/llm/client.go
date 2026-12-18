@@ -149,6 +149,14 @@ type (
 		StreamOptions struct {
 			IncludeUsage bool `json:"include_usage"`
 		} `json:"stream_options"`
+		// Metadata is LiteLLM's chat-completions metadata object. The dev
+		// stack's LiteLLM version accepts `metadata` on /v1/chat/completions
+		// and stores it in SpendLogs; it must carry exactly app and tenancy.
+		Metadata wireMetadata `json:"metadata"`
+	}
+	wireMetadata struct {
+		App     string `json:"app"`
+		Tenancy string `json:"tenancy"`
 	}
 	wireMessage struct {
 		Role       string         `json:"role"`
@@ -192,7 +200,11 @@ type (
 )
 
 func encodeRequest(req CompletionRequest) ([]byte, error) {
-	w := wireRequest{Model: req.Model, Stream: true}
+	w := wireRequest{
+		Model:    req.Model,
+		Stream:   true,
+		Metadata: wireMetadata{App: req.Metadata.App, Tenancy: req.Metadata.Tenancy},
+	}
 	w.StreamOptions.IncludeUsage = true
 	for _, m := range req.Messages {
 		wm := wireMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}
@@ -223,7 +235,11 @@ func (c *openAICompatible) Stream(ctx context.Context, req CompletionRequest, on
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	apiKey := c.apiKey
+	if req.APIKey != "" {
+		apiKey = req.APIKey
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
 	resp, err := c.hc.Do(httpReq)
 	if err != nil {

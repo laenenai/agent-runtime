@@ -267,7 +267,7 @@ func TestFakeRefusesMissingMJTICallToken(t *testing.T) {
 func registryFor(t *testing.T, k *appfake.App) *appauth.Registry {
 	t.Helper()
 	entry := k.RegistryEntry()
-	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: %v\n    capabilities:\n      context:\n        endpoint: %q\n        audience: %q\n",
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    name: app\n    jwks_url: %q\n    dev: %v\n    capabilities:\n      context:\n        endpoint: %q\n        audience: %q\n",
 		entry.DeploymentID, entry.Iss, entry.JWKSURL, entry.Dev,
 		entry.Capabilities[appauth.CapContext].URL, entry.Capabilities[appauth.CapContext].Audience)
 	path := filepath.Join(t.TempDir(), "issuers.yaml")

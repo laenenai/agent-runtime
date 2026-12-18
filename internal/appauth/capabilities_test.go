@@ -81,6 +81,7 @@ func TestCapabilityNeedsEndpointAndAudience(t *testing.T) {
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -92,6 +93,7 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -103,6 +105,7 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -115,6 +118,7 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -127,6 +131,7 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       telemetry:
@@ -152,6 +157,7 @@ func TestEndpointOriginMustMatchIss(t *testing.T) {
 		path := writeRawRegistryFile(t, `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -167,6 +173,7 @@ issuers:
 		path := writeRawRegistryFile(t, `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -183,6 +190,7 @@ issuers:
 		path := writeRawRegistryFile(t, `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     dev: true
     capabilities:
@@ -210,12 +218,14 @@ func TestDuplicateAcrossEntriesRefused(t *testing.T) {
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://a.example
+    name: a-example
     jwks_url: https://a.example/jwks.json
     capabilities:
       context:
         endpoint: https://a.example/svc
         audience: shared-aud
   - iss: https://b.example
+    name: b-example
     jwks_url: https://b.example/jwks.json
     capabilities:
       context:
@@ -228,12 +238,14 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://a.example
+    name: a-example
     jwks_url: https://jwks.example/jwks.json
     capabilities:
       context:
         endpoint: https://a.example/svc
         audience: a-aud
   - iss: https://b.example
+    name: b-example
     jwks_url: https://jwks.example/jwks.json
     capabilities:
       context:
@@ -246,6 +258,7 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://a.example
+    name: a-example
     jwks_url: https://a.example/jwks.json
     client_cert_sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     capabilities:
@@ -253,6 +266,7 @@ issuers:
         endpoint: https://a.example/svc
         audience: a-aud
   - iss: https://b.example
+    name: b-example
     jwks_url: https://b.example/jwks.json
     client_cert_sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     capabilities:
@@ -266,12 +280,14 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://a.example/one
+    name: a-example
     jwks_url: https://a.example/jwks-1.json
     capabilities:
       context:
         endpoint: https://a.example/svc
         audience: a-aud
   - iss: https://a.example/two
+    name: a-example
     jwks_url: https://a.example/jwks-2.json
     capabilities:
       context:
@@ -324,6 +340,7 @@ func TestSharedAudienceAcrossActClassesRefused(t *testing.T) {
 	path := writeRawRegistryFile(t, `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -442,6 +459,7 @@ func TestProductionIssuerRules(t *testing.T) {
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     client_cert_sha256: ` + strings.Repeat("a", 64) + `
     dev: true
@@ -452,6 +470,7 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     capabilities:
       context:
@@ -464,6 +483,7 @@ issuers:
 			doc: `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     client_cert_sha256: ` + strings.Repeat("a", 64) + `
     capabilities:
@@ -487,6 +507,7 @@ issuers:
 		path := writeRawRegistryFile(t, `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     client_cert_sha256: `+strings.Repeat("a", 64)+`
     capabilities:

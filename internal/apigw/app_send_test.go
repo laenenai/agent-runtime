@@ -189,7 +189,7 @@ func newAppSendFixtureWithCapabilities(
 	}
 
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
-	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n",
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    name: app\n    jwks_url: %s\n    dev: true\n",
 		appSendDeployment, appSendIssuer, app.JWKSURL())
 	caps := make(map[appauth.Capability]appauth.Endpoint)
 	if contextCap {

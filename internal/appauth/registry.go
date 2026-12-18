@@ -125,7 +125,13 @@ type Quotas struct {
 // this issuer must carry, and ClientCertSHA256 pins the certificate App presents
 // for the RPCs that need caller authentication as defence in depth.
 type Issuer struct {
-	Iss              string
+	Iss string
+	// Name is the required app name: the `app` telemetry label (T-1). It is
+	// chosen by the operator, unique across entries and never id-shaped.
+	Name string
+	// LiteLLMKeyRef is the optional OpenBao reference to this app's model key,
+	// confined to model-keys/<Name>.
+	LiteLLMKeyRef    string
 	JWKSURL          string
 	DeploymentID     string
 	ClientCertSHA256 string
@@ -138,6 +144,12 @@ type Issuer struct {
 	// for a registry loaded from an issuer file and increases whenever artctl
 	// writes a changed entry.
 	Generation uint64
+}
+
+// AppName returns the typed telemetry label for this issuer. It is the only
+// way a loaded registry entry turns its name into an AppName.
+func (i Issuer) AppName() telemetry.AppName {
+	return telemetry.AppNameFromRegistry(i.Name)
 }
 
 // Has reports whether the issuer has the capability enabled. A capability is off
@@ -211,6 +223,8 @@ type issuersConfig struct {
 
 type issuerConfig struct {
 	Iss              string                  `yaml:"iss"`
+	Name             string                  `yaml:"name"`
+	LiteLLMKeyRef    string                  `yaml:"litellm_key_ref,omitempty"`
 	JWKSURL          string                  `yaml:"jwks_url"`
 	ClientCertSHA256 string                  `yaml:"client_cert_sha256"`
 	Dev              bool                    `yaml:"dev"`
@@ -234,7 +248,9 @@ func LoadIssuers(path string, production bool) (*Registry, error) {
 	dec.KnownFields(true)
 	var cfg issuersConfig
 	if err := dec.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("appauth: decode issuers: %w", err)
+		// Unknown members are refused like every other invalid registry; the
+		// YAML error names the member, never its value.
+		return nil, fmt.Errorf("appauth: decode issuers: %w: %w", err, ErrRefused)
 	}
 	if err := cfg.validate(production); err != nil {
 		return nil, err
@@ -248,6 +264,8 @@ func LoadIssuers(path string, production bool) (*Registry, error) {
 	for _, ic := range cfg.Issuers {
 		r.issuers[ic.Iss] = newIssuerEntry(r, Issuer{
 			Iss:              ic.Iss,
+			Name:             ic.Name,
+			LiteLLMKeyRef:    ic.LiteLLMKeyRef,
 			JWKSURL:          ic.JWKSURL,
 			DeploymentID:     cfg.DeploymentID,
 			ClientCertSHA256: ic.ClientCertSHA256,
@@ -449,8 +467,10 @@ func (r *Registry) lookupKVRecords(ctx context.Context) ([]issuerRecord, error) 
 	}
 	if err := validateRecords(records, r.kv.production); err != nil {
 		r.reportInvalidRegistry(ctx, err)
+		telemetry.Metrics().RegistryInvalidRecords.Record(ctx, 1)
 		return nil, err
 	}
+	telemetry.Metrics().RegistryInvalidRecords.Record(ctx, 0)
 	return records, nil
 }
 
@@ -618,6 +638,7 @@ func (c issuersConfig) validate(production bool) error {
 		return issuerRefusal(nil, "appauth: no issuers configured")
 	}
 	seenIss := make(map[string]struct{}, len(c.Issuers))
+	seenNames := make(map[string]string, len(c.Issuers))
 	seenJWKS := make(map[string]string, len(c.Issuers))
 	seenCert := make(map[string]string, len(c.Issuers))
 	seenAudience := make(map[string]string)
@@ -630,6 +651,12 @@ func (c issuersConfig) validate(production bool) error {
 			return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: iss is duplicated", i)
 		}
 		seenIss[ic.Iss] = struct{}{}
+		if err := validateIssuerName(ic, i, seenNames); err != nil {
+			return err
+		}
+		if err := validateLiteLLMKeyRef(ic, i); err != nil {
+			return err
+		}
 		issOrigin, ok := urlOrigin(ic.Iss)
 		if !ok {
 			return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: iss must be an http or https URL", i)
@@ -709,6 +736,34 @@ func (c issuersConfig) validate(production bool) error {
 				return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: an audience is shared by runtime-act and skill/tool-act capabilities", i)
 			}
 		}
+	}
+	return nil
+}
+
+// validateIssuerName checks the required name: the contract pattern, not
+// id-shaped, and unique across entries.
+func validateIssuerName(ic issuerConfig, index int, seen map[string]string) error {
+	if ic.Name == "" {
+		return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: name is required", index)
+	}
+	if !telemetry.ValidAppName(ic.Name) {
+		return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: name is malformed", index)
+	}
+	if prev, dup := seen[ic.Name]; dup {
+		return issuerRefusal([]string{ic.Iss, prev}, "appauth: issuers[%d]: name is duplicated with %s", index, prev)
+	}
+	seen[ic.Name] = ic.Iss
+	return nil
+}
+
+// validateLiteLLMKeyRef confines an optional model-key reference to exactly
+// model-keys/<the entry's own name> (one segment, fixed prefix).
+func validateLiteLLMKeyRef(ic issuerConfig, index int) error {
+	if ic.LiteLLMKeyRef == "" {
+		return nil
+	}
+	if ic.LiteLLMKeyRef != "model-keys/"+ic.Name {
+		return issuerRefusal([]string{ic.Iss}, "appauth: issuers[%d]: litellm_key_ref is invalid", index)
 	}
 	return nil
 }

@@ -39,6 +39,7 @@ const (
 	AttrSandboxBackend = "agentruntime.sandbox.backend"
 	AttrNode           = "agentruntime.node"
 	AttrAppTyp         = "agentruntime.app.typ"
+	AttrApp            = "agentruntime.app"
 	AttrRefusal        = "agentruntime.refusal"
 	AttrDeploymentID   = "agentruntime.deployment_id"
 )
@@ -119,6 +120,7 @@ var allowList = []allowEntry{
 	{AttrSandboxBackend, true, true, false},
 	{AttrNode, true, true, false},
 	{AttrAppTyp, true, true, false},
+	{AttrApp, true, true, false},
 	{AttrRefusal, true, true, false},
 	{AttrDeploymentID, true, true, false},
 
@@ -140,13 +142,13 @@ var allowList = []allowEntry{
 
 	// §4.7 log-only keys.
 	{"run", false, true, false},
+	{"app", false, true, true},
 	{"node", false, true, false},
 	{"err", false, true, false},
 	{"at", false, true, false},
 
 	// §4.6 metric labels: bounded enums only, never ids.
 	{"outcome", false, false, true},
-	{"app", false, false, true},
 	{"model", false, false, true},
 	{"model_class", false, false, true},
 	{"direction", false, false, true},
@@ -157,6 +159,8 @@ var allowList = []allowEntry{
 	{"typ", false, false, true},
 	{"reason", false, false, true},
 	{"signal", false, false, true},
+	{"kind", false, false, true},
+	{"state", false, false, true},
 }
 
 // Allowed reports whether key may leave through sig's sink. Unknown keys are

@@ -39,6 +39,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
@@ -161,6 +162,7 @@ type EnsureRequest struct {
 	TenantKey   tenancy.Key       `json:"tenant_key"`
 	Thread      string            `json:"thread"`
 	Image       string            `json:"image"`
+	AppName     telemetry.AppName `json:"app_name,omitempty"`
 	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
 	MaxLifetime time.Duration     `json:"max_lifetime,omitempty"`
 	ExpiresAt   time.Time         `json:"expires_at,omitempty"`
@@ -308,6 +310,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		TenantKey:   req.TenantKey,
 		Thread:      req.Thread,
 		Image:       req.Image,
+		AppName:     req.AppName,
 		AwakeableID: aw.Id(),
 		IdleTimeout: idle,
 		MaxLifetime: maximum,

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
@@ -75,15 +76,17 @@ type FileInfo struct {
 // prefix and RunID names the artifact prefix; both are validated where they
 // reach an object key.
 type CreateMsg struct {
-	SessionID   string        `json:"session_id"`
-	TenantKey   tenancy.Key   `json:"tenant_key"`
-	Thread      string        `json:"thread"`
-	Image       string        `json:"image"`
-	AwakeableID string        `json:"awakeable_id"`
-	IdleTimeout time.Duration `json:"idle_timeout,omitempty"`
-	MaxLifetime time.Duration `json:"max_lifetime,omitempty"`
-	ExpiresAt   time.Time     `json:"expires_at,omitempty"`
-	Files       []StageFile   `json:"files,omitempty"`
+	SessionID string      `json:"session_id"`
+	TenantKey tenancy.Key `json:"tenant_key"`
+	Thread    string      `json:"thread"`
+	Image     string      `json:"image"`
+	// AppName is the app label for the sandbox start metric (TEL-1).
+	AppName     telemetry.AppName `json:"app_name,omitempty"`
+	AwakeableID string            `json:"awakeable_id"`
+	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
+	MaxLifetime time.Duration     `json:"max_lifetime,omitempty"`
+	ExpiresAt   time.Time         `json:"expires_at,omitempty"`
+	Files       []StageFile       `json:"files,omitempty"`
 
 	// WorkspaceKey is the thread's DEK for the workspace objects this node
 	// will stage, write and read. It is never part of the message struct's

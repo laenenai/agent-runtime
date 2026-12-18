@@ -37,3 +37,14 @@ path "transit/keys/kek-agent-runtime-*" {
 path "transit/keys/kek-agent-runtime-*/rotate" {
   capabilities = ["update"]
 }
+
+# Per-app model keys (T-1) and the keyed tenancy tag are readable by the
+# runtime's own identity and by no app policy. The runtime only reads them; the
+# model-keys mount's contents are never written by this process.
+path "model-keys/data/*" {
+  capabilities = ["read"]
+}
+
+path "runtime/data/telemetry/tenancy-tag" {
+  capabilities = ["read"]
+}

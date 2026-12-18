@@ -77,6 +77,8 @@ type issuerRecord struct {
 	DeploymentID     string                  `json:"deployment_id"`
 	Generation       uint64                  `json:"generation"`
 	Iss              string                  `json:"iss"`
+	Name             string                  `json:"name"`
+	LiteLLMKeyRef    string                  `json:"litellm_key_ref,omitempty"`
 	JWKSURL          string                  `json:"jwks_url"`
 	ClientCertSHA256 string                  `json:"client_cert_sha256,omitempty"`
 	Dev              bool                    `json:"dev,omitempty"`
@@ -194,6 +196,8 @@ func decodeIssuerRecord(data []byte) (issuerRecord, error) {
 func issuerFromRecord(rec issuerRecord) Issuer {
 	return Issuer{
 		Iss:              rec.Iss,
+		Name:             rec.Name,
+		LiteLLMKeyRef:    rec.LiteLLMKeyRef,
 		JWKSURL:          rec.JWKSURL,
 		DeploymentID:     rec.DeploymentID,
 		ClientCertSHA256: rec.ClientCertSHA256,
@@ -212,6 +216,8 @@ func issuerRecordFromIssuer(iss Issuer, generation uint64) issuerRecord {
 		DeploymentID:     iss.DeploymentID,
 		Generation:       generation,
 		Iss:              iss.Iss,
+		Name:             iss.Name,
+		LiteLLMKeyRef:    iss.LiteLLMKeyRef,
 		JWKSURL:          iss.JWKSURL,
 		ClientCertSHA256: iss.ClientCertSHA256,
 		Dev:              iss.Dev,
@@ -236,6 +242,8 @@ func validateRecords(records []issuerRecord, production bool) error {
 		}
 		cfg.Issuers = append(cfg.Issuers, issuerConfig{
 			Iss:              rec.Iss,
+			Name:             rec.Name,
+			LiteLLMKeyRef:    rec.LiteLLMKeyRef,
 			JWKSURL:          rec.JWKSURL,
 			ClientCertSHA256: rec.ClientCertSHA256,
 			Dev:              rec.Dev,

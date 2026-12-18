@@ -39,6 +39,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/modelcatalog"
+	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/netguard"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
@@ -225,6 +226,7 @@ func run() error {
 		return watcher.StaleSeconds()
 	}))
 	go logControlStaleness(ctx, watcher)
+	go reportRegistryAge(ctx, appIssuers)
 
 	// A switch must reach work that is already executing, not only the next
 	// journaled decision. The ingress is how a process outside the invocation
@@ -285,6 +287,18 @@ func run() error {
 	} else {
 		windows = fetched
 	}
+	// The per-app model keys and the tenancy-tag secret come from OpenBao with
+	// the runtime's own identity (OpenBao is already required for workspace
+	// encryption above). Every model call carries LiteLLM metadata, so the
+	// resolver is always configured; an unreadable secret refuses the call
+	// (model_key_unavailable).
+	modelKeys, err := modelkeys.New(modelkeys.Config{
+		Address: os.Getenv("OPENBAO_ADDR"),
+		Token:   os.Getenv("OPENBAO_TOKEN"),
+	})
+	if err != nil {
+		return fmt.Errorf("runtime: model keys: %w", err)
+	}
 	pub := events.NewPublisher(js)
 	records, err := runrecord.Open(ctx, js)
 	if err != nil {
@@ -328,6 +342,7 @@ func run() error {
 		Issuers:          appIssuers,
 		Records:          records,
 		Approvals:        approvals,
+		ModelKeys:        modelKeys,
 	}
 	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
 
@@ -526,6 +541,25 @@ func logControlStaleness(ctx context.Context, watcher *controls.Watcher) {
 				slog.Warn("runtime: controls watch is stale; enforcing the last known state",
 					"stale_seconds", stale)
 			}
+		}
+	}
+}
+
+// reportRegistryAge records agentruntime.registry.age every
+// controlStaleInterval: zero while the issuer registry's KV watch is current,
+// the seconds since it went stale otherwise.
+func reportRegistryAge(ctx context.Context, issuers *appauth.Registry) {
+	if issuers == nil {
+		return
+	}
+	ticker := time.NewTicker(controlStaleInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			telemetry.Metrics().RegistryAge.Record(ctx, issuers.StaleSeconds())
 		}
 	}
 }

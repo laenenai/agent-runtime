@@ -50,7 +50,7 @@ func startTelemetryRun(t *testing.T, script func(int32) []string, prompt string,
 	)
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages(prompt)}, &send); err != nil {
+		agent.SendInput{Tenant: "t1", Messages: userMessages(prompt), AppName: telemetryTestApp(t)}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -58,6 +58,17 @@ func startTelemetryRun(t *testing.T, script func(int32) []string, prompt string,
 		t.Fatalf("WorkflowOutput: %v", err)
 	}
 	return send.RunID
+}
+
+// telemetryTestApp is the registry name the gateway would copy onto the run:
+// the dev issuer's.
+func telemetryTestApp(t *testing.T) telemetry.AppName {
+	t.Helper()
+	app, err := telemetry.NewAppName("dev")
+	if err != nil {
+		t.Fatalf("NewAppName: %v", err)
+	}
+	return app
 }
 
 // TestRunSpanTree checks the run -> run.step -> llm.chat / tool.call tree and
@@ -236,7 +247,7 @@ func TestRunMetrics(t *testing.T) {
 		}
 		switch p.Name {
 		case "agentruntime.runs":
-			if p.Labels["outcome"] == string(telemetry.OutcomeFinal) && p.Labels["app"] == "false" {
+			if p.Labels["outcome"] == string(telemetry.OutcomeFinal) && p.Labels["app"] == "dev" {
 				finalRuns += p.Value
 			}
 		case "agentruntime.model.calls":
@@ -244,7 +255,7 @@ func TestRunMetrics(t *testing.T) {
 		}
 	}
 	if finalRuns != 1 {
-		t.Errorf("agentruntime.runs{outcome=final,app=false} = %d, want 1", finalRuns)
+		t.Errorf("agentruntime.runs{outcome=final,app=dev} = %d, want 1", finalRuns)
 	}
 	if totalCalls != modelCalls {
 		t.Errorf("agentruntime.model.calls = %d, want %d", totalCalls, modelCalls)

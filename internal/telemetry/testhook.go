@@ -75,6 +75,14 @@ func InstallTestMetricReader() (collect func() []TestMetricPoint, restore func()
 					for _, dp := range data.DataPoints {
 						add(m, dp.Attributes, int64(dp.Count)) //nolint:gosec // a test count
 					}
+				case metricdata.Gauge[int64]:
+					for _, dp := range data.DataPoints {
+						add(m, dp.Attributes, dp.Value)
+					}
+				case metricdata.Gauge[float64]:
+					for _, dp := range data.DataPoints {
+						add(m, dp.Attributes, int64(dp.Value)) //nolint:gosec // a test gauge value
+					}
 				}
 			}
 		}
