@@ -1,11 +1,13 @@
-// Package jcs implements the JSON Canonicalization Scheme (RFC 8785) with the
-// app-runtime-v1 profile of the contract (README §9.1).
+// Package core implements the app-runtime-v1 signing core: JCS, the messages,
+// inputs and outputs digests, the action hash and the app, tenancy and person
+// key derivations, as pure functions with no I/O.
 //
-// The input must be UTF-8 I-JSON: duplicate object members, lone surrogates
-// and non-JSON input are refused. A number whose written magnitude exceeds
-// 2^53, or that is not finite as a double, is refused. One error sentinel
-// names each refusal.
-package jcs
+// Canonicalize implements the JSON Canonicalization Scheme (RFC 8785) with the
+// app-runtime-v1 profile of the contract (README §9.1). The input must be
+// UTF-8 I-JSON: duplicate object members, lone surrogates and non-JSON input
+// are refused. A number whose written magnitude exceeds 2^53, or that is not
+// finite as a double, is refused. One error sentinel names each refusal.
+package core
 
 import (
 	"bytes"

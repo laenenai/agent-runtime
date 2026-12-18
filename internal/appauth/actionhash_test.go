@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/jcs"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 type actionHashExpect struct {
@@ -76,7 +76,7 @@ func TestActionHashVectors(t *testing.T) {
 	t.Run("unsafe_number_1e21", func(t *testing.T) {
 		t.Parallel()
 		_, err := appauth.ActionHash("transfer", json.RawMessage(`{"amount":1e21}`))
-		if !errors.Is(err, jcs.ErrUnsafeNumber) {
+		if !errors.Is(err, core.ErrUnsafeNumber) {
 			t.Fatalf("error = %v, want unsafe_number", err)
 		}
 	})
@@ -87,7 +87,7 @@ func TestActionHashVectors(t *testing.T) {
 func TestActionHashRefusesNonObjectArguments(t *testing.T) {
 	t.Parallel()
 	for _, args := range []string{`[]`, `"x"`, `1`, `null`, ``, `{"a":1} trailing`} {
-		if _, err := appauth.ActionHash("write_file", json.RawMessage(args)); !errors.Is(err, jcs.ErrInvalidJSON) {
+		if _, err := appauth.ActionHash("write_file", json.RawMessage(args)); !errors.Is(err, core.ErrInvalidJSON) {
 			t.Fatalf("ActionHash(%s) error = %v, want invalid_json", args, err)
 		}
 	}
@@ -96,13 +96,13 @@ func TestActionHashRefusesNonObjectArguments(t *testing.T) {
 func hashRefusal(code string) error {
 	switch code {
 	case "invalid_json":
-		return jcs.ErrInvalidJSON
+		return core.ErrInvalidJSON
 	case "duplicate_key":
-		return jcs.ErrDuplicateKey
+		return core.ErrDuplicateKey
 	case "lone_surrogate":
-		return jcs.ErrLoneSurrogate
+		return core.ErrLoneSurrogate
 	case "unsafe_number":
-		return jcs.ErrUnsafeNumber
+		return core.ErrUnsafeNumber
 	default:
 		return nil
 	}

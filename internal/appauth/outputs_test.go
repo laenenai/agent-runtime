@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/jcs"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 // TestOutputsVector (HIS-10) proves every pinned output-grant vector reproduces
@@ -105,7 +105,7 @@ func TestOutputsVector(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal expected grant: %v", err)
 		}
-		jcsBody, err := jcs.Canonicalize(raw)
+		jcsBody, err := core.Canonicalize(raw)
 		if err != nil {
 			t.Fatalf("canonicalize expected grant: %v", err)
 		}
