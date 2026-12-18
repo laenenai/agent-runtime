@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -173,7 +174,11 @@ func connect(ctx context.Context, base http.RoundTripper, endpoint string, h cal
 		Endpoint: endpoint,
 		HTTPClient: &http.Client{
 			Transport: &headerTransport{base: base, h: h, cap: capBytes, st: st},
-			Timeout:   timeout,
+			// The call's context carries the deadline; the client's own
+			// timeout is a backstop one second later, so a slow upstream is
+			// classified by the context as a timeout, never as a generic
+			// upstream failure.
+			Timeout: timeout + time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -206,11 +211,14 @@ func listAll(ctx context.Context, sess *mcp.ClientSession) ([]*mcp.Tool, error) 
 }
 
 // classify maps a failed upstream call onto a bounded outcome code.
-func classify(ctx context.Context, st *capState) string {
+func classify(ctx context.Context, st *capState, err error) string {
+	var netErr net.Error
 	switch {
 	case st != nil && st.hit.Load():
 		return "too_large"
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(ctx.Err(), context.DeadlineExceeded),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.As(err, &netErr) && netErr.Timeout():
 		return "timeout"
 	default:
 		return "upstream_error"

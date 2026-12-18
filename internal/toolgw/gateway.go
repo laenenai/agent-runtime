@@ -647,7 +647,7 @@ func (g *Gateway) callHandler(p *principal, t target) mcp.ToolHandler {
 		defer cancel()
 		sess, st, err := connect(callCtx, base, endpoint, h, timeout, capBytes)
 		if err != nil {
-			outcome := classify(callCtx, st)
+			outcome := classify(callCtx, st, err)
 			return errorResult(upstreamMessage(outcome)), nil
 		}
 		defer func() { _ = sess.Close() }()
@@ -657,7 +657,7 @@ func (g *Gateway) callHandler(p *principal, t target) mcp.ToolHandler {
 		}
 		out, err := sess.CallTool(callCtx, &mcp.CallToolParams{Name: t.upstream, Arguments: args})
 		if err != nil {
-			outcome := classify(callCtx, st)
+			outcome := classify(callCtx, st, err)
 			return errorResult(upstreamMessage(outcome)), nil
 		}
 		return out, nil
