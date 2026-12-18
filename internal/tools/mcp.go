@@ -97,7 +97,9 @@ func (a *MCPAuth) permits(catalog *skills.Catalog, runtimeName, scope string) bo
 
 // runClaimsOf narrows the Env's trusted context to the identity Mint needs.
 // The space may be empty (erratum E-4); a non-empty one must still be a valid
-// identifier, and a run started without a verified identity is refused.
+// identifier. It checks only that the context carries claims and a tenant, user, thread
+// and run id; verifying them is the caller's job (the run context is built from
+// the verified message token), so a missing field is refused, not re-verified.
 func runClaimsOf(env Env) (authn.RunClaims, bool) {
 	c := env.Context
 	if c.Claims == nil || c.Tenant == "" || c.User == "" || c.Thread == "" || env.RunID == "" {
