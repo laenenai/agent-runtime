@@ -12,9 +12,10 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// TestAppApplyControlUnimplemented proves ApplyAppControl refuses a control
-// command until the App control path lands, even for an authenticated caller.
-func TestAppApplyControlUnimplemented(t *testing.T) {
+// TestAppApplyControlMalformedCommandRefused proves ApplyAppControl refuses
+// an unverifiable control command with unauthenticated, even for an
+// authenticated caller.
+func TestAppApplyControlMalformedCommandRefused(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
@@ -23,8 +24,8 @@ func TestAppApplyControlUnimplemented(t *testing.T) {
 	_, err := c.ApplyAppControl(ctx, controlRequest(&v1.ApplyAppControlRequest{
 		Command: "compact-app-control-jws",
 	}, "platform_admin", "t1", "u1"))
-	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
-		t.Fatalf("code = %v, want Unimplemented (err: %v)", code, err)
+	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 	}
 }
 

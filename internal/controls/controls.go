@@ -148,9 +148,11 @@ func ParseKey(key string) (kind Kind, name string, k tenancy.Key, err error) {
 }
 
 // Snapshot is an immutable view of the control switches at one instant. Its
-// zero value holds no switches.
+// zero value holds no switches. failedTenants records tenants whose app-control
+// records are undecodable; every stop check for such a tenant fails closed.
 type Snapshot struct {
-	switches map[string]Switch
+	switches      map[string]Switch
+	failedTenants map[string]bool
 }
 
 // Stopped reports whether kind/name is stopped for the tenant addressed by k at
@@ -162,6 +164,9 @@ func (s Snapshot) Stopped(kind Kind, name string, k tenancy.Key, now time.Time) 
 		return sw, true
 	}
 	if !k.IsZero() {
+		if s.failedTenants[k.String()] {
+			return Switch{Kind: kind, Name: name, Tenant: k.String(), State: "stopped", Reason: "record undecodable"}, true
+		}
 		if sw, ok := s.lookup(kind, name, k); ok && !sw.expired(now) {
 			return sw, true
 		}

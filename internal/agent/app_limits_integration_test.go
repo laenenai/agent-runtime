@@ -120,10 +120,16 @@ func appRunInput(s appauth.Settings, runID string, msgIAT int64) agent.RunInput 
 func startAppLimitsRun(t *testing.T, w *agent.RunWorkflow, settings appauth.Settings, in agent.RunInput) *appLimitsHarness {
 	t.Helper()
 
-	_, js := testenv.NATS(t)
-	if w.Pub == nil {
+	var js jetstream.JetStream
+	switch {
+	case w.Pub == nil:
+		_, js = testenv.NATS(t)
 		w.Pub = events.NewPublisher(js)
 		w.Audit = js
+	case w.Audit != nil:
+		js = w.Audit
+	default:
+		_, js = testenv.NATS(t)
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),

@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
@@ -204,6 +205,9 @@ type RunWorkflow struct {
 	// Skills catalogue remains for tests and the in-process path.
 	SkillSource skills.Source
 	Controls    Controls
+	// AppControls holds the app-signed stop and resume records. Nil skips the
+	// app-control checks (legacy tests and deployments without app controls).
+	AppControls *appcontrols.Store
 	// Ingress makes the out-of-run Restate calls an operator switch needs:
 	// resolving a pending approval awakeable. Production always sets it; nil
 	// leaves a pending approval waiting for its own timeout.
@@ -398,6 +402,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		roles:           append([]string(nil), in.Roles...),
 		skills:          runSkills,
 		skillsVerified:  skillsVerified,
+		skillRefs:       appSkillRefs(in.Skills),
 		claims:          tokenClaimsOf(in),
 		sandboxID:       sandboxID,
 		image:           image,
@@ -450,6 +455,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 				Tools:    w.Registry.Specs(),
 				MaxSteps: maxSteps,
 			})
+		}
+	}
+	if err != nil {
+		if reason, stopped := stopReasonOf(err); stopped {
+			// An app stop or control read failure at the run-start check is a
+			// normal stopped outcome, not RUN_ERROR.
+			out.StopReason = reason
+			err = nil
 		}
 	}
 	if err != nil {
@@ -1200,6 +1213,9 @@ type durableRun struct {
 	roles          []string
 	skills         *skills.Catalog
 	skillsVerified bool
+	// skillRefs are the token's skills with their pinned hashes, for
+	// app-control version stops.
+	skillRefs []appcontrols.SkillRef
 	// claims is the run token's identity as an internal tool call sees it, or
 	// nil when the run was started without one. It carries no skill URL.
 	claims *toolctx.TokenClaims
@@ -1291,7 +1307,7 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	if err := d.stopIfCancelled(); err != nil {
 		return llm.Completion{}, err
 	}
-	if err := d.checkModelStep(); err != nil {
+	if err := d.checkModelStep(toolNamesOf(req.Tools)); err != nil {
 		return llm.Completion{}, err
 	}
 	hidden, err := d.hiddenTools(stepID)
@@ -1378,6 +1394,16 @@ func (d *durableRun) context() toolctx.Context {
 		TokensUsed:    d.tokensUsed,
 		Claims:        d.claims,
 	}
+}
+
+// appSkillRefs keeps each token skill's name and pinned hash for the
+// app-control check. The URL never leaves the fetch step.
+func appSkillRefs(refs []authn.SkillRef) []appcontrols.SkillRef {
+	out := make([]appcontrols.SkillRef, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, appcontrols.SkillRef{Name: ref.Name, Hash: ref.Hash})
+	}
+	return out
 }
 
 // tokenClaimsOf narrows the run token's identity to what a tool call carries:

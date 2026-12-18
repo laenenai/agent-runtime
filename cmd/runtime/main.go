@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -293,6 +294,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("runtime: approval state: %w", err)
 	}
+	appControls, err := appcontrols.Open(ctx, js)
+	if err != nil {
+		return fmt.Errorf("runtime: app controls: %w", err)
+	}
 	workflow := &agent.RunWorkflow{
 		LLM:              llm.NewOpenAICompatible(litellmURL, os.Getenv("LITELLM_API_KEY"), nil),
 		Model:            models[0],
@@ -313,6 +318,7 @@ func run() error {
 		Skills:           catalog,
 		SkillSource:      skillSource,
 		Controls:         watcher,
+		AppControls:      appControls,
 		Ingress:          ingress,
 		Outputs:          outputs,
 		Pub:              pub,

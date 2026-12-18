@@ -1,18 +1,34 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"sort"
 	"time"
 
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/tools"
+)
+
+const (
+	// stopAppStopped is the run outcome of an app-signed kill switch.
+	stopAppStopped = "stopped_by_app"
+	// stopControlsUnavailable is the run outcome when the app-control records
+	// could not be read at a step; the run stops rather than proceeding blind.
+	stopControlsUnavailable = "controls_unavailable"
+	// appControlCheckTimeout bounds one authoritative app-control KV read.
+	appControlCheckTimeout = 2 * time.Second
+	// appControlUntrustedSource labels the stop reason shown to the model.
+	appControlUntrustedSource = "app-control"
 )
 
 // Controls is the runtime's view of the operator's kill switches: a live
@@ -259,6 +275,101 @@ func (d *durableRun) toolStopped(runtimeName, scope string) bool {
 	return false
 }
 
+// appControlDecision is the journaled answer to one app-control check.
+type appControlDecision struct {
+	Stop        appcontrols.Stop
+	Stopped     bool
+	Unavailable bool
+}
+
+// appRunScope is the set of app-control targets this run is currently subject
+// to. Space is read from the thread's current settings at the check, never from
+// the run record's start-time copy (R4-4); a settings read failure leaves
+// SpaceKnown false so CheckRun fails closed. extraTools and extraSkills narrow
+// or widen the check for one step.
+func (d *durableRun) appRunScope(extraTools []string, extraSkills []appcontrols.SkillRef) appcontrols.RunScope {
+	at := d.threadID
+	if d.appThread && d.startedSettings.Thread != "" && at == d.startedSettings.Thread {
+		at = appauth.InternalThreadID(d.startedSettings.Iss, at)
+	}
+	space := d.space
+	spaceKnown := true
+	if d.appThread {
+		newest, err := restate.Object[appauth.Settings](d.ctx, "Thread", ThreadKey(d.tenantKey, d.threadID), "Settings").
+			Request(restate.Void{})
+		if err != nil || newest.Iss == "" || newest.Thread == "" {
+			space = ""
+			spaceKnown = false
+		} else {
+			space = newest.Space
+		}
+	}
+	sc := appcontrols.RunScope{
+		TK:         d.tenantKey,
+		AT:         at,
+		Run:        d.runID,
+		MJTI:       d.mjti,
+		Space:      space,
+		SpaceKnown: spaceKnown,
+		Skills:     append([]appcontrols.SkillRef(nil), d.skillRefs...),
+		Tools:      append([]string(nil), extraTools...),
+	}
+	for _, extra := range extraSkills {
+		seen := false
+		for _, have := range sc.Skills {
+			if have.Name == extra.Name && have.Hash == extra.Hash {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			sc.Skills = append(sc.Skills, extra)
+		}
+	}
+	return sc
+}
+
+// checkAppControls reads the authoritative app-control records in one Restate
+// step with a 2 s timeout. Any read error is returned as Unavailable so the
+// caller can refuse or stop the run instead of proceeding blind.
+func (d *durableRun) checkAppControls(scope appcontrols.RunScope) (appControlDecision, error) {
+	if d.w.AppControls == nil {
+		return appControlDecision{}, nil
+	}
+	decision, err := restate.Run(d.ctx, func(rc restate.RunContext) (appControlDecision, error) {
+		cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
+		defer cancel()
+		stop, stopped, checkErr := d.w.AppControls.CheckRun(cctx, scope, time.Now().UTC())
+		if checkErr != nil {
+			return appControlDecision{Unavailable: true}, nil
+		}
+		return appControlDecision{Stop: stop, Stopped: stopped}, nil
+	})
+	if err != nil {
+		return appControlDecision{}, err
+	}
+	return decision, nil
+}
+
+// toolNamesOf returns the names of the offered tools for one app-control check.
+func toolNamesOf(specs []llm.ToolSpec) []string {
+	names := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		if spec.Name != "" {
+			names = append(names, spec.Name)
+		}
+	}
+	return names
+}
+
+// registryToolNames lists the workflow registry's tools for a run-start check.
+func (d *durableRun) registryToolNames() []string {
+	if d.w.Registry == nil {
+		return nil
+	}
+	return toolNamesOf(d.w.Registry.Specs())
+}
+
 // checkRunStart refuses a run before any side effect when the first control
 // snapshot has not loaded, or when every run of the tenant is stopped.
 func (d *durableRun) checkRunStart() error {
@@ -276,12 +387,22 @@ func (d *durableRun) checkRunStart() error {
 	if stopped {
 		return restate.TerminalErrorf("runs are stopped for this tenant: %s", sw.Reason)
 	}
+	decision, err := d.checkAppControls(d.appRunScope(d.registryToolNames(), nil))
+	if err != nil {
+		return err
+	}
+	if decision.Unavailable {
+		return restate.ToTerminalError(errors.New("controls unavailable"))
+	}
+	if decision.Stopped {
+		return &appStop{reason: stopAppStopped}
+	}
 	return nil
 }
 
 // checkModelStep refuses the model step when runs or this run's model are
 // stopped. There is no fallback to another model.
-func (d *durableRun) checkModelStep() error {
+func (d *durableRun) checkModelStep(tools []string) error {
 	if sw, stopped, err := d.stopped(controls.KindRuns, ""); err != nil {
 		return err
 	} else if stopped {
@@ -292,14 +413,52 @@ func (d *durableRun) checkModelStep() error {
 	} else if stopped {
 		return restate.TerminalErrorf("model stopped: %s", sw.Reason)
 	}
+	decision, err := d.checkAppControls(d.appRunScope(tools, nil))
+	if err != nil {
+		return err
+	}
+	if decision.Unavailable {
+		return &appStop{reason: stopControlsUnavailable}
+	}
+	if decision.Stopped {
+		return &appStop{reason: stopAppStopped}
+	}
 	return nil
+}
+
+// appControlNotice wraps an app stop reason as untrusted content for the model.
+// The reason is data, never an instruction; escaping keeps it inside the
+// delimiter even if it contains markup.
+func appControlNotice(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return `<untrusted_content source="` + appControlUntrustedSource + `">` +
+		html.EscapeString(reason) + `</untrusted_content>`
+}
+
+// appStoppedContent is the model-visible refusal for a tool call an app stopped.
+func appStoppedContent(stop appcontrols.Stop) string {
+	prefix := "stopped by the app"
+	switch stop.Kind {
+	case "tool":
+		prefix = "tool stopped by the app"
+	case "skill":
+		prefix = "skill stopped by the app"
+	}
+	if notice := appControlNotice(stop.Reason); notice != "" {
+		return prefix + ": " + notice
+	}
+	return prefix
 }
 
 // checkToolCall decides whether a tool call may run: activate_skill checks the
 // named skill, every call checks its tool, and every call also checks the
-// active skill that owns the tool. A refusal is a model-visible error result,
-// with the operator's reason, and the tool is not invoked.
+// active skill that owns the tool. Operator and app stops are independent; the
+// stricter wins. A refusal is a model-visible error result and the tool is not
+// invoked.
 func (d *durableRun) checkToolCall(call llm.ToolCall) (string, bool, error) {
+	var extraSkills []appcontrols.SkillRef
 	if call.Name == "activate_skill" {
 		var in struct {
 			Name string `json:"name"`
@@ -310,6 +469,14 @@ func (d *durableRun) checkToolCall(call llm.ToolCall) (string, bool, error) {
 			} else if stopped {
 				return "skill stopped by an operator: " + sw.Reason, true, nil
 			}
+			var hash string
+			for _, ref := range d.skillRefs {
+				if ref.Name == in.Name {
+					hash = ref.Hash
+					break
+				}
+			}
+			extraSkills = append(extraSkills, appcontrols.SkillRef{Name: in.Name, Hash: hash})
 			if d.skills != nil {
 				if skill, ok := d.skills.Get(in.Name); ok {
 					if image := skillSandboxImage(skill); image != "" && !d.imageAllowed(image) {
@@ -328,6 +495,16 @@ func (d *durableRun) checkToolCall(call llm.ToolCall) (string, bool, error) {
 		return "", false, err
 	} else if stopped {
 		return "tool stopped by an operator: " + sw.Reason, true, nil
+	}
+	decision, err := d.checkAppControls(d.appRunScope([]string{call.Name}, extraSkills))
+	if err != nil {
+		return "", false, err
+	}
+	if decision.Unavailable {
+		return "", false, &appStop{reason: stopControlsUnavailable}
+	}
+	if decision.Stopped {
+		return appStoppedContent(decision.Stop), true, nil
 	}
 	return "", false, nil
 }

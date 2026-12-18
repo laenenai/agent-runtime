@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -14,9 +15,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
@@ -260,13 +266,162 @@ func (a *api) Resume(
 	return connect.NewResponse(&v1.ResumeResponse{}), nil
 }
 
-// ApplyAppControl refuses a App-signed control command until the App control
-// path lands. It fails closed rather than applying a command it cannot verify.
+// ApplyAppControl applies one app-signed control command (§10). Every app
+// command requires the issuer's pinned client certificate and a verified
+// app-control+jwt; there is no role-based path. Stop and resume records are
+// written under the command's tenant key and the target must belong to that
+// tenant. Erasure and close actions arrive in later phases and write nothing.
 func (a *api) ApplyAppControl(
-	_ context.Context,
-	_ *connect.Request[v1.ApplyAppControlRequest],
+	ctx context.Context,
+	req *connect.Request[v1.ApplyAppControlRequest],
 ) (*connect.Response[v1.ApplyAppControlResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("app control is not implemented"))
+	if a.app == nil {
+		return nil, unauthenticated("App is not configured")
+	}
+	raw := req.Msg.GetCommand()
+	if raw == "" {
+		return nil, unauthenticated("an app control command is required")
+	}
+	cmd, err := a.app.VerifyControl(ctx, raw, time.Now(), a.replay)
+	if err != nil {
+		return nil, appAuthError(err, "the control command was refused")
+	}
+	if err := requireIssuerCert(ctx, cmd.Iss, a.app); err != nil {
+		return nil, err
+	}
+	if !natsx.ValidID(cmd.Tenant) {
+		return nil, unauthenticated("the control command was refused")
+	}
+	switch cmd.Action {
+	case "stop", "resume":
+	case "shred", "erase_subject", "disconnect", "offboard_tenant",
+		"cancel_run", "end_thread":
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("control action is not implemented"))
+	default:
+		return nil, invalidArgument("action")
+	}
+
+	tenantKey := tenancy.KeyFor(cmd.Iss, cmd.Tenant)
+	if err := a.authorizeControlTarget(ctx, tenantKey, cmd); err != nil {
+		return nil, err
+	}
+	store, err := a.controlRecordStore(ctx)
+	if err != nil {
+		return nil, err
+	}
+	applyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	result, err := store.ApplyStop(applyCtx, tenantKey, cmd, time.Now().UTC())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
+	}
+	out := v1.ApplyAppControlResponse_RESULT_STALE
+	if result == appcontrols.Applied {
+		out = v1.ApplyAppControlResponse_RESULT_APPLIED
+	}
+	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
+}
+
+// controlRecordStore opens the app-control record store for one request.
+func (a *api) controlRecordStore(ctx context.Context) (*appcontrols.Store, error) {
+	if a.js == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	store, err := appcontrols.Open(cctx, a.js)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+	}
+	return store, nil
+}
+
+// authorizeControlTarget checks that a thread, run or space target belongs to
+// the command's tenant key and that a thread or run target's space matches the
+// thread's current settings. Other target kinds are tenant-key scoped by their
+// key alone; an unknown space id is accepted.
+func (a *api) authorizeControlTarget(ctx context.Context, tk tenancy.Key, cmd appauth.ControlCommand) error {
+	switch cmd.Target.Kind {
+	case "thread":
+		settings, err := a.controlThreadSettings(ctx, tk, appauth.InternalThreadID(cmd.Iss, cmd.Target.ID))
+		if err != nil {
+			return err
+		}
+		if settings.Iss != cmd.Iss || settings.Tenant != cmd.Tenant || settings.Thread != cmd.Target.ID {
+			return controlTargetNotFound()
+		}
+		if cmd.Target.Space != "" && settings.Space != cmd.Target.Space {
+			return controlInvalid("the target space does not match the thread")
+		}
+	case "run":
+		if !natsx.ValidID(cmd.Target.ID) {
+			return controlTargetNotFound()
+		}
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		records, err := a.runRecordStore(rctx)
+		if err != nil {
+			return connect.NewError(connect.CodeUnavailable, errors.New("the run store is unavailable"))
+		}
+		rec, err := records.Get(rctx, tk, cmd.Target.ID)
+		if errors.Is(err, runrecord.ErrNotFound) {
+			return runNotFound()
+		}
+		if err != nil {
+			return permissionDenied("the control target was refused")
+		}
+		if rec.TenantKey != tk || rec.IssuerKey != tenancy.IssuerKeyFor(cmd.Iss) {
+			return runNotFound()
+		}
+		if cmd.Target.Space != "" {
+			settings, err := a.controlThreadSettings(ctx, tk, rec.AT)
+			if err != nil {
+				return err
+			}
+			if settings.Iss != cmd.Iss || settings.Tenant != cmd.Tenant {
+				return controlTargetNotFound()
+			}
+			if settings.Space != cmd.Target.Space {
+				return controlInvalid("the target space does not match the thread")
+			}
+		}
+	case "space", "skill", "tool", "tenant":
+	default:
+		return invalidArgument("target")
+	}
+	return nil
+}
+
+// controlThreadSettings reads a thread's current settings authoritatively
+// through the Thread object. A missing thread is not found; a transport failure
+// is unavailable; a malformed answer fails closed.
+func (a *api) controlThreadSettings(ctx context.Context, tk tenancy.Key, at string) (appauth.Settings, error) {
+	if !natsx.ValidID(at) {
+		return appauth.Settings{}, controlTargetNotFound()
+	}
+	if a.sender == nil {
+		return appauth.Settings{}, appUnavailable()
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var settings appauth.Settings
+	if err := a.sender.Call(cctx, threadService, agent.ThreadKey(tk, at), settingsHandler, nil, &settings); err != nil {
+		var httpErr *restatex.HTTPError
+		if errors.As(err, &httpErr) {
+			switch httpErr.Status {
+			case http.StatusNotFound:
+				return appauth.Settings{}, controlTargetNotFound()
+			case http.StatusBadRequest, http.StatusForbidden, http.StatusUnprocessableEntity:
+				return appauth.Settings{}, permissionDenied("the control target was refused")
+			}
+		}
+		return appauth.Settings{}, connect.NewError(connect.CodeUnavailable, errors.New("read the control target"))
+	}
+	return settings, nil
+}
+
+func controlTargetNotFound() error {
+	return connect.NewError(connect.CodeNotFound, errors.New("control target not found"))
 }
 
 // List returns the active switches for the caller's scope: the global ones plus

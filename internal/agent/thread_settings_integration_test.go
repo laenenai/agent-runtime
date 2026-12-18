@@ -35,6 +35,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -934,18 +936,289 @@ func appSelfSignedClientCert(t *testing.T, name string) (tls.Certificate, string
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, hex.EncodeToString(sum[:])
 }
 
+// spaceControlsFixture is the shared setup for the SPC-3 tests: a Restate
+// endpoint with the Run workflow and the Thread objects, a gateway for
+// UpdateThreadSettings, and an appcontrols store.
+type spaceControlsFixture struct {
+	t      *testing.T
+	ctx    context.Context
+	ing    *restatex.Ingress
+	client threadsv1connect.ThreadServiceClient
+	store  *appcontrols.Store
+	tk     tenancy.Key
+	signer *appTestSigner
+}
+
+func newSpaceControlsFixture(t *testing.T, llmSrv *httptest.Server, registry *tools.Registry) *spaceControlsFixture {
+	t.Helper()
+	ctx, cancel := appContext(t)
+	t.Cleanup(cancel)
+	signer := newAppTestSigner(t)
+	reg := newAppTestRegistry(t, appTestJWKS(t, signer), appTestDeploymentID, "")
+	_, js := testenv.NATS(t)
+	store, err := appcontrols.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("appcontrols.Open: %v", err)
+	}
+	run := appRunWorkflow(llmSrv, registry)
+	run.Pub = events.NewPublisher(js)
+	run.Audit = js
+	run.AppControls = store
+	ing := testenv.RestateEndpoint(t,
+		restate.Reflect(run),
+		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadIndexObject{}),
+	)
+	return &spaceControlsFixture{
+		t:      t,
+		ctx:    ctx,
+		ing:    &ing,
+		client: appGateway(t, reg, ing),
+		store:  store,
+		tk:     tenancy.KeyFor(appTestIssuer, "t1"),
+		signer: signer,
+	}
+}
+
+func (f *spaceControlsFixture) sign(s appauth.Settings) string {
+	f.t.Helper()
+	return f.signer.sign(f.t, appSettingsTyp, appTestPayload(s))
+}
+
+func (f *spaceControlsFixture) create(s appauth.Settings) {
+	f.t.Helper()
+	raw := f.sign(s)
+	if _, err := createThread(f.ctx, f.client, raw); err != nil {
+		f.t.Fatalf("CreateThread: %v", err)
+	}
+}
+
+func (f *spaceControlsFixture) update(s appauth.Settings) {
+	f.t.Helper()
+	raw := f.sign(s)
+	if _, err := updateThread(f.ctx, f.client, raw); err != nil {
+		f.t.Fatalf("UpdateThreadSettings: %v", err)
+	}
+}
+
+func (f *spaceControlsFixture) start(s appauth.Settings, runID string) string {
+	f.t.Helper()
+	var out agent.SendOutput
+	err := f.ing.Call(f.ctx, "Thread", appInternalKey(s.Tenant, s.Thread), "Send", &agent.SendInput{
+		Messages:        []llm.Message{{Role: "user", Content: "hi"}},
+		User:            "u1",
+		Tenant:          s.Tenant,
+		TenantKey:       f.tk,
+		RunID:           runID,
+		Model:           "test-model",
+		MessageIAT:      time.Now().Unix(),
+		StartLabel:      labels.Label{Level: "internal"},
+		StartedSettings: s,
+		Skills:          []authn.SkillRef{{Name: "guarded", Hash: "sha256:guarded"}},
+	}, &out)
+	if err != nil {
+		f.t.Fatalf("Send: %v", err)
+	}
+	if out.RunID != runID {
+		f.t.Fatalf("Send returned run %q, want %q", out.RunID, runID)
+	}
+	return out.RunID
+}
+
+func (f *spaceControlsFixture) stopSkill(action, space string, seq uint64) {
+	f.t.Helper()
+	now := time.Now().UTC()
+	cmd := appauth.ControlCommand{
+		Iss:             appTestIssuer,
+		Tenant:          "t1",
+		Action:          action,
+		Reason:          "space stop",
+		JTI:             "space-jti",
+		Target:          appauth.ControlTarget{Kind: "skill", Name: "guarded", Space: space},
+		Seq:             seq,
+		Decided:         now.Unix(),
+		DurationSeconds: 0,
+	}
+	if action == "resume" {
+		cmd.Reason = ""
+	}
+	if _, err := f.store.ApplyStop(f.ctx, f.tk, cmd, now); err != nil {
+		f.t.Fatalf("ApplyStop(%s, %q, seq %d): %v", action, space, seq, err)
+	}
+}
+
+func (f *spaceControlsFixture) finish(runID string) agent.RunOutput {
+	f.t.Helper()
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(f.ctx, f.t, f.ing, runID, &out); err != nil {
+		f.t.Fatalf("WorkflowOutput(%s): %v", runID, err)
+	}
+	return out
+}
+
+// modelGate pauses one scripted model call so the test can change the thread's
+// space (and apply stops) between steps.
+type modelGate struct {
+	mu      sync.Mutex
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *modelGate) arm() {
+	g.mu.Lock()
+	g.entered = make(chan struct{}, 1)
+	g.release = make(chan struct{})
+	g.mu.Unlock()
+}
+
+func (g *modelGate) wait(ctx context.Context, t *testing.T) {
+	t.Helper()
+	g.mu.Lock()
+	entered := g.entered
+	g.mu.Unlock()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatalf("model call never started: %v", ctx.Err())
+	}
+}
+
+func (g *modelGate) open() {
+	g.mu.Lock()
+	release := g.release
+	g.entered = nil
+	g.release = nil
+	g.mu.Unlock()
+	close(release)
+}
+
+func (g *modelGate) pause() {
+	g.mu.Lock()
+	entered, release := g.entered, g.release
+	g.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	}
+}
+
 // TestUpdateSpaceClearStopsMatching (SPC-3, clearing half): an S1 stop stops a
 // run in S1; an update clears the space; from the next step the S1 stop no
-// longer matches, while a tenant-wide stop still does. It waits for Task 5's
-// CheckRun.
+// longer matches, while a tenant-wide stop still does.
 func TestUpdateSpaceClearStopsMatching(t *testing.T) {
-	t.Skip("needs Task 5")
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+	var gate modelGate
+	var calls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		calls.Store(n)
+		gate.pause()
+		switch n {
+		case 1, 3:
+			return toolCall("noop", "{}")
+		default:
+			return text("done")
+		}
+	})
+	f := newSpaceControlsFixture(t, llmSrv, tools.NewRegistry(&appNoopTool{}))
+	v1 := appTestSettings("t1", "s1", "sp1", "o1", 1)
+	f.create(v1)
+	f.stopSkill("stop", "sp1", 1)
+
+	// An S1 stop matches a run in S1 before any model call.
+	runA := f.start(v1, "run-spc-stop")
+	if out := f.finish(runA); out.StopReason != "stopped_by_app" {
+		t.Fatalf("S1-stopped run StopReason = %q, want stopped_by_app", out.StopReason)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("model calls = %d, want 0: the S1 stop applies at run start", got)
+	}
+
+	// Clear the space: the S1 stop no longer matches from the next step, so the
+	// run proceeds to its final answer.
+	f.stopSkill("resume", "sp1", 2)
+	gate.arm()
+	runB := f.start(v1, "run-spc-clear")
+	gate.wait(f.ctx, t)
+	f.stopSkill("stop", "sp1", 3)
+	v2 := appTestSettings("t1", "s1", "", "o1", 2)
+	f.update(v2)
+	gate.open()
+	if out := f.finish(runB); out.StopReason != "final" {
+		t.Fatalf("cleared-space run StopReason = %q, want final: the S1 stop no longer matches", out.StopReason)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("model calls after clearing = %d, want 2", got)
+	}
+
+	// A tenant-wide stop still matches a thread with no space.
+	gate.arm()
+	runC := f.start(v2, "run-spc-tenant")
+	gate.wait(f.ctx, t)
+	f.stopSkill("stop", "", 1)
+	gate.open()
+	if out := f.finish(runC); out.StopReason != "stopped_by_app" {
+		t.Fatalf("tenant-stopped run StopReason = %q, want stopped_by_app", out.StopReason)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("model calls = %d, want 3: the tenant stop applies at the next step", got)
+	}
 }
 
 // TestSpaceMoveAppliesNextStep (SPC-3, moving half): an S2 skill stop is in
 // force; a running run in S1 is not stopped; UpdateThreadSettings moves the
 // thread to S2; the run is stopped at its next step; an S1 stop no longer
-// matches it. It waits for Task 5's CheckRun.
+// matches it.
 func TestSpaceMoveAppliesNextStep(t *testing.T) {
-	t.Skip("needs Task 5")
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+	var gate modelGate
+	var calls atomic.Int32
+	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
+		calls.Store(n)
+		gate.pause()
+		if n == 1 {
+			return toolCall("noop", "{}")
+		}
+		return text("done")
+	})
+	tool := &appNoopTool{}
+	f := newSpaceControlsFixture(t, llmSrv, tools.NewRegistry(tool))
+	v1 := appTestSettings("t1", "s1", "sp1", "o1", 1)
+	f.create(v1)
+	f.stopSkill("stop", "sp2", 1)
+
+	// Running in S1 is not stopped by the S2 stop.
+	gate.arm()
+	runA := f.start(v1, "run-spc-move")
+	gate.wait(f.ctx, t)
+	v2 := appTestSettings("t1", "s1", "sp2", "o1", 2)
+	f.update(v2)
+	f.stopSkill("stop", "sp1", 1)
+	gate.open()
+	if out := f.finish(runA); out.StopReason != "stopped_by_app" {
+		t.Fatalf("moved run StopReason = %q, want stopped_by_app", out.StopReason)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("model calls = %d, want 1: the run stops at the next step in S2", got)
+	}
+	if got := tool.calls.Load(); got != 0 {
+		t.Fatalf("tool ran %d times, want 0: the S2 skill stop refused it", got)
+	}
+
+	// Resume the S2 stop and leave the S1 stop in force: a run in S2 is not
+	// matched by the old S1 stop.
+	f.stopSkill("resume", "sp2", 2)
+	runB := f.start(v2, "run-spc-after-move")
+	if out := f.finish(runB); out.StopReason != "final" {
+		t.Fatalf("run after move StopReason = %q, want final: the old S1 stop no longer matches", out.StopReason)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
+	}
 }

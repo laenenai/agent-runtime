@@ -162,6 +162,10 @@ func Loop(d Durable, in LoopInput) (LoopOutput, error) {
 		}
 		completion, err := d.Model(stepID, req)
 		if err != nil {
+			if reason, stopped := stopReasonOf(err); stopped {
+				out.StopReason = reason
+				return out, nil
+			}
 			return LoopOutput{}, fmt.Errorf("agent: model step m%d: %w", i, err)
 		}
 		out.Steps = i

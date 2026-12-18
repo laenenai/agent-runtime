@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 const (
@@ -37,7 +40,8 @@ type Watcher struct {
 
 	mu         sync.RWMutex
 	switches   map[string]Switch
-	staleSince time.Time // zero while connected
+	failed     map[string]string // undecodable app record key -> tenant key
+	staleSince time.Time         // zero while connected
 
 	readyOnce sync.Once
 	ready     chan struct{}
@@ -59,6 +63,7 @@ func NewWatcher(ctx context.Context, js jetstream.JetStream) (*Watcher, error) {
 	w := &Watcher{
 		js:       js,
 		switches: make(map[string]Switch),
+		failed:   make(map[string]string),
 		ready:    make(chan struct{}),
 		subs:     make(map[chan Switch]struct{}),
 	}
@@ -77,7 +82,11 @@ func (w *Watcher) Snapshot() Snapshot {
 	for key, sw := range w.switches {
 		m[key] = sw
 	}
-	return Snapshot{switches: m}
+	failed := make(map[string]bool, len(w.failed))
+	for _, tenant := range w.failed {
+		failed[tenant] = true
+	}
+	return Snapshot{switches: m, failedTenants: failed}
 }
 
 // Subscribe returns a channel receiving every applied put, and a function that
@@ -167,6 +176,7 @@ func (w *Watcher) run(ctx context.Context) {
 // snapshot and keeps the previous one available until that load completes.
 func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh <-chan nats.Status) {
 	fresh := make(map[string]Switch)
+	freshFailed := make(map[string]string)
 	pending := make([]Switch, 0)
 	loading := true
 
@@ -196,6 +206,7 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 			if entry == nil {
 				w.mu.Lock()
 				w.switches = fresh
+				w.failed = freshFailed
 				w.mu.Unlock()
 				loading = false
 				w.readyOnce.Do(func() { close(w.ready) })
@@ -210,8 +221,34 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 				w.mu.Lock()
 				if loading {
 					delete(fresh, key)
+					delete(freshFailed, key)
 				} else {
 					delete(w.switches, key)
+					delete(w.failed, key)
+				}
+				w.mu.Unlock()
+				continue
+			}
+			if strings.HasPrefix(key, "app.") || strings.HasPrefix(key, "appcancel.") {
+				// App-control records share the watcher's Ready gate: the first
+				// snapshot is not complete until they have been read too. An
+				// undecodable record fails closed for its whole tenant key and
+				// is counted.
+				valid := appcontrols.ValidStoredRecord(key, entry.Value())
+				tenant, attributed := appcontrols.TenantKeyOfKey(key)
+				if !valid {
+					telemetry.Metrics().AppRefusals.Add(ctx, telemetry.AppTyp("control"), telemetry.RefusalReason("record_undecodable"))
+				}
+				w.mu.Lock()
+				switch {
+				case loading && valid:
+					delete(freshFailed, key)
+				case loading && attributed:
+					freshFailed[key] = tenant.String()
+				case valid:
+					delete(w.failed, key)
+				case attributed:
+					w.failed[key] = tenant.String()
 				}
 				w.mu.Unlock()
 				continue

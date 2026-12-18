@@ -238,7 +238,9 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	// ControlService shares the run-token verifier: its roles come from the
 	// token, never from a request header.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
-	mux.Handle(controlPath, controlHandler)
+	// ControlService carries app-signed control commands, which may pin the
+	// issuer's client certificate; expose the peer chain like the App API.
+	mux.Handle(controlPath, appPeerTLS(controlHandler))
 	// ThreadService is App's API: its calls carry a App-signed document, not a
 	// run token, so it deliberately has no run-token interceptor. The handler
 	// verifies the document and, when the issuer pins one, the client
