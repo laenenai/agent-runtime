@@ -90,11 +90,11 @@ type ThreadServiceClient interface {
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ShredThread makes everything the runtime holds about a thread unreadable
 	// at once, by destroying the thread's key, and removes it physically within
-	// 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
+	// 24 hours (README §12.7). It carries an app-control+jwt with action "shred"
 	// and target kind "thread". The thread ends. Repeating it is a no-op.
 	ShredThread(context.Context, *connect.Request[v1.ShredThreadRequest]) (*connect.Response[v1.ShredThreadResponse], error)
 	// ShredRun does the same for one run, by destroying the run's key (README
-	// §12.7). It carries a app-control+jwt with action "shred" and target kind
+	// §12.7). It carries an app-control+jwt with action "shred" and target kind
 	// "run". A running run is cancelled first. Repeating it is a no-op.
 	ShredRun(context.Context, *connect.Request[v1.ShredRunRequest]) (*connect.Response[v1.ShredRunResponse], error)
 }
@@ -228,11 +228,11 @@ type ThreadServiceHandler interface {
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ShredThread makes everything the runtime holds about a thread unreadable
 	// at once, by destroying the thread's key, and removes it physically within
-	// 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
+	// 24 hours (README §12.7). It carries an app-control+jwt with action "shred"
 	// and target kind "thread". The thread ends. Repeating it is a no-op.
 	ShredThread(context.Context, *connect.Request[v1.ShredThreadRequest]) (*connect.Response[v1.ShredThreadResponse], error)
 	// ShredRun does the same for one run, by destroying the run's key (README
-	// §12.7). It carries a app-control+jwt with action "shred" and target kind
+	// §12.7). It carries an app-control+jwt with action "shred" and target kind
 	// "run". A running run is cancelled first. Repeating it is a no-op.
 	ShredRun(context.Context, *connect.Request[v1.ShredRunRequest]) (*connect.Response[v1.ShredRunResponse], error)
 }

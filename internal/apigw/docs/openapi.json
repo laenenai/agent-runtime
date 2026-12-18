@@ -1347,7 +1347,7 @@
           "App protocol"
         ],
         "summary": "ShredRun",
-        "description": "ShredRun does the same for one run, by destroying the run's key (README\n §12.7). It carries a app-control+jwt with action \"shred\" and target kind\n \"run\". A running run is cancelled first. Repeating it is a no-op.",
+        "description": "ShredRun does the same for one run, by destroying the run's key (README\n §12.7). It carries an app-control+jwt with action \"shred\" and target kind\n \"run\". A running run is cancelled first. Repeating it is a no-op.",
         "operationId": "laenenai.agentruntime.threads.v1.ThreadService.ShredRun",
         "parameters": [
           {
@@ -1409,7 +1409,7 @@
           "App protocol"
         ],
         "summary": "ShredThread",
-        "description": "ShredThread makes everything the runtime holds about a thread unreadable\n at once, by destroying the thread's key, and removes it physically within\n 24 hours (README §12.7). It carries a app-control+jwt with action \"shred\"\n and target kind \"thread\". The thread ends. Repeating it is a no-op.",
+        "description": "ShredThread makes everything the runtime holds about a thread unreadable\n at once, by destroying the thread's key, and removes it physically within\n 24 hours (README §12.7). It carries an app-control+jwt with action \"shred\"\n and target kind \"thread\". The thread ends. Repeating it is a no-op.",
         "operationId": "laenenai.agentruntime.threads.v1.ThreadService.ShredThread",
         "parameters": [
           {
