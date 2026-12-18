@@ -27,7 +27,7 @@ def test_jcs_vectors() -> None:
     action_vectors = doc["action_hash"]
     assert isinstance(canonical_vectors, list)
     assert isinstance(action_vectors, list)
-    assert len(canonical_vectors) + len(action_vectors) == 27
+    assert len(canonical_vectors) + len(action_vectors) == 34
 
     for vector in canonical_vectors:
         name = vector["name"]
@@ -57,9 +57,9 @@ def test_jcs_vectors() -> None:
                 "tool": vector["tool"],
                 "arguments": json.loads(vector["arguments"]),
             }
-            canonical = jcs.canonicalize(
-                json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            )
+            # canonicalize_value: the wrapper adds a level the profile's depth
+            # limit does not count.
+            canonical = jcs.canonicalize_value(manifest)
             assert canonical.decode("utf-8") == expect["canonical"], name
             assert digest_hex(canonical) == expect["action_hash"], name
 

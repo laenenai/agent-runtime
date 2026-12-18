@@ -412,11 +412,17 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	// request and never invents a second phrase.
 	canonical, sum := canonicalArguments(arguments)
 	// The action hash binds the approval to exactly this tool and these
-	// arguments (§9.1). A profile refusal (unsafe_number, duplicate_key, ...)
+	// arguments (§9.1). A profile refusal (unsafe_number, duplicate_key,
+	// too_deep, ...)
 	// refuses the approval request itself and ends the tool call with that
 	// reason code; no approval.requested event is published.
 	actionHash, err := appauth.ActionHash(call.Name, arguments)
 	if err != nil {
+		return approvalOutcomeDenied, err.Error(), nil
+	}
+	// Arguments too large for the approval_requested signal's arguments_json
+	// (65,536 characters of JCS) cannot be approved (§9.1, change P-1).
+	if err := appauth.CheckArgumentsSize(arguments); err != nil {
 		return approvalOutcomeDenied, err.Error(), nil
 	}
 	var labelPtr *labels.Label
@@ -938,7 +944,10 @@ func canonicalArguments(raw json.RawMessage) (json.RawMessage, string) {
 // declared target it is "<verb> <value>", the verb being the tool name's last
 // underscore-separated word; otherwise it is a random code the model cannot
 // predict. The value is bounded and stripped of control characters, so it can
-// be printed and typed as one line.
+// be printed and typed as one line. A phrase that is not printable ASCII falls
+// back to the random code: the contract's confirmation fields accept only
+// ^[\x20-\x7E]{0,200}$ (change P-1), and a bidi or zero-width character
+// could make the phrase read as something else.
 func approvalPhrase(toolName, targetArg string, args json.RawMessage) (string, error) {
 	if targetArg != "" {
 		var values map[string]any
@@ -949,8 +958,9 @@ func approvalPhrase(toolName, targetArg string, args json.RawMessage) (string, e
 					verb = toolName[i+1:]
 				}
 				value = sanitisePhraseValue(value)
-				if verb != "" && value != "" {
-					return verb + " " + truncateRunes(value, 64), nil
+				phrase := verb + " " + truncateRunes(value, 64)
+				if verb != "" && value != "" && printableASCII(phrase) {
+					return phrase, nil
 				}
 			}
 		}
@@ -1006,6 +1016,16 @@ func sanitisePhraseValue(value string) string {
 		b.WriteRune(r)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// printableASCII reports whether s holds only bytes 0x20 to 0x7E.
+func printableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // truncateRunes bounds s to n characters without splitting one.

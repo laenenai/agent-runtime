@@ -1024,6 +1024,7 @@ type ApproveRequest struct {
 	// Confirmation is the typed phrase the approval.requested event showed.
 	// It is required for a destructive tool's approved=true answer and is
 	// ignored otherwise. The phrase comes from the runtime, never the model.
+	// Printable ASCII, at most 200 characters (README §9).
 	Confirmation string `protobuf:"bytes,4,opt,name=confirmation,proto3" json:"confirmation,omitempty"`
 	// AppApproval is the compact JWS (typ "app-approval+jwt") carrying Kin's
 	// decision (§9). RunId, ApprovalId and Approved must then match it. A

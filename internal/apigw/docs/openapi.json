@@ -538,7 +538,9 @@
           "confirmation": {
             "type": "string",
             "title": "confirmation",
-            "description": "Confirmation is the typed phrase the approval.requested event showed.\n It is required for a destructive tool's approved=true answer and is\n ignored otherwise. The phrase comes from the runtime, never the model."
+            "maxLength": 200,
+            "pattern": "^[\\x20-\\x7E]{0,200}$",
+            "description": "Confirmation is the typed phrase the approval.requested event showed.\n It is required for a destructive tool's approved=true answer and is\n ignored otherwise. The phrase comes from the runtime, never the model.\n Printable ASCII, at most 200 characters (README §9)."
           },
           "appApproval": {
             "type": "string",

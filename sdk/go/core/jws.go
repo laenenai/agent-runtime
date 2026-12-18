@@ -319,7 +319,7 @@ func allowedPayloadMembers(typ string) map[string]bool {
 		return set("iss", "aud", "tenant", "run", "jti", "iat", "exp")
 	case TypCall:
 		return set("iss", "aud", "app", "sub", "tenant", "space", "thread", "mjti",
-			"act", "scope", "jti", "iat", "exp", "agent", "grant")
+			"act", "scope", "jti", "iat", "exp", "agent", "grant", "sig", "sseq")
 	case TypJobCall:
 		return set("iss", "aud", "app", "tenant", "job", "act", "scope", "jti", "iat", "exp")
 	case TypConnectCall:

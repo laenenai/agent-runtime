@@ -694,3 +694,70 @@ func TestNoSecretInErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyCallTokenSignalBinding proves a run.signal token must carry sig
+// and sseq (a signal_id and a seq from 1 to 2^53 - 1), and that no other scope
+// may carry either (contract §2.5, §17; change P-1).
+func TestVerifyCallTokenSignalBinding(t *testing.T) {
+	t.Parallel()
+	priv, keys, kid := edTestKey(t)
+	now := objNow
+	sig := "sg_" + strings.Repeat("a", 32)
+	signalClaims := func() map[string]any {
+		c := validCallClaims(now)
+		c["aud"] = "kin-agents"
+		c["scope"] = core.ScopeRunSignal
+		c["sig"] = sig
+		c["sseq"] = 7
+		return c
+	}
+	signalExpect := core.NewCallExpect(objIssuer, objDeployment, "kin-agents", core.ScopeRunSignal, "runtime")
+
+	raw := signEdJWT(t, priv, kid, core.TypCall, signalClaims())
+	got, err := core.VerifyCallToken(raw, keys, signalExpect, now)
+	if err != nil {
+		t.Fatalf("VerifyCallToken: %v, want success", err)
+	}
+	if got.Sig != sig || got.SSeq != 7 {
+		t.Fatalf("sig, sseq = %q, %d, want %q, 7", got.Sig, got.SSeq, sig)
+	}
+	raw = signEdJWT(t, priv, kid, core.TypCall, func() map[string]any {
+		c := signalClaims()
+		c["sseq"] = core.MaxSignalSeq
+		return c
+	}())
+	if _, err := core.VerifyCallToken(raw, keys, signalExpect, now); err != nil {
+		t.Fatalf("sseq = 2^53 - 1: %v, want success", err)
+	}
+
+	refused := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"missing_sig", func(c map[string]any) { delete(c, "sig") }},
+		{"missing_sseq", func(c map[string]any) { delete(c, "sseq") }},
+		{"bad_sig", func(c map[string]any) { c["sig"] = "sg_" + strings.Repeat("A", 32) }},
+		{"zero_sseq", func(c map[string]any) { c["sseq"] = 0 }},
+		{"sseq_over_bound", func(c map[string]any) { c["sseq"] = int64(core.MaxSignalSeq) + 1 }},
+		{"fraction_sseq", func(c map[string]any) { c["sseq"] = 1.5 }},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			c := signalClaims()
+			tc.mutate(c)
+			raw := signEdJWT(t, priv, kid, core.TypCall, c)
+			if _, err := core.VerifyCallToken(raw, keys, signalExpect, now); !errors.Is(err, core.ErrVerify) {
+				t.Fatalf("error = %v, want ErrVerify", err)
+			}
+		})
+	}
+	t.Run("sig_on_other_scope", func(t *testing.T) {
+		c := validCallClaims(now)
+		c["sig"] = sig
+		c["sseq"] = 7
+		raw := signEdJWT(t, priv, kid, core.TypCall, c)
+		if _, err := core.VerifyCallToken(raw, keys, callExpect(), now); !errors.Is(err, core.ErrVerify) {
+			t.Fatalf("error = %v, want ErrVerify", err)
+		}
+	})
+}

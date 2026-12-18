@@ -215,6 +215,7 @@ pub struct ApproveRequest {
     /// Confirmation is the typed phrase the approval.requested event showed.
     /// It is required for a destructive tool's approved=true answer and is
     /// ignored otherwise. The phrase comes from the runtime, never the model.
+    /// Printable ASCII, at most 200 characters (README §9).
     #[prost(string, tag = "4")]
     pub confirmation: ::prost::alloc::string::String,
     /// AppApproval is the compact JWS (typ "app-approval+jwt") carrying Kin's

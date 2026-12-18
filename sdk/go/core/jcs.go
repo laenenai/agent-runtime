@@ -6,7 +6,9 @@
 // app-runtime-v1 profile of the contract (README §9.1). The input must be
 // UTF-8 I-JSON: duplicate object members, lone surrogates and non-JSON input
 // are refused. A number whose written magnitude exceeds 2^53, or that is not
-// finite as a double, is refused. One error sentinel names each refusal.
+// finite as a double, is refused. Arrays and objects nested deeper than
+// MaxDepth are refused before any other rule but UTF-8 validity. One error
+// sentinel names each refusal.
 package core
 
 import (
@@ -27,7 +29,12 @@ var (
 	ErrDuplicateKey  = errors.New("duplicate_key")
 	ErrLoneSurrogate = errors.New("lone_surrogate")
 	ErrUnsafeNumber  = errors.New("unsafe_number")
+	ErrTooDeep       = errors.New("too_deep")
 )
+
+// MaxDepth is the deepest nesting of arrays and objects the profile accepts
+// (README §9.1): a bare scalar has depth 0, "[]" depth 1.
+const MaxDepth = 64
 
 // maxSafe is 2^53, the largest magnitude the profile accepts.
 var maxSafe = new(big.Rat).SetInt64(1 << 53)
@@ -54,6 +61,16 @@ func Canonicalize(v []byte) ([]byte, error) {
 	if !utf8.Valid(v) {
 		return nil, ErrInvalidJSON
 	}
+	if err := checkDepth(v); err != nil {
+		return nil, err
+	}
+	return canonicalizeChecked(v)
+}
+
+// canonicalizeChecked canonicalizes valid UTF-8 whose depth the caller has
+// already bounded. ActionHash uses it for the {"v","tool","arguments"}
+// wrapper, which adds one level the profile's limit does not count.
+func canonicalizeChecked(v []byte) ([]byte, error) {
 	p := parser{data: v}
 	p.skipSpace()
 	out, err := p.value()
@@ -65,6 +82,38 @@ func Canonicalize(v []byte) ([]byte, error) {
 		return nil, ErrInvalidJSON
 	}
 	return out, nil
+}
+
+// checkDepth refuses input whose arrays and objects, counted outside
+// strings, nest deeper than MaxDepth. It runs before parsing, so the refusal
+// does not depend on where else the input breaks a rule, and the recursive
+// parser never goes deeper than MaxDepth.
+func checkDepth(v []byte) error {
+	depth := 0
+	inString, escaped := false, false
+	for _, c := range v {
+		switch {
+		case inString:
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '[' || c == '{':
+			depth++
+			if depth > MaxDepth {
+				return ErrTooDeep
+			}
+		case c == ']' || c == '}':
+			depth--
+		}
+	}
+	return nil
 }
 
 type parser struct {

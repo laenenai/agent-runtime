@@ -801,6 +801,76 @@ mod ring_tests {
     }
 
     #[test]
+    fn verify_call_token_signal_binding() {
+        // run.signal tokens carry sig and sseq; other scopes carry neither
+        // (contract §2.5, §17; change P-1).
+        let ed = EdFixture::new("ed-kid");
+        let keys = ed.keys();
+        let now = 1_700_000_000i64;
+        let sig = format!("sg_{}", "a".repeat(32));
+        let expect = CallExpect::new(
+            "agent-runtime:test",
+            "https://app.example",
+            "kin-agents",
+            "run.signal",
+        );
+        let signal = |f: &dyn Fn(&mut Value)| {
+            let mut c = call_claims(now);
+            c["aud"] = Value::from("kin-agents");
+            c["scope"] = Value::from("run.signal");
+            c["sig"] = Value::from(sig.clone());
+            c["sseq"] = Value::from(7);
+            f(&mut c);
+            ed_call(&ed, &c)
+        };
+        let claims = verify_call_token(&signal(&|_| {}), &keys, &expect, now).unwrap();
+        assert_eq!(claims.sig.as_deref(), Some(sig.as_str()));
+        assert_eq!(claims.sseq, Some(7));
+        let top = signal(&|v| v["sseq"] = Value::from((1i64 << 53) - 1));
+        assert_eq!(
+            verify_call_token(&top, &keys, &expect, now).unwrap().sseq,
+            Some((1i64 << 53) - 1)
+        );
+
+        type Patch = Box<dyn Fn(&mut Value)>;
+        let refused: Vec<(&str, Patch)> = vec![
+            (
+                "missing sig",
+                Box::new(|v| {
+                    v.as_object_mut().unwrap().remove("sig");
+                }),
+            ),
+            (
+                "missing sseq",
+                Box::new(|v| {
+                    v.as_object_mut().unwrap().remove("sseq");
+                }),
+            ),
+            ("null sig", Box::new(|v| v["sig"] = Value::Null)),
+            (
+                "bad sig",
+                Box::new(|v| v["sig"] = Value::from(format!("sg_{}", "A".repeat(32)))),
+            ),
+            ("zero sseq", Box::new(|v| v["sseq"] = Value::from(0))),
+            (
+                "sseq over the bound",
+                Box::new(|v| v["sseq"] = Value::from(1i64 << 53)),
+            ),
+            ("fraction sseq", Box::new(|v| v["sseq"] = Value::from(1.5))),
+        ];
+        for (name, patch) in refused {
+            let err = verify_call_token(&signal(&*patch), &keys, &expect, now).unwrap_err();
+            assert_eq!(format!("{err:?}"), "Claims", "{name}");
+        }
+
+        let mut other = call_claims(now);
+        other["sig"] = Value::from(sig.clone());
+        other["sseq"] = Value::from(7);
+        let err = verify_call_token(&ed_call(&ed, &other), &keys, &call_expect(), now).unwrap_err();
+        assert_eq!(format!("{err:?}"), "Claims");
+    }
+
+    #[test]
     fn verify_call_token_rules() {
         let ed = EdFixture::new("ed-kid");
         let keys = ed.keys();

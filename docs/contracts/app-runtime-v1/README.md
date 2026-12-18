@@ -467,6 +467,7 @@ The runtime signs it; the app verifies it on every call it receives (§3,
 | `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
 | `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `run.signal` (§17); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b), `connect.report` (§12d.4), `commands.sync` and `connections.report` (§12d.6) |
 | `agent`, `grant` | copied unchanged from the run's message token; absent when it has none |
+| `sig`, `sseq` | **`run.signal` only, and required there** (change P-1): the `signal_id` and the `seq` of the one `ReportRunSignal` request the token is minted for (§17); `sseq` is an integer from 1 to 2^53 − 1. Absent on every other scope; a token of another scope that carries either is refused |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
 
@@ -1082,7 +1083,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   | `action_hash` | §9.1, of the pending action |
   | `approver` | the opaque id of the person who decided |
   | `decision` | `approve` or `reject` |
-  | `confirmation` | the typed phrase, for a destructive tool's `approve`; else empty |
+  | `confirmation` | the typed phrase, for a destructive tool's `approve`; else empty. Printable ASCII, `^[\x20-\x7E]{0,200}$` (change P-1), here, in `ApproveRequest.confirmation` and in the `approval_requested` signal: a person reads and types it, and a control, bidi or zero-width character could make it read as something else. The runtime never generates another: a target value outside printable ASCII falls back to a random code |
   | `jti` | one-time |
   | `iat`, `exp` | `exp − iat` ≤ 300 s |
 
@@ -1146,17 +1147,31 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
     finite as a double, is refused (`unsafe_number`)**, because two such
     values can hash the same after parsing. This includes `1e21` and
     `9007199254740992.5`; `9007199254740992` (2^53) itself is accepted;
+  - **arrays and objects nested deeper than 64 are refused (`too_deep`;
+    change P-1)**: a bare scalar has depth 0 and `[]` depth 1. The depth is
+    counted outside strings before the input is parsed, so this refusal
+    comes before every other code but invalid UTF-8 (`invalid_json`). For an
+    action hash the limit applies to the arguments; the
+    `{"v", "tool", "arguments"}` wrapper's own level is not counted;
   - keys sort by UTF-16 code units (so U+1F600 sorts before U+FB33), strings
     keep every character literally except `"`, `\`, `\b`, `\f`, `\n`, `\r`,
     `\t` and `\u00xx` below U+0020, and numbers use ECMAScript's form
     (`1.0` → `1`, `1e3` → `1000`, `-0` → `0`, `1e-7` → `1e-7`).
 - An action that the profile refuses cannot be approved: the runtime refuses
   the approval request itself and ends the tool call with that reason code.
+- **An action whose arguments' JCS form is longer than 65,536 characters
+  (Unicode code points) cannot be approved either** (change P-1): the runtime
+  refuses the approval request and ends the tool call with
+  `arguments_too_large`. That is the bound of the `approval_requested`
+  signal's `arguments_json` (§17), so every approval the runtime asks for
+  fits the signal.
 - The runtime puts its own `action_hash` in the event, and Kin recomputes it
   before showing the card; a mismatch is not shown.
 - **Test vectors** are in [`fixtures/jcs-vectors.json`](fixtures/jcs-vectors.json):
   RFC 8785's key-order example, nested and non-ASCII keys, string escapes and
-  non-BMP characters, number forms, each refusal, and action hashes. The
+  non-BMP characters, number forms, each refusal, the depth limit (64
+  accepted, 65 refused, brackets inside strings not counted), and action
+  hashes. The
   expected strings were written by hand from RFC 8785;
   `python3 -I reference/check_jcs.py` checks the reference profile
   ([`reference/jcs.py`](reference/jcs.py)) against them, and
@@ -2760,7 +2775,9 @@ matters to that app's API.
   - the request carries `signal_id`, the run id, the run's `mjti`, the signal
     `seq`, and one of the bodies below (`ReportRunSignalRequest`, with
     `ApprovalRequestedSignal`, `ApprovalResolvedSignal` or `RunStoppedSignal`;
-    the answer is `ReportRunSignalResponse`). **`signal_id`** is deterministic:
+    the answer is `ReportRunSignalResponse`). `seq` is an integer from 1 to
+    2^53 − 1 (9,007,199,254,740,991): it also travels as the token's `sseq`
+    JWT number, and the §9.1 profile refuses larger integers. **`signal_id`** is deterministic:
     `"sg_"` + the first 32 hex characters of
     `sha256(run_id ‖ 0x00 ‖ transition)`, where `transition` is
     `approval_requested/<approval_id>`,
@@ -2774,7 +2791,14 @@ matters to that app's API.
       signal carries**, so Kin's recomputation over them must match.
       **Interim:** until the runtime's phase R2 maps qualified names, `tool`
       carries the runtime's own tool name (not yet the §12c form), and the
-      hash is computed over exactly that string;
+      hash is computed over exactly that string. **`tool` matches
+      `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`** (change P-1; also
+      `PendingAction.tool` in `LandRun`), which admits the interim names
+      (`write_file`), §12c names (`mcp/con_<ULID>/…`) and TG-3's
+      `<provider>/<tool>`, and nothing but ASCII letters, digits and
+      `. _ : / -`: a control, bidi or zero-width character could otherwise make
+      a destructive tool read as a harmless one on an approval card.
+      `arguments_json` is at most 65,536 characters (§9.1);
     - `approval_resolved`: approval id and outcome `decided`, `held`,
       `cancelled` or `expired`;
     - `run_stopped`: the outcome and a reason from this closed list:
@@ -2869,6 +2893,15 @@ matters to that app's API.
   token's `mjti`, which it recorded when it signed the message token (§2.9),
   and binds the run id from the first signal it accepts. A body whose `mjti`
   or run id differs from the token's run binding answers 400, counted.
+- **The token binds the body** (change P-1). Each attempt's call token
+  carries `sig` = the request's `signal_id` and `sseq` = its `seq` (§2.5).
+  Before it looks at `signal_id` or `seq` against what it has applied, the
+  receiver recomputes `signal_id` from the run id and the body's
+  transition, and refuses with `invalid_argument` when the recomputed id,
+  the request's `signal_id` and the token's `sig` are not all equal, or the
+  request's `seq` differs from the token's `sseq`. So a captured token cannot
+  carry another body, and cannot re-post its own signal with a larger `seq`
+  (which would make every later signal `STALE`).
 - **Retries and drop.** Retries back off from 1 s, doubling to 5 minutes,
   until acknowledged or until `max(the run's maximum life, held_until) + 24
   h` (the §2.9 window); then the signal is dropped, counted on a metric and
@@ -3353,7 +3386,7 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | The gap | §2.2 and §17 define `RunService.GetRunStatus` and `app.agents.v1.RunSignals.ReportRunSignal` in prose, but no proto defined either, so neither side could generate a client or server for them. |
-| The change | `laenenai/agentruntime/v1/runtime.proto`: `RunService.GetRunStatus` (`NO_SIDE_EFFECTS`) with `GetRunStatusRequest {tenant, run_id}` and `GetRunStatusResponse {state, held_until}`, `state` a closed enum (`running`, `awaiting_approval`, `held`, `ended`, `unknown`). `tenant` is a field because the call carries no signed object and another tenant's run must answer `not_found`; it is named as the watch token's `tenant` claim. `app/agents/v1/agents.proto`: service `RunSignals.ReportRunSignal` (`IDEMPOTENT`; errors `UNAUTHENTICATED`, `INVALID_ARGUMENT`, `RATE_LIMITED`, `UNAVAILABLE`, no new `AgentsError` value) with `ReportRunSignalRequest {signal_id, run_id, mjti, seq, oneof body}`, the bodies `ApprovalRequestedSignal`, `ApprovalResolvedSignal` and `RunStoppedSignal`, the enums `ApprovalOutcome`, `RunStopOutcome` and `RunStopReason`, and `ReportRunSignalResponse.Result` (`ACCEPTED`, `DUPLICATE`, `STALE`). The arguments travel as `arguments_json`, the JCS text of the arguments object (§9.1), so the app recomputes `action_hash` over exactly what the runtime hashed; the label is `app.threads.v1.SensitivityLabel`; `tool` declares no pattern because of §17's interim runtime tool names. |
-| Wire | Additive: one new method on the runtime's `RunService` and one new service in `app.agents.v1`; no existing field, number or name changes. |
-| Conformance | No new case: SIG-1..25, CAP-9 and the §17 prose already cover both calls; SIG-5 and SIG-23 read `GetRunStatusResponse`, SIG-1 and SIG-11 read `ApprovalRequestedSignal`. |
-| Rules | **One rule added:** §17 named `run_stopped`'s outcome without its values. The outcome is now the closed set `cancelled`, `stopped`, `failed`, fixed by the reason (`cancelled` for `stopped_by_app`, `thread_ended`, `stopped_by_operator`; `failed` for `failed`; `stopped` otherwise), and a mismatched pair is `invalid_argument`. `RunOutcome` is not reused: it has no `cancelled` (a cancelled run does not land) and has values `run_stopped` never sends. Otherwise the protos carry exactly §17's fields. |
+| The change | `laenenai/agentruntime/v1/runtime.proto`: `RunService.GetRunStatus` (`NO_SIDE_EFFECTS`) with `GetRunStatusRequest {tenant, run_id}` and `GetRunStatusResponse {state, held_until}`, `state` a closed enum (`running`, `awaiting_approval`, `held`, `ended`, `unknown`). `tenant` is a field because the call carries no signed object and another tenant's run must answer `not_found`; it is named as the watch token's `tenant` claim. `app/agents/v1/agents.proto`: service `RunSignals.ReportRunSignal` (`IDEMPOTENT`; errors `UNAUTHENTICATED`, `INVALID_ARGUMENT`, `RATE_LIMITED`, `UNAVAILABLE`, no new `AgentsError` value) with `ReportRunSignalRequest {signal_id, run_id, mjti, seq, oneof body}`, the bodies `ApprovalRequestedSignal`, `ApprovalResolvedSignal` and `RunStoppedSignal`, the enums `ApprovalOutcome`, `RunStopOutcome` and `RunStopReason`, and `ReportRunSignalResponse.Result` (`ACCEPTED`, `DUPLICATE`, `STALE`). The arguments travel as `arguments_json`, the JCS text of the arguments object (§9.1), so the app recomputes `action_hash` over exactly what the runtime hashed; the label is `app.threads.v1.SensitivityLabel`. |
+| Wire | Additive: one new method on the runtime's `RunService`, one new service in `app.agents.v1`, and the claims `sig` (15) and `sseq` (16) in `CallTokenClaims`; no existing field, number or name changes. Bounds tightened on existing fields: `PendingAction.tool` (the pattern below, which widens it to interim and TG-3 names and narrows nothing a qualified name used), and `ApproveRequest.confirmation` and `ApprovalCommand.confirmation` (printable ASCII). |
+| Conformance | SIG-1..25, CAP-9 and the §17 prose cover both calls (SIG-5 and SIG-23 read `GetRunStatusResponse`, SIG-1 and SIG-11 read `ApprovalRequestedSignal`). New after Kin's review: SIG-26 (oversize arguments), SIG-27 (depth over 64), SIG-28 (a tool with a control, bidi or zero-width character), SIG-29 (a confirmation outside printable ASCII), SIG-30 (`sig` mismatch), SIG-31 (`sseq` mismatch), SIG-32 (`seq` and `sseq` bounds), SIG-33 (a body whose recomputed `signal_id` differs). APR-1 covers the new depth vectors in `fixtures/jcs-vectors.json`. |
+| Rules | **One rule added:** §17 named `run_stopped`'s outcome without its values. The outcome is now the closed set `cancelled`, `stopped`, `failed`, fixed by the reason (`cancelled` for `stopped_by_app`, `thread_ended`, `stopped_by_operator`; `failed` for `failed`; `stopped` otherwise), and a mismatched pair is `invalid_argument`. `RunOutcome` is not reused: it has no `cancelled` (a cancelled run does not land) and has values `run_stopped` never sends. **Rules added after Kin's review:** (1) §9.1: arrays and objects nested deeper than 64 are refused (`too_deep`), counted before parsing (`reference/jcs.py` and the Go, Python and Rust SDKs enforce it); an action whose arguments' JCS form exceeds 65,536 characters cannot be approved (`arguments_too_large`), the bound of `arguments_json`. (2) §17: `ApprovalRequestedSignal.tool` and `PendingAction.tool` match `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`, because a control, bidi or zero-width character could disguise a destructive tool on an approval card. (3) §9: every confirmation phrase field is printable ASCII, `^[\x20-\x7E]{0,200}$`, and the runtime falls back to a random code rather than generate another. (4) §2.5, §17: a `run.signal` call token carries `sig` (the `signal_id`) and `sseq` (the `seq`); the receiver recomputes `signal_id` from the run id and the body's transition and refuses (`invalid_argument`) unless the recomputed id, `signal_id` and `sig` agree and `seq` equals `sseq`. Kin asked for `sig`; `sseq` is added because a captured token could otherwise re-post its signal with the largest `seq` and make every later signal `STALE`. (5) `seq` is bounded to 1..2^53 − 1, because it travels as a JWT number and §9.1 refuses larger integers. |

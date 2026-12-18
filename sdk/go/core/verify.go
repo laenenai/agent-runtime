@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"regexp"
 	"time"
 )
 
@@ -120,10 +121,33 @@ func VerifyCallToken(raw string, keys JWKSet, want CallExpect, now time.Time) (C
 	if !validAgentGrant(claims.Agent, claims.Grant) {
 		return CallTokenClaims{}, verifyErr("claims")
 	}
+	if !validSignalBinding(payload, claims) {
+		return CallTokenClaims{}, verifyErr("claims")
+	}
 	if err := checkLifetime(claims.IAT, claims.EXP, MaxCallLifetime, now); err != nil {
 		return CallTokenClaims{}, err
 	}
 	return claims, nil
+}
+
+// ScopeRunSignal is the call-token scope of ReportRunSignal (contract §17).
+const ScopeRunSignal = "run.signal"
+
+// MaxSignalSeq is the largest signal seq, 2^53 - 1: seq travels as the sseq
+// JWT number, and the contract's JSON profile refuses larger integers.
+const MaxSignalSeq = 1<<53 - 1
+
+var signalIDRE = regexp.MustCompile(`^sg_[0-9a-f]{32}$`)
+
+// validSignalBinding enforces that sig and sseq are present, well formed and in
+// range on a run.signal token, and absent on every other scope.
+func validSignalBinding(payload []byte, claims CallTokenClaims) bool {
+	if claims.Scope != ScopeRunSignal {
+		return !hasMembers(payload, "sig") && !hasMembers(payload, "sseq")
+	}
+	return hasMembers(payload, "sig", "sseq") &&
+		signalIDRE.MatchString(claims.Sig) &&
+		claims.SSeq >= 1 && claims.SSeq <= MaxSignalSeq
 }
 
 // VerifyJobCallToken verifies a runtime-job-call+jwt token (contract §2.5,

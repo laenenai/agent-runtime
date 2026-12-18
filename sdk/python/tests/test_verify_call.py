@@ -257,3 +257,53 @@ def test_app_3_iss_url_refused() -> None:
     with pytest.raises(verify.VerifyError) as caught:
         verify.verify_call_token(raw, ed.keys(), expect(), NOW)
     assert caught.value.rule == "app"
+
+
+def test_verify_call_token_signal_binding() -> None:
+    """run.signal tokens carry sig and sseq; other scopes carry neither (P-1)."""
+    ed = EdFixture("ed-kid")
+    keys = ed.keys()
+    sig = "sg_" + "a" * 32
+
+    def signal_claims(patch: dict[str, object]) -> str:
+        data = copy.deepcopy(call_claims())
+        data.update({"aud": "kin-agents", "scope": "run.signal", "sig": sig, "sseq": 7})
+        for key, value in patch.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+        return sign_claims(ed, "runtime-call+jwt", data)
+
+    signal_expect = verify.CallExpect.for_issuer(
+        app_iss=APP_ISSUER,
+        deployment="agent-runtime:test",
+        aud="kin-agents",
+        scope="run.signal",
+    )
+    claims = verify.verify_call_token(signal_claims({}), keys, signal_expect, NOW)
+    assert claims.sig == sig and claims.sseq == 7
+    top = verify.verify_call_token(
+        signal_claims({"sseq": 2**53 - 1}), keys, signal_expect, NOW
+    )
+    assert top.sseq == 2**53 - 1
+
+    for patch in (
+        {"sig": None},
+        {"sseq": None},
+        {"sig": "sg_" + "A" * 32},
+        {"sseq": 0},
+        {"sseq": 2**53},
+        {"sseq": 1.5},
+    ):
+        with pytest.raises(verify.VerifyError) as caught:
+            verify.verify_call_token(signal_claims(patch), keys, signal_expect, NOW)
+        assert caught.value.rule == "claims", patch
+
+    other = copy.deepcopy(call_claims())
+    other.update({"sig": sig, "sseq": 7})
+    with pytest.raises(verify.VerifyError) as caught:
+        verify.verify_call_token(
+            sign_claims(ed, "runtime-call+jwt", other), keys, expect(), NOW
+        )
+    assert caught.value.rule == "claims"

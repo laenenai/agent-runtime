@@ -2,7 +2,9 @@
 
 Input is UTF-8 I-JSON: duplicate object members, lone surrogates and non-JSON
 input are refused. A number whose written magnitude exceeds 2^53, or that is
-not finite as a double, is refused with ``unsafe_number``.
+not finite as a double, is refused with ``unsafe_number``. Arrays and objects
+nested deeper than 64 are refused with ``too_deep`` before any other rule but
+UTF-8 validity.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import math
 from typing import Any, NoReturn
 
 SAFE = decimal.Decimal(2**53)
-CODES = ("invalid_json", "duplicate_key", "lone_surrogate", "unsafe_number")
+CODES = ("invalid_json", "duplicate_key", "lone_surrogate", "unsafe_number", "too_deep")
 
 
 class JcsError(ValueError):
@@ -79,10 +81,40 @@ def _check_strings(value: Any) -> None:
             _check_strings(item)
 
 
+MAX_DEPTH = 64
+
+
+def _check_depth(text: str) -> None:
+    """Refuse arrays and objects, counted outside strings, nested deeper than
+    MAX_DEPTH (a bare scalar has depth 0, "[]" depth 1), before parsing."""
+    depth = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > MAX_DEPTH:
+                raise JcsError("too_deep")
+        elif ch in "]}":
+            depth -= 1
+
+
 def parse(data: bytes | str) -> Any:
     """Parse one UTF-8 JSON value under the contract's input rules."""
     try:
         text = data.decode("utf-8", errors="strict") if isinstance(data, bytes) else data
+    except UnicodeDecodeError as exc:
+        raise JcsError("invalid_json") from exc
+    _check_depth(text)
+    try:
         value = json.loads(
             text,
             object_pairs_hook=_pairs,

@@ -21,6 +21,11 @@ pub const SCOPE_JOBS_REPORT: &str = "jobs.report";
 pub const SCOPE_CONNECT_REPORT: &str = "connect.report";
 pub const SCOPE_COMMANDS_SYNC: &str = "commands.sync";
 pub const SCOPE_CONNECTIONS_REPORT: &str = "connections.report";
+/// The call-token scope of `ReportRunSignal` (contract §17).
+pub const SCOPE_RUN_SIGNAL: &str = "run.signal";
+/// The largest signal seq, 2^53 - 1: seq travels as the `sseq` JWT number,
+/// and the contract's JSON profile refuses larger integers.
+pub const MAX_SIGNAL_SEQ: i64 = (1 << 53) - 1;
 
 pub const LEEWAY_SECONDS: i64 = 60;
 pub const CALL_MAX_LIFETIME_SECONDS: i64 = 60;
@@ -129,6 +134,57 @@ pub struct CallTokenClaims {
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// The signal_id of the one `ReportRunSignal` request a `run.signal`
+    /// token is minted for (contract §2.5, §17); `None` on any other scope.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sig: Option<String>,
+    /// That request's seq, 1 to 2^53 - 1; `None` on any other scope.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sseq: Option<i64>,
+}
+
+/// Deserializes a member that, when present, must hold a value: `null` is
+/// refused rather than read as absent.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// `sig` and `sseq` are required and well formed on a `run.signal` token and
+/// absent on every other scope.
+fn check_signal_binding(claims: &CallTokenClaims) -> Result<(), VerifyError> {
+    if claims.scope != SCOPE_RUN_SIGNAL {
+        if claims.sig.is_some() || claims.sseq.is_some() {
+            return Err(VerifyError::Claims);
+        }
+        return Ok(());
+    }
+    let sig_ok = claims.sig.as_deref().is_some_and(|sig| {
+        sig.len() == 35
+            && sig.starts_with("sg_")
+            && sig[3..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    let sseq_ok = claims
+        .sseq
+        .is_some_and(|sseq| (1..=MAX_SIGNAL_SEQ).contains(&sseq));
+    if sig_ok && sseq_ok {
+        Ok(())
+    } else {
+        Err(VerifyError::Claims)
+    }
 }
 
 /// Verify a `runtime-call+jwt` against the runtime's key set and endpoint
@@ -173,6 +229,7 @@ pub fn verify_call_token(
 
     check_time(claims.iat, claims.exp, now)?;
     validate_act(&claims.scope, &claims.act)?;
+    check_signal_binding(&claims)?;
     let (agent, grant) = normalize_agent_grant(claims.agent, claims.grant)?;
     claims.agent = agent;
     claims.grant = grant;

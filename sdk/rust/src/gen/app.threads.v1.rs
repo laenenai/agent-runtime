@@ -427,6 +427,15 @@ pub struct CallTokenClaims {
     /// token has none.
     #[prost(string, tag = "14")]
     pub grant: ::prost::alloc::string::String,
+    /// Sig is the signal_id of the one ReportRunSignal request the token is
+    /// minted for. Present exactly when scope is "run.signal" (README §2.5,
+    /// §17); empty otherwise.
+    #[prost(string, tag = "15")]
+    pub sig: ::prost::alloc::string::String,
+    /// Sseq is that request's seq, 1 to 2^53 - 1. Present exactly when scope is
+    /// "run.signal"; 0 (absent) otherwise.
+    #[prost(int64, tag = "16")]
+    pub sseq: i64,
 }
 /// ToolContextClaims: typ "runtime-tool-context+jwt", EdDSA, the runtime signs.
 /// Minted per tool call and sent by the tool gateway as the Agent-Context
@@ -616,7 +625,7 @@ pub struct ApprovalCommand {
     #[prost(string, tag = "10")]
     pub decision: ::prost::alloc::string::String,
     /// Confirmation is the phrase the person typed, for a destructive tool's
-    /// approve; empty otherwise.
+    /// approve; empty otherwise. Printable ASCII (README §9).
     #[prost(string, tag = "11")]
     pub confirmation: ::prost::alloc::string::String,
     /// Jti is one-time.

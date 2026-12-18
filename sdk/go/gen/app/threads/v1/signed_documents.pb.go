@@ -318,7 +318,14 @@ type CallTokenClaims struct {
 	Agent string `protobuf:"bytes,13,opt,name=agent,proto3" json:"agent,omitempty"`
 	// Grant is copied unchanged from the run's message token; empty when that
 	// token has none.
-	Grant         string `protobuf:"bytes,14,opt,name=grant,proto3" json:"grant,omitempty"`
+	Grant string `protobuf:"bytes,14,opt,name=grant,proto3" json:"grant,omitempty"`
+	// Sig is the signal_id of the one ReportRunSignal request the token is
+	// minted for. Present exactly when scope is "run.signal" (README §2.5,
+	// §17); empty otherwise.
+	Sig string `protobuf:"bytes,15,opt,name=sig,proto3" json:"sig,omitempty"`
+	// Sseq is that request's seq, 1 to 2^53 - 1. Present exactly when scope is
+	// "run.signal"; 0 (absent) otherwise.
+	Sseq          int64 `protobuf:"varint,16,opt,name=sseq,proto3" json:"sseq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -449,6 +456,20 @@ func (x *CallTokenClaims) GetGrant() string {
 		return x.Grant
 	}
 	return ""
+}
+
+func (x *CallTokenClaims) GetSig() string {
+	if x != nil {
+		return x.Sig
+	}
+	return ""
+}
+
+func (x *CallTokenClaims) GetSseq() int64 {
+	if x != nil {
+		return x.Sseq
+	}
+	return 0
 }
 
 // ToolContextClaims: typ "runtime-tool-context+jwt", EdDSA, the runtime signs.
@@ -995,7 +1016,7 @@ type ApprovalCommand struct {
 	// Decision is "approve" or "reject".
 	Decision string `protobuf:"bytes,10,opt,name=decision,proto3" json:"decision,omitempty"`
 	// Confirmation is the phrase the person typed, for a destructive tool's
-	// approve; empty otherwise.
+	// approve; empty otherwise. Printable ASCII (README §9).
 	Confirmation string `protobuf:"bytes,11,opt,name=confirmation,proto3" json:"confirmation,omitempty"`
 	// Jti is one-time.
 	Jti string `protobuf:"bytes,12,opt,name=jti,proto3" json:"jti,omitempty"`
@@ -1509,7 +1530,7 @@ const file_app_threads_v1_signed_documents_proto_rawDesc = "" +
 	"\x05Actor\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
-	"\x04hash\x18\x03 \x01(\tR\x04hash\"\xc2\x02\n" +
+	"\x04hash\x18\x03 \x01(\tR\x04hash\"\xe8\x02\n" +
 	"\x0fCallTokenClaims\x12\x10\n" +
 	"\x03iss\x18\x01 \x01(\tR\x03iss\x12\x10\n" +
 	"\x03aud\x18\x02 \x01(\tR\x03aud\x12\x10\n" +
@@ -1525,7 +1546,9 @@ const file_app_threads_v1_signed_documents_proto_rawDesc = "" +
 	"\x03iat\x18\v \x01(\x03R\x03iat\x12\x10\n" +
 	"\x03exp\x18\f \x01(\x03R\x03exp\x12\x14\n" +
 	"\x05agent\x18\r \x01(\tR\x05agent\x12\x14\n" +
-	"\x05grant\x18\x0e \x01(\tR\x05grant\"\xde\x02\n" +
+	"\x05grant\x18\x0e \x01(\tR\x05grant\x12\x10\n" +
+	"\x03sig\x18\x0f \x01(\tR\x03sig\x12\x12\n" +
+	"\x04sseq\x18\x10 \x01(\x03R\x04sseq\"\xde\x02\n" +
 	"\x11ToolContextClaims\x12\x10\n" +
 	"\x03iss\x18\x01 \x01(\tR\x03iss\x12\x10\n" +
 	"\x03aud\x18\x02 \x01(\tR\x03aud\x12\x10\n" +

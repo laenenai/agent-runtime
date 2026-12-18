@@ -8,6 +8,7 @@ syntax = "proto3";
 
 package laenenai.agentruntime.v1;
 
+import "buf/validate/validate.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1";
@@ -225,7 +226,11 @@ message ApproveRequest {
   // Confirmation is the typed phrase the approval.requested event showed.
   // It is required for a destructive tool's approved=true answer and is
   // ignored otherwise. The phrase comes from the runtime, never the model.
-  string confirmation = 4;
+  // Printable ASCII, at most 200 characters (README §9).
+  string confirmation = 4 [(buf.validate.field).string = {
+    max_len: 200
+    pattern: "^[\\x20-\\x7E]{0,200}$"
+  }];
   // AppApproval is the compact JWS (typ "app-approval+jwt") carrying Kin's
   // decision (§9). RunId, ApprovalId and Approved must then match it. A
   // non-empty value is currently refused as unimplemented.

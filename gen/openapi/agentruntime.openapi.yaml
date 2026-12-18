@@ -508,10 +508,13 @@ components:
         confirmation:
           type: string
           title: confirmation
+          maxLength: 200
+          pattern: ^[\x20-\x7E]{0,200}$
           description: |-
             Confirmation is the typed phrase the approval.requested event showed.
              It is required for a destructive tool's approved=true answer and is
              ignored otherwise. The phrase comes from the runtime, never the model.
+             Printable ASCII, at most 200 characters (README §9).
         appApproval:
           type: string
           title: app_approval

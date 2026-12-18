@@ -9,7 +9,9 @@ RFC 8785 (JSON Canonicalization Scheme), with this contract's input rules:
   surrogates (lone_surrogate), no NaN or Infinity (invalid_json);
 - every number whose WRITTEN value has a magnitude above 2^53, and every
   number that is not finite as a double, is refused (unsafe_number): two
-  such values could hash the same after parsing as doubles.
+  such values could hash the same after parsing as doubles;
+- arrays and objects nested deeper than 64 are refused (too_deep), before
+  any other rule but UTF-8 validity.
 Standard library only.
 """
 import decimal
@@ -18,7 +20,7 @@ import json
 import sys
 
 SAFE = decimal.Decimal(2 ** 53)
-CODES = ("invalid_json", "duplicate_key", "lone_surrogate", "unsafe_number")
+CODES = ("invalid_json", "duplicate_key", "lone_surrogate", "unsafe_number", "too_deep")
 
 
 class Refused(Exception):
@@ -78,10 +80,39 @@ def _check_strings(v):
             _check_strings(x)
 
 
+MAX_DEPTH = 64
+
+
+def _check_depth(text):
+    """Refuse arrays and objects, counted outside strings, nested deeper than
+    MAX_DEPTH (a bare scalar has depth 0, "[]" depth 1). It runs before
+    parsing, so the refusal does not depend on where else the input breaks a
+    rule."""
+    depth = 0
+    in_string = escaped = False
+    for c in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c in "[{":
+            depth += 1
+            if depth > MAX_DEPTH:
+                raise Refused("too_deep")
+        elif c in "]}":
+            depth -= 1
+
+
 def parse(data):
     """data: UTF-8 bytes of one JSON value."""
     try:
         text = data.decode("utf-8", errors="strict")
+        _check_depth(text)
         v = json.loads(text, object_pairs_hook=_pairs, parse_int=_number,
                        parse_float=_number, parse_constant=_bad_constant)
     except (UnicodeDecodeError, json.JSONDecodeError) as e:

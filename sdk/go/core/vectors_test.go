@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/laenenai/agent-runtime/sdk/go/core"
@@ -34,6 +35,8 @@ func jcsRefusal(code string) error {
 		return core.ErrLoneSurrogate
 	case "unsafe_number":
 		return core.ErrUnsafeNumber
+	case "too_deep":
+		return core.ErrTooDeep
 	default:
 		return nil
 	}
@@ -81,8 +84,8 @@ func loadJCSVectors(t testing.TB) jcsVectorFile {
 func TestJCSVectors(t *testing.T) {
 	t.Parallel()
 	f := loadJCSVectors(t)
-	if got := len(f.Canonical) + len(f.ActionHash); got != 27 {
-		t.Fatalf("vectors: got %d, want 27", got)
+	if got := len(f.Canonical) + len(f.ActionHash); got != 34 {
+		t.Fatalf("vectors: got %d, want 34", got)
 	}
 	for _, v := range f.Canonical {
 		v := v
@@ -110,6 +113,15 @@ func TestJCSVectors(t *testing.T) {
 			}
 			if got != v.Expect.ActionHash {
 				t.Fatalf("action hash: got %s, want %s", got, v.Expect.ActionHash)
+			}
+			if digestHex([]byte(v.Expect.Canonical)) != v.Expect.ActionHash {
+				t.Fatalf("vector's canonical form does not hash to its action hash")
+			}
+			// The wrapper adds a level the profile's depth limit does not
+			// count, so arguments at the limit cannot be re-canonicalized as a
+			// whole document.
+			if strings.HasPrefix(v.Name, "depth-") {
+				return
 			}
 			input := fmt.Sprintf(`{"v":1,"tool":%q,"arguments":%s}`, v.Tool, v.Arguments)
 			checkJCSVector(t, input, v.Expect, digestHex([]byte(v.Expect.Canonical)))

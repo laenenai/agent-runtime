@@ -223,6 +223,7 @@ pub fn action_hash_value(tool: &str, arguments: &Value) -> Result<String, Digest
     if !arguments.is_object() {
         return Err(DigestError::Jcs(JcsError::InvalidJson));
     }
+    jcs::check_value_depth(arguments)?;
     let body = json!({
         "v": 1,
         "tool": tool,

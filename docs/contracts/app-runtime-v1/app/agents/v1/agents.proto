@@ -81,8 +81,14 @@ service RunSignals {
   // run answers STALE, anything else is applied and answers ACCEPTED; all
   // three end that signal's delivery. The app deduplicates on (deployment,
   // run, signal_id), never on the call token's jti, so a re-send changes
-  // nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
-  // token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+  // nothing: IDEMPOTENT. The call token binds the body: its sig claim is the
+  // signal_id and its sseq claim the seq (README §2.5). The app recomputes
+  // signal_id from run_id and the body's transition and refuses as
+  // AGENTS_ERROR_INVALID_ARGUMENT a request whose recomputed signal_id,
+  // signal_id and the token's sig are not all equal, or whose seq differs
+  // from the token's sseq; it does so before checking signal_id or seq
+  // against what it has applied. A body whose mjti or run_id differs from
+  // the call token's run binding is refused the same way; an
   // unknown, out-of-window or shredded run's mjti fails the call token
   // (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
   // max(the run's maximum life, held_until) plus 24 hours (README §2.9),
@@ -114,7 +120,9 @@ enum AgentsError {
     guidance: "Mint a fresh call token with the scope this method names."
   }];
   // The request breaks a declared bound. For ReportRunSignal also: the body's
-  // mjti or run_id differs from the call token's run binding (README §17).
+  // mjti or run_id differs from the call token's run binding, or its
+  // recomputed signal_id, signal_id, the token's sig, seq and the token's
+  // sseq disagree (README §17).
   AGENTS_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
     connect_code: "invalid_argument"
     guidance: "Fix the field named in the detail; the value is never echoed."
@@ -443,13 +451,15 @@ message PendingAction {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Tool is the qualified tool name.
+  // Tool is the tool's name as the approval.requested event carried it: a
+  // qualified name (README §12c, including TG-3's <provider>/<tool>), or
+  // until R2 the runtime's own name. Printable ASCII only (README §17).
   string tool = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
     }
   ];
   // ActionHash is the action hash v1 (README §9.1).
@@ -523,8 +533,12 @@ message ReportRunSignalRequest {
   // Seq is the signal's per-run sequence, assigned by the run's outbox:
   // strictly increasing per run, with gaps, in the order the states changed.
   // The app compares it as "greater than the last applied", never "the next
-  // one".
-  uint64 seq = 4 [(buf.validate.field).uint64 = {gt: 0}];
+  // one". From 1 to 2^53 - 1: it also travels as the call token's sseq
+  // claim, a JWT number (README §17).
+  uint64 seq = 4 [(buf.validate.field).uint64 = {
+    gte: 1
+    lte: 9007199254740991
+  }];
   // Body is the signal. Exactly one is set.
   oneof body {
     option (buf.validate.oneof).required = true;
@@ -551,15 +565,19 @@ message ApprovalRequestedSignal {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Tool is the tool's qualified name (README §12c), exactly the string
-  // action_hash covers. No pattern is declared: until the runtime's phase R2
-  // maps qualified names, it carries the runtime's own tool name (README
-  // §17, interim).
+  // Tool is the tool's qualified name (README §12c, including TG-3's
+  // <provider>/<tool>), exactly the string action_hash covers; until the
+  // runtime's phase R2 maps qualified names, the runtime's own tool name
+  // (README §17, interim). The pattern admits all three and nothing but
+  // ASCII letters, digits and . _ : / -, so no control, bidi or zero-width
+  // character can make a destructive tool read as another on an approval
+  // card.
   string tool = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
     (buf.validate.field).string = {
-      min_len: 1
       max_len: 128
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
     }
   ];
   // ArgumentsJson is the tool call's arguments object as JSON text: its JCS
@@ -571,10 +589,15 @@ message ApprovalRequestedSignal {
   // not recompute the hash over what the runtime hashed. The app recomputes
   // action_hash by parsing this text under the §9.1 profile and
   // canonicalising {"v":1,"tool":tool,"arguments":<it>}; a mismatch is not
-  // shown. The arguments may carry data at the run's label.
+  // shown. The arguments may carry data at the run's label. At most 65,536
+  // characters: the runtime refuses a larger tool call before it asks
+  // (arguments_too_large, README §9.1).
   string arguments_json = 3 [
     (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
-    (buf.validate.field).string = {min_len: 2}
+    (buf.validate.field).string = {
+      min_len: 2
+      max_len: 65536
+    }
   ];
   // ActionHash is the action hash v1 (README §9.1) over exactly tool and
   // arguments_json.
@@ -591,9 +614,13 @@ message ApprovalRequestedSignal {
   // Confirmation is the phrase a person must type to approve a destructive
   // tool, generated by the runtime, never by the model; empty for any other
   // tool. An approving app-approval+jwt carries it in its confirmation claim.
+  // Printable ASCII, at most 200 characters: a person reads it and types it.
   string confirmation = 6 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
-    (buf.validate.field).string = {max_len: 200}
+    (buf.validate.field).string = {
+      max_len: 200
+      pattern: "^[\\x20-\\x7E]{0,200}$"
+    }
   ];
   // ExpiresAt is when the pending approval stops waiting
   // (approval_wait_seconds after the request).

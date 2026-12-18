@@ -2,7 +2,9 @@
 //!
 //! Input is UTF-8 I-JSON: duplicate object members, lone surrogates and
 //! non-JSON input are refused. A number whose written magnitude exceeds 2^53,
-//! or that is not finite as a double, is refused with `unsafe_number`.
+//! or that is not finite as a double, is refused with `unsafe_number`. Arrays
+//! and objects nested deeper than [`MAX_DEPTH`] are refused with `too_deep`,
+//! before any other rule but UTF-8 validity.
 
 use serde_json::Value;
 
@@ -17,7 +19,13 @@ pub enum JcsError {
     LoneSurrogate,
     #[error("unsafe_number")]
     UnsafeNumber,
+    #[error("too_deep")]
+    TooDeep,
 }
+
+/// The deepest nesting of arrays and objects the profile accepts (README
+/// §9.1): a bare scalar has depth 0, `[]` depth 1.
+pub const MAX_DEPTH: usize = 64;
 
 impl JcsError {
     /// The refusal code used in the contract vectors.
@@ -27,6 +35,7 @@ impl JcsError {
             Self::DuplicateKey => "duplicate_key",
             Self::LoneSurrogate => "lone_surrogate",
             Self::UnsafeNumber => "unsafe_number",
+            Self::TooDeep => "too_deep",
         }
     }
 }
@@ -34,6 +43,7 @@ impl JcsError {
 /// Canonicalize one UTF-8 JSON value.
 pub fn canonicalize(raw: &[u8]) -> Result<Vec<u8>, JcsError> {
     let text = std::str::from_utf8(raw).map_err(|_| JcsError::InvalidJson)?;
+    check_depth(text.as_bytes())?;
     let mut parser = Parser {
         data: text.as_bytes(),
         pos: 0,
@@ -45,6 +55,55 @@ pub fn canonicalize(raw: &[u8]) -> Result<Vec<u8>, JcsError> {
         return Err(JcsError::InvalidJson);
     }
     Ok(out)
+}
+
+/// Refuses input whose arrays and objects, counted outside strings, nest
+/// deeper than [`MAX_DEPTH`]. It runs before parsing, so the refusal does not
+/// depend on where else the input breaks a rule.
+fn check_depth(data: &[u8]) -> Result<(), JcsError> {
+    let mut depth = 0usize;
+    let (mut in_string, mut escaped) = (false, false);
+    for &c in data {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                in_string = false;
+            }
+        } else if c == b'"' {
+            in_string = true;
+        } else if c == b'[' || c == b'{' {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return Err(JcsError::TooDeep);
+            }
+        } else if c == b']' || c == b'}' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a parsed value whose arrays and objects nest deeper than
+/// [`MAX_DEPTH`], the same limit `canonicalize` applies to bytes.
+pub fn check_value_depth(value: &Value) -> Result<(), JcsError> {
+    fn walk(value: &Value, depth: usize) -> Result<(), JcsError> {
+        let children: Box<dyn Iterator<Item = &Value>> = match value {
+            Value::Array(items) => Box::new(items.iter()),
+            Value::Object(map) => Box::new(map.values()),
+            _ => return Ok(()),
+        };
+        if depth + 1 > MAX_DEPTH {
+            return Err(JcsError::TooDeep);
+        }
+        for child in children {
+            walk(child, depth + 1)?;
+        }
+        Ok(())
+    }
+    walk(value, 0)
 }
 
 /// Canonicalize an owned `serde_json::Value`.

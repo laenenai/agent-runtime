@@ -24,6 +24,9 @@ _CONTRACT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _APP_KEY_RE = re.compile(r"^ap_[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _AGENT_ID_RE = re.compile(r"^[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}$")
+_SIGNAL_ID_RE = re.compile(r"^sg_[0-9a-f]{32}$")
+SCOPE_RUN_SIGNAL = "run.signal"
+MAX_SIGNAL_SEQ = 2**53 - 1
 _TOOL_LEAF_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -110,6 +113,10 @@ class CallTokenClaims:
     exp: int
     agent: str | None = None
     grant: str | None = None
+    # sig and sseq bind a run.signal token to one ReportRunSignal request (its
+    # signal_id and seq, README §2.5, §17); None on every other scope.
+    sig: str | None = None
+    sseq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -413,8 +420,10 @@ _CALL_ALLOWED = {
     "exp",
     "agent",
     "grant",
+    "sig",
+    "sseq",
 }
-_CALL_REQUIRED = _CALL_ALLOWED - {"agent", "grant"}
+_CALL_REQUIRED = _CALL_ALLOWED - {"agent", "grant", "sig", "sseq"}
 _TOOL_ALLOWED = {
     "iss",
     "aud",
@@ -486,6 +495,7 @@ def verify_call_token(
         _fail("act")
     _validate_act(scope, act)
     agent, grant = _normalize_agent_grant(agent_raw, grant_raw)
+    sig, sseq = _signal_binding(obj, scope)
     _check_time(iat, exp, now)
     return CallTokenClaims(
         iss=iss,
@@ -503,7 +513,22 @@ def verify_call_token(
         exp=exp,
         agent=agent,
         grant=grant,
+        sig=sig,
+        sseq=sseq,
     )
+
+
+def _signal_binding(obj: dict[str, Any], scope: str) -> tuple[str | None, int | None]:
+    """sig and sseq: required and well formed on run.signal, absent elsewhere."""
+    if scope != SCOPE_RUN_SIGNAL:
+        if "sig" in obj or "sseq" in obj:
+            _fail("claims")
+        return None, None
+    sig = _str_field(obj, "sig")
+    sseq = _int_field(obj, "sseq")
+    if not _SIGNAL_ID_RE.match(sig) or not 1 <= sseq <= MAX_SIGNAL_SEQ:
+        _fail("claims")
+    return sig, sseq
 
 
 def verify_tool_token(

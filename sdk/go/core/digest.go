@@ -92,7 +92,9 @@ func ActionHash(tool string, args json.RawMessage) (string, error) {
 	manifest = append(manifest, canonicalArgs...)
 	manifest = append(manifest, '}')
 
-	canonical, err := Canonicalize(manifest)
+	// The arguments' depth was checked above; the wrapper's own level is not
+	// counted (README §9.1).
+	canonical, err := canonicalizeChecked(manifest)
 	if err != nil {
 		return "", err
 	}

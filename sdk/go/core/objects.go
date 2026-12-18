@@ -230,6 +230,11 @@ type CallTokenClaims struct {
 	EXP    int64  `json:"exp"`
 	Agent  string `json:"agent,omitempty"`
 	Grant  string `json:"grant,omitempty"`
+	// Sig and SSeq bind a run.signal token to one ReportRunSignal request:
+	// its signal_id and its seq (contract §2.5, §17). Present exactly when
+	// Scope is ScopeRunSignal.
+	Sig  string `json:"sig,omitempty"`
+	SSeq int64  `json:"sseq,omitempty"`
 }
 
 // JobCallTokenClaims is the payload of a runtime-job-call+jwt token (contract

@@ -425,8 +425,14 @@ class RunSignals(Protocol):
         run answers STALE, anything else is applied and answers ACCEPTED; all
         three end that signal's delivery. The app deduplicates on (deployment,
         run, signal_id), never on the call token's jti, so a re-send changes
-        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
-        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        nothing: IDEMPOTENT. The call token binds the body: its sig claim is the
+        signal_id and its sseq claim the seq (README §2.5). The app recomputes
+        signal_id from run_id and the body's transition and refuses as
+        AGENTS_ERROR_INVALID_ARGUMENT a request whose recomputed signal_id,
+        signal_id and the token's sig are not all equal, or whose seq differs
+        from the token's sseq; it does so before checking signal_id or seq
+        against what it has applied. A body whose mjti or run_id differs from
+        the call token's run binding is refused the same way; an
         unknown, out-of-window or shredded run's mjti fails the call token
         (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
         max(the run's maximum life, held_until) plus 24 hours (README §2.9),
@@ -488,8 +494,14 @@ class RunSignalsClient(ConnectClient):
         run answers STALE, anything else is applied and answers ACCEPTED; all
         three end that signal's delivery. The app deduplicates on (deployment,
         run, signal_id), never on the call token's jti, so a re-send changes
-        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
-        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        nothing: IDEMPOTENT. The call token binds the body: its sig claim is the
+        signal_id and its sseq claim the seq (README §2.5). The app recomputes
+        signal_id from run_id and the body's transition and refuses as
+        AGENTS_ERROR_INVALID_ARGUMENT a request whose recomputed signal_id,
+        signal_id and the token's sig are not all equal, or whose seq differs
+        from the token's sseq; it does so before checking signal_id or seq
+        against what it has applied. A body whose mjti or run_id differs from
+        the call token's run binding is refused the same way; an
         unknown, out-of-window or shredded run's mjti fails the call token
         (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
         max(the run's maximum life, held_until) plus 24 hours (README §2.9),
@@ -524,8 +536,14 @@ class RunSignalsSync(Protocol):
         run answers STALE, anything else is applied and answers ACCEPTED; all
         three end that signal's delivery. The app deduplicates on (deployment,
         run, signal_id), never on the call token's jti, so a re-send changes
-        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
-        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        nothing: IDEMPOTENT. The call token binds the body: its sig claim is the
+        signal_id and its sseq claim the seq (README §2.5). The app recomputes
+        signal_id from run_id and the body's transition and refuses as
+        AGENTS_ERROR_INVALID_ARGUMENT a request whose recomputed signal_id,
+        signal_id and the token's sig are not all equal, or whose seq differs
+        from the token's sseq; it does so before checking signal_id or seq
+        against what it has applied. A body whose mjti or run_id differs from
+        the call token's run binding is refused the same way; an
         unknown, out-of-window or shredded run's mjti fails the call token
         (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
         max(the run's maximum life, held_until) plus 24 hours (README §2.9),
@@ -581,8 +599,14 @@ class RunSignalsClientSync(ConnectClientSync):
         run answers STALE, anything else is applied and answers ACCEPTED; all
         three end that signal's delivery. The app deduplicates on (deployment,
         run, signal_id), never on the call token's jti, so a re-send changes
-        nothing: IDEMPOTENT. A body whose mjti or run_id differs from the call
-        token's run binding is refused as AGENTS_ERROR_INVALID_ARGUMENT; an
+        nothing: IDEMPOTENT. The call token binds the body: its sig claim is the
+        signal_id and its sseq claim the seq (README §2.5). The app recomputes
+        signal_id from run_id and the body's transition and refuses as
+        AGENTS_ERROR_INVALID_ARGUMENT a request whose recomputed signal_id,
+        signal_id and the token's sig are not all equal, or whose seq differs
+        from the token's sseq; it does so before checking signal_id or seq
+        against what it has applied. A body whose mjti or run_id differs from
+        the call token's run binding is refused the same way; an
         unknown, out-of-window or shredded run's mjti fails the call token
         (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
         max(the run's maximum life, held_until) plus 24 hours (README §2.9),

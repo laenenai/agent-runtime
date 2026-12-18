@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
@@ -103,7 +104,30 @@ func hashRefusal(code string) error {
 		return core.ErrLoneSurrogate
 	case "unsafe_number":
 		return core.ErrUnsafeNumber
+	case "too_deep":
+		return core.ErrTooDeep
 	default:
 		return nil
+	}
+}
+
+// TestCheckArgumentsSize proves arguments whose JCS form exceeds 65,536
+// characters are refused as arguments_too_large, counted in characters, not
+// bytes (README §9.1, change P-1).
+func TestCheckArgumentsSize(t *testing.T) {
+	t.Parallel()
+	// {"a":"<n chars>"} is n + 8 characters.
+	at := `{"a":"` + strings.Repeat("x", appauth.MaxArgumentsChars-8) + `"}`
+	if err := appauth.CheckArgumentsSize(json.RawMessage(at)); err != nil {
+		t.Fatalf("65,536 characters: %v, want accepted", err)
+	}
+	over := `{"a":"` + strings.Repeat("x", appauth.MaxArgumentsChars-7) + `"}`
+	if err := appauth.CheckArgumentsSize(json.RawMessage(over)); !errors.Is(err, appauth.ErrArgumentsTooLarge) {
+		t.Fatalf("65,537 characters: %v, want arguments_too_large", err)
+	}
+	// Two-byte characters: 65,536 characters is more than 65,536 bytes.
+	wide := `{"a":"` + strings.Repeat("\u00e9", appauth.MaxArgumentsChars-8) + `"}`
+	if err := appauth.CheckArgumentsSize(json.RawMessage(wide)); err != nil {
+		t.Fatalf("65,536 two-byte characters: %v, want accepted", err)
 	}
 }
