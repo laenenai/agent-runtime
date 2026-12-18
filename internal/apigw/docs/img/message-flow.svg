@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 650" width="900" height="650" role="img" aria-labelledby="t d">
   <title id="t">Lifecycle of a message</title>
-  <desc id="d">Sequence diagram with three lifelines: the app, the runtime behind apigw, and the app's callback endpoints. 1: the app calls CreateThread with a signed thread settings document and gets the thread id, settings version and capability snapshot. 2: the app calls SendMessage with a signed message token and gets a run id. 3: with the context capability the runtime calls GetRunContext. The run then makes model calls, tool calls and sandbox calls; with the signals capability it pushes run signals. 4: the app watches the run with WatchRun and a watch token, or polls GetRunStatus, and receives the run events up to RUN_FINISHED. 5: with the landing capability the runtime lands the run with LandRun.</desc>
+  <desc id="d">Sequence diagram with three lifelines: the app, the runtime behind apigw, and the app's callback endpoints. 1: the app calls CreateThread with a signed thread settings document and gets the thread id, settings version and capability snapshot. 2: the app calls the threads.v1 SendMessage with a signed message token whose messages digest covers the messages sent, the full history without the context capability or the one new message with it, and gets a run id. 3: with the context capability the runtime calls GetRunContext. The run then makes model calls, tool calls and sandbox calls; with the signals capability it pushes run signals. 4: the app watches the run with WatchRun and a watch token, or polls GetRunStatus, and receives the run events up to RUN_FINISHED. 5: with the landing capability the runtime lands the run with LandRun.</desc>
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#1d4ed8"/>
@@ -43,8 +43,8 @@
     <line x1="130" y1="224" x2="447" y2="224" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr)"/>
     <text x="142" y="216" font-size="12" font-weight="700">2. SendMessage</text>
     <text x="250" y="216" font-size="11" fill="#334155">Bearer app-message+jwt</text>
-    <text x="142" y="241" font-size="11" fill="#334155">without context: full history + history digest</text>
-    <text x="142" y="256" font-size="11" fill="#334155">with context: the new message only</text>
+    <text x="142" y="241" font-size="11" fill="#334155">without context: full history, messages digest</text>
+    <text x="142" y="256" font-size="11" fill="#334155">with context: the new message, messages digest</text>
     <line x1="450" y1="286" x2="133" y2="286" stroke="#15803d" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrg)"/>
     <text x="142" y="279" font-size="11" fill="#15803d">run_id</text>
 

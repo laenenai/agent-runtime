@@ -41,24 +41,29 @@ and any subset is allowed.
 
 - **Minimal (no capabilities).** The runtime uses its own skills directory and
   the issuer's `default_tools`. Your app sends the whole history in
-  `SendMessage`, bound by a signed **history digest**. The runtime makes **no**
+  `SendMessage`, bound by the message token's **`messages` digest**, and
+  exports leave through the **output grant** you send with it (bound by the
+  `outputs` claim). The runtime makes **no**
   calls to you. Approvals happen **in-run only**, a missed one is refused, and
   runs are never held. You learn state from `WatchRun` and `GetRunStatus` *(R3)*.
 - **Full (Kin-like, all nine).** Your app serves context, skills, memory,
   files and jobs, receives landings and pushed run signals, brokers per-person
   tool connections and answers the restore sweep. `SendMessage` then carries
-  only the new message.
+  only the new message, and the `messages` digest covers that one message.
+
+Every app signs a `messages` digest: what changes with `context` is only which
+messages the request carries (see **Sending a message** below).
 
 | Capability | When declared, your app implements | Built-in default when absent | Phase |
 |---|---|---|---|
-| `context` | `app.agents.v1.AgentContext/GetRunContext` (history, focus, pinned, `allowed_tools`) and `app.threads.v1.ThreadSettingsDelivery/GetThreadSettings`; scopes `run.context`, `threads.settings` | History comes in `SendMessage.messages`, bound by the message token's `history` digest and counted at the thread's ceiling label. `allowed_tools` = the issuer's `default_tools` (empty by default). No settings fetch: push `UpdateThreadSettings` before sending a message with a newer `settings_version`, or the message is refused | R4 (`GetThreadSettings`: on main) |
+| `context` | `app.agents.v1.AgentContext/GetRunContext` (history, focus, pinned, `allowed_tools`) and `app.threads.v1.ThreadSettingsDelivery/GetThreadSettings`; scopes `run.context`, `threads.settings` | The full history comes in `SendMessage.messages`, bound by the message token's `messages` digest and counted at the thread's ceiling label. `allowed_tools` = the issuer's `default_tools` (empty by default). No settings fetch: push `UpdateThreadSettings` before sending a message with a newer `settings_version`, or the message is refused | R4 (`GetThreadSettings`: on main) |
 | `skills` | `app.skills.v1.SkillDelivery` (`GetSuggestedSkills`, `GetStatus`, `SearchSkills`) and the bundle GET; scopes `skills.*` | The runtime's per-app `skills_dir`, hash-pinned (skill hash v1); every tenant of the app sees every skill in it | R2 |
 | `memory` | `app.memory.v1.MemoryTools` and `DataTools`; scopes `memory.*`, `data.*` | No memory or data tools | R4 |
 | `landing` | `app.agents.v1.RunLanding/LandRun` and `GetTranscriptGrant`; scopes `run.land`, `run.transcript_grant` | Results stay in run events (`WatchRun`, 8 days) and output grants; no transcript upload | R4 |
 | `signals` | `app.agents.v1.RunSignals/ReportRunSignal`; scope `run.signal` | Nothing pushed; you learn state through `WatchRun` and `GetRunStatus` | R3 |
-| `connections` | Connection descriptors, connect intents (`app-connect+jwt`), `ReportConnectCompleted`, `ReportSecretOutdated`; you call `PutConnection` and `ConfirmConnect` | No outside tool credentials; outside tools either need none or are not offered | R7 |
+| `connections` | Connection descriptors, connect intents (`app-connect+jwt`), `ReportConnectCompleted`, `ReportSecretOutdated`; you call `PutConnection` and `ConfirmConnect`. You write each connection's secret (write-only) to the vault mount for your app, `conn/<ak>/data/<tk>/<connection_id>`, before sending its descriptor (§12d.2) | No outside tool credentials; outside tools either need none or are not offered | R7 |
 | `jobs` | Job documents (`app-job+jwt`) and `ReportJobResult`; you call `RunJob` | No jobs | R6 |
-| `files` | `app.files.v1` `GetFileLink` and `GetOutputGrant`; scopes `files.read`, `files.write` | Input links and an output grant in `SendMessage` only; nothing is fetched or granted mid-run | R6 |
+| `files` | `app.files.v1` `GetFileLink` and `GetOutputGrant`; scopes `files.read`, `files.write` | Input links (`inputFiles`) and an output grant (`outputGrant`, bound by the `outputs` claim) in `SendMessage` only; nothing is fetched or granted mid-run. With `files` declared, an `outputGrant` in `SendMessage` is refused | R6 (the `SendMessage` output grant: on main) |
 | `restore` | `app.threads.v1` `ListCommandsSince`; scope `commands.sync` | The runtime replays your applied commands from its own command journal (signed envelopes only, sealed per tenant, kept 31 days) | R8 |
 
 These rules follow from the capabilities:
@@ -91,6 +96,8 @@ within 5 s:
 deployment_id: agent-runtime:prod-eu-1        # your objects' aud
 issuers:
   - iss: https://app.example.com               # your issuer id
+    name: example-app                          # the `app` label in metrics (R3)
+    litellm_key_ref: model-keys/example-app    # optional: your own model key (R3)
     jwks_url: https://app.example.com/.well-known/jwks.json
     client_cert_sha256: "<hex>"                # required in production
     dev: false                                 # production refuses dev: true
@@ -102,6 +109,20 @@ issuers:
       landing: {endpoint: https://app.example.com/svc, audience: app-agents}
 ```
 
+- `name` *(R3, change T-1)* is required: `^[a-z][a-z0-9-]{1,30}$`, unique
+  across entries, and not shaped like an id (no `con_`, `run_`, `tn_`, `ap_`,
+  … prefix, no ULID, no long hex run). Choose it with the operator, and never
+  derive it from a tenant, person or organisation. It is the `app` label on
+  the runtime's metrics and an attribute on its spans and logs: the only app
+  identity in telemetry. Changing it in `artctl issuers apply` needs
+  `--confirm`.
+- `litellm_key_ref` *(R3, change T-1)* is optional and must be exactly
+  `model-keys/<name>`, with the entry's own `name`; the key itself lives in
+  the runtime's OpenBao, never in this file. When set, your app's model calls
+  use that key; otherwise they use the deployment key. A configured key that
+  cannot be read refuses the model call (`model_key_unavailable`), with no
+  fallback. Every model call carries LiteLLM metadata `{app: <name>, tenancy:
+  <keyed tag>}` and nothing else.
 - Every capability needs an `endpoint` and an `audience`, and the endpoint's
   origin must equal the origin of your `iss`. You choose your audiences, with
   two limits: they must be unique across entries, and one audience may not
@@ -117,7 +138,7 @@ other `alg`, `none` included, and ignores `jku`/`x5u`/`x5c`/`jwk` headers.
 | Object (`typ`) | Sent with | Key claims | Max `exp − iat` |
 |---|---|---|---|
 | `app-thread-settings+jwt` | `CreateThread`, `UpdateThreadSettings` (`settings`) | `iss`, `aud`, `iat`, `thread`, `tenant`, `owner`, optional `space`, `settings_version`, `ceiling`, `limits`, `approval_wait_seconds`, `approval_hold_seconds`, `model_policy`, optional `ctx` | No `exp`. At most 8 KiB; ordered by `settings_version` |
-| `app-message+jwt` | `SendMessage` (`Authorization: Bearer`) | `iss`, `aud`, `sub`, `tenant`, `thread`, `settings_version`, `jti` (becomes the run's `mjti`), `inputs` when files are sent, `history` (required without `context`, refused with it), optional `agent`, `grant`, `ctx` | 900 s |
+| `app-message+jwt` | `threads.v1.ThreadService/SendMessage` (`Authorization: Bearer`) | `iss`, `aud`, `sub`, `tenant`, `thread`, `settings_version`, `jti` (becomes the run's `mjti`), `messages` (**required for every app**), `inputs` exactly when input files are sent, `outputs` exactly when an output grant is sent, optional `agent`, `grant`, `ctx`. A `history` member is refused as unknown | 900 s |
 | `app-approval+jwt` *(R3)* | `RunService/Approve` (`app_approval`) | `iss`, `aud`, `tenant`, `thread`, `mjti`, `run`, `approval`, `action_hash`, `approver`, `decision`, `confirmation`, `jti` | 300 s |
 | `app-control+jwt` *(R3)* | `ControlService/ApplyAppControl` (`command`); `ShredThread`/`ShredRun` | `iss`, `aud`, `tenant`, `action`, `target`, `reason`, `seq`, `decided`, `duration_seconds`, `jti` | 300 s |
 | `app-watch+jwt` *(R3)* | `RunService/WatchRun` (`Authorization: Bearer`) | `iss`, `aud`, `tenant`, `run`, `jti` | 60 s |
@@ -154,13 +175,25 @@ labels (§15).
 **Checklist**
 
 - [ ] An issuer entry with the JWKS URL, deployment id, client-certificate
-      pin and the capabilities you serve, each with `endpoint` and `audience`.
+      pin, a `name` (and, if you bring your own model key,
+      `litellm_key_ref: model-keys/<name>`) and the capabilities you serve,
+      each with `endpoint` and `audience`.
 - [ ] An ES256 signer for settings, message, approval, control and watch
       objects, with one `jti` space per issuer and `aud` = the deployment id.
 - [ ] A settings outbox that retries `UpdateThreadSettings` until it is
       acknowledged.
-- [ ] Without `context`: the full history and its `history` digest (pinned
-      form and vectors in `conformance/history-vectors.json`).
+- [ ] Runs started with `laenenai.agentruntime.threads.v1.ThreadService/SendMessage`,
+      not the legacy v1 call.
+- [ ] A `messages` digest in every message token, built in the pinned form
+      (snake_case, all six members, defaults written out; not protojson):
+      over the one new message with `context`, the full history without it,
+      the empty list for a continuation (vectors in
+      `conformance/messages-vectors.json`).
+- [ ] `inputs` exactly when the request has input files, `outputs` exactly
+      when it has an output grant (without `files` only), each a full digest.
+- [ ] Input links and output grants on hosts the operator has put on
+      `INPUT_URL_HOSTS` / `OUTPUT_URL_HOSTS`, over https, answering without
+      redirects.
 - [ ] Approvals: show `tool` and the arguments, recompute `action_hash`
       (§9.1), sign the decision, and re-sign it on retry.
 - [ ] Controls: a `seq` per `(tenant, target)` from a database counter,
@@ -177,7 +210,7 @@ apigw speaks the Connect protocol: every operation is an HTTP `POST` to
 `/<package>.<Service>/<Method>`.
 
 ```bash
-curl -s -X POST https://runtime.example.com/laenenai.agentruntime.v1.ThreadService/SendMessage \
+curl -s -X POST https://runtime.example.com/laenenai.agentruntime.threads.v1.ThreadService/SendMessage \
   --cert app.crt --key app.key \
   -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' \
   -H "Authorization: Bearer $MESSAGE_TOKEN" \
@@ -192,11 +225,13 @@ curl -s -X POST https://runtime.example.com/laenenai.agentruntime.v1.ThreadServi
   Connect client does this for you.
 - JSON follows the protobuf mapping: lowerCamelCase names (proto names are
   accepted), 64-bit integers as strings, `bytes` as base64.
-- Thread calls are in `laenenai.agentruntime.threads.v1.ThreadService`
-  (`CreateThread`, `UpdateThreadSettings`, `ShredThread`, `ShredRun`). Run
-  calls are in `laenenai.agentruntime.v1`: `ThreadService/SendMessage`,
+- Thread calls are in `laenenai.agentruntime.threads.v1.ThreadService`:
+  `CreateThread`, `UpdateThreadSettings`, `SendMessage`, `ListModels`,
+  `ShredThread` and `ShredRun`. Run calls are in `laenenai.agentruntime.v1`:
   `RunService/WatchRun`, `RunService/Approve`, `RunService/GetRunStatus`
-  *(R3)* and `ControlService/ApplyAppControl`.
+  *(R3)* and `ControlService/ApplyAppControl`. The v1
+  `ThreadService/SendMessage` and `ThreadService/ListModels` are legacy (see
+  the end of this page): apps do not use them.
 
 ### Lifecycle of a message
 
@@ -207,17 +242,22 @@ curl -s -X POST https://runtime.example.com/laenenai.agentruntime.v1.ThreadServi
    `thread_id`, `settings_version` and the **capability snapshot**. To change
    a setting, send a new version with `UpdateThreadSettings`. A tightening
    applies from the next step, a loosening from the next run.
-2. **SendMessage** with a fresh message token as Bearer.
+2. **SendMessage** (`laenenai.agentruntime.threads.v1.ThreadService/SendMessage`)
+   with a fresh message token as Bearer. The request has `threadId`,
+   `messages`, `inputFiles`, `outputGrant` and `continuation`; there is no
+   model field, because the model comes from the signed thread settings.
    - Without `context`, `messages` is the whole conversation, oldest first and
-     ending with a user message. The token's `history` is
-     `"sha256:" + hex(sha256(JCS({"v":1,"messages":[...]})))` over it. Each
-     message's `label` is included, and the ceiling is the floor.
+     ending with a user message. Each message's `label` is included, and the
+     ceiling is the floor.
    - With `context`, send exactly one new user message.
+   - Either way, the token's `messages` claim is the digest of exactly the
+     messages sent (see **Sending a message** below).
    - Files go in `inputFiles` (presigned `GET` links, bound by the `inputs`
-     digest) and `outputGrant` (a presigned `POST` plus your `age`
-     recipient; exports are encrypted to it).
+     digest). Without `files`, exports leave through `outputGrant` (a
+     presigned `POST` plus your `age` recipient, bound by the `outputs`
+     digest; exports are encrypted to it).
 
-   The answer is the `run_id`.
+   The answer is the `run_id`; record it against the token's `jti` (`mjti`).
 3. **The run.** With `context`, the runtime first calls `GetRunContext`
    *(R4)*. The run then makes model calls (LiteLLM), tool calls (agentgateway)
    and sandbox calls (sandboxd) within the thread's `limits`. With `signals`,
@@ -248,6 +288,93 @@ know.
 
 Events are kept for 8 days. An `afterSeq` older than that answers
 `out_of_range` with `events_expired`.
+
+### Sending a message
+
+**The request shape (every app, HIS-9).** A `SendMessage` carries messages or
+a `continuation`, never both and never neither. A continuation carries no
+`inputFiles`, but it may carry an `outputGrant` (a grant sent with the first
+message has often expired by the time a held run resumes). The token does not
+say whether a request is a continuation, so the runtime enforces these rules
+itself; a request that breaks them is `invalid_argument`.
+
+| App | `messages` in the request | The token's `messages` digest covers |
+|---|---|---|
+| With `context` | Exactly one new user message | That one message |
+| Without `context` | The full history, oldest first, ending with a user message | The full history |
+| Continuation (any app) | None | The empty list: `{"messages":[],"v":1}` |
+
+**The `messages` digest (§2.4).** `"sha256:"` + lowercase hex of SHA-256 over
+the JCS form (§9.1) of `{"v":1,"messages":[…]}`, in request order. Each
+message is a JSON object with **all six members**, snake_case names and
+defaults written out:
+
+```
+{"id": string, "role": string, "content": string,
+ "tool_calls": [{"id": string, "name": string, "arguments_json": string}],
+ "tool_call_id": string, "label": string}
+```
+
+An unset string is `""`, no tool calls is `[]`, and `arguments_json` stays a
+string. This is **not protojson**: camelCase names or omitted defaults give a
+different digest, which is refused. Check your encoder against
+`conformance/messages-vectors.json` (including `single-new-message` and
+`empty-continuation`); `reference/check_messages.py` reproduces the vectors.
+The token holds only the digest, so the 2 KiB cap holds whatever the history
+length.
+
+**`inputs` and `outputs`.** Each is either absent or a full `sha256:` digest;
+the runtime recomputes it and refuses (`unauthenticated`) a mismatch, a claim
+without its request field, or a field without its claim.
+
+- `inputs` is the input manifest digest (§11.1) over `inputFiles`. Each input
+  file has a `sha256` and a label (`level`, `compartments`).
+- `outputs` is `"sha256:"` + hex(SHA-256(JCS(`{"v":1,"url":…,"fields":[{"name":…,"value":…},…],"max_bytes":…,"expires_unix":…,"recipient":…}`)))
+  over the request's `outputGrant`: every member present, `fields` in request
+  order, `expires` in whole seconds, an empty `recipient` as `""` (vector
+  `output_grant_vectors` in `conformance/messages-vectors.json`). The `grant`
+  claim is unrelated: it names an agent's standing grant.
+
+**The output grant (HIS-10).** It is only for apps **without** `files`; an app
+with `files` gets upload grants from `GetOutputGrant`, and an `outputGrant` in
+its `SendMessage` is refused (`invalid_argument`), never ignored. The grant is
+an S3 presigned `POST`: `url`, `fields` (an ordered list, with a `key` field
+containing `${filename}`), `maxBytes` (> 0, at most 5 GiB), `expires` (whole
+seconds, in the future) and `recipient` (an `age` X25519 key; empty only for a
+tenant that opted out of output encryption).
+
+**URL safety, inputs and outputs alike.** The runtime fetches input links and
+posts exports under one destination policy:
+
+- the host must be on the operator's allowlist: `INPUT_URL_HOSTS` for input
+  links, `OUTPUT_URL_HOSTS` for output grants (exact host, optionally with a
+  port; an empty list refuses everything);
+- `https` only, no userinfo; plain `http` only on a development deployment
+  (`INPUT_ALLOW_PRIVATE` / `OUTPUT_ALLOW_PRIVATE`);
+- every address the host resolves to is checked after DNS, and the
+  connection goes to the checked address: loopback, link-local (including the
+  `169.254.169.254` metadata address and `fe80::/10`), unspecified,
+  `0.0.0.0/8` and multicast addresses, and their IPv4-mapped forms, are
+  refused. Private RFC 1918 and ULA addresses are reachable only because the
+  host is allowlisted (on-premises object storage);
+- **no redirects**: a 3xx answer is a failed fetch or upload, never followed.
+
+### Models
+
+`laenenai.agentruntime.threads.v1.ThreadService/ListModels` returns the
+deployment's model catalog: up to 64 `models`, each with `name`, `class`
+(`MODEL_CLASS_LOCAL` or `MODEL_CLASS_PUBLIC`), `contextWindow` (tokens; 0 when
+unknown) and `available`, plus `defaultModel` and `catalogStale`.
+
+- **Client certificate only.** Call it with your pinned client certificate and
+  no signed object. It carries no tenant data, so neither your capabilities
+  nor a thread's `model_policy` narrows the list.
+- **Freshness.** The runtime refreshes the catalog from LiteLLM every 60 s. If
+  it is missing or older than 5 minutes, the answer is the last known catalog
+  with every model `available: false` and `catalogStale: true`. If the store
+  cannot be read at all, the call answers `unavailable`.
+- Use it to fill a thread's `model_policy`. The run's model comes from the
+  signed settings, never from `SendMessage`.
 
 ### Approvals and holds
 
@@ -284,7 +411,7 @@ ask for at most `max_approvals_per_run` approvals.
 |---|---|
 | Request | `approval_requested` is pushed to `ReportRunSignal`, with the run's current label and `expires_at`. |
 | Wait passes | The run ends `awaiting_approval`. Its state (conversation, the pending action with its exact arguments, the label) is sealed under the run key until `held_until` = landing time + `approval_hold_seconds` (≤ 604,800 s, 7 days). The signal is `approval_resolved{held}`, and `LandRun` has outcome `AWAITING_APPROVAL` and `pending`. |
-| Continue | `SendMessage` with a fresh message token, **no** new message, and `continuation: {prevRunId, appApproval}`. |
+| Continue | `SendMessage` with a fresh message token whose `messages` digest is over the empty list, **no** messages and no `inputFiles`, and `continuation: {prevRunId, appApproval}`; optionally a fresh `outputGrant` (with its `outputs` claim). |
 | Checks | Held state gone or past `held_until`, cancelled, or already continued: `continuation_expired`. Another `action_hash`: `approval_mismatch`. Label no longer under the ceiling: `label_above_ceiling`. Tool no longer allowed: `tool_not_allowed`. |
 | Resume | Once only. `approve` runs the held action exactly as hashed, then the model carries on; `reject` tells the model. `max_approvals_per_run` counts across the whole chain. |
 
@@ -375,15 +502,15 @@ it, as in `hold_unavailable: …`.
 
 | Code | Typical reason | What to do |
 |---|---|---|
-| `unauthenticated` | A signed object was refused (signature, `typ`, `aud`, lifetime, replayed `jti`, unknown member), or the client certificate is missing or wrong. One generic message. | Fix the signer and mint a fresh object. |
+| `unauthenticated` | A signed object was refused (signature, `typ`, `aud`, lifetime, replayed `jti`, unknown member such as `history`), a `messages`, `inputs` or `outputs` digest does not match the request (or a claim and its request field are not both present or both absent), or the client certificate is missing or wrong. One generic message. | Fix the signer and mint a fresh object. |
 | `permission_denied` | A refused route, such as a legacy token that names an app thread. | Use the signed path. |
-| `invalid_argument` | A field failed validation: messages, model, ids, a grant, an input file, the history. | Fix the request. |
+| `invalid_argument` | A field failed validation: messages, ids, an input file, an output grant (including a URL off the allowlist or to a refused address); a request with neither messages nor a continuation, or a continuation with messages or input files; an output grant from an app with `files`; with `context`, more than the one new message. | Fix the request. |
 | `not_found` | The run or thread is unknown or belongs to another issuer or tenant; both answer the same. | Check the ids and the token's tenant. |
 | `already_exists` | `CreateThread` for a thread that already exists. | Use `UpdateThreadSettings`. |
 | `failed_precondition` | `hold_unavailable`, `label_above_ceiling`, `thread_ended`, `approval_not_pending`, `continuation_expired`, `approval_mismatch`, `tool_not_allowed`; a run already active in the thread; a settings version not newer than the stored one; without `context`, a message naming a `settings_version` you have not pushed. | Act on the reason code. |
 | `out_of_range` | `events_expired`: `afterSeq` is older than the 8-day retention. | Reconcile with `GetRunStatus`. |
 | `resource_exhausted` | A quota or size limit. | Back off or send less. |
-| `unavailable` | The issuer registry, replay store, controls store or another dependency cannot be reached; the runtime fails closed. | Retry with backoff and a **new** object. |
+| `unavailable` | The issuer registry, replay store, controls store, model catalog store or another dependency cannot be reached; the runtime fails closed. | Retry with backoff and a **new** object. |
 | `unimplemented` | A call or action from a later phase. | See the phase markers. |
 | `internal` | A gateway fault. | Report it. |
 
@@ -393,7 +520,12 @@ as the tool call's result in the run, not as an RPC error.
 ## Legacy (removed in R3)
 
 The operations tagged **Legacy (removed in R3)** use the old run token
-(`APP_ISSUER`, `APP_JWKS_URL`, the role-based `Approve`, and the unsigned
-`CancelRun`, `EndThread` and `GetArtifact`). They are removed in R3; use
-signed approvals, `cancel_run`, `end_thread` and output grants instead. Do not
-build new integrations on them.
+(`APP_ISSUER`, `APP_JWKS_URL`, the role-based `Approve`, the unsigned
+`CancelRun`, `EndThread` and `GetArtifact`, and the v1 `ListModels` with its
+flat name list). They are removed in R3; use signed approvals, `cancel_run`,
+`end_thread`, output grants and `threads.v1.ThreadService/ListModels`
+instead. Do not build new integrations on them.
+
+`laenenai.agentruntime.v1.ThreadService/SendMessage` is not an app path
+either: apps start runs with `laenenai.agentruntime.threads.v1.ThreadService/SendMessage`,
+and R3 Task 12 refuses the v1 call for apps.

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" role="img" aria-labelledby="t d">
   <title id="t">Minimal and full integrations</title>
-  <desc id="d">Two panels side by side. Left, a minimal app with no capabilities: the app calls CreateThread, UpdateThreadSettings, SendMessage with the full history and its digest, Approve, ApplyAppControl, WatchRun, GetRunStatus and ListModels; the runtime makes no calls back to the app. Right, a full app with all nine capabilities: the app makes the same calls but sends only the new message, and also calls PutConnection, ConfirmConnect and RunJob; the runtime calls back GetRunContext and GetThreadSettings, SkillDelivery, the memory and data tools, LandRun and GetTranscriptGrant, ReportRunSignal, ReportConnectCompleted and ReportSecretOutdated, ReportJobResult, GetFileLink and GetOutputGrant, and ListCommandsSince. Calls marked R3 arrive in runtime phase R3.</desc>
+  <desc id="d">Two panels side by side. Left, a minimal app with no capabilities: the app calls CreateThread, UpdateThreadSettings, SendMessage on threads.v1 with the full history under the messages digest and with input links and an output grant bound by the inputs and outputs digests, Approve, ApplyAppControl, WatchRun, GetRunStatus and ListModels with the client certificate only; the runtime makes no calls back to the app. Right, a full app with all nine capabilities: the app makes the same calls but sends only the new message under the messages digest, gets upload grants from GetOutputGrant instead of sending an output grant, and also calls PutConnection, ConfirmConnect and RunJob; the runtime calls back GetRunContext and GetThreadSettings, SkillDelivery, the memory and data tools, LandRun and GetTranscriptGrant, ReportRunSignal, ReportConnectCompleted and ReportSecretOutdated, ReportJobResult, GetFileLink and GetOutputGrant, and ListCommandsSince. Calls marked R3 arrive in runtime phase R3.</desc>
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#1d4ed8"/>
@@ -27,8 +27,8 @@
       <text x="72" y="194">CreateThread (settings)</text>
       <text x="72" y="212">UpdateThreadSettings (settings)</text>
       <text x="72" y="230">SendMessage (message token)</text>
-      <text x="72" y="248" fill="#334155">  + full history and its digest</text>
-      <text x="72" y="266" fill="#334155">  + input links, output grant</text>
+      <text x="72" y="248" fill="#334155">  + full history, messages digest</text>
+      <text x="72" y="266" fill="#334155">  + input links, output grant (outputs)</text>
       <text x="72" y="284">Approve (approval) · R3</text>
       <text x="72" y="302">ApplyAppControl (control) · R3</text>
       <text x="72" y="320">WatchRun (watch token) · R3</text>
@@ -66,7 +66,8 @@
       <text x="542" y="194">CreateThread (settings)</text>
       <text x="542" y="212">UpdateThreadSettings (settings)</text>
       <text x="542" y="230">SendMessage (message token)</text>
-      <text x="542" y="248" fill="#334155">  + the new message only</text>
+      <text x="542" y="248" fill="#334155">  + the new message, messages digest</text>
+      <text x="542" y="266" fill="#334155">  + input links (no output grant)</text>
       <text x="542" y="284">Approve (approval) · R3</text>
       <text x="542" y="302">ApplyAppControl (control) · R3</text>
       <text x="542" y="320">WatchRun (watch token) · R3</text>
