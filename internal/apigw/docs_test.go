@@ -24,9 +24,11 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"gopkg.in/yaml.v3"
 
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/apigw/docs"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 )
@@ -321,23 +323,30 @@ func TestOpenAPICoversEveryRPC(t *testing.T) {
 	}
 
 	paths, _ := spec["paths"].(map[string]any)
-	services := v1.File_laenenai_agentruntime_v1_runtime_proto.Services()
 	want := map[string]bool{
-		"laenenai.agentruntime.v1.ThreadService":  true,
-		"laenenai.agentruntime.v1.RunService":     true,
-		"laenenai.agentruntime.v1.ControlService": true,
+		"laenenai.agentruntime.v1.ThreadService":         true,
+		"laenenai.agentruntime.v1.RunService":            true,
+		"laenenai.agentruntime.v1.ControlService":        true,
+		"laenenai.agentruntime.threads.v1.ThreadService": true,
+	}
+	files := []protoreflect.FileDescriptor{
+		v1.File_laenenai_agentruntime_v1_runtime_proto,
+		threadsv1.File_laenenai_agentruntime_threads_v1_threads_proto,
 	}
 	methods := 0
-	for i := 0; i < services.Len(); i++ {
-		svc := services.Get(i)
-		delete(want, string(svc.FullName()))
-		for j := 0; j < svc.Methods().Len(); j++ {
-			methods++
-			checkOperation(t, paths, svc, svc.Methods().Get(j))
+	for _, file := range files {
+		services := file.Services()
+		for i := 0; i < services.Len(); i++ {
+			svc := services.Get(i)
+			delete(want, string(svc.FullName()))
+			for j := 0; j < svc.Methods().Len(); j++ {
+				methods++
+				checkOperation(t, paths, svc, svc.Methods().Get(j))
+			}
 		}
 	}
 	if len(want) > 0 {
-		t.Errorf("the compiled descriptor lacks services %v", want)
+		t.Errorf("the compiled descriptors lack services %v", want)
 	}
 	if len(paths) != methods {
 		t.Errorf("spec has %d paths, the API has %d methods", len(paths), methods)
@@ -422,6 +431,144 @@ func stringOf(v any) string {
 	return s
 }
 
+// The three audience tags every operation must carry, in display order.
+const (
+	tagAppProtocol = "App protocol"
+	tagDeployment  = "Deployment"
+	tagLegacy      = "Legacy (removed in R3)"
+)
+
+// legacyDescriptionSuffix marks an operation whose run-token path goes away in
+// R3 (one protocol design §5).
+const legacyDescriptionSuffix = "Removed in R3 (one protocol); use "
+
+// TestSpecCoversEveryRoute proves the served spec documents every Connect
+// procedure the gateway mounts, that every operation carries exactly one
+// audience tag in the fixed order, that every legacy operation is deprecated
+// with its replacement named, and that the spec lists no unserved route.
+func TestSpecCoversEveryRoute(t *testing.T) {
+	t.Parallel()
+	srv := docsServer(t)
+	spec := servedSpec(t, srv)
+
+	wantTags := []string{tagAppProtocol, tagDeployment, tagLegacy}
+	topTags, _ := spec["tags"].([]any)
+	if len(topTags) != len(wantTags) {
+		t.Fatalf("spec tags = %v, want %v", spec["tags"], wantTags)
+	}
+	for i, want := range wantTags {
+		entry, _ := topTags[i].(map[string]any)
+		if entry["name"] != want {
+			t.Errorf("spec tags[%d] = %v, want %q", i, entry["name"], want)
+		}
+	}
+
+	paths, _ := spec["paths"].(map[string]any)
+	served := servedProcedurePaths()
+	for path := range served {
+		item, _ := paths[path].(map[string]any)
+		op, _ := item["post"].(map[string]any)
+		if op == nil {
+			t.Errorf("spec has no POST %s", path)
+			continue
+		}
+		tags, _ := op["tags"].([]any)
+		if len(tags) != 1 || !isOneOf(stringOf(tags[0]), wantTags) {
+			t.Errorf("%s: tags = %v, want exactly one of %v", path, op["tags"], wantTags)
+			continue
+		}
+		if stringOf(tags[0]) == tagLegacy {
+			if deprecated, _ := op["deprecated"].(bool); !deprecated {
+				t.Errorf("%s: legacy operation is not deprecated", path)
+			}
+			desc, _ := op["description"].(string)
+			if !strings.Contains(desc, legacyDescriptionSuffix) {
+				t.Errorf("%s: legacy description %q lacks %q", path, desc, legacyDescriptionSuffix)
+			}
+		} else if deprecated, _ := op["deprecated"].(bool); deprecated {
+			t.Errorf("%s: non-legacy operation is deprecated", path)
+		}
+		if path == "/laenenai.agentruntime.v1.ThreadService/SendMessage" && stringOf(tags[0]) != tagAppProtocol {
+			t.Errorf("%s: tag = %q, want %q (the app-send path)", path, tags[0], tagAppProtocol)
+		}
+	}
+	for path := range paths {
+		if !served[path] {
+			t.Errorf("spec lists %s, which is not a served Connect procedure", path)
+		}
+	}
+	sendItem, _ := paths["/laenenai.agentruntime.v1.ThreadService/SendMessage"].(map[string]any)
+	sendOp, _ := sendItem["post"].(map[string]any)
+	if desc, _ := sendOp["description"].(string); !strings.Contains(desc,
+		"Apps call this with an app-message+jwt bearer; the run-token use is legacy and removed in R3.") {
+		t.Errorf("SendMessage description %q lacks the app-send note", desc)
+	}
+
+	// Every route the spec lists, and every procedure the descriptors know,
+	// must reach the gateway's mux (not a 404).
+	probe := map[string]bool{}
+	for path := range served {
+		probe[path] = true
+	}
+	for path := range paths {
+		probe[path] = true
+	}
+	for path := range probe {
+		if status := postStatus(t, srv, path); status == http.StatusNotFound {
+			t.Errorf("POST %s: status 404, want the gateway's Connect handler", path)
+		}
+	}
+}
+
+// servedProcedurePaths derives the procedure paths from the descriptors of the
+// packages the gateway serves.
+func servedProcedurePaths() map[string]bool {
+	out := map[string]bool{}
+	for _, file := range []protoreflect.FileDescriptor{
+		v1.File_laenenai_agentruntime_v1_runtime_proto,
+		threadsv1.File_laenenai_agentruntime_threads_v1_threads_proto,
+	} {
+		services := file.Services()
+		for i := 0; i < services.Len(); i++ {
+			svc := services.Get(i)
+			for j := 0; j < svc.Methods().Len(); j++ {
+				out["/"+string(svc.FullName())+"/"+string(svc.Methods().Get(j).Name())] = true
+			}
+		}
+	}
+	return out
+}
+
+func isOneOf(v string, allowed []string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
+}
+
+// postStatus sends an unauthenticated Connect JSON POST and returns the HTTP
+// status. A mounted procedure answers an auth or validation error; an unmounted
+// one answers 404.
+func postStatus(t *testing.T, srv *httptest.Server, path string) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+path, strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("build POST %s: %v", path, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
 // TestOpenAPIIncludesGuide proves the integration guide is the spec's
 // info.description: every heading of docs/api/guide.md is in the served spec.
 func TestOpenAPIIncludesGuide(t *testing.T) {
@@ -470,7 +617,7 @@ func TestDocsPublicButAPIStillAuthenticated(t *testing.T) {
 	t.Parallel()
 	srv := docsServer(t)
 
-	for _, path := range []string{"/docs", "/docs/scalar.js", "/openapi.yaml", "/openapi.json"} {
+	for _, path := range []string{"/docs", "/docs/scalar.js", "/docs/img/overview.svg", "/openapi.yaml", "/openapi.json"} {
 		if resp, _ := get(t, srv, path); resp.StatusCode != http.StatusOK {
 			t.Errorf("GET %s without a token: status %d, want 200", path, resp.StatusCode)
 		}
@@ -505,13 +652,86 @@ func TestDocsPublicButAPIStillAuthenticated(t *testing.T) {
 	}
 }
 
+// TestDocsServesDiagrams proves an embedded SVG is served at /docs/img/<name>.svg
+// with a locked-down CSP, and that names outside the allowed shape are 404.
+func TestDocsServesDiagrams(t *testing.T) {
+	t.Parallel()
+	srv := docsServer(t)
+
+	resp, body := get(t, srv, "/docs/img/overview.svg")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /docs/img/overview.svg: status %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "image/svg+xml" {
+		t.Errorf("GET /docs/img/overview.svg: Content-Type %q, want image/svg+xml", ct)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("GET /docs/img/overview.svg: X-Content-Type-Options %q, want nosniff", got)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); csp != "default-src 'none'; style-src 'unsafe-inline'" {
+		t.Errorf("GET /docs/img/overview.svg: CSP %q, want default-src 'none'; style-src 'unsafe-inline'", csp)
+	}
+	if !bytes.Contains(body, []byte("<svg")) {
+		t.Errorf("GET /docs/img/overview.svg: body is not an SVG")
+	}
+
+	for _, path := range []string{
+		"/docs/img/../x.svg",
+		"/docs/img/x.png",
+		"/docs/img/missing.svg",
+	} {
+		if resp, _ := get(t, srv, path); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s: status %d, want 404", path, resp.StatusCode)
+		}
+	}
+}
+
+// TestEmbeddedSVGsAreSafe proves no embedded diagram can run script or load an
+// external resource: no <script>, no on* event attribute, and every href only
+// a local #fragment.
+func TestEmbeddedSVGsAreSafe(t *testing.T) {
+	t.Parallel()
+	entries, err := docs.Images.ReadDir("img")
+	if err != nil {
+		t.Fatalf("read embedded img dir: %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("no embedded SVG diagrams")
+	}
+	scriptTag := regexp.MustCompile(`(?i)<\s*script\b`)
+	eventAttr := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
+	hrefAttr := regexp.MustCompile(`(?i)(?:xlink:)?href\s*=\s*["']([^"']*)["']`)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".svg") {
+			t.Errorf("embedded img entry %q is not an SVG file", entry.Name())
+			continue
+		}
+		raw, err := docs.Images.ReadFile("img/" + entry.Name())
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", entry.Name(), err)
+		}
+		text := string(raw)
+		if scriptTag.MatchString(text) {
+			t.Errorf("%s contains a <script> tag", entry.Name())
+		}
+		if eventAttr.MatchString(text) {
+			t.Errorf("%s contains an on* event attribute", entry.Name())
+		}
+		for _, m := range hrefAttr.FindAllStringSubmatch(text, -1) {
+			if !strings.HasPrefix(strings.TrimSpace(m[1]), "#") {
+				t.Errorf("%s has non-fragment href %q", entry.Name(), m[1])
+			}
+		}
+	}
+}
+
 // TestDocsDisabledByConfig proves a gateway built without Docs has none of the
 // routes, and keeps its API.
 func TestDocsDisabledByConfig(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(apigw.New(apigw.Config{}, nil, &fakeSender{}))
 	t.Cleanup(srv.Close)
-	for _, path := range []string{"/docs", "/docs/scalar.js", "/openapi.yaml", "/openapi.json"} {
+	for _, path := range []string{"/docs", "/docs/scalar.js", "/docs/img/overview.svg", "/openapi.yaml", "/openapi.json"} {
 		if resp, _ := get(t, srv, path); resp.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s with docs disabled: status %d, want 404", path, resp.StatusCode)
 		}

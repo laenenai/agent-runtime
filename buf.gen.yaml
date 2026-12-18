@@ -37,15 +37,17 @@ plugins:
     # MCP server.
     types:
       - laenenai.tools.v1
-  # The OpenAPI 3.1 document of the public API, served by apigw at /docs. Only
-  # the runtime's own package: the tool protos are MCP tools, not this API.
-  # strategy all hands every file to one invocation, so `path` writes a single
-  # document instead of one per proto file.
+  # The OpenAPI 3.1 document of the public API, served by apigw at /docs: every
+  # Connect service package internal/apigw/server.go registers. The tool protos
+  # are MCP tools, not this API. strategy all hands every file to one
+  # invocation, so `path` writes a single document instead of one per proto
+  # file.
   - local: protoc-gen-connect-openapi
     out: gen/openapi
     strategy: all
     types:
       - laenenai.agentruntime.v1
+      - laenenai.agentruntime.threads.v1
     opt:
       - path=agentruntime.openapi.yaml
       - base=docs/api/openapi.base.yaml

@@ -30,9 +30,18 @@ import (
 const (
 	docsPath     = "/docs"
 	scalarPath   = "/docs/scalar.js"
+	diagramPath  = "/docs/img/"
 	specYAMLPath = "/openapi.yaml"
 	specJSONPath = "/openapi.json"
 )
+
+// svgName is the only diagram name shape served from /docs/img/. It keeps the
+// path a single lowercase segment and rejects every other extension.
+var svgName = regexp.MustCompile(`^[a-z0-9-]{1,64}\.svg$`)
+
+// diagramCSP locks a diagram down to its own inline styles: an SVG may style
+// itself but can never load or run anything else.
+const diagramCSP = "default-src 'none'; style-src 'unsafe-inline'"
 
 // docsCSP is the /docs policy. Scripts come only from the gateway; there is no
 // inline script, because Scalar reads its configuration from a data
@@ -152,6 +161,28 @@ func registerDocs(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+specJSONPath, func(w http.ResponseWriter, r *http.Request) {
 		serveStatic(w, r, "application/json", "no-cache", jsonETag, docs.OpenAPIJSON)
 	})
+	mux.HandleFunc("GET "+diagramPath+"{file}", serveDiagram)
+}
+
+// serveDiagram serves one embedded SVG diagram. Names outside svgName, and
+// names that are not embedded, are 404: a missing and a refused name look the
+// same.
+func serveDiagram(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("file")
+	if !svgName.MatchString(name) {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := docs.Images.ReadFile("img/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "image/svg+xml")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", diagramCSP)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 }
 
 // serveDocsPage renders the Scalar page with a fresh style nonce.

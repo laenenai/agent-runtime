@@ -148,8 +148,8 @@ type Config struct {
 	// hosts are acceptable.
 	Inputs *inputfetch.Fetcher
 	// Docs serves the API reference: GET /docs (Scalar), /docs/scalar.js,
-	// /openapi.yaml and /openapi.json. They need no run token; every RPC
-	// keeps its authentication. False registers none of them.
+	// /docs/img/<name>.svg, /openapi.yaml and /openapi.json. They need no run
+	// token; every RPC keeps its authentication. False registers none of them.
 	Docs bool
 	// App is the registry of issuers whose signed settings documents this
 	// gateway accepts. Nil refuses every CreateThread and UpdateThreadSettings:

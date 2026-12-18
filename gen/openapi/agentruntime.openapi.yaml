@@ -85,6 +85,142 @@ components:
         - "2024-12-25T12:00:00Z"
       format: date-time
       description: A point in time in RFC 3339 format, with up to nanosecond precision. Output uses UTC (`Z`); input may use an offset from UTC.
+    laenenai.agentruntime.threads.v1.CapabilityGrant:
+      type: object
+      properties:
+        name:
+          type: string
+          title: name
+          maxLength: 16
+          pattern: ^[a-z]{2,16}$
+          description: Name is one of the capability names (design §3).
+        endpoint:
+          type: string
+          title: endpoint
+          maxLength: 2048
+          description: Endpoint is the capability's service base URL.
+        audience:
+          type: string
+          title: audience
+          maxLength: 256
+          description: Audience is the audience runtime call tokens carry for the capability.
+      title: CapabilityGrant
+      required:
+        - name
+        - endpoint
+        - audience
+      additionalProperties: false
+      description: |-
+        CapabilityGrant is one capability in a thread's capability snapshot: its name
+         and the endpoint and audience configured at CreateThread. It is repeated
+         rather than a protobuf map because Kin's code generator does not support map
+         fields in contract protos.
+    laenenai.agentruntime.threads.v1.CreateThreadRequest:
+      type: object
+      properties:
+        settings:
+          type: string
+          title: settings
+          description: |-
+            Settings is the compact JWS whose payload is a app.threads.v1.ThreadSettings
+             document; at most 8 KiB.
+      title: CreateThreadRequest
+      additionalProperties: false
+      description: CreateThreadRequest carries the first settings document of a thread.
+    laenenai.agentruntime.threads.v1.CreateThreadResponse:
+      type: object
+      properties:
+        threadId:
+          type: string
+          title: thread_id
+          description: ThreadId is the thread id from the document.
+        settingsVersion:
+          type: string
+          title: settings_version
+          format: int64
+          description: SettingsVersion is the version the runtime now holds.
+        capabilities:
+          type: array
+          items:
+            $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.CapabilityGrant'
+          title: capabilities
+          maxItems: 16
+          description: |-
+            Capabilities is the thread's capability snapshot, taken at creation. Only
+             capabilities enabled for the thread appear; a capability added later does not
+             reach this thread (design §12.2, §12.7).
+      title: CreateThreadResponse
+      additionalProperties: false
+      description: CreateThreadResponse confirms the stored thread.
+    laenenai.agentruntime.threads.v1.ShredRunRequest:
+      type: object
+      properties:
+        command:
+          type: string
+          title: command
+          description: |-
+            Command is the compact JWS (typ "app-control+jwt", action "shred",
+             target kind "run" with the runtime's run id).
+      title: ShredRunRequest
+      additionalProperties: false
+      description: ShredRunRequest carries the signed shred command.
+    laenenai.agentruntime.threads.v1.ShredRunResponse:
+      type: object
+      properties:
+        state:
+          type: string
+          title: state
+          description: 'State is "shredded": the run''s key is destroyed.'
+      title: ShredRunResponse
+      additionalProperties: false
+      description: ShredRunResponse confirms the shred.
+    laenenai.agentruntime.threads.v1.ShredThreadRequest:
+      type: object
+      properties:
+        command:
+          type: string
+          title: command
+          description: |-
+            Command is the compact JWS (typ "app-control+jwt", action "shred",
+             target kind "thread").
+      title: ShredThreadRequest
+      additionalProperties: false
+      description: ShredThreadRequest carries the signed shred command.
+    laenenai.agentruntime.threads.v1.ShredThreadResponse:
+      type: object
+      properties:
+        state:
+          type: string
+          title: state
+          description: |-
+            State is "shredded": the thread's key is destroyed and nothing the
+             runtime held about the thread can be read again.
+      title: ShredThreadResponse
+      additionalProperties: false
+      description: ShredThreadResponse confirms the shred.
+    laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest:
+      type: object
+      properties:
+        settings:
+          type: string
+          title: settings
+          description: |-
+            Settings is the compact JWS of the new version; its thread, tenant, space
+             and owner must equal the stored ones.
+      title: UpdateThreadSettingsRequest
+      additionalProperties: false
+      description: UpdateThreadSettingsRequest carries the next settings document.
+    laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse:
+      type: object
+      properties:
+        settingsVersion:
+          type: string
+          title: settings_version
+          format: int64
+          description: SettingsVersion is the version the runtime now holds.
+      title: UpdateThreadSettingsResponse
+      additionalProperties: false
+      description: UpdateThreadSettingsResponse confirms the stored version.
     laenenai.agentruntime.v1.ApplyAppControlRequest:
       type: object
       properties:
@@ -694,6 +830,178 @@ components:
 security:
   - runToken: []
 paths:
+  /laenenai.agentruntime.threads.v1.ThreadService/CreateThread:
+    post:
+      tags:
+        - ThreadService
+      summary: CreateThread
+      description: |-
+        CreateThread creates the thread named in the document and stores the
+         settings with it. Repeating it with the same document is a no-op that
+         returns the stored version. The same thread id with another tenant or
+         space is refused (already_exists).
+      operationId: laenenai.agentruntime.threads.v1.ThreadService.CreateThread
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.CreateThreadRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.CreateThreadResponse'
+  /laenenai.agentruntime.threads.v1.ThreadService/ShredRun:
+    post:
+      tags:
+        - ThreadService
+      summary: ShredRun
+      description: |-
+        ShredRun does the same for one run, by destroying the run's key (README
+         §12.7). It carries a app-control+jwt with action "shred" and target kind
+         "run". A running run is cancelled first. Repeating it is a no-op.
+      operationId: laenenai.agentruntime.threads.v1.ThreadService.ShredRun
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ShredRunRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ShredRunResponse'
+  /laenenai.agentruntime.threads.v1.ThreadService/ShredThread:
+    post:
+      tags:
+        - ThreadService
+      summary: ShredThread
+      description: |-
+        ShredThread makes everything the runtime holds about a thread unreadable
+         at once, by destroying the thread's key, and removes it physically within
+         24 hours (README §12.7). It carries a app-control+jwt with action "shred"
+         and target kind "thread". The thread ends. Repeating it is a no-op.
+      operationId: laenenai.agentruntime.threads.v1.ThreadService.ShredThread
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ShredThreadRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ShredThreadResponse'
+  /laenenai.agentruntime.threads.v1.ThreadService/UpdateThreadSettings:
+    post:
+      tags:
+        - ThreadService
+      summary: UpdateThreadSettings
+      description: |-
+        UpdateThreadSettings replaces the thread's settings with a newer version.
+         A version at or below the stored one is refused (failed_precondition),
+         except an identical repeat, which is a no-op. Tightened settings apply
+         from the next step, even in a running run; loosened ones from the next
+         run (README §2.8).
+      operationId: laenenai.agentruntime.threads.v1.ThreadService.UpdateThreadSettings
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.UpdateThreadSettingsRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.UpdateThreadSettingsResponse'
   /laenenai.agentruntime.v1.ControlService/ApplyAppControl:
     post:
       tags:
@@ -1268,7 +1576,13 @@ paths:
                 $ref: '#/components/schemas/laenenai.agentruntime.v1.SendMessageResponse'
 tags:
   - name: ThreadService
-    description: ThreadService is the client-facing entry point for a conversation.
+    description: |-
+      ThreadService creates threads and changes their settings. Each request
+       carries a Kin-signed settings document (compact JWS, typ
+       "app-thread-settings+jwt", ES256, verified against Kin's JWKS) whose aud is
+       this runtime's deployment id; any other aud is refused. The signature is
+       the authority; the caller is also authenticated with Kin's service
+       credential (mTLS) as defence in depth. POST only.
   - name: RunService
     description: RunService streams a run's events to a viewer and stops a run on request.
   - name: ControlService
