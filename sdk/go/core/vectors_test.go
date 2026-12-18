@@ -84,8 +84,8 @@ func loadJCSVectors(t testing.TB) jcsVectorFile {
 func TestJCSVectors(t *testing.T) {
 	t.Parallel()
 	f := loadJCSVectors(t)
-	if got := len(f.Canonical) + len(f.ActionHash); got != 34 {
-		t.Fatalf("vectors: got %d, want 34", got)
+	if got := len(f.Canonical) + len(f.ActionHash); got != 35 {
+		t.Fatalf("vectors: got %d, want 35", got)
 	}
 	for _, v := range f.Canonical {
 		v := v

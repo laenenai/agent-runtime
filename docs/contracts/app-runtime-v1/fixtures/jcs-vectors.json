@@ -228,6 +228,14 @@
       }
     },
     {
+      "name": "stray-closer-then-depth-65",
+      "what": "a closer before any opener is invalid JSON; the depth count must not clamp at 0 and call the 65 levels after it too deep",
+      "input": "][[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+      "expect": {
+        "refused": "invalid_json"
+      }
+    },
+    {
       "name": "depth-brackets-in-string",
       "what": "brackets inside a string do not count towards the depth",
       "input": "{\"a\":\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"}",

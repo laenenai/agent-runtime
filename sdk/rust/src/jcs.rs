@@ -61,7 +61,7 @@ pub fn canonicalize(raw: &[u8]) -> Result<Vec<u8>, JcsError> {
 /// deeper than [`MAX_DEPTH`]. It runs before parsing, so the refusal does not
 /// depend on where else the input breaks a rule.
 fn check_depth(data: &[u8]) -> Result<(), JcsError> {
-    let mut depth = 0usize;
+    let mut depth: i64 = 0;
     let (mut in_string, mut escaped) = (false, false);
     for &c in data {
         if in_string {
@@ -76,11 +76,11 @@ fn check_depth(data: &[u8]) -> Result<(), JcsError> {
             in_string = true;
         } else if c == b'[' || c == b'{' {
             depth += 1;
-            if depth > MAX_DEPTH {
+            if depth > MAX_DEPTH as i64 {
                 return Err(JcsError::TooDeep);
             }
         } else if c == b']' || c == b'}' {
-            depth = depth.saturating_sub(1);
+            depth -= 1;
         }
     }
     Ok(())
