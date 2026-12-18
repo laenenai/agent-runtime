@@ -135,19 +135,6 @@ info:
       two limits: they must be unique across entries, and one audience may not
       serve both a runtime-acting capability (`context`, `landing`, `signals`,
       `skills`) and a skill- or tool-acting one (`memory`, `connections`).
-    - `name` is required: `^[a-z][a-z0-9-]{1,30}$`, unique across entries and
-      never id-shaped (no `con_`, `at_`, `run_`, `tn_`, `ap_`, `pw_`, `th_` or
-      `tm<digits>_` prefix, no ULID, no run of 32+ hex digits). It is the only app
-      identity on the runtime's metrics, spans and logs (`app`), so it must never
-      be derived from a tenant, person or organisation. `artctl issuers apply`
-      shows a change in its diff and needs `--confirm` to write it, because it
-      breaks the label's continuity on dashboards.
-    - `litellm_key_ref`, when set, is exactly `model-keys/<name>`, the entry's own
-      name under the fixed prefix; anything else is refused. The runtime reads the
-      key from its OpenBao (KV v2 mount `model-keys`, field `key`) and makes this
-      app's model calls with it; without it, with the deployment key. A configured
-      key that cannot be read refuses the model call (`model_key_unavailable`); the
-      key itself never goes into this file or the registry.
     - Production refuses a dev entry, an entry without `client_cert_sha256`, and
       plain `http` that is not loopback. The dev stack's entry is
       `deploy/dev/issuers.yaml`: the dev issuer, with no capabilities.
