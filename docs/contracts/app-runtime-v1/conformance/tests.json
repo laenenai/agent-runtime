@@ -2226,7 +2226,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "at is an allowed telemetry key, and no app or issuer name appears in any metric label"
+      "then": "at is an allowed telemetry key; the only app identity in metric labels is the app label, whose value is the issuer entry's registry name (README §2.2, change T-1); no label key or value carries an iss URL or an id"
     },
     {
       "id": "JRN-1",

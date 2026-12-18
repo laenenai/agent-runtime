@@ -123,6 +123,7 @@ R3 implementations, marked `// R4:`.
 - 4 touches `internal/runrecord`, `internal/approvalstate`, `internal/runsignals` (creates the `RunSignals` object with `Transition`, the single writer of approval records), `internal/apigw/server.go`, `internal/apigw/appcred.go`, `internal/agent/approval.go`, `internal/agent/run.go` (one write at run start), `cmd/runtime/main.go` (binding). **Avoid conflicts with 5:** 4 owns `appcred.go`; 5 imports it after 4 merges, so 5 merges after 4.
 - 5 touches `internal/appcontrols`, `internal/apigw/control.go`, `internal/agent/controls.go`, `internal/controls/watcher.go`.
 - 6 (cancel) needs 4 (run record) and 5 (records). 7 (hold) needs 3, 4, 6. 8 (continuation) needs 7. 9, 10 last.
+- 14a (app label, per-app model key, early metrics, dashboards) runs after 1 and in parallel with 2–5 (it touches `internal/appauth/registry.go`, so it rebases on 1); 14b (stuck-work, signal and control gauges) runs after 7 and 11, before 10. **Avoid conflicts with 11** (`internal/runsignals`): 14b merges after 11.
 
 ---
 
@@ -189,7 +190,9 @@ R3 implementations, marked `// R4:`.
   - `func (k *Keys) DestroyThreadKey(ctx context.Context, at string) error` — for R5's `ShredThread`; KV `threadkeys-<tk>` has `History: 1`, and destroy is `kv.Purge`, purge the stream subject (R2-7), then check
 - [ ] **Step 1: Failing tests**
   - `TestRunKeyBoundToRun`: a sealed run key for (tk, ktA, runA) does not open as runB, ktB, or another tenant key (same raw tenant, other issuer).
-  - `TestThreadKeyCreatedOnce`: two concurrent `ThreadKey` calls return the same key.
+  - `TestThreadKeyCreatedOnce`: a second `ThreadKey` call returns the same key and leaves the record's revision unchanged.
+  - `TestThreadKeyConcurrentCreate`: concurrent `ThreadKey` calls return the same key.
+  - `TestThreadKeyLosesCreateRace`: when another writer creates the record between the read and the `Create`, `ThreadKey` returns the competing key.
   - `TestWorkspaceWrapRefusedAsRunKey`: a workspace wrapped DEK for thread `thread-<at>` is refused as the runkeys thread key for `<at>`.
   - `TestDestroyThreadKeyKillsRunKeys`: after `DestroyThreadKey`, `OpenRunKey` fails for every run of that thread.
   - `TestDestroyThreadKeyLeavesNoHistory`: after `DestroyThreadKey`, `kv.History(<at>)` holds no value with the wrapped key's bytes and the underlying stream has no message for that subject (R2-7).
@@ -525,6 +528,65 @@ Contract addendum W-1, redrafted and revised after its review (W1-1..W1-8): `doc
 - [ ] **Step 5: Commit** `feat(watch): Kin-signed watch token for WatchRun on Kin threads (W-1, §2.2)`
 
 ---
+
+### Task 14a: App label, per-app model key, early metrics and dashboards (owner, 2026-12-18)
+
+Owner-approved 2026-12-18. Contract change **T-1** (README §2.2 and TEL-1): the issuer entry gains a required `name` and an optional `litellm_key_ref`, and the registry `name` is the `app` label in telemetry. Order: after Task 1 (it touches `internal/appauth/registry.go`), in parallel with Tasks 2–5. The parts that need holds (7), controls (5) or signals (11) are Task 14b.
+
+**Files:**
+- Modify: `internal/appauth/registry.go`, `registrykv.go`, `apply.go` — `Issuer.Name` (required, `^[a-z][a-z0-9-]{1,30}$`, unique across entries, and `telemetry.LooksLikeID(name)` false), `Issuer.LiteLLMKeyRef` (optional, `^[a-z0-9][a-z0-9_/-]{0,199}$`, no `..`, no `//`); refused at file load and at KV apply; `DiffRegistries` shows both (a `name` change needs `--confirm`: it breaks the label's continuity on dashboards). The key's **value** never appears in YAML, KV, the diff or any error.
+- Modify: `deploy/dev/issuers.yaml` (`name: dev`), `cmd/artctl` (diff output), the docs of the issuer file.
+- Modify: `internal/telemetry/metrics.go`, `allowlist.go`, `metrics_test.go` — a typed `AppName` label (constructed only from a loaded registry entry, so a raw `iss` cannot become one); `app` on every instrument (`agentruntime.runs`, `run.duration`, `model.calls`, `model.duration`, `model.tokens`, `tool.calls`, `sandbox.start.duration`, `approvals`, `app.refusals`, `input.fetch.bytes`); the boolean `app` label on `agentruntime.runs` is removed (every run is an app run after Task 12; the dev issuer is `app="dev"`); span attribute `agentruntime.app` and log key `app` on the allow-lists. `TestNoAppNameInMetricLabels` becomes `TestAppLabelIsRegistryNameOnly` (TEL-1): every `app` value equals a loaded entry's `name`; no label key or value contains `://`, an `iss`, or passes `LooksLikeID`. Update `internal/conformance/migration_test.go` (TEL-1 → the new test).
+- Modify: the call sites that record metrics (`internal/agent`, `internal/apigw`, `internal/inputfetch`, `internal/sandbox`) — the run carries its `AppName` from run start (looked up once from the verified issuer), never re-derived from a token.
+- Create: `internal/modelkeys/modelkeys.go`, `modelkeys_test.go` — reads the secret named by `litellm_key_ref` from OpenBao (KV v2, field `key`) with the runtime's own OpenBao identity; caches it, refreshes every 5 minutes, and uses a value for at most 15 minutes after its last successful read. **Fails closed:** an entry with `litellm_key_ref` whose key cannot be read (never read, or older than 15 minutes) refuses the model call with stop reason `model_key_unavailable`; it never falls back to the deployment key. An entry without `litellm_key_ref` uses `LITELLM_API_KEY`.
+- Modify: `internal/llm/client.go`, `types.go` — the key is per call (`Request.APIKey`, never logged or put in an error); every request body carries LiteLLM `metadata: {"app": <name>, "tenancy": <tn_… tenancy key>}` and nothing else (no raw tenant, person, thread or run id). Check the field name against the LiteLLM version in the dev stack and record it in the code comment.
+- Modify: `cmd/runtime/main.go` (wiring), `internal/agent/run.go` (pick the key by the run's issuer).
+- Create: new instruments (all labels typed, bounded, on the metric allow-list, never tenant, person, thread or run ids):
+  - safety: `agentruntime.app.refusals` gains `app` and a **closed** `reason` set (`RefusalReasons()`): `signature`, `replay`, `registry_stale`, `registry_unavailable`, `unknown_typ`, `unknown_member`, `audience`, `expired`, `digest_mismatch`, `label_above_ceiling`, `hold_unavailable`, `capability_off`, `rate_limited`, `other`;
+  - dependencies: `agentruntime.model.errors` {app, model_class, kind: `timeout` | `rate_limited` | `upstream_5xx` | `refused` | `key_unavailable`}; `agentruntime.model.catalog.age` (gauge, s); `agentruntime.registry.age` (gauge, s since the last registry update or generation check) and `agentruntime.registry.invalid_records` (gauge); `agentruntime.dependency.errors` {kind: `nats` | `restate` | `openbao` | `litellm`};
+  - capacity: `agentruntime.sandboxes` (gauge {state: `warm` | `busy` | `failed`, backend}); start-time percentiles come from the existing `agentruntime.sandbox.start.duration` histogram;
+  - cost: `agentruntime.model.tokens` with `app` and `model_class` (exists, gains `app`).
+- Create: `deploy/observe/dashboards/overview.json`, `safety.json`, `cost.json`, `capacity.json` (OpenObserve dashboard JSON); `signals.json` follows in 14b.
+- Create: `scripts/observe-dashboards.sh` and mise tasks:
+  - `observe:dashboards:check` (offline, part of `mise run check`): parses every dashboard and runs the reference test below;
+  - `observe:dashboards:load`: imports the dashboards through OpenObserve's dashboards API. **Kin's OpenObserve is read-only for the runtime** (`observe:verify` only reads): the task refuses to run unless `OPENOBSERVE_ORG` is set explicitly (no default) and `OBSERVE_DASHBOARDS_WRITE=1`, and prints the target first. Same connection settings as `scripts/observe-verify.sh`; it starts nothing.
+- Create: `internal/telemetry/dashboards_test.go` — `TestDashboardMetricsExist`: every metric name referenced by a query in `deploy/observe/dashboards/*.json` is in `telemetry.MetricNames()` (a new exported list built from the instrument table), and every label a query filters or groups by is on the metric allow-list.
+
+- [ ] **Step 1: Failing tests:**
+  - `TestIssuerNameRequiredAndUnique` — missing, malformed (`Kin`, `a`, 32 characters, `app_01J9…`-shaped), duplicate names refused at file load and at KV apply; the diff shows a name change and requires `--confirm`.
+  - `TestLiteLLMKeyRefShape` — a ref with `..`, `//`, uppercase or > 200 characters refused; a key value placed in YAML (any `key:`/`api_key:` member) refused as an unknown member.
+  - `TestAppLabelIsRegistryNameOnly` (TEL-1) — after recording every instrument, every `app` label equals a loaded `name`; nothing carries `://` or an id.
+  - `TestEveryInstrumentHasAppLabel` — each instrument in `MetricNames()` except the global gauges (`model.catalog.age`, `registry.age`, `registry.invalid_records`, `dependency.errors`, `sandboxes`) records `app`.
+  - `TestModelCallUsesAppKey` — an app with `litellm_key_ref` calls the (fake) LiteLLM with its key; an app without uses the deployment key.
+  - `TestModelKeyFailsClosed` — OpenBao unreachable at first use, and a cached key older than 15 minutes: the model call is refused (`model_key_unavailable`) and the fake LiteLLM receives **no** request with the deployment key.
+  - `TestModelKeyCanary` — a canary key value appears in no log line, span, event, audit record or error string (reuse the telemetry canary harness).
+  - `TestLiteLLMMetadata` — every request body carries `metadata` with exactly `app` and `tenancy` (`^tn_[0-9a-f]{32}$`).
+  - `TestRefusalReasonsClosed` — recording a reason outside `RefusalReasons()` records `other`.
+  - `TestDashboardMetricsExist`.
+- [ ] **Step 2: Run, expect FAIL.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Mutations** — each must turn a test red, then revert: (a) fall back to the deployment key when the app key is unreadable → `TestModelKeyFailsClosed`; (b) label with `iss` instead of `name` → `TestAppLabelIsRegistryNameOnly`; (c) include the key in the fetch error → `TestModelKeyCanary`; (d) add the raw tenant to the LiteLLM metadata → `TestLiteLLMMetadata`; (e) reference a misspelt metric in a dashboard → `TestDashboardMetricsExist`.
+- [ ] **Step 5: Run, expect PASS**, plus `mise run check` and, with the dev stack and Kin's OpenObserve up, `mise run observe:verify` (read-only).
+- [ ] **Step 6: Commit** `feat(telemetry): app label from the registry name, per-app LiteLLM key, operational metrics and dashboards (contract T-1)`
+
+### Task 14b: Stuck work, signals and controls metrics (after Task 11)
+
+Order: after Task 11 (signals) and Task 7 (holds); before Task 10.
+
+**Files:**
+- Modify: `internal/telemetry/metrics.go` — new instruments, labels typed and bounded:
+  - stuck work: `agentruntime.runs.in_progress`, `agentruntime.approvals.pending`, `agentruntime.runs.held` (observable gauges {app, age: `lt_1m` | `1m_10m` | `10m_1h` | `gt_1h`}), computed by a scan every 30 s of the run-record and approval-record keys (metadata only, never content);
+  - signals (W-1): `agentruntime.signals.attempts` {app, kind: `approval_requested` | `approval_resolved` | `run_stopped`, outcome: `applied` | `duplicate` | `stale` | `failed`}; `agentruntime.signals.backlog` (gauge {app}); `agentruntime.signals.oldest_age` (gauge, s {app});
+  - controls: `agentruntime.controls.active` (gauge {kind: the control target kinds of §10});
+- Modify: `internal/runsignals` (attempt and backlog accounting at the outbox object), `internal/controls/watcher.go` (active count), the scanner in `internal/agent` or a new `internal/opsgauges`.
+- Create: `deploy/observe/dashboards/signals.json`; extend `overview.json` with the stuck-work panels.
+
+- [ ] **Step 1: Failing tests:** `TestStuckWorkGaugesByAgeBucket` (a run started 15 minutes ago counts in `10m_1h` for its app); `TestHeldRunsGauge`; `TestSignalAttemptsAndBacklog` (app down: attempts grow with `failed`, backlog 1, oldest age grows; app up: backlog 0); `TestControlsActiveByKind`; `TestOpsGaugeLabelsBounded` (no label value passes `LooksLikeID`); `TestDashboardMetricsExist` covers `signals.json`.
+- [ ] **Step 2: Run, expect FAIL.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Mutations:** (a) label the gauge with the run id → `TestOpsGaugeLabelsBounded`; (b) never decrement the backlog on success → `TestSignalAttemptsAndBacklog`.
+- [ ] **Step 5: Run, expect PASS**, plus `mise run check`.
+- [ ] **Step 6: Commit** `feat(telemetry): stuck-work, signal and control gauges and the signals dashboard`
 
 ## Review response
 

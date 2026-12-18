@@ -81,6 +81,33 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
 - **Proof (§14):** approvals, control ordering, durability, precedence, run
   cancel, continuation, and space-scoped stops.
 
+### OC Operator console (after R3; owner, 2026-12-18)
+
+- **When:** after R3, once the Go SDK (see "SDK") covers the calls it needs;
+  it may run in parallel with R4. It needs R3's controls, holds, signals and
+  Task 14's metrics.
+- **What:** a small web UI served by `apigw` on a **separate operator
+  listener** (its own port, never the app or public listener), behind
+  operator login, with **every action audited** (operator, action, target
+  ids, outcome). It shows pseudonymous ids only (tenancy keys, run and thread
+  ids) and **never content** (no messages, arguments, files or tokens).
+- **It shows and acts on:**
+  - the app registry: apps by `name`, their capabilities, active or
+    suspended, and the registry generation;
+  - active controls, with stop and resume (operator controls, §10);
+  - held runs, and stuck signal deliveries with a retry action;
+  - the model catalog;
+  - component health (NATS, Restate, OpenBao, LiteLLM, sandboxes).
+- **Not a metrics UI:** metrics and dashboards stay in OpenObserve (R3 Task
+  14); the console is for actions and live state, and links to the
+  dashboards.
+- **Built on the Go SDK where possible**, so the console exercises the same
+  client app teams use; operator-only calls get their own small service.
+- **Proof:** login required on every route; every action leaves an audit
+  record; a content canary never appears in any page or response; the
+  operator listener refuses app credentials and the app listener refuses
+  operator sessions.
+
 ### R4 Conversation and memory
 - **Delivers:**
   - `GetRunContext` at run start (§12.2), in both normal and resume mode;

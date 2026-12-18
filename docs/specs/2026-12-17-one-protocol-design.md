@@ -414,7 +414,7 @@ data is reset with `mise run dev:reset`.
 | END | END-1 running and held runs cancelled with signals in order; END-2 tombstone: `CreateThread` replay, `UpdateThreadSettings`, `SendMessage` refused; END-3 a later `resume` never revives; END-4 another tenant's thread refused; END-5 a re-signed `end_thread` answers `applied` or `stale` | R3 (control task) |
 | RM | RM-1 unsigned `CancelRun`, `EndThread`, `GetArtifact` not served; RM-2 `Approve` without `app_approval` → `unauthenticated` for every app; RM-3 every legacy run token refused | R3 delta 7 (last R3 task) |
 | CUT | CUT-1 every `kin-*` typ refused, bytes identical to an unknown typ | migration Task 1 |
-| TEL | TEL-1 `at` is an allowed key; no app or issuer name appears in metric labels | migration Task 3 |
+| TEL | TEL-1 `at` is an allowed key; the only app identity in metric labels is `app` = the issuer entry's registry `name` (changed 2026-12-18 by the owner, contract change T-1; previously no app name at all); never an `iss` URL or an id | migration Task 3; R3 Task 14a |
 | JRN | JRN-1 after `offboard_tenant`, the command journal holds no readable entries for that tenant; JRN-2 after `erase_subject`, it holds no readable entries naming that person, and entries of other persons of the tenant stay readable; JRN-3 entries hold only signed envelopes (no message content); JRN-4 entries older than 31 days are gone; JRN-5 a restore replays the journal's commands before the store serves anything | migration Task 2d |
 
 **Pinned history form (HIS-4).** `history` = `"sha256:"` + lowercase hex of

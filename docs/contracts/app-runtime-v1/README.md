@@ -162,6 +162,24 @@
   defaults to **off**; a capability without `endpoint` and `audience` is refused
   at load, and production refuses a dev entry, an entry without
   `client_cert_sha256`, and a non-loopback plain `http` endpoint or JWKS URL.
+- **Change T-1 (2026-12-18, approved by the owner): app name and model key.**
+  Every issuer entry also has:
+  - a required **`name`**, `^[a-z][a-z0-9-]{1,30}$`, unique across entries and
+    not shaped like an id, chosen by the operator with the app (Kin picks
+    its own, for example `kin`). It is the **`app` label** on the runtime's
+    metrics and an attribute on its spans and logs. It is the only app
+    identity in telemetry: never the `iss` URL, a tenant, person, thread or
+    run id (TEL-1). It is shown in `artctl issuers apply`'s diff, and
+    changing it needs `--confirm`.
+  - an optional **`litellm_key_ref`**, naming a secret in the runtime's
+    OpenBao (never the key itself in the file or the registry). When set, the
+    runtime makes that app's model calls with that key; otherwise with the
+    deployment key. A configured key that cannot be read refuses the model
+    call (stop reason `model_key_unavailable`); there is no fallback to the
+    deployment key.
+  - Every model call carries LiteLLM metadata `{app: <name>, tenancy: <tn_…
+    tenancy key>}`: pseudonymous, with no raw tenant or person id.
+  Nothing an app signs or sends changes.
   `typs` is gone: every app accepts exactly the neutral names (§4), and which
   objects an app may sign follows from its capabilities (for example
   `app-connect+jwt` only with `connections`, `app-job+jwt` only with `jobs`).
