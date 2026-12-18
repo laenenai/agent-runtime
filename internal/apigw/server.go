@@ -75,6 +75,10 @@ import (
 // when Config names none.
 const DefaultMaxDevFileBytes int64 = 10 << 20
 
+// DefaultWatchMaxStreamsPerIssuer is the default cap on concurrent WatchRun
+// streams per issuer on one gateway node.
+const DefaultWatchMaxStreamsPerIssuer = 500
+
 // maxNameBytes caps one dev file's base name, so an upload key stays a sane
 // length for the object store.
 const maxNameBytes = 255
@@ -178,6 +182,9 @@ type Config struct {
 	// time.Now; tests inject a fake clock to advance past exp while a stream is
 	// open.
 	Clock func() time.Time
+	// WatchMaxStreamsPerIssuer caps concurrent WatchRun streams for one issuer
+	// on this gateway node. Zero uses DefaultWatchMaxStreamsPerIssuer.
+	WatchMaxStreamsPerIssuer int
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -185,6 +192,10 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	maxBytes := cfg.MaxDevFileBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDevFileBytes
+	}
+	watchMaxStreams := cfg.WatchMaxStreamsPerIssuer
+	if watchMaxStreams <= 0 {
+		watchMaxStreams = DefaultWatchMaxStreamsPerIssuer
 	}
 	api := &api{
 		js:              js,
@@ -204,6 +215,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		journal:         cfg.Journal,
 		liteIssuer:      cfg.Issuer,
 		clock:           cfg.Clock,
+		watchMaxStreams: watchMaxStreams,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
@@ -308,6 +320,11 @@ type api struct {
 	// clock supplies the current time for watch-token verification; nil means
 	// time.Now.
 	clock func() time.Time
+	// watchMu guards watchStreams, the per-issuer count of concurrent WatchRun
+	// streams on this node.
+	watchMu         sync.Mutex
+	watchStreams    map[string]int
+	watchMaxStreams int
 }
 
 // now returns the gateway's current time, using the injected clock when set.
@@ -316,6 +333,32 @@ func (a *api) now() time.Time {
 		return a.clock()
 	}
 	return time.Now()
+}
+
+// reserveWatchStream takes one slot in the issuer's concurrent-stream cap. It
+// reports false when the cap is already reached.
+func (a *api) reserveWatchStream(iss string) bool {
+	a.watchMu.Lock()
+	defer a.watchMu.Unlock()
+	if a.watchStreams == nil {
+		a.watchStreams = make(map[string]int)
+	}
+	if a.watchStreams[iss] >= a.watchMaxStreams {
+		return false
+	}
+	a.watchStreams[iss]++
+	return true
+}
+
+// releaseWatchStream returns one slot to the issuer's cap.
+func (a *api) releaseWatchStream(iss string) {
+	a.watchMu.Lock()
+	defer a.watchMu.Unlock()
+	if a.watchStreams[iss] <= 1 {
+		delete(a.watchStreams, iss)
+		return
+	}
+	a.watchStreams[iss]--
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
@@ -1232,9 +1275,22 @@ func (a *api) WatchRun(
 	if err != nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("read the run's record"))
 	}
+	// The lookup is already keyed by tenantKey, so a well-formed record always
+	// matches; this comparison is defence in depth against a record returned with
+	// another identity.
 	if rec.TenantKey != tenantKey || rec.IssuerKey != tenancy.IssuerKeyFor(token.Iss) {
 		return runNotFound()
 	}
+	if !a.reserveWatchStream(token.Iss) {
+		return connect.NewError(connect.CodeResourceExhausted,
+			errors.New("too many watch streams for this issuer"))
+	}
+	defer a.releaseWatchStream(token.Iss)
+	lease, err := acquireWatchLease(ctx, a.js, tenantKey, runID)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("watch lease is unavailable"))
+	}
+	defer lease.Close(ctx)
 
 	ch, err := events.Replay(ctx, a.js, runID, req.Msg.GetAfterSeq())
 	if err != nil {
@@ -1247,8 +1303,15 @@ func (a *api) WatchRun(
 	first := true
 	for {
 		select {
+		case <-lease.Lost():
+			return watchReplaced()
+		default:
+		}
+		select {
 		case <-ctx.Done():
 			return nil
+		case <-lease.Lost():
+			return watchReplaced()
 		case e, ok := <-ch:
 			if !ok {
 				return nil
@@ -1266,6 +1329,12 @@ func (a *api) WatchRun(
 			}
 		}
 	}
+}
+
+// watchReplaced is the one answer for a stream displaced by a newer watch on the
+// same run. It names no identifier.
+func watchReplaced() error {
+	return connect.NewError(connect.CodeAborted, errors.New("replaced by a newer watch"))
 }
 
 // validateMessages rejects a conversation the runtime cannot safely model. The

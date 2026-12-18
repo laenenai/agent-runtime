@@ -33,6 +33,7 @@ const (
 	KVControls            = "controls"
 	KVIssuers             = "issuers"
 	KVModelCatalog        = "model_catalog"
+	KVWatchLeases         = "watch-leases"
 
 	// SandboxConsumer is the single durable pull consumer over
 	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
@@ -52,6 +53,11 @@ const (
 	auditDuplicates       = 24 * time.Hour
 	defaultSandboxAckWait = 2 * time.Minute
 )
+
+// WatchLeaseTTL is how long a WatchRun lease lives without a heartbeat
+// refresh. A gateway heartbeat renews it while the stream is open; a crashed
+// stream's lease expires after this bound.
+const WatchLeaseTTL = 15 * time.Second
 
 // Options describes one process's NATS connection. The URL is required; CA,
 // user and password or a creds file are optional so the same code runs against
@@ -217,6 +223,18 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVModelCatalog, err)
+	}
+	// watch-leases holds one short-lived lease per run: the current WatchRun
+	// stream's random id. A new stream overwrites it (newest wins); the old
+	// stream watches the key and closes. History 1 keeps only the current id.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVWatchLeases,
+		TTL:      WatchLeaseTTL,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVWatchLeases, err)
 	}
 	// The node identities may only fetch from this consumer, not create it.
 	// The runtime owns its lifecycle so a compromised node cannot redefine the

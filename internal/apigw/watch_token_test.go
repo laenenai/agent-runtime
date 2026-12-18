@@ -23,6 +23,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -40,6 +41,7 @@ const (
 type watchFixtureOpts struct {
 	clock        func() time.Time
 	secondIssuer bool
+	maxStreams   int
 }
 
 type watchFixture struct {
@@ -51,6 +53,8 @@ type watchFixture struct {
 	runsB   agentruntimev1connect.RunServiceClient
 	records *runrecord.Store
 	srv     *httptest.Server
+	cfg     apigw.Config
+	cert    tls.Certificate
 	seq     atomic.Int64
 	clock   func() time.Time
 }
@@ -80,11 +84,12 @@ func newWatchFixture(t *testing.T, opts watchFixtureOpts) *watchFixture {
 	}
 	replay := authn.NewMemoryReplayCache()
 	cfg := apigw.Config{
-		DevAuth:      true,
-		App:          reg,
-		DeploymentID: watchDeployment,
-		Replay:       replay,
-		Clock:        opts.clock,
+		DevAuth:                  true,
+		App:                      reg,
+		DeploymentID:             watchDeployment,
+		Replay:                   replay,
+		Clock:                    opts.clock,
+		WatchMaxStreamsPerIssuer: opts.maxStreams,
 	}
 	srv := httptest.NewUnstartedServer(apigw.New(cfg, js, nil))
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
@@ -110,8 +115,21 @@ func newWatchFixture(t *testing.T, opts watchFixtureOpts) *watchFixture {
 		runsB:   runsB,
 		records: records,
 		srv:     srv,
+		cfg:     cfg,
+		cert:    cert,
 		clock:   opts.clock,
 	}
+}
+
+// startNode starts another gateway node against the same NATS and registry. It
+// is used to prove watch leases and caps behave across gateway nodes.
+func (f *watchFixture) startNode(t *testing.T) agentruntimev1connect.RunServiceClient {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(apigw.New(f.cfg, f.js, nil))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return agentruntimev1connect.NewRunServiceClient(clientWithCert(t, srv, f.cert), srv.URL)
 }
 
 func (f *watchFixture) now() time.Time {
@@ -176,6 +194,10 @@ func (f *watchFixture) publish(tk tenancy.Key, runID string, types ...events.Typ
 			f.t.Fatalf("publish %s: %v", typ, err)
 		}
 	}
+}
+
+func testWatchLeaseKey(tk tenancy.Key, runID string) string {
+	return tk.String() + "." + runID
 }
 
 func watchReq(runID, raw string) *connect.Request[v1.WatchRunRequest] {
@@ -427,5 +449,230 @@ func TestWatchStreamOutlivesExp(t *testing.T) {
 	}
 	if got[1].GetType() != "TEXT_MESSAGE_CONTENT" || got[2].GetType() != "RUN_FINISHED" {
 		t.Fatalf("types = %q/%q, want TEXT_MESSAGE_CONTENT/RUN_FINISHED", got[1].GetType(), got[2].GetType())
+	}
+}
+
+func TestWatchSecondStreamReplacesFirst(t *testing.T) {
+	t.Parallel()
+	f := newWatchFixture(t, watchFixtureOpts{})
+	tk := f.seedRun(watchIssuer, watchTenantID, watchRunID, events.RunStarted)
+	otherNode := f.startNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	first, err := f.runs.WatchRun(ctx, watchReq(watchRunID,
+		f.token(f.app, watchIssuer, watchTenantID, watchRunID)))
+	if err != nil {
+		t.Fatalf("first WatchRun: %v", err)
+	}
+	if !first.Receive() {
+		t.Fatalf("first event: %v", first.Err())
+	}
+	if got := first.Msg(); got.GetSeq() != 1 || got.GetType() != "RUN_STARTED" {
+		t.Fatalf("first stream event = seq %d type %q, want seq 1 RUN_STARTED", got.GetSeq(), got.GetType())
+	}
+
+	second, err := otherNode.WatchRun(ctx, watchReq(watchRunID,
+		f.token(f.app, watchIssuer, watchTenantID, watchRunID)))
+	if err != nil {
+		t.Fatalf("second WatchRun: %v", err)
+	}
+	if !second.Receive() {
+		t.Fatalf("second stream first event: %v", second.Err())
+	}
+	got := []*v1.RunEvent{second.Msg()}
+	if got[0].GetSeq() != 1 || got[0].GetType() != "RUN_STARTED" {
+		t.Fatalf("second stream event = seq %d type %q, want seq 1 RUN_STARTED", got[0].GetSeq(), got[0].GetType())
+	}
+
+	for first.Receive() {
+	}
+	firstErr := first.Err()
+	if connect.CodeOf(firstErr) != connect.CodeAborted {
+		t.Fatalf("replaced stream code = %v, want Aborted (err: %v)", connect.CodeOf(firstErr), firstErr)
+	}
+	var connectErr *connect.Error
+	if !errors.As(firstErr, &connectErr) || connectErr.Message() != "replaced by a newer watch" {
+		t.Fatalf("replaced stream error = %v, want message %q", firstErr, "replaced by a newer watch")
+	}
+
+	f.publish(tk, watchRunID, events.TextMessageContent, events.RunFinished)
+	for second.Receive() {
+		got = append(got, second.Msg())
+	}
+	if err := second.Err(); err != nil {
+		t.Fatalf("second stream after replacement: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("second stream delivered %d events, want 3", len(got))
+	}
+	if got[1].GetSeq() != 2 || got[2].GetSeq() != 3 {
+		t.Fatalf("second stream seqs = %v, want [1 2 3]", seqsOf(got))
+	}
+	if got[1].GetType() != "TEXT_MESSAGE_CONTENT" || got[2].GetType() != "RUN_FINISHED" {
+		t.Fatalf("second stream types = %q/%q, want TEXT_MESSAGE_CONTENT/RUN_FINISHED",
+			got[1].GetType(), got[2].GetType())
+	}
+}
+
+func TestWatchLeaseReleasedWhenStreamEnds(t *testing.T) {
+	t.Parallel()
+	f := newWatchFixture(t, watchFixtureOpts{})
+	tk := f.seedRun(watchIssuer, watchTenantID, watchRunID, events.RunStarted)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	stream, err := f.runs.WatchRun(ctx, watchReq(watchRunID,
+		f.token(f.app, watchIssuer, watchTenantID, watchRunID)))
+	if err != nil {
+		t.Fatalf("WatchRun: %v", err)
+	}
+	if !stream.Receive() {
+		t.Fatalf("first event: %v", stream.Err())
+	}
+	kv, err := f.js.KeyValue(ctx, natsx.KVWatchLeases)
+	if err != nil {
+		t.Fatalf("watch lease bucket: %v", err)
+	}
+	key := testWatchLeaseKey(tk, watchRunID)
+	if _, err := kv.Get(ctx, key); err != nil {
+		t.Fatalf("lease while stream open: %v", err)
+	}
+
+	f.publish(tk, watchRunID, events.RunFinished)
+	for stream.Receive() {
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_, err := kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lease after stream end: err = %v, want the key released", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestWatchPerIssuerStreamCap(t *testing.T) {
+	t.Parallel()
+	f := newWatchFixture(t, watchFixtureOpts{maxStreams: 1, secondIssuer: true})
+	tkA := f.seedRun(watchIssuer, watchTenantID, "r1", events.RunStarted)
+	f.seedRun(watchIssuer, watchTenantID, "r2", events.RunStarted, events.RunFinished)
+	tkB := f.seedRun(watchOtherIssuer, watchTenantID, "rb1", events.RunStarted)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	firstA, err := f.runs.WatchRun(ctx, watchReq("r1",
+		f.token(f.app, watchIssuer, watchTenantID, "r1")))
+	if err != nil {
+		t.Fatalf("issuer A first stream: %v", err)
+	}
+	if !firstA.Receive() {
+		t.Fatalf("issuer A first event: %v", firstA.Err())
+	}
+
+	firstB, err := f.runsB.WatchRun(ctx, watchReq("rb1",
+		f.token(f.appB, watchOtherIssuer, watchTenantID, "rb1")))
+	if err != nil {
+		t.Fatalf("issuer B first stream: %v", err)
+	}
+	if !firstB.Receive() {
+		t.Fatalf("issuer B first event: %v", firstB.Err())
+	}
+
+	overCap := watchErr(ctx, t, f.runs, "r2",
+		f.token(f.app, watchIssuer, watchTenantID, "r2"))
+	if connect.CodeOf(overCap) != connect.CodeResourceExhausted {
+		t.Fatalf("over-cap stream code = %v, want ResourceExhausted (err: %v)",
+			connect.CodeOf(overCap), overCap)
+	}
+	kv, err := f.js.KeyValue(ctx, natsx.KVWatchLeases)
+	if err != nil {
+		t.Fatalf("watch lease bucket: %v", err)
+	}
+	if _, err := kv.Get(ctx, testWatchLeaseKey(tkA, "r2")); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("over-cap stream left a lease: %v", err)
+	}
+
+	f.publish(tkA, "r1", events.RunFinished)
+	for firstA.Receive() {
+	}
+	if err := firstA.Err(); err != nil {
+		t.Fatalf("issuer A first stream: %v", err)
+	}
+	got, err := watchEvents(ctx, f.runs, "r2",
+		f.token(f.app, watchIssuer, watchTenantID, "r2"))
+	if err != nil {
+		t.Fatalf("issuer A stream after release: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("issuer A stream after release delivered %d events, want 2", len(got))
+	}
+
+	f.publish(tkB, "rb1", events.RunFinished)
+	for firstB.Receive() {
+	}
+	if err := firstB.Err(); err != nil {
+		t.Fatalf("issuer B first stream: %v", err)
+	}
+}
+
+func TestWatchRecordOtherIssuerRefused(t *testing.T) {
+	t.Parallel()
+	f := newWatchFixture(t, watchFixtureOpts{})
+	tk := tenancy.KeyFor(watchIssuer, watchTenantID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := f.records.Put(ctx, watchRunID, runrecord.Record{
+		TenantKey: tk,
+		IssuerKey: tenancy.IssuerKeyFor(watchOtherIssuer),
+		AT:        appauth.InternalThreadID(watchIssuer, "thr_1"),
+		MJTI:      "mjti_1",
+		State:     runrecord.StateRunning,
+	}); err != nil {
+		t.Fatalf("runrecord.Put: %v", err)
+	}
+	f.publish(tk, watchRunID, events.RunStarted, events.RunFinished)
+
+	err := watchErr(ctx, t, f.runs, watchRunID,
+		f.token(f.app, watchIssuer, watchTenantID, watchRunID))
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("record with another issuer code = %v, want NotFound (err: %v)", connect.CodeOf(err), err)
+	}
+}
+
+func TestWatchLeaseKeyDeletionClosesStream(t *testing.T) {
+	t.Parallel()
+	f := newWatchFixture(t, watchFixtureOpts{})
+	tk := f.seedRun(watchIssuer, watchTenantID, watchRunID, events.RunStarted)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	stream, err := f.runs.WatchRun(ctx, watchReq(watchRunID,
+		f.token(f.app, watchIssuer, watchTenantID, watchRunID)))
+	if err != nil {
+		t.Fatalf("WatchRun: %v", err)
+	}
+	if !stream.Receive() {
+		t.Fatalf("first event: %v", stream.Err())
+	}
+	kv, err := f.js.KeyValue(ctx, natsx.KVWatchLeases)
+	if err != nil {
+		t.Fatalf("watch lease bucket: %v", err)
+	}
+	if err := kv.Delete(ctx, testWatchLeaseKey(tk, watchRunID)); err != nil {
+		t.Fatalf("delete lease key: %v", err)
+	}
+	for stream.Receive() {
+	}
+	streamErr := stream.Err()
+	if connect.CodeOf(streamErr) != connect.CodeAborted {
+		t.Fatalf("stream after lease deletion code = %v, want Aborted (err: %v)",
+			connect.CodeOf(streamErr), streamErr)
 	}
 }

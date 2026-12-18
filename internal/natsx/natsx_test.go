@@ -76,7 +76,7 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 			t.Errorf("stream %s: %v", name, err)
 		}
 	}
-	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls, natsx.KVIssuers, natsx.KVModelCatalog} {
+	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls, natsx.KVIssuers, natsx.KVModelCatalog, natsx.KVWatchLeases} {
 		if _, err := js.KeyValue(context.Background(), bucket); err != nil {
 			t.Errorf("kv %s: %v", bucket, err)
 		}
@@ -116,5 +116,26 @@ func TestAuditEventsStream(t *testing.T) {
 	}
 	if want := 24 * time.Hour; cfg.Duplicates != want {
 		t.Errorf("Duplicates = %v, want %v", cfg.Duplicates, want)
+	}
+}
+
+// TestWatchLeasesBucket pins the watch-lease bucket's shape: keys expire after
+// the short lease TTL and only one value per key is kept.
+func TestWatchLeasesBucket(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	kv, err := js.KeyValue(context.Background(), natsx.KVWatchLeases)
+	if err != nil {
+		t.Fatalf("watch leases bucket: %v", err)
+	}
+	status, err := kv.Status(context.Background())
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if status.Config().TTL != natsx.WatchLeaseTTL {
+		t.Errorf("TTL = %v, want %v", status.Config().TTL, natsx.WatchLeaseTTL)
+	}
+	if status.Config().History != 1 {
+		t.Errorf("History = %d, want 1", status.Config().History)
 	}
 }

@@ -94,3 +94,30 @@ func TestProductionEnv(t *testing.T) {
 		}
 	}
 }
+
+// TestWatchMaxStreamsEnv proves WATCH_MAX_STREAMS_PER_ISSUER defaults to 500
+// and refuses a malformed or non-positive value.
+func TestWatchMaxStreamsEnv(t *testing.T) {
+	tests := []struct {
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{value: "", want: apigw.DefaultWatchMaxStreamsPerIssuer},
+		{value: "25", want: 25},
+		{value: "0", wantErr: true},
+		{value: "-1", wantErr: true},
+		{value: "many", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Setenv("WATCH_MAX_STREAMS_PER_ISSUER", tc.value)
+		got, err := watchMaxStreamsFromEnv()
+		if (err != nil) != tc.wantErr {
+			t.Errorf("WATCH_MAX_STREAMS_PER_ISSUER=%q: err = %v, wantErr %v", tc.value, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && got != tc.want {
+			t.Errorf("WATCH_MAX_STREAMS_PER_ISSUER=%q: cap = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+}
