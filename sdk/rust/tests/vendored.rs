@@ -1,8 +1,8 @@
-//! The crate must build when vendored outside this repository.
+//! The packaged file set must build when copied outside this repository.
 #![cfg(all(feature = "client", feature = "server"))]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -31,22 +31,65 @@ impl Drop for TempDir {
     }
 }
 
-fn copy_dir(source: &Path, destination: &Path) {
-    fs::create_dir_all(destination).expect("create destination dir");
-    for entry in fs::read_dir(source).expect("read source dir") {
-        let entry = entry.expect("read source entry");
-        let name = entry.file_name();
-        if name == "target" || name == ".git" {
-            continue;
+fn run_cargo(
+    cargo: &str,
+    args: &[&str],
+    cwd: &Path,
+    temp: &TempDir,
+    label: &str,
+    timeout: Duration,
+) -> (std::process::ExitStatus, String, String) {
+    let stdout_path = temp.path.join(format!("{label}.stdout"));
+    let stderr_path = temp.path.join(format!("{label}.stderr"));
+    let stdout = fs::File::create(&stdout_path).expect("create stdout file");
+    let stderr = fs::File::create(&stderr_path).expect("create stderr file");
+    let mut child = Command::new(cargo)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .unwrap_or_else(|error| panic!("cargo {label} starts: {error}"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("cargo wait") {
+            break status;
         }
-        let from = entry.path();
-        let to = destination.join(&name);
-        let file_type = entry.file_type().expect("read source file type");
-        if file_type.is_dir() {
-            copy_dir(&from, &to);
-        } else if file_type.is_file() {
-            fs::copy(&from, &to).expect("copy source file");
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cargo {label} timed out");
         }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, stdout, stderr)
+}
+
+fn copy_packaged_file(source_root: &Path, destination_root: &Path, relative: &Path) {
+    assert!(
+        relative.is_relative()
+            && relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_))),
+        "unexpected packaged path: {}",
+        relative.display()
+    );
+    let from = source_root.join(relative);
+    let to = destination_root.join(relative);
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).expect("create destination parent");
+    }
+    if from.is_file() {
+        fs::copy(&from, &to).expect("copy packaged file");
+    } else if relative == Path::new("Cargo.toml.orig") {
+        fs::copy(source_root.join("Cargo.toml"), &to).expect("copy Cargo.toml.orig");
+    } else if relative == Path::new(".cargo_vcs_info.json") {
+        fs::write(&to, "{}").expect("write .cargo_vcs_info.json");
+    } else {
+        panic!("packaged file is missing from source: {}", from.display());
     }
 }
 
@@ -62,38 +105,46 @@ fn vendored_copy_builds() {
         canonical_temp.display()
     );
 
-    let copy = temp.path.join("sdk-rust");
-    copy_dir(&manifest, &copy);
-
-    let stdout_path = temp.path.join("build.stdout");
-    let stderr_path = temp.path.join("build.stderr");
-    let stdout = fs::File::create(&stdout_path).expect("create build stdout");
-    let stderr = fs::File::create(&stderr_path).expect("create build stderr");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let mut child = Command::new(cargo)
-        .args(["build", "--offline", "--all-features"])
-        .current_dir(&copy)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()
-        .expect("cargo build starts");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("cargo build wait") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("vendored cargo build timed out");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let (status, files, stderr) = run_cargo(
+        &cargo,
+        &["package", "--list", "--allow-dirty", "--offline"],
+        &manifest,
+        &temp,
+        "package-list",
+        Duration::from_secs(120),
+    );
+    assert!(status.success(), "cargo package --list failed:\n{stderr}");
+
+    let copy = temp.path.join("sdk-rust");
+    fs::create_dir_all(&copy).expect("create vendored dir");
+    let listed: Vec<&str> = files.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        listed.contains(&"Cargo.toml"),
+        "package list lacks Cargo.toml:\n{files}"
+    );
+    assert!(
+        listed.contains(&"src/lib.rs"),
+        "package list lacks src/lib.rs:\n{files}"
+    );
+    assert!(
+        listed.contains(&"tools/generate.rs"),
+        "package list lacks the generate test target:\n{files}"
+    );
+    for relative in listed {
+        copy_packaged_file(&manifest, &copy, Path::new(relative));
+    }
+
+    let (status, stdout, stderr) = run_cargo(
+        &cargo,
+        &["build", "--offline", "--all-features"],
+        &copy,
+        &temp,
+        "build",
+        Duration::from_secs(120),
+    );
     assert!(
         status.success(),
-        "vendored cargo build failed:\nstdout:\n{}\nstderr:\n{}",
-        fs::read_to_string(&stdout_path).unwrap_or_default(),
-        fs::read_to_string(&stderr_path).unwrap_or_default()
+        "vendored cargo build failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }

@@ -6,7 +6,6 @@ rust-version = "1.100"
 license = "MIT"
 description = "Signing and verifying core for the app-runtime-v1 protocol"
 repository = "https://github.com/laenenai/agent-runtime"
-exclude = ["tools"]
 
 [features]
 default = ["ring"]
