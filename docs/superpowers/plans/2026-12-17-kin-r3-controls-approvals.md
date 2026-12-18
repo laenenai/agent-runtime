@@ -292,6 +292,7 @@ R3 implementations, marked `// R4:`.
   - `TestApplyAppControlRequiresServiceCredential`, `TestApplyAppControlCredentialOfOtherIssuer` (finding 5).
   - `TestStopAppliesNextStep` in `internal/agent` (reason shown only as an untrusted notice, never logged).
 - [ ] **Step 2: Run, expect FAIL** — `mise exec -- go test ./internal/appcontrols/ ./internal/apigw/ ./internal/agent/ -run 'Apply|Stops|Timed|Resume|Space|Pinned|Target|Unimplemented|Undecodable|NotReady|StopAppliesNextStep' -count=1` (finding 16).
+- Task 5 removes the SPC-3 skips in `internal/agent/thread_settings_integration_test.go` (`TestUpdateSpaceClearStopsMatching`, `TestSpaceMoveAppliesNextStep`) and replaces them with real assertions, so its `-run 'Space'` filter cannot pass silently while they are skipped.
 - [ ] **Step 3: Implement** — `checkRunStart`/`checkModelStep`/`checkToolCall` call `CheckRun` (journaled via `restate.Run`) and the operator snapshot; stricter wins.
 - [ ] **Step 4: Run, expect PASS**, plus `./internal/controls/`.
 - [ ] **Step 5: Commit** `feat(controls): Kin stop and resume, one CAS record per target, space and version targets, fail closed (§10)`

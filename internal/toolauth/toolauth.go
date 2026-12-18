@@ -349,12 +349,16 @@ func validRunClaims(run authn.RunClaims) error {
 	for _, id := range []struct{ name, value string }{
 		{"subject", run.Subject},
 		{"tenant", run.Tenant},
-		{"space", run.Space},
 		{"thread", run.Thread},
 	} {
 		if !natsx.ValidID(id.value) {
 			return fmt.Errorf("toolauth: %s: %w", id.name, natsx.ErrInvalidID)
 		}
+	}
+	// space is optional (erratum E-4); a non-empty value must still be a valid
+	// identifier.
+	if run.Space != "" && !natsx.ValidID(run.Space) {
+		return fmt.Errorf("toolauth: space: %w", natsx.ErrInvalidID)
 	}
 	for _, role := range run.Roles {
 		if !natsx.ValidID(role) {
@@ -477,7 +481,8 @@ func (v *ToolVerifier) claimsFrom(c tokenClaims) (ToolClaims, error) {
 
 	if c.Act.Run != "" {
 		// A user token must carry the complete identity the tool server needs.
-		if c.Sub == "" || c.Tenant == "" || c.Space == "" || c.Thread == "" || c.Act.Thread == "" {
+		// Space may be empty (erratum E-4); a non-empty one is checked below.
+		if c.Sub == "" || c.Tenant == "" || c.Thread == "" || c.Act.Thread == "" {
 			return ToolClaims{}, ErrInvalidToolToken
 		}
 		if c.Act.Thread != c.Thread {

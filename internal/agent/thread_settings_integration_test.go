@@ -415,6 +415,33 @@ func TestCreateThreadRetryAfterSpaceMove(t *testing.T) {
 	}
 }
 
+// TestUpdateReplayOfOriginalCreateRefused proves UpdateThreadSettings refuses
+// a replay of the original CreateThread document after a later version was
+// stored; only CreateThread's own retry is idempotent.
+func TestUpdateReplayOfOriginalCreateRefused(t *testing.T) {
+	h := newAppHarness(t)
+	ctx, cancel := appContext(t)
+	defer cancel()
+
+	original := appTestSettings("t1", "s1", "sp1", "o1", 1)
+	raw := h.sign(t, original)
+	if _, err := createThread(ctx, h.client, raw); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	moved := appTestSettings("t1", "s1", "sp2", "o1", 2)
+	if _, err := updateThread(ctx, h.client, h.sign(t, moved)); err != nil {
+		t.Fatalf("UpdateThreadSettings moving space: %v", err)
+	}
+
+	if _, err := updateThread(ctx, h.client, raw); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("UpdateThreadSettings replay of the original document code = %v, want FailedPrecondition (err: %v)",
+			connect.CodeOf(err), err)
+	}
+	if got := storedSettings(ctx, t, h.ing, appInternalKey("t1", "s1")); got.Version != 2 || got.Space != "sp2" {
+		t.Fatalf("stored = version %d space %q, want version 2 space sp2", got.Version, got.Space)
+	}
+}
+
 // TestCreateThreadLaterVersionFollowsUpdateRules proves CreateThread with a
 // version later than the stored one applies the §2.8 update rules: a loosening
 // waits for the next run, a different owner is refused, and a lower or equal

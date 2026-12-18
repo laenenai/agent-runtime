@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -203,6 +204,32 @@ func TestMintCallActTable(t *testing.T) {
 					tc.aud, tc.scope, tc.kind, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestMintCallSpaceOptional proves a call token copies an empty space as given
+// (erratum E-4) and still refuses a malformed non-empty one.
+func TestMintCallSpaceOptional(t *testing.T) {
+	t.Parallel()
+	signer, _, _ := callSigner(t)
+	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+	runtimeAct := appauth.Act{Kind: "runtime", Name: "agent-runtime"}
+
+	empty := callBinding()
+	empty.Space = ""
+	raw, err := appauth.MintCall(signer, deploymentID, empty, "app-aud", "run.context", runtimeAct, now)
+	if err != nil {
+		t.Fatalf("MintCall with an empty space: %v", err)
+	}
+	_, claims := decodeCompact(t, raw)
+	if space, ok := claims["space"]; !ok || space != "" {
+		t.Fatalf("space claim = %v (present %v), want an empty string", space, ok)
+	}
+
+	bad := callBinding()
+	bad.Space = "bad space"
+	if _, err := appauth.MintCall(signer, deploymentID, bad, "app-aud", "run.context", runtimeAct, now); !errors.Is(err, appauth.ErrRefused) {
+		t.Fatalf("MintCall with a malformed space: %v, want ErrRefused", err)
 	}
 }
 

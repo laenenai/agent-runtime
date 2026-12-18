@@ -759,6 +759,42 @@ func TestSendMessageAfterSpaceMove(t *testing.T) {
 	}
 }
 
+// TestSendMessageSpaceLessNewerSettings proves a message token naming a newer
+// settings version on a space-less thread succeeds: the gateway fetches and
+// stores the newer document and the call token carries an empty space.
+func TestSendMessageSpaceLessNewerSettings(t *testing.T) {
+	t.Parallel()
+	ceiling := labels.Label{Level: "confidential", Compartments: []string{}}
+	stored := storedSettings("t1", "s1", 4, ceiling)
+	stored.Space = ""
+	f := newAppSendFixture(t, nil, stored)
+	fresh := storedSettings("t1", "s1", 5, ceiling)
+	fresh.Space = ""
+	f.app.SetSettings("s1", f.app.SignSettings(fresh))
+	token := f.message("s1", "t1", 5, "")
+	ctx, cancel := appTestContext(t)
+	defer cancel()
+
+	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
+	})); err != nil {
+		t.Fatalf("SendMessage on a space-less thread: %v", err)
+	}
+	sent := f.sender.sentInput()
+	if sent.StartedSettings.Version != 5 || sent.StartedSettings.Space != "" {
+		t.Fatalf("started settings = version %d space %q, want version 5 with no space",
+			sent.StartedSettings.Version, sent.StartedSettings.Space)
+	}
+	if sent.Space != "" {
+		t.Fatalf("run space = %q, want empty", sent.Space)
+	}
+	puts, _ := f.sender.stored()
+	if len(puts) != 1 || puts[0].Version != 5 || puts[0].Space != "" {
+		t.Fatalf("stored settings = %+v, want one put of version 5 with no space", puts)
+	}
+}
+
 // TestAppSendOneMessageOnly proves a App thread accepts exactly the new
 // message: no history until R4.
 func TestAppSendOneMessageOnly(t *testing.T) {

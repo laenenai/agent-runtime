@@ -102,6 +102,42 @@ func TestMintAndVerify(t *testing.T) {
 	}
 }
 
+// TestToolTokenSpaceOptional proves a tool token for a space-less run mints and
+// verifies (erratum E-4), and a malformed non-empty space is refused on both
+// the minting and verifying sides.
+func TestToolTokenSpaceOptional(t *testing.T) {
+	t.Parallel()
+	signer := newSigner(t)
+
+	empty := runClaims()
+	empty.Space = ""
+	raw, err := signer.Mint(empty, act(), "tools", "fx_convert")
+	if err != nil {
+		t.Fatalf("Mint with an empty space: %v", err)
+	}
+	srv := jwksServer(t, signer)
+	got, err := NewToolVerifier(srv.URL, "tools").Verify(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("Verify token with an empty space: %v", err)
+	}
+	if got.Space != "" {
+		t.Fatalf("verified space = %q, want empty", got.Space)
+	}
+
+	bad := runClaims()
+	bad.Space = "bad space"
+	if _, err := signer.Mint(bad, act(), "tools", "fx_convert"); err == nil {
+		t.Fatal("Mint accepted a malformed space")
+	}
+	rawBad, err := signer.mintAt(time.Now(), bad, act(), "tools", "fx_convert")
+	if err != nil {
+		t.Fatalf("mintAt malformed space: %v", err)
+	}
+	if _, err := NewToolVerifier(srv.URL, "tools").Verify(context.Background(), rawBad); !errors.Is(err, ErrInvalidToolToken) {
+		t.Fatalf("Verify malformed-space token = %v, want ErrInvalidToolToken", err)
+	}
+}
+
 func TestToolTokenRejectedWithWrongAud(t *testing.T) {
 	t.Parallel()
 
@@ -251,7 +287,7 @@ func TestMintRejectsInvalidIdentity(t *testing.T) {
 		"empty subject":     {run: func() authn.RunClaims { c := runClaims(); c.Subject = ""; return c }(), act: act(), target: "tools", tool: "fx_convert"},
 		"subject wildcard":  {run: func() authn.RunClaims { c := runClaims(); c.Subject = "u.*"; return c }(), act: act(), target: "tools", tool: "fx_convert"},
 		"empty tenant":      {run: func() authn.RunClaims { c := runClaims(); c.Tenant = ""; return c }(), act: act(), target: "tools", tool: "fx_convert"},
-		"empty space":       {run: func() authn.RunClaims { c := runClaims(); c.Space = ""; return c }(), act: act(), target: "tools", tool: "fx_convert"},
+		"malformed space":   {run: func() authn.RunClaims { c := runClaims(); c.Space = "bad space"; return c }(), act: act(), target: "tools", tool: "fx_convert"},
 		"invalid role":      {run: func() authn.RunClaims { c := runClaims(); c.Roles = []string{"a/b"}; return c }(), act: act(), target: "tools", tool: "fx_convert"},
 		"missing act run":   {run: runClaims(), act: Act{Thread: "th1"}, target: "tools", tool: "fx_convert"},
 		"different thread":  {run: runClaims(), act: Act{Run: "r1", Thread: "th2"}, target: "tools", tool: "fx_convert"},

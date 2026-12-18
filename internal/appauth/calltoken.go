@@ -167,12 +167,16 @@ func (b RunBinding) validate() error {
 		{"sub", b.Sub},
 		{"tenant", b.Tenant},
 		{"thread", b.Thread},
-		{"space", b.Space},
 		{"mjti", b.MJTI},
 	} {
 		if !validContractID(id.value) {
 			return fmt.Errorf("appauth: call binding %s: %w", id.name, ErrRefused)
 		}
+	}
+	// space is copied as given, empty included (erratum E-4); a non-empty value
+	// must still be well-formed.
+	if b.Space != "" && !validContractID(b.Space) {
+		return fmt.Errorf("appauth: call binding space: %w", ErrRefused)
 	}
 	if b.Agent != "" && !agentIDRE.MatchString(b.Agent) {
 		return fmt.Errorf("appauth: call binding agent: %w", ErrRefused)
