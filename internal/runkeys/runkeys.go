@@ -51,6 +51,11 @@ type Keys struct {
 	tk     tenancy.Key
 	bucket string
 	kv     jetstream.KeyValue
+
+	// beforeCreate is a test hook invoked after the missing-key read and
+	// before the KV Create, so tests can force a lost create race. It is nil
+	// in production.
+	beforeCreate func(ctx context.Context, at string) error
 }
 
 // Open opens the tenant's thread key store, creating the KV bucket
@@ -139,6 +144,12 @@ func (k *Keys) ThreadKey(ctx context.Context, at string) (keyring.DEK, error) {
 	if err != nil {
 		dek.Destroy()
 		return keyring.DEK{}, err
+	}
+	if k.beforeCreate != nil {
+		if err := k.beforeCreate(ctx, at); err != nil {
+			dek.Destroy()
+			return keyring.DEK{}, fmt.Errorf("runkeys: before create: %w", err)
+		}
 	}
 	if _, err := k.kv.Create(ctx, at, value); err != nil {
 		if errors.Is(err, jetstream.ErrKeyExists) {

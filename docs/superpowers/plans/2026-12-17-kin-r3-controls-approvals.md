@@ -189,7 +189,7 @@ R3 implementations, marked `// R4:`.
   - `func (k *Keys) DestroyThreadKey(ctx context.Context, at string) error` — for R5's `ShredThread`; KV `threadkeys-<tk>` has `History: 1`, and destroy is `kv.Purge`, purge the stream subject (R2-7), then check
 - [ ] **Step 1: Failing tests**
   - `TestRunKeyBoundToRun`: a sealed run key for (tk, ktA, runA) does not open as runB, ktB, or another tenant key (same raw tenant, other issuer).
-  - `TestThreadKeyCreatedOnce`: a pre-written record is returned with its KV revision unchanged.
+  - `TestThreadKeyCreatedOnce`: two concurrent `ThreadKey` calls return the same key.
   - `TestWorkspaceWrapRefusedAsRunKey`: a workspace wrapped DEK for thread `thread-<at>` is refused as the runkeys thread key for `<at>`.
   - `TestDestroyThreadKeyKillsRunKeys`: after `DestroyThreadKey`, `OpenRunKey` fails for every run of that thread.
   - `TestDestroyThreadKeyLeavesNoHistory`: after `DestroyThreadKey`, `kv.History(<at>)` holds no value with the wrapped key's bytes and the underlying stream has no message for that subject (R2-7).

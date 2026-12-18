@@ -147,6 +147,82 @@ func TestThreadKeyCreatedOnce(t *testing.T) {
 	}
 }
 
+func TestThreadKeyConcurrentCreate(t *testing.T) {
+	f := newFixture(t, "iss-a", "tenant-1")
+	at := threadID("iss-a", "thread-concurrent")
+
+	const callers = 8
+	type result struct {
+		dek keyring.DEK
+		err error
+	}
+	results := make(chan result, callers)
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		go func() {
+			<-start
+			dek, err := f.k.ThreadKey(f.ctx, at)
+			results <- result{dek: dek, err: err}
+		}()
+	}
+	close(start)
+
+	var all []keyring.DEK
+	defer func() {
+		for i := range all {
+			all[i].Destroy()
+		}
+	}()
+	for i := 0; i < callers; i++ {
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("ThreadKey: %v", res.err)
+		}
+		all = append(all, res.dek)
+	}
+	for i := 1; i < len(all); i++ {
+		if !all[i].Equal(all[0]) {
+			t.Fatal("concurrent ThreadKey calls returned different keys")
+		}
+	}
+}
+
+func TestThreadKeyLosesCreateRace(t *testing.T) {
+	f := newFixture(t, "iss-a", "tenant-1")
+	at := threadID("iss-a", "thread-race")
+
+	kv, err := f.js.KeyValue(f.ctx, "threadkeys-"+f.tk.String())
+	if err != nil {
+		t.Fatalf("open threadkeys bucket: %v", err)
+	}
+	competitor, wrapped, err := f.km.GenerateDEK(f.ctx, natsx.WorkspaceKEKID(f.tk), keyring.KeyID("runkeys:thread:"+at))
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
+	}
+	defer competitor.Destroy()
+	raw, err := wrapped.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	restore := runkeys.SetBeforeCreateForTest(f.k, func(ctx context.Context, gotAt string) error {
+		if gotAt != at {
+			return errors.New("hook called for unexpected thread")
+		}
+		_, err := kv.Put(ctx, gotAt, raw)
+		return err
+	})
+	defer restore()
+
+	got, err := f.k.ThreadKey(f.ctx, at)
+	if err != nil {
+		t.Fatalf("ThreadKey: %v", err)
+	}
+	defer got.Destroy()
+	if !got.Equal(competitor) {
+		t.Fatal("ThreadKey did not return the competing key after losing the create race")
+	}
+}
+
 func TestWorkspaceWrapRefusedAsRunKey(t *testing.T) {
 	f := newFixture(t, "iss-a", "tenant-1")
 	at := "at_collision"
