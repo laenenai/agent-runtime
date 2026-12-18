@@ -231,7 +231,9 @@ Each phase gets its own detailed plan when it starts. Only R1's is written
     workspace in NATS, the transcript before upload, and the landing and job
     outboxes;
   - `ShredThread` and `ShredRun` as `kin-control` `shred`: unreadable at once,
-    physically removed within 24 h, irreversible;
+    physically removed within 24 h, irreversible; `ShredRun` removes a held
+    run's state with `heldstate.Discard` (R3 Task 3's owner-free delete;
+    Kin's Task 3 review);
   - **a key-free "shredded" marker per thread** (Kin review): destroying a
     thread key (`runkeys.DestroyThreadKey`) purges its record and tombstone,
     so a later `ThreadKey` or `NewRunKey` would otherwise quietly mint a new

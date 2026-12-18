@@ -302,6 +302,8 @@ R3 implementations, marked `// R4:`.
 
 ### Task 6: cancel_run, durable
 
+**Kin's Task 3 review:** cancelling a held run removes its held state with `heldstate.Discard` (new in Task 3: the owner-free delete, no claim needed), never `Claim` + `Delete`; `TestCancelHeldRunDiscardsState` proves the held state is gone and a later continuation is refused.
+
 **Files:**
 - Create: `internal/appcontrols/cancel.go`, `cancel_test.go`, `internal/agent/appcancel.go` (Restate service `AppControl` with handler `Cancel`), `internal/agent/appcancel_integration_test.go`, `internal/apigw/app_cancel_test.go`
 - Modify: `internal/apigw/control.go` (route `cancel_run` to the Restate service as a request-response call, **without an idempotency key**: the CAS record decides applied vs stale, R2-2), `internal/apigw/app.go` (refuse a cancelled mjti, authoritative read), `internal/agent/approval.go` (check cancel after any wait return), `cmd/runtime/main.go` (bind the service)
@@ -345,6 +347,8 @@ R3 implementations, marked `// R4:`.
 
 ### Task 7: Hold awaiting approval
 
+**Kin's Task 3 review: the held-state size limit.** `heldstate` seals at most **1 MiB** per held run. Task 7 sets the held-state limit deliberately (a named constant, at or below that ceiling, with the reason in its comment) and checks the size **before** sealing. Oversize state is never truncated: the hold is refused with the clear reason `hold_state_too_large` (audited, no content), and the run ends awaiting approval as **refused** (the action is not performed; `approval_resolved{expired}` is not faked). Test: `TestHoldStateTooLargeRefused` — a run whose held state would exceed the limit ends refused with that reason, no held record is written, and the sealed store holds nothing for the run.
+
 **Files:**
 - Create: `internal/agent/hold.go`, `internal/agent/lander.go`, `internal/agent/hold_integration_test.go`
 - Modify: `internal/agent/approval.go`, `internal/apigw/server.go` (`Approve` refuses held/finished)
@@ -373,6 +377,8 @@ R3 implementations, marked `// R4:`.
 
 ### Task 7b: `end_thread` (design §12.6)
 
+**Kin's Task 3 review:** ending a thread removes each held run's state with `heldstate.Discard` (the owner-free delete from Task 3), not `Claim` + `Delete`; `TestEndThreadDiscardsHeldState`.
+
 **Files:**
 - Create: `internal/appcontrols/endthread.go`, `endthread_test.go`, `internal/apigw/end_thread_test.go`
 - Modify: `internal/appauth/commands.go` (action `end_thread`, target thread), `internal/apigw/control.go`, `internal/apigw/app.go` (`CreateThread`, `UpdateThreadSettings`, `SendMessage` refuse an ended thread), `internal/agent/controls.go` (run start checks the tombstone atomically), `internal/agent/appcancel.go`
@@ -387,6 +393,8 @@ R3 implementations, marked `// R4:`.
 - [ ] **Step 5: Commit** `feat(controls): end_thread with a permanent tombstone (one-protocol §12.6)`
 
 ### Task 8: Continuation
+
+**Kin's Task 3 review:** the claimant passed to `heldstate.Claim` is the **verified** continuation's `mjti` (the new message token's `jti`, after its signature and replay checks), never a value from the request body; and the continuation compares the held state's `ApprovalID` with the approval command's `approval`. A mismatch is refused (`failed_precondition` `approval_mismatch`) and the held state stays unclaimed. Tests: `TestContinuationClaimsWithVerifiedMJTI` (a second continuation with another `mjti` cannot claim the same held state) and `TestContinuationApprovalIDMismatchRefused`.
 
 **Files:**
 - Create: `internal/agent/continuation.go`, `internal/agent/continuation_integration_test.go`
