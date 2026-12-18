@@ -178,8 +178,8 @@ tests:
   - {id: ERS-3, section: "12d.5", side: runtime, phase: R7, status: stub, then: "a re-signed erase_subject copy answers stale"}
   - {id: MOD-1, section: "12d.1", side: runtime, phase: R7, status: stub, then: "the inbound token never reaches a tool (a canary in the caller's token never appears upstream)"}
   - {id: MOD-2, section: "12d.1", side: runtime, phase: R7, status: stub, then: "a static_key connection's tool results and cards show the shared identity"}
-  - {id: MOD-3, section: "2.11", side: runtime, phase: R3, status: stub, then: "a stale or missing model catalog answers every model with available:false and catalog_stale:true"}
-  - {id: MOD-4, section: "2.11", side: runtime, phase: R3, status: stub, then: "ListModels needs the pinned client certificate only, with no signed object"}
+  - {id: MOD-3, section: "2.11", side: runtime, phase: R3, status: stub, then: "a stale or missing model catalog answers every model with available:false and catalog_stale:true; staleness is the KV entry server time over 5 min or updated_at more than 30 s ahead, and the fallback uses the last catalog read (or apigw config if none was read)"}
+  - {id: MOD-4, section: "2.11", side: runtime, phase: R3, status: stub, then: "ListModels needs the pinned client certificate only, with no signed object; a no-cert loopback call is allowed only outside production with an unpinned issuer, and duplicate pins are refused"}
   - {id: CSRF-1, section: "12d.4", side: both, phase: R7, status: stub, then: "a cross-origin POST to /connect/start answers 403"}
   - {id: CSRF-2, section: "12d.4", side: both, phase: R7, status: stub, then: "a token from a flow whose Kin session does not match the intent's person is never usable, is discarded and revoked"}
   - {id: CSRF-3, section: "12d.4", side: both, phase: R7, status: stub, then: "an unconfirmed pending token is gone after 10 minutes"}

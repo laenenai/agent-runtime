@@ -446,25 +446,35 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
 - **`ListModels`** (runtime API, `laenenai.agentruntime.threads.v1.ThreadService`)
   returns the deployment's model catalog: `models` (at most 64), each with
   `name`, `class` (`MODEL_CLASS_LOCAL` or `MODEL_CLASS_PUBLIC`), `context_window`
-  and `available`, plus `default_model` and `catalog_stale`. The runtime writes
-  it from LiteLLM's `GET /model/info` into the `model_catalog` NATS KV bucket
-  under `current` on start and every 60 s, covering every model in the
-  deployment's allowlist in configuration order. A LiteLLM error leaves the last
-  document in place, so staleness covers the outage.
+  and `available`, plus `default_model` and `catalog_stale`. `MODELS` is capped
+  at 64 models, and every model in `MODELS` must have a class in `MODEL_CLASSES`;
+  both the runtime and apigw refuse start-up otherwise, so every returned model
+  is classified and `MODEL_CLASS_UNSPECIFIED` never appears in a response. The
+  runtime writes the catalog from LiteLLM's `GET /model/info` into the
+  `model_catalog` NATS KV bucket under `current` on start and every 60 s,
+  covering every model in the deployment's allowlist in configuration order. A
+  LiteLLM error leaves the last document in place, so staleness covers the
+  outage.
 - **Authentication:** the issuer's pinned client certificate (`appClientCertOK`),
   identified by the verified peer certificate against the registry's pins; no
-  signed object is carried or required. On a loopback peer a call without a
-  client certificate is allowed only when the registry has at least one issuer
-  without a pin (the development case); a non-loopback peer without a
-  certificate is always refused. The call is deployment info with no tenant
-  data, so the issuer's capabilities and a thread's `model_policy` do not filter
-  it.
-- **Staleness:** when the catalog document is missing or its `updated_at` is
-  older than 5 minutes, every model in the allowlist is returned with
-  `available: false` and `catalog_stale: true`; names, classes and the default
-  still come from the runtime's `MODELS` and `MODEL_CLASSES` configuration, so
-  the list is never empty. When KV itself cannot be read the call answers
-  `unavailable`.
+  signed object is carried or required. A normalized `client_cert_sha256` pin
+  must be unique across issuers; duplicate pins are refused on registry load,
+  apply and KV lookup. On a loopback peer a call without a client certificate is
+  allowed only when the registry is not production and has at least one issuer
+  without a pin (the development case); production never allows the no-cert
+  path, and a non-loopback peer without a certificate is always refused. The
+  call is deployment info with no tenant data, so the issuer's capabilities and
+  a thread's `model_policy` do not filter it.
+- **Staleness:** staleness is judged from the KV entry's server timestamp
+  (`entry.Created()`), not the document's `updated_at`: an entry older than 5
+  minutes is stale. An `updated_at` more than 30 seconds in the future also
+  counts as stale, bounding writer clock skew. A missing, invalid or stale
+  catalog falls back to the last catalog document the gateway read — its names,
+  classes and `default_model` — with every model marked `available: false` and
+  `catalog_stale: true`. Only when apigw has never read a catalog document does
+  it fall back to its own `MODELS` and `MODEL_CLASSES` configuration, also with
+  every model unavailable and stale. When KV itself cannot be read the call
+  answers `unavailable`.
 - **Legacy:** `laenenai.agentruntime.v1.ThreadService/ListModels` stays until R3
   Task 12, with its run-token authentication and flat name list.
 
@@ -2261,8 +2271,13 @@ Kin's.
   person; a runtime-operated connection receives the full set; `ctx` with a
   reserved key is refused.
 - **Model catalog (runtime, §2.11):** a stale or missing catalog answers every
-  model with `available: false` and `catalog_stale: true`; `ListModels` needs
-  the pinned client certificate only, with no signed object.
+  model with `available: false` and `catalog_stale: true` from the last catalog
+  document read (or apigw's own config if none was ever read); staleness is the
+  KV entry's server time older than 5 minutes or `updated_at` more than 30 s in
+  the future. `MODELS` is capped at 64 with a class for every model, so
+  `MODEL_CLASS_UNSPECIFIED` never appears. `ListModels` needs the pinned client
+  certificate only, with no signed object; the no-cert loopback exception is
+  allowed only outside production, and duplicate pins are refused.
 - **Tool context token (Kin):** every Kin API refuses a
   `runtime-tool-context+jwt`.
 - **IdP token (runtime, §12d.1):** where the IdP supports DPoP or mTLS

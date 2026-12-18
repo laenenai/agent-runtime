@@ -1570,7 +1570,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "a stale or missing model catalog answers every model with available:false and catalog_stale:true"
+      "then": "a stale or missing model catalog answers every model with available:false and catalog_stale:true; staleness is the KV entry server time over 5 min or updated_at more than 30 s ahead, and the fallback uses the last catalog read (or apigw config if none was read)"
     },
     {
       "id": "MOD-4",
@@ -1578,7 +1578,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "ListModels needs the pinned client certificate only, with no signed object"
+      "then": "ListModels needs the pinned client certificate only, with no signed object; a no-cert loopback call is allowed only outside production with an unpinned issuer, and duplicate pins are refused"
     },
     {
       "id": "CSRF-1",
