@@ -7,8 +7,8 @@
 - **Supersedes:** the "profiles" part (§3, §5, and the lite rows of §6–§8) of
   `docs/specs/2026-12-17-multi-app-design.md`. Tenant separation (§4 there)
   stands unchanged.
-- **Related:** contract `docs/contracts/kin-skills-v1/` (to be renamed,
-  §7 here); observability design (telemetry rules unchanged); R3 plan
+- **Related:** contract `docs/contracts/app-runtime-v1/` (renamed from
+  `kin-skills-v1`, §7 here); observability design (telemetry rules unchanged); R3 plan
   (`docs/r3-plan`, head `10ef8cc`), changed per §9.
 
 ## 1. Intent
@@ -30,7 +30,7 @@ run token with an approver role) alive.
 |---|---|
 | Identity | The app is an issuer entry: its JWKS, its deployment id as `aud`, its pinned client certificate (production), its capabilities. |
 | Threads | App-signed thread settings (`app-thread-settings+jwt`): ceiling, limits, model policy, optional space (E-4), ctx. `CreateThread`, `UpdateThreadSettings`. |
-| Messages | App-signed message token (`app-message+jwt`), context only, one use; inputs digest; and, when the app has no `context` capability, a **history digest** (§3.1). |
+| Messages | App-signed message token (`app-message+jwt`), context only, one use; inputs digest; the required **`messages` digest** over exactly the request's messages, for every app (§3.1); sent to `threads.v1.ThreadService/SendMessage`. |
 | Approvals | App-signed approval commands (`app-approval+jwt`) for **every** app; E-3 idempotency. The role-based approval path is removed. |
 | Controls | App-signed control commands (`app-control+jwt`): stop/resume per target, `cancel_run`, `end_thread` (new action, replaces the unsigned `EndThread`, §12.6). **Erasure is core for every app, whatever the capabilities:** `shred` (run and thread), `erase_subject`, `disconnect`, `offboard_tenant` (§12.3). |
 | Live view | `WatchRun` with an app-signed watch token (`app-watch+jwt`) for every app. |
@@ -51,7 +51,7 @@ runtime, and a **built-in default** used when the app does not declare it.
 
 | Capability | When declared (app provides it) | Built-in default |
 |---|---|---|
-| `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) and `GetThreadSettings` (the §2.8 fetch when a message token names a newer `settings_version`) | the app sends history in `SendMessage.messages`, bound by the message token's `history` digest and counted at the thread's ceiling label; `allowed_tools` = the issuer's `default_tools` (empty by default), ∩ the skill's tools once a skill is active (§12.4); no settings fetch: the app must push `UpdateThreadSettings` before sending a message with a newer `settings_version`, otherwise the message is refused |
+| `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) and `GetThreadSettings` (the §2.8 fetch when a message token names a newer `settings_version`) | the app sends the full history in `SendMessage.messages`, bound by the message token's `messages` digest and counted at the thread's ceiling label; `allowed_tools` = the issuer's `default_tools` (empty by default), ∩ the skill's tools once a skill is active (§12.4); no settings fetch: the app must push `UpdateThreadSettings` before sending a message with a newer `settings_version`, otherwise the message is refused |
 | `skills` | the app's `SkillDelivery` (suggested, status, search, bundle GET) | the runtime's per-app skill directory (`skills_dir`), hash-pinned with skill hash v1 |
 | `memory` | `MemoryTools` and `DataTools` call the app | no memory or data tools are offered |
 | `landing` | `LandRun` and `GetTranscriptGrant` (the transcript upload is part of landing) | results stay in run events (`WatchRun`) and output grants; no transcript upload |
@@ -69,15 +69,15 @@ runtime, and a **built-in default** used when the app does not declare it.
 > full history for an app without it, the empty list for a continuation. A
 > token carrying the former `history` claim is refused as an unknown member.
 > Apps start runs with `laenenai.agentruntime.threads.v1.ThreadService/SendMessage`.
-> The text below describes the original `history` rule and is kept for history;
-> where it differs, this note wins.
 
-Without `context`, the history comes in the request, not from the app's API.
-To keep the message signed end to end, the message token gains an optional
-claim `history`: `"sha256:" + hex(sha256(JCS(messages)))` over the request's
-messages. It is **required** when the app lacks `context` and **refused** when
-the app has it (history then comes from `GetRunContext`). The 2 KiB token cap
-still holds (one digest).
+Every message is signed end to end: the message token carries the required
+claim `messages`: `"sha256:" + hex(sha256(JCS({"v":1,"messages":[…]})))` over
+exactly the request's messages (the exact form is in contract §2.4). With
+`context` that is the one new message (earlier history comes from
+`GetRunContext`); without it, the full history the app sends; for a
+continuation, the empty list. The 2 KiB token cap still holds (one digest).
+(Before 2026-12-18 this was an optional `history` claim, required only
+without `context`; that claim is now refused.)
 
 ### 3.2 Issuer-entry schema
 
@@ -147,25 +147,25 @@ The dev issuer (`cmd/devissuer`, port 18095) is an app like any other: it
 signs `app-…` objects with its own key, is registered as a `dev: true` entry
 with no capabilities by default, and can be started with fake capability
 endpoints for tests (`internal/appfake`, ex-`kinfake`). `artctl chat` drives
-the runtime only through it: thread settings, message tokens (with the history
-digest), approvals, cancel, watch token, and an output grant for `/get`.
+the runtime only through it: thread settings, message tokens (with the
+`messages` digest), approvals, cancel, watch token, and an output grant for `/get`.
 
 ## 7. Contract impact
 
-- **Rename:** `kin-skills-v1` → **`app-runtime-v1`** (the app ↔ runtime
-  protocol). The directory moves to `docs/contracts/app-runtime-v1/`;
-  `docs/contracts/kin-skills-v1/README.md` becomes a one-paragraph redirect.
+- **Rename (done):** `kin-skills-v1` → **`app-runtime-v1`** (the app ↔
+  runtime protocol), now at `docs/contracts/app-runtime-v1/`;
+  `docs/contracts/kin-skills-v1/README.md` is a one-paragraph redirect.
   Kin's own protos (`kin/skills/v1`, `kin/agents/v1`, …) are renamed to a
   neutral package (`app.skills.v1`, `app.agents.v1`, …); Kin implements them.
 - **§16 simplified:** neutral names only; the alias rules, the per-issuer name
   restrictions and NAM-1 are removed; NAM-2 (one object type per endpoint)
   stays.
-- **New:** the capability table (§3), the `history` claim (§3.1), the
+- **New:** the capability table (§3), the `messages` claim (§3.1; first an optional `history` claim, changed by M-1), the
   `end_thread` control action, `typs` replaced by capabilities.
 - **New declared code:** `approval_unavailable` (an approval needed while the
   thread's `approval_wait_seconds` is 0), and the hold rule of §9a(1): no
   hold without both `signals` and `landing`.
-- **Unchanged:** every other rule (§2–§15, §17 W-1 once approved), the
+- **Unchanged:** every other rule (§2–§15, and §17 W-1, approved by the owner on 2026-12-18 and merged at `d9d2fbd`), the
   conformance list except NAM-1 and the renamed ids.
 - **Needs the Kin lead's agreement** before merging.
 
@@ -426,7 +426,7 @@ data is reset with `mise run dev:reset`.
 | TEL | TEL-1 `at` is an allowed key; the only app identity in metric labels is `app` = the issuer entry's registry `name` (changed 2026-12-18 by the owner, contract change T-1; previously no app name at all); never an `iss` URL or an id | migration Task 3; R3 Task 14a |
 | JRN | JRN-1 after `offboard_tenant`, the command journal holds no readable entries for that tenant; JRN-2 after `erase_subject`, it holds no readable entries naming that person, and entries of other persons of the tenant stay readable; JRN-3 entries hold only signed envelopes (no message content); JRN-4 entries older than 31 days are gone; JRN-5 a restore replays the journal's commands before the store serves anything | migration Task 2d |
 
-**Pinned history form (HIS-4).** `history` = `"sha256:"` + lowercase hex of
+**Pinned messages form (HIS-4).** `messages` (formerly `history`) = `"sha256:"` + lowercase hex of
 SHA-256 over the contract's JCS profile (§9.1) of
 `{"v":1,"messages":[...]}`, where each message is the proto `Message` in its
 canonical JSON with **every field present** and default values written out:

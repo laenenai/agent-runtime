@@ -1,6 +1,10 @@
 // Command devissuer is the development app that issues run tokens, and the
 // reference implementation for the user's real app (design §17a, option B).
 //
+// The run-token path (POST /token and the Ed25519 run-token key) is legacy:
+// it goes away in R3 Task 12, after which the dev issuer signs only app
+// objects (settings, message tokens, approvals, controls, watch tokens).
+//
 // It listens on the loopback interface only, publishes its Ed25519 public key
 // at /.well-known/jwks.json and mints one short-lived token per POST /token.
 // The token's claims, lifetime and jti are exactly what the API gateway

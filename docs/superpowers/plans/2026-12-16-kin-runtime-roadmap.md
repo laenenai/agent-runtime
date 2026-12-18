@@ -1,18 +1,21 @@
-# kin-skills-v1 runtime roadmap
+# app-runtime-v1 runtime roadmap
 
-**Contract:** `docs/contracts/kin-skills-v1/README.md` at main `6b5bb4f`
-(ACCEPTED by both leads, erratum E-1 included). Kin's side is
+**Contract:** `docs/contracts/app-runtime-v1/README.md` on main (the
+renamed `kin-skills-v1`, ACCEPTED by both leads, with its errata and the
+2026-12-18 changes W-1, M-1 and T-1). Kin's side is
 `rust-actor` `docs/plans/agent-platform-roadmap.md` at `9ca0eeb4` (P1–P12,
-M1–M7, SF1–SF6). ADR 0021 pins `6b5bb4f`.
+M1–M7, SF1–SF6). Kin's ADR 0021 pinned the contract at `6b5bb4f`, before the rename.
 
 **Multi-app work (owner, 2026-12-17).** After the observability plan
 (`2026-12-17-observability.md`), **tenant separation**
 (`2026-12-17-tenant-separation.md`) runs **before R3**. It changes every
 tenant-derived address, and every later phase builds on it. The **lite
-profile and multi-app** plan (`2026-12-17-lite-profile.md`) follows R3 and
-runs alongside R4 as capacity allows. Its neutral-names task waits for
-Kin's agreement. The full order: observability → tenant separation → R3 →
-R4 (∥ lite profile) → R6 → R2 → R5 → R7 → R8.
+profile** plan (`2026-12-17-lite-profile.md`) is **superseded** by the one
+protocol (`docs/specs/2026-12-17-one-protocol-design.md`): every app uses
+the same protocol with optional capabilities, and the one-protocol
+migration runs before R3. The full order: observability → tenant
+separation → one-protocol migration → R3 → R4 → R6 → R2 → R5 → R7 → R8; the
+SDK and the Operator console (OC) follow R3 and run alongside R4.
 
 **Order.** Kin asked for R3 before R2: Kin's first provable slice is M1
 (threads, runs, cancel, approvals), and nothing on Kin's side exercises

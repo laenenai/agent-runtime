@@ -1,4 +1,6 @@
-# Contract app-runtime-v1: threads, context tokens and skill delivery between Kin and the agent runtime
+# Contract app-runtime-v1: threads, context tokens and skill delivery between an app and the agent runtime
+
+Any app integrates through this contract as its own issuer (§2.2, §16). Kin, the first app, is the running example; where a section names Kin, §2's note says which rules apply to every app.
 
 - **Status:** **ACCEPTED by both leads; product owner decisions recorded in
   §8.** Erratum E-1 (after acceptance, accepted by Kin): `exchange_grant`
@@ -127,7 +129,7 @@
 
 ### 2.1 The model
 
-- **Settings are set once per thread** in a Kin-signed document (§2.3) that
+- **Settings are set once per thread** in a app-signed document (§2.3) that
   Kin hands to the runtime with `CreateThread`, and changes with
   `UpdateThreadSettings` (§2.8).
 - **Tokens carry context only:** who (person), where (tenant, space, thread),
@@ -273,7 +275,7 @@
 ### 2.3 Thread settings document
 
 - **Shape:** a compact JWS, header `typ: "app-thread-settings+jwt"`,
-  `alg: "ES256"`, with a `kid` from Kin's JWKS
+  `alg: "ES256"`, with a `kid` from the app's JWKS
   (`{KIN_ISSUER}/.well-known/jwks.json`). The payload is a JSON object with the
   fields of `app.threads.v1.ThreadSettings`, by proto name, integers as JSON
   numbers:
@@ -1039,7 +1041,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
 - **Kin shows the card only to approvers cleared for that label**: the
   arguments may carry data at the run's label, so a person whose access does
   not cover it never sees them.
-- **The decision reaches the runtime as a Kin-signed approval command**
+- **The decision reaches the runtime as a app-signed approval command**
   through the runtime's `Approve` RPC (a new field
   `ApproveRequest.app_approval = 5`, the compact JWS; `run_id`, `approval_id`
   and `approved` must then match the command). Claims (`ApprovalCommand`):
@@ -1057,7 +1059,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   | `jti` | one-time |
   | `iat`, `exp` | `exp − iat` ≤ 300 s |
 
-- **The runtime checks** the §2.7 rules, the signature against Kin's JWKS,
+- **The runtime checks** the §2.7 rules, the signature against the app's JWKS,
   `typ`, `aud` = its deployment id, `jti` unused (shared replay store), that
   the thread, `mjti`, run and approval name a pending approval of an app
   thread of that issuer in that tenant, that `action_hash` equals the pending action's, and the
@@ -1219,8 +1221,8 @@ Additive to §9. A run may wait for an approval longer than it may live.
 ## 10. Controls and the kill switch
 
 - **Two switches by design, and the most restrictive wins:** a thing is
-  stopped when either Kin or the runtime's operator has stopped it.
-  - **Kin-signed control commands** stop or resume Kin-owned things: a thread,
+  stopped when either the app or the runtime's operator has stopped it.
+  - **App-signed control commands** stop or resume app-owned things: a thread,
     a run, a skill (optionally one version), a tool, a space's agents or a
     tenant's agents.
   - **`artctl`** (the runtime's `ControlService`, operator credentials) stays
@@ -1301,7 +1303,7 @@ to §10.
 
 1. **Run ids.** `SendMessage`'s response returns the runtime's `run_id` (it
    does today). Kin records `(message jti ↔ run_id)` for audit and display.
-2. **The command** is a Kin-signed `app-control+jwt` (§10) with
+2. **The command** is a app-signed `app-control+jwt` (§10) with
    `action: cancel_run` and `target: {kind: "thread", id: <thread>, mjti}`, under the same `seq`,
    `decided`, 300 s life and outbox re-signing rules. `ApplyAppControl`
    answers `applied | stale`. Kin's door decides who may cancel (the asker or
@@ -1582,7 +1584,7 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
   sealed under a per-job key; the job's sandbox and staged inputs are deleted
   when the job ends.
 - **`ShredThread`** and **`ShredRun`** (runtime API,
-  `laenenai.agentruntime.threads.v1`) carry a Kin-signed `app-control+jwt`
+  `laenenai.agentruntime.threads.v1`) carry a app-signed `app-control+jwt`
   with `action: shred` and a `thread` or `run` target, under the §10 rules
   (signature, `aud`, `jti`, tenant, `seq` per target, mTLS as defence in
   depth). `ShredThread` destroys the thread key (so every run key under it)
@@ -1922,7 +1924,7 @@ broker's `client_id`, `shared` (true for `static_key`), `operator`
   `conn/<ak>` entry `<tk>/<connection_id>` carries Kin's own strictly increasing
   counter, stored inside the entry beside the secret and recorded by Kin;
   Kin then sends a descriptor version with the same `secret_version` (the
-  descriptor carries it because it is the Kin-signed object the sweep
+  descriptor carries it because it is the app-signed object the sweep
   replays, §12d.6). Kin writes the secret before the descriptor. The broker
   uses the secret only when the entry's number is **at least** the
   descriptor's; otherwise the connection is **unusable** (its tools answer
@@ -1961,7 +1963,7 @@ The descriptor decides where tokens go, so it may not move them:
 
 1. **Intent.** Kin's UI starts the flow for the signed-in person by sending
    the browser, with a form POST (never a URL query), to the broker's
-   `/connect/start` with a Kin-signed **connect intent** (`typ:
+   `/connect/start` with a app-signed **connect intent** (`typ:
    app-connect+jwt`, ES256, `app.connections.v1.ConnectIntentClaims`):
    `iss`, `aud` (the deployment), `tenant`, `person`, `connection_id`,
    requested `scopes` (⊆ the descriptor's), a `nonce` (128 to 256 random
@@ -1997,7 +1999,7 @@ The descriptor decides where tokens go, so it may not move them:
    checks, on its own site, that the browser's Kin session is the one that
    asked for that intent (step 1) and belongs to the intent's `person`.
 7. **Confirm.** Kin then calls the broker's
-   `ConnectionService.ConfirmConnect` with a Kin-signed **connect confirm**
+   `ConnectionService.ConfirmConnect` with a app-signed **connect confirm**
    (`typ: app-connect-confirm+jwt`, ES256,
    `app.connections.v1.ConnectConfirmClaims`: `iss`, `aud`, `tenant`,
    `intent` = the intent's `jti`, `person` = Kin's session person,
@@ -2033,7 +2035,7 @@ bound to runs through the `mjti` (§2.9).
 
 ### 12d.5 Disconnect, erasure and offboarding
 
-- **Disconnect** is a Kin-signed command, so it is in Kin's command log
+- **Disconnect** is a app-signed command, so it is in the app's command log
   (§12d.6): a `app-control+jwt` with `action: disconnect` and `target:
   {kind: "person", person, connection_id}`, under the §10 rules (`seq` per
   target, outbox, 300 s life, `applied | stale`). A whole connection is
@@ -2044,7 +2046,7 @@ bound to runs through the `mjti` (§2.9).
   Disconnecting the IdP connection also revokes the IdP refresh token. A
   later consent for the same person and connection is a new connect flow;
   no command lifts a disconnect.
-- **Erasure of a person:** a Kin-signed `app-control+jwt` with `action:
+- **Erasure of a person:** a app-signed `app-control+jwt` with `action:
   erase_subject` and `target: {kind: "person", person}` in the command's
   `tenant`, under the §10 rules (`seq` per target, outbox, 300 s life,
   `applied | stale`). The broker:
@@ -2060,7 +2062,7 @@ bound to runs through the `mjti` (§2.9).
   Nothing lifts an erasure. Runs and threads of the person are Kin's to
   shred (§12.7).
 - **Offboarding a tenant:** Kin deletes its connections and sends a
-  Kin-signed `app-control+jwt` with `action: offboard_tenant` and `target:
+  app-signed `app-control+jwt` with `action: offboard_tenant` and `target:
   {kind: "tenant"}`. KV v2 has no recursive delete, so this is several
   steps, in this order, each idempotent on retry (a crash at any point is
   finished by the next attempt, OFF-1):
@@ -2145,7 +2147,7 @@ A restore must not bring back anything Kin has destroyed or revoked.
   connection is usable again.
 - **No old signatures after reopening.** The restored replay store
   (§2.4) is older than the restore, so `jti`s used after the backup could be
-  accepted again. So, once reopened, the runtime **refuses every Kin-signed
+  accepted again. So, once reopened, the runtime **refuses every app-signed
   object whose `iat` is earlier than the moment it reopened** (no leeway),
   except the commands it received through `ListCommandsSince`. Message
   tokens in flight are refused, and Kin resends with fresh tokens; outbox
@@ -2587,7 +2589,7 @@ Agreed by both leads; the owner approved the runtime's observability design on
   carried as the unprefixed attribute `correlation_id`. Kin keeps its own
   per-request id under a separate key.
 - **Causation.** `causation_id` (unprefixed) is the id of the directly
-  causing event; for an event caused by a Kin-signed token or command, it is
+  causing event; for an event caused by a app-signed token or command, it is
   that object's `jti`.
 - **No identities in telemetry.** No tenant, thread, run-owner, person or
   organisation id appears in any span attribute, log field or metric label on
@@ -2629,8 +2631,8 @@ such app. No claim, rule or refusal of an existing object changes.
 
 ## 17. Run signals and event durability (addendum W-1)
 
-Agreed by both leads; **pending the owner's approval** in the runtime's
-session. Applies from runtime phase R3. Principle (owner, via the Kin lead):
+Agreed by both leads; **approved by the owner on 2026-12-18** and merged at
+`d9d2fbd`. Applies from runtime phase R3. Principle (owner, via the Kin lead):
 an app with the `signals` capability never keeps a stream alive or polls to
 learn about asynchronous state. The runtime **pushes** every signal that
 matters to that app's API.
@@ -3209,11 +3211,11 @@ subjects. Kin accepted this erratum with two additions.
 |---|---|
 | Neutral runtime terms | `ApplyKinControl` → `ApplyAppControl` (and its request/response messages); `ApproveRequest.kin_approval = 5` and `Continuation.kin_approval = 2` → `app_approval` (**the binary wire format is unchanged; JSON and Connect field names change**); `cancelled {by: kin}` → `cancelled {by: app}`; the runtime's derived thread key named `at_…`. Signed-object `typ` names and the contract's directory name change in the next step (one-protocol design, migration Task 1), with the Kin lead's agreement. |
 
-### Addendum W-1 (run signals and event durability; pending the owner's approval)
+### Addendum W-1 (run signals and event durability; approved by the owner on 2026-12-18, merged at d9d2fbd)
 
 | Item | Disposition |
 |---|---|
-| Push, not poll | Drafted (§17), after the owner's pushback relayed by the Kin lead: the runtime pushes `approval_requested`, `approval_resolved` and `run_stopped` through `ReportRunSignal` from a durable outbox (`ACCEPTED`/`DUPLICATE`/`STALE`); `WatchRun` is live viewing only, no heartbeat; 8-day retention with `events_expired`, never outliving a shred; Kin's deadline timer calls a minimal `GetRunStatus` once, then cancels and marks the run lost. Revised after the runtime's W-1 review (W1-1..W1-8): `run.signal` in the §2.9 window until `max(max life, held_until) + 24 h`; held transitions emitted by their CAS winner through the per-run outbox with a per-run counter; one signal in flight per run, seq "greater than", STALE audited; signals keyed by `mjti` before the run id is known; `action_hash` over the signal's own tool and arguments; pending signals sealed and dropped on shred; `GetRunStatus` authentication and `not_found` = `unknown`; closed `run_stopped` reasons. Kin's decisions afterwards: `WatchRun` on Kin threads requires a Kin-signed watch token (`kin-watch+jwt`, 60 s to open) on top of mTLS, while `GetRunStatus` stays mTLS-only; a cancelled run emits `run_stopped` (`stopped_by_kin` / `stopped_by_operator`). Round 2 of the runtime's review: every held transition (and a running run's pending-approval cancel) changes the approval record inside a journaled handler of the run's outbox object, with the author recorded, and enqueues in that handler; `signal_id` is deterministic per (run, transition) and seq is assigned by the outbox object; the §10a.3 cut keeps `run.signal` open; a running run emits `approval_resolved{cancelled}` then `run_stopped`; the interim tool name until R2 is stated; `WatchRun` streams close at run end, on shred and at the run's maximum end at the latest. Round 3: every approval-record change, the run's own included, goes through the outbox object's handler, so seq order matches state order; delivery is one short attempt per invocation with a 10 s HTTP timeout and a delayed self-message, never holding the object; a run's other signals are enqueued by a journaled call right after their step. Round 4: a run resolves its pending approval through the outbox object before enqueueing `run_stopped`, so the order holds whoever gets there first; delivery's HTTP call runs outside the object's lock (a shared read, then a short `Ack`/`Fail`), with a 3 s attempt timeout (≤ a third of callers' 10 s), one chain per run, and the cutoff re-read on every attempt; Kin checks `signal_id` before seq. Rebased onto the neutral rename (N-0) and the one-protocol design: `stopped_by_app`, `thread_ended`, `app.agents.v1.RunSignals` (Kin's audience is Kin's configuration), `app-watch+jwt` for every app's `WatchRun`, `ApplyAppControl`, `app_approval`, `at_`, `cancelled {by: app}`; "Kin" in §17 reads as the app on the receiving side; signals only for apps with `signals`, with `GetRunStatus` as the reconciliation for apps without; the §2.6 `act` table keyed by scope. Kin lead's review of 15a7583: `WatchRun` safety-relevant only as the in-run approval channel of apps without `signals` (a missed approval is refused, never held or run); suspension pauses and drops nothing; the scope-keyed `act` table pinned by AUD-5. Conformance SIG-1..25, WAT-1..2, WAT-5..10, AUD-5. |
+| Push, not poll | Done (§17; approved by the owner 2026-12-18, merged at `d9d2fbd`), after the owner's pushback relayed by the Kin lead: the runtime pushes `approval_requested`, `approval_resolved` and `run_stopped` through `ReportRunSignal` from a durable outbox (`ACCEPTED`/`DUPLICATE`/`STALE`); `WatchRun` is live viewing only, no heartbeat; 8-day retention with `events_expired`, never outliving a shred; Kin's deadline timer calls a minimal `GetRunStatus` once, then cancels and marks the run lost. Revised after the runtime's W-1 review (W1-1..W1-8): `run.signal` in the §2.9 window until `max(max life, held_until) + 24 h`; held transitions emitted by their CAS winner through the per-run outbox with a per-run counter; one signal in flight per run, seq "greater than", STALE audited; signals keyed by `mjti` before the run id is known; `action_hash` over the signal's own tool and arguments; pending signals sealed and dropped on shred; `GetRunStatus` authentication and `not_found` = `unknown`; closed `run_stopped` reasons. Kin's decisions afterwards: `WatchRun` on Kin threads requires a Kin-signed watch token (`kin-watch+jwt`, 60 s to open) on top of mTLS, while `GetRunStatus` stays mTLS-only; a cancelled run emits `run_stopped` (`stopped_by_kin` / `stopped_by_operator`). Round 2 of the runtime's review: every held transition (and a running run's pending-approval cancel) changes the approval record inside a journaled handler of the run's outbox object, with the author recorded, and enqueues in that handler; `signal_id` is deterministic per (run, transition) and seq is assigned by the outbox object; the §10a.3 cut keeps `run.signal` open; a running run emits `approval_resolved{cancelled}` then `run_stopped`; the interim tool name until R2 is stated; `WatchRun` streams close at run end, on shred and at the run's maximum end at the latest. Round 3: every approval-record change, the run's own included, goes through the outbox object's handler, so seq order matches state order; delivery is one short attempt per invocation with a 10 s HTTP timeout and a delayed self-message, never holding the object; a run's other signals are enqueued by a journaled call right after their step. Round 4: a run resolves its pending approval through the outbox object before enqueueing `run_stopped`, so the order holds whoever gets there first; delivery's HTTP call runs outside the object's lock (a shared read, then a short `Ack`/`Fail`), with a 3 s attempt timeout (≤ a third of callers' 10 s), one chain per run, and the cutoff re-read on every attempt; Kin checks `signal_id` before seq. Rebased onto the neutral rename (N-0) and the one-protocol design: `stopped_by_app`, `thread_ended`, `app.agents.v1.RunSignals` (Kin's audience is Kin's configuration), `app-watch+jwt` for every app's `WatchRun`, `ApplyAppControl`, `app_approval`, `at_`, `cancelled {by: app}`; "Kin" in §17 reads as the app on the receiving side; signals only for apps with `signals`, with `GetRunStatus` as the reconciliation for apps without; the §2.6 `act` table keyed by scope. Kin lead's review of 15a7583: `WatchRun` safety-relevant only as the in-run approval channel of apps without `signals` (a missed approval is refused, never held or run); suspension pauses and drops nothing; the scope-keyed `act` table pinned by AUD-5. Conformance SIG-1..25, WAT-1..2, WAT-5..10, AUD-5. |
 
 ### Change M-1 (2026-12-18, approved by the owner): every app signs its messages; an app start-run call
 
@@ -3222,3 +3224,11 @@ subjects. Kin accepted this erratum with two additions.
 | `messages` digest | §2.4: the optional `history` claim becomes the required `messages` claim for every app, over exactly the request's messages (one new message with `context`, the full history without, the empty list for a continuation). A token carrying `history` is refused as an unknown member (HIS-8). Vectors: `conformance/messages-vectors.json` (adds `single-new-message`). |
 | App start-run call | §2.4: `laenenai.agentruntime.threads.v1.ThreadService/SendMessage` with `thread_id`, `messages`, `input_files`, `continuation`, `output_grant`; bearer `app-message+jwt`; the output grant is bound by the new `outputs` claim (HIS-10). The legacy v1 `SendMessage` is not an app path and is refused for apps from R3 Task 12 (SND-2). |
 
+### Change T-1 (2026-12-18, approved by the owner): app name and model key
+
+| Item | Disposition |
+|---|---|
+| Issuer `name` | §2.2: every issuer entry has a required `name` (`^[a-z][a-z0-9-]{1,30}$`, unique, not id-shaped, never derived from a tenant, person or organisation). It is the `app` label on metrics and an attribute on spans and logs, and the only app identity in telemetry (TEL-1 revised; MET-1, MET-2). |
+| Per-app model key | §2.2: optional `litellm_key_ref`, exactly `model-keys/<name>`; an unreadable key refuses the model call (`model_key_unavailable`), no fallback (MET-3, MET-5). |
+| Model-call metadata | §2.2: `{app, tenancy}` with a keyed, versioned tenancy tag (`tm<v>_…`, HMAC under the runtime-only secret `runtime/telemetry/tenancy-tag`), never the `tn_` key; fails closed (MET-4, MET-6, MET-7). LiteLLM is inside the trust boundary; no callback sends metadata out. |
+| What apps sign or send | Unchanged. |
