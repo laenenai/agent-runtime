@@ -115,6 +115,27 @@ components:
          and the endpoint and audience configured at CreateThread. It is repeated
          rather than a protobuf map because Kin's code generator does not support map
          fields in contract protos.
+    laenenai.agentruntime.threads.v1.Continuation:
+      type: object
+      properties:
+        prevRunId:
+          type: string
+          title: prev_run_id
+          description: PrevRunId is the run id of the run that ended awaiting approval.
+        appApproval:
+          type: string
+          title: app_approval
+          description: |-
+            AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
+             on that run's pending approval. Its run and mjti name the previous run.
+      title: Continuation
+      additionalProperties: false
+      description: |-
+        Continuation continues a run that ended awaiting approval (README §9a). It
+         travels as SendMessageRequest.continuation (field 4 of
+         laenenai.agentruntime.threads.v1.SendMessageRequest), with a fresh message
+         token whose messages digest is over the empty list, no messages and no
+         input files (README §2.4).
     laenenai.agentruntime.threads.v1.CreateThreadRequest:
       type: object
       properties:
@@ -152,6 +173,26 @@ components:
       title: CreateThreadResponse
       additionalProperties: false
       description: CreateThreadResponse confirms the stored thread.
+    laenenai.agentruntime.threads.v1.FormField:
+      type: object
+      properties:
+        name:
+          type: string
+          title: name
+          maxLength: 256
+          description: Name is the form field name.
+        value:
+          type: string
+          title: value
+          maxLength: 8192
+          description: Value is the form field value.
+      title: FormField
+      required:
+        - name
+      additionalProperties: false
+      description: |-
+        FormField is one form field of an output grant. Both parts may be secret:
+         the policy and its signature are among them.
     laenenai.agentruntime.threads.v1.ListModelsRequest:
       type: object
       title: ListModelsRequest
@@ -221,6 +262,135 @@ components:
       title: ModelInfo
       additionalProperties: false
       description: ModelInfo describes one model in the deployment's allowlist.
+    laenenai.agentruntime.threads.v1.OutputGrant:
+      type: object
+      properties:
+        url:
+          type: string
+          title: url
+          maxLength: 2048
+          pattern: ^https?://[^\s]+$
+          description: |-
+            Url is the bucket's POST endpoint, for example
+             https://s3.example/app-artifacts. https only, no userinfo (plain http
+             only on a development deployment with OUTPUT_ALLOW_PRIVATE, as for input
+             links; the pattern admits it so the dev CLI validates). Its host must
+             be on the runtime's OUTPUT_URL_HOSTS allowlist, and every address it
+             resolves to must pass the same address policy as input links (README
+             §2.4): no loopback, link-local, unspecified or multicast address; the
+             upload connects to the checked address and follows no redirect.
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.FormField'
+          title: fields
+          maxItems: 32
+          minItems: 1
+          description: |-
+            Fields are the signed form fields, in the order they are posted; names
+             are unique. The "key" field contains the literal ${filename}, which the
+             runtime replaces with each export's base name.
+        maxBytes:
+          type: string
+          title: max_bytes
+          format: int64
+          description: |
+            MaxBytes is the largest export the policy accepts: at most 5 GiB
+             (5368709120, the S3 POST object maximum and the contract's UploadGrant
+             bound; well below 2^53 − 1, so the outputs digest never sees an
+             out-of-range number). The runtime has no smaller export cap of its own.
+            int64.lte = 5368709120
+            int64.gt = 0
+        expires:
+          title: expires
+          description: |-
+            Expires is when the policy stops accepting uploads; whole seconds
+             (nanos 0), because the `outputs` digest carries it as Unix seconds.
+          $ref: '#/components/schemas/google.protobuf.Timestamp'
+        recipient:
+          type: string
+          title: recipient
+          maxLength: 128
+          pattern: ^(age1[02-9ac-hj-np-z]{58})?$
+          description: |-
+            Recipient is the app's age X25519 public key ("age1..."). The runtime
+             encrypts every export to it while uploading; an empty recipient is
+             refused unless the tenant explicitly opts out of output encryption.
+      title: OutputGrant
+      required:
+        - url
+        - expires
+      additionalProperties: false
+      description: |-
+        OutputGrant is one S3 presigned POST policy for a run's exports. It mirrors
+         laenenai.agentruntime.v1.OutputGrant with the form fields as an ordered
+         list instead of a map. The app owns the bucket and the policy; S3 enforces
+         the key prefix, the size and the expiry.
+    laenenai.agentruntime.threads.v1.SendMessageRequest:
+      type: object
+      properties:
+        threadId:
+          type: string
+          title: thread_id
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+          description: ThreadId is the app's thread id; it must equal the message token's thread.
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/laenenai.agentruntime.v1.Message'
+          title: messages
+          maxItems: 1000
+          description: |-
+            Messages are the messages the token's `messages` digest covers: exactly
+             one new user message for an app with the context capability, the full
+             history for an app without it, none for a continuation.
+        inputFiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/laenenai.agentruntime.v1.InputFile'
+          title: input_files
+          maxItems: 64
+          description: |-
+            InputFiles are files the runtime fetches by link before the run starts
+             (README §11.1); the token's `inputs` digest covers them.
+        continuation:
+          title: continuation
+          description: |-
+            Continuation continues a run held awaiting approval (README §9a). A
+             request carries messages or a continuation, never both and never
+             neither, and a continuation carries no input_files (README §2.4); the
+             token does not bind this, so the runtime enforces it.
+          $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.Continuation'
+        outputGrant:
+          title: output_grant
+          description: |-
+            OutputGrant, when present, is the app's presigned POST policy that
+             receives every file the run exports (README §2.4, §12a). Only for an app
+             without the files capability, for which it is the only way a run's
+             outputs leave the runtime; an app with files that sends one is refused
+             (invalid_argument), never ignored.
+             A continuation may carry one (the resumed run may export). It is bound
+             by the message token's `outputs` claim: a grant without the claim, a
+             claim without a grant, or a mismatch is refused. It is a bearer
+             credential: the runtime never logs it, events it or shows it to the
+             model.
+          $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.OutputGrant'
+      title: SendMessageRequest
+      required:
+        - threadId
+      additionalProperties: false
+      description: SendMessageRequest is one app message, or a continuation of a held run.
+    laenenai.agentruntime.threads.v1.SendMessageResponse:
+      type: object
+      properties:
+        runId:
+          type: string
+          title: run_id
+          description: RunId identifies the run.
+      title: SendMessageResponse
+      additionalProperties: false
+      description: SendMessageResponse names the run the message started.
     laenenai.agentruntime.threads.v1.ShredRunRequest:
       type: object
       properties:
@@ -989,6 +1159,53 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ListModelsResponse'
+  /laenenai.agentruntime.threads.v1.ThreadService/SendMessage:
+    post:
+      tags:
+        - ThreadService
+      summary: SendMessage
+      description: |-
+        SendMessage starts a run on an app thread (README §2.4). The bearer is the
+         app-signed message token (typ "app-message+jwt"); its `messages` claim is
+         the digest of exactly the messages in this request: the one new message
+         for an app with the context capability, the full history for an app
+         without it, the empty list for a continuation. The model comes from the
+         signed thread settings. It replaces the app use of
+         laenenai.agentruntime.v1.ThreadService/SendMessage, which is removed for
+         apps (R3 Task 12). Not idempotent: each message token is used once.
+      operationId: laenenai.agentruntime.threads.v1.ThreadService.SendMessage
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.SendMessageRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.SendMessageResponse'
   /laenenai.agentruntime.threads.v1.ThreadService/ShredRun:
     post:
       tags:
@@ -1693,14 +1910,7 @@ paths:
                 $ref: '#/components/schemas/laenenai.agentruntime.v1.SendMessageResponse'
 tags:
   - name: ThreadService
-    description: |-
-      ThreadService creates threads, changes their settings and reports the
-       deployment's model catalog. Each settings request carries a Kin-signed
-       settings document (compact JWS, typ "app-thread-settings+jwt", ES256,
-       verified against Kin's JWKS) whose aud is this runtime's deployment id; any
-       other aud is refused. The signature is the authority; the caller is also
-       authenticated with Kin's service credential (mTLS) as defence in depth. POST
-       only.
+    description: ThreadService is the client-facing entry point for a conversation.
   - name: RunService
     description: RunService streams a run's events to a viewer and stops a run on request.
   - name: ControlService

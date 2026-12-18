@@ -231,8 +231,8 @@ func twoAppsSettings(iss, thread, tenant string, version uint64, modelCalls, hol
 	}
 }
 
-// message signs a fresh message token for one app's thread.
-func (w *twoAppsWorld) message(app *appfake.App, iss, thread, tenant, sub string, version uint64, inputs, history string) string {
+// message signs a fresh message token for one app's thread carrying messagesDigest.
+func (w *twoAppsWorld) message(app *appfake.App, iss, thread, tenant, sub string, version uint64, inputs, messagesDigest string) string {
 	w.jtis++
 	now := time.Now()
 	return app.SignMessage(appauth.MessageToken{
@@ -242,7 +242,7 @@ func (w *twoAppsWorld) message(app *appfake.App, iss, thread, tenant, sub string
 		Thread:          thread,
 		SettingsVersion: version,
 		Inputs:          inputs,
-		History:         history,
+		Messages:        messagesDigest,
 		JTI:             fmt.Sprintf("jti_two_apps_%d_%d", now.UnixNano(), w.jtis),
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
@@ -384,11 +384,11 @@ func TestTwoAppsEndToEnd(t *testing.T) {
 		{Id: "a1", Role: "user", Content: "earlier turn"},
 		{Id: "a2", Role: "user", Content: "summarise this"},
 	}
-	aHistory := historyDigestOf(t, aMessages)
+	aHistory := messagesDigestOf(t, aMessages)
 	w.llm.script(func(int) []string { return e2eText("A done") })
-	sentA, err := gw.threads.SendMessage(ctx, appSendRequest(
+	sentA, err := gw.app.SendMessage(ctx, appThreadRequest(
 		w.message(w.appA, twoAppsIssA, twoAppsThread, twoAppsTenant, twoAppsPerson, 1, "", aHistory),
-		&v1.SendMessageRequest{ThreadId: twoAppsThread, Messages: aMessages},
+		&threadsv1.SendMessageRequest{ThreadId: twoAppsThread, Messages: aMessages},
 	))
 	if err != nil {
 		t.Fatalf("app A SendMessage: %v", err)
@@ -401,18 +401,18 @@ func TestTwoAppsEndToEnd(t *testing.T) {
 	// 4. App A without context must send a history claim, and with no
 	// capabilities never triggers a callback: a message without history or naming
 	// a newer settings version is refused rather than calling app A's endpoint.
-	_, err = gw.threads.SendMessage(ctx, appSendRequest(
+	_, err = gw.app.SendMessage(ctx, appThreadRequest(
 		w.message(w.appA, twoAppsIssA, twoAppsThread, twoAppsTenant, twoAppsPerson, 1, "", ""),
-		&v1.SendMessageRequest{ThreadId: twoAppsThread, Messages: aMessages},
+		&threadsv1.SendMessageRequest{ThreadId: twoAppsThread, Messages: aMessages},
 	))
 	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
-		t.Fatalf("app A message without history code = %v, want Unauthenticated (err: %v)", code, err)
+		t.Fatalf("app A message without a messages digest code = %v, want Unauthenticated (err: %v)", code, err)
 	}
 	aV2 := twoAppsSettings(twoAppsIssA, twoAppsThread, twoAppsTenant, 2, 5, 0)
 	w.appA.SetSettings(twoAppsThread, w.appA.SignSettings(aV2))
-	_, err = gw.threads.SendMessage(ctx, appSendRequest(
+	_, err = gw.app.SendMessage(ctx, appThreadRequest(
 		w.message(w.appA, twoAppsIssA, twoAppsThread, twoAppsTenant, twoAppsPerson, 2, "", aHistory),
-		&v1.SendMessageRequest{ThreadId: twoAppsThread, Messages: aMessages},
+		&threadsv1.SendMessageRequest{ThreadId: twoAppsThread, Messages: aMessages},
 	))
 	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
 		t.Fatalf("app A newer settings code = %v, want Unauthenticated (err: %v)", code, err)
@@ -422,13 +422,13 @@ func TestTwoAppsEndToEnd(t *testing.T) {
 	}
 
 	// 5. App B sends a message under its settings and gets its own run.
-	bMessage := &v1.SendMessageRequest{
+	bMessage := &threadsv1.SendMessageRequest{
 		ThreadId: twoAppsThread,
 		Messages: []*v1.Message{{Id: "b1", Role: "user", Content: "hello"}},
 	}
 	w.llm.script(func(int) []string { return e2eText("B done") })
-	sentB, err := gw.threads.SendMessage(ctx, appSendRequest(
-		w.message(w.appB, twoAppsIssB, twoAppsThread, twoAppsTenant, twoAppsPerson, 1, "", ""),
+	sentB, err := gw.app.SendMessage(ctx, appThreadRequest(
+		w.message(w.appB, twoAppsIssB, twoAppsThread, twoAppsTenant, twoAppsPerson, 1, "", messagesDigestOf(t, bMessage.GetMessages())),
 		bMessage,
 	))
 	if err != nil {
@@ -445,12 +445,13 @@ func TestTwoAppsEndToEnd(t *testing.T) {
 	bV2 := twoAppsSettings(twoAppsIssB, twoAppsThread, twoAppsTenant, 2, 5, 600)
 	w.appB.SetSettings(twoAppsThread, w.appB.SignSettings(bV2))
 	w.llm.script(func(int) []string { return e2eText("B again") })
-	sentB2, err := gw.threads.SendMessage(ctx, appSendRequest(
-		w.message(w.appB, twoAppsIssB, twoAppsThread, twoAppsTenant, twoAppsPerson, 2, "", ""),
-		&v1.SendMessageRequest{
-			ThreadId: twoAppsThread,
-			Messages: []*v1.Message{{Id: "b2", Role: "user", Content: "again"}},
-		},
+	bAgain := &threadsv1.SendMessageRequest{
+		ThreadId: twoAppsThread,
+		Messages: []*v1.Message{{Id: "b2", Role: "user", Content: "again"}},
+	}
+	sentB2, err := gw.app.SendMessage(ctx, appThreadRequest(
+		w.message(w.appB, twoAppsIssB, twoAppsThread, twoAppsTenant, twoAppsPerson, 2, "", messagesDigestOf(t, bAgain.GetMessages())),
+		bAgain,
 	))
 	if err != nil {
 		t.Fatalf("app B SendMessage naming newer settings: %v", err)

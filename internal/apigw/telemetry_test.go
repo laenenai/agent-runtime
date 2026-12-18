@@ -259,6 +259,7 @@ func TestInboundTraceContextBounded(t *testing.T) {
 			Tenant:          tenant,
 			Thread:          thread,
 			SettingsVersion: 1,
+			Messages:        messagesDigestOf(t, userMessages("hi")),
 			JTI:             fmt.Sprintf("j%d", now.UnixNano()),
 			IAT:             now.Unix(),
 			EXP:             now.Unix() + 900,

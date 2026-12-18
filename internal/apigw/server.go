@@ -331,9 +331,6 @@ func (a *api) outputGrant(raw *v1.OutputGrant, tenant string) (*outputgrant.Gran
 	if raw == nil {
 		return nil, nil
 	}
-	if a.outputGrants == nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("output grants are not enabled"))
-	}
 	fields := make(map[string]string, len(raw.GetFields()))
 	for name, value := range raw.GetFields() {
 		fields[name] = value
@@ -344,6 +341,17 @@ func (a *api) outputGrant(raw *v1.OutputGrant, tenant string) (*outputgrant.Gran
 		MaxBytes:  raw.GetMaxBytes(),
 		Expires:   raw.GetExpires().AsTime(),
 		Recipient: raw.GetRecipient(),
+	}
+	return a.checkOutputGrant(grant, tenant)
+}
+
+// checkOutputGrant validates one converted grant before a run starts.
+func (a *api) checkOutputGrant(grant *outputgrant.Grant, tenant string) (*outputgrant.Grant, error) {
+	if grant == nil {
+		return nil, nil
+	}
+	if a.outputGrants == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("output grants are not enabled"))
 	}
 	if err := a.outputGrants.Check(*grant, tenant); err != nil {
 		switch {
@@ -373,11 +381,17 @@ func (a *api) SendMessage(
 	// interceptor deliberately let it through without a run token. Anything
 	// else keeps the legacy run-token path until R2.
 	if raw, ok := bearerToken(req.Header()); ok && a.app != nil && appIssuer(a.app, raw) != "" {
-		out, err := a.appSend(ctx, raw, req.Msg)
+		runID, err := a.appSend(ctx, raw, appSendRequest{
+			threadID:        req.Msg.GetThreadId(),
+			messages:        req.Msg.GetMessages(),
+			inputFiles:      req.Msg.GetInputFiles(),
+			devFiles:        req.Msg.GetDevFiles(),
+			hasContinuation: req.Msg.GetContinuation() != nil,
+		})
 		if err != nil {
 			return nil, err
 		}
-		return connect.NewResponse(out), nil
+		return connect.NewResponse(&v1.SendMessageResponse{RunId: runID}), nil
 	}
 	c, err := callerFrom(ctx)
 	if err != nil {

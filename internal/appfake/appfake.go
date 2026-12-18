@@ -209,7 +209,8 @@ func (k *App) SignSettings(s appauth.Settings) string {
 }
 
 // SignMessage signs m as a message token. A message token does not carry aud
-// in its Go form, so the fake adds the configured deployment id.
+// in its Go form, so the fake adds the configured deployment id. The messages
+// claim is always present, as the contract requires for every app.
 func (k *App) SignMessage(m appauth.MessageToken) string {
 	iss := m.Iss
 	if iss == "" {
@@ -222,6 +223,7 @@ func (k *App) SignMessage(m appauth.MessageToken) string {
 		"tenant":           m.Tenant,
 		"thread":           m.Thread,
 		"settings_version": m.SettingsVersion,
+		"messages":         m.Messages,
 		"jti":              m.JTI,
 		"iat":              m.IAT,
 		"exp":              m.EXP,
@@ -229,8 +231,8 @@ func (k *App) SignMessage(m appauth.MessageToken) string {
 	if m.Inputs != "" {
 		claims["inputs"] = m.Inputs
 	}
-	if m.History != "" {
-		claims["history"] = m.History
+	if m.Outputs != "" {
+		claims["outputs"] = m.Outputs
 	}
 	if m.Agent != "" {
 		claims["agent"] = m.Agent
@@ -242,6 +244,12 @@ func (k *App) SignMessage(m appauth.MessageToken) string {
 		claims["ctx"] = m.Ctx
 	}
 	return k.sign(typMessage, claims)
+}
+
+// SignMessageClaims signs claims as a message token, filling iss and aud when
+// absent. Tests use it to omit a required member or add an unknown one.
+func (k *App) SignMessageClaims(claims map[string]any) string {
+	return k.signWithDefaults(typMessage, claims)
 }
 
 // SignControl signs an R3 control command. Missing iss and aud are filled in

@@ -26,6 +26,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -467,54 +468,89 @@ func appIssuer(reg *appauth.Registry, raw string) string {
 	return env.Iss
 }
 
+// appSendRequest is the part of a message request the App start-run path uses.
+// The threads.v1 handler has no dev files; the legacy v1 handler still carries
+// them until R3 Task 12 removes the app use of that path.
+type appSendRequest struct {
+	threadID        string
+	messages        []*v1.Message
+	inputFiles      []*v1.InputFile
+	devFiles        []*v1.DevFile
+	hasContinuation bool
+	outputGrant     *threadsv1.OutputGrant
+}
+
+// SendMessage verifies an app-message+jwt and starts one run on the thread it
+// names (README §2.4). The request carries no dev files, model or sandbox
+// timeout: the model comes from the signed thread settings.
+func (a *appThreadService) SendMessage(
+	ctx context.Context,
+	req *connect.Request[threadsv1.SendMessageRequest],
+) (*connect.Response[threadsv1.SendMessageResponse], error) {
+	raw, ok := bearerToken(req.Header())
+	if !ok {
+		return nil, unauthenticated("the message token was refused")
+	}
+	runID, err := a.appSend(ctx, raw, appSendRequest{
+		threadID:        req.Msg.GetThreadId(),
+		messages:        req.Msg.GetMessages(),
+		inputFiles:      req.Msg.GetInputFiles(),
+		hasContinuation: req.Msg.GetContinuation() != nil,
+		outputGrant:     req.Msg.GetOutputGrant(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&threadsv1.SendMessageResponse{RunId: runID}), nil
+}
+
 // appSend verifies a App message token and starts one run on the thread it
 // names. The check order follows README §2.4: token, thread, stored tenant,
 // inputs, then the thread's ceiling. Every refusal is unauthenticated except a
 // malformed request (invalid_argument) and a start label above the ceiling
 // (failed_precondition).
-func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageRequest) (*v1.SendMessageResponse, error) {
-	if req.GetContinuation() != nil {
-		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
-	}
+func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (string, error) {
 	if a.app == nil {
-		return nil, unauthenticated("App is not configured")
+		return "", unauthenticated("App is not configured")
 	}
 	if a.sender == nil {
-		return nil, appUnavailable()
+		return "", appUnavailable()
 	}
 
 	token, err := a.app.VerifyMessage(ctx, raw, time.Now(), a.replay)
 	if err != nil {
-		return nil, appAuthError(err, "the message token was refused")
+		return "", appAuthError(err, "the message token was refused")
 	}
 	// The call token's jti is the run's mjti: one opaque id joins App's audit,
 	// this run's events and its logs. It is not a bearer credential.
 	ctx = telemetry.WithCorrelation(ctx, token.JTI)
-	if req.GetThreadId() != token.Thread {
-		return nil, unauthenticated("the message token was refused")
+	if req.threadID != token.Thread {
+		return "", unauthenticated("the message token was refused")
 	}
 	if !natsx.ValidID(token.Tenant) {
-		return nil, unauthenticated("the message token was refused")
+		return "", unauthenticated("the message token was refused")
 	}
 	if !appauth.ValidThreadID(token.Thread) {
-		return nil, unauthenticated("the message token was refused")
+		return "", unauthenticated("the message token was refused")
 	}
 	issuer, err := a.app.Current(ctx, token.Iss)
 	if err != nil {
-		return nil, appAuthError(err, "the message token was refused")
+		return "", appAuthError(err, "the message token was refused")
 	}
 	hasContext := issuer.Has(appauth.CapContext)
-	if hasContext && token.History != "" {
-		return nil, unauthenticated("the message token was refused")
+	if req.hasContinuation && len(req.messages) != 0 {
+		return "", invalidMessage("a continuation carries no new message")
 	}
-	if !hasContext && token.History == "" {
-		return nil, unauthenticated("the message token was refused")
+	if req.hasContinuation && len(req.inputFiles) != 0 {
+		return "", invalidMessage("a continuation carries no input files")
 	}
-	if hasContext && len(req.GetMessages()) != 1 {
-		return nil, invalidMessage("a App message carries exactly one new user message")
+	if hasContext && len(req.messages) > 1 {
+		return "", invalidMessage("a App message carries exactly one new user message")
 	}
-	if err := validateMessages(req.GetMessages()); err != nil {
-		return nil, err
+	if !req.hasContinuation {
+		if err := validateMessages(req.messages); err != nil {
+			return "", err
+		}
 	}
 
 	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
@@ -522,17 +558,17 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 	key := agent.ThreadKey(tenantKey, internalID)
 	var stored appauth.Settings
 	if err := a.sender.Call(ctx, threadService, key, settingsHandler, nil, &stored); err != nil {
-		return nil, unauthenticated("the thread was refused")
+		return "", unauthenticated("the thread was refused")
 	}
 	if stored.Tenant != token.Tenant {
-		return nil, unauthenticated("the thread was refused")
+		return "", unauthenticated("the thread was refused")
 	}
 	if stored.Thread != token.Thread || stored.Iss != token.Iss {
-		return nil, unauthenticated("the thread was refused")
+		return "", unauthenticated("the thread was refused")
 	}
 	var snapshot map[appauth.Capability]appauth.Endpoint
 	if err := a.sender.Call(ctx, threadService, key, capabilitiesHandler, nil, &snapshot); err != nil {
-		return nil, unauthenticated("the thread was refused")
+		return "", unauthenticated("the thread was refused")
 	}
 
 	effective := stored
@@ -540,47 +576,84 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		var raw string
 		effective, raw, err = a.newerSettings(ctx, token, stored, snapshot)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		storedNewer, err := a.storeNewerSettings(ctx, key, effective)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		if storedNewer {
 			if err := a.recordSettingsEnvelope(ctx, tenancy.KeyFor(effective.Iss, effective.Tenant), raw); err != nil {
-				return nil, err
+				return "", err
 			}
 		}
 	}
 
 	entries, err := appInputEntries(req)
 	if err != nil {
-		return nil, invalidArgument("input manifest")
+		return "", invalidArgument("input manifest")
 	}
 	if len(entries) == 0 {
 		if token.Inputs != "" {
-			return nil, unauthenticated("the input manifest was refused")
+			return "", unauthenticated("the input manifest was refused")
 		}
 	} else {
 		digest, err := appauth.InputsDigest(entries)
 		if err != nil {
-			return nil, invalidArgument("input manifest")
+			return "", invalidArgument("input manifest")
 		}
 		if token.Inputs != digest {
-			return nil, unauthenticated("the input manifest was refused")
+			return "", unauthenticated("the input manifest was refused")
 		}
 	}
 
-	if !hasContext {
-		digest, err := appauth.HistoryDigest(appHistory(req.GetMessages()))
+	// One digest check covers the request's messages for every app: the one new
+	// message with context, the full history without it, the empty list for a
+	// continuation (README §2.4).
+	digest, err := appauth.MessagesDigest(appDigestMessages(req.messages))
+	if err != nil {
+		return "", invalidArgument("messages")
+	}
+	if token.Messages != digest {
+		return "", unauthenticated("the messages digest was refused")
+	}
+
+	// The output grant is bound by the token's outputs claim: present together
+	// or not at all, and the digest must match (README §2.4). It is only for
+	// an app without the files capability; an app with files gets its upload
+	// grants from GetOutputGrant and a request carrying one is refused, never
+	// ignored (HIS-10).
+	var outputGrant *outputgrant.Grant
+	if req.outputGrant != nil {
+		_, effectiveFiles := appauth.EffectiveCapabilities(snapshot, issuer)[appauth.CapFiles]
+		if issuer.Has(appauth.CapFiles) || effectiveFiles {
+			return "", invalidArgument("output grant")
+		}
+		digestGrant, err := digestOutputGrant(req.outputGrant)
 		if err != nil {
-			return nil, invalidArgument("history")
+			return "", invalidArgument("output grant")
 		}
-		if token.History != digest {
-			return nil, unauthenticated("the history digest was refused")
+		outputs, err := appauth.OutputsDigest(digestGrant)
+		if err != nil {
+			return "", invalidArgument("output grant")
 		}
-		if err := appMessageLabels(req.GetMessages(), effective.Ceiling); err != nil {
-			return nil, err
+		if token.Outputs != outputs {
+			return "", unauthenticated("the output grant was refused")
+		}
+		outputGrant, err = a.checkOutputGrant(outputGrantFromDigest(digestGrant), token.Tenant)
+		if err != nil {
+			return "", err
+		}
+	} else if token.Outputs != "" {
+		return "", unauthenticated("the output grant was refused")
+	}
+	if req.hasContinuation {
+		return "", connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
+	}
+
+	if !hasContext {
+		if err := appMessageLabels(req.messages, effective.Ceiling); err != nil {
+			return "", err
 		}
 	}
 
@@ -591,7 +664,7 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		start = start.Join(effective.Ceiling)
 	}
 	if !effective.Ceiling.Covers(start) {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
+		return "", connect.NewError(connect.CodeFailedPrecondition,
 			errors.New("the message's inputs are above the thread's ceiling"))
 	}
 	// Caller-sent history counts at the thread's ceiling label (design §12.4):
@@ -599,14 +672,14 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 	// lower. The ceiling covers the inputs, so the join is the ceiling.
 	start = effective.Ceiling
 
-	files, _, err := a.stageFiles(ctx, tenantKey, internalID, req.GetDevFiles(), req.GetInputFiles())
+	files, _, err := a.stageFiles(ctx, tenantKey, internalID, req.devFiles, req.inputFiles)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	out := agent.SendOutput{}
 	err = a.sender.Call(ctx, threadService, key, sendHandler, &agent.SendInput{
-		Messages:        toLLMMessages(req.GetMessages()),
+		Messages:        toLLMMessages(req.messages),
 		User:            token.Sub,
 		Files:           files,
 		Tenant:          token.Tenant,
@@ -617,15 +690,16 @@ func (a *api) appSend(ctx context.Context, raw string, req *v1.SendMessageReques
 		MJTI:            token.JTI,
 		StartLabel:      start,
 		StartedSettings: effective,
+		OutputGrant:     outputGrant,
 		TraceContext:    telemetry.TraceContext(ctx),
 	}, &out)
 	if err != nil {
-		return nil, senderError(err)
+		return "", senderError(err)
 	}
 	if !natsx.ValidID(out.RunID) {
-		return nil, connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
+		return "", connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
 	}
-	return &v1.SendMessageResponse{RunId: out.RunID}, nil
+	return out.RunID, nil
 }
 
 // newerSettings fetches the settings a message token names when they are newer
@@ -712,29 +786,73 @@ func (a *api) storeNewerSettings(ctx context.Context, key string, settings appau
 	return false, connect.NewError(connect.CodeUnavailable, errors.New("the newer settings could not be stored"))
 }
 
-// appHistory maps request messages onto the history digest's input shape. Every
-// field is included, including empty values and labels as sent.
-func appHistory(messages []*v1.Message) []appauth.HistoryMessage {
-	out := make([]appauth.HistoryMessage, 0, len(messages))
+// appDigestMessages maps request messages onto the messages digest's input
+// shape. Every field is included, including empty values and labels as sent.
+func appDigestMessages(messages []*v1.Message) []appauth.DigestMessage {
+	out := make([]appauth.DigestMessage, 0, len(messages))
 	for _, m := range messages {
-		h := appauth.HistoryMessage{
+		d := appauth.DigestMessage{
 			ID:         m.GetId(),
 			Role:       m.GetRole(),
 			Content:    m.GetContent(),
 			ToolCallID: m.GetToolCallId(),
 			Label:      m.GetLabel(),
 		}
-		h.ToolCalls = make([]appauth.HistoryToolCall, 0, len(m.GetToolCalls()))
+		d.ToolCalls = make([]appauth.DigestToolCall, 0, len(m.GetToolCalls()))
 		for _, call := range m.GetToolCalls() {
-			h.ToolCalls = append(h.ToolCalls, appauth.HistoryToolCall{
+			d.ToolCalls = append(d.ToolCalls, appauth.DigestToolCall{
 				ID:            call.GetId(),
 				Name:          call.GetName(),
 				ArgumentsJSON: call.GetArgumentsJson(),
 			})
 		}
-		out = append(out, h)
+		out = append(out, d)
 	}
 	return out
+}
+
+// digestOutputGrant maps a threads.v1 OutputGrant onto the canonical outputs
+// digest input: ordered form fields, whole-second expiry, every member present.
+func digestOutputGrant(raw *threadsv1.OutputGrant) (appauth.DigestOutputGrant, error) {
+	if raw.GetExpires() == nil {
+		return appauth.DigestOutputGrant{}, errors.New("output grant expires is required")
+	}
+	expires := raw.GetExpires().AsTime()
+	if expires.Nanosecond() != 0 {
+		return appauth.DigestOutputGrant{}, errors.New("output grant expires must be whole seconds")
+	}
+	fields := make([]appauth.DigestFormField, 0, len(raw.GetFields()))
+	seen := make(map[string]struct{}, len(raw.GetFields()))
+	for _, f := range raw.GetFields() {
+		if _, dup := seen[f.GetName()]; dup {
+			return appauth.DigestOutputGrant{}, errors.New("output grant repeats a form field")
+		}
+		seen[f.GetName()] = struct{}{}
+		fields = append(fields, appauth.DigestFormField{Name: f.GetName(), Value: f.GetValue()})
+	}
+	return appauth.DigestOutputGrant{
+		URL:         raw.GetUrl(),
+		Fields:      fields,
+		MaxBytes:    raw.GetMaxBytes(),
+		ExpiresUnix: expires.Unix(),
+		Recipient:   raw.GetRecipient(),
+	}, nil
+}
+
+// outputGrantFromDigest converts the canonical grant into the run input's
+// grant. The uploader checks it before the run starts.
+func outputGrantFromDigest(g appauth.DigestOutputGrant) *outputgrant.Grant {
+	fields := make(map[string]string, len(g.Fields))
+	for _, f := range g.Fields {
+		fields[f.Name] = f.Value
+	}
+	return &outputgrant.Grant{
+		URL:       g.URL,
+		Fields:    fields,
+		MaxBytes:  g.MaxBytes,
+		Expires:   time.Unix(g.ExpiresUnix, 0).UTC(),
+		Recipient: g.Recipient,
+	}
 }
 
 // appMessageLabels refuses an unknown message label as invalid_argument and a
@@ -759,9 +877,9 @@ func appMessageLabels(messages []*v1.Message, ceiling labels.Label) error {
 // appInputEntries is the canonical input manifest the message token commits
 // to (README §11.1). An input file must carry its sha256; a dev file's is
 // computed from its content.
-func appInputEntries(req *v1.SendMessageRequest) ([]appauth.InputEntry, error) {
-	entries := make([]appauth.InputEntry, 0, len(req.GetInputFiles())+len(req.GetDevFiles()))
-	for _, f := range req.GetInputFiles() {
+func appInputEntries(req appSendRequest) ([]appauth.InputEntry, error) {
+	entries := make([]appauth.InputEntry, 0, len(req.inputFiles)+len(req.devFiles))
+	for _, f := range req.inputFiles {
 		label, err := labels.Parse(f.GetLevel(), f.GetCompartments())
 		if err != nil {
 			return nil, err
@@ -773,7 +891,7 @@ func appInputEntries(req *v1.SendMessageRequest) ([]appauth.InputEntry, error) {
 			Label:  label,
 		})
 	}
-	for _, f := range req.GetDevFiles() {
+	for _, f := range req.devFiles {
 		label, err := labels.Parse(f.GetLevel(), f.GetCompartments())
 		if err != nil {
 			return nil, err

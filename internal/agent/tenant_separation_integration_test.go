@@ -199,16 +199,16 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 	}
 
 	appMessage := []*v1.Message{{Id: "m1", Role: "user", Content: "from app"}}
-	history, err := appauth.HistoryDigest([]appauth.HistoryMessage{{
+	messagesDigest, err := appauth.MessagesDigest([]appauth.DigestMessage{{
 		ID:         appMessage[0].GetId(),
 		Role:       appMessage[0].GetRole(),
 		Content:    appMessage[0].GetContent(),
-		ToolCalls:  []appauth.HistoryToolCall{},
+		ToolCalls:  []appauth.DigestToolCall{},
 		ToolCallID: appMessage[0].GetToolCallId(),
 		Label:      appMessage[0].GetLabel(),
 	}})
 	if err != nil {
-		t.Fatalf("HistoryDigest: %v", err)
+		t.Fatalf("MessagesDigest: %v", err)
 	}
 	now := time.Now()
 	rawMessage := app.SignMessage(appauth.MessageToken{
@@ -217,7 +217,7 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		Tenant:          separateTenant,
 		Thread:          separateThread,
 		SettingsVersion: 1,
-		History:         history,
+		Messages:        messagesDigest,
 		JTI:             fmt.Sprintf("jti_sep_%d", now.UnixNano()),
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,

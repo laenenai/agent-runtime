@@ -652,8 +652,9 @@ func TestDevSettingsAndMessage(t *testing.T) {
 		t.Errorf("limits = %+v, want a usable run limit", settings.Limits)
 	}
 
+	messageDigest := "sha256:" + strings.Repeat("a", 64)
 	status, raw = postJSON(t, srv, "/message", `{
-		"user":"u1","tenant":"t1","space":"s1","thread":"app-thread-1","settings_version":1
+		"user":"u1","tenant":"t1","space":"s1","thread":"app-thread-1","settings_version":1,"messages":"`+messageDigest+`"
 	}`)
 	if status != http.StatusOK {
 		t.Fatalf("POST /message status = %d: %s", status, raw)
@@ -670,8 +671,8 @@ func TestDevSettingsAndMessage(t *testing.T) {
 		t.Fatalf("VerifyMessage: %v", err)
 	}
 	if token.Iss != cfg.Issuer || token.Sub != "u1" || token.Tenant != "t1" ||
-		token.Thread != "app-thread-1" || token.SettingsVersion != 1 {
-		t.Errorf("message claims = %+v, want u1/t1/app-thread-1 at version 1", token)
+		token.Thread != "app-thread-1" || token.SettingsVersion != 1 || token.Messages != messageDigest {
+		t.Errorf("message claims = %+v, want u1/t1/app-thread-1 at version 1 with %q", token, messageDigest)
 	}
 	if lifetime := time.Unix(token.EXP, 0).Sub(time.Unix(token.IAT, 0)); lifetime != 900*time.Second {
 		t.Errorf("message lifetime = %v, want 900s", lifetime)
@@ -686,16 +687,17 @@ func TestDevSettingsAndMessage(t *testing.T) {
 	}
 }
 
-// TestDevIssuerSignsHistory proves POST /message signs the optional history
+// TestDevIssuerSignsMessages proves POST /message signs the required messages
 // claim and validates its digest shape.
-func TestDevIssuerSignsHistory(t *testing.T) {
+func TestDevIssuerSignsMessages(t *testing.T) {
 	t.Parallel()
 	srv, cfg := startDevIssuer(t)
 	reg := appTestRegistry(t, srv)
-	history := "sha256:" + strings.Repeat("a", 64)
+	messages := "sha256:" + strings.Repeat("a", 64)
+	outputs := "sha256:" + strings.Repeat("b", 64)
 
 	status, raw := postJSON(t, srv, "/message", `{
-		"user":"u1","tenant":"t1","space":"s1","thread":"app-thread-1","settings_version":1,"history":"`+history+`"
+		"user":"u1","tenant":"t1","space":"s1","thread":"app-thread-1","settings_version":1,"messages":"`+messages+`","outputs":"`+outputs+`"
 	}`)
 	if status != http.StatusOK {
 		t.Fatalf("POST /message status = %d: %s", status, raw)
@@ -709,8 +711,8 @@ func TestDevIssuerSignsHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyMessage: %v", err)
 	}
-	if token.Iss != cfg.Issuer || token.History != history {
-		t.Errorf("message claims = %+v, want iss %q and history %q", token, cfg.Issuer, history)
+	if token.Iss != cfg.Issuer || token.Messages != messages || token.Outputs != outputs {
+		t.Errorf("message claims = %+v, want iss %q, messages %q and outputs %q", token, cfg.Issuer, messages, outputs)
 	}
 }
 
@@ -725,12 +727,15 @@ func TestDevIssuerRefusesBadAppRequests(t *testing.T) {
 		{path: "/settings", body: `{"thread":"a/b","tenant":"t1","space":"s1","owner":"u1"}`},
 		{path: "/settings", body: `{"thread":"th1","tenant":"t*","space":"s1","owner":"u1"}`},
 		{path: "/settings", body: `{"thread":"th1","tenant":"t1","space":"s1","owner":"u 1"}`},
-		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"a/b","settings_version":1}`},
-		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":0}`},
-		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":9007199254740992}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"a/b","settings_version":1,"messages":"sha256:` + strings.Repeat("a", 64) + `"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":0,"messages":"sha256:` + strings.Repeat("a", 64) + `"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":9007199254740992,"messages":"sha256:` + strings.Repeat("a", 64) + `"}`},
 		{path: "/settings", body: `{"thread":"th1","tenant":"t1","space":"s1","owner":"u1","settings_version":9007199254740992}`},
-		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"inputs":"not-a-digest"}`},
-		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"history":"not-a-digest"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"messages":"sha256:` + strings.Repeat("a", 64) + `","inputs":"not-a-digest"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"messages":"not-a-digest"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"messages":"sha256:` + strings.Repeat("a", 64) + `","outputs":"not-a-digest"}`},
+		{path: "/message", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","settings_version":1,"messages":"sha256:` + strings.Repeat("a", 64) + `","history":"sha256:` + strings.Repeat("a", 64) + `"}`},
 	}
 	for _, tc := range cases {
 		status, raw := postJSON(t, srv, tc.path, tc.body)

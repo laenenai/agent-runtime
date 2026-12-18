@@ -66,7 +66,7 @@ func isoAppSettings(version uint64, modelCalls uint32) appauth.Settings {
 }
 
 // appToken signs a fresh App message token for the shared thread and tenant.
-func (w *e2eWorld) appToken(inputs string) string {
+func (w *e2eWorld) appToken(inputs, messagesDigest string) string {
 	w.jtis++
 	now := time.Now()
 	return w.app.SignMessage(appauth.MessageToken{
@@ -76,6 +76,7 @@ func (w *e2eWorld) appToken(inputs string) string {
 		Thread:          isoThread,
 		SettingsVersion: 1,
 		Inputs:          inputs,
+		Messages:        messagesDigest,
 		JTI:             fmt.Sprintf("jti_iso_kin_%d_%d", now.UnixNano(), w.jtis),
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
@@ -267,11 +268,13 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	// 2. Issuer A sends a message with a dev file and gets its own run.
 	devA, entryA := devInput(t, "a.txt", "issuer A only", "internal", nil)
 	w.llm.script(func(int) []string { return e2eText("A done") })
-	sentA, err := gw.threads.SendMessage(ctx, appSendRequest(w.appToken(inputsDigest(t, entryA)), &v1.SendMessageRequest{
-		ThreadId: isoThread,
-		Messages: []*v1.Message{{Id: "a1", Role: "user", Content: "from A"}},
-		DevFiles: []*v1.DevFile{devA},
-	}))
+	sentA, err := gw.threads.SendMessage(ctx, appSendRequest(
+		w.appToken(inputsDigest(t, entryA), messagesDigestOf(t, []*v1.Message{{Id: "a1", Role: "user", Content: "from A"}})),
+		&v1.SendMessageRequest{
+			ThreadId: isoThread,
+			Messages: []*v1.Message{{Id: "a1", Role: "user", Content: "from A"}},
+			DevFiles: []*v1.DevFile{devA},
+		}))
 	if err != nil {
 		t.Fatalf("issuer A SendMessage: %v", err)
 	}
@@ -419,10 +422,12 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 		}
 		return e2eText("A survived")
 	})
-	sentA2, err := gw.threads.SendMessage(ctx, appSendRequest(w.appToken(""), &v1.SendMessageRequest{
-		ThreadId: isoThread,
-		Messages: []*v1.Message{{Id: "a2", Role: "user", Content: "keep running"}},
-	}))
+	sentA2, err := gw.threads.SendMessage(ctx, appSendRequest(
+		w.appToken("", messagesDigestOf(t, []*v1.Message{{Id: "a2", Role: "user", Content: "keep running"}})),
+		&v1.SendMessageRequest{
+			ThreadId: isoThread,
+			Messages: []*v1.Message{{Id: "a2", Role: "user", Content: "keep running"}},
+		}))
 	if err != nil {
 		t.Fatalf("issuer A second SendMessage: %v", err)
 	}

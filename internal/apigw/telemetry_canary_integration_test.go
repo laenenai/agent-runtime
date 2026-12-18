@@ -160,6 +160,7 @@ func TestTelemetryCanaries(t *testing.T) {
 		Thread:          canaryThread,
 		SettingsVersion: 1,
 		Inputs:          digest,
+		Messages:        messagesDigestOf(t, []*v1.Message{{Id: "m1", Role: "user", Content: canaryPrompt}}),
 		JTI:             jti,
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,

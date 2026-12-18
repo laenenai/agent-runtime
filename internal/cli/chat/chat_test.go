@@ -2,6 +2,8 @@ package chat_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -46,6 +49,8 @@ type fakeThreads struct {
 	mu           sync.Mutex
 	got          *v1.SendMessageRequest
 	sends        []*v1.SendMessageRequest
+	appGot       *threadsv1.SendMessageRequest
+	appSends     []*threadsv1.SendMessageRequest
 	auths        []string
 	runID        string
 	err          error
@@ -78,6 +83,28 @@ func (f *fakeThreads) SendMessage(
 		runID = "r1"
 	}
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: runID}), nil
+}
+
+// fakeAppThreads is the threads.v1 handler view of fakeThreads: it implements
+// the app's SendMessage and ListModels and promotes the settings and shred
+// handlers.
+func (f *fakeAppThreads) SendMessage(
+	_ context.Context,
+	req *connect.Request[threadsv1.SendMessageRequest],
+) (*connect.Response[threadsv1.SendMessageResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.appGot = req.Msg
+	f.appSends = append(f.appSends, req.Msg)
+	f.auths = append(f.auths, req.Header().Get("Authorization"))
+	if f.err != nil {
+		return nil, f.err
+	}
+	runID := f.runID
+	if runID == "" {
+		runID = "r1"
+	}
+	return connect.NewResponse(&threadsv1.SendMessageResponse{RunId: runID}), nil
 }
 
 func (f *fakeThreads) ListModels(
@@ -194,10 +221,10 @@ func (f *fakeThreads) endedThreads() []string {
 	return append([]string(nil), f.ended...)
 }
 
-func (f *fakeThreads) snapshot() (*v1.SendMessageRequest, string) {
+func (f *fakeThreads) snapshot() (*threadsv1.SendMessageRequest, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.got, f.lastAuthLocked()
+	return f.appGot, f.lastAuthLocked()
 }
 
 // lastAuthLocked is the Authorization header of the most recent send.
@@ -215,10 +242,10 @@ func (f *fakeThreads) authsSent() []string {
 	return append([]string(nil), f.auths...)
 }
 
-func (f *fakeThreads) sendRequests() []*v1.SendMessageRequest {
+func (f *fakeThreads) sendRequests() []*threadsv1.SendMessageRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]*v1.SendMessageRequest(nil), f.sends...)
+	return append([]*threadsv1.SendMessageRequest(nil), f.appSends...)
 }
 
 // fakeRuns streams a fixed event list. When cancel is set it cancels the
@@ -324,6 +351,19 @@ func TestMain(m *testing.M) {
 			_, _ = io.WriteString(w, `{"settings":"test-settings","settings_version":1}`)
 		case "/token", "/message":
 			_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+		case "/input":
+			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			if err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			name := r.URL.Query().Get("name")
+			sum := sha256.Sum256(body)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"name":   name,
+				"url":    "http://127.0.0.1:18333/app-artifacts/inputs/x/" + name,
+				"sha256": hex.EncodeToString(sum[:]),
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -340,6 +380,17 @@ type fakeIssuer struct {
 	mu       sync.Mutex
 	requests []chatMessageRequest
 	settings int
+	grant    *chatGrantResponse
+}
+
+// chatGrantResponse is the body the CLI expects from POST /grant.
+type chatGrantResponse struct {
+	URL       string            `json:"url"`
+	Fields    map[string]string `json:"fields"`
+	MaxBytes  int64             `json:"max_bytes"`
+	Expires   time.Time         `json:"expires"`
+	Recipient string            `json:"recipient"`
+	Identity  string            `json:"identity"`
 }
 
 // chatMessageRequest is the body the CLI posts to POST /message. It mirrors the
@@ -351,7 +402,8 @@ type chatMessageRequest struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs"`
-	History         string `json:"history"`
+	Messages        string `json:"messages"`
+	Outputs         string `json:"outputs"`
 }
 
 // start serves the issuer on a fresh httptest server.
@@ -386,6 +438,15 @@ func (f *fakeIssuer) start(t *testing.T) string {
 				"token":      fmt.Sprintf("token-%d", n),
 				"expires_in": 900,
 			})
+		case "/grant":
+			f.mu.Lock()
+			grant := f.grant
+			f.mu.Unlock()
+			if grant == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(grant)
 		default:
 			http.NotFound(w, r)
 		}
@@ -470,9 +531,9 @@ func TestChatFetchesTokenPerMessage(t *testing.T) {
 	}
 }
 
-// TestChatSendsHistoryDigest proves each message token request carries the
-// history digest of the messages the matching SendMessage carries.
-func TestChatSendsHistoryDigest(t *testing.T) {
+// TestChatSendsMessagesDigest proves each message token request carries the
+// messages digest of the messages the matching SendMessage carries.
+func TestChatSendsMessagesDigest(t *testing.T) {
 	t.Chdir(t.TempDir())
 	threads := &fakeThreads{}
 	testIssuer := &fakeIssuer{}
@@ -491,32 +552,110 @@ func TestChatSendsHistoryDigest(t *testing.T) {
 		t.Fatalf("token requests = %d, sends = %d, want equal and non-zero", len(requests), len(sends))
 	}
 	for i := range sends {
-		history := make([]appauth.HistoryMessage, 0, len(sends[i].GetMessages()))
+		messages := make([]appauth.DigestMessage, 0, len(sends[i].GetMessages()))
 		for _, m := range sends[i].GetMessages() {
-			hm := appauth.HistoryMessage{
+			dm := appauth.DigestMessage{
 				ID:         m.GetId(),
 				Role:       m.GetRole(),
 				Content:    m.GetContent(),
 				ToolCallID: m.GetToolCallId(),
 				Label:      m.GetLabel(),
 			}
-			hm.ToolCalls = make([]appauth.HistoryToolCall, 0, len(m.GetToolCalls()))
+			dm.ToolCalls = make([]appauth.DigestToolCall, 0, len(m.GetToolCalls()))
 			for _, call := range m.GetToolCalls() {
-				hm.ToolCalls = append(hm.ToolCalls, appauth.HistoryToolCall{
+				dm.ToolCalls = append(dm.ToolCalls, appauth.DigestToolCall{
 					ID:            call.GetId(),
 					Name:          call.GetName(),
 					ArgumentsJSON: call.GetArgumentsJson(),
 				})
 			}
-			history = append(history, hm)
+			messages = append(messages, dm)
 		}
-		want, err := appauth.HistoryDigest(history)
+		want, err := appauth.MessagesDigest(messages)
 		if err != nil {
-			t.Fatalf("HistoryDigest: %v", err)
+			t.Fatalf("MessagesDigest: %v", err)
 		}
-		if got := requests[i].History; got != want {
-			t.Errorf("message %d history = %q, want %q", i, got, want)
+		if got := requests[i].Messages; got != want {
+			t.Errorf("message %d messages = %q, want %q", i, got, want)
 		}
+		if requests[i].Outputs != "" {
+			t.Errorf("message %d outputs = %q, want none without an output grant", i, requests[i].Outputs)
+		}
+	}
+}
+
+// TestChatSignsOutputsDigest proves that with --output-grant the CLI sends the
+// dev grant as the ordered threads.v1 output grant and signs the outputs digest
+// of exactly that grant in the message token.
+func TestChatSignsOutputsDigest(t *testing.T) {
+	t.Chdir(t.TempDir())
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	fields := map[string]string{
+		"key":             "dev/th1/run1/${filename}",
+		"policy":          "policy-value",
+		"x-amz-signature": "signature-value",
+	}
+	issuer := &fakeIssuer{grant: &chatGrantResponse{
+		URL:       "https://s3.example/app-artifacts",
+		Fields:    fields,
+		MaxBytes:  1 << 20,
+		Expires:   expires,
+		Recipient: "age1qyqszqgpqyqs",
+		Identity:  "AGE-SECRET-KEY-1",
+	}}
+	threads := &fakeThreads{}
+	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cfg := testConfig("http://api.test")
+	cfg.Issuer = issuer.start(t)
+	cfg.OutputGrant = true
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	got, _ := threads.snapshot()
+	if got == nil {
+		t.Fatal("SendMessage was not called")
+	}
+	wireGrant := got.GetOutputGrant()
+	if wireGrant == nil {
+		t.Fatal("the request carries no output grant")
+	}
+	if wireGrant.GetUrl() != "https://s3.example/app-artifacts" ||
+		wireGrant.GetMaxBytes() != 1<<20 ||
+		wireGrant.GetRecipient() != "age1qyqszqgpqyqs" ||
+		!wireGrant.GetExpires().AsTime().Equal(expires) {
+		t.Errorf("request grant = %+v, want the issuer's grant with whole-second expiry", wireGrant)
+	}
+	var names []string
+	orderedFields := make([]appauth.DigestFormField, 0, len(wireGrant.GetFields()))
+	for _, f := range wireGrant.GetFields() {
+		names = append(names, f.GetName())
+		orderedFields = append(orderedFields, appauth.DigestFormField{Name: f.GetName(), Value: f.GetValue()})
+	}
+	if !slices.Equal(names, []string{"key", "policy", "x-amz-signature"}) {
+		t.Errorf("request grant fields = %v, want sorted names", names)
+	}
+	wantOutputs, err := appauth.OutputsDigest(appauth.DigestOutputGrant{
+		URL:         wireGrant.GetUrl(),
+		Fields:      orderedFields,
+		MaxBytes:    wireGrant.GetMaxBytes(),
+		ExpiresUnix: wireGrant.GetExpires().AsTime().Unix(),
+		Recipient:   wireGrant.GetRecipient(),
+	})
+	if err != nil {
+		t.Fatalf("OutputsDigest: %v", err)
+	}
+	requests := issuer.requested()
+	if len(requests) != 1 {
+		t.Fatalf("message token requests = %d, want 1", len(requests))
+	}
+	if requests[0].Outputs != wantOutputs {
+		t.Errorf("token outputs = %q, want %q", requests[0].Outputs, wantOutputs)
+	}
+	if requests[0].Messages == "" {
+		t.Error("token messages digest is empty")
 	}
 }
 
@@ -631,14 +770,15 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 	if msgs := got.GetMessages(); len(msgs) != 1 || msgs[0].GetContent() != "hi" {
 		t.Errorf("messages = %+v, want one user message %q", msgs, "hi")
 	}
-	if len(got.GetDevFiles()) != 1 {
-		t.Fatalf("dev files = %d, want 1", len(got.GetDevFiles()))
+	if len(got.GetInputFiles()) != 1 {
+		t.Fatalf("input files = %d, want 1: the app path carries /attach as a link", len(got.GetInputFiles()))
 	}
-	if name := got.GetDevFiles()[0].GetName(); name != "f.csv" {
-		t.Errorf("dev file name = %q, want %q", name, "f.csv")
+	if name := got.GetInputFiles()[0].GetName(); name != "f.csv" {
+		t.Errorf("input file name = %q, want %q", name, "f.csv")
 	}
-	if content := string(got.GetDevFiles()[0].GetContent()); content != csv {
-		t.Errorf("dev file content = %q, want %q", content, csv)
+	sum := sha256.Sum256([]byte(csv))
+	if gotSha := got.GetInputFiles()[0].GetSha256(); gotSha != hex.EncodeToString(sum[:]) {
+		t.Errorf("input file sha256 = %q, want the content's sha256", gotSha)
 	}
 
 	for _, want := range []string{"agent> ", "done ·"} {
@@ -866,8 +1006,10 @@ func TestModelCommand(t *testing.T) {
 	if got == nil {
 		t.Fatal("SendMessage was not called")
 	}
-	if got.GetModel() != "glm" {
-		t.Errorf("requested model = %q, want %q", got.GetModel(), "glm")
+	// The app path takes its model from the signed thread settings, so the
+	// request carries no model field.
+	if _, ok := reflect.TypeOf(got).Elem().FieldByName("Model"); ok {
+		t.Error("the threads.v1 SendMessageRequest type carries a model field")
 	}
 }
 
@@ -1266,9 +1408,6 @@ func TestAttachWithInputURLsQueuesLink(t *testing.T) {
 	got, _ := threads.snapshot()
 	if got == nil {
 		t.Fatal("SendMessage was not called")
-	}
-	if n := len(got.GetDevFiles()); n != 0 {
-		t.Errorf("dev files = %d, want none: --input-urls sends links", n)
 	}
 	inputs := got.GetInputFiles()
 	if len(inputs) != 1 {

@@ -23,7 +23,7 @@ func TestCapabilityOffNoCallback(t *testing.T) {
 
 	fresh := storedSettings("t1", "s1", 5, ceiling)
 	f.app.SetSettings("s1", f.app.SignSettings(fresh))
-	token := f.message("s1", "t1", 5, "")
+	token := f.message("s1", "t1", 5, "", userMessages("hi")...)
 
 	ctx, cancel := appTestContext(t)
 	defer cancel()
@@ -51,7 +51,7 @@ func TestCallerSentHistoryLabelledAtCeiling(t *testing.T) {
 	ceiling := labels.Label{Level: "confidential", Compartments: []string{"hr"}}
 	stored := storedSettings("t1", "s1", 1, ceiling)
 	f := newAppSendFixtureWithContext(t, js, stored, true)
-	token := f.message("s1", "t1", 1, "")
+	token := f.message("s1", "t1", 1, "", &v1.Message{Id: "m1", Role: "user", Content: "hi", Label: "public"})
 
 	ctx, cancel := appTestContext(t)
 	defer cancel()

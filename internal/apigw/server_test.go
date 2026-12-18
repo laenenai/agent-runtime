@@ -22,6 +22,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/keyring"
 
+	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
@@ -110,6 +111,7 @@ func (f *fakeSender) snapshot() call {
 
 type clients struct {
 	threads agentruntimev1connect.ThreadServiceClient
+	app     threadsv1connect.ThreadServiceClient
 	runs    agentruntimev1connect.RunServiceClient
 	keys    keyring.KeyManager
 }
@@ -133,6 +135,7 @@ func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.
 	hc := srv.Client()
 	return clients{
 		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
+		app:     threadsv1connect.NewThreadServiceClient(hc, srv.URL),
 		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
 		keys:    cfg.Keys,
 	}

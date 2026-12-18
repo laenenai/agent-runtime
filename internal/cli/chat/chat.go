@@ -902,32 +902,43 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	user := storedMessage{ID: newMessageID(), Role: "user", Content: text}
 	conversation := append(append([]storedMessage(nil), r.history...), user)
 
-	var grant *v1.OutputGrant
+	var (
+		grant   *threadsv1.OutputGrant
+		outputs string
+	)
 	if r.cfg.OutputGrant {
 		g, identity, err := r.fetchGrant(ctx)
 		if err != nil {
 			writef(out, "  ✗ %s\n", r.errorLine(err))
 			return
 		}
-		grant = g
 		r.ageIdentity = identity
+		digestGrant := v1OutputDigestGrant(g)
+		outputs, err = appauth.OutputsDigest(digestGrant)
+		if err != nil {
+			writef(out, "  ✗ %v\n", err)
+			return
+		}
+		grant = threadOutputGrant(g)
 	}
 
-	req := connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId:              r.cfg.Thread,
-		Messages:              toProtoMessages(conversation),
-		Model:                 r.model,
-		DevFiles:              r.devFiles(),
-		InputFiles:            r.inputFiles(),
-		SandboxIdleTimeoutSec: int64((r.timeout + time.Second - 1) / time.Second),
-		OutputGrant:           grant,
+	inputFiles, err := r.readyInputFiles(ctx)
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	req := connect.NewRequest(&threadsv1.SendMessageRequest{
+		ThreadId:    r.cfg.Thread,
+		Messages:    toProtoMessages(conversation),
+		InputFiles:  inputFiles,
+		OutputGrant: grant,
 	})
 	inputs, err := r.messageInputs()
 	if err != nil {
 		writef(out, "  ✗ %v\n", err)
 		return
 	}
-	history, err := appauth.HistoryDigest(storedHistory(conversation))
+	messages, err := appauth.MessagesDigest(storedHistory(conversation))
 	if err != nil {
 		writef(out, "  ✗ %v\n", err)
 		return
@@ -935,7 +946,7 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	runCtx, cancel := r.turnContext(ctx)
 	defer cancel()
 
-	if err := r.authorizeMessage(runCtx, req, inputs, history); err != nil {
+	if err := r.authorizeMessage(runCtx, req, inputs, messages, outputs); err != nil {
 		if runCtx.Err() != nil {
 			stopped(out)
 			return
@@ -943,7 +954,7 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
 	}
-	res, err := r.threads.SendMessage(runCtx, req)
+	res, err := r.app.SendMessage(runCtx, req)
 	if err != nil {
 		if runCtx.Err() != nil {
 			stopped(out)
@@ -1305,7 +1316,8 @@ type messageRequest struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs,omitempty"`
-	History         string `json:"history,omitempty"`
+	Messages        string `json:"messages"`
+	Outputs         string `json:"outputs,omitempty"`
 }
 
 // authorize fetches a fresh run token for the current thread and attaches it to
@@ -1362,8 +1374,8 @@ func (r *repl) fetchToken(ctx context.Context) (string, error) {
 // authorizeMessage attaches a fresh message token to SendMessage. Unlike a run
 // token, a message token names the run's input manifest, so it is fetched after
 // the request's files are known and can be spent only once.
-func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() http.Header }, inputs, history string) error {
-	token, err := r.fetchMessageToken(ctx, inputs, history)
+func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() http.Header }, inputs, messages, outputs string) error {
+	token, err := r.fetchMessageToken(ctx, inputs, messages, outputs)
 	if err != nil {
 		return err
 	}
@@ -1373,7 +1385,7 @@ func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() htt
 
 // fetchMessageToken asks the dev issuer for one message token. The token is a
 // credential: it goes into the request header and nowhere else.
-func (r *repl) fetchMessageToken(ctx context.Context, inputs, history string) (string, error) {
+func (r *repl) fetchMessageToken(ctx context.Context, inputs, messages, outputs string) (string, error) {
 	body, err := json.Marshal(messageRequest{
 		User:            r.cfg.User,
 		Tenant:          r.cfg.Tenant,
@@ -1381,7 +1393,8 @@ func (r *repl) fetchMessageToken(ctx context.Context, inputs, history string) (s
 		Thread:          r.cfg.Thread,
 		SettingsVersion: r.settingsVersion,
 		Inputs:          inputs,
-		History:         history,
+		Messages:        messages,
+		Outputs:         outputs,
 	})
 	if err != nil {
 		return "", errors.New("chat: encode the message-token request")
@@ -1493,49 +1506,90 @@ func (r *repl) fetchGrant(ctx context.Context) (*v1.OutputGrant, string, error) 
 	}, out.Identity, nil
 }
 
-// devFiles converts the pending inline attachments to the wire type.
-func (r *repl) devFiles() []*v1.DevFile {
-	var files []*v1.DevFile
-	for _, a := range r.pending {
+// readyInputFiles returns the pending attachments as input links. The app path
+// has no dev files, so an inline attachment is uploaded to the dev issuer first
+// and sent as a presigned link like /attach-url.
+func (r *repl) readyInputFiles(ctx context.Context) ([]*v1.InputFile, error) {
+	files := make([]*v1.InputFile, 0, len(r.pending))
+	for i := range r.pending {
+		a := &r.pending[i]
 		if a.link == nil {
-			files = append(files, &v1.DevFile{Name: a.name, Content: a.content, Level: "public"})
+			link, err := r.uploadInput(ctx, a.name, bytes.NewReader(a.content))
+			if err != nil {
+				return nil, err
+			}
+			a.link = link
 		}
+		files = append(files, a.link)
 	}
-	return files
+	return files, nil
 }
 
-// inputFiles returns the pending link attachments.
-func (r *repl) inputFiles() []*v1.InputFile {
-	var files []*v1.InputFile
-	for _, a := range r.pending {
-		if a.link != nil {
-			files = append(files, a.link)
-		}
+// outputGrantFields returns an output grant's form fields in a deterministic
+// request order (sorted by name), as the ordered output grant carries them.
+func outputGrantFields(g *v1.OutputGrant) []appauth.DigestFormField {
+	names := make([]string, 0, len(g.GetFields()))
+	for name := range g.GetFields() {
+		names = append(names, name)
 	}
-	return files
+	slices.Sort(names)
+	fields := make([]appauth.DigestFormField, 0, len(names))
+	for _, name := range names {
+		fields = append(fields, appauth.DigestFormField{Name: name, Value: g.GetFields()[name]})
+	}
+	return fields
 }
 
-// storedHistory converts the saved conversation to the history digest's input
+// v1OutputDigestGrant maps the v1 output grant onto the outputs digest's input
+// shape with whole-second expiry.
+func v1OutputDigestGrant(g *v1.OutputGrant) appauth.DigestOutputGrant {
+	return appauth.DigestOutputGrant{
+		URL:         g.GetUrl(),
+		Fields:      outputGrantFields(g),
+		MaxBytes:    g.GetMaxBytes(),
+		ExpiresUnix: g.GetExpires().AsTime().Unix(),
+		Recipient:   g.GetRecipient(),
+	}
+}
+
+// threadOutputGrant maps the v1 output grant onto the threads.v1 ordered form.
+func threadOutputGrant(g *v1.OutputGrant) *threadsv1.OutputGrant {
+	digest := v1OutputDigestGrant(g)
+	fields := make([]*threadsv1.FormField, 0, len(digest.Fields))
+	for _, f := range digest.Fields {
+		fields = append(fields, &threadsv1.FormField{Name: f.Name, Value: f.Value})
+	}
+	expires := time.Unix(digest.ExpiresUnix, 0).UTC()
+	return &threadsv1.OutputGrant{
+		Url:       digest.URL,
+		Fields:    fields,
+		MaxBytes:  digest.MaxBytes,
+		Expires:   timestamppb.New(expires),
+		Recipient: digest.Recipient,
+	}
+}
+
+// storedHistory converts the saved conversation to the messages digest's input
 // shape: the messages exactly as they are sent, including labels.
-func storedHistory(history []storedMessage) []appauth.HistoryMessage {
-	out := make([]appauth.HistoryMessage, 0, len(history))
+func storedHistory(history []storedMessage) []appauth.DigestMessage {
+	out := make([]appauth.DigestMessage, 0, len(history))
 	for _, m := range history {
-		hm := appauth.HistoryMessage{
+		dm := appauth.DigestMessage{
 			ID:         m.ID,
 			Role:       m.Role,
 			Content:    m.Content,
 			ToolCallID: m.ToolCallID,
 			Label:      m.Label,
 		}
-		hm.ToolCalls = make([]appauth.HistoryToolCall, 0, len(m.ToolCalls))
+		dm.ToolCalls = make([]appauth.DigestToolCall, 0, len(m.ToolCalls))
 		for _, call := range m.ToolCalls {
-			hm.ToolCalls = append(hm.ToolCalls, appauth.HistoryToolCall{
+			dm.ToolCalls = append(dm.ToolCalls, appauth.DigestToolCall{
 				ID:            call.ID,
 				Name:          call.Name,
 				ArgumentsJSON: call.Arguments,
 			})
 		}
-		out = append(out, hm)
+		out = append(out, dm)
 	}
 	return out
 }

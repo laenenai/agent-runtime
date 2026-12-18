@@ -149,6 +149,7 @@ func TestGrantWithoutRecipientRefused(t *testing.T) {
 	up := outputgrant.NewUploader(outputgrant.Config{
 		RequireEncryption: true,
 		AllowedHosts:      []string{hostOnly(t, srv.URL)},
+		AllowPrivate:      true,
 	})
 	g := grantFor(srv.URL, time.Now().Add(time.Minute), "")
 	_, err := up.Upload(context.Background(), "tenant1", g, "report.txt", strings.NewReader("x"), 1)

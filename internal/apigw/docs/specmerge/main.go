@@ -46,6 +46,7 @@ var operationGroups = []operationGroup{
 	// App protocol: signed calls an integrating app makes.
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/CreateThread", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/UpdateThreadSettings", tag: tagAppProtocol},
+	{path: "/laenenai.agentruntime.threads.v1.ThreadService/SendMessage", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ShredThread", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ShredRun", tag: tagAppProtocol},
 	{

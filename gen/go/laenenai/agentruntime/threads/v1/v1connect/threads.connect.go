@@ -47,6 +47,9 @@ const (
 	// ThreadServiceListModelsProcedure is the fully-qualified name of the ThreadService's ListModels
 	// RPC.
 	ThreadServiceListModelsProcedure = "/laenenai.agentruntime.threads.v1.ThreadService/ListModels"
+	// ThreadServiceSendMessageProcedure is the fully-qualified name of the ThreadService's SendMessage
+	// RPC.
+	ThreadServiceSendMessageProcedure = "/laenenai.agentruntime.threads.v1.ThreadService/SendMessage"
 	// ThreadServiceShredThreadProcedure is the fully-qualified name of the ThreadService's ShredThread
 	// RPC.
 	ThreadServiceShredThreadProcedure = "/laenenai.agentruntime.threads.v1.ThreadService/ShredThread"
@@ -76,6 +79,15 @@ type ThreadServiceClient interface {
 	// older than 5 minutes, every model is answered available=false and
 	// catalog_stale=true.
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
+	// SendMessage starts a run on an app thread (README §2.4). The bearer is the
+	// app-signed message token (typ "app-message+jwt"); its `messages` claim is
+	// the digest of exactly the messages in this request: the one new message
+	// for an app with the context capability, the full history for an app
+	// without it, the empty list for a continuation. The model comes from the
+	// signed thread settings. It replaces the app use of
+	// laenenai.agentruntime.v1.ThreadService/SendMessage, which is removed for
+	// apps (R3 Task 12). Not idempotent: each message token is used once.
+	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ShredThread makes everything the runtime holds about a thread unreadable
 	// at once, by destroying the thread's key, and removes it physically within
 	// 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
@@ -119,6 +131,12 @@ func NewThreadServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		sendMessage: connect.NewClient[v1.SendMessageRequest, v1.SendMessageResponse](
+			httpClient,
+			baseURL+ThreadServiceSendMessageProcedure,
+			connect.WithSchema(threadServiceMethods.ByName("SendMessage")),
+			connect.WithClientOptions(opts...),
+		),
 		shredThread: connect.NewClient[v1.ShredThreadRequest, v1.ShredThreadResponse](
 			httpClient,
 			baseURL+ThreadServiceShredThreadProcedure,
@@ -141,6 +159,7 @@ type threadServiceClient struct {
 	createThread         *connect.Client[v1.CreateThreadRequest, v1.CreateThreadResponse]
 	updateThreadSettings *connect.Client[v1.UpdateThreadSettingsRequest, v1.UpdateThreadSettingsResponse]
 	listModels           *connect.Client[v1.ListModelsRequest, v1.ListModelsResponse]
+	sendMessage          *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
 	shredThread          *connect.Client[v1.ShredThreadRequest, v1.ShredThreadResponse]
 	shredRun             *connect.Client[v1.ShredRunRequest, v1.ShredRunResponse]
 }
@@ -158,6 +177,11 @@ func (c *threadServiceClient) UpdateThreadSettings(ctx context.Context, req *con
 // ListModels calls laenenai.agentruntime.threads.v1.ThreadService.ListModels.
 func (c *threadServiceClient) ListModels(ctx context.Context, req *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
 	return c.listModels.CallUnary(ctx, req)
+}
+
+// SendMessage calls laenenai.agentruntime.threads.v1.ThreadService.SendMessage.
+func (c *threadServiceClient) SendMessage(ctx context.Context, req *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
+	return c.sendMessage.CallUnary(ctx, req)
 }
 
 // ShredThread calls laenenai.agentruntime.threads.v1.ThreadService.ShredThread.
@@ -193,6 +217,15 @@ type ThreadServiceHandler interface {
 	// older than 5 minutes, every model is answered available=false and
 	// catalog_stale=true.
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
+	// SendMessage starts a run on an app thread (README §2.4). The bearer is the
+	// app-signed message token (typ "app-message+jwt"); its `messages` claim is
+	// the digest of exactly the messages in this request: the one new message
+	// for an app with the context capability, the full history for an app
+	// without it, the empty list for a continuation. The model comes from the
+	// signed thread settings. It replaces the app use of
+	// laenenai.agentruntime.v1.ThreadService/SendMessage, which is removed for
+	// apps (R3 Task 12). Not idempotent: each message token is used once.
+	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	// ShredThread makes everything the runtime holds about a thread unreadable
 	// at once, by destroying the thread's key, and removes it physically within
 	// 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
@@ -232,6 +265,12 @@ func NewThreadServiceHandler(svc ThreadServiceHandler, opts ...connect.HandlerOp
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	threadServiceSendMessageHandler := connect.NewUnaryHandler(
+		ThreadServiceSendMessageProcedure,
+		svc.SendMessage,
+		connect.WithSchema(threadServiceMethods.ByName("SendMessage")),
+		connect.WithHandlerOptions(opts...),
+	)
 	threadServiceShredThreadHandler := connect.NewUnaryHandler(
 		ThreadServiceShredThreadProcedure,
 		svc.ShredThread,
@@ -254,6 +293,8 @@ func NewThreadServiceHandler(svc ThreadServiceHandler, opts ...connect.HandlerOp
 			threadServiceUpdateThreadSettingsHandler.ServeHTTP(w, r)
 		case ThreadServiceListModelsProcedure:
 			threadServiceListModelsHandler.ServeHTTP(w, r)
+		case ThreadServiceSendMessageProcedure:
+			threadServiceSendMessageHandler.ServeHTTP(w, r)
 		case ThreadServiceShredThreadProcedure:
 			threadServiceShredThreadHandler.ServeHTTP(w, r)
 		case ThreadServiceShredRunProcedure:
@@ -277,6 +318,10 @@ func (UnimplementedThreadServiceHandler) UpdateThreadSettings(context.Context, *
 
 func (UnimplementedThreadServiceHandler) ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.threads.v1.ThreadService.ListModels is not implemented"))
+}
+
+func (UnimplementedThreadServiceHandler) SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("laenenai.agentruntime.threads.v1.ThreadService.SendMessage is not implemented"))
 }
 
 func (UnimplementedThreadServiceHandler) ShredThread(context.Context, *connect.Request[v1.ShredThreadRequest]) (*connect.Response[v1.ShredThreadResponse], error) {

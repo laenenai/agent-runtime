@@ -27,7 +27,8 @@ type MessageToken struct {
 	Thread          string            `json:"thread"`
 	JTI             string            `json:"jti"`
 	Inputs          string            `json:"inputs"`
-	History         string            `json:"history"`
+	Messages        string            `json:"messages"`
+	Outputs         string            `json:"outputs"`
 	Agent           string            `json:"agent"`
 	Grant           string            `json:"grant"`
 	SettingsVersion uint64            `json:"settings_version"`
@@ -45,7 +46,8 @@ type messageWire struct {
 	Thread          *string           `json:"thread"`
 	SettingsVersion *jsonInt          `json:"settings_version"`
 	Inputs          *string           `json:"inputs"`
-	History         *string           `json:"history"`
+	Messages        *string           `json:"messages"`
+	Outputs         *string           `json:"outputs"`
 	JTI             *string           `json:"jti"`
 	IAT             *jsonInt          `json:"iat"`
 	EXP             *jsonInt          `json:"exp"`
@@ -117,17 +119,23 @@ func (w messageWire) message() (MessageToken, bool) {
 
 	inputs := ""
 	if w.Inputs != nil {
+		// The member is absent or a full digest; an explicit empty string is
+		// refused (README §2.4).
+		if !inputsSHA256RE.MatchString(*w.Inputs) {
+			return MessageToken{}, false
+		}
 		inputs = *w.Inputs
 	}
-	if inputs != "" && !inputsSHA256RE.MatchString(inputs) {
+	if w.Messages == nil || !inputsSHA256RE.MatchString(*w.Messages) {
 		return MessageToken{}, false
 	}
-	history := ""
-	if w.History != nil {
-		history = *w.History
-	}
-	if history != "" && !inputsSHA256RE.MatchString(history) {
-		return MessageToken{}, false
+	messages := *w.Messages
+	outputs := ""
+	if w.Outputs != nil {
+		if !inputsSHA256RE.MatchString(*w.Outputs) {
+			return MessageToken{}, false
+		}
+		outputs = *w.Outputs
 	}
 
 	agent, grant := "", ""
@@ -154,7 +162,8 @@ func (w messageWire) message() (MessageToken, bool) {
 		Thread:          *w.Thread,
 		JTI:             *w.JTI,
 		Inputs:          inputs,
-		History:         history,
+		Messages:        messages,
+		Outputs:         outputs,
 		Agent:           agent,
 		Grant:           grant,
 		SettingsVersion: version,
@@ -174,66 +183,66 @@ func replayKey(iss, jti string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// HistoryToolCall is one tool invocation in a caller-sent message, in the
-// canonical history form of design §12.8.
-type HistoryToolCall struct {
+// DigestToolCall is one tool invocation in a caller-sent message, in the
+// canonical messages form of design §12.8.
+type DigestToolCall struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	ArgumentsJSON string `json:"arguments_json"`
 }
 
-// HistoryMessage is one caller-sent message in the canonical history form of
+// DigestMessage is one caller-sent message in the canonical messages form of
 // design §12.8. Every field is encoded, including empty values and labels
 // exactly as sent.
-type HistoryMessage struct {
-	ID         string            `json:"id"`
-	Role       string            `json:"role"`
-	Content    string            `json:"content"`
-	ToolCalls  []HistoryToolCall `json:"tool_calls"`
-	ToolCallID string            `json:"tool_call_id"`
-	Label      string            `json:"label"`
+type DigestMessage struct {
+	ID         string           `json:"id"`
+	Role       string           `json:"role"`
+	Content    string           `json:"content"`
+	ToolCalls  []DigestToolCall `json:"tool_calls"`
+	ToolCallID string           `json:"tool_call_id"`
+	Label      string           `json:"label"`
 }
 
-// historyManifest is the object hashed for the message token's history claim:
+// messagesManifest is the object hashed for the message token's messages claim:
 // {"v":1,"messages":[...]} with every field present.
-type historyManifest struct {
-	V        int                      `json:"v"`
-	Messages []historyManifestMessage `json:"messages"`
+type messagesManifest struct {
+	V        int                       `json:"v"`
+	Messages []messagesManifestMessage `json:"messages"`
 }
 
-type historyManifestMessage struct {
-	ID         string                `json:"id"`
-	Role       string                `json:"role"`
-	Content    string                `json:"content"`
-	ToolCalls  []historyManifestTool `json:"tool_calls"`
-	ToolCallID string                `json:"tool_call_id"`
-	Label      string                `json:"label"`
+type messagesManifestMessage struct {
+	ID         string                 `json:"id"`
+	Role       string                 `json:"role"`
+	Content    string                 `json:"content"`
+	ToolCalls  []messagesManifestTool `json:"tool_calls"`
+	ToolCallID string                 `json:"tool_call_id"`
+	Label      string                 `json:"label"`
 }
 
-type historyManifestTool struct {
+type messagesManifestTool struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	ArgumentsJSON string `json:"arguments_json"`
 }
 
-// HistoryDigest returns "sha256:" + lowercase hex of SHA-256 over the JCS form
+// MessagesDigest returns "sha256:" + lowercase hex of SHA-256 over the JCS form
 // of {"v":1,"messages":[...]} (design §12.8). Empty tool_calls and an empty
 // conversation are written as [] and never as null.
-func HistoryDigest(messages []HistoryMessage) (string, error) {
-	manifest := historyManifest{V: 1, Messages: make([]historyManifestMessage, 0, len(messages))}
+func MessagesDigest(messages []DigestMessage) (string, error) {
+	manifest := messagesManifest{V: 1, Messages: make([]messagesManifestMessage, 0, len(messages))}
 	for i, m := range messages {
 		if !utf8.ValidString(m.ID) || !utf8.ValidString(m.Role) || !utf8.ValidString(m.Content) ||
 			!utf8.ValidString(m.ToolCallID) || !utf8.ValidString(m.Label) {
-			return "", fmt.Errorf("appauth: history message %d is not valid UTF-8", i)
+			return "", fmt.Errorf("appauth: messages message %d is not valid UTF-8", i)
 		}
-		calls := make([]historyManifestTool, 0, len(m.ToolCalls))
+		calls := make([]messagesManifestTool, 0, len(m.ToolCalls))
 		for j, c := range m.ToolCalls {
 			if !utf8.ValidString(c.ID) || !utf8.ValidString(c.Name) || !utf8.ValidString(c.ArgumentsJSON) {
-				return "", fmt.Errorf("appauth: history message %d tool call %d is not valid UTF-8", i, j)
+				return "", fmt.Errorf("appauth: messages message %d tool call %d is not valid UTF-8", i, j)
 			}
-			calls = append(calls, historyManifestTool(c))
+			calls = append(calls, messagesManifestTool(c))
 		}
-		manifest.Messages = append(manifest.Messages, historyManifestMessage{
+		manifest.Messages = append(manifest.Messages, messagesManifestMessage{
 			ID:         m.ID,
 			Role:       m.Role,
 			Content:    m.Content,
@@ -244,11 +253,73 @@ func HistoryDigest(messages []HistoryMessage) (string, error) {
 	}
 	raw, err := json.Marshal(manifest)
 	if err != nil {
-		return "", fmt.Errorf("appauth: marshal history: %w", err)
+		return "", fmt.Errorf("appauth: marshal messages: %w", err)
 	}
 	canonical, err := jcs.Canonicalize(raw)
 	if err != nil {
-		return "", fmt.Errorf("appauth: canonicalize history: %w", err)
+		return "", fmt.Errorf("appauth: canonicalize messages: %w", err)
+	}
+	sum := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// DigestFormField is one form field of an output grant, in request order.
+type DigestFormField struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// DigestOutputGrant is the output grant in the canonical form of README §2.4:
+// the grant's URL, ordered form fields, size bound, whole-second expiry and
+// recipient, with every member present.
+type DigestOutputGrant struct {
+	URL         string            `json:"url"`
+	Fields      []DigestFormField `json:"fields"`
+	MaxBytes    int64             `json:"max_bytes"`
+	ExpiresUnix int64             `json:"expires_unix"`
+	Recipient   string            `json:"recipient"`
+}
+
+// outputsManifest is the object hashed for the message token's outputs claim.
+type outputsManifest struct {
+	V           int               `json:"v"`
+	URL         string            `json:"url"`
+	Fields      []DigestFormField `json:"fields"`
+	MaxBytes    int64             `json:"max_bytes"`
+	ExpiresUnix int64             `json:"expires_unix"`
+	Recipient   string            `json:"recipient"`
+}
+
+// OutputsDigest returns "sha256:" + lowercase hex of SHA-256 over the JCS form
+// of {"v":1,"url":...,"fields":[...],"max_bytes":...,"expires_unix":...,
+// "recipient":...} (README §2.4). The fields stay in request order and an
+// empty list is written as [] and never as null.
+func OutputsDigest(grant DigestOutputGrant) (string, error) {
+	if !utf8.ValidString(grant.URL) || !utf8.ValidString(grant.Recipient) {
+		return "", fmt.Errorf("appauth: output grant is not valid UTF-8")
+	}
+	fields := make([]DigestFormField, 0, len(grant.Fields))
+	for i, f := range grant.Fields {
+		if !utf8.ValidString(f.Name) || !utf8.ValidString(f.Value) {
+			return "", fmt.Errorf("appauth: output grant field %d is not valid UTF-8", i)
+		}
+		fields = append(fields, DigestFormField{Name: f.Name, Value: f.Value})
+	}
+	manifest := outputsManifest{
+		V:           1,
+		URL:         grant.URL,
+		Fields:      fields,
+		MaxBytes:    grant.MaxBytes,
+		ExpiresUnix: grant.ExpiresUnix,
+		Recipient:   grant.Recipient,
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return "", fmt.Errorf("appauth: marshal outputs: %w", err)
+	}
+	canonical, err := jcs.Canonicalize(raw)
+	if err != nil {
+		return "", fmt.Errorf("appauth: canonicalize outputs: %w", err)
 	}
 	sum := sha256.Sum256(canonical)
 	return "sha256:" + hex.EncodeToString(sum[:]), nil

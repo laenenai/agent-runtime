@@ -21,6 +21,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go/jetstream"
 
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
@@ -137,6 +138,7 @@ func (s *appSender) keyOfSend() string {
 // appSendFixture is one gateway with a fake App, a runtime signer, the issuer
 // registry that trusts the fake, and a client for App's settings RPC.
 type appSendFixture struct {
+	t       *testing.T
 	app     *appfake.App
 	sender  *appSender
 	clients clients
@@ -151,6 +153,19 @@ func newAppSendFixture(t *testing.T, js jetstream.JetStream, stored appauth.Sett
 // newAppSendFixtureWithContext builds the fixture with the context capability
 // present or absent in the issuer entry.
 func newAppSendFixtureWithContext(t *testing.T, js jetstream.JetStream, stored appauth.Settings, contextCap bool) *appSendFixture {
+	t.Helper()
+	return newAppSendFixtureWithCapabilities(t, js, stored, contextCap, false, nil)
+}
+
+// newAppSendFixtureWithCapabilities builds the fixture with context and files
+// capabilities present or absent in the issuer entry and the thread's snapshot.
+func newAppSendFixtureWithCapabilities(
+	t *testing.T,
+	js jetstream.JetStream,
+	stored appauth.Settings,
+	contextCap, filesCap bool,
+	configure func(*apigw.Config),
+) *appSendFixture {
 	t.Helper()
 
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -176,8 +191,22 @@ func newAppSendFixtureWithContext(t *testing.T, js jetstream.JetStream, stored a
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
 	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n",
 		appSendDeployment, appSendIssuer, app.JWKSURL())
+	caps := make(map[appauth.Capability]appauth.Endpoint)
 	if contextCap {
-		doc += fmt.Sprintf("    capabilities:\n      context:\n        endpoint: %s\n        audience: kin-skills\n", app.Endpoint())
+		caps[appauth.CapContext] = appauth.Endpoint{URL: app.Endpoint(), Audience: "kin-skills"}
+	}
+	if filesCap {
+		caps[appauth.CapFiles] = appauth.Endpoint{URL: app.Endpoint(), Audience: "kin-files"}
+	}
+	if len(caps) > 0 {
+		doc += "    capabilities:\n"
+		for _, name := range []appauth.Capability{appauth.CapContext, appauth.CapFiles} {
+			ep, ok := caps[name]
+			if !ok {
+				continue
+			}
+			doc += fmt.Sprintf("      %s:\n        endpoint: %s\n        audience: %s\n", name, ep.URL, ep.Audience)
+		}
 	}
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
@@ -187,23 +216,70 @@ func newAppSendFixtureWithContext(t *testing.T, js jetstream.JetStream, stored a
 		t.Fatalf("load issuers: %v", err)
 	}
 
-	sender := &appSender{settings: stored}
-	if contextCap {
-		sender.capabilities = map[appauth.Capability]appauth.Endpoint{
-			appauth.CapContext: {URL: app.Endpoint(), Audience: "kin-skills"},
-		}
-	}
-	c := newClients(t, apigw.Config{
+	sender := &appSender{settings: stored, capabilities: caps}
+	cfg := apigw.Config{
 		DevAuth:      true,
 		App:          registry,
 		DeploymentID: appSendDeployment,
 		AppSigner:    signer,
-	}, js, sender)
-	return &appSendFixture{app: app, sender: sender, clients: c, js: js}
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+	c := newClients(t, cfg, js, sender)
+	return &appSendFixture{t: t, app: app, sender: sender, clients: c, js: js}
 }
 
-// message signs a message token for the fixture's issuer and deployment.
-func (f *appSendFixture) message(thread, tenant string, version uint64, inputs string) string {
+// messageDigestInput maps wire messages onto the messages digest input shape.
+// Every field is included, including empty values and labels as sent.
+func messageDigestInput(messages []*v1.Message) []appauth.DigestMessage {
+	out := make([]appauth.DigestMessage, 0, len(messages))
+	for _, m := range messages {
+		d := appauth.DigestMessage{
+			ID:         m.GetId(),
+			Role:       m.GetRole(),
+			Content:    m.GetContent(),
+			ToolCallID: m.GetToolCallId(),
+			Label:      m.GetLabel(),
+		}
+		d.ToolCalls = make([]appauth.DigestToolCall, 0, len(m.GetToolCalls()))
+		for _, call := range m.GetToolCalls() {
+			d.ToolCalls = append(d.ToolCalls, appauth.DigestToolCall{
+				ID:            call.GetId(),
+				Name:          call.GetName(),
+				ArgumentsJSON: call.GetArgumentsJson(),
+			})
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// messagesDigestOf computes the messages digest of a request's messages.
+func messagesDigestOf(t *testing.T, messages []*v1.Message) string {
+	t.Helper()
+	digest, err := appauth.MessagesDigest(messageDigestInput(messages))
+	if err != nil {
+		t.Fatalf("MessagesDigest: %v", err)
+	}
+	return digest
+}
+
+// message signs a message token for the fixture's issuer and deployment with
+// the digest of msgs.
+func (f *appSendFixture) message(thread, tenant string, version uint64, inputs string, msgs ...*v1.Message) string {
+	f.t.Helper()
+	return f.messageWithDigest(thread, tenant, version, inputs, messagesDigestOf(f.t, msgs))
+}
+
+// messageWithDigest signs a message token carrying an explicit messages digest.
+func (f *appSendFixture) messageWithDigest(thread, tenant string, version uint64, inputs, digest string) string {
+	return f.messageWithDigests(thread, tenant, version, inputs, digest, "")
+}
+
+// messageWithDigests signs a message token carrying explicit messages and
+// outputs digests.
+func (f *appSendFixture) messageWithDigests(thread, tenant string, version uint64, inputs, messagesDigest, outputsDigest string) string {
 	now := time.Now()
 	return f.app.SignMessage(appauth.MessageToken{
 		Iss:             appSendIssuer,
@@ -212,10 +288,29 @@ func (f *appSendFixture) message(thread, tenant string, version uint64, inputs s
 		Thread:          thread,
 		SettingsVersion: version,
 		Inputs:          inputs,
+		Messages:        messagesDigest,
+		Outputs:         outputsDigest,
 		JTI:             fmt.Sprintf("j%d", now.UnixNano()),
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
 	})
+}
+
+// messageClaimsWithoutMessages builds the claims of a valid message token minus
+// the messages member, for the required-claim test.
+func messageClaimsWithoutMessages(thread, tenant string, version uint64) map[string]any {
+	now := time.Now()
+	return map[string]any{
+		"iss":              appSendIssuer,
+		"aud":              appSendDeployment,
+		"sub":              "u1",
+		"tenant":           tenant,
+		"thread":           thread,
+		"settings_version": version,
+		"jti":              fmt.Sprintf("j%d", now.UnixNano()),
+		"iat":              now.Unix(),
+		"exp":              now.Unix() + 900,
+	}
 }
 
 // storedSettings is a valid document a thread holds before a message arrives.
@@ -267,6 +362,12 @@ func inputsDigest(t *testing.T, entries ...appauth.InputEntry) string {
 }
 
 func appSendRequest(token string, req *v1.SendMessageRequest) *connect.Request[v1.SendMessageRequest] {
+	out := connect.NewRequest(req)
+	out.Header().Set("Authorization", "Bearer "+token)
+	return out
+}
+
+func appThreadRequest(token string, req *threadsv1.SendMessageRequest) *connect.Request[threadsv1.SendMessageRequest] {
 	out := connect.NewRequest(req)
 	out.Header().Set("Authorization", "Bearer "+token)
 	return out
@@ -337,7 +438,7 @@ func TestAppSendHappy(t *testing.T) {
 
 	dev, first := devInput(t, "brief.txt", "brief", "internal", nil)
 	dev2, second := devInput(t, "salaries.txt", "salaries", "confidential", []string{"hr"})
-	token := f.message("s1", "t1", 1, inputsDigest(t, first, second))
+	token := f.message("s1", "t1", 1, inputsDigest(t, first, second), userMessages("summarise")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -384,7 +485,7 @@ func TestAppSendThreadMismatch(t *testing.T) {
 
 	// A matching message proves the App path itself works; the mismatch below
 	// must then add no second send.
-	good := f.message("s1", "t1", 1, "")
+	good := f.message("s1", "t1", 1, "", userMessages("hi")...)
 	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(good, &v1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
@@ -393,7 +494,7 @@ func TestAppSendThreadMismatch(t *testing.T) {
 	}
 	before := f.sender.sendCount()
 
-	token := f.message("s1", "t1", 1, "")
+	token := f.message("s1", "t1", 1, "", userMessages("hi")...)
 	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 		ThreadId: "s2",
 		Messages: []*v1.Message{{Id: "m2", Role: "user", Content: "hi"}},
@@ -413,7 +514,7 @@ func TestAppSendTenantMismatch(t *testing.T) {
 	stored := storedSettings("t2", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
 	f := newAppSendFixture(t, nil, stored)
-	token := f.message("s1", "t1", 1, "")
+	token := f.message("s1", "t1", 1, "", userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -440,7 +541,7 @@ func TestAppSendUnusableTenant(t *testing.T) {
 	stored := storedSettings(tenant, "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
 	f := newAppSendFixture(t, nil, stored)
-	token := f.message("s1", tenant, 1, "")
+	token := f.message("s1", tenant, 1, "", userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -485,7 +586,7 @@ func TestAppSendStoredThreadMismatch(t *testing.T) {
 				labels.Label{Level: "public", Compartments: []string{}})
 			tt.mutate(&stored)
 			f := newAppSendFixture(t, nil, stored)
-			token := f.message("s1", "t1", 1, "")
+			token := f.message("s1", "t1", 1, "", userMessages("hi")...)
 			ctx, cancel := appTestContext(t)
 			defer cancel()
 
@@ -514,7 +615,7 @@ func TestAppSendUnknownThread(t *testing.T) {
 		labels.Label{Level: "public", Compartments: []string{}})
 	f := newAppSendFixture(t, nil, stored)
 	f.sender.settingsErr = errors.New("apigw_test: thread not found")
-	token := f.message("s1", "t1", 1, "")
+	token := f.message("s1", "t1", 1, "", userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -593,7 +694,7 @@ func TestAppSendInputsMismatch(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			stored := storedSettings("t1", "s1", 1, ceiling)
 			f := newAppSendFixture(t, nil, stored)
-			token := f.message("s1", "t1", 1, tt.token(t))
+			token := f.message("s1", "t1", 1, tt.token(t), userMessages("hi")...)
 			ctx, cancel := appTestContext(t)
 			defer cancel()
 
@@ -619,7 +720,7 @@ func TestAppSendAboveCeiling(t *testing.T) {
 		labels.Label{Level: "public", Compartments: []string{}})
 	f := newAppSendFixture(t, nil, stored)
 	dev, entry := devInput(t, "brief.txt", "brief", "internal", nil)
-	token := f.message("s1", "t1", 1, inputsDigest(t, entry))
+	token := f.message("s1", "t1", 1, inputsDigest(t, entry), userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -651,7 +752,7 @@ func TestAppSendNewerSettings(t *testing.T) {
 		f := newAppSendFixture(t, nil, stored)
 		fresh := storedSettings("t1", "s1", 5, ceiling)
 		f.app.SetSettings("s1", f.app.SignSettings(fresh))
-		token := f.message("s1", "t1", 5, "")
+		token := f.message("s1", "t1", 5, "", userMessages("hi")...)
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
@@ -683,7 +784,7 @@ func TestAppSendNewerSettings(t *testing.T) {
 		stored := storedSettings("t1", "s1", 4, ceiling)
 		f := newAppSendFixture(t, nil, stored)
 		f.app.SetSettings("s1", f.app.SignSettings(storedSettings("t1", "s1", 4, ceiling)))
-		token := f.message("s1", "t1", 5, "")
+		token := f.message("s1", "t1", 5, "", userMessages("hi")...)
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
@@ -706,7 +807,7 @@ func TestAppSendNewerSettings(t *testing.T) {
 		stored := storedSettings("t1", "s1", 4, ceiling)
 		f := newAppSendFixture(t, nil, stored)
 		f.app.Down(true)
-		token := f.message("s1", "t1", 5, "")
+		token := f.message("s1", "t1", 5, "", userMessages("hi")...)
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
@@ -737,7 +838,7 @@ func TestSendMessageAfterSpaceMove(t *testing.T) {
 	fresh := storedSettings("t1", "s1", 5, ceiling)
 	fresh.Space = "sp2"
 	f.app.SetSettings("s1", f.app.SignSettings(fresh))
-	token := f.message("s1", "t1", 5, "")
+	token := f.message("s1", "t1", 5, "", userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -771,7 +872,7 @@ func TestSendMessageSpaceLessNewerSettings(t *testing.T) {
 	fresh := storedSettings("t1", "s1", 5, ceiling)
 	fresh.Space = ""
 	f.app.SetSettings("s1", f.app.SignSettings(fresh))
-	token := f.message("s1", "t1", 5, "")
+	token := f.message("s1", "t1", 5, "", userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -802,7 +903,7 @@ func TestAppSendOneMessageOnly(t *testing.T) {
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
 	f := newAppSendFixture(t, nil, stored)
-	token := f.message("s1", "t1", 1, "")
+	token := f.message("s1", "t1", 1, "", userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -852,7 +953,7 @@ func TestAppSendReplay(t *testing.T) {
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
 	f := newAppSendFixture(t, nil, stored)
-	token := f.message("s1", "t1", 1, "")
+	token := f.message("s1", "t1", 1, "", userMessages("hi")...)
 	request := func() *connect.Request[v1.SendMessageRequest] {
 		return appSendRequest(token, &v1.SendMessageRequest{
 			ThreadId: "s1",

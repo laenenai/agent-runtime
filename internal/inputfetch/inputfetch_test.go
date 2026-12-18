@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -619,4 +620,24 @@ func encryptTo(t *testing.T, identity *age.X25519Identity, plaintext []byte) []b
 		t.Fatalf("close age writer: %v", err)
 	}
 	return buf.Bytes()
+}
+
+// TestInputAllowPrivateWarnsMetadataBlock proves that enabling INPUT_ALLOW_PRIVATE
+// logs a start-up warning that it also lifts the metadata-address block.
+func TestInputAllowPrivateWarnsMetadataBlock(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	t.Setenv("INPUT_ALLOW_PRIVATE", "true")
+
+	if _, err := inputfetch.ConfigFromEnv(); err != nil {
+		t.Fatalf("ConfigFromEnv: %v", err)
+	}
+	text := logs.String()
+	if !strings.Contains(text, "level=WARN") ||
+		!strings.Contains(text, "INPUT_ALLOW_PRIVATE") ||
+		!strings.Contains(text, "metadata") {
+		t.Fatalf("log = %q, want a WARN naming INPUT_ALLOW_PRIVATE and the metadata-address block", text)
+	}
 }

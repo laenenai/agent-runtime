@@ -7,14 +7,18 @@ syntax = "proto3";
 package laenenai.agentruntime.threads.v1;
 
 import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+import "laenenai/agentruntime/v1/runtime.proto";
 
-// ThreadService creates threads, changes their settings and reports the
-// deployment's model catalog. Each settings request carries a Kin-signed
-// settings document (compact JWS, typ "app-thread-settings+jwt", ES256,
-// verified against Kin's JWKS) whose aud is this runtime's deployment id; any
-// other aud is refused. The signature is the authority; the caller is also
-// authenticated with Kin's service credential (mTLS) as defence in depth. POST
-// only.
+// ThreadService is an app's API to its threads on this runtime: it creates
+// threads, changes their settings, reports the deployment's model catalog,
+// starts runs (SendMessage) and shreds threads and runs. Each request carries
+// an app-signed object (compact JWS, ES256, verified against the app's pinned
+// JWKS): a settings document (typ "app-thread-settings+jwt"), a message token
+// ("app-message+jwt") or a control command ("app-control+jwt"), whose aud is
+// this runtime's deployment id; any other aud is refused. The signature is the
+// authority; the caller is also authenticated with the app's service
+// credential (mTLS) as defence in depth. POST only.
 service ThreadService {
   // CreateThread creates the thread named in the document and stores the
   // settings with it. Repeating it with the same document is a no-op that
@@ -42,6 +46,15 @@ service ThreadService {
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // SendMessage starts a run on an app thread (README §2.4). The bearer is the
+  // app-signed message token (typ "app-message+jwt"); its `messages` claim is
+  // the digest of exactly the messages in this request: the one new message
+  // for an app with the context capability, the full history for an app
+  // without it, the empty list for a continuation. The model comes from the
+  // signed thread settings. It replaces the app use of
+  // laenenai.agentruntime.v1.ThreadService/SendMessage, which is removed for
+  // apps (R3 Task 12). Not idempotent: each message token is used once.
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
   // ShredThread makes everything the runtime holds about a thread unreadable
   // at once, by destroying the thread's key, and removes it physically within
   // 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
@@ -85,9 +98,10 @@ message ShredRunResponse {
 }
 
 // Continuation continues a run that ended awaiting approval (README §9a). It
-// travels as SendMessageRequest.continuation (field 9 of
-// laenenai.agentruntime.v1.SendMessageRequest), with a fresh message token
-// and no new message.
+// travels as SendMessageRequest.continuation (field 4 of
+// laenenai.agentruntime.threads.v1.SendMessageRequest), with a fresh message
+// token whose messages digest is over the empty list, no messages and no
+// input files (README §2.4).
 message Continuation {
   // PrevRunId is the run id of the run that ended awaiting approval.
   string prev_run_id = 1;
@@ -196,3 +210,103 @@ message ListModelsResponse {
   // 5 minutes; every model is then available=false.
   bool catalog_stale = 3;
 }
+// SendMessageRequest is one app message, or a continuation of a held run.
+message SendMessageRequest {
+  // ThreadId is the app's thread id; it must equal the message token's thread.
+  string thread_id = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Messages are the messages the token's `messages` digest covers: exactly
+  // one new user message for an app with the context capability, the full
+  // history for an app without it, none for a continuation.
+  repeated laenenai.agentruntime.v1.Message messages = 2 [(buf.validate.field).repeated = {max_items: 1000}];
+  // InputFiles are files the runtime fetches by link before the run starts
+  // (README §11.1); the token's `inputs` digest covers them.
+  repeated laenenai.agentruntime.v1.InputFile input_files = 3 [(buf.validate.field).repeated = {max_items: 64}];
+  // Continuation continues a run held awaiting approval (README §9a). A
+  // request carries messages or a continuation, never both and never
+  // neither, and a continuation carries no input_files (README §2.4); the
+  // token does not bind this, so the runtime enforces it.
+  Continuation continuation = 4;
+  // OutputGrant, when present, is the app's presigned POST policy that
+  // receives every file the run exports (README §2.4, §12a). Only for an app
+  // without the files capability, for which it is the only way a run's
+  // outputs leave the runtime; an app with files that sends one is refused
+  // (invalid_argument), never ignored.
+  // A continuation may carry one (the resumed run may export). It is bound
+  // by the message token's `outputs` claim: a grant without the claim, a
+  // claim without a grant, or a mismatch is refused. It is a bearer
+  // credential: the runtime never logs it, events it or shows it to the
+  // model.
+  OutputGrant output_grant = 5;
+}
+
+// OutputGrant is one S3 presigned POST policy for a run's exports. It mirrors
+// laenenai.agentruntime.v1.OutputGrant with the form fields as an ordered
+// list instead of a map. The app owns the bucket and the policy; S3 enforces
+// the key prefix, the size and the expiry.
+message OutputGrant {
+  // Url is the bucket's POST endpoint, for example
+  // https://s3.example/app-artifacts. https only, no userinfo (plain http
+  // only on a development deployment with OUTPUT_ALLOW_PRIVATE, as for input
+  // links; the pattern admits it so the dev CLI validates). Its host must
+  // be on the runtime's OUTPUT_URL_HOSTS allowlist, and every address it
+  // resolves to must pass the same address policy as input links (README
+  // §2.4): no loopback, link-local, unspecified or multicast address; the
+  // upload connects to the checked address and follows no redirect.
+  string url = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 2048
+      pattern: "^https?://[^\\s]+$"
+    }
+  ];
+  // Fields are the signed form fields, in the order they are posted; names
+  // are unique. The "key" field contains the literal ${filename}, which the
+  // runtime replaces with each export's base name.
+  repeated FormField fields = 2 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 32
+  }];
+  // MaxBytes is the largest export the policy accepts: at most 5 GiB
+  // (5368709120, the S3 POST object maximum and the contract's UploadGrant
+  // bound; well below 2^53 − 1, so the outputs digest never sees an
+  // out-of-range number). The runtime has no smaller export cap of its own.
+  int64 max_bytes = 3 [(buf.validate.field).int64 = {
+    gt: 0
+    lte: 5368709120
+  }];
+  // Expires is when the policy stops accepting uploads; whole seconds
+  // (nanos 0), because the `outputs` digest carries it as Unix seconds.
+  google.protobuf.Timestamp expires = 4 [(buf.validate.field).required = true];
+  // Recipient is the app's age X25519 public key ("age1..."). The runtime
+  // encrypts every export to it while uploading; an empty recipient is
+  // refused unless the tenant explicitly opts out of output encryption.
+  string recipient = 5 [(buf.validate.field).string = {
+    max_len: 128
+    pattern: "^(age1[02-9ac-hj-np-z]{58})?$"
+  }];
+}
+
+// FormField is one form field of an output grant. Both parts may be secret:
+// the policy and its signature are among them.
+message FormField {
+  // Name is the form field name.
+  string name = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {max_len: 256}
+  ];
+  // Value is the form field value.
+  string value = 2 [(buf.validate.field).string = {max_len: 8192}];
+}
+
+// SendMessageResponse names the run the message started.
+message SendMessageResponse {
+  // RunId identifies the run.
+  string run_id = 1;
+}
+

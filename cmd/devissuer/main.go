@@ -99,7 +99,7 @@ const (
 var deploymentRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 // inputsDigestRE is the sha256 digest POST /message accepts for a message's
-// canonical input manifest or history.
+// canonical input manifest or messages digest.
 var inputsDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 func main() {
@@ -781,7 +781,8 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 
 // messageRequest asks for one message token. Inputs is the canonical manifest
 // digest the runtime recomputes from the message's files; it is absent when the
-// message carries none.
+// message carries none. Messages is required: the digest of the messages the
+// runtime's SendMessage will carry.
 type messageRequest struct {
 	User            string `json:"user"`
 	Tenant          string `json:"tenant"`
@@ -789,7 +790,8 @@ type messageRequest struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs"`
-	History         string `json:"history"`
+	Messages        string `json:"messages"`
+	Outputs         string `json:"outputs"`
 }
 
 // devMessage is the wire form of a message token.
@@ -801,7 +803,8 @@ type devMessage struct {
 	Thread          string `json:"thread"`
 	SettingsVersion uint64 `json:"settings_version"`
 	Inputs          string `json:"inputs,omitempty"`
-	History         string `json:"history,omitempty"`
+	Messages        string `json:"messages"`
+	Outputs         string `json:"outputs,omitempty"`
 	JTI             string `json:"jti"`
 	IAT             int64  `json:"iat"`
 	EXP             int64  `json:"exp"`
@@ -838,8 +841,16 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "inputs must be a sha256 digest")
 		return
 	}
-	if req.History != "" && !inputsDigestRE.MatchString(req.History) {
-		badRequest(w, "history must be a sha256 digest")
+	if req.Messages == "" {
+		badRequest(w, "messages is required")
+		return
+	}
+	if !inputsDigestRE.MatchString(req.Messages) {
+		badRequest(w, "messages must be a sha256 digest")
+		return
+	}
+	if req.Outputs != "" && !inputsDigestRE.MatchString(req.Outputs) {
+		badRequest(w, "outputs must be a sha256 digest")
 		return
 	}
 	jti, err := newJTI()
@@ -857,7 +868,8 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		Thread:          req.Thread,
 		SettingsVersion: req.SettingsVersion,
 		Inputs:          req.Inputs,
-		History:         req.History,
+		Messages:        req.Messages,
+		Outputs:         req.Outputs,
 		JTI:             jti,
 		IAT:             now.Unix(),
 		EXP:             expires.Unix(),

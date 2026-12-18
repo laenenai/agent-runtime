@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -137,6 +138,10 @@ func ConfigFromEnv() (Config, error) {
 			return Config{}, errors.New("inputfetch: INPUT_ALLOW_PRIVATE must be true or false")
 		}
 		cfg.AllowPrivate = allow
+	}
+	if cfg.AllowPrivate {
+		slog.Warn("inputfetch: INPUT_ALLOW_PRIVATE is enabled; it also lifts the metadata-address block",
+			"address_policy", "allow_all")
 	}
 
 	var err error

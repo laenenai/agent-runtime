@@ -1,74 +1,19 @@
 package apigw_test
 
 import (
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"connectrpc.com/connect"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
-	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/labels"
 )
 
-// messageHistory maps the wire messages onto the history digest's input shape.
-func messageHistory(messages []*v1.Message) []appauth.HistoryMessage {
-	out := make([]appauth.HistoryMessage, 0, len(messages))
-	for _, m := range messages {
-		h := appauth.HistoryMessage{
-			ID:         m.GetId(),
-			Role:       m.GetRole(),
-			Content:    m.GetContent(),
-			ToolCallID: m.GetToolCallId(),
-			Label:      m.GetLabel(),
-		}
-		h.ToolCalls = make([]appauth.HistoryToolCall, 0, len(m.GetToolCalls()))
-		for _, call := range m.GetToolCalls() {
-			h.ToolCalls = append(h.ToolCalls, appauth.HistoryToolCall{
-				ID:            call.GetId(),
-				Name:          call.GetName(),
-				ArgumentsJSON: call.GetArgumentsJson(),
-			})
-		}
-		out = append(out, h)
-	}
-	return out
-}
-
-// historyDigestOf computes the history digest of a request's messages.
-func historyDigestOf(t *testing.T, messages []*v1.Message) string {
-	t.Helper()
-	digest, err := appauth.HistoryDigest(messageHistory(messages))
-	if err != nil {
-		t.Fatalf("HistoryDigest: %v", err)
-	}
-	return digest
-}
-
-// messageWithHistory signs a message token for the fixture's issuer and
-// deployment carrying a history digest.
-func (f *appSendFixture) messageWithHistory(thread, tenant string, version uint64, inputs, history string) string {
-	now := time.Now()
-	return f.app.SignMessage(appauth.MessageToken{
-		Iss:             appSendIssuer,
-		Sub:             "u1",
-		Tenant:          tenant,
-		Thread:          thread,
-		SettingsVersion: version,
-		Inputs:          inputs,
-		History:         history,
-		JTI:             fmt.Sprintf("j%d", now.UnixNano()),
-		IAT:             now.Unix(),
-		EXP:             now.Unix() + 900,
-	})
-}
-
-// TestHistoryDigestMatch proves an app without context may send caller-held
-// history when the token's history digest matches it, and the run receives it.
-func TestHistoryDigestMatch(t *testing.T) {
+// TestMessagesDigestFullHistory proves an app without context may send its full
+// history when the token's messages digest matches it, and the run receives it.
+func TestMessagesDigestFullHistory(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1, labels.Label{Level: "internal"})
 	f := newAppSendFixtureWithContext(t, nil, stored, false)
@@ -77,7 +22,7 @@ func TestHistoryDigestMatch(t *testing.T) {
 		{Id: "m2", Role: "assistant", Content: "reply"},
 		{Id: "m3", Role: "user", Content: "now"},
 	}
-	token := f.messageWithHistory("s1", "t1", 1, "", historyDigestOf(t, msgs))
+	token := f.message("s1", "t1", 1, "", msgs...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -102,33 +47,77 @@ func TestHistoryDigestMatch(t *testing.T) {
 	}
 }
 
-// TestHistoryDigestMismatch proves a history digest that differs from the
-// request's messages refuses the message.
-func TestHistoryDigestMismatch(t *testing.T) {
+// TestMessagesDigestMismatch (HIS-3) proves one changed byte in the content,
+// label or a tool call of the request's messages makes the digest differ and
+// refuses the message.
+func TestMessagesDigestMismatch(t *testing.T) {
 	t.Parallel()
-	stored := storedSettings("t1", "s1", 1, labels.Label{Level: "internal"})
-	f := newAppSendFixtureWithContext(t, nil, stored, false)
-	other := []*v1.Message{{Id: "m1", Role: "user", Content: "other"}}
-	msgs := []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}}
-	token := f.messageWithHistory("s1", "t1", 1, "", historyDigestOf(t, other))
-	ctx, cancel := appTestContext(t)
-	defer cancel()
-
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: msgs,
-	}))
-	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
-		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
+	base := func() []*v1.Message {
+		return []*v1.Message{
+			{Id: "m1", Role: "user", Content: "What is the weather in Ghent?", Label: "internal"},
+			{
+				Id: "m2", Role: "assistant", Content: "", Label: "internal",
+				ToolCalls: []*v1.ToolCall{{
+					Id: "call_1", Name: "weather", ArgumentsJson: `{"city":"Ghent"}`,
+				}},
+			},
+			{Id: "m3", Role: "tool", Content: "12°C, light rain", ToolCallId: "call_1", Label: "internal"},
+			{Id: "m4", Role: "user", Content: "thanks", Label: "internal"},
+		}
 	}
-	if f.sender.started() {
-		t.Error("the run started with a mismatched history digest")
+	tests := []struct {
+		name   string
+		mutate func([]*v1.Message)
+	}{
+		{
+			name: "content",
+			mutate: func(msgs []*v1.Message) {
+				msgs[0].Content = "What is the weather in Ghent!"
+			},
+		},
+		{
+			name: "label",
+			mutate: func(msgs []*v1.Message) {
+				msgs[0].Label = "confidential"
+			},
+		},
+		{
+			name: "tool call",
+			mutate: func(msgs []*v1.Message) {
+				msgs[1].ToolCalls[0].ArgumentsJson = `{"city":"Gent"}`
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			stored := storedSettings("t1", "s1", 1,
+				labels.Label{Level: "confidential", Compartments: []string{}})
+			f := newAppSendFixtureWithContext(t, nil, stored, false)
+			token := f.message("s1", "t1", 1, "", base()...)
+			changed := base()
+			tt.mutate(changed)
+			ctx, cancel := appTestContext(t)
+			defer cancel()
+
+			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+				ThreadId: "s1",
+				Messages: changed,
+			}))
+			if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+				t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
+			}
+			if f.sender.started() {
+				t.Error("the run started with a mismatched messages digest")
+			}
+		})
 	}
 }
 
-// TestHistoryRefusedWithContext proves an app with context refuses both a
-// history claim and request history.
-func TestHistoryRefusedWithContext(t *testing.T) {
+// TestMessagesHistoryClaimRefused proves a token carrying the former history
+// claim is refused as an unknown member even when its messages digest is valid,
+// and that an app with context still refuses request history.
+func TestMessagesHistoryClaimRefused(t *testing.T) {
 	t.Parallel()
 	ceiling := labels.Label{Level: "internal"}
 
@@ -137,7 +126,10 @@ func TestHistoryRefusedWithContext(t *testing.T) {
 		stored := storedSettings("t1", "s1", 1, ceiling)
 		f := newAppSendFixtureWithContext(t, nil, stored, true)
 		msgs := []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}}
-		token := f.messageWithHistory("s1", "t1", 1, "", historyDigestOf(t, msgs))
+		claims := messageClaimsWithoutMessages("s1", "t1", 1)
+		claims["messages"] = messagesDigestOf(t, msgs)
+		claims["history"] = messagesDigestOf(t, msgs)
+		token := f.app.SignMessageClaims(claims)
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
@@ -149,7 +141,7 @@ func TestHistoryRefusedWithContext(t *testing.T) {
 			t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 		}
 		if f.sender.started() {
-			t.Error("the run started with a history claim while context is on")
+			t.Error("the run started with a history claim")
 		}
 	})
 
@@ -157,16 +149,17 @@ func TestHistoryRefusedWithContext(t *testing.T) {
 		t.Parallel()
 		stored := storedSettings("t1", "s1", 1, ceiling)
 		f := newAppSendFixtureWithContext(t, nil, stored, true)
-		token := f.message("s1", "t1", 1, "")
+		msgs := []*v1.Message{
+			{Id: "m1", Role: "user", Content: "earlier"},
+			{Id: "m2", Role: "user", Content: "now"},
+		}
+		token := f.message("s1", "t1", 1, "", msgs...)
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
 		_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
 			ThreadId: "s1",
-			Messages: []*v1.Message{
-				{Id: "m1", Role: "user", Content: "earlier"},
-				{Id: "m2", Role: "user", Content: "now"},
-			},
+			Messages: msgs,
 		}))
 		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 			t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
@@ -177,32 +170,41 @@ func TestHistoryRefusedWithContext(t *testing.T) {
 	})
 }
 
-// TestHistoryMissingWithoutContext proves an app without context must send a
-// history claim.
-func TestHistoryMissingWithoutContext(t *testing.T) {
+// TestMessagesClaimRequired (HIS-1) proves a token without the messages claim
+// is refused for an app with and for an app without the context capability.
+func TestMessagesClaimRequired(t *testing.T) {
 	t.Parallel()
-	stored := storedSettings("t1", "s1", 1, labels.Label{Level: "internal"})
-	f := newAppSendFixtureWithContext(t, nil, stored, false)
-	token := f.message("s1", "t1", 1, "")
-	ctx, cancel := appTestContext(t)
-	defer cancel()
+	for _, hasContext := range []bool{true, false} {
+		name := "without_context"
+		if hasContext {
+			name = "with_context"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stored := storedSettings("t1", "s1", 1, labels.Label{Level: "internal"})
+			f := newAppSendFixtureWithContext(t, nil, stored, hasContext)
+			token := f.app.SignMessageClaims(messageClaimsWithoutMessages("s1", "t1", 1))
+			ctx, cancel := appTestContext(t)
+			defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
-	}))
-	if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
-		t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
-	}
-	if f.sender.started() {
-		t.Error("the run started without a history claim while context is off")
+			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+				ThreadId: "s1",
+				Messages: userMessages("hi"),
+			}))
+			if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
+				t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
+			}
+			if f.sender.started() {
+				t.Error("the run started without the messages claim")
+			}
+		})
 	}
 }
 
-// TestHistoryLabelledAtCeiling proves caller-sent history counts at the
+// TestMessagesLabelledAtCeiling proves caller-sent history counts at the
 // thread's ceiling: an empty or lower message label still starts the run at the
 // ceiling.
-func TestHistoryLabelledAtCeiling(t *testing.T) {
+func TestMessagesLabelledAtCeiling(t *testing.T) {
 	t.Parallel()
 	ceiling := labels.Label{Level: "confidential", Compartments: []string{}}
 	stored := storedSettings("t1", "s1", 1, ceiling)
@@ -211,7 +213,7 @@ func TestHistoryLabelledAtCeiling(t *testing.T) {
 		{Id: "m1", Role: "user", Content: "first", Label: "public"},
 		{Id: "m2", Role: "user", Content: "now", Label: ""},
 	}
-	token := f.messageWithHistory("s1", "t1", 1, "", historyDigestOf(t, msgs))
+	token := f.message("s1", "t1", 1, "", msgs...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -230,14 +232,14 @@ func TestHistoryLabelledAtCeiling(t *testing.T) {
 	}
 }
 
-// TestHistoryLabelAboveCeilingRefused proves a message label above the
+// TestMessagesLabelAboveCeilingRefused proves a message label above the
 // thread's ceiling is refused label_above_ceiling.
-func TestHistoryLabelAboveCeilingRefused(t *testing.T) {
+func TestMessagesLabelAboveCeilingRefused(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1, labels.Label{Level: "internal"})
 	f := newAppSendFixtureWithContext(t, nil, stored, false)
 	msgs := []*v1.Message{{Id: "m1", Role: "user", Content: "hi", Label: "confidential"}}
-	token := f.messageWithHistory("s1", "t1", 1, "", historyDigestOf(t, msgs))
+	token := f.message("s1", "t1", 1, "", msgs...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
@@ -256,14 +258,14 @@ func TestHistoryLabelAboveCeilingRefused(t *testing.T) {
 	}
 }
 
-// TestHistoryUnknownLevelRefused proves an unknown message label is refused as
+// TestMessagesUnknownLevelRefused proves an unknown message label is refused as
 // invalid_argument.
-func TestHistoryUnknownLevelRefused(t *testing.T) {
+func TestMessagesUnknownLevelRefused(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1, labels.Label{Level: "internal"})
 	f := newAppSendFixtureWithContext(t, nil, stored, false)
 	msgs := []*v1.Message{{Id: "m1", Role: "user", Content: "hi", Label: "secret"}}
-	token := f.messageWithHistory("s1", "t1", 1, "", historyDigestOf(t, msgs))
+	token := f.message("s1", "t1", 1, "", msgs...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 

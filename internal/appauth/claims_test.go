@@ -232,6 +232,7 @@ func messageDoc(now time.Time) map[string]any {
 	c["thread"] = "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
 	c["settings_version"] = 12
 	c["inputs"] = "sha256:" + strings.Repeat("a", 64)
+	c["messages"] = "sha256:" + strings.Repeat("b", 64)
 	c["jti"] = "jit_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
 	c["agent"] = "agt_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
 	c["grant"] = "grn_01JFQ7Z8K3M9X2C4V6B8N0P1R3"
@@ -259,6 +260,7 @@ func TestMessageValid(t *testing.T) {
 		Thread:          "thr_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		JTI:             "jit_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		Inputs:          "sha256:" + strings.Repeat("a", 64),
+		Messages:        "sha256:" + strings.Repeat("b", 64),
 		Agent:           "agt_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		Grant:           "grn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		SettingsVersion: 12,
@@ -285,6 +287,9 @@ func TestMessageRefusals(t *testing.T) {
 		{"grant_without_agent", func(d map[string]any) { delete(d, "agent") }},
 		{"sub_missing", func(d map[string]any) { delete(d, "sub") }},
 		{"version_zero", func(d map[string]any) { d["settings_version"] = 0 }},
+		{"messages_missing", func(d map[string]any) { delete(d, "messages") }},
+		{"messages_invalid", func(d map[string]any) { d["messages"] = "sha256:short" }},
+		{"history_member", func(d map[string]any) { d["history"] = "sha256:" + strings.Repeat("b", 64) }},
 		{"unknown_claim", func(d map[string]any) { d["roles"] = []any{"admin"} }},
 		{"life_over_max", func(d map[string]any) { d["exp"] = now.Unix() + 901 }},
 	}

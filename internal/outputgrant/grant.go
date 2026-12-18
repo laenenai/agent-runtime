@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/netip"
@@ -75,6 +76,10 @@ type Artifact struct {
 	Sha256 string `json:"sha256"`
 }
 
+// maxGrantBytes is the contract's UploadGrant bound: 5 GiB, the S3 POST object
+// maximum (README §2.4). The runtime has no smaller export cap of its own.
+const maxGrantBytes = 5368709120
+
 // Config is the policy around grants. The zero value refuses plaintext
 // grants (encryption required) and every host, which is the safe default for
 // a misconfiguration.
@@ -104,6 +109,7 @@ type Config struct {
 type Uploader struct {
 	requireEncryption bool
 	plaintextTenants  map[string]bool
+	allowPrivate      bool
 	hosts             []string
 	client            *http.Client
 	now               func() time.Time
@@ -126,6 +132,10 @@ func NewUploader(cfg Config) *Uploader {
 			plaintext[tenant] = true
 		}
 	}
+	if cfg.AllowPrivate {
+		slog.Warn("outputgrant: OUTPUT_ALLOW_PRIVATE is enabled; it also lifts the metadata-address block",
+			"address_policy", "allow_all")
+	}
 	client := cfg.Client
 	if client == nil {
 		allow := netguard.NotLocal
@@ -141,6 +151,7 @@ func NewUploader(cfg Config) *Uploader {
 	return &Uploader{
 		requireEncryption: cfg.RequireEncryption,
 		plaintextTenants:  plaintext,
+		allowPrivate:      cfg.AllowPrivate,
 		hosts:             hosts,
 		client:            client,
 		now:               now,
@@ -163,6 +174,9 @@ func (u *Uploader) Check(g Grant, tenant string) error {
 	}
 	if g.MaxBytes <= 0 {
 		return fmt.Errorf("%w: max_bytes must be positive", ErrInvalid)
+	}
+	if g.MaxBytes > maxGrantBytes {
+		return fmt.Errorf("%w: max_bytes exceeds 5 GiB", ErrInvalid)
 	}
 	if g.Expires.IsZero() || !g.Expires.After(u.now()) {
 		return ErrExpired
@@ -188,6 +202,9 @@ func (u *Uploader) checkURL(g Grant) error {
 	parsed, err := url.Parse(g.URL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("%w: url must be an absolute http or https URL", ErrInvalid)
+	}
+	if parsed.Scheme != "https" && !u.allowPrivate {
+		return fmt.Errorf("%w: url must use https", ErrInvalid)
 	}
 	if parsed.User != nil {
 		return fmt.Errorf("%w: url must not carry userinfo", ErrInvalid)

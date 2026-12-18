@@ -354,8 +354,14 @@ func (w *e2eWorld) gateway(t *testing.T) e2eGateway {
 	}, w.js, &w.ing)
 }
 
+// e2eSendDigest is the messages digest of the single message e2eSend carries.
+func e2eSendDigest(t *testing.T) string {
+	t.Helper()
+	return messagesDigestOf(t, []*v1.Message{{Id: "m1", Role: "user", Content: "summarise"}})
+}
+
 // message signs a fresh message token for the thread.
-func (w *e2eWorld) message(version uint64, inputs string) string {
+func (w *e2eWorld) message(version uint64, inputs, messagesDigest string) string {
 	w.jtis++
 	now := time.Now()
 	return w.app.SignMessage(appauth.MessageToken{
@@ -365,6 +371,7 @@ func (w *e2eWorld) message(version uint64, inputs string) string {
 		Thread:          e2eThread,
 		SettingsVersion: version,
 		Inputs:          inputs,
+		Messages:        messagesDigest,
 		JTI:             fmt.Sprintf("jti_e2e_%d_%d", now.UnixNano(), w.jtis),
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
@@ -490,7 +497,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 	brief, briefEntry := devInput(t, "brief.txt", "brief", "internal", nil)
 	salaries, salariesEntry := devInput(t, "salaries.txt", "salaries", "confidential", []string{"hr"})
 	digest := inputsDigest(t, briefEntry, salariesEntry)
-	first := w.message(1, digest)
+	first := w.message(1, digest, e2eSendDigest(t))
 	w.llm.script(func(call int) []string {
 		if call == 1 {
 			return e2eToolCall("noop")
@@ -524,12 +531,12 @@ func TestAppR1EndToEnd(t *testing.T) {
 
 	// INP-1: a manifest that does not hash to the token's inputs claim.
 	changed, _ := devInput(t, "brief.txt", "changed", "internal", nil)
-	_, err = gwB.threads.SendMessage(ctx, e2eSend(w.message(1, digest), changed, salaries))
+	_, err = gwB.threads.SendMessage(ctx, e2eSend(w.message(1, digest, e2eSendDigest(t)), changed, salaries))
 	requireRefusal(t, "changed input", err, connect.CodeUnauthenticated)
 
 	// A start label above the ceiling is refused before any run starts.
 	secret, secretEntry := devInput(t, "secret.txt", "secret", "restricted", nil)
-	_, err = gwB.threads.SendMessage(ctx, e2eSend(w.message(1, inputsDigest(t, secretEntry)), secret))
+	_, err = gwB.threads.SendMessage(ctx, e2eSend(w.message(1, inputsDigest(t, secretEntry), e2eSendDigest(t)), secret))
 	requireRefusal(t, "input above the ceiling", err, connect.CodeFailedPrecondition)
 
 	// Tightening mid-run: App lowers model_calls to 1 while the run's first
@@ -547,7 +554,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 		}
 		return e2eText("done")
 	})
-	second, err := gwB.threads.SendMessage(ctx, e2eSend(w.message(1, "")))
+	second, err := gwB.threads.SendMessage(ctx, e2eSend(w.message(1, "", e2eSendDigest(t))))
 	if err != nil {
 		t.Fatalf("second SendMessage: %v", err)
 	}
@@ -593,7 +600,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 		}
 		return e2eText("done")
 	})
-	third, err := gwA.threads.SendMessage(ctx, e2eSend(w.message(3, "")))
+	third, err := gwA.threads.SendMessage(ctx, e2eSend(w.message(3, "", e2eSendDigest(t))))
 	if err != nil {
 		t.Fatalf("SendMessage naming v3: %v", err)
 	}
@@ -643,7 +650,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 	if _, err := otherReg.VerifySettings(ctx, v1Raw, time.Now()); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("other registry VerifySettings = %v, want ErrRefused", err)
 	}
-	unused := w.message(3, "")
+	unused := w.message(3, "", e2eSendDigest(t))
 	if _, err := otherReg.VerifyMessage(ctx, unused, time.Now(), authn.NewMemoryReplayCache()); !errors.Is(err, appauth.ErrRefused) {
 		t.Fatalf("other registry VerifyMessage = %v, want ErrRefused", err)
 	}

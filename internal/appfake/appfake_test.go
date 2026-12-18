@@ -77,7 +77,7 @@ func TestFakeSignsVerifiable(t *testing.T) {
 		Thread:          testThread,
 		JTI:             "msg_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		SettingsVersion: 1,
-		History:         "sha256:" + strings.Repeat("a", 64),
+		Messages:        "sha256:" + strings.Repeat("a", 64),
 		IAT:             now.Unix(),
 		EXP:             now.Unix() + 900,
 		Ctx:             map[string]string{"project": "prj_01JFQ7Z8K3M9X2C4V6B8N0P1R3"},
