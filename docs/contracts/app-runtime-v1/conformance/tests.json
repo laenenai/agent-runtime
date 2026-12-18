@@ -2106,7 +2106,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "without context, a message token without a history claim is refused"
+      "then": "every app's message token carries a messages claim; a token without it is refused"
     },
     {
       "id": "HIS-2",
@@ -2114,7 +2114,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "with context, a history claim or request history is refused"
+      "then": "for an app with context, the messages digest covers exactly the one new message; a request carrying earlier messages is refused"
     },
     {
       "id": "HIS-3",
@@ -2122,7 +2122,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "a history digest that does not match the request's messages is refused"
+      "then": "a messages digest that does not match the request's messages is refused"
     },
     {
       "id": "HIS-4",
@@ -2130,7 +2130,7 @@
       "side": "both",
       "phase": "R3",
       "status": "stub",
-      "then": "every vector in history-vectors.json (owned by migration Task 4) hashes to its digest"
+      "then": "every vector in messages-vectors.json hashes to its digest"
     },
     {
       "id": "HIS-5",
@@ -2138,7 +2138,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "an empty history and a continuation (no new message) produce and accept the pinned empty-history digest"
+      "then": "a continuation (no new message) signs and is accepted with the pinned empty-list digest"
     },
     {
       "id": "HIS-6",
@@ -2146,7 +2146,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "a message token with a history claim stays within the 2 KiB cap"
+      "then": "a message token with a messages claim stays within the 2 KiB cap"
     },
     {
       "id": "HIS-7",
@@ -2611,6 +2611,22 @@
       "phase": "R3",
       "status": "stub",
       "then": "an approval command (§9) or a control command (§10) carrying nbf, or any other unknown member at the top level or at any depth, is refused as an unknown member"
+    },
+    {
+      "id": "HIS-8",
+      "section": "2.4",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a message token carrying the former history claim is refused as an unknown member"
+    },
+    {
+      "id": "SND-2",
+      "section": "2.4",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "an app message token sent to laenenai.agentruntime.v1.ThreadService/SendMessage is refused once R3 Task 12 lands; the app path is laenenai.agentruntime.threads.v1.ThreadService/SendMessage"
     }
   ]
 }

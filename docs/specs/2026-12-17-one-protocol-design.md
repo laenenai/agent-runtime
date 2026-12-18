@@ -61,7 +61,16 @@ runtime, and a **built-in default** used when the app does not declare it.
 | `restore` (new) | the restore sweep reads the app's `ListCommandsSince` (contract §12d.6) | the runtime replays the app's applied commands from its own **command journal**, kept outside the restorable stores (the same mechanism as operator destructions, §12d.6 F7), under the four rules of §12.9 |
 | `jobs` | `RunJob` / `ReportJobResult` | no jobs |
 
-### 3.1 History digest (the `context` default)
+### 3.1 Messages digest (every app; changed 2026-12-18, contract §2.4)
+
+> **Changed 2026-12-18 (owner-approved, contract change M-1):** the claim is
+> now `messages` and is **required for every app**, computed over exactly the
+> messages in the request: the one new message for an app with `context`, the
+> full history for an app without it, the empty list for a continuation. A
+> token carrying the former `history` claim is refused as an unknown member.
+> Apps start runs with `laenenai.agentruntime.threads.v1.ThreadService/SendMessage`.
+> The text below describes the original `history` rule and is kept for history;
+> where it differs, this note wins.
 
 Without `context`, the history comes in the request, not from the app's API.
 To keep the message signed end to end, the message token gains an optional
@@ -410,7 +419,7 @@ data is reset with `mise run dev:reset`.
 | Group | Cases | Owner |
 |---|---|---|
 | CAP | CAP-1 a capability without endpoint or audience refused at load; CAP-2 duplicate audience, endpoint origin, JWKS or certificate refused; CAP-3 `app-connect+jwt`/`app-job+jwt` without the capability refused, bytes identical to an unknown typ; CAP-4 no signals pushed without `signals` even when reachable; CAP-5 a hold > 0 refused without `signals`+`landing` (`hold_unavailable`); CAP-6 wait 0 → `approval_unavailable`; CAP-7 OFF mid-run takes effect at the next step or tool call, per capability; CAP-8 ON never reaches an existing thread; CAP-9 after `signals` OFF a held run's continuation gets `continuation_expired` and `GetRunStatus` answers `ended`; CAP-10 an endpoint or audience change acts as OFF; CAP-11 erasure and disconnect accepted after `connections` OFF; CAP-12 a capability endpoint whose origin differs from `iss` refused | migration Tasks 2, 2b, 2c; CAP-9 and CAP-11 complete in R3/R5 |
-| HIS | HIS-1 `history` required without `context`; HIS-2 refused with `context`; HIS-3 a digest mismatch refused; HIS-4 the pinned vector (below); HIS-5 empty history and a continuation (no new message); HIS-6 the token stays ≤ 2 KiB; HIS-7 caller-sent history is labelled at the ceiling | migration Task 4 |
+| HIS | HIS-1 every app's message token carries `messages`; HIS-2 with `context` the digest covers exactly the one new message, earlier messages refused; HIS-3 a digest mismatch refused; HIS-4 every vector in `messages-vectors.json`; HIS-5 a continuation signs the empty-list digest; HIS-6 the token stays ≤ 2 KiB; HIS-7 caller-sent history is labelled at the ceiling; HIS-8 a token with the former `history` claim refused as an unknown member | migration Task 4; HIS-1/2/8 R3 Task 13 |
 | END | END-1 running and held runs cancelled with signals in order; END-2 tombstone: `CreateThread` replay, `UpdateThreadSettings`, `SendMessage` refused; END-3 a later `resume` never revives; END-4 another tenant's thread refused; END-5 a re-signed `end_thread` answers `applied` or `stale` | R3 (control task) |
 | RM | RM-1 unsigned `CancelRun`, `EndThread`, `GetArtifact` not served; RM-2 `Approve` without `app_approval` → `unauthenticated` for every app; RM-3 every legacy run token refused | R3 delta 7 (last R3 task) |
 | CUT | CUT-1 every `kin-*` typ refused, bytes identical to an unknown typ | migration Task 1 |
@@ -455,7 +464,7 @@ canonical form exactly as sent (a level name, or `""`), so a label cannot be
 changed after signing. The thread's ceiling is the **floor**: an empty or lower
 label counts as the ceiling; a label above the ceiling is refused
 (`label_above_ceiling`); an unknown level is refused (`invalid_argument`).
-These vectors become `conformance/history-vectors.json` in the contract.
+These vectors are in `conformance/messages-vectors.json` (renamed from `history-vectors.json` on 2026-12-18, plus a `single-new-message` vector).
 
 ## 13. Review response (Kin lead, review of `acd0754`)
 

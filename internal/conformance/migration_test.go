@@ -52,6 +52,7 @@ var migrationPending = map[string]string{
 	"CAP-4":  "run signals are pushed only from R3",
 	"CAP-9":  "held-run continuation expiry is R3",
 	"CAP-11": "erasure and disconnect after connections is R3/R5",
+	"HIS-8":  "the history→messages claim rename is R3 Task 13",
 }
 
 // TestMigrationRuntimeCovered proves every one-protocol migration conformance

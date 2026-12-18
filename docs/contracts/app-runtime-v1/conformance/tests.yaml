@@ -245,12 +245,12 @@ tests:
   - {id: CAP-10, section: "OP 12.2", side: runtime, phase: R3, status: stub, then: "an endpoint or audience change suspends the capability for live threads: no calls, nothing destroyed, held runs wait to their hold end"}
   - {id: CAP-11, section: "OP 12.3", side: runtime, phase: R3, status: stub, then: "erasure (shred, erase_subject, disconnect, offboard_tenant) is accepted after connections is removed"}
   - {id: CAP-12, section: "OP 12.5", side: runtime, phase: R3, status: stub, then: "a capability endpoint whose origin differs from the issuer's iss origin is refused at load (production)"}
-  - {id: HIS-1, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "without context, a message token without a history claim is refused"}
-  - {id: HIS-2, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "with context, a history claim or request history is refused"}
-  - {id: HIS-3, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a history digest that does not match the request's messages is refused"}
-  - {id: HIS-4, section: "OP 12.8", side: both, phase: R3, status: stub, then: "every vector in history-vectors.json (owned by migration Task 4) hashes to its digest"}
-  - {id: HIS-5, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "an empty history and a continuation (no new message) produce and accept the pinned empty-history digest"}
-  - {id: HIS-6, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a message token with a history claim stays within the 2 KiB cap"}
+  - {id: HIS-1, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "every app's message token carries a messages claim; a token without it is refused"}
+  - {id: HIS-2, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "for an app with context, the messages digest covers exactly the one new message; a request carrying earlier messages is refused"}
+  - {id: HIS-3, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a messages digest that does not match the request's messages is refused"}
+  - {id: HIS-4, section: "OP 12.8", side: both, phase: R3, status: stub, then: "every vector in messages-vectors.json hashes to its digest"}
+  - {id: HIS-5, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "a continuation (no new message) signs and is accepted with the pinned empty-list digest"}
+  - {id: HIS-6, section: "OP 3.1", side: runtime, phase: R3, status: stub, then: "a message token with a messages claim stays within the 2 KiB cap"}
   - {id: HIS-7, section: "OP 12.8", side: runtime, phase: R3, status: stub, then: "caller-sent history counts at the thread's ceiling; a message label above the ceiling is refused label_above_ceiling; an unknown level is refused"}
   - {id: END-1, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "end_thread cancels running and held runs, emitting approval_resolved{cancelled} before run_stopped with reason thread_ended"}
   - {id: END-2, section: "OP 12.6", side: runtime, phase: R3, status: stub, then: "after end_thread, CreateThread (including a replayed settings document), UpdateThreadSettings and SendMessage answer failed_precondition thread_ended, and a run accepted just before does not start"}
@@ -309,3 +309,5 @@ tests:
   - {id: AUD-5, section: "2.6", side: both, phase: R3, status: stub, then: "the act table is keyed by scope, whatever the audience: run.context, run.land, run.transcript_grant and run.signal accept act runtime only; skills.fetch, skills.status, skills.search and threads.settings accept runtime only; memory.* and data.* accept skill or tool, never runtime; files.read and files.write accept skill or tool; jobs.report, connect.report, commands.sync and connections.report accept runtime only; an issuer entry sharing one audience between a runtime-act capability and a skill- or tool-act capability is refused at load"}
   - {id: QN-4, section: "12.3", side: runtime, phase: R3, status: stub, then: "a tool named with the kin/ prefix (e.g. kin/memory_search) is refused like any unknown prefix; app/ tools are offered only with the matching capability (memory, files)"}
   - {id: CMD-1, section: "9", side: runtime, phase: R3, status: stub, then: "an approval command (§9) or a control command (§10) carrying nbf, or any other unknown member at the top level or at any depth, is refused as an unknown member"}
+  - {id: HIS-8, section: "2.4", side: runtime, phase: R3, status: stub, then: "a message token carrying the former history claim is refused as an unknown member"}
+  - {id: SND-2, section: "2.4", side: runtime, phase: R3, status: stub, then: "an app message token sent to laenenai.agentruntime.v1.ThreadService/SendMessage is refused once R3 Task 12 lands; the app path is laenenai.agentruntime.threads.v1.ThreadService/SendMessage"}

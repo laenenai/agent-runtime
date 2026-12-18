@@ -109,7 +109,7 @@
 
 **Files:**
 - Modify: `internal/appauth/message.go` (optional claim `history`, `sha256:` + 64 hex), `internal/apigw/app.go` (`kinSend` → `appSend`: without `CapContext`, require `history` equal to `sha256(JCS(messages))` and accept the request history; with it, refuse both a `history` claim and request history), `cmd/devissuer` (sign `history`), `internal/cli/chat` (send history and the matching token), `internal/appfake`.
-- Pinned form and vectors: design §12.8 (JCS profile §9.1 over `{"v":1,"messages":[…]}` with every field present; five vectors; `label` included as sent, ceiling as floor). Add them to the contract as `conformance/history-vectors.json` and check them with `reference/jcs.py` and the Go implementation.
+- Pinned form and vectors: design §12.8 (JCS profile §9.1 over `{"v":1,"messages":[…]}` with every field present; five vectors; `label` included as sent, ceiling as floor). Add them to the contract as `conformance/messages-vectors.json` and check them with `reference/jcs.py` and the Go implementation.
 - Conformance: HIS-1 … HIS-7.
 - Tests: `TestHistoryDigestMatch`, `TestHistoryDigestMismatch`, `TestHistoryRefusedWithContext`, `TestHistoryMissingWithoutContext`, `TestHistoryVectors` (both pinned vectors), `TestHistoryEmptyAndContinuation`, `TestHistoryTokenWithin2KiB`, `TestHistoryLabelledAtCeiling`, `TestHistoryLabelAboveCeilingRefused`, `TestHistoryUnknownLevelRefused`.
 

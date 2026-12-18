@@ -23,7 +23,7 @@ func TestHistoryVectors(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join("..", "..", "docs", "contracts", "app-runtime-v1",
-		"conformance", "history-vectors.json")
+		"conformance", "messages-vectors.json")
 	data, err := os.ReadFile(path) // #nosec G304 -- a fixed contract path, not request input.
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
@@ -39,8 +39,8 @@ func TestHistoryVectors(t *testing.T) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatalf("decode %s: %v", path, err)
 	}
-	if len(doc.Vectors) != 5 {
-		t.Fatalf("history vectors = %d, want 5", len(doc.Vectors))
+	if len(doc.Vectors) != 6 {
+		t.Fatalf("history vectors = %d, want 6", len(doc.Vectors))
 	}
 	for _, v := range doc.Vectors {
 		v := v

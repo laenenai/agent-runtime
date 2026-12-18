@@ -115,13 +115,18 @@ message MessageTokenClaims {
   // run's focus refs; it overrides the thread's ctx key by key. A JSON object
   // in the payload; at most 16 entries, at most 768 bytes as compact JSON.
   repeated ContextEntry ctx = 13 [(buf.validate.field).repeated = {max_items: 16}];
-  // History is "sha256:<hex>" of the caller-sent history digest (design §3.1,
-  // §12.8); required without the context capability and refused with it.
-  string history = 14 [
+  // Messages is "sha256:<hex>" of the JCS form of {"v":1,"messages":[...]}
+  // over exactly the messages in the request (README §2.4, design §12.8):
+  // the one new message for an app with context, the full history without
+  // it, the empty list for a continuation. Required for every app. The former
+  // `history` claim is gone: a token carrying it is refused as an unknown
+  // member.
+  string messages = 14 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
     (buf.validate.field).string = {
-      max_len: 71
-      pattern: "^(sha256:[0-9a-f]{64})?$"
+      len: 71
+      pattern: "^sha256:[0-9a-f]{64}$"
     }
   ];
 }

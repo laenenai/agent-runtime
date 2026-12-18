@@ -7,6 +7,7 @@ syntax = "proto3";
 package laenenai.agentruntime.threads.v1;
 
 import "buf/validate/validate.proto";
+import "laenenai/agentruntime/v1/runtime.proto";
 
 // ThreadService creates threads, changes their settings and reports the
 // deployment's model catalog. Each settings request carries a Kin-signed
@@ -42,6 +43,15 @@ service ThreadService {
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // SendMessage starts a run on an app thread (README §2.4). The bearer is the
+  // app-signed message token (typ "app-message+jwt"); its `messages` claim is
+  // the digest of exactly the messages in this request: the one new message
+  // for an app with the context capability, the full history for an app
+  // without it, the empty list for a continuation. The model comes from the
+  // signed thread settings. It replaces the app use of
+  // laenenai.agentruntime.v1.ThreadService/SendMessage, which is removed for
+  // apps (R3 Task 12). Not idempotent: each message token is used once.
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
   // ShredThread makes everything the runtime holds about a thread unreadable
   // at once, by destroying the thread's key, and removes it physically within
   // 24 hours (README §12.7). It carries a app-control+jwt with action "shred"
@@ -196,3 +206,31 @@ message ListModelsResponse {
   // 5 minutes; every model is then available=false.
   bool catalog_stale = 3;
 }
+// SendMessageRequest is one app message, or a continuation of a held run.
+message SendMessageRequest {
+  // ThreadId is the app's thread id; it must equal the message token's thread.
+  string thread_id = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Messages are the messages the token's `messages` digest covers: exactly
+  // one new user message for an app with the context capability, the full
+  // history for an app without it, none for a continuation.
+  repeated laenenai.agentruntime.v1.Message messages = 2 [(buf.validate.field).repeated = {max_items: 1000}];
+  // InputFiles are files the runtime fetches by link before the run starts
+  // (README §11.1); the token's `inputs` digest covers them.
+  repeated laenenai.agentruntime.v1.InputFile input_files = 3 [(buf.validate.field).repeated = {max_items: 64}];
+  // Continuation continues a run held awaiting approval (README §9a); it
+  // carries no new message.
+  Continuation continuation = 4;
+}
+
+// SendMessageResponse names the run the message started.
+message SendMessageResponse {
+  // RunId identifies the run.
+  string run_id = 1;
+}
+

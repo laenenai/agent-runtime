@@ -229,7 +229,7 @@
 
   | Capability | When declared (the app provides it) | Built-in default |
   |---|---|---|
-  | `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) and `GetThreadSettings` (the §2.8 fetch when a message token names a newer `settings_version`) | the app sends history in `SendMessage.messages`, bound by the message token's `history` digest and counted at the thread's ceiling label; `allowed_tools` = the issuer's `default_tools` (empty by default), ∩ the skill's tools once a skill is active (§12.4); no settings fetch: the app must push `UpdateThreadSettings` before sending a message with a newer `settings_version`, otherwise the message is refused |
+  | `context` | runtime calls the app's `GetRunContext` (history, focus, pinned, `allowed_tools`) and `GetThreadSettings` (the §2.8 fetch when a message token names a newer `settings_version`) | the app sends the full history in `SendMessage.messages` (§2.4), bound by the message token's `messages` digest and counted at the thread's ceiling label; `allowed_tools` = the issuer's `default_tools` (empty by default), ∩ the skill's tools once a skill is active (§12.4); no settings fetch: the app must push `UpdateThreadSettings` before sending a message with a newer `settings_version`, otherwise the message is refused |
   | `skills` | the app's `SkillDelivery` (suggested, status, search, bundle GET) | the runtime's per-app skill directory (`skills_dir`), hash-pinned with skill hash v1 |
   | `memory` | `MemoryTools` and `DataTools` call the app | no memory or data tools are offered |
   | `landing` | `LandRun` and `GetTranscriptGrant` (the transcript upload is part of landing) | results stay in run events (`WatchRun`) and output grants; no transcript upload |
@@ -300,8 +300,12 @@
 
 ### 2.4 Message token
 
-Kin signs it; the runtime verifies it at `SendMessage`. Claims
-(`MessageTokenClaims`):
+The app signs it; the runtime verifies it at the app's start-run call,
+`laenenai.agentruntime.threads.v1.ThreadService/SendMessage` (request:
+`thread_id`, `messages`, `input_files`, `continuation`; no dev files, no model:
+the model comes from the signed thread settings). The legacy
+`laenenai.agentruntime.v1.ThreadService/SendMessage` is not an app path and is
+refused for apps from R3 Task 12. Claims (`MessageTokenClaims`):
 
 | Claim | Meaning |
 |---|---|
@@ -313,7 +317,7 @@ Kin signs it; the runtime verifies it at `SendMessage`. Claims
 | `thread` | the thread id |
 | `settings_version` | the thread's settings version when Kin issued the token |
 | `inputs` | `sha256:<hex>` of the canonical input manifest (§11.1); present exactly when the message carries input or dev files |
-| `history` | optional: `"sha256:" + hex(sha256(JCS(messages)))` over the request's messages; **required** when the app lacks `context` and **refused** when the app has it |
+| `messages` | **required for every app**: `"sha256:" + hex(sha256(JCS({"v":1,"messages":[…]})))` over exactly the messages in the request: the one new message for an app with `context`, the full history for an app without it, the empty list for a continuation (vectors: `conformance/messages-vectors.json`). The former `history` claim is gone: a token carrying it is refused as an unknown member |
 | `jti` | one-time; it becomes the run's `mjti` |
 | `iat`, `exp` | `exp − iat` ≤ 15 minutes |
 | `agent` | optional: Kin's id of the agent that answers (`^[a-z]{2,4}_` + 26 Crockford base32 characters) |
@@ -329,13 +333,14 @@ Kin signs it; the runtime verifies it at `SendMessage`. Claims
 - the lifetime from `iat` (§2.7);
 - `jti` is unused across **every node of the deployment** (a shared replay
   store keeps it until `exp` plus the leeway), then records it;
-- `thread` equals `SendMessage.thread_id`, the thread exists here, and its
+- `thread` equals the request's `thread_id`, the thread exists here, and its
   stored `tenant` equals `tenant`;
 - `sub` is present and `settings_version` ≥ 1 (§2.8 for a newer version);
 - `grant` is absent unless `agent` is present;
 - `inputs` matches the message's input manifest (§11.1);
-- `history` is required when the app lacks `context` and refused when the app
-  has it; the 2 KiB token cap still holds (one digest).
+- `messages` is present and equals the digest of the request's messages, for
+  every app; the 2 KiB token cap still holds (one digest). A `history` member
+  is refused as unknown.
 
 **No names, emails, titles, roles, skills, labels or limits** go in the token.
 
@@ -1048,8 +1053,9 @@ Additive to §9. A run may wait for an approval longer than it may live.
    - a fresh message token (new `jti`, so the continuation is a new run with
      its own `mjti`), with no new message;
    - `continuation = {prev_run_id, app_approval}`
-     (`SendMessageRequest.continuation = 9`, a runtime proto change;
-     `laenenai.agentruntime.threads.v1.Continuation`).
+     (`laenenai.agentruntime.threads.v1.SendMessageRequest.continuation`,
+     field 4; `laenenai.agentruntime.threads.v1.Continuation`), with the token's
+     `messages` digest over the empty list.
    The `app_approval` is the §9 approval command; its `run` and `mjti` name
    the previous run, and its `approval` the held approval.
 4. **The runtime checks** the message token (§2.4) and the approval command
@@ -1427,9 +1433,10 @@ Kin's design: `docs/product/agent-memory-design.md` (rust-actor, §10.2–10.3).
 
 ### 12.6 `SendMessage` on a Kin thread
 
-- `SendMessage` carries **only the new message**: exactly one user message,
-  or none with a `continuation` (§9a). A request carrying earlier messages
-  (a history) on a Kin thread is refused (`invalid_argument`).
+- For an app with `context`, `SendMessage` (§2.4) carries **only the new
+  message**: exactly one user message, or none with a `continuation` (§9a);
+  the token's `messages` digest covers that one message (or the empty list).
+  A request carrying earlier messages is refused (`invalid_argument`).
 - The runtime returns the `run_id` as today; Kin records `(mjti ↔ run_id)`.
 
 ### 12.7 Shredding
@@ -2220,7 +2227,7 @@ Kin's.
   the items' labels; only `allowed_tools` and the mechanics are offered; a
   skill activation narrows its tools to `allowed_tools` ∩ `policy.tools` ∩
   `allowed-tools`.
-- **`SendMessage` (runtime):** a history on a Kin thread is refused.
+- **`SendMessage` (runtime):** for an app with `context`, earlier messages are refused; every app's request is covered by the `messages` digest (HIS cases).
 - **Landing (runtime):** `LandRun` is retried until `completed`; a cancelled
   run does not land; the transcript holds no link, grant or token (a canary
   URL and token placed in a tool result never appear in it).
@@ -2716,7 +2723,7 @@ Kin lead accepted the review under the product owner's delegation.
 | S4 builtins | Done (§12.3): mechanics `activate_skill`, `search_skills`, `update_plan` outside the catalogue; `builtin/bash`, `builtin/python`, `builtin/read_file`, `builtin/write_file`, `builtin/list_files`, `builtin/export_artifact` gated; Kin tools listed. |
 | S5 labels | Done (§11.2, §12.2). |
 | S6 `agent`, `grant` | Done (§2.4, §2.5, §12.8): verifiers before signers; the 1 KiB cap holds. |
-| S7 `SendMessage` | Done (§12.6): only the new message, or a continuation; a history is refused. |
+| S7 `SendMessage` | Done (§12.6): only the new message, or a continuation; a history is refused. Since 2026-12-18 the app path is `threads.v1.ThreadService/SendMessage` and the new message is signed by the `messages` digest (§2.4). |
 | C1 `GetFileLink` | Done (§12a) with the runtime's rules: the runtime's fetcher, never the sandbox; 5 minutes at request start; sha256 and size; 200 MiB deployment maximum checked first; label joined first; edge host in `INPUT_URL_HOSTS`. |
 | C2 `CreateOutputGrant` | Done (§12a): no `space_id` (from the token); bound to the `mjti`. |
 | C3 jobs | Done (§12b): `app-job+jwt`; `RunJob` answers `accepted`/`duplicate` by `job_id`; closed job-tool list (`ListJobTools`); inputs fetched at acceptance; separate job pool; `ReportJobResult` with the job call token; embeddings through LiteLLM under `model_class`. |
@@ -2944,4 +2951,11 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | Push, not poll | Drafted (§17), after the owner's pushback relayed by the Kin lead: the runtime pushes `approval_requested`, `approval_resolved` and `run_stopped` through `ReportRunSignal` from a durable outbox (`ACCEPTED`/`DUPLICATE`/`STALE`); `WatchRun` is live viewing only, no heartbeat; 8-day retention with `events_expired`, never outliving a shred; Kin's deadline timer calls a minimal `GetRunStatus` once, then cancels and marks the run lost. Revised after the runtime's W-1 review (W1-1..W1-8): `run.signal` in the §2.9 window until `max(max life, held_until) + 24 h`; held transitions emitted by their CAS winner through the per-run outbox with a per-run counter; one signal in flight per run, seq "greater than", STALE audited; signals keyed by `mjti` before the run id is known; `action_hash` over the signal's own tool and arguments; pending signals sealed and dropped on shred; `GetRunStatus` authentication and `not_found` = `unknown`; closed `run_stopped` reasons. Kin's decisions afterwards: `WatchRun` on Kin threads requires a Kin-signed watch token (`kin-watch+jwt`, 60 s to open) on top of mTLS, while `GetRunStatus` stays mTLS-only; a cancelled run emits `run_stopped` (`stopped_by_kin` / `stopped_by_operator`). Round 2 of the runtime's review: every held transition (and a running run's pending-approval cancel) changes the approval record inside a journaled handler of the run's outbox object, with the author recorded, and enqueues in that handler; `signal_id` is deterministic per (run, transition) and seq is assigned by the outbox object; the §10a.3 cut keeps `run.signal` open; a running run emits `approval_resolved{cancelled}` then `run_stopped`; the interim tool name until R2 is stated; `WatchRun` streams close at run end, on shred and at the run's maximum end at the latest. Round 3: every approval-record change, the run's own included, goes through the outbox object's handler, so seq order matches state order; delivery is one short attempt per invocation with a 10 s HTTP timeout and a delayed self-message, never holding the object; a run's other signals are enqueued by a journaled call right after their step. Round 4: a run resolves its pending approval through the outbox object before enqueueing `run_stopped`, so the order holds whoever gets there first; delivery's HTTP call runs outside the object's lock (a shared read, then a short `Ack`/`Fail`), with a 3 s attempt timeout (≤ a third of callers' 10 s), one chain per run, and the cutoff re-read on every attempt; Kin checks `signal_id` before seq. Rebased onto the neutral rename (N-0) and the one-protocol design: `stopped_by_app`, `thread_ended`, `app.agents.v1.RunSignals` (Kin's audience is Kin's configuration), `app-watch+jwt` for every app's `WatchRun`, `ApplyAppControl`, `app_approval`, `at_`, `cancelled {by: app}`; "Kin" in §17 reads as the app on the receiving side; signals only for apps with `signals`, with `GetRunStatus` as the reconciliation for apps without; the §2.6 `act` table keyed by scope. Kin lead's review of 15a7583: `WatchRun` safety-relevant only as the in-run approval channel of apps without `signals` (a missed approval is refused, never held or run); suspension pauses and drops nothing; the scope-keyed `act` table pinned by AUD-5. Conformance SIG-1..25, WAT-1..2, WAT-5..10, AUD-5. |
+
+### Change M-1 (2026-12-18, approved by the owner): every app signs its messages; an app start-run call
+
+| Item | Disposition |
+|---|---|
+| `messages` digest | §2.4: the optional `history` claim becomes the required `messages` claim for every app, over exactly the request's messages (one new message with `context`, the full history without, the empty list for a continuation). A token carrying `history` is refused as an unknown member (HIS-8). Vectors: `conformance/messages-vectors.json` (adds `single-new-message`). |
+| App start-run call | §2.4: `laenenai.agentruntime.threads.v1.ThreadService/SendMessage` with `thread_id`, `messages`, `input_files`, `continuation`; bearer `app-message+jwt`. The legacy v1 `SendMessage` is not an app path and is refused for apps from R3 Task 12 (SND-2). |
 
