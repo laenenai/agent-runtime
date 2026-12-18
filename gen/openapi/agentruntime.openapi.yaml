@@ -152,6 +152,75 @@ components:
       title: CreateThreadResponse
       additionalProperties: false
       description: CreateThreadResponse confirms the stored thread.
+    laenenai.agentruntime.threads.v1.ListModelsRequest:
+      type: object
+      title: ListModelsRequest
+      additionalProperties: false
+      description: |-
+        ListModelsRequest asks for the deployment's model catalog. It has no fields;
+         the caller is identified by the pinned client certificate.
+    laenenai.agentruntime.threads.v1.ListModelsResponse:
+      type: object
+      properties:
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ModelInfo'
+          title: models
+          maxItems: 64
+          description: Models are the allowlisted models in configuration order.
+        defaultModel:
+          type: string
+          title: default_model
+          maxLength: 128
+          description: DefaultModel is the model a run that names none gets.
+        catalogStale:
+          type: boolean
+          title: catalog_stale
+          description: |-
+            CatalogStale is true when the catalog document was missing or older than
+             5 minutes; every model is then available=false.
+      title: ListModelsResponse
+      additionalProperties: false
+      description: ListModelsResponse is the deployment's model catalog.
+    laenenai.agentruntime.threads.v1.ModelClass:
+      type: string
+      title: ModelClass
+      enum:
+        - MODEL_CLASS_UNSPECIFIED
+        - MODEL_CLASS_LOCAL
+        - MODEL_CLASS_PUBLIC
+      description: ModelClass says where a model runs.
+    laenenai.agentruntime.threads.v1.ModelInfo:
+      type: object
+      properties:
+        name:
+          type: string
+          title: name
+          maxLength: 128
+          minLength: 1
+          description: Name is the model's alias in MODELS.
+        class:
+          title: class
+          description: Class is where the model runs, from MODEL_CLASSES.
+          $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ModelClass'
+        contextWindow:
+          type: string
+          title: context_window
+          format: int64
+          description: |
+            ContextWindow is the model's input context window in tokens, from LiteLLM;
+             0 when unknown or unavailable.
+            int64.gte = 0
+        available:
+          type: boolean
+          title: available
+          description: |-
+            Available reports whether LiteLLM currently lists the model and the
+             catalog is fresh.
+      title: ModelInfo
+      additionalProperties: false
+      description: ModelInfo describes one model in the deployment's allowlist.
     laenenai.agentruntime.threads.v1.ShredRunRequest:
       type: object
       properties:
@@ -873,6 +942,53 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.CreateThreadResponse'
+  /laenenai.agentruntime.threads.v1.ThreadService/ListModels:
+    post:
+      tags:
+        - ThreadService
+      summary: ListModels
+      description: |-
+        ListModels returns the deployment's model catalog: every allowlisted model
+         in configuration order with its class, context window and availability,
+         plus the default model. It is deployment info with no tenant data, so the
+         caller is authenticated by the issuer's pinned client certificate only; no
+         signed object is needed, and neither the issuer's capabilities nor a
+         thread's model_policy narrows the list. When the catalog is missing or
+         older than 5 minutes, every model is answered available=false and
+         catalog_stale=true.
+      operationId: laenenai.agentruntime.threads.v1.ThreadService.ListModels
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ListModelsRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.threads.v1.ListModelsResponse'
   /laenenai.agentruntime.threads.v1.ThreadService/ShredRun:
     post:
       tags:
@@ -1578,12 +1694,13 @@ paths:
 tags:
   - name: ThreadService
     description: |-
-      ThreadService creates threads and changes their settings. Each request
-       carries a Kin-signed settings document (compact JWS, typ
-       "app-thread-settings+jwt", ES256, verified against Kin's JWKS) whose aud is
-       this runtime's deployment id; any other aud is refused. The signature is
-       the authority; the caller is also authenticated with Kin's service
-       credential (mTLS) as defence in depth. POST only.
+      ThreadService creates threads, changes their settings and reports the
+       deployment's model catalog. Each settings request carries a Kin-signed
+       settings document (compact JWS, typ "app-thread-settings+jwt", ES256,
+       verified against Kin's JWKS) whose aud is this runtime's deployment id; any
+       other aud is refused. The signature is the authority; the caller is also
+       authenticated with Kin's service credential (mTLS) as defence in depth. POST
+       only.
   - name: RunService
     description: RunService streams a run's events to a viewer and stops a run on request.
   - name: ControlService
