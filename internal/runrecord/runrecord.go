@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -321,6 +322,48 @@ func (s *Store) SetPendingApproval(ctx context.Context, tk tenancy.Key, run, app
 
 func isRevisionConflict(err error) bool {
 	return errors.Is(err, jetstream.ErrKeyExists)
+}
+
+// Entry is one stored run record with the run id from its KV key. It is used by
+// the issuer-capability watcher, which has no run id in hand.
+type Entry struct {
+	Run    string
+	Record Record
+}
+
+// List reads every run record in the bucket. A missing or malformed record fails
+// closed with ErrInvalidRecord; index entries are skipped.
+func (s *Store) List(ctx context.Context) ([]Entry, error) {
+	keys, err := s.kv.Keys(ctx)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("runrecord: list runs: %w", err)
+	}
+	out := make([]Entry, 0, len(keys))
+	for _, key := range keys {
+		if strings.HasPrefix(key, mjtiPrefix) {
+			continue
+		}
+		entry, err := s.kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("runrecord: read run: %w", err)
+		}
+		rec, err := decodeRecord(entry.Value())
+		if err != nil {
+			return nil, err
+		}
+		cut := strings.LastIndexByte(key, '.')
+		if cut <= 0 || !natsx.ValidID(key[cut+1:]) {
+			return nil, fmt.Errorf("runrecord: run key: %w", natsx.ErrInvalidID)
+		}
+		out = append(out, Entry{Run: key[cut+1:], Record: rec})
+	}
+	return out, nil
 }
 
 // PutMJTIIndex writes the index entry an early cancel uses to find the run for

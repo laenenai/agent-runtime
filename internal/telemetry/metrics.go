@@ -18,12 +18,13 @@ type Outcome string
 
 // The run outcomes of the contract, plus the per-call success/error pair.
 const (
-	OutcomeFinal      Outcome = "final"
-	OutcomeStopped    Outcome = "stopped"
-	OutcomeLimitSteps Outcome = "limit_steps"
-	OutcomeLimitTime  Outcome = "limit_time"
-	OutcomeFailed     Outcome = "failed"
-	OutcomeCancelled  Outcome = "cancelled"
+	OutcomeFinal            Outcome = "final"
+	OutcomeStopped          Outcome = "stopped"
+	OutcomeLimitSteps       Outcome = "limit_steps"
+	OutcomeLimitTime        Outcome = "limit_time"
+	OutcomeFailed           Outcome = "failed"
+	OutcomeCancelled        Outcome = "cancelled"
+	OutcomeAwaitingApproval Outcome = "awaiting_approval"
 
 	OutcomeSuccess Outcome = "success"
 	OutcomeError   Outcome = "error"

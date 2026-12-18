@@ -119,38 +119,40 @@ type cancelWorldOpts struct {
 	waitSecs          uint32
 	holdSecs          uint32
 	configureSettings func(*appauth.Settings)
+	lander            agent.Lander
 }
 
 type cancelWorld struct {
-	t         *testing.T
-	ctx       context.Context
-	cancel    context.CancelFunc
-	js        jetstream.JetStream
-	ing       *restatex.Ingress
-	app       *appfake.App
-	reg       *appauth.Registry
-	replay    authn.ReplayCache
-	store     *appcontrols.Store
-	runStore  *toggleCancelStore
-	records   *runrecord.Store
-	approvals *approvalstate.Store
-	reader    *toggleApprovalStore
-	signals   *flakyRunSignals
-	resolver  *lateResolver
-	sender    *cancelWorldSender
-	keys      keyring.KeyManager
-	tk        tenancy.Key
-	at        string
-	threadKey string
-	settings  appauth.Settings
-	caps      map[appauth.Capability]appauth.Endpoint
-	gwA       threadsv1connect.ThreadServiceClient
-	gwB       threadsv1connect.ThreadServiceClient
-	controlA  v1connect.ControlServiceClient
-	controlB  v1connect.ControlServiceClient
-	runs      v1connect.RunServiceClient
-	mjtiSeq   int
-	ctlSeq    int
+	t          *testing.T
+	ctx        context.Context
+	cancel     context.CancelFunc
+	js         jetstream.JetStream
+	ing        *restatex.Ingress
+	app        *appfake.App
+	reg        *appauth.Registry
+	replay     authn.ReplayCache
+	store      *appcontrols.Store
+	runStore   *toggleCancelStore
+	records    *runrecord.Store
+	approvals  *approvalstate.Store
+	reader     *toggleApprovalStore
+	signals    *flakyRunSignals
+	resolver   *lateResolver
+	sender     *cancelWorldSender
+	keys       keyring.KeyManager
+	tk         tenancy.Key
+	at         string
+	threadKey  string
+	settings   appauth.Settings
+	caps       map[appauth.Capability]appauth.Endpoint
+	gwA        threadsv1connect.ThreadServiceClient
+	gwB        threadsv1connect.ThreadServiceClient
+	controlA   v1connect.ControlServiceClient
+	controlB   v1connect.ControlServiceClient
+	runs       v1connect.RunServiceClient
+	mjtiSeq    int
+	ctlSeq     int
+	approveSeq int
 }
 
 func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
@@ -211,7 +213,9 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		Records:      records,
 		Approvals:    reader,
 		AppControls:  runControls,
+		JS:           js,
 		Keys:         keys,
+		Lander:       opts.lander,
 		Issuers: &scriptedIssuerSource{issuer: appauth.Issuer{
 			Iss:          appTestIssuer,
 			DeploymentID: appTestDeploymentID,
@@ -397,11 +401,12 @@ func (w *cancelWorld) cancelInput(mjti string, seq uint64) agent.CancelInput {
 // the decision goes through RunSignals/Transition and the delivery path.
 func (w *cancelWorld) approveOnGateway(ctx context.Context, runID, mjti string, asked approvalAsked) error {
 	now := time.Now()
+	w.approveSeq++
 	raw := w.app.SignApproval(map[string]any{
 		"tenant": "t1", "thread": "s1", "mjti": mjti,
 		"run": runID, "approval": asked.ApprovalID, "action_hash": asked.ActionHash,
 		"approver": destructiveApprover, "decision": "approve", "confirmation": "",
-		"jti": fmt.Sprintf("approval_%d", now.UnixNano()),
+		"jti": fmt.Sprintf("approval_%d_%d", now.UnixNano(), w.approveSeq),
 		"iat": now.Unix(), "exp": now.Unix() + 300,
 	})
 	_, err := w.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
@@ -478,41 +483,6 @@ func (w *cancelWorld) heldStore(t *testing.T) *heldstate.Store {
 		t.Fatalf("heldstate.Open: %v", err)
 	}
 	return hs
-}
-
-func (w *cancelWorld) seedHeldRun(t *testing.T, runID, mjti, approvalID string) (string, *heldstate.Store) {
-	t.Helper()
-	w.seedRun(t, runID, mjti, runrecord.StateHeld, approvalID)
-	approvalKey, err := approvalstate.Key(w.tk, runID, approvalID)
-	if err != nil {
-		t.Fatalf("approvalstate.Key: %v", err)
-	}
-	actionHash, err := appauth.ActionHash("write_note", json.RawMessage(`{"title":"test"}`))
-	if err != nil {
-		t.Fatalf("ActionHash: %v", err)
-	}
-	if _, err := w.approvals.Create(w.ctx, approvalKey, "run:"+runID, actionHash); err != nil {
-		t.Fatalf("approval Create: %v", err)
-	}
-	won, cur, err := w.approvals.Transition(w.ctx, approvalKey,
-		approvalstate.Record{State: approvalstate.StatePending},
-		approvalstate.Record{State: approvalstate.StateHeld, Author: "run:" + runID})
-	if err != nil || !won || cur.State != approvalstate.StateHeld {
-		t.Fatalf("approval pending->held = won %v state %q err %v", won, cur.State, err)
-	}
-	hs := w.heldStore(t)
-	if err := hs.Put(w.ctx, w.at, runID, heldstate.State{
-		PrevRunID:  runID,
-		MJTI:       mjti,
-		ApprovalID: approvalID,
-		Tool:       "write_note",
-		ActionHash: actionHash,
-		Arguments:  json.RawMessage(`{"title":"test"}`),
-		HeldUntil:  time.Now().Add(time.Hour).Unix(),
-	}); err != nil {
-		t.Fatalf("heldstate.Put: %v", err)
-	}
-	return approvalKey, hs
 }
 
 func (w *cancelWorld) runRecord(t *testing.T, runID string) runrecord.Record {
@@ -1116,11 +1086,25 @@ func TestCancelHeldRun(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}
-	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{tool},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+	})
 	mjti := w.newMJTI()
-	runID := "held_run_1"
-	approvalID := "aw_held_1"
-	approvalKey, _ := w.seedHeldRun(t, runID, mjti, approvalID)
+	runID := w.start(mjti)
+	asked := w.waitHeld(t, runID)
+	if out := w.waitRunOutput(t, runID); out.StopReason != "awaiting_approval" {
+		t.Fatalf("StopReason = %q, want awaiting_approval", out.StopReason)
+	}
+	approvalKey := w.approvalKey(t, runID, asked.ApprovalID)
 	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
 	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("cancel held run = %v, %v; want applied", res, err)
@@ -1134,11 +1118,26 @@ func TestCancelHeldRunDecidedStale(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}
-	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{tool},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+	})
 	mjti := w.newMJTI()
-	runID := "held_run_2"
-	approvalID := "aw_held_2"
-	approvalKey, hs := w.seedHeldRun(t, runID, mjti, approvalID)
+	runID := w.start(mjti)
+	asked := w.waitHeld(t, runID)
+	if out := w.waitRunOutput(t, runID); out.StopReason != "awaiting_approval" {
+		t.Fatalf("StopReason = %q, want awaiting_approval", out.StopReason)
+	}
+	approvalKey := w.approvalKey(t, runID, asked.ApprovalID)
+	hs := w.heldStore(t)
 	won, cur, err := w.approvals.Transition(w.ctx, approvalKey,
 		approvalstate.Record{State: approvalstate.StateHeld},
 		approvalstate.Record{State: approvalstate.StateDecided, Decision: "approve", Approver: destructiveApprover, Author: "continuation:test"})
@@ -1161,11 +1160,26 @@ func TestCancelHeldRunDiscardsState(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}
-	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{tool},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+	})
 	mjti := w.newMJTI()
-	runID := "held_run_3"
-	approvalID := "aw_held_3"
-	approvalKey, hs := w.seedHeldRun(t, runID, mjti, approvalID)
+	runID := w.start(mjti)
+	asked := w.waitHeld(t, runID)
+	if out := w.waitRunOutput(t, runID); out.StopReason != "awaiting_approval" {
+		t.Fatalf("StopReason = %q, want awaiting_approval", out.StopReason)
+	}
+	approvalKey := w.approvalKey(t, runID, asked.ApprovalID)
+	hs := w.heldStore(t)
 	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
 	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("cancel held run = %v, %v; want applied", res, err)

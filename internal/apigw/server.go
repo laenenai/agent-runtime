@@ -647,7 +647,8 @@ func (a *api) Approve(
 		return nil, permissionDenied("the approval command was refused")
 	}
 	tenantKey := tenancy.KeyFor(cmd.Iss, cmd.Tenant)
-	if _, err := a.approvalRunRecord(ctx, cmd, tenantKey); err != nil {
+	runRec, err := a.approvalRunRecord(ctx, cmd, tenantKey)
+	if err != nil {
 		return nil, err
 	}
 	approvals, err := a.approvalStore(ctx)
@@ -676,6 +677,15 @@ func (a *api) Approve(
 		// enough to act on.
 	default:
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("read the approval record"))
+	}
+	// A held, finished or cancelled run refuses a new decision. The one
+	// exception is erratum E-3: a re-signed copy of an already-decided record
+	// with the same decision and approver still answers the original success,
+	// including after a continuation moved the record held -> decided.
+	decidedSame := recErr == nil && rec.State == approvalstate.StateDecided &&
+		rec.Decision == cmd.Decision && rec.Approver == cmd.Approver
+	if runRec.State != runrecord.StateRunning && !decidedSame {
+		return nil, approvalNotPending()
 	}
 
 	// A destructive action needs the runtime's phrase, not just a yes. The

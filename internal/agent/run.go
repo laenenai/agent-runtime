@@ -249,6 +249,9 @@ type RunWorkflow struct {
 	// Nil is the legacy/test path (no key override, no metadata); production
 	// always sets it, and an app with litellm_key_ref fails closed without it.
 	ModelKeys ModelKeys
+	// Lander receives a held run awaiting approval. Nil uses the R3 noopLander;
+	// R4 supplies LandRun.
+	Lander Lander
 }
 
 // ApprovalStore is the read side of the approval state store the run polls
@@ -449,6 +452,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		startedSettings: in.StartedSettings,
 		effective:       in.StartedSettings,
 		capabilities:    in.Capabilities,
+		transcript:      append([]llm.Message(nil), withFileNote(in, untrustedHistory(in.History))...),
 	}
 	if err := d.publish(events.RunStarted, correlation, runStarted{
 		Label: label,
@@ -581,11 +585,22 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if err != nil {
 		return RunOutput{}, err
 	}
-	if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeFinished, finishedAt)); err != nil {
+	auditOutcome := audit.OutcomeFinished
+	refusalReason := ""
+	switch out.StopReason {
+	case stopAwaitingApproval:
+		auditOutcome = audit.OutcomeAwaitingApproval
+	case stopHoldStateTooLarge:
+		auditOutcome = audit.OutcomeRefused
+		refusalReason = stopHoldStateTooLarge
+	}
+	auditRec := d.auditRecord(auditOutcome, finishedAt)
+	auditRec.RefusalReason = refusalReason
+	if err := w.publishAudit(ctx, auditRec); err != nil {
 		return RunOutput{}, err
 	}
 	newMessages := newMessagesFor(runID, label, out.Messages)
-	if err := d.publish(events.RunFinished, "", finalPayload(out.Final, unexported, d.artifacts, newMessages)); err != nil {
+	if err := d.publish(events.RunFinished, "", finalPayload(out.Final, out.StopReason, unexported, d.artifacts, newMessages)); err != nil {
 		return RunOutput{}, err
 	}
 	return result, nil
@@ -813,6 +828,12 @@ const (
 	// approval decision could not be delivered and whose record is unreadable.
 	stopDecisionDeliveryFailed = "decision_delivery_failed"
 	stopModelKeyUnavailable    = "model_key_unavailable"
+	// stopAwaitingApproval is the RUN_FINISHED outcome of a held run that ended
+	// awaiting approval (§9a).
+	stopAwaitingApproval = "awaiting_approval"
+	// stopHoldStateTooLarge refuses a hold whose sealed state would exceed the
+	// held-state limit (never truncated).
+	stopHoldStateTooLarge = "hold_state_too_large"
 )
 
 // appStop ends a run that a App limit refuses. The loop turns it into a normal
@@ -1091,6 +1112,8 @@ func runOutcome(stopReason string, err error) telemetry.Outcome {
 		return telemetry.OutcomeLimitSteps
 	case stopLimitTime:
 		return telemetry.OutcomeLimitTime
+	case stopAwaitingApproval:
+		return telemetry.OutcomeAwaitingApproval
 	default:
 		return telemetry.OutcomeStopped
 	}
@@ -1336,6 +1359,9 @@ type durableRun struct {
 	// the time spent waiting for people, which limits.seconds excludes.
 	approvals    int
 	approvalWait time.Duration
+	// transcript is the conversation so far (caller history plus this run's
+	// assistant and tool messages), kept for the sealed held state (§9a).
+	transcript []llm.Message
 	// registryGeneration is the last generation a step read from the issuer
 	// registry. It is journaled with the step decision.
 	registryGeneration uint64
@@ -1443,6 +1469,7 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	d.lastStepStarted = startedID
 	d.tokensUsed = c.Usage.PromptTokens + c.Usage.CompletionTokens
 	d.recordModel(c)
+	d.transcript = append(d.transcript, c.Message)
 	return c, nil
 }
 
@@ -1766,7 +1793,23 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	}); err != nil {
 		return tools.Result{}, err
 	}
+	d.appendToolMessage(call, result)
 	return result, nil
+}
+
+// appendToolMessage keeps the run's transcript in step with the tool message
+// the loop will add to its own output, so a later hold seals the whole
+// conversation so far.
+func (d *durableRun) appendToolMessage(call llm.ToolCall, result tools.Result) {
+	content := result.Content
+	if result.IsError {
+		content = "ERROR: " + content
+	}
+	d.transcript = append(d.transcript, llm.Message{
+		Role:       "tool",
+		ToolCallID: call.ID,
+		Content:    content,
+	})
 }
 
 // approvalPolicy is the effective approval policy for one tool call: the
@@ -1810,6 +1853,7 @@ func (d *durableRun) stoppedToolResult(stepID, startEventID string, call llm.Too
 	}); err != nil {
 		return tools.Result{}, err
 	}
+	d.appendToolMessage(call, result)
 	return result, nil
 }
 
@@ -2341,6 +2385,7 @@ type (
 	}
 	finalEvent struct {
 		Final       string                 `json:"final"`
+		Outcome     string                 `json:"outcome,omitempty"`
 		Unexported  []string               `json:"unexported,omitempty"`
 		Artifacts   []outputgrant.Artifact `json:"artifacts,omitempty"`
 		NewMessages []newMessage           `json:"new_messages"`
@@ -2374,8 +2419,8 @@ type (
 	}
 )
 
-func finalPayload(final string, unexported []string, artifacts []outputgrant.Artifact, newMessages []newMessage) any {
-	return finalEvent{Final: final, Unexported: unexported, Artifacts: artifacts, NewMessages: newMessages}
+func finalPayload(final, outcome string, unexported []string, artifacts []outputgrant.Artifact, newMessages []newMessage) any {
+	return finalEvent{Final: final, Outcome: outcome, Unexported: unexported, Artifacts: artifacts, NewMessages: newMessages}
 }
 
 // newMessagesFor converts the run's messages to the caller-facing form. IDs are

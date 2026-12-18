@@ -137,6 +137,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 	}
 
 	tool := &approvalTool{}
+	keys := testenv.Keys(t)
 	w := &agent.RunWorkflow{
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        "test-model",
@@ -146,6 +147,8 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		Registry:     tools.NewRegistry(tool),
 		Pub:          events.NewPublisher(js),
 		Audit:        js,
+		JS:           js,
+		Keys:         keys,
 		Records:      records,
 		Approvals:    reader,
 	}
@@ -163,7 +166,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		restate.Reflect(&appSettingsThread{}),
 		restate.Reflect(&runsignals.Object{Approvals: approvals}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
-		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
 	resolver.ing.Store(&ing)
 

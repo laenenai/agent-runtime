@@ -344,6 +344,7 @@ func run() error {
 		Approvals:        approvals,
 		ModelKeys:        modelKeys,
 	}
+	go agent.WatchIssuerCapabilityRemovals(ctx, appIssuers, workflow)
 	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
 
 	identityKey := os.Getenv("RESTATE_IDENTITY_PUBLIC_KEY")

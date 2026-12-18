@@ -22,7 +22,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
-	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -356,6 +355,7 @@ type approvalResolved struct {
 	ApprovalID string `json:"approval_id"`
 	Approved   bool   `json:"approved"`
 	Reason     string `json:"reason,omitempty"`
+	HeldUntil  int64  `json:"held_until,omitempty"`
 }
 
 // The approval outcomes a ToolUse records. none is a tool that needs no
@@ -543,15 +543,36 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		if !timedOut {
 			return "", "", fmt.Errorf("agent: wait for approval of %s: no outcome", call.Name)
 		}
-		decision, decided, winnerState, err := d.resolveApprovalTimeout(approvalID, runAuthor)
+		if beforeApprovalTimeoutTransition != nil {
+			beforeApprovalTimeoutTransition(approvalID)
+		}
+		if err := d.noteApprovalWait(waitStarted); err != nil {
+			return "", "", err
+		}
+		if cancelled, err := d.checkCancelled(); err != nil {
+			return "", "", err
+		} else if cancelled {
+			if _, err := d.transitionApproval(approvalID, approvalstate.StatePending, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
+				return "", "", err
+			}
+			if err := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); err != nil {
+				return "", "", err
+			}
+			return "", "", errCancelled
+		}
+		holdSecs, err := d.timeoutHoldSeconds()
+		if err != nil {
+			return "", "", err
+		}
+		if holdSecs > 0 {
+			return d.holdAfterTimeout(stepID, approvalID, call, actionHash, arguments, wait, holdSecs, level, phrase)
+		}
+		decision, decided, winnerState, err := d.resolveApprovalTimeout(approvalID, runAuthor, approvalstate.StateExpired)
 		if err != nil {
 			return "", "", err
 		}
 		if decided {
 			return d.finishApprovalDecision(stepID, approvalID, level, phrase, decision, waitStarted)
-		}
-		if err := d.noteApprovalWait(waitStarted); err != nil {
-			return "", "", err
 		}
 		reason := "timeout"
 		switch winnerState {
@@ -846,13 +867,9 @@ func (d *durableRun) finishApprovalDecision(stepID, approvalID string, level too
 // wait timer wins. If the gateway won the CAS first the stored decision is
 // returned and acted on; otherwise winnerState names the record state that won
 // so the timeout path publishes the winner's reason.
-func (d *durableRun) resolveApprovalTimeout(approvalID, author string) (approvalDecision, bool, string, error) {
-	to := approvalstate.StateExpired
-	if d.effective.ApprovalHoldSeconds > 0 && appauth.CapabilitiesAllowHold(d.effectiveCapabilities) {
-		to = approvalstate.StateHeld
-	}
-	if beforeApprovalTimeoutTransition != nil {
-		beforeApprovalTimeoutTransition(approvalID)
+func (d *durableRun) resolveApprovalTimeout(approvalID, author, to string) (approvalDecision, bool, string, error) {
+	if to == "" {
+		to = approvalstate.StateExpired
 	}
 	res, err := d.transitionApproval(approvalID, approvalstate.StatePending, to, author, "", "", "", "")
 	if err != nil {
@@ -869,18 +886,12 @@ func (d *durableRun) resolveApprovalTimeout(approvalID, author string) (approval
 		}
 		return approvalDecision{}, false, res.Current.State, nil
 	}
-	if to == approvalstate.StateHeld {
-		// TODO(Task 7): complete the run record that the hold path leaves
-		// "held" (landing and the held-state continuation).
-		if err := d.setRunRecordState(runrecord.StateRunning, runrecord.StateHeld); err != nil {
+	if to != approvalstate.StateHeld {
+		if err := d.setRunPendingApproval(""); err != nil {
 			return approvalDecision{}, false, "", err
 		}
-		return approvalDecision{}, false, "", nil
 	}
-	if err := d.setRunPendingApproval(""); err != nil {
-		return approvalDecision{}, false, "", err
-	}
-	return approvalDecision{}, false, "", nil
+	return approvalDecision{}, false, to, nil
 }
 
 // decisionFromRecord converts a stored approval decision into the awakeable

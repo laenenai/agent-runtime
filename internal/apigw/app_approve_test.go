@@ -26,6 +26,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
@@ -39,6 +40,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -279,6 +281,67 @@ func newApproveFixture(t *testing.T, opts approveFixtureOpts) *approveFixture {
 	}
 	f.publishApprovalRequested(level, opts.phrase, "")
 	return f
+}
+
+// setRunRecordState rewrites the fixture run record's state.
+func (f *approveFixture) setRunRecordState(t *testing.T, state string) {
+	t.Helper()
+	ctx := approveCtx(t)
+	tk := tenancy.KeyFor(approvalIssuer, approvalTenant)
+	rec, err := f.records.Get(ctx, tk, approvalRun)
+	if err != nil {
+		t.Fatalf("runrecord.Get: %v", err)
+	}
+	rec.State = state
+	if err := f.records.Put(ctx, approvalRun, rec); err != nil {
+		t.Fatalf("runrecord.Put: %v", err)
+	}
+}
+
+// transitionApproval moves the fixture approval record through one CAS.
+func (f *approveFixture) transitionApproval(t *testing.T, from, to approvalstate.Record) {
+	t.Helper()
+	won, cur, err := f.approvals.Transition(approveCtx(t), f.approvalKey, from, to)
+	if err != nil || !won || cur.State != to.State {
+		t.Fatalf("approval %s -> %s: won=%v state=%q err=%v", from.State, to.State, won, cur.State, err)
+	}
+}
+
+// deleteApprovalRecord removes the fixture's approval record so it is unknown.
+func (f *approveFixture) deleteApprovalRecord(t *testing.T) {
+	t.Helper()
+	ctx := approveCtx(t)
+	kv, err := f.js.KeyValue(ctx, approvalstate.BucketApprovals)
+	if err != nil {
+		t.Fatalf("open approvals bucket: %v", err)
+	}
+	if err := kv.Delete(ctx, f.approvalKey); err != nil {
+		t.Fatalf("delete approval record: %v", err)
+	}
+}
+
+// publishResolved appends the approval.resolved event the run would publish.
+func (f *approveFixture) publishResolved(t *testing.T, approved bool, reason string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"name":        "approval.resolved",
+		"approval_id": approvalID,
+		"approved":    approved,
+		"reason":      reason,
+	})
+	if err != nil {
+		t.Fatalf("encode approval.resolved: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := events.NewPublisher(f.js).Publish(ctx, events.Event{
+		TenantKey: tenancy.KeyFor(approvalIssuer, approvalTenant),
+		RunID:     approvalRun,
+		Type:      events.Custom,
+		Payload:   payload,
+	}); err != nil {
+		t.Fatalf("publish approval.resolved: %v", err)
+	}
 }
 
 func (f *approveFixture) publishApprovalRequested(level, phrase, actionHash string) {
@@ -982,4 +1045,197 @@ func TestAppApproveRecordsApprover(t *testing.T) {
 	if strings.Contains(logs.String(), approvalApprover) {
 		t.Errorf("the approver id appeared in the gateway logs")
 	}
+}
+
+// TestApproveAfterContinuationSameDecision proves erratum E-3 / APNP-1 for an
+// Approve that arrives after a continuation already moved the held record to
+// decided with the same decision and approver: it answers the original success
+// and re-sends delivery without a second approval CAS.
+func TestApproveAfterContinuationSameDecision(t *testing.T) {
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	f.setRunRecordState(t, runrecord.StateHeld)
+	f.transitionApproval(t, approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{State: approvalstate.StateHeld, Author: "run:" + approvalRun})
+	f.transitionApproval(t, approvalstate.Record{State: approvalstate.StateHeld},
+		approvalstate.Record{
+			State: approvalstate.StateDecided, Decision: "approve",
+			Approver: approvalApprover, Author: "continuation:r2",
+		})
+	f.publishResolved(t, true, "")
+	if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, f.command(), true)); err != nil {
+		t.Fatalf("Approve after continuation: %v", err)
+	}
+	if f.sender.deliverHits != 1 {
+		t.Errorf("deliverHits = %d, want 1", f.sender.deliverHits)
+	}
+	rec, err := f.approvals.Get(ctx, f.approvalKey)
+	if err != nil || rec.State != approvalstate.StateDecided || rec.Decision != "approve" || rec.Approver != approvalApprover {
+		t.Errorf("approval record = %+v (err %v), want the continuation's decision", rec, err)
+	}
+}
+
+// TestApproveAfterHoldRefused proves erratum E-3 / APNP-3 for held, expired and
+// unknown approvals: each is refused with FailedPrecondition approval_not_pending
+// before any Transition or delivery call.
+func TestApproveAfterHoldRefused(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, f *approveFixture)
+	}{
+		{
+			name: "held",
+			setup: func(t *testing.T, f *approveFixture) {
+				f.setRunRecordState(t, runrecord.StateHeld)
+				f.transitionApproval(t, approvalstate.Record{State: approvalstate.StatePending},
+					approvalstate.Record{State: approvalstate.StateHeld, Author: "run:" + approvalRun})
+				f.publishResolved(t, false, "held")
+			},
+		},
+		{
+			name: "expired",
+			setup: func(t *testing.T, f *approveFixture) {
+				f.setRunRecordState(t, runrecord.StateFinished)
+				f.transitionApproval(t, approvalstate.Record{State: approvalstate.StatePending},
+					approvalstate.Record{State: approvalstate.StateExpired, Author: "run:" + approvalRun})
+				f.publishResolved(t, false, "timeout")
+			},
+		},
+		{
+			name: "unknown",
+			setup: func(t *testing.T, f *approveFixture) {
+				f.setRunRecordState(t, runrecord.StateRunning)
+				f.deleteApprovalRecord(t)
+			},
+		},
+		{
+			name: "finished run",
+			setup: func(t *testing.T, f *approveFixture) {
+				// The approval record and request event still look pending, but
+				// the run has ended: the run-record state check refuses it.
+				f.setRunRecordState(t, runrecord.StateFinished)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApproveFixture(t, approveFixtureOpts{})
+			tc.setup(t, f)
+			ctx := approveCtx(t)
+			raw := f.command()
+			_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+			}
+			if !strings.Contains(err.Error(), "approval_not_pending") {
+				t.Errorf("error = %q, want approval_not_pending", err)
+			}
+			if f.sender.transitionHits != 0 || f.sender.deliverHits != 0 {
+				t.Errorf("transition=%d deliver=%d, want 0", f.sender.transitionHits, f.sender.deliverHits)
+			}
+		})
+	}
+}
+
+// TestApproveDifferentDecisionRefused proves erratum E-3 / APNP-2: a command
+// with another decision or another approver on a decided approval is refused
+// with FailedPrecondition approval_not_pending and causes no second delivery.
+func TestApproveDifferentDecisionRefused(t *testing.T) {
+	cases := []struct {
+		name      string
+		overrides map[string]any
+		approved  bool
+	}{
+		{name: "other decision", overrides: map[string]any{"decision": "reject"}, approved: false},
+		{name: "other approver", overrides: map[string]any{"approver": "idn_other_approver"}, approved: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApproveFixture(t, approveFixtureOpts{})
+			ctx := approveCtx(t)
+			if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, f.command(), true)); err != nil {
+				t.Fatalf("first Approve: %v", err)
+			}
+			raw := f.commandWith(tc.overrides)
+			_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, tc.approved))
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+			}
+			if !strings.Contains(err.Error(), "approval_not_pending") {
+				t.Errorf("error = %q, want approval_not_pending", err)
+			}
+			if f.sender.deliverHits != 1 {
+				t.Errorf("deliverHits = %d, want 1 (the refused command must not resolve again)", f.sender.deliverHits)
+			}
+			rec, err := f.approvals.Get(ctx, f.approvalKey)
+			if err != nil || rec.State != approvalstate.StateDecided || rec.Decision != "approve" || rec.Approver != approvalApprover {
+				t.Errorf("approval record = %+v (err %v), want the original approve decision", rec, err)
+			}
+		})
+	}
+}
+
+// TestApproveSameJTIReplayRefused proves a byte-identical replay of a used
+// command is refused as unauthenticated before any approval-state comparison,
+// both after a success and after a refused command.
+func TestApproveSameJTIReplayRefused(t *testing.T) {
+	t.Run("after success", func(t *testing.T) {
+		f := newApproveFixture(t, approveFixtureOpts{})
+		ctx := approveCtx(t)
+		raw := f.command()
+		if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true)); err != nil {
+			t.Fatalf("first Approve: %v", err)
+		}
+		_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+		if connect.CodeOf(err) != connect.CodeUnauthenticated {
+			t.Fatalf("replayed Approve code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+		}
+		if f.sender.transitionHits != 1 || f.sender.deliverHits != 1 {
+			t.Errorf("transition=%d deliver=%d, want 1 and 1", f.sender.transitionHits, f.sender.deliverHits)
+		}
+	})
+	t.Run("after refusal", func(t *testing.T) {
+		f := newApproveFixture(t, approveFixtureOpts{})
+		f.setRunRecordState(t, runrecord.StateHeld)
+		ctx := approveCtx(t)
+		raw := f.command()
+		if _, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("first Approve on held code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+		}
+		_, err := f.runs.Approve(ctx, approveRequest(approvalRun, approvalID, raw, true))
+		if connect.CodeOf(err) != connect.CodeUnauthenticated {
+			t.Fatalf("replayed refused Approve code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+		}
+	})
+}
+
+// TestApproverNotLogged proves the approver id from the signed command appears
+// in no log line, span or metric label.
+func TestApproverNotLogged(t *testing.T) {
+	const canary = "idn_CANARY_APPROVER_5b7f2c"
+	exp := tracetest.NewInMemoryExporter()
+	t.Cleanup(telemetry.InstallTestExporter(exp))
+	collectMetrics, restoreMetrics := telemetry.InstallTestMetricReader()
+	t.Cleanup(restoreMetrics)
+	logs := captureTestLogs(t)
+
+	f := newApproveFixture(t, approveFixtureOpts{})
+	ctx := approveCtx(t)
+	if _, err := f.runs.Approve(ctx,
+		approveRequest(approvalRun, approvalID, f.commandWith(map[string]any{"approver": canary}), true)); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	// A refused follow-up with the same canary approver must not leak it either.
+	if _, err := f.runs.Approve(ctx,
+		approveRequest(approvalRun, approvalID, f.commandWith(map[string]any{"approver": canary, "decision": "reject"}), false)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("refused follow-up code = %v, want FailedPrecondition (err: %v)", connect.CodeOf(err), err)
+	}
+	rec, err := f.approvals.Get(ctx, f.approvalKey)
+	if err != nil {
+		t.Fatalf("approvalstate.Get: %v", err)
+	}
+	if rec.Approver != canary {
+		t.Fatalf("approval record approver = %q, want the signed approver", rec.Approver)
+	}
+	assertNoTelemetryLeaks(t, exp, collectMetrics(), logs.String(), canary)
 }
