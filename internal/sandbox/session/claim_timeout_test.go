@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )

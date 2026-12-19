@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tenancy"

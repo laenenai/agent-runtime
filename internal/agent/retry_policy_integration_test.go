@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"testing"
 
-
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )

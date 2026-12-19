@@ -40,9 +40,9 @@
   ingress requests, and every in-flight call to a now-private handler came from
   another handler. An invocation already retrying at the re-register may
   finish its retries under the old policy (Restate pins an invocation to its
-  deployment); new invocations get the new one. An invocation already paused under the old default
-  stays paused: list them with the query above before the upgrade and resume
-  them once the runtime is back.
+  deployment); new invocations get the new one. An invocation already paused
+  under the old default stays paused: list them with the query above before
+  the upgrade and resume them once the runtime is back.
 
 ### Run signals: repeated cancels finish what a failed first try left
 

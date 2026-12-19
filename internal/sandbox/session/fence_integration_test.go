@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
