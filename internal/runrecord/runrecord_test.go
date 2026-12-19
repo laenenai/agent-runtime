@@ -389,3 +389,55 @@ func TestRunRecordSetAbandoned(t *testing.T) {
 		t.Fatalf("SetAbandoned of an absent run = %v, %v; want false", won, err)
 	}
 }
+
+// TestRunRecordOwnWriteRetried (Kin review 1): a re-run of a CAS that already
+// applied counts as a win, so a retried step still emits; a different writer's
+// result is still a loss.
+func TestRunRecordOwnWriteRetried(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	running := runrecord.Record{TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_1", State: runrecord.StateRunning}
+	for _, run := range []string{"run-f", "run-c", "run-a", "run-x"} {
+		if err := store.Put(ctx, run, running); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+	twice := func(name string, f func() (bool, error)) {
+		t.Helper()
+		for i := 1; i <= 2; i++ {
+			if won, err := f(); err != nil || !won {
+				t.Errorf("%s attempt %d = %v, %v; want won", name, i, won, err)
+			}
+		}
+	}
+	twice("SetFinished", func() (bool, error) {
+		return store.SetFinished(ctx, tk, "run-f", runrecord.StateRunning, "policy")
+	})
+	twice("SetCancelled", func() (bool, error) {
+		return store.SetCancelled(ctx, tk, "run-c", runrecord.StateRunning, "stopped_by_app")
+	})
+	twice("SetAbandoned", func() (bool, error) { return store.SetAbandoned(ctx, tk, "run-a") })
+
+	// Another writer's result is a loss: a different reason, an abandoned
+	// record, or another state.
+	if won, err := store.SetFinished(ctx, tk, "run-f", runrecord.StateRunning, "limit_steps"); err != nil || won {
+		t.Errorf("SetFinished with another reason = %v, %v; want lost", won, err)
+	}
+	if won, err := store.SetFinished(ctx, tk, "run-a", runrecord.StateRunning, "failed"); err != nil || won {
+		t.Errorf("SetFinished over an abandoned record = %v, %v; want lost", won, err)
+	}
+	if won, err := store.SetCancelled(ctx, tk, "run-c", runrecord.StateRunning, "thread_ended"); err != nil || won {
+		t.Errorf("SetCancelled with another reason = %v, %v; want lost", won, err)
+	}
+	if won, err := store.SetAbandoned(ctx, tk, "run-f"); err != nil || won {
+		t.Errorf("SetAbandoned of a finished run = %v, %v; want lost", won, err)
+	}
+	if won, err := store.SetCancelled(ctx, tk, "run-f", runrecord.StateRunning, "policy"); err == nil && won {
+		t.Errorf("SetCancelled over a finished record won")
+	}
+}

@@ -333,7 +333,7 @@ func (s *Store) SetState(ctx context.Context, tk tenancy.Key, run, from, to stri
 	if to == StateCancelled {
 		return false, errors.New("runrecord: a move to cancelled must record its stop reason (SetCancelled)")
 	}
-	return s.casState(ctx, tk, run, from, to, "")
+	return s.casState(ctx, tk, run, from, to, "", false)
 }
 
 // SetCancelled moves the run from the from state to cancelled and records the
@@ -348,7 +348,9 @@ func (s *Store) SetCancelled(ctx context.Context, tk tenancy.Key, run, from, rea
 	if !validStopReason(reason) {
 		return false, errors.New("runrecord: stop reason is invalid")
 	}
-	return s.casState(ctx, tk, run, from, StateCancelled, reason)
+	// Only the run itself cancels from running, so a cancelled record with
+	// this reason is its own retried write.
+	return s.casState(ctx, tk, run, from, StateCancelled, reason, from == StateRunning)
 }
 
 // SetFinished moves the run from the from state to finished and records
@@ -369,7 +371,7 @@ func (s *Store) SetFinished(ctx context.Context, tk tenancy.Key, run, from, reas
 	if cancelClassReason(reason) {
 		return false, errors.New("runrecord: a cancel-class stop reason belongs to a cancelled run (SetCancelled)")
 	}
-	return s.casState(ctx, tk, run, from, StateFinished, reason)
+	return s.casState(ctx, tk, run, from, StateFinished, reason, true)
 }
 
 // SetAbandoned moves a running run to finished with stop reason failed and
@@ -388,6 +390,10 @@ func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (b
 		}
 		if err != nil {
 			return false, err
+		}
+		if rec.Abandoned {
+			// A retried SetAbandoned: its own write already applied.
+			return true, nil
 		}
 		if rec.State != StateRunning {
 			return false, nil
@@ -412,7 +418,13 @@ func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (b
 
 // casState is SetState's, SetCancelled's and SetFinished's CAS; reason is
 // written only with a move to cancelled or a stopped run's move to finished.
-func (s *Store) casState(ctx context.Context, tk tenancy.Key, run, from, to, reason string) (bool, error) {
+//
+// With retried set, a record already in exactly the target state (to, the same
+// reason, not abandoned) counts as won: it is this caller's own write, applied
+// by an attempt whose result was lost (a timeout after the apply, or a crash
+// before the step was journaled). Its re-run must still emit what the win
+// emits; emitting twice is harmless (fixed signal ids, idempotent calls).
+func (s *Store) casState(ctx context.Context, tk tenancy.Key, run, from, to, reason string, retried bool) (bool, error) {
 	key, err := Key(tk, run)
 	if err != nil {
 		return false, err
@@ -426,7 +438,8 @@ func (s *Store) casState(ctx context.Context, tk tenancy.Key, run, from, to, rea
 			return false, err
 		}
 		if rec.State != from {
-			return false, nil
+			own := retried && rec.State == to && rec.StopReason == reason && !rec.Abandoned
+			return own, nil
 		}
 		rec.State = to
 		rec.StopReason = reason
@@ -607,4 +620,17 @@ func (s *Store) RunForMJTI(ctx context.Context, tk tenancy.Key, at, mjti string)
 		return "", fmt.Errorf("runrecord: mjti index run: %w", natsx.ErrInvalidID)
 	}
 	return run, nil
+}
+
+// Abandoned reports whether the run's record carries the abandoned mark. A
+// missing record is not abandoned. It is the sandbox session's fence.
+func (s *Store) Abandoned(ctx context.Context, tk tenancy.Key, run string) (bool, error) {
+	rec, err := s.Get(ctx, tk, run)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return rec.Abandoned, nil
 }
