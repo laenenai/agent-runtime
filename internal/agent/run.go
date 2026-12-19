@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"path"
 	"slices"
 	"sort"
@@ -316,19 +317,6 @@ func (w *RunWorkflow) failBeforeLoop(ctx restate.WorkflowContext, runID, attempt
 	return cause
 }
 
-// abandoned reports whether the run's record carries Abandon's mark. It reads
-// the record directly, never through the journal; a failed read counts as not
-// abandoned, so Restate keeps retrying.
-func (w *RunWorkflow) abandoned(ctx context.Context, runID string, in RunInput) bool {
-	if w.Records == nil || !appThreadInput(in) {
-		return false
-	}
-	cctx, cancel := context.WithTimeout(ctx, appControlCheckTimeout)
-	defer cancel()
-	rec, err := w.Records.Get(cctx, in.TenantKey, runID)
-	return err == nil && rec.Abandoned
-}
-
 // identityRun is a durableRun holding only the run's identity, for the exits
 // that happen before the loop's state exists.
 func (w *RunWorkflow) identityRun(ctx restate.WorkflowContext, runID, attempt string, in RunInput) *durableRun {
@@ -389,7 +377,14 @@ func (d *durableRun) setRunFinished(reason string) (bool, error) {
 		return true, nil
 	}
 	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
-		return d.w.Records.SetFinished(rc, d.tenantKey, d.runID, runrecord.StateRunning, reason)
+		won, err := d.w.Records.SetFinished(rc, d.tenantKey, d.runID, runrecord.StateRunning, reason)
+		if err == nil && runFailForTest != nil {
+			// A test loses the result after the write applied.
+			if herr := runFailForTest("finish-cas-applied"); herr != nil {
+				return false, herr
+			}
+		}
+		return won, err
 	})
 	if err != nil {
 		return false, fmt.Errorf("agent: update run record: %w", err)
@@ -405,7 +400,14 @@ func (d *durableRun) setRunCancelled(from, reason string) (bool, error) {
 		return true, nil
 	}
 	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
-		return d.w.Records.SetCancelled(rc, d.tenantKey, d.runID, from, reason)
+		won, err := d.w.Records.SetCancelled(rc, d.tenantKey, d.runID, from, reason)
+		if err == nil && runFailForTest != nil {
+			// A test loses the result after the write applied.
+			if herr := runFailForTest("cancel-cas-applied"); herr != nil {
+				return false, herr
+			}
+		}
+		return won, err
 	})
 	if err != nil {
 		return false, fmt.Errorf("agent: update run record: %w", err)
@@ -563,9 +565,10 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// journal already holds what followed the load), so a run whose
 		// reload never works is ended by Abandon from the stuck-run sweep;
 		// once it has, this invocation ends without doing work.
-		if w.abandoned(ctx, runID, in) {
-			return RunOutput{}, errAbandoned
-		}
+		// No early return here even for an abandoned run: this is a replay,
+		// and ending the handler before the journal's next entry is a journal
+		// mismatch. The journaled checks that follow stop it at its first
+		// live step.
 		runSkills, skillsVerified, err = w.reloadSkills(ctx, in, verdict.Skills)
 		if err != nil {
 			telemetry.Metrics().DependencyErrors.Add(ctx, telemetry.DependencySkillSource)
@@ -633,6 +636,13 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		effective:       in.StartedSettings,
 		capabilities:    in.Capabilities,
 		transcript:      append([]llm.Message(nil), withFileNote(in, untrustedHistory(in.History))...),
+	}
+	// A run abandoned while it could not get this far (a replay whose skill
+	// reload kept failing) stops here, before its first event.
+	if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+		return RunOutput{}, aerr
+	} else if abandoned {
+		return RunOutput{}, errAbandoned
 	}
 	if err := d.publish(events.RunStarted, correlation, runStarted{
 		Label: label,
@@ -725,7 +735,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// conversation could never start another run. The slot is released
 		// BEFORE RUN_ERROR is published, so a client that sends its next
 		// message on seeing the event finds the thread free.
-		if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
+		if err := d.completeThreadFenced(); err != nil {
 			return RunOutput{}, err
 		}
 		// run_stopped's reason is decided before the record changes, so a
@@ -792,15 +802,15 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		return RunOutput{}, err
 	}
 
-	if err := d.archive(); err != nil {
-		return RunOutput{}, err
-	}
-	// Nothing leaves the runtime for an abandoned run: no export, no event,
-	// no record write, no signal.
+	// Nothing leaves the runtime for an abandoned run: no archive of the
+	// shared sandbox, no export, no event, no record write, no signal.
 	if abandoned, aerr := d.checkAbandoned(); aerr != nil {
 		return RunOutput{}, aerr
 	} else if abandoned {
 		return RunOutput{}, errAbandoned
+	}
+	if err := d.archive(); err != nil {
+		return RunOutput{}, err
 	}
 	if err := d.deliverExports(); err != nil {
 		// A failed delivery is not a finished run: the app never received a
@@ -808,7 +818,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// does, with the grant's own (URL-free) reason.
 		deliveryErr := err
 		payload := runErrorMessage(deliveryErr)
-		if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
+		if err := d.completeThreadFenced(); err != nil {
 			return RunOutput{}, err
 		}
 		// One reason for the record and the run_stopped below.
@@ -847,7 +857,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	unexported := d.unexported()
 	result = RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
 	// Release the thread before announcing the end (see the error path).
-	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
+	if err := d.completeThreadFenced(); err != nil {
 		return RunOutput{}, err
 	}
 	// run_stopped's reason is decided once, here: the finishing CAS records
@@ -2086,6 +2096,16 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 				// For MCP that also covers the retry: a replay reuses the journaled
 				// result, and a retry after a crash carries the same idempotency key.
 				result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
+					// Each attempt reads the abandoned mark first, so a tool
+					// retrying past an abandon never acts again.
+					if ferr := d.fenceAttempt(rc); ferr != nil {
+						return tools.Result{}, ferr
+					}
+					if runFailForTest != nil {
+						if herr := runFailForTest("tool-attempt"); herr != nil {
+							return tools.Result{}, herr
+						}
+					}
 					callCtx, cancel := context.WithCancel(trace.ContextWithSpan(rc, toolSpan))
 					defer cancel()
 					done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, "", cancel)
@@ -2487,6 +2507,9 @@ func (d *durableRun) deliverExports() error {
 	sort.Strings(paths)
 
 	artifacts, err := restate.Run(d.ctx, func(rc restate.RunContext) ([]outputgrant.Artifact, error) {
+		if ferr := d.fenceAttempt(rc); ferr != nil {
+			return nil, ferr
+		}
 		store, err := natsx.WorkspaceBucket(rc, d.w.JS, d.tenantKey, d.w.Keys)
 		if err != nil {
 			return nil, fmt.Errorf("agent: open the workspace: %w", err)
@@ -2678,6 +2701,32 @@ func journaledNow(ctx restate.Context) (time.Time, error) {
 }
 
 // completeThread clears the Thread object's active-run slot.
+// completeThreadFenced releases the thread's active-run slot. A 409 (the slot
+// is not this run's) after the stuck-run sweep abandoned the run, which freed
+// the slot itself, ends the run quietly.
+func (d *durableRun) completeThreadFenced() error {
+	if runFailForTest != nil {
+		if herr := runFailForTest("before-complete"); herr != nil {
+			return herr
+		}
+	}
+	err := completeThread(d.ctx, d.tenantKey, d.threadID, d.runID)
+	if err == nil || !isConflict(err) {
+		return err
+	}
+	if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+		return aerr
+	} else if abandoned {
+		return errAbandoned
+	}
+	return err
+}
+
+// isConflict reports a terminal 409 from a Restate call.
+func isConflict(err error) bool {
+	return restate.IsTerminalError(err) && restate.AsTerminalError(err).Code() == http.StatusConflict
+}
+
 func completeThread(ctx restate.WorkflowContext, tenantKey tenancy.Key, threadID, runID string) error {
 	key := ThreadKey(tenantKey, threadID)
 	if _, err := restate.Object[restate.Void](ctx, "Thread", key, "Complete").Request(CompleteInput{

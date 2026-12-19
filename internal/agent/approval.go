@@ -493,6 +493,18 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 			d.pendingRequest = &sealed
 		}
 		d.lastApprovalID = approvalID
+		if runFailForTest != nil {
+			if herr := runFailForTest("before-approval"); herr != nil {
+				return "", "", herr
+			}
+		}
+		// The approval and its approval_requested signal are created only for
+		// a run that is not abandoned.
+		if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+			return "", "", aerr
+		} else if abandoned {
+			return "", "", errAbandoned
+		}
 		if _, err := d.transitionApproval(approvalID, runsignals.StateNone, approvalstate.StatePending, runAuthor, "", "", "", actionHash); err != nil {
 			return "", "", err
 		}

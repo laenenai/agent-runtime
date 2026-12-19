@@ -119,16 +119,25 @@ the AppControl service.
     hold sweeper's loop calls it for such runs, at most 50 runs and 20 s per
     sweep; no journal of the stuck invocation changes. A replaying
     invocation whose run was abandoned ends without doing work.
-18. **Fencing an abandoned run:** the cancel check's journaled step
+18. **Fencing an abandoned run** (applies to every app run, including
+    every one that finishes normally): the cancel check's journaled step
     (`checkCancelled`, before every model call, every tool call and after an
     approval decision, before a continuation's held action, and on the hold
     path) now also reads the run record and its output gains `Abandoned`.
-    A new journaled `checkAbandoned` step runs before export delivery, at the
-    start of the terminal-error path, and after any lost finish CAS. The
-    finish paths (normal output, terminal error, export failure, pre-loop
-    failure) now send `run_stopped` and resolve an open approval only when
-    their own record CAS won: a lost CAS journals no `RunSignals` call and no
-    approval transition.
+    A new journaled `checkAbandoned` step runs before `RUN_STARTED`, before
+    the archive (so before export delivery and the finish), before the
+    approval-creating `RunSignals/Transition`, at the start of the
+    terminal-error path, after any lost finish CAS and after a 409 from
+    `Thread/Complete`. The finish paths (normal output, terminal error,
+    export failure, pre-loop failure) send `run_stopped` and resolve an open
+    approval only when their own record CAS won (a re-run of the run's own
+    applied write counts as won); a lost CAS journals no `RunSignals` call and
+    no approval transition. The local-tool and export-upload `restate.Run`
+    closures read the mark at the start of each attempt (not a journaled
+    step). `SandboxSession/Do` journals a new step that reads the mark before
+    a run's queued command. The replay-time early return for an abandoned
+    run after a skill reload (introduced with item 17) is removed: ending the
+    handler mid-replay was itself a journal mismatch.
 
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
@@ -180,14 +189,28 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
   (`Run/Abandon`): the record becomes `finished` with `failed` and an
   `abandoned` mark, a pending approval resolves `cancelled`, the thread's
   active-run slot is released and exactly one `run_stopped{failed}` is sent.
-  An abandoned run does nothing more: every check before a model call, a
-  tool call, a continuation's held action, export delivery and its own
-  finish reads the mark, and a run that recovers ends quietly (no
-  `RUN_ERROR`, no `RUN_FINISHED`, no record write, no second `run_stopped`).
-  When a run's own finish races Abandon, exactly one wins the record CAS and
-  sends the one `run_stopped`; the loser adopts the recorded outcome and
-  emits nothing. A sweep handles at most 50 runs in 20 s and logs fixed
-  messages only.
+  An abandoned run causes no further side effects, except an external call
+  already in flight at the moment of abandonment (a tool or sandbox command
+  already running, an upload already sending). Every check before a model
+  call, a tool call or each retry attempt of one, a queued sandbox command, a
+  continuation's held action, an approval's creation, the archive, export
+  delivery and its own finish reads the mark, and a run that recovers ends
+  quietly (no `RUN_ERROR`, no `RUN_FINISHED`, no record write, no second
+  `run_stopped`). One window remains: an approval the run creates after
+  passing its check and after Abandon re-read the pending approval stays
+  pending until it expires. When a run's own finish races Abandon, exactly
+  one wins the record CAS and sends the one `run_stopped`; the loser adopts
+  the recorded outcome and emits nothing. A retried step whose write already
+  applied counts as its own win, so a retry never drops the run's
+  `run_stopped` or leaves the thread busy.
+- **The runs KV is now on every app run's checks.** A runs-KV outage stops
+  every app run at its next check as `controls_unavailable` (the same
+  fail-closed rule as the controls records).
+- **Sweep cost.** A sweep handles at most 50 runs in a 20 s budget, but one
+  `Run/Abandon` call may take up to 30 s, so a sweep can take about 50 s;
+  `Records.List` scans the whole `runs` bucket on every sweep. It logs fixed
+  messages only. Follow-up: switch the sweep to Task 14b's `runs_live` set
+  once that lands.
 
 ### Approval continuation (§9a, R3 Task 8)
 

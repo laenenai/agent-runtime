@@ -193,7 +193,20 @@ type Object struct {
 	// The node that runs the sandbox never sees it; the DEK it needs travels
 	// in the CreateMsg and in workspace commands.
 	Keys keyring.KeyManager
+	// Fence, when set, is read before each queued command of a run: a run the
+	// stuck-run sweep abandoned gets no further command executed. Nil runs
+	// every command (tests, and deployments without run records).
+	Fence RunFence
 }
+
+// RunFence reports whether a run was abandoned from outside (its record's
+// abandoned mark). runrecord.Store implements it.
+type RunFence interface {
+	Abandoned(ctx context.Context, tk tenancy.Key, run string) (bool, error)
+}
+
+// fenceTimeout bounds the fence read before a command.
+const fenceTimeout = 2 * time.Second
 
 // ServiceName pins the registered name. A caller addresses "SandboxSession",
 // not the Go type, so the name may not follow a rename of this struct.
@@ -377,6 +390,22 @@ func (o *Object) Do(ctx restate.ObjectContext, cmd proto.Command) (proto.Result,
 		return proto.Result{}, restate.TerminalErrorf("sandbox session %s is not active", sid)
 	}
 
+	if o.Fence != nil && cmd.RunID != "" && !a.TenantKey.IsZero() {
+		// A command that waited in the object's queue is not run for a run
+		// abandoned meanwhile. A failed read fails the step, and Restate
+		// retries it.
+		abandoned, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
+			cctx, cancel := context.WithTimeout(rc, fenceTimeout)
+			defer cancel()
+			return o.Fence.Abandoned(cctx, a.TenantKey, cmd.RunID)
+		})
+		if err != nil {
+			return proto.Result{}, fmt.Errorf("session: read the run's abandoned mark: %w", err)
+		}
+		if abandoned {
+			return proto.Result{}, restate.TerminalErrorf("sandbox command refused: the run was abandoned")
+		}
+	}
 	jobID, err := o.nextJobID(ctx, sid)
 	if err != nil {
 		return proto.Result{}, err

@@ -54,6 +54,32 @@ func (d *durableRun) readAbandoned(ctx context.Context) (bool, error) {
 	return rec.Abandoned, nil
 }
 
+// errAbandonedAttempt stops one attempt of a retried external call (a tool
+// invoke, an export upload, a sandbox command) once the run is abandoned. It
+// is terminal, so the step ends; the run's error path then reads the mark in
+// a journaled step and ends quietly.
+var errAbandonedAttempt = restate.TerminalErrorf("agent: run abandoned: the call was not made")
+
+// fenceAttempt is the cheap mark read at the start of each attempt of a
+// retried external call, inside its restate.Run closure: one KV Get with a
+// short timeout. An abandoned run stops the attempt (errAbandonedAttempt); a
+// failed read stops it too, non-terminally, so Restate retries it.
+func (d *durableRun) fenceAttempt(ctx context.Context) error {
+	if d.w.Records == nil || !d.appThread {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, appControlCheckTimeout)
+	defer cancel()
+	abandoned, err := d.readAbandoned(cctx)
+	if err != nil {
+		return errors.New("agent: read the run record before the call")
+	}
+	if abandoned {
+		return errAbandonedAttempt
+	}
+	return nil
+}
+
 // checkAbandoned reads the abandoned mark in one journaled step, retried like
 // the cancel check. A read that keeps failing fails closed: the step returns
 // an error and Restate retries the invocation, so the run never goes on blind.
@@ -146,18 +172,23 @@ func (w *RunWorkflow) Abandon(ctx restate.WorkflowSharedContext) (bool, error) {
 		Pending string `json:"pending,omitempty"`
 	}
 	res, err := restate.Run(ctx, func(rc restate.RunContext) (finishResult, error) {
-		rec, err := w.Records.Get(rc, info.TenantKey, runID)
-		if errors.Is(err, runrecord.ErrNotFound) {
-			return finishResult{}, nil
-		}
-		if err != nil {
-			return finishResult{}, err
-		}
 		won, err := w.Records.SetAbandoned(rc, info.TenantKey, runID)
+		if err != nil || !won {
+			return finishResult{}, err
+		}
+		if runFailForTest != nil {
+			// A test loses the result after the write applied.
+			if herr := runFailForTest("abandon-cas-applied"); herr != nil {
+				return finishResult{}, herr
+			}
+		}
+		// Read the pending approval after the mark is set: an approval the
+		// run created up to that moment is resolved below.
+		rec, err := w.Records.Get(rc, info.TenantKey, runID)
 		if err != nil {
 			return finishResult{}, err
 		}
-		return finishResult{Won: won, Pending: rec.PendingApproval}, nil
+		return finishResult{Won: true, Pending: rec.PendingApproval}, nil
 	})
 	if err != nil {
 		return false, fmt.Errorf("agent: abandon: record: %w", err)
@@ -166,9 +197,10 @@ func (w *RunWorkflow) Abandon(ctx restate.WorkflowSharedContext) (bool, error) {
 		return false, nil
 	}
 	if _, err := restate.Object[restate.Void](ctx, "Thread", ThreadKey(info.TenantKey, info.ThreadID), "Complete").
-		Request(CompleteInput{RunID: runID}); err != nil && !restate.IsTerminalError(err) {
-		// A terminal answer (409) means the slot is no longer this run's:
-		// the run released it itself before it got stuck.
+		Request(CompleteInput{RunID: runID}); err != nil && !isConflict(err) {
+		// Only a 409 is accepted: the slot is no longer this run's (the run
+		// released it itself before it got stuck). Anything else fails the
+		// handler, and Restate retries it.
 		return false, fmt.Errorf("agent: abandon: complete thread: %w", err)
 	}
 	if err := w.abandonSignals(ctx, runID, info, res.Pending, stopReason); err != nil {

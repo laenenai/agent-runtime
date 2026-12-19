@@ -361,7 +361,7 @@ func run() error {
 	if appIssuers != nil {
 		signalDelivery.Issuers = appIssuers
 	}
-	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
+	sandbox := &session.Object{NC: nc, JS: js, Keys: keys, Fence: records}
 
 	identityKey := os.Getenv("RESTATE_IDENTITY_PUBLIC_KEY")
 	if identityKey == "" {
