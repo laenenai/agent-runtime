@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -741,14 +742,23 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry, 
 	return nil
 }
 
+// sweeperRetireOwner is the claim-marker value the hold sweeper writes while
+// it retires a decided held run, so no continuation can claim it meanwhile.
+const sweeperRetireOwner = "hold_sweeper"
+
 // endDecidedHeld ends a held run whose approval a continuation already
-// decided, when no continuation holds the claim: the sealed state is discarded
-// and the record moves held -> finished. No approval_resolved{expired} is
-// published or queued: the app already got approval_resolved{decided}. While a
-// continuation holds the claim, it owns the record and nothing is touched; a
-// later Claim fails past held_until anyway, so this cannot race a late
-// continuation into running the action, and the continuation's Release and
-// record CAS stay no-ops if this ran first.
+// decided but whose held state no live continuation holds (its start failed
+// and was never retried, its claim landed after held_until, or its run ended
+// without consuming the state). heldstate.Retire takes the claim marker before
+// it removes the sealed state, so a continuation racing the sweeper either
+// holds the claim first (and the run is left to it) or finds the marker taken
+// and gets continuation_expired: the held action runs at most once on every
+// path, including the capability-off path, which runs before held_until. A
+// claim whose claimant's run record exists and is no longer running is
+// orphaned and removed anyway. The record then moves held -> finished. No
+// approval_resolved{expired} is published or queued: the app already got
+// approval_resolved{decided}. A continuation that later reaches its Release or
+// record CAS finds both already done; they are no-ops.
 func (w *RunWorkflow) endDecidedHeld(ctx context.Context, entry runrecord.Entry) error {
 	rec := entry.Record
 	if w.JS == nil || w.Keys == nil {
@@ -760,21 +770,74 @@ func (w *RunWorkflow) endDecidedHeld(ctx context.Context, entry runrecord.Entry)
 	if err != nil {
 		return fmt.Errorf("agent: open held state: %w", err)
 	}
-	claimed, err := store.Claimed(cctx, rec.AT, entry.Run)
+	holder, err := store.Retire(cctx, rec.AT, entry.Run, sweeperRetireOwner)
 	if err != nil {
-		return fmt.Errorf("agent: read held claim: %w", err)
+		return fmt.Errorf("agent: retire held state: %w", err)
 	}
-	if claimed {
-		return nil
-	}
-	if err := store.Discard(cctx, rec.AT, entry.Run); err != nil {
-		return fmt.Errorf("agent: discard held state: %w", err)
+	if holder != "" {
+		claimant, err := w.Records.Get(cctx, rec.TenantKey, holder)
+		switch {
+		case errors.Is(err, runrecord.ErrNotFound):
+			// The claimant has no record (yet): leave the run to it.
+			return nil
+		case err != nil:
+			return fmt.Errorf("agent: read the claimant's run record: %w", err)
+		case claimant.State == runrecord.StateRunning:
+			return nil
+		}
+		// The claimant ended without consuming the state: its claim is orphaned.
+		if err := store.Discard(cctx, rec.AT, entry.Run); err != nil {
+			return fmt.Errorf("agent: discard held state: %w", err)
+		}
 	}
 	if _, err := w.Records.SetState(cctx, rec.TenantKey, entry.Run, runrecord.StateHeld, runrecord.StateFinished); err != nil {
 		return fmt.Errorf("agent: end decided held run: %w", err)
 	}
 	return nil
 }
+
+// SweepHeldStates runs heldstate.Sweep over every tenant's held-state store:
+// objects past held_until + 1 h and claim markers whose object is gone are
+// removed. It returns how many objects and markers it removed; one store's
+// failure does not stop the rest.
+func (w *RunWorkflow) SweepHeldStates(ctx context.Context, now time.Time) (int, error) {
+	if w.JS == nil || w.Keys == nil {
+		return 0, nil
+	}
+	lister := w.JS.ObjectStoreNames(ctx)
+	var names []string
+	for name := range lister.Name() {
+		if strings.HasPrefix(name, heldStoreBucketPrefix) {
+			names = append(names, name)
+		}
+	}
+	if err := lister.Error(); err != nil {
+		return 0, fmt.Errorf("agent: list held-state stores: %w", err)
+	}
+	removed := 0
+	var errs []error
+	for _, name := range names {
+		tk, err := tenancy.ParseKey(strings.TrimPrefix(name, heldStoreBucketPrefix))
+		if err != nil {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, capabilityExpiryTimeout)
+		store, err := openHeldStore(cctx, w.JS, w.Keys, tk)
+		if err == nil {
+			var n int
+			n, err = store.Sweep(cctx, now)
+			removed += n
+		}
+		cancel()
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return removed, errors.Join(errs...)
+}
+
+// heldStoreBucketPrefix is heldstate's object-store bucket prefix.
+const heldStoreBucketPrefix = "held-"
 
 // discardHeldForCapability removes the sealed state of an expired held run with
 // the owner-free Discard.
@@ -862,6 +925,11 @@ const heldExpiredReason = "expired"
 // carries the ingress error, whose path contains the tenant key and run id.
 const heldSweepLog = "agent: expire held approvals at held_until failed"
 
+// heldStateSweepLog is the fixed log line of a failed held-state sweep
+// (objects past held_until + 1 h, orphaned claim markers); it never carries
+// the store error, whose text may name the tenant key.
+const heldStateSweepLog = "agent: sweep held states failed"
+
 // ExpireHeldPastUntil is the hold sweeper's expiry pass (§9a, §17): every held
 // run whose held_until has passed moves held -> expired through
 // RunSignals/Transition with author sweeper:<held_until>, which enqueues
@@ -891,7 +959,8 @@ func (w *RunWorkflow) ExpireHeldPastUntil(ctx context.Context, now time.Time) (i
 	return expired, errors.Join(errs...)
 }
 
-// SweepHeldExpiries runs ExpireHeldPastUntil every interval until ctx ends.
+// SweepHeldExpiries runs ExpireHeldPastUntil, then SweepHeldStates, every
+// interval until ctx ends.
 func SweepHeldExpiries(ctx context.Context, w *RunWorkflow, interval time.Duration) {
 	if w == nil || interval <= 0 {
 		return
@@ -905,6 +974,9 @@ func SweepHeldExpiries(ctx context.Context, w *RunWorkflow, interval time.Durati
 		case <-ticker.C:
 			if _, err := w.ExpireHeldPastUntil(ctx, time.Now()); err != nil && ctx.Err() == nil {
 				slog.Warn(heldSweepLog)
+			}
+			if _, err := w.SweepHeldStates(ctx, time.Now()); err != nil && ctx.Err() == nil {
+				slog.Warn(heldStateSweepLog)
 			}
 		}
 	}
