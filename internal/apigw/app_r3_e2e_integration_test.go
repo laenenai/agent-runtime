@@ -684,18 +684,29 @@ func TestAppR3EndToEnd(t *testing.T) {
 		if out.StopReason != "stopped_by_app" {
 			t.Fatalf("StopReason = %q, want stopped_by_app", out.StopReason)
 		}
+		// An app control stop is the app's kill switch, not a cancel: the
+		// run stops with policy and lands (Change P-3, SIG-34).
 		sigs := w.waitSignals(t, runID, 1)
-		requireR3Signals(t, sigs, mjti, "run_stopped/stopped_by_app")
+		requireR3Signals(t, sigs, mjti, "run_stopped/policy")
 		stopped := sigs[0].Req.GetRunStopped()
-		if stopped.GetOutcome() != agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_CANCELLED {
-			t.Errorf("run_stopped outcome = %v, want cancelled for stopped_by_app", stopped.GetOutcome())
+		if stopped.GetOutcome() != agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_STOPPED {
+			t.Errorf("run_stopped outcome = %v, want stopped for policy", stopped.GetOutcome())
 		}
 		rec, err := w.records.Get(w.ctx, w.tk, runID)
 		if err != nil {
 			t.Fatalf("run record: %v", err)
 		}
-		if want := strings.ToLower(strings.TrimPrefix(stopped.GetReason().String(), "RUN_STOP_REASON_")); rec.StopReason != want {
-			t.Errorf("run record state %q StopReason = %q, want %q as run_stopped says", rec.State, rec.StopReason, want)
+		if want := strings.ToLower(strings.TrimPrefix(stopped.GetReason().String(), "RUN_STOP_REASON_")); rec.State != runrecord.StateFinished || rec.StopReason != want {
+			t.Errorf("run record state %q StopReason = %q, want finished with %q as run_stopped says", rec.State, rec.StopReason, want)
+		}
+		// The stopped run is finished, so a cancel_run of its mjti is stale
+		// (§10a.5).
+		cancelRaw, _ := w.app.Control(appfake.ControlSpec{
+			Tenant: r3CanaryTenant, Action: "cancel_run",
+			Target: appauth.ControlTarget{Kind: "thread", ID: thread, MJTI: mjti},
+		})
+		if got := w.applyControl(t, w.gwA, cancelRaw); got != v1.ApplyAppControlResponse_RESULT_STALE {
+			t.Errorf("cancel_run of the stopped run = %v, want stale", got)
 		}
 		// The resume follows the stop with the next seq of the same target.
 		resume, resumeSeq := w.app.Control(appfake.ControlSpec{
