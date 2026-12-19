@@ -451,6 +451,25 @@ func (s *Store) Release(ctx context.Context, at, run, claimant string) error {
 	return nil
 }
 
+// Claimed reports whether a continuation holds the claim marker for (at, run),
+// whatever the state's HeldUntil. The hold sweeper uses it to leave a held run
+// alone while the continuation that claimed it is still running.
+func (s *Store) Claimed(ctx context.Context, at, run string) (bool, error) {
+	key, err := claimKey(at, run)
+	if err != nil {
+		return false, err
+	}
+	_, err = s.claims.Get(ctx, key)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
+		return false, nil
+	default:
+		return false, unavailable(err)
+	}
+}
+
 // Unclaim gives a claim back without consuming the state: a continuation whose
 // re-check failed after Claim (a stop, a tightened ceiling or a cancel landed
 // first) deletes its claim marker so the held action stays claimable by a later

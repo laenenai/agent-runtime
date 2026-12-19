@@ -691,3 +691,31 @@ func TestUnclaimKeepsStateClaimable(t *testing.T) {
 		t.Fatalf("Claim by another continuation after Unclaim = %+v, %v; want the state", got, err)
 	}
 }
+
+// TestClaimedReportsLiveClaim proves Claimed reports a claim marker whatever
+// HeldUntil says, so the hold sweeper can leave a continuation that owns the
+// held state alone.
+func TestClaimedReportsLiveClaim(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-claimed"
+	if err := f.store.Put(f.ctx, at, run, sampleState(now)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if claimed, err := f.store.Claimed(f.ctx, at, run); err != nil || claimed {
+		t.Fatalf("Claimed before Claim = %v, %v; want false", claimed, err)
+	}
+	if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if claimed, err := f.store.Claimed(f.ctx, at, run); err != nil || !claimed {
+		t.Fatalf("Claimed after Claim = %v, %v; want true", claimed, err)
+	}
+	if err := f.store.Unclaim(f.ctx, at, run, "cont-1"); err != nil {
+		t.Fatalf("Unclaim: %v", err)
+	}
+	if claimed, err := f.store.Claimed(f.ctx, at, run); err != nil || claimed {
+		t.Fatalf("Claimed after Unclaim = %v, %v; want false", claimed, err)
+	}
+}
