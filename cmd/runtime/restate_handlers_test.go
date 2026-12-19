@@ -1,0 +1,116 @@
+package main
+
+import (
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+)
+
+// publicHandlers is every handler the ingress may invoke: each has a caller
+// outside a Restate invocation (cmd/apigw, cmd/bridge, or the runtime's own
+// sweeper, in-flight stopper and ops scanner). Every other registered handler
+// must be ingress-private. docs/runbooks/restate-handlers.md is the same list
+// with the reasons.
+var publicHandlers = []string{
+	"AppControl/Cancel",
+	"AppControl/EndThread",
+	"ApprovalDelivery/Deliver",
+	"Run/Abandon",
+	"Run/Cancel",
+	"RunSignals/Enqueue",
+	"RunSignals/QueueState",
+	"RunSignals/Transition",
+	"SandboxSession/GetAssignment",
+	"SandboxSession/Interrupt",
+	"SandboxSession/MarkExpired",
+	"Thread/Capabilities",
+	"Thread/CreateThread",
+	"Thread/End",
+	"Thread/PutSettings",
+	"Thread/Send",
+	"Thread/Settings",
+	"ThreadIndex/Claim",
+	"ThreadIndex/Owner",
+}
+
+func testRestateServices() restateServices {
+	return restateServices{
+		Run:              &agent.RunWorkflow{},
+		Thread:           &agent.ThreadObject{},
+		ThreadIndex:      &agent.ThreadIndexObject{},
+		Signals:          &runsignals.Object{},
+		SignalDelivery:   &runsignals.Delivery{},
+		SignalAudit:      &runsignals.AuditService{},
+		ApprovalDelivery: &agent.ApprovalDelivery{},
+		AppControl:       &agent.AppControl{},
+		Sandbox:          &session.Object{},
+	}
+}
+
+// TestRestateHandlersHaveExplicitPolicy (R3 Task 16): every handler the
+// runtime registers states its invocation retry policy with an explicit end
+// (kill or pause after a bounded number of attempts), so none falls back to
+// Restate's server default and sits paused silently.
+func TestRestateHandlersHaveExplicitPolicy(t *testing.T) {
+	t.Parallel()
+	defs := restateDefinitions(testRestateServices())
+	count := 0
+	for _, def := range defs {
+		for name, h := range def.Handlers() {
+			count++
+			p := h.GetOptions().InvocationRetryPolicy
+			id := def.Name() + "/" + name
+			switch {
+			case p == nil:
+				t.Errorf("%s: no invocation retry policy", id)
+			case p.OnMaxAttempts == nil:
+				t.Errorf("%s: retry policy does not say kill or pause", id)
+			case p.MaxAttempts == nil || *p.MaxAttempts <= 0:
+				t.Errorf("%s: retry policy has no attempt bound", id)
+			case p.InitialInterval == nil || p.MaxInterval == nil || p.ExponentiationFactor == nil:
+				t.Errorf("%s: retry policy leaves an interval to the server default", id)
+			}
+		}
+	}
+	if count < len(publicHandlers) {
+		t.Fatalf("only %d handlers registered", count)
+	}
+}
+
+// TestRestateHandlersIngressVisibility (R3 Task 16): exactly the handlers in
+// publicHandlers answer the ingress; every other one is ingress-private, and
+// none leaves the choice unset.
+func TestRestateHandlersIngressVisibility(t *testing.T) {
+	t.Parallel()
+	want := map[string]bool{}
+	for _, id := range publicHandlers {
+		want[id] = true
+	}
+	var public []string
+	for _, def := range restateDefinitions(testRestateServices()) {
+		for name, h := range def.Handlers() {
+			id := def.Name() + "/" + name
+			private := h.GetOptions().IngressPrivate
+			if private == nil {
+				t.Errorf("%s: ingress visibility is not set", id)
+				continue
+			}
+			if !*private {
+				public = append(public, id)
+			}
+		}
+	}
+	sort.Strings(public)
+	if got, exp := strings.Join(public, "\n"), strings.Join(publicHandlers, "\n"); got != exp {
+		t.Fatalf("public handlers:\n%s\nwant:\n%s", got, exp)
+	}
+	for _, id := range []string{"RunSignals/Head", "RunSignals/Ack", "RunSignals/Fail", "RunSignals/Drop", "RunSignalDelivery/Attempt"} {
+		if want[id] {
+			t.Fatalf("%s must be ingress-private", id)
+		}
+	}
+}

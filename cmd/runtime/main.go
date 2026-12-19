@@ -25,7 +25,6 @@ import (
 	"filippo.io/age"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	restate "github.com/restatedev/sdk-go"
 	"github.com/restatedev/sdk-go/server"
 
 	"github.com/laenenai/agent-runtime/internal/keyring"
@@ -408,28 +407,27 @@ func run() error {
 		return errors.New("runtime: RESTATE_IDENTITY_PUBLIC_KEY is required: the endpoint must reject unsigned requests")
 	}
 
-	srv, err := newRestateServer(identityKey).
-		Bind(restate.Reflect(workflow).ConfigureHandler("Run", agent.RunInvocationRetryPolicy())).
-		Bind(restate.Reflect(&agent.ThreadObject{})).
-		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
-		Bind(restate.Reflect(signalObject)).
-		Bind(restate.Reflect(signalDelivery)).
-		Bind(restate.Reflect(&runsignals.AuditService{JS: js})).
-		Bind(restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress})).
-		Bind(restate.Reflect(&agent.AppControl{
+	registered := newRestateServer(identityKey)
+	for _, def := range restateDefinitions(restateServices{
+		Run:              workflow,
+		Thread:           &agent.ThreadObject{},
+		ThreadIndex:      &agent.ThreadIndexObject{},
+		Signals:          signalObject,
+		SignalDelivery:   signalDelivery,
+		SignalAudit:      &runsignals.AuditService{JS: js},
+		ApprovalDelivery: &agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress},
+		AppControl: &agent.AppControl{
 			Controls:  appControls,
 			Records:   records,
 			Approvals: approvals,
 			JS:        js,
 			Keys:      keys,
-		}).ConfigureHandler("Cancel", restate.WithInvocationRetryPolicy(
-			restate.WithInitialRetryInterval(200*time.Millisecond),
-			restate.WithRetryIntervalFactor(2),
-			restate.WithMaxRetryInterval(30*time.Second),
-			restate.WithMaxRetryAttempts(30),
-		))).
-		Bind(restate.Reflect(sandbox)).
-		Handler()
+		},
+		Sandbox: sandbox,
+	}) {
+		registered = registered.Bind(def)
+	}
+	srv, err := registered.Handler()
 	if err != nil {
 		return fmt.Errorf("runtime: restate handler: %w", err)
 	}

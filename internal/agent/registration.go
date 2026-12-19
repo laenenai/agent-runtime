@@ -1,0 +1,135 @@
+package agent
+
+import (
+	"time"
+
+	restate "github.com/restatedev/sdk-go"
+
+	"github.com/laenenai/agent-runtime/internal/restatex"
+)
+
+// The registration of the agent services: which handlers the ingress may
+// invoke and each handler's invocation retry policy. Restate reads both only
+// when the runtime is registered; docs/runbooks/restate-handlers.md lists them
+// all. A handler is public only when a process outside a Restate invocation
+// (cmd/apigw, cmd/bridge, or the runtime's own sweeper and in-flight stopper
+// goroutines) calls it through the ingress.
+
+// runSharedStateRetryPolicy is the policy of Run/Abandon and
+// Run/DeliveryExhausted: pause after about an hour. Abandon's record CAS is
+// its first step, so a kill after it would leave the run finished but its
+// thread slot held and its run_stopped never sent, and the sweeper never picks
+// a finished run again. DeliveryExhausted is sent once by ApprovalDelivery; a
+// kill would lose the notice. Both are shared handlers, so a paused one blocks
+// nothing else; PausedInvocationsQuery shows it.
+func runSharedStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
+
+// The Run/Cancel policy: 200 ms doubling to 10 s, 20 attempts (about two and
+// a half minutes), then kill.
+const (
+	runCancelRetryInitial     = 200 * time.Millisecond
+	runCancelRetryMaxInterval = 10 * time.Second
+	runCancelRetryMaxAttempts = 20
+)
+
+// runCancelRetryPolicy is Run/Cancel's policy: kill after about two and a
+// half minutes. Cancel only resolves the run's cancel promise and interrupts
+// its sandbox command, both idempotent, and every caller (the gateway, the
+// in-flight stopper, AppControl) sees the failure and cancels again.
+func runCancelRetryPolicy() restate.HandlerOption {
+	return restatex.KillAfter(runCancelRetryInitial, runCancelRetryMaxInterval, runCancelRetryMaxAttempts)
+}
+
+// RunDefinition is the Run workflow as the runtime registers it. Run is
+// started only by Thread/Send from inside its invocation, so it is private;
+// Cancel (the gateway, the in-flight stopper) and Abandon (the stuck-run
+// sweeper) are called through the ingress.
+func RunDefinition(w *RunWorkflow) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(w), map[string]restatex.Handler{
+		"Run":               {Retry: RunInvocationRetryPolicy()},
+		"Abandon":           {Public: true, Retry: runSharedStateRetryPolicy()},
+		"Cancel":            {Public: true, Retry: runCancelRetryPolicy()},
+		"DeliveryExhausted": {Retry: runSharedStateRetryPolicy()},
+	})
+}
+
+// threadStateRetryPolicy is the policy of the Thread and ThreadIndex handlers
+// that change state: pause after about an hour. A kill part-way through Send
+// would leave the active-run slot taken with no run, one through Complete or
+// End a slot or sandbox never released, one through Claim a half-bound thread;
+// nothing redoes any of them. PausedInvocationsQuery shows a paused one.
+func threadStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
+
+// threadReadRetryPolicy is the policy of the read-only Thread and ThreadIndex
+// handlers: kill after about half a minute. A read changes nothing and its
+// caller sees the failure.
+func threadReadRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
+
+// ThreadDefinition is the Thread object as the runtime registers it. The
+// gateway calls Send, End, CreateThread, PutSettings, Capabilities and
+// Settings; SetIdleTimeout and Complete are called by the run, Expire by the
+// thread's own timer and StateKeys by nothing outside tests.
+func ThreadDefinition(o *ThreadObject) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
+		"Send":           {Public: true, Retry: threadStateRetryPolicy()},
+		"End":            {Public: true, Retry: threadStateRetryPolicy()},
+		"CreateThread":   {Public: true, Retry: threadStateRetryPolicy()},
+		"PutSettings":    {Public: true, Retry: threadStateRetryPolicy()},
+		"Capabilities":   {Public: true, Retry: threadReadRetryPolicy()},
+		"Settings":       {Public: true, Retry: threadReadRetryPolicy()},
+		"SetIdleTimeout": {Retry: threadStateRetryPolicy()},
+		"Complete":       {Retry: threadStateRetryPolicy()},
+		"Expire":         {Retry: threadStateRetryPolicy()},
+		"StateKeys":      {Retry: threadReadRetryPolicy()},
+	})
+}
+
+// ThreadIndexDefinition is the ThreadIndex object as the runtime registers
+// it. The gateway calls both handlers.
+func ThreadIndexDefinition(o *ThreadIndexObject) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
+		"Claim": {Public: true, Retry: threadStateRetryPolicy()},
+		"Owner": {Public: true, Retry: threadReadRetryPolicy()},
+	})
+}
+
+// approvalDeliveryRetryPolicy is ApprovalDelivery/Deliver's policy: pause
+// after about an hour. Deliver bounds its own resolve attempts and ends
+// terminally when they are spent, so only a runtime that cannot run the
+// handler at all retries the invocation; a kill then would leave a decided
+// approval whose run never hears of it.
+func approvalDeliveryRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
+
+// ApprovalDeliveryDefinition is ApprovalDelivery as the runtime registers it.
+// The gateway sends Deliver through the ingress.
+func ApprovalDeliveryDefinition(s *ApprovalDelivery) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(s), map[string]restatex.Handler{
+		"Deliver": {Public: true, Retry: approvalDeliveryRetryPolicy()},
+	})
+}
+
+// The AppControl policy: 200 ms doubling to 30 s, 30 attempts (about twelve
+// minutes), then kill.
+const (
+	appControlRetryInitial     = 200 * time.Millisecond
+	appControlRetryMaxInterval = 30 * time.Second
+	appControlRetryMaxAttempts = 30
+)
+
+// AppControlRetryPolicy is the policy of AppControl/Cancel and
+// AppControl/EndThread: kill after about twelve minutes. The gateway calls
+// them synchronously and returns the failure to the app, which re-sends the
+// same command; an equal seq redoes every step after the control record, so
+// the retried command finishes what the killed one left.
+func AppControlRetryPolicy() restate.HandlerOption {
+	return restatex.KillAfter(appControlRetryInitial, appControlRetryMaxInterval, appControlRetryMaxAttempts)
+}
+
+// AppControlDefinition is AppControl as the runtime registers it. The gateway
+// calls both handlers.
+func AppControlDefinition(s *AppControl) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(s), map[string]restatex.Handler{
+		"Cancel":    {Public: true, Retry: AppControlRetryPolicy()},
+		"EndThread": {Public: true, Retry: AppControlRetryPolicy()},
+	})
+}
