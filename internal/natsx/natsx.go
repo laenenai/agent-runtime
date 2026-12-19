@@ -48,7 +48,10 @@ const (
 	subjectAudit          = "audit.>"
 	workspaceBucketPrefix = "ws-"
 
-	runEventsMaxAge       = 24 * time.Hour
+	// runEventsMaxAge keeps a run's events for the max_run_seconds ceiling
+	// (604,800 s) plus one day of margin: 8 days (contract §17). WatchRun
+	// answers events_expired for anything older.
+	runEventsMaxAge       = (604800 + 86400) * time.Second
 	runEventsDuplicates   = 24 * time.Hour
 	sandboxResultsMaxAge  = time.Hour
 	sandboxNodesTTL       = 30 * time.Second
