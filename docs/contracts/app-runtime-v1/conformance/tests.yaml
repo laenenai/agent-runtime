@@ -97,6 +97,7 @@ tests:
   - {id: CAN-4, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel after the run finished answers stale"}
   - {id: CAN-5, section: "10a", side: runtime, phase: R3, status: stub, then: "a cancel before the run starts prevents it"}
   - {id: CAN-6, section: "10a", side: runtime, phase: R3, status: stub, then: "a duplicate re-signed cancel answers stale"}
+  - {id: CAN-10, section: "10a", side: runtime, phase: R3, status: stub, then: "kill AppControl/Cancel after the seq write; a re-signed copy (same seq, new jti) cancels the run and answers stale only after the cancel record is written"}
   - {id: FAIL-1, section: "8", side: runtime, phase: R2, status: stub, then: "with Kin unreachable, an activation within 5 minutes of the last known answer uses it"}
   - {id: FAIL-2, section: "8", side: runtime, phase: R2, status: stub, then: "with Kin unreachable, an activation after 5 minutes fails closed"}
   - {id: FAIL-3, section: "8", side: runtime, phase: R2, status: stub, then: "artctl stops apply immediately whether or not Kin is reachable"}

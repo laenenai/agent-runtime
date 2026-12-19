@@ -917,6 +917,14 @@
       "then": "a duplicate re-signed cancel answers stale"
     },
     {
+      "id": "CAN-10",
+      "section": "10a",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "kill AppControl/Cancel after the seq write; a re-signed copy (same seq, new jti) cancels the run and answers stale only after the cancel record is written"
+    },
+    {
       "id": "FAIL-1",
       "section": "8",
       "side": "runtime",

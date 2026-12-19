@@ -1305,7 +1305,9 @@ Additive to §9. A run may wait for an approval longer than it may live.
 - **Ordering:** the runtime applies a command only when its `seq` is greater
   than the last `seq` it applied to that exact target. Any other command,
   including the same `seq` with a different `jti`, is **not applied** and is
-  answered `stale`, so Kin's outbox stops retrying it. `ApplyAppControl`
+  answered `stale`, so Kin's outbox stops retrying it. (The same `seq` is not
+  applied again, but it does finish its own undone steps first; see Lifetime
+  and retries below, Change P-4.) `ApplyAppControl`
   answers `applied` or `stale`. A late or re-signed old stop can therefore
   never undo a newer resume.
 - **Durability:** Kin's stops, with the last applied `seq` per target, are
@@ -1328,7 +1330,13 @@ Additive to §9. A run may wait for an approval longer than it may live.
 - **Lifetime and retries:** 300 s is confirmed by Kin. Kin's outbox re-signs
   the same decision (same `seq` and `decided`; new `jti`, `iat` and `exp`)
   until the runtime acknowledges it; an expired command is never resent
-  unchanged.
+  unchanged. A re-signed copy (same seq) also makes the runtime finish any
+  step of that command a failed first attempt left undone, and the runtime
+  answers only after those steps are done or durably scheduled. Its answer
+  follows the Ordering rule: for an equal seq, `stale` means this command is
+  already in effect (including any steps the retry finished); Kin stops
+  re-signing it and ends that outbox entry as success, not as superseded
+  (Change P-4).
 - **Kin enforces its own stops at once**, whatever the delivery: a stopped
   thread, run, space or tenant answers 401 to every call token, and a stopped
   skill answers `STATE_STOPPED` and 403. So Kin data is cut even while the
@@ -2377,7 +2385,9 @@ The token unchanged and the JSON-RPC request unchanged (it reads only `method` a
   counter per `(tenant, target)`, written in the same transaction as the
   decision and its outbox entry; never a per-node counter, a clock or an
   in-memory value. Kin counts `stale` answers as a metric so reordering is
-  visible.
+  visible. A `stale` for the outbox entry's own `seq` (a re-signed copy) is
+  success: the command is in effect, and the entry ends as delivered, not as
+  superseded (Change P-4).
 - **Unicode** (§4.1): a 16.0.0 general-category table (for example
   `unicode-general-category = "=1.1.0"` as a named, audited dependency, or a
   generated table); a simple-fold table generated from the vendored
@@ -2518,7 +2528,8 @@ Kin's.
   from a caller with the approver role.
 - **Control ordering:** an old `stop` (lower `seq`) arriving after a newer
   `resume` for the same target is answered `stale` and changes nothing; a
-  re-signed copy of an applied command (same `seq`, new `jti`) is `stale`.
+  re-signed copy of an applied command (same `seq`, new `jti`) is `stale`,
+  which for an equal `seq` means "in effect" (Change P-4).
 - **Control durability:** after a runtime restart, Kin's stops are still in
   force, and a timed stop still ends at `decided + duration_seconds`.
 - **Control precedence:** resuming a skill leaves a tenant-level stop in force,
@@ -2527,7 +2538,9 @@ Kin's.
   boundary; a call token after the cancel is refused by Kin; a cancel while
   awaiting approval ends the run and the approval; a cancel after the run
   finished answers `stale`; a cancel before the run starts prevents it; a
-  duplicate re-signed cancel answers `stale`.
+  duplicate re-signed cancel answers `stale`; a re-signed cancel after a first
+  attempt that failed after its `seq` write cancels the run and answers
+  `stale` only once the cancel record is written (Change P-4).
 - **Fail behaviour (§8.2):** with Kin unreachable, an activation within 5
   minutes of the last known answer uses it; after 5 minutes it fails closed;
   `artctl` stops apply immediately in both cases.
@@ -3433,3 +3446,12 @@ subjects. Kin accepted this erratum with two additions.
 | The change | §10, §17: an `ApplyAppControl` `stop` is the app's kill switch, not a cancel. A stop ends a run when it covers the run itself: its tenant, space, thread or run, or a skill the run's message token names (whether or not it activated it). A `tool` stop withholds that tool and the run goes on; it ends a run only when it covers a continuation's held action. A run so ended ends with reason `policy`, outcome `stopped`, and lands with `RunOutcome` `STOPPED`. A pending approval the stop covers is resolved first with `approval_resolved{cancelled}`: the approval is cancelled, not the run; a stop that covers the run then ends it with `policy` at its next check. In R3 no `LandRun` follows (LND-4 is R4), so on `run_stopped{policy, stopped}` the app treats the run as final. `stopped_by_app` stays reserved for the app's `cancel_run` (§10a), outcome `cancelled`, no landing. §17 also now says that a pending approval resolved before any final `run_stopped` resolves with outcome `cancelled` (it said "the matching outcome"). |
 | Wire | None: no field, value or rule of the wire changes; P-1's reason list and outcome-by-reason table are unchanged. |
 | Conformance | SIG-14 (unchanged text) is read with this clarification: `stopped_by_app` is `cancel_run` only. New SIG-34 (R3): a run ended by an app control `stop` (of its thread, or of the tool of a continuation's held action) emits `run_stopped` with reason `policy` and outcome `stopped`, and `cancel_run` still emits `stopped_by_app`, outcome `cancelled`. New LND-4 (R4): such a run lands with `RunOutcome` `STOPPED`; it is asserted when `LandRun` exists (R4), since the runtime does not land runs in R3. |
+
+### Change P-4 (2026-12-20): a re-signed control finishes its command; equal-seq `stale` is success
+
+| Item | Disposition |
+|---|---|
+| The gap | §10 said a command with the same `seq` and a new `jti` "is not applied and is answered `stale`". It did not say what happens when the first attempt wrote its `seq` and then failed before its remaining steps (for a `cancel_run`, the run's cancel record): a re-signed copy answered `stale` could leave the command half done, and an app reading `stale` as "superseded" would stop re-signing a command that never took full effect. |
+| The change | §10 Lifetime and retries: a re-signed copy (same seq) also makes the runtime finish any step of that command a failed first attempt left undone, and the runtime answers only after those steps are done or durably scheduled. Its answer follows the Ordering rule: for an equal seq, `stale` means this command is already in effect (including any steps the retry finished); Kin stops re-signing it and ends that outbox entry as success, not as superseded. §10 Ordering, §13 (Kin's controls) and §14 (control ordering, run cancel) say the same. |
+| Wire | None: no field, value or rule of the wire changes; `ApplyAppControl` still answers `applied` or `stale`. |
+| Conformance | New CAN-10 (§10a, runtime, R3): kill `AppControl/Cancel` after the seq write; a re-signed copy (same seq, new jti) cancels the run and answers `stale` only after the cancel record is written. |
