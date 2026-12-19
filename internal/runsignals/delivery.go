@@ -20,6 +20,10 @@ const DeliveryServiceName = "RunSignalDelivery"
 // max(max life, held_until) (§2.9, W1-1).
 const signalWindow = 24 * time.Hour
 
+// SignalWindow is the 24 h past max(max end, held_until) a run's signals stay
+// deliverable: the end of the signal cutoff (§2.9).
+const SignalWindow = signalWindow
+
 // readTimeout bounds the run-record and registry reads of one attempt.
 const readTimeout = 2 * time.Second
 

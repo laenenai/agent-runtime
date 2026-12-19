@@ -1,7 +1,7 @@
 {
   "version": 5,
   "title": "agent-runtime: overview",
-  "description": "Runs, model and tool calls by app. Filters only on service agent-runtime* and the runtime's own labels.",
+  "description": "Runs, model and tool calls and stuck work by app. Filters only on service agent-runtime* and the runtime's own labels.",
   "tabs": [
     {
       "tabId": "default",
@@ -291,6 +291,198 @@
             "w": 24,
             "h": 9,
             "i": 6
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_7",
+          "type": "line",
+          "title": "Runs in progress by app and age",
+          "description": "From the 30 s stuck-work scan of the run records.",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "default",
+            "decimals": 2
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "max by (app, age) (agentruntime_runs_in_progress{service_name=~\"agent-runtime.*\"})",
+              "customQuery": true,
+              "fields": {
+                "stream": "agentruntime_runs_in_progress",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 27,
+            "w": 24,
+            "h": 9,
+            "i": 7
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_8",
+          "type": "line",
+          "title": "Pending approvals by app and age",
+          "description": "From the 30 s stuck-work scan of the approval records.",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "default",
+            "decimals": 2
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "max by (app, age) (agentruntime_approvals_pending{service_name=~\"agent-runtime.*\"})",
+              "customQuery": true,
+              "fields": {
+                "stream": "agentruntime_approvals_pending",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 27,
+            "w": 24,
+            "h": 9,
+            "i": 8
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_9",
+          "type": "line",
+          "title": "Held runs by app and time held",
+          "description": "From the 30 s stuck-work scan of the run records.",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "default",
+            "decimals": 2
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "max by (app, age) (agentruntime_runs_held{service_name=~\"agent-runtime.*\"})",
+              "customQuery": true,
+              "fields": {
+                "stream": "agentruntime_runs_held",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 36,
+            "w": 24,
+            "h": 9,
+            "i": 9
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_10",
+          "type": "line",
+          "title": "Runs in progress for over an hour",
+          "description": "Stuck work: runs older than an hour.",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "default",
+            "decimals": 2
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "max by (app) (agentruntime_runs_in_progress{service_name=~\"agent-runtime.*\", age=\"gt_1h\"})",
+              "customQuery": true,
+              "fields": {
+                "stream": "agentruntime_runs_in_progress",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 36,
+            "w": 24,
+            "h": 9,
+            "i": 10
           },
           "htmlContent": "",
           "markdownContent": ""

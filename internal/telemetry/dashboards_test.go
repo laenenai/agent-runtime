@@ -131,9 +131,29 @@ func queryLabels(query string) []string {
 // by is on the metric allow-list (le, the histogram bucket bound, and the
 // service_name filter excepted).
 func TestDashboardMetricsExist(t *testing.T) {
-	_, queries := loadDashboards(t)
+	raw, queries := loadDashboards(t)
 	streams := metricStreams()
 	used := map[string]bool{}
+	// The signals dashboard and the overview's stuck-work panels (Task 14b)
+	// are required, and must name these instruments.
+	required := map[string][]string{
+		"signals.json": {
+			"agentruntime.signals.attempts", "agentruntime.signals.backlog",
+			"agentruntime.signals.oldest_age", "agentruntime.controls.active",
+			"agentruntime.signals.stalled", "agentruntime.ops.scan_age",
+			"agentruntime.signals.stalled_unconfirmed", "agentruntime.ops.confirm_backlog",
+		},
+		"overview.json": {
+			"agentruntime.runs.in_progress", "agentruntime.approvals.pending",
+			"agentruntime.runs.held",
+		},
+	}
+	byDashboard := map[string]map[string]bool{}
+	for name := range required {
+		if _, ok := raw[name]; !ok {
+			t.Errorf("dashboard %s is missing", name)
+		}
+	}
 	for _, q := range queries {
 		tokens := metricToken.FindAllString(q.query, -1)
 		if len(tokens) == 0 {
@@ -146,6 +166,10 @@ func TestDashboardMetricsExist(t *testing.T) {
 				continue
 			}
 			used[name] = true
+			if byDashboard[q.dashboard] == nil {
+				byDashboard[q.dashboard] = map[string]bool{}
+			}
+			byDashboard[q.dashboard][name] = true
 		}
 		if _, ok := streams[q.stream]; !ok {
 			t.Errorf("%s: panel stream %q is no instrument in MetricNames()", q.dashboard, q.stream)
@@ -157,6 +181,13 @@ func TestDashboardMetricsExist(t *testing.T) {
 			}
 			if !telemetry.Allowed(telemetry.SignalMetrics, label) {
 				t.Errorf("%s: query uses label %q, which is not on the metric allow-list", q.dashboard, label)
+			}
+		}
+	}
+	for dashboard, names := range required {
+		for _, name := range names {
+			if !byDashboard[dashboard][name] {
+				t.Errorf("%s: no query names %s", dashboard, name)
 			}
 		}
 	}
@@ -199,5 +230,36 @@ func TestDashboardsNeutral(t *testing.T) {
 		if loc := forbidden.FindIndex(data); loc != nil {
 			t.Errorf("%s names a host, org or foreign stream: %q", name, data[loc[0]:loc[1]])
 		}
+	}
+}
+
+// TestDashboardOpsGaugesMaxAcrossInstances proves every dashboard query over an
+// ops gauge takes the max across instances: each runtime instance scans the
+// whole store and reports the same value, so a sum would multiply it by the
+// number of replicas.
+func TestDashboardOpsGaugesMaxAcrossInstances(t *testing.T) {
+	_, queries := loadDashboards(t)
+	gauges := map[string]bool{}
+	for _, name := range telemetry.OpsGaugeNames() {
+		gauges[strings.ReplaceAll(name, ".", "_")] = true
+	}
+	checked := 0
+	for _, q := range queries {
+		onGauge := false
+		for _, tok := range metricToken.FindAllString(q.query, -1) {
+			if gauges[tok] {
+				onGauge = true
+			}
+		}
+		if !onGauge {
+			continue
+		}
+		checked++
+		if !strings.HasPrefix(strings.TrimSpace(q.query), "max by") || regexp.MustCompile(`\b(sum|count|avg)\b`).MatchString(q.query) {
+			t.Errorf("%s: query %q over an ops gauge must be a max by (...) with no sum, count or avg", q.dashboard, q.query)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no dashboard query reads an ops gauge")
 	}
 }

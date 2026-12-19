@@ -258,3 +258,107 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool, what string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestControlsActiveByKind proves agentruntime.controls.active counts the app
+// stops in force by the §10 target kind only: a resumed stop, a timed stop past
+// its end and a deleted stop do not count, and no label but kind is recorded.
+func TestControlsActiveByKind(t *testing.T) {
+	_, js := testenv.NATS(t)
+	opCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	kv, err := js.KeyValue(opCtx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("open controls bucket: %v", err)
+	}
+	now := time.Now()
+	put := func(key string, rec appcontrols.Record) {
+		t.Helper()
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if _, err := kv.Put(opCtx, key, raw); err != nil {
+			t.Fatalf("put app record: %v", err)
+		}
+	}
+	stopped := appcontrols.Record{Seq: 1, State: appcontrols.StateStopped, Decided: now.Unix(), Version: 1}
+	tk1 := tenancy.KeyFor("https://a.example", "t1")
+	tk2 := tenancy.KeyFor("https://a.example", "t2")
+	put(appcontrols.StopKey(tk1, "skill", "s1", "", ""), stopped)
+	put(appcontrols.StopKey(tk2, "skill", "s1", "", ""), stopped)
+	put(appcontrols.StopKey(tk1, "tool", "t1", "", ""), stopped)
+	put(appcontrols.StopKey(tk1, "thread", "at_1", "", ""), stopped)
+	put(appcontrols.StopKey(tk1, "tenant", "", "", ""), stopped)
+	// Resumed and ended stops are not in force.
+	put(appcontrols.StopKey(tk1, "run", "run_1", "", ""), appcontrols.Record{Seq: 2, State: appcontrols.StateResumed, Decided: now.Unix(), Version: 1})
+	put(appcontrols.StopKey(tk1, "space", "sp_1", "", ""), appcontrols.Record{Seq: 1, State: appcontrols.StateStopped, Decided: now.Add(-time.Hour).Unix(), DurationSeconds: 60, Version: 1})
+	// A timed stop still in force counts until its end.
+	put(appcontrols.StopKey(tk2, "space", "sp_2", "", ""), appcontrols.Record{Seq: 1, State: appcontrols.StateStopped, Decided: now.Unix(), DurationSeconds: 600, Version: 1})
+
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	w, err := NewWatcher(ctx, js)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	waitReady(t, w, 5*time.Second)
+
+	want := map[telemetry.ControlKind]int64{
+		telemetry.ControlKindThread: 1, telemetry.ControlKindRun: 0, telemetry.ControlKindSpace: 1,
+		telemetry.ControlKindSkill: 2, telemetry.ControlKindTool: 1, telemetry.ControlKindTenant: 1,
+	}
+	check := func(at time.Time, want map[telemetry.ControlKind]int64) {
+		t.Helper()
+		got := w.ControlsActive(at)
+		for _, k := range telemetry.ControlKinds() {
+			if got[k] != want[k] {
+				t.Errorf("ControlsActive[%s] = %d, want %d (all: %v)", k, got[k], want[k], got)
+			}
+		}
+	}
+	check(now, want)
+	// Past the timed stop's end it no longer counts.
+	later := map[telemetry.ControlKind]int64{}
+	for k, v := range want {
+		later[k] = v
+	}
+	later[telemetry.ControlKindSpace] = 0
+	check(now.Add(11*time.Minute), later)
+
+	// Live updates: a resume and a delete take the stops out.
+	put(appcontrols.StopKey(tk2, "skill", "s1", "", ""), appcontrols.Record{Seq: 2, State: appcontrols.StateResumed, Decided: now.Unix(), Version: 1})
+	if err := kv.Delete(opCtx, appcontrols.StopKey(tk1, "tool", "t1", "", "")); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		got := w.ControlsActive(now)
+		return got[telemetry.ControlKindSkill] == 1 && got[telemetry.ControlKindTool] == 0
+	}, "resume and delete reach the active count")
+
+	// The gauge carries kind and nothing else.
+	collect, restore := telemetry.InstallTestMetricReader()
+	defer restore()
+	unregister, err := telemetry.RegisterOpsGauges(func() telemetry.OpsSnapshot {
+		return telemetry.OpsSnapshot{ControlsActive: w.ControlsActive(time.Now())}
+	})
+	if err != nil {
+		t.Fatalf("RegisterOpsGauges: %v", err)
+	}
+	defer unregister()
+	byKind := map[string]int64{}
+	for _, p := range collect() {
+		if p.Name != "agentruntime.controls.active" {
+			continue
+		}
+		if len(p.Labels) != 1 || p.Labels["kind"] == "" {
+			t.Errorf("controls.active labels = %v, want only kind", p.Labels)
+		}
+		byKind[p.Labels["kind"]] = p.Value
+	}
+	if byKind["skill"] != 1 || byKind["thread"] != 1 || byKind["tenant"] != 1 || byKind["tool"] != 0 {
+		t.Errorf("controls.active = %v", byKind)
+	}
+	if len(byKind) != len(telemetry.ControlKinds()) {
+		t.Errorf("controls.active has %d kinds (%v), want every §10 kind", len(byKind), byKind)
+	}
+}

@@ -24,6 +24,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/opsgauges"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
@@ -925,6 +926,125 @@ func TestRunSignalOutbox(t *testing.T) {
 		}
 	})
 
+	t.Run("TestNoBacklogWriteWithoutSignals", func(t *testing.T) {
+		// Kin review 4: an app without signals never queues anything, so its
+		// approval transitions write nothing to the backlog index (not even a
+		// delete marker) while holding the object's lock.
+		reset(t)
+		run := "run-no-cap-backlog"
+		h.putRun(t, run)
+		b := h.binding(run)
+		b.Signals = appauth.Endpoint{}
+		sig, _ := runsignals.ApprovalRequested(run, runsignals.ApprovalRequestedInput{
+			ApprovalID: "aw_1", Tool: "write_note", ArgumentsJSON: `{}`, ActionHash: mustActionHash(t, "write_note", `{}`),
+		})
+		h.transition(t, run, runsignals.TransitionInput{
+			ApprovalKey: h.approvalKey(t, run, "aw_1"), From: runsignals.StateNone, To: approvalstate.StatePending,
+			Author: "run:" + run, ActionHash: mustActionHash(t, "write_note", `{}`), Binding: b,
+			Signals: []runsignals.Signal{sig},
+		})
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateExpired, "run:"+run)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		kv, err := h.js.KeyValue(ctx, runsignals.BucketBacklog)
+		if err != nil {
+			t.Fatalf("backlog bucket: %v", err)
+		}
+		hist, err := kv.History(ctx, h.tk.String()+"."+run)
+		if !errors.Is(err, jetstream.ErrNoKeysFound) && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("backlog index for an app without signals has %d writes (%v), want none", len(hist), err)
+		}
+	})
+
+	t.Run("TestQueueStateMetadataOnly", func(t *testing.T) {
+		// Kin review round 3, minor 2: the scanner reads the queue through
+		// QueueState, which answers whether a queue is present and its length,
+		// and nothing else.
+		reset(t)
+		run := "run-queue-state"
+		h.putRun(t, run)
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			return 0, true, false // down: the signal stays queued
+		})
+		h.request(t, run, "aw_1", "write_note", `{"title":"secret-title"}`)
+		h.waitRequests(t, run, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var raw json.RawMessage
+		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "QueueState", nil, &raw); err != nil {
+			t.Fatalf("QueueState: %v", err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatalf("QueueState answer %s: %v", raw, err)
+		}
+		for k := range fields {
+			if k != "present" && k != "length" {
+				t.Errorf("QueueState answer carries %q: %s", k, raw)
+			}
+		}
+		for _, leak := range []string{"secret-title", run, "idn_1", testTenant, "thr_1", "mjti-", "sg_"} {
+			if strings.Contains(string(raw), leak) {
+				t.Errorf("QueueState answer carries %q: %s", leak, raw)
+			}
+		}
+		present, err := runsignals.Heads{Ingress: &h.ing}.QueuePresent(ctx, h.tk, run)
+		if err != nil || !present || fields["length"] != float64(1) {
+			t.Fatalf("QueuePresent = %v, %v; answer %s; want present, length 1", present, err, raw)
+		}
+		h.app.setAnswer(run, nil)
+		h.waitDrained(t, run)
+		if present, err := (runsignals.Heads{Ingress: &h.ing}).QueuePresent(ctx, h.tk, run); err != nil || present {
+			t.Fatalf("QueuePresent after the drain = %v, %v; want absent", present, err)
+		}
+	})
+
+	t.Run("TestPhantomBacklogNeverStalled", func(t *testing.T) {
+		// Kin review round 2, item 1: the final Note of the Ack that emptied
+		// the queue was lost, so the index keeps a phantom entry. The scanner
+		// asks RunSignals/Head before counting it stalled, finds no queue, and
+		// removes it.
+		reset(t)
+		run := "run-phantom"
+		h.putRun(t, run)
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitRequests(t, run, 1)
+		h.waitDrained(t, run)
+		const app = "app-example"
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// The lost final write: the entry as it was before the Ack.
+		if err := h.backlog.Note(ctx, h.tk, run, runsignals.BacklogNote{
+			App: telemetry.AppNameFromRegistry(app), MaxEnd: time.Now().Add(time.Hour).Unix(),
+			StallAfter: time.Second, Queue: []runsignals.Queued{{Kind: runsignals.KindApprovalRequested, Seq: 1}},
+		}); err != nil {
+			t.Fatalf("Note: %v", err)
+		}
+		scanner := &opsgauges.Scanner{
+			Backlog: h.backlog,
+			Heads:   runsignals.Heads{Ingress: &h.ing},
+			Apps:    backlogApps{name: app},
+			Now:     func() time.Time { return time.Now().Add(10 * time.Minute) },
+		}
+		if err := scanner.Scan(ctx); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		snap := scanner.Snapshot()
+		appName := telemetry.AppNameFromRegistry(app)
+		if snap.SignalStalled[appName] != 0 || snap.SignalBacklog[appName] != 0 {
+			t.Fatalf("phantom entry counted: stalled %d, backlog %d; want 0 and 0", snap.SignalStalled[appName], snap.SignalBacklog[appName])
+		}
+		left, err := h.backlog.Scan(ctx)
+		if err != nil {
+			t.Fatalf("backlog Scan: %v", err)
+		}
+		for _, e := range left {
+			if e.Run == run {
+				t.Fatalf("phantom entry was not removed: %+v", e)
+			}
+		}
+	})
+
 	t.Run("TestSignalsSuspendedPauseThenResume", func(t *testing.T) {
 		reset(t)
 		run := "run-suspended"
@@ -1018,6 +1138,95 @@ func TestRunSignalOutbox(t *testing.T) {
 	t.Run("TestSignalsDroppedOnShred", func(t *testing.T) {
 		t.Skip("R5: ShredRun/ShredThread")
 	})
+
+	t.Run("TestSignalAttemptsAndBacklog", func(t *testing.T) {
+		reset(t)
+		run := "run-backlog"
+		h.putRun(t, run)
+		// The run's binding names its own app, so its attempts and backlog
+		// are apart from every other subtest's.
+		const app = "app-backlog"
+		scanner := &opsgauges.Scanner{Backlog: h.backlog, Apps: backlogApps{name: app}}
+		attempts := func() map[string]int64 {
+			out := map[string]int64{}
+			for _, p := range reader() {
+				if p.Name == "agentruntime.signals.attempts" && p.Labels["app"] == app {
+					if p.Labels["kind"] != runsignals.KindRunStopped {
+						t.Errorf("attempt kind = %q, want run_stopped", p.Labels["kind"])
+					}
+					out[p.Labels["outcome"]] += p.Value
+				}
+			}
+			return out
+		}
+		scan := func() telemetry.OpsSnapshot {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := scanner.Scan(ctx); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			return scanner.Snapshot()
+		}
+		appName := telemetry.AppNameFromRegistry(app)
+
+		// App down.
+		var up atomic.Bool
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			if up.Load() {
+				return agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED, false, false
+			}
+			return 0, true, false
+		})
+		stop, err := runsignals.RunStopped(run, runsignals.ReasonFailed)
+		if err != nil {
+			t.Fatalf("RunStopped: %v", err)
+		}
+		b := h.binding(run)
+		b.AppName = app
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Enqueue",
+			runsignals.EnqueueInput{Binding: b, Signals: []runsignals.Signal{stop}}, nil); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		waitFor(t, 30*time.Second, "two failed attempts", func() bool { return attempts()["failed"] >= 2 })
+		first := scan()
+		if got := first.SignalBacklog[appName]; got != 1 {
+			t.Fatalf("backlog while the app is down = %d, want 1", got)
+		}
+		failedBefore := attempts()["failed"]
+		time.Sleep(2 * time.Second)
+		second := scan()
+		if got := second.SignalBacklog[appName]; got != 1 {
+			t.Fatalf("backlog while the app is still down = %d, want 1", got)
+		}
+		if a := attempts()["failed"]; a <= failedBefore {
+			t.Fatalf("failed attempts did not grow while the app was down: %d then %d", failedBefore, a)
+		}
+		if o1, o2 := first.SignalOldestAge[appName], second.SignalOldestAge[appName]; o2 < o1+1.5 {
+			t.Fatalf("oldest age did not grow with the wait: %.2fs then %.2fs", o1, o2)
+		}
+
+		// App up: delivered, the backlog is empty.
+		up.Store(true)
+		h.waitDrained(t, run)
+		waitFor(t, 10*time.Second, "an empty backlog", func() bool { return scan().SignalBacklog[appName] == 0 })
+		if got := scan().SignalOldestAge[appName]; got != 0 {
+			t.Fatalf("oldest age with an empty backlog = %.2f, want 0", got)
+		}
+		got := attempts()
+		if got["applied"] != 1 {
+			t.Fatalf("applied attempts = %d, want 1 (%v)", got["applied"], got)
+		}
+		for outcome := range got {
+			switch outcome {
+			case "applied", "failed":
+			default:
+				t.Errorf("unexpected attempt outcome %q", outcome)
+			}
+		}
+	})
 }
 
 // lockedWriter serialises writes from the handler goroutines.
@@ -1034,4 +1243,11 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 
 func appKeyOf(iss string) string {
 	return tenancy.IssuerKeyFor(iss).String()
+}
+
+// backlogApps is a registry with one app, for the backlog scanner.
+type backlogApps struct{ name string }
+
+func (a backlogApps) Issuers() []appauth.Issuer {
+	return []appauth.Issuer{{Iss: "https://backlog.example", Name: a.name}}
 }

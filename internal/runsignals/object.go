@@ -200,7 +200,8 @@ type Queued struct {
 }
 
 // Head is the shared handler's answer: the in-flight signal, its chain and
-// attempt, and the run's binding.
+// attempt, and the run's binding. It is for the delivery service only; other
+// readers use QueueState.
 type Head struct {
 	Present bool     `json:"present"`
 	ChainID string   `json:"chain_id,omitempty"`
@@ -222,6 +223,9 @@ type outbox struct {
 	// approval may be created for it any more. Absent in older state means
 	// false; Seen is checked as well.
 	RunStopped bool `json:"run_stopped,omitempty"`
+	// hadQueue records whether the queue held anything when the handler
+	// loaded the state; it is never stored.
+	hadQueue bool
 }
 
 // errRunEnded is the terminal 410 a creating Transition answers once the
@@ -251,6 +255,9 @@ type Object struct {
 	// zero means 1 s and 5 minutes.
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
+	// Backlog is the signal backlog index the ops scanner reads
+	// (agentruntime.signals.backlog, .oldest_age, .stalled). Nil writes none.
+	Backlog *BacklogStore
 }
 
 // RunSignals is an alias for the virtual object type.
@@ -401,6 +408,7 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 		}
 	}
 	restate.Set(ctx, stateOutbox, st)
+	o.noteBacklog(ctx, tk, run, &st)
 	return res, nil
 }
 
@@ -472,6 +480,7 @@ func (o *Object) Enqueue(ctx restate.ObjectContext, in EnqueueInput) error {
 		return err
 	}
 	restate.Set(ctx, stateOutbox, st)
+	o.noteBacklog(ctx, tk, run, &st)
 	return nil
 }
 
@@ -486,6 +495,25 @@ func (o *Object) Head(ctx restate.ObjectSharedContext) (Head, error) {
 		return Head{Binding: st.Binding}, nil
 	}
 	return Head{Present: true, ChainID: st.ChainID, Attempt: st.Attempt, Signal: st.Queue[0], Binding: st.Binding}, nil
+}
+
+// QueueState is the metadata-only answer of the QueueState handler: whether
+// the run's outbox holds a signal, and how many. It carries no binding, id,
+// seq or body, so a reader outside the delivery path (the ops scanner) never
+// sees a raw tenant, person, thread or run id.
+type QueueState struct {
+	Present bool `json:"present"`
+	Length  int  `json:"length"`
+}
+
+// QueueState is a shared, read-only handler: it never waits for or takes the
+// object's lock, and answers only the queue's presence and length.
+func (o *Object) QueueState(ctx restate.ObjectSharedContext) (QueueState, error) {
+	st, err := restate.Get[outbox](ctx, stateOutbox)
+	if err != nil {
+		return QueueState{}, err
+	}
+	return QueueState{Present: len(st.Queue) > 0, Length: len(st.Queue)}, nil
 }
 
 // Ack ends the head's delivery on the app's answer and sends the next signal
@@ -504,19 +532,19 @@ func (o *Object) Ack(ctx restate.ObjectContext, in AckInput) error {
 	if !matchesHead(st, in.ChainID, in.SignalID, in.Attempt) {
 		return countStep(ctx, app, telemetry.SignalIgnored, 1)
 	}
-	outcome := telemetry.SignalAccepted
+	outcome, attempt := telemetry.SignalAccepted, telemetry.SignalAttemptApplied
 	switch in.Result {
 	case ResultAccepted:
 	case ResultDuplicate:
-		outcome = telemetry.SignalDuplicate
+		outcome, attempt = telemetry.SignalDuplicate, telemetry.SignalAttemptDuplicate
 	case ResultStale:
-		outcome = telemetry.SignalStale
+		outcome, attempt = telemetry.SignalStale, telemetry.SignalAttemptStale
 	default:
 		return restate.TerminalErrorf("run signals: unknown acknowledgement")
 	}
 	head := st.Queue[0]
 	st.Queue = st.Queue[1:]
-	if err := countStep(ctx, app, outcome, 1); err != nil {
+	if err := countAttemptStep(ctx, app, outcome, head.Kind, attempt); err != nil {
 		return err
 	}
 	if outcome == telemetry.SignalStale {
@@ -526,6 +554,7 @@ func (o *Object) Ack(ctx restate.ObjectContext, in AckInput) error {
 	}
 	advance(ctx, tk, run, &st)
 	restate.Set(ctx, stateOutbox, st)
+	o.noteBacklog(ctx, tk, run, &st)
 	return nil
 }
 
@@ -553,7 +582,14 @@ func (o *Object) Fail(ctx restate.ObjectContext, in FailInput) error {
 	case in.Paused:
 		outcome = telemetry.SignalPaused
 	}
-	if err := countStep(ctx, app, outcome, 1); err != nil {
+	// A paused attempt made no call, so it is no delivery attempt; a failed
+	// call is counted with the head's kind in the same journaled step.
+	if outcome == telemetry.SignalFailed {
+		err = countAttemptStep(ctx, app, outcome, st.Queue[0].Kind, telemetry.SignalAttemptFailed)
+	} else {
+		err = countStep(ctx, app, outcome, 1)
+	}
+	if err != nil {
 		return err
 	}
 	delay := o.backoff(st.Attempt)
@@ -561,6 +597,8 @@ func (o *Object) Fail(ctx restate.ObjectContext, in FailInput) error {
 	restate.ServiceSend(ctx, DeliveryServiceName, "Attempt").
 		Send(AttemptInput{TK: tk, Run: run, ChainID: st.ChainID}, restate.WithDelay(delay))
 	restate.Set(ctx, stateOutbox, st)
+	// The queue is unchanged; the write refreshes the entry's life (BacklogTTL).
+	o.noteBacklog(ctx, tk, run, &st)
 	return nil
 }
 
@@ -600,6 +638,7 @@ func (o *Object) Drop(ctx restate.ObjectContext, in DropInput) error {
 	st.ChainID = ""
 	st.Attempt = 0
 	restate.Set(ctx, stateOutbox, st)
+	o.noteBacklog(ctx, tk, run, &st)
 	return nil
 }
 
@@ -614,6 +653,7 @@ func (o *Object) load(ctx restate.ObjectContext) (outbox, error) {
 	if st.Seen == nil {
 		st.Seen = make(map[string]uint64)
 	}
+	st.hadQueue = len(st.Queue) > 0
 	return st, nil
 }
 
@@ -773,6 +813,21 @@ func matchesHead(st outbox, chainID, signalID string, attempt int) bool {
 func countStep(ctx restate.Context, app telemetry.AppName, outcome telemetry.SignalOutcome, n int64) error {
 	_, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
 		telemetry.Metrics().AppSignals.Add(rc, app, outcome, n)
+		return struct{}{}, nil
+	})
+	return err
+}
+
+// countAttemptStep counts one answered or failed delivery attempt: the signal
+// outcome on agentruntime.app.signals and the attempt, by the head's kind, on
+// agentruntime.signals.attempts. Both are recorded inside the one journaled
+// step countStep already made, so the journal keeps its shape and a replayed
+// handler counts neither twice.
+func countAttemptStep(ctx restate.Context, app telemetry.AppName, outcome telemetry.SignalOutcome, kind string, attempt telemetry.SignalAttemptOutcome) error {
+	_, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
+		m := telemetry.Metrics()
+		m.AppSignals.Add(rc, app, outcome, 1)
+		m.SignalAttempts.Add(rc, app, telemetry.SignalKind(kind), attempt)
 		return struct{}{}, nil
 	})
 	return err

@@ -198,6 +198,7 @@ type harness struct {
 	js        jetstream.JetStream
 	approvals *approvalstate.Store
 	records   *runrecord.Store
+	backlog   *runsignals.BacklogStore
 	app       *fakeApp
 	appURL    string
 	issuers   *fakeIssuers
@@ -263,6 +264,10 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatalf("runrecord.Open: %v", err)
 	}
+	backlog, err := runsignals.OpenBacklog(ctx, js)
+	if err != nil {
+		t.Fatalf("runsignals.OpenBacklog: %v", err)
+	}
 	keys := &toggleKeys{KeyManager: testenv.Keys(t)}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -286,6 +291,7 @@ func newHarness(t *testing.T) *harness {
 		Approvals:      approvals,
 		Sealer:         sealer,
 		Audit:          true,
+		Backlog:        backlog,
 		InitialBackoff: 100 * time.Millisecond,
 		MaxBackoff:     400 * time.Millisecond,
 	}
@@ -300,7 +306,7 @@ func newHarness(t *testing.T) *harness {
 	auditSvc.js = js
 	ing := testenv.RestateEndpoint(t, restate.Reflect(object), restate.Reflect(delivery), restate.Reflect(auditSvc.svc))
 	return &harness{
-		ing: ing, js: js, approvals: approvals, records: records,
+		ing: ing, js: js, approvals: approvals, records: records, backlog: backlog,
 		app: app, appURL: appURL, issuers: issuers, clock: clock,
 		tk: tenancy.KeyFor(testIss, testTenant), object: object,
 		sealer: sealer, keys: keys, audit: auditSvc,

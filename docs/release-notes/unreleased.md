@@ -29,6 +29,111 @@
   ones, or ones no `run_stopped`-sending Transition reached) keep the previous
   behaviour.
 
+### Telemetry: stuck-work, signal and control gauges (Task 14b)
+
+- New instruments: `agentruntime.runs.in_progress`, `agentruntime.approvals.pending`
+  and `agentruntime.runs.held` ({app, age}); `agentruntime.signals.backlog`,
+  `agentruntime.signals.oldest_age` and `agentruntime.signals.stalled` ({app});
+  `agentruntime.controls.active` ({kind}); `agentruntime.ops.scan_age`
+  ({source}): observable gauges from a 30 s scan. Also the counter
+  `agentruntime.signals.attempts` ({app, kind, outcome}). Every instance
+  scans the same stores, so the dashboards take these gauges' `max by (...)`
+  across instances, never their sum. New dashboard
+  `deploy/observe/dashboards/signals.json`; `overview.json` gains stuck-work panels.
+- **Live sets, not the retention window.** The scan reads three small KV
+  buckets: `runs_live` (one entry per running or held run), `approvals_live`
+  (one per pending approval) and `signal_backlog` (one per run with pending
+  signals). The live entries are written and deleted by `runrecord` and
+  `approvalstate` in the same store call as the record (inside the step that
+  already makes it), idempotently: an absolute put or create, or a delete,
+  and a retried step whose record is already terminal clears a leftover
+  entry. A run's live write makes up to three attempts of 200 ms each, an
+  approval's (made under the RunSignals lock) two of 150 ms; it is best
+  effort and never fails the record's write (a final failure is counted on
+  `agentruntime.dependency.errors{kind="nats"}`).
+- **Every live entry is checked against its record, on one instance.** Every
+  instance counts; only the holder of the repair lease (below) reads records
+  and queues to reconcile. It confirms each live run and approval against its
+  record, never-seen and rewritten entries first, then those last confirmed
+  more than ten minutes ago, within 100 record reads per source per scan and a
+  5-second wall-time cap shared by the confirm and queue reads (2/5 runs, 2/5
+  approvals, 1/5 queues); each source's read of its live set has its own
+  5-second deadline, so a slow store never freezes the later sources. What is
+  due and unread shows on `agentruntime.ops.confirm_backlog{source}`. A run
+  whose record is gone or terminal, or an approval no longer pending, is
+  removed, and a state that disagrees is rewritten from the record. That
+  removes the phantoms of a failed delete and of a delayed put that lost a
+  race with a delete. A pending approval whose run is missing from the live
+  set is removed only when the run's record is gone or terminal. A running
+  run an hour past its maximum end (or its start plus the 7-day maximum run
+  life) and a held run three hours past its held_until are not counted, and
+  the holder removes them. Every removal is guarded by the revision the scan
+  read, so a newer write wins.
+- **Repair pass.** Once every five minutes, one instance (the holder of the
+  `live-repair` lease in the `ops_leases` bucket: KV `Create` to take it,
+  revision-guarded `Update` to renew, a 15-minute MaxAge so a dead holder
+  loses it, deleted at its revision on graceful shutdown) re-adds every
+  running or held run (not past its maximum life) and every pending approval
+  missing from the live sets. It reads each bucket's stream from a point, not
+  oldest first: a recent phase from now minus 15 minutes, so a fresh failure
+  is repaired on the next pass however large the bucket; then a window phase
+  that resumes from a cursor kept with the lease (or starts at now minus the
+  live window, 7 days + 3 hours), reads at most 50,000 records and stores
+  where it stopped, starting over once it reaches the end. Each pass is
+  bounded to one minute (20 s recent, 40 s window).
+  `agentruntime.ops.scan_age` shows a frozen snapshot per source.
+- **The backlog index** holds, per run with pending signals, its app name,
+  each pending seq with the time it was first pending, the run's maximum end,
+  the last write time and the stall bound (3 x the outbox's maximum backoff).
+  No body, signal id or token. The handler is the authority: Restate
+  serializes a run's handlers, so a write landing between a handler's read and
+  write is a delayed stale one; every handler write is revision-guarded
+  (`Update`, `Create`, `Delete` with `LastRevision`) and, on a conflict, reads
+  again and writes again (at most three tries, all within its 250 ms). The
+  scanner's own deletes are revision-guarded the other way: a newer handler
+  write wins. An entry not rewritten within its stall bound counts as stalled
+  only when the new `RunSignals/QueueState` handler (shared, read-only, and
+  answering only `present` and `length`: no binding, id, seq or body) confirms
+  the run still has a queue, at most 50 reads per scan, a confirmation trusted
+  for five minutes for the same entry revision; with no queue it is the
+  phantom of a lost final write and is removed; when the queue could not be
+  read it counts on `agentruntime.signals.stalled_unconfirmed{app}`, so an
+  outage never reads as zero stalled. A confirmed stalled entry stays until
+  `max(max end, held_until) + 24 h`. Its MaxAge is the run retention, a
+  backstop that never expires an entry before its cutoff. An app without
+  `signals` writes nothing to it. The runtime refuses to start with a maximum
+  backoff whose stall bound reaches the bucket's MaxAge.
+- Run records gain `started` and `held_since` (Unix seconds). Records written
+  before them count their age from the live entry's write.
+- **Attempt counting.** `signals.attempts` counts at least once on a crash: a
+  call whose `Ack` or `Fail` step did not complete is sent again and counted
+  again. An `Ack` or `Fail` that arrives after the head moved on (ignored, and
+  counted only on `agentruntime.app.signals{outcome="ignored_answer"}`) is
+  not counted as an attempt, though its call was made. A failure to open the
+  body or sign the call token counts as `failed`, like a failed call. Paused
+  attempts (suspended capability, unreadable registry, unknown cutoff) make no
+  call and are not attempts.
+
+### Deploy: journal determinism (Task 14b)
+
+- **RunSignals: unchanged.** `signals.attempts` is recorded inside the
+  journaled counting step `Ack` and `Fail` already make, so a replay never
+  counts twice; the backlog index is written outside any step (at most
+  250 ms), as a revision-guarded absolute value.
+- **Run workflow: one step appended on some ends.** A run whose invocation
+  ends (successfully or with a terminal error) without having moved its
+  record out of `running` now journals one more step at the end: a CAS
+  `running -> finished`. Before, such a run's record stayed `running`
+  forever. It happens only on paths that never moved the record: a terminal
+  error after the record was written and before the loop (an unparseable
+  start label, approved skills that fail to load), and the export-delivery
+  failure path. Every other end already moved the record and journals
+  nothing new. The step is appended after the invocation's last entry, so
+  replaying an older journal reaches it only where that journal ended.
+- The run's start time and the hold's start are read inside the existing
+  run-record steps, whose journaled results are unchanged; the live-set writes
+  happen inside those same steps.
+
 ### Deploy: journal determinism (accepted; no runs deployed)
 
 Restate journals change shape in the run workflow, the RunSignals object and

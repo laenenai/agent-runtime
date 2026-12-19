@@ -373,7 +373,12 @@ func (w *RunWorkflow) putRunRecord(ctx restate.WorkflowContext, runID string, in
 		rec.MaxEnd = appauth.MaxRunEnd(in.MessageIAT, in.StartedSettings, in.StartedSettings).Unix()
 	}
 	if _, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
-		return struct{}{}, w.Records.Put(rc, runID, rec)
+		// The start time is read inside the step: only the step's (empty)
+		// result is journaled, so the journal is unchanged and a replay does
+		// not write it again.
+		started := rec
+		started.Started = time.Now().Unix()
+		return struct{}{}, w.Records.Put(rc, runID, started)
 	}); err != nil {
 		return fmt.Errorf("agent: write run record: %w", err)
 	}

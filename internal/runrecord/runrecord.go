@@ -82,6 +82,13 @@ type Record struct {
 	// its own invocation could not: finished with failed. A replay of that
 	// invocation reads it and ends without doing work.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// Started is when the run started, in Unix seconds: metadata for the
+	// stuck-work gauges. Zero on a record written before it was recorded.
+	Started int64 `json:"started,omitempty"`
+	// HeldSince is when the run moved to held, in Unix seconds: metadata for
+	// the held-runs gauge, so a later write to the record does not reset the
+	// time held. Zero unless held.
+	HeldSince int64 `json:"held_since,omitempty"`
 }
 
 // wireRecord is the JSON shape stored in KV. tenancy.IssuerKey has no JSON
@@ -99,11 +106,15 @@ type wireRecord struct {
 	HeldUntil       int64  `json:"held_until,omitempty"`
 	StopReason      string `json:"stop_reason,omitempty"`
 	Abandoned       bool   `json:"abandoned,omitempty"`
+	Started         int64  `json:"started,omitempty"`
+	HeldSince       int64  `json:"held_since,omitempty"`
 }
 
 // Store owns the runs bucket and its mjti index.
 type Store struct {
-	kv jetstream.KeyValue
+	js   jetstream.JetStream
+	kv   jetstream.KeyValue
+	live jetstream.KeyValue
 }
 
 // Open opens (creating on first use) the runs KV bucket with the retention
@@ -122,7 +133,17 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runrecord: open %s: %w", BucketRuns, err)
 	}
-	return &Store{kv: kv}, nil
+	live, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   BucketRunsLive,
+		TTL:      Retention,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: 1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("runrecord: open %s: %w", BucketRunsLive, err)
+	}
+	return &Store{js: js, kv: kv, live: live}, nil
 }
 
 // Key returns the KV key of one run record inside its tenant key.
@@ -182,6 +203,7 @@ func (s *Store) Put(ctx context.Context, run string, rec Record) error {
 	if _, err := s.kv.Put(ctx, key, raw); err != nil {
 		return fmt.Errorf("runrecord: put run: %w", err)
 	}
+	s.syncLive(ctx, key, rec)
 	return nil
 }
 
@@ -204,7 +226,7 @@ func validateRecord(rec Record) error {
 	if rec.PendingApproval != "" && !natsx.ValidID(rec.PendingApproval) {
 		return fmt.Errorf("runrecord: approval: %w", natsx.ErrInvalidID)
 	}
-	if rec.MaxEnd < 0 || rec.HeldUntil < 0 {
+	if rec.MaxEnd < 0 || rec.HeldUntil < 0 || rec.Started < 0 || rec.HeldSince < 0 {
 		return fmt.Errorf("runrecord: times: %w", ErrInvalidRecord)
 	}
 	if rec.StopReason != "" && !validStopReason(rec.StopReason) {
@@ -254,6 +276,8 @@ func encodeRecord(rec Record) ([]byte, error) {
 		HeldUntil:       rec.HeldUntil,
 		StopReason:      rec.StopReason,
 		Abandoned:       rec.Abandoned,
+		Started:         rec.Started,
+		HeldSince:       rec.HeldSince,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("runrecord: encode: %w", err)
@@ -286,6 +310,8 @@ func decodeRecord(raw []byte) (Record, error) {
 		HeldUntil:       w.HeldUntil,
 		StopReason:      w.StopReason,
 		Abandoned:       w.Abandoned,
+		Started:         w.Started,
+		HeldSince:       w.HeldSince,
 	}, nil
 }
 
@@ -438,6 +464,11 @@ func (s *Store) casState(ctx context.Context, tk tenancy.Key, run, from, to, rea
 			return false, err
 		}
 		if rec.State != from {
+			// A retried step whose first try changed the record may have
+			// left the live set behind: a terminal record clears it.
+			if !liveState(rec.State) {
+				s.syncLive(ctx, key, rec)
+			}
 			own := retried && rec.State == to && rec.StopReason == reason && !rec.Abandoned
 			return own, nil
 		}
@@ -453,6 +484,7 @@ func (s *Store) casState(ctx context.Context, tk tenancy.Key, run, from, to, rea
 			}
 			return false, fmt.Errorf("runrecord: update state: %w", err)
 		}
+		s.syncLive(ctx, key, rec)
 		return true, nil
 	}
 	return false, ErrConflict
@@ -478,13 +510,18 @@ func (s *Store) SetHeld(ctx context.Context, tk tenancy.Key, run string, heldUnt
 			return false, err
 		}
 		if rec.State == StateHeld && rec.HeldUntil == heldUntil {
+			s.syncLive(ctx, key, rec)
 			return true, nil // a replay of the same hold
 		}
 		if rec.State != StateRunning {
+			if !liveState(rec.State) {
+				s.syncLive(ctx, key, rec)
+			}
 			return false, nil
 		}
 		rec.State = StateHeld
 		rec.HeldUntil = heldUntil
+		rec.HeldSince = time.Now().Unix()
 		raw, err := encodeRecord(rec)
 		if err != nil {
 			return false, err
@@ -495,6 +532,7 @@ func (s *Store) SetHeld(ctx context.Context, tk tenancy.Key, run string, heldUnt
 			}
 			return false, fmt.Errorf("runrecord: update state: %w", err)
 		}
+		s.syncLive(ctx, key, rec)
 		return true, nil
 	}
 	return false, ErrConflict

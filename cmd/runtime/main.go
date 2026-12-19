@@ -42,6 +42,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/netguard"
+	"github.com/laenenai/agent-runtime/internal/opsgauges"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
@@ -352,6 +353,10 @@ func run() error {
 	// Run signals (§17): the outbox object seals pending bodies under run keys
 	// and the delivery service pushes them to each app's signals endpoint.
 	signalSealer := &runsignals.Sealer{JS: js, Keys: keys}
+	signalBacklog, err := runsignals.OpenBacklog(ctx, js)
+	if err != nil {
+		return fmt.Errorf("runtime: signal backlog: %w", err)
+	}
 	signalDelivery := &runsignals.Delivery{
 		Records:      records,
 		Signer:       signer,
@@ -361,7 +366,42 @@ func run() error {
 	if appIssuers != nil {
 		signalDelivery.Issuers = appIssuers
 	}
+	signalObject := &runsignals.Object{Approvals: approvals, Sealer: signalSealer, Audit: true, Backlog: signalBacklog}
+	if err := signalObject.Validate(); err != nil {
+		return fmt.Errorf("runtime: run signals: %w", err)
+	}
 	sandbox := &session.Object{NC: nc, JS: js, Keys: keys, Fence: records}
+
+	// The stuck-work, signal backlog and control gauges (Task 14b): a 30 s
+	// scan of the live sets in its own goroutine, never on a request path.
+	// The live-set repair pass runs on one instance at a time (the holder of a
+	// KV lease, every five minutes, released on shutdown); that instance's
+	// scanner is also the only one that reads records and queues to
+	// reconcile. The queue is read through RunSignals/QueueState, which
+	// answers only presence and length.
+	opsLeases, err := opsgauges.OpenLeases(ctx, js)
+	if err != nil {
+		return fmt.Errorf("runtime: ops leases: %w", err)
+	}
+	repairer := &opsgauges.Repairer{Runs: records, Approvals: approvals, Leases: opsLeases}
+	go repairer.Run(ctx)
+	ops := &opsgauges.Scanner{
+		Runs:      records,
+		Records:   records,
+		Approvals: approvals,
+		Backlog:   signalBacklog,
+		Heads:     runsignals.Heads{Ingress: ingress},
+		Controls:  watcher,
+		Leader:    repairer.Holding,
+	}
+	if appIssuers != nil {
+		ops.Apps = appIssuers
+	}
+	go func() {
+		if err := ops.Run(ctx); err != nil {
+			slog.Warn("runtime: ops gauges unavailable")
+		}
+	}()
 
 	identityKey := os.Getenv("RESTATE_IDENTITY_PUBLIC_KEY")
 	if identityKey == "" {
@@ -372,7 +412,7 @@ func run() error {
 		Bind(restate.Reflect(workflow).ConfigureHandler("Run", agent.RunInvocationRetryPolicy())).
 		Bind(restate.Reflect(&agent.ThreadObject{})).
 		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
-		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: signalSealer, Audit: true})).
+		Bind(restate.Reflect(signalObject)).
 		Bind(restate.Reflect(signalDelivery)).
 		Bind(restate.Reflect(&runsignals.AuditService{JS: js})).
 		Bind(restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress})).

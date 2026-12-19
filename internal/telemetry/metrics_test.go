@@ -71,6 +71,37 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.ModelCatalogAge.Record(ctx, 1)
 	m.RegistryAge.Record(ctx, 1)
 	m.RegistryInvalidRecords.Record(ctx, 0)
+	m.SignalAttempts.Add(ctx, app, telemetry.SignalKindApprovalRequested, telemetry.SignalAttemptApplied)
+	registerOps(t, opsSnapshotFor(app))
+}
+
+// opsSnapshotFor is one data point for each observable ops gauge (Task 14b),
+// all for app.
+func opsSnapshotFor(app telemetry.AppName) telemetry.OpsSnapshot {
+	key := telemetry.AppAge{App: app, Age: telemetry.Age10mTo1h}
+	return telemetry.OpsSnapshot{
+		RunsInProgress:           map[telemetry.AppAge]int64{key: 1},
+		ApprovalsPending:         map[telemetry.AppAge]int64{key: 1},
+		RunsHeld:                 map[telemetry.AppAge]int64{key: 1},
+		SignalBacklog:            map[telemetry.AppName]int64{app: 1},
+		SignalOldestAge:          map[telemetry.AppName]float64{app: 12},
+		SignalStalled:            map[telemetry.AppName]int64{app: 1},
+		ControlsActive:           map[telemetry.ControlKind]int64{telemetry.ControlKindSkill: 1},
+		ScanAge:                  map[telemetry.ScanSource]float64{telemetry.ScanSourceRuns: 3},
+		SignalStalledUnconfirmed: map[telemetry.AppName]int64{app: 1},
+		ConfirmBacklog:           map[telemetry.ScanSource]int64{telemetry.ScanSourceApprovals: 2},
+	}
+}
+
+// registerOps registers the observable ops gauges over a fixed snapshot for
+// the test's lifetime.
+func registerOps(t *testing.T, snap telemetry.OpsSnapshot) {
+	t.Helper()
+	unregister, err := telemetry.RegisterOpsGauges(func() telemetry.OpsSnapshot { return snap })
+	if err != nil {
+		t.Fatalf("RegisterOpsGauges: %v", err)
+	}
+	t.Cleanup(unregister)
 }
 
 // TestMetricNamesAndLabels checks that Metrics exposes the instrument table
@@ -108,23 +139,34 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		unit   string
 		labels []string
 	}{
-		"agentruntime.runs":                     {"", []string{"app", "outcome"}},
-		"agentruntime.run.duration":             {"s", []string{"app", "outcome"}},
-		"agentruntime.model.calls":              {"", []string{"app", "model", "model_class", "outcome"}},
-		"agentruntime.model.duration":           {"s", []string{"app", "model_class"}},
-		"agentruntime.model.tokens":             {"", []string{"app", "direction", "model_class"}},
-		"agentruntime.tool.calls":               {"", []string{"app", "outcome", "tool_kind"}},
-		"agentruntime.sandbox.start.duration":   {"s", []string{"app", "backend", "image"}},
-		"agentruntime.approvals":                {"", []string{"app", "decision"}},
-		"agentruntime.app.refusals":             {"", []string{"app", "reason", "typ"}},
-		"agentruntime.app.signals":              {"", []string{"app", "outcome"}},
-		"agentruntime.input.fetch.bytes":        {"By", []string{"app"}},
-		"agentruntime.model.errors":             {"", []string{"app", "kind", "model_class"}},
-		"agentruntime.model.catalog.age":        {"s", nil},
-		"agentruntime.registry.age":             {"s", nil},
-		"agentruntime.registry.invalid_records": {"", nil},
-		"agentruntime.dependency.errors":        {"", []string{"kind"}},
-		"agentruntime.sandboxes":                {"", []string{"backend", "state"}},
+		"agentruntime.runs":                        {"", []string{"app", "outcome"}},
+		"agentruntime.run.duration":                {"s", []string{"app", "outcome"}},
+		"agentruntime.model.calls":                 {"", []string{"app", "model", "model_class", "outcome"}},
+		"agentruntime.model.duration":              {"s", []string{"app", "model_class"}},
+		"agentruntime.model.tokens":                {"", []string{"app", "direction", "model_class"}},
+		"agentruntime.tool.calls":                  {"", []string{"app", "outcome", "tool_kind"}},
+		"agentruntime.sandbox.start.duration":      {"s", []string{"app", "backend", "image"}},
+		"agentruntime.approvals":                   {"", []string{"app", "decision"}},
+		"agentruntime.app.refusals":                {"", []string{"app", "reason", "typ"}},
+		"agentruntime.app.signals":                 {"", []string{"app", "outcome"}},
+		"agentruntime.input.fetch.bytes":           {"By", []string{"app"}},
+		"agentruntime.model.errors":                {"", []string{"app", "kind", "model_class"}},
+		"agentruntime.model.catalog.age":           {"s", nil},
+		"agentruntime.registry.age":                {"s", nil},
+		"agentruntime.registry.invalid_records":    {"", nil},
+		"agentruntime.dependency.errors":           {"", []string{"kind"}},
+		"agentruntime.sandboxes":                   {"", []string{"backend", "state"}},
+		"agentruntime.signals.attempts":            {"", []string{"app", "kind", "outcome"}},
+		"agentruntime.runs.in_progress":            {"", []string{"age", "app"}},
+		"agentruntime.approvals.pending":           {"", []string{"age", "app"}},
+		"agentruntime.runs.held":                   {"", []string{"age", "app"}},
+		"agentruntime.signals.backlog":             {"", []string{"app"}},
+		"agentruntime.signals.oldest_age":          {"s", []string{"app"}},
+		"agentruntime.controls.active":             {"", []string{"kind"}},
+		"agentruntime.signals.stalled":             {"", []string{"app"}},
+		"agentruntime.ops.scan_age":                {"s", []string{"source"}},
+		"agentruntime.signals.stalled_unconfirmed": {"", []string{"app"}},
+		"agentruntime.ops.confirm_backlog":         {"", []string{"source"}},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("collected %d metrics (%v), want %d", len(got), metricNames(got), len(want))
@@ -192,6 +234,8 @@ func assertMetricSignatures(m *telemetry.Instruments) {
 	dependencyErrors(m.DependencyErrors.Add)
 	sandboxes := func(func(context.Context, telemetry.SandboxState, telemetry.Backend, int64)) {}
 	sandboxes(m.Sandboxes.Record)
+	signalAttempts := func(func(context.Context, telemetry.AppName, telemetry.SignalKind, telemetry.SignalAttemptOutcome)) {}
+	signalAttempts(m.SignalAttempts.Add)
 }
 
 func metricNames(m map[string]metricdata.Metrics) []string {
@@ -336,6 +380,9 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.registry.invalid_records": true,
 		"agentruntime.dependency.errors":        true,
 		"agentruntime.sandboxes":                true,
+		"agentruntime.controls.active":          true,
+		"agentruntime.ops.scan_age":             true,
+		"agentruntime.ops.confirm_backlog":      true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()
@@ -575,5 +622,78 @@ func TestUnknownAppNameReserved(t *testing.T) {
 	var a telemetry.AppName
 	if err := a.UnmarshalText([]byte("unknown")); err != nil || a != telemetry.UnknownAppName() {
 		t.Errorf("UnmarshalText(unknown) = (%q, %v), want the unknown label", a, err)
+	}
+}
+
+// TestOpsLabelSetsClosed pins the bounded label sets of the Task 14b
+// instruments: the age buckets, the signal kinds and attempt outcomes, and the
+// control target kinds of §10. A value outside a set is never recorded.
+func TestOpsLabelSetsClosed(t *testing.T) {
+	strs := func(n int, f func(i int) string) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = f(i)
+		}
+		return out
+	}
+	ages := telemetry.AgeBuckets()
+	if got := strs(len(ages), func(i int) string { return string(ages[i]) }); !sameStrings(got, []string{"lt_1m", "1m_10m", "10m_1h", "gt_1h"}) {
+		t.Errorf("AgeBuckets() = %v", got)
+	}
+	kinds := telemetry.SignalKinds()
+	if got := strs(len(kinds), func(i int) string { return string(kinds[i]) }); !sameStrings(got, []string{"approval_requested", "approval_resolved", "run_stopped"}) {
+		t.Errorf("SignalKinds() = %v", got)
+	}
+	outcomes := telemetry.SignalAttemptOutcomes()
+	if got := strs(len(outcomes), func(i int) string { return string(outcomes[i]) }); !sameStrings(got, []string{"applied", "duplicate", "stale", "failed"}) {
+		t.Errorf("SignalAttemptOutcomes() = %v", got)
+	}
+	controls := telemetry.ControlKinds()
+	if got := strs(len(controls), func(i int) string { return string(controls[i]) }); !sameStrings(got, []string{"thread", "run", "space", "skill", "tool", "tenant"}) {
+		t.Errorf("ControlKinds() = %v", got)
+	}
+	for d, want := range map[time.Duration]telemetry.AgeBucket{
+		-time.Second:                 telemetry.AgeLT1m,
+		0:                            telemetry.AgeLT1m,
+		59 * time.Second:             telemetry.AgeLT1m,
+		time.Minute:                  telemetry.Age1mTo10m,
+		15 * time.Minute:             telemetry.Age10mTo1h,
+		time.Hour:                    telemetry.AgeGT1h,
+		48 * time.Hour:               telemetry.AgeGT1h,
+		10*time.Minute - time.Second: telemetry.Age1mTo10m,
+	} {
+		if got := telemetry.AgeBucketOf(d); got != want {
+			t.Errorf("AgeBucketOf(%s) = %s, want %s", d, got, want)
+		}
+	}
+
+	_, apps := loadTestRegistry(t)
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	m := telemetry.Metrics()
+	ctx := context.Background()
+	m.SignalAttempts.Add(ctx, apps[0], telemetry.SignalKind("run_42"), telemetry.SignalAttemptApplied)
+	m.SignalAttempts.Add(ctx, apps[0], telemetry.SignalKindRunStopped, telemetry.SignalAttemptOutcome("weird"))
+	registerOps(t, telemetry.OpsSnapshot{
+		RunsInProgress: map[telemetry.AppAge]int64{
+			{App: apps[0], Age: telemetry.AgeBucket("run_01")}: 1,
+			{App: telemetry.AppName{}, Age: telemetry.AgeLT1m}: 1,
+		},
+		ControlsActive: map[telemetry.ControlKind]int64{telemetry.ControlKind("person"): 1},
+	})
+	for _, p := range collect() {
+		switch p.Name {
+		case "agentruntime.signals.attempts":
+			if p.Labels["kind"] != "run_stopped" || p.Labels["outcome"] != "failed" {
+				t.Errorf("signals.attempts recorded %v; want only kind run_stopped, outcome failed", p.Labels)
+			}
+		case "agentruntime.runs.in_progress":
+			t.Errorf("%s recorded an out-of-set label: %v", p.Name, p.Labels)
+		case "agentruntime.controls.active":
+			// Every §10 kind is reported (0 here); person never is.
+			if _, ok := telemetry.ControlKindOf(p.Labels["kind"]); !ok || p.Value != 0 {
+				t.Errorf("%s recorded %v = %d", p.Name, p.Labels, p.Value)
+			}
+		}
 	}
 }

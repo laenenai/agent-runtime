@@ -40,8 +40,9 @@ type Watcher struct {
 
 	mu         sync.RWMutex
 	switches   map[string]Switch
-	failed     map[string]string // undecodable app record key -> tenant key
-	staleSince time.Time         // zero while connected
+	failed     map[string]string  // undecodable app record key -> tenant key
+	apps       map[string]appStop // valid app stop record key -> its kind and record
+	staleSince time.Time          // zero while connected
 
 	readyOnce sync.Once
 	ready     chan struct{}
@@ -64,6 +65,7 @@ func NewWatcher(ctx context.Context, js jetstream.JetStream) (*Watcher, error) {
 		js:       js,
 		switches: make(map[string]Switch),
 		failed:   make(map[string]string),
+		apps:     make(map[string]appStop),
 		ready:    make(chan struct{}),
 		subs:     make(map[chan Switch]struct{}),
 	}
@@ -87,6 +89,51 @@ func (w *Watcher) Snapshot() Snapshot {
 		failed[tenant] = true
 	}
 	return Snapshot{switches: m, failedTenants: failed}
+}
+
+// appStop is one valid app stop record the watcher holds for the
+// agentruntime.controls.active gauge: its §10 target kind and its record.
+type appStop struct {
+	kind telemetry.ControlKind
+	rec  appcontrols.Record
+}
+
+// ControlsActive counts the app stops in force at now by target kind (§10):
+// a resumed stop, or a timed stop past its end, is not in force. It reads the
+// watcher's in-memory view only; the counts carry no tenant or target.
+func (w *Watcher) ControlsActive(now time.Time) map[telemetry.ControlKind]int64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	out := make(map[telemetry.ControlKind]int64, len(telemetry.ControlKinds()))
+	for _, k := range telemetry.ControlKinds() {
+		out[k] = 0
+	}
+	for _, a := range w.apps {
+		if a.rec.Active(now) {
+			out[a.kind]++
+		}
+	}
+	return out
+}
+
+// appStopOf returns the kind and record of a valid app stop record key.
+func appStopOf(key string, raw []byte) (appStop, bool) {
+	if !strings.HasPrefix(key, "app.") {
+		return appStop{}, false
+	}
+	_, kind, _, _, _, ok := appcontrols.ParseStopKey(key)
+	if !ok {
+		return appStop{}, false
+	}
+	ck, ok := telemetry.ControlKindOf(kind)
+	if !ok {
+		return appStop{}, false
+	}
+	rec, err := appcontrols.DecodeRecord(raw)
+	if err != nil {
+		return appStop{}, false
+	}
+	return appStop{kind: ck, rec: rec}, true
 }
 
 // Subscribe returns a channel receiving every applied put, and a function that
@@ -177,6 +224,7 @@ func (w *Watcher) run(ctx context.Context) {
 func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh <-chan nats.Status) {
 	fresh := make(map[string]Switch)
 	freshFailed := make(map[string]string)
+	freshApps := make(map[string]appStop)
 	pending := make([]Switch, 0)
 	loading := true
 
@@ -207,6 +255,7 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 				w.mu.Lock()
 				w.switches = fresh
 				w.failed = freshFailed
+				w.apps = freshApps
 				w.mu.Unlock()
 				loading = false
 				w.readyOnce.Do(func() { close(w.ready) })
@@ -222,9 +271,11 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 				if loading {
 					delete(fresh, key)
 					delete(freshFailed, key)
+					delete(freshApps, key)
 				} else {
 					delete(w.switches, key)
 					delete(w.failed, key)
+					delete(w.apps, key)
 				}
 				w.mu.Unlock()
 				continue
@@ -243,7 +294,17 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 					// the run's app (appcontrols.CheckRun).
 					telemetry.Metrics().AppRefusals.Add(ctx, telemetry.UnknownAppName(), telemetry.AppTyp("control"), telemetry.RefusalRecordUndecodable)
 				}
+				stop, isStop := appStopOf(key, entry.Value())
 				w.mu.Lock()
+				apps := w.apps
+				if loading {
+					apps = freshApps
+				}
+				if valid && isStop {
+					apps[key] = stop
+				} else {
+					delete(apps, key)
+				}
 				switch {
 				case loading && valid:
 					delete(freshFailed, key)

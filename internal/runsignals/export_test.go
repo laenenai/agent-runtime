@@ -37,3 +37,11 @@ func (o *Object) Backoff(attempt int) int64 { return int64(o.backoff(attempt)) }
 
 // TransitionOfForTest exposes the transition a signal's body names.
 func TransitionOfForTest(sig Signal) (string, error) { return transitionOf(sig) }
+
+// SetAfterBacklogReadForTest installs the hook run inside BacklogStore.Note
+// between its read and its guarded write.
+func SetAfterBacklogReadForTest(f func()) func() {
+	prev := afterBacklogReadForTest
+	afterBacklogReadForTest = f
+	return func() { afterBacklogReadForTest = prev }
+}

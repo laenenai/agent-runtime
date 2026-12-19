@@ -80,7 +80,9 @@ type Record struct {
 
 // Store owns the approvals bucket.
 type Store struct {
-	kv jetstream.KeyValue
+	js   jetstream.JetStream
+	kv   jetstream.KeyValue
+	live jetstream.KeyValue
 }
 
 // Open opens (creating on first use) the approvals KV bucket with the
@@ -99,7 +101,17 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("approvalstate: open %s: %w", BucketApprovals, err)
 	}
-	return &Store{kv: kv}, nil
+	live, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   BucketApprovalsLive,
+		TTL:      Retention,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: 1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("approvalstate: open %s: %w", BucketApprovalsLive, err)
+	}
+	return &Store{js: js, kv: kv, live: live}, nil
 }
 
 // Key returns the KV key of one approval: "<tenant key>.<run>.<approval>".
@@ -196,10 +208,12 @@ func (s *Store) Create(ctx context.Context, key, author, actionHash string) (Rec
 			return Record{}, readErr
 		}
 		if existing.State == StatePending && existing.Author == author && existing.ActionHash == actionHash {
+			s.syncLive(ctx, key, existing.State)
 			return existing, nil
 		}
 		return existing, fmt.Errorf("approvalstate: create: %w", ErrConflict)
 	}
+	s.syncLive(ctx, key, rec.State)
 	return rec, nil
 }
 
@@ -241,6 +255,11 @@ func (s *Store) Transition(ctx context.Context, key string, from, to Record) (wo
 		return false, Record{}, err
 	}
 	if cur.State != from.State {
+		// A retried step whose first try changed the record may have left
+		// the live set behind.
+		if cur.State != StatePending {
+			s.syncLive(ctx, key, cur.State)
+		}
 		return false, cur, nil
 	}
 	next := to
@@ -261,6 +280,7 @@ func (s *Store) Transition(ctx context.Context, key string, from, to Record) (wo
 		}
 		return false, Record{}, fmt.Errorf("approvalstate: transition: %w", err)
 	}
+	s.syncLive(ctx, key, next.State)
 	return true, next, nil
 }
 

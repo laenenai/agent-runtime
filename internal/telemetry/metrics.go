@@ -319,6 +319,7 @@ type Instruments struct {
 	RegistryInvalidRecords RegistryInvalidRecordsGauge
 	DependencyErrors       DependencyErrorsCounter
 	Sandboxes              SandboxesGauge
+	SignalAttempts         SignalAttemptsCounter
 }
 
 // MetricNames returns every instrument name in the table, in a stable order.
@@ -343,6 +344,18 @@ func MetricNames() []string {
 		"agentruntime.registry.invalid_records",
 		"agentruntime.dependency.errors",
 		"agentruntime.sandboxes",
+		"agentruntime.signals.attempts",
+		// The observable ops gauges (RegisterOpsGauges).
+		"agentruntime.runs.in_progress",
+		"agentruntime.approvals.pending",
+		"agentruntime.runs.held",
+		"agentruntime.signals.backlog",
+		"agentruntime.signals.oldest_age",
+		"agentruntime.signals.stalled",
+		"agentruntime.controls.active",
+		"agentruntime.ops.scan_age",
+		"agentruntime.signals.stalled_unconfirmed",
+		"agentruntime.ops.confirm_backlog",
 	}
 }
 
@@ -368,6 +381,7 @@ func Metrics() *Instruments {
 		RegistryInvalidRecords: RegistryInvalidRecordsGauge{g: intGauge(m, "agentruntime.registry.invalid_records", "Issuer registry records currently refused.")},
 		DependencyErrors:       DependencyErrorsCounter{c: counter(m, "agentruntime.dependency.errors", "Failed external dependency calls by kind.")},
 		Sandboxes:              SandboxesGauge{g: intGauge(m, "agentruntime.sandboxes", "Sandboxes by state and backend.")},
+		SignalAttempts:         SignalAttemptsCounter{c: counter(m, "agentruntime.signals.attempts", "Run signal delivery attempts by app, kind and outcome (§17).")},
 	}
 }
 
