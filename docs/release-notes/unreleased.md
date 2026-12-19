@@ -148,12 +148,15 @@ the AppControl service.
     now answers a terminal 410 to an approval creation once the run's
     `run_stopped` reached the object (its state gains `run_stopped`, absent
     in older state; the seen `run_stopped` signal id is checked too), and
-    the run ends quietly on that answer, journaling nothing more.
+    the run ends quietly on that answer, journaling nothing more. The flag
+    is only set when the object has a sealer; without one (dev and test
+    setups only) it is never set and only the seen-id check applies.
 
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
-in-flight `AppControl/Cancel`, `AppControl/EndThread` and
-`SandboxSession/Do` invocations.**
+in-flight `AppControl/Cancel`, `AppControl/EndThread`,
+`SandboxSession/Do` and `RunSignals/Transition` invocations** (a creating
+`Transition` now reads the outbox state).
 
 ### App control stops end with `policy` (Change P-3)
 
