@@ -20,6 +20,10 @@ func TestR3LogCorrelationPairs(t *testing.T) {
 	if got, _ := r3LogCorrelationProblems(swapped, runs); len(got) != 1 {
 		t.Errorf("run_a with run_b's mjti reported %v, want one problem", got)
 	}
+	missing := `{"msg":"run step started","run":"run_a"}`
+	if got, _ := r3LogCorrelationProblems(missing, runs); len(got) != 1 {
+		t.Errorf("a run_a line without correlation_id reported %v, want one problem", got)
+	}
 	stranger := `{"msg":"gateway","correlation_id":"mjti_other"}`
 	if got, _ := r3LogCorrelationProblems(stranger, runs); len(got) != 1 {
 		t.Errorf("an mjti outside the scenario reported %v, want one problem", got)

@@ -848,10 +848,7 @@ func r3LogCorrelationProblems(logText string, runs map[string]string) (problems 
 		if err := json.Unmarshal([]byte(line), &doc); err != nil {
 			continue // assertNoTelemetryLeaks already failed on it
 		}
-		corr, ok := doc[telemetry.AttrCorrelationID].(string)
-		if !ok {
-			continue
-		}
+		corr, hasCorr := doc[telemetry.AttrCorrelationID].(string)
 		// Log lines name the run under the log allow-list's "run" key (spans
 		// use agentruntime.run_id); accept either.
 		runID, named := doc["run"].(string)
@@ -861,13 +858,15 @@ func r3LogCorrelationProblems(logText string, runs map[string]string) (problems 
 		if named {
 			if want, known := runs[runID]; known {
 				paired++
-				if corr != want {
+				if !hasCorr {
+					problems = append(problems, fmt.Sprintf("log line of run %s carries no correlation_id: %s", runID, line))
+				} else if corr != want {
 					problems = append(problems, fmt.Sprintf("log line of run %s correlation_id = %q, want its mjti %q: %s", runID, corr, want, line))
 				}
 				continue
 			}
 		}
-		if !mjtis[corr] {
+		if hasCorr && !mjtis[corr] {
 			problems = append(problems, fmt.Sprintf("log line correlation_id = %q, not an mjti of the scenario: %s", corr, line))
 		}
 	}
