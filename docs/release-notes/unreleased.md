@@ -14,9 +14,11 @@
   when the run's approval is no longer pending or held. A lower `seq` is still
   `STALE` with no effect.
 - **Invariant: a cancelled run record's `stop_reason` always equals the
-  reason of the `run_stopped` actually emitted.** When a cancelling approval
-  Transition (held -> cancelled) emits `run_stopped`, it stores that reason on
-  the approval record (`stop_reason`) in the same write. Every later move of
+  reason of the `run_stopped` actually emitted.** Every cancelling approval
+  Transition that emits `run_stopped` (the app's and end_thread's held branch,
+  and the run's own held -> cancelled on its hold path) stores that reason on
+  the approval record (`stop_reason`) in the same write; RunSignals refuses a
+  move to cancelled that carries `run_stopped` without it. Every later move of
   the run record to cancelled (the run's own hold and final paths, another
   canceller, a replay) takes the reason from that stored resolution, ignoring
   its own. A *losing* cancelling Transition whose `run_stopped` is the first
@@ -29,35 +31,68 @@
 
 ### Deploy: journal determinism (accepted; no runs deployed)
 
-The Restate journals change shape in five places (four in the run workflow,
-one in the RunSignals object):
+Restate journals change shape in the run workflow, the RunSignals object and
+the AppControl service.
 
-1. **Hold path:** a run that notices a cancel right after its hold now runs
-   the journaled `cancelStopReason` step before it moves its record to
-   cancelled.
-2. **Final path, reordered:** on a cancelled run's final path,
+**Run workflow (`Run`):**
+
+1. **Hold path, cancel:** a run that notices a cancel right after its hold
+   now journals, in this order: the `cancelStopReason` step (skipped when the
+   reason is already known), the seal of its `run_stopped`, its own
+   held -> cancelled Transition (now carrying `run_stopped` and its
+   `StopReason`), then the run-record CAS. It used to move the record first,
+   then make a Transition with no `run_stopped`, and read the reason only on
+   the final path.
+2. **Hold path, record not held (`!heldWon`):** the run's held -> cancelled
+   Transition now also seals and carries its `run_stopped` (`failed`, or
+   `policy` for an operator's kill switch) and `StopReason`: one extra seal
+   step and a changed Transition input.
+3. **Final path, reordered:** on a cancelled run's final path,
    `cancelStopReason` is now journaled *before* the run-record CAS (it used to
    run after the record changed and the audit record was published).
-3. **Second step dropped:** when the hold path already read the reason, the
-   final path reuses it and no longer journals a second `cancelStopReason`
-   step.
-4. **Hold path, cancel reordered:** a run that notices a cancel right after
-   its hold now makes its held -> cancelled approval Transition *before* the
-   `cancelStopReason` step and the run-record CAS (it used to move the record
-   first). When that Transition finds the approval already cancelled with a
-   stored reason, the `cancelStopReason` step is not journaled at all.
-5. **RunSignals/Transition, losing cancel:** a losing cancelling Transition
-   whose `run_stopped` is the run's first now journals one extra step (storing
-   the reason on the approval) before it queues signals.
+4. **Second step dropped:** when the hold path already decided the reason,
+   the final path reuses it and journals no second `cancelStopReason` step.
 
-Run workflows in flight across this deploy may hit a Restate journal
-mismatch on replay. **Drain runs before deploying.**
+**RunSignals object (`RunSignals/Transition`):**
+
+5. A losing cancelling Transition whose `run_stopped` is the run's first
+   journals one extra step (storing the reason on the approval) before it
+   queues signals.
+
+**AppControl service (`AppControl/Cancel`, `AppControl/EndThread`):**
+
+6. `cancelHeld` sends `StopReason` in its Transition input.
+7. On a lost held -> cancelled record CAS with no approval, `cancelHeld`
+   journals a `readCancelRunState` step, then (when the run is cancelled) the
+   held-state discard and `reemitRunStopped`'s read and enqueue steps.
+8. `Cancel` on a run whose record is already cancelled journals a
+   `PeekCancel` step and, on a Repeat, `reemitRunStopped`'s steps.
+9. `finishCancel` on a Repeat whose re-read finds the run cancelled journals
+   `reemitRunStopped`'s steps.
+10. An equal-`seq` Cancel (Repeat) now runs `finishCancel`'s steps where it
+    used to return after the cancel-record step.
+
+Workflows and invocations in flight across this deploy may hit a Restate
+journal mismatch on replay. **Before deploying, drain in-flight runs and
+in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
 
 ### Ordering: WatchRun events versus RunSignals
 
-When a replayed `cancel_run` re-enqueues `run_stopped` for a cancelled
-*running* run, it can do so while the run is still between its record CAS and
-its final steps. `run_stopped` can then be enqueued before `RUN_ERROR` and the
-run's audit record are published. Signal order (by per-run `seq`) still holds;
-the event-before-signal order of W3-3 does not. **Apps must not depend on the
-order between WatchRun events and RunSignals.**
+Two paths now enqueue `run_stopped` before the run publishes `RUN_ERROR` and
+its audit record:
+
+- a replayed `cancel_run` that re-enqueues `run_stopped` for a cancelled
+  *running* run while that run is between its record CAS and its final steps;
+- a run that cancels itself on its hold path, whose own held -> cancelled
+  Transition now carries `run_stopped`.
+
+Signal order (by per-run `seq`) still holds; the event-before-signal order of
+W3-3 does not. **Apps must not depend on the order between WatchRun events and
+RunSignals.**
+
+### Known limit
+
+An `end_thread` replay cannot repair a `run_stopped` whose enqueue failed for
+good: EndThread's replay lists only running and held runs, so a run its first
+try already moved to cancelled is not revisited and its `run_stopped` is not
+re-sent. (Pre-existing; not fixed in this release.)

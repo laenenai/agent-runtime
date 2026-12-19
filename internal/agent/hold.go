@@ -299,19 +299,27 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 		return "", "", err
 	}
 	if cancelled {
-		// The approval moves first: a canceller whose Transition already
-		// cancelled it emitted run_stopped and stored that reason on the
-		// approval, and the run record must name the same reason.
-		res, err := d.transitionApproval(approvalID, approvalstate.StateHeld, approvalstate.StateCancelled, runAuthor, "", "", "", "")
-		if err != nil {
-			return "", "", err
-		}
-		if res.Current.State == approvalstate.StateCancelled && res.Current.StopReason != "" {
-			d.cancelReason = res.Current.StopReason
-		}
+		// The reason is decided first and sent with the run's own
+		// held -> cancelled Transition (approval_resolved{cancelled}, then
+		// run_stopped), which stores it on the approval when it wins. When a
+		// canceller's Transition got there first, its stored reason is the
+		// one emitted, and the run record must name it.
 		reason, err := d.cancelledStopReason()
 		if err != nil {
 			return "", "", err
+		}
+		res, err := d.cancelApprovalStopping(approvalID, approvalstate.StateHeld, reason)
+		if err != nil {
+			return "", "", err
+		}
+		if afterHoldCancelTransitionForTest != nil {
+			if err := afterHoldCancelTransitionForTest(approvalID); err != nil {
+				return "", "", err
+			}
+		}
+		if res.Current.State == approvalstate.StateCancelled && res.Current.StopReason != "" {
+			d.cancelReason = res.Current.StopReason
+			reason = res.Current.StopReason
 		}
 		if _, err := d.setRunCancelled(runrecord.StateHeld, reason); err != nil {
 			return "", "", err
@@ -330,8 +338,14 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 		// produce a held run, so end it with this fixed terminal reason. The
 		// app already got approval_resolved{held}; withdraw the held approval
 		// (held -> cancelled, with its signal) before the run's run_stopped,
-		// so the app is not left holding it.
-		if _, err := d.transitionApproval(approvalID, approvalstate.StateHeld, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
+		// so the app is not left holding it. The Transition carries the
+		// run_stopped this run then emits (failed, or policy for an operator's
+		// kill switch) and stores its reason.
+		stopReason := runsignals.ReasonFailed
+		if d.operatorStopped {
+			stopReason = runsignals.ReasonPolicy
+		}
+		if _, err := d.cancelApprovalStopping(approvalID, approvalstate.StateHeld, stopReason); err != nil {
 			return "", "", err
 		}
 		if err := d.discardHeldState(d.threadID); err != nil {

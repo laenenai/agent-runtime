@@ -56,6 +56,11 @@ var afterEndThreadListForTest func()
 // binary so a test can move the run on first and make that transition lose.
 var beforeEndThreadHeldCancelForTest func(run string) error
 
+// afterHoldCancelTransitionForTest is invoked after the run's own held ->
+// cancelled Transition on its hold path and before its run-record CAS. It
+// exists only in the test binary.
+var afterHoldCancelTransitionForTest func(approvalID string) error
+
 // beforeCancelHeldRecordCASForTest is invoked just before cancelHeld moves the
 // run record to cancelled. It exists only in the test binary so another
 // canceller can win that CAS.

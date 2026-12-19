@@ -196,3 +196,11 @@ func SetBeforeCancelHeldRecordCASForTest(fn func(run string) error) (restore fun
 	beforeCancelHeldRecordCASForTest = fn
 	return func() { beforeCancelHeldRecordCASForTest = prev }
 }
+
+// SetAfterHoldCancelTransitionForTest installs a hook invoked after the run's
+// own held -> cancelled Transition on its hold path, before its run-record CAS.
+func SetAfterHoldCancelTransitionForTest(fn func(approvalID string) error) (restore func()) {
+	prev := afterHoldCancelTransitionForTest
+	afterHoldCancelTransitionForTest = fn
+	return func() { afterHoldCancelTransitionForTest = prev }
+}

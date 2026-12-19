@@ -712,6 +712,54 @@ func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, 
 	return res, nil
 }
 
+// cancelApprovalStopping moves the run's own approval to cancelled and, in
+// the same Transition, queues approval_resolved{cancelled} then
+// run_stopped{reason} and stores reason on the approval, so every winning
+// cancel Transition stores the reason it emitted. A losing call reads the
+// stored reason from the result.
+func (d *durableRun) cancelApprovalStopping(approvalID, from, reason string) (runsignals.TransitionResult, error) {
+	approvalKey, err := d.approvalStateKey(approvalID)
+	if err != nil {
+		return runsignals.TransitionResult{}, fmt.Errorf("agent: approval key: %w", err)
+	}
+	objKey, err := runsignals.ObjectKey(d.tenantKey, d.runID)
+	if err != nil {
+		return runsignals.TransitionResult{}, fmt.Errorf("agent: run signals key: %w", err)
+	}
+	signals, err := d.approvalSignals(approvalID, from, approvalstate.StateCancelled)
+	if err != nil {
+		return runsignals.TransitionResult{}, err
+	}
+	stopReason := ""
+	if d.appThread {
+		plain, err := runsignals.RunStopped(d.runID, reason)
+		if err != nil {
+			return runsignals.TransitionResult{}, fmt.Errorf("agent: run_stopped: %w", err)
+		}
+		sealed, ok, err := d.sealSignal(plain)
+		if err != nil {
+			return runsignals.TransitionResult{}, err
+		}
+		if ok {
+			signals = append(signals, sealed)
+			stopReason = reason
+		}
+	}
+	res, err := restate.Object[runsignals.TransitionResult](d.ctx, "RunSignals", objKey, "Transition").Request(runsignals.TransitionInput{
+		ApprovalKey: approvalKey,
+		From:        from,
+		To:          approvalstate.StateCancelled,
+		Author:      "run:" + d.runID,
+		StopReason:  stopReason,
+		Binding:     d.signalBinding(),
+		Signals:     signals,
+	})
+	if err != nil {
+		return runsignals.TransitionResult{}, fmt.Errorf("agent: approval transition: %w", err)
+	}
+	return res, nil
+}
+
 // errApprovalUnreadable marks one failed approval-record poll read. The read
 // result is journaled as a value so a store failure counts toward the
 // delivery-failure bound instead of failing the invocation into retries.

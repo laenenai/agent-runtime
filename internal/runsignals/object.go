@@ -406,6 +406,14 @@ func withoutRunStopped(signals []Signal) []Signal {
 // a stored reason never differs from the emitted one.
 func checkStopReason(run string, in TransitionInput) error {
 	if in.StopReason == "" {
+		// A move to cancelled that sends run_stopped must store its reason.
+		if in.To == approvalstate.StateCancelled {
+			for _, sig := range in.Signals {
+				if sig.Kind == KindRunStopped {
+					return restate.TerminalErrorf("run signals: run_stopped without its stop reason")
+				}
+			}
+		}
 		return nil
 	}
 	reason, ok := stopReasons[in.StopReason]

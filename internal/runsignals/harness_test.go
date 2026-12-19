@@ -441,6 +441,19 @@ func (h *harness) resolve(t *testing.T, run, approval, from, to, author string, 
 		in.Decision = "approve"
 		in.Approver = "idn_approver"
 	}
+	// A move to cancelled that sends run_stopped stores its reason, as every
+	// caller does (RunSignals refuses it otherwise).
+	for _, x := range extra {
+		stop, ok := x.Payload.(*agentsv1.RunStoppedSignal)
+		if x.Kind != runsignals.KindRunStopped || !ok {
+			continue
+		}
+		for _, reason := range runsignals.StopReasons() {
+			if want, _ := runsignals.RunStopped(run, reason); want.Payload.(*agentsv1.RunStoppedSignal).GetReason() == stop.GetReason() {
+				in.StopReason = reason
+			}
+		}
+	}
 	return h.transition(t, run, in)
 }
 

@@ -277,6 +277,10 @@ func TestTransitionStoresStopReason(t *testing.T) {
 	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", noStop, &out); err == nil {
 		t.Fatal("a stop reason without run_stopped was accepted")
 	}
+	noReason := cancelInput("cancel:a", "", stopped(runsignals.ReasonStoppedByApp))
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", noReason, &out); err == nil {
+		t.Fatal("run_stopped on a move to cancelled without its stop reason was accepted")
+	}
 	if rec, _ := approvals.Get(ctx, approvalKey); rec.State != approvalstate.StatePending {
 		t.Fatalf("approval = %+v after refusals, want pending", rec)
 	}

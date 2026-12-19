@@ -502,3 +502,67 @@ func TestCancelThreeWayRaceRecordMatchesEmittedReason(t *testing.T) {
 		t.Fatalf("run record = %q/%q, want cancelled with the emitted reason %q", rec.State, rec.StopReason, emitted)
 	}
 }
+
+// TestRunOwnHoldCancelRecordMatchesEmittedReason (h): the run notices a
+// cancel_run on its hold path and its own held -> cancelled Transition wins.
+// end_thread (B) then loses its Transition but would be first to queue
+// run_stopped; the run wins the run-record swap before B's. The record names
+// the run_stopped actually emitted, and exactly one goes out.
+func TestRunOwnHoldCancelRecordMatchesEmittedReason(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := heldWorld(t)
+	mjti := w.newMJTI()
+	var cancelWritten atomic.Bool
+	defer agent.SetBeforeHoldRecordCASForTest(func(string) error {
+		if !cancelWritten.CompareAndSwap(false, true) {
+			return nil
+		}
+		// Only the record: the run itself notices it after its hold CAS.
+		if res, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 1), time.Now().UTC()); err != nil || res != appcontrols.Applied {
+			t.Errorf("ApplyCancel = %v, %v", res, err)
+		}
+		return nil
+	})()
+	var runID string
+	bAtCAS := make(chan struct{})
+	var bOnce, runOnce atomic.Bool
+	defer agent.SetBeforeCancelHeldRecordCASForTest(func(run string) error {
+		if !bOnce.CompareAndSwap(false, true) {
+			return nil
+		}
+		close(bAtCAS)
+		// Let the run win the record swap first.
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if rec, err := w.records.Get(w.ctx, w.tk, run); err == nil && rec.State == runrecord.StateCancelled {
+				return nil
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Errorf("the run never moved its record to cancelled")
+		return nil
+	})()
+	defer agent.SetAfterHoldCancelTransitionForTest(func(string) error {
+		if !runOnce.CompareAndSwap(false, true) {
+			return nil
+		}
+		go w.endThread(t)
+		select {
+		case <-bAtCAS:
+		case <-time.After(20 * time.Second):
+			t.Errorf("end_thread never reached its record CAS")
+		}
+		return nil
+	})()
+	runID = w.start(mjti)
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
+	if !runOnce.Load() || !bOnce.Load() {
+		t.Fatalf("hooks ran: run %v, end_thread %v", runOnce.Load(), bOnce.Load())
+	}
+	emitted := w.onlyRunStopped(t, runID)
+	if rec := w.runRecord(t, runID); rec.StopReason != emitted {
+		t.Fatalf("run record reason = %q, emitted run_stopped = %q; want equal", rec.StopReason, emitted)
+	}
+}
