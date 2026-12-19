@@ -1726,7 +1726,7 @@ func TestSweeperToleratesStalePendingField(t *testing.T) {
 	asked := waitApprovalRequest(w.ctx, t, w.js, runID)
 	w.reader.fail.Store(true)
 	w.signals.failCancel.Store(true)
-	if err := w.ing.Call(w.ctx, "Run", runID, "DeliveryExhausted",
+	if err := testenv.RelayCall(w.ctx, w.ing, testenv.RelayWorkflow, "Run", runID, "DeliveryExhausted",
 		agent.ApprovalDeliveryExhausted{ApprovalID: asked.ApprovalID}, nil); err != nil {
 		t.Fatalf("DeliveryExhausted: %v", err)
 	}
@@ -1802,7 +1802,7 @@ func TestUndeliverableCancelApprovalStoreDown(t *testing.T) {
 	}
 	w.reader.fail.Store(true)
 	w.signals.failCancel.Store(true)
-	if err := w.ing.Call(w.ctx, "Run", runID, "DeliveryExhausted",
+	if err := testenv.RelayCall(w.ctx, w.ing, testenv.RelayWorkflow, "Run", runID, "DeliveryExhausted",
 		agent.ApprovalDeliveryExhausted{ApprovalID: asked.ApprovalID}, nil); err != nil {
 		t.Fatalf("DeliveryExhausted: %v", err)
 	}

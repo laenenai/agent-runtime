@@ -67,7 +67,7 @@ func TestConfigureSetsVisibilityAndPolicy(t *testing.T) {
 // private one still answers a call from inside an invocation (the relay). An
 // invocation that runs out of a pause policy shows in PausedInvocationsQuery.
 func TestIngressRefusesPrivateHandler(t *testing.T) {
-	ing := testenv.RestateEndpoint(t, probeDefinition(), testenv.Relay())
+	ing := testenv.RestateEndpoint(t, probeDefinition())
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -81,7 +81,7 @@ func TestIngressRefusesPrivateHandler(t *testing.T) {
 		t.Fatalf("Private through the ingress = %v, want a 4xx refusal", err)
 	}
 	got = ""
-	if err := testenv.RelayCall(ctx, ing, testenv.RelayObject, "HandlersProbe", "k", "Private", nil, &got); err != nil || got != "private" {
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "HandlersProbe", "k", "Private", nil, &got); err != nil || got != "private" {
 		t.Fatalf("Private through the relay = %q, %v; want private", got, err)
 	}
 

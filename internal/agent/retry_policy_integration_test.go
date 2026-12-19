@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -18,7 +17,7 @@ func TestRunRetryPolicyRegistered(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs Docker for Restate")
 	}
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&agent.RunWorkflow{}).ConfigureHandler("Run", agent.RunInvocationRetryPolicy()))
+	ing := testenv.RestateEndpoint(t, agent.RunDefinition(&agent.RunWorkflow{}))
 	raw := testenv.RestateAdminGet(t, ing, "/services/Run")
 	type policy struct {
 		InitialInterval string  `json:"initial_interval"`

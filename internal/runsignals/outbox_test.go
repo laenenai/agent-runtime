@@ -735,11 +735,11 @@ func TestRunSignalOutbox(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		seen := len(h.app.requests(run))
-		if err := testenv.RelayCall(ctx, h.ing, testenv.RelayService, runsignals.DeliveryServiceName, "", "Attempt",
+		if err := testenv.RelayCall(ctx, &h.ing, testenv.RelayService, runsignals.DeliveryServiceName, "", "Attempt",
 			runsignals.AttemptInput{TK: h.tk, Run: run, ChainID: oldChain}, nil); err != nil {
 			t.Fatalf("stale Attempt: %v", err)
 		}
-		if err := testenv.RelayCall(ctx, h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Fail",
+		if err := testenv.RelayCall(ctx, &h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Fail",
 			runsignals.FailInput{ChainID: oldChain, SignalID: runsignals.SignalID(run, "approval_requested/aw_1"), Attempt: 1}, nil); err != nil {
 			t.Fatalf("stale Fail: %v", err)
 		}
@@ -782,7 +782,7 @@ func TestRunSignalOutbox(t *testing.T) {
 			{"Ack", runsignals.AckInput{ChainID: head.ChainID, SignalID: runsignals.SignalID(run, "approval_resolved/aw_1/expired"), Attempt: head.Attempt, Result: runsignals.ResultAccepted}},
 		}
 		for _, l := range late {
-			if err := testenv.RelayCall(ctx, h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), l.handler, l.in, nil); err != nil {
+			if err := testenv.RelayCall(ctx, &h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), l.handler, l.in, nil); err != nil {
 				t.Fatalf("late %s: %v", l.handler, err)
 			}
 		}

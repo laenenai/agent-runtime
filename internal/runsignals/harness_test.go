@@ -303,13 +303,12 @@ func newHarness(t *testing.T) *harness {
 		Now:          clock.now,
 	}
 	auditSvc.js = js
-	// Bound as the runtime registers them (ingress-private delivery handlers),
-	// with the relay through which the tests reach those handlers.
+	// Bound as the runtime registers them (ingress-private delivery handlers);
+	// the tests reach those handlers through the endpoint's relay.
 	ing := testenv.RestateEndpoint(t,
 		runsignals.ObjectDefinition(object),
 		runsignals.DeliveryDefinition(delivery),
 		runsignals.AuditDefinition(auditSvc.svc),
-		testenv.Relay(),
 	)
 	return &harness{
 		ing: ing, js: js, approvals: approvals, records: records, backlog: backlog,
@@ -505,7 +504,7 @@ func (h *harness) head(t *testing.T, run string) runsignals.Head {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var out runsignals.Head
-	if err := testenv.RelayCall(ctx, h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Head", nil, &out); err != nil {
+	if err := testenv.RelayCall(ctx, &h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Head", nil, &out); err != nil {
 		t.Fatalf("Head: %v", err)
 	}
 	return out

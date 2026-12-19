@@ -358,7 +358,7 @@ func TestThreadKeepsNoTranscript(t *testing.T) {
 	}
 
 	var keys []string
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "StateKeys", nil, &keys); err != nil {
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "Thread", testThreadKey("t1", "s1"), "StateKeys", nil, &keys); err != nil {
 		t.Fatalf("StateKeys: %v", err)
 	}
 	if len(keys) == 0 {
@@ -412,7 +412,7 @@ func TestThreadStateExpires(t *testing.T) {
 	// finish: under load the run can outlast the TTL, and then the state is
 	// already gone by the time the output is ready.
 	var keys []string
-	if err := ing.Call(ctx, "Thread", testThreadKey("t2", "s2"), "StateKeys", nil, &keys); err != nil {
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "Thread", testThreadKey("t2", "s2"), "StateKeys", nil, &keys); err != nil {
 		t.Fatalf("StateKeys before expiry: %v", err)
 	}
 	if !slices.Contains(keys, "last_used") {
@@ -427,7 +427,7 @@ func TestThreadStateExpires(t *testing.T) {
 	deadline := time.Now().Add(waitBound)
 	for {
 		keys = nil
-		if err := ing.Call(ctx, "Thread", testThreadKey("t2", "s2"), "StateKeys", nil, &keys); err != nil {
+		if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "Thread", testThreadKey("t2", "s2"), "StateKeys", nil, &keys); err != nil {
 			t.Fatalf("StateKeys: %v", err)
 		}
 		if len(keys) == 0 {

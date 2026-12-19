@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -28,11 +27,11 @@ func TestEnsureWithoutNodeTimesOut(t *testing.T) {
 	claimTimeout = 2 * time.Second
 	t.Cleanup(func() { claimTimeout = old })
 
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
+	ing := testenv.RestateEndpoint(t, Definition(&Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
 
 	// No daemon is started, so nothing can claim the session.
 	var a Assignment
-	err := ing.Call(ctx, "SandboxSession", "nocap", "Ensure", EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a)
+	err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "nocap", "Ensure", EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a)
 	if err == nil {
 		t.Fatal("Ensure succeeded without a node")
 	}

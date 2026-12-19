@@ -166,7 +166,7 @@ func TestCausationChain(t *testing.T) {
 			StartedSettings: settings,
 			AppName:         testAppName,
 		}
-		if err := ing.Send(ctx, "Run", in.RunID, "Run", in, nil); err != nil {
+		if err := testenv.RelaySend(ctx, &ing, testenv.RelayWorkflow, "Run", in.RunID, "Run", in); err != nil {
 			t.Fatalf("start run: %v", err)
 		}
 		var out agent.RunOutput

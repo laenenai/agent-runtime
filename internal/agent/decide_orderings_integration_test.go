@@ -211,7 +211,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		StartedSettings: settings,
 		Capabilities:    opts.caps,
 	}
-	if err := ing.Send(ctx, "Run", runID, "Run", in, nil); err != nil {
+	if err := testenv.RelaySend(ctx, &ing, testenv.RelayWorkflow, "Run", runID, "Run", in); err != nil {
 		t.Fatalf("start run: %v", err)
 	}
 	return &orderingHarness{
@@ -421,7 +421,7 @@ func TestDecideOrderings(t *testing.T) {
 		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600})
 		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
 		h.runReader.fail.Store(true)
-		if err := h.ing.Call(ctx, "Run", h.runID, "DeliveryExhausted",
+		if err := testenv.RelayCall(ctx, h.ing, testenv.RelayWorkflow, "Run", h.runID, "DeliveryExhausted",
 			agent.ApprovalDeliveryExhausted{ApprovalID: asked.ApprovalID}, nil); err != nil {
 			t.Fatalf("DeliveryExhausted: %v", err)
 		}

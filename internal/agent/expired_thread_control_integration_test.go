@@ -16,6 +16,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -63,7 +64,7 @@ func (w *cancelWorld) waitThreadStateExpired(t *testing.T) {
 	deadline := time.Now().Add(waitBound)
 	for {
 		var keys []string
-		if err := w.ing.Call(w.ctx, "Thread", w.threadKey, "StateKeys", nil, &keys); err != nil {
+		if err := testenv.RelayCall(w.ctx, w.ing, testenv.RelayObject, "Thread", w.threadKey, "StateKeys", nil, &keys); err != nil {
 			t.Fatalf("StateKeys: %v", err)
 		}
 		if len(keys) == 0 {

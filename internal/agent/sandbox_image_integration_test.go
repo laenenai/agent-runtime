@@ -405,7 +405,7 @@ func TestSkillFilesRestagedAfterRecreate(t *testing.T) {
 				return skillFileCheck
 			case 3:
 				// The sandbox goes away between two tool calls of the run.
-				if err := ing.Call(context.Background(), "SandboxSession", sid, "Destroy", nil, nil); err != nil {
+				if err := testenv.RelayCall(context.Background(), ing, testenv.RelayObject, "SandboxSession", sid, "Destroy", nil, nil); err != nil {
 					t.Errorf("Destroy: %v", err)
 				}
 				return skillFileCheck

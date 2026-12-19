@@ -171,7 +171,7 @@ func TestIssuerRemovalStopsRunsWithPolicy(t *testing.T) {
 	if err := ing.Call(ctx, "Thread", key, "PutSettings", settings, &put); err != nil {
 		t.Fatalf("seed thread settings: %v", err)
 	}
-	if err := ing.Send(ctx, "Run", in.RunID, "Run", in, nil); err != nil {
+	if err := testenv.RelaySend(ctx, &ing, testenv.RelayWorkflow, "Run", in.RunID, "Run", in); err != nil {
 		t.Fatalf("start run: %v", err)
 	}
 

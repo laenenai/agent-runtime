@@ -243,7 +243,7 @@ func (h *keysHarness) run(t *testing.T, runID, tenant string, app telemetry.AppN
 	if err := h.ing.Call(ctx, "Thread", agent.ThreadKey(in.TenantKey, in.ThreadID), "PutSettings", settings, &put); err != nil {
 		t.Fatalf("seed thread settings: %v", err)
 	}
-	if err := h.ing.Send(ctx, "Run", runID, "Run", in, nil); err != nil {
+	if err := testenv.RelaySend(ctx, h.ing, testenv.RelayWorkflow, "Run", runID, "Run", in); err != nil {
 		t.Fatalf("start run: %v", err)
 	}
 	var out agent.RunOutput
@@ -664,7 +664,7 @@ func TestModelAuthErrorBodyNotKept(t *testing.T) {
 	if err := h.ing.Call(ctx, "Thread", agent.ThreadKey(in.TenantKey, in.ThreadID), "PutSettings", settings, &put); err != nil {
 		t.Fatalf("seed thread settings: %v", err)
 	}
-	if err := h.ing.Send(ctx, "Run", in.RunID, "Run", in, nil); err != nil {
+	if err := testenv.RelaySend(ctx, h.ing, testenv.RelayWorkflow, "Run", in.RunID, "Run", in); err != nil {
 		t.Fatalf("start run: %v", err)
 	}
 	var out agent.RunOutput
@@ -776,7 +776,7 @@ func TestAppRunWithoutAppNameRefused(t *testing.T) {
 	if err := h.ing.Call(ctx, "Thread", agent.ThreadKey(in.TenantKey, in.ThreadID), "PutSettings", settings, &put); err != nil {
 		t.Fatalf("seed thread settings: %v", err)
 	}
-	if err := h.ing.Send(ctx, "Run", in.RunID, "Run", in, nil); err != nil {
+	if err := testenv.RelaySend(ctx, h.ing, testenv.RelayWorkflow, "Run", in.RunID, "Run", in); err != nil {
 		t.Fatalf("start run: %v", err)
 	}
 	var out agent.RunOutput

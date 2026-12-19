@@ -836,7 +836,7 @@ func newHoldHarness(t *testing.T, opts holdHarnessOpts) *holdHarness {
 	if err := ing.Call(ctx, "Thread", agent.ThreadKey(tk, at), "PutSettings", settings, &put); err != nil {
 		t.Fatalf("PutSettings: %v", err)
 	}
-	if err := ing.Send(ctx, "Run", runID, "Run", in, nil); err != nil {
+	if err := testenv.RelaySend(ctx, &ing, testenv.RelayWorkflow, "Run", runID, "Run", in); err != nil {
 		t.Fatalf("start run: %v", err)
 	}
 	return &holdHarness{

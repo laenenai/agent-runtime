@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
@@ -39,18 +38,18 @@ func TestDoFencesAbandonedRun(t *testing.T) {
 	defer cancel()
 	nc, js := testenv.NATS(t)
 	fence := &abandonFence{abandoned: "run-abandoned"}
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t), Fence: fence}))
+	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t), Fence: fence}))
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var a session.Assignment
-	if err := ing.Call(ctx, "SandboxSession", "s1", "Ensure", session.EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a); err != nil {
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "s1", "Ensure", session.EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	exec := func(run string) (proto.Result, error) {
 		var r proto.Result
 		cmd := proto.Command{Op: proto.OpExec, RunID: run, Exec: &proto.ExecRequest{Lang: "bash", Code: "echo hi"}}
-		err := ing.Call(ctx, "SandboxSession", "s1", "Do", cmd, &r)
+		err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "s1", "Do", cmd, &r)
 		return r, err
 	}
 	if _, err := exec("run-abandoned"); err == nil || !strings.Contains(err.Error(), "abandoned") {

@@ -8,7 +8,6 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -50,12 +49,12 @@ func TestSandboxSessionEndToEnd(t *testing.T) {
 	defer cancel()
 
 	nc, js := testenv.NATS(t)
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
+	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var a session.Assignment
-	if err := ing.Call(ctx, "SandboxSession", "s1", "Ensure", session.EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a); err != nil {
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "s1", "Ensure", session.EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	if a.Status != session.StatusActive {
@@ -67,7 +66,7 @@ func TestSandboxSessionEndToEnd(t *testing.T) {
 
 	var r proto.Result
 	cmd := proto.Command{Op: proto.OpExec, Exec: &proto.ExecRequest{Lang: "bash", Code: "echo hi"}}
-	if err := ing.Call(ctx, "SandboxSession", "s1", "Do", cmd, &r); err != nil {
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "s1", "Do", cmd, &r); err != nil {
 		t.Fatalf("Do: %v", err)
 	}
 	if r.Error != "" {
@@ -94,7 +93,7 @@ func TestEnsureSwitchesImage(t *testing.T) {
 	defer cancel()
 
 	nc, js := testenv.NATS(t)
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
+	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
@@ -106,7 +105,7 @@ func TestEnsureSwitchesImage(t *testing.T) {
 	ensure := func(image string) session.Assignment {
 		t.Helper()
 		var a session.Assignment
-		if err := ing.Call(ctx, "SandboxSession", sid, "Ensure", session.EnsureRequest{
+		if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", sid, "Ensure", session.EnsureRequest{
 			TenantKey: tenancy.KeyFor("https://issuer.test", tenant),
 			Thread:    thread,
 			Image:     image,
@@ -119,7 +118,7 @@ func TestEnsureSwitchesImage(t *testing.T) {
 		t.Helper()
 		var r proto.Result
 		cmd := proto.Command{Op: proto.OpExec, Exec: &proto.ExecRequest{Lang: lang, Code: code}}
-		if err := ing.Call(ctx, "SandboxSession", sid, "Do", cmd, &r); err != nil {
+		if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", sid, "Do", cmd, &r); err != nil {
 			t.Fatalf("Do(%s): %v", lang, err)
 		}
 		if r.Error != "" {

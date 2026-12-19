@@ -275,18 +275,13 @@ func startR3World(t *testing.T) *r3World {
 		}),
 		restate.Reflect(&runsignals.AuditService{JS: js}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ing}),
-		restate.Reflect(&agent.AppControl{
+		agent.AppControlDefinition(&agent.AppControl{
 			Controls:  appControls,
 			Records:   records,
 			Approvals: approvals,
 			JS:        js,
 			Keys:      keys,
-		}).ConfigureHandler("Cancel", restate.WithInvocationRetryPolicy(
-			restate.WithInitialRetryInterval(200*time.Millisecond),
-			restate.WithRetryIntervalFactor(2),
-			restate.WithMaxRetryInterval(30*time.Second),
-			restate.WithMaxRetryAttempts(30),
-		)),
+		}),
 	)
 	ing.BaseURL = endpoint.BaseURL
 

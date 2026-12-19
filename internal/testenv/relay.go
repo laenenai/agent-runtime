@@ -84,18 +84,18 @@ func (relay) Call(ctx restate.Context, req RelayRequest) (json.RawMessage, error
 	}
 }
 
-// Relay is the test-only service that calls other handlers from inside a
-// Restate invocation. Bind it next to the services under test and call through
-// RelayCall or RelaySend: ingress-private handlers refuse the ingress, so a
-// test that drives one directly must go through a Restate context, as the
-// runtime itself does.
-func Relay() restate.ServiceDefinition { return restate.Reflect(relay{}) }
+// relayDefinition is the test-only service that calls other handlers from
+// inside a Restate invocation. RestateEndpoint binds it next to the services
+// under test; call it through RelayCall or RelaySend. Ingress-private handlers
+// refuse the ingress, so a test that drives one directly must go through a
+// Restate context, as the runtime itself does.
+func relayDefinition() restate.ServiceDefinition { return restate.Reflect(relay{}) }
 
-// RelayCall calls kind service/key/handler with in through the Relay bound on
-// ing's endpoint and decodes the result into out (nil for a handler with no
+// RelayCall calls kind service/key/handler with in through the relay on ing's
+// endpoint and decodes the result into out (nil for a handler with no
 // output; in nil for one with no input). A handler error comes back as the
 // ingress's *restatex.HTTPError.
-func RelayCall(ctx context.Context, ing restatex.Ingress, kind, service, key, handler string, in, out any) error {
+func RelayCall(ctx context.Context, ing *restatex.Ingress, kind, service, key, handler string, in, out any) error {
 	req, err := relayRequest(kind, service, key, handler, in)
 	if err != nil {
 		return err
@@ -114,9 +114,9 @@ func RelayCall(ctx context.Context, ing restatex.Ingress, kind, service, key, ha
 	return nil
 }
 
-// RelaySend sends kind service/key/handler with in one way through the Relay
-// bound on ing's endpoint.
-func RelaySend(ctx context.Context, ing restatex.Ingress, kind, service, key, handler string, in any) error {
+// RelaySend sends kind service/key/handler with in one way through the relay
+// on ing's endpoint.
+func RelaySend(ctx context.Context, ing *restatex.Ingress, kind, service, key, handler string, in any) error {
 	req, err := relayRequest(kind, service, key, handler, in)
 	if err != nil {
 		return err

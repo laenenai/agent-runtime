@@ -43,6 +43,9 @@ var restateAdmins sync.Map
 // the container through testcontainers' host-port forwarding, and registered
 // with force so a reused container never keeps a stale definition.
 //
+// The endpoint also serves the test relay (TestRelay), so a test reaches an ingress-private handler
+// from a Restate context (RelayCall, RelaySend) instead of the ingress.
+//
 // It skips under -short and when no Docker provider is available.
 func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.Ingress {
 	t.Helper()
@@ -51,7 +54,7 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 	}
 	testcontainers.SkipIfProviderIsNotHealthy(t)
 
-	srv := server.NewRestate()
+	srv := server.NewRestate().Bind(relayDefinition())
 	for _, def := range defs {
 		srv = srv.Bind(def)
 	}
