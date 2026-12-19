@@ -56,11 +56,19 @@ type flakyRunSignals struct {
 	real        *runsignals.Object
 	failCancel  atomic.Bool
 	cancelCalls atomic.Int32
+	// inputs are the JSON forms of every Transition input received.
+	inputsMu sync.Mutex
+	inputs   [][]byte
 }
 
 func (*flakyRunSignals) ServiceName() string { return "RunSignals" }
 
 func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.TransitionInput) (runsignals.TransitionResult, error) {
+	if raw, err := json.Marshal(in); err == nil {
+		f.inputsMu.Lock()
+		f.inputs = append(f.inputs, raw)
+		f.inputsMu.Unlock()
+	}
 	if in.From == approvalstate.StatePending && in.To == approvalstate.StateCancelled && f.failCancel.Load() {
 		f.cancelCalls.Add(1)
 		return runsignals.TransitionResult{}, restate.TerminalErrorf("approval store is unavailable")
@@ -268,13 +276,14 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 	if opts.signals {
 		sealer := &runsignals.Sealer{JS: js, Keys: keys}
 		signals.real.Sealer = sealer
-		signals.real.Audit = js
+		signals.real.Audit = true
 		signals.real.InitialBackoff = 100 * time.Millisecond
 		signals.real.MaxBackoff = 500 * time.Millisecond
 		_, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatalf("signing key: %v", err)
 		}
+		defs = append(defs, restate.Reflect(&runsignals.AuditService{JS: js}))
 		defs = append(defs, restate.Reflect(&runsignals.Delivery{
 			Records:      records,
 			Issuers:      reg,

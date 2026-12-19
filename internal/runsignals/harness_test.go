@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 	"github.com/laenenai/agent-runtime/gen/go/app/agents/v1/v1connect"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
@@ -201,6 +204,47 @@ type harness struct {
 	clock     *fakeClock
 	tk        tenancy.Key
 	object    *runsignals.Object
+	sealer    *runsignals.Sealer
+	keys      *toggleKeys
+	audit     *toggleAudit
+}
+
+// toggleKeys is the key manager with a switch that makes every key operation
+// fail, as an unreachable keyring would.
+type toggleKeys struct {
+	keyring.KeyManager
+	fail atomic.Bool
+}
+
+func (k *toggleKeys) GenerateDEK(ctx context.Context, kek keyring.KEKID, id keyring.KeyID) (keyring.DEK, keyring.WrappedDEK, error) {
+	if k.fail.Load() {
+		return keyring.DEK{}, keyring.WrappedDEK{}, errors.New("keyring unavailable")
+	}
+	return k.KeyManager.GenerateDEK(ctx, kek, id)
+}
+
+func (k *toggleKeys) UnwrapDEK(ctx context.Context, w keyring.WrappedDEK) (keyring.DEK, error) {
+	if k.fail.Load() {
+		return keyring.DEK{}, errors.New("keyring unavailable")
+	}
+	return k.KeyManager.UnwrapDEK(ctx, w)
+}
+
+// toggleAudit is the RunSignalAudit service with a switch that makes the
+// audit stream refuse every publish.
+type toggleAudit struct {
+	svc      *runsignals.AuditService
+	js       jetstream.JetStream
+	down     atomic.Bool
+	attempts atomic.Int32
+}
+
+func (a *toggleAudit) publish(ctx context.Context, rec audit.SignalRecord) error {
+	a.attempts.Add(1)
+	if a.down.Load() {
+		return errors.New("audit stream down")
+	}
+	return audit.PublishSignal(ctx, a.js, rec)
 }
 
 func newHarness(t *testing.T) *harness {
@@ -219,7 +263,7 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatalf("runrecord.Open: %v", err)
 	}
-	keys := testenv.Keys(t)
+	keys := &toggleKeys{KeyManager: testenv.Keys(t)}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("key: %v", err)
@@ -236,10 +280,12 @@ func newHarness(t *testing.T) *harness {
 	issuers.set(testIssuer(appURL), nil)
 	clock := &fakeClock{}
 	sealer := &runsignals.Sealer{JS: js, Keys: keys}
+	auditSvc := &toggleAudit{}
+	auditSvc.svc = &runsignals.AuditService{JS: js, Publisher: auditSvc.publish}
 	object := &runsignals.Object{
 		Approvals:      approvals,
 		Sealer:         sealer,
-		Audit:          js,
+		Audit:          true,
 		InitialBackoff: 100 * time.Millisecond,
 		MaxBackoff:     400 * time.Millisecond,
 	}
@@ -251,11 +297,13 @@ func newHarness(t *testing.T) *harness {
 		Sealer:       sealer,
 		Now:          clock.now,
 	}
-	ing := testenv.RestateEndpoint(t, restate.Reflect(object), restate.Reflect(delivery))
+	auditSvc.js = js
+	ing := testenv.RestateEndpoint(t, restate.Reflect(object), restate.Reflect(delivery), restate.Reflect(auditSvc.svc))
 	return &harness{
 		ing: ing, js: js, approvals: approvals, records: records,
 		app: app, appURL: appURL, issuers: issuers, clock: clock,
 		tk: tenancy.KeyFor(testIss, testTenant), object: object,
+		sealer: sealer, keys: keys, audit: auditSvc,
 	}
 }
 
@@ -355,6 +403,13 @@ func (h *harness) request(t *testing.T, run, approval, tool, args string) runsig
 	if err != nil {
 		t.Fatalf("ApprovalRequested: %v", err)
 	}
+	// The run seals approval_requested itself before it calls Transition.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sealed, err := h.sealer.SealSignal(ctx, h.tk, "at_"+run, run, sig)
+	if err != nil {
+		t.Fatalf("SealSignal: %v", err)
+	}
 	h.transition(t, run, runsignals.TransitionInput{
 		ApprovalKey: h.approvalKey(t, run, approval),
 		From:        runsignals.StateNone,
@@ -362,7 +417,7 @@ func (h *harness) request(t *testing.T, run, approval, tool, args string) runsig
 		Author:      "run:" + run,
 		ActionHash:  mustActionHash(t, tool, args),
 		Binding:     h.binding(run),
-		Signals:     []runsignals.Signal{sig},
+		Signals:     []runsignals.Signal{sealed},
 	})
 	return sig
 }

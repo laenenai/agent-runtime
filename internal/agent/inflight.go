@@ -261,6 +261,13 @@ func stopAppInFlight(ctx context.Context, stop *controls.AppStop, ing Ingress) {
 			slog.Warn("agent: cancel app-stopped approval: run signals key", "error", err)
 			continue
 		}
+		// The app learns the approval is gone from approval_resolved
+		// {cancelled}, enqueued by the same Transition (§17).
+		resolved, err := runsignals.ApprovalResolved(e.run, e.approval.id, runsignals.OutcomeCancelled)
+		if err != nil {
+			slog.Warn("agent: cancel app-stopped approval: signal", "error", err)
+			continue
+		}
 		callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
 		author := "appstop:" + stop.Tenant.String() + ":" + stop.Kind + ":" + strconv.FormatUint(stop.Seq, 10)
 		var res runsignals.TransitionResult
@@ -270,6 +277,7 @@ func stopAppInFlight(ctx context.Context, stop *controls.AppStop, ing Ingress) {
 			To:          approvalstate.StateCancelled,
 			Author:      author,
 			Outcome:     stopAppStopped,
+			Signals:     []runsignals.Signal{resolved},
 		}, &res)
 		if err != nil {
 			cancel()

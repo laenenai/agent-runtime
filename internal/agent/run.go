@@ -560,7 +560,12 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// approval is resolved first, then the final event is published, then
 		// the signal is enqueued by a journaled call right after it.
 		stopReason := runsignals.ReasonFailed
-		if cancelled {
+		switch {
+		case d.operatorStopped:
+			// An operator's kill switch is a policy stop (outcome stopped),
+			// not a cancel: such a run still lands (ruling on P-1).
+			stopReason = runsignals.ReasonPolicy
+		case cancelled:
 			reason, rerr := d.cancelStopReason()
 			if rerr != nil {
 				return RunOutput{}, rerr
@@ -1426,6 +1431,9 @@ type durableRun struct {
 	// step resolves it before run_stopped (W4-1).
 	pendingRequest *runsignals.Signal
 	lastApprovalID string
+	// operatorStopped marks a run an operator's runs or model kill switch
+	// ended at a decision point; its run_stopped reason is policy.
+	operatorStopped bool
 }
 
 // skillActivation is what choosing an activated skill's image changed: the

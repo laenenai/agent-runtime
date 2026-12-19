@@ -30,7 +30,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
@@ -74,10 +73,20 @@ const (
 	sealTimeout  = 10 * time.Second
 )
 
-// afterTransitionCASForTest is invoked after the approval record changed and
-// before the transition's signals are enqueued. It exists only in the test
-// binary so a test can kill the handler between the two (SIG-15).
-var afterTransitionCASForTest func(approvalKey string) error
+// afterTransitionKVWriteForTest is invoked inside the CAS step, after the
+// approval store answered and before the step's result is journaled. A
+// non-nil error makes Restate retry the step, as a crash after the KV write
+// would. onAlreadyMineForTest is invoked when a retried step finds the record
+// already in its target state by its own author. Both exist only in the test
+// binary (SIG-15).
+var (
+	afterTransitionKVWriteForTest func(approvalKey string, won bool) error
+	onAlreadyMineForTest          func(approvalKey string)
+)
+
+// sealRetryDuration bounds the seal step's retries: at most a third of a
+// caller's 10 s budget (§17).
+var sealRetryDuration = 3 * time.Second
 
 // Binding is what delivery needs to address and authorise a run's signals: the
 // call token's run binding (§2.5), the internal thread id that addresses the
@@ -216,9 +225,11 @@ type Object struct {
 	// Sealer seals pending bodies. Without it the object changes approval
 	// records but queues no signal.
 	Sealer *Sealer
-	// Audit is the JetStream handle of the audit stream; nil skips the audit
-	// record (a test that does not configure one).
-	Audit jetstream.JetStream
+	// Audit sends anomaly records (a drop, a STALE answer, an exhausted seq)
+	// to the RunSignalAudit service as one-way messages, so a slow or failing
+	// audit stream never holds the object's lock. False writes none (a test
+	// that does not register the service).
+	Audit bool
 	// InitialBackoff and MaxBackoff bound the delay between failed attempts;
 	// zero means 1 s and 5 minutes.
 	InitialBackoff time.Duration
@@ -265,6 +276,19 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	if in.Author == "" {
 		return TransitionResult{}, restate.TerminalErrorf("run signals: transition author is required")
 	}
+	// The signals are sealed before the record changes: a store that cannot
+	// seal answers Unavailable and leaves the approval record as it was.
+	var st outbox
+	withSignals := in.Binding != nil || len(in.Signals) > 0
+	if withSignals {
+		if st, err = o.load(ctx); err != nil {
+			return TransitionResult{}, err
+		}
+		bind(&st, in.Binding)
+		if in.Signals, err = o.prepare(ctx, tk, run, &st, in.Signals); err != nil {
+			return TransitionResult{}, err
+		}
+	}
 	var res TransitionResult
 	if in.From == "" || in.From == StateNone {
 		if in.To != approvalstate.StatePending {
@@ -296,7 +320,16 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 			if err != nil {
 				return TransitionResult{}, transportError(err)
 			}
+			if afterTransitionKVWriteForTest != nil {
+				if err := afterTransitionKVWriteForTest(approvalKey, won); err != nil {
+					return TransitionResult{}, err
+				}
+			}
 			if !won && current.State == in.To && current.Author == in.Author {
+				// A retried step whose first try wrote the record: already mine.
+				if onAlreadyMineForTest != nil {
+					onAlreadyMineForTest(approvalKey)
+				}
 				won = true
 			}
 			return TransitionResult{Won: won, Current: current}, nil
@@ -305,19 +338,9 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	if err != nil {
 		return TransitionResult{}, err
 	}
-	if afterTransitionCASForTest != nil {
-		if err := afterTransitionCASForTest(approvalKey); err != nil {
-			return TransitionResult{}, err
-		}
-	}
-	if in.Binding == nil && len(in.Signals) == 0 {
+	if !withSignals {
 		return res, nil
 	}
-	st, err := o.load(ctx)
-	if err != nil {
-		return TransitionResult{}, err
-	}
-	bind(&st, in.Binding)
 	if res.Current.State == in.To {
 		if err := o.enqueue(ctx, tk, run, &st, in.Signals); err != nil {
 			return TransitionResult{}, err
@@ -339,7 +362,11 @@ func (o *Object) Enqueue(ctx restate.ObjectContext, in EnqueueInput) error {
 		return err
 	}
 	bind(&st, in.Binding)
-	if err := o.enqueue(ctx, tk, run, &st, in.Signals); err != nil {
+	signals, err := o.prepare(ctx, tk, run, &st, in.Signals)
+	if err != nil {
+		return err
+	}
+	if err := o.enqueue(ctx, tk, run, &st, signals); err != nil {
 		return err
 	}
 	restate.Set(ctx, stateOutbox, st)
@@ -393,9 +420,7 @@ func (o *Object) Ack(ctx restate.ObjectContext, in AckInput) error {
 	if outcome == telemetry.SignalStale {
 		// With one in flight and signal_id checked first, STALE means a
 		// runtime fault: record it as an anomaly.
-		if err := o.auditStep(ctx, tk, run, audit.SignalStale, head.ID, []string{head.Kind}); err != nil {
-			return err
-		}
+		o.sendAudit(ctx, tk, run, audit.SignalStale, head.ID, []string{head.Kind})
 	}
 	advance(ctx, tk, run, &st)
 	restate.Set(ctx, stateOutbox, st)
@@ -465,9 +490,7 @@ func (o *Object) Drop(ctx restate.ObjectContext, in DropInput) error {
 	if err := countStep(ctx, app, outcome, int64(len(st.Queue))); err != nil {
 		return err
 	}
-	if err := o.auditStep(ctx, tk, run, auditOutcome, st.Queue[0].ID, kinds); err != nil {
-		return err
-	}
+	o.sendAudit(ctx, tk, run, auditOutcome, st.Queue[0].ID, kinds)
 	st.Queue = nil
 	st.ChainID = ""
 	st.Attempt = 0
@@ -499,26 +522,81 @@ func bind(st *outbox, b *Binding) {
 	st.Binding = &copied
 }
 
-// enqueue queues each new signal with the next seq, sealing its body in a
-// journaled step, and starts a delivery chain when none is in flight.
-func (o *Object) enqueue(ctx restate.ObjectContext, tk tenancy.Key, run string, st *outbox, signals []Signal) error {
+// queueable reports whether a signal would be queued now: new, for an app
+// with the signals capability, with a sealer configured.
+func (o *Object) queueable(st *outbox, sig Signal) bool {
+	if _, seen := st.Seen[sig.ID]; seen {
+		return false
+	}
+	// No signals capability in the thread's snapshot: the app reconciles
+	// through GetRunStatus and receives no signal (§17).
+	return st.Binding.HasSignals()
+}
+
+// prepare checks every signal's id against its run and transition and seals
+// the bodies that would be queued and are not sealed yet, in one journaled
+// step retried for at most sealRetryDuration. On final failure it answers
+// Unavailable (503) before anything changed.
+func (o *Object) prepare(ctx restate.ObjectContext, tk tenancy.Key, run string, st *outbox, signals []Signal) ([]Signal, error) {
+	out := make([]Signal, 0, len(signals))
+	var toSeal []int
 	for _, sig := range signals {
 		transition, err := transitionOf(sig)
 		if err != nil {
-			return restate.ToTerminalError(err)
+			return nil, restate.ToTerminalError(err)
 		}
 		if sig.ID != SignalID(run, transition) {
-			return restate.TerminalErrorf("run signals: signal id does not match its run and body")
+			return nil, restate.TerminalErrorf("run signals: signal id does not match its run and body")
 		}
-		if _, seen := st.Seen[sig.ID]; seen {
+		if len(sig.Sealed) == 0 && o.queueable(st, sig) {
+			toSeal = append(toSeal, len(out))
+		}
+		out = append(out, sig)
+	}
+	if len(toSeal) == 0 {
+		return out, nil
+	}
+	if !o.Sealer.configured() {
+		warnUnsealed()
+		return out, nil
+	}
+	at := st.Binding.AT
+	sealed, err := restate.Run(ctx, func(rc restate.RunContext) ([][]byte, error) {
+		cctx, cancel := context.WithTimeout(rc, sealTimeout)
+		defer cancel()
+		res := make([][]byte, 0, len(toSeal))
+		for _, i := range toSeal {
+			b, err := o.Sealer.seal(cctx, tk, at, run, out[i])
+			if err != nil {
+				return nil, errors.New("run signals: seal the signal body")
+			}
+			res = append(res, b)
+		}
+		return res, nil
+	}, restate.WithMaxRetryDuration(sealRetryDuration), restate.WithInitialRetryInterval(100*time.Millisecond))
+	if err != nil {
+		return nil, restate.ToTerminalError(errors.New("run signals: the signal store is unavailable"),
+			restate.WithErrorCode(http.StatusServiceUnavailable))
+	}
+	for j, i := range toSeal {
+		out[i].Sealed = sealed[j]
+		out[i].Payload = nil
+	}
+	return out, nil
+}
+
+// enqueue queues each new, sealed signal with the next seq and starts a
+// delivery chain when none is in flight. Signals arrive sealed from prepare
+// (or from the caller, which sealed approval_requested itself).
+func (o *Object) enqueue(ctx restate.ObjectContext, tk tenancy.Key, run string, st *outbox, signals []Signal) error {
+	for _, sig := range signals {
+		if !o.queueable(st, sig) {
 			continue
 		}
-		if !st.Binding.HasSignals() {
-			// No signals capability in the thread's snapshot: the app
-			// reconciles through GetRunStatus and receives no signal (§17).
-			continue
-		}
-		if !o.Sealer.configured() {
+		if len(sig.Sealed) == 0 || !o.Sealer.configured() {
+			// An object without a sealer is not configured for signals (no
+			// delivery service runs beside it): nothing is queued, and
+			// plaintext never rests here.
 			warnUnsealed()
 			continue
 		}
@@ -526,27 +604,12 @@ func (o *Object) enqueue(ctx restate.ObjectContext, tk tenancy.Key, run string, 
 			if err := countStep(ctx, st.Binding.appName(), telemetry.SignalSeqExhausted, 1); err != nil {
 				return err
 			}
-			if err := o.auditStep(ctx, tk, run, audit.SignalSeqExhausted, sig.ID, []string{sig.Kind}); err != nil {
-				return err
-			}
+			o.sendAudit(ctx, tk, run, audit.SignalSeqExhausted, sig.ID, []string{sig.Kind})
 			continue
-		}
-		at := st.Binding.AT
-		sealed, err := restate.Run(ctx, func(rc restate.RunContext) ([]byte, error) {
-			cctx, cancel := context.WithTimeout(rc, sealTimeout)
-			defer cancel()
-			out, err := o.Sealer.seal(cctx, tk, at, run, sig)
-			if err != nil {
-				return nil, errors.New("run signals: seal the signal body")
-			}
-			return out, nil
-		})
-		if err != nil {
-			return err
 		}
 		st.Counter++
 		st.Seen[sig.ID] = st.Counter
-		st.Queue = append(st.Queue, Queued{ID: sig.ID, Kind: sig.Kind, Seq: st.Counter, Sealed: sealed})
+		st.Queue = append(st.Queue, Queued{ID: sig.ID, Kind: sig.Kind, Seq: st.Counter, Sealed: sig.Sealed})
 	}
 	if st.ChainID == "" && len(st.Queue) > 0 {
 		st.ChainID = restate.UUID(ctx).String()
@@ -607,32 +670,24 @@ func countStep(ctx restate.Context, app telemetry.AppName, outcome telemetry.Sig
 	return err
 }
 
-// auditStep writes one signal audit record inside a journaled step. The event
-// id is derived from the run, the outcome and the head's signal id, so a
-// retried publish is deduplicated by the stream.
-func (o *Object) auditStep(ctx restate.Context, tk tenancy.Key, run, outcome, signalID string, kinds []string) error {
-	if o.Audit == nil {
-		return nil
+// sendAudit sends one signal audit record to the RunSignalAudit service as a
+// one-way message: the object's lock is never held while the audit stream is
+// slow or down, and the service retries on its own. The event id is derived
+// from the run, the outcome and the head's signal id, so a retried publish is
+// deduplicated by the stream.
+func (o *Object) sendAudit(ctx restate.ObjectContext, tk tenancy.Key, run, outcome, signalID string, kinds []string) {
+	if !o.Audit {
+		return
 	}
 	sum := sha256.Sum256([]byte(run + "\x00" + outcome + "\x00" + signalID))
-	eventID := "sig-" + hex.EncodeToString(sum[:])[:40]
-	_, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
-		cctx, cancel := context.WithTimeout(rc, auditTimeout)
-		defer cancel()
-		if err := audit.PublishSignal(cctx, o.Audit, audit.SignalRecord{
-			TenantKey: tk,
-			Run:       run,
-			Outcome:   outcome,
-			Kinds:     kinds,
-			Count:     len(kinds),
-			At:        time.Now().UTC(),
-			EventID:   eventID,
-		}); err != nil {
-			return struct{}{}, errors.New("run signals: publish the audit record")
-		}
-		return struct{}{}, nil
+	restate.ServiceSend(ctx, AuditServiceName, "Publish").Send(audit.SignalRecord{
+		TenantKey: tk,
+		Run:       run,
+		Outcome:   outcome,
+		Kinds:     kinds,
+		Count:     len(kinds),
+		EventID:   "sig-" + hex.EncodeToString(sum[:])[:40],
 	})
-	return err
 }
 
 var unsealedOnce sync.Once

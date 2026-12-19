@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
@@ -113,33 +115,68 @@ type cancelDecision struct {
 	Reason string `json:"reason"`
 }
 
+// cancelReasonRetryDuration bounds the retries of cancelStopReason's reads. It
+// is a variable so a test can exhaust it quickly.
+var cancelReasonRetryDuration = 30 * time.Second
+
+// errCancelReasonRead marks a failed read; the step is retried.
+var errCancelReasonRead = errors.New("agent: read why the run was cancelled")
+
 // cancelStopReason reads, in one journaled step, why a cancelled run stopped:
 // the app's cancel_run of this run's mjti (stopped_by_app), the app's
-// end_thread of its thread (thread_ended), or otherwise an operator kill
-// (stopped_by_operator). A record that cannot be read is not evidence of the
-// app's cancel, so the operator reason remains.
+// end_thread of its thread (thread_ended), an operator's runs or model kill
+// switch (policy: such a run is stopped, not cancelled), or otherwise an
+// operator's cancel of this one run (stopped_by_operator). A failed read is
+// never taken as "nothing found": the step is retried for up to
+// cancelReasonRetryDuration, and if the stores stay unreadable the reason is
+// controls_unavailable, the closed list's reason for exactly that.
 func (d *durableRun) cancelStopReason() (string, error) {
-	if d.w.AppControls == nil || !d.appThread {
+	if !d.appThread {
 		return runsignals.ReasonStoppedByOperator, nil
 	}
 	at := d.internalThreadID()
 	issuerKey := tenancy.IssuerKeyFor(d.startedSettings.Iss)
 	dec, err := restate.Run(d.ctx, func(rc restate.RunContext) (cancelDecision, error) {
-		cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
-		defer cancel()
-		if d.mjti != "" {
-			if cancelled, err := d.w.AppControls.Cancelled(cctx, d.tenantKey, at, d.mjti, time.Now().UTC()); err == nil && cancelled {
-				return cancelDecision{Reason: runsignals.ReasonStoppedByApp}, nil
+		if d.w.AppControls != nil {
+			cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
+			defer cancel()
+			if d.mjti != "" {
+				cancelled, err := d.w.AppControls.Cancelled(cctx, d.tenantKey, at, d.mjti, time.Now().UTC())
+				if err != nil {
+					return cancelDecision{}, errCancelReasonRead
+				}
+				if cancelled {
+					return cancelDecision{Reason: runsignals.ReasonStoppedByApp}, nil
+				}
+			}
+			if d.startedSettings.Iss != "" {
+				ended, err := d.w.AppControls.Ended(cctx, issuerKey, at)
+				if err != nil {
+					return cancelDecision{}, errCancelReasonRead
+				}
+				if ended {
+					return cancelDecision{Reason: runsignals.ReasonThreadEnded}, nil
+				}
 			}
 		}
-		if d.startedSettings.Iss != "" {
-			if ended, err := d.w.AppControls.Ended(cctx, issuerKey, at); err == nil && ended {
-				return cancelDecision{Reason: runsignals.ReasonThreadEnded}, nil
+		if d.w.Controls != nil {
+			snapshot := d.w.Controls.Snapshot()
+			now := time.Now().UTC()
+			if _, ok := snapshot.Stopped(controls.KindRuns, "", d.tenantKey, now); ok {
+				return cancelDecision{Reason: runsignals.ReasonPolicy}, nil
+			}
+			if _, ok := snapshot.Stopped(controls.KindModel, d.model, d.tenantKey, now); ok {
+				return cancelDecision{Reason: runsignals.ReasonPolicy}, nil
 			}
 		}
 		return cancelDecision{Reason: runsignals.ReasonStoppedByOperator}, nil
-	})
+	}, restate.WithMaxRetryDuration(cancelReasonRetryDuration),
+		restate.WithInitialRetryInterval(100*time.Millisecond),
+		restate.WithMaxRetryInterval(2*time.Second))
 	if err != nil {
+		if restate.IsTerminalError(err) {
+			return runsignals.ReasonControlsUnavailable, nil
+		}
 		return "", err
 	}
 	return dec.Reason, nil
@@ -191,4 +228,32 @@ func (d *durableRun) emitRunStopped(reason string) error {
 		return fmt.Errorf("agent: enqueue run_stopped: %w", err)
 	}
 	return nil
+}
+
+// sealTimeout bounds the run's seal step.
+const signalSealTimeout = 10 * time.Second
+
+// sealSignal seals a signal's body with the run's keys in a journaled step, so
+// the body's plaintext (approval_requested's arguments) never becomes the
+// Restate input of the outbox's Transition (§17). It reports false when the
+// run has no key store, in which case the signal is not sent at all.
+func (d *durableRun) sealSignal(sig runsignals.Signal) (runsignals.Signal, bool, error) {
+	sealer := &runsignals.Sealer{JS: d.w.JS, Keys: d.w.Keys}
+	if !sealer.Configured() || !d.appThread {
+		return runsignals.Signal{}, false, nil
+	}
+	at := d.internalThreadID()
+	sealed, err := restate.Run(d.ctx, func(rc restate.RunContext) (runsignals.Signal, error) {
+		cctx, cancel := context.WithTimeout(rc, signalSealTimeout)
+		defer cancel()
+		out, err := sealer.SealSignal(cctx, d.tenantKey, at, d.runID, sig)
+		if err != nil {
+			return runsignals.Signal{}, errors.New("agent: seal the approval signal")
+		}
+		return out, nil
+	})
+	if err != nil {
+		return runsignals.Signal{}, false, err
+	}
+	return sealed, true, nil
 }

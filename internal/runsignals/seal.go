@@ -116,3 +116,25 @@ func setBody(req *agentsv1.ReportRunSignalRequest, body proto.Message) {
 		req.Body = &agentsv1.ReportRunSignalRequest_RunStopped{RunStopped: b}
 	}
 }
+
+// SealSignal seals sig's body on the caller's side (the run, which holds the
+// keys) and returns the signal carrying only the sealed bytes and its
+// transition: the body's plaintext never becomes a Restate invocation input.
+// at is the run's internal thread id, the address of its keys.
+func (s *Sealer) SealSignal(ctx context.Context, tk tenancy.Key, at, run string, sig Signal) (Signal, error) {
+	transition, err := transitionOf(sig)
+	if err != nil {
+		return Signal{}, err
+	}
+	if sig.ID != SignalID(run, transition) {
+		return Signal{}, errors.New("runsignals: signal id does not match its run and body")
+	}
+	sealed, err := s.seal(ctx, tk, at, run, sig)
+	if err != nil {
+		return Signal{}, err
+	}
+	return Signal{ID: sig.ID, MJTI: sig.MJTI, Kind: sig.Kind, Sealed: sealed, Transition: transition}, nil
+}
+
+// Configured reports whether the sealer has its stores.
+func (s *Sealer) Configured() bool { return s.configured() }

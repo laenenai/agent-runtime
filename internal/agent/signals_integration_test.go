@@ -329,11 +329,11 @@ func TestSignalCrashBetweenEventAndEnqueue(t *testing.T) {
 	}
 }
 
-// TestSignalBeforeSendMessageResponse (SIG-10, runtime side): approval
-// signals are keyed by the message token's jti, so the app can apply a signal
-// before it has the SendMessage response that names the run: the body's mjti
-// equals the call token's and the message token's jti, and the run id is the
-// one SendMessage returned.
+// TestSignalBeforeSendMessageResponse (SIG-10, runtime side): the gateway's
+// SendMessage response is held back until the app has received the run's
+// approval_requested, and the test asserts that order: the signal arrives
+// first, keyed by the message token's jti (the body's mjti equals the call
+// token's), naming the run id that SendMessage then returns.
 func TestSignalBeforeSendMessageResponse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -344,10 +344,27 @@ func TestSignalBeforeSendMessageResponse(t *testing.T) {
 		script:   approvalScript,
 		signals:  true,
 	})
+	w.sender.afterCall = func(service, handler string, err error) error {
+		if err != nil || service != "Thread" || handler != "Send" {
+			return err
+		}
+		deadline := time.Now().Add(45 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(w.app.AllSignals()) > 0 {
+				return nil
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return errors.New("no signal before the SendMessage response")
+	}
 	mjti := w.newMJTI()
 	runID := w.start(mjti)
+	returned := time.Now()
 	sigs := w.waitSignals(t, runID, 1)
 	requireSignals(t, sigs, mjti, "requested")
+	if !sigs[0].At.Before(returned) {
+		t.Fatalf("signal arrived at %v, after SendMessage returned at %v", sigs[0].At, returned)
+	}
 	if sigs[0].Req.GetRunId() != runID {
 		t.Fatalf("run id = %s, want %s", sigs[0].Req.GetRunId(), runID)
 	}

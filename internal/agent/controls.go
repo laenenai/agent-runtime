@@ -517,6 +517,7 @@ func (d *durableRun) checkRunStart() error {
 		return err
 	}
 	if stopped {
+		d.operatorStopped = true
 		return restate.TerminalErrorf("runs are stopped for this tenant: %s", sw.Reason)
 	}
 	// A cancel record from the authoritative KV is checked before any model
@@ -548,11 +549,13 @@ func (d *durableRun) checkModelStep() error {
 	if sw, stopped, err := d.stopped(controls.KindRuns, ""); err != nil {
 		return err
 	} else if stopped {
+		d.operatorStopped = true
 		return restate.TerminalErrorf("model stopped: %s", sw.Reason)
 	}
 	if sw, stopped, err := d.stopped(controls.KindModel, d.model); err != nil {
 		return err
 	} else if stopped {
+		d.operatorStopped = true
 		return restate.TerminalErrorf("model stopped: %s", sw.Reason)
 	}
 	if cancelled, err := d.checkCancelled(); err != nil {

@@ -102,6 +102,8 @@ type Signal struct {
 	SSeq   uint64
 	MJTI   string
 	Result agentsv1.ReportRunSignalResponse_Result
+	// At is when the fake received the request.
+	At time.Time
 }
 
 // Start runs a fake App until the test finishes. The ES256 key is generated
@@ -650,6 +652,7 @@ func (h runSignalsHandler) ReportRunSignal(_ context.Context, req *connect.Reque
 	}
 	h.k.signals = append(h.k.signals, Signal{
 		Req: req.Msg, Scope: claims.Scope, Sig: claims.Sig, SSeq: claims.SSeq, MJTI: claims.MJTI, Result: result,
+		At: time.Now(),
 	})
 	return connect.NewResponse(&agentsv1.ReportRunSignalResponse{Result: result}), nil
 }
@@ -666,4 +669,11 @@ func (k *App) Signals(run string) []Signal {
 		}
 	}
 	return out
+}
+
+// AllSignals returns every ReportRunSignal request received, in arrival order.
+func (k *App) AllSignals() []Signal {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return append([]Signal(nil), k.signals...)
 }

@@ -372,8 +372,9 @@ func run() error {
 		Bind(restate.Reflect(workflow)).
 		Bind(restate.Reflect(&agent.ThreadObject{})).
 		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
-		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: signalSealer, Audit: js})).
+		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: signalSealer, Audit: true})).
 		Bind(restate.Reflect(signalDelivery)).
+		Bind(restate.Reflect(&runsignals.AuditService{JS: js})).
 		Bind(restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress})).
 		Bind(restate.Reflect(&agent.AppControl{
 			Controls: appControls,

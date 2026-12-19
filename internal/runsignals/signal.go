@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -77,26 +78,34 @@ func SignalID(run, transition string) string {
 // is the body: *agentsv1.ApprovalRequestedSignal, *agentsv1.ApprovalResolvedSignal
 // or *agentsv1.RunStoppedSignal. The object assigns seq; MJTI is filled from
 // the run's binding when empty.
+//
+// A caller that carries content sends the body sealed (Sealed, from
+// SealSignal) with its Transition, so plaintext never travels as a Restate
+// invocation input; Payload is then nil.
 type Signal struct {
-	ID      string        `json:"id,omitempty"`
-	MJTI    string        `json:"mjti,omitempty"`
-	Kind    string        `json:"kind,omitempty"`
-	Payload proto.Message `json:"-"`
+	ID         string        `json:"id,omitempty"`
+	MJTI       string        `json:"mjti,omitempty"`
+	Kind       string        `json:"kind,omitempty"`
+	Payload    proto.Message `json:"-"`
+	Sealed     []byte        `json:"-"`
+	Transition string        `json:"-"`
 }
 
 // signalWire is Signal's JSON form: the payload as its proto encoding, so the
 // body crosses Restate byte for byte.
 type signalWire struct {
-	ID      string `json:"id,omitempty"`
-	MJTI    string `json:"mjti,omitempty"`
-	Kind    string `json:"kind,omitempty"`
-	Payload []byte `json:"payload,omitempty"`
+	ID         string `json:"id,omitempty"`
+	MJTI       string `json:"mjti,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Payload    []byte `json:"payload,omitempty"`
+	Sealed     []byte `json:"sealed,omitempty"`
+	Transition string `json:"transition,omitempty"`
 }
 
 // MarshalJSON encodes the payload with proto.Marshal.
 func (s Signal) MarshalJSON() ([]byte, error) {
-	w := signalWire{ID: s.ID, MJTI: s.MJTI, Kind: s.Kind}
-	if s.Payload != nil {
+	w := signalWire{ID: s.ID, MJTI: s.MJTI, Kind: s.Kind, Sealed: s.Sealed, Transition: s.Transition}
+	if s.Payload != nil && len(s.Sealed) == 0 {
 		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(s.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("runsignals: encode signal body: %w", err)
@@ -112,8 +121,8 @@ func (s *Signal) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
 	}
-	*s = Signal{ID: w.ID, MJTI: w.MJTI, Kind: w.Kind}
-	if w.Payload == nil && w.Kind == "" {
+	*s = Signal{ID: w.ID, MJTI: w.MJTI, Kind: w.Kind, Sealed: w.Sealed, Transition: w.Transition}
+	if len(w.Sealed) > 0 || (w.Payload == nil && w.Kind == "") {
 		return nil
 	}
 	msg, err := newBody(w.Kind)
@@ -275,6 +284,15 @@ func RunStopped(run, reason string) (Signal, error) {
 // transitionOf recomputes the transition string a signal's body names, so the
 // object can check a signal's id against its run before queueing it.
 func transitionOf(sig Signal) (string, error) {
+	if len(sig.Sealed) > 0 {
+		// A body the caller sealed is opaque here; its transition travels
+		// beside it and must name the signal's kind.
+		kind, _, _ := strings.Cut(sig.Transition, "/")
+		if sig.Transition == "" || kind != sig.Kind {
+			return "", errors.New("runsignals: sealed signal has no matching transition")
+		}
+		return sig.Transition, nil
+	}
 	switch body := sig.Payload.(type) {
 	case *agentsv1.ApprovalRequestedSignal:
 		if sig.Kind != KindApprovalRequested {

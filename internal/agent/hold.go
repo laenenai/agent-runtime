@@ -316,7 +316,16 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 	if !heldWon {
 		// The approval CAS already won and the run is not cancelled, yet the
 		// run record is no longer running: retrying the invocation cannot
-		// produce a held run, so end it with this fixed terminal reason.
+		// produce a held run, so end it with this fixed terminal reason. The
+		// app already got approval_resolved{held}; withdraw the held approval
+		// (held -> cancelled, with its signal) before the run's run_stopped,
+		// so the app is not left holding it.
+		if _, err := d.transitionApproval(approvalID, approvalstate.StateHeld, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
+			return "", "", err
+		}
+		if err := d.discardHeldState(d.threadID); err != nil {
+			return "", "", err
+		}
 		return "", "", restate.TerminalErrorf("agent: hold run record did not move to held")
 	}
 	if err := d.publishApprovalResolvedHeld(stepID, approvalID, heldUntil); err != nil {

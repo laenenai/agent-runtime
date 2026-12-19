@@ -470,7 +470,14 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		if err != nil {
 			return "", "", err
 		}
-		d.pendingRequest = &request
+		sealed, ok, err := d.sealSignal(request)
+		if err != nil {
+			return "", "", err
+		}
+		d.pendingRequest = nil
+		if ok {
+			d.pendingRequest = &sealed
+		}
 		d.lastApprovalID = approvalID
 		if _, err := d.transitionApproval(approvalID, runsignals.StateNone, approvalstate.StatePending, runAuthor, "", "", "", actionHash); err != nil {
 			return "", "", err

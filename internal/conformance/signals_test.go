@@ -56,7 +56,7 @@ var signalsCovered = map[string][]string{
 	"SIG-15": {"internal/runsignals.TestRunSignalOutbox/TestHeldTransitionCrashAfterCAS"},
 	"SIG-17": {"internal/agent.TestRunningRunCancelledWhileWaiting"},
 	"SIG-18": {"internal/runsignals.TestRunSignalOutbox/TestTransitionNotBlockedByDelivery"},
-	"SIG-19": {"internal/runsignals.TestRunSignalOutbox/TestHoldSignalNeverAfterCancel"},
+	"SIG-19": {"internal/agent.TestHoldSignalNeverAfterCancel"},
 	"SIG-20": {
 		"internal/agent.TestRunSeesCancelBeforeHandlerTransition",
 		"internal/agent.TestRunningRunCancelledWhileWaiting",

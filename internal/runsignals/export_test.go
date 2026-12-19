@@ -1,11 +1,35 @@
 package runsignals
 
-// SetAfterTransitionCASForTest installs the hook run between a transition's
-// record change and its enqueue, and returns a function restoring the old one.
-func SetAfterTransitionCASForTest(f func(approvalKey string) error) func() {
-	prev := afterTransitionCASForTest
-	afterTransitionCASForTest = f
-	return func() { afterTransitionCASForTest = prev }
+import "time"
+
+// SetAfterTransitionKVWriteForTest installs the hook run inside the CAS step
+// after the store answered, and returns a function restoring the old one.
+func SetAfterTransitionKVWriteForTest(f func(approvalKey string, won bool) error) func() {
+	prev := afterTransitionKVWriteForTest
+	afterTransitionKVWriteForTest = f
+	return func() { afterTransitionKVWriteForTest = prev }
+}
+
+// SetOnAlreadyMineForTest installs the hook run when a retried CAS step finds
+// the record already in its target state by its own author.
+func SetOnAlreadyMineForTest(f func(approvalKey string)) func() {
+	prev := onAlreadyMineForTest
+	onAlreadyMineForTest = f
+	return func() { onAlreadyMineForTest = prev }
+}
+
+// SetAfterAckForTest installs the hook run after an attempt's Ack returned.
+func SetAfterAckForTest(f func(run string)) func() {
+	prev := afterAckForTest
+	afterAckForTest = f
+	return func() { afterAckForTest = prev }
+}
+
+// SetSealRetryDurationForTest overrides the seal step's retry bound.
+func SetSealRetryDurationForTest(d time.Duration) func() {
+	prev := sealRetryDuration
+	sealRetryDuration = d
+	return func() { sealRetryDuration = prev }
 }
 
 // Backoff exposes the retry schedule.

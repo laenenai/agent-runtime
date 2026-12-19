@@ -170,3 +170,11 @@ func SetBeforeRunStoppedEnqueueForTest(fn func() error) (restore func()) {
 
 // RunStopReasonForTest exposes the run's mapping onto run_stopped's reasons.
 func RunStopReasonForTest(stop string) (string, bool) { return runStopReason(stop) }
+
+// SetCancelReasonRetryForTest overrides how long cancelStopReason retries its
+// reads.
+func SetCancelReasonRetryForTest(d time.Duration) (restore func()) {
+	prev := cancelReasonRetryDuration
+	cancelReasonRetryDuration = d
+	return func() { cancelReasonRetryDuration = prev }
+}

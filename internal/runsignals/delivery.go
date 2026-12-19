@@ -125,8 +125,16 @@ func (d *Delivery) Attempt(ctx restate.Context, in AttemptInput) error {
 	_, err = restate.Object[restate.Void](ctx, "RunSignals", key, "Ack").Request(AckInput{
 		ChainID: in.ChainID, SignalID: sig.ID, Attempt: head.Attempt, Result: res.Result,
 	})
+	if err == nil && afterAckForTest != nil {
+		afterAckForTest(in.Run)
+	}
 	return err
 }
+
+// afterAckForTest runs after an attempt's Ack returned, while the attempt's
+// invocation is still open. It exists only in the test binary so a test can
+// enqueue exactly when an Ack has popped the last signal.
+var afterAckForTest func(run string)
 
 // decide re-reads the run record and the issuer for this attempt (§17): past
 // the cutoff the signal is dropped; a removed signals capability drops it; a
