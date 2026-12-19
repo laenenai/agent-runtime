@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -245,10 +246,41 @@ func TestSharedStoreRefreshesAgingObject(t *testing.T) {
 	}
 }
 
-// TestSharedStoreIntegrity (R3 Task 15): corrupted stored bytes, and a
-// corrupted local cache entry, are a hard error. The bad copy is evicted, the
-// integrity counter goes up for its layer, a fixed log line names neither the
-// content nor the URL, and the next load fetches again.
+// corruptStored flips one byte in the middle of the tenant's stored object,
+// keeping its metadata (and so its wrapped DEK).
+func (w *storeWorld) corruptStored(t *testing.T, tk tenancy.Key) {
+	t.Helper()
+	raw := w.rawStore(t, tk)
+	info, err := raw.GetInfo(w.ctx, w.objectName())
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	stored, err := raw.GetBytes(w.ctx, w.objectName())
+	if err != nil {
+		t.Fatalf("raw bytes: %v", err)
+	}
+	stored[len(stored)/2] ^= 0xff
+	if _, err := raw.Put(w.ctx, jetstream.ObjectMeta{Name: w.objectName(), Metadata: info.Metadata}, bytes.NewReader(stored)); err != nil {
+		t.Fatalf("corrupt: %v", err)
+	}
+}
+
+// storedIsGood reads the tenant's stored object through a fresh node whose
+// source is down: it loads only if the store holds a good copy.
+func (w *storeWorld) storedIsGood(t *testing.T, tk tenancy.Key) bool {
+	t.Helper()
+	src, inner, _ := w.node(t, nil)
+	inner.fail.Store(true)
+	_, err := src.Fetch(w.ctx, tk, w.ref())
+	return err == nil && inner.calls.Load() == 0
+}
+
+// TestSharedStoreIntegrity (R3 Task 15, lead review): corrupted stored bytes,
+// and a corrupted local cache entry, never reach the caller. The bad copy is
+// evicted, the integrity counter goes up for its layer and a fixed log line
+// names neither the content nor the URL; the same call goes on to the next
+// layer and returns verified bytes. Only when no layer delivers does the load
+// fail, with ErrIntegrity wrapping the source's error.
 func TestSharedStoreIntegrity(t *testing.T) {
 	collect, restore := telemetry.InstallTestMetricReader()
 	t.Cleanup(restore)
@@ -259,44 +291,25 @@ func TestSharedStoreIntegrity(t *testing.T) {
 	}
 
 	t.Run("store", func(t *testing.T) {
-		raw := w.rawStore(t, testTenant)
-		info, err := raw.GetInfo(w.ctx, w.objectName())
-		if err != nil {
-			t.Fatalf("info: %v", err)
-		}
-		stored, err := raw.GetBytes(w.ctx, w.objectName())
-		if err != nil {
-			t.Fatalf("raw bytes: %v", err)
-		}
-		stored[len(stored)/2] ^= 0xff
-		if _, err := raw.Put(w.ctx, jetstream.ObjectMeta{Name: w.objectName(), Metadata: info.Metadata}, bytes.NewReader(stored)); err != nil {
-			t.Fatalf("corrupt: %v", err)
-		}
+		w.corruptStored(t, testTenant)
 		before := integrityCount(collect, "store")
 
 		src, inner, _ := w.node(t, nil)
-		_, err = src.Fetch(w.ctx, testTenant, w.ref())
-		if !errors.Is(err, skills.ErrIntegrity) {
-			t.Fatalf("fetch of a corrupted stored bundle = %v, want ErrIntegrity", err)
+		fsys, err := src.Fetch(w.ctx, testTenant, w.ref())
+		if err != nil {
+			t.Fatalf("fetch with a corrupted stored bundle = %v, want the source's verified bundle", err)
 		}
-		if inner.calls.Load() != 0 {
-			t.Errorf("source fetches = %d, want 0: an integrity failure is a hard error", inner.calls.Load())
+		if body, err := fs.ReadFile(fsys, "SKILL.md"); err != nil || !strings.Contains(string(body), storeMarker) {
+			t.Errorf("SKILL.md = %q, %v; want the approved file", body, err)
+		}
+		if inner.calls.Load() != 1 {
+			t.Errorf("source fetches = %d, want 1 in the same call", inner.calls.Load())
 		}
 		if got := integrityCount(collect, "store"); got != before+1 {
 			t.Errorf("integrity{layer=store} = %d, want %d", got, before+1)
 		}
-		if _, err := raw.GetInfo(w.ctx, w.objectName()); !errors.Is(err, jetstream.ErrObjectNotFound) {
-			t.Errorf("corrupted object after the failure: %v, want it evicted", err)
-		}
-
-		if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
-			t.Fatalf("next load: %v", err)
-		}
-		if inner.calls.Load() != 1 {
-			t.Errorf("next load source fetches = %d, want 1 (a fresh fetch)", inner.calls.Load())
-		}
-		if _, err := raw.GetInfo(w.ctx, w.objectName()); err != nil {
-			t.Errorf("the refetched bundle was not written back: %v", err)
+		if !w.storedIsGood(t, testTenant) {
+			t.Error("the store does not hold the good copy again after the refetch")
 		}
 	})
 
@@ -309,29 +322,55 @@ func TestSharedStoreIntegrity(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(entry, "SKILL.md"), []byte("---\nname: demo\ndescription: Tampered.\n---\n"), 0o600); err != nil {
 			t.Fatalf("corrupt cache: %v", err)
 		}
-		before := integrityCount(collect, "cache")
-
-		_, err := src.Fetch(w.ctx, testTenant, w.ref())
-		if !errors.Is(err, skills.ErrIntegrity) {
-			t.Fatalf("fetch of a corrupted cache entry = %v, want ErrIntegrity", err)
-		}
-		if got := integrityCount(collect, "cache"); got != before+1 {
-			t.Errorf("integrity{layer=cache} = %d, want %d", got, before+1)
-		}
-		if _, err := os.Stat(entry); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("corrupted cache entry after the failure: %v, want it evicted", err)
-		}
+		// The store is corrupt as well, so the same call reaches the source.
+		w.corruptStored(t, testTenant)
+		beforeCache, beforeStore := integrityCount(collect, "cache"), integrityCount(collect, "store")
 
 		fsys, err := src.Fetch(w.ctx, testTenant, w.ref())
 		if err != nil {
-			t.Fatalf("next load: %v", err)
+			t.Fatalf("fetch with a corrupted cache entry = %v, want the source's verified bundle", err)
 		}
-		body, err := fs.ReadFile(fsys, "SKILL.md")
-		if err != nil || !strings.Contains(string(body), storeMarker) {
-			t.Errorf("next load SKILL.md = %q, %v; want the approved file", body, err)
+		if body, err := fs.ReadFile(fsys, "SKILL.md"); err != nil || !strings.Contains(string(body), storeMarker) {
+			t.Errorf("SKILL.md = %q, %v; want the approved file", body, err)
 		}
-		if inner.calls.Load() != 0 {
-			t.Errorf("source fetches = %d, want 0: the next load reads the store", inner.calls.Load())
+		if inner.calls.Load() != 1 {
+			t.Errorf("source fetches = %d, want 1 in the same call", inner.calls.Load())
+		}
+		if got := integrityCount(collect, "cache"); got != beforeCache+1 {
+			t.Errorf("integrity{layer=cache} = %d, want %d", got, beforeCache+1)
+		}
+		if got := integrityCount(collect, "store"); got != beforeStore+1 {
+			t.Errorf("integrity{layer=store} = %d, want %d", got, beforeStore+1)
+		}
+		cached, ok := cache.Get(w.hash)
+		if !ok {
+			t.Fatal("no cache entry after the load")
+		}
+		if body, err := fs.ReadFile(cached, "SKILL.md"); err != nil || !strings.Contains(string(body), storeMarker) {
+			t.Errorf("cache entry after the load = %q, %v; want the bad copy replaced", body, err)
+		}
+		if !w.storedIsGood(t, testTenant) {
+			t.Error("the store does not hold the good copy again after the refetch")
+		}
+	})
+
+	t.Run("source fails too", func(t *testing.T) {
+		w.corruptStored(t, testTenant)
+		before := integrityCount(collect, "store")
+		src, inner, _ := w.node(t, nil)
+		inner.fail.Store(true)
+		_, err := src.Fetch(w.ctx, testTenant, w.ref())
+		if !errors.Is(err, skills.ErrIntegrity) || !errors.Is(err, skills.ErrFetchFailed) {
+			t.Fatalf("fetch = %v, want ErrIntegrity wrapping the source's ErrFetchFailed", err)
+		}
+		if inner.calls.Load() != 1 {
+			t.Errorf("source fetches = %d, want 1", inner.calls.Load())
+		}
+		if got := integrityCount(collect, "store"); got != before+1 {
+			t.Errorf("integrity{layer=store} = %d, want %d", got, before+1)
+		}
+		if _, err := w.rawStore(t, testTenant).GetInfo(w.ctx, w.objectName()); !errors.Is(err, jetstream.ErrObjectNotFound) {
+			t.Errorf("corrupted object after the failure: %v, want it evicted", err)
 		}
 	})
 
@@ -341,6 +380,42 @@ func TestSharedStoreIntegrity(t *testing.T) {
 	}
 	if strings.Contains(logs, storeMarker) || strings.Contains(logs, w.url) {
 		t.Errorf("logs carry bundle content or the URL: %q", logs)
+	}
+}
+
+// failingKeys is a key manager whose DEK minting fails with an error that
+// names the tenant's KEK, as a key-service error can.
+type failingKeys struct{ keyring.KeyManager }
+
+func (f failingKeys) GenerateDEK(_ context.Context, kekID keyring.KEKID, _ keyring.KeyID) (keyring.DEK, keyring.WrappedDEK, error) {
+	return keyring.DEK{}, keyring.WrappedDEK{}, fmt.Errorf("kek %s in bucket skills-%s: %w", kekID, testTenant, keyring.ErrKEKNotFound)
+}
+
+// TestSharedStoreLogsNoIdentifiers (lead review): a store or key-service
+// failure is logged with a fixed message and a bounded reason, never the raw
+// error, which can carry the tenant key in a bucket name, subject or KEK id.
+func TestSharedStoreLogsNoIdentifiers(t *testing.T) {
+	w := newStoreWorld(t)
+	cache := mustCache(t)
+	inner := newSignedSource(t, []string{w.host}, cache, nil)
+	src := skills.WithSharedStore(inner, skills.StoreConfig{
+		JS:     w.js,
+		Keys:   failingKeys{w.km},
+		Cache:  cache,
+		Logger: newSignedSourceLogger(w.logs),
+	})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v (a failed store write must not fail the load)", err)
+	}
+	logs := w.logs.String()
+	if !strings.Contains(logs, "skills: shared skill store write failed") || !strings.Contains(logs, "reason=keys") {
+		t.Fatalf("want the fixed write-failed line with reason=keys, got %q", logs)
+	}
+	if strings.Contains(logs, testTenant.String()) {
+		t.Errorf("logs carry the tenant key: %q", logs)
+	}
+	if strings.Contains(logs, "err=") {
+		t.Errorf("logs carry a raw error: %q", logs)
 	}
 }
 

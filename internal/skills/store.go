@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
@@ -24,10 +25,39 @@ import (
 )
 
 // ErrIntegrity reports a stored skill bundle, in the local cache or the shared
-// store, whose bytes no longer match its hash or no longer decrypt. It is a
-// hard error: the bad copy is evicted and the load fails, and the next load
-// fetches again. It never carries the bundle's content or URL.
+// store, whose bytes no longer match its hash or no longer decrypt, when no
+// other layer then delivered a verified bundle. The bad copy is always evicted,
+// counted and logged, and the load goes on to the next layer in the same call;
+// ErrIntegrity is returned only when the source failed too, wrapping the
+// source's error. It never carries the bundle's content or URL.
 var ErrIntegrity = errors.New("skills: stored skill bundle failed its integrity check")
+
+// writeFailedLog is logged when a verified bundle could not be written to the
+// shared store. The load itself succeeded.
+const writeFailedLog = "skills: shared skill store write failed"
+
+// errorReason classifies a store or key-service error into a bounded value for
+// a log field. The raw error is never logged: NATS and key-service errors can
+// carry bucket names (the tenant key), subjects and KEK ids.
+func errorReason(err error) string {
+	var jsErr jetstream.JetStreamError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, nats.ErrTimeout):
+		return "timeout"
+	case errors.Is(err, natsx.ErrKeyManagerRequired),
+		errors.Is(err, keyring.ErrKEKNotFound), errors.Is(err, keyring.ErrKEKDestroyed),
+		errors.Is(err, keyring.ErrUnwrapFailed), errors.Is(err, keyring.ErrPermissionDenied),
+		errors.Is(err, keyring.ErrRateLimited), errors.Is(err, keyring.ErrTransient),
+		errors.Is(err, keyring.ErrClosed), errors.Is(err, keyring.ErrInvalidWrappedDEK):
+		return "keys"
+	case errors.As(err, &jsErr), errors.Is(err, nats.ErrConnectionClosed),
+		errors.Is(err, nats.ErrNoResponders), errors.Is(err, nats.ErrBadSubscription),
+		errors.Is(err, nats.ErrDisconnected):
+		return "nats"
+	default:
+		return "other"
+	}
+}
 
 // integrityLog is the one log line for an integrity failure. It is fixed so an
 // alert can match it; its fields are the layer, the skill name and the hash.
@@ -108,26 +138,35 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 		return nil, fmt.Errorf("skills: shared store tenant key: %w", natsx.ErrInvalidID)
 	}
 
+	// A bad copy in either layer is evicted, counted and logged, and the load
+	// goes on: the next layer's bytes are verified too, so nothing unverified
+	// is ever returned, and a run's first load does not fail on a corrupt copy.
+	corrupt := false
+
 	// Layer 1: the local cache, re-verified.
 	if fsys, ok := s.cache.Get(ref.Hash); ok {
-		if !s.matches(fsys, ref.Hash) {
-			s.cache.Remove(ref.Hash)
-			s.integrityFailure(ctx, telemetry.SkillStoreLayerCache, ref)
-			return nil, ErrIntegrity
+		if s.matches(fsys, ref.Hash) {
+			s.ensureStored(ctx, tk, ref, fsys)
+			return fsys, nil
 		}
-		s.ensureStored(ctx, tk, ref, fsys)
-		return fsys, nil
+		s.cache.Remove(ref.Hash)
+		s.integrityFailure(ctx, telemetry.SkillStoreLayerCache, ref)
+		corrupt = true
 	}
 
 	// Layer 2: the tenant's shared store.
-	fsys, err := s.fromStore(ctx, tk, ref)
+	fsys, storeCorrupt, err := s.fromStore(ctx, tk, ref)
 	if err != nil || fsys != nil {
 		return fsys, err
 	}
+	corrupt = corrupt || storeCorrupt
 
 	// Layer 3: the source, which verifies the hash itself.
 	fsys, err = s.source.Fetch(ctx, tk, ref)
 	if err != nil {
+		if corrupt {
+			return nil, fmt.Errorf("%w; source: %w", ErrIntegrity, err)
+		}
 		return nil, err
 	}
 	data, err := packBundle(fsys)
@@ -145,20 +184,21 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 }
 
 // fromStore reads the bundle from the tenant's store into the local cache. It
-// returns (nil, nil) on a miss and when the store is unavailable, so the load
-// goes on to the source; ErrIntegrity when the stored copy is bad.
-func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
+// returns no bundle and no error on a miss, when the store is unavailable and
+// when the stored copy was bad (corrupt reports that; the copy is evicted), so
+// the load goes on to the source.
+func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fsys fs.FS, corrupt bool, err error) {
 	store, err := s.store(ctx, tk)
 	if err != nil {
-		return nil, s.unavailable(ctx, err)
+		return nil, false, s.unavailable(ctx, err)
 	}
 	name := objectName(ref.Hash)
 	info, err := store.Stat(ctx, tk, natsx.SkillStoreScope, name)
 	if errors.Is(err, jetstream.ErrObjectNotFound) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, s.unavailable(ctx, err)
+		return nil, false, s.unavailable(ctx, err)
 	}
 
 	data, err := readStored(ctx, store, tk, name)
@@ -167,25 +207,25 @@ func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.
 	case integrityError(err):
 		s.evict(ctx, store, tk, name)
 		s.integrityFailure(ctx, telemetry.SkillStoreLayerStore, ref)
-		return nil, ErrIntegrity
+		return nil, true, nil
 	default:
-		return nil, s.unavailable(ctx, err)
+		return nil, false, s.unavailable(ctx, err)
 	}
 
 	quiet := slog.New(slog.DiscardHandler)
-	fsys, err := installBundle(ref, data, s.cache, quiet)
+	fsys, err = installBundle(ref, data, s.cache, quiet)
 	if err != nil {
 		if integrityError(err) {
 			s.evict(ctx, store, tk, name)
 			s.integrityFailure(ctx, telemetry.SkillStoreLayerStore, ref)
-			return nil, ErrIntegrity
+			return nil, true, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if s.stale(info.ModTime) {
 		s.put(ctx, tk, ref, data)
 	}
-	return fsys, nil
+	return fsys, false, nil
 }
 
 // ensureStored makes sure the tenant's store holds a bundle this node served
@@ -207,7 +247,7 @@ func (s *StoredSource) ensureStored(ctx context.Context, tk tenancy.Key, ref aut
 	}
 	data, err := packBundle(fsys)
 	if err != nil {
-		s.logger.WarnContext(ctx, "skills: shared skill store write failed", "skill", ref.Name, "err", err)
+		s.logger.WarnContext(ctx, writeFailedLog, "reason", errorReason(err))
 		return
 	}
 	s.put(ctx, tk, ref, data)
@@ -221,7 +261,7 @@ func (s *StoredSource) put(ctx context.Context, tk tenancy.Key, ref authn.SkillR
 		_, err = store.Put(ctx, tk, natsx.SkillStoreScope, objectName(ref.Hash), bytes.NewReader(data))
 	}
 	if err != nil {
-		s.logger.WarnContext(ctx, "skills: shared skill store write failed", "skill", ref.Name, "err", err)
+		s.logger.WarnContext(ctx, writeFailedLog, "reason", errorReason(err))
 	}
 }
 
@@ -252,7 +292,7 @@ func (s *StoredSource) stale(modTime time.Time) bool {
 
 func (s *StoredSource) evict(ctx context.Context, store *natsx.SealedStore, tk tenancy.Key, name string) {
 	if err := store.Delete(context.WithoutCancel(ctx), tk, natsx.SkillStoreScope, name); err != nil {
-		s.logger.WarnContext(ctx, "skills: shared skill store eviction failed", "err", err)
+		s.logger.WarnContext(ctx, "skills: shared skill store eviction failed", "reason", errorReason(err))
 	}
 }
 
@@ -267,7 +307,7 @@ func (s *StoredSource) unavailable(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	s.logger.WarnContext(ctx, "skills: shared skill store unavailable; using the source", "err", err)
+	s.logger.WarnContext(ctx, "skills: shared skill store unavailable; using the source", "reason", errorReason(err))
 	return nil
 }
 

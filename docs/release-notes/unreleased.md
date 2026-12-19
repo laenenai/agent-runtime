@@ -93,10 +93,14 @@
 - Retention is the bucket TTL (the object stream's MaxAge): 16 days, the
   longest run (7 d) plus the longest hold (7 d) plus 2 days of margin. A load
   that finds its stored copy older than 2 days writes it again.
-- Every read, from the cache or the store, re-verifies the hash. A mismatch
-  or a failed decryption is a hard error: the copy is evicted, the new
-  counter `agentruntime.skills.store.integrity{layer}` (`cache`|`store`)
-  goes up and a fixed line is logged; the next load fetches again.
+- Every read, from the cache or the store, re-verifies the hash. On a
+  mismatch or a failed decryption the copy is evicted, the new counter
+  `agentruntime.skills.store.integrity{layer}` (`cache`|`store`) goes up, a
+  fixed line is logged, and the same load goes on to the next layer, whose
+  bytes are verified too. Only when no layer delivers does the load fail,
+  with `skills.ErrIntegrity` wrapping the source's error. Store and
+  key-service failures are logged with a bounded `reason`
+  (`nats`|`keys`|`timeout`|`other`), never the raw error.
 - `skills.Source.Fetch` and `skills.Resolve` take the run's verified tenant
   key. Without a key manager the store is disabled (logged once at startup)
   and loads behave as before. `SKILL_SOURCE=dir` is not wrapped.
