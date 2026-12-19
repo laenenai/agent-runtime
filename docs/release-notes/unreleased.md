@@ -96,15 +96,29 @@ the AppControl service.
     legacy (non-app) run whose skill load fails; the record and signal steps
     are no-ops for it.
 15. **Skill-load verdict journaled:** the approved-skill load now runs inside
-    a new `restate.Run` step that journals its verdict (the failure message,
-    or empty on success), so a replay follows the first attempt's verdict. A
-    replay of a successful load loads the skills again outside the journal; a
-    failure there is a non-terminal error that Restate retries, never a
-    failed load.
+    a new `restate.Run` step that journals its verdict: the failure message,
+    or the loaded set's identity (each skill's name, the hash the token
+    approved and a digest of its files). A replay follows the first
+    attempt's verdict. A replay of a successful load loads the skills again
+    outside the journal and accepts only the journaled set: a failed reload,
+    or a set with a skill missing, added or with other files, is a
+    non-terminal error that Restate retries (counted on
+    `agentruntime.dependency.errors{kind="skill_source"}` with a fixed log
+    message), never a failed load and never a run on another set. The
+    control scope's skills stay the token's approved refs from the journaled
+    run input.
 16. **Export-delivery exit:** the error the workflow returns after
     journaling `RUN_ERROR` and `run_stopped` is now always terminal
     (`restate.ToTerminalError` when it was not), so a transient error there no
     longer retries the run forever.
+17. **Stuck runs:** an app run now journals one `SetState` (`abandon`: the
+    tenant key, thread and signal binding) right after its run record. The
+    new `Run/Abandon` shared handler (its own journal: a record step, a
+    `Thread/Complete` call, seal steps and a `RunSignals` call) ends a run
+    whose record is still `running` past its maximum end plus one hour. The
+    hold sweeper's loop calls it for such runs; no journal of the stuck
+    invocation changes. A replaying invocation whose run was abandoned ends
+    without doing work.
 
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
@@ -116,7 +130,8 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
   stops.** A running run ended by an `ApplyAppControl` `stop` now emits
   `run_stopped` with reason `policy`, outcome `stopped`, like the operator's
   kill switch (P-2). A stop ends a run when it covers the run itself (its
-  tenant, space, thread or run, or a skill it uses), at the start check or
+  tenant, space, thread or run, or a skill its message token names, whether
+  or not it activated it), at the start check or
   a step check; a `tool` stop withholds the tool and the run goes on, and
   ends a run only when it covers a continuation's held action (the
   re-check before the action, or the held step itself). A pending approval
@@ -143,6 +158,20 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
   loop (invalid start label, approved skills that cannot be loaded), now
   ends `finished` with `run_stopped{failed}`; it used to stay `running`
   (and, before the loop, kept its thread busy).
+
+### Stuck runs are abandoned past their maximum end
+
+- A replay that cannot reload a run's journaled skills (the bundle cache is
+  node-local and signed URLs expire, so a run that resumes on another node
+  or after an eviction can hit this) is retried by Restate, and every failed
+  reload is counted on `agentruntime.dependency.errors{kind="skill_source"}`
+  and logged with a fixed message. The hold sweeper now also abandons every
+  run whose record is still `running` one hour past its maximum end
+  (`Run/Abandon`): the record becomes `finished` with `failed` and an
+  `abandoned` mark, a pending approval resolves `cancelled`, the thread's
+  active-run slot is released and exactly one `run_stopped{failed}` is sent.
+  The stuck invocation, on its next replay, sees the mark and ends without
+  doing work.
 
 ### Approval continuation (§9a, R3 Task 8)
 
