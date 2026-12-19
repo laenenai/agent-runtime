@@ -39,6 +39,18 @@ linters:
               desc: "create instruments via internal/telemetry.Metrics instead of the OTel metric API directly"
             - pkg: go.opentelemetry.io/otel/sdk/metric
               desc: "only internal/telemetry wires the metric SDK (see telemetry.Setup)"
+        # internal/testenv starts containers and serves the test-only
+        # TestRelay service, which calls any handler (ingress-private ones
+        # included) on the ingress's behalf. It must never reach a production
+        # binary, so only _test.go files may import it.
+        testenv-tests-only:
+          list-mode: lax
+          files:
+            - "!$test"
+            - "!**/internal/testenv/**"
+          deny:
+            - pkg: github.com/laenenai/agent-runtime/internal/testenv
+              desc: "internal/testenv is test-only (it serves TestRelay); import it only from _test.go files"
   exclusions:
     rules:
       # panic is allowed only in the main package itself: files directly

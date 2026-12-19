@@ -114,3 +114,15 @@ func TestRestateHandlersIngressVisibility(t *testing.T) {
 		}
 	}
 }
+
+// TestRestateDefinitionsHaveNoTestRelay (R3 Task 16, M1): the test-only relay,
+// which calls any handler on the ingress's behalf, is never a production
+// definition. (depguard also keeps internal/testenv out of non-test files.)
+func TestRestateDefinitionsHaveNoTestRelay(t *testing.T) {
+	t.Parallel()
+	for _, def := range restateDefinitions(testRestateServices()) {
+		if def.Name() == "TestRelay" {
+			t.Fatal("the runtime registers the test-only TestRelay service")
+		}
+	}
+}
