@@ -246,11 +246,20 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 		}
 	}
 	// An equal seq (Repeat) is the same command again: a first try may have
-	// written the record and then failed (for example after the Transition's
-	// retries ran out), so redo the remaining steps. Each is idempotent: the
-	// Transition's author carries the seq, signal ids are deterministic, and
-	// the run record and held-state steps are CAS or delete-if-present. The
-	// answer outward stays Stale, as for any repeated command.
+	// written the record and then failed or been killed (for example after
+	// the Transition's retries ran out), so redo the remaining steps. Each is
+	// idempotent: the Transition's author carries the seq, signal ids are
+	// deterministic, and the run record and held-state steps are CAS or
+	// delete-if-present.
+	//
+	// Contract change P-4 (§10, conformance CAN-10): the answer outward stays
+	// Stale, as for any repeated command, but it is returned only here, after
+	// finishCancel has done every remaining step (a held run's record and
+	// approval cancelled; a running run's pending approval cancelled and its
+	// cancel promise resolved; a running run with nothing pending ends at its
+	// next cancel check, which reads the cancel record written above). Never
+	// return Stale for a Repeat before finishCancel: for an equal seq, stale
+	// tells the app the command is in effect and it stops re-signing.
 	res, finishErr := s.finishCancel(ctx, in, lookup, result == appcontrols.Repeat)
 	if finishErr != nil {
 		return "", finishErr
@@ -604,6 +613,10 @@ func (s *AppControl) EndThread(ctx restate.Context, in EndThreadInput) (appcontr
 		return "", err
 	}
 
+	// Whatever MarkEnded answered (a re-signed copy is stale), both cancel
+	// passes below run before the answer is returned (contract change P-4):
+	// a first try that failed after the tombstone still has its runs
+	// cancelled by the retry.
 	author := fmt.Sprintf("end_thread:%s.%s:%d", in.TK.String(), in.AT, in.Command.Seq)
 	for pass := 0; pass < 2; pass++ {
 		runs, err := s.listEndedThreadRuns(ctx, in, issuerKey)
