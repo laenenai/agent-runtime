@@ -88,6 +88,10 @@ type SendInput struct {
 	// never tracestate. It is part of the durable input, so every replay sees
 	// the same value; Send forwards it to the run unchanged.
 	TraceContext map[string]string `json:"trace_context,omitempty"`
+
+	// Continuation continues a held run (§9a); the gateway sets it only after
+	// the held approval moved to decided.
+	Continuation *Continuation `json:"continuation,omitempty"`
 }
 
 // SendOutput names the run the message started.
@@ -235,6 +239,7 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		// Forwarded from the journaled input, not injected from this handler's
 		// context: a replay must send the same payload.
 		TraceContext: telemetry.SanitizeTraceContext(in.TraceContext),
+		Continuation: in.Continuation,
 	})
 	return SendOutput{RunID: runID}, nil
 }

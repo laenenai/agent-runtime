@@ -176,6 +176,20 @@ func (a Approval) Exhausted() bool {
 // not pending. The run and approval IDs are validated before they reach the
 // event stream.
 func PendingApproval(ctx context.Context, js jetstream.JetStream, runID, approvalID string) (Approval, error) {
+	return approvalFromHistory(ctx, js, runID, approvalID, true)
+}
+
+// HeldApproval reconstructs the request of an approval a held run is waiting
+// on (§9a): the same checks as PendingApproval, except that the request's
+// approval.resolved{held} does not hide it. A continuation uses it to check a
+// destructive action's confirmation phrase.
+func HeldApproval(ctx context.Context, js jetstream.JetStream, runID, approvalID string) (Approval, error) {
+	return approvalFromHistory(ctx, js, runID, approvalID, false)
+}
+
+// approvalFromHistory reads one approval request from the run's events. With
+// pendingOnly, a resolved request is not pending.
+func approvalFromHistory(ctx context.Context, js jetstream.JetStream, runID, approvalID string, pendingOnly bool) (Approval, error) {
 	history, err := events.History(ctx, js, runID)
 	if err != nil {
 		return Approval{}, err
@@ -242,7 +256,7 @@ func PendingApproval(ctx context.Context, js jetstream.JetStream, runID, approva
 			}
 		}
 	}
-	if !found || resolved {
+	if !found || (pendingOnly && resolved) {
 		return Approval{}, ErrApprovalNotPending
 	}
 	return approval, nil

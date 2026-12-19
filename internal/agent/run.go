@@ -150,6 +150,10 @@ type RunInput struct {
 	// traceparent only, never tracestate. The run span is its child. It is part
 	// of the durable input, so a replay has the same parent.
 	TraceContext map[string]string `json:"trace_context,omitempty"`
+
+	// Continuation, when set, makes this run the continuation of a held run
+	// (§9a): it carries no history of its own and starts from the held state.
+	Continuation *Continuation `json:"continuation,omitempty"`
 }
 
 // RunOutput is what the Thread object appends to its history when the run
@@ -517,7 +521,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	defer doneRun()
 
 	var out LoopOutput
+	history := withFileNote(in, untrustedHistory(in.History))
 	err = d.checkRunStart()
+	if err == nil && in.Continuation != nil && d.startStopReason() == "" {
+		// A continuation claims and runs the held action only after the run
+		// start checks passed; it then carries on from the held transcript,
+		// which is already in its untrusted form.
+		history, err = d.continueHeld(in.Continuation)
+	}
 	if err == nil {
 		if reason := d.startStopReason(); reason != "" {
 			// The thread's policy refuses this run's model before any call.
@@ -527,7 +538,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 				System:   SystemPrompt(catalogList(runSkills), image, w.ImageTools[image]),
 				Model:    d.model,
 				Window:   w.contextWindow(d.model),
-				History:  withFileNote(in, untrustedHistory(in.History)),
+				History:  history,
 				Tools:    w.Registry.Specs(),
 				MaxSteps: maxSteps,
 			})
@@ -728,6 +739,10 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("agent: App run input has no settings")
 	case appThreadInput(in) && in.StartLabel.Level == "":
 		return restate.TerminalErrorf("agent: App run input has no start label")
+	case in.Continuation != nil && (!appThreadInput(in) || len(in.History) != 0 || len(in.Files) != 0):
+		return restate.TerminalErrorf("agent: a continuation is an App run with no history or files")
+	case in.Continuation != nil && in.Continuation.validate() != nil:
+		return restate.TerminalErrorf("agent: continuation: %v", in.Continuation.validate())
 	case appThreadInput(in) && in.AppName.IsZero():
 		// The gateway copies the verified issuer's registry name onto every
 		// app run; without it the run could not be labelled or tagged.
@@ -1475,6 +1490,9 @@ type durableRun struct {
 	// cancelReason memoizes cancelledStopReason's journaled answer, so the
 	// hold path and the final step record and emit the same reason.
 	cancelReason string
+	// heldDecision is a continuation's decision on its held call, applied by
+	// Tool instead of a new approval request (§9a.7).
+	heldDecision *heldDecision
 }
 
 // skillActivation is what choosing an activated skill's image changed: the
@@ -1762,7 +1780,15 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	// run continues and the model can propose something else.
 	approval := approvalOutcomeNone
 	approved := true
-	if ok && level != tools.ApprovalNone {
+	if held := d.takeHeldDecision(call); held != nil {
+		// The continuation's gateway already moved the held approval to
+		// decided; a reject never runs the tool, whatever its policy now.
+		approval, approved = approvalOutcomeApproved, held.approved
+		if !approved {
+			approval = approvalOutcomeDenied
+			result = tools.Result{IsError: true, Content: approvalDeniedResult}
+		}
+	} else if ok && level != tools.ApprovalNone {
 		var denial string
 		approval, denial, err = d.requestApproval(stepID, call, level, targetArg)
 		if err != nil {
