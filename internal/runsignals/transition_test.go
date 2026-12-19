@@ -295,4 +295,58 @@ func TestTransitionStoresStopReason(t *testing.T) {
 	if out.Won || out.Current.StopReason != runsignals.ReasonStoppedByApp {
 		t.Fatalf("cancel B = %+v, want lost reading A's stopped_by_app", out)
 	}
+
+	// A loser whose run_stopped is the first for its run stores its reason
+	// when none is stored; a later loser stores nothing.
+	objKey2, err := runsignals.ObjectKey(tk, "run-2")
+	if err != nil {
+		t.Fatalf("runsignals.ObjectKey: %v", err)
+	}
+	approvalKey2, err := approvalstate.Key(tk, "run-2", "aw_2")
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey2, From: runsignals.StateNone, To: approvalstate.StatePending, Author: "run:run-2",
+		ActionHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}, &out); err != nil {
+		t.Fatalf("create run-2: %v", err)
+	}
+	// Cancelled without run_stopped: no reason stored.
+	out = runsignals.TransitionResult{}
+	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey2, From: approvalstate.StatePending, To: approvalstate.StateCancelled, Author: "cancel:first",
+	}, &out); err != nil || !out.Won || out.Current.StopReason != "" {
+		t.Fatalf("plain cancel = %+v, %v; want won with no reason", out, err)
+	}
+	stopped2 := func(reason string) runsignals.Signal {
+		sig, err := runsignals.RunStopped("run-2", reason)
+		if err != nil {
+			t.Fatalf("RunStopped: %v", err)
+		}
+		return sig
+	}
+	heldCancel := func(author, reason string) runsignals.TransitionInput {
+		return runsignals.TransitionInput{
+			ApprovalKey: approvalKey2, From: approvalstate.StateHeld, To: approvalstate.StateCancelled,
+			Author: author, StopReason: reason, Signals: []runsignals.Signal{stopped2(reason)},
+		}
+	}
+	out = runsignals.TransitionResult{}
+	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", heldCancel("cancel:b", runsignals.ReasonThreadEnded), &out); err != nil {
+		t.Fatalf("loser B: %v", err)
+	}
+	if out.Won || out.Current.StopReason != runsignals.ReasonThreadEnded {
+		t.Fatalf("loser B = %+v, want lost and its thread_ended stored", out)
+	}
+	out = runsignals.TransitionResult{}
+	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", heldCancel("cancel:c", runsignals.ReasonStoppedByApp), &out); err != nil {
+		t.Fatalf("loser C: %v", err)
+	}
+	if out.Won || out.Current.StopReason != runsignals.ReasonThreadEnded {
+		t.Fatalf("loser C = %+v, want lost reading B's thread_ended", out)
+	}
+	if rec, err := approvals.Get(ctx, approvalKey2); err != nil || rec.StopReason != runsignals.ReasonThreadEnded || rec.Author != "cancel:first" {
+		t.Fatalf("stored = %+v, %v; want B's reason, first author kept", rec, err)
+	}
 }

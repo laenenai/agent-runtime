@@ -158,6 +158,30 @@ func TestStopReasonStoredAndLegacyDecodes(t *testing.T) {
 		t.Fatalf("Get = %+v, %v; want stopped_by_app", got, err)
 	}
 
+	// SetStopReason never rewrites a stored reason, and needs the state.
+	if got, err := store.SetStopReason(ctx, key, approvalstate.StateCancelled, "thread_ended"); err != nil || got.StopReason != "stopped_by_app" {
+		t.Fatalf("SetStopReason over a stored reason = %+v, %v; want stopped_by_app kept", got, err)
+	}
+	plainKey, err := approvalstate.Key(tk, "run-1", "aw_plain")
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+	if _, err := store.Create(ctx, plainKey, "run:run-1", "sha256:abc"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if got, err := store.SetStopReason(ctx, plainKey, approvalstate.StateCancelled, "thread_ended"); err != nil || got.StopReason != "" {
+		t.Fatalf("SetStopReason on a pending record = %+v, %v; want unchanged", got, err)
+	}
+	if _, _, err := store.Transition(ctx, plainKey,
+		approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{State: approvalstate.StateCancelled, Author: "cancel:plain"}); err != nil {
+		t.Fatalf("Transition: %v", err)
+	}
+	got, err := store.SetStopReason(ctx, plainKey, approvalstate.StateCancelled, "thread_ended")
+	if err != nil || got.StopReason != "thread_ended" || got.Author != "cancel:plain" || got.Version != 2 {
+		t.Fatalf("SetStopReason = %+v, %v; want thread_ended stored, author and version kept", got, err)
+	}
+
 	legacyKey, err := approvalstate.Key(tk, "run-1", "aw_old")
 	if err != nil {
 		t.Fatalf("Key: %v", err)

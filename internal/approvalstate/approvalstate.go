@@ -264,6 +264,48 @@ func (s *Store) Transition(ctx context.Context, key string, from, to Record) (wo
 	return true, next, nil
 }
 
+// SetStopReason stores reason on a record in state when it holds none yet, in
+// one CAS. A record in another state, or with a reason already stored, is
+// returned unchanged: a stored reason is never rewritten. The version (the
+// state CAS generation) is not bumped; the state does not change.
+func (s *Store) SetStopReason(ctx context.Context, key, state, reason string) (Record, error) {
+	if err := ValidateKey(key); err != nil {
+		return Record{}, err
+	}
+	if state == "" || reason == "" {
+		return Record{}, errors.New("approvalstate: set stop reason needs a state and a reason")
+	}
+	for range 8 {
+		entry, err := s.kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			return Record{}, ErrNotFound
+		}
+		if err != nil {
+			return Record{}, fmt.Errorf("approvalstate: get for stop reason: %w", err)
+		}
+		cur, err := decode(entry.Value())
+		if err != nil {
+			return Record{}, err
+		}
+		if cur.State != state || cur.StopReason != "" {
+			return cur, nil
+		}
+		cur.StopReason = reason
+		raw, err := encode(cur)
+		if err != nil {
+			return Record{}, err
+		}
+		if _, err := s.kv.Update(ctx, key, raw, entry.Revision()); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return Record{}, fmt.Errorf("approvalstate: set stop reason: %w", err)
+		}
+		return cur, nil
+	}
+	return Record{}, ErrConflict
+}
+
 func isRevisionConflict(err error) bool {
 	return errors.Is(err, jetstream.ErrKeyExists)
 }

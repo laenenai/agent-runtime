@@ -16,6 +16,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -443,5 +444,61 @@ func TestRunEndsItselfAfterTransitionCancel(t *testing.T) {
 	}
 	if rec := w.runRecord(t, runID); rec.StopReason != emitted {
 		t.Fatalf("run record reason = %q, want the emitted %q", rec.StopReason, emitted)
+	}
+}
+
+// TestCancelThreeWayRaceRecordMatchesEmittedReason (g): the approval was
+// cancelled pending -> cancelled by a transition that sent no run_stopped. The
+// app's cancel_run (B) then takes the held branch: its held -> cancelled
+// Transition loses, but its run_stopped{stopped_by_app} is the first queued
+// for the run. end_thread (C) wins the run-record swap with its own reason.
+// The record names the emitted reason, B's, and one run_stopped goes out.
+func TestCancelThreeWayRaceRecordMatchesEmittedReason(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := operatorWorld(t)
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	asked := waitApprovalRequest(w.ctx, t, w.js, runID)
+	requireSignals(t, w.waitSignals(t, runID, 1), mjti, "requested")
+	objKey, err := runsignals.ObjectKey(w.tk, runID)
+	if err != nil {
+		t.Fatalf("ObjectKey: %v", err)
+	}
+	// A cancel that sends no run_stopped (as cancelRunning's pending branch).
+	var out runsignals.TransitionResult
+	if err := w.ing.Call(w.ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: w.approvalKey(t, runID, asked.ApprovalID),
+		From:        approvalstate.StatePending,
+		To:          approvalstate.StateCancelled,
+		Author:      "cancel:first",
+	}, &out); err != nil || !out.Won {
+		t.Fatalf("pending -> cancelled = %+v, %v; want won", out, err)
+	}
+	// The run record says held, so B takes the held branch.
+	if won, err := w.records.SetState(w.ctx, w.tk, runID, runrecord.StateRunning, runrecord.StateHeld); err != nil || !won {
+		t.Fatalf("SetState running -> held = %v, %v", won, err)
+	}
+	var fired atomic.Bool
+	defer agent.SetBeforeCancelHeldRecordCASForTest(func(run string) error {
+		if run != runID || !fired.CompareAndSwap(false, true) {
+			return nil
+		}
+		w.endThread(t) // C, while B sits between its Transition and its CAS
+		return nil
+	})()
+	if res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1); err != nil {
+		t.Fatalf("cancel = %v, %v", res, err)
+	}
+	if !fired.Load() {
+		t.Fatal("the CAS hook never ran")
+	}
+	emitted := w.onlyRunStopped(t, runID)
+	if emitted != "stopped_by_app" {
+		t.Fatalf("emitted run_stopped = %q, want B's stopped_by_app", emitted)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled || rec.StopReason != emitted {
+		t.Fatalf("run record = %q/%q, want cancelled with the emitted reason %q", rec.State, rec.StopReason, emitted)
 	}
 }

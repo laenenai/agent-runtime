@@ -350,6 +350,28 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	if err != nil {
 		return TransitionResult{}, err
 	}
+	if in.StopReason != "" && !res.Won && res.Current.State == in.To {
+		// A losing cancel: the record is cancelled, by a transition that
+		// may have sent no run_stopped. When this call's run_stopped is the
+		// first for the run and no reason is stored, store its reason
+		// before queueing it (the run record copies the stored reason). When
+		// another reason is stored, queue no run_stopped of this call's.
+		if res.Current.StopReason == "" && !runStoppedSeen(&st, run) {
+			res, err = restate.Run(ctx, func(rc restate.RunContext) (TransitionResult, error) {
+				cur, err := o.Approvals.SetStopReason(rc, approvalKey, in.To, in.StopReason)
+				if err != nil {
+					return TransitionResult{}, transportError(err)
+				}
+				return TransitionResult{Won: false, Current: cur}, nil
+			})
+			if err != nil {
+				return TransitionResult{}, err
+			}
+		}
+		if res.Current.StopReason != in.StopReason {
+			in.Signals = withoutRunStopped(in.Signals)
+		}
+	}
 	if !withSignals {
 		return res, nil
 	}
@@ -360,6 +382,23 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	}
 	restate.Set(ctx, stateOutbox, st)
 	return res, nil
+}
+
+// runStoppedSeen reports whether the run's outbox already took a run_stopped.
+func runStoppedSeen(st *outbox, run string) bool {
+	_, seen := st.Seen[SignalID(run, KindRunStopped)]
+	return seen
+}
+
+// withoutRunStopped drops run_stopped from signals.
+func withoutRunStopped(signals []Signal) []Signal {
+	out := make([]Signal, 0, len(signals))
+	for _, sig := range signals {
+		if sig.Kind != KindRunStopped {
+			out = append(out, sig)
+		}
+	}
+	return out
 }
 
 // checkStopReason requires a transition's StopReason to be a closed-list
