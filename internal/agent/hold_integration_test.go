@@ -1140,8 +1140,8 @@ func (f *scriptedExpiryIngress) Call(_ context.Context, service, key, _ string, 
 func (f *scriptedExpiryIngress) ResolveAwakeable(context.Context, string, any) error { return nil }
 
 // CallIdempotent forwards to Call; the key is not modelled.
-func (x *scriptedExpiryIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
-	return x.Call(ctx, service, key, handler, in, out)
+func (f *scriptedExpiryIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
+	return f.Call(ctx, service, key, handler, in, out)
 }
 
 func (f *scriptedExpiryIngress) callCount() int {

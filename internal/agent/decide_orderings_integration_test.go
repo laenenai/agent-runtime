@@ -72,8 +72,8 @@ func (s *orderingSender) ResolveAwakeable(ctx context.Context, id string, payloa
 }
 
 // CallIdempotent forwards to Call; the key is not modelled.
-func (x *orderingSender) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
-	return x.Call(ctx, service, key, handler, in, out)
+func (s *orderingSender) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
+	return s.Call(ctx, service, key, handler, in, out)
 }
 
 func (s *orderingSender) SendIdempotent(ctx context.Context, service, key, handler, idem string, in any) error {

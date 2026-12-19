@@ -36,8 +36,8 @@ func (i idIngress) ResolveAwakeable(context.Context, string, any) error {
 }
 
 // CallIdempotent forwards to Call; the key is not modelled.
-func (x idIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
-	return x.Call(ctx, service, key, handler, in, out)
+func (i idIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
+	return i.Call(ctx, service, key, handler, in, out)
 }
 
 // TestInflightStopLogsCarryNoIDs (R3 Task 16, M3): the in-flight stopper's

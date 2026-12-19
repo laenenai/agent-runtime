@@ -34,8 +34,8 @@ func (c *countingIngress) Call(_ context.Context, _, _, _ string, _, out any) er
 func (c *countingIngress) ResolveAwakeable(context.Context, string, any) error { return nil }
 
 // CallIdempotent forwards to Call; the key is not modelled.
-func (x *countingIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
-	return x.Call(ctx, service, key, handler, in, out)
+func (c *countingIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
+	return c.Call(ctx, service, key, handler, in, out)
 }
 
 // TestAbandonSweepBounded (Kin review 4): one stuck-run sweep asks Abandon of
