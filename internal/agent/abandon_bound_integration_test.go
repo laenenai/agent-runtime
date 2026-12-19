@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -133,5 +134,63 @@ func TestAbandonSweepReadsLiveSet(t *testing.T) {
 	}
 	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 2 || ing.calls.Load() != 3 {
 		t.Fatalf("sweep after repair = %d, %v with %d calls in all; want both stuck runs", n, err, ing.calls.Load())
+	}
+}
+
+// TestAbandonSweepSkipsPhantoms proves the stuck-run sweep checks each
+// candidate's record before it asks Abandon: a live entry whose record is
+// finished or gone is removed without using the sweep's bound, so 60 such
+// phantoms, older than a real stuck run, do not stop it from being abandoned
+// in the same sweep (Kin review of 7b8c803).
+func TestAbandonSweepSkipsPhantoms(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	liveKV, err := js.KeyValue(ctx, runrecord.BucketRunsLive)
+	if err != nil {
+		t.Fatalf("live bucket: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "t1")
+	past := time.Now().Add(-3 * time.Hour).Unix()
+	pastS := strconv.FormatInt(past, 10)
+	phantom := []byte(`{"issuer_key":"` + tenancy.IssuerKeyFor("iss-a").String() + `","state":"running","since":` + pastS + `,"started":` + pastS + `,"max_end":` + pastS + `}`)
+	for i := range 60 {
+		run := "phantom" + strconv.Itoa(i)
+		if i%2 == 0 {
+			// The record is finished; only the live entry was left behind.
+			if err := records.Put(ctx, run, runrecord.Record{
+				TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_" + run,
+				State: runrecord.StateFinished, MaxEnd: past,
+			}); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+		}
+		if _, err := liveKV.Put(ctx, tk.String()+"."+run, phantom); err != nil {
+			t.Fatalf("live Put: %v", err)
+		}
+	}
+	if err := records.Put(ctx, "realstuck", runrecord.Record{
+		TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_realstuck",
+		State: runrecord.StateRunning, MaxEnd: past,
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	ing := &countingIngress{}
+	w := &agent.RunWorkflow{Records: records, Ingress: ing}
+	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 1 || ing.calls.Load() != 1 {
+		t.Fatalf("sweep = %d, %v with %d calls; want only the real stuck run asked", n, err, ing.calls.Load())
+	}
+	live, err := records.ScanLive(ctx)
+	if err != nil {
+		t.Fatalf("ScanLive: %v", err)
+	}
+	for _, l := range live {
+		if l.Run != "realstuck" {
+			t.Fatalf("phantom %s survived the sweep", l.Run)
+		}
 	}
 }

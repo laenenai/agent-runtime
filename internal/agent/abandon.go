@@ -323,6 +323,17 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 			capped = true
 			break
 		}
+		// Check the record first: a live entry whose record is gone or no
+		// longer running is a phantom left by a lost live-set write. It is
+		// removed here and does not use the sweep's bound, so phantoms never
+		// keep a real stuck run from being abandoned.
+		rctx, rcancel := context.WithTimeout(ctx, abandonRecordTimeout)
+		rec, rerr := w.Records.Get(rctx, e.TenantKey, e.Run)
+		rcancel()
+		if errors.Is(rerr, runrecord.ErrNotFound) || (rerr == nil && rec.State != runrecord.StateRunning) {
+			w.resyncLive(ctx, e.TenantKey, e.Run)
+			continue
+		}
 		asked++
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		var won bool
@@ -333,6 +344,11 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 			failed++
 		case won:
 			abandoned++
+		default:
+			// Abandon did nothing: the run ended some other way, or its
+			// abandon state is gone (Abandon then has no tenant key to clear
+			// the entry with). Make the live entry agree with the record.
+			w.resyncLive(ctx, e.TenantKey, e.Run)
 		}
 	}
 	if abandoned > 0 {
@@ -346,6 +362,19 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 	}
 	return abandoned, nil
 }
+
+// abandonRecordTimeout bounds the sweep's read of one candidate's record.
+const abandonRecordTimeout = 2 * time.Second
+
+// resyncLive makes a candidate's live entry agree with its record; a failure
+// is logged with a fixed message and left to the ops repair and scan.
+func (w *RunWorkflow) resyncLive(ctx context.Context, tk tenancy.Key, run string) {
+	if err := w.Records.ResyncLive(ctx, tk, run); err != nil {
+		slog.Warn(abandonResyncFailedLog)
+	}
+}
+
+const abandonResyncFailedLog = "agent: abandon sweep could not resync a live entry"
 
 // The Run handler's invocation retry policy: exponential from 1 s, doubling,
 // capped at 5 minutes, and killed after runRetryMaxAttempts attempts. The cap
