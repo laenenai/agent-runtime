@@ -2811,8 +2811,14 @@ matters to that app's API.
       A run that ends `cancelled` **does** emit `run_stopped`: reason
       `stopped_by_app` for the app's `cancel_run`, `thread_ended` for its
       `end_thread`, `stopped_by_operator` for an
-      operator kill; Kin treats it as idempotent with its own cancel record
-      (the run still does not land, §12.5). For a **running** run that was
+      operator's cancel of that single run; Kin treats it as idempotent with
+      its own cancel record (the run still does not land, §12.5). An
+      operator's kill switch (the `runs` or `model` stop switch) is not a
+      cancel: such a run ends with reason `policy` (outcome `stopped`) and
+      still lands (Change P-2). A `run_stopped` with reason
+      `controls_unavailable` may belong to a run that was cancelled while the
+      runtime could not read its control records, and that therefore will not
+      land; the app treats it like a cancelled run (Change P-2). For a **running** run that was
       waiting on an approval, the run itself, **before** it enqueues
       `run_stopped`, resolves that approval through the outbox object
       (`pending → cancelled`, below), which enqueues
@@ -3390,3 +3396,12 @@ subjects. Kin accepted this erratum with two additions.
 | Wire | Additive: one new method on the runtime's `RunService`, one new service in `app.agents.v1`, and the claims `sig` (15) and `sseq` (16) in `CallTokenClaims`; no existing field, number or name changes. Bounds tightened on existing fields: `PendingAction.tool` (the pattern below, which widens it to interim and TG-3 names and narrows nothing a qualified name used), and `ApproveRequest.confirmation` and `ApprovalCommand.confirmation` (printable ASCII). |
 | Conformance | SIG-1..25, CAP-9 and the §17 prose cover both calls (SIG-5 and SIG-23 read `GetRunStatusResponse`, SIG-1 and SIG-11 read `ApprovalRequestedSignal`). New after Kin's review: SIG-26 (oversize arguments), SIG-27 (depth over 64), SIG-28 (a tool with a control, bidi or zero-width character), SIG-29 (a confirmation outside printable ASCII), SIG-30 (`sig` mismatch), SIG-31 (`sseq` mismatch), SIG-32 (`seq` and `sseq` bounds), SIG-33 (a body whose recomputed `signal_id` differs). APR-1 covers the new depth vectors in `fixtures/jcs-vectors.json`. |
 | Rules | **One rule added:** §17 named `run_stopped`'s outcome without its values. The outcome is now the closed set `cancelled`, `stopped`, `failed`, fixed by the reason (`cancelled` for `stopped_by_app`, `thread_ended`, `stopped_by_operator`; `failed` for `failed`; `stopped` otherwise), and a mismatched pair is `invalid_argument`. `RunOutcome` is not reused: it has no `cancelled` (a cancelled run does not land) and has values `run_stopped` never sends. **Rules added after Kin's review:** (1) §9.1: arrays and objects nested deeper than 64 are refused (`too_deep`), counted before parsing (`reference/jcs.py` and the Go, Python and Rust SDKs enforce it); an action whose arguments' JCS form exceeds 65,536 characters cannot be approved (`arguments_too_large`), the bound of `arguments_json`. (2) §17: `ApprovalRequestedSignal.tool` and `PendingAction.tool` match `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`, because a control, bidi or zero-width character could disguise a destructive tool on an approval card. (3) §9: every confirmation phrase field is printable ASCII, `^[\x20-\x7E]{0,200}$`, and the runtime falls back to a random code rather than generate another. (4) §2.5, §17: a `run.signal` call token carries `sig` (the `signal_id`) and `sseq` (the `seq`); the receiver recomputes `signal_id` from the run id and the body's transition and refuses (`invalid_argument`) unless the recomputed id, `signal_id` and `sig` agree and `seq` equals `sseq`. Kin asked for `sig`; `sseq` is added because a captured token could otherwise re-post its signal with the largest `seq` and make every later signal `STALE`. (5) `seq` is bounded to 1..2^53 − 1, because it travels as a JWT number and §9.1 refuses larger integers. |
+
+### Change P-2 (2026-12-19): run_stopped reasons for operator stops and unreadable controls
+
+| Item | Disposition |
+|---|---|
+| The gap | §17 said `stopped_by_operator` for "an operator kill", which read as covering the operator's kill switches too. With P-1's outcome rule that made a kill-switched run `cancelled`, which means "does not land", while such a run does land (`RunOutcome` `STOPPED`). §17 also did not say what an app should make of `controls_unavailable` on a run that may have been cancelled. |
+| The change | §17: `stopped_by_operator` is an operator's cancel of a single run; an operator's kill switch (the `runs` or `model` stop switch) ends a run with reason `policy` (outcome `stopped`), and the run lands. A `run_stopped` with reason `controls_unavailable` may belong to a run that was cancelled while the runtime could not read its control records and will not land; the app treats it like a cancelled run. |
+| Wire | None: no field, value or rule of the wire changes; the reason list and the outcome-by-reason rule of P-1 are unchanged. |
+| Conformance | SIG-14 (unchanged text) is read with this clarification. |
