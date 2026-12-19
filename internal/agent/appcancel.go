@@ -146,7 +146,10 @@ func (s *AppControl) readCancelRunState(ctx restate.Context, tk tenancy.Key, run
 }
 
 // Cancel applies one verified cancel_run command. Each KV operation runs in a
-// journaled step; approval-record changes go through RunSignals/Transition.
+// journaled step; approval-record changes go through RunSignals/Transition. A
+// lower seq is Stale and changes nothing; an equal seq (the same command
+// retried after a failure) redoes the steps after the cancel record and answers
+// Stale, so a held run whose first cancel ran out of retries still ends.
 func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Result, error) {
 	controls := s.controlsStore()
 	if controls == nil || s.Records == nil {
@@ -211,10 +214,12 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 	if err != nil {
 		return "", err
 	}
-	if result == appcontrols.Stale {
+	switch result {
+	case appcontrols.Stale:
+		// A lower seq: a newer cancel owns this record. Nothing else runs.
 		return appcontrols.Stale, nil
-	}
-	if result != appcontrols.Applied {
+	case appcontrols.Applied, appcontrols.Repeat:
+	default:
 		return "", cancelTerminal(http.StatusConflict, "app control: unexpected apply result")
 	}
 	if afterCancelApplyForTest != nil {
@@ -222,6 +227,25 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 			return "", err
 		}
 	}
+	// An equal seq (Repeat) is the same command again: a first try may have
+	// written the record and then failed (for example after the Transition's
+	// retries ran out), so redo the remaining steps. Each is idempotent: the
+	// Transition's author carries the seq, signal ids are deterministic, and
+	// the run record and held-state steps are CAS or delete-if-present. The
+	// answer outward stays Stale, as for any repeated command.
+	res, finishErr := s.finishCancel(ctx, in, lookup)
+	if finishErr != nil {
+		return "", finishErr
+	}
+	if result == appcontrols.Repeat && res == appcontrols.Applied {
+		return appcontrols.Stale, nil
+	}
+	return res, nil
+}
+
+// finishCancel runs the steps after the cancel record is written: it re-reads
+// the run and cancels its held or pending approval. It is safe to repeat.
+func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup cancelLookup) (appcontrols.Result, error) {
 	if lookup.NotStarted {
 		return appcontrols.Applied, nil
 	}

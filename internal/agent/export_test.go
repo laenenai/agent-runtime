@@ -178,3 +178,12 @@ func SetCancelReasonRetryForTest(d time.Duration) (restore func()) {
 	cancelReasonRetryDuration = d
 	return func() { cancelReasonRetryDuration = prev }
 }
+
+// SetTransitionRetriesForTest overrides how many times the cancel and
+// end_thread handlers try a Transition or Enqueue the outbox refused as
+// Unavailable before they give up.
+func SetTransitionRetriesForTest(n int) (restore func()) {
+	prev := transitionRetries
+	transitionRetries = n
+	return func() { transitionRetries = prev }
+}

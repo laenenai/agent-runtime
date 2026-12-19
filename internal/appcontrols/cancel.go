@@ -81,8 +81,10 @@ func validCancelKeySegment(s string) bool {
 }
 
 // ApplyCancel writes one app cancel_run command with one CAS on the record's
-// KV revision. A command whose Seq is not greater than the stored one is Stale.
-// The record is separate from stop/resume records.
+// KV revision. A command whose Seq equals the stored one is a Repeat (nothing
+// is written; the caller finishes the steps a failed first try left undone); a
+// lower Seq is Stale. A record already swept after its window answers Stale
+// for an equal Seq too. The record is separate from stop/resume records.
 func (s *Store) ApplyCancel(ctx context.Context, tk tenancy.Key, at string, cmd appauth.ControlCommand, now time.Time) (Result, error) {
 	if err := checkTenantKey(tk); err != nil {
 		return "", err
@@ -162,8 +164,11 @@ func (s *Store) ApplyCancel(ctx context.Context, tk tenancy.Key, at string, cmd 
 			if decErr != nil {
 				return "", decErr
 			}
-			if cur.Seq >= cmd.Seq {
+			if cur.Seq > cmd.Seq {
 				return Stale, nil
+			}
+			if cur.Seq == cmd.Seq {
+				return Repeat, nil
 			}
 		}
 		if recordHook != nil {

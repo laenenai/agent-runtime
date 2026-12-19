@@ -120,8 +120,37 @@ func TestCancelDuplicate(t *testing.T) {
 	}
 	dup := cancelCmd(3, decided)
 	dup.JTI = "different-cancel-jti"
-	if got, err := store.ApplyCancel(ctx, k, "at_1", dup, now); err != nil || got != Stale {
-		t.Fatalf("same-seq new-jti cancel = %v, %v; want stale", got, err)
+	if got, err := store.ApplyCancel(ctx, k, "at_1", dup, now); err != nil || got != Repeat {
+		t.Fatalf("same-seq new-jti cancel = %v, %v; want repeat", got, err)
+	}
+}
+
+// TestCancelRepeatVersusLower: an equal seq is a Repeat of the stored command
+// (its caller redoes the remaining steps); a strictly lower seq is Stale. Neither
+// changes the stored record.
+func TestCancelRepeatVersusLower(t *testing.T) {
+	store, js, k := openRecordsStore(t)
+	ctx := recordsContext(t)
+	now := time.Now().UTC()
+	decided := now.Unix()
+	if got, err := store.ApplyCancel(ctx, k, "at_1", cancelCmd(4, decided), now); err != nil || got != Applied {
+		t.Fatalf("first cancel = %v, %v; want applied", got, err)
+	}
+	before := readCancelRecord(ctx, t, js, k, "at_1", "mjti_1")
+
+	same := cancelCmd(4, decided-10)
+	same.JTI = "repeat-jti"
+	if got, err := store.ApplyCancel(ctx, k, "at_1", same, now); err != nil || got != Repeat {
+		t.Fatalf("equal-seq cancel = %v, %v; want repeat", got, err)
+	}
+	lower := cancelCmd(3, decided)
+	lower.JTI = "lower-jti"
+	if got, err := store.ApplyCancel(ctx, k, "at_1", lower, now); err != nil || got != Stale {
+		t.Fatalf("lower-seq cancel = %v, %v; want stale", got, err)
+	}
+	after := readCancelRecord(ctx, t, js, k, "at_1", "mjti_1")
+	if before["seq"] != after["seq"] || before["decided"] != after["decided"] || before["until"] != after["until"] {
+		t.Fatalf("record changed: before %v, after %v", before, after)
 	}
 }
 

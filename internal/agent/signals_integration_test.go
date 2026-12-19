@@ -14,6 +14,7 @@ import (
 	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -174,6 +175,121 @@ func TestCancelledHeldRunEmitsRunStopped(t *testing.T) {
 		t.Fatalf("cancel held run = %v, %v", res, err)
 	}
 	requireSignals(t, w.waitSignals(t, runID, 4), mjti, "requested", "resolved/held", "resolved/cancelled", "stopped/stopped_by_app")
+}
+
+// TestCancelHeldRunRepeatAfterExhaustedRetries: the cancel handler writes the
+// cancel record, then its held -> cancelled Transition is refused as
+// Unavailable until the handler's retries run out and the call fails. The app
+// retries the same command (equal seq): the handler redoes the remaining steps,
+// so the held run ends cancelled with run_stopped{stopped_by_app}, and the
+// hold sweeper never later expires it.
+func TestCancelHeldRunRepeatAfterExhaustedRetries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	defer agent.SetTransitionRetriesForTest(2)()
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script:   approvalScript,
+		signals:  true,
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	asked := w.waitHeld(t, runID)
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/held")
+	heldUntil := w.runRecord(t, runID).HeldUntil
+	if heldUntil == 0 {
+		t.Fatal("the held run's record has no held_until")
+	}
+	approvalKey := w.approvalKey(t, runID, asked.ApprovalID)
+
+	// First try: the cancel record is written, the Transition never succeeds.
+	w.signals.failHeldCancel.Store(true)
+	if res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1); err == nil {
+		t.Fatalf("cancel with the outbox down = %v; want an error", res)
+	}
+	if got := w.signals.heldCancelCalls.Load(); got < 2 {
+		t.Fatalf("held cancel transition tries = %d, want 2", got)
+	}
+	if ok, err := w.store.Cancelled(w.ctx, w.tk, w.at, mjti, time.Now()); err != nil || !ok {
+		t.Fatalf("cancel record = %v, %v; want written", ok, err)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateHeld {
+		t.Fatalf("run state after the failed cancel = %q, want still held", rec.State)
+	}
+
+	// The app retries the same command: equal seq redoes the remaining steps.
+	w.signals.failHeldCancel.Store(false)
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("repeated cancel = %v, %v; want stale (already recorded) after finishing", res, err)
+	}
+	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateCancelled {
+		t.Fatalf("approval state = %q, want cancelled", rec.State)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled {
+		t.Fatalf("run state = %q, want cancelled", rec.State)
+	}
+	sigs := w.waitSignals(t, runID, 4)
+	requireSignals(t, sigs, mjti, "requested", "resolved/held", "resolved/cancelled", "stopped/stopped_by_app")
+	if got := sigs[3].Req.GetRunStopped().GetOutcome(); got != agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_CANCELLED {
+		t.Fatalf("run_stopped outcome = %v, want cancelled", got)
+	}
+
+	// The hold sweeper finds nothing to expire at or after held_until.
+	if n, err := w.wf.ExpireHeldPastUntil(w.ctx, time.Unix(heldUntil+1, 0)); err != nil || n != 0 {
+		t.Fatalf("sweeper expired %d, %v; want 0", n, err)
+	}
+	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateCancelled {
+		t.Fatalf("approval state after the sweep = %q, want cancelled", rec.State)
+	}
+}
+
+// TestCancelHeldRunLowerSeqStale: with a cancel record at seq 2 whose later
+// steps never ran, a cancel at seq 1 is Stale and changes nothing: the run
+// stays held and no signal goes out.
+func TestCancelHeldRunLowerSeqStale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script:   approvalScript,
+		signals:  true,
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	asked := w.waitHeld(t, runID)
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/held")
+	approvalKey := w.approvalKey(t, runID, asked.ApprovalID)
+
+	// Only the record at seq 2: the handler's later steps never ran.
+	if res, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 2), time.Now().UTC()); err != nil || res != appcontrols.Applied {
+		t.Fatalf("ApplyCancel seq 2 = %v, %v; want applied", res, err)
+	}
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("lower-seq cancel = %v, %v; want stale", res, err)
+	}
+	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateHeld {
+		t.Fatalf("approval state = %q, want still held", rec.State)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateHeld {
+		t.Fatalf("run state = %q, want still held", rec.State)
+	}
+	time.Sleep(time.Second)
+	requireSignals(t, w.acceptedSignals(runID), mjti, "requested", "resolved/held")
+	w.signals.inputsMu.Lock()
+	defer w.signals.inputsMu.Unlock()
+	for _, raw := range w.signals.inputs {
+		if strings.Contains(string(raw), `"to":"cancelled"`) {
+			t.Fatalf("a lower-seq cancel tried a transition: %s", raw)
+		}
+	}
 }
 
 // TestRunningRunCancelledWhileWaiting (SIG-17): the cancel handler's

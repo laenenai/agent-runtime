@@ -56,6 +56,10 @@ type flakyRunSignals struct {
 	real        *runsignals.Object
 	failCancel  atomic.Bool
 	cancelCalls atomic.Int32
+	// failHeldCancel makes every held -> cancelled transition answer
+	// Unavailable (503), as an outbox that cannot seal its signals does.
+	failHeldCancel  atomic.Bool
+	heldCancelCalls atomic.Int32
 	// inputs are the JSON forms of every Transition input received.
 	inputsMu sync.Mutex
 	inputs   [][]byte
@@ -72,6 +76,11 @@ func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.Tr
 	if in.From == approvalstate.StatePending && in.To == approvalstate.StateCancelled && f.failCancel.Load() {
 		f.cancelCalls.Add(1)
 		return runsignals.TransitionResult{}, restate.TerminalErrorf("approval store is unavailable")
+	}
+	if in.From == approvalstate.StateHeld && in.To == approvalstate.StateCancelled && f.failHeldCancel.Load() {
+		f.heldCancelCalls.Add(1)
+		return runsignals.TransitionResult{}, restate.ToTerminalError(errors.New("the signal store is unavailable"),
+			restate.WithErrorCode(http.StatusServiceUnavailable))
 	}
 	return f.real.Transition(ctx, in)
 }

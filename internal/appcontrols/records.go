@@ -52,6 +52,11 @@ const (
 	Applied Result = "applied"
 	// Stale means the command's Seq was not greater than the stored one.
 	Stale Result = "stale"
+	// Repeat is ApplyCancel's answer for a command whose Seq equals the stored
+	// record's: the same command again (a retry, or the same seq re-signed).
+	// Nothing is written; the caller redoes its remaining, idempotent steps
+	// and answers Stale outward. It is never sent to a client.
+	Repeat Result = "repeat"
 )
 
 // ErrConflict is returned when the compare-and-swap retry budget is exhausted.
