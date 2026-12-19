@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	restate "github.com/restatedev/sdk-go"
@@ -39,6 +40,14 @@ const heldSiblingResult = "not run: the run was held awaiting approval before th
 // afterContinuationClaimForTest is invoked inside the continuation's claim
 // step after Claim succeeded. It exists only for the test binary.
 var afterContinuationClaimForTest func() error
+
+// beforeContinuationClaimForTest is invoked inside the claim step before
+// Claim; beforeHeldActionForTest after the re-check, before the held tool
+// step. Both exist only for the test binary.
+var (
+	beforeContinuationClaimForTest func()
+	beforeHeldActionForTest        func()
+)
 
 // Continuation is what a run continuing a held run carries (§9a). The gateway
 // fills it after verifying the message token and the approval command and
@@ -115,14 +124,21 @@ type claimDecision struct {
 }
 
 // continueHeld runs the continuation's start (§9a, R2-4, R3-4): claim the held
-// state with this run's id, re-check stops, the ceiling and the cancel record
-// right before the held action, run (or reject) the held action, release the
-// state and end the previous run's record. It returns the history the loop
-// carries on from. A failed re-check gives the claim back and stops the run;
-// losing the claim fails the run with continuation_expired.
-func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, error) {
+// state with this run's id, re-check the issuer, stops, the ceiling and the
+// cancel record right before the held action, run (or reject) the held action,
+// release the state and end the previous run's record. It returns the history
+// the loop carries on from and the tool messages that answer the held
+// assistant turn (the held call's result, then a "not run" result for each
+// sibling call), which lead the run's new messages.
+//
+// Every exit that ends the run after the claim goes through one cleanup: if
+// the held action was never attempted the claim is given back (the action
+// stays claimable by a later continuation); once it was attempted the held
+// state is released (consumed, never reusable) and the previous run's record
+// ends. Losing the claim fails the run with continuation_expired.
+func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, []llm.Message, error) {
 	if d.w.JS == nil || d.w.Keys == nil {
-		return nil, restate.TerminalErrorf("agent: held state store is not configured")
+		return nil, nil, restate.TerminalErrorf("agent: held state store is not configured")
 	}
 	claimed, err := restate.Run(d.ctx, func(rc restate.RunContext) (claimDecision, error) {
 		cctx, cancel := context.WithTimeout(rc, heldStoreTimeout)
@@ -131,8 +147,12 @@ func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, error) {
 		if err != nil {
 			return claimDecision{}, err
 		}
+		if beforeContinuationClaimForTest != nil {
+			beforeContinuationClaimForTest()
+		}
 		st, err := store.Claim(cctx, d.threadID, c.PrevRunID, d.runID, time.Now())
 		if errors.Is(err, heldstate.ErrExpired) {
+			// Claim deleted its own marker again: nothing to clean up.
 			return claimDecision{Expired: true}, nil
 		}
 		if err != nil {
@@ -146,28 +166,53 @@ func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, error) {
 		return claimDecision{State: st}, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("agent: claim held state: %w", err)
+		return nil, nil, fmt.Errorf("agent: claim held state: %w", err)
 	}
 	if claimed.Expired {
-		return nil, restate.ToTerminalError(ErrContinuationExpired)
+		return nil, nil, restate.ToTerminalError(ErrContinuationExpired)
 	}
-	st := claimed.State
+	history, held, runErr := d.runHeld(c, claimed.State)
+	if runErr != nil && endsRun(runErr) {
+		if cerr := d.cleanupHeld(c.PrevRunID); cerr != nil {
+			return nil, nil, cerr
+		}
+	}
+	return history, held, runErr
+}
+
+// endsRun reports an error that ends the run (terminal, or a stop reason),
+// as opposed to a transient fault Restate retries from the journal.
+func endsRun(err error) bool {
+	if restate.IsTerminalError(err) {
+		return true
+	}
+	_, stopped := stopReasonOf(err)
+	return stopped
+}
+
+// cleanupHeld is the one exit path of a continuation that ends after its
+// claim: before the held action was attempted it gives the claim back; once it
+// was attempted it consumes the held state and ends the previous run.
+func (d *durableRun) cleanupHeld(prevRun string) error {
+	if !d.heldAttempted {
+		return d.unclaimHeld(prevRun)
+	}
+	return d.consumeHeld(prevRun)
+}
+
+// runHeld is continueHeld after the claim: the checks, the held action and
+// the release.
+func (d *durableRun) runHeld(c *Continuation, st heldstate.State) ([]llm.Message, []llm.Message, error) {
 	actionHash, hashErr := appauth.ActionHash(st.Tool, st.Arguments)
 	if st.PrevRunID != c.PrevRunID || st.ApprovalID != c.ApprovalID ||
 		st.ActionHash != c.ActionHash || hashErr != nil || actionHash != st.ActionHash {
 		// The gateway checked these against Peek; a state that changed in
-		// between is not this approval's. Give the claim back.
-		if err := d.unclaimHeld(c.PrevRunID); err != nil {
-			return nil, err
-		}
-		return nil, restate.ToTerminalError(ErrApprovalMismatch)
+		// between is not this approval's.
+		return nil, nil, restate.ToTerminalError(ErrApprovalMismatch)
 	}
 	call, siblings, ok := heldCall(st)
 	if !ok {
-		if err := d.unclaimHeld(c.PrevRunID); err != nil {
-			return nil, err
-		}
-		return nil, restate.ToTerminalError(ErrContinuationExpired)
+		return nil, nil, restate.ToTerminalError(ErrContinuationExpired)
 	}
 
 	// The held run's label is the continuation's starting label, and its
@@ -177,17 +222,48 @@ func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, error) {
 	d.approvals = st.Approvals
 	d.transcript = append([]llm.Message(nil), st.Messages...)
 
-	if err := d.recheckHeld(c.PrevRunID, st); err != nil {
-		return nil, err
+	if err := d.recheckHeld(st); err != nil {
+		return nil, nil, err
 	}
 
-	d.heldDecision = &heldDecision{callID: call.ID, approved: c.Decision == "approve"}
-	if _, err := d.Tool(continuationStepID, call); err != nil {
-		return nil, err
+	if beforeHeldActionForTest != nil {
+		beforeHeldActionForTest()
+	}
+	d.heldDecision = &heldDecision{
+		callID:     call.ID,
+		tool:       st.Tool,
+		actionHash: st.ActionHash,
+		approved:   c.Decision == "approve",
+	}
+	_, err := d.Tool(continuationStepID, call)
+	// The decision applies to the held step only, whatever happened in it.
+	d.heldDecision = nil
+	var stopped *heldCallStopped
+	if errors.As(err, &stopped) {
+		// A stop the held step itself saw is a failed re-check.
+		if stopped.operator {
+			d.operatorStopped = true
+			return nil, nil, restate.TerminalErrorf("tool stopped by an operator")
+		}
+		return nil, nil, &appStop{reason: stopAppStopped}
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 	for _, sib := range siblings {
 		d.appendToolMessage(sib, tools.Result{IsError: true, Content: heldSiblingResult})
 	}
+	held := append([]llm.Message(nil), d.transcript[len(st.Messages):]...)
+	if err := d.consumeHeld(c.PrevRunID); err != nil {
+		return nil, nil, err
+	}
+	return append([]llm.Message(nil), d.transcript...), held, nil
+}
+
+// consumeHeld releases the held state (it can never be continued again) and
+// moves the previous run's record held -> finished, each in a journaled step.
+// Both are no-ops when the hold sweeper got there first.
+func (d *durableRun) consumeHeld(prevRun string) error {
 	if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (struct{}, error) {
 		cctx, cancel := context.WithTimeout(rc, heldStoreTimeout)
 		defer cancel()
@@ -195,46 +271,70 @@ func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, error) {
 		if err != nil {
 			return struct{}{}, err
 		}
-		return struct{}{}, store.Release(cctx, d.threadID, c.PrevRunID, d.runID)
+		return struct{}{}, terminalIfLost(store.Release(cctx, d.threadID, prevRun, d.runID))
 	}); err != nil {
-		return nil, fmt.Errorf("agent: release held state: %w", err)
+		return fmt.Errorf("agent: release held state: %w", err)
 	}
 	if d.w.Records != nil {
 		// The held run continued once and is over: GetRunStatus answers ended
 		// and the hold sweeper no longer lists it.
 		if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
-			return d.w.Records.SetState(rc, d.tenantKey, c.PrevRunID, runrecord.StateHeld, runrecord.StateFinished)
+			return d.w.Records.SetState(rc, d.tenantKey, prevRun, runrecord.StateHeld, runrecord.StateFinished)
 		}); err != nil {
-			return nil, fmt.Errorf("agent: end held run record: %w", err)
+			return fmt.Errorf("agent: end held run record: %w", err)
 		}
 	}
-	return append([]llm.Message(nil), d.transcript...), nil
+	return nil
 }
 
-// recheckHeld is the re-check immediately before the held action (R3-4): an
-// operator or app stop of the held tool or its skill, the held label against
-// the thread's current ceiling, and the cancel record of this run's mjti (or
-// its thread's end_thread tombstone). Any failure gives the claim back, so the
-// held action stays claimable, and ends the run stopped or cancelled.
-func (d *durableRun) recheckHeld(prevRun string, st heldstate.State) error {
-	fail := func(stop error) error {
-		if err := d.unclaimHeld(prevRun); err != nil {
-			return err
-		}
-		return stop
+// terminalIfLost makes a Release or Unclaim that found another claimant's
+// marker terminal: retrying the step cannot change who holds it. A marker or
+// object already gone is not an error (heldstate answers nil for it).
+func terminalIfLost(err error) error {
+	if errors.Is(err, heldstate.ErrExpired) {
+		return restate.ToTerminalError(errors.New("agent: the held state is claimed by another continuation"))
+	}
+	return err
+}
+
+// operatorStopContent reports whether a checkToolCall refusal came from an
+// operator's switch rather than an app stop.
+func operatorStopContent(content string) bool {
+	return strings.HasPrefix(content, "tool stopped by an operator") ||
+		strings.HasPrefix(content, "skill stopped by an operator")
+}
+
+// heldCallStopped is the held tool step refusing the held call because a stop
+// landed after the re-check. operator marks an operator's switch.
+type heldCallStopped struct{ operator bool }
+
+func (e *heldCallStopped) Error() string { return "agent: the held call was stopped" }
+
+// recheckHeld is the re-check immediately before the held action (R3-4): the
+// issuer registry (an issuer removed after the gateway's checks stops the run,
+// §12.2), an operator or app stop of the held tool or its skill, the held
+// label against the thread's current ceiling, the cancel record of this run's
+// mjti (or its thread's end_thread tombstone) and the tool still being
+// registered. A failure ends the run stopped or cancelled; continueHeld gives
+// the claim back.
+func (d *durableRun) recheckHeld(st heldstate.State) error {
+	if reason, err := d.checkIssuerRegistry(); err != nil {
+		return err
+	} else if reason != "" {
+		return &appStop{reason: reason}
 	}
 	if sw, stopped, err := d.stopped(controls.KindTool, st.Tool); err != nil {
 		return err
 	} else if stopped {
 		d.operatorStopped = true
-		return fail(restate.TerminalErrorf("tool stopped: %s", sw.Reason))
+		return restate.TerminalErrorf("tool stopped: %s", sw.Reason)
 	}
 	if st.Skill != "" {
 		if sw, stopped, err := d.stopped(controls.KindSkill, st.Skill); err != nil {
 			return err
 		} else if stopped {
 			d.operatorStopped = true
-			return fail(restate.TerminalErrorf("skill stopped: %s", sw.Reason))
+			return restate.TerminalErrorf("skill stopped: %s", sw.Reason)
 		}
 	}
 	if d.appThread {
@@ -243,31 +343,28 @@ func (d *durableRun) recheckHeld(prevRun string, st heldstate.State) error {
 			return err
 		}
 		if decision.Unavailable {
-			return fail(&appStop{reason: stopControlsUnavailable})
+			return &appStop{reason: stopControlsUnavailable}
 		}
 		if decision.Stopped {
-			return fail(&appStop{reason: stopAppStopped})
+			return &appStop{reason: stopAppStopped}
 		}
 		effective, err := d.effectiveSettings()
 		if err != nil {
 			return err
 		}
 		if !effective.Ceiling.Covers(st.Label) {
-			return fail(&appStop{reason: stopPolicy})
+			return &appStop{reason: stopPolicy}
 		}
 	}
 	cancelled, err := d.checkCancelled()
 	if err != nil {
-		if _, stopped := stopReasonOf(err); stopped {
-			return fail(err)
-		}
 		return err
 	}
 	if cancelled {
-		return fail(errCancelled)
+		return errCancelled
 	}
 	if _, ok := d.w.Registry.Lookup(st.Tool); !ok {
-		return fail(&appStop{reason: stopPolicy})
+		return &appStop{reason: stopPolicy}
 	}
 	return nil
 }
@@ -282,7 +379,7 @@ func (d *durableRun) unclaimHeld(prevRun string) error {
 		if err != nil {
 			return struct{}{}, err
 		}
-		return struct{}{}, store.Unclaim(cctx, d.threadID, prevRun, d.runID)
+		return struct{}{}, terminalIfLost(store.Unclaim(cctx, d.threadID, prevRun, d.runID))
 	}); err != nil {
 		return fmt.Errorf("agent: unclaim held state: %w", err)
 	}
@@ -334,14 +431,30 @@ func heldCall(st heldstate.State) (llm.ToolCall, []llm.ToolCall, bool) {
 // heldDecision is the continuation's decision on the held call: Tool applies
 // it instead of asking for approval again.
 type heldDecision struct {
-	callID   string
-	approved bool
+	callID     string
+	tool       string
+	actionHash string
+	approved   bool
+}
+
+// matches reports whether call is the held call: the same call id, tool name
+// and action hash over its arguments.
+func (h *heldDecision) matches(call llm.ToolCall) bool {
+	if h == nil || h.callID != call.ID || h.tool != call.Name {
+		return false
+	}
+	args := call.Arguments
+	if len(args) == 0 || !json.Valid(args) {
+		args = json.RawMessage(`{}`)
+	}
+	hash, err := appauth.ActionHash(call.Name, args)
+	return err == nil && hash == h.actionHash
 }
 
 // takeHeldDecision returns and clears the continuation's decision when call is
 // the held call.
 func (d *durableRun) takeHeldDecision(call llm.ToolCall) *heldDecision {
-	if d.heldDecision == nil || d.heldDecision.callID != call.ID {
+	if !d.heldDecision.matches(call) {
 		return nil
 	}
 	held := d.heldDecision

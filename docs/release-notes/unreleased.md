@@ -90,34 +90,61 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
   continuation carrying messages, input files or dev files is
   `invalid_argument`; the legacy v1 `SendMessage` refuses a continuation
   (`unimplemented`).
-- The continued run claims the held state with its own run id, re-checks
-  operator and app stops, the ceiling and its own mjti's cancel record (or the
-  thread's end_thread tombstone) right before the held action, runs (or, on
-  reject, refuses) the held action with the stored arguments, releases the
-  state, moves the held run's record held -> finished and carries on from the
-  held transcript. A failed re-check gives the claim back (new
-  `heldstate.Store.Unclaim`) and ends the run stopped or cancelled.
+- The continued run claims the held state with its own run id, re-checks the
+  issuer registry, operator and app stops, the ceiling and its own mjti's
+  cancel record (or the thread's end_thread tombstone) right before the held
+  action, runs (or, on reject, refuses) the held action with the stored
+  arguments, releases the state, moves the held run's record held -> finished
+  and carries on from the held transcript. The held call's tool result, and a
+  "not run" result for each later call of the held assistant turn, lead the
+  run's `RUN_FINISHED.new_messages` and output messages, so the app's
+  transcript answers every tool call.
+- Every exit that ends a continuation run after its claim goes through one
+  cleanup: before the held action was attempted the claim is given back (new
+  `heldstate.Store.Unclaim`; the action stays claimable), after it the held
+  state is consumed and the held run's record ends. A stop that the held tool
+  step itself meets is a failed re-check (the run ends stopped), never a
+  result the model reads. A Release or Unclaim that finds another claimant's
+  marker is a terminal error instead of a step retried forever.
+- `heldstate.Store.Claim` deletes its own marker again (compare-and-delete on
+  its revision) when it then finds the state past `held_until` or gone, so a
+  late claim leaves no orphaned marker.
 
 **Journal (Run workflow):** no existing step is added or reordered for a run
 without a continuation. A continuation run journals, after the run-start
 checks and before its first model step: the claim step; the re-check (the
-operator stop reads, the app-control check, the settings read and the cancel
-read, plus the unclaim step when one fails); the held tool's steps (step id
-`h1`); the release step and the held run's record CAS. Nothing deployed
-carries a continuation yet.
+issuer-registry read, the operator stop reads, the app-control check, the
+settings read and the cancel read); the held tool's steps (step id `h1`); the
+release step and the held run's record CAS. A continuation that ends after
+its claim journals instead the unclaim step (action not attempted) or the
+release step and the record CAS (action attempted). Nothing deployed carries
+a continuation yet.
 
-**Hold sweeper (`ExpireHeldPastUntil`, and the capability-removal expiry,
-which share `expireOneHeld`):** a held run whose approval a continuation
-already decided, but whose held state no continuation holds (its start failed
-and was never retried, or its re-check gave the claim back), is no longer left
-held forever. Its held -> expired Transition still loses (nothing is queued);
-the sweeper then discards the sealed state and moves the run record
-held -> finished, so `GetRunStatus` answers `ended` and later passes stop
-listing it. No `approval_resolved{expired}` is published or queued: the app
-already got `approval_resolved{decided}`. A held run whose claim a
-continuation still holds is left alone; that continuation ends the record, and
-its Release and record CAS are no-ops if the sweeper ran first. This is not a
-journaled path (the sweeper runs outside Restate handlers).
+**Hold sweeper (`SweepHeldExpiries`; `ExpireHeldPastUntil` and the
+capability-removal expiry share `expireOneHeld`):**
+
+- A held run whose approval a continuation already decided, but whose held
+  state no live continuation holds (its start failed and was never retried,
+  its claim landed after `held_until`, or its run ended without consuming the
+  state), is no longer left held forever. Its held -> expired Transition still
+  loses (nothing is queued). The sweeper then retires the held state with the
+  new `heldstate.Store.Retire`, which takes the claim marker itself before it
+  removes the sealed object, so a continuation racing it (also on the
+  capability-off path, which runs before `held_until`) either already holds
+  the claim or gets `continuation_expired`: the held action runs at most
+  once. It then moves the run record held -> finished, so `GetRunStatus`
+  answers `ended` and later passes stop listing it. No
+  `approval_resolved{expired}` is published or queued: the app already got
+  `approval_resolved{decided}`.
+- A claim held by a continuation whose run record is still running is left
+  alone; that continuation ends the record, and its Release and record CAS are
+  no-ops if the sweeper ran first. A claim whose claimant's run record exists
+  and is no longer running is orphaned and removed anyway.
+- Each pass now also runs `heldstate.Store.Sweep` over every tenant's
+  `held-<tenant key>` store (objects past `held_until` + 1 h, claim markers
+  whose object is gone), with the same interval and the fixed log line
+  `agent: sweep held states failed`.
+- None of this is journaled: the sweeper runs outside Restate handlers.
 
 ### Ordering: WatchRun events versus RunSignals
 

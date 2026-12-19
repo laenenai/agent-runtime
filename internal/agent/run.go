@@ -522,12 +522,15 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 
 	var out LoopOutput
 	history := withFileNote(in, untrustedHistory(in.History))
+	// heldMessages answer a continuation's held assistant turn; they lead the
+	// run's new messages so the app's transcript stays well formed (§9a.7).
+	var heldMessages []llm.Message
 	err = d.checkRunStart()
 	if err == nil && in.Continuation != nil && d.startStopReason() == "" {
 		// A continuation claims and runs the held action only after the run
 		// start checks passed; it then carries on from the held transcript,
 		// which is already in its untrusted form.
-		history, err = d.continueHeld(in.Continuation)
+		history, heldMessages, err = d.continueHeld(in.Continuation)
 	}
 	if err == nil {
 		if reason := d.startStopReason(); reason != "" {
@@ -543,6 +546,9 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 				MaxSteps: maxSteps,
 			})
 		}
+	}
+	if len(heldMessages) > 0 {
+		out.Messages = append(append([]llm.Message(nil), heldMessages...), out.Messages...)
 	}
 	if err != nil {
 		if reason, stopped := stopReasonOf(err); stopped {
@@ -1493,6 +1499,8 @@ type durableRun struct {
 	// heldDecision is a continuation's decision on its held call, applied by
 	// Tool instead of a new approval request (§9a.7).
 	heldDecision *heldDecision
+	// heldAttempted is set once the held call's tool was invoked.
+	heldAttempted bool
 }
 
 // skillActivation is what choosing an activated skill's image changed: the
@@ -1761,9 +1769,15 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	if startErr != nil {
 		return tools.Result{}, startErr
 	}
+	// isHeld marks a continuation's held call: a stop it meets is a failed
+	// re-check that ends the run, never a result the model reads.
+	isHeld := d.heldDecision.matches(call)
 	if content, stopped, err := d.checkToolCall(call); err != nil {
 		return tools.Result{}, err
 	} else if stopped {
+		if isHeld {
+			return tools.Result{}, &heldCallStopped{operator: operatorStopContent(content)}
+		}
 		return d.stoppedToolResult(stepID, startEvent.EventID, call, content)
 	}
 
@@ -1812,9 +1826,17 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		if checkErr != nil {
 			return tools.Result{}, checkErr
 		}
+		if stopped && isHeld {
+			return tools.Result{}, &heldCallStopped{operator: operatorStopContent(content)}
+		}
 		if stopped {
 			result = tools.Result{IsError: true, Content: content}
 		} else {
+			if isHeld {
+				// From here the held action may have taken effect: a later
+				// failure consumes the held state instead of giving it back.
+				d.heldAttempted = true
+			}
 			switch {
 			case !ok:
 				// An unknown tool is the model's mistake: the registry turns it into

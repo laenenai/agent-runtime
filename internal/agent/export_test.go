@@ -213,3 +213,19 @@ func SetAfterContinuationClaimForTest(fn func() error) (restore func()) {
 	afterContinuationClaimForTest = fn
 	return func() { afterContinuationClaimForTest = prev }
 }
+
+// SetBeforeContinuationClaimForTest installs a hook invoked inside the
+// continuation's claim step, before Claim.
+func SetBeforeContinuationClaimForTest(fn func()) (restore func()) {
+	prev := beforeContinuationClaimForTest
+	beforeContinuationClaimForTest = fn
+	return func() { beforeContinuationClaimForTest = prev }
+}
+
+// SetBeforeHeldActionForTest installs a hook invoked after the continuation's
+// re-check and before its held tool step.
+func SetBeforeHeldActionForTest(fn func()) (restore func()) {
+	prev := beforeHeldActionForTest
+	beforeHeldActionForTest = fn
+	return func() { beforeHeldActionForTest = prev }
+}

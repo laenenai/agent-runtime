@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	restate "github.com/restatedev/sdk-go"
 
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
@@ -41,6 +43,8 @@ type contTool struct {
 	seenArgs   []string
 	started    chan struct{}
 	release    chan struct{}
+	// failTerminal makes every call fail with a terminal error after it ran.
+	failTerminal bool
 }
 
 func (t *contTool) Spec() llm.ToolSpec {
@@ -74,6 +78,9 @@ func (t *contTool) Invoke(ctx context.Context, _ tools.Env, args json.RawMessage
 			return tools.Result{}, ctx.Err()
 		}
 	}
+	if t.failTerminal {
+		return tools.Result{}, restate.TerminalErrorf("write_note failed for good")
+	}
 	return tools.Result{Content: "note created"}, nil
 }
 
@@ -88,6 +95,7 @@ type contOpts struct {
 	script            func(n int32) []string
 	configureSettings func(*appauth.Settings)
 	block             bool
+	failTerminal      bool
 }
 
 // newContinuationWorld builds a two-gateway world whose first model call asks
@@ -96,7 +104,7 @@ type contOpts struct {
 func newContinuationWorld(t *testing.T, opts contOpts) (*cancelWorld, *contTool, *atomic.Int32) {
 	t.Helper()
 	var modelCalls atomic.Int32
-	tool := &contTool{modelCalls: &modelCalls}
+	tool := &contTool{modelCalls: &modelCalls, failTerminal: opts.failTerminal}
 	if opts.block {
 		tool.started = make(chan struct{}, 1)
 		tool.release = make(chan struct{})
@@ -373,6 +381,15 @@ func TestContinuationRunsHeldActionFirst(t *testing.T) {
 	if out.StopReason != "final" || out.Final != "done" {
 		t.Fatalf("continuation output = %+v, want final done", out)
 	}
+	// The held call's result comes first in the run's new messages, so the
+	// app's transcript answers the held assistant turn (§9a.7).
+	if len(out.Messages) < 2 || out.Messages[0].Role != "tool" || out.Messages[0].ToolCallID != "call_1" ||
+		out.Messages[0].Content != "note created" || out.Messages[1].Role != "assistant" {
+		t.Errorf("continuation messages = %+v, want the held tool result first, then the model's answer", out.Messages)
+	}
+	if !finishedCarriesToolResult(t, w, newRun, "call_1") {
+		t.Error("RUN_FINISHED new_messages lack the held call's tool result")
+	}
 	seenModel, seenArgs := tool.snapshot()
 	if len(seenModel) != 1 || seenModel[0] != 1 {
 		t.Errorf("model calls before the held action = %v, want [1]: only the held run's call", seenModel)
@@ -427,6 +444,10 @@ func TestContinuationReject(t *testing.T) {
 	out := w.waitRunOutput(t, newRun)
 	if out.StopReason != "final" {
 		t.Fatalf("continuation StopReason = %q, want final", out.StopReason)
+	}
+	if len(out.Messages) == 0 || out.Messages[0].Role != "tool" || out.Messages[0].ToolCallID != "call_1" ||
+		!strings.Contains(out.Messages[0].Content, "denied") {
+		t.Errorf("continuation messages = %+v, want the denial for the held call first", out.Messages)
 	}
 	if got := tool.calls.Load(); got != 0 {
 		t.Errorf("write_note ran %d times after a reject, want 0", got)
@@ -661,8 +682,8 @@ func TestContinuationCancelledBeforeClaim(t *testing.T) {
 
 // TestContinuationStopAfterPeekBeforeAction (R3-4) proves the run re-checks
 // right before the held action: a Kin tool stop, a ceiling tightening or a
-// cancel of the continuation's mjti that lands after SendMessage's checks
-// keeps the action from running; the run ends stopped (or cancelled) and the
+// cancel of the continuation's mjti that lands after the run's start checks
+// (inside its claim step) keeps the action from running; the run ends stopped (or cancelled) and the
 // held state is left claimable.
 func TestContinuationStopAfterPeekBeforeAction(t *testing.T) {
 	if testing.Short() {
@@ -701,12 +722,12 @@ func TestContinuationStopAfterPeekBeforeAction(t *testing.T) {
 		{
 			name: "cancel",
 			inject: func(_ *testing.T, w *cancelWorld, newMJTI string) error {
-				res, err := w.applyCancel(w.ctx, w.controlB, newMJTI, 1)
+				res, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(newMJTI, 1), time.Now().UTC())
 				if err != nil {
 					return err
 				}
-				if res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
-					return fmt.Errorf("cancel result = %v, want applied", res.GetResult())
+				if res != appcontrols.Applied {
+					return fmt.Errorf("cancel result = %v, want applied", res)
 				}
 				return nil
 			},
@@ -720,20 +741,30 @@ func TestContinuationStopAfterPeekBeforeAction(t *testing.T) {
 			w, tool, _ := newContinuationWorld(t, contOpts{})
 			runID, mjti, asked := w.holdRun(t)
 			newMJTI := w.newMJTI()
+			// The stop lands inside the run's claim step, after the run-start
+			// checks: only the re-check before the held action can catch it.
 			var injected atomic.Bool
-			w.sender.beforeSend = func(context.Context) error {
+			injectErr := make(chan error, 1)
+			restore := agent.SetAfterContinuationClaimForTest(func() error {
 				if injected.Swap(true) {
 					return nil
 				}
-				return tc.inject(t, w, newMJTI)
-			}
+				injectErr <- tc.inject(t, w, newMJTI)
+				return nil
+			})
+			t.Cleanup(restore)
 			cmd := w.continuationApproval(contCommand{mjti: mjti, run: runID, approval: asked.ApprovalID, actionHash: asked.ActionHash})
 			newRun, err := w.sendContinuation(w.gwA, w.continuationToken(newMJTI), runID, cmd)
 			if err != nil {
 				t.Fatalf("continuation SendMessage: %v", err)
 			}
-			if !injected.Load() {
-				t.Fatal("the stop was not injected before the run started")
+			select {
+			case err := <-injectErr:
+				if err != nil {
+					t.Fatalf("inject: %v", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("the stop was not injected after the claim")
 			}
 			tc.check(t, w, newRun)
 			if got := tool.calls.Load(); got != 0 {
@@ -1027,5 +1058,322 @@ func TestDecidedClaimedHeldRunNotSwept(t *testing.T) {
 	}
 	if got := tool.calls.Load(); got != 1 {
 		t.Errorf("write_note ran %d times, want 1", got)
+	}
+}
+
+// finishedCarriesToolResult reports whether the run's RUN_FINISHED lists a tool
+// message for callID among its new_messages.
+func finishedCarriesToolResult(t *testing.T, w *cancelWorld, runID, callID string) bool {
+	t.Helper()
+	for _, e := range replayEvents(w.ctx, t, w.js, runID) {
+		if e.Type != events.RunFinished {
+			continue
+		}
+		var p struct {
+			NewMessages []struct {
+				Role       string `json:"role"`
+				ToolCallID string `json:"toolCallId"`
+			} `json:"new_messages"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatalf("decode RUN_FINISHED: %v", err)
+		}
+		return len(p.NewMessages) > 0 && p.NewMessages[0].Role == "tool" && p.NewMessages[0].ToolCallID == callID
+	}
+	return false
+}
+
+// twoToolCalls returns the SSE chunks of one assistant turn asking write_note
+// twice, with ids call_1 and call_2.
+func twoToolCalls(first, second string) []string {
+	return []string{
+		`{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[` +
+			`{"index":0,"id":"call_1","type":"function","function":{"name":"write_note","arguments":` + jsonQuote(first) + `}},` +
+			`{"index":1,"id":"call_2","type":"function","function":{"name":"write_note","arguments":` + jsonQuote(second) + `}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+	}
+}
+
+func jsonQuote(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
+}
+
+// TestContinuationSiblingCallsAnswered proves every call of the held assistant
+// turn gets a tool message in the continuation's new messages, in call order:
+// the held call's result, then a "not run" result for the call after it that
+// never ran because the run was held first.
+func TestContinuationSiblingCallsAnswered(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{
+		script: func(n int32) []string {
+			if n == 1 {
+				return twoToolCalls(heldArgs, `{"title":"second"}`)
+			}
+			return text("done")
+		},
+	})
+	runID, mjti, asked := w.holdRun(t)
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	out := w.waitRunOutput(t, newRun)
+	if len(out.Messages) < 3 ||
+		out.Messages[0].Role != "tool" || out.Messages[0].ToolCallID != "call_1" || out.Messages[0].Content != "note created" ||
+		out.Messages[1].Role != "tool" || out.Messages[1].ToolCallID != "call_2" || !strings.Contains(out.Messages[1].Content, "not run") {
+		t.Fatalf("continuation messages = %+v, want call_1's result then call_2's not-run result", out.Messages)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want 1 (the held call only)", got)
+	}
+}
+
+// sweepAfterHeldUntil waits past the held run's held_until, runs the hold
+// sweeper once and asserts the held run ended (finished) with its sealed state
+// gone.
+func (w *cancelWorld) sweepAfterHeldUntil(t *testing.T, runID string) {
+	t.Helper()
+	w.waitPastHeldUntil(t, runID)
+	if _, err := w.wf.ExpireHeldPastUntil(w.ctx, time.Now()); err != nil {
+		t.Fatalf("ExpireHeldPastUntil: %v", err)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished {
+		t.Errorf("held run record = %q, want finished at held_until", rec.State)
+	}
+	if !w.heldObjectGone(t, runID) {
+		t.Error("held object still present after held_until")
+	}
+}
+
+// TestContinuationClaimAfterHeldUntilEndsHeld (Kin review, item 1 scenario A)
+// proves a continuation that passed the gateway just before held_until but
+// claims after it leaves no claim marker behind: its run fails
+// continuation_expired and the held run ends finished at held_until.
+func TestContinuationClaimAfterHeldUntilEndsHeld(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{holdSecs: 6})
+	runID, mjti, asked := w.holdRun(t)
+	heldUntil := w.runRecord(t, runID).HeldUntil
+	restore := agent.SetBeforeContinuationClaimForTest(func() {
+		if wait := time.Until(time.Unix(heldUntil+1, 0)); wait > 0 {
+			time.Sleep(wait)
+		}
+	})
+	t.Cleanup(restore)
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, newRun, runrecord.StateFinished)
+	w.sweepAfterHeldUntil(t, runID)
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("write_note ran %d times, want 0", got)
+	}
+}
+
+// TestContinuationHeldToolTerminalErrorEndsHeld (Kin review, item 1 scenario
+// B) proves a held action that fails for good after the claim consumes the
+// held state: the continuation fails, nothing can run the action again, and
+// the held run ends finished by held_until.
+func TestContinuationHeldToolTerminalErrorEndsHeld(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{holdSecs: 6, failTerminal: true})
+	runID, mjti, asked := w.holdRun(t)
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, newRun, runrecord.StateFinished)
+	_, _, err = w.continueHeld(runID, mjti, asked, "approve")
+	requireRefusal(t, err, "continuation_expired")
+	w.sweepAfterHeldUntil(t, runID)
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want 1", got)
+	}
+}
+
+// TestEndDecidedHeldOrphanClaim (Kin review, item 1d) proves the hold sweeper
+// treats a claim whose claimant's run record exists and is no longer running
+// as orphaned: the decided held run still ends finished at held_until.
+func TestEndDecidedHeldOrphanClaim(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, _, _ := newContinuationWorld(t, contOpts{holdSecs: 6})
+	runID, mjti, asked := w.holdRun(t)
+	var failed atomic.Bool
+	w.sender.beforeSend = func(context.Context) error {
+		if failed.Swap(true) {
+			return nil
+		}
+		return errors.New("injected start failure")
+	}
+	if _, _, err := w.continueHeld(runID, mjti, asked, "approve"); err == nil {
+		t.Fatal("continuation succeeded, want the injected start failure")
+	}
+	const orphan = "orphan_claimant_run"
+	w.seedRun(t, orphan, "mjti_orphan", runrecord.StateFinished, "")
+	claims, err := w.js.KeyValue(w.ctx, "heldclaim-"+w.tk.String())
+	if err != nil {
+		t.Fatalf("claim bucket: %v", err)
+	}
+	if _, err := claims.Create(w.ctx, w.at+"."+runID, []byte(orphan)); err != nil {
+		t.Fatalf("seed orphaned claim: %v", err)
+	}
+	w.sweepAfterHeldUntil(t, runID)
+}
+
+// TestContinuationHeldStepStoppedEndsRun (Kin review, item 3) proves a stop
+// that the held tool step itself sees (after the re-check) is a failed
+// re-check: the action does not run, the run ends stopped, the claim is given
+// back and the held state is not released.
+func TestContinuationHeldStepStoppedEndsRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{})
+	runID, mjti, asked := w.holdRun(t)
+	var once atomic.Bool
+	restore := agent.SetBeforeHeldActionForTest(func() {
+		if once.Swap(true) {
+			return
+		}
+		cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
+		if _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
+			t.Errorf("ApplyStop: %v", err)
+		}
+	})
+	t.Cleanup(restore)
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	if out := w.waitRunOutput(t, newRun); out.StopReason != "stopped_by_app" {
+		t.Errorf("StopReason = %q, want stopped_by_app", out.StopReason)
+	}
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("write_note ran %d times, want 0", got)
+	}
+	w.requireHeldUnclaimed(t, runID)
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateHeld {
+		t.Errorf("held run record = %q, want held (nothing ran)", rec.State)
+	}
+}
+
+// TestContinuationIssuerRemovedBeforeHeldAction (Kin review, item 4) proves the
+// re-check before the held action reads the issuer registry: an issuer removed
+// after the gateway's checks stops the run (policy) before the action runs.
+func TestContinuationIssuerRemovedBeforeHeldAction(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{})
+	runID, mjti, asked := w.holdRun(t)
+	issuers, ok := w.wf.Issuers.(*scriptedIssuerSource)
+	if !ok {
+		t.Fatalf("issuer source is %T, want *scriptedIssuerSource", w.wf.Issuers)
+	}
+	var once atomic.Bool
+	restore := agent.SetAfterContinuationClaimForTest(func() error {
+		if !once.Swap(true) {
+			issuers.mu.Lock()
+			issuers.always = appauth.ErrRemoved
+			issuers.mu.Unlock()
+		}
+		return nil
+	})
+	t.Cleanup(restore)
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	if out := w.waitRunOutput(t, newRun); out.StopReason != "policy" {
+		t.Errorf("StopReason = %q, want policy", out.StopReason)
+	}
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("write_note ran %d times, want 0", got)
+	}
+	w.requireHeldUnclaimed(t, runID)
+}
+
+// TestContinuationReleaseLostClaimIsTerminal (Kin review, item 5) proves a
+// Release that finds another claimant's marker ends the run with a terminal
+// error instead of retrying its step forever.
+func TestContinuationReleaseLostClaimIsTerminal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{block: true})
+	runID, mjti, asked := w.holdRun(t)
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	select {
+	case <-tool.started:
+	case <-w.ctx.Done():
+		t.Fatalf("the held action never started: %v", w.ctx.Err())
+	}
+	claims, err := w.js.KeyValue(w.ctx, "heldclaim-"+w.tk.String())
+	if err != nil {
+		t.Fatalf("claim bucket: %v", err)
+	}
+	if _, err := claims.Put(w.ctx, w.at+"."+runID, []byte("someone_else")); err != nil {
+		t.Fatalf("overwrite claim: %v", err)
+	}
+	close(tool.release)
+	waitRunState(w.ctx, t, w.records, w.tk, newRun, runrecord.StateFinished)
+	var out agent.RunOutput
+	if err := w.ing.WorkflowOutput(w.ctx, "Run", newRun, &out); err == nil {
+		t.Errorf("continuation finished with %+v, want a terminal failure", out)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want 1", got)
+	}
+}
+
+// TestSweepHeldStatesRemovesOrphans (Kin review, item 1c) proves the hold
+// sweeper's held-state pass runs heldstate.Sweep over every tenant's store:
+// an object past held_until + 1 h and a claim marker whose object is gone are
+// both removed.
+func TestSweepHeldStatesRemovesOrphans(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, _, _ := newContinuationWorld(t, contOpts{})
+	hs := w.heldStore(t)
+	const stale, orphan = "stale_held_run", "orphan_claim_run"
+	if err := hs.Put(w.ctx, w.at, stale, heldstate.State{
+		PrevRunID: stale, MJTI: "mjti_stale", ApprovalID: "aw_stale", Tool: "write_note",
+		Arguments: json.RawMessage(heldArgs), HeldUntil: time.Now().Add(-2 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	claims, err := w.js.KeyValue(w.ctx, "heldclaim-"+w.tk.String())
+	if err != nil {
+		t.Fatalf("claim bucket: %v", err)
+	}
+	if _, err := claims.Create(w.ctx, w.at+"."+orphan, []byte("some_run")); err != nil {
+		t.Fatalf("seed orphaned claim: %v", err)
+	}
+	removed, err := w.wf.SweepHeldStates(w.ctx, time.Now())
+	if err != nil {
+		t.Fatalf("SweepHeldStates: %v", err)
+	}
+	if removed < 2 {
+		t.Errorf("removed = %d, want at least the stale object and the orphaned marker", removed)
+	}
+	if !w.heldObjectGone(t, stale) {
+		t.Error("stale held object still present")
+	}
+	if _, err := claims.Get(w.ctx, w.at+"."+orphan); err == nil {
+		t.Error("orphaned claim marker still present")
 	}
 }
