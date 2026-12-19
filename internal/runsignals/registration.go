@@ -38,14 +38,15 @@ func auditRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour
 // ObjectDefinition is the RunSignals object as the runtime registers it.
 // Transition is public: the gateway and the runtime's hold and in-flight stop
 // paths call it through the ingress. QueueState is public: the ops scanner
-// reads it through the ingress. Enqueue stays public by the R3 Task 16
-// decision, though today only Restate invocations call it. Head, Ack, Fail and
-// Drop are the delivery path's own handlers, called only by
-// RunSignalDelivery/Attempt, so the ingress refuses them.
+// reads it through the ingress. Enqueue is private: only Restate invocations
+// (the run, Run/Abandon, AppControl) call it, and from the ingress it would let
+// anyone queue a forged signal to a real app and take its signal id. Head,
+// Ack, Fail and Drop are the delivery path's own handlers, called only by
+// RunSignalDelivery/Attempt, so the ingress refuses them too.
 func ObjectDefinition(o *Object) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
 		"Transition": {Public: true, Retry: outboxStateRetryPolicy()},
-		"Enqueue":    {Public: true, Retry: outboxStateRetryPolicy()},
+		"Enqueue":    {Retry: outboxStateRetryPolicy()},
 		"QueueState": {Public: true, Retry: outboxReadRetryPolicy()},
 		"Head":       {Retry: outboxReadRetryPolicy()},
 		"Ack":        {Retry: outboxStateRetryPolicy()},

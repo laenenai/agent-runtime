@@ -53,7 +53,7 @@ func TestNoApprovalCreatedAfterRunStopped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunStopped: %v", err)
 	}
-	if err := ing.Call(ctx, "RunSignals", objKey, "Enqueue", runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}, nil); err != nil {
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "RunSignals", objKey, "Enqueue", runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}, nil); err != nil {
 		t.Fatalf("Enqueue run_stopped: %v", err)
 	}
 	err = create("aw_2")

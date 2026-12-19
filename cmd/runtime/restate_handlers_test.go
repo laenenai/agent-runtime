@@ -21,7 +21,6 @@ var publicHandlers = []string{
 	"ApprovalDelivery/Deliver",
 	"Run/Abandon",
 	"Run/Cancel",
-	"RunSignals/Enqueue",
 	"RunSignals/QueueState",
 	"RunSignals/Transition",
 	"SandboxSession/GetAssignment",
@@ -108,7 +107,7 @@ func TestRestateHandlersIngressVisibility(t *testing.T) {
 	if got, exp := strings.Join(public, "\n"), strings.Join(publicHandlers, "\n"); got != exp {
 		t.Fatalf("public handlers:\n%s\nwant:\n%s", got, exp)
 	}
-	for _, id := range []string{"RunSignals/Head", "RunSignals/Ack", "RunSignals/Fail", "RunSignals/Drop", "RunSignalDelivery/Attempt"} {
+	for _, id := range []string{"RunSignals/Enqueue", "RunSignals/Head", "RunSignals/Ack", "RunSignals/Fail", "RunSignals/Drop", "RunSignalDelivery/Attempt"} {
 		if want[id] {
 			t.Fatalf("%s must be ingress-private", id)
 		}

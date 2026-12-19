@@ -164,7 +164,8 @@ func TestRunSignalOutbox(t *testing.T) {
 	})
 
 	t.Run("TestIngressRefusesDeliveryHandlers", func(t *testing.T) {
-		// R3 Task 16: the delivery path's own handlers are ingress-private.
+		// R3 Task 16: Enqueue and the delivery path's own handlers are
+		// ingress-private.
 		// The ingress refuses each with a 4xx before the handler runs, and
 		// the public QueueState still answers.
 		reset(t)
@@ -178,6 +179,7 @@ func TestRunSignalOutbox(t *testing.T) {
 			service, key, handler string
 			in                    any
 		}{
+			{"RunSignals", key, "Enqueue", runsignals.EnqueueInput{Signals: []runsignals.Signal{}}},
 			{"RunSignals", key, "Head", nil},
 			{"RunSignals", key, "Ack", runsignals.AckInput{ChainID: "c", SignalID: sigID, Attempt: 1, Result: runsignals.ResultAccepted}},
 			{"RunSignals", key, "Fail", runsignals.FailInput{ChainID: "c", SignalID: sigID, Attempt: 1}},
@@ -1154,7 +1156,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		stopped, _ := runsignals.RunStopped(run, runsignals.ReasonPolicy)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Enqueue",
+		if err := testenv.RelayCall(ctx, &h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Enqueue",
 			runsignals.EnqueueInput{Binding: b, Signals: []runsignals.Signal{stopped}}, nil); err != nil {
 			t.Fatalf("Enqueue: %v", err)
 		}
@@ -1223,7 +1225,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		b.AppName = app
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Enqueue",
+		if err := testenv.RelayCall(ctx, &h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Enqueue",
 			runsignals.EnqueueInput{Binding: b, Signals: []runsignals.Signal{stop}}, nil); err != nil {
 			t.Fatalf("Enqueue: %v", err)
 		}

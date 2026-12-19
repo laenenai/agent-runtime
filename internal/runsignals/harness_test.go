@@ -395,7 +395,7 @@ func (h *harness) enqueue(t *testing.T, run string, sigs ...runsignals.Signal) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Enqueue",
+	if err := testenv.RelayCall(ctx, &h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Enqueue",
 		runsignals.EnqueueInput{Binding: h.binding(run), Signals: sigs}, nil); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
