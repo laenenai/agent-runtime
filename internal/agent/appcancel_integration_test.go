@@ -2,6 +2,8 @@ package agent_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +45,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
+	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -67,6 +70,22 @@ func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.Tr
 
 func (f *flakyRunSignals) Enqueue(ctx restate.ObjectContext, in runsignals.EnqueueInput) error {
 	return f.real.Enqueue(ctx, in)
+}
+
+func (f *flakyRunSignals) Head(ctx restate.ObjectSharedContext) (runsignals.Head, error) {
+	return f.real.Head(ctx)
+}
+
+func (f *flakyRunSignals) Ack(ctx restate.ObjectContext, in runsignals.AckInput) error {
+	return f.real.Ack(ctx, in)
+}
+
+func (f *flakyRunSignals) Fail(ctx restate.ObjectContext, in runsignals.FailInput) error {
+	return f.real.Fail(ctx, in)
+}
+
+func (f *flakyRunSignals) Drop(ctx restate.ObjectContext, in runsignals.DropInput) error {
+	return f.real.Drop(ctx, in)
 }
 
 // toggleCancelStore is the run's view of the app-control store. Its Cancelled
@@ -94,6 +113,10 @@ type cancelWorldSender struct {
 	dropDelivery atomic.Bool
 	beforeSend   func(ctx context.Context) error
 	deliveries   atomic.Int32
+	// afterCall, when set, runs after a forwarded call returned and may
+	// replace its result, so a test can lose a call's answer after it took
+	// effect.
+	afterCall func(service, handler string, err error) error
 }
 
 func (s *cancelWorldSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
@@ -102,7 +125,11 @@ func (s *cancelWorldSender) Call(ctx context.Context, service, key, handler stri
 			return err
 		}
 	}
-	return s.ing.Call(ctx, service, key, handler, in, out)
+	err := s.ing.Call(ctx, service, key, handler, in, out)
+	if s.afterCall != nil {
+		return s.afterCall(service, handler, err)
+	}
+	return err
 }
 
 func (s *cancelWorldSender) SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error {
@@ -124,6 +151,8 @@ type cancelWorldOpts struct {
 	holdSecs          uint32
 	configureSettings func(*appauth.Settings)
 	lander            agent.Lander
+	// signals seals and delivers run signals to the fake app (§17).
+	signals bool
 }
 
 type cancelWorld struct {
@@ -154,6 +183,7 @@ type cancelWorld struct {
 	controlA   v1connect.ControlServiceClient
 	controlB   v1connect.ControlServiceClient
 	runs       v1connect.RunServiceClient
+	wf         *agent.RunWorkflow
 	mjtiSeq    int
 	ctlSeq     int
 	approveSeq int
@@ -226,7 +256,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 			Capabilities: caps,
 		}},
 	}
-	ing := testenv.RestateEndpoint(t,
+	defs := []restate.ServiceDefinition{
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
@@ -234,7 +264,26 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
-	)
+	}
+	if opts.signals {
+		sealer := &runsignals.Sealer{JS: js, Keys: keys}
+		signals.real.Sealer = sealer
+		signals.real.Audit = js
+		signals.real.InitialBackoff = 100 * time.Millisecond
+		signals.real.MaxBackoff = 500 * time.Millisecond
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("signing key: %v", err)
+		}
+		defs = append(defs, restate.Reflect(&runsignals.Delivery{
+			Records:      records,
+			Issuers:      reg,
+			Signer:       toolauth.NewSigner(priv, "signals-kid"),
+			DeploymentID: appTestDeploymentID,
+			Sealer:       sealer,
+		}))
+	}
+	ing := testenv.RestateEndpoint(t, defs...)
 	w.Ingress = &ing
 	resolver.ing.Store(&ing)
 
@@ -307,6 +356,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		controlA:  v1connect.NewControlServiceClient(hcA, srvA.URL),
 		controlB:  v1connect.NewControlServiceClient(hcB, srvB.URL),
 		runs:      v1connect.NewRunServiceClient(hcA, srvA.URL),
+		wf:        w,
 	}
 }
 

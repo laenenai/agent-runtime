@@ -13,6 +13,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
+// beforeRunStoppedEnqueueForTest is invoked after the run's final event is
+// published and before run_stopped is enqueued. It exists only in the test
+// binary so a test can crash the run between the two (W3-3).
+var beforeRunStoppedEnqueueForTest func() error
+
 // signalBinding is the run's binding for its signals (§17): the call token's
 // run binding, the internal thread id, the thread's snapshot of the signals
 // capability and the run's maximum end. A legacy run has none.
@@ -175,6 +180,11 @@ func (d *durableRun) emitRunStopped(reason string) error {
 	objKey, err := runsignals.ObjectKey(d.tenantKey, d.runID)
 	if err != nil {
 		return fmt.Errorf("agent: run signals key: %w", err)
+	}
+	if beforeRunStoppedEnqueueForTest != nil {
+		if err := beforeRunStoppedEnqueueForTest(); err != nil {
+			return err
+		}
 	}
 	if _, err := restate.Object[restate.Void](d.ctx, "RunSignals", objKey, "Enqueue").Request(runsignals.EnqueueInput{
 		Binding: d.signalBinding(),

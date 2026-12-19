@@ -159,3 +159,14 @@ func ResetInflightForTest() {
 	processInflight.entries = make(map[*entry]struct{})
 	processInflight.mu.Unlock()
 }
+
+// SetBeforeRunStoppedEnqueueForTest installs a hook invoked after the run's
+// final event is published and before run_stopped is enqueued.
+func SetBeforeRunStoppedEnqueueForTest(fn func() error) (restore func()) {
+	prev := beforeRunStoppedEnqueueForTest
+	beforeRunStoppedEnqueueForTest = fn
+	return func() { beforeRunStoppedEnqueueForTest = prev }
+}
+
+// RunStopReasonForTest exposes the run's mapping onto run_stopped's reasons.
+func RunStopReasonForTest(stop string) (string, bool) { return runStopReason(stop) }

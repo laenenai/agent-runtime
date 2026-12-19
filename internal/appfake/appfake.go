@@ -21,11 +21,14 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/sdk/go/core"
+	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
+	agentsv1connect "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1/v1connect"
 )
 
 // The typ values and App identifiers this fake speaks. They mirror the
@@ -83,6 +86,22 @@ type App struct {
 	settings map[string]string
 	calls    []Call
 	down     bool
+	// signals are the ReportRunSignal requests received, in arrival order,
+	// with the scope, sig and sseq of each call token.
+	signals []Signal
+}
+
+// Signal is one ReportRunSignal request the fake received (§17) and the claims
+// of the call token that came with it. The fake answers as the contract's
+// receiver does: DUPLICATE for a known signal_id, STALE for a seq not greater
+// than the last applied for the run, ACCEPTED otherwise.
+type Signal struct {
+	Req    *agentsv1.ReportRunSignalRequest
+	Scope  string
+	Sig    string
+	SSeq   uint64
+	MJTI   string
+	Result agentsv1.ReportRunSignalResponse_Result
 }
 
 // Start runs a fake App until the test finishes. The ES256 key is generated
@@ -112,6 +131,8 @@ func Start(t *testing.T, opts Options) *App {
 	mux := http.NewServeMux()
 	mux.HandleFunc(jwksPath, k.handleJWKS)
 	mux.HandleFunc(getThreadSettingsRPC, k.handleGetThreadSettings)
+	signalsPath, signalsHandler := agentsv1connect.NewRunSignalsHandler(runSignalsHandler{k})
+	mux.Handle(signalsPath, signalsHandler)
 	k.server = httptest.NewServer(mux)
 	t.Cleanup(k.server.Close)
 	return k
@@ -588,4 +609,61 @@ func (k *App) runtimeKeys(ctx context.Context) (jose.JSONWebKeySet, error) {
 		return jose.JSONWebKeySet{}, errors.New("appfake: runtime JWKS publishes no keys")
 	}
 	return set, nil
+}
+
+// runSignalsHandler is the fake's app.agents.v1.RunSignals service. It reads
+// the call token's claims without verifying its signature: the runtime's
+// conformance tests check what the runtime sent, not the app's verifier.
+type runSignalsHandler struct{ k *App }
+
+func (h runSignalsHandler) ReportRunSignal(_ context.Context, req *connect.Request[agentsv1.ReportRunSignalRequest]) (*connect.Response[agentsv1.ReportRunSignalResponse], error) {
+	var claims struct {
+		Scope string `json:"scope"`
+		Sig   string `json:"sig"`
+		SSeq  uint64 `json:"sseq"`
+		MJTI  string `json:"mjti"`
+	}
+	token := strings.TrimPrefix(req.Header().Get("Authorization"), "Bearer ")
+	if parts := strings.Split(token, "."); len(parts) == 3 {
+		if raw, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+			_ = json.Unmarshal(raw, &claims)
+		}
+	}
+	h.k.mu.Lock()
+	defer h.k.mu.Unlock()
+	if h.k.down {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("down"))
+	}
+	result := agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED
+	var last uint64
+	for _, prev := range h.k.signals {
+		if prev.Req.GetRunId() != req.Msg.GetRunId() || prev.Result == agentsv1.ReportRunSignalResponse_RESULT_STALE {
+			continue
+		}
+		if prev.Req.GetSignalId() == req.Msg.GetSignalId() {
+			result = agentsv1.ReportRunSignalResponse_RESULT_DUPLICATE
+		}
+		last = max(last, prev.Req.GetSeq())
+	}
+	if result == agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED && req.Msg.GetSeq() <= last {
+		result = agentsv1.ReportRunSignalResponse_RESULT_STALE
+	}
+	h.k.signals = append(h.k.signals, Signal{
+		Req: req.Msg, Scope: claims.Scope, Sig: claims.Sig, SSeq: claims.SSeq, MJTI: claims.MJTI, Result: result,
+	})
+	return connect.NewResponse(&agentsv1.ReportRunSignalResponse{Result: result}), nil
+}
+
+// Signals returns the ReportRunSignal requests received for run, in arrival
+// order.
+func (k *App) Signals(run string) []Signal {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var out []Signal
+	for _, s := range k.signals {
+		if s.Req.GetRunId() == run {
+			out = append(out, s)
+		}
+	}
+	return out
 }
