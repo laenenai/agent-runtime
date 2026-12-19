@@ -487,6 +487,11 @@ func (o *Object) Enqueue(ctx restate.ObjectContext, in EnqueueInput) error {
 // Head is the shared, read-only handler the delivery service reads the
 // in-flight signal through.
 func (o *Object) Head(ctx restate.ObjectSharedContext) (Head, error) {
+	if headFailForTest != nil {
+		if err := headFailForTest(restate.Key(ctx)); err != nil {
+			return Head{}, err
+		}
+	}
 	st, err := restate.Get[outbox](ctx, stateOutbox)
 	if err != nil {
 		return Head{}, err
@@ -496,6 +501,11 @@ func (o *Object) Head(ctx restate.ObjectSharedContext) (Head, error) {
 	}
 	return Head{Present: true, ChainID: st.ChainID, Attempt: st.Attempt, Signal: st.Queue[0], Binding: st.Binding}, nil
 }
+
+// headFailForTest, when set, fails a Head read of the object key it names
+// (non-terminally, so Restate retries it). It exists only in the test binary,
+// so a test can stage a Head outage under a waiting Attempt.
+var headFailForTest func(key string) error
 
 // QueueState is the metadata-only answer of the QueueState handler: whether
 // the run's outbox holds a signal, and how many. It carries no binding, id,

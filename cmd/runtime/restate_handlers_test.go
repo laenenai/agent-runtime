@@ -125,3 +125,39 @@ func TestRestateDefinitionsHaveNoTestRelay(t *testing.T) {
 		}
 	}
 }
+
+// killedHandlers is every handler whose retry policy kills. A killed callee is
+// a terminal error in a Restate caller that waits on it, so a kill policy is
+// only for work its caller redoes: the reads only the ingress calls
+// (Capabilities, Owner, QueueState), Run/Run's own long policy, Run/Cancel and
+// the AppControl handlers (the app re-signs, contract P-4). Every read another
+// handler calls (RunSignals/Head, Thread/Settings,
+// SandboxSession/GetAssignment) pauses instead.
+var killedHandlers = []string{
+	"AppControl/Cancel",
+	"AppControl/EndThread",
+	"Run/Cancel",
+	"Run/Run",
+	"RunSignals/QueueState",
+	"Thread/Capabilities",
+	"ThreadIndex/Owner",
+}
+
+// TestRestateHandlersKillOnlyWhereSafe (R3 Task 16, I1): exactly the handlers
+// in killedHandlers kill on exhaustion; every other one pauses.
+func TestRestateHandlersKillOnlyWhereSafe(t *testing.T) {
+	t.Parallel()
+	var killed []string
+	for _, def := range restateDefinitions(testRestateServices()) {
+		for name, h := range def.Handlers() {
+			p := h.GetOptions().InvocationRetryPolicy
+			if p != nil && p.OnMaxAttempts != nil && *p.OnMaxAttempts == "KILL" {
+				killed = append(killed, def.Name()+"/"+name)
+			}
+		}
+	}
+	sort.Strings(killed)
+	if got, exp := strings.Join(killed, "\n"), strings.Join(killedHandlers, "\n"); got != exp {
+		t.Fatalf("handlers that kill:\n%s\nwant:\n%s", got, exp)
+	}
+}

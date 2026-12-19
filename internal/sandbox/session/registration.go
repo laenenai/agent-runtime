@@ -12,13 +12,11 @@ import (
 // would leave a VM the session no longer knows of, a workspace never archived
 // or a timer generation out of step, and nothing redoes any of them. A paused
 // one keeps the object's lock, so later calls for the same sandbox queue
-// behind it; PausedInvocationsQuery shows it.
+// behind it; PausedInvocationsQuery shows it. GetAssignment, a read, pauses
+// too: the run waits on it from inside its invocation, and a killed callee is
+// a terminal error in its caller, so a runtime restart longer than half a
+// minute would fail the run for good.
 func sessionStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
-
-// sessionReadRetryPolicy is GetAssignment's policy: kill after about half a
-// minute. It reads the assignment and changes nothing; the bridge and the
-// in-flight stopper see the failure and read again.
-func sessionReadRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
 
 // Definition is the SandboxSession object as the runtime registers it and its
 // retry policy per handler. The bridge calls GetAssignment and MarkExpired and
@@ -27,7 +25,7 @@ func sessionReadRetryPolicy() restate.HandlerOption { return restatex.KillReadAf
 // the session's own timer, so it is private.
 func Definition(o *Object) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
-		"GetAssignment":  {Public: true, Retry: sessionReadRetryPolicy()},
+		"GetAssignment":  {Public: true, Retry: sessionStateRetryPolicy()},
 		"MarkExpired":    {Public: true, Retry: sessionStateRetryPolicy()},
 		"Interrupt":      {Public: true, Retry: sessionStateRetryPolicy()},
 		"Ensure":         {Retry: sessionStateRetryPolicy()},

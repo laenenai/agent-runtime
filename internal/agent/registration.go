@@ -60,10 +60,18 @@ func RunDefinition(w *RunWorkflow) restate.ServiceDefinition {
 // nothing redoes any of them. PausedInvocationsQuery shows a paused one.
 func threadStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
-// threadReadRetryPolicy is the policy of the read-only Thread and ThreadIndex
-// handlers: kill after about half a minute. A read changes nothing and its
-// caller sees the failure.
-func threadReadRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
+// threadIngressReadRetryPolicy is the policy of Thread/Capabilities and
+// ThreadIndex/Owner: kill after about half a minute. Only the gateway calls
+// them, through the ingress; a read changes nothing and the gateway sees the
+// failure. A read another handler waits on must not use it: a killed callee
+// is a terminal error in its Restate caller.
+func threadIngressReadRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
+
+// threadHandlerReadRetryPolicy is the policy of Thread/Settings and
+// Thread/StateKeys: pause after about an hour. The run waits on Settings from
+// inside its invocation, so a kill during a runtime restart longer than half
+// a minute would fail the run for good; StateKeys follows the same rule.
+func threadHandlerReadRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
 // ThreadDefinition is the Thread object as the runtime registers it. The
 // gateway calls Send, End, CreateThread, PutSettings, Capabilities and
@@ -75,12 +83,12 @@ func ThreadDefinition(o *ThreadObject) restate.ServiceDefinition {
 		"End":            {Public: true, Retry: threadStateRetryPolicy()},
 		"CreateThread":   {Public: true, Retry: threadStateRetryPolicy()},
 		"PutSettings":    {Public: true, Retry: threadStateRetryPolicy()},
-		"Capabilities":   {Public: true, Retry: threadReadRetryPolicy()},
-		"Settings":       {Public: true, Retry: threadReadRetryPolicy()},
+		"Capabilities":   {Public: true, Retry: threadIngressReadRetryPolicy()},
+		"Settings":       {Public: true, Retry: threadHandlerReadRetryPolicy()},
 		"SetIdleTimeout": {Retry: threadStateRetryPolicy()},
 		"Complete":       {Retry: threadStateRetryPolicy()},
 		"Expire":         {Retry: threadStateRetryPolicy()},
-		"StateKeys":      {Retry: threadReadRetryPolicy()},
+		"StateKeys":      {Retry: threadHandlerReadRetryPolicy()},
 	})
 }
 
@@ -89,7 +97,7 @@ func ThreadDefinition(o *ThreadObject) restate.ServiceDefinition {
 func ThreadIndexDefinition(o *ThreadIndexObject) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
 		"Claim": {Public: true, Retry: threadStateRetryPolicy()},
-		"Owner": {Public: true, Retry: threadReadRetryPolicy()},
+		"Owner": {Public: true, Retry: threadIngressReadRetryPolicy()},
 	})
 }
 

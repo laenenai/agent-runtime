@@ -45,3 +45,10 @@ func SetAfterBacklogReadForTest(f func()) func() {
 	afterBacklogReadForTest = f
 	return func() { afterBacklogReadForTest = prev }
 }
+
+// SetHeadFailForTest installs the hook that fails Head reads (nil clears it).
+func SetHeadFailForTest(f func(key string) error) func() {
+	prev := headFailForTest
+	headFailForTest = f
+	return func() { headFailForTest = prev }
+}

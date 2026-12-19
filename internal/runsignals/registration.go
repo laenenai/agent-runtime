@@ -19,11 +19,17 @@ import (
 // cause (NATS, the runtime) is fixed; PausedInvocationsQuery shows it.
 func outboxStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
-// outboxReadRetryPolicy is the policy of the read-only handlers (Head,
-// QueueState): kill after about half a minute. A read changes nothing; its
-// caller (an Attempt, which is retried itself, or the ops scan, which reads
-// again next scan) sees the failure.
-func outboxReadRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
+// queueStateRetryPolicy is QueueState's policy: kill after about half a
+// minute. Only the ops scanner reads it, through the ingress, and reads again
+// next scan; the read changes nothing.
+func queueStateRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
+
+// headRetryPolicy is Head's policy: pause after about an hour, though it only
+// reads. RunSignalDelivery/Attempt waits on it from inside its invocation, and
+// a killed callee is a terminal error in its caller: a Head killed during a
+// runtime restart longer than half a minute would end the Attempt and stall
+// the chain for good.
+func headRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
 // deliveryRetryPolicy is RunSignalDelivery/Attempt's policy: pause after about
 // an hour. An attempt killed part-way leaves the chain's head with no attempt
@@ -47,8 +53,8 @@ func ObjectDefinition(o *Object) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
 		"Transition": {Public: true, Retry: outboxStateRetryPolicy()},
 		"Enqueue":    {Retry: outboxStateRetryPolicy()},
-		"QueueState": {Public: true, Retry: outboxReadRetryPolicy()},
-		"Head":       {Retry: outboxReadRetryPolicy()},
+		"QueueState": {Public: true, Retry: queueStateRetryPolicy()},
+		"Head":       {Retry: headRetryPolicy()},
 		"Ack":        {Retry: outboxStateRetryPolicy()},
 		"Fail":       {Retry: outboxStateRetryPolicy()},
 		"Drop":       {Retry: outboxStateRetryPolicy()},

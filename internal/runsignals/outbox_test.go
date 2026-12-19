@@ -199,6 +199,46 @@ func TestRunSignalOutbox(t *testing.T) {
 		}
 	})
 
+	t.Run("TestAttemptSurvivesHeadOutage", func(t *testing.T) {
+		// R3 Task 16 (I1): a callee another handler waits on must not be
+		// killed by a short outage, or the caller fails for good. Head fails
+		// for 45 s (a runtime restart); kill-read would kill it at its 10th
+		// attempt (about 26 s, 35 s with Restate's jitter) and stall the
+		// chain. Under its pause policy the waiting Attempt still delivers the
+		// signal once Head answers again (its retry near 64 s).
+		const headOutage = 45 * time.Second
+		reset(t)
+		run := "run-head-outage"
+		h.putRun(t, run)
+		key := h.objKey(t, run)
+		var mu sync.Mutex
+		var start time.Time
+		restore := runsignals.SetHeadFailForTest(func(k string) error {
+			if k != key {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if start.IsZero() {
+				start = time.Now()
+			}
+			if time.Since(start) < headOutage {
+				return errors.New("test: head outage")
+			}
+			return nil
+		})
+		defer restore()
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		waitFor(t, 2*time.Minute, "a delivery after the Head outage", func() bool { return len(h.app.requests(run)) >= 1 })
+		mu.Lock()
+		began := start
+		mu.Unlock()
+		if began.IsZero() || time.Since(began) < headOutage {
+			t.Fatalf("the signal was delivered without the Head outage (outage start %v)", began)
+		}
+		h.waitDrained(t, run)
+	})
+
 	t.Run("TestSignalAppDownThenUp", func(t *testing.T) {
 		reset(t)
 		run := "run-down-up"
