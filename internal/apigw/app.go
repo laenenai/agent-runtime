@@ -25,12 +25,16 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runkeys"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
@@ -486,7 +490,12 @@ type appSendRequest struct {
 	inputFiles      []*v1.InputFile
 	devFiles        []*v1.DevFile
 	hasContinuation bool
-	outputGrant     *threadsv1.OutputGrant
+	// continuation is the threads.v1 continuation (§9a); legacy marks the v1
+	// SendMessage path, which refuses a continuation (README §2.4: the app
+	// start-run call is threads.v1 only).
+	continuation *threadsv1.Continuation
+	legacy       bool
+	outputGrant  *threadsv1.OutputGrant
 }
 
 // SendMessage verifies an app-message+jwt and starts one run on the thread it
@@ -505,6 +514,7 @@ func (a *appThreadService) SendMessage(
 		messages:        req.Msg.GetMessages(),
 		inputFiles:      req.Msg.GetInputFiles(),
 		hasContinuation: req.Msg.GetContinuation() != nil,
+		continuation:    req.Msg.GetContinuation(),
 		outputGrant:     req.Msg.GetOutputGrant(),
 	})
 	if err != nil {
@@ -553,6 +563,12 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	}
 	if req.hasContinuation && len(req.inputFiles) != 0 {
 		return "", invalidMessage("a continuation carries no input files")
+	}
+	if req.hasContinuation && len(req.devFiles) != 0 {
+		return "", invalidMessage("a continuation carries no dev files")
+	}
+	if req.hasContinuation && (req.legacy || req.continuation == nil) {
+		return "", connect.NewError(connect.CodeUnimplemented, errors.New("a continuation is accepted on the threads.v1 SendMessage only"))
 	}
 	if hasContext && len(req.messages) > 1 {
 		return "", invalidMessage("a App message carries exactly one new user message")
@@ -677,7 +693,17 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 		return "", unauthenticated("the output grant was refused")
 	}
 	if req.hasContinuation {
-		return "", connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
+		return a.appContinue(ctx, continueRequest{
+			token:       token,
+			issuer:      issuer,
+			snapshot:    snapshot,
+			effective:   effective,
+			tenantKey:   tenantKey,
+			internalID:  internalID,
+			threadKey:   key,
+			outputGrant: outputGrant,
+			cont:        req.continuation,
+		})
 	}
 
 	if !hasContext {
@@ -1095,4 +1121,254 @@ func (a *api) recordSettingsEnvelope(ctx context.Context, tenant tenancy.Key, ra
 		return connect.NewError(connect.CodeUnavailable, errors.New("the settings could not be recorded in the command journal"))
 	}
 	return nil
+}
+
+// continueRequest is what appSend has verified when a request carries a
+// continuation: the message token, the issuer, the thread's capability
+// snapshot and effective settings, and the bound output grant.
+type continueRequest struct {
+	token       appauth.MessageToken
+	issuer      appauth.Issuer
+	snapshot    map[appauth.Capability]appauth.Endpoint
+	effective   appauth.Settings
+	tenantKey   tenancy.Key
+	internalID  string
+	threadKey   string
+	outputGrant *outputgrant.Grant
+	cont        *threadsv1.Continuation
+}
+
+// continuationTransitionTimeout bounds the gateway's RunSignals/Transition call
+// (W-1: no caller waits behind a delivery attempt).
+const continuationTransitionTimeout = 10 * time.Second
+
+// continuationRefused is the §9a refusal for err, whose message starts with
+// the contract's code.
+func continuationRefused(err error) error {
+	return connect.NewError(connect.CodeFailedPrecondition, err)
+}
+
+// appContinue continues a held run (README §9a; plan R2-4), synchronously,
+// before SendMessage answers. appSend has already verified the message token,
+// refused an ended thread and a cancelled mjti, and checked the digests. In
+// order: the app can hold (signals and landing) → the approval command and its
+// bindings → Peek (continuation_expired) → action hash (approval_mismatch) →
+// label against the ceiling (label_above_ceiling) → ResumeChecker
+// (tool_not_allowed) → last, held -> decided through RunSignals/Transition with
+// author continuation:<continuation run id>. Only then does the new run start;
+// it claims the held state with that run id.
+func (a *api) appContinue(ctx context.Context, r continueRequest) (string, error) {
+	expired := continuationRefused(agent.ErrContinuationExpired)
+	unavailable := func(what string) error {
+		return connect.NewError(connect.CodeUnavailable, errors.New(what))
+	}
+	// An app without signals and landing can never hold a run (design §9a,
+	// §12.1), and a removal expires every held approval: nothing to continue.
+	// A suspension (endpoint or audience change) keeps held runs held.
+	for _, c := range []appauth.Capability{appauth.CapSignals, appauth.CapLanding} {
+		if _, status := appauth.EffectiveCapability(r.snapshot, r.issuer, c); status != appauth.CapabilityActive && status != appauth.CapabilitySuspended {
+			return "", expired
+		}
+	}
+	cmd, err := a.app.VerifyApproval(ctx, r.cont.GetAppApproval(), time.Now(), a.replay)
+	if err != nil {
+		return "", appAuthError(err, "the approval command was refused")
+	}
+	if err := requireIssuerCert(ctx, cmd.Iss, a.app); err != nil {
+		return "", err
+	}
+	if r.cont.GetPrevRunId() != cmd.Run {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("the continuation does not match the approval command"))
+	}
+	// The command's run binding must be the message token's thread, tenant and
+	// issuer (finding 13); its run and mjti must name the held run.
+	if cmd.Iss != r.token.Iss || cmd.Tenant != r.token.Tenant || cmd.Thread != r.token.Thread ||
+		!natsx.ValidID(cmd.Run) || !natsx.ValidID(cmd.Approval) || !natsx.ValidID(cmd.MJTI) {
+		return "", permissionDenied("the approval command was refused")
+	}
+	if a.js == nil || a.keys == nil {
+		return "", unavailable("the held state store is not configured")
+	}
+	records, err := a.runRecordStore(ctx)
+	if err != nil {
+		return "", unavailable("read the run record")
+	}
+	prev, err := records.Get(ctx, r.tenantKey, cmd.Run)
+	switch {
+	case errors.Is(err, runrecord.ErrNotFound):
+		return "", expired
+	case err != nil:
+		return "", unavailable("read the run record")
+	}
+	if prev.TenantKey != r.tenantKey || prev.IssuerKey != tenancy.IssuerKeyFor(cmd.Iss) || prev.AT != r.internalID {
+		// Another tenant key's or thread's run looks exactly like an absent one.
+		return "", expired
+	}
+	if prev.MJTI != cmd.MJTI {
+		return "", permissionDenied("the approval command was refused")
+	}
+	if prev.State != runrecord.StateHeld {
+		return "", expired
+	}
+
+	rk, err := runkeys.Open(ctx, a.js, a.keys, r.tenantKey)
+	if err != nil {
+		return "", unavailable("open the held state")
+	}
+	held, err := heldstate.Open(ctx, a.js, rk, r.tenantKey)
+	if err != nil {
+		return "", unavailable("open the held state")
+	}
+	st, err := held.Peek(ctx, r.internalID, cmd.Run, time.Now())
+	switch {
+	case errors.Is(err, heldstate.ErrExpired):
+		return "", expired
+	case err != nil:
+		return "", unavailable("read the held state")
+	}
+	if st.PrevRunID != cmd.Run || st.MJTI != cmd.MJTI {
+		return "", permissionDenied("the approval command was refused")
+	}
+	if st.ApprovalID != cmd.Approval || st.ActionHash != cmd.ActionHash {
+		return "", continuationRefused(agent.ErrApprovalMismatch)
+	}
+	approvals, err := a.approvalStore(ctx)
+	if err != nil {
+		return "", unavailable("read the approval record")
+	}
+	approvalKey, err := approvalstate.Key(r.tenantKey, cmd.Run, cmd.Approval)
+	if err != nil {
+		return "", permissionDenied("the approval command was refused")
+	}
+	rec, err := approvals.Get(ctx, approvalKey)
+	switch {
+	case errors.Is(err, approvalstate.ErrNotFound):
+		return "", expired
+	case err != nil:
+		return "", unavailable("read the approval record")
+	}
+	if rec.ActionHash != cmd.ActionHash {
+		return "", continuationRefused(agent.ErrApprovalMismatch)
+	}
+	sameDecision := rec.State == approvalstate.StateDecided && rec.Decision == cmd.Decision && rec.Approver == cmd.Approver
+	if rec.State != approvalstate.StateHeld && !sameDecision {
+		return "", expired
+	}
+	if cmd.Decision == "approve" {
+		// A destructive action needs the runtime's typed phrase (§9), read
+		// from the held run's own approval.requested event.
+		request, err := agent.HeldApproval(ctx, a.js, cmd.Run, cmd.Approval)
+		switch {
+		case errors.Is(err, agent.ErrApprovalNotPending):
+			return "", expired
+		case err != nil:
+			return "", unavailable("read the held approval")
+		}
+		if err := request.CheckConfirmation(cmd.Confirmation); err != nil {
+			return "", connect.NewError(connect.CodeInvalidArgument, agent.ErrConfirmationMismatch)
+		}
+	}
+	if !r.effective.Ceiling.Covers(st.Label) {
+		return "", continuationRefused(agent.ErrLabelAboveCeiling)
+	}
+
+	runID, err := newAppRunID()
+	if err != nil {
+		return "", connect.NewError(connect.CodeInternal, errors.New("generate a run id"))
+	}
+	controls, err := appcontrols.Open(ctx, a.js)
+	if err != nil {
+		return "", unavailable("the controls store is unavailable")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	err = agent.AppResumeChecker{Controls: controls}.CheckResume(cctx, st, appcontrols.RunScope{
+		TK:         r.tenantKey,
+		AT:         r.internalID,
+		Run:        runID,
+		MJTI:       r.token.JTI,
+		Space:      r.effective.Space,
+		SpaceKnown: true,
+		App:        r.issuer.AppName().String(),
+	})
+	cancel()
+	switch {
+	case errors.Is(err, agent.ErrToolNotAllowed):
+		return "", continuationRefused(agent.ErrToolNotAllowed)
+	case err != nil:
+		return "", unavailable("the controls store is unavailable")
+	}
+
+	// Last: held -> decided, made by RunSignals (the single writer), with its
+	// approval_resolved{decided} queued in the same handler (§9a.9, W-1).
+	objKey, err := runsignals.ObjectKey(r.tenantKey, cmd.Run)
+	if err != nil {
+		return "", permissionDenied("the approval command was refused")
+	}
+	resolved, err := runsignals.ApprovalResolved(cmd.Run, cmd.Approval, runsignals.OutcomeDecided)
+	if err != nil {
+		return "", permissionDenied("the approval command was refused")
+	}
+	var result runsignals.TransitionResult
+	tctx, tcancel := context.WithTimeout(ctx, continuationTransitionTimeout)
+	err = a.sender.Call(tctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey:  approvalKey,
+		From:         approvalstate.StateHeld,
+		To:           approvalstate.StateDecided,
+		Author:       "continuation:" + runID,
+		Decision:     cmd.Decision,
+		Approver:     cmd.Approver,
+		Confirmation: cmd.Confirmation,
+		Signals:      []runsignals.Signal{resolved},
+	}, &result)
+	tcancel()
+	if err != nil {
+		return "", unavailable("record the approval decision")
+	}
+	if !result.Won {
+		// A cancel or expiry won first: nothing runs. The one exception is a
+		// retry of the same decision after a failed start (the held state was
+		// not claimed, as Peek showed).
+		cur := result.Current
+		if cur.State != approvalstate.StateDecided || cur.Decision != cmd.Decision || cur.Approver != cmd.Approver {
+			return "", expired
+		}
+	}
+
+	if err := records.PutMJTIIndex(ctx, r.tenantKey, r.internalID, r.token.JTI, runID); err != nil {
+		return "", unavailable("record the message index")
+	}
+	out := agent.SendOutput{}
+	err = a.sender.Call(ctx, threadService, r.threadKey, sendHandler, &agent.SendInput{
+		RunID:           runID,
+		User:            r.token.Sub,
+		Tenant:          r.token.Tenant,
+		TenantKey:       r.tenantKey,
+		Space:           r.effective.Space,
+		AppName:         r.issuer.AppName(),
+		LiteLLMKeyRef:   r.issuer.LiteLLMKeyRef,
+		Label:           st.Label.Level,
+		MessageIAT:      r.token.IAT,
+		MJTI:            r.token.JTI,
+		Agent:           r.token.Agent,
+		Grant:           r.token.Grant,
+		StartLabel:      st.Label,
+		StartedSettings: r.effective,
+		OutputGrant:     r.outputGrant,
+		TraceContext:    telemetry.TraceContext(ctx),
+		Continuation: &agent.Continuation{
+			PrevRunID:  cmd.Run,
+			ApprovalID: cmd.Approval,
+			ActionHash: cmd.ActionHash,
+			Decision:   cmd.Decision,
+			Approver:   cmd.Approver,
+			CommandJTI: cmd.JTI,
+		},
+	}, &out)
+	if err != nil {
+		return "", senderError(err)
+	}
+	if !natsx.ValidID(out.RunID) {
+		return "", connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
+	}
+	return out.RunID, nil
 }

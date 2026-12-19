@@ -389,8 +389,8 @@ func TestGrantedExportLands(t *testing.T) {
 
 // TestContinuationWithOutputGrant (HIS-9) proves a continuation carrying a
 // bound output_grant passes the grant checks before the continuation path is
-// reached. The continuation path itself lands with Task 8; on this branch the
-// handler answers Unimplemented after accepting the grant.
+// reached. This fixture's app has no signals or landing, so it can never hold
+// a run: the continuation path then answers continuation_expired.
 func TestContinuationWithOutputGrant(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1, labels.Label{Level: "internal"})
@@ -413,8 +413,8 @@ func TestContinuationWithOutputGrant(t *testing.T) {
 		},
 		OutputGrant: grant,
 	}))
-	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
-		t.Fatalf("code = %v, want Unimplemented after the bound grant was accepted (err: %v)", code, err)
+	if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "continuation_expired") {
+		t.Fatalf("code = %v, want FailedPrecondition continuation_expired after the bound grant was accepted (err: %v)", code, err)
 	}
 	if f.sender.started() {
 		t.Error("the run started from a continuation")

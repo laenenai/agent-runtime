@@ -464,6 +464,7 @@ func (a *api) SendMessage(
 			inputFiles:      req.Msg.GetInputFiles(),
 			devFiles:        req.Msg.GetDevFiles(),
 			hasContinuation: req.Msg.GetContinuation() != nil,
+			legacy:          true,
 		})
 		if err != nil {
 			return nil, err

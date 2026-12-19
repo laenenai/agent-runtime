@@ -102,8 +102,9 @@ func TestMessagesDigestSingleNewMessage(t *testing.T) {
 
 // TestContinuationSignsEmptyList (HIS-5) proves a continuation is checked
 // against the pinned empty-list digest: the empty-continuation digest passes
-// the message checks (the continuation path itself is still unimplemented),
-// while any other digest is refused as unauthenticated.
+// the message checks and reaches the continuation path (which refuses this
+// fixture's app, which cannot hold, with continuation_expired), while any
+// other digest is refused as unauthenticated.
 func TestContinuationSignsEmptyList(t *testing.T) {
 	t.Parallel()
 	const emptyContinuation = "sha256:f4c58647ca26dc59ce0cd08d2f55ecf9d9cff4cce9b050e98b7f641d3a16b822"
@@ -127,8 +128,8 @@ func TestContinuationSignsEmptyList(t *testing.T) {
 			ThreadId:     "s1",
 			Continuation: continuation,
 		}))
-		if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
-			t.Fatalf("code = %v, want Unimplemented after the digest was accepted (err: %v)", code, err)
+		if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "continuation_expired") {
+			t.Fatalf("code = %v, want FailedPrecondition continuation_expired after the digest was accepted (err: %v)", code, err)
 		}
 		if f.sender.started() {
 			t.Error("the run started from a continuation")

@@ -204,3 +204,12 @@ func SetAfterHoldCancelTransitionForTest(fn func(approvalID string) error) (rest
 	afterHoldCancelTransitionForTest = fn
 	return func() { afterHoldCancelTransitionForTest = prev }
 }
+
+// SetAfterContinuationClaimForTest installs a hook invoked inside the
+// continuation's claim step, after Claim succeeded. An error fails the step,
+// so Restate retries it with the same continuation run id (claimant).
+func SetAfterContinuationClaimForTest(fn func() error) (restore func()) {
+	prev := afterContinuationClaimForTest
+	afterContinuationClaimForTest = fn
+	return func() { afterContinuationClaimForTest = prev }
+}
