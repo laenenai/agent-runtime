@@ -795,17 +795,12 @@ func assertR3Telemetry(t *testing.T, w *r3World, exp *tracetest.InMemoryExporter
 			t.Errorf("no exported run span for run %s", runID)
 		}
 	}
-	for _, line := range strings.Split(strings.TrimSpace(logText), "\n") {
-		if line == "" {
-			continue
-		}
-		var doc map[string]any
-		if err := json.Unmarshal([]byte(line), &doc); err != nil {
-			continue // assertNoTelemetryLeaks already failed on it
-		}
-		if corr, ok := doc[telemetry.AttrCorrelationID].(string); ok && !mjtis[corr] {
-			t.Errorf("log line correlation_id = %q, not an mjti of the scenario: %s", corr, line)
-		}
+	problems, paired := r3LogCorrelationProblems(logText, runs)
+	for _, problem := range problems {
+		t.Error(problem)
+	}
+	if paired == 0 {
+		t.Error("no log line named a scenario run with its correlation_id; the pair check covered nothing")
 	}
 
 	if got := w.llm.tracestateValues(); len(got) != 0 {
@@ -835,4 +830,46 @@ func (m *e2eLLM) tracestateValues() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.tracestates...)
+}
+
+// r3LogCorrelationProblems checks every captured log line's correlation_id: a
+// line that names one of the scenario's runs must carry that run's own mjti,
+// and any other line's correlation_id must be an mjti of the scenario.
+func r3LogCorrelationProblems(logText string, runs map[string]string) (problems []string, paired int) {
+	mjtis := map[string]bool{}
+	for _, m := range runs {
+		mjtis[m] = true
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logText), "\n") {
+		if line == "" {
+			continue
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(line), &doc); err != nil {
+			continue // assertNoTelemetryLeaks already failed on it
+		}
+		corr, ok := doc[telemetry.AttrCorrelationID].(string)
+		if !ok {
+			continue
+		}
+		// Log lines name the run under the log allow-list's "run" key (spans
+		// use agentruntime.run_id); accept either.
+		runID, named := doc["run"].(string)
+		if !named {
+			runID, named = doc[telemetry.AttrRunID].(string)
+		}
+		if named {
+			if want, known := runs[runID]; known {
+				paired++
+				if corr != want {
+					problems = append(problems, fmt.Sprintf("log line of run %s correlation_id = %q, want its mjti %q: %s", runID, corr, want, line))
+				}
+				continue
+			}
+		}
+		if !mjtis[corr] {
+			problems = append(problems, fmt.Sprintf("log line correlation_id = %q, not an mjti of the scenario: %s", corr, line))
+		}
+	}
+	return problems, paired
 }
