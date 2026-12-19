@@ -286,6 +286,69 @@ func PublishControl(ctx context.Context, js jetstream.JetStream, rec ControlReco
 	return nil
 }
 
+// SignalSchema identifies a run-signal anomaly record's shape (§17).
+const SignalSchema = "agent-runtime.audit.signal.v1"
+
+// The outcomes a signal record reports: signals dropped at the cutoff, dropped
+// after the signals capability was removed, an app's STALE answer (a runtime
+// fault), and a signal refused because the per-run seq is exhausted.
+const (
+	SignalExpired       = "expired"
+	SignalCapabilityOff = "capability_off"
+	SignalStale         = "stale"
+	SignalSeqExhausted  = "seq_exhausted"
+)
+
+// SignalRecord is one run-signal anomaly: which run, what happened and how
+// many signals it covered. It has no field for a signal body: no tool, no
+// arguments, no label, no confirmation phrase.
+type SignalRecord struct {
+	Schema    string      `json:"schema"`
+	TenantKey tenancy.Key `json:"tenant_key"`
+	Run       string      `json:"run"`
+	Outcome   string      `json:"outcome"`
+	// Kinds lists the dropped or refused signals' kinds, in queue order.
+	Kinds         []string  `json:"kinds,omitempty"`
+	Count         int       `json:"count"`
+	At            time.Time `json:"at"`
+	EventID       string    `json:"event_id"`
+	CorrelationID string    `json:"correlation_id,omitempty"`
+	TraceID       string    `json:"trace_id,omitempty"`
+}
+
+// SignalSubject is the NATS subject carrying a tenant's signal records.
+func SignalSubject(key tenancy.Key) string { return "audit." + key.String() + ".signal" }
+
+// PublishSignal writes rec to the tenant's signal subject with Nats-Msg-Id
+// signal/<event id>, so a retried publish of the same record leaves one
+// message. The event id must be a valid id.
+func PublishSignal(ctx context.Context, js jetstream.JetStream, rec SignalRecord) error {
+	if err := validateTenantKey(rec.TenantKey); err != nil {
+		return fmt.Errorf("audit: publish signal: tenant key: %w", err)
+	}
+	if !natsx.ValidID(rec.Run) {
+		return fmt.Errorf("audit: publish signal: run: %w", natsx.ErrInvalidID)
+	}
+	if !natsx.ValidID(rec.EventID) {
+		return fmt.Errorf("audit: publish signal: event id: %w", natsx.ErrInvalidID)
+	}
+	switch rec.Outcome {
+	case SignalExpired, SignalCapabilityOff, SignalStale, SignalSeqExhausted:
+	default:
+		return errors.New("audit: publish signal: unknown outcome")
+	}
+	rec.Schema = SignalSchema
+	fillAuditIDs(ctx, &rec.CorrelationID, &rec.TraceID)
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("audit: encode signal record: %w", err)
+	}
+	if err := publishMsg(ctx, js, SignalSubject(rec.TenantKey), data, "signal/"+rec.EventID); err != nil {
+		return fmt.Errorf("audit: publish signal record: %w", err)
+	}
+	return nil
+}
+
 // validateTenantKey checks that key is a well-formed tenant key read back or
 // derived before it becomes part of a subject or message ID.
 func validateTenantKey(key tenancy.Key) error {

@@ -308,6 +308,7 @@ type Instruments struct {
 	SandboxStart           SandboxStartHistogram
 	Approvals              ApprovalsCounter
 	AppRefusals            AppRefusalsCounter
+	AppSignals             AppSignalsCounter
 	InputFetchBytes        InputFetchBytesHistogram
 	ModelErrors            ModelErrorsCounter
 	ModelCatalogAge        ModelCatalogAgeGauge
@@ -331,6 +332,7 @@ func MetricNames() []string {
 		"agentruntime.sandbox.start.duration",
 		"agentruntime.approvals",
 		"agentruntime.app.refusals",
+		"agentruntime.app.signals",
 		"agentruntime.input.fetch.bytes",
 		"agentruntime.model.errors",
 		"agentruntime.model.catalog.age",
@@ -355,6 +357,7 @@ func Metrics() *Instruments {
 		SandboxStart:           SandboxStartHistogram{h: floatHistogram(m, "agentruntime.sandbox.start.duration", "Sandbox start duration in seconds.", "s")},
 		Approvals:              ApprovalsCounter{c: counter(m, "agentruntime.approvals", "Approval decisions.")},
 		AppRefusals:            AppRefusalsCounter{c: counter(m, "agentruntime.app.refusals", "App refusals by type and reason.")},
+		AppSignals:             AppSignalsCounter{c: counter(m, "agentruntime.app.signals", "Run signal outcomes by app (§17).")},
 		InputFetchBytes:        InputFetchBytesHistogram{h: intHistogram(m, "agentruntime.input.fetch.bytes", "Bytes fetched for an input.", "By")},
 		ModelErrors:            ModelErrorsCounter{c: counter(m, "agentruntime.model.errors", "Model call errors by kind.")},
 		ModelCatalogAge:        ModelCatalogAgeGauge{g: floatGauge(m, "agentruntime.model.catalog.age", "Seconds since the model catalog was last refreshed.", "s")},
@@ -538,6 +541,59 @@ func (m AppRefusalsCounter) Add(ctx context.Context, app AppName, typ AppTyp, re
 		attribute.String("app", app.String()),
 		attribute.String("typ", string(typ)),
 		attribute.String("reason", string(reason)),
+	))
+}
+
+// SignalOutcome is one run signal's delivery outcome (§17). The set is closed:
+// a value outside it is recorded as failed.
+type SignalOutcome string
+
+// The signal outcomes: the app's three answers, a failed attempt, a paused
+// (suspended or registry-unreadable) attempt, a drop at the cutoff, a drop
+// after the signals capability was removed, a late or mismatched answer the
+// outbox ignored, and a signal refused because the per-run seq is exhausted.
+const (
+	SignalAccepted      SignalOutcome = "accepted"
+	SignalDuplicate     SignalOutcome = "duplicate"
+	SignalStale         SignalOutcome = "stale"
+	SignalFailed        SignalOutcome = "failed"
+	SignalPaused        SignalOutcome = "paused"
+	SignalExpired       SignalOutcome = "expired"
+	SignalCapabilityOff SignalOutcome = "capability_off"
+	SignalIgnored       SignalOutcome = "ignored_answer"
+	SignalSeqExhausted  SignalOutcome = "seq_exhausted"
+)
+
+// SignalOutcomes returns every signal outcome label value.
+func SignalOutcomes() []SignalOutcome {
+	return []SignalOutcome{
+		SignalAccepted, SignalDuplicate, SignalStale, SignalFailed, SignalPaused,
+		SignalExpired, SignalCapabilityOff, SignalIgnored, SignalSeqExhausted,
+	}
+}
+
+// AppSignalsCounter records agentruntime.app.signals.
+type AppSignalsCounter struct{ c metric.Int64Counter }
+
+// Add records n signals with one outcome. It carries no run, signal or
+// approval id: only the app name and the outcome.
+func (m AppSignalsCounter) Add(ctx context.Context, app AppName, outcome SignalOutcome, n int64) {
+	if m.c == nil || app.IsZero() || n <= 0 {
+		return
+	}
+	known := false
+	for _, o := range SignalOutcomes() {
+		if o == outcome {
+			known = true
+			break
+		}
+	}
+	if !known {
+		outcome = SignalFailed
+	}
+	m.c.Add(ctx, n, metric.WithAttributes(
+		attribute.String("app", app.String()),
+		attribute.String("outcome", string(outcome)),
 	))
 }
 

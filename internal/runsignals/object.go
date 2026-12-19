@@ -1,43 +1,125 @@
-// Package runsignals is the run's outbox object. In this task it holds the
-// exclusive Transition handler, the single writer of approval records (W3-2):
-// creation none -> pending, the run's pending -> held|expired, Approve's
-// pending -> decided, and later the cancel, continuation and sweeper
-// transitions all go through it.
+// Package runsignals is the run's durable signal outbox (§17, addendum W-1).
 //
-// The object is keyed "<tenant key>/<run>". No raw tenant, thread, run or
-// approval id is put in an error or log line.
+// RunSignals is a Restate virtual object keyed "<tenant key>/<run>". Its
+// exclusive handlers are short and make no network call:
+//   - Transition is the single writer of the run's approval records (W3-2): it
+//     CASes the record with its author and, in the same handler, enqueues the
+//     transition's signals, so the object assigns seq in the order the states
+//     change;
+//   - Enqueue queues signals that are not an approval transition (run_stopped);
+//   - Ack, Fail and Drop advance the in-flight head, and apply only when the
+//     chain id, the signal id and the attempt number all match it.
+//
+// Its shared handler Head is read-only, so the delivery service
+// (RunSignalDelivery) reads the in-flight signal without waiting for or
+// holding the object's lock. At most one signal is in flight per run.
+//
+// Pending bodies are sealed under a run key (W1-6) and opened only to send.
+// No raw tenant, thread, run, approval or signal id, and no signal body, is
+// put in an error, a log line or a metric label.
 package runsignals
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
-	"google.golang.org/protobuf/proto"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // StateNone is the From value of an approval record's first transition.
 const StateNone = "none"
 
-// Signal is one outbound run signal. Task 11 adds and delivers the signal
-// kinds; the type is here because Transition carries the signals of its state
-// change in the same handler.
-type Signal struct {
-	ID      string        `json:"id,omitempty"`
-	MJTI    string        `json:"mjti,omitempty"`
-	Kind    string        `json:"kind,omitempty"`
-	Payload proto.Message `json:"-"`
+// The delivery answers Ack accepts.
+const (
+	ResultAccepted  = "accepted"
+	ResultDuplicate = "duplicate"
+	ResultStale     = "stale"
+)
+
+// The reasons Drop accepts.
+const (
+	DropExpired       = "expired"
+	DropCapabilityOff = "capability_off"
+)
+
+// stateOutbox is the object's one state key: the run's queue, seen ids,
+// counter, chain and binding are read and written together.
+const stateOutbox = "outbox"
+
+// Default retry schedule (§17): 1 s doubling to 5 minutes.
+const (
+	DefaultInitialBackoff = time.Second
+	DefaultMaxBackoff     = 5 * time.Minute
+)
+
+// auditTimeout bounds one audit publish inside a handler step, and
+// sealTimeout one seal step's key reads.
+const (
+	auditTimeout = 5 * time.Second
+	sealTimeout  = 10 * time.Second
+)
+
+// afterTransitionCASForTest is invoked after the approval record changed and
+// before the transition's signals are enqueued. It exists only in the test
+// binary so a test can kill the handler between the two (SIG-15).
+var afterTransitionCASForTest func(approvalKey string) error
+
+// Binding is what delivery needs to address and authorise a run's signals: the
+// call token's run binding (§2.5), the internal thread id that addresses the
+// run key, the issuer and its app name, the thread's snapshot of the signals
+// capability, and the run's maximum end. The run supplies it with its first
+// transition or enqueue; a run whose snapshot has no signals capability gets
+// no signals (§17).
+type Binding struct {
+	Iss     string           `json:"iss"`
+	AppName string           `json:"app_name,omitempty"`
+	Sub     string           `json:"sub"`
+	Tenant  string           `json:"tenant"`
+	Thread  string           `json:"thread"`
+	Space   string           `json:"space,omitempty"`
+	MJTI    string           `json:"mjti"`
+	Agent   string           `json:"agent,omitempty"`
+	Grant   string           `json:"grant,omitempty"`
+	AT      string           `json:"at"`
+	Signals appauth.Endpoint `json:"signals"`
+	MaxEnd  int64            `json:"max_end,omitempty"`
+}
+
+// HasSignals reports whether the thread's snapshot had the signals capability.
+func (b *Binding) HasSignals() bool {
+	return b != nil && b.Signals.URL != "" && b.Signals.Audience != ""
+}
+
+func (b *Binding) appName() telemetry.AppName {
+	if b == nil {
+		return telemetry.UnknownAppName()
+	}
+	if app := telemetry.AppNameFromRegistry(b.AppName); !app.IsZero() {
+		return app
+	}
+	return telemetry.UnknownAppName()
 }
 
 // TransitionInput is the exclusive handler's input. ApprovalKey names the
 // approval record this transition changes; From and To are its states. When
 // From is StateNone the record is created pending. Decision and Approver are
 // the fields Approve stores; Author makes a replayed transition idempotent.
+// Signals are enqueued in order when the record is (or already was) in To.
 type TransitionInput struct {
 	ApprovalKey  string   `json:"approval_key"`
 	From         string   `json:"from"`
@@ -48,6 +130,7 @@ type TransitionInput struct {
 	Confirmation string   `json:"confirmation,omitempty"`
 	Outcome      string   `json:"outcome,omitempty"`
 	ActionHash   string   `json:"action_hash,omitempty"`
+	Binding      *Binding `json:"binding,omitempty"`
 	Signals      []Signal `json:"signals,omitempty"`
 }
 
@@ -58,9 +141,88 @@ type TransitionResult struct {
 	Current approvalstate.Record `json:"current"`
 }
 
+// EnqueueInput queues signals that are not an approval transition, such as
+// run_stopped. Binding is optional; the first one the object sees is kept.
+type EnqueueInput struct {
+	Binding *Binding `json:"binding,omitempty"`
+	Signals []Signal `json:"signals"`
+}
+
+// AckInput answers one attempt: the app's ACCEPTED, DUPLICATE or STALE.
+type AckInput struct {
+	ChainID  string `json:"chain_id"`
+	SignalID string `json:"signal_id"`
+	Attempt  int    `json:"attempt"`
+	Result   string `json:"result"`
+}
+
+// FailInput records one failed or paused attempt.
+type FailInput struct {
+	ChainID  string `json:"chain_id"`
+	SignalID string `json:"signal_id"`
+	Attempt  int    `json:"attempt"`
+	// Paused marks an attempt that made no call because the signals
+	// capability is suspended or the registry could not be read.
+	Paused bool `json:"paused,omitempty"`
+}
+
+// DropInput drops the head and every signal behind it.
+type DropInput struct {
+	ChainID  string `json:"chain_id"`
+	SignalID string `json:"signal_id"`
+	Attempt  int    `json:"attempt"`
+	Reason   string `json:"reason"`
+}
+
+// Queued is one pending signal: its id, kind, seq and sealed body.
+type Queued struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Seq    uint64 `json:"seq"`
+	Sealed []byte `json:"sealed"`
+}
+
+// Head is the shared handler's answer: the in-flight signal, its chain and
+// attempt, and the run's binding.
+type Head struct {
+	Present bool     `json:"present"`
+	ChainID string   `json:"chain_id,omitempty"`
+	Attempt int      `json:"attempt,omitempty"`
+	Signal  Queued   `json:"signal"`
+	Binding *Binding `json:"binding,omitempty"`
+}
+
+// outbox is the object's state.
+type outbox struct {
+	Binding *Binding          `json:"binding,omitempty"`
+	Counter uint64            `json:"counter"`
+	Seen    map[string]uint64 `json:"seen,omitempty"`
+	Queue   []Queued          `json:"queue,omitempty"`
+	ChainID string            `json:"chain_id,omitempty"`
+	Attempt int               `json:"attempt,omitempty"`
+}
+
+// AttemptInput is the delivery service's input: the object key's parts and
+// the chain the attempt belongs to.
+type AttemptInput struct {
+	TK      tenancy.Key `json:"tk"`
+	Run     string      `json:"run"`
+	ChainID string      `json:"chain_id"`
+}
+
 // Object is the virtual object registered as "RunSignals".
 type Object struct {
 	Approvals *approvalstate.Store
+	// Sealer seals pending bodies. Without it the object changes approval
+	// records but queues no signal.
+	Sealer *Sealer
+	// Audit is the JetStream handle of the audit stream; nil skips the audit
+	// record (a test that does not configure one).
+	Audit jetstream.JetStream
+	// InitialBackoff and MaxBackoff bound the delay between failed attempts;
+	// zero means 1 s and 5 minutes.
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
 }
 
 // RunSignals is an alias for the virtual object type.
@@ -85,8 +247,9 @@ func ObjectKey(tk tenancy.Key, run string) (string, error) {
 
 // Transition is the exclusive handler. It creates the pending record when From
 // is StateNone, or CASes the record from From to To, treating a record already
-// in To by the same Author as won so a replayed call is idempotent. No
-// signals are enqueued in this task.
+// in To by the same Author as won so a replayed call is idempotent. Then, in
+// the same handler, it enqueues in.Signals when the record is in To, whoever
+// put it there: the deterministic signal ids make a second enqueue a no-op.
 func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (TransitionResult, error) {
 	if o.Approvals == nil {
 		return TransitionResult{}, restate.TerminalErrorf("run signals: approval store is not configured")
@@ -102,41 +265,384 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	if in.Author == "" {
 		return TransitionResult{}, restate.TerminalErrorf("run signals: transition author is required")
 	}
+	var res TransitionResult
 	if in.From == "" || in.From == StateNone {
 		if in.To != approvalstate.StatePending {
 			return TransitionResult{}, restate.TerminalErrorf("run signals: creation must move to pending")
 		}
-		// TODO(Task 11): move the approval-store KV I/O in this handler inside
-		// restate.Run so a crash or retry cannot re-run it outside the journal.
-		created, err := o.Approvals.Create(ctx, approvalKey, in.Author, in.ActionHash)
-		if err != nil {
-			return TransitionResult{}, transportError(err)
+		res, err = restate.Run(ctx, func(rc restate.RunContext) (TransitionResult, error) {
+			created, err := o.Approvals.Create(rc, approvalKey, in.Author, in.ActionHash)
+			if err != nil {
+				return TransitionResult{}, transportError(err)
+			}
+			won := created.State == approvalstate.StatePending && created.Author == in.Author
+			return TransitionResult{Won: won, Current: created}, nil
+		})
+	} else {
+		if in.To == "" {
+			return TransitionResult{}, restate.TerminalErrorf("run signals: transition target state is required")
 		}
-		won := created.State == approvalstate.StatePending && created.Author == in.Author
-		return TransitionResult{Won: won, Current: created}, nil
+		from := approvalstate.Record{State: in.From}
+		to := approvalstate.Record{
+			State:        in.To,
+			Decision:     in.Decision,
+			Approver:     in.Approver,
+			Confirmation: in.Confirmation,
+			Author:       in.Author,
+			Outcome:      in.Outcome,
+		}
+		res, err = restate.Run(ctx, func(rc restate.RunContext) (TransitionResult, error) {
+			won, current, err := o.Approvals.Transition(rc, approvalKey, from, to)
+			if err != nil {
+				return TransitionResult{}, transportError(err)
+			}
+			if !won && current.State == in.To && current.Author == in.Author {
+				won = true
+			}
+			return TransitionResult{Won: won, Current: current}, nil
+		})
 	}
-	if in.To == "" {
-		return TransitionResult{}, restate.TerminalErrorf("run signals: transition target state is required")
-	}
-	from := approvalstate.Record{State: in.From}
-	to := approvalstate.Record{
-		State:        in.To,
-		Decision:     in.Decision,
-		Approver:     in.Approver,
-		Confirmation: in.Confirmation,
-		Author:       in.Author,
-		Outcome:      in.Outcome,
-	}
-	// TODO(Task 11): move the approval-store KV I/O in this handler inside
-	// restate.Run so a crash or retry cannot re-run it outside the journal.
-	won, current, err := o.Approvals.Transition(ctx, approvalKey, from, to)
 	if err != nil {
-		return TransitionResult{}, transportError(err)
+		return TransitionResult{}, err
 	}
-	if !won && current.State == in.To && current.Author == in.Author {
-		won = true
+	if afterTransitionCASForTest != nil {
+		if err := afterTransitionCASForTest(approvalKey); err != nil {
+			return TransitionResult{}, err
+		}
 	}
-	return TransitionResult{Won: won, Current: current}, nil
+	if in.Binding == nil && len(in.Signals) == 0 {
+		return res, nil
+	}
+	st, err := o.load(ctx)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	bind(&st, in.Binding)
+	if res.Current.State == in.To {
+		if err := o.enqueue(ctx, tk, run, &st, in.Signals); err != nil {
+			return TransitionResult{}, err
+		}
+	}
+	restate.Set(ctx, stateOutbox, st)
+	return res, nil
+}
+
+// Enqueue queues signals that are not an approval transition. A signal id
+// already seen is ignored and keeps its seq.
+func (o *Object) Enqueue(ctx restate.ObjectContext, in EnqueueInput) error {
+	tk, run, err := parseObjectKey(restate.Key(ctx))
+	if err != nil {
+		return err
+	}
+	st, err := o.load(ctx)
+	if err != nil {
+		return err
+	}
+	bind(&st, in.Binding)
+	if err := o.enqueue(ctx, tk, run, &st, in.Signals); err != nil {
+		return err
+	}
+	restate.Set(ctx, stateOutbox, st)
+	return nil
+}
+
+// Head is the shared, read-only handler the delivery service reads the
+// in-flight signal through.
+func (o *Object) Head(ctx restate.ObjectSharedContext) (Head, error) {
+	st, err := restate.Get[outbox](ctx, stateOutbox)
+	if err != nil {
+		return Head{}, err
+	}
+	if len(st.Queue) == 0 || st.ChainID == "" {
+		return Head{Binding: st.Binding}, nil
+	}
+	return Head{Present: true, ChainID: st.ChainID, Attempt: st.Attempt, Signal: st.Queue[0], Binding: st.Binding}, nil
+}
+
+// Ack ends the head's delivery on the app's answer and sends the next signal
+// at once. It applies only when the chain, signal id and attempt match the
+// head; anything else is ignored and counted.
+func (o *Object) Ack(ctx restate.ObjectContext, in AckInput) error {
+	tk, run, err := parseObjectKey(restate.Key(ctx))
+	if err != nil {
+		return err
+	}
+	st, err := o.load(ctx)
+	if err != nil {
+		return err
+	}
+	app := st.Binding.appName()
+	if !matchesHead(st, in.ChainID, in.SignalID, in.Attempt) {
+		return countStep(ctx, app, telemetry.SignalIgnored, 1)
+	}
+	outcome := telemetry.SignalAccepted
+	switch in.Result {
+	case ResultAccepted:
+	case ResultDuplicate:
+		outcome = telemetry.SignalDuplicate
+	case ResultStale:
+		outcome = telemetry.SignalStale
+	default:
+		return restate.TerminalErrorf("run signals: unknown acknowledgement")
+	}
+	head := st.Queue[0]
+	st.Queue = st.Queue[1:]
+	if err := countStep(ctx, app, outcome, 1); err != nil {
+		return err
+	}
+	if outcome == telemetry.SignalStale {
+		// With one in flight and signal_id checked first, STALE means a
+		// runtime fault: record it as an anomaly.
+		if err := o.auditStep(ctx, tk, run, audit.SignalStale, head.ID, []string{head.Kind}); err != nil {
+			return err
+		}
+	}
+	advance(ctx, tk, run, &st)
+	restate.Set(ctx, stateOutbox, st)
+	return nil
+}
+
+// Fail records a failed (or paused) attempt and schedules the next one as a
+// delayed message, 1 s doubling to 5 minutes. It applies only when the chain,
+// signal id and attempt match the head, so a late Fail never starts a second
+// chain.
+func (o *Object) Fail(ctx restate.ObjectContext, in FailInput) error {
+	tk, run, err := parseObjectKey(restate.Key(ctx))
+	if err != nil {
+		return err
+	}
+	st, err := o.load(ctx)
+	if err != nil {
+		return err
+	}
+	app := st.Binding.appName()
+	if !matchesHead(st, in.ChainID, in.SignalID, in.Attempt) {
+		return countStep(ctx, app, telemetry.SignalIgnored, 1)
+	}
+	outcome := telemetry.SignalFailed
+	if in.Paused {
+		outcome = telemetry.SignalPaused
+	}
+	if err := countStep(ctx, app, outcome, 1); err != nil {
+		return err
+	}
+	delay := o.backoff(st.Attempt)
+	st.Attempt++
+	restate.ServiceSend(ctx, DeliveryServiceName, "Attempt").
+		Send(AttemptInput{TK: tk, Run: run, ChainID: st.ChainID}, restate.WithDelay(delay))
+	restate.Set(ctx, stateOutbox, st)
+	return nil
+}
+
+// Drop drops the head and every signal behind it, counts each and writes one
+// audit record, and ends the chain. It applies only when the chain, signal id
+// and attempt match the head.
+func (o *Object) Drop(ctx restate.ObjectContext, in DropInput) error {
+	tk, run, err := parseObjectKey(restate.Key(ctx))
+	if err != nil {
+		return err
+	}
+	st, err := o.load(ctx)
+	if err != nil {
+		return err
+	}
+	app := st.Binding.appName()
+	if !matchesHead(st, in.ChainID, in.SignalID, in.Attempt) {
+		return countStep(ctx, app, telemetry.SignalIgnored, 1)
+	}
+	outcome, auditOutcome := telemetry.SignalExpired, audit.SignalExpired
+	switch in.Reason {
+	case DropExpired:
+	case DropCapabilityOff:
+		outcome, auditOutcome = telemetry.SignalCapabilityOff, audit.SignalCapabilityOff
+	default:
+		return restate.TerminalErrorf("run signals: unknown drop reason")
+	}
+	kinds := make([]string, 0, len(st.Queue))
+	for _, q := range st.Queue {
+		kinds = append(kinds, q.Kind)
+	}
+	if err := countStep(ctx, app, outcome, int64(len(st.Queue))); err != nil {
+		return err
+	}
+	if err := o.auditStep(ctx, tk, run, auditOutcome, st.Queue[0].ID, kinds); err != nil {
+		return err
+	}
+	st.Queue = nil
+	st.ChainID = ""
+	st.Attempt = 0
+	restate.Set(ctx, stateOutbox, st)
+	return nil
+}
+
+// R5: ShredRun/ShredThread drops every pending signal of the run here.
+
+// load reads the object's state, initialising the seen set.
+func (o *Object) load(ctx restate.ObjectContext) (outbox, error) {
+	st, err := restate.Get[outbox](ctx, stateOutbox)
+	if err != nil {
+		return outbox{}, err
+	}
+	if st.Seen == nil {
+		st.Seen = make(map[string]uint64)
+	}
+	return st, nil
+}
+
+// bind keeps the first binding the object sees: the run's identity does not
+// change, and no later caller may replace it.
+func bind(st *outbox, b *Binding) {
+	if st.Binding != nil || b == nil {
+		return
+	}
+	copied := *b
+	st.Binding = &copied
+}
+
+// enqueue queues each new signal with the next seq, sealing its body in a
+// journaled step, and starts a delivery chain when none is in flight.
+func (o *Object) enqueue(ctx restate.ObjectContext, tk tenancy.Key, run string, st *outbox, signals []Signal) error {
+	for _, sig := range signals {
+		transition, err := transitionOf(sig)
+		if err != nil {
+			return restate.ToTerminalError(err)
+		}
+		if sig.ID != SignalID(run, transition) {
+			return restate.TerminalErrorf("run signals: signal id does not match its run and body")
+		}
+		if _, seen := st.Seen[sig.ID]; seen {
+			continue
+		}
+		if !st.Binding.HasSignals() {
+			// No signals capability in the thread's snapshot: the app
+			// reconciles through GetRunStatus and receives no signal (§17).
+			continue
+		}
+		if !o.Sealer.configured() {
+			warnUnsealed()
+			continue
+		}
+		if st.Counter >= appauth.MaxSignalSeq {
+			if err := countStep(ctx, st.Binding.appName(), telemetry.SignalSeqExhausted, 1); err != nil {
+				return err
+			}
+			if err := o.auditStep(ctx, tk, run, audit.SignalSeqExhausted, sig.ID, []string{sig.Kind}); err != nil {
+				return err
+			}
+			continue
+		}
+		at := st.Binding.AT
+		sealed, err := restate.Run(ctx, func(rc restate.RunContext) ([]byte, error) {
+			cctx, cancel := context.WithTimeout(rc, sealTimeout)
+			defer cancel()
+			out, err := o.Sealer.seal(cctx, tk, at, run, sig)
+			if err != nil {
+				return nil, errors.New("run signals: seal the signal body")
+			}
+			return out, nil
+		})
+		if err != nil {
+			return err
+		}
+		st.Counter++
+		st.Seen[sig.ID] = st.Counter
+		st.Queue = append(st.Queue, Queued{ID: sig.ID, Kind: sig.Kind, Seq: st.Counter, Sealed: sealed})
+	}
+	if st.ChainID == "" && len(st.Queue) > 0 {
+		st.ChainID = restate.UUID(ctx).String()
+		st.Attempt = 1
+		restate.ServiceSend(ctx, DeliveryServiceName, "Attempt").
+			Send(AttemptInput{TK: tk, Run: run, ChainID: st.ChainID})
+	}
+	return nil
+}
+
+// advance moves to the next signal after an acknowledgement: the same chain
+// sends it at once, or the chain ends when the queue is empty.
+func advance(ctx restate.ObjectContext, tk tenancy.Key, run string, st *outbox) {
+	if len(st.Queue) == 0 {
+		st.Queue = nil
+		st.ChainID = ""
+		st.Attempt = 0
+		return
+	}
+	st.Attempt = 1
+	restate.ServiceSend(ctx, DeliveryServiceName, "Attempt").
+		Send(AttemptInput{TK: tk, Run: run, ChainID: st.ChainID})
+}
+
+// backoff is the delay after the given (1-based) failed attempt.
+func (o *Object) backoff(attempt int) time.Duration {
+	initial, maxDelay := o.InitialBackoff, o.MaxBackoff
+	if initial <= 0 {
+		initial = DefaultInitialBackoff
+	}
+	if maxDelay <= 0 {
+		maxDelay = DefaultMaxBackoff
+	}
+	d := initial
+	for i := 1; i < attempt; i++ {
+		d *= 2
+		if d >= maxDelay {
+			return maxDelay
+		}
+	}
+	return min(d, maxDelay)
+}
+
+// matchesHead is the final W-1 condition: an answer applies only to the
+// current head of the current chain at the current attempt.
+func matchesHead(st outbox, chainID, signalID string, attempt int) bool {
+	return st.ChainID != "" && len(st.Queue) > 0 &&
+		chainID == st.ChainID && signalID == st.Queue[0].ID && attempt == st.Attempt
+}
+
+// countStep counts n signals with one outcome inside a journaled step, so a
+// replayed handler does not count twice.
+func countStep(ctx restate.Context, app telemetry.AppName, outcome telemetry.SignalOutcome, n int64) error {
+	_, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
+		telemetry.Metrics().AppSignals.Add(rc, app, outcome, n)
+		return struct{}{}, nil
+	})
+	return err
+}
+
+// auditStep writes one signal audit record inside a journaled step. The event
+// id is derived from the run, the outcome and the head's signal id, so a
+// retried publish is deduplicated by the stream.
+func (o *Object) auditStep(ctx restate.Context, tk tenancy.Key, run, outcome, signalID string, kinds []string) error {
+	if o.Audit == nil {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(run + "\x00" + outcome + "\x00" + signalID))
+	eventID := "sig-" + hex.EncodeToString(sum[:])[:40]
+	_, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
+		cctx, cancel := context.WithTimeout(rc, auditTimeout)
+		defer cancel()
+		if err := audit.PublishSignal(cctx, o.Audit, audit.SignalRecord{
+			TenantKey: tk,
+			Run:       run,
+			Outcome:   outcome,
+			Kinds:     kinds,
+			Count:     len(kinds),
+			At:        time.Now().UTC(),
+			EventID:   eventID,
+		}); err != nil {
+			return struct{}{}, errors.New("run signals: publish the audit record")
+		}
+		return struct{}{}, nil
+	})
+	return err
+}
+
+var unsealedOnce sync.Once
+
+// warnUnsealed logs once that signals are not queued because no sealer is
+// configured. The line carries no identifier.
+func warnUnsealed() {
+	unsealedOnce.Do(func() {
+		slog.Warn("run signals: no sealer is configured; signals are not queued")
+	})
 }
 
 // parseObjectKey splits "<tenant key>/<run>" and validates both halves.

@@ -1,0 +1,966 @@
+package runsignals_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/internal/testenv"
+	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
+)
+
+// kinLike answers as the contract's receiver does (§17): a known signal_id is
+// DUPLICATE (checked before seq), a seq not greater than the last applied is
+// STALE, anything else ACCEPTED. fail lists the request numbers that fail
+// before the app applies anything.
+type kinLike struct {
+	mu      sync.Mutex
+	seen    map[string]bool
+	last    uint64
+	stales  int
+	fail    func(n int) bool
+	applied []string
+}
+
+func newKinLike(fail func(n int) bool) *kinLike {
+	return &kinLike{seen: map[string]bool{}, fail: fail}
+}
+
+func (k *kinLike) answer(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.fail != nil && k.fail(n) {
+		return 0, true, false
+	}
+	if k.seen[req.GetSignalId()] {
+		return agentsv1.ReportRunSignalResponse_RESULT_DUPLICATE, false, false
+	}
+	if req.GetSeq() <= k.last {
+		k.stales++
+		return agentsv1.ReportRunSignalResponse_RESULT_STALE, false, false
+	}
+	k.seen[req.GetSignalId()] = true
+	k.last = req.GetSeq()
+	k.applied = append(k.applied, req.GetSignalId())
+	return agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED, false, false
+}
+
+// metricsReader installs a manual metric reader for the test's lifetime.
+func metricsReader(t *testing.T) *sdkmetric.ManualReader {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prev := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		_ = mp.Shutdown(context.Background())
+		otel.SetMeterProvider(prev)
+	})
+	return reader
+}
+
+// signalCounts sums agentruntime.app.signals by outcome.
+func signalCounts(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	out := map[string]int64{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "agentruntime.app.signals" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				continue
+			}
+			for _, dp := range sum.DataPoints {
+				o, _ := dp.Attributes.Value(attribute.Key("outcome"))
+				out[o.AsString()] += dp.Value
+			}
+		}
+	}
+	return out
+}
+
+// metricAttrValues returns every attribute value on every collected metric.
+func metricAttrValues(t *testing.T, reader *sdkmetric.ManualReader) []string {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	var out []string
+	add := func(set attribute.Set) {
+		for _, kv := range set.ToSlice() {
+			out = append(out, kv.Value.Emit())
+		}
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch d := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, dp := range d.DataPoints {
+					add(dp.Attributes)
+				}
+			case metricdata.Sum[float64]:
+				for _, dp := range d.DataPoints {
+					add(dp.Attributes)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// signalAudits reads the tenant's signal audit records for run.
+func (h *harness) signalAudits(t *testing.T, run string) []audit.SignalRecord {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cons, err := h.js.OrderedConsumer(ctx, natsx.StreamAuditEvents, jetstream.OrderedConsumerConfig{
+		FilterSubjects: []string{audit.SignalSubject(h.tk)},
+	})
+	if err != nil {
+		t.Fatalf("audit consumer: %v", err)
+	}
+	var out []audit.SignalRecord
+	for {
+		batch, err := cons.FetchNoWait(100)
+		if err != nil {
+			t.Fatalf("fetch audit: %v", err)
+		}
+		n := 0
+		for msg := range batch.Messages() {
+			n++
+			var rec audit.SignalRecord
+			if json.Unmarshal(msg.Data(), &rec) == nil && rec.Run == run {
+				out = append(out, rec)
+			}
+		}
+		if n == 0 {
+			return out
+		}
+	}
+}
+
+// TestRunSignalOutbox runs the outbox and delivery cases against one Restate
+// endpoint; each subtest uses its own run. The subtests are named after the
+// plan's tests.
+func TestRunSignalOutbox(t *testing.T) {
+	reader := metricsReader(t)
+	h := newHarness(t)
+
+	reset := func(t *testing.T) {
+		t.Helper()
+		h.clock.set(0)
+		h.issuers.set(testIssuer(h.appURL), nil)
+	}
+
+	t.Run("TestSignalDeliveredOnce", func(t *testing.T) {
+		reset(t)
+		run := "run-once"
+		h.putRun(t, run)
+		sig := h.request(t, run, "aw_1", "write_note", `{"title":"x"}`)
+		h.waitRequests(t, run, 1)
+		h.waitDrained(t, run)
+		time.Sleep(500 * time.Millisecond)
+		reqs := h.app.requests(run)
+		if len(reqs) != 1 {
+			t.Fatalf("app saw %d requests, want 1", len(reqs))
+		}
+		if reqs[0].Req.GetSignalId() != sig.ID || reqs[0].Req.GetSeq() != 1 {
+			t.Fatalf("request = %s seq %d, want %s seq 1", reqs[0].Req.GetSignalId(), reqs[0].Req.GetSeq(), sig.ID)
+		}
+	})
+
+	t.Run("TestSignalAppDownThenUp", func(t *testing.T) {
+		reset(t)
+		run := "run-down-up"
+		h.putRun(t, run)
+		// Down for three attempts; the fourth is applied but its answer is
+		// lost; the fifth re-sends and gets DUPLICATE, which ends delivery.
+		k := newKinLike(func(n int) bool { return n <= 3 })
+		h.app.setAnswer(run, func(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			r, fail, hang := k.answer(n, req)
+			if n == 4 {
+				return 0, true, false // applied, acknowledgement lost
+			}
+			return r, fail, hang
+		})
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitRequests(t, run, 5)
+		h.waitDrained(t, run)
+		time.Sleep(700 * time.Millisecond)
+		reqs := h.app.requests(run)
+		if len(reqs) != 5 {
+			t.Fatalf("app saw %d requests, want 5", len(reqs))
+		}
+		if len(k.applied) != 1 {
+			t.Fatalf("app applied %d signals, want exactly 1", len(k.applied))
+		}
+	})
+
+	t.Run("TestSignalStaleEndsDelivery", func(t *testing.T) {
+		reset(t)
+		run := "run-stale-ends"
+		h.putRun(t, run)
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			return agentsv1.ReportRunSignalResponse_RESULT_STALE, false, false
+		})
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitRequests(t, run, 1)
+		h.waitDrained(t, run)
+		time.Sleep(500 * time.Millisecond)
+		if n := len(h.app.requests(run)); n != 1 {
+			t.Fatalf("app saw %d requests after STALE, want 1", n)
+		}
+	})
+
+	t.Run("TestSignalStaleAudited", func(t *testing.T) {
+		reset(t)
+		run := "run-stale-audit"
+		h.putRun(t, run)
+		before := signalCounts(t, reader)["stale"]
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			return agentsv1.ReportRunSignalResponse_RESULT_STALE, false, false
+		})
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitDrained(t, run)
+		if got := signalCounts(t, reader)["stale"] - before; got != 1 {
+			t.Fatalf("stale count grew by %d, want 1", got)
+		}
+		var recs []audit.SignalRecord
+		waitFor(t, 10*time.Second, "a stale audit record", func() bool {
+			recs = h.signalAudits(t, run)
+			return len(recs) > 0
+		})
+		if len(recs) != 1 || recs[0].Outcome != audit.SignalStale || recs[0].Count != 1 {
+			t.Fatalf("audit records = %+v, want one stale record", recs)
+		}
+	})
+
+	t.Run("TestSignalOrderPerRun", func(t *testing.T) {
+		reset(t)
+		run := "run-order"
+		h.putRun(t, run)
+		k := newKinLike(func(n int) bool { return n <= 2 })
+		h.app.setAnswer(run, k.answer)
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateDecided, "approve:jti-1")
+		stopped, err := runsignals.RunStopped(run, runsignals.ReasonLimitSteps)
+		if err != nil {
+			t.Fatalf("RunStopped: %v", err)
+		}
+		h.enqueue(t, run, stopped)
+		h.waitDrained(t, run)
+		got := kindsOf(distinct(h.app.requests(run)))
+		want := []string{"approval_requested", "approval_resolved/APPROVAL_OUTCOME_DECIDED", "run_stopped"}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("arrival order = %v, want %v", got, want)
+		}
+		var last uint64
+		for _, r := range distinct(h.app.requests(run)) {
+			if r.Req.GetSeq() <= last {
+				t.Fatalf("seq %d after %d: not increasing", r.Req.GetSeq(), last)
+			}
+			last = r.Req.GetSeq()
+		}
+		if k.stales != 0 {
+			t.Fatalf("%d STALE answers, want none", k.stales)
+		}
+	})
+
+	t.Run("TestSignalExpiredDroppedWithAudit", func(t *testing.T) {
+		reset(t)
+		run := "run-expired"
+		h.putRun(t, run)
+		before := signalCounts(t, reader)["expired"]
+		var once sync.Once
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			// The app is down; after the first failure the clock passes
+			// max life + 24 h.
+			once.Do(func() { h.clock.set(time.Hour + 24*time.Hour + time.Minute) })
+			return 0, true, false
+		})
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateExpired, "run:"+run)
+		h.waitDrained(t, run)
+		if got := signalCounts(t, reader)["expired"] - before; got != 2 {
+			t.Fatalf("expired count grew by %d, want 2 (the head and the signal behind it)", got)
+		}
+		var recs []audit.SignalRecord
+		waitFor(t, 10*time.Second, "an expiry audit record", func() bool {
+			recs = h.signalAudits(t, run)
+			return len(recs) > 0
+		})
+		if len(recs) != 1 || recs[0].Outcome != audit.SignalExpired || recs[0].Count != 2 {
+			t.Fatalf("audit records = %+v, want one expired record covering 2 signals", recs)
+		}
+	})
+
+	t.Run("TestSignalCallTokenFreshPerAttempt", func(t *testing.T) {
+		reset(t)
+		run := "run-token"
+		h.putRun(t, run)
+		h.app.setAnswer(run, newKinLike(func(n int) bool { return n <= 2 }).answer)
+		sig := h.request(t, run, "aw_1", "write_note", `{}`)
+		reqs := h.waitRequests(t, run, 3)
+		jtis := map[string]bool{}
+		for _, r := range reqs {
+			c := r.Claims
+			if c == nil {
+				t.Fatal("a request carried no readable token")
+			}
+			jti, _ := c["jti"].(string)
+			if jti == "" || jtis[jti] {
+				t.Fatalf("token jti %q repeated or empty", jti)
+			}
+			jtis[jti] = true
+			act, _ := c["act"].(map[string]any)
+			if c["scope"] != "run.signal" || c["aud"] != testAudience || act["kind"] != "runtime" ||
+				c["sig"] != sig.ID || c["sseq"] != float64(r.Req.GetSeq()) || c["mjti"] != "mjti-"+run ||
+				c["app"] != appKeyOf(testIss) || c["iss"] != testDeployment {
+				t.Fatalf("token claims = %v", c)
+			}
+		}
+	})
+
+	t.Run("TestSignalCarriesMJTIAndSeq", func(t *testing.T) {
+		reset(t)
+		run := "run-mjti"
+		h.putRun(t, run)
+		sig := h.request(t, run, "aw_1", "write_note", `{}`)
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateCancelled, "cancel:x")
+		h.waitDrained(t, run)
+		// A replay of the step re-enqueues the same signal: same id, ignored.
+		again, err := runsignals.ApprovalRequested(run, runsignals.ApprovalRequestedInput{
+			ApprovalID: "aw_1", Tool: "write_note", ArgumentsJSON: `{}`, ActionHash: mustActionHash(t, "write_note", `{}`),
+		})
+		if err != nil {
+			t.Fatalf("ApprovalRequested: %v", err)
+		}
+		if again.ID != sig.ID {
+			t.Fatalf("signal id changed across a replay: %s vs %s", again.ID, sig.ID)
+		}
+		h.enqueue(t, run, again)
+		time.Sleep(500 * time.Millisecond)
+		reqs := h.app.requests(run)
+		if len(reqs) != 2 {
+			t.Fatalf("app saw %d requests, want 2", len(reqs))
+		}
+		for i, r := range reqs {
+			if r.Req.GetMjti() != "mjti-"+run || r.Req.GetMjti() != r.Claims["mjti"] {
+				t.Fatalf("request %d mjti = %q, token mjti %v", i, r.Req.GetMjti(), r.Claims["mjti"])
+			}
+			if r.Req.GetSeq() != uint64(i+1) || r.Req.GetRunId() != run {
+				t.Fatalf("request %d seq/run = %d/%s", i, r.Req.GetSeq(), r.Req.GetRunId())
+			}
+		}
+	})
+
+	t.Run("TestSignalIDDeterministic", func(t *testing.T) {
+		reset(t)
+		run := "run-sigid"
+		h.putRun(t, run)
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			return 0, false, true // hang: the head stays in flight
+		})
+		stopped, _ := runsignals.RunStopped(run, runsignals.ReasonPolicy)
+		h.enqueue(t, run, stopped)
+		first := h.head(t, run)
+		h.enqueue(t, run, stopped)
+		second := h.head(t, run)
+		if !first.Present || first.Signal.ID != runsignals.SignalID(run, "run_stopped") {
+			t.Fatalf("head = %+v", first)
+		}
+		if second.Signal.Seq != first.Signal.Seq || second.Signal.ID != first.Signal.ID {
+			t.Fatalf("re-enqueue changed the head: %+v -> %+v", first.Signal, second.Signal)
+		}
+		h.app.setAnswer(run, nil)
+		h.waitDrained(t, run)
+	})
+
+	t.Run("TestSignalHeldResolvedDeliveredLate", func(t *testing.T) {
+		reset(t)
+		run := "run-held-late"
+		h.putRun(t, run)
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitDrained(t, run)
+		heldUntil := time.Now().Add(7 * 24 * time.Hour).Unix()
+		if _, err := h.records.SetHeld(context.Background(), h.tk, run, heldUntil); err != nil {
+			t.Fatalf("SetHeld: %v", err)
+		}
+		up := make(chan struct{})
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			select {
+			case <-up:
+				return agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED, false, false
+			default:
+				return 0, true, false
+			}
+		})
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateHeld, "run:"+run)
+		h.waitRequests(t, run, 2)
+		// Six days after landing, the app comes back.
+		h.clock.set(6 * 24 * time.Hour)
+		close(up)
+		h.waitDrained(t, run)
+		last := h.app.requests(run)[len(h.app.requests(run))-1]
+		if last.Req.GetApprovalResolved().GetOutcome() != agentsv1.ApprovalOutcome_APPROVAL_OUTCOME_HELD {
+			t.Fatalf("last request = %v, want approval_resolved{held} delivered", last.Req)
+		}
+	})
+
+	t.Run("TestHeldTransitionsEmitResolved", func(t *testing.T) {
+		for _, row := range []struct {
+			name, to, author string
+			want             agentsv1.ApprovalOutcome
+		}{
+			{"cancelled", approvalstate.StateCancelled, "cancel:tk.at.mjti:1", agentsv1.ApprovalOutcome_APPROVAL_OUTCOME_CANCELLED},
+			{"decided", approvalstate.StateDecided, "continuation:run-cont", agentsv1.ApprovalOutcome_APPROVAL_OUTCOME_DECIDED},
+			{"expired", approvalstate.StateExpired, "sweeper:123", agentsv1.ApprovalOutcome_APPROVAL_OUTCOME_EXPIRED},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				reset(t)
+				run := "run-held-" + row.name
+				h.putRun(t, run)
+				h.request(t, run, "aw_1", "write_note", `{}`)
+				h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateHeld, "run:"+run)
+				res := h.resolve(t, run, "aw_1", approvalstate.StateHeld, row.to, row.author)
+				if !res.Won {
+					t.Fatalf("held -> %s lost: %+v", row.to, res)
+				}
+				// A retry of the same transition enqueues nothing new.
+				h.resolve(t, run, "aw_1", approvalstate.StateHeld, row.to, row.author)
+				h.waitDrained(t, run)
+				reqs := distinct(h.app.requests(run))
+				var outs []*agentsv1.ReportRunSignalRequest
+				for _, r := range reqs {
+					if r.Req.GetApprovalResolved().GetOutcome() == row.want {
+						outs = append(outs, r.Req)
+					}
+				}
+				if len(outs) != 1 || len(reqs) != 3 {
+					t.Fatalf("requests = %v, want requested, held and exactly one %v", kindsOf(reqs), row.want)
+				}
+				if outs[0].GetSeq() != 3 {
+					t.Fatalf("seq = %d, want 3 (the next per-run seq)", outs[0].GetSeq())
+				}
+			})
+		}
+	})
+
+	t.Run("TestSignalOneInFlight", func(t *testing.T) {
+		reset(t)
+		run := "run-one-flight"
+		h.putRun(t, run)
+		k := newKinLike(nil)
+		// The first attempt hangs past the 3 s timeout; later ones answer.
+		h.app.setAnswer(run, func(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			if n == 1 {
+				return 0, false, true
+			}
+			return k.answer(n, req)
+		})
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitRequests(t, run, 1)
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateDecided, "approve:jti-1")
+		stopped, _ := runsignals.RunStopped(run, runsignals.ReasonLimitTime)
+		h.enqueue(t, run, stopped)
+		h.waitDrained(t, run)
+		if c := h.app.maxConcurrent(run); c != 1 {
+			t.Fatalf("max concurrent requests = %d, want 1", c)
+		}
+		reqs := h.app.requests(run)
+		if reqs[1].Req.GetSignalId() != reqs[0].Req.GetSignalId() {
+			t.Fatal("a second signal was sent while the first was unacknowledged")
+		}
+		if k.stales != 0 {
+			t.Fatalf("a retried earlier signal got STALE %d times", k.stales)
+		}
+	})
+
+	t.Run("TestSignalActionHashOverSentTool", func(t *testing.T) {
+		reset(t)
+		run := "run-hash"
+		h.putRun(t, run)
+		args := `{"b":[1,2,{"z":true,"a":null}],"a":"é"}`
+		canonical := `{"a":"é","b":[1,2,{"a":null,"z":true}]}`
+		h.request(t, run, "aw_1", "write_note", canonical)
+		reqs := h.waitRequests(t, run, 1)
+		body := reqs[0].Req.GetApprovalRequested()
+		got, err := appauth.ActionHash(body.GetTool(), json.RawMessage(body.GetArgumentsJson()))
+		if err != nil {
+			t.Fatalf("recompute: %v", err)
+		}
+		if got != body.GetActionHash() {
+			t.Fatalf("recomputed %s, signal carries %s", got, body.GetActionHash())
+		}
+		if want := mustActionHash(t, "write_note", args); want != got {
+			t.Fatalf("hash over the sent tool and arguments %s differs from the request's %s", got, want)
+		}
+	})
+
+	t.Run("TestSignalSealedAtRest", func(t *testing.T) {
+		reset(t)
+		run := "run-sealed"
+		h.putRun(t, run)
+		const canary = "CANARY-sealed-7f3a"
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			return 0, true, false
+		})
+		h.request(t, run, "aw_1", "write_note", `{"note":"`+canary+`"}`)
+		h.waitRequests(t, run, 1)
+		rows := testenv.RestateQuery(t, h.ing, fmt.Sprintf(
+			"SELECT key, value_utf8, value FROM state WHERE service_name = 'RunSignals' AND service_key = '%s'", h.objKey(t, run)))
+		if len(rows) == 0 {
+			t.Fatal("the outbox has no state")
+		}
+		for _, row := range rows {
+			raw, _ := json.Marshal(row)
+			for _, needle := range []string{canary, base64.StdEncoding.EncodeToString([]byte(canary))} {
+				if bytes.Contains(raw, []byte(needle)) {
+					t.Fatalf("outbox state holds the plaintext argument: %s", raw)
+				}
+			}
+		}
+		// The body still reached the app intact.
+		if got := h.app.requests(run)[0].Req.GetApprovalRequested().GetArgumentsJson(); !strings.Contains(got, canary) {
+			t.Fatalf("sent arguments = %q, want the canary", got)
+		}
+		h.app.setAnswer(run, nil)
+		h.waitDrained(t, run)
+	})
+
+	t.Run("TestSignalArgumentsCanary", func(t *testing.T) {
+		reset(t)
+		run := "run-canary"
+		h.putRun(t, run)
+		const canary = "CANARY-args-91be"
+		var logs bytes.Buffer
+		var logMu sync.Mutex
+		prevLog := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&lockedWriter{w: &logs, mu: &logMu}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(prevLog) })
+		spans := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+		prevTP := otel.GetTracerProvider()
+		otel.SetTracerProvider(tp)
+		t.Cleanup(func() { otel.SetTracerProvider(prevTP); _ = tp.Shutdown(context.Background()) })
+
+		var once sync.Once
+		h.app.setAnswer(run, func(n int, _ *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			if n >= 3 {
+				once.Do(func() { h.clock.set(26 * time.Hour) })
+			}
+			return 0, true, false
+		})
+		h.request(t, run, "aw_1", "write_note", `{"secret":"`+canary+`"}`)
+		h.waitRequests(t, run, 3)
+		h.waitDrained(t, run)
+		logMu.Lock()
+		logged := logs.String()
+		logMu.Unlock()
+		if strings.Contains(logged, canary) {
+			t.Fatal("the argument canary appeared in a log line")
+		}
+		for _, v := range metricAttrValues(t, reader) {
+			if strings.Contains(v, canary) || strings.Contains(v, run) {
+				t.Fatalf("metric label %q carries the canary or a run id", v)
+			}
+		}
+		for _, s := range spans.Ended() {
+			for _, a := range s.Attributes() {
+				if strings.Contains(a.Value.Emit(), canary) {
+					t.Fatalf("span %s attribute %s carries the canary", s.Name(), a.Key)
+				}
+			}
+		}
+		for _, rec := range h.signalAudits(t, run) {
+			raw, _ := json.Marshal(rec)
+			if bytes.Contains(raw, []byte(canary)) {
+				t.Fatal("the drop audit record carries the canary")
+			}
+		}
+	})
+
+	t.Run("TestTransitionNotBlockedByDelivery", func(t *testing.T) {
+		for _, mode := range []string{"refusing", "hanging"} {
+			t.Run(mode, func(t *testing.T) {
+				reset(t)
+				down := make(chan struct{})
+				answer := func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+					select {
+					case <-down:
+						return agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED, false, false
+					default:
+					}
+					if mode == "hanging" {
+						return 0, false, true
+					}
+					return 0, true, false
+				}
+				timed := func(what string, f func()) {
+					start := time.Now()
+					f()
+					if d := time.Since(start); d > 10*time.Second {
+						t.Fatalf("%s took %v with the app %s, want under 10 s", what, d, mode)
+					}
+				}
+				approveRun, heldRun, contRun := "run-nb-a-"+mode, "run-nb-h-"+mode, "run-nb-c-"+mode
+				for _, run := range []string{approveRun, heldRun, contRun} {
+					h.putRun(t, run)
+					h.app.setAnswer(run, answer)
+					h.request(t, run, "aw_1", "write_note", `{}`)
+				}
+				h.waitRequests(t, approveRun, 1)
+				timed("Approve's transition", func() {
+					h.resolve(t, approveRun, "aw_1", approvalstate.StatePending, approvalstate.StateDecided, "approve:jti-nb")
+				})
+				h.resolve(t, heldRun, "aw_1", approvalstate.StatePending, approvalstate.StateHeld, "run:"+heldRun)
+				stopped, _ := runsignals.RunStopped(heldRun, runsignals.ReasonStoppedByApp)
+				timed("a held-run cancel", func() {
+					h.resolve(t, heldRun, "aw_1", approvalstate.StateHeld, approvalstate.StateCancelled, "cancel:nb", stopped)
+				})
+				h.resolve(t, contRun, "aw_1", approvalstate.StatePending, approvalstate.StateHeld, "run:"+contRun)
+				timed("a continuation", func() {
+					h.resolve(t, contRun, "aw_1", approvalstate.StateHeld, approvalstate.StateDecided, "continuation:run-next")
+				})
+				close(down)
+				for _, run := range []string{approveRun, heldRun, contRun} {
+					h.waitDrained(t, run)
+					var last uint64
+					for _, r := range distinct(h.app.requests(run)) {
+						if r.Req.GetSeq() <= last {
+							t.Fatalf("%s: seq %d after %d", run, r.Req.GetSeq(), last)
+						}
+						last = r.Req.GetSeq()
+					}
+				}
+				if got := kindsOf(distinct(h.app.requests(heldRun))); fmt.Sprint(got) != fmt.Sprint([]string{
+					"approval_requested", "approval_resolved/APPROVAL_OUTCOME_HELD",
+					"approval_resolved/APPROVAL_OUTCOME_CANCELLED", "run_stopped",
+				}) {
+					t.Fatalf("held run's signals = %v", got)
+				}
+			})
+		}
+	})
+
+	t.Run("TestOneDeliverChain", func(t *testing.T) {
+		reset(t)
+		run := "run-one-chain"
+		h.putRun(t, run)
+		k := newKinLike(nil)
+		h.app.setAnswer(run, k.answer)
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		// Enqueue as fast as the previous acknowledgement pops the queue.
+		for i := 2; i <= 6; i++ {
+			approval := fmt.Sprintf("aw_%d", i)
+			h.resolve(t, run, fmt.Sprintf("aw_%d", i-1), approvalstate.StatePending, approvalstate.StateExpired, "run:"+run)
+			h.request(t, run, approval, "write_note", `{}`)
+		}
+		h.waitDrained(t, run)
+		if c := h.app.maxConcurrent(run); c != 1 {
+			t.Fatalf("max concurrent = %d, want 1: two chains ran", c)
+		}
+		if k.stales != 0 || len(k.applied) != 11 {
+			t.Fatalf("applied %d signals with %d STALE, want 11 and 0", len(k.applied), k.stales)
+		}
+		// A stale chain's Attempt, Ack and Fail are ignored.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		seen := len(h.app.requests(run))
+		if err := h.ing.Call(ctx, runsignals.DeliveryServiceName, "", "Attempt",
+			runsignals.AttemptInput{TK: h.tk, Run: run, ChainID: "stale-chain"}, nil); err != nil {
+			t.Fatalf("stale Attempt: %v", err)
+		}
+		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Fail",
+			runsignals.FailInput{ChainID: "stale-chain", SignalID: "sg_x", Attempt: 1}, nil); err != nil {
+			t.Fatalf("stale Fail: %v", err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		if len(h.app.requests(run)) != seen || h.head(t, run).Present {
+			t.Fatal("a stale chain's message started delivery")
+		}
+	})
+
+	t.Run("TestStaleAckIgnored", func(t *testing.T) {
+		reset(t)
+		run := "run-stale-ack"
+		h.putRun(t, run)
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			return 0, false, true // each attempt hangs for 3 s
+		})
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateExpired, "run:"+run)
+		h.waitRequests(t, run, 1)
+		before := signalCounts(t, reader)["ignored_answer"]
+		head := h.head(t, run)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		late := []struct {
+			handler string
+			in      any
+		}{
+			{"Ack", runsignals.AckInput{ChainID: head.ChainID, SignalID: head.Signal.ID, Attempt: head.Attempt - 1, Result: runsignals.ResultAccepted}},
+			{"Fail", runsignals.FailInput{ChainID: head.ChainID, SignalID: head.Signal.ID, Attempt: head.Attempt - 1}},
+			{"Ack", runsignals.AckInput{ChainID: head.ChainID, SignalID: runsignals.SignalID(run, "run_stopped"), Attempt: head.Attempt, Result: runsignals.ResultAccepted}},
+		}
+		for _, l := range late {
+			if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), l.handler, l.in, nil); err != nil {
+				t.Fatalf("late %s: %v", l.handler, err)
+			}
+		}
+		after := h.head(t, run)
+		if after.ChainID != head.ChainID || after.Signal.ID != head.Signal.ID || after.Signal.Seq != head.Signal.Seq {
+			t.Fatalf("head changed: %+v -> %+v", head, after)
+		}
+		if got := signalCounts(t, reader)["ignored_answer"] - before; got != 3 {
+			t.Fatalf("ignored_answer grew by %d, want 3", got)
+		}
+		if c := h.app.maxConcurrent(run); c != 1 {
+			t.Fatalf("max concurrent = %d, want 1", c)
+		}
+		h.app.setAnswer(run, nil)
+		h.waitDrained(t, run)
+	})
+
+	t.Run("TestCutoffReReadEachAttempt", func(t *testing.T) {
+		reset(t)
+		run := "run-cutoff"
+		h.putRun(t, run) // max end in 1 h
+		h.app.setAnswer(run, func(int, *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+			return 0, true, false
+		})
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitRequests(t, run, 1)
+		heldUntil := time.Now().Add(3 * 24 * time.Hour).Unix()
+		if _, err := h.records.SetHeld(context.Background(), h.tk, run, heldUntil); err != nil {
+			t.Fatalf("SetHeld: %v", err)
+		}
+		// Past max life + 24 h, but held: still attempted.
+		h.clock.set(26 * time.Hour)
+		n := len(h.app.requests(run))
+		h.waitRequests(t, run, n+2)
+		if !h.head(t, run).Present {
+			t.Fatal("the signal was dropped at max life + 24 h although the run is held")
+		}
+		// Past held_until + 24 h: dropped.
+		h.clock.set(3*24*time.Hour + 24*time.Hour + time.Minute)
+		h.waitDrained(t, run)
+	})
+
+	t.Run("TestHoldSignalNeverAfterCancel", func(t *testing.T) {
+		for i := 0; i < 5; i++ {
+			reset(t)
+			run := fmt.Sprintf("run-hold-cancel-%d", i)
+			h.putRun(t, run)
+			h.request(t, run, "aw_1", "write_note", `{}`)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				res := h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateHeld, "run:"+run)
+				if res.Current.State == approvalstate.StateCancelled {
+					return
+				}
+			}()
+			stopped, _ := runsignals.RunStopped(run, runsignals.ReasonStoppedByApp)
+			var cancelRes runsignals.TransitionResult
+			go func() {
+				defer wg.Done()
+				cancelRes = h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateCancelled, "cancel:hc", stopped)
+			}()
+			wg.Wait()
+			if !cancelRes.Won {
+				// The hold won first: the cancel moves the held approval.
+				h.resolve(t, run, "aw_1", approvalstate.StateHeld, approvalstate.StateCancelled, "cancel:hc", stopped)
+			}
+			h.waitDrained(t, run)
+			kinds := kindsOf(distinct(h.app.requests(run)))
+			last := ""
+			for _, k := range kinds {
+				if strings.HasPrefix(k, "approval_resolved") {
+					last = k
+				}
+			}
+			if last != "approval_resolved/APPROVAL_OUTCOME_CANCELLED" || kinds[len(kinds)-1] != "run_stopped" {
+				t.Fatalf("signals = %v, want the app's final state cancelled, then run_stopped", kinds)
+			}
+		}
+	})
+
+	t.Run("TestHeldTransitionCrashAfterCAS", func(t *testing.T) {
+		for _, row := range []struct{ name, to, author string }{
+			{"cancel", approvalstate.StateCancelled, "cancel:tk.at.mjti:7"},
+			{"continuation", approvalstate.StateDecided, "continuation:run-next"},
+			{"expiry", approvalstate.StateExpired, "sweeper:1700000000"},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				reset(t)
+				run := "run-crash-" + row.name
+				h.putRun(t, run)
+				h.request(t, run, "aw_1", "write_note", `{}`)
+				h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateHeld, "run:"+run)
+				key := h.approvalKey(t, run, "aw_1")
+				var crashed sync.Once
+				did := false
+				restore := runsignals.SetAfterTransitionCASForTest(func(k string) error {
+					if k != key {
+						return nil
+					}
+					var err error
+					crashed.Do(func() {
+						rec, _ := h.approvals.Get(context.Background(), key)
+						if rec.State == row.to {
+							did = true
+							err = errors.New("killed after the record change")
+						}
+					})
+					return err
+				})
+				defer restore()
+				res := h.resolve(t, run, "aw_1", approvalstate.StateHeld, row.to, row.author)
+				if !did {
+					t.Fatal("the handler was not killed after its CAS")
+				}
+				if !res.Won {
+					t.Fatalf("the replay did not count as won: %+v", res)
+				}
+				h.waitDrained(t, run)
+				count := 0
+				for _, r := range h.app.requests(run) {
+					if r.Req.GetApprovalResolved() != nil && r.Req.GetApprovalResolved().GetOutcome() != agentsv1.ApprovalOutcome_APPROVAL_OUTCOME_HELD {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Fatalf("the %s signal was delivered %d times, want exactly once", row.to, count)
+				}
+			})
+		}
+	})
+
+	t.Run("TestNoSignalsWithoutCapability", func(t *testing.T) {
+		reset(t)
+		run := "run-no-cap"
+		h.putRun(t, run)
+		b := h.binding(run)
+		b.Signals = appauth.Endpoint{}
+		sig, _ := runsignals.ApprovalRequested(run, runsignals.ApprovalRequestedInput{
+			ApprovalID: "aw_1", Tool: "write_note", ArgumentsJSON: `{}`, ActionHash: mustActionHash(t, "write_note", `{}`),
+		})
+		res := h.transition(t, run, runsignals.TransitionInput{
+			ApprovalKey: h.approvalKey(t, run, "aw_1"), From: runsignals.StateNone, To: approvalstate.StatePending,
+			Author: "run:" + run, ActionHash: mustActionHash(t, "write_note", `{}`), Binding: b,
+			Signals: []runsignals.Signal{sig},
+		})
+		if !res.Won {
+			t.Fatalf("the approval record was not created: %+v", res)
+		}
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateExpired, "run:"+run)
+		time.Sleep(time.Second)
+		if n := len(h.app.requests(run)); n != 0 || h.head(t, run).Present {
+			t.Fatalf("app without signals got %d calls", n)
+		}
+	})
+
+	t.Run("TestSignalsSuspendedPauseThenResume", func(t *testing.T) {
+		reset(t)
+		run := "run-suspended"
+		h.putRun(t, run)
+		suspended := testIssuer(h.appURL)
+		suspended.Capabilities[appauth.CapSignals] = appauth.Endpoint{URL: h.appURL, Audience: "changed-aud"}
+		h.issuers.set(suspended, nil)
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateExpired, "run:"+run)
+		time.Sleep(1500 * time.Millisecond)
+		if n := len(h.app.requests(run)); n != 0 {
+			t.Fatalf("a suspended capability made %d calls", n)
+		}
+		// An unreadable registry pauses the same way.
+		h.issuers.set(appauth.Issuer{}, appauth.ErrUnavailable)
+		time.Sleep(time.Second)
+		if n := len(h.app.requests(run)); n != 0 || !h.head(t, run).Present {
+			t.Fatalf("an unreadable registry made %d calls or dropped the queue", n)
+		}
+		h.issuers.set(testIssuer(h.appURL), nil)
+		h.waitDrained(t, run)
+		got := kindsOf(h.app.requests(run))
+		if fmt.Sprint(got) != fmt.Sprint([]string{"approval_requested", "approval_resolved/APPROVAL_OUTCOME_EXPIRED"}) {
+			t.Fatalf("after resume = %v, want both in seq order", got)
+		}
+	})
+
+	t.Run("TestSignalsRemovedDropped", func(t *testing.T) {
+		reset(t)
+		run := "run-removed"
+		h.putRun(t, run)
+		before := signalCounts(t, reader)["capability_off"]
+		removed := testIssuer(h.appURL)
+		delete(removed.Capabilities, appauth.CapSignals)
+		h.issuers.set(removed, nil)
+		h.request(t, run, "aw_1", "write_note", `{}`)
+		h.waitDrained(t, run)
+		if n := len(h.app.requests(run)); n != 0 {
+			t.Fatalf("a removed capability made %d calls", n)
+		}
+		if got := signalCounts(t, reader)["capability_off"] - before; got != 1 {
+			t.Fatalf("capability_off grew by %d, want 1", got)
+		}
+		var recs []audit.SignalRecord
+		waitFor(t, 10*time.Second, "a capability_off audit record", func() bool {
+			recs = h.signalAudits(t, run)
+			return len(recs) > 0
+		})
+		if recs[0].Outcome != audit.SignalCapabilityOff {
+			t.Fatalf("audit = %+v", recs)
+		}
+	})
+
+	t.Run("TestSignalsDroppedOnShred", func(t *testing.T) {
+		t.Skip("R5: ShredRun/ShredThread")
+	})
+}
+
+// lockedWriter serialises writes from the handler goroutines.
+type lockedWriter struct {
+	w  *bytes.Buffer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func appKeyOf(iss string) string {
+	return tenancy.IssuerKeyFor(iss).String()
+}

@@ -63,6 +63,7 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.SandboxStart.Record(ctx, app, telemetry.BackendDocker, "base", time.Second)
 	m.Approvals.Add(ctx, app, telemetry.DecisionApproved)
 	m.AppRefusals.Add(ctx, app, "call", telemetry.RefusalExpired)
+	m.AppSignals.Add(ctx, app, telemetry.SignalAccepted, 1)
 	m.InputFetchBytes.Record(ctx, app, 10)
 	m.ModelErrors.Add(ctx, app, telemetry.ModelClassLocal, telemetry.ModelErrorTimeout)
 	m.DependencyErrors.Add(ctx, telemetry.DependencyLiteLLM)
@@ -116,6 +117,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.sandbox.start.duration":   {"s", []string{"app", "backend", "image"}},
 		"agentruntime.approvals":                {"", []string{"app", "decision"}},
 		"agentruntime.app.refusals":             {"", []string{"app", "reason", "typ"}},
+		"agentruntime.app.signals":              {"", []string{"app", "outcome"}},
 		"agentruntime.input.fetch.bytes":        {"By", []string{"app"}},
 		"agentruntime.model.errors":             {"", []string{"app", "kind", "model_class"}},
 		"agentruntime.model.catalog.age":        {"s", nil},
@@ -180,6 +182,8 @@ func assertMetricSignatures(m *telemetry.Instruments) {
 	approval(m.Approvals.Add)
 	appRefusal := func(func(context.Context, telemetry.AppName, telemetry.AppTyp, telemetry.RefusalReason)) {}
 	appRefusal(m.AppRefusals.Add)
+	appSignals := func(func(context.Context, telemetry.AppName, telemetry.SignalOutcome, int64)) {}
+	appSignals(m.AppSignals.Add)
 	inputFetch := func(func(context.Context, telemetry.AppName, int64)) {}
 	inputFetch(m.InputFetchBytes.Record)
 	modelErrors := func(func(context.Context, telemetry.AppName, telemetry.ModelClass, telemetry.ModelErrorKind)) {}
