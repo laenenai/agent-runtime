@@ -69,6 +69,12 @@ type Record struct {
 	// gateway verifies a signed command against the record, so a missing
 	// approval.requested event cannot let a different action win the CAS.
 	ActionHash string `json:"action_hash,omitempty"`
+	// StopReason is the run_stopped reason a cancelling transition emitted
+	// in the same Transition (RunSignals), stored in the same write. Every
+	// later move of the run record to cancelled takes it, so the record
+	// always names the run_stopped actually sent. Empty when the transition
+	// emitted no run_stopped, and on records written before it was stored.
+	StopReason string `json:"stop_reason,omitempty"`
 	Version    int    `json:"version"`
 }
 

@@ -427,6 +427,7 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 			From:        approvalstate.StateHeld,
 			To:          approvalstate.StateCancelled,
 			Author:      author,
+			StopReason:  stopReason,
 			Signals:     signals,
 		})
 		if err != nil {
@@ -434,6 +435,11 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 		}
 		if !transition.Won && transition.Current.State != approvalstate.StateCancelled {
 			return appcontrols.Stale, nil
+		}
+		// The run record names the run_stopped actually sent: when another
+		// canceller's Transition emitted it first, take its stored reason.
+		if transition.Current.State == approvalstate.StateCancelled && transition.Current.StopReason != "" {
+			stopReason = transition.Current.StopReason
 		}
 	}
 	if beforeCancelHeldRecordCASForTest != nil {

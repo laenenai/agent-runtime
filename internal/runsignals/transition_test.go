@@ -220,3 +220,79 @@ func TestDecideVsTimeoutRandom(t *testing.T) {
 		}
 	}
 }
+
+// TestTransitionStoresStopReason: a cancelling Transition that sends
+// run_stopped stores its reason on the approval record in the same write; a
+// later losing Transition with another reason leaves it unchanged and reads it
+// back. A reason that does not match the run_stopped it sends, or comes
+// without one, is refused.
+func TestTransitionStoresStopReason(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker for Restate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	ing := testenv.RestateEndpoint(t, restate.Reflect(&runsignals.Object{Approvals: approvals}))
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	objKey, err := runsignals.ObjectKey(tk, "run-1")
+	if err != nil {
+		t.Fatalf("runsignals.ObjectKey: %v", err)
+	}
+	approvalKey, err := approvalstate.Key(tk, "run-1", "aw_1")
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	var out runsignals.TransitionResult
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey, From: runsignals.StateNone, To: approvalstate.StatePending, Author: "run:run-1",
+		ActionHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}, &out); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	stopped := func(reason string) runsignals.Signal {
+		sig, err := runsignals.RunStopped("run-1", reason)
+		if err != nil {
+			t.Fatalf("RunStopped: %v", err)
+		}
+		return sig
+	}
+	cancelInput := func(author, reason string, sig runsignals.Signal) runsignals.TransitionInput {
+		return runsignals.TransitionInput{
+			ApprovalKey: approvalKey, From: approvalstate.StatePending, To: approvalstate.StateCancelled,
+			Author: author, StopReason: reason, Signals: []runsignals.Signal{sig},
+		}
+	}
+	// Mismatched or missing run_stopped: refused, nothing written.
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition",
+		cancelInput("cancel:a", runsignals.ReasonStoppedByApp, stopped(runsignals.ReasonThreadEnded)), &out); err == nil {
+		t.Fatal("a stop reason that differs from run_stopped was accepted")
+	}
+	noStop := cancelInput("cancel:a", runsignals.ReasonStoppedByApp, stopped(runsignals.ReasonStoppedByApp))
+	noStop.Signals = nil
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", noStop, &out); err == nil {
+		t.Fatal("a stop reason without run_stopped was accepted")
+	}
+	if rec, _ := approvals.Get(ctx, approvalKey); rec.State != approvalstate.StatePending {
+		t.Fatalf("approval = %+v after refusals, want pending", rec)
+	}
+
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition",
+		cancelInput("cancel:a", runsignals.ReasonStoppedByApp, stopped(runsignals.ReasonStoppedByApp)), &out); err != nil {
+		t.Fatalf("cancel A: %v", err)
+	}
+	if !out.Won || out.Current.StopReason != runsignals.ReasonStoppedByApp {
+		t.Fatalf("cancel A = %+v, want won with stopped_by_app", out)
+	}
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition",
+		cancelInput("end:b", runsignals.ReasonThreadEnded, stopped(runsignals.ReasonThreadEnded)), &out); err != nil {
+		t.Fatalf("cancel B: %v", err)
+	}
+	if out.Won || out.Current.StopReason != runsignals.ReasonStoppedByApp {
+		t.Fatalf("cancel B = %+v, want lost reading A's stopped_by_app", out)
+	}
+}

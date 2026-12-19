@@ -327,17 +327,18 @@ func (d *durableRun) setRunCancelled(from, reason string) (bool, error) {
 	return won, nil
 }
 
-// cancelledStopReason is run_stopped's reason for this cancelled run: policy
-// for an operator's kill switch, otherwise cancelStopReason's journaled
-// answer, read once and reused.
+// cancelledStopReason is run_stopped's reason for this cancelled run: the
+// reason a canceller's Transition already emitted (stored on the approval and
+// set by the hold path), else policy for an operator's kill switch, else
+// cancelStopReason's journaled answer, read once and reused.
 func (d *durableRun) cancelledStopReason() (string, error) {
+	if d.cancelReason != "" {
+		return d.cancelReason, nil
+	}
 	if d.operatorStopped {
 		// An operator's kill switch is a policy stop (outcome stopped),
 		// not a cancel: such a run still lands (ruling on P-1).
 		return runsignals.ReasonPolicy, nil
-	}
-	if d.cancelReason != "" {
-		return d.cancelReason, nil
 	}
 	reason, err := d.cancelStopReason()
 	if err != nil {
@@ -579,14 +580,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// re-enqueues run_stopped with it).
 		stopReason := runsignals.ReasonFailed
 		switch {
-		case d.operatorStopped:
-			stopReason = runsignals.ReasonPolicy
 		case cancelled:
 			reason, rerr := d.cancelledStopReason()
 			if rerr != nil {
 				return RunOutput{}, rerr
 			}
 			stopReason = reason
+		case d.operatorStopped:
+			stopReason = runsignals.ReasonPolicy
 		}
 		if cancelled {
 			if _, err := d.setRunCancelled(runrecord.StateRunning, stopReason); err != nil {

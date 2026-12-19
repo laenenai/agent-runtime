@@ -128,3 +128,48 @@ func TestApprovalKeyRejectsInvalidParts(t *testing.T) {
 		}
 	}
 }
+
+// TestStopReasonStoredAndLegacyDecodes: a transition's stop reason is stored
+// with the record; a record written before the field existed decodes with
+// none.
+func TestStopReasonStoredAndLegacyDecodes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	key, err := approvalstate.Key(tk, "run-1", "aw_1")
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+	if _, err := store.Create(ctx, key, "run:run-1", "sha256:abc"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	won, cur, err := store.Transition(ctx, key,
+		approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{State: approvalstate.StateCancelled, Author: "cancel:a", StopReason: "stopped_by_app"})
+	if err != nil || !won || cur.StopReason != "stopped_by_app" {
+		t.Fatalf("Transition = %v, %+v, %v", won, cur, err)
+	}
+	if got, err := store.Get(ctx, key); err != nil || got.StopReason != "stopped_by_app" {
+		t.Fatalf("Get = %+v, %v; want stopped_by_app", got, err)
+	}
+
+	legacyKey, err := approvalstate.Key(tk, "run-1", "aw_old")
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, approvalstate.BucketApprovals)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if _, err := kv.Put(ctx, legacyKey, []byte(`{"state":"cancelled","author":"cancel:x","version":2}`)); err != nil {
+		t.Fatalf("Put legacy: %v", err)
+	}
+	if got, err := store.Get(ctx, legacyKey); err != nil || got.State != approvalstate.StateCancelled || got.StopReason != "" {
+		t.Fatalf("legacy Get = %+v, %v; want cancelled with no reason", got, err)
+	}
+}

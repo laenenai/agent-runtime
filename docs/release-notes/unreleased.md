@@ -13,10 +13,18 @@
   `run_stopped` with the recorded reason (never the replayer's own), and only
   when the run's approval is no longer pending or held. A lower `seq` is still
   `STALE` with no effect.
+- **Invariant: a cancelled run record's `stop_reason` always equals the
+  reason of the `run_stopped` actually emitted.** When a cancelling approval
+  Transition (held -> cancelled) emits `run_stopped`, it stores that reason on
+  the approval record (`stop_reason`) in the same write. Every later move of
+  the run record to cancelled (the run's own hold and final paths, another
+  canceller, a replay) takes the reason from that stored resolution, ignoring
+  its own. Approval records without a stored reason (older ones, or
+  transitions that sent no `run_stopped`) keep the previous behaviour.
 
 ### Deploy: journal determinism (accepted; no runs deployed)
 
-The run workflow's Restate journal changes shape in three places:
+The run workflow's Restate journal changes shape in four places:
 
 1. **Hold path:** a run that notices a cancel right after its hold now runs
    the journaled `cancelStopReason` step before it moves its record to
@@ -27,6 +35,11 @@ The run workflow's Restate journal changes shape in three places:
 3. **Second step dropped:** when the hold path already read the reason, the
    final path reuses it and no longer journals a second `cancelStopReason`
    step.
+4. **Hold path, cancel reordered:** a run that notices a cancel right after
+   its hold now makes its held -> cancelled approval Transition *before* the
+   `cancelStopReason` step and the run-record CAS (it used to move the record
+   first). When that Transition finds the approval already cancelled with a
+   stored reason, the `cancelStopReason` step is not journaled at all.
 
 Run workflows in flight across this deploy may hit a Restate journal
 mismatch on replay. **Drain runs before deploying.**

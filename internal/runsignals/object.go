@@ -32,6 +32,7 @@ import (
 
 	restate "github.com/restatedev/sdk-go"
 
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
@@ -130,17 +131,21 @@ func (b *Binding) appName() telemetry.AppName {
 // the fields Approve stores; Author makes a replayed transition idempotent.
 // Signals are enqueued in order when the record is (or already was) in To.
 type TransitionInput struct {
-	ApprovalKey  string   `json:"approval_key"`
-	From         string   `json:"from"`
-	To           string   `json:"to"`
-	Author       string   `json:"author"`
-	Decision     string   `json:"decision,omitempty"`
-	Approver     string   `json:"approver,omitempty"`
-	Confirmation string   `json:"confirmation,omitempty"`
-	Outcome      string   `json:"outcome,omitempty"`
-	ActionHash   string   `json:"action_hash,omitempty"`
-	Binding      *Binding `json:"binding,omitempty"`
-	Signals      []Signal `json:"signals,omitempty"`
+	ApprovalKey  string `json:"approval_key"`
+	From         string `json:"from"`
+	To           string `json:"to"`
+	Author       string `json:"author"`
+	Decision     string `json:"decision,omitempty"`
+	Approver     string `json:"approver,omitempty"`
+	Confirmation string `json:"confirmation,omitempty"`
+	Outcome      string `json:"outcome,omitempty"`
+	ActionHash   string `json:"action_hash,omitempty"`
+	// StopReason is the reason of the run_stopped in Signals, for a move to
+	// cancelled that ends the run. It is stored on the approval record in the
+	// same CAS, so the run record can take the reason that was emitted.
+	StopReason string   `json:"stop_reason,omitempty"`
+	Binding    *Binding `json:"binding,omitempty"`
+	Signals    []Signal `json:"signals,omitempty"`
 }
 
 // TransitionResult reports whether this call won the state change and the
@@ -279,6 +284,9 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	if in.Author == "" {
 		return TransitionResult{}, restate.TerminalErrorf("run signals: transition author is required")
 	}
+	if err := checkStopReason(run, in); err != nil {
+		return TransitionResult{}, err
+	}
 	// The signals are sealed before the record changes: a store that cannot
 	// seal answers Unavailable and leaves the approval record as it was.
 	var st outbox
@@ -317,6 +325,7 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 			Confirmation: in.Confirmation,
 			Author:       in.Author,
 			Outcome:      in.Outcome,
+			StopReason:   in.StopReason,
 		}
 		res, err = restate.Run(ctx, func(rc restate.RunContext) (TransitionResult, error) {
 			won, current, err := o.Approvals.Transition(rc, approvalKey, from, to)
@@ -351,6 +360,29 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	}
 	restate.Set(ctx, stateOutbox, st)
 	return res, nil
+}
+
+// checkStopReason requires a transition's StopReason to be a closed-list
+// reason on a move to cancelled, carried by exactly the run_stopped it sends:
+// a stored reason never differs from the emitted one.
+func checkStopReason(run string, in TransitionInput) error {
+	if in.StopReason == "" {
+		return nil
+	}
+	reason, ok := stopReasons[in.StopReason]
+	if !ok || in.To != approvalstate.StateCancelled {
+		return restate.TerminalErrorf("run signals: stop reason is invalid for this transition")
+	}
+	for _, sig := range in.Signals {
+		if sig.Kind != KindRunStopped || sig.ID != SignalID(run, KindRunStopped) {
+			continue
+		}
+		if body, isStop := sig.Payload.(*agentsv1.RunStoppedSignal); isStop && body.GetReason() != reason {
+			return restate.TerminalErrorf("run signals: stop reason does not match run_stopped")
+		}
+		return nil
+	}
+	return restate.TerminalErrorf("run signals: stop reason without run_stopped")
 }
 
 // Enqueue queues signals that are not an approval transition. A signal id

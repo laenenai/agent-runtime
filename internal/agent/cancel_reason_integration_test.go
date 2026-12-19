@@ -2,10 +2,12 @@ package agent_test
 
 import (
 	"encoding/json"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	restate "github.com/restatedev/sdk-go"
 
 	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
@@ -322,4 +324,124 @@ func repeatSendsNothing(t *testing.T, w *cancelWorld, runID, mjti string, want .
 		t.Fatalf("replayed cancel = %v, %v; want stale", res, err)
 	}
 	w.requireStableSignals(t, runID, mjti, want...)
+}
+
+// endThread sends the app's end_thread through gateway B.
+func (w *cancelWorld) endThread(t *testing.T) {
+	t.Helper()
+	res, err := w.controlB.ApplyAppControl(w.ctx, connect.NewRequest(&v1.ApplyAppControlRequest{
+		Command: w.endThreadCommand("t1", 1),
+	}))
+	if err != nil {
+		t.Errorf("end_thread: %v", err)
+		return
+	}
+	if res.Msg.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Errorf("end_thread = %v, want applied", res.Msg.GetResult())
+	}
+}
+
+// onlyRunStopped waits for the run's run_stopped and checks exactly one went
+// out, returning its reason name (e.g. "stopped_by_app").
+func (w *cancelWorld) onlyRunStopped(t *testing.T, runID string) string {
+	t.Helper()
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		var reasons []string
+		for _, s := range w.app.Signals(runID) {
+			if s.Req.GetRunStopped() != nil {
+				reasons = append(reasons, strings.TrimPrefix(signalKind(s), "stopped/"))
+			}
+		}
+		if len(reasons) > 0 {
+			time.Sleep(1500 * time.Millisecond) // a second one would arrive now
+			reasons = reasons[:0]
+			for _, s := range w.app.Signals(runID) {
+				if s.Req.GetRunStopped() != nil {
+					reasons = append(reasons, strings.TrimPrefix(signalKind(s), "stopped/"))
+				}
+			}
+			if len(reasons) != 1 {
+				t.Fatalf("run_stopped deliveries = %v, want exactly one", reasons)
+			}
+			return reasons[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no run_stopped arrived")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestCancelHeldRaceRecordMatchesEmittedReason (e): with the approval held,
+// the app's cancel_run (A) wins the approval Transition and emits
+// run_stopped{stopped_by_app}; end_thread (B) then wins the run-record swap.
+// The record's stop reason is the emitted one, A's, and one run_stopped goes
+// out.
+func TestCancelHeldRaceRecordMatchesEmittedReason(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := heldWorld(t)
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	w.waitHeld(t, runID)
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/held")
+	var fired atomic.Bool
+	defer agent.SetBeforeCancelHeldRecordCASForTest(func(run string) error {
+		if run != runID || !fired.CompareAndSwap(false, true) {
+			return nil
+		}
+		w.endThread(t) // B, while A sits between its Transition and its CAS
+		return nil
+	})()
+	if res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1); err != nil {
+		t.Fatalf("cancel = %v, %v", res, err)
+	}
+	if !fired.Load() {
+		t.Fatal("the CAS hook never ran")
+	}
+	emitted := w.onlyRunStopped(t, runID)
+	if emitted != "stopped_by_app" {
+		t.Fatalf("emitted run_stopped = %q, want stopped_by_app (A won the Transition)", emitted)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled || rec.StopReason != emitted {
+		t.Fatalf("run record = %q/%q, want cancelled with the emitted reason %q", rec.State, rec.StopReason, emitted)
+	}
+}
+
+// TestRunEndsItselfAfterTransitionCancel (f): end_thread lands between the
+// hold's two CASes and its Transition cancels the held approval, emitting
+// run_stopped{thread_ended}. An app cancel record for the run's mjti also
+// exists, so the run's own reading would say stopped_by_app. The run then
+// ends itself and its record carries the Transition's reason, thread_ended.
+func TestRunEndsItselfAfterTransitionCancel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := heldWorld(t)
+	mjti := w.newMJTI()
+	var fired atomic.Bool
+	defer agent.SetBeforeHoldRecordCASForTest(func(string) error {
+		if !fired.CompareAndSwap(false, true) {
+			return nil
+		}
+		if res, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 1), time.Now().UTC()); err != nil || res != appcontrols.Applied {
+			t.Errorf("ApplyCancel = %v, %v", res, err)
+		}
+		w.endThread(t)
+		return nil
+	})()
+	runID := w.start(mjti)
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
+	if !fired.Load() {
+		t.Fatal("the hold hook never ran")
+	}
+	emitted := w.onlyRunStopped(t, runID)
+	if emitted != "thread_ended" {
+		t.Fatalf("emitted run_stopped = %q, want thread_ended (the Transition's)", emitted)
+	}
+	if rec := w.runRecord(t, runID); rec.StopReason != emitted {
+		t.Fatalf("run record reason = %q, want the emitted %q", rec.StopReason, emitted)
+	}
 }

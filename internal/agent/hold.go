@@ -299,14 +299,21 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 		return "", "", err
 	}
 	if cancelled {
+		// The approval moves first: a canceller whose Transition already
+		// cancelled it emitted run_stopped and stored that reason on the
+		// approval, and the run record must name the same reason.
+		res, err := d.transitionApproval(approvalID, approvalstate.StateHeld, approvalstate.StateCancelled, runAuthor, "", "", "", "")
+		if err != nil {
+			return "", "", err
+		}
+		if res.Current.State == approvalstate.StateCancelled && res.Current.StopReason != "" {
+			d.cancelReason = res.Current.StopReason
+		}
 		reason, err := d.cancelledStopReason()
 		if err != nil {
 			return "", "", err
 		}
 		if _, err := d.setRunCancelled(runrecord.StateHeld, reason); err != nil {
-			return "", "", err
-		}
-		if _, err := d.transitionApproval(approvalID, approvalstate.StateHeld, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
 			return "", "", err
 		}
 		if err := d.discardHeldState(d.threadID); err != nil {
