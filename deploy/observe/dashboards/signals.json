@@ -490,8 +490,8 @@
         {
           "id": "Panel_11",
           "type": "line",
-          "title": "Repair lease held",
-          "description": "1 when an instance holds the ops repair lease; 0 means no instance confirms, repairs or reports the holder-only gauges (up to about 20 minutes after a holder crash).",
+          "title": "Repair lease holders",
+          "description": "Instances holding the ops repair lease: 1 is healthy; 0 means none confirms, repairs or reports the holder-only gauges (up to about 20 minutes after a holder crash); 2 or more is a fault.",
           "config": {
             "show_legends": true,
             "legends_position": null,
@@ -501,7 +501,7 @@
           "queryType": "promql",
           "queries": [
             {
-              "query": "max by (service_name) (agentruntime_ops_leader{service_name=~\"agent-runtime.*\"})",
+              "query": "sum(agentruntime_ops_leader{service_name=~\"agent-runtime.*\"})",
               "customQuery": true,
               "fields": {
                 "stream": "agentruntime_ops_leader",

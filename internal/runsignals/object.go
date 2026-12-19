@@ -597,7 +597,8 @@ func (o *Object) Fail(ctx restate.ObjectContext, in FailInput) error {
 	restate.ServiceSend(ctx, DeliveryServiceName, "Attempt").
 		Send(AttemptInput{TK: tk, Run: run, ChainID: st.ChainID}, restate.WithDelay(delay))
 	restate.Set(ctx, stateOutbox, st)
-	// The queue is unchanged; the write refreshes the entry's life (BacklogTTL).
+	// The queue is unchanged; the write refreshes the entry's write time, so
+	// the scanner sees a live chain and does not count it stalled.
 	o.noteBacklog(ctx, tk, run, &st)
 	return nil
 }

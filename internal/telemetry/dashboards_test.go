@@ -244,6 +244,9 @@ func TestDashboardOpsGaugesMaxAcrossInstances(t *testing.T) {
 	for _, name := range telemetry.OpsGaugeNames() {
 		gauges[strings.ReplaceAll(name, ".", "_")] = true
 	}
+	// ops.leader is a per-instance flag, not a per-store value: its sum is the
+	// number of lease holders (0 and 2 are both faults), so it is exempt.
+	delete(gauges, "agentruntime_ops_leader")
 	checked := 0
 	for _, q := range queries {
 		onGauge := false
@@ -263,4 +266,17 @@ func TestDashboardOpsGaugesMaxAcrossInstances(t *testing.T) {
 	if checked == 0 {
 		t.Fatal("no dashboard query reads an ops gauge")
 	}
+}
+
+// TestDashboardShowsLeaseHolderCount proves the signals dashboard sums
+// agentruntime.ops.leader across instances, so both "no holder" (0) and "two
+// holders" (2) show.
+func TestDashboardShowsLeaseHolderCount(t *testing.T) {
+	_, queries := loadDashboards(t)
+	for _, q := range queries {
+		if q.dashboard == "signals.json" && strings.HasPrefix(q.query, "sum(agentruntime_ops_leader{") {
+			return
+		}
+	}
+	t.Fatal("signals.json has no sum(agentruntime_ops_leader{...}) panel")
 }

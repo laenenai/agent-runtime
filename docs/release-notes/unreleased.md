@@ -86,7 +86,9 @@
   arrive in time ends only when the stream has nothing pending; a slow server
   mid-range stops it not done at its sequence, so the cursor resumes instead
   of starting over. `agentruntime.ops.leader` is 1 on the lease holder and 0
-  elsewhere. **No-holder gap:** after a holder crashes (no graceful release),
+  elsewhere; the signals dashboard shows its sum across instances, so both no
+  holder (0) and two holders (2) show. The repo has no alert rules yet; alert
+  on that sum being other than 1. **No-holder gap:** after a holder crashes (no graceful release),
   no instance confirms, repairs or reports the holder-only gauges until its
   lease ages out (15 minutes) and another instance's next pass takes it (up
   to 5 more minutes): about 20 minutes. The holder caches the run-record
@@ -339,8 +341,15 @@ in-flight `AppControl/Cancel`, `AppControl/EndThread`,
   whole `runs` bucket; a run whose live write was lost is re-added by the ops
   repair pass within about five minutes (the repair re-adds a stuck running
   run with a maximum end for this sweep), and the stuck-work scan leaves such
-  an entry in the set (not counted) for the sweep to end. It logs fixed
-  messages only.
+  an entry in the set (not counted) for the sweep to end while its record
+  still runs. The sweep reads each candidate's record before it asks
+  `Run/Abandon`: an entry whose record is gone or no longer running is a
+  phantom of a lost live-set write, is removed, and does not use the sweep's
+  bound, so phantoms never keep a real stuck run from being abandoned; when
+  `Abandon` answers that it did nothing, the entry is made to agree with the
+  record. The scan's holder removes the same phantoms (record gone or
+  terminal), and `SetAbandoned` on a missing record clears the entry. It logs
+  fixed messages only.
 
 ### Approval continuation (§9a, R3 Task 8)
 
