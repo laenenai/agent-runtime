@@ -208,9 +208,12 @@ func matchesSwitch(sw controls.Switch, e *entry) bool {
 
 // Ingress is the outbound Restate surface the runtime uses to stop work that
 // is already executing: a sandbox's Interrupt handler, a run's Cancel handler,
-// and an approval awakeable. internal/restatex.Ingress implements it.
+// an approval awakeable, and the stuck-run sweep's Abandon. internal/restatex.Ingress implements it.
 type Ingress interface {
 	Call(ctx context.Context, service, key, handler string, in, out any) error
+	// CallIdempotent is Call with an idempotency key: a second call with the
+	// same key attaches to the first invocation instead of starting another.
+	CallIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in, out any) error
 	ResolveAwakeable(ctx context.Context, id string, payload any) error
 }
 

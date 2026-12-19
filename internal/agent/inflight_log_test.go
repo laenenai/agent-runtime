@@ -35,6 +35,11 @@ func (i idIngress) ResolveAwakeable(context.Context, string, any) error {
 	return nil
 }
 
+// CallIdempotent forwards to Call; the key is not modelled.
+func (x idIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
+	return x.Call(ctx, service, key, handler, in, out)
+}
+
 // TestInflightStopLogsCarryNoIDs (R3 Task 16, M3): the in-flight stopper's
 // failure logs are fixed messages with a bounded reason; neither the run id nor
 // the sandbox id, nor the ingress error naming them, reaches the log.

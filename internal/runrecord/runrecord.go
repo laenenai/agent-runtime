@@ -403,8 +403,11 @@ func (s *Store) SetFinished(ctx context.Context, tk tenancy.Key, run, from, reas
 // SetAbandoned moves a running run to finished with stop reason failed and
 // marks it abandoned, in one CAS. The stuck-run sweep's Abandon uses it for a
 // run whose own invocation cannot end it. It returns false when the record is
-// no longer running.
-func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (bool, error) {
+// no longer running, and refuses (false, changing nothing: no write, no live
+// entry change) a running run that is not stuck: one with no maximum end, or
+// with now not yet past its maximum end plus grace. The condition is part of
+// the CAS, so it is checked against the revision the write replaces.
+func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string, now time.Time, grace time.Duration) (bool, error) {
 	key, err := Key(tk, run)
 	if err != nil {
 		return false, err
@@ -432,6 +435,9 @@ func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (b
 			}
 			return false, nil
 		}
+		if !AbandonEligible(rec.MaxEnd, now, grace) {
+			return false, nil
+		}
 		rec.State = StateFinished
 		rec.StopReason = "failed"
 		rec.Abandoned = true
@@ -449,6 +455,14 @@ func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (b
 		return true, nil
 	}
 	return false, ErrConflict
+}
+
+// AbandonEligible reports whether a running run with maximum end maxEnd (Unix
+// seconds) is stuck at now: it has a maximum end and now is past it plus
+// grace. The stuck-run sweep picks candidates with it and SetAbandoned checks
+// it again inside its CAS.
+func AbandonEligible(maxEnd int64, now time.Time, grace time.Duration) bool {
+	return maxEnd > 0 && now.After(time.Unix(maxEnd, 0).Add(grace))
 }
 
 // casState is SetState's, SetCancelled's and SetFinished's CAS; reason is

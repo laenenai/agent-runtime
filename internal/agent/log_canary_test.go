@@ -22,6 +22,11 @@ func (c canaryIngress) Call(context.Context, string, string, string, any, any) e
 
 func (c canaryIngress) ResolveAwakeable(context.Context, string, any) error { return nil }
 
+// CallIdempotent forwards to Call; the key is not modelled.
+func (x canaryIngress) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
+	return x.Call(ctx, service, key, handler, in, out)
+}
+
 // TestAppStopTransitionLogStripsIngressPath proves the in-flight app-stop
 // transition log is a fixed message: an ingress error carrying the tenant key
 // and run id (here a canary path) never reaches the log.

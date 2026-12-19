@@ -183,7 +183,17 @@ func (w *RunWorkflow) Abandon(ctx restate.WorkflowSharedContext) (bool, error) {
 		Pending string `json:"pending,omitempty"`
 	}
 	res, err := restate.Run(ctx, func(rc restate.RunContext) (finishResult, error) {
-		won, err := w.Records.SetAbandoned(rc, info.TenantKey, runID)
+		// The abandon condition is checked inside the record CAS, against a
+		// clock read in this journaled step: a call for a run that is not
+		// stuck (still within its maximum end plus the grace, or with no
+		// maximum end) is refused and changes nothing.
+		if runFailForTest != nil {
+			// A test fails the step before the write.
+			if herr := runFailForTest("abandon-before-cas"); herr != nil {
+				return finishResult{}, herr
+			}
+		}
+		won, err := w.Records.SetAbandoned(rc, info.TenantKey, runID, time.Now(), stuckRunGrace)
 		if err != nil || !won {
 			return finishResult{}, err
 		}
@@ -313,10 +323,7 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 	abandoned, asked, failed := 0, 0, 0
 	capped := false
 	for _, e := range entries {
-		if e.State != runrecord.StateRunning || e.MaxEnd <= 0 {
-			continue
-		}
-		if !now.After(time.Unix(e.MaxEnd, 0).Add(stuckRunGrace)) {
+		if e.State != runrecord.StateRunning || !runrecord.AbandonEligible(e.MaxEnd, now, stuckRunGrace) {
 			continue
 		}
 		if asked >= abandonSweepMax || !time.Now().Before(deadline) {
@@ -337,7 +344,9 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 		asked++
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		var won bool
-		err := w.Ingress.Call(cctx, "Run", e.Run, "Abandon", nil, &won)
+		// One idempotency key per run: every sweep, on every replica, attaches
+		// to the same Abandon invocation instead of starting another.
+		err := w.Ingress.CallIdempotent(cctx, "Run", e.Run, "Abandon", AbandonIdempotencyKey(e.Run), nil, &won)
 		cancel()
 		switch {
 		case err != nil:
@@ -362,6 +371,10 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 	}
 	return abandoned, nil
 }
+
+// AbandonIdempotencyKey is the idempotency key the sweep sends Run/Abandon
+// with: "abandon:<run>".
+func AbandonIdempotencyKey(run string) string { return "abandon:" + run }
 
 // abandonRecordTimeout bounds the sweep's read of one candidate's record.
 const abandonRecordTimeout = 2 * time.Second

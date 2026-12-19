@@ -174,6 +174,11 @@ func (s *cancelWorldSender) ResolveAwakeable(ctx context.Context, id string, pay
 	return s.ing.ResolveAwakeable(ctx, id, payload)
 }
 
+// CallIdempotent forwards to Call; the key is not modelled.
+func (x *cancelWorldSender) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
+	return x.Call(ctx, service, key, handler, in, out)
+}
+
 type cancelWorldOpts struct {
 	script            func(n int32) []string
 	regTools          []tools.Tool

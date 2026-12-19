@@ -363,7 +363,7 @@ func TestRunRecordSetAbandoned(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
-	rec := runrecord.Record{TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_1", State: runrecord.StateRunning}
+	rec := runrecord.Record{TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_1", State: runrecord.StateRunning, MaxEnd: time.Now().Unix()}
 	for _, run := range []string{"run-stuck", "run-done"} {
 		if err := store.Put(ctx, run, rec); err != nil {
 			t.Fatalf("Put: %v", err)
@@ -372,20 +372,20 @@ func TestRunRecordSetAbandoned(t *testing.T) {
 	if won, err := store.SetFinished(ctx, tk, "run-done", runrecord.StateRunning, ""); err != nil || !won {
 		t.Fatalf("SetFinished = %v, %v", won, err)
 	}
-	if won, err := store.SetAbandoned(ctx, tk, "run-stuck"); err != nil || !won {
+	if won, err := store.SetAbandoned(ctx, tk, "run-stuck", time.Now().Add(3*time.Hour), time.Hour); err != nil || !won {
 		t.Fatalf("SetAbandoned = %v, %v; want true", won, err)
 	}
 	got, err := store.Get(ctx, tk, "run-stuck")
 	if err != nil || got.State != runrecord.StateFinished || got.StopReason != "failed" || !got.Abandoned {
 		t.Fatalf("Get = %+v, %v; want finished, failed, abandoned", got, err)
 	}
-	if won, err := store.SetAbandoned(ctx, tk, "run-done"); err != nil || won {
+	if won, err := store.SetAbandoned(ctx, tk, "run-done", time.Now().Add(3*time.Hour), time.Hour); err != nil || won {
 		t.Fatalf("SetAbandoned of a finished run = %v, %v; want false", won, err)
 	}
 	if got, _ := store.Get(ctx, tk, "run-done"); got.Abandoned || got.StopReason != "" {
 		t.Fatalf("finished run = %+v after a lost SetAbandoned, want unchanged", got)
 	}
-	if won, err := store.SetAbandoned(ctx, tk, "run-absent"); err != nil || won {
+	if won, err := store.SetAbandoned(ctx, tk, "run-absent", time.Now().Add(3*time.Hour), time.Hour); err != nil || won {
 		t.Fatalf("SetAbandoned of an absent run = %v, %v; want false", won, err)
 	}
 }
@@ -401,7 +401,7 @@ func TestRunRecordOwnWriteRetried(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
-	running := runrecord.Record{TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_1", State: runrecord.StateRunning}
+	running := runrecord.Record{TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_1", State: runrecord.StateRunning, MaxEnd: time.Now().Unix()}
 	for _, run := range []string{"run-f", "run-c", "run-a", "run-x"} {
 		if err := store.Put(ctx, run, running); err != nil {
 			t.Fatalf("Put: %v", err)
@@ -421,7 +421,7 @@ func TestRunRecordOwnWriteRetried(t *testing.T) {
 	twice("SetCancelled", func() (bool, error) {
 		return store.SetCancelled(ctx, tk, "run-c", runrecord.StateRunning, "stopped_by_app")
 	})
-	twice("SetAbandoned", func() (bool, error) { return store.SetAbandoned(ctx, tk, "run-a") })
+	twice("SetAbandoned", func() (bool, error) { return store.SetAbandoned(ctx, tk, "run-a", time.Now().Add(3*time.Hour), time.Hour) })
 
 	// Another writer's result is a loss: a different reason, an abandoned
 	// record, or another state.
@@ -434,7 +434,7 @@ func TestRunRecordOwnWriteRetried(t *testing.T) {
 	if won, err := store.SetCancelled(ctx, tk, "run-c", runrecord.StateRunning, "thread_ended"); err != nil || won {
 		t.Errorf("SetCancelled with another reason = %v, %v; want lost", won, err)
 	}
-	if won, err := store.SetAbandoned(ctx, tk, "run-f"); err != nil || won {
+	if won, err := store.SetAbandoned(ctx, tk, "run-f", time.Now().Add(3*time.Hour), time.Hour); err != nil || won {
 		t.Errorf("SetAbandoned of a finished run = %v, %v; want lost", won, err)
 	}
 	if won, err := store.SetCancelled(ctx, tk, "run-f", runrecord.StateRunning, "policy"); err == nil && won {

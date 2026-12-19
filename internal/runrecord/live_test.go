@@ -248,7 +248,7 @@ func TestLiveSetFollowsFinishedAndAbandoned(t *testing.T) {
 			t.Fatalf("SetFinished %s: %v %v", run, won, err)
 		}
 	}
-	if won, err := store.SetAbandoned(ctx, tk, "r-abandoned"); err != nil || !won {
+	if won, err := store.SetAbandoned(ctx, tk, "r-abandoned", time.Now().Add(3*time.Hour), time.Hour); err != nil || !won {
 		t.Fatalf("SetAbandoned: %v %v", won, err)
 	}
 	if live := liveStates(t, store); len(live) != 0 {
@@ -264,7 +264,7 @@ func TestLiveSetFollowsFinishedAndAbandoned(t *testing.T) {
 	if won, err := store.SetFinished(ctx, tk, "r-stopped", runrecord.StateRunning, "limit_steps"); err != nil || !won {
 		t.Fatalf("retried SetFinished: %v %v, want its own write won", won, err)
 	}
-	if won, err := store.SetAbandoned(ctx, tk, "r-abandoned"); err != nil || !won {
+	if won, err := store.SetAbandoned(ctx, tk, "r-abandoned", time.Now().Add(3*time.Hour), time.Hour); err != nil || !won {
 		t.Fatalf("retried SetAbandoned: %v %v, want its own write won", won, err)
 	}
 	if live := liveStates(t, store); len(live) != 0 {
@@ -322,10 +322,62 @@ func TestSetAbandonedClearsLiveWhenRecordGone(t *testing.T) {
 	if err := runs.Purge(ctx, tk.String()+".r-gone"); err != nil {
 		t.Fatalf("Purge: %v", err)
 	}
-	if won, err := store.SetAbandoned(ctx, tk, "r-gone"); err != nil || won {
+	if won, err := store.SetAbandoned(ctx, tk, "r-gone", time.Now().Add(3*time.Hour), time.Hour); err != nil || won {
 		t.Fatalf("SetAbandoned = %v, %v; want not won", won, err)
 	}
 	if _, ok := liveStates(t, store)["r-gone"]; ok {
 		t.Fatal("the live entry of a run whose record is gone survived SetAbandoned")
+	}
+}
+
+// TestSetAbandonedRefusesIneligible (R3 Task 16, C2): SetAbandoned checks the
+// abandon condition inside its CAS. A running run with no maximum end, or one
+// still within its maximum end plus the grace, is refused: the record (and its
+// revision) and its live entry stay exactly as they were.
+func TestSetAbandonedRefusesIneligible(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	putRunning(t, store, tk, "r-live") // max end in 1 h
+	if err := store.Put(ctx, "r-no-max", runrecord.Record{
+		TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "m-r-no-max",
+		State: runrecord.StateRunning, Started: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	runs, err := js.KeyValue(ctx, runrecord.BucketRuns)
+	if err != nil {
+		t.Fatalf("runs bucket: %v", err)
+	}
+	for _, c := range []struct {
+		run string
+		now time.Time
+	}{
+		{"r-live", time.Now()},                     // before its maximum end
+		{"r-live", time.Now().Add(90 * time.Minute)}, // past it, within the grace
+		{"r-no-max", time.Now().Add(240 * time.Hour)},
+	} {
+		before, err := runs.Get(ctx, tk.String()+"."+c.run)
+		if err != nil {
+			t.Fatalf("Get %s: %v", c.run, err)
+		}
+		if won, err := store.SetAbandoned(ctx, tk, c.run, c.now, time.Hour); err != nil || won {
+			t.Fatalf("SetAbandoned %s at %v = %v, %v; want refused", c.run, c.now, won, err)
+		}
+		after, err := runs.Get(ctx, tk.String()+"."+c.run)
+		if err != nil || after.Revision() != before.Revision() {
+			t.Fatalf("%s record revision %d -> %v (%v); want unchanged", c.run, before.Revision(), after, err)
+		}
+		if live := liveStates(t, store); live[c.run].State != runrecord.StateRunning {
+			t.Fatalf("%s live entry = %+v after a refused SetAbandoned, want running", c.run, live[c.run])
+		}
+	}
+	// Past the maximum end plus the grace it is abandoned.
+	if won, err := store.SetAbandoned(ctx, tk, "r-live", time.Now().Add(2*time.Hour+time.Minute), time.Hour); err != nil || !won {
+		t.Fatalf("SetAbandoned past the grace = %v, %v; want won", won, err)
 	}
 }

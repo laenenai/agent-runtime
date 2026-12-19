@@ -78,6 +78,14 @@ func (i *Ingress) SendIdempotent(ctx context.Context, service, key, handler, ide
 		map[string]string{"idempotency-key": idempotencyKey})
 }
 
+// CallIdempotent calls a handler with an idempotency key and decodes its
+// result. Restate runs one invocation per key (within the service's
+// idempotency retention); a repeated call attaches to it and gets its result.
+func (i *Ingress) CallIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in, out any) error {
+	return i.doWithHeaders(ctx, http.MethodPost, i.handlerPath(service, key, handler), in, out,
+		map[string]string{"idempotency-key": idempotencyKey})
+}
+
 // ResolveAwakeable completes an awakeable with payload. It is how the bridge
 // hands a sandbox result back to the suspended handler that asked for it.
 func (i *Ingress) ResolveAwakeable(ctx context.Context, id string, payload any) error {
