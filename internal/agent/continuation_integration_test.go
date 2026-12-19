@@ -873,3 +873,159 @@ func TestContinuationThenCancelStale(t *testing.T) {
 		t.Errorf("write_note ran %d times, want 1", got)
 	}
 }
+
+// waitPastHeldUntil waits until the held run's held_until has passed.
+func (w *cancelWorld) waitPastHeldUntil(t *testing.T, runID string) {
+	t.Helper()
+	rec := w.runRecord(t, runID)
+	if rec.HeldUntil == 0 {
+		t.Fatalf("run %s has no held_until", runID)
+	}
+	if wait := time.Until(time.Unix(rec.HeldUntil+1, 0)); wait > 0 {
+		time.Sleep(wait)
+	}
+}
+
+// heldObjectGone reports whether the held run's sealed object was removed.
+func (w *cancelWorld) heldObjectGone(t *testing.T, runID string) bool {
+	t.Helper()
+	os, err := w.js.ObjectStore(w.ctx, "held-"+w.tk.String())
+	if err != nil {
+		t.Fatalf("ObjectStore: %v", err)
+	}
+	_, err = os.GetInfo(w.ctx, w.at+"/"+runID)
+	return err != nil
+}
+
+// TestDecidedUnclaimedHeldRunEndsAtHeldUntil proves a held run whose approval
+// a continuation decided but whose held state nobody holds (the run's re-check
+// gave the claim back, or the start failed and the app never retried) is not
+// stranded: at held_until the hold sweeper discards the held state and ends
+// the run record (finished), without an approval_resolved{expired}.
+func TestDecidedUnclaimedHeldRunEndsAtHeldUntil(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	cases := []struct {
+		name   string
+		inject func(w *cancelWorld) error
+		after  func(t *testing.T, w *cancelWorld, newRun string, err error)
+	}{
+		{
+			name: "re-check gave the claim back",
+			inject: func(w *cancelWorld) error {
+				cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
+				_, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
+				return err
+			},
+			after: func(t *testing.T, w *cancelWorld, newRun string, err error) {
+				if err != nil {
+					t.Fatalf("continuation SendMessage: %v", err)
+				}
+				if out := w.waitRunOutput(t, newRun); out.StopReason != "stopped_by_app" {
+					t.Fatalf("StopReason = %q, want stopped_by_app", out.StopReason)
+				}
+			},
+		},
+		{
+			name: "start failed and was never retried",
+			inject: func(*cancelWorld) error {
+				return errors.New("injected start failure")
+			},
+			after: func(t *testing.T, _ *cancelWorld, _ string, err error) {
+				if err == nil {
+					t.Fatal("continuation succeeded, want the injected start failure")
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, tool, _ := newContinuationWorld(t, contOpts{holdSecs: 6})
+			runID, mjti, asked := w.holdRun(t)
+			var injected atomic.Bool
+			w.sender.beforeSend = func(context.Context) error {
+				if injected.Swap(true) {
+					return nil
+				}
+				return tc.inject(w)
+			}
+			newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+			tc.after(t, w, newRun, err)
+			approvalKey := w.approvalKey(t, runID, asked.ApprovalID)
+			if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateDecided {
+				t.Fatalf("approval state = %q, want decided", rec.State)
+			}
+			w.requireHeldUnclaimed(t, runID)
+			w.waitPastHeldUntil(t, runID)
+			if _, err := w.wf.ExpireHeldPastUntil(w.ctx, time.Now()); err != nil {
+				t.Fatalf("ExpireHeldPastUntil: %v", err)
+			}
+			if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished {
+				t.Errorf("held run record = %q, want finished after held_until", rec.State)
+			}
+			if !w.heldObjectGone(t, runID) {
+				t.Error("held object still present after the sweep")
+			}
+			if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateDecided {
+				t.Errorf("approval state = %q, want decided unchanged", rec.State)
+			}
+			if hasResolvedReason(resolvedEvents(w.ctx, t, w.js, runID), asked.ApprovalID, "expired") {
+				t.Error("the sweep published approval.resolved{expired} for a decided approval")
+			}
+			if got := tool.calls.Load(); got != 0 {
+				t.Errorf("write_note ran %d times, want 0", got)
+			}
+		})
+	}
+}
+
+// TestDecidedClaimedHeldRunNotSwept proves the hold sweeper leaves a decided
+// held run alone while a continuation holds its claim past held_until: that
+// continuation ends the record, and its Release and record CAS still succeed.
+func TestDecidedClaimedHeldRunNotSwept(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{holdSecs: 6, block: true})
+	runID, mjti, asked := w.holdRun(t)
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	select {
+	case <-tool.started:
+	case <-w.ctx.Done():
+		t.Fatalf("the held action never started: %v", w.ctx.Err())
+	}
+	w.waitPastHeldUntil(t, runID)
+	if _, err := w.wf.ExpireHeldPastUntil(w.ctx, time.Now()); err != nil {
+		t.Fatalf("ExpireHeldPastUntil: %v", err)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateHeld {
+		t.Errorf("held run record = %q, want held while the continuation owns the claim", rec.State)
+	}
+	if w.heldObjectGone(t, runID) {
+		t.Error("the sweep removed a held object a continuation has claimed")
+	}
+	claims, err := w.js.KeyValue(w.ctx, "heldclaim-"+w.tk.String())
+	if err != nil {
+		t.Fatalf("claim bucket: %v", err)
+	}
+	if entry, err := claims.Get(w.ctx, w.at+"."+runID); err != nil || string(entry.Value()) != newRun {
+		t.Errorf("claim after the sweep = %v; want the continuation's claim kept", err)
+	}
+	close(tool.release)
+	if out := w.waitRunOutput(t, newRun); out.StopReason != "final" {
+		t.Errorf("continuation StopReason = %q, want final", out.StopReason)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished {
+		t.Errorf("held run record = %q, want finished by the continuation", rec.State)
+	}
+	if !w.heldObjectGone(t, runID) {
+		t.Error("held object still present after the continuation released it")
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want 1", got)
+	}
+}

@@ -717,6 +717,12 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry, 
 	if err != nil {
 		return fmt.Errorf("agent: expire held approval: %w", err)
 	}
+	if !result.Won && result.Current.State == approvalstate.StateDecided {
+		// A continuation decided the approval but may never have run it (its
+		// start failed and was not retried, or its re-check gave the claim
+		// back). Without this the run record stays held forever.
+		return w.endDecidedHeld(ctx, entry)
+	}
 	if !result.Won && result.Current.State != approvalstate.StateExpired {
 		return nil
 	}
@@ -731,6 +737,41 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry, 
 	stateCancel()
 	if stateErr != nil {
 		return fmt.Errorf("agent: end expired held run: %w", stateErr)
+	}
+	return nil
+}
+
+// endDecidedHeld ends a held run whose approval a continuation already
+// decided, when no continuation holds the claim: the sealed state is discarded
+// and the record moves held -> finished. No approval_resolved{expired} is
+// published or queued: the app already got approval_resolved{decided}. While a
+// continuation holds the claim, it owns the record and nothing is touched; a
+// later Claim fails past held_until anyway, so this cannot race a late
+// continuation into running the action, and the continuation's Release and
+// record CAS stay no-ops if this ran first.
+func (w *RunWorkflow) endDecidedHeld(ctx context.Context, entry runrecord.Entry) error {
+	rec := entry.Record
+	if w.JS == nil || w.Keys == nil {
+		return errors.New("agent: end decided held run: held state store is not configured")
+	}
+	cctx, cancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
+	defer cancel()
+	store, err := openHeldStore(cctx, w.JS, w.Keys, rec.TenantKey)
+	if err != nil {
+		return fmt.Errorf("agent: open held state: %w", err)
+	}
+	claimed, err := store.Claimed(cctx, rec.AT, entry.Run)
+	if err != nil {
+		return fmt.Errorf("agent: read held claim: %w", err)
+	}
+	if claimed {
+		return nil
+	}
+	if err := store.Discard(cctx, rec.AT, entry.Run); err != nil {
+		return fmt.Errorf("agent: discard held state: %w", err)
+	}
+	if _, err := w.Records.SetState(cctx, rec.TenantKey, entry.Run, runrecord.StateHeld, runrecord.StateFinished); err != nil {
+		return fmt.Errorf("agent: end decided held run: %w", err)
 	}
 	return nil
 }
