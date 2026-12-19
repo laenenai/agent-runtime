@@ -2732,7 +2732,7 @@ mod ring_tests {
         }
         assert_eq!(
             agent_runtime_sdk::CONTRACT_COMMIT,
-            "04ffc0cd337f909d2259ddaddc5525c1dd38c610"
+            "9e43de3df374041c07d56f86b6138f14f4e7c64e"
         );
     }
 

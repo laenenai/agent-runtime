@@ -27,4 +27,4 @@ pub mod server;
 pub mod proto;
 
 /// The commit of the contract tree the crate's vectors were copied from.
-pub const CONTRACT_COMMIT: &str = "04ffc0cd337f909d2259ddaddc5525c1dd38c610";
+pub const CONTRACT_COMMIT: &str = "9e43de3df374041c07d56f86b6138f14f4e7c64e";
