@@ -369,7 +369,7 @@ func run() error {
 	}
 
 	srv, err := newRestateServer(identityKey).
-		Bind(restate.Reflect(workflow)).
+		Bind(restate.Reflect(workflow).ConfigureHandler("Run", agent.RunInvocationRetryPolicy())).
 		Bind(restate.Reflect(&agent.ThreadObject{})).
 		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
 		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: signalSealer, Audit: true})).

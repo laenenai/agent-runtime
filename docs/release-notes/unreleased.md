@@ -117,8 +117,15 @@ the AppControl service.
     `Thread/Complete` call, seal steps and a `RunSignals` call) ends a run
     whose record is still `running` past its maximum end plus one hour. The
     hold sweeper's loop calls it for such runs, at most 50 runs and 20 s per
-    sweep; no journal of the stuck invocation changes. A replaying
-    invocation whose run was abandoned ends without doing work.
+    sweep; no journal of the stuck invocation changes. A stuck invocation
+    that keeps failing (a skill reload that never works after its run was
+    abandoned) cannot end itself mid-replay, so the `Run` handler now has an
+    explicit invocation retry policy: 1 s doubling to a 5-minute cap, killed
+    after 2,340 attempts (about 8 days and 1 hour: the 7-day maximum run
+    life, the 1-hour abandon margin and a day). Restate's server default it
+    replaces is 500 ms doubling to 1 minute, 70 attempts, then pause. Its
+    reload failures after the abandon are read against the record (outside
+    the journal) and are neither counted on `skill_source` nor logged.
 18. **Fencing an abandoned run** (applies to every app run, including
     every one that finishes normally): the cancel check's journaled step
     (`checkCancelled`, before every model call, every tool call and after an
@@ -137,11 +144,16 @@ the AppControl service.
     step). `SandboxSession/Do` journals a new step that reads the mark before
     a run's queued command. The replay-time early return for an abandoned
     run after a skill reload (introduced with item 17) is removed: ending the
-    handler mid-replay was itself a journal mismatch.
+    handler mid-replay was itself a journal mismatch. `RunSignals/Transition`
+    now answers a terminal 410 to an approval creation once the run's
+    `run_stopped` reached the object (its state gains `run_stopped`, absent
+    in older state; the seen `run_stopped` signal id is checked too), and
+    the run ends quietly on that answer, journaling nothing more.
 
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
-in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
+in-flight `AppControl/Cancel`, `AppControl/EndThread` and
+`SandboxSession/Do` invocations.**
 
 ### App control stops end with `policy` (Change P-3)
 
@@ -196,9 +208,10 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
   continuation's held action, an approval's creation, the archive, export
   delivery and its own finish reads the mark, and a run that recovers ends
   quietly (no `RUN_ERROR`, no `RUN_FINISHED`, no record write, no second
-  `run_stopped`). One window remains: an approval the run creates after
-  passing its check and after Abandon re-read the pending approval stays
-  pending until it expires. When a run's own finish races Abandon, exactly
+  `run_stopped`). The approval window is closed: the run's outbox refuses
+  to create an approval once the run's `run_stopped` reached it (a terminal
+  410), so an approval can never be created after Abandon's `run_stopped`,
+  and the run, told so, stops quietly. When a run's own finish races Abandon, exactly
   one wins the record CAS and sends the one `run_stopped`; the loser adopts
   the recorded outcome and emits nothing. A retried step whose write already
   applied counts as its own win, so a retry never drops the run's

@@ -204,3 +204,30 @@ func register(ctx context.Context, adminBase, uri string) error {
 	}
 	return nil
 }
+
+// RestateAdminGet reads one admin API path (for example "/services/Run") from
+// the Restate container RestateEndpoint started for ing and returns the body.
+func RestateAdminGet(t *testing.T, ing restatex.Ingress, path string) []byte {
+	t.Helper()
+	adminBase, ok := restateAdmins.Load(ing.BaseURL)
+	if !ok {
+		t.Fatalf("testenv: no Restate admin endpoint for ingress %s", ing.BaseURL)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, adminBase.(string)+path, nil)
+	if err != nil {
+		t.Fatalf("testenv: build admin request: %v", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("testenv: admin GET %s: %v", path, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("testenv: admin GET %s = %d, %v: %s", path, res.StatusCode, err, body)
+	}
+	return body
+}

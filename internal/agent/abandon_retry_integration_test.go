@@ -270,3 +270,45 @@ func TestCompleteThreadConflictAfterAbandon(t *testing.T) {
 	w.requireStableSignals(t, runID, mjti, "stopped/failed")
 	requireAbandonedRecord(t, w, runID)
 }
+
+// TestApprovalWindowClosedByOutbox (Kin, option ii): Abandon lands after the
+// run's journaled check and before its approval-creating Transition. The
+// outbox, which already took run_stopped, refuses the creation: no approval
+// and no approval_requested ever exist, and the run ends quietly.
+func TestApprovalWindowClosedByOutbox(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script:   approvalScript,
+		signals:  true,
+	})
+	var fired atomic.Bool
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "approval-checked" && !fired.Swap(true) {
+			restore := agent.SetStuckRunGraceForTest(-time.Hour)
+			defer restore()
+			if n, err := w.wf.AbandonStuckRuns(w.ctx, time.Now()); err != nil || n != 1 {
+				t.Errorf("sweep = %d, %v; want 1", n, err)
+			}
+		}
+		return nil
+	}))
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(w.ctx, t, w.ing, runID, &out); err == nil {
+		t.Fatalf("workflow output = %+v, want a quiet terminal end", out)
+	}
+	if !fired.Load() {
+		t.Fatal("the window hook never ran")
+	}
+	w.requireStableSignals(t, runID, mjti, "stopped/failed")
+	requireNoFinalEvent(t, w, runID)
+	requireAbandonedRecord(t, w, runID)
+	if rec := w.runRecord(t, runID); rec.PendingApproval != "" {
+		t.Errorf("run record names pending approval %q, want none", rec.PendingApproval)
+	}
+}

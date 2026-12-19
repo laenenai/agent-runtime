@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	restate "github.com/restatedev/sdk-go"
@@ -32,6 +33,16 @@ type abandonInfo struct {
 // errAbandoned ends an invocation whose run the stuck-run sweep already ended:
 // quietly, with no event, record write or signal of its own.
 var errAbandoned = restate.TerminalErrorf("agent: run abandoned by the stuck-run sweep")
+
+// errRunEnded ends a run whose outbox refused to create its approval because
+// the run's run_stopped had already reached it (410): someone else ended the
+// run and told the app. It ends quietly, like errAbandoned.
+var errRunEnded = restate.TerminalErrorf("agent: run already ended elsewhere; no approval was created")
+
+// isGone reports a terminal 410 from a Restate call.
+func isGone(err error) bool {
+	return restate.IsTerminalError(err) && restate.AsTerminalError(err).Code() == http.StatusGone
+}
 
 // Bounds of one stuck-run sweep: at most abandonSweepMax runs and
 // abandonSweepBudget of wall time; the rest wait for the next sweep. Variables
@@ -329,4 +340,31 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 		slog.Warn(abandonRunFailedLog)
 	}
 	return abandoned, nil
+}
+
+// The Run handler's invocation retry policy: exponential from 1 s, doubling,
+// capped at 5 minutes, and killed after runRetryMaxAttempts attempts. The cap
+// covers the maximum run life (7 days), the abandon margin (stuckRunGrace, 1
+// hour) and about a day more: 9 growing retries (about 8.5 minutes) and then
+// one every 5 minutes for 8 days and 1 hour. A run whose invocation can never
+// succeed (a skill reload that keeps failing after the run was abandoned) is
+// then killed instead of retrying forever. Restate's server default is 500 ms
+// doubling to 1 minute, 70 attempts, then pause.
+const (
+	runRetryInitial     = time.Second
+	runRetryFactor      = 2
+	runRetryMaxInterval = 5 * time.Minute
+	runRetryMaxAttempts = 2340
+)
+
+// RunInvocationRetryPolicy is the Run handler's retry policy, for
+// ConfigureHandler("Run", ...) where the workflow is bound.
+func RunInvocationRetryPolicy() restate.HandlerOption {
+	return restate.WithInvocationRetryPolicy(
+		restate.WithInitialRetryInterval(runRetryInitial),
+		restate.WithRetryIntervalFactor(runRetryFactor),
+		restate.WithMaxRetryInterval(runRetryMaxInterval),
+		restate.WithMaxRetryAttempts(runRetryMaxAttempts),
+		restate.KillOnMaxAttempts(),
+	)
 }

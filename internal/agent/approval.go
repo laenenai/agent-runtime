@@ -505,7 +505,17 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		} else if abandoned {
 			return "", "", errAbandoned
 		}
+		if runFailForTest != nil {
+			if herr := runFailForTest("approval-checked"); herr != nil {
+				return "", "", herr
+			}
+		}
 		if _, err := d.transitionApproval(approvalID, runsignals.StateNone, approvalstate.StatePending, runAuthor, "", "", "", actionHash); err != nil {
+			if isGone(err) {
+				// The outbox refused: the run's run_stopped already reached
+				// it (abandoned or otherwise ended). Stop quietly.
+				return "", "", errRunEnded
+			}
 			return "", "", err
 		}
 		d.pendingRequest = nil

@@ -202,12 +202,16 @@ func TestStuckReloadAbandoned(t *testing.T) {
 	if got := w.acceptedSignals(runID); len(got) != 0 {
 		t.Fatalf("stuck run signals = %v, want none before the sweep", kindsOfSignals(got))
 	}
-	var reloadFailures int64
-	for _, p := range collect() {
-		if p.Name == "agentruntime.dependency.errors" && p.Labels["kind"] == "skill_source" {
-			reloadFailures += p.Value
+	skillSourceErrors := func() int64 {
+		var n int64
+		for _, p := range collect() {
+			if p.Name == "agentruntime.dependency.errors" && p.Labels["kind"] == "skill_source" {
+				n += p.Value
+			}
 		}
+		return n
 	}
+	reloadFailures := skillSourceErrors()
 	if reloadFailures < 2 {
 		t.Errorf("agentruntime.dependency.errors{kind=skill_source} = %d, want every failed reload counted", reloadFailures)
 	}
@@ -226,6 +230,21 @@ func TestStuckReloadAbandoned(t *testing.T) {
 	}
 	if n, err := w.wf.AbandonStuckRuns(w.ctx, time.Now()); err != nil || n != 0 {
 		t.Fatalf("second sweep = %d, %v; want 0", n, err)
+	}
+
+	// Still stuck after the abandon: its failing reloads are no longer
+	// counted (Kin: an abandoned stuck run must not inflate skill_source).
+	counted, loadsAt := skillSourceErrors(), loads.Load()
+	deadline = time.Now().Add(45 * time.Second)
+	for loads.Load() <= loadsAt {
+		if time.Now().After(deadline) {
+			t.Fatal("the abandoned run never retried its reload")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := skillSourceErrors(); got != counted {
+		t.Errorf("skill_source errors after the abandon = %d, want still %d", got, counted)
 	}
 
 	// Reloads work again: the stuck invocation still does no work.

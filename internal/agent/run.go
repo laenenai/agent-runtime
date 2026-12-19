@@ -317,6 +317,18 @@ func (w *RunWorkflow) failBeforeLoop(ctx restate.WorkflowContext, runID, attempt
 	return cause
 }
 
+// recordAbandoned reads the run record's abandoned mark directly, outside the
+// journal, with a short timeout. A failed read counts as not abandoned.
+func (w *RunWorkflow) recordAbandoned(ctx context.Context, runID string, in RunInput) bool {
+	if w.Records == nil || !appThreadInput(in) {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, appControlCheckTimeout)
+	defer cancel()
+	abandoned, err := w.Records.Abandoned(cctx, in.TenantKey, runID)
+	return err == nil && abandoned
+}
+
 // identityRun is a durableRun holding only the run's identity, for the exits
 // that happen before the loop's state exists.
 func (w *RunWorkflow) identityRun(ctx restate.WorkflowContext, runID, attempt string, in RunInput) *durableRun {
@@ -571,8 +583,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// live step.
 		runSkills, skillsVerified, err = w.reloadSkills(ctx, in, verdict.Skills)
 		if err != nil {
-			telemetry.Metrics().DependencyErrors.Add(ctx, telemetry.DependencySkillSource)
-			slog.Warn(skillReloadFailedLog)
+			// An abandoned run's stuck replay is expected to keep failing
+			// until its retry policy kills it: it is neither counted nor
+			// logged, so it does not inflate skill_source errors. The read is
+			// not journaled; a failed read counts the failure.
+			if !w.recordAbandoned(ctx, runID, in) {
+				telemetry.Metrics().DependencyErrors.Add(ctx, telemetry.DependencySkillSource)
+				slog.Warn(skillReloadFailedLog)
+			}
 			return RunOutput{}, err
 		}
 	}
@@ -686,8 +704,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if len(heldMessages) > 0 {
 		out.Messages = append(append([]llm.Message(nil), heldMessages...), out.Messages...)
 	}
-	if errors.Is(err, errAbandoned) {
-		// Abandoned from outside: end quietly, with no event, record write
+	if errors.Is(err, errAbandoned) || errors.Is(err, errRunEnded) {
+		// Abandoned from outside, or ended elsewhere: end quietly, with no event, record write
 		// or signal of this invocation's own.
 		return RunOutput{}, err
 	}

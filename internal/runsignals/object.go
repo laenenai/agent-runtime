@@ -217,7 +217,16 @@ type outbox struct {
 	Queue   []Queued          `json:"queue,omitempty"`
 	ChainID string            `json:"chain_id,omitempty"`
 	Attempt int               `json:"attempt,omitempty"`
+	// RunStopped is set once a run_stopped reached the object (queued or
+	// not, for instance an app without signals): the run has ended, and no
+	// approval may be created for it any more. Absent in older state means
+	// false; Seen is checked as well.
+	RunStopped bool `json:"run_stopped,omitempty"`
 }
+
+// errRunEnded is the terminal 410 a creating Transition answers once the
+// run's run_stopped reached its outbox.
+var errRunEnded = restate.ToTerminalError(errors.New("run signals: the run already stopped; no approval is created"), restate.WithErrorCode(http.StatusGone))
 
 // AttemptInput is the delivery service's input: the object key's parts and
 // the chain the attempt belongs to.
@@ -304,6 +313,17 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	if in.From == "" || in.From == StateNone {
 		if in.To != approvalstate.StatePending {
 			return TransitionResult{}, restate.TerminalErrorf("run signals: creation must move to pending")
+		}
+		// The object serializes creation and run_stopped: once the run's
+		// run_stopped arrived, no approval (and no approval_requested) is
+		// created for it.
+		if !withSignals {
+			if st, err = o.load(ctx); err != nil {
+				return TransitionResult{}, err
+			}
+		}
+		if st.RunStopped || runStoppedSeen(&st, run) {
+			return TransitionResult{}, errRunEnded
 		}
 		res, err = restate.Run(ctx, func(rc restate.RunContext) (TransitionResult, error) {
 			created, err := o.Approvals.Create(rc, approvalKey, in.Author, in.ActionHash)
@@ -675,6 +695,9 @@ func (o *Object) prepare(ctx restate.ObjectContext, tk tenancy.Key, run string, 
 // (or from the caller, which sealed approval_requested itself).
 func (o *Object) enqueue(ctx restate.ObjectContext, tk tenancy.Key, run string, st *outbox, signals []Signal) error {
 	for _, sig := range signals {
+		if sig.Kind == KindRunStopped {
+			st.RunStopped = true
+		}
 		if !o.queueable(st, sig) {
 			continue
 		}
