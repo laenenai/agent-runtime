@@ -412,6 +412,9 @@ func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (b
 	for range 8 {
 		rec, rev, err := s.getEntry(ctx, tk, run)
 		if errors.Is(err, ErrNotFound) {
+			// No record: nothing to abandon, and no live entry may stay
+			// behind it (as ResyncLive does).
+			s.syncLive(ctx, key, Record{State: StateFinished})
 			return false, nil
 		}
 		if err != nil {

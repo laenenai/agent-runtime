@@ -302,3 +302,30 @@ func TestRepairKeepsStuckRunsForAbandon(t *testing.T) {
 		t.Fatal("the stuck running run is not in the live set for the abandon sweep")
 	}
 }
+
+// TestSetAbandonedClearsLiveWhenRecordGone proves SetAbandoned on a run whose
+// record is gone removes its live entry, as ResyncLive does (Kin review of
+// 7b8c803).
+func TestSetAbandonedClearsLiveWhenRecordGone(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	putRunning(t, store, tk, "r-gone")
+	runs, err := js.KeyValue(ctx, runrecord.BucketRuns)
+	if err != nil {
+		t.Fatalf("runs bucket: %v", err)
+	}
+	if err := runs.Purge(ctx, tk.String()+".r-gone"); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if won, err := store.SetAbandoned(ctx, tk, "r-gone"); err != nil || won {
+		t.Fatalf("SetAbandoned = %v, %v; want not won", won, err)
+	}
+	if _, ok := liveStates(t, store)["r-gone"]; ok {
+		t.Fatal("the live entry of a run whose record is gone survived SetAbandoned")
+	}
+}
