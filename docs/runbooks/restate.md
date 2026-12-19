@@ -1,0 +1,96 @@
+# Restate runbook
+
+How the Restate server learns about the runtime, when to tell it again, and how
+the two trust each other.
+
+## What registration is
+
+Restate does not discover services. The runtime (`cmd/runtime`) serves its
+Restate handlers on an HTTP endpoint (`LISTEN`, default `:9080`); a
+**deployment registration** tells the Restate server that endpoint's address.
+Restate then asks the endpoint which services and handlers it has, with their
+options (for example the `Run` workflow's invocation retry policy), stores
+that, and from then on sends invocations there.
+
+The runtime does not register itself. Registration is an explicit step, so the
+runtime never needs access to the Restate admin API.
+
+## Trust between Restate and the runtime
+
+Restate signs every request it sends to the runtime with its request-identity
+private key; the runtime refuses to start without the matching public key and
+rejects any unsigned request.
+
+| Side | Setting |
+|---|---|
+| Restate server | `RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE` (dev: `build/dev/certs/restate-identity.pem`, mounted by `deploy/dev/compose.yaml`) |
+| `cmd/runtime` | `RESTATE_IDENTITY_PUBLIC_KEY`, the matching `publickeyv1_...` value (dev: `build/dev/certs/restate-identity.pub`) |
+
+A registration against a Restate server that does not hold the matching private
+key fails, because the runtime rejects its discovery request.
+
+## Dev
+
+- `mise run dev` starts the whole stack and registers the runtime for you
+  (`scripts/dev.sh`, log in `build/dev/logs/register.log`).
+- When you run the pieces by hand (README, "Running it locally"): start Restate
+  with `mise run dev-up`, start the runtime, then run
+
+  ```sh
+  mise run restate:register
+  ```
+
+  which runs `deploy/dev/register.sh`. It sends one call to the admin API:
+
+  ```
+  POST http://localhost:19070/deployments
+  {"uri":"http://host.docker.internal:9080","force":true,"use_http_11":true}
+  ```
+
+  - `host.docker.internal`: Restate runs in a container and reaches the
+    runtime on the host.
+  - `use_http_11`: the runtime's SDK endpoint is plain HTTP/1.1.
+  - `force`: re-running it is safe; it replaces the earlier registration.
+  - Override the addresses with `RESTATE_ADMIN_URL` (default
+    `http://localhost:19070`) and `RUNTIME_URL` (default
+    `http://host.docker.internal:9080`). The dev ports come from
+    `AR_RESTATE_ADMIN_PORT` and `AR_RESTATE_INGRESS_PORT`.
+
+Tests do not use this: `internal/testenv` starts its own Restate container and
+registers the test endpoint itself.
+
+## When to register again
+
+Register again whenever what Restate stored is out of date:
+
+- after the Restate server restarts with an empty state (dev `dev-down`/`dev:reset`);
+- after **any runtime change to its handlers**: a new or removed service or
+  handler, or a changed handler option such as an invocation retry policy or
+  ingress-private setting. Restate only reads these at registration, so a
+  rebuilt runtime keeps running under the old options until you register;
+- after the runtime's address changes.
+
+A handler whose journal shape changed can hit a journal mismatch when an
+invocation started on the old code replays on the new one. Follow the release
+notes' drain instructions before deploying such a change, then register.
+
+## Production
+
+The deploy pipeline registers the runtime after each rollout, against the
+runtime's internal service address:
+
+```sh
+RESTATE_ADMIN_URL=http://<restate-admin>:9070 \
+RUNTIME_URL=http://<runtime-internal-address>:9080 \
+  deploy/dev/register.sh
+```
+
+(the same `POST /deployments` call; the Restate CLI's `restate deployments
+register` does the same thing if the pipeline already uses it).
+
+- The Restate admin API and ingress stay on the private network. Only our own
+  components reach the ingress (`cmd/runtime`, `cmd/apigw`, `cmd/bridge`), and
+  only the deploy pipeline reaches the admin API. See the deploy notes for the
+  network and ingress-private rules (R3 Task 16).
+- Verify after registering: `GET <admin>/deployments` lists the runtime's
+  address, and `GET <admin>/services/Run` shows the expected retry policy.

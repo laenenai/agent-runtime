@@ -129,6 +129,10 @@ run = "go run ./cmd/artctl chat"
 description = "Start Restate and NATS for manual runs (tests do not need this)."
 run = "bash scripts/dev.sh --infra-only"
 
+[tasks."restate:register"]
+description = "Register the runtime endpoint with Restate (after a restart or any runtime handler change; see docs/runbooks/restate.md)."
+run = "bash deploy/dev/register.sh"
+
 [tasks.dev-down]
 run = "docker compose -f deploy/dev/compose.yaml down"
 

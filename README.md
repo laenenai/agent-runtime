@@ -321,7 +321,7 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples,skills/vendor/anthropic \
   SKILL_URL_HOSTS=file \
   mise exec -- go run ./cmd/runtime
-deploy/dev/register.sh                                  # register it with Restate (once per restart)
+mise run restate:register                               # register it with Restate (after each restart or runtime change; docs/runbooks/restate.md)
 
 # the dev app's issuer entry, and the tenancy-tag secret every model call needs
 ISSUERS_FILE=deploy/dev/issuers.yaml NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
