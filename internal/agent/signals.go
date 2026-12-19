@@ -112,7 +112,10 @@ func runStopReason(stopReason string) (string, bool) {
 	case stopDecisionDeliveryFailed:
 		return runsignals.ReasonDecisionDeliveryFailed, true
 	case stopAppStopped:
-		return runsignals.ReasonStoppedByApp, true
+		// An app control stop is the app's kill switch, not a cancel: policy,
+		// outcome stopped, and the run lands (Change P-3). stopped_by_app is
+		// the app's cancel_run only (cancelStopReason).
+		return runsignals.ReasonPolicy, true
 	default:
 		return runsignals.ReasonFailed, true
 	}

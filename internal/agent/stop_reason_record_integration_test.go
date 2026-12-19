@@ -1,0 +1,162 @@
+package agent_test
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
+	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/tools"
+)
+
+// requireFinishedPolicy asserts the run's one run_stopped is policy with
+// outcome stopped (Change P-3, SIG-34) and its record is finished with
+// StopReason equal to that emitted reason.
+func requireFinishedPolicy(t *testing.T, w *cancelWorld, runID, mjti string) {
+	t.Helper()
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateFinished)
+	sigs := w.waitSignals(t, runID, 1)
+	requireSignals(t, sigs, mjti, "stopped/policy")
+	stopped := sigs[0].Req.GetRunStopped()
+	if stopped.GetOutcome() != agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_STOPPED {
+		t.Errorf("run_stopped outcome = %v, want stopped", stopped.GetOutcome())
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished || rec.StopReason != "policy" {
+		t.Errorf("run record = %q/%q, want finished with the emitted reason policy", rec.State, rec.StopReason)
+	}
+}
+
+// TestAppThreadStopEndsPolicy (SIG-34, Change P-3): an app control stop of a
+// running run's thread is the app's kill switch, not a cancel: the run ends
+// with run_stopped{policy, stopped}, and its record is finished with
+// StopReason policy, from the same value the signal carries.
+func TestAppThreadStopEndsPolicy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 10,
+		regTools: []tools.Tool{&appNoopTool{started: started, release: release}},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("noop", "{}")
+			}
+			return text("unreached after the stop")
+		},
+		signals: true,
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	select {
+	case <-started:
+	case <-w.ctx.Done():
+		t.Fatal("the tool never started")
+	}
+	cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "thread", ID: w.settings.Thread}, "stop")
+	if _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
+		t.Fatalf("ApplyStop: %v", err)
+	}
+	releaseOnce.Do(func() { close(release) })
+	requireFinishedPolicy(t, w, runID, mjti)
+}
+
+// TestAppToolStopEndsPolicy (SIG-34, Change P-3): an app tool stop that lands
+// while a continuation run is running, right before its held action, ends the
+// run with run_stopped{policy, stopped}; the record is finished with
+// StopReason policy and the action never runs.
+func TestAppToolStopEndsPolicy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	var modelCalls atomic.Int32
+	tool := &contTool{modelCalls: &modelCalls}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{tool},
+		script: func(n int32) []string {
+			modelCalls.Add(1)
+			if n == 1 {
+				return toolCall("write_note", heldArgs)
+			}
+			return text("done")
+		},
+		signals: true,
+	})
+	runID, mjti, asked := w.holdRun(t)
+	newMJTI := w.newMJTI()
+	var injected atomic.Bool
+	injectErr := make(chan error, 1)
+	t.Cleanup(agent.SetAfterContinuationClaimForTest(func() error {
+		if injected.Swap(true) {
+			return nil
+		}
+		cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
+		_, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
+		injectErr <- err
+		return nil
+	}))
+	cmd := w.continuationApproval(contCommand{mjti: mjti, run: runID, approval: asked.ApprovalID, actionHash: asked.ActionHash})
+	newRun, err := w.sendContinuation(w.gwA, w.continuationToken(newMJTI), runID, cmd)
+	if err != nil {
+		t.Fatalf("continuation SendMessage: %v", err)
+	}
+	select {
+	case err := <-injectErr:
+		if err != nil {
+			t.Fatalf("ApplyStop: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the tool stop was not injected after the claim")
+	}
+	requireFinishedPolicy(t, w, newRun, newMJTI)
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("write_note ran %d times, want 0", got)
+	}
+}
+
+// TestOperatorKillSwitchRecordsPolicy: an operator's runs switch seen at a
+// decision point ends the run finished with run_stopped{policy}, and the
+// record's StopReason is that emitted reason.
+func TestOperatorKillSwitchRecordsPolicy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 10,
+		regTools: []tools.Tool{&appNoopTool{started: started, release: release}},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("noop", "{}")
+			}
+			return text("unreached: the runs switch stops this step")
+		},
+		signals: true,
+	})
+	watcher := controlsWatcher(w.ctx, t, w.js)
+	w.wf.Controls = watcher
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	select {
+	case <-started:
+	case <-w.ctx.Done():
+		t.Fatal("the tool never started")
+	}
+	w.putTenantSwitch(t, controls.KindRuns, "")
+	waitSwitchSeen(t, w, watcher)
+	releaseOnce.Do(func() { close(release) })
+	requireFinishedPolicy(t, w, runID, mjti)
+}

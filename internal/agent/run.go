@@ -306,13 +306,21 @@ func (w *RunWorkflow) putRunRecord(ctx restate.WorkflowContext, runID string, in
 	return nil
 }
 
-// setRunState moves the run record to a terminal state. A run without a
-// record, or a legacy run, has nothing to update. The transition is journaled
-// and only wins from running, so a held or already-final record is not
-// overwritten.
-func (d *durableRun) setRunState(state string) error {
-	_, err := d.setRunRecordState(runrecord.StateRunning, state)
-	return err
+// setRunFinished moves the run record from running to finished and records
+// reason, the reason of the run_stopped this run emits (empty for a normal
+// finish or a hold), in the same journaled CAS. A run without a record, or a
+// legacy run, has nothing to update.
+func (d *durableRun) setRunFinished(reason string) error {
+	if d.w.Records == nil || !d.appThread {
+		return nil
+	}
+	_, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+		return d.w.Records.SetFinished(rc, d.tenantKey, d.runID, runrecord.StateRunning, reason)
+	})
+	if err != nil {
+		return fmt.Errorf("agent: update run record: %w", err)
+	}
+	return nil
 }
 
 // setRunCancelled moves the run record from the from state to cancelled and
@@ -350,22 +358,6 @@ func (d *durableRun) cancelledStopReason() (string, error) {
 	}
 	d.cancelReason = reason
 	return reason, nil
-}
-
-// setRunRecordState moves the durable run record between two states through a
-// journaled CAS. It reports whether the CAS won; a run without a record, or a
-// legacy run, has nothing to update and counts as won.
-func (d *durableRun) setRunRecordState(from, to string) (bool, error) {
-	if d.w.Records == nil || !d.appThread {
-		return true, nil
-	}
-	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
-		return d.w.Records.SetState(rc, d.tenantKey, d.runID, from, to)
-	})
-	if err != nil {
-		return false, fmt.Errorf("agent: update run record: %w", err)
-	}
-	return won, nil
 }
 
 // Run executes the loop, publishes the run's lifecycle events, archives the
@@ -610,7 +602,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 			if _, err := d.setRunCancelled(runrecord.StateRunning, stopReason); err != nil {
 				return RunOutput{}, err
 			}
-		} else if err := d.setRunState(runrecord.StateFinished); err != nil {
+		} else if err := d.setRunFinished(stopReason); err != nil {
+			// The record carries the reason the run_stopped below sends.
 			return RunOutput{}, err
 		}
 		finishedAt, nowErr := journaledNow(ctx)
@@ -674,7 +667,10 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
 		return RunOutput{}, err
 	}
-	if err := d.setRunState(runrecord.StateFinished); err != nil {
+	// run_stopped's reason is decided once, here: the finishing CAS records
+	// it and the signal below sends it (empty: a normal finish or a hold).
+	stopReason, stopped := runStopReason(out.StopReason)
+	if err := d.setRunFinished(stopReason); err != nil {
 		return RunOutput{}, err
 	}
 	finishedAt, err := journaledNow(ctx)
@@ -696,7 +692,6 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		return RunOutput{}, err
 	}
 	newMessages := newMessagesFor(runID, label, out.Messages)
-	stopReason, stopped := runStopReason(out.StopReason)
 	if stopped {
 		if err := d.resolveOpenApproval(); err != nil {
 			return RunOutput{}, err

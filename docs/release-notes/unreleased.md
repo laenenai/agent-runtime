@@ -72,9 +72,44 @@ the AppControl service.
 10. An equal-`seq` Cancel (Repeat) now runs `finishCancel`'s steps where it
     used to return after the cancel-record step.
 
+**Run workflow, finishing (Change P-3, R3 Task 9):**
+
+11. The run's finishing run-record step (normal output path and the
+    non-cancelled error path) now calls `runrecord.SetFinished` with the
+    reason of the `run_stopped` the run then sends, so the record and the
+    signal carry one value. The step's shape (one `restate.Run`, a boolean
+    result) is unchanged; only what it writes changes.
+12. A run ended by an app control `stop` now enqueues `run_stopped` with
+    reason `policy` where it used to send `stopped_by_app`: the journaled
+    `RunSignals/Enqueue` call's input differs for such a run.
+
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
 in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
+
+### App control stops end with `policy` (Change P-3)
+
+- **Apps receive `policy` instead of `stopped_by_app` for app-control
+  stops.** A running run ended by an `ApplyAppControl` `stop` (tenant,
+  space, thread, run, tool, skill or agent target: the start check, the
+  step checks, the tool check, the continuation's re-check before the held
+  action and the held step itself) now emits `run_stopped` with reason
+  `policy`, outcome `stopped`, like the operator's kill switch (P-2). Such a
+  run is stopped, not cancelled: its record ends `finished`, a later
+  `cancel_run` of its `mjti` answers `stale`, and it lands as `STOPPED` once
+  landing exists (R4, LND-4). `stopped_by_app` (outcome `cancelled`) is sent
+  only for the app's `cancel_run`. The run's own `RUN_FINISHED` event still
+  names its stop `stopped_by_app`, and the approval record of a pending
+  approval an app stop cancels keeps outcome `stopped_by_app`; neither is a
+  `run_stopped` reason.
+- **Invariant: whenever a run emits `run_stopped`, its run record's
+  `stop_reason` equals that reason.** A cancelled record always carries it;
+  a finished record carries it when the run was stopped (`policy`,
+  `limit_steps`, `limit_time`, `controls_unavailable`,
+  `decision_delivery_failed`, `failed`), written in the same compare-and-swap
+  that moves it to finished (`runrecord.SetFinished`). A normal finish or a
+  hold records none. Finished records written before this change have no
+  reason and still read.
 
 ### Approval continuation (§9a, R3 Task 8)
 

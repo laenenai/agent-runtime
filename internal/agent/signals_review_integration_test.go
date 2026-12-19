@@ -82,7 +82,9 @@ func TestAppStopCancelsApprovalSignalled(t *testing.T) {
 	if out.StopReason != "stopped_by_app" {
 		t.Fatalf("StopReason = %q, want stopped_by_app", out.StopReason)
 	}
-	requireSignals(t, w.waitSignals(t, runID, 3), mjti, "requested", "resolved/cancelled", "stopped/stopped_by_app")
+	// An app control stop is the app's kill switch: policy, not a cancel
+	// (Change P-3).
+	requireSignals(t, w.waitSignals(t, runID, 3), mjti, "requested", "resolved/cancelled", "stopped/policy")
 	resolved := 0
 	for _, s := range w.app.Signals(runID) {
 		if s.Req.GetApprovalResolved() != nil {

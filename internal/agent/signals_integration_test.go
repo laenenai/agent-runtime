@@ -588,10 +588,12 @@ func TestRunStopReasonMapping(t *testing.T) {
 		"policy":                   runsignals.ReasonPolicy,
 		"controls_unavailable":     runsignals.ReasonControlsUnavailable,
 		"decision_delivery_failed": runsignals.ReasonDecisionDeliveryFailed,
-		"stopped_by_app":           runsignals.ReasonStoppedByApp,
-		"registry_unavailable":     runsignals.ReasonFailed,
-		"model_key_unavailable":    runsignals.ReasonFailed,
-		"hold_state_too_large":     runsignals.ReasonFailed,
+		// An app control stop is policy (Change P-3); stopped_by_app is the
+		// app's cancel_run only, decided by cancelStopReason.
+		"stopped_by_app":        runsignals.ReasonPolicy,
+		"registry_unavailable":  runsignals.ReasonFailed,
+		"model_key_unavailable": runsignals.ReasonFailed,
+		"hold_state_too_large":  runsignals.ReasonFailed,
 	} {
 		got, ok := agent.RunStopReasonForTest(stop)
 		if !ok || got != want {

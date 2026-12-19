@@ -79,6 +79,11 @@ var signalsCovered = map[string][]string{
 		"internal/agent.TestPhraseFallsBackWhenTargetIsNotASCII",
 	},
 	"SIG-32": {"internal/appauth.TestSignalCallTokenClaims"},
+	"SIG-34": {
+		"internal/agent.TestAppThreadStopEndsPolicy",
+		"internal/agent.TestAppToolStopEndsPolicy",
+		"internal/agent.TestCancelledRunEmitsRunStopped",
+	},
 	"WAT-1":  {"internal/natsx.TestRunEventsRetention8Days"},
 	"WAT-2":  {"internal/apigw.TestWatchRunEventsExpired"},
 	"WAT-10": {"internal/apigw.TestWatchStreamClosesAtRunEnd"},
