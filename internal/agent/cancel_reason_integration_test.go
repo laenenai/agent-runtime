@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -199,4 +201,125 @@ func TestCancelRepeatNoRecordedReasonEmitsNothing(t *testing.T) {
 		t.Fatalf("replayed app cancel = %v, %v; want stale", res, err)
 	}
 	w.requireStableSignals(t, runID, mjti, "requested", "resolved/cancelled")
+}
+
+// heldRunWithoutApproval starts a held run with signals and blanks its pending
+// approval, so AppControl takes its own run_stopped path.
+func heldRunWithoutApproval(t *testing.T, w *cancelWorld) (runID, mjti string) {
+	t.Helper()
+	mjti = w.newMJTI()
+	runID = w.start(mjti)
+	w.waitHeld(t, runID)
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/held")
+	rec := w.runRecord(t, runID)
+	rec.PendingApproval = ""
+	if err := w.records.Put(w.ctx, runID, rec); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	return runID, mjti
+}
+
+func heldWorld(t *testing.T) *cancelWorld {
+	return newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script:   approvalScript,
+		signals:  true,
+	})
+}
+
+// TestCancelHeldLostRecordCASUsesRecordedReason: another canceller (an
+// operator, stopped_by_operator) moves the held run to cancelled between the
+// app cancel's lookup and its CAS. The app cancel loses the CAS and never
+// sends its own reason: run_stopped goes out once, with the recorded one.
+func TestCancelHeldLostRecordCASUsesRecordedReason(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := heldWorld(t)
+	runID, mjti := heldRunWithoutApproval(t, w)
+	var fired atomic.Bool
+	defer agent.SetBeforeCancelHeldRecordCASForTest(func(run string) error {
+		if run != runID || !fired.CompareAndSwap(false, true) {
+			return nil
+		}
+		won, err := w.records.SetCancelled(w.ctx, w.tk, run, runrecord.StateHeld, "stopped_by_operator")
+		if err != nil || !won {
+			t.Errorf("other canceller SetCancelled = %v, %v; want won", won, err)
+		}
+		return nil
+	})()
+	if res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1); err != nil {
+		t.Fatalf("cancel = %v, %v", res, err)
+	}
+	if !fired.Load() {
+		t.Fatal("the CAS hook never ran")
+	}
+	sigs := w.waitSignals(t, runID, 3)
+	requireSignals(t, sigs, mjti, "requested", "resolved/held", "stopped/stopped_by_operator")
+	w.requireStableSignals(t, runID, mjti, "requested", "resolved/held", "stopped/stopped_by_operator")
+	stops := 0
+	for _, s := range w.app.Signals(runID) {
+		if s.Req.GetRunStopped() != nil {
+			stops++
+		}
+	}
+	if stops != 1 {
+		t.Fatalf("run_stopped deliveries = %d, want exactly 1", stops)
+	}
+	if got := w.runRecord(t, runID); got.StopReason != "stopped_by_operator" {
+		t.Fatalf("recorded reason = %q, want stopped_by_operator", got.StopReason)
+	}
+}
+
+// TestCancelRepeatApprovalStillOpenSendsNothing: a Repeat on a cancelled run
+// whose approval is still pending or held sends no run_stopped, so
+// approval_resolved is never overtaken.
+func TestCancelRepeatApprovalStillOpenSendsNothing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	t.Run("held", func(t *testing.T) {
+		w := heldWorld(t)
+		mjti := w.newMJTI()
+		runID := w.start(mjti)
+		asked := w.waitHeld(t, runID)
+		requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/held")
+		if won, err := w.records.SetCancelled(w.ctx, w.tk, runID, runrecord.StateHeld, "stopped_by_app"); err != nil || !won {
+			t.Fatalf("SetCancelled = %v, %v", won, err)
+		}
+		if rec := w.approvalRecord(t, w.approvalKey(t, runID, asked.ApprovalID)); rec.State != approvalstate.StateHeld {
+			t.Fatalf("approval state = %q, want held", rec.State)
+		}
+		repeatSendsNothing(t, w, runID, mjti, "requested", "resolved/held")
+	})
+	t.Run("pending", func(t *testing.T) {
+		w := operatorWorld(t)
+		mjti := w.newMJTI()
+		runID := w.start(mjti)
+		asked := waitApprovalRequest(w.ctx, t, w.js, runID)
+		requireSignals(t, w.waitSignals(t, runID, 1), mjti, "requested")
+		if won, err := w.records.SetCancelled(w.ctx, w.tk, runID, runrecord.StateRunning, "stopped_by_app"); err != nil || !won {
+			t.Fatalf("SetCancelled = %v, %v", won, err)
+		}
+		if rec := w.approvalRecord(t, w.approvalKey(t, runID, asked.ApprovalID)); rec.State != approvalstate.StatePending {
+			t.Fatalf("approval state = %q, want pending", rec.State)
+		}
+		repeatSendsNothing(t, w, runID, mjti, "requested")
+	})
+}
+
+// repeatSendsNothing records an app cancel at seq 1, replays seq 1 through
+// the gateway (a Repeat on a cancelled run) and checks no signal followed.
+func repeatSendsNothing(t *testing.T, w *cancelWorld, runID, mjti string, want ...string) {
+	t.Helper()
+	if res, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 1), time.Now().UTC()); err != nil || res != appcontrols.Applied {
+		t.Fatalf("ApplyCancel seq 1 = %v, %v; want applied", res, err)
+	}
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("replayed cancel = %v, %v; want stale", res, err)
+	}
+	w.requireStableSignals(t, runID, mjti, want...)
 }

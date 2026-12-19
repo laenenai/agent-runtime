@@ -159,6 +159,11 @@ func (s *Store) Put(ctx context.Context, run string, rec Record) error {
 	if err := validateRecord(rec); err != nil {
 		return err
 	}
+	if rec.State == StateCancelled && rec.StopReason == "" {
+		// Write-side only: a cancelled record written before reasons were
+		// recorded still reads, lists and decodes (no reason is guessed).
+		return errors.New("runrecord: a cancelled record needs its stop reason")
+	}
 	key, err := Key(rec.TenantKey, run)
 	if err != nil {
 		return err
@@ -194,9 +199,6 @@ func validateRecord(rec Record) error {
 	}
 	if rec.MaxEnd < 0 || rec.HeldUntil < 0 {
 		return fmt.Errorf("runrecord: times: %w", ErrInvalidRecord)
-	}
-	if rec.State == StateCancelled && rec.StopReason == "" {
-		return errors.New("runrecord: a cancelled record needs its stop reason")
 	}
 	if rec.StopReason != "" && !validStopReason(rec.StopReason) {
 		return errors.New("runrecord: stop reason is invalid")
@@ -315,8 +317,12 @@ func (s *Store) SetState(ctx context.Context, tk tenancy.Key, run, from, to stri
 // SetCancelled moves the run from the from state to cancelled and records the
 // canceller's run_stopped reason in the same CAS. It returns false when the
 // record is no longer in the from state; a lost CAS never changes the reason
-// another canceller recorded.
+// another canceller recorded, and from=cancelled is refused so a recorded
+// reason is never rewritten.
 func (s *Store) SetCancelled(ctx context.Context, tk tenancy.Key, run, from, reason string) (bool, error) {
+	if from == StateCancelled {
+		return false, errors.New("runrecord: a cancelled run's stop reason is never rewritten")
+	}
 	if !validStopReason(reason) {
 		return false, errors.New("runrecord: stop reason is invalid")
 	}

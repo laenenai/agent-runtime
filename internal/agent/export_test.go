@@ -187,3 +187,12 @@ func SetTransitionRetriesForTest(n int) (restore func()) {
 	transitionRetries = n
 	return func() { transitionRetries = prev }
 }
+
+// SetBeforeCancelHeldRecordCASForTest installs a hook invoked just before
+// AppControl's held branch moves the run record to cancelled, so a test can
+// make another canceller win that CAS.
+func SetBeforeCancelHeldRecordCASForTest(fn func(run string) error) (restore func()) {
+	prev := beforeCancelHeldRecordCASForTest
+	beforeCancelHeldRecordCASForTest = fn
+	return func() { beforeCancelHeldRecordCASForTest = prev }
+}

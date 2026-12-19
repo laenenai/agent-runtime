@@ -56,6 +56,11 @@ var afterEndThreadListForTest func()
 // binary so a test can move the run on first and make that transition lose.
 var beforeEndThreadHeldCancelForTest func(run string) error
 
+// beforeCancelHeldRecordCASForTest is invoked just before cancelHeld moves the
+// run record to cancelled. It exists only in the test binary so another
+// canceller can win that CAS.
+var beforeCancelHeldRecordCASForTest func(run string) error
+
 // CancelInput is the durable input of AppControl/Cancel. TK, AT (the internal
 // thread id) and MJTI name the target; Command is the verified cancel_run
 // control command.
@@ -431,12 +436,42 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 			return appcontrols.Stale, nil
 		}
 	}
-	if _, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
+	if beforeCancelHeldRecordCASForTest != nil {
+		if err := beforeCancelHeldRecordCASForTest(runID); err != nil {
+			return "", err
+		}
+	}
+	won, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
 		return s.Records.SetCancelled(cctx, tk, runID, runrecord.StateHeld, stopReason)
-	}); err != nil {
+	})
+	if err != nil {
 		return "", fmt.Errorf("app control: cancel held run record: %w", err)
+	}
+	if !won && approvalID == "" {
+		// No approval Transition decided this cancel, and another canceller
+		// moved the run first (or a retried step already wrote it). Its
+		// recorded reason is the run's: never send this handler's own. A run
+		// that is not cancelled moved on (a continuation claimed it, or it
+		// finished): its held state is not ours to discard. With an approval,
+		// the won Transition above already ended the run and sent its
+		// signals; a record still running (a cancel between the hold's two
+		// CASes) is ended by the run itself.
+		current, readErr := s.readCancelRunState(ctx, tk, runID)
+		if readErr != nil {
+			return "", readErr
+		}
+		if !current.Found || current.State != runrecord.StateCancelled {
+			return appcontrols.Stale, nil
+		}
+		if err := s.discardHeld(ctx, tk, at, runID); err != nil {
+			return "", err
+		}
+		if err := s.reemitRunStopped(ctx, tk, runID); err != nil {
+			return "", err
+		}
+		return appcontrols.Applied, nil
 	}
 	if err := s.discardHeld(ctx, tk, at, runID); err != nil {
 		return "", err

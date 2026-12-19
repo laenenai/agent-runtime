@@ -220,6 +220,13 @@ func TestRunRecordCancelRecordsReason(t *testing.T) {
 	if got, _ := store.Get(ctx, tk, "run-1"); got.StopReason != "stopped_by_app" {
 		t.Fatalf("reason = %q after a lost CAS, want stopped_by_app", got.StopReason)
 	}
+	// A cancelled run's reason is never rewritten: from=cancelled is refused.
+	if won, err := store.SetCancelled(ctx, tk, "run-1", runrecord.StateCancelled, "stopped_by_operator"); err == nil || won {
+		t.Fatalf("SetCancelled from cancelled = %v, %v; want refused", won, err)
+	}
+	if got, _ := store.Get(ctx, tk, "run-1"); got.StopReason != "stopped_by_app" {
+		t.Fatalf("reason = %q after SetCancelled from cancelled, want stopped_by_app", got.StopReason)
+	}
 	rec.State = runrecord.StateCancelled
 	if err := store.Put(ctx, "run-2", rec); err == nil {
 		t.Fatal("Put of a cancelled record without a reason was accepted")
