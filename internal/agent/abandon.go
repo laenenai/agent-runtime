@@ -29,6 +29,80 @@ type abandonInfo struct {
 	Binding   *runsignals.Binding `json:"binding,omitempty"`
 }
 
+// errAbandoned ends an invocation whose run the stuck-run sweep already ended:
+// quietly, with no event, record write or signal of its own.
+var errAbandoned = restate.TerminalErrorf("agent: run abandoned by the stuck-run sweep")
+
+// Bounds of one stuck-run sweep: at most abandonSweepMax runs and
+// abandonSweepBudget of wall time; the rest wait for the next sweep. Variables
+// so a test can shrink them.
+var (
+	abandonSweepMax    = 50
+	abandonSweepBudget = 20 * time.Second
+)
+
+// readAbandoned reads this run's abandoned mark from its record. A missing
+// record is not abandoned.
+func (d *durableRun) readAbandoned(ctx context.Context) (bool, error) {
+	rec, err := d.w.Records.Get(ctx, d.tenantKey, d.runID)
+	if errors.Is(err, runrecord.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return rec.Abandoned, nil
+}
+
+// checkAbandoned reads the abandoned mark in one journaled step, retried like
+// the cancel check. A read that keeps failing fails closed: the step returns
+// an error and Restate retries the invocation, so the run never goes on blind.
+func (d *durableRun) checkAbandoned() (bool, error) {
+	if d.w.Records == nil || !d.appThread {
+		return false, nil
+	}
+	abandoned, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+		var lastErr error
+		for attempt := 0; attempt < cancelCheckAttempts; attempt++ {
+			if attempt > 0 {
+				timer := time.NewTimer(cancelCheckRetry)
+				select {
+				case <-rc.Done():
+					timer.Stop()
+					return false, rc.Err()
+				case <-timer.C:
+				}
+			}
+			cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
+			abandoned, err := d.readAbandoned(cctx)
+			cancel()
+			if err == nil {
+				return abandoned, nil
+			}
+			lastErr = err
+		}
+		return false, fmt.Errorf("agent: read the run record: %w", lastErr)
+	})
+	if err != nil {
+		return false, fmt.Errorf("agent: abandoned check: %w", err)
+	}
+	return abandoned, nil
+}
+
+// adoptRecorded is a lost finish CAS: another writer ended the run and sent
+// its run_stopped. An abandoned run ends quietly (errAbandoned); otherwise the
+// run goes on with cause and emits nothing of its own.
+func (d *durableRun) adoptRecorded(cause error) error {
+	abandoned, err := d.checkAbandoned()
+	if err != nil {
+		return err
+	}
+	if abandoned {
+		return errAbandoned
+	}
+	return cause
+}
+
 // stuckRunGrace is how long after its maximum end (§2.9) a run whose record is
 // still running is declared lost and abandoned. A variable so a test can
 // shorten it.
@@ -39,7 +113,9 @@ var stuckRunGrace = time.Hour
 const (
 	skillReloadFailedLog  = "agent: reload of journaled skills failed; Restate retries the run"
 	abandonSweepFailedLog = "agent: abandon stuck runs failed"
-	abandonRunFailedLog   = "agent: abandon one stuck run failed"
+	abandonRunFailedLog   = "agent: abandon of stuck runs failed for some runs"
+	abandonSweepLog       = "agent: stuck-run sweep abandoned runs"
+	abandonSweepCappedLog = "agent: stuck-run sweep reached its bound; the rest wait for the next sweep"
 )
 
 // Abandon ends a run whose own invocation cannot: a run still running past its
@@ -90,7 +166,9 @@ func (w *RunWorkflow) Abandon(ctx restate.WorkflowSharedContext) (bool, error) {
 		return false, nil
 	}
 	if _, err := restate.Object[restate.Void](ctx, "Thread", ThreadKey(info.TenantKey, info.ThreadID), "Complete").
-		Request(CompleteInput{RunID: runID}); err != nil {
+		Request(CompleteInput{RunID: runID}); err != nil && !restate.IsTerminalError(err) {
+		// A terminal answer (409) means the slot is no longer this run's:
+		// the run released it itself before it got stuck.
 		return false, fmt.Errorf("agent: abandon: complete thread: %w", err)
 	}
 	if err := w.abandonSignals(ctx, runID, info, res.Pending, stopReason); err != nil {
@@ -170,9 +248,11 @@ func (w *RunWorkflow) abandonSignals(ctx restate.WorkflowSharedContext, runID st
 }
 
 // AbandonStuckRuns asks Abandon of every run whose record is still running
-// past its maximum end plus stuckRunGrace. It returns how many it abandoned.
-// A run without a maximum end (a record written before it was recorded) is
-// left alone.
+// past its maximum end plus stuckRunGrace, at most abandonSweepMax runs and
+// abandonSweepBudget of wall time per sweep; the rest wait for the next one.
+// It returns how many it abandoned and logs only fixed outcomes and counts,
+// never an id. A run without a maximum end (a record written before it was
+// recorded) is left alone.
 func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int, error) {
 	if w.Records == nil || w.Ingress == nil {
 		return 0, nil
@@ -181,7 +261,9 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 	if err != nil {
 		return 0, err
 	}
-	abandoned := 0
+	deadline := time.Now().Add(abandonSweepBudget)
+	abandoned, asked, failed := 0, 0, 0
+	capped := false
 	for _, e := range entries {
 		if e.Record.State != runrecord.StateRunning || e.Record.MaxEnd <= 0 {
 			continue
@@ -189,17 +271,30 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 		if !now.After(time.Unix(e.Record.MaxEnd, 0).Add(stuckRunGrace)) {
 			continue
 		}
+		if asked >= abandonSweepMax || !time.Now().Before(deadline) {
+			capped = true
+			break
+		}
+		asked++
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		var won bool
 		err := w.Ingress.Call(cctx, "Run", e.Run, "Abandon", nil, &won)
 		cancel()
-		if err != nil {
-			slog.Warn(abandonRunFailedLog)
-			continue
-		}
-		if won {
+		switch {
+		case err != nil:
+			failed++
+		case won:
 			abandoned++
 		}
+	}
+	if abandoned > 0 {
+		slog.Info(abandonSweepLog)
+	}
+	if capped {
+		slog.Info(abandonSweepCappedLog)
+	}
+	if failed > 0 {
+		slog.Warn(abandonRunFailedLog)
 	}
 	return abandoned, nil
 }

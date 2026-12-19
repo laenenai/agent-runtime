@@ -245,3 +245,11 @@ func SetStuckRunGraceForTest(d time.Duration) (restore func()) {
 	stuckRunGrace = d
 	return func() { stuckRunGrace = prev }
 }
+
+// SetAbandonSweepBoundsForTest overrides one stuck-run sweep's maximum count
+// and time budget.
+func SetAbandonSweepBoundsForTest(maxRuns int, budget time.Duration) (restore func()) {
+	prevMax, prevBudget := abandonSweepMax, abandonSweepBudget
+	abandonSweepMax, abandonSweepBudget = maxRuns, budget
+	return func() { abandonSweepMax, abandonSweepBudget = prevMax, prevBudget }
+}

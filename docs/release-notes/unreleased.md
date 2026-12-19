@@ -116,9 +116,19 @@ the AppControl service.
     new `Run/Abandon` shared handler (its own journal: a record step, a
     `Thread/Complete` call, seal steps and a `RunSignals` call) ends a run
     whose record is still `running` past its maximum end plus one hour. The
-    hold sweeper's loop calls it for such runs; no journal of the stuck
-    invocation changes. A replaying invocation whose run was abandoned ends
-    without doing work.
+    hold sweeper's loop calls it for such runs, at most 50 runs and 20 s per
+    sweep; no journal of the stuck invocation changes. A replaying
+    invocation whose run was abandoned ends without doing work.
+18. **Fencing an abandoned run:** the cancel check's journaled step
+    (`checkCancelled`, before every model call, every tool call and after an
+    approval decision, before a continuation's held action, and on the hold
+    path) now also reads the run record and its output gains `Abandoned`.
+    A new journaled `checkAbandoned` step runs before export delivery, at the
+    start of the terminal-error path, and after any lost finish CAS. The
+    finish paths (normal output, terminal error, export failure, pre-loop
+    failure) now send `run_stopped` and resolve an open approval only when
+    their own record CAS won: a lost CAS journals no `RunSignals` call and no
+    approval transition.
 
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
@@ -170,8 +180,14 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
   (`Run/Abandon`): the record becomes `finished` with `failed` and an
   `abandoned` mark, a pending approval resolves `cancelled`, the thread's
   active-run slot is released and exactly one `run_stopped{failed}` is sent.
-  The stuck invocation, on its next replay, sees the mark and ends without
-  doing work.
+  An abandoned run does nothing more: every check before a model call, a
+  tool call, a continuation's held action, export delivery and its own
+  finish reads the mark, and a run that recovers ends quietly (no
+  `RUN_ERROR`, no `RUN_FINISHED`, no record write, no second `run_stopped`).
+  When a run's own finish races Abandon, exactly one wins the record CAS and
+  sends the one `run_stopped`; the loser adopts the recorded outcome and
+  emits nothing. A sweep handles at most 50 runs in 20 s and logs fixed
+  messages only.
 
 ### Approval continuation (§9a, R3 Task 8)
 

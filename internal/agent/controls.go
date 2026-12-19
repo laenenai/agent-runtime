@@ -376,6 +376,9 @@ func (d *durableRun) appRunScope(extraTools []string, extraSkills []appcontrols.
 type cancelCheckDecision struct {
 	Cancelled   bool
 	Unavailable bool
+	// Abandoned is the run record's abandoned mark: the stuck-run sweep ended
+	// this run from outside, and it must cause no further effect.
+	Abandoned bool `json:",omitempty"`
 }
 
 // checkCancelled reads the authoritative cancel record for this run's mjti and
@@ -384,7 +387,7 @@ type cancelCheckDecision struct {
 // thread is returned as true; an unavailable store ends the step with
 // &appStop{controls_unavailable}.
 func (d *durableRun) checkCancelled() (bool, error) {
-	if d.w.AppControls == nil || !d.appThread {
+	if !d.appThread || (d.w.AppControls == nil && d.w.Records == nil) {
 		return false, nil
 	}
 	at := d.threadID
@@ -406,10 +409,21 @@ func (d *durableRun) checkCancelled() (bool, error) {
 			cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
 			var cancelled bool
 			var checkErr error
-			if d.mjti != "" {
+			if d.w.Records != nil {
+				// The abandoned mark is read with the cancel records: every
+				// point that checks for a cancel before an effect also
+				// stops an abandoned run.
+				abandoned, aerr := d.readAbandoned(cctx)
+				if aerr == nil && abandoned {
+					cancel()
+					return cancelCheckDecision{Abandoned: true}, nil
+				}
+				checkErr = aerr
+			}
+			if checkErr == nil && d.mjti != "" && d.w.AppControls != nil {
 				cancelled, checkErr = d.w.AppControls.Cancelled(cctx, d.tenantKey, at, d.mjti, time.Now().UTC())
 			}
-			if checkErr == nil && d.startedSettings.Iss != "" {
+			if checkErr == nil && d.startedSettings.Iss != "" && d.w.AppControls != nil {
 				var ended bool
 				ended, checkErr = d.w.AppControls.Ended(cctx, issuerKey, at)
 				if ended {
@@ -425,6 +439,9 @@ func (d *durableRun) checkCancelled() (bool, error) {
 	})
 	if err != nil {
 		return false, err
+	}
+	if decision.Abandoned {
+		return false, errAbandoned
 	}
 	if decision.Unavailable {
 		return false, &appStop{reason: stopControlsUnavailable}

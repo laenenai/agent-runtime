@@ -302,17 +302,19 @@ func (w *RunWorkflow) failBeforeLoop(ctx restate.WorkflowContext, runID, attempt
 		}
 	}
 	stopReason := runsignals.ReasonFailed
-	if err := d.setRunFinished(stopReason); err != nil {
+	won, err := d.setRunFinished(stopReason)
+	if err != nil {
 		return err
+	}
+	if !won {
+		// Whoever moved the record emitted its run_stopped; adopt it.
+		return d.adoptRecorded(cause)
 	}
 	if err := d.emitRunStopped(stopReason); err != nil {
 		return err
 	}
 	return cause
 }
-
-// errAbandoned ends a replaying invocation whose run Abandon already ended.
-var errAbandoned = restate.TerminalErrorf("agent: run abandoned: its journaled skills could not be reloaded")
 
 // abandoned reports whether the run's record carries Abandon's mark. It reads
 // the record directly, never through the journal; a failed read counts as not
@@ -382,17 +384,17 @@ func (w *RunWorkflow) putRunRecord(ctx restate.WorkflowContext, runID string, in
 // reason, the reason of the run_stopped this run emits (empty for a normal
 // finish or a hold), in the same journaled CAS. A run without a record, or a
 // legacy run, has nothing to update.
-func (d *durableRun) setRunFinished(reason string) error {
+func (d *durableRun) setRunFinished(reason string) (bool, error) {
 	if d.w.Records == nil || !d.appThread {
-		return nil
+		return true, nil
 	}
-	_, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
 		return d.w.Records.SetFinished(rc, d.tenantKey, d.runID, runrecord.StateRunning, reason)
 	})
 	if err != nil {
-		return fmt.Errorf("agent: update run record: %w", err)
+		return false, fmt.Errorf("agent: update run record: %w", err)
 	}
-	return nil
+	return won, nil
 }
 
 // setRunCancelled moves the run record from the from state to cancelled and
@@ -674,6 +676,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if len(heldMessages) > 0 {
 		out.Messages = append(append([]llm.Message(nil), heldMessages...), out.Messages...)
 	}
+	if errors.Is(err, errAbandoned) {
+		// Abandoned from outside: end quietly, with no event, record write
+		// or signal of this invocation's own.
+		return RunOutput{}, err
+	}
 	if err != nil {
 		if reason, stopped := stopReasonOf(err); stopped {
 			// An app stop or control read failure at the run-start check is a
@@ -690,6 +697,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// replayed run does not republish the events it already journaled.
 		if !restate.IsTerminalError(err) {
 			return RunOutput{}, err
+		}
+		if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+			return RunOutput{}, aerr
+		} else if abandoned {
+			return RunOutput{}, errAbandoned
 		}
 		cancelled := errors.Is(err, errCancelled)
 		if cancelled {
@@ -730,13 +742,25 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		case d.operatorStopped:
 			stopReason = runsignals.ReasonPolicy
 		}
+		// The record carries the reason the run_stopped below sends. Only
+		// the CAS winner sends it: a lost CAS means another writer ended the
+		// run (a canceller, or the stuck-run sweep) and sent its own.
+		var won bool
+		var casErr error
 		if cancelled {
-			if _, err := d.setRunCancelled(runrecord.StateRunning, stopReason); err != nil {
-				return RunOutput{}, err
+			won, casErr = d.setRunCancelled(runrecord.StateRunning, stopReason)
+		} else {
+			won, casErr = d.setRunFinished(stopReason)
+		}
+		if casErr != nil {
+			return RunOutput{}, casErr
+		}
+		if !won {
+			if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+				return RunOutput{}, aerr
+			} else if abandoned {
+				return RunOutput{}, errAbandoned
 			}
-		} else if err := d.setRunFinished(stopReason); err != nil {
-			// The record carries the reason the run_stopped below sends.
-			return RunOutput{}, err
 		}
 		finishedAt, nowErr := journaledNow(ctx)
 		if nowErr != nil {
@@ -752,20 +776,31 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// A cancelled or failed run emits run_stopped (§17): its pending
 		// approval is resolved first, then the final event is published, then
 		// the signal is enqueued by a journaled call right after it.
-		if rerr := d.resolveOpenApproval(); rerr != nil {
-			return RunOutput{}, rerr
+		if won {
+			if rerr := d.resolveOpenApproval(); rerr != nil {
+				return RunOutput{}, rerr
+			}
 		}
 		if err := d.publish(events.RunError, "", payload); err != nil {
 			return RunOutput{}, err
 		}
-		if serr := d.emitRunStopped(stopReason); serr != nil {
-			return RunOutput{}, serr
+		if won {
+			if serr := d.emitRunStopped(stopReason); serr != nil {
+				return RunOutput{}, serr
+			}
 		}
 		return RunOutput{}, err
 	}
 
 	if err := d.archive(); err != nil {
 		return RunOutput{}, err
+	}
+	// Nothing leaves the runtime for an abandoned run: no export, no event,
+	// no record write, no signal.
+	if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+		return RunOutput{}, aerr
+	} else if abandoned {
+		return RunOutput{}, errAbandoned
 	}
 	if err := d.deliverExports(); err != nil {
 		// A failed delivery is not a finished run: the app never received a
@@ -778,8 +813,12 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		}
 		// One reason for the record and the run_stopped below.
 		stopReason := runsignals.ReasonFailed
-		if err := d.setRunFinished(stopReason); err != nil {
+		won, err := d.setRunFinished(stopReason)
+		if err != nil {
 			return RunOutput{}, err
+		}
+		if !won {
+			return RunOutput{}, d.adoptRecorded(restate.ToTerminalError(deliveryErr))
 		}
 		finishedAt, err := journaledNow(ctx)
 		if err != nil {
@@ -814,8 +853,28 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	// run_stopped's reason is decided once, here: the finishing CAS records
 	// it and the signal below sends it (empty: a normal finish or a hold).
 	stopReason, stopped := runStopReason(out.StopReason)
-	if err := d.setRunFinished(stopReason); err != nil {
+	if runFailForTest != nil {
+		if herr := runFailForTest("before-finish"); herr != nil {
+			return RunOutput{}, herr
+		}
+	}
+	won, err := d.setRunFinished(stopReason)
+	if err != nil {
 		return RunOutput{}, err
+	}
+	if runFailForTest != nil {
+		if herr := runFailForTest("after-finish"); herr != nil {
+			return RunOutput{}, herr
+		}
+	}
+	if !won {
+		// Another writer ended the run first and sent its run_stopped (or,
+		// for the stuck-run sweep, ended it quietly for this invocation):
+		// adopt its outcome and emit nothing of our own.
+		if err := d.adoptRecorded(nil); err != nil {
+			return RunOutput{}, err
+		}
+		stopped = false
 	}
 	finishedAt, err := journaledNow(ctx)
 	if err != nil {
