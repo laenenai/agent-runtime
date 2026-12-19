@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
@@ -345,3 +346,75 @@ var errUnexpectedResult = &unexpectedResult{}
 type unexpectedResult struct{}
 
 func (*unexpectedResult) Error() string { return "cancel was not applied" }
+
+// TestKeyStoreOutageAtRunEnd (Kin's blocking review): the key store fails
+// for more than the object's 3 s seal bound around the run's end. The run
+// seals its own signals in steps without a time limit, and the cancel handler
+// retries the object's Unavailable, so after recovery approval_resolved
+// {cancelled} and then run_stopped arrive, each exactly once, for an operator
+// cancel and for the app's cancel_run.
+func TestKeyStoreOutageAtRunEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	defer agent.SetApprovalPollForTest(300*time.Millisecond, time.Second, 3)()
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script: func(n int32) []string {
+			if n <= 2 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+		signals: true,
+	})
+	outage := func() {
+		w.keysDown.Store(true)
+		go func() {
+			time.Sleep(5 * time.Second)
+			w.keysDown.Store(false)
+		}()
+	}
+	exactlyOnce := func(runID string) {
+		t.Helper()
+		counts := map[string]int{}
+		for _, s := range w.app.Signals(runID) {
+			if s.Result == agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED || s.Result == agentsv1.ReportRunSignalResponse_RESULT_DUPLICATE {
+				counts[s.Req.GetSignalId()]++
+			}
+		}
+		for id, n := range counts {
+			if n != 1 {
+				t.Fatalf("signal %s reached the app %d times, want once", id, n)
+			}
+		}
+	}
+
+	// An operator cancel: the run resolves its approval and emits run_stopped
+	// itself while the key store is down.
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	waitApprovalRequest(w.ctx, t, w.js, runID)
+	w.waitSignals(t, runID, 1)
+	outage()
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+		t.Fatalf("Run/Cancel: %v", err)
+	}
+	requireSignals(t, w.waitSignals(t, runID, 3), mjti, "requested", "resolved/cancelled", "stopped/stopped_by_operator")
+	exactlyOnce(runID)
+
+	// The app's cancel_run: the cancel handler's Transition retries the
+	// object's Unavailable.
+	for w.keysDown.Load() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	mjti = w.newMJTI()
+	runID = w.start(mjti)
+	waitApprovalRequest(w.ctx, t, w.js, runID)
+	w.waitSignals(t, runID, 1)
+	outage()
+	go func() { _, _ = w.applyCancel(w.ctx, w.controlA, mjti, 1) }()
+	requireSignals(t, w.waitSignals(t, runID, 3), mjti, "requested", "resolved/cancelled", "stopped/stopped_by_app")
+	exactlyOnce(runID)
+}

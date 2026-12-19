@@ -24,6 +24,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -974,6 +975,43 @@ func TestRunSignalOutbox(t *testing.T) {
 		})
 		if recs[0].Outcome != audit.SignalCapabilityOff {
 			t.Fatalf("audit = %+v", recs)
+		}
+	})
+
+	t.Run("TestCutoffUnknownNotDropped", func(t *testing.T) {
+		reset(t)
+		run := "run-cutoff-unknown"
+		// Neither the run record nor the binding knows the maximum end.
+		put := func(maxEnd int64) {
+			if err := h.records.Put(context.Background(), run, runrecord.Record{
+				TenantKey: h.tk, IssuerKey: tenancy.IssuerKeyFor(testIss), AT: "at_" + run,
+				MJTI: "mjti-" + run, State: runrecord.StateRunning, MaxEnd: maxEnd,
+			}); err != nil {
+				t.Fatalf("put run record: %v", err)
+			}
+		}
+		put(0)
+		before := signalCounts(t, reader)["cutoff_unknown"]
+		b := h.binding(run)
+		b.MaxEnd = 0
+		stopped, _ := runsignals.RunStopped(run, runsignals.ReasonPolicy)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Enqueue",
+			runsignals.EnqueueInput{Binding: b, Signals: []runsignals.Signal{stopped}}, nil); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		waitFor(t, 20*time.Second, "paused attempts", func() bool {
+			return signalCounts(t, reader)["cutoff_unknown"]-before >= 2
+		})
+		if !h.head(t, run).Present || len(h.app.requests(run)) != 0 {
+			t.Fatal("a signal with an unknown cutoff was dropped or sent")
+		}
+		// Once the maximum end is known, it is delivered.
+		put(time.Now().Add(time.Hour).Unix())
+		h.waitDrained(t, run)
+		if n := len(h.app.requests(run)); n != 1 {
+			t.Fatalf("app saw %d requests, want 1", n)
 		}
 	})
 

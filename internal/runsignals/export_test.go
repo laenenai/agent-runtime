@@ -34,3 +34,6 @@ func SetSealRetryDurationForTest(d time.Duration) func() {
 
 // Backoff exposes the retry schedule.
 func (o *Object) Backoff(attempt int) int64 { return int64(o.backoff(attempt)) }
+
+// TransitionOfForTest exposes the transition a signal's body names.
+func TransitionOfForTest(sig Signal) (string, error) { return transitionOf(sig) }

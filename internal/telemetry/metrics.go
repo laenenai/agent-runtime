@@ -562,13 +562,14 @@ const (
 	SignalCapabilityOff SignalOutcome = "capability_off"
 	SignalIgnored       SignalOutcome = "ignored_answer"
 	SignalSeqExhausted  SignalOutcome = "seq_exhausted"
+	SignalCutoffUnknown SignalOutcome = "cutoff_unknown"
 )
 
 // SignalOutcomes returns every signal outcome label value.
 func SignalOutcomes() []SignalOutcome {
 	return []SignalOutcome{
 		SignalAccepted, SignalDuplicate, SignalStale, SignalFailed, SignalPaused,
-		SignalExpired, SignalCapabilityOff, SignalIgnored, SignalSeqExhausted,
+		SignalExpired, SignalCapabilityOff, SignalIgnored, SignalSeqExhausted, SignalCutoffUnknown,
 	}
 }
 

@@ -192,6 +192,7 @@ type cancelWorld struct {
 	controlB   v1connect.ControlServiceClient
 	runs       v1connect.RunServiceClient
 	wf         *agent.RunWorkflow
+	keysDown   *atomic.Bool
 	mjtiSeq    int
 	ctlSeq     int
 	approveSeq int
@@ -236,7 +237,8 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 	runControls := &toggleCancelStore{Store: store}
 	signals := &flakyRunSignals{real: &runsignals.Object{Approvals: approvals}}
 	resolver := &lateResolver{}
-	keys := testenv.Keys(t)
+	keysDown := &atomic.Bool{}
+	var keys keyring.KeyManager = &toggleKeyManager{KeyManager: testenv.Keys(t), down: keysDown}
 
 	script := opts.script
 	if script == nil {
@@ -366,7 +368,29 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		controlB:  v1connect.NewControlServiceClient(hcB, srvB.URL),
 		runs:      v1connect.NewRunServiceClient(hcA, srvA.URL),
 		wf:        w,
+		keysDown:  keysDown,
 	}
+}
+
+// toggleKeyManager is the world's key manager with a switch that makes every
+// key operation fail, as a key-store outage would.
+type toggleKeyManager struct {
+	keyring.KeyManager
+	down *atomic.Bool
+}
+
+func (k *toggleKeyManager) GenerateDEK(ctx context.Context, kek keyring.KEKID, id keyring.KeyID) (keyring.DEK, keyring.WrappedDEK, error) {
+	if k.down.Load() {
+		return keyring.DEK{}, keyring.WrappedDEK{}, errors.New("key store unavailable")
+	}
+	return k.KeyManager.GenerateDEK(ctx, kek, id)
+}
+
+func (k *toggleKeyManager) UnwrapDEK(ctx context.Context, w keyring.WrappedDEK) (keyring.DEK, error) {
+	if k.down.Load() {
+		return keyring.DEK{}, errors.New("key store unavailable")
+	}
+	return k.KeyManager.UnwrapDEK(ctx, w)
 }
 
 func (w *cancelWorld) newMJTI() string {

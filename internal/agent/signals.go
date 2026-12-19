@@ -82,7 +82,15 @@ func (d *durableRun) approvalSignals(approvalID, from, to string) ([]runsignals.
 	if err != nil {
 		return nil, fmt.Errorf("agent: approval signal: %w", err)
 	}
-	return []runsignals.Signal{sig}, nil
+	// The run seals every signal it emits itself, in a journaled step that
+	// retries without a time limit: a key-store outage delays the run but
+	// never fails it or loses the signal. The object's bounded seal is only
+	// for callers that retry on Unavailable.
+	sealed, ok, err := d.sealSignal(sig)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return []runsignals.Signal{sealed}, nil
 }
 
 // runStopReason maps a run's stop to run_stopped's closed reason list (§17).
@@ -208,9 +216,17 @@ func (d *durableRun) emitRunStopped(reason string) error {
 	if !d.approvalsEnabled() {
 		return nil
 	}
-	sig, err := runsignals.RunStopped(d.runID, reason)
+	plain, err := runsignals.RunStopped(d.runID, reason)
 	if err != nil {
 		return fmt.Errorf("agent: run_stopped: %w", err)
+	}
+	// Sealed by the run, without a time limit (see approvalSignals).
+	sig, ok, err := d.sealSignal(plain)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
 	}
 	objKey, err := runsignals.ObjectKey(d.tenantKey, d.runID)
 	if err != nil {
@@ -235,7 +251,9 @@ const signalSealTimeout = 10 * time.Second
 
 // sealSignal seals a signal's body with the run's keys in a journaled step, so
 // the body's plaintext (approval_requested's arguments) never becomes the
-// Restate input of the outbox's Transition (§17). It reports false when the
+// Restate input of the outbox's Transition (§17), and the object never seals
+// for the run. The step keeps Restate's default retry policy, with no time
+// limit: a key-store outage only delays the run. It reports false when the
 // run has no key store, in which case the signal is not sent at all.
 func (d *durableRun) sealSignal(sig runsignals.Signal) (runsignals.Signal, bool, error) {
 	sealer := &runsignals.Sealer{JS: d.w.JS, Keys: d.w.Keys}

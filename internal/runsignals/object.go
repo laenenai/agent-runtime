@@ -173,6 +173,9 @@ type FailInput struct {
 	// Paused marks an attempt that made no call because the signals
 	// capability is suspended or the registry could not be read.
 	Paused bool `json:"paused,omitempty"`
+	// CutoffUnknown marks a paused attempt whose run has no known maximum
+	// end, so its cutoff cannot be computed.
+	CutoffUnknown bool `json:"cutoff_unknown,omitempty"`
 }
 
 // DropInput drops the head and every signal behind it.
@@ -445,7 +448,10 @@ func (o *Object) Fail(ctx restate.ObjectContext, in FailInput) error {
 		return countStep(ctx, app, telemetry.SignalIgnored, 1)
 	}
 	outcome := telemetry.SignalFailed
-	if in.Paused {
+	switch {
+	case in.CutoffUnknown:
+		outcome = telemetry.SignalCutoffUnknown
+	case in.Paused:
 		outcome = telemetry.SignalPaused
 	}
 	if err := countStep(ctx, app, outcome, 1); err != nil {

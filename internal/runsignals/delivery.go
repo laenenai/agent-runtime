@@ -54,6 +54,7 @@ const (
 	decidePause         = "pause"
 	decideDropExpired   = "drop_expired"
 	decideCapabilityOff = "capability_off"
+	decideCutoffUnknown = "cutoff_unknown"
 )
 
 type attemptDecision struct {
@@ -99,9 +100,10 @@ func (d *Delivery) Attempt(ctx restate.Context, in AttemptInput) error {
 			ChainID: in.ChainID, SignalID: sig.ID, Attempt: head.Attempt, Reason: reason,
 		})
 		return err
-	case decidePause:
+	case decidePause, decideCutoffUnknown:
 		_, err := restate.Object[restate.Void](ctx, "RunSignals", key, "Fail").Request(FailInput{
 			ChainID: in.ChainID, SignalID: sig.ID, Attempt: head.Attempt, Paused: true,
+			CutoffUnknown: decision.Action == decideCutoffUnknown,
 		})
 		return err
 	}
@@ -163,6 +165,12 @@ func (d *Delivery) decide(ctx context.Context, in AttemptInput, b *Binding) atte
 		default:
 			return attemptDecision{Action: decidePause}
 		}
+	}
+	if max(maxEnd, heldUntil) <= 0 {
+		// Neither the record nor the binding knows the run's maximum end:
+		// the cutoff is unknown, not 1970. Never drop on it; pause, retry
+		// later and count it.
+		return attemptDecision{Action: decideCutoffUnknown}
 	}
 	cutoff := time.Unix(max(maxEnd, heldUntil), 0).Add(signalWindow)
 	if now.After(cutoff) {

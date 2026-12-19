@@ -275,14 +275,13 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 		if sigErr != nil {
 			return "", sigErr
 		}
-		transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
-			Request(runsignals.TransitionInput{
-				ApprovalKey: approvalKey,
-				From:        approvalstate.StateHeld,
-				To:          approvalstate.StateCancelled,
-				Author:      author,
-				Signals:     signals,
-			})
+		transition, err := transitionRetrying(ctx, objKey, runsignals.TransitionInput{
+			ApprovalKey: approvalKey,
+			From:        approvalstate.StateHeld,
+			To:          approvalstate.StateCancelled,
+			Author:      author,
+			Signals:     signals,
+		})
 		if err != nil {
 			return "", err
 		}
@@ -306,8 +305,7 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 		if err != nil {
 			return "", cancelTerminal(http.StatusConflict, "app control: stop reason is invalid")
 		}
-		if _, err := restate.Object[restate.Void](ctx, "RunSignals", objKey, "Enqueue").
-			Request(runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}); err != nil {
+		if _, err := enqueueRetrying(ctx, objKey, runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}); err != nil {
 			return "", fmt.Errorf("app control: enqueue run_stopped: %w", err)
 		}
 	}
@@ -341,14 +339,13 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 		if sigErr != nil {
 			return "", sigErr
 		}
-		transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
-			Request(runsignals.TransitionInput{
-				ApprovalKey: approvalKey,
-				From:        approvalstate.StatePending,
-				To:          approvalstate.StateCancelled,
-				Author:      author,
-				Signals:     signals,
-			})
+		transition, err := transitionRetrying(ctx, objKey, runsignals.TransitionInput{
+			ApprovalKey: approvalKey,
+			From:        approvalstate.StatePending,
+			To:          approvalstate.StateCancelled,
+			Author:      author,
+			Signals:     signals,
+		})
 		if err != nil {
 			return "", err
 		}
@@ -524,8 +521,7 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 			if sigErr != nil {
 				return restate.ToTerminalError(sigErr)
 			}
-			if _, err := restate.Object[restate.Void](ctx, "RunSignals", objKey, "Enqueue").
-				Request(runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}); err != nil {
+			if _, err := enqueueRetrying(ctx, objKey, runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}); err != nil {
 				return fmt.Errorf("app control: enqueue run_stopped: %w", err)
 			}
 			return nil
@@ -547,14 +543,13 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 			if sigErr != nil {
 				return sigErr
 			}
-			transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
-				Request(runsignals.TransitionInput{
-					ApprovalKey: approvalKey,
-					From:        approvalstate.StatePending,
-					To:          approvalstate.StateCancelled,
-					Author:      author,
-					Signals:     signals,
-				})
+			transition, err := transitionRetrying(ctx, objKey, runsignals.TransitionInput{
+				ApprovalKey: approvalKey,
+				From:        approvalstate.StatePending,
+				To:          approvalstate.StateCancelled,
+				Author:      author,
+				Signals:     signals,
+			})
 			if err != nil {
 				return err
 			}
@@ -687,4 +682,53 @@ func cancelSignals(runID, approvalID, stopReason string) ([]runsignals.Signal, e
 		out = append(out, stopped)
 	}
 	return out, nil
+}
+
+// transitionRetries bounds how often the cancel and end_thread handlers retry
+// a Transition the outbox refused as Unavailable (503: it could not seal the
+// signals); transitionRetryMax caps the delay between tries.
+var (
+	transitionRetries  = 20
+	transitionRetryMax = 30 * time.Second
+)
+
+// transitionRetrying calls RunSignals/Transition and, while the object answers
+// Unavailable, retries it after a durable sleep (1 s doubling to 30 s). Each
+// try is a new journaled call, so a replay sees the same sequence. Any other
+// error is returned at once.
+func transitionRetrying(ctx restate.Context, objKey string, in runsignals.TransitionInput) (runsignals.TransitionResult, error) {
+	delay := time.Second
+	for attempt := 1; ; attempt++ {
+		res, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").Request(in)
+		if err == nil {
+			return res, nil
+		}
+		terr := restate.AsTerminalError(err)
+		if terr == nil || terr.Code() != http.StatusServiceUnavailable || attempt >= transitionRetries {
+			return res, err
+		}
+		if serr := restate.Sleep(ctx, delay); serr != nil {
+			return runsignals.TransitionResult{}, serr
+		}
+		delay = min(delay*2, transitionRetryMax)
+	}
+}
+
+// enqueueRetrying calls RunSignals/Enqueue with transitionRetrying's policy.
+func enqueueRetrying(ctx restate.Context, objKey string, in runsignals.EnqueueInput) (restate.Void, error) {
+	delay := time.Second
+	for attempt := 1; ; attempt++ {
+		_, err := restate.Object[restate.Void](ctx, "RunSignals", objKey, "Enqueue").Request(in)
+		if err == nil {
+			return restate.Void{}, nil
+		}
+		terr := restate.AsTerminalError(err)
+		if terr == nil || terr.Code() != http.StatusServiceUnavailable || attempt >= transitionRetries {
+			return restate.Void{}, err
+		}
+		if serr := restate.Sleep(ctx, delay); serr != nil {
+			return restate.Void{}, serr
+		}
+		delay = min(delay*2, transitionRetryMax)
+	}
 }

@@ -190,3 +190,33 @@ func TestSignalBackoffSchedule(t *testing.T) {
 		t.Errorf("Backoff(20) = %v, want 5m", got)
 	}
 }
+
+// TestTransitionRefusesMismatchedStopOutcome refuses a run_stopped body whose
+// outcome does not follow from its reason (change P-1), and a body whose
+// kind does not match.
+func TestTransitionRefusesMismatchedStopOutcome(t *testing.T) {
+	t.Parallel()
+	bad := runsignals.Signal{
+		ID:   runsignals.SignalID("run-1", "run_stopped"),
+		Kind: runsignals.KindRunStopped,
+		Payload: &agentsv1.RunStoppedSignal{
+			Reason:  agentsv1.RunStopReason_RUN_STOP_REASON_LIMIT_STEPS,
+			Outcome: agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_CANCELLED,
+		},
+	}
+	if _, err := runsignals.TransitionOfForTest(bad); err == nil {
+		t.Fatal("a run_stopped whose outcome does not match its reason was accepted")
+	}
+	good, err := runsignals.RunStopped("run-1", runsignals.ReasonLimitSteps)
+	if err != nil {
+		t.Fatalf("RunStopped: %v", err)
+	}
+	if tr, err := runsignals.TransitionOfForTest(good); err != nil || tr != "run_stopped" {
+		t.Fatalf("transitionOf(good) = %q, %v", tr, err)
+	}
+	wrongKind := good
+	wrongKind.Kind = runsignals.KindApprovalResolved
+	if _, err := runsignals.TransitionOfForTest(wrongKind); err == nil {
+		t.Fatal("a body whose kind does not match was accepted")
+	}
+}
