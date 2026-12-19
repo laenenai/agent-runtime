@@ -89,6 +89,10 @@ type App struct {
 	// signals are the ReportRunSignal requests received, in arrival order,
 	// with the scope, sig and sseq of each call token.
 	signals []Signal
+	// seqs is the last seq Control used per command scope, and cmds counts
+	// signed commands so every jti is unique.
+	seqs map[string]uint64
+	cmds uint64
 }
 
 // Signal is one ReportRunSignal request the fake received (§17) and the claims
@@ -104,6 +108,8 @@ type Signal struct {
 	Result agentsv1.ReportRunSignalResponse_Result
 	// At is when the fake received the request.
 	At time.Time
+	// Traceparent and Tracestate are the request's W3C trace headers.
+	Traceparent, Tracestate string
 }
 
 // Start runs a fake App until the test finishes. The ES256 key is generated
@@ -652,7 +658,7 @@ func (h runSignalsHandler) ReportRunSignal(_ context.Context, req *connect.Reque
 	}
 	h.k.signals = append(h.k.signals, Signal{
 		Req: req.Msg, Scope: claims.Scope, Sig: claims.Sig, SSeq: claims.SSeq, MJTI: claims.MJTI, Result: result,
-		At: time.Now(),
+		At: time.Now(), Traceparent: req.Header().Get("traceparent"), Tracestate: req.Header().Get("tracestate"),
 	})
 	return connect.NewResponse(&agentsv1.ReportRunSignalResponse{Result: result}), nil
 }
