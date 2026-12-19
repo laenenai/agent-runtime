@@ -118,6 +118,18 @@ func (c *Cache) Put(hash, dir string) error {
 	return nil
 }
 
+// Remove deletes the entry cached under hash, if any. It is how a bundle that
+// failed its hash check leaves the cache, so the next load fetches it again.
+func (c *Cache) Remove(hash string) {
+	entry, ok := cacheEntry(hash)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_ = os.RemoveAll(filepath.Join(c.dir, entry))
+}
+
 // evictLocked removes least-recently-used entries until the cache is within
 // its bound. keep is the entry the caller just wrote and is about to read, so
 // it is never removed in this pass.
