@@ -208,6 +208,19 @@ func validateRecord(rec Record) error {
 	return nil
 }
 
+// cancelClassReason reports whether reason is one of run_stopped's reasons
+// whose outcome is cancelled (§17, Change P-1): such a run is cancelled, never
+// finished. runrecord does not import the signal package, so the names are
+// spelled here.
+func cancelClassReason(reason string) bool {
+	switch reason {
+	case "stopped_by_app", "thread_ended", "stopped_by_operator":
+		return true
+	default:
+		return false
+	}
+}
+
 // validStopReason accepts a short lower-case reason name such as
 // stopped_by_app. runrecord does not import the signal package; the caller
 // passes one of run_stopped's closed reasons.
@@ -333,7 +346,9 @@ func (s *Store) SetCancelled(ctx context.Context, tk tenancy.Key, run, from, rea
 
 // SetFinished moves the run from the from state to finished and records
 // reason, the reason of the run_stopped the run emitted, in the same CAS. An
-// empty reason is a normal finish (no run_stopped). It returns false when the
+// empty reason is a normal finish (no run_stopped). A cancel-class reason
+// (stopped_by_app, thread_ended, stopped_by_operator) is refused: such a run is
+// cancelled (SetCancelled). It returns false when the
 // record is no longer in the from state; a lost CAS never changes a recorded
 // reason, and from=finished is refused so a recorded reason is never
 // rewritten.
@@ -343,6 +358,9 @@ func (s *Store) SetFinished(ctx context.Context, tk tenancy.Key, run, from, reas
 	}
 	if reason != "" && !validStopReason(reason) {
 		return false, errors.New("runrecord: stop reason is invalid")
+	}
+	if cancelClassReason(reason) {
+		return false, errors.New("runrecord: a cancel-class stop reason belongs to a cancelled run (SetCancelled)")
 	}
 	return s.casState(ctx, tk, run, from, StateFinished, reason)
 }

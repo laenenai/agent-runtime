@@ -288,7 +288,9 @@ func TestRunRecordFinishedRecordsStopReason(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"Stopped", "stopped by app", "x-y"} {
+	// Malformed reasons, and the cancel-class reasons: a run that ended with
+	// one of those is cancelled (SetCancelled), never finished.
+	for _, bad := range []string{"Stopped", "stopped by app", "x-y", "stopped_by_app", "thread_ended", "stopped_by_operator"} {
 		if won, err := store.SetFinished(ctx, tk, "run-bad", runrecord.StateRunning, bad); err == nil || won {
 			t.Errorf("SetFinished reason %q = %v, %v; want refused", bad, won, err)
 		}
@@ -297,24 +299,24 @@ func TestRunRecordFinishedRecordsStopReason(t *testing.T) {
 		t.Errorf("record after refused SetFinished = %q, want running", got.State)
 	}
 
-	won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateRunning, "stopped_by_app")
+	won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateRunning, "policy")
 	if err != nil || !won {
 		t.Fatalf("SetFinished = %v, %v; want true", won, err)
 	}
 	got, err := store.Get(ctx, tk, "run-stopped")
-	if err != nil || got.State != runrecord.StateFinished || got.StopReason != "stopped_by_app" {
-		t.Fatalf("Get = %+v, %v; want finished with stopped_by_app", got, err)
+	if err != nil || got.State != runrecord.StateFinished || got.StopReason != "policy" {
+		t.Fatalf("Get = %+v, %v; want finished with policy", got, err)
 	}
 	// A lost CAS never rewrites the recorded reason, and from=finished is
 	// refused outright.
-	if won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateRunning, "policy"); err != nil || won {
+	if won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateRunning, "limit_steps"); err != nil || won {
 		t.Fatalf("second SetFinished = %v, %v; want false", won, err)
 	}
-	if won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateFinished, "policy"); err == nil || won {
+	if won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateFinished, "limit_steps"); err == nil || won {
 		t.Fatalf("SetFinished from finished = %v, %v; want refused", won, err)
 	}
-	if got, _ := store.Get(ctx, tk, "run-stopped"); got.StopReason != "stopped_by_app" {
-		t.Fatalf("reason = %q after refused rewrites, want stopped_by_app", got.StopReason)
+	if got, _ := store.Get(ctx, tk, "run-stopped"); got.StopReason != "policy" {
+		t.Fatalf("reason = %q after refused rewrites, want policy", got.StopReason)
 	}
 
 	if won, err := store.SetFinished(ctx, tk, "run-normal", runrecord.StateRunning, ""); err != nil || !won {
