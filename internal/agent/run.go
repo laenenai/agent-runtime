@@ -315,6 +315,11 @@ func (w *RunWorkflow) failBeforeLoop(ctx restate.WorkflowContext, runID, attempt
 	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
 		return err
 	}
+	if runFailForTest != nil {
+		if err := runFailForTest("before-loop-failed"); err != nil {
+			return err
+		}
+	}
 	stopReason := runsignals.ReasonFailed
 	if err := d.setRunFinished(stopReason); err != nil {
 		return err
@@ -486,13 +491,42 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	// the run can activate anything. Without a source the configured catalogue
 	// is restricted to the token's names. The source caches by hash, so a retry
 	// of this handler (or a later turn) does not depend on the URL still working.
-	runSkills, skillsVerified, err := w.skillCatalog(ctx, in)
-	if err == nil && runFailForTest != nil {
-		err = runFailForTest("skills")
-	}
+	// The fetch is not deterministic, so its verdict is journaled first: a
+	// load that failed on the first attempt fails on every replay (the run
+	// already journaled its failure path), and one that succeeded is only
+	// re-done on a replay, where a failure is retried rather than taken as a
+	// failed load.
+	var (
+		runSkills      *skills.Catalog
+		skillsVerified bool
+		skillsLoaded   bool
+	)
+	verdict, err := restate.Run(ctx, func(rc restate.RunContext) (string, error) {
+		catalog, verified, lerr := w.loadSkills(rc, in)
+		if lerr != nil {
+			return "agent: load approved skills: " + lerr.Error(), nil
+		}
+		runSkills, skillsVerified, skillsLoaded = catalog, verified, true
+		return "", nil
+	})
 	if err != nil {
-		return RunOutput{}, w.failBeforeLoop(ctx, runID, attempt, in,
-			restate.ToTerminalError(fmt.Errorf("agent: load approved skills: %w", err)))
+		return RunOutput{}, err
+	}
+	if verdict != "" {
+		return RunOutput{}, w.failBeforeLoop(ctx, runID, attempt, in, restate.ToTerminalError(errors.New(verdict)))
+	}
+	if !skillsLoaded {
+		// A replay of a journaled success: load again; a failure now is
+		// transient and Restate retries the invocation.
+		runSkills, skillsVerified, err = w.loadSkills(ctx, in)
+		if err != nil {
+			return RunOutput{}, fmt.Errorf("agent: reload approved skills: %w", err)
+		}
+	}
+	if runFailForTest != nil {
+		if herr := runFailForTest("after-skills"); herr != nil {
+			return RunOutput{}, herr
+		}
 	}
 
 	// The caller owns the history, so the run starts at the highest level any
@@ -715,7 +749,12 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if serr := d.emitRunStopped(stopReason); serr != nil {
 			return RunOutput{}, serr
 		}
-		// The delivery's own error, not the last step's (which was nil).
+		// The delivery's own error, not the last step's (which was nil), and
+		// terminal: RUN_ERROR and run_stopped are journaled, so a retry could
+		// never end differently.
+		if !restate.IsTerminalError(deliveryErr) {
+			deliveryErr = restate.ToTerminalError(deliveryErr)
+		}
 		return RunOutput{}, deliveryErr
 	}
 	unexported := d.unexported()
@@ -2572,6 +2611,15 @@ func catalogList(c *skills.Catalog) []skills.Summary {
 // failure stops the run rather than starting it with an unapproved version.
 // Without one, the configured catalogue is restricted to the token's names,
 // which is the development and test path.
+// loadSkills is skillCatalog with the test hook that can fail the load.
+func (w *RunWorkflow) loadSkills(ctx context.Context, in RunInput) (*skills.Catalog, bool, error) {
+	catalog, verified, err := w.skillCatalog(ctx, in)
+	if err == nil && runFailForTest != nil {
+		err = runFailForTest("skills")
+	}
+	return catalog, verified, err
+}
+
 func (w *RunWorkflow) skillCatalog(ctx context.Context, in RunInput) (*skills.Catalog, bool, error) {
 	if w.SkillSource == nil {
 		return w.Skills.Restrict(skillNames(in.Skills)), false, nil

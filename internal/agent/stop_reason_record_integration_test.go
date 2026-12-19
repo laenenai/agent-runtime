@@ -1,6 +1,9 @@
 package agent_test
 
 import (
+	"errors"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +15,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
@@ -215,5 +219,119 @@ func TestEarlyRunFailureFinishesRecord(t *testing.T) {
 	next := w.start(w.newMJTI())
 	if out := w.waitRunOutput(t, next); out.StopReason != "final" {
 		t.Errorf("next run StopReason = %q, want final: the thread was freed", out.StopReason)
+	}
+}
+
+// errTransient is a non-terminal failure: Restate retries the invocation and
+// replays its journal.
+var errTransient = errors.New("transient failure, retried")
+
+// TestSkillLoadFailureConsistentOnReplay (Kin review 1): the skill load fails
+// on the first attempt and would succeed on a replay. The verdict is
+// journaled, so the replay still ends the run failed, consistently with what
+// the first attempt journaled, instead of a journal mismatch retried forever.
+func TestSkillLoadFailureConsistentOnReplay(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	var loads, retried atomic.Int32
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		switch step {
+		case "skills":
+			if loads.Add(1) == 1 {
+				return restate.TerminalErrorf("approved skill bundle could not be fetched")
+			}
+		case "before-loop-failed":
+			// Force a replay after the failure path journaled its first step.
+			if retried.Add(1) == 1 {
+				return errTransient
+			}
+		}
+		return nil
+	}))
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10, signals: true})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	requireFinishedFailed(t, w, runID, mjti)
+	if retried.Load() < 2 {
+		t.Fatalf("the failure path ran %d times, want a replay", retried.Load())
+	}
+	next := w.start(w.newMJTI())
+	if out := w.waitRunOutput(t, next); out.StopReason != "final" {
+		t.Errorf("next run StopReason = %q, want final", out.StopReason)
+	}
+}
+
+// TestSkillLoadOKThenReloadFailsRetries (Kin review 1): the skill load
+// succeeds and is journaled; on a replay the reload fails once. That failure
+// is retried (non-terminal), never taken as a failed load, and the run ends
+// normally.
+func TestSkillLoadOKThenReloadFailsRetries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	var loads, replays atomic.Int32
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		switch step {
+		case "skills":
+			if loads.Add(1) == 2 {
+				return errTransient
+			}
+		case "after-skills":
+			if replays.Add(1) == 1 {
+				return errTransient
+			}
+		}
+		return nil
+	}))
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10, signals: true})
+	runID := w.start(w.newMJTI())
+	if out := w.waitRunOutput(t, runID); out.StopReason != "final" {
+		t.Fatalf("StopReason = %q, want final", out.StopReason)
+	}
+	if loads.Load() < 3 {
+		t.Errorf("skill loads = %d, want the failed reload retried", loads.Load())
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished || rec.StopReason != "" {
+		t.Errorf("run record = %q/%q, want finished with no stop reason", rec.State, rec.StopReason)
+	}
+}
+
+// TestExportFailureNonTerminalEnds (Kin review 5): a non-terminal error on the
+// export-delivery exit, after RUN_ERROR and run_stopped are journaled, ends
+// the workflow with a terminal error instead of retrying forever.
+func TestExportFailureNonTerminalEnds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	var calls atomic.Int32
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "exports" {
+			calls.Add(1)
+			return errTransient
+		}
+		return nil
+	}))
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10, signals: true})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	requireFinishedFailed(t, w, runID, mjti)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var out agent.RunOutput
+		err := w.ing.WorkflowOutput(w.ctx, "Run", runID, &out)
+		var httpErr *restatex.HTTPError
+		notReady := errors.As(err, &httpErr) && (httpErr.Status == 470 ||
+			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Body, "invocation not found")))
+		if err != nil && !notReady {
+			break // the workflow ended with its terminal error
+		}
+		if err == nil {
+			t.Fatalf("workflow output = %+v, want a terminal error", out)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the workflow never ended (export exit retried %d times)", calls.Load())
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
