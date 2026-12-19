@@ -66,6 +66,9 @@ type e2eLLM struct {
 	calls   int
 	bodies  [][]byte
 	respond func(call int) []string
+	// tracestates holds every non-empty tracestate header a model request
+	// carried; the runtime must never send one.
+	tracestates []string
 }
 
 func newE2ELLM(t *testing.T) (*e2eLLM, *httptest.Server) {
@@ -85,6 +88,9 @@ func newE2ELLM(t *testing.T) (*e2eLLM, *httptest.Server) {
 		m.calls++
 		n, respond := m.calls, m.respond
 		m.bodies = append(m.bodies, body)
+		if ts := r.Header.Get("tracestate"); ts != "" {
+			m.tracestates = append(m.tracestates, ts)
+		}
 		m.mu.Unlock()
 		if respond == nil {
 			http.Error(w, "no script", http.StatusInternalServerError)
