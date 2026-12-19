@@ -98,7 +98,8 @@ description = "Full suite including container-backed tests. The race detector ne
 # CC=cc: the system compiler on macOS and Linux. Without it Go picks `clang`,
 # which on a mise-managed machine can resolve to an unconfigured shim.
 env = { CGO_ENABLED = "1", CC = "cc" }
-run = "go test ./... -race"
+# internal/agent runs ~11 min (Restate containers); -race makes it longer than go test's 10 min default.
+run = "go test ./... -race -timeout 25m"
 
 [tasks.vuln]
 description = "Report reachable Go vulnerabilities."
