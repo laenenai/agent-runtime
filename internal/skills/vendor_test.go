@@ -101,7 +101,7 @@ func TestVendoredSkillsParse(t *testing.T) {
 			}
 			source := skills.NewSignedURLSource(skills.SourceConfig{AllowedHosts: []string{"file"}, Cache: cache})
 			ref := authn.SkillRef{Name: name, Hash: hashed.Hash, URL: (&url.URL{Scheme: "file", Path: bundle}).String()}
-			if _, err := source.Fetch(context.Background(), ref); err != nil {
+			if _, err := source.Fetch(context.Background(), testTenant, ref); err != nil {
 				if errors.Is(err, skills.ErrBundleTooLarge) {
 					t.Fatalf("bundle exceeds the size limit: %v", err)
 				}

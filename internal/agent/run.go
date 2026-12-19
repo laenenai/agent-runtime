@@ -2861,7 +2861,7 @@ func (w *RunWorkflow) skillCatalog(ctx context.Context, in RunInput) (*skills.Ca
 	if w.SkillSource == nil {
 		return w.Skills.Restrict(skillNames(in.Skills)), false, nil
 	}
-	catalog, err := skills.Resolve(ctx, w.SkillSource, in.Skills)
+	catalog, err := skills.Resolve(ctx, w.SkillSource, in.TenantKey, in.Skills)
 	if err != nil {
 		return nil, false, err
 	}

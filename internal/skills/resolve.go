@@ -10,23 +10,24 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
-// Resolve fetches every skill the run token allows and returns one catalog
-// built from the verified bundles. The token is the whole list: a skill absent
+// Resolve fetches every skill the run token allows, for the run's tenant tk,
+// and returns one catalog built from the verified bundles. The token is the whole list: a skill absent
 // from it is not in the catalog, and a duplicate name is refused because two
 // versions of one identity cannot both be approved.
 //
 // Every bundle must contain SKILL.md at its root. A source that returns an
 // empty directory has not delivered the skill the token named, and the run
 // stops rather than starting without it.
-func Resolve(ctx context.Context, src Source, refs []authn.SkillRef) (*Catalog, error) {
+func Resolve(ctx context.Context, src Source, tk tenancy.Key, refs []authn.SkillRef) (*Catalog, error) {
 	set := make(bundleSet, len(refs))
 	for _, ref := range refs {
 		if _, duplicate := set[ref.Name]; duplicate {
 			return nil, fmt.Errorf("%w: duplicate skill %q", ErrInvalidRef, ref.Name)
 		}
-		fsys, err := src.Fetch(ctx, ref)
+		fsys, err := src.Fetch(ctx, tk, ref)
 		if err != nil {
 			return nil, fmt.Errorf("skills: fetch %q: %w", ref.Name, err)
 		}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 func writeRuntimeSkill(t *testing.T, dir, name string) string {
@@ -53,7 +54,7 @@ func TestRuntimeSkillsDirList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := source.Fetch(context.Background(), authn.SkillRef{Name: "beta", Hash: hashed.Hash}); err != nil {
+	if _, err := source.Fetch(context.Background(), tenancy.KeyFor("https://issuer.test", "t1"), authn.SkillRef{Name: "beta", Hash: hashed.Hash}); err != nil {
 		t.Fatalf("dir source did not fetch beta from the second directory: %v", err)
 	}
 

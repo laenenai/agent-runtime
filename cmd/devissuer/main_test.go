@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -385,7 +386,7 @@ func TestDevIssuerAdvertisesSkillsFromDirectory(t *testing.T) {
 		AllowedHosts: []string{"file"},
 		Cache:        cache,
 	})
-	fsys, err := source.Fetch(context.Background(), ref)
+	fsys, err := source.Fetch(context.Background(), tenancy.KeyFor("https://issuer.test", "t1"), ref)
 	if err != nil {
 		t.Fatalf("Fetch advertised bundle: %v", err)
 	}

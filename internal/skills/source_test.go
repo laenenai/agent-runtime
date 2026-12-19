@@ -23,6 +23,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // testBundle writes a skill tree and returns its gzip-compressed canonical
@@ -113,14 +114,14 @@ func TestSourceRejectsInvalidRef(t *testing.T) {
 	hash := "sha256:" + strings.Repeat("a", 64)
 	dirSource := skills.NewDirSource(t.TempDir())
 	for _, name := range []string{"../escape", "..", "a/b", "", "a.b"} {
-		if _, err := dirSource.Fetch(context.Background(), refFor(name, hash, "")); !errors.Is(err, skills.ErrInvalidRef) {
+		if _, err := dirSource.Fetch(context.Background(), testTenant, refFor(name, hash, "")); !errors.Is(err, skills.ErrInvalidRef) {
 			t.Errorf("DirSource.Fetch(%q) error = %v, want ErrInvalidRef", name, err)
 		}
 	}
 
 	urlSource := newSignedSource(t, []string{"skills.example"}, mustCache(t), nil)
 	for _, badHash := range []string{"", "sha256:", "sha256:" + strings.Repeat("A", 64), "sha256:" + strings.Repeat("a", 63), "../../" + hash} {
-		if _, err := urlSource.Fetch(context.Background(), refFor("demo", badHash, "https://skills.example/demo.tar.gz")); !errors.Is(err, skills.ErrInvalidHash) {
+		if _, err := urlSource.Fetch(context.Background(), testTenant, refFor("demo", badHash, "https://skills.example/demo.tar.gz")); !errors.Is(err, skills.ErrInvalidHash) {
 			t.Errorf("SignedURLSource.Fetch(hash %q) error = %v, want ErrInvalidHash", badHash, err)
 		}
 	}
@@ -164,7 +165,7 @@ func TestEncryptedSkillBundleDecrypted(t *testing.T) {
 			return agex.DecryptIfEncrypted(data, identity)
 		},
 	})
-	fsys, err := source.Fetch(context.Background(), authn.SkillRef{
+	fsys, err := source.Fetch(context.Background(), testTenant, authn.SkillRef{
 		Name: "encrypted-skill",
 		Hash: hash,
 		URL:  srv.URL + "/bundle.tar.gz",
@@ -194,7 +195,7 @@ func TestHashMismatchRefused(t *testing.T) {
 
 	var logs bytes.Buffer
 	src := newSignedSource(t, []string{hostOf(t, srv.URL)}, mustCache(t), &logs)
-	_, err := src.Fetch(context.Background(), refFor("demo", wrong, url))
+	_, err := src.Fetch(context.Background(), testTenant, refFor("demo", wrong, url))
 	if !errors.Is(err, skills.ErrHashMismatch) {
 		t.Fatalf("Fetch error = %v, want ErrHashMismatch", err)
 	}
@@ -244,7 +245,7 @@ func TestBundleTraversalRejected(t *testing.T) {
 			bundle := craftTarGz(t, tc.header, tc.body)
 			srv, _ := bundleServer(t, bundle)
 			src := newSignedSource(t, []string{hostOf(t, srv.URL)}, mustCache(t), nil)
-			_, err := src.Fetch(context.Background(), refFor("demo", "sha256:"+strings.Repeat("0", 64), srv.URL+"/demo.tar.gz"))
+			_, err := src.Fetch(context.Background(), testTenant, refFor("demo", "sha256:"+strings.Repeat("0", 64), srv.URL+"/demo.tar.gz"))
 			if !errors.Is(err, skills.ErrUnsafeBundle) {
 				t.Fatalf("Fetch error = %v, want ErrUnsafeBundle", err)
 			}
@@ -264,7 +265,7 @@ func TestRedirectRefused(t *testing.T) {
 	t.Cleanup(redirector.Close)
 
 	src := newSignedSource(t, []string{hostOf(t, redirector.URL)}, mustCache(t), nil)
-	_, err := src.Fetch(context.Background(), refFor("demo", "sha256:"+strings.Repeat("0", 64), redirector.URL+"/bundle.tar.gz"))
+	_, err := src.Fetch(context.Background(), testTenant, refFor("demo", "sha256:"+strings.Repeat("0", 64), redirector.URL+"/bundle.tar.gz"))
 	if !errors.Is(err, skills.ErrRedirect) {
 		t.Fatalf("Fetch error = %v, want ErrRedirect", err)
 	}
@@ -279,7 +280,7 @@ func TestHostNotAllowed(t *testing.T) {
 
 	srv, hits := bundleServer(t, []byte("body"))
 	src := newSignedSource(t, []string{"skills.example"}, mustCache(t), nil)
-	_, err := src.Fetch(context.Background(), refFor("demo", "sha256:"+strings.Repeat("0", 64), srv.URL+"/demo.tar.gz"))
+	_, err := src.Fetch(context.Background(), testTenant, refFor("demo", "sha256:"+strings.Repeat("0", 64), srv.URL+"/demo.tar.gz"))
 	if !errors.Is(err, skills.ErrHostNotAllowed) {
 		t.Fatalf("Fetch error = %v, want ErrHostNotAllowed", err)
 	}
@@ -298,7 +299,7 @@ func TestCacheHitSkipsFetch(t *testing.T) {
 	cache := mustCache(t)
 	src := newSignedSource(t, []string{hostOf(t, srv.URL)}, cache, nil)
 
-	first, err := src.Fetch(context.Background(), refFor("demo", hash, srv.URL+"/demo.tar.gz"))
+	first, err := src.Fetch(context.Background(), testTenant, refFor("demo", hash, srv.URL+"/demo.tar.gz"))
 	if err != nil {
 		t.Fatalf("first Fetch: %v", err)
 	}
@@ -309,7 +310,7 @@ func TestCacheHitSkipsFetch(t *testing.T) {
 
 	// The second URL is deliberately on a host the allowlist refuses: the
 	// cache is consulted before the URL, so no request may be made.
-	second, err := src.Fetch(context.Background(), refFor("demo", hash, "https://not-allowed.example/demo.tar.gz?sig=x"))
+	second, err := src.Fetch(context.Background(), testTenant, refFor("demo", hash, "https://not-allowed.example/demo.tar.gz?sig=x"))
 	if err != nil {
 		t.Fatalf("second Fetch (cache): %v", err)
 	}
@@ -335,10 +336,10 @@ func TestURLNeverLogged(t *testing.T) {
 	var logs bytes.Buffer
 	src := newSignedSource(t, []string{hostOf(t, srv.URL)}, mustCache(t), &logs)
 
-	if _, err := src.Fetch(context.Background(), refFor("demo", hash, srv.URL+"/demo.tar.gz?"+secret)); err != nil {
+	if _, err := src.Fetch(context.Background(), testTenant, refFor("demo", hash, srv.URL+"/demo.tar.gz?"+secret)); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if _, err := src.Fetch(context.Background(), refFor("demo", "sha256:"+strings.Repeat("1", 64), srv.URL+"/demo.tar.gz?"+secret)); !errors.Is(err, skills.ErrHashMismatch) {
+	if _, err := src.Fetch(context.Background(), testTenant, refFor("demo", "sha256:"+strings.Repeat("1", 64), srv.URL+"/demo.tar.gz?"+secret)); !errors.Is(err, skills.ErrHashMismatch) {
 		t.Fatalf("mismatch Fetch error = %v", err)
 	}
 
@@ -374,3 +375,7 @@ func craftTarGz(t *testing.T, header tar.Header, body string) []byte {
 	}
 	return buf.Bytes()
 }
+
+// testTenant is the verified tenant key the source tests fetch for. Sources
+// without per-tenant state ignore it.
+var testTenant = tenancy.KeyFor("https://issuer.test", "t1")

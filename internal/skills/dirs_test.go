@@ -112,7 +112,7 @@ func TestSkillsDirList(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fsys, err := source.Fetch(context.Background(), authn.SkillRef{Name: dir.Name, Hash: hashed.Hash})
+			fsys, err := source.Fetch(context.Background(), testTenant, authn.SkillRef{Name: dir.Name, Hash: hashed.Hash})
 			if err != nil {
 				t.Fatalf("DirSource.Fetch(%s): %v", dir.Name, err)
 			}
@@ -153,7 +153,7 @@ func TestSkillsDirList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = skills.NewDirSource(first, second).Fetch(context.Background(), authn.SkillRef{Name: "alpha", Hash: hashed.Hash})
+		_, err = skills.NewDirSource(first, second).Fetch(context.Background(), testTenant, authn.SkillRef{Name: "alpha", Hash: hashed.Hash})
 		if err == nil {
 			t.Fatal("DirSource fetched a skill name present in two directories")
 		}
@@ -181,7 +181,7 @@ func TestSkillsDirList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := skills.NewDirSource(root).Fetch(context.Background(), authn.SkillRef{Name: "beta", Hash: hashed.Hash}); err != nil {
+		if _, err := skills.NewDirSource(root).Fetch(context.Background(), testTenant, authn.SkillRef{Name: "beta", Hash: hashed.Hash}); err != nil {
 			t.Fatalf("single-root DirSource.Fetch: %v", err)
 		}
 	})

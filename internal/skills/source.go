@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // maxBundleBytes is the largest skill bundle a source accepts, both compressed
@@ -63,11 +64,15 @@ var (
 // FS is rooted at the skill's own directory: it contains SKILL.md and the
 // skill's resources, and nothing above it.
 //
+// tk is the tenant key from the verified run, never a request value. A source
+// that keeps per-tenant state (the shared skill store) addresses it by tk; one
+// that has none ignores it.
+//
 // Every implementation verifies the bundle's skill hash against ref.Hash
 // before returning it. A source that cannot check the hash has no business
 // returning a bundle: the token's hash is what makes a version approved.
 type Source interface {
-	Fetch(ctx context.Context, ref authn.SkillRef) (fs.FS, error)
+	Fetch(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, error)
 }
 
 // SourceConfig configures SignedURLSource.
@@ -123,7 +128,7 @@ func NewSignedURLSource(cfg SourceConfig) *SignedURLSource {
 
 // Fetch downloads ref.URL unless ref.Hash is already cached, verifies the
 // bundle's canonical hash and installs it in the cache.
-func (s *SignedURLSource) Fetch(ctx context.Context, ref authn.SkillRef) (fs.FS, error) {
+func (s *SignedURLSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
 	if err := validateNameHash(ref); err != nil {
 		return nil, err
 	}
@@ -281,7 +286,7 @@ func NewDirSource(roots ...string) *DirSource { return &DirSource{roots: roots} 
 // Fetch reads <root>/<name> from the one root that holds it, verifies its
 // canonical hash and returns it. A name present in two roots is refused, as
 // LoadCatalogDirs refuses it.
-func (s *DirSource) Fetch(_ context.Context, ref authn.SkillRef) (fs.FS, error) {
+func (s *DirSource) Fetch(_ context.Context, _ tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
 	if err := validateNameHash(ref); err != nil {
 		return nil, err
 	}
@@ -340,7 +345,7 @@ func NewEndpointSource(endpoint, token string, cache *Cache, logger *slog.Logger
 }
 
 // Fetch downloads, verifies and caches one skill bundle.
-func (s *EndpointSource) Fetch(ctx context.Context, ref authn.SkillRef) (fs.FS, error) {
+func (s *EndpointSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
 	if err := validateNameHash(ref); err != nil {
 		return nil, err
 	}
