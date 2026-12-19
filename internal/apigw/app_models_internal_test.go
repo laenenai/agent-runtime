@@ -24,6 +24,7 @@ func unpinnedRegistryForListModels(t *testing.T) *appauth.Registry {
 	doc := `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     dev: true
 `
@@ -75,6 +76,7 @@ func TestListModelsAuthRefusesProductionUnpinnedIssuerInKV(t *testing.T) {
 		"deployment_id": "agent-runtime:test",
 		"generation":    uint64(1),
 		"iss":           "https://app.example",
+		"name":          "app-example",
 		"jwks_url":      "https://app.example/jwks.json",
 	}
 	data, err := json.Marshal(rec)

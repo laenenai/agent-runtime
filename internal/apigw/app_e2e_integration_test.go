@@ -192,7 +192,7 @@ func e2eSettings(version uint64, ceiling labels.Label, modelCalls uint32) appaut
 func e2eRegistry(t *testing.T, app *appfake.App, deployment string) *appauth.Registry {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
-	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n    capabilities:\n      context:\n        endpoint: %q\n        audience: kin-skills\n      signals:\n        endpoint: %q\n        audience: signals-aud\n      landing:\n        endpoint: %q\n        audience: landing-aud\n",
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    name: app\n    jwks_url: %q\n    dev: true\n    capabilities:\n      context:\n        endpoint: %q\n        audience: kin-skills\n      signals:\n        endpoint: %q\n        audience: signals-aud\n      landing:\n        endpoint: %q\n        audience: landing-aud\n",
 		deployment, e2eIss, app.JWKSURL(), app.Endpoint(), app.Endpoint(), app.Endpoint())
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
@@ -621,7 +621,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 	// 4. A call token minted for GetThreadSettings is accepted by the fake App,
 	// and the document it answers verifies.
 	call, err := appauth.MintCall(w.signer, e2eDeployment, appauth.RunBinding{
-		App:    e2eIss,
+		App:    tenancy.IssuerKeyFor(e2eIss).String(),
 		Sub:    e2ePerson,
 		Tenant: e2eTenant,
 		Thread: e2eThread,

@@ -70,6 +70,40 @@ service RunLanding {
   }
 }
 
+// RunSignals receives a run's pushed signals (README §17). Only an app whose
+// issuer entry has the signals capability implements it; the runtime pushes
+// to no other app.
+service RunSignals {
+  // ReportRunSignal delivers one signal of a run from the runtime's durable
+  // outbox, at least once and in seq order, at most one in flight per run
+  // (README §17). The app checks signal_id before seq: a known signal_id
+  // answers DUPLICATE, a seq not greater than the last one applied for the
+  // run answers STALE, anything else is applied and answers ACCEPTED; all
+  // three end that signal's delivery. The app deduplicates on (deployment,
+  // run, signal_id), never on the call token's jti, so a re-send changes
+  // nothing: IDEMPOTENT. The call token binds the body: its sig claim is the
+  // signal_id and its sseq claim the seq (README §2.5). The app recomputes
+  // signal_id from run_id and the body's transition and refuses as
+  // AGENTS_ERROR_INVALID_ARGUMENT a request whose recomputed signal_id,
+  // signal_id and the token's sig are not all equal, or whose seq differs
+  // from the token's sseq; it does so before checking signal_id or seq
+  // against what it has applied. A body whose mjti or run_id differs from
+  // the call token's run binding is refused the same way; an
+  // unknown, out-of-window or shredded run's mjti fails the call token
+  // (AGENTS_ERROR_UNAUTHENTICATED, README §2.9). Accepted until
+  // max(the run's maximum life, held_until) plus 24 hours (README §2.9),
+  // also after a cancel (README §10a). Scope: run.signal.
+  rpc ReportRunSignal(ReportRunSignalRequest) returns (ReportRunSignalResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (kin.method) = {
+      errors: "AGENTS_ERROR_UNAUTHENTICATED"
+      errors: "AGENTS_ERROR_INVALID_ARGUMENT"
+      errors: "AGENTS_ERROR_RATE_LIMITED"
+      errors: "AGENTS_ERROR_UNAVAILABLE"
+    };
+  }
+}
+
 // AgentsError lists every documented refusal of this package. A refusal
 // travels as the Connect code named on the value, with a app.v1.DomainError
 // detail whose code is the value's suffix in lower case.
@@ -85,7 +119,10 @@ enum AgentsError {
     connect_code: "unauthenticated"
     guidance: "Mint a fresh call token with the scope this method names."
   }];
-  // The request breaks a declared bound.
+  // The request breaks a declared bound. For ReportRunSignal also: the body's
+  // mjti or run_id differs from the call token's run binding, or its
+  // recomputed signal_id, signal_id, the token's sig, seq and the token's
+  // sseq disagree (README §17).
   AGENTS_ERROR_INVALID_ARGUMENT = 2 [(kin.error) = {
     connect_code: "invalid_argument"
     guidance: "Fix the field named in the detail; the value is never echoed."
@@ -122,10 +159,10 @@ enum AgentsError {
     guidance: "Retry after the delay in the Retry-After header."
   }];
   // Kin cannot answer now. GetRunContext fails the run start closed;
-  // LandRun is retried.
+  // LandRun and ReportRunSignal are retried.
   AGENTS_ERROR_UNAVAILABLE = 9 [(kin.error) = {
     connect_code: "unavailable"
-    guidance: "GetRunContext: fail closed. LandRun: retry with backoff."
+    guidance: "GetRunContext: fail closed. LandRun, ReportRunSignal: retry with backoff."
   }];
   // GetRunContext in resume mode only: the asker's rights, the grant, or an
   // item of the held run's read set changed since the run was held (README
@@ -414,13 +451,15 @@ message PendingAction {
       pattern: "^[A-Za-z0-9._:-]+$"
     }
   ];
-  // Tool is the qualified tool name.
+  // Tool is the tool's name as the approval.requested event carried it: a
+  // qualified name (README §12c, including TG-3's <provider>/<tool>), or
+  // until R2 the runtime's own name. Printable ASCII only (README §17).
   string tool = 2 [
     (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
     (buf.validate.field).required = true,
     (buf.validate.field).string = {
       max_len: 128
-      pattern: "^(builtin|app|mcp/con_[0-9A-HJKMNP-TV-Z]{26})/[a-z0-9][a-z0-9._-]{0,62}$"
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
     }
   ];
   // ActionHash is the action hash v1 (README §9.1).
@@ -450,5 +489,252 @@ message LandRunResponse {
         "pending"
       ]
     }
+  ];
+}
+
+// ReportRunSignalRequest is one run signal (README §17). Pending signals are
+// sealed under the run key in the runtime; the app stores them sealed, and
+// neither side puts a field of this message in a log, span or metric label.
+message ReportRunSignalRequest {
+  // SignalId is "sg_" + the first 32 lowercase hex characters of
+  // sha256(run_id || 0x00 || transition), where transition is
+  // "approval_requested/<approval_id>",
+  // "approval_resolved/<approval_id>/<outcome>" or "run_stopped". It is
+  // stable across retries, replays and re-enqueues.
+  string signal_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 35
+      pattern: "^sg_[0-9a-f]{32}$"
+    }
+  ];
+  // RunId is the runtime's run id. A signal can arrive before the app has
+  // the SendMessage response; the app then binds the run id from the first
+  // signal it accepts for the call token's mjti.
+  string run_id = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Mjti is the jti of the message token that started the run; it must equal
+  // the call token's mjti.
+  string mjti = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Seq is the signal's per-run sequence, assigned by the run's outbox:
+  // strictly increasing per run, with gaps, in the order the states changed.
+  // The app compares it as "greater than the last applied", never "the next
+  // one". From 1 to 2^53 - 1: it also travels as the call token's sseq
+  // claim, a JWT number (README §17).
+  uint64 seq = 4 [(buf.validate.field).uint64 = {
+    gte: 1
+    lte: 9007199254740991
+  }];
+  // Body is the signal. Exactly one is set.
+  oneof body {
+    option (buf.validate.oneof).required = true;
+    // ApprovalRequested is a new pending approval.
+    ApprovalRequestedSignal approval_requested = 5;
+    // ApprovalResolved is an approval's change of state.
+    ApprovalResolvedSignal approval_resolved = 6;
+    // RunStopped is a run that ended other than by a normal finish.
+    RunStoppedSignal run_stopped = 7;
+  }
+}
+
+// ApprovalRequestedSignal is a pending approval (README §9, §17). The same
+// content is in the run's approval.requested event for live viewing. The app
+// shows the card only to approvers cleared for label.
+message ApprovalRequestedSignal {
+  // ApprovalId is the pending approval's id, as approval.requested carries it
+  // and as an app-approval+jwt names it in its approval claim.
+  string approval_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Tool is the tool's qualified name (README §12c, including TG-3's
+  // <provider>/<tool>), exactly the string action_hash covers; until the
+  // runtime's phase R2 maps qualified names, the runtime's own tool name
+  // (README §17, interim). The pattern admits all three and nothing but
+  // ASCII letters, digits and . _ : / -, so no control, bidi or zero-width
+  // character can make a destructive tool read as another on an approval
+  // card.
+  string tool = 2 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+    }
+  ];
+  // ArgumentsJson is the tool call's arguments object as JSON text: its JCS
+  // form under the README §9.1 profile, exactly the arguments action_hash
+  // covers. It is a string, not a google.protobuf.Struct, so the value
+  // reaches the app byte for byte: a Struct reorders nothing it must keep
+  // but drops what the §9.1 profile must refuse (duplicate keys, lone
+  // surrogates, unsafe numbers) and may re-render numbers, so the app could
+  // not recompute the hash over what the runtime hashed. The app recomputes
+  // action_hash by parsing this text under the §9.1 profile and
+  // canonicalising {"v":1,"tool":tool,"arguments":<it>}; a mismatch is not
+  // shown. The arguments may carry data at the run's label. At most 65,536
+  // characters: the runtime refuses a larger tool call before it asks
+  // (arguments_too_large, README §9.1).
+  string arguments_json = 3 [
+    (kin.field) = {sensitivity: SENSITIVITY_PERSONAL},
+    (buf.validate.field).string = {
+      min_len: 2
+      max_len: 65536
+    }
+  ];
+  // ActionHash is the action hash v1 (README §9.1) over exactly tool and
+  // arguments_json.
+  string action_hash = 4 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 71
+      pattern: "^sha256:[0-9a-f]{64}$"
+    }
+  ];
+  // Label is the run's current label.
+  app.threads.v1.SensitivityLabel label = 5 [(buf.validate.field).required = true];
+  // Confirmation is the phrase a person must type to approve a destructive
+  // tool, generated by the runtime, never by the model; empty for any other
+  // tool. An approving app-approval+jwt carries it in its confirmation claim.
+  // Printable ASCII, at most 200 characters: a person reads it and types it.
+  string confirmation = 6 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).string = {
+      max_len: 200
+      pattern: "^[\\x20-\\x7E]{0,200}$"
+    }
+  ];
+  // ExpiresAt is when the pending approval stops waiting
+  // (approval_wait_seconds after the request).
+  google.protobuf.Timestamp expires_at = 7 [(buf.validate.field).required = true];
+}
+
+// ApprovalOutcome is the state an approval moved to (README §17).
+enum ApprovalOutcome {
+  // Not set; refused.
+  APPROVAL_OUTCOME_UNSPECIFIED = 0;
+  // An app-approval+jwt decided it (pending or held to decided).
+  APPROVAL_OUTCOME_DECIDED = 1;
+  // The run landed awaiting it and holds it (pending to held, README §9a).
+  APPROVAL_OUTCOME_HELD = 2;
+  // A cancel, an end_thread or another final outcome of the run withdrew it
+  // (pending or held to cancelled).
+  APPROVAL_OUTCOME_CANCELLED = 3;
+  // Its wait or hold ran out, or the signals capability was removed
+  // (pending or held to expired).
+  APPROVAL_OUTCOME_EXPIRED = 4;
+}
+
+// ApprovalResolvedSignal is an approval's change of state (README §17).
+message ApprovalResolvedSignal {
+  // ApprovalId is the approval's id, as approval_requested carried it.
+  string approval_id = 1 [
+    (kin.field) = {sensitivity: SENSITIVITY_PUBLIC},
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    }
+  ];
+  // Outcome is the state the approval moved to.
+  ApprovalOutcome outcome = 2 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).enum = {defined_only: true}
+  ];
+}
+
+// RunStopOutcome is how a stopped run ended (README §17). A normal finish
+// pushes no signal, so it has no value here.
+enum RunStopOutcome {
+  // Not set; refused.
+  RUN_STOP_OUTCOME_UNSPECIFIED = 0;
+  // The run ended cancelled and does not land (README §10a, §12.5): reasons
+  // stopped_by_app, thread_ended and stopped_by_operator.
+  RUN_STOP_OUTCOME_CANCELLED = 1;
+  // The runtime stopped the run: reasons limit_steps, limit_time, policy,
+  // controls_unavailable and decision_delivery_failed.
+  RUN_STOP_OUTCOME_STOPPED = 2;
+  // The run failed: reason failed. A receiver refuses an outcome that does
+  // not match the reason (AGENTS_ERROR_INVALID_ARGUMENT).
+  RUN_STOP_OUTCOME_FAILED = 3;
+}
+
+// RunStopReason is why a run stopped: README §17's closed list.
+enum RunStopReason {
+  // Not set; refused.
+  RUN_STOP_REASON_UNSPECIFIED = 0;
+  // The app's cancel_run (README §10a).
+  RUN_STOP_REASON_STOPPED_BY_APP = 1;
+  // The app's end_thread.
+  RUN_STOP_REASON_THREAD_ENDED = 2;
+  // An operator's kill.
+  RUN_STOP_REASON_STOPPED_BY_OPERATOR = 3;
+  // The run used its model_calls.
+  RUN_STOP_REASON_LIMIT_STEPS = 4;
+  // The run reached limits.seconds or max_run_seconds.
+  RUN_STOP_REASON_LIMIT_TIME = 5;
+  // A policy stopped the run.
+  RUN_STOP_REASON_POLICY = 6;
+  // The runtime could not read the controls in force, so it stopped closed.
+  RUN_STOP_REASON_CONTROLS_UNAVAILABLE = 7;
+  // An approval decision could not be delivered to the run.
+  RUN_STOP_REASON_DECISION_DELIVERY_FAILED = 8;
+  // Any other failure.
+  RUN_STOP_REASON_FAILED = 9;
+}
+
+// RunStoppedSignal is a run that ended other than by a normal finish (README
+// §17). A pending approval of the run is always resolved, by an
+// approval_resolved with a lower seq, before it.
+message RunStoppedSignal {
+  // Outcome is how the run ended.
+  RunStopOutcome outcome = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).enum = {defined_only: true}
+  ];
+  // Reason is why it ended.
+  RunStopReason reason = 2 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).enum = {defined_only: true}
+  ];
+}
+
+// ReportRunSignalResponse is the app's acknowledgement. Every result ends the
+// signal's delivery; the runtime then sends the run's next signal.
+message ReportRunSignalResponse {
+  // Result is what the app did with the signal.
+  enum Result {
+    // Not set; the runtime treats it as a failed attempt and retries.
+    RESULT_UNSPECIFIED = 0;
+    // The signal was new and its seq greater than the last applied: applied.
+    RESULT_ACCEPTED = 1;
+    // The signal_id is already known (checked before seq): nothing changed.
+    RESULT_DUPLICATE = 2;
+    // The seq is not greater than one already applied: nothing changed; the
+    // app counts and audits it as an anomaly.
+    RESULT_STALE = 3;
+  }
+  // Result is what the app did with the signal.
+  Result result = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).enum = {defined_only: true}
   ];
 }

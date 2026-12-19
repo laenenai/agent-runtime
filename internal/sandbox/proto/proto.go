@@ -7,6 +7,10 @@
 // unchecked subject builder: each one returns "" for an ID that fails
 // natsx.ValidID, because a malformed ID must never address another node's or
 // tenant's stream.
+//
+// The frames and limits envd needs live in internal/sandbox/wire, which has no
+// key-handling or NATS dependencies, and are re-exported here as aliases so
+// node and bridge code keeps one vocabulary.
 package proto
 
 import (
@@ -14,21 +18,23 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 const (
 	// EnvdVsockPort is the vsock port envd listens on inside a sandbox VM.
-	EnvdVsockPort = 5000
+	EnvdVsockPort = wire.EnvdVsockPort
 
 	// MaxStreamBytes caps what the LLM sees of one output stream. Anything
 	// longer stays in the object store and is referenced by key.
-	MaxStreamBytes = 32768
+	MaxStreamBytes = wire.MaxStreamBytes
 
 	// DefaultExecTimeout applies when a request asks for none.
-	DefaultExecTimeout = 120 * time.Second
+	DefaultExecTimeout = wire.DefaultExecTimeout
 	// MaxExecTimeout is the hard ceiling; longer requests are clamped.
-	MaxExecTimeout = 600 * time.Second
+	MaxExecTimeout = wire.MaxExecTimeout
 )
 
 // SubjCreate is the work-queue subject a SandboxSession uses to ask any node
@@ -37,36 +43,19 @@ const SubjCreate = "sandbox.sessions.create"
 
 // ExecRequest asks envd to run code in the sandbox. Lang is "bash" (a fresh
 // process per call) or "python" (the session's persistent kernel).
-type ExecRequest struct {
-	Lang       string `json:"lang"`
-	Code       string `json:"code"`
-	TimeoutSec int    `json:"timeout_sec,omitempty"`
-}
+type ExecRequest = wire.ExecRequest
 
 // OutputFrame is one NDJSON line of an exec response: a chunk of stdout or
 // stderr, or the final frame carrying Exit.
-type OutputFrame struct {
-	Stream string    `json:"stream,omitempty"`
-	Data   string    `json:"data,omitempty"`
-	Exit   *ExitInfo `json:"exit,omitempty"`
-}
+type OutputFrame = wire.OutputFrame
 
 // ExitInfo is how an exec finished.
-type ExitInfo struct {
-	Code            int  `json:"code"`
-	TimedOut        bool `json:"timed_out,omitempty"`
-	KernelRestarted bool `json:"kernel_restarted,omitempty"`
-}
+type ExitInfo = wire.ExitInfo
 
 // FileInfo describes one entry under the workspace root. Path is relative to
 // the root and slash-separated. ModTime is the file's modification time, which
 // the runtime uses to report files a run changed but did not export.
-type FileInfo struct {
-	Path    string    `json:"path"`
-	Size    int64     `json:"size"`
-	IsDir   bool      `json:"is_dir,omitempty"`
-	ModTime time.Time `json:"mod_time,omitempty"`
-}
+type FileInfo = wire.FileInfo
 
 // CreateMsg asks a node to create one sandbox session. SessionID, TenantKey
 // and Image are validated by the receiving node: the session ID names a VM, a
@@ -75,15 +64,17 @@ type FileInfo struct {
 // prefix and RunID names the artifact prefix; both are validated where they
 // reach an object key.
 type CreateMsg struct {
-	SessionID   string        `json:"session_id"`
-	TenantKey   tenancy.Key   `json:"tenant_key"`
-	Thread      string        `json:"thread"`
-	Image       string        `json:"image"`
-	AwakeableID string        `json:"awakeable_id"`
-	IdleTimeout time.Duration `json:"idle_timeout,omitempty"`
-	MaxLifetime time.Duration `json:"max_lifetime,omitempty"`
-	ExpiresAt   time.Time     `json:"expires_at,omitempty"`
-	Files       []StageFile   `json:"files,omitempty"`
+	SessionID string      `json:"session_id"`
+	TenantKey tenancy.Key `json:"tenant_key"`
+	Thread    string      `json:"thread"`
+	Image     string      `json:"image"`
+	// AppName is the app label for the sandbox start metric (TEL-1).
+	AppName     telemetry.AppName `json:"app_name,omitempty"`
+	AwakeableID string            `json:"awakeable_id"`
+	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
+	MaxLifetime time.Duration     `json:"max_lifetime,omitempty"`
+	ExpiresAt   time.Time         `json:"expires_at,omitempty"`
+	Files       []StageFile       `json:"files,omitempty"`
 
 	// WorkspaceKey is the thread's DEK for the workspace objects this node
 	// will stage, write and read. It is never part of the message struct's

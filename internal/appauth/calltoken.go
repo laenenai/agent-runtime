@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -28,8 +29,8 @@ type Act struct {
 }
 
 // RunBinding is the run context a call token copies from the message token and
-// the verified thread settings. App is the issuer entry's iss, carried as the
-// call token's `app` claim.
+// the verified thread settings. App is the issuer's app key ap_… (§12d.2),
+// carried as the call token's `app` claim.
 type RunBinding struct {
 	App    string
 	Sub    string
@@ -160,8 +161,8 @@ func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope 
 // ids in a signed object, not NATS subjects, so the contract's own shape is
 // the right bound.
 func (b RunBinding) validate() error {
-	if b.App == "" {
-		return fmt.Errorf("appauth: call binding app is empty: %w", ErrRefused)
+	if _, err := tenancy.ParseIssuerKey(b.App); err != nil {
+		return fmt.Errorf("appauth: call binding app: %w", ErrRefused)
 	}
 	for _, id := range []struct{ name, value string }{
 		{"sub", b.Sub},

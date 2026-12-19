@@ -2605,6 +2605,70 @@
       "then": "after an endpoint or audience change of signals (suspension), no ReportRunSignal call is made, no pending signal is dropped and a held approval stays held until held_until; once the capability is effective again the pending signals are delivered in seq order; only removal drops signals and expires held approvals"
     },
     {
+      "id": "SIG-26",
+      "section": "9.1",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a tool call needing approval whose arguments' JCS form is 65,537 characters is refused with arguments_too_large (no approval is created and no signal is pushed), while one of 65,536 characters, counted as code points, is asked; the app refuses an approval_requested whose arguments_json exceeds 65,536 characters with invalid_argument"
+    },
+    {
+      "id": "SIG-27",
+      "section": "9.1",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "arguments nested 65 deep are refused with too_deep (no approval is created and no signal is pushed), arguments nested 64 deep are asked, and brackets inside strings do not count"
+    },
+    {
+      "id": "SIG-28",
+      "section": "17",
+      "side": "app",
+      "phase": "R3",
+      "status": "stub",
+      "then": "an approval_requested signal or a LandRun PendingAction whose tool contains a control character, a bidi control (U+202E) or a zero-width character (U+200B) is refused with invalid_argument; write_file, mcp/con_<ULID>/notes_delete and a TG-3 <provider>/<tool> name are accepted"
+    },
+    {
+      "id": "SIG-29",
+      "section": "9",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a confirmation outside printable ASCII (an accented letter, U+202E, U+200B or a tab) is refused in an approval_requested signal (invalid_argument), in an app-approval+jwt and in ApproveRequest; the runtime never generates such a phrase (a target value outside printable ASCII gets the random code)"
+    },
+    {
+      "id": "SIG-30",
+      "section": "17",
+      "side": "app",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a ReportRunSignal whose call token's sig differs from the request's signal_id is refused with invalid_argument before signal_id or seq is checked against applied signals"
+    },
+    {
+      "id": "SIG-31",
+      "section": "17",
+      "side": "app",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a ReportRunSignal whose call token's sseq differs from the request's seq is refused with invalid_argument, so a captured token cannot re-post its signal with a larger seq"
+    },
+    {
+      "id": "SIG-32",
+      "section": "17",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a ReportRunSignal with seq 0 or 9007199254740992 (2^53) is refused with invalid_argument and 9007199254740991 is accepted; a run.signal call token without sig or sseq, or with sseq outside 1..2^53-1, is refused, and a call token of another scope carrying sig or sseq is refused"
+    },
+    {
+      "id": "SIG-33",
+      "section": "17",
+      "side": "app",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a ReportRunSignal whose signal_id, recomputed from run_id and the body's transition, differs from the request's signal_id (for example an approval_resolved whose outcome was changed) is refused with invalid_argument, even when the token's sig equals the request's signal_id"
+    },
+    {
       "id": "AUD-5",
       "section": "2.6",
       "side": "both",
@@ -2675,6 +2739,222 @@
       "phase": "R3",
       "status": "stub",
       "then": "an output grant whose host is not on OUTPUT_URL_HOSTS is refused; an allowlisted host that resolves to loopback, link-local (169.254.169.254, fe80::/10), unspecified, 0.0.0.0/8 or multicast is refused after resolution and never connected to; the upload dials the checked address; a 3xx answer is not followed; an http URL or one with userinfo is refused; max_bytes above 5368709120 is refused"
+    },
+    {
+      "id": "TGW-1",
+      "section": "12f.1",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a tool token without a valid app claim (absent, malformed, an unknown ap_) is refused for an app view"
+    },
+    {
+      "id": "TGW-2",
+      "section": "12f.1",
+      "side": "both",
+      "phase": "TG",
+      "status": "stub",
+      "then": "an app's tools endpoint receives a call token with exactly the §12f.1 claims (typ runtime-tool+jwt, aud = its tools audience, app = its own ap_ key, act {kind: tool, name: app/<tool>}, scope = the bare tool name, args, jti, mjti); the app refuses any other app"
+    },
+    {
+      "id": "TGW-3",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "app A's run cannot list or call app B's tools (not_found-shaped refusal, identical to an absent tool)"
+    },
+    {
+      "id": "TGW-4",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "an app stop of app/<tool> for tenant T hides and refuses the tool for T only"
+    },
+    {
+      "id": "TGW-5",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "an operator tool.<qualified> stop hides and refuses the tool for every app"
+    },
+    {
+      "id": "TGW-6",
+      "section": "12f.4",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a provider with auth: none or a secret mode never receives the runtime tool token"
+    },
+    {
+      "id": "TGW-7",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a redirect from an upstream is not followed; a loopback or metadata address is refused at dial"
+    },
+    {
+      "id": "TGW-8",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "the operator's approval policy overrides an upstream readOnlyHint"
+    },
+    {
+      "id": "TGW-9",
+      "section": "2.2",
+      "side": "both",
+      "phase": "TG",
+      "status": "stub",
+      "then": "the app's tools policy in the issuer entry decides approval; the app's own annotations never do"
+    },
+    {
+      "id": "TGW-10",
+      "section": "2.2",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "toolgw is not ready while a watch is stale; calls are refused, not served from old policy"
+    },
+    {
+      "id": "TGW-11",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "wrong typ (including runtime-call+jwt), an iss other than the thread's deployment, or a wrong aud is refused; a runtime-tool+jwt is refused at the §2.5 endpoints"
+    },
+    {
+      "id": "TGW-12",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "an expired token, or one whose exp − iat exceeds 60 s (beyond the §2.7 leeway), is refused"
+    },
+    {
+      "id": "TGW-13",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "an unknown kid triggers at most one JWKS refetch (pinned URL for that deployment id), then is refused"
+    },
+    {
+      "id": "TGW-14",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a reused jti is refused"
+    },
+    {
+      "id": "TGW-15",
+      "section": "12f.3",
+      "side": "both",
+      "phase": "TG",
+      "status": "stub",
+      "then": "arguments changed after minting (any byte of the canonical form) fail the args check; arguments forwarded unchanged by toolgw pass"
+    },
+    {
+      "id": "TGW-16",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "scope different from the called tool's name is refused"
+    },
+    {
+      "id": "TGW-17",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "an unknown mjti, or a thread that has ended, is refused"
+    },
+    {
+      "id": "TGW-18",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a sub without the right to the tool in that tenant and space is refused; a label the tool's maximum sensitivity does not cover is refused; results carry labels (§11.2)"
+    },
+    {
+      "id": "TGW-19",
+      "section": "12f.3",
+      "side": "both",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a tool whose policy requires approval is refused without an approval id, or with one that does not name a decided approval for that run and action hash"
+    },
+    {
+      "id": "TGW-20",
+      "section": "12f.2",
+      "side": "runtime",
+      "phase": "TG",
+      "status": "stub",
+      "then": "the list token carries typ runtime-tool-list+jwt and exactly the §12f.2 claims (no sub); the catalogue is cached per (app, tenant, generation); colliding and malformed names are dropped; app tools are intersected with allowed_tools"
+    },
+    {
+      "id": "TGW-21",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a list token (runtime-tool-list+jwt) presented on tools/call is refused"
+    },
+    {
+      "id": "TGW-22",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a call token (runtime-tool+jwt) presented on tools/list is refused; any MCP method other than tools/list and tools/call is refused"
+    },
+    {
+      "id": "TGW-23",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "a reused list-token jti is refused"
+    },
+    {
+      "id": "TGW-24",
+      "section": "12f.3",
+      "side": "app",
+      "phase": "TG",
+      "status": "stub",
+      "then": "tools/list for a suspended or unknown tenant is refused"
+    },
+    {
+      "id": "APP-1",
+      "section": "2.5",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a runtime token that must carry app (runtime-call+jwt and its job, connect and sync variants, runtime-tool+jwt, runtime-tool-list+jwt) without an app claim is refused"
+    },
+    {
+      "id": "APP-2",
+      "section": "2.5",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "app set to another issuer's ap_ key is refused; the app compares against its own key computed once from its iss with the §12d.2 recipe"
+    },
+    {
+      "id": "APP-3",
+      "section": "2.5",
+      "side": "both",
+      "phase": "R3",
+      "status": "stub",
+      "then": "app given as an iss URL (the form the runtime emitted before change A-1) is refused"
     }
   ]
 }

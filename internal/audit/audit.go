@@ -52,9 +52,11 @@ const Schema = "agent-runtime.audit.run.v1"
 
 // Outcomes a run can end with.
 const (
-	OutcomeFinished  = "finished"
-	OutcomeError     = "error"
-	OutcomeCancelled = "cancelled"
+	OutcomeFinished         = "finished"
+	OutcomeError            = "error"
+	OutcomeCancelled        = "cancelled"
+	OutcomeAwaitingApproval = "awaiting_approval"
+	OutcomeRefused          = "refused"
 )
 
 // RunRecord is one run's content-free audit record.
@@ -66,8 +68,11 @@ type RunRecord struct {
 	Run        string      `json:"run"`
 	StartedAt  time.Time   `json:"started_at"`
 	FinishedAt time.Time   `json:"finished_at"`
-	// Outcome is finished, error or cancelled.
+	// Outcome is finished, error, cancelled, awaiting_approval or refused.
 	Outcome string `json:"outcome"`
+	// RefusalReason is the fixed refusal code when Outcome is refused. It
+	// carries a bounded reason, never content.
+	RefusalReason string `json:"refusal_reason,omitempty"`
 	// Models is the set of models the run called, in first-use order.
 	Models []string `json:"models,omitempty"`
 	// Skills is the set of skills the run activated.

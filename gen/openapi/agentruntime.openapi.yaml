@@ -508,10 +508,13 @@ components:
         confirmation:
           type: string
           title: confirmation
+          maxLength: 200
+          pattern: ^[\x20-\x7E]{0,200}$
           description: |-
             Confirmation is the typed phrase the approval.requested event showed.
              It is required for a destructive tool's approved=true answer and is
              ignored otherwise. The phrase comes from the runtime, never the model.
+             Printable ASCII, at most 200 characters (README §9).
         appApproval:
           type: string
           title: app_approval
@@ -651,6 +654,51 @@ components:
       title: GetArtifactRequest
       additionalProperties: false
       description: GetArtifactRequest asks for one exported artifact.
+    laenenai.agentruntime.v1.GetRunStatusRequest:
+      type: object
+      properties:
+        tenant:
+          type: string
+          title: tenant
+          description: |-
+            Tenant is the app's opaque organisation id the run belongs to, as in the
+             run's message token and an app-watch+jwt's tenant claim. The run must
+             belong to it (by tenant key, issuer included); otherwise the answer is
+             not_found.
+        runId:
+          type: string
+          title: run_id
+          description: RunId names the run, as SendMessage returned it. The server validates it.
+      title: GetRunStatusRequest
+      additionalProperties: false
+      description: GetRunStatusRequest names one run of the calling app.
+    laenenai.agentruntime.v1.GetRunStatusResponse:
+      type: object
+      properties:
+        state:
+          title: state
+          description: State is where the run is.
+          $ref: '#/components/schemas/laenenai.agentruntime.v1.GetRunStatusResponse.State'
+        heldUntil:
+          title: held_until
+          description: |-
+            HeldUntil is when the runtime drops the held run. It is set only when
+             state is STATE_HELD.
+          $ref: '#/components/schemas/google.protobuf.Timestamp'
+      title: GetRunStatusResponse
+      additionalProperties: false
+      description: GetRunStatusResponse is the run's state (README §17).
+    laenenai.agentruntime.v1.GetRunStatusResponse.State:
+      type: string
+      title: State
+      enum:
+        - STATE_UNSPECIFIED
+        - STATE_RUNNING
+        - STATE_AWAITING_APPROVAL
+        - STATE_HELD
+        - STATE_ENDED
+        - STATE_UNKNOWN
+      description: State is where the run is.
     laenenai.agentruntime.v1.InputFile:
       type: object
       properties:
@@ -1578,6 +1626,53 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/laenenai.agentruntime.v1.CancelRunResponse'
+  /laenenai.agentruntime.v1.RunService/GetRunStatus:
+    post:
+      tags:
+        - RunService
+      summary: GetRunStatus
+      description: |-
+        GetRunStatus answers a run's state and nothing else (README §17): no
+         content, no seq and no id beyond the run id. It is for an app's
+         reconciliation: once past its deadline with the signals capability, or by
+         polling without it. The caller is authenticated by the app's service
+         credential alone (mTLS with the client certificate pinned in its issuer
+         entry); there is no signed object. The run must belong to that issuer and
+         to the request's tenant; any other run answers not_found, byte-identical
+         to an absent run. Read-only and idempotent; the listener is POST only.
+      operationId: laenenai.agentruntime.v1.RunService.GetRunStatus
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetRunStatusRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.GetRunStatusResponse'
   /laenenai.agentruntime.v1.RunService/WatchRun:
     post:
       tags:
@@ -1912,7 +2007,9 @@ tags:
   - name: ThreadService
     description: ThreadService is the client-facing entry point for a conversation.
   - name: RunService
-    description: RunService streams a run's events to a viewer and stops a run on request.
+    description: |-
+      RunService streams a run's events to a viewer, stops a run on request and
+       answers a run's state.
   - name: ControlService
     description: |-
       ControlService is the operator's kill switch: it stops and resumes a tool,

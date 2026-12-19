@@ -12,12 +12,11 @@
 package tenancy
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"regexp"
+
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 // ErrInvalidKey is returned when a stored value is not a well-formed tenant
@@ -60,7 +59,7 @@ func (k *Key) UnmarshalJSON(data []byte) error {
 
 // KeyFor derives the tenant key for a verified issuer and tenant id.
 func KeyFor(iss, tenant string) Key {
-	return Key{s: derive("tn_", "tenant", iss, tenant)}
+	return Key{s: core.TenancyKey(iss, tenant)}
 }
 
 // ParseKey validates a key read back from storage. It accepts only
@@ -84,7 +83,7 @@ func (k IssuerKey) IsZero() bool { return k.s == "" }
 
 // IssuerKeyFor derives an issuer key from a verified issuer.
 func IssuerKeyFor(iss string) IssuerKey {
-	return IssuerKey{s: derive("ap_", "issuer", iss)}
+	return IssuerKey{s: core.AppKey(iss)}
 }
 
 // ParseIssuerKey validates an issuer key read back from storage. It accepts
@@ -94,19 +93,4 @@ func ParseIssuerKey(s string) (IssuerKey, error) {
 		return IssuerKey{}, ErrInvalidKey
 	}
 	return IssuerKey{s: s}, nil
-}
-
-func derive(prefix, domain string, parts ...string) string {
-	h := sha256.New()
-	var length [4]byte
-	write := func(s string) {
-		binary.BigEndian.PutUint32(length[:], uint32(len(s))) //nolint:gosec // length prefix is uint32 by definition; issuer and tenant ids are bounded
-		h.Write(length[:])
-		h.Write([]byte(s))
-	}
-	write(domain)
-	for _, p := range parts {
-		write(p)
-	}
-	return prefix + hex.EncodeToString(h.Sum(nil))[:32]
 }

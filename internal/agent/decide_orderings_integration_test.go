@@ -126,7 +126,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 	reader := &toggleApprovalStore{Store: approvals}
 	app := appfake.Start(t, appfake.Options{Iss: authtest.DefaultIssuer, DeploymentID: destructiveDeployment})
 	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
-	issuersDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n",
+	issuersDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    name: app\n    jwks_url: %q\n    dev: true\n",
 		destructiveDeployment, authtest.DefaultIssuer, app.JWKSURL())
 	if err := os.WriteFile(issuersPath, []byte(issuersDoc), 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
@@ -137,6 +137,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 	}
 
 	tool := &approvalTool{}
+	keys := testenv.Keys(t)
 	w := &agent.RunWorkflow{
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        "test-model",
@@ -146,6 +147,8 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		Registry:     tools.NewRegistry(tool),
 		Pub:          events.NewPublisher(js),
 		Audit:        js,
+		JS:           js,
+		Keys:         keys,
 		Records:      records,
 		Approvals:    reader,
 	}
@@ -163,7 +166,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		restate.Reflect(&appSettingsThread{}),
 		restate.Reflect(&runsignals.Object{Approvals: approvals}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
-		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
 	resolver.ing.Store(&ing)
 
@@ -190,7 +193,13 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		t.Fatalf("PutSettings: %v", err)
 	}
 	const runID = "run-decide"
+	// The gateway copies the verified issuer's registry name onto the run.
+	appName, err := telemetry.NewAppName("app")
+	if err != nil {
+		t.Fatalf("NewAppName: %v", err)
+	}
 	in := agent.RunInput{
+		AppName:         appName,
 		Tenant:          "t1",
 		TenantKey:       tk,
 		ThreadID:        internalID,
@@ -395,6 +404,12 @@ func TestDecideOrderings(t *testing.T) {
 		}
 		if got := metricRefusalCount(collect(), "decision_delivery_failed"); got == 0 {
 			t.Errorf("agentruntime.app.refusals{reason=\"decision_delivery_failed\"} = %d, want > 0", got)
+		}
+		// The refusal carries the run's registry name as its app label (TEL-1).
+		for _, p := range collect() {
+			if p.Name == "agentruntime.app.refusals" && p.Labels["reason"] == "decision_delivery_failed" && p.Labels["app"] != "app" {
+				t.Errorf("decision_delivery_failed refusal app = %q, want the registry name app", p.Labels["app"])
+			}
 		}
 	})
 

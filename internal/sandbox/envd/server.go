@@ -33,7 +33,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 // ErrPathEscape is returned by the client when the server refuses a path, and
@@ -143,7 +143,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // handleExec streams NDJSON OutputFrames, the last of which carries Exit.
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
-	var req proto.ExecRequest
+	var req wire.ExecRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -158,7 +158,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 
 	var mu sync.Mutex
-	emit := func(f proto.OutputFrame) {
+	emit := func(f wire.OutputFrame) {
 		mu.Lock()
 		defer mu.Unlock()
 		if err := json.NewEncoder(w).Encode(f); err != nil {
@@ -169,7 +169,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var exit proto.ExitInfo
+	var exit wire.ExitInfo
 	var err error
 	if req.Lang == "python" {
 		exit, err = s.python.exec(r.Context(), req.Code, execTimeout(req.TimeoutSec), emit)
@@ -181,10 +181,10 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		emit(proto.OutputFrame{Exit: &proto.ExitInfo{Code: -1}})
+		emit(wire.OutputFrame{Exit: &wire.ExitInfo{Code: -1}})
 		return
 	}
-	emit(proto.OutputFrame{Exit: &exit})
+	emit(wire.OutputFrame{Exit: &exit})
 }
 
 func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, reqPath string) {
@@ -267,7 +267,7 @@ func (s *Server) handleList(w http.ResponseWriter, reqPath string) {
 	}
 	defer func() { _ = root.Close() }()
 
-	infos := make([]proto.FileInfo, 0, 16)
+	infos := make([]wire.FileInfo, 0, 16)
 	err = fs.WalkDir(root.FS(), name, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -279,7 +279,7 @@ func (s *Server) handleList(w http.ResponseWriter, reqPath string) {
 		if err != nil {
 			return err
 		}
-		infos = append(infos, proto.FileInfo{Path: p, Size: info.Size(), IsDir: d.IsDir(), ModTime: info.ModTime().UTC()})
+		infos = append(infos, wire.FileInfo{Path: p, Size: info.Size(), IsDir: d.IsDir(), ModTime: info.ModTime().UTC()})
 		return nil
 	})
 	if err != nil {
@@ -543,11 +543,11 @@ func methodNotAllowed(w http.ResponseWriter) {
 
 func execTimeout(seconds int) time.Duration {
 	if seconds <= 0 {
-		return proto.DefaultExecTimeout
+		return wire.DefaultExecTimeout
 	}
 	timeout := time.Duration(seconds) * time.Second
-	if timeout > proto.MaxExecTimeout {
-		return proto.MaxExecTimeout
+	if timeout > wire.MaxExecTimeout {
+		return wire.MaxExecTimeout
 	}
 	return timeout
 }

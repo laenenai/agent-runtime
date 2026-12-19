@@ -16,7 +16,7 @@ const commandMaxLife = 300 * time.Second
 // maxControlDurationSeconds is the contract's 30-day cap on a timed stop.
 const maxControlDurationSeconds = 2592000
 
-// maxReasonRunes is the contract's bound on reason and confirmation text.
+// maxReasonRunes is the contract's bound on reason text.
 const maxReasonRunes = 200
 
 // ApprovalCommand is the verified payload of an app-approval+jwt command
@@ -173,7 +173,7 @@ func (w approvalWire) command() (ApprovalCommand, bool) {
 	if w.Confirmation != nil {
 		confirmation = *w.Confirmation
 	}
-	if !utf8.ValidString(confirmation) || utf8.RuneCountInString(confirmation) > maxReasonRunes {
+	if !validConfirmation(confirmation) {
 		return ApprovalCommand{}, false
 	}
 	iat, ok := w.IAT.intIn(1, int64(maxSafeInteger))
@@ -390,4 +390,23 @@ func (w *targetWire) target(action string) (ControlTarget, bool) {
 		return ControlTarget{}, false
 	}
 	return t, true
+}
+
+// maxConfirmationChars bounds the confirmation claim (README §9).
+const maxConfirmationChars = 200
+
+// validConfirmation reports whether a confirmation phrase is printable ASCII
+// of at most 200 characters, ^[\x20-\x7E]{0,200}$ (README §9, change P-1):
+// a person reads and types it, and a bidi or zero-width character could make
+// it read as something else.
+func validConfirmation(s string) bool {
+	if len(s) > maxConfirmationChars {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }

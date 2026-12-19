@@ -87,6 +87,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	watchMaxStreams, err := watchMaxStreamsFromEnv()
+	if err != nil {
+		return err
+	}
 	// App's issuer file is optional: a gateway without it refuses the App
 	// thread RPCs rather than trusting an unverified document. Both settings
 	// travel together, so a half-configured deployment stops at start-up.
@@ -220,6 +224,9 @@ func run() error {
 			// DOCS_ENABLED (default true) serves the API reference at /docs
 			// without a run token; false leaves the routes unregistered.
 			Docs: docs,
+			// WATCH_MAX_STREAMS_PER_ISSUER caps concurrent WatchRun streams
+			// per issuer on this node (default 500).
+			WatchMaxStreamsPerIssuer: watchMaxStreams,
 			// App's signed settings are accepted only from a configured
 			// issuer, and every accepted document must name this deployment.
 			App:          app,
@@ -284,6 +291,21 @@ func docsEnabled() (bool, error) {
 	v, err := strconv.ParseBool(raw)
 	if err != nil {
 		return false, fmt.Errorf("apigw: DOCS_ENABLED: %w", err)
+	}
+	return v, nil
+}
+
+// watchMaxStreamsFromEnv reads WATCH_MAX_STREAMS_PER_ISSUER. Unset means the
+// default; a malformed or non-positive value stops start-up rather than
+// silently changing the cap.
+func watchMaxStreamsFromEnv() (int, error) {
+	raw := os.Getenv("WATCH_MAX_STREAMS_PER_ISSUER")
+	if raw == "" {
+		return apigw.DefaultWatchMaxStreamsPerIssuer, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 1 {
+		return 0, errors.New("apigw: WATCH_MAX_STREAMS_PER_ISSUER must be a positive integer")
 	}
 	return v, nil
 }

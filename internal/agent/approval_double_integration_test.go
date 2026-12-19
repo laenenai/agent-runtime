@@ -126,7 +126,7 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 	}
 	app := appfake.Start(t, appfake.Options{Iss: authtest.DefaultIssuer, DeploymentID: destructiveDeployment})
 	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
-	issuersDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n",
+	issuersDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    name: app\n    jwks_url: %q\n    dev: true\n",
 		destructiveDeployment, authtest.DefaultIssuer, app.JWKSURL())
 	if err := os.WriteFile(issuersPath, []byte(issuersDoc), 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
@@ -204,6 +204,7 @@ func (r *destructiveRun) send(ctx context.Context, t *testing.T) {
 		MJTI:            destructiveMJTI,
 		StartLabel:      settings.Ceiling,
 		StartedSettings: settings,
+		AppName:         testAppName,
 	}, &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}

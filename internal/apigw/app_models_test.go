@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,7 @@ func newListModelsFixture(t *testing.T, js jetstream.JetStream) *listModelsFixtu
 	doc := fmt.Sprintf(`deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     client_cert_sha256: %s
 `, pinA)
@@ -392,6 +394,7 @@ func TestAppListModelsDevLoopbackAllowsUnpinnedIssuer(t *testing.T) {
 	doc := `deployment_id: agent-runtime:test
 issuers:
   - iss: https://app.example
+    name: app-example
     jwks_url: https://app.example/jwks.json
     dev: true
 `
@@ -455,6 +458,7 @@ func TestAppListModelsDuplicatePinsInKVUnauthenticated(t *testing.T) {
 			"deployment_id":      "agent-runtime:test",
 			"generation":         uint64(1),
 			"iss":                iss,
+			"name":               strings.TrimPrefix(strings.TrimPrefix(iss, "https://"), "http://"),
 			"jwks_url":           iss + "/jwks.json",
 			"client_cert_sha256": pinA,
 		})

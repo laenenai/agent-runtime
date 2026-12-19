@@ -129,7 +129,8 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		// Approve authenticates itself: an app_approval command plus the
 		// issuer's pinned certificate (§2.2). Without app_approval the handler
 		// answers unauthenticated for every app (RM-2), never the role path.
-		if req.Spec().Procedure == v1connect.RunServiceApproveProcedure {
+		if req.Spec().Procedure == v1connect.RunServiceApproveProcedure ||
+			req.Spec().Procedure == v1connect.ControlServiceApplyAppControlProcedure {
 			return next(ctx, req)
 		}
 		ctx, err := i.authenticate(ctx, req.Header())
@@ -149,6 +150,12 @@ func (i *authInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) 
 // WrapStreamingHandler implements connect.Interceptor.
 func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
 	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		// WatchRun authenticates itself: a watch token plus the issuer's pinned
+		// certificate (§2.2). There is no run-token path for WatchRun, so the
+		// handler owns every refusal.
+		if conn.Spec().Procedure == v1connect.RunServiceWatchRunProcedure {
+			return next(ctx, conn)
+		}
 		ctx, err := i.authenticate(ctx, conn.RequestHeader())
 		if err != nil {
 			return err

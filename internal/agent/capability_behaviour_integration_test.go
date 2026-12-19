@@ -30,7 +30,7 @@ func capabilityEndpoint(c appauth.Capability) appauth.Endpoint {
 func newCapabilityRegistry(t *testing.T, jwksURL string, caps ...appauth.Capability) *appauth.Registry {
 	t.Helper()
 	var b strings.Builder
-	fmt.Fprintf(&b, "deployment_id: %s\nissuers:\n  - iss: %s\n    jwks_url: %s\n", appTestDeploymentID, appTestIssuer, jwksURL)
+	fmt.Fprintf(&b, "deployment_id: %s\nissuers:\n  - iss: %s\n    name: app\n    jwks_url: %s\n", appTestDeploymentID, appTestIssuer, jwksURL)
 	if len(caps) > 0 {
 		b.WriteString("    capabilities:\n")
 		for _, c := range caps {

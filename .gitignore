@@ -1,6 +1,7 @@
 # Build and test artifacts
 /dist/
 /build/
+/sdk/rust/target/
 *.test
 *.out
 coverage.*
@@ -32,3 +33,6 @@ deploy/dev/agentgateway/.config.yaml.tmp-*
 # Licensed fonts for the docs image stay local
 /images/docs/fonts/*
 !/images/docs/fonts/README.md
+
+# agent-runtime's own dev OpenObserve root credentials (scripts/dev.sh)
+deploy/dev/openobserve/.credentials

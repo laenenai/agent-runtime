@@ -42,6 +42,9 @@ func (c Change) String() string {
 		}
 		return fmt.Sprintf("- capability %s/%s endpoint=%s audience=%s", c.Issuer, c.Capability, c.Old, c.New)
 	default:
+		if c.Capability == "" {
+			return fmt.Sprintf("~ %s %s %s -> %s", c.Field, c.Issuer, c.Old, c.New)
+		}
 		return fmt.Sprintf("~ %s %s/%s %s -> %s", c.Field, c.Issuer, c.Capability, c.Old, c.New)
 	}
 }
@@ -155,6 +158,11 @@ func entryDiff(iss string, oldIss, newIss Issuer) []Change {
 		}
 	}
 	add("entry.deployment_id", oldIss.DeploymentID, newIss.DeploymentID)
+	if oldIss.Name != newIss.Name {
+		// A name change breaks the app label's continuity on dashboards.
+		out = append(out, Change{Action: "update", Issuer: iss, Field: "entry.name", Old: oldIss.Name, New: newIss.Name, RequiresConfirm: true})
+	}
+	add("entry.litellm_key_ref", oldIss.LiteLLMKeyRef, newIss.LiteLLMKeyRef)
 	add("entry.jwks_url", oldIss.JWKSURL, newIss.JWKSURL)
 	add("entry.client_cert_sha256", oldIss.ClientCertSHA256, newIss.ClientCertSHA256)
 	add("entry.dev", fmt.Sprint(oldIss.Dev), fmt.Sprint(newIss.Dev))
@@ -256,6 +264,9 @@ func ApplyIssuers(ctx context.Context, js jetstream.JetStream, desired *Registry
 		return err
 	}
 	desiredMap := desired.entries()
+	if err := validateDesiredEntries(desiredMap); err != nil {
+		return err
+	}
 	if err := validateCertPins(desiredMap); err != nil {
 		return err
 	}
@@ -308,6 +319,29 @@ func ApplyIssuers(ctx context.Context, js jetstream.JetStream, desired *Registry
 	return nil
 }
 
+// validateDesiredEntries re-checks the name and model-key confinement on the
+// registry handed to ApplyIssuers, so a registry built without LoadIssuers
+// cannot write an invalid entry into the KV bucket.
+func validateDesiredEntries(entries map[string]Issuer) error {
+	issuers := make([]string, 0, len(entries))
+	for iss := range entries {
+		issuers = append(issuers, iss)
+	}
+	sort.Strings(issuers)
+	seenNames := make(map[string]string, len(entries))
+	for i, iss := range issuers {
+		cfg := entries[iss]
+		ic := issuerConfig{Iss: cfg.Iss, Name: cfg.Name, LiteLLMKeyRef: cfg.LiteLLMKeyRef}
+		if err := validateIssuerName(ic, i, seenNames); err != nil {
+			return err
+		}
+		if err := validateLiteLLMKeyRef(ic, i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // entries returns a copy of r's configured issuers.
 func (r *Registry) entries() map[string]Issuer {
 	r.mu.RLock()
@@ -316,6 +350,23 @@ func (r *Registry) entries() map[string]Issuer {
 	for iss, entry := range r.issuers {
 		out[iss] = entry.Issuer
 	}
+	return out
+}
+
+// Issuers returns a copy of the registry's loaded issuer entries, sorted by Iss.
+// A KV-backed registry keeps this view current with the bucket watcher, so a
+// startup sweep can find issues that lost hold capabilities while the process
+// was down.
+func (r *Registry) Issuers() []Issuer {
+	if r == nil {
+		return nil
+	}
+	entries := r.entries()
+	out := make([]Issuer, 0, len(entries))
+	for _, iss := range entries {
+		out = append(out, iss)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Iss < out[j].Iss })
 	return out
 }
 

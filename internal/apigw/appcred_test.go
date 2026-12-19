@@ -47,7 +47,7 @@ func credTestCert(t *testing.T, name string) (tls.Certificate, string) {
 func credTestRegistry(t *testing.T, pin string) *appauth.Registry {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
-	doc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: https://app.example\n    jwks_url: https://app.example/.well-known/jwks.json\n    client_cert_sha256: %q\n    dev: true\n", pin)
+	doc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: https://app.example\n    name: app-example\n    jwks_url: https://app.example/.well-known/jwks.json\n    client_cert_sha256: %q\n    dev: true\n", pin)
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
 	}

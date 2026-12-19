@@ -50,6 +50,7 @@ var operationGroups = []operationGroup{
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ShredThread", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ShredRun", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.v1.RunService/WatchRun", tag: tagAppProtocol},
+	{path: "/laenenai.agentruntime.v1.RunService/GetRunStatus", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.v1.ControlService/ApplyAppControl", tag: tagAppProtocol},
 
 	// Deployment: deployment information only, no tenant data.

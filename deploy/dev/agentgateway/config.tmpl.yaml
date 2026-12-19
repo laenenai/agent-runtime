@@ -1,5 +1,6 @@
 {{- if env "AGENTGATEWAY_OTEL_ENDPOINT" -}}
-# Dev telemetry: export request traces to Kin's OpenObserve. The endpoint and
+# Dev telemetry: export request traces to the dev OpenObserve (ours, or the
+# forward-kin collector). The endpoint and
 # auth header come from the container environment (set by scripts/dev.sh) and
 # are deliberately not written into this file.
 config:

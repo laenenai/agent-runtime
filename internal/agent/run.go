@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"path"
 	"slices"
 	"sort"
@@ -22,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
@@ -111,10 +113,16 @@ type RunInput struct {
 	History        []llm.Message     `json:"history,omitempty"`
 	Files          []proto.StageFile `json:"files,omitempty"`
 
-	Space  string           `json:"space,omitempty"`
-	Roles  []string         `json:"roles,omitempty"`
-	Label  string           `json:"label,omitempty"`
-	Skills []authn.SkillRef `json:"skills,omitempty"`
+	Space string `json:"space,omitempty"`
+	// AppName is the verified issuer's registry name, the app label on every
+	// instrument, span and log line. It is copied once from the gateway's
+	// issuer lookup and never re-derived from a token.
+	AppName telemetry.AppName `json:"app_name,omitempty"`
+	// LiteLLMKeyRef is the issuer's optional OpenBao model-key reference.
+	LiteLLMKeyRef string           `json:"litellm_key_ref,omitempty"`
+	Roles         []string         `json:"roles,omitempty"`
+	Label         string           `json:"label,omitempty"`
+	Skills        []authn.SkillRef `json:"skills,omitempty"`
 	// OutputGrant is the app's presigned POST policy for this run's exports.
 	// Nil keeps them in temporary storage and reachable through /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
@@ -204,6 +212,10 @@ type RunWorkflow struct {
 	// Skills catalogue remains for tests and the in-process path.
 	SkillSource skills.Source
 	Controls    Controls
+	// AppControls holds the app-signed stop, resume and cancel records. Nil
+	// skips the app-control checks (legacy tests and deployments without app
+	// controls).
+	AppControls AppControlStore
 	// Ingress makes the out-of-run Restate calls an operator switch needs:
 	// resolving a pending approval awakeable. Production always sets it; nil
 	// leaves a pending approval waiting for its own timeout.
@@ -233,12 +245,26 @@ type RunWorkflow struct {
 	// Approvals is the approval state store. When set, every approval record
 	// change goes through RunSignals/Transition (W3-2).
 	Approvals ApprovalStore
+	// ModelKeys resolves the per-app LiteLLM key and the keyed tenancy tag.
+	// Nil is the legacy/test path (no key override, no metadata); production
+	// always sets it, and an app with litellm_key_ref fails closed without it.
+	ModelKeys ModelKeys
+	// Lander receives a held run awaiting approval. Nil uses the R3 noopLander;
+	// R4 supplies LandRun.
+	Lander Lander
 }
 
 // ApprovalStore is the read side of the approval state store the run polls
 // while waiting for a decision. RunSignals is the only writer (W3-2).
 type ApprovalStore interface {
 	Get(ctx context.Context, key string) (approvalstate.Record, error)
+}
+
+// ModelKeys is the runtime's resolver for per-app model keys and the keyed
+// tenancy tag. modelkeys.Resolver implements it.
+type ModelKeys interface {
+	ModelKey(ctx context.Context, ref string) (string, error)
+	TenancyTag(ctx context.Context, app telemetry.AppName, tk tenancy.Key) (string, error)
 }
 
 // ServiceName pins the registered workflow name. A caller addresses "Run",
@@ -273,21 +299,24 @@ func (w *RunWorkflow) putRunRecord(ctx restate.WorkflowContext, runID string, in
 // and only wins from running, so a held or already-final record is not
 // overwritten.
 func (d *durableRun) setRunState(state string) error {
-	return d.setRunRecordState(runrecord.StateRunning, state)
+	_, err := d.setRunRecordState(runrecord.StateRunning, state)
+	return err
 }
 
 // setRunRecordState moves the durable run record between two states through a
-// journaled CAS.
-func (d *durableRun) setRunRecordState(from, to string) error {
+// journaled CAS. It reports whether the CAS won; a run without a record, or a
+// legacy run, has nothing to update and counts as won.
+func (d *durableRun) setRunRecordState(from, to string) (bool, error) {
 	if d.w.Records == nil || !d.appThread {
-		return nil
+		return true, nil
 	}
-	if _, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
 		return d.w.Records.SetState(rc, d.tenantKey, d.runID, from, to)
-	}); err != nil {
-		return fmt.Errorf("agent: update run record: %w", err)
+	})
+	if err != nil {
+		return false, fmt.Errorf("agent: update run record: %w", err)
 	}
-	return nil
+	return won, nil
 }
 
 // Run executes the loop, publishes the run's lifecycle events, archives the
@@ -299,6 +328,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if err := w.validate(runID, in); err != nil {
 		return RunOutput{}, err
 	}
+	in.AppName = runAppName(in)
 	correlation := runCorrelationID(in, runID)
 	ctx = restate.WrapContext(ctx, telemetry.WithCorrelation(ctx, correlation))
 	attempt := invocationAttempt(ctx)
@@ -323,8 +353,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// A transient fault is retried; only a finished attempt is a run.
 		if retErr == nil || restate.IsTerminalError(retErr) {
 			m := telemetry.Metrics()
-			m.Runs.Add(ctx, outcome, appThreadInput(in))
-			m.RunDuration.Record(ctx, outcome, time.Since(runStartedAt))
+			m.Runs.Add(ctx, outcome, in.AppName)
+			m.RunDuration.Record(ctx, outcome, in.AppName, time.Since(runStartedAt))
 			runLog(ctx, ctx, "run finished", append(slices.Clip(idAttrs), slog.String(telemetry.AttrOutcome, string(outcome)))...)
 		} else {
 			runLog(ctx, ctx, "run attempt failed; Restate retries it", idAttrs...)
@@ -395,9 +425,12 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		model:           w.runModel(in),
 		label:           label,
 		space:           in.Space,
+		appName:         in.AppName,
+		keyRef:          in.LiteLLMKeyRef,
 		roles:           append([]string(nil), in.Roles...),
 		skills:          runSkills,
 		skillsVerified:  skillsVerified,
+		skillRefs:       appSkillRefs(in.Skills),
 		claims:          tokenClaimsOf(in),
 		sandboxID:       sandboxID,
 		image:           image,
@@ -422,6 +455,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		startedSettings: in.StartedSettings,
 		effective:       in.StartedSettings,
 		capabilities:    in.Capabilities,
+		transcript:      append([]llm.Message(nil), withFileNote(in, untrustedHistory(in.History))...),
 	}
 	if err := d.publish(events.RunStarted, correlation, runStarted{
 		Label: label,
@@ -450,6 +484,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 				Tools:    w.Registry.Specs(),
 				MaxSteps: maxSteps,
 			})
+		}
+	}
+	if err != nil {
+		if reason, stopped := stopReasonOf(err); stopped {
+			// An app stop or control read failure at the run-start check is a
+			// normal stopped outcome, not RUN_ERROR.
+			out.StopReason = reason
+			err = nil
 		}
 	}
 	if err != nil {
@@ -546,11 +588,22 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if err != nil {
 		return RunOutput{}, err
 	}
-	if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeFinished, finishedAt)); err != nil {
+	auditOutcome := audit.OutcomeFinished
+	refusalReason := ""
+	switch out.StopReason {
+	case stopAwaitingApproval:
+		auditOutcome = audit.OutcomeAwaitingApproval
+	case stopHoldStateTooLarge:
+		auditOutcome = audit.OutcomeRefused
+		refusalReason = stopHoldStateTooLarge
+	}
+	auditRec := d.auditRecord(auditOutcome, finishedAt)
+	auditRec.RefusalReason = refusalReason
+	if err := w.publishAudit(ctx, auditRec); err != nil {
 		return RunOutput{}, err
 	}
 	newMessages := newMessagesFor(runID, label, out.Messages)
-	if err := d.publish(events.RunFinished, "", finalPayload(out.Final, unexported, d.artifacts, newMessages)); err != nil {
+	if err := d.publish(events.RunFinished, "", finalPayload(out.Final, out.StopReason, unexported, d.artifacts, newMessages)); err != nil {
 		return RunOutput{}, err
 	}
 	return result, nil
@@ -586,6 +639,10 @@ func (w *RunWorkflow) validate(runID string, in RunInput) error {
 		return restate.TerminalErrorf("agent: App run input has no settings")
 	case appThreadInput(in) && in.StartLabel.Level == "":
 		return restate.TerminalErrorf("agent: App run input has no start label")
+	case appThreadInput(in) && in.AppName.IsZero():
+		// The gateway copies the verified issuer's registry name onto every
+		// app run; without it the run could not be labelled or tagged.
+		return restate.TerminalErrorf("agent: App run input has no app name")
 	case w.LLM == nil, w.Registry == nil, w.Pub == nil:
 		return restate.ToTerminalError(errors.New("agent: run workflow is missing a model client, registry or publisher"))
 	case w.Model == "":
@@ -773,6 +830,13 @@ const (
 	// stopDecisionDeliveryFailed is the contract's reason for a run whose
 	// approval decision could not be delivered and whose record is unreadable.
 	stopDecisionDeliveryFailed = "decision_delivery_failed"
+	stopModelKeyUnavailable    = "model_key_unavailable"
+	// stopAwaitingApproval is the RUN_FINISHED outcome of a held run that ended
+	// awaiting approval (§9a).
+	stopAwaitingApproval = "awaiting_approval"
+	// stopHoldStateTooLarge refuses a hold whose sealed state would exceed the
+	// held-state limit (never truncated).
+	stopHoldStateTooLarge = "hold_state_too_large"
 )
 
 // appStop ends a run that a App limit refuses. The loop turns it into a normal
@@ -963,6 +1027,18 @@ func runCorrelationID(in RunInput, runID string) string {
 	return runID
 }
 
+// runAppName is the run's app label: the registry name the gateway copied
+// for an app run (validate refuses one without), and the reserved legacy label
+// for a legacy run-token run, which may predate the label. No run records a
+// metric with an empty app. TODO(R3 Task 12): the legacy branch goes with the
+// legacy path.
+func runAppName(in RunInput) telemetry.AppName {
+	if in.AppName.IsZero() && !appThreadInput(in) {
+		return telemetry.LegacyAppName()
+	}
+	return in.AppName
+}
+
 // appThreadInput reports whether the run belongs to an app thread: every such
 // thread carries verified settings, while a legacy run leaves StartedSettings
 // zero.
@@ -999,6 +1075,9 @@ func runLogAttrs(runID string, in RunInput) []slog.Attr {
 	if appThreadInput(in) {
 		attrs = append(attrs, slog.String("at", in.ThreadID))
 	}
+	if !in.AppName.IsZero() {
+		attrs = append(attrs, slog.String("app", in.AppName.String()))
+	}
 	return attrs
 }
 
@@ -1011,6 +1090,9 @@ func runSpanAttrs(runID, correlation, attempt string, in RunInput) []attribute.K
 	}
 	if appThreadInput(in) {
 		attrs = append(attrs, attribute.String(telemetry.AttrThread, in.ThreadID))
+	}
+	if !in.AppName.IsZero() {
+		attrs = append(attrs, attribute.String(telemetry.AttrApp, in.AppName.String()))
 	}
 	if attempt != "" {
 		attrs = append(attrs, attribute.String(telemetry.AttrAttempt, attempt))
@@ -1033,6 +1115,12 @@ func runOutcome(stopReason string, err error) telemetry.Outcome {
 		return telemetry.OutcomeLimitSteps
 	case stopLimitTime:
 		return telemetry.OutcomeLimitTime
+	case stopAwaitingApproval:
+		return telemetry.OutcomeAwaitingApproval
+	case stopHoldStateTooLarge:
+		// The refusal reason is recorded on agentruntime.app.refusals; the run
+		// outcome remains stopped.
+		return telemetry.OutcomeStopped
 	default:
 		return telemetry.OutcomeStopped
 	}
@@ -1192,6 +1280,10 @@ type durableRun struct {
 	model      string
 	label      string
 	tokensUsed int
+	// appName and keyRef are the verified issuer's registry name and optional
+	// model-key reference, fixed for the run.
+	appName telemetry.AppName
+	keyRef  string
 	// space and roles are the verified token's, carried into the audit record.
 	// skills is this run's catalogue: exactly the token's skills, fetched and
 	// hash-verified through SkillSource when one is configured, otherwise
@@ -1200,6 +1292,9 @@ type durableRun struct {
 	roles          []string
 	skills         *skills.Catalog
 	skillsVerified bool
+	// skillRefs are the token's skills with their pinned hashes, for
+	// app-control version stops.
+	skillRefs []appcontrols.SkillRef
 	// claims is the run token's identity as an internal tool call sees it, or
 	// nil when the run was started without one. It carries no skill URL.
 	claims *toolctx.TokenClaims
@@ -1271,6 +1366,9 @@ type durableRun struct {
 	// the time spent waiting for people, which limits.seconds excludes.
 	approvals    int
 	approvalWait time.Duration
+	// transcript is the conversation so far (caller history plus this run's
+	// assistant and tool messages), kept for the sealed held state (§9a).
+	transcript []llm.Message
 	// registryGeneration is the last generation a step read from the issuer
 	// registry. It is journaled with the step decision.
 	registryGeneration uint64
@@ -1330,7 +1428,13 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	runLog(stepCtx, d.ctx, "run step started", stepAttrs...)
 	stepStarted := time.Now()
 	c, err := restate.Run(d.ctx, func(rc restate.RunContext) (llm.Completion, error) {
-		c, err := StreamModelStep(trace.ContextWithSpan(rc, stepSpan), d.w.LLM, d.w.Pub, meta, req)
+		// The per-app key and the tenancy tag are resolved inside the step, so
+		// the key lives only in this attempt's request and never in the journal.
+		callReq, err := d.authorizeModelCall(rc, req)
+		if err != nil {
+			return llm.Completion{}, err
+		}
+		c, err := StreamModelStep(trace.ContextWithSpan(rc, stepSpan), d.w.LLM, d.w.Pub, meta, callReq)
 		var se *llm.StatusError
 		if errors.As(err, &se) && se.Permanent() {
 			// The request itself is wrong (e.g. a 400); retrying cannot help.
@@ -1344,24 +1448,109 @@ func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Comple
 	)
 	class := telemetryModelClass(d.w.ModelClasses[d.model])
 	m := telemetry.Metrics()
+	if modelKeyUnavailable(err) {
+		// Fail closed (T-1): no call was sent, neither with the deployment key
+		// nor without metadata.
+		stepSpan.SetStatus(codes.Error, "error")
+		m.ModelErrors.Add(d.ctx, d.appName, class, telemetry.ModelErrorKeyUnavailable)
+		m.DependencyErrors.Add(d.ctx, telemetry.DependencyOpenBao)
+		runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, stopModelKeyUnavailable))...)
+		return llm.Completion{}, &appStop{reason: stopModelKeyUnavailable}
+	}
 	if err != nil {
 		stepSpan.SetStatus(codes.Error, "error")
-		m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeError)
-		m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
+		m.ModelCalls.Add(d.ctx, d.appName, telemetry.Model(d.model), class, telemetry.OutcomeError)
+		m.ModelDuration.Record(d.ctx, d.appName, class, time.Since(stepStarted))
+		m.ModelErrors.Add(d.ctx, d.appName, class, classifyModelError(err))
+		m.DependencyErrors.Add(d.ctx, telemetry.DependencyLiteLLM)
 		runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeError)))...)
 		return c, err
 	}
 	runLog(stepCtx, d.ctx, "run step finished", append(slices.Clip(stepAttrs), slog.String(telemetry.AttrOutcome, string(telemetry.OutcomeSuccess)))...)
-	m.ModelCalls.Add(d.ctx, telemetry.Model(d.model), class, telemetry.OutcomeSuccess)
-	m.ModelDuration.Record(d.ctx, class, time.Since(stepStarted))
-	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionInput, int64(c.Usage.PromptTokens))
-	m.ModelTokens.Add(d.ctx, class, telemetry.DirectionOutput, int64(c.Usage.CompletionTokens))
+	m.ModelCalls.Add(d.ctx, d.appName, telemetry.Model(d.model), class, telemetry.OutcomeSuccess)
+	m.ModelDuration.Record(d.ctx, d.appName, class, time.Since(stepStarted))
+	m.ModelTokens.Add(d.ctx, d.appName, class, telemetry.DirectionInput, int64(c.Usage.PromptTokens))
+	m.ModelTokens.Add(d.ctx, d.appName, class, telemetry.DirectionOutput, int64(c.Usage.CompletionTokens))
 	d.lastEventID = finishedID
 	d.lastStepFinished = finishedID
 	d.lastStepStarted = startedID
 	d.tokensUsed = c.Usage.PromptTokens + c.Usage.CompletionTokens
 	d.recordModel(c)
+	d.transcript = append(d.transcript, c.Message)
 	return c, nil
+}
+
+// codeModelKeyUnavailable is the terminal code of a model step refused because
+// the app's model key or the tenancy-tag secret could not be read. Restate
+// rebuilds a journaled failure from its code and message only, so the code is
+// what survives a replay.
+const codeModelKeyUnavailable restate.Code = 424
+
+// errModelKeyUnavailable is the fixed refusal; it never carries a key, a tag
+// or an OpenBao response.
+var errModelKeyUnavailable = errors.New("agent: model key unavailable")
+
+// modelKeyUnavailable reports whether err is the model step's key refusal.
+func modelKeyUnavailable(err error) bool {
+	te := restate.AsTerminalError(err)
+	return te != nil && te.Code() == codeModelKeyUnavailable
+}
+
+// authorizeModelCall returns req with the app's model key (when its issuer
+// entry names one) and the LiteLLM metadata {app, tenancy}. A key or tag that
+// cannot be read refuses the call with a terminal codeModelKeyUnavailable:
+// there is no fallback to the deployment key and no call without metadata.
+// A workflow without ModelKeys (tests and legacy runs; production always sets
+// it) sends no metadata and refuses an entry that names a key.
+func (d *durableRun) authorizeModelCall(rc restate.RunContext, req llm.CompletionRequest) (llm.CompletionRequest, error) {
+	refuse := func(cause error) (llm.CompletionRequest, error) {
+		if cause != nil {
+			// The resolver's error names no secret value; it is logged for the
+			// operator and never returned.
+			rc.Log().LogAttrs(rc, slog.LevelWarn, "model key unavailable", slog.String("run", d.runID), slog.String("err", cause.Error()))
+		}
+		return llm.CompletionRequest{}, restate.ToTerminalError(errModelKeyUnavailable, restate.WithErrorCode(codeModelKeyUnavailable))
+	}
+	if d.w.ModelKeys == nil {
+		if d.keyRef != "" {
+			return refuse(nil)
+		}
+		return req, nil
+	}
+	if d.keyRef != "" {
+		key, err := d.w.ModelKeys.ModelKey(rc, d.keyRef)
+		if err != nil || key == "" {
+			return refuse(err)
+		}
+		req.APIKey = key
+	}
+	tag, err := d.w.ModelKeys.TenancyTag(rc, d.appName, d.tenantKey)
+	if err != nil || tag == "" {
+		return refuse(err)
+	}
+	req.Metadata = llm.Metadata{App: d.appName.String(), Tenancy: tag}
+	return req, nil
+}
+
+// classifyModelError maps one failed model call onto the bounded model error
+// kinds: timeout, rate_limited, upstream_5xx, refused.
+func classifyModelError(err error) telemetry.ModelErrorKind {
+	var se *llm.StatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.Code == 429:
+			return telemetry.ModelErrorRateLimited
+		case se.Code >= 500:
+			return telemetry.ModelErrorUpstream5xx
+		default:
+			return telemetry.ModelErrorRefused
+		}
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &ne) && ne.Timeout() {
+		return telemetry.ModelErrorTimeout
+	}
+	return telemetry.ModelErrorRefused
 }
 
 // context is the trusted context every tool call of this run carries. It is
@@ -1378,6 +1567,16 @@ func (d *durableRun) context() toolctx.Context {
 		TokensUsed:    d.tokensUsed,
 		Claims:        d.claims,
 	}
+}
+
+// appSkillRefs keeps each token skill's name and pinned hash for the
+// app-control check. The URL never leaves the fetch step.
+func appSkillRefs(refs []authn.SkillRef) []appcontrols.SkillRef {
+	out := make([]appcontrols.SkillRef, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, appcontrols.SkillRef{Name: ref.Name, Hash: ref.Hash})
+	}
+	return out
 }
 
 // tokenClaimsOf narrows the run token's identity to what a tool call carries:
@@ -1410,6 +1609,11 @@ func (d *durableRun) Compact(stepID string, c ContextCompacted) error {
 func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error) {
 	if err := d.stopIfCancelled(); err != nil {
 		return tools.Result{}, err
+	}
+	if cancelled, err := d.checkCancelled(); err != nil {
+		return tools.Result{}, err
+	} else if cancelled {
+		return tools.Result{}, errCancelled
 	}
 	var parent context.Context = d.ctx
 	if d.stepSpan.IsValid() {
@@ -1467,72 +1671,88 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		}
 	}
 	if approved {
-		switch {
-		case !ok:
-			// An unknown tool is the model's mistake: the registry turns it into
-			// an error result and the run continues. It still gets a start and a
-			// result event, so a viewer shows what the model tried.
-			result, err = d.w.Registry.Invoke(toolCtx, env, call)
-		case tool.Kind() == tools.KindSandbox:
-			// An activated skill's image is chosen before its files are
-			// staged, so they land in the sandbox of that image rather than in
-			// one the next call replaces.
-			if call.Name == "activate_skill" {
-				if err := d.chooseActivationImage(call); err != nil {
+		// A cancel or stop that landed while the approval was pending applies
+		// before the approved action runs; both checks are repeated after the
+		// decision, never only before the wait.
+		if cancelled, err := d.checkCancelled(); err != nil {
+			return tools.Result{}, err
+		} else if cancelled {
+			return tools.Result{}, errCancelled
+		}
+		content, stopped, checkErr := d.checkToolCall(call)
+		if checkErr != nil {
+			return tools.Result{}, checkErr
+		}
+		if stopped {
+			result = tools.Result{IsError: true, Content: content}
+		} else {
+			switch {
+			case !ok:
+				// An unknown tool is the model's mistake: the registry turns it into
+				// an error result and the run continues. It still gets a start and a
+				// result event, so a viewer shows what the model tried.
+				result, err = d.w.Registry.Invoke(toolCtx, env, call)
+			case tool.Kind() == tools.KindSandbox:
+				// An activated skill's image is chosen before its files are
+				// staged, so they land in the sandbox of that image rather than in
+				// one the next call replaces.
+				if call.Name == "activate_skill" {
+					if err := d.chooseActivationImage(call); err != nil {
+						return tools.Result{}, err
+					}
+				}
+				sb := d.newSandbox()
+				env.Sandbox = sb
+				d.sandboxUsed = true
+				d.noteSandbox(sb)
+				var refused bool
+				result, refused, err = d.restageSkills(sb)
+				if err != nil {
 					return tools.Result{}, err
 				}
-			}
-			sb := d.newSandbox()
-			env.Sandbox = sb
-			d.sandboxUsed = true
-			d.noteSandbox(sb)
-			var refused bool
-			result, refused, err = d.restageSkills(sb)
-			if err != nil {
-				return tools.Result{}, err
-			}
-			if !refused {
-				// A sandbox call is aborted by the session's OpInterrupt handler,
-				// sent from outside the run; cancelling the local context would
-				// only abandon the client side of a durable request.
-				done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, d.sandboxID, nil)
-				result, err = d.w.Registry.Invoke(toolCtx, env, call)
-				done()
-			}
-			d.noteSandbox(sb)
-			if err == nil && !result.IsError && call.Name == "activate_skill" {
-				// The activated skill is staged in this sandbox, and so is
-				// every skill active before it.
-				if g, ok := sandboxGen(sb); ok && g > 0 {
-					d.stagedGen = g
+				if !refused {
+					// A sandbox call is aborted by the session's OpInterrupt handler,
+					// sent from outside the run; cancelling the local context would
+					// only abandon the client side of a durable request.
+					done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, d.sandboxID, nil)
+					result, err = d.w.Registry.Invoke(toolCtx, env, call)
+					done()
 				}
-			}
-			if err == nil {
-				if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
-					result.Content = restorePrefix + result.Content
-					d.restoredSeen = true
+				d.noteSandbox(sb)
+				if err == nil && !result.IsError && call.Name == "activate_skill" {
+					// The activated skill is staged in this sandbox, and so is
+					// every skill active before it.
+					if g, ok := sandboxGen(sb); ok && g > 0 {
+						d.stagedGen = g
+					}
 				}
-			}
-		case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
-			// A local tool and an MCP call both finish inside one journaled step.
-			// For MCP that also covers the retry: a replay reuses the journaled
-			// result, and a retry after a crash carries the same idempotency key.
-			result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
-				callCtx, cancel := context.WithCancel(trace.ContextWithSpan(rc, toolSpan))
-				defer cancel()
-				done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, "", cancel)
-				defer done()
-				res, invokeErr := d.w.Registry.Invoke(callCtx, env, call)
-				if invokeErr != nil && callCtx.Err() != nil {
-					// A switch cancelled the request. The operator check below
-					// turns this into the switch's reason instead of a
-					// transport failure.
-					return tools.Result{IsError: true, Content: operatorAbortedResult}, nil
+				if err == nil {
+					if restored, ok := sb.(interface{ Restored() bool }); ok && restored.Restored() && !d.restoredSeen {
+						result.Content = restorePrefix + result.Content
+						d.restoredSeen = true
+					}
 				}
-				return res, invokeErr
-			})
-		default:
-			return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
+			case tool.Kind() == tools.KindLocal, tool.Kind() == tools.KindMCP:
+				// A local tool and an MCP call both finish inside one journaled step.
+				// For MCP that also covers the retry: a replay reuses the journaled
+				// result, and a retry after a crash carries the same idempotency key.
+				result, err = restate.Run(d.ctx, func(rc restate.RunContext) (tools.Result, error) {
+					callCtx, cancel := context.WithCancel(trace.ContextWithSpan(rc, toolSpan))
+					defer cancel()
+					done := processInflight.Track(d.tenantKey.String(), call.Name, d.runID, "", cancel)
+					defer done()
+					res, invokeErr := d.w.Registry.Invoke(callCtx, env, call)
+					if invokeErr != nil && callCtx.Err() != nil {
+						// A switch cancelled the request. The operator check below
+						// turns this into the switch's reason instead of a
+						// transport failure.
+						return tools.Result{IsError: true, Content: operatorAbortedResult}, nil
+					}
+					return res, invokeErr
+				})
+			default:
+				return tools.Result{}, restate.TerminalErrorf("agent: tool %s has an unknown kind", call.Name)
+			}
 		}
 	}
 	if err != nil {
@@ -1562,7 +1782,7 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		toolSpan.SetStatus(codes.Error, "error")
 	}
 	toolSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, string(outcome)))
-	telemetry.Metrics().ToolCalls.Add(d.ctx, toolKind, outcome)
+	telemetry.Metrics().ToolCalls.Add(d.ctx, d.appName, toolKind, outcome)
 	// A cancelled run does not report the interrupted call as the tool's
 	// answer: the model never continues, so the result would only be a stale
 	// tool message on a viewer that stayed open.
@@ -1580,7 +1800,23 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 	}); err != nil {
 		return tools.Result{}, err
 	}
+	d.appendToolMessage(call, result)
 	return result, nil
+}
+
+// appendToolMessage keeps the run's transcript in step with the tool message
+// the loop will add to its own output, so a later hold seals the whole
+// conversation so far.
+func (d *durableRun) appendToolMessage(call llm.ToolCall, result tools.Result) {
+	content := result.Content
+	if result.IsError {
+		content = "ERROR: " + content
+	}
+	d.transcript = append(d.transcript, llm.Message{
+		Role:       "tool",
+		ToolCallID: call.ID,
+		Content:    content,
+	})
 }
 
 // approvalPolicy is the effective approval policy for one tool call: the
@@ -1624,6 +1860,7 @@ func (d *durableRun) stoppedToolResult(stepID, startEventID string, call llm.Too
 	}); err != nil {
 		return tools.Result{}, err
 	}
+	d.appendToolMessage(call, result)
 	return result, nil
 }
 
@@ -1634,6 +1871,7 @@ func (d *durableRun) newSandbox() tools.Sandbox {
 		TenantKey:   d.tenantKey,
 		Thread:      d.threadID,
 		Image:       d.image,
+		AppName:     d.appName,
 		IdleTimeout: d.idleTimeout,
 		MaxLifetime: d.maxLifetime,
 		Files:       d.files,
@@ -2154,6 +2392,7 @@ type (
 	}
 	finalEvent struct {
 		Final       string                 `json:"final"`
+		Outcome     string                 `json:"outcome,omitempty"`
 		Unexported  []string               `json:"unexported,omitempty"`
 		Artifacts   []outputgrant.Artifact `json:"artifacts,omitempty"`
 		NewMessages []newMessage           `json:"new_messages"`
@@ -2187,8 +2426,14 @@ type (
 	}
 )
 
-func finalPayload(final string, unexported []string, artifacts []outputgrant.Artifact, newMessages []newMessage) any {
-	return finalEvent{Final: final, Unexported: unexported, Artifacts: artifacts, NewMessages: newMessages}
+// finalPayload builds RUN_FINISHED's payload. The outcome field is carried only
+// for a run that ended awaiting_approval (§9a); every other run's RUN_FINISHED
+// stays byte-identical to the pre-hold payload with no outcome field.
+func finalPayload(final, outcome string, unexported []string, artifacts []outputgrant.Artifact, newMessages []newMessage) any {
+	if outcome != stopAwaitingApproval {
+		outcome = ""
+	}
+	return finalEvent{Final: final, Outcome: outcome, Unexported: unexported, Artifacts: artifacts, NewMessages: newMessages}
 }
 
 // newMessagesFor converts the run's messages to the caller-facing form. IDs are

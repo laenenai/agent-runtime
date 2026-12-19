@@ -4,10 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/jcs"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 type actionHashExpect struct {
@@ -76,7 +77,7 @@ func TestActionHashVectors(t *testing.T) {
 	t.Run("unsafe_number_1e21", func(t *testing.T) {
 		t.Parallel()
 		_, err := appauth.ActionHash("transfer", json.RawMessage(`{"amount":1e21}`))
-		if !errors.Is(err, jcs.ErrUnsafeNumber) {
+		if !errors.Is(err, core.ErrUnsafeNumber) {
 			t.Fatalf("error = %v, want unsafe_number", err)
 		}
 	})
@@ -87,7 +88,7 @@ func TestActionHashVectors(t *testing.T) {
 func TestActionHashRefusesNonObjectArguments(t *testing.T) {
 	t.Parallel()
 	for _, args := range []string{`[]`, `"x"`, `1`, `null`, ``, `{"a":1} trailing`} {
-		if _, err := appauth.ActionHash("write_file", json.RawMessage(args)); !errors.Is(err, jcs.ErrInvalidJSON) {
+		if _, err := appauth.ActionHash("write_file", json.RawMessage(args)); !errors.Is(err, core.ErrInvalidJSON) {
 			t.Fatalf("ActionHash(%s) error = %v, want invalid_json", args, err)
 		}
 	}
@@ -96,14 +97,37 @@ func TestActionHashRefusesNonObjectArguments(t *testing.T) {
 func hashRefusal(code string) error {
 	switch code {
 	case "invalid_json":
-		return jcs.ErrInvalidJSON
+		return core.ErrInvalidJSON
 	case "duplicate_key":
-		return jcs.ErrDuplicateKey
+		return core.ErrDuplicateKey
 	case "lone_surrogate":
-		return jcs.ErrLoneSurrogate
+		return core.ErrLoneSurrogate
 	case "unsafe_number":
-		return jcs.ErrUnsafeNumber
+		return core.ErrUnsafeNumber
+	case "too_deep":
+		return core.ErrTooDeep
 	default:
 		return nil
+	}
+}
+
+// TestCheckArgumentsSize proves arguments whose JCS form exceeds 65,536
+// characters are refused as arguments_too_large, counted in characters, not
+// bytes (README §9.1, change P-1).
+func TestCheckArgumentsSize(t *testing.T) {
+	t.Parallel()
+	// {"a":"<n chars>"} is n + 8 characters.
+	at := `{"a":"` + strings.Repeat("x", appauth.MaxArgumentsChars-8) + `"}`
+	if err := appauth.CheckArgumentsSize(json.RawMessage(at)); err != nil {
+		t.Fatalf("65,536 characters: %v, want accepted", err)
+	}
+	over := `{"a":"` + strings.Repeat("x", appauth.MaxArgumentsChars-7) + `"}`
+	if err := appauth.CheckArgumentsSize(json.RawMessage(over)); !errors.Is(err, appauth.ErrArgumentsTooLarge) {
+		t.Fatalf("65,537 characters: %v, want arguments_too_large", err)
+	}
+	// Two-byte characters: 65,536 characters is more than 65,536 bytes.
+	wide := `{"a":"` + strings.Repeat("\u00e9", appauth.MaxArgumentsChars-8) + `"}`
+	if err := appauth.CheckArgumentsSize(json.RawMessage(wide)); err != nil {
+		t.Fatalf("65,536 two-byte characters: %v, want accepted", err)
 	}
 }

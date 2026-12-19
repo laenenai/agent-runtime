@@ -23,6 +23,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -136,7 +137,7 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 
 	appB := appfake.Start(t, appfake.Options{Iss: issuerB, DeploymentID: "agent-runtime:test"})
 	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
-	issuersDoc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: %s\n    jwks_url: %s\n    dev: true\n", issuerB, appB.JWKSURL())
+	issuersDoc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: %s\n    name: app-b\n    jwks_url: %s\n    dev: true\n", issuerB, appB.JWKSURL())
 	if err := os.WriteFile(issuersPath, []byte(issuersDoc), 0o600); err != nil {
 		t.Fatalf("write issuers: %v", err)
 	}
@@ -220,10 +221,23 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 		}
 		return err
 	}
+	watchSeq := 0
+	watchToken := func(runID string) string {
+		watchSeq++
+		now := time.Now()
+		return appB.SignWatch(appauth.WatchToken{
+			Iss:    issuerB,
+			Tenant: tenant,
+			Run:    runID,
+			JTI:    fmt.Sprintf("watch-own-%d-%d", now.UnixNano(), watchSeq),
+			IAT:    now.Unix(),
+			EXP:    now.Unix() + 60,
+		})
+	}
 	watchRun := func(runID string) error {
 		stream, err := runs.WatchRun(ctx, withOwnershipToken(connect.NewRequest(&v1.WatchRunRequest{
 			RunId: runID,
-		}), token()))
+		}), watchToken(runID)))
 		if err == nil {
 			received := 0
 			for stream.Receive() {
@@ -260,7 +274,20 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 			t.Fatalf("publish %s for issuer B: %v", typ, err)
 		}
 	}
-	own, err := runs.WatchRun(ctx, withOwnershipToken(connect.NewRequest(&v1.WatchRunRequest{RunId: "r2"}), token()))
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	if err := records.Put(ctx, "r2", runrecord.Record{
+		TenantKey: keyB,
+		IssuerKey: tenancy.IssuerKeyFor(issuerB),
+		AT:        appauth.InternalThreadID(issuerB, "th1"),
+		MJTI:      "mjti1",
+		State:     runrecord.StateRunning,
+	}); err != nil {
+		t.Fatalf("runrecord.Put: %v", err)
+	}
+	own, err := runs.WatchRun(ctx, withOwnershipToken(connect.NewRequest(&v1.WatchRunRequest{RunId: "r2"}), watchToken("r2")))
 	if err != nil {
 		t.Fatalf("WatchRun own run: %v", err)
 	}

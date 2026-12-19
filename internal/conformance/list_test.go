@@ -44,7 +44,7 @@ func TestListParses(t *testing.T) {
 			t.Errorf("%s: side %q is not runtime, app or both", tc.ID, tc.Side)
 		}
 		if !phasePattern.MatchString(tc.Phase) {
-			t.Errorf("%s: phase %q is not R1..R8", tc.ID, tc.Phase)
+			t.Errorf("%s: phase %q is not R1..R8 or TG", tc.ID, tc.Phase)
 		}
 		switch tc.Status {
 		case "specified", "stub":
@@ -60,7 +60,10 @@ func TestListParses(t *testing.T) {
 	}
 }
 
-var phasePattern = regexp.MustCompile(`^R[1-8]$`)
+// phasePattern accepts the roadmap phases R1..R8 and TG, the toolgw plan
+// (docs/superpowers/plans/2026-12-18-toolgw.md), whose cases (TGW-n) close
+// with that plan rather than with an R-phase.
+var phasePattern = regexp.MustCompile(`^(R[1-8]|TG)$`)
 
 func TestRuntimeTestsFilters(t *testing.T) {
 	t.Parallel()

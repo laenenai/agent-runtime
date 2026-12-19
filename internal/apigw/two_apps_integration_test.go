@@ -175,9 +175,9 @@ func twoAppsRegistry(t *testing.T, appA, appB *appfake.App, skillsDir string) *a
 	bEntry := appB.RegistryEntry()
 	var doc strings.Builder
 	fmt.Fprintf(&doc, "deployment_id: %q\nissuers:\n", twoAppsDeployment)
-	fmt.Fprintf(&doc, "  - iss: %q\n    jwks_url: %q\n    dev: true\n    skills_dir: %q\n",
+	fmt.Fprintf(&doc, "  - iss: %q\n    name: app-a\n    jwks_url: %q\n    dev: true\n    skills_dir: %q\n",
 		twoAppsIssA, appA.JWKSURL(), skillsDir)
-	fmt.Fprintf(&doc, "  - iss: %q\n    jwks_url: %q\n    dev: true\n    capabilities:\n",
+	fmt.Fprintf(&doc, "  - iss: %q\n    name: app-b\n    jwks_url: %q\n    dev: true\n    capabilities:\n",
 		twoAppsIssB, appB.JWKSURL())
 	for _, c := range twoAppsAllCaps {
 		ep := bEntry.Capabilities[c]

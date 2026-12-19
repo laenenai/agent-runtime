@@ -1,4 +1,4 @@
-# SDKs for Go and Rust — Implementation Plan
+# SDKs — Implementation Plan (Go, Rust and Python)
 
 > **Approved by the owner on 2026-12-18** (native SDKs per language, shared contract vectors; licence MIT).
 
@@ -7,6 +7,8 @@
 **Goal:** ready-made Go and Rust SDKs for app teams under `sdk/`, each with a pure signing core, generated clients and callback stubs, the shared contract vectors, two tested examples and a README; plus the outline of console phase C1, which builds on the Go SDK.
 
 **Owner decision (2026-12-18, first-hand):** start the SDKs now, Go and Rust first, **alongside R3**; the operator console uses the Go SDK. TypeScript and Python follow later (roadmap "SDK" section).
+
+**Owner decision (2026-12-18, first-hand, later the same day):** build the **Python SDK too**, with a client side and a server (callback) side like Go and Rust: tasks P1–P4 below. The file keeps its name (`2026-12-18-sdk-go-rust.md`) so existing links stay valid.
 
 **Architecture:** each SDK, Go mirroring the Rust crate, splits into a **signing core** (pure functions: JCS, digests, key derivations, compact JWS sign/verify, claim structs; no I/O, no network, no async) and **transport** (generated protobuf types, Connect clients, callback servers). The Go core is also the runtime's single implementation of JCS and the digests. The examples run against an in-process test runtime started by a runtime-side harness binary.
 
@@ -37,6 +39,16 @@
 - `no_std` is not needed.
 - **Optional `client` feature:** a Connect client over **HTTP/1.1 with reqwest (rustls, no default features)** and prost 0.14 types; unary calls and the `WatchRun` server stream (Connect streaming envelope). Chosen over raw hyper: fewer lines for TLS, timeouts and streaming bodies; reqwest with `rustls-tls` and no `default-tls` pulls no OpenSSL. **Optional `server` feature:** callback traits and a small hyper 1 server for the examples; Kin keeps `kin_runtime::connect`.
 
+**Python package (`sdk/python`, distribution `agent-runtime-sdk`, import `agent_runtime_sdk`)**
+- Licence MIT (above); self-contained in `sdk/python` so an app team can vendor the directory.
+- **Minimum Python 3.11.** On the decision date (2026-12-18) 3.10 has left upstream security support (October 2026), and 3.11 is the oldest CPython still receiving security fixes (until October 2027); it also gives `typing.Self`, exception groups and `tomllib`. CI tests 3.11 and the pinned development version.
+- **Python and uv pinned in mise** (`python` to an exact 3.13 patch, `uv` exact); the lockfile `sdk/python/uv.lock` is committed; nothing installed globally.
+- **Few dependencies:** the core depends only on **`cryptography`** (ES256 and Ed25519); JCS, the digests and the key derivations are plain Python. The `client` and `server` extras add `connectrpc` and `protobuf` (P2, P3); nothing else without a reason in the plan.
+- **No I/O in the core** (`agent_runtime_sdk.core` imports no `socket`, `http`, `asyncio` or network library; a test walks its imports).
+- **Type hints throughout,** checked with **`mypy --strict`** in `sdk-check` (generated code included through its `.pyi` stubs).
+- **No secret in `repr` or errors:** key objects' `__repr__`/`__str__` print only the key id; errors name the failed rule, never a claim value, token, key or URL; canary tests (`test_no_secret_in_repr_or_errors`).
+- **Vectors:** the contract vector files are **byte-identical copies** under `sdk/python/tests/vectors/` (for vendoring), guarded by a repository test `TestPythonVectorsMatchContract` in `internal/conformance`, like `TestRustVectorsMatchContract`.
+
 ## Review Focus
 
 1. **Two implementations drifting.** After S1a the runtime and the Go SDK share one JCS and one digest implementation; `TestOneJCSImplementation` (no file outside `sdk/go/core` defines a JCS canonicaliser) and the vector suites in both modules pin it. The Rust core is a second implementation by necessity: it is held to the same vector files, nothing else.
@@ -44,6 +56,7 @@
 3. **Header rules in hand-written JWS.** `jku`/`x5u`/`x5c`/`jwk` ignored, `alg` exact, unknown members and `crit` refused, `typ` exact per object; table tests in both SDKs with the same cases (`TestVerifyHeaderRules`, `verify_header_rules`).
 4. **Secrets in output.** Keys, tokens and presigned URLs in `Debug`/`String`/errors; canary tests (`TestNoSecretInErrors`, `no_secret_in_debug_or_errors`).
 5. **Rust core purity.** `cargo tree -e normal -p agent-runtime-sdk --no-default-features --features ring` shows no tokio, hyper, reqwest, prost or openssl; checked in `sdk-check`.
+6. **Python header rules and the core's purity.** The same `verify_header_rules` table as Go and Rust (`test_verify_header_rules`); the import walk of `agent_runtime_sdk.core` (`test_core_has_no_io`).
 
 ---
 
@@ -157,6 +170,54 @@
 **Order:** S1a → S1b → S1c → S2; S3a may start after S1a (it needs only the vectors) and runs in parallel with S1b–S2; S3b after S3a; S4 after S3b and S2 (it reuses the test runtime); S5 last, though its toolchain pins land with S3a. S1a touches `internal/appauth`, `internal/tenancy` and `internal/jcs`, which R3 tasks also touch: merge S1a when no R3 task in flight edits `internal/appauth/{actionhash,message,inputs}.go`, or rebase it after them.
 
 ---
+
+### Task P1: Python core (`agent_runtime_sdk.core`)
+
+**Files:**
+- Create: `sdk/python/pyproject.toml` (name `agent-runtime-sdk`, `requires-python = ">=3.11"`, licence MIT, dependency `cryptography`, extras `client` and `server`), `sdk/python/uv.lock`, `sdk/python/LICENSE`, `sdk/python/src/agent_runtime_sdk/__init__.py` (`CONTRACT_COMMIT`, written by `sdk-generate`), `core/jcs.py` (the §9.1 profile, refusal codes `duplicate_key`, `lone_surrogate`, `invalid_json`, `unsafe_number` exactly as `reference/jcs.py`), `core/digest.py` (messages, inputs, outputs, action hash v1), `core/keys.py` (`app_key`, `tenancy_key`, `person_key`), `core/jws.py` (ES256 sign, ES256/EdDSA verify on `cryptography`; header rules of §2.3 and §2.7), `core/objects.py` (settings, message token with its digests, approval, control, watch token; dataclasses with builders), `core/verify.py` (`verify_call_token(raw, jwks, expect, now)` for §2.5; `verify_tool_token(...)` and `verify_list_token(...)` for §12f, **pending until §12f is merged on main**: present behind a clearly marked `NotImplementedError` stub with its tests skipped and a failing-when-merged check), `core/secret.py` (`SigningKey` with an opaque `repr`), `sdk/python/tests/vectors/` (byte-identical copies of `fixtures/jcs-vectors.json`, `conformance/messages-vectors.json`, `conformance/key-vectors.json`), tests.
+- Create (runtime module): `internal/conformance/python_sdk_test.go` — `TestPythonVectorsMatchContract`; `TestPythonSignedObjectsVerify` (a fixture of objects the Python core signed, checked by `internal/appauth`'s verifiers).
+
+- [ ] **Step 1: Failing tests:** `test_jcs_vectors` (every canonical, refused and action-hash vector; `unsafe_number` as `reference/jcs.py`); `test_messages_vectors` (6 + output grant); `test_key_vectors`; `test_inputs_vector` (§11.1); `test_verify_header_rules` (same table as Go and Rust); `test_verify_call_token_rules` (§2.5: aud, iss, scope, act, 60 s, leeway); `test_message_token_within_2kib`; `test_commands_carry_no_nbf`; `test_no_secret_in_repr_or_errors`; `test_core_has_no_io`; and the two Go tests above.
+- [ ] **Step 2–3:** FAIL, implement; `mypy --strict` clean.
+- [ ] **Step 4: Mutations:** (a) accept 2^53 + 2 → `test_jcs_vectors`; (b) sort the output-grant fields → `test_messages_vectors`; (c) honour `jku` → `test_verify_header_rules`; (d) put the key in `SigningKey.__repr__` → `test_no_secret_in_repr_or_errors`; (e) edit a copied vector file → `TestPythonVectorsMatchContract`.
+- [ ] **Step 5: Commit** `feat(sdk/python): signing core on cryptography (JCS, digests, keys, ES256/EdDSA JWS, signed objects)`
+
+### Task P2: Python client (extra `client`)
+
+**Connect library: `connectrpc`** (PyPI), the Connect organisation's own `connect-python` project: server and client runtime, sync and async clients, the Connect protocol over HTTP/1.1 and HTTP/2, ASGI and WSGI servers. Chosen over `connecpy` and the older `connect-python` forks because it is the upstream project. It is pre-1.0: pin the exact version (and its code generator) in mise and `uv.lock`, keep it behind `agent_runtime_sdk.client` so a version change touches one module, and record the pinned version and the check date in the README. If at P2 start it cannot do the `WatchRun` server stream or misses a release for more than a quarter, fall back to a small hand-written Connect client on `httpx` (unary plus server stream), and say so in the plan.
+
+**Files:** `buf.gen.sdk-python.yaml` (local `protoc-gen-python`, `protoc-gen-pyi` and the `connectrpc` generator, out `sdk/python/src/agent_runtime_sdk/gen`), the generated code (committed), `sdk/python/src/agent_runtime_sdk/client.py` (typed async and sync wrappers: `create_thread`, `send_message` (signs the `messages`, `inputs` and `outputs` digests through the core), `watch_run` (async iterator over the server stream, opened with a watch token), `get_run_status`, `list_models`; mTLS client certificate option), tests against an in-process Connect server.
+
+- [ ] **Step 1: Failing tests:** `test_generated_matches_contract` (`buf generate` output equals the committed code); `test_send_message_signs_digests`; `test_watch_run_streams_events`; `test_client_mtls_option`; `test_list_models`.
+- [ ] **Step 2–3:** FAIL, implement.
+- [ ] **Step 4: Mutation:** sign the digest over the wrong message list → `test_send_message_signs_digests`.
+- [ ] **Step 5: Commit** `feat(sdk/python): generated types and a Connect client`
+
+### Task P3: Python server side (extra `server`)
+
+**Files:** `sdk/python/src/agent_runtime_sdk/server/` — one ASGI handler per capability callback, each a thin wrapper over the generated `connectrpc` service that verifies the runtime call token **before** calling the app's implementation:
+- `ThreadSettingsDelivery.GetThreadSettings`; `AgentContext.GetRunContext`; `SkillDelivery` (and the bundle GET); `MemoryTools`, `DataTools`; `RunLanding` (`LandRun`, `GetTranscriptGrant`); `RunSignals.ReportRunSignal`; `FileAccess` (`GetFileLink`, `GetOutputGrant`); `ConnectReports`; `JobReports`; `CommandLog` (`ListCommandsSince`);
+- verification: signature against the runtime JWKS pinned per deployment id (fetched and cached in the server module, the only I/O; one refetch on an unknown `kid`), `aud`, `scope`, `act`, lifetime with leeway, replay through a pluggable `ReplayStore` protocol (an in-memory default for one process; an app supplies a shared one);
+- the tool endpoint for the `tools` capability with §12f verification (method bound to token kind, `jti`, `args` hash recomputed) — **pending until toolgw's §12f is merged and T1 lands**;
+- `mount(app, ...)` helpers for Starlette and FastAPI; plain ASGI apps for any ASGI server.
+
+- [ ] **Step 1: Failing tests:** `test_each_callback_refuses_bad_call_token` (no implementation call on refusal); `test_replay_store_refuses_reused_jti`; `test_unknown_kid_refetch_bounded`; `test_mount_starlette_and_fastapi`; `test_tool_endpoint_checks_args` (skipped until §12f).
+- [ ] **Step 2–3:** FAIL, implement.
+- [ ] **Step 4: Mutations:** (a) skip verification in one handler → `test_each_callback_refuses_bad_call_token`; (b) ignore the replay store → `test_replay_store_refuses_reused_jti`.
+- [ ] **Step 5: Commit** `feat(sdk/python): ASGI callback handlers with call-token verification`
+
+### Task P4: Python examples, README and pdoc
+
+**Files:** `sdk/python/examples/minimal.py`, `examples/signals.py` (same behaviour as Go and Rust), `sdk/python/tests/test_examples.py` (runs both against `cmd/sdk-testruntime` from S2; skipped unless `AR_SDK_TESTRUNTIME` is set, which `sdk-examples` sets), `sdk/python/README.md` (the six sections), docstrings for pdoc, doctests for the README snippets.
+
+- [ ] **Step 1: Failing tests:** `test_example_minimal`, `test_example_signals`, the README doctests.
+- [ ] **Step 2–3:** FAIL, implement.
+- [ ] **Step 4: Mutation:** sign the approval with the wrong `action_hash` → `test_example_signals`.
+- [ ] **Step 5: Commit** `feat(sdk/python): examples minimal and signals; README and pdoc`
+
+**Python order:** P1 can start now (it needs only the vectors and the contract; independent of S1c); P2 and P3 after P1 (in parallel); P4 after S2's test runtime. The S5 additions below join `sdk-check`.
+
+**S5 additions for Python:** `mise.toml` pins `python` and `uv` exactly and the Python generators; `sdk-generate` also runs `buf.gen.sdk-python.yaml` and writes `CONTRACT_COMMIT`; `sdk-test` runs `uv run pytest` (3.11 and the pinned version) and `uv run mypy --strict`; `sdk-examples` runs the Python examples; `sdk-docs` runs pdoc; `sdk-check` adds a dependency audit (`uv run pip-audit` against `uv.lock`); CI gains an `sdk-python` job (budget ≤ 5 min).
 
 ## Console phase C1 (outline; detailed later)
 

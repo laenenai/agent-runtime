@@ -7,29 +7,48 @@ LLM-generated code running in network-isolated sandboxes.
 | Where | What |
 |---|---|
 | `docs/specs/2026-12-15-agent-runtime-design.md` | The design (start here) |
+| `docs/specs/2026-12-17-one-protocol-design.md` | One protocol for every app, with optional capabilities |
+| `docs/contracts/app-runtime-v1/` | **The contract between an app and the runtime**: threads and tokens, skill delivery, approvals, controls, memory and conversation, files, jobs, tool credentials, signed context, run signals, telemetry. Kin is the first app. (`docs/contracts/kin-skills-v1/` only redirects here.) |
+| `docs/api/guide.md` | Integrating with agent-runtime: what an app implements and calls (also served at `/docs`) |
 | `docs/architecture/map.html` | **Interactive architecture map**: open it in a browser (`open docs/architecture/map.html`). Click components, follow a run step by step, see trust boundaries, thread/sandbox lifecycle and build status |
-| `docs/architecture/authz.html` | **Interactive authorization flow**: what Kin signs, the tokens the runtime mints per call, how tools get the person's own access ("Connect your account"), attack scenarios, token anatomy |
-| `docs/contracts/kin-skills-v1/` | **The contract with Kin**, our first caller: threads and tokens, skill delivery, approvals, controls, memory and conversation, files, jobs, tool credentials, signed context |
+| `docs/architecture/authz.html` | **Interactive authorization flow**: what an app signs, the tokens the runtime mints per call, how tools get the person's own access ("Connect your account"), attack scenarios, token anatomy |
 | `docs/architecture/overview.md` | Diagrams, monorepo layout, how the build is coordinated |
-| `docs/superpowers/plans/` | Implementation plans |
+| `docs/operations/observability.md` | Telemetry in a deployment: export, dashboards, LiteLLM |
+| `docs/runbooks/observability.md` | The dev OpenObserve, finding a run, the telemetry allow-list |
+| `docs/superpowers/plans/` | Implementation plans; the order is in `2026-12-16-kin-runtime-roadmap.md` (also the operator console), current work in `2026-12-17-kin-r3-controls-approvals.md` |
+| `docs/superpowers/plans/2026-12-18-sdk-go-rust.md` | Go and Rust SDKs (planned) |
+| `docs/superpowers/plans/2026-12-18-binaries.md` | Ten commands into three binaries (planned) |
+| `docs/adr/` | Architecture decision records: the owner's decisions of architectural weight, with context, alternatives and consequences |
 | `docs/spikes/` | Spike findings (e.g. agentgateway authorization) |
 | `AGENTS.md` | Rules for coding agents working in this repo |
 | `CONVENTIONS.md` | laenen-ai Go conventions (binding) |
 
-**Architecture in one paragraph.** Kin, the first app the runtime serves, decides who may do what and signs what it sends: thread settings, a message token per message, approvals and controls. Each message becomes a durable run (Restate) in a thread. The run fetches its context, skills and memory from Kin with short call tokens, talks to models through LiteLLM and to tools through agentgateway, where a credential broker adds the person's own credential. LLM-written code runs in Firecracker microVMs with no network. Everything a run holds is sealed under keys that can be destroyed. The interactive map marks what is built and what is agreed in the Kin contract but not built yet.
+**Architecture in one paragraph.** The runtime is app-agnostic: every app speaks ONE protocol and is its own issuer. The app decides who may do what and signs what it sends: thread settings, a message token per message (with a `messages` digest over exactly the messages in the request), approvals, controls and watch tokens. On top of that core, nine optional capabilities (`context`, `skills`, `memory`, `landing`, `signals`, `connections`, `files`, `restore`, `jobs`) each move one service from a built-in default to the app; Kin is one app, with every capability on. Each message becomes a durable run (Restate) in a thread, kept apart per (issuer, tenant). The run talks to models through LiteLLM and to tools through agentgateway, where (for an app with `connections`) a credential broker adds the person's own credential. LLM-written code runs in Firecracker microVMs with no network. Everything a run holds is sealed under keys (tenant, thread, run) that can be destroyed.
 
-**Status:** the dev stack runs end to end with a dev issuer standing in for Kin (run tokens, skills from directories, approvals, kill switch, encrypted files and exports, sandbox images). The Kin integration is agreed in the contract and not built yet; see the map's "What's built" tab and the design's build order.
+**Status** (main, 2026-12-18). Built:
+
+- The one-protocol core: the issuer registry in NATS KV with capability flags, `CreateThread` and `UpdateThreadSettings` from app-signed settings, app `SendMessage` on `threads.v1` with the `messages` digest, input links and output grants, `ListModels` with model classes, tenant separation per (issuer, tenant) and the command journal.
+- R3 so far (Tasks 1, 1b, 2, 3, 4, 5, 11b, 13 and 14a): signed approval and control commands, an optional space, the tenant → thread → run key hierarchy, the sealed held-state store, the run record and app-signed approvals, app stop and resume, the app-signed watch token for `WatchRun`, and the app label, per-app model key, operational metrics, dashboards and our own dev OpenObserve.
+- From before: the dev stack end to end with a dev issuer standing in for an app; skills from directories; the operator kill switch, also enforced at agentgateway; MCP tools; encrypted temporary storage; sandbox images; Docker and Firecracker backends.
+
+Agreed, not built yet: the rest of R3 (`cancel_run`, holding a run for approval, `end_thread`, continuation, run signals and `GetRunStatus` from contract addendum W-1 in Task 11, and removing the legacy run-token path in Task 12); `ShredThread` and `ShredRun` (they answer `unimplemented` until R5); and the capabilities that call the app (`signals` with Task 11; `context`, `memory`, `landing` in R4; `files` and `jobs` in R6; `skills` in R2; `connections` in R7; `restore` in R8). Only `GetThreadSettings` of `context` is on main. The map's "What's built" tab has the detail.
 
 ## Pieces
 
-| Binary | Role |
+| Command | Role |
 |---|---|
-| `cmd/runtime` | Restate service endpoint: `Thread` (conversation), `Run` (the agent loop), `SandboxSession` |
-| `cmd/apigw` | Connect API: `ThreadService/SendMessage`, `RunService/WatchRun` (streams AG-UI events) |
+| `cmd/runtime` | Restate service endpoint: `Thread` (conversation), `Run` (the agent loop), `SandboxSession`. The only process that talks to both Restate and the model gateway |
+| `cmd/apigw` | The public Connect API: the app protocol (`threads.v1` and `WatchRun`, `Approve`, `ApplyAppControl`), the legacy v1 calls, and the API reference at `/docs` |
 | `cmd/bridge` | Verifies sandbox results from NATS and completes Restate awakeables; relays sandbox output to the run's events |
+| `cmd/toolsd` | Small utility tools (currency, time, holidays, weather, units) as Connect RPCs and as MCP tools behind agentgateway |
 | `cmd/sandboxd` | Per-node daemon: claims sandbox sessions from NATS and runs them in a backend |
 | `cmd/envd` | The agent inside each sandbox: exec (bash, persistent python), files |
+| `cmd/artctl` | Operator CLI: `chat`, `kill`, `resume`, `controls`, `issuers apply`, `tenancy-tag init` and `rotate` |
 | `cmd/gatewayctl` | Renders the kill-switch deny list into agentgateway's config (dev compose sidecar) |
+| `cmd/skillbundle` | Packages one skill folder and prints its canonical hash (`scripts/skill-bundle.sh` wraps it) |
+| `cmd/devissuer` | Development only: plays the app on 127.0.0.1. Signs thread settings and message tokens, presigns input links and output grants on the dev SeaweedFS, and still mints legacy run tokens |
+
+These become `agent-runtime serve …` (runtime, apigw, bridge, toolsd) and `artctl …` (absorbing gatewayctl and skillbundle), with envd, sandboxd and devissuer kept separate: planned in `docs/superpowers/plans/2026-12-18-binaries.md`.
 
 Sandbox backends: `firecracker` (production; jailed microVMs, no network device), `docker` (development; `--network none`, read-only rootfs, all capabilities dropped) and `local` (unit tests only; no isolation).
 
@@ -41,13 +60,14 @@ Sandbox backends: `firecracker` (production; jailed microVMs, no network device)
 
 ```bash
 mise run test      # fast inner loop, no containers
-mise run check     # the merge gate: fmt, lint, build, all tests with -race, govulncheck
+mise run check     # the merge gate: fmt, lint, build, all tests with -race, generated code,
+                   # govulncheck, the dashboard check and the dev-script tests
 ```
 
 ## Run it locally
 
 ```bash
-mise run dev      # Restate + NATS in docker, then runtime, bridge, sandboxd, apigw
+mise run dev      # infra in docker, then runtime, bridge, sandboxd, devissuer, apigw
 mise run chat     # in a second terminal
 ```
 
@@ -60,6 +80,16 @@ sandbox images on first run, writes one log per process to `build/dev/logs/`,
 and if any process dies it names the log, stops the rest and exits non-zero. It
 also generates the dev TLS certificates and the JetStream encryption key under
 `build/dev/` before starting the containers (see "NATS TLS and credentials").
+
+The containers (`deploy/dev/compose.yaml`) are Restate, NATS, OpenBao,
+SeaweedFS, SearXNG, the notes MCP server, toolsd (with Frankfurter for rates),
+agentgateway, gatewayctl and our OpenObserve. Before the Go processes start, the launcher applies
+`deploy/dev/issuers.yaml` (one dev app, no capabilities) with
+`artctl issuers apply` and creates the tenancy-tag secret with
+`artctl tenancy-tag init`. `mise run chat` (`artctl chat`) creates an app
+thread and sends app-signed messages through `threads.v1`, with tokens from
+the dev issuer; its other calls (watch, approve, models) still use the dev
+issuer's legacy run token until R3 Task 12.
 
 The runtime's sandbox-image settings:
 
@@ -87,35 +117,56 @@ stores each one (`POST /input`) and returns a 15-minute presigned GET URL.
 `/attach-url <url> [name]` sends a link you already have. The CLI never prints
 a link.
 
-Ctrl+C stops the Go processes and leaves Restate and NATS running;
+Ctrl+C stops the Go processes and leaves the containers running;
 `mise run dev-down` stops those too. To discard all dev data and start clean
 (required after an addressing change such as tenant separation), run
 `mise run dev:reset` or `RESET=1 mise run dev`: it stops the dev stack, removes
-the `ws-*` object stores, the `controls` KV and the `RUN_EVENTS` stream, and
-clears Restate's state. It refuses unless `RUNTIME_ENV` is empty or `dev`. The
-stack uses offset ports (NATS 14222,
-Restate ingress 18080, admin 19070, runtime 9080, apigw 8088, gatewayctl
-health 9082) so it runs next to other local projects; override with
-`AR_NATS_PORT`, `AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT`,
-`AR_GATEWAYCTL_PORT`.
+the `ws-*` object stores, the `controls` KV and the `RUN_EVENTS` stream,
+clears Restate's state, and removes our OpenObserve's data and generated
+credentials. It refuses unless `RUNTIME_ENV` is empty or `dev`.
+
+The stack uses offset ports so it runs next to other local projects
+(`scripts/ports.sh`; override each with its variable):
+
+| Port | What | Variable |
+|---|---|---|
+| 14222 | NATS | `AR_NATS_PORT` |
+| 18080, 19070 | Restate ingress, admin | `AR_RESTATE_INGRESS_PORT`, `AR_RESTATE_ADMIN_PORT` |
+| 18210 | OpenBao | `AR_OPENBAO_PORT` |
+| 18333, 18334 | SeaweedFS S3, filer | `AR_SEAWEEDFS_S3_PORT`, `AR_SEAWEEDFS_FILER_PORT` |
+| 18888 | SearXNG | `AR_SEARXNG_PORT` |
+| 13000 | agentgateway | `AR_AGENTGATEWAY_PORT` |
+| 13002 | toolsd | `AR_TOOLSD_PORT` |
+| 9082 | gatewayctl health | `AR_GATEWAYCTL_PORT` |
+| 15180 | our OpenObserve | `AR_OPENOBSERVE_PORT` |
+| 14318 | OpenTelemetry Collector (only with `OBSERVE_FORWARD_KIN=1`) | `AR_OTEL_COLLECTOR_PORT` |
+| 18095 | dev issuer | `AR_DEV_ISSUER_PORT` |
+| 9080 | runtime | `AR_RUNTIME_PORT` |
+| 8088 | apigw | `AR_APIGW_PORT` |
+
+`mise run dev` refuses to start when a port is in Kin's reserved list or held
+by another process.
 
 ```bash
 mise run smoke    # end-to-end: upload a CSV, ask a question only code can answer
 ```
+
+The smoke test still drives the legacy run-token path (v1 `SendMessage`).
 
 ### MCP tools
 
 The dev stack includes a sample MCP server (`deploy/dev/mcp/notes`, tools
 `notes.list`, `notes.get`, `notes.create`, `notes.delete`, state in memory) and
 [agentgateway](https://agentgateway.dev) on `127.0.0.1:13000`. The runtime
-discovers the gateway's tools at startup (`MCP_GATEWAY_URL`, default
-`http://127.0.0.1:13000/mcp`) and exposes them to the agent. The gateway
+discovers the gateway's tools at startup (`MCP_GATEWAY_URL`; the dev stack
+sets `http://127.0.0.1:13000/mcp`, and without it the runtime offers no MCP
+tools) and exposes them to the agent. toolsd is the second target, `tools`. The gateway
 multiplexes its targets as `<target>_<tool>` (`tools_fx_convert`,
 `notes_notes.create`), and the runtime prefixes that with `mcp_`, replacing
 anything outside `[A-Za-z0-9_-]` with `_`: the model sees
 `mcp_tools_fx_convert` and `mcp_notes_notes_create`. A tool its server does not
-declare read-only is treated as a write and will ask for approval once the
-approval flow lands.
+declare read-only is treated as a write and asks for approval (a destructive one also
+asks the person to type a confirmation phrase).
 
 The gateway's config is rendered, never edited in place: `cmd/gatewayctl` (a
 compose sidecar) watches the NATS KV bucket `controls` and writes
@@ -151,7 +202,7 @@ when the runtime is bypassed, within the design's ten-second budget. controls
 stores the runtime name (`mcp_tools_fx_convert`); the gateway authorizes the
 server's own name (`fx_convert`), so `gatewayctl` strips the runtime's `mcp_`
 and the target prefix. That mapping is lossy for a server name containing
-characters the runtime had to replace (the notes server's `notes.list` is
+characters the runtime had to replace (the notes server's `notes.create` is
 `mcp_notes_notes_create` at the runtime): such a tool stays enforced by the
 runtime (which also refuses to issue tool tokens for them), but cannot be named in the gateway's deny list.
 `curl -i 127.0.0.1:9082/healthz` answers 503 while `gatewayctl`'s watch is
@@ -256,7 +307,7 @@ Extra fonts (corporate fonts, Aptos, Calibri, Sakkal Majalla) go in
 Each piece on its own, for when you are changing one of them:
 
 ```bash
-mise run dev-up                                         # certs + JS key, then Restate + NATS
+mise run dev-up                                         # certs + JS key, then the containers
 mise run image-docker                                   # sandbox image for the docker backend
 mise run image-docker -- docs                           # the docs image (Office, fonts, OCR)
 
@@ -266,10 +317,17 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
   RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
   LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
+  RESTATE_INGRESS=http://127.0.0.1:18080 \
   MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples,skills/vendor/anthropic \
   SKILL_URL_HOSTS=file \
   mise exec -- go run ./cmd/runtime
 deploy/dev/register.sh                                  # register it with Restate (once per restart)
+
+# the dev app's issuer entry, and the tenancy-tag secret every model call needs
+ISSUERS_FILE=deploy/dev/issuers.yaml NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
+  NATS_USER=artctl NATS_PASSWORD=dev-artctl-password mise exec -- go run ./cmd/artctl issuers apply
+OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
+  mise exec -- go run ./cmd/artctl tenancy-tag init
 
 # 2. bridge, sandbox node, dev issuer, API gateway
 mise exec -- go run ./cmd/bridge --nats-url nats://127.0.0.1:14222 \
@@ -280,10 +338,12 @@ mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:1
   --nats-ca build/dev/certs/ca.pem --nats-user node-dev-1 --nats-password dev-node-password \
   --backend docker --allow-dev-backends
 
-mise exec -- go run ./cmd/devissuer --skills-from skills/examples,skills/vendor/anthropic  # run tokens for the CLI, on 127.0.0.1:18095
+mise exec -- go run ./cmd/devissuer --skills-from skills/examples,skills/vendor/anthropic  # the dev app, on 127.0.0.1:18095
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=apigw NATS_PASSWORD=dev-apigw-password \
   RESTATE_INGRESS=http://127.0.0.1:18080 DEV_AUTH=true \
+  ISSUERS_FILE=deploy/dev/issuers.yaml DEPLOYMENT_ID=agent-runtime:dev \
+  TOOL_SIGNING_KEY_FILE=build/dev/certs/tool-signing.pem \
   APP_JWKS_URL=http://127.0.0.1:18095/.well-known/jwks.json \
   APP_ISSUER=http://127.0.0.1:18095 \
   OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
@@ -294,9 +354,27 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
 mise run smoke
 ```
 
-With Kin's OpenObserve running on 15080, `mise run dev` exports telemetry to it
-and `mise run observe:verify` checks that one Kin-style message's trace and logs
-arrived with no forbidden key or canary value.
+This manual set leaves out MCP tools (no `MCP_GATEWAY_URL`), web search and
+output grants; `scripts/dev.sh` is the full reference.
+
+### Observability
+
+`mise run dev` starts agent-runtime's own OpenObserve on
+<http://127.0.0.1:15180> (`AR_OPENOBSERVE_PORT`) and exports traces, metrics
+and logs to it. Its dev-only credentials are generated once into
+`deploy/dev/openobserve/.credentials` (mode 0600, git-ignored, never printed).
+
+```bash
+mise run observe:dashboards:check   # offline: the dashboards name only real metrics and labels (in mise run check)
+mise run observe:dashboards:load    # import them into our OpenObserve (never Kin's)
+mise run observe:verify             # one message's trace and logs arrived, with no forbidden key or canary value
+```
+
+Forwarding a copy to Kin's OpenObserve (15080) is opt-in and dev-only:
+`OBSERVE_FORWARD_KIN=1 mise run dev` routes every exporter through an
+OpenTelemetry Collector on 127.0.0.1:14318 that sends to both. See
+`docs/runbooks/observability.md` (dev, finding a run) and
+`docs/operations/observability.md` (a deployment).
 
 ### Firecracker on macOS
 
@@ -307,9 +385,10 @@ mise run kernel && limactl shell agent-runtime-fc sudo images/build.sh aarch64
 # pointing --nats-url at the host: nats://host.lima.internal:14222
 ```
 
-Every API call carries a run token the app issues. In development `cmd/devissuer`
-plays the app: it publishes its Ed25519 key at `/.well-known/jwks.json` and mints
-a token per `POST /token`. `DEV_AUTH=true` only lets apigw accept that issuer's
+In development `cmd/devissuer` plays the app. It publishes its keys at
+`/.well-known/jwks.json`, signs thread settings (`POST /settings`) and message
+tokens (`POST /message`), and still mints a legacy run token per `POST /token`
+(removed in R3 Task 12). `DEV_AUTH=true` only lets apigw accept that issuer's
 plaintext-http JWKS URL; it never turns authentication off. Never enable it
 outside local development, and never let the dev issuer listen beyond
 127.0.0.1.
@@ -318,16 +397,35 @@ outside local development, and never let the dev issuer listen beyond
 
 apigw serves an API reference at **`/docs`** (the dev stack:
 <http://127.0.0.1:8088/docs>): Scalar, embedded in the binary, over an OpenAPI
-3.1 document generated from `proto/laenenai/agentruntime/v1/runtime.proto`,
-with the integration guide (`docs/api/guide.md`) as its introduction. The raw
-document is at `/openapi.yaml` and `/openapi.json`. These routes need no run
-token and load nothing from the internet; every RPC still needs one.
+3.1 document generated from the `laenenai.agentruntime.v1` and
+`laenenai.agentruntime.threads.v1` protos, with the integration guide
+(`docs/api/guide.md`) as its introduction. Operations are grouped as **App
+protocol**, **Deployment** and **Legacy (removed in R3)**. The raw document is
+at `/openapi.yaml` and `/openapi.json`. These routes need no token and load
+nothing from the internet; every RPC still needs its credentials.
 `DOCS_ENABLED=false` removes them. `mise run generate` rebuilds the document,
 `mise run docs-vendor` re-downloads the pinned Scalar bundle
 (`internal/apigw/docs/README.md`).
 
-To try calls, mint a token from the dev issuer and paste it into the page's
-Bearer field, or use curl. A token is accepted once and lives 15 minutes, so
+Apps call `laenenai.agentruntime.threads.v1.ThreadService`: `CreateThread`,
+`UpdateThreadSettings`, `SendMessage`, `ListModels`, `ShredThread` and
+`ShredRun`. Each call carries the app's pinned client certificate and an
+app-signed object: the thread settings document, the message token (the
+bearer on `SendMessage`) or a control command for the shreds (which answer
+`unimplemented` until R5). `ListModels` needs the certificate only. Runs are
+followed with `WatchRun` and an app-signed watch token, and controlled with
+`ApplyAppControl`. The guide has the details.
+
+In the dev stack the dev app has no certificate pin, so a loopback caller may
+list the models with no token:
+
+```bash
+curl -s -XPOST http://127.0.0.1:8088/laenenai.agentruntime.threads.v1.ThreadService/ListModels \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+**Legacy (dev only, removed in R3 Task 12).** The v1 calls still take a run
+token from the dev issuer. A token is accepted once and lives 15 minutes, so
 mint one per call:
 
 ```bash
@@ -338,3 +436,21 @@ curl -s -XPOST http://127.0.0.1:8088/laenenai.agentruntime.v1.ThreadService/List
 ```
 
 `POST /token` also takes `roles` (for example `["approver"]`) and `skills`.
+
+## Roadmap
+
+- **SDKs** under `sdk/`: Go and Rust first, then TypeScript and Python
+  (planned; `docs/superpowers/plans/2026-12-18-sdk-go-rust.md`).
+- **Operator console**: a small web UI on a separate operator listener, built
+  on the Go SDK, after R3 (planned; roadmap section "OC").
+- **Binary consolidation**: `agent-runtime serve …`, `artctl …`, and separate
+  `envd`, `sandboxd` and `devissuer` (planned;
+  `docs/superpowers/plans/2026-12-18-binaries.md`).
+- **Tool gateway spike**: our own MCP tool gateway compared with agentgateway
+  (`docs/spikes/2026-12-toolgw.md` on branch `spike/toolgw`). No decision yet.
+
+The phase order is in `docs/superpowers/plans/2026-12-16-kin-runtime-roadmap.md`.
+
+## Licence
+
+MIT; see [`LICENSE`](LICENSE).

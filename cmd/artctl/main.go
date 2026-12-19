@@ -29,6 +29,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	controlcli "github.com/laenenai/agent-runtime/internal/cli/control"
+	toolscli "github.com/laenenai/agent-runtime/internal/cli/tools"
+	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
@@ -56,6 +58,10 @@ func run(args []string) error {
 		return controlCmd(args[1:], controlcli.Controls)
 	case "issuers":
 		return issuersCmd(args[1:])
+	case "tools":
+		return toolsCmd(args[1:])
+	case "tenancy-tag":
+		return tenancyTagCmd(args[1:])
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return nil
@@ -75,10 +81,22 @@ commands:
   resume    remove a switch
   controls  list the switches in force
   issuers   apply the issuer registry file to NATS KV
+  tools     apply the tool-provider file to NATS KV
+  tenancy-tag  create or rotate the runtime-only tenancy-tag secret in OpenBao
 
 issuer commands:
   artctl issuers apply [--confirm]   print the diff and write ISSUERS_FILE;
                                      --confirm is required to remove an entry or capability
+
+tools commands:
+  artctl tools apply -f FILE [--confirm]  print the diff and write tool_providers;
+                                          --confirm is required for a removal, endpoint
+                                          or auth-mode change, or a widened grant
+
+tenancy-tag commands (OPENBAO_ADDR and an operator OPENBAO_TOKEN):
+  artctl tenancy-tag init     create runtime/telemetry/tenancy-tag once (first setup)
+  artctl tenancy-tag rotate   write a new version; new tags carry tm<v+1>_
+  The secret's value is generated in OpenBao's request and never printed.
 
 control commands:
   artctl kill <tool|skill|model> <name> [--tenant T] --reason R [--for D]
@@ -93,6 +111,33 @@ chat flags:
   --space               space the token names (default dev)
   --roles               comma-separated roles (default member)
 `)
+}
+
+// tenancyTagCmd creates (init) or rotates the keyed tenancy-tag secret at
+// runtime/telemetry/tenancy-tag. It prints the version only, never the value.
+func tenancyTagCmd(args []string) error {
+	if len(args) != 1 || (args[0] != "init" && args[0] != "rotate") {
+		return errors.New("artctl: usage: artctl tenancy-tag init|rotate")
+	}
+	addr, token := os.Getenv("OPENBAO_ADDR"), os.Getenv("OPENBAO_TOKEN")
+	if addr == "" || token == "" {
+		return errors.New("artctl: OPENBAO_ADDR and OPENBAO_TOKEN are required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	version, created, err := modelkeys.WriteTenancyTagSecret(ctx, addr, token, args[0] == "rotate")
+	if err != nil {
+		return err
+	}
+	switch {
+	case args[0] == "rotate":
+		_, _ = fmt.Fprintf(os.Stdout, "tenancy-tag: rotated to version %d\n", version)
+	case created:
+		_, _ = fmt.Fprintf(os.Stdout, "tenancy-tag: created version %d\n", version)
+	default:
+		_, _ = fmt.Fprintf(os.Stdout, "tenancy-tag: already set (version %d)\n", version)
+	}
+	return nil
 }
 
 // issuersCmd runs the issuers subcommand group. Today the only subcommand is
@@ -141,6 +186,15 @@ func issuersCmd(args []string) error {
 		return fmt.Errorf("artctl: %w", err)
 	}
 	return applyIssuersFile(ctx, js, path, production, *confirm, os.Stdout)
+}
+
+// toolsCmd runs the tools subcommand group (today only apply).
+func toolsCmd(args []string) error {
+	ctx, stop := interruptContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return toolscli.Run(ctx, args, os.Stdout)
 }
 
 // applyIssuersFile loads one operator issuer file, validates it and applies it

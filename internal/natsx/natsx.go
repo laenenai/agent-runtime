@@ -31,8 +31,11 @@ const (
 	StreamAuditEvents     = "AUDIT_EVENTS"
 	KVSandboxNodes        = "sandbox_nodes"
 	KVControls            = "controls"
+	KVThreadEnds          = "threadends"
 	KVIssuers             = "issuers"
 	KVModelCatalog        = "model_catalog"
+	KVWatchLeases         = "watch-leases"
+	KVToolProviders       = "tool_providers"
 
 	// SandboxConsumer is the single durable pull consumer over
 	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
@@ -46,12 +49,18 @@ const (
 	workspaceBucketPrefix = "ws-"
 
 	runEventsMaxAge       = 24 * time.Hour
+	runEventsDuplicates   = 24 * time.Hour
 	sandboxResultsMaxAge  = time.Hour
 	sandboxNodesTTL       = 30 * time.Second
 	defaultAuditRetention = 720 * time.Hour
 	auditDuplicates       = 24 * time.Hour
 	defaultSandboxAckWait = 2 * time.Minute
 )
+
+// WatchLeaseTTL is how long a WatchRun lease lives without a heartbeat
+// refresh. A gateway heartbeat renews it while the stream is open; a crashed
+// stream's lease expires after this bound.
+const WatchLeaseTTL = 15 * time.Second
 
 // Options describes one process's NATS connection. The URL is required; CA,
 // user and password or a creds file are optional so the same code runs against
@@ -141,12 +150,13 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 	}
 	streams := []jetstream.StreamConfig{
 		{
-			Name:      StreamRunEvents,
-			Subjects:  []string{subjectRunEvents},
-			MaxAge:    runEventsMaxAge,
-			Storage:   jetstream.FileStorage,
-			Replicas:  replicas,
-			Retention: jetstream.LimitsPolicy,
+			Name:       StreamRunEvents,
+			Subjects:   []string{subjectRunEvents},
+			MaxAge:     runEventsMaxAge,
+			Duplicates: runEventsDuplicates,
+			Storage:    jetstream.FileStorage,
+			Replicas:   replicas,
+			Retention:  jetstream.LimitsPolicy,
 		},
 		{
 			Name:      StreamSandboxSessions,
@@ -197,6 +207,11 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVControls, err)
 	}
+	// threadends holds permanent end_thread tombstones. See
+	// ThreadEndsStreamConfig for why it is created as a stream.
+	if _, err := js.CreateOrUpdateStream(ctx, ThreadEndsStreamConfig(replicas)); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVThreadEnds, err)
+	}
 	// issuers holds the operator-managed issuer registry. Only artctl writes
 	// it; every node watches it. History 1 keeps just the current entry per key.
 	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
@@ -206,6 +221,17 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVIssuers, err)
+	}
+	// tool_providers holds the operator-managed provider records. Only artctl
+	// writes it; every toolgw node watches it. History 5 keeps the last five
+	// values per provider for forensics.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVToolProviders,
+		History:  5,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVToolProviders, err)
 	}
 	// model_catalog holds one deployment-wide document under "current",
 	// written by the runtime and read by the gateway. History 1 keeps only the
@@ -218,6 +244,18 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVModelCatalog, err)
 	}
+	// watch-leases holds one short-lived lease per run: the current WatchRun
+	// stream's random id. A new stream overwrites it (newest wins); the old
+	// stream watches the key and closes. History 1 keeps only the current id.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVWatchLeases,
+		TTL:      WatchLeaseTTL,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVWatchLeases, err)
+	}
 	// The node identities may only fetch from this consumer, not create it.
 	// The runtime owns its lifecycle so a compromised node cannot redefine the
 	// work queue or its acknowledgement window.
@@ -225,6 +263,39 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		return err
 	}
 	return nil
+}
+
+// ThreadEndsStreamConfig is the stream behind the threadends KV bucket. It
+// holds permanent end_thread tombstones, keyed by issuer key and derived thread
+// id. They never expire and carry no tenant data, so the bucket has no MaxAge
+// and keeps one value per key (§12.6).
+//
+// It is the configuration jetstream.CreateKeyValue would build, except that
+// direct get is off: a direct get may be answered by a replica that has not
+// yet seen a just-written tombstone, and an Ended check must never read stale.
+// KeyValueConfig cannot turn direct get off, and CreateOrUpdateKeyValue would
+// turn it back on, so the bucket is ensured as a stream. A KV handle bound to
+// it with js.KeyValue then reads through the stream leader.
+func ThreadEndsStreamConfig(replicas int) jetstream.StreamConfig {
+	if replicas <= 0 {
+		replicas = 1
+	}
+	return jetstream.StreamConfig{
+		Name:              "KV_" + KVThreadEnds,
+		Subjects:          []string{"$KV." + KVThreadEnds + ".>"},
+		MaxMsgsPerSubject: 1,
+		MaxBytes:          -1,
+		MaxMsgSize:        -1,
+		MaxMsgs:           -1,
+		MaxConsumers:      -1,
+		Storage:           jetstream.FileStorage,
+		Replicas:          replicas,
+		AllowRollup:       true,
+		DenyDelete:        true,
+		Duplicates:        2 * time.Minute,
+		AllowDirect:       false,
+		Discard:           jetstream.DiscardNew,
+	}
 }
 
 // EnsureSandboxConsumer creates or updates the durable SANDBOX_SESSIONS

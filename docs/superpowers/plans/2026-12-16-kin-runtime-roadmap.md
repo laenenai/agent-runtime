@@ -321,6 +321,7 @@ Owner decision (2026-12-18): ship ready-made clients in this repo under `sdk/`, 
   - TypeScript: GitHub Packages.
   Public registries only if outside teams need them.
 - **Order:** Go first (grown from `internal/appfake`), then TypeScript, Python and Rust.
+  **Update (owner, 2026-12-18):** Go and Rust started alongside R3, and the **Python track is in** too (client and server side; plan `2026-12-18-sdk-go-rust.md`, tasks P1–P4). TypeScript follows.
 - **Done when:** per language, a sample app with no capabilities and one with all nine pass the conformance tests against a local runtime.
 - **Kin** may adopt the Rust SDK; that's the Kin lead's call. Kin's own generator stays supported.
 - **CI:** one job per language; a contract change that breaks a vector or a generated SDK fails the gate.

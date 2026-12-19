@@ -1,0 +1,45 @@
+# Opt-in fan-out (OBSERVE_FORWARD_KIN=1): agent-runtime's processes and
+# agentgateway export OTLP/HTTP to this collector, and each signal's single
+# pipeline sends to both OpenObserve instances. Our copy is the primary; Kin's
+# is a second destination whose exporter retries and then drops, so an absent
+# Kin instance never blocks or loses our data. The Basic headers come from the
+# environment (scripts/dev.sh), never from this file.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  otlphttp/ours:
+    endpoint: ${env:AR_OURS_ENDPOINT}
+    headers:
+      Authorization: ${env:AR_OURS_AUTH}
+  otlphttp/kin:
+    endpoint: ${env:AR_KIN_ENDPOINT}
+    headers:
+      Authorization: ${env:AR_KIN_AUTH}
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/ours, otlphttp/kin]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/ours, otlphttp/kin]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/ours, otlphttp/kin]

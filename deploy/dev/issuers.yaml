@@ -6,5 +6,6 @@
 deployment_id: agent-runtime:dev
 issuers:
   - iss: http://127.0.0.1:18095
+    name: dev
     jwks_url: http://127.0.0.1:18095/.well-known/jwks.json
     dev: true

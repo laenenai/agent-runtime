@@ -36,6 +36,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -990,18 +991,15 @@ func drainArtifact(stream *connect.ServerStreamForClient[v1.ArtifactChunk], err 
 // sequence the client already has.
 func TestWatchRunReplayAndResume(t *testing.T) {
 	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
-	publishAll(t, events.NewPublisher(js), "t1", "r1",
+	f := newWatchFixture(t, watchFixtureOpts{})
+	f.seedRun(watchIssuer, watchTenantID, "r1",
 		events.RunStarted, events.TextMessageContent, events.RunFinished)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
-		RunId: "r1",
-	}), "t1"))
-	got, err := drainStream(stream, err)
+	got, err := watchEvents(ctx, f.runs, "r1",
+		f.token(f.app, watchIssuer, watchTenantID, "r1"))
 	if err != nil {
 		t.Fatalf("WatchRun: %v", err)
 	}
@@ -1021,11 +1019,9 @@ func TestWatchRunReplayAndResume(t *testing.T) {
 		}
 	}
 
-	stream, err = c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
-		RunId:    "r1",
-		AfterSeq: 2,
-	}), "t1"))
-	got, err = drainStream(stream, err)
+	req := watchReq("r1", f.token(f.app, watchIssuer, watchTenantID, "r1"))
+	req.Msg.AfterSeq = 2
+	got, err = drainStream(f.runs.WatchRun(ctx, req))
 	if err != nil {
 		t.Fatalf("WatchRun after seq 2: %v", err)
 	}
@@ -1036,18 +1032,15 @@ func TestWatchRunReplayAndResume(t *testing.T) {
 
 func TestWatchRunOtherTenantRejected(t *testing.T) {
 	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
-	publishAll(t, events.NewPublisher(js), "t1", "r1",
+	f := newWatchFixture(t, watchFixtureOpts{})
+	f.seedRun(watchIssuer, watchTenantID, "r1",
 		events.RunStarted, events.TextMessageContent, events.RunFinished)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.runs.WatchRun(ctx, withDev(t, connect.NewRequest(&v1.WatchRunRequest{
-		RunId: "r1",
-	}), "t2"))
-	got, err := drainStream(stream, err)
+	got, err := watchEvents(ctx, f.runs, "r1",
+		f.token(f.app, watchIssuer, "t2", "r1"))
 	if len(got) != 0 {
 		t.Fatalf("received %d events for another tenant, want none", len(got))
 	}
@@ -1411,5 +1404,31 @@ func TestAuditInputRecord(t *testing.T) {
 		if strings.Contains(raw, forbidden) {
 			t.Errorf("input record contains %q: %s", forbidden, raw)
 		}
+	}
+}
+
+// TestLegacySendMessageLabelledLegacy proves the legacy run-token SendMessage
+// starts its run with the reserved app label legacy and no model-key
+// reference, so the run uses the deployment key and computes its tenancy tag
+// with app legacy (TODO(R3 Task 12): removed with the legacy path).
+func TestLegacySendMessageLabelledLegacy(t *testing.T) {
+	t.Parallel()
+	fs := &fakeSender{runID: "r1"}
+	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs) //nolint:contextcheck // the test helper builds an in-memory key manager
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+		ThreadId: "s1",
+		Messages: userMessages("hello"),
+	}), "t1")); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	got := fs.snapshot()
+	if got.in.AppName != telemetry.LegacyAppName() {
+		t.Errorf("SendInput.AppName = %q, want legacy", got.in.AppName)
+	}
+	if got.in.LiteLLMKeyRef != "" {
+		t.Errorf("SendInput.LiteLLMKeyRef = %q, want none: the legacy path uses the deployment key", got.in.LiteLLMKeyRef)
 	}
 }

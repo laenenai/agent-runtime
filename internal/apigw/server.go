@@ -75,6 +75,10 @@ import (
 // when Config names none.
 const DefaultMaxDevFileBytes int64 = 10 << 20
 
+// DefaultWatchMaxStreamsPerIssuer is the default cap on concurrent WatchRun
+// streams per issuer on one gateway node.
+const DefaultWatchMaxStreamsPerIssuer = 500
+
 // maxNameBytes caps one dev file's base name, so an upload key stays a sane
 // length for the object store.
 const maxNameBytes = 255
@@ -174,6 +178,13 @@ type Config struct {
 	// (design §12.9). Nil disables journaling, for callers that do not exercise
 	// the command journal.
 	Journal *cmdjournal.Journal
+	// Clock supplies the current time for WatchRun's watch-token check. Nil uses
+	// time.Now; tests inject a fake clock to advance past exp while a stream is
+	// open.
+	Clock func() time.Time
+	// WatchMaxStreamsPerIssuer caps concurrent WatchRun streams for one issuer
+	// on this gateway node. Zero uses DefaultWatchMaxStreamsPerIssuer.
+	WatchMaxStreamsPerIssuer int
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -181,6 +192,10 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	maxBytes := cfg.MaxDevFileBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDevFileBytes
+	}
+	watchMaxStreams := cfg.WatchMaxStreamsPerIssuer
+	if watchMaxStreams <= 0 {
+		watchMaxStreams = DefaultWatchMaxStreamsPerIssuer
 	}
 	api := &api{
 		js:              js,
@@ -199,6 +214,8 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		replay:          cfg.Replay,
 		journal:         cfg.Journal,
 		liteIssuer:      cfg.Issuer,
+		clock:           cfg.Clock,
+		watchMaxStreams: watchMaxStreams,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
@@ -217,11 +234,13 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
-	mux.Handle(runPath, runHandler)
+	mux.Handle(runPath, appPeerTLS(runHandler))
 	// ControlService shares the run-token verifier: its roles come from the
 	// token, never from a request header.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
-	mux.Handle(controlPath, controlHandler)
+	// ControlService carries app-signed control commands, which may pin the
+	// issuer's client certificate; expose the peer chain like the App API.
+	mux.Handle(controlPath, appPeerTLS(controlHandler))
 	// ThreadService is App's API: its calls carry a App-signed document, not a
 	// run token, so it deliberately has no run-token interceptor. The handler
 	// verifies the document and, when the issuer pins one, the client
@@ -300,6 +319,48 @@ type api struct {
 	// It is a known issuer for an operator tenant target even though it has no
 	// App registry entry.
 	liteIssuer string
+	// clock supplies the current time for watch-token verification; nil means
+	// time.Now.
+	clock func() time.Time
+	// watchMu guards watchStreams, the per-issuer count of concurrent WatchRun
+	// streams on this node.
+	watchMu         sync.Mutex
+	watchStreams    map[string]int
+	watchMaxStreams int
+}
+
+// now returns the gateway's current time, using the injected clock when set.
+func (a *api) now() time.Time {
+	if a.clock != nil {
+		return a.clock()
+	}
+	return time.Now()
+}
+
+// reserveWatchStream takes one slot in the issuer's concurrent-stream cap. It
+// reports false when the cap is already reached.
+func (a *api) reserveWatchStream(iss string) bool {
+	a.watchMu.Lock()
+	defer a.watchMu.Unlock()
+	if a.watchStreams == nil {
+		a.watchStreams = make(map[string]int)
+	}
+	if a.watchStreams[iss] >= a.watchMaxStreams {
+		return false
+	}
+	a.watchStreams[iss]++
+	return true
+}
+
+// releaseWatchStream returns one slot to the issuer's cap.
+func (a *api) releaseWatchStream(iss string) {
+	a.watchMu.Lock()
+	defer a.watchMu.Unlock()
+	if a.watchStreams[iss] <= 1 {
+		delete(a.watchStreams, iss)
+		return
+	}
+	a.watchStreams[iss]--
 }
 
 // runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
@@ -438,7 +499,10 @@ func (a *api) SendMessage(
 		return nil, err
 	}
 
-	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
+	// The legacy run-token path has no issuer entry: its runs carry the
+	// reserved label legacy, use the deployment LiteLLM key and compute their
+	// tenancy tag with app legacy. TODO(R3 Task 12): remove with this path.
+	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, telemetry.LegacyAppName(), req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +522,7 @@ func (a *api) SendMessage(
 			Tenant:      c.tenant,
 			TenantKey:   c.tenantKey,
 			Space:       c.claims.Space,
+			AppName:     telemetry.LegacyAppName(),
 			Roles:       c.claims.Roles,
 			Label:       c.claims.Label,
 			Skills:      c.claims.Skills,
@@ -516,6 +581,15 @@ func (a *api) ListModels(
 		Models:       append([]string(nil), a.models...),
 		DefaultModel: a.defaultModel,
 	}), nil
+}
+
+// GetRunStatus answers a run's state to the app that owns it (contract §17).
+// It is refused as unimplemented until R3 Task 11a implements it.
+func (a *api) GetRunStatus(
+	context.Context,
+	*connect.Request[v1.GetRunStatusRequest],
+) (*connect.Response[v1.GetRunStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("run status is not implemented"))
 }
 
 // CancelRun asks a run's workflow to stop. The run's owner is read from its
@@ -582,7 +656,8 @@ func (a *api) Approve(
 		return nil, permissionDenied("the approval command was refused")
 	}
 	tenantKey := tenancy.KeyFor(cmd.Iss, cmd.Tenant)
-	if _, err := a.approvalRunRecord(ctx, cmd, tenantKey); err != nil {
+	runRec, err := a.approvalRunRecord(ctx, cmd, tenantKey)
+	if err != nil {
 		return nil, err
 	}
 	approvals, err := a.approvalStore(ctx)
@@ -611,6 +686,15 @@ func (a *api) Approve(
 		// enough to act on.
 	default:
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("read the approval record"))
+	}
+	// A held, finished or cancelled run refuses a new decision. The one
+	// exception is erratum E-3: a re-signed copy of an already-decided record
+	// with the same decision and approver still answers the original success,
+	// including after a continuation moved the record held -> decided.
+	decidedSame := recErr == nil && rec.State == approvalstate.StateDecided &&
+		rec.Decision == cmd.Decision && rec.Approver == cmd.Approver
+	if runRec.State != runrecord.StateRunning && !decidedSame {
+		return nil, approvalNotPending()
 	}
 
 	// A destructive action needs the runtime's phrase, not just a yes. The
@@ -1168,19 +1252,70 @@ func cancelError(err error) error {
 // WatchRun replays a run's events after the requested sequence and follows them
 // live. The stream ends after RUN_FINISHED or RUN_ERROR, which events.Replay
 // closes the channel on.
+//
+// Every app authenticates with a fresh watch token in Authorization: Bearer and
+// mTLS with the issuer's pinned certificate (§2.2). The token is checked once,
+// when the stream opens; an open stream is not cut at exp. The run must belong
+// to the tenant key of the token's (iss, tenant), otherwise the answer is the
+// same NotFound as for an absent run. There is no run-token path.
 func (a *api) WatchRun(
 	ctx context.Context,
 	req *connect.Request[v1.WatchRunRequest],
 	stream *connect.ServerStream[v1.RunEvent],
 ) error {
-	c, err := callerFrom(ctx)
+	if a.app == nil {
+		return unauthenticated("App is not configured")
+	}
+	raw, ok := bearerToken(req.Header())
+	if !ok {
+		return unauthenticated("a watch token is required")
+	}
+	token, err := a.app.VerifyWatch(ctx, raw, a.now(), a.replay)
 	if err != nil {
+		return appAuthError(err, "the watch token was refused")
+	}
+	if err := requireIssuerCert(ctx, token.Iss, a.app); err != nil {
 		return err
+	}
+	if !natsx.ValidID(token.Tenant) {
+		return unauthenticated("the watch token was refused")
 	}
 	runID := req.Msg.GetRunId()
 	if !natsx.ValidID(runID) {
 		return invalidArgument("run id")
 	}
+	if token.Run != runID {
+		return runNotFound()
+	}
+
+	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
+	records, err := a.runRecordStore(ctx)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the run's record"))
+	}
+	rec, err := records.Get(ctx, tenantKey, runID)
+	if errors.Is(err, runrecord.ErrNotFound) {
+		return runNotFound()
+	}
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the run's record"))
+	}
+	// The lookup is already keyed by tenantKey, so a well-formed record always
+	// matches; this comparison is defence in depth against a record returned with
+	// another identity.
+	if rec.TenantKey != tenantKey || rec.IssuerKey != tenancy.IssuerKeyFor(token.Iss) {
+		return runNotFound()
+	}
+	if !a.reserveWatchStream(token.Iss) {
+		return connect.NewError(connect.CodeResourceExhausted,
+			errors.New("too many watch streams for this issuer"))
+	}
+	defer a.releaseWatchStream(token.Iss)
+	lease, err := acquireWatchLease(ctx, a.js, tenantKey, runID)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("watch lease is unavailable"))
+	}
+	defer lease.Close(ctx)
 
 	ch, err := events.Replay(ctx, a.js, runID, req.Msg.GetAfterSeq())
 	if err != nil {
@@ -1193,25 +1328,51 @@ func (a *api) WatchRun(
 	first := true
 	for {
 		select {
+		case <-lease.Lost():
+			return watchReplaced()
+		default:
+		}
+		select {
 		case <-ctx.Done():
 			return nil
+		case <-lease.Lost():
+			return watchReplaced()
 		case e, ok := <-ch:
 			if !ok {
 				return nil
 			}
-			// The run's owner is decided by its first event: nothing is
+			// The run's owner is decided by its record and its events: nothing is
 			// sent to a caller from another tenant.
 			if first {
 				first = false
-				if e.TenantKey != c.tenantKey {
+				if e.TenantKey != tenantKey {
 					return runNotFound()
 				}
 			}
-			if err := stream.Send(toRunEvent(e)); err != nil {
+			if err := deliverWatchEvent(lease.Lost(), e, stream.Send); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// deliverWatchEvent sends one event unless this stream's lease was lost first.
+// The non-blocking check sits immediately before the send: the inner select can
+// have picked this event over a ready lost-lease case, so without it one event
+// could go out after the stream was replaced.
+func deliverWatchEvent(lost <-chan struct{}, e events.Event, send func(*v1.RunEvent) error) error {
+	select {
+	case <-lost:
+		return watchReplaced()
+	default:
+	}
+	return send(toRunEvent(e))
+}
+
+// watchReplaced is the one answer for a stream displaced by a newer watch on the
+// same run. It names no identifier.
+func watchReplaced() error {
+	return connect.NewError(connect.CodeAborted, errors.New("replaced by a newer watch"))
 }
 
 // validateMessages rejects a conversation the runtime cannot safely model. The
@@ -1423,6 +1584,7 @@ func (a *api) stageFiles(
 	ctx context.Context,
 	tenantKey tenancy.Key,
 	threadID string,
+	appName telemetry.AppName,
 	dev []*v1.DevFile,
 	inputFiles []*v1.InputFile,
 ) ([]sandboxproto.StageFile, []inputfetch.Stored, error) {
@@ -1475,7 +1637,7 @@ func (a *api) stageFiles(
 	if len(requested) == 0 {
 		return staged, nil, nil
 	}
-	stored, err := a.inputs.Fetch(ctx, store, tenantKey, threadID, uploadsPrefix+threadID+"/", requested)
+	stored, err := a.inputs.FetchForApp(ctx, appName, store, tenantKey, threadID, uploadsPrefix+threadID+"/", requested)
 	if err != nil {
 		deleteStaged(ctx, store, tenantKey, threadID, devKeys)
 		return nil, nil, inputError(err)

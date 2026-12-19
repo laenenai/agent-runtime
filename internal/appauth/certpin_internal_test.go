@@ -19,12 +19,14 @@ import (
 func unvalidatedDuplicatePinRegistry() *Registry {
 	a := Issuer{
 		Iss:              "https://a.example",
+		Name:             "a-example",
 		JWKSURL:          "https://a.example/jwks.json",
 		DeploymentID:     "agent-runtime:test",
 		ClientCertSHA256: strings.Repeat("AA:", 32),
 	}
 	b := Issuer{
 		Iss:              "https://b.example",
+		Name:             "b-example",
 		JWKSURL:          "https://b.example/jwks.json",
 		DeploymentID:     "agent-runtime:test",
 		ClientCertSHA256: strings.Repeat("a", 64),
@@ -47,8 +49,8 @@ func TestApplyIssuersRejectsDuplicateCertPins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := ApplyIssuers(ctx, js, unvalidatedDuplicatePinRegistry(), false, io.Discard)
-	if !errors.Is(err, ErrRefused) {
-		t.Fatalf("ApplyIssuers = %v, want ErrRefused", err)
+	if !errors.Is(err, ErrRefused) || strings.Contains(err.Error(), "name") {
+		t.Fatalf("ApplyIssuers = %v, want ErrRefused for the pins, not the names", err)
 	}
 	kv, err := js.KeyValue(ctx, natsx.KVIssuers)
 	if err != nil {

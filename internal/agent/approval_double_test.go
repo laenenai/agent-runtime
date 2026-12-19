@@ -131,6 +131,25 @@ func TestPhraseFallsBackWhenTargetIsNotAString(t *testing.T) {
 	}
 }
 
+// TestPhraseFallsBackWhenTargetIsNotASCII proves a target value outside
+// printable ASCII (an accent, a bidi override, a zero-width space) never
+// reaches the phrase: the random fallback is used instead (change P-1).
+func TestPhraseFallsBackWhenTargetIsNotASCII(t *testing.T) {
+	t.Parallel()
+
+	pattern := regexp.MustCompile(`^confirm [A-Z2-9]{4}$`)
+	for _, value := range []string{"r\u00e9sum\u00e9.md", "a\u202eb", "a\u200bb"} {
+		args := `{"id":"` + value + `"}`
+		got, err := approvalPhrase("mcp_notes_delete", "id", json.RawMessage(args))
+		if err != nil {
+			t.Fatalf("approvalPhrase(%s): %v", args, err)
+		}
+		if !pattern.MatchString(got) {
+			t.Errorf("approvalPhrase(%s) = %q, want the random fallback", args, got)
+		}
+	}
+}
+
 // TestApprovalConfigParsing proves the tenant overrides are validated before
 // they can name a tool or an argument.
 func TestApprovalConfigParsing(t *testing.T) {

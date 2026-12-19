@@ -253,7 +253,7 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	// signed app_approval command from issuer B against issuer A's run.
 	appB := appfake.Start(t, appfake.Options{Iss: authtest.DefaultIssuer, DeploymentID: e2eDeployment})
 	regPath := filepath.Join(t.TempDir(), "issuers.yaml")
-	regDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: true\n    capabilities:\n      context:\n        endpoint: %q\n        audience: kin-skills\n      signals:\n        endpoint: %q\n        audience: signals-aud\n      landing:\n        endpoint: %q\n        audience: landing-aud\n  - iss: %q\n    jwks_url: %q\n    dev: true\n",
+	regDoc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    name: app-a\n    jwks_url: %q\n    dev: true\n    capabilities:\n      context:\n        endpoint: %q\n        audience: kin-skills\n      signals:\n        endpoint: %q\n        audience: signals-aud\n      landing:\n        endpoint: %q\n        audience: landing-aud\n  - iss: %q\n    name: app-b\n    jwks_url: %q\n    dev: true\n",
 		e2eDeployment, e2eIss, w.app.JWKSURL(), w.app.Endpoint(), w.app.Endpoint(), w.app.Endpoint(),
 		authtest.DefaultIssuer, appB.JWKSURL())
 	if err := os.WriteFile(regPath, []byte(regDoc), 0o600); err != nil {
@@ -428,8 +428,19 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 		}
 		return err
 	}
+	watchSeq := 0
 	watchRun := func(runID string) error {
-		stream, err := gw.runs.WatchRun(ctx, withBearer(connect.NewRequest(&v1.WatchRunRequest{RunId: runID}), w.devToken(t)))
+		watchSeq++
+		now := time.Now()
+		raw := appB.SignWatch(appauth.WatchToken{
+			Iss:    authtest.DefaultIssuer,
+			Tenant: isoTenant,
+			Run:    runID,
+			JTI:    fmt.Sprintf("watch-iso-%d-%d", now.UnixNano(), watchSeq),
+			IAT:    now.Unix(),
+			EXP:    now.Unix() + 60,
+		})
+		stream, err := approveGW.runs.WatchRun(ctx, withBearer(connect.NewRequest(&v1.WatchRunRequest{RunId: runID}), raw))
 		if err == nil {
 			for stream.Receive() {
 			}

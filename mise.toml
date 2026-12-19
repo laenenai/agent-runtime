@@ -10,9 +10,21 @@
 go            = "1.27.5"
 golangci-lint = "2.15.0"
 gofumpt       = "0.12.0"
+rust          = "1.100.1"
+"cargo:cargo-deny"  = "0.22.3"
+"cargo:cargo-audit" = "0.23.0"
 # Pinned exactly: generated code is committed, so an unpinned generator turns
 # every developer's `mise run generate` into a diff.
 buf = "1.65.0"
+# Python SDK: exact toolchain and Connect generator pins. connectrpc is
+# pre-1.0, so the runtime and its code generator are pinned to the same
+# release; uv.lock pins the package graph. protoc-gen-py is connectrpc 0.14's
+# default protobuf-py message generator (package-relative imports).
+python = "3.13.18"
+uv = "0.13.6"
+"pypi:protoc-gen-connectrpc" = "0.14.0"
+"pypi:protoc-gen-py" = "0.7.0"
+protoc = "37.0"
 "go:google.golang.org/protobuf/cmd/protoc-gen-go"        = "1.36.11"
 "go:connectrpc.com/connect/cmd/protoc-gen-connect-go"    = "1.21.1"
 # No tagged releases: pin the exact pseudo-version whose output is committed.
@@ -25,14 +37,14 @@ buf = "1.65.0"
 [env]
 CGO_ENABLED = "0"
 
-# gen/ is pruned: its contents are buf's output, and generate-check is what keeps
-# them honest. Reformatting a generated file here would make every `mise run
-# generate` a diff.
+# gen/ and sdk/go/gen are pruned: their contents are buf's output, and the
+# generation checks keep them honest. Reformatting a generated file here would
+# make every `mise run generate` or `buf generate` a diff.
 [tasks.fmt]
-run = "gofumpt -l -w $(find . -path ./.claude -prune -o -path ./gen -prune -o -name '*.go' -print)"
+run = "gofumpt -l -w $(find . -path ./.claude -prune -o -path ./gen -prune -o -path ./sdk/go/gen -prune -o -name '*.go' -print)"
 
 [tasks.fmt-check]
-run = "test -z \"$(gofumpt -l $(find . -path ./.claude -prune -o -path ./gen -prune -o -name '*.go' -print))\""
+run = "test -z \"$(gofumpt -l $(find . -path ./.claude -prune -o -path ./gen -prune -o -path ./sdk/go/gen -prune -o -name '*.go' -print))\""
 
 [tasks.lint]
 run = """
@@ -64,6 +76,10 @@ test -z "$(git status --porcelain --untracked-files=all gen/ internal/apigw/docs
 description = "Regenerate docs/contracts/kin-skills-v1/conformance/tests.json from tests.yaml."
 run = "go run ./internal/conformance/cmd/genjson"
 
+[tasks."sdk:rust:generate"]
+description = "Regenerate the committed Rust contract types in sdk/rust/src/gen from the contract protos."
+run = "cargo test --manifest-path sdk/rust/Cargo.toml --test generate -- --ignored --exact write_generated"
+
 [tasks.docs-vendor]
 description = "Re-download the pinned Scalar bundle for /docs, verify its checksums and scrub external origins (see internal/apigw/docs/README.md)."
 run = "bash scripts/docs-vendor.sh"
@@ -89,7 +105,15 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
 
 [tasks.check]
 description = "The merge gate."
-depends = ["fmt-check", "lint", "build", "test-all", "generate-check", "vuln"]
+depends = ["fmt-check", "lint", "build", "test-all", "generate-check", "vuln", "observe:dashboards:check", "scripts-test"]
+
+[tasks.scripts-test]
+description = "Dev-script guards: default ports unique and outside Kin's list, the dashboard loader never targets Kin's OpenObserve, and (when LITELLM_URL/LITELLM_API_KEY are set) no LiteLLM callback leaves the trust boundary."
+run = """
+bash scripts/dev_ports_test.sh
+bash scripts/observe_dashboards_test.sh
+bash scripts/litellm_callbacks_check.sh
+"""
 
 [tasks.dev]
 description = "Start the whole dev stack against the opencode LiteLLM and supervise it (see README)."
@@ -127,8 +151,16 @@ description = "End-to-end smoke test against a running dev stack (see README)."
 run = "bash scripts/smoke.sh"
 
 [tasks."observe:verify"]
-description = "Send one Kin-style message through the dev stack and verify its telemetry reached Kin's OpenObserve."
+description = "Send one Kin-style message through the dev stack and verify its telemetry reached our OpenObserve (and, with OBSERVE_FORWARD_KIN=1, that the same trace reached Kin's, read-only)."
 run = "bash scripts/observe-verify.sh"
+
+[tasks."observe:dashboards:check"]
+description = "Offline: parse the OpenObserve dashboards and prove their metrics and labels exist and they are neutral."
+run = "bash scripts/observe-dashboards.sh check"
+
+[tasks."observe:dashboards:load"]
+description = "Import the dashboards into OpenObserve (default: our dev instance on 15180; never Kin's)."
+run = "bash scripts/observe-dashboards.sh load"
 
 [tasks.image-docker]
 description = "Build agent-sandbox-<variant>:dev for the local docker backend; arg: [variant], default base (e.g. docs)."

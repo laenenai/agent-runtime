@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 // kernelSource is the interpreter side of the cell protocol. It is compiled in
@@ -62,7 +62,7 @@ func newPythonKernel(root, python string) *pythonKernel {
 // exec runs one cell and streams its output. kernelRestarted reports that the
 // interpreter this cell started with no longer exists: it timed out, or it
 // exited before finishing the cell. The next call starts a fresh one.
-func (k *pythonKernel) exec(ctx context.Context, code string, timeout time.Duration, emit func(proto.OutputFrame)) (proto.ExitInfo, error) {
+func (k *pythonKernel) exec(ctx context.Context, code string, timeout time.Duration, emit func(wire.OutputFrame)) (wire.ExitInfo, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
@@ -71,7 +71,7 @@ func (k *pythonKernel) exec(ctx context.Context, code string, timeout time.Durat
 	}
 	if k.cmd == nil {
 		if err := k.start(ctx); err != nil {
-			return proto.ExitInfo{Code: -1}, fmt.Errorf("python: start kernel: %w", err)
+			return wire.ExitInfo{Code: -1}, fmt.Errorf("python: start kernel: %w", err)
 		}
 	}
 
@@ -80,7 +80,7 @@ func (k *pythonKernel) exec(ctx context.Context, code string, timeout time.Durat
 	if _, err := io.WriteString(k.stdin, strconv.Itoa(len(code))+"\n"+code); err != nil {
 		// The kernel was already gone when the frame reached it.
 		k.stop()
-		return proto.ExitInfo{Code: -1, KernelRestarted: true}, nil
+		return wire.ExitInfo{Code: -1, KernelRestarted: true}, nil
 	}
 
 	sentinel := []byte("\x00END:" + strconv.Itoa(cell) + ":")
@@ -102,11 +102,11 @@ func (k *pythonKernel) exec(ctx context.Context, code string, timeout time.Durat
 		case <-timer.C:
 			timer.Stop()
 			k.stopWhileReading(outCh, errCh, gotOut, gotErrs)
-			return proto.ExitInfo{Code: -1, TimedOut: true, KernelRestarted: true}, nil
+			return wire.ExitInfo{Code: -1, TimedOut: true, KernelRestarted: true}, nil
 		case <-ctx.Done():
 			timer.Stop()
 			k.stopWhileReading(outCh, errCh, gotOut, gotErrs)
-			return proto.ExitInfo{Code: -1, KernelRestarted: true}, ctx.Err()
+			return wire.ExitInfo{Code: -1, KernelRestarted: true}, ctx.Err()
 		}
 		timer.Stop()
 	}
@@ -116,9 +116,9 @@ func (k *pythonKernel) exec(ctx context.Context, code string, timeout time.Durat
 		// state is gone, so the next cell gets a new kernel rather than a
 		// frame that will never be answered.
 		k.stop()
-		return proto.ExitInfo{Code: -1, KernelRestarted: true}, nil
+		return wire.ExitInfo{Code: -1, KernelRestarted: true}, nil
 	}
-	return proto.ExitInfo{Code: out.status}, nil
+	return wire.ExitInfo{Code: out.status}, nil
 }
 
 // start launches a kernel in its own process group with the workspace as its
@@ -271,7 +271,7 @@ type streamResult struct {
 //
 // The tail of the buffer is held back only as long as a sentinel could still
 // be split across reads, so normal output is streamed rather than buffered.
-func readCell(r io.Reader, stream string, sentinel []byte, emit func(proto.OutputFrame)) streamResult {
+func readCell(r io.Reader, stream string, sentinel []byte, emit func(wire.OutputFrame)) streamResult {
 	buf := make([]byte, 0, 32*1024)
 	chunk := make([]byte, 32*1024)
 	// keep is the longest prefix that might be a sentinel still arriving:
@@ -308,9 +308,9 @@ func readCell(r io.Reader, stream string, sentinel []byte, emit func(proto.Outpu
 	}
 }
 
-func emitOutput(emit func(proto.OutputFrame), stream string, data []byte) {
+func emitOutput(emit func(wire.OutputFrame), stream string, data []byte) {
 	if len(data) == 0 || emit == nil {
 		return
 	}
-	emit(proto.OutputFrame{Stream: stream, Data: string(data)})
+	emit(wire.OutputFrame{Stream: stream, Data: string(data)})
 }

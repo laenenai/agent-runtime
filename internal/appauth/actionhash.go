@@ -1,12 +1,11 @@
 package appauth
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"unicode/utf8"
 
-	"github.com/laenenai/agent-runtime/internal/jcs"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 // ActionHash returns action hash v1 (README §9.1):
@@ -17,32 +16,27 @@ import (
 // profile (invalid JSON, duplicate key, lone surrogate, unsafe number) is
 // returned as that profile's sentinel error.
 func ActionHash(tool string, args json.RawMessage) (string, error) {
-	if !utf8.ValidString(tool) {
-		return "", jcs.ErrInvalidJSON
-	}
-	canonicalArgs, err := jcs.Canonicalize(args)
-	if err != nil {
-		return "", err
-	}
-	if len(canonicalArgs) == 0 || canonicalArgs[0] != '{' {
-		return "", jcs.ErrInvalidJSON
-	}
+	return core.ActionHash(tool, args)
+}
 
-	toolJSON, err := json.Marshal(tool)
-	if err != nil {
-		return "", jcs.ErrInvalidJSON
-	}
-	manifest := make([]byte, 0, len(toolJSON)+len(canonicalArgs)+32)
-	manifest = append(manifest, `{"v":1,"tool":`...)
-	manifest = append(manifest, toolJSON...)
-	manifest = append(manifest, `,"arguments":`...)
-	manifest = append(manifest, canonicalArgs...)
-	manifest = append(manifest, '}')
+// MaxArgumentsChars bounds the JCS form of an action's arguments, in
+// characters (README §9.1, change P-1): the approval_requested signal carries
+// it as arguments_json, which the app accepts up to this length.
+const MaxArgumentsChars = 65536
 
-	canonical, err := jcs.Canonicalize(manifest)
+// ErrArgumentsTooLarge is the tool-call refusal for arguments whose JCS form
+// exceeds MaxArgumentsChars.
+var ErrArgumentsTooLarge = errors.New("arguments_too_large")
+
+// CheckArgumentsSize refuses arguments whose JCS form is longer than
+// MaxArgumentsChars characters. A profile refusal is returned unchanged.
+func CheckArgumentsSize(args json.RawMessage) error {
+	canonical, err := core.Canonicalize(args)
 	if err != nil {
-		return "", err
+		return err
 	}
-	sum := sha256.Sum256(canonical)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
+	if utf8.RuneCount(canonical) > MaxArgumentsChars {
+		return ErrArgumentsTooLarge
+	}
+	return nil
 }

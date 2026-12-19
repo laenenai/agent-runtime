@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
-	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/sandbox/wire"
 )
 
 // TestArchiveRoundTrip proves a workspace archive carries the files a later
@@ -125,7 +125,7 @@ func TestInterruptKillsBashAndResetsKernel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, err := c.Exec(ctx, proto.ExecRequest{Lang: "bash", Code: "echo started; sleep 300", TimeoutSec: 600}, func(f proto.OutputFrame) {
+		_, err := c.Exec(ctx, wire.ExecRequest{Lang: "bash", Code: "echo started; sleep 300", TimeoutSec: 600}, func(f wire.OutputFrame) {
 			if f.Stream == "stdout" && strings.Contains(f.Data, "started") {
 				select {
 				case started <- struct{}{}:

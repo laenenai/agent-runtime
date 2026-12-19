@@ -162,6 +162,12 @@ func Loop(d Durable, in LoopInput) (LoopOutput, error) {
 		}
 		completion, err := d.Model(stepID, req)
 		if err != nil {
+			// A refused model step (model_key_unavailable) ends the run with
+			// that outcome, as a refused tool step does.
+			if reason, stopped := stopReasonOf(err); stopped {
+				out.StopReason = reason
+				return out, nil
+			}
 			return LoopOutput{}, fmt.Errorf("agent: model step m%d: %w", i, err)
 		}
 		out.Steps = i

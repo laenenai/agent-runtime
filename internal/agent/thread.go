@@ -56,12 +56,14 @@ type SendInput struct {
 	Files       []proto.StageFile `json:"files,omitempty"`
 	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
 
-	Tenant    string           `json:"tenant,omitempty"`
-	TenantKey tenancy.Key      `json:"tenant_key,omitzero"`
-	Space     string           `json:"space,omitempty"`
-	Roles     []string         `json:"roles,omitempty"`
-	Label     string           `json:"label,omitempty"`
-	Skills    []authn.SkillRef `json:"skills,omitempty"`
+	Tenant        string            `json:"tenant,omitempty"`
+	TenantKey     tenancy.Key       `json:"tenant_key,omitzero"`
+	Space         string            `json:"space,omitempty"`
+	AppName       telemetry.AppName `json:"app_name,omitempty"`
+	LiteLLMKeyRef string            `json:"litellm_key_ref,omitempty"`
+	Roles         []string          `json:"roles,omitempty"`
+	Label         string            `json:"label,omitempty"`
+	Skills        []authn.SkillRef  `json:"skills,omitempty"`
 	// OutputGrant is the app's presigned POST policy for this run's exports.
 	// Nil keeps them in temporary storage for /get.
 	OutputGrant *outputgrant.Grant `json:"output_grant,omitempty"`
@@ -213,6 +215,8 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		History:         in.Messages,
 		Files:           in.Files,
 		Space:           in.Space,
+		AppName:         in.AppName,
+		LiteLLMKeyRef:   in.LiteLLMKeyRef,
 		Roles:           in.Roles,
 		Label:           in.Label,
 		Skills:          in.Skills,

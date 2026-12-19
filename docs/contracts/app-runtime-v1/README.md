@@ -249,6 +249,7 @@ Any app integrates through this contract as its own issuer (§2.2, §16). Kin, t
   | `files` | the run reads app files mid-run (`GetFileLink`, C1) and asks the app for upload grants (`GetOutputGrant`, C2) | files only through input links in the message (`input_files`), and outputs leave **only through the output grant in `SendMessage`** (`output_grant`, §2.4, bound by the token's `outputs` claim); nothing is fetched or granted mid-run |
   | `restore` | the restore sweep reads the app's `ListCommandsSince` | the runtime replays the app's applied commands from its own command journal, kept outside the restorable stores, under the four rules of §12.9 |
   | `jobs` | `RunJob` / `ReportJobResult` | no jobs |
+  | `tools` (change TG-1) | `tools: {endpoint, audience, policy?, limits?}`; the runtime offers the app's MCP tools (through toolgw) to that app's runs, as `app/<tool>` (§12f) | no app-hosted tools |
 - **Caller authentication, as defence in depth:** `CreateThread`,
   `UpdateThreadSettings`, `SendMessage` (§2.4), `Approve` with an app command
   and `ApplyAppControl` also require the app's service credential (mTLS with
@@ -256,8 +257,10 @@ Any app integrates through this contract as its own issuer (§2.2, §16). Kin, t
   stays the authority.
 - **An app's read calls on runs** (§17) use that same service credential
   (mTLS with the app's client certificate, pinned in its issuer entry):
-  - `GetRunStatus` is authenticated by the credential alone (it returns no
-    content); the run must be owned by that issuer.
+  - `GetRunStatus` (`laenenai.agentruntime.v1.RunService.GetRunStatus`,
+    messages `GetRunStatusRequest` and `GetRunStatusResponse`) is
+    authenticated by the credential alone (it returns no content); the run
+    must be owned by that issuer.
   - `WatchRun` (for **every** app, from runtime phase R3) **also** requires an
     app-signed **watch token**: `typ: app-watch+jwt`,
     `alg` ES256, `aud` = the deployment id, claims `tenant`, `run` (the run
@@ -456,6 +459,7 @@ The runtime signs it; the app verifies it on every call it receives (§3,
 |---|---|
 | header `typ` | `runtime-call+jwt` |
 | `iss` | the runtime's deployment id |
+| `app` | **required:** the issuer's app key `ap_…` (§12d.2), derived from the entry's `iss`. **This is the single definition of `app` for every runtime-minted token** (§2.7 says which carry it). The app checks it equals its own key, computed once from its own `iss` with the public recipe of §12d.2; a missing `app`, another app's key, or an `iss` URL in its place is refused (APP-1..3; change A-1) |
 | `aud` | the `audience` of the capability the call belongs to, from the app's issuer entry (§2.2, §2.6, §16): per-app configuration, not a fixed value (Kin's are `kin-skills`, `kin-agents`, `kin-memory` and `kin-files`) |
 | `sub`, `tenant`, `thread` | copied from the run's message token |
 | `space` | copied from the thread settings |
@@ -463,6 +467,7 @@ The runtime signs it; the app verifies it on every call it receives (§3,
 | `act` | `{"kind", "name", "hash"}`: the acting party (§2.6) |
 | `scope` | matching the endpoint: `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3); `run.context`, `run.land`, `run.transcript_grant` (§12); `run.signal` (§17); `memory.search`, `memory.write`, `memory.forget`, `data.document_search`, `data.document_read`, `data.space_search` (§12.4); `files.read`, `files.write` (§12a). The run-less tokens use `jobs.report` (§12b), `connect.report` (§12d.4), `commands.sync` and `connections.report` (§12d.6) |
 | `agent`, `grant` | copied unchanged from the run's message token; absent when it has none |
+| `sig`, `sseq` | **`run.signal` only, and required there** (change P-1): the `signal_id` and the `seq` of the one `ReportRunSignal` request the token is minted for (§17); `sseq` is an integer from 1 to 2^53 − 1. Absent on every other scope; a token of another scope that carries either is refused |
 | `jti` | unique per token, for audit correlation; not checked for replay |
 | `iat`, `exp` | `exp − iat` ≤ 60 seconds |
 
@@ -479,7 +484,7 @@ The runtime signs it; the app verifies it on every call it receives (§3,
   data; only `aud`, `scope` and `act` differ.
 - **The job call token** (`typ: runtime-job-call+jwt`, `JobCallTokenClaims`)
   is the one exception: a job (§12b) has no person, thread or run, so it
-  carries `iss`, `aud` (the `jobs` capability's audience; Kin's: `kin-files`), `tenant`, `job`, `act` (`runtime`),
+  carries `iss`, `app` (as above), `aud` (the `jobs` capability's audience; Kin's: `kin-files`), `tenant`, `job`, `act` (`runtime`),
   `scope` (`jobs.report`), `jti`, `iat` and `exp` (≤ 60 s), and nothing else.
 - **Verifiers before signers:** Kin's verifiers accept `agent` and `grant`
   before the runtime copies them, and the runtime's verifier accepts them
@@ -494,6 +499,10 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
 `signals`, `skills`) and one whose scopes accept `skill` or `tool` (`memory`,
 `connections`); the runtime refuses such an issuer entry at load. Conformance AUD-5.
 
+- **The `tools` audience (change TG-1).** Its audience must be **unique across all capabilities** of every issuer entry (§2.6, AUD-5). Two explicit, narrowed exceptions:
+  - **to AUD-5's one-act-kind-per-audience rule:** the `tools` audience is the one audience that takes both `act` kinds, and only with the matching `typ`: `act.kind` `tool` only in a `runtime-tool+jwt` (`tools/call`), `act {runtime, toolgw}` only in a `runtime-tool-list+jwt` (`tools/list`);
+  - **to the rule that `act = runtime` tokens stay inside the runtime:** the list token (§12f.2) is the one `runtime`-act token sent to an app.
+
 | Scope | Accepted `act.kind` | Notes |
 |---|---|---|
 | `skills.fetch`, `skills.status`, `skills.search`, `threads.settings` (§3) | `runtime` only | `name` is `agent-runtime`, `hash` empty |
@@ -501,6 +510,8 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
 | `memory.*`, `data.*` (§12.4) | `skill` or `tool`, never `runtime` | see below |
 | `files.read`, `files.write` (§12a, §12b) | `skill` or `tool` | |
 | `jobs.report` (job call token), `connect.report` (connect call token), `commands.sync` and `connections.report` (sync call token) (§12d) | `runtime` only | run-less runtime reports bound to an app-issued object (§12d.4) |
+| a bare tool name (`runtime-tool+jwt`, `tools/call`, §12f.1) | `tool` only | `name` is the qualified name |
+| `tools/list` (`runtime-tool-list+jwt`, §12f.2) | `runtime` only, `name` `toolgw` | the one `runtime`-act token sent to an app |
 
 - **`act.kind = skill`** carries `name` and `hash`. Kin accepts it only if
   Kin itself answered `STATE_ACTIVE` for that exact ref to a `GetStatus` in
@@ -512,7 +523,8 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
 - **Names in `act`** are qualified names (§12c), for skills and tools alike.
 - **`act = runtime` tokens stay inside the runtime.** They never enter a skill
   or tool sandbox. Each sandboxed actor receives only tokens minted with its
-  own `act`.
+  own `act`. **Exception (change TG-1):** the list token (§12f.2) is the one
+  `runtime`-act token sent to an app.
 
 ### 2.7 Rules for all signed objects
 
@@ -532,6 +544,22 @@ capability whose scopes accept `act = runtime` (`context`, `landing`,
   `expires_at`, `written_at`) are `google.protobuf.Timestamp`, RFC 3339 in
   JSON; no signed object has an `_at` member.
 - **`typ` is checked everywhere**, so no object can stand in for another.
+  The object types:
+
+  | `typ` | Signed by | Object |
+  |---|---|---|
+  | `app-thread-settings+jwt`, `app-message+jwt`, `app-approval+jwt`, `app-control+jwt`, `app-watch+jwt`, `app-connect+jwt`, `app-connect-confirm+jwt`, `app-connection+jwt`, `app-job+jwt` | the app (ES256) | §2.3, §2.4, §9, §10, §2.2, §12d, §12b |
+  | `runtime-call+jwt` | the runtime (EdDSA) | §2.5; **carries `app`** (§2.5) |
+  | `runtime-job-call+jwt` | the runtime (EdDSA) | §2.5, §12b; **carries `app`** |
+  | `runtime-connect-call+jwt` | the runtime (EdDSA) | §12d.4; **carries `app`** |
+  | `runtime-sync-call+jwt` | the runtime (EdDSA) | §12d.6; **carries `app`** (it names no tenant, but is still meant for one app) |
+  | `runtime-tool-context+jwt` | the runtime (EdDSA) | §12e; **does not carry `app`**: it goes to a connected tool (`aud` = the connection, `mcp/con_<id>`), possibly an outside service, which needs no app identity and should not learn one; the connection already belongs to one app |
+  | `runtime-tool+jwt` (change TG-2) | the runtime (EdDSA) | the tool call token, §12f.1; **carries `app`** |
+  | `runtime-tool-list+jwt` (change TG-2) | the runtime (EdDSA) | the list token, §12f.2; **carries `app`** |
+
+  The app-signed `typ`s above carry no `app` claim (their `iss` is the app). The watch token (`app-watch+jwt`) is app-signed; the runtime mints no watch-related token.
+
+  Both tool `typ`s are refused at every §2.5 endpoint, and a `runtime-call+jwt` is refused at an app's `tools` endpoint (§12f.3).
 - **Unknown `kid`:** the verifier refetches the issuer's JWKS once, at most
   once per 60 s per issuer, then refuses.
 
@@ -1055,7 +1083,7 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
   | `action_hash` | §9.1, of the pending action |
   | `approver` | the opaque id of the person who decided |
   | `decision` | `approve` or `reject` |
-  | `confirmation` | the typed phrase, for a destructive tool's `approve`; else empty |
+  | `confirmation` | the typed phrase, for a destructive tool's `approve`; else empty. Printable ASCII, `^[\x20-\x7E]{0,200}$` (change P-1), here, in `ApproveRequest.confirmation` and in the `approval_requested` signal: a person reads and types it, and a control, bidi or zero-width character could make it read as something else. The runtime never generates another: a target value outside printable ASCII falls back to a random code |
   | `jti` | one-time |
   | `iat`, `exp` | `exp − iat` ≤ 300 s |
 
@@ -1119,17 +1147,31 @@ the JSON Canonicalization Scheme, **RFC 8785**, and
     finite as a double, is refused (`unsafe_number`)**, because two such
     values can hash the same after parsing. This includes `1e21` and
     `9007199254740992.5`; `9007199254740992` (2^53) itself is accepted;
+  - **arrays and objects nested deeper than 64 are refused (`too_deep`;
+    change P-1)**: a bare scalar has depth 0 and `[]` depth 1. The depth is
+    counted outside strings before the input is parsed, so this refusal
+    comes before every other code but invalid UTF-8 (`invalid_json`). For an
+    action hash the limit applies to the arguments; the
+    `{"v", "tool", "arguments"}` wrapper's own level is not counted;
   - keys sort by UTF-16 code units (so U+1F600 sorts before U+FB33), strings
     keep every character literally except `"`, `\`, `\b`, `\f`, `\n`, `\r`,
     `\t` and `\u00xx` below U+0020, and numbers use ECMAScript's form
     (`1.0` → `1`, `1e3` → `1000`, `-0` → `0`, `1e-7` → `1e-7`).
 - An action that the profile refuses cannot be approved: the runtime refuses
   the approval request itself and ends the tool call with that reason code.
+- **An action whose arguments' JCS form is longer than 65,536 characters
+  (Unicode code points) cannot be approved either** (change P-1): the runtime
+  refuses the approval request and ends the tool call with
+  `arguments_too_large`. That is the bound of the `approval_requested`
+  signal's `arguments_json` (§17), so every approval the runtime asks for
+  fits the signal.
 - The runtime puts its own `action_hash` in the event, and Kin recomputes it
   before showing the card; a mismatch is not shown.
 - **Test vectors** are in [`fixtures/jcs-vectors.json`](fixtures/jcs-vectors.json):
   RFC 8785's key-order example, nested and non-ASCII keys, string escapes and
-  non-BMP characters, number forms, each refusal, and action hashes. The
+  non-BMP characters, number forms, each refusal, the depth limit (64
+  accepted, 65 refused, brackets inside strings not counted), and action
+  hashes. The
   expected strings were written by hand from RFC 8785;
   `python3 -I reference/check_jcs.py` checks the reference profile
   ([`reference/jcs.py`](reference/jcs.py)) against them, and
@@ -1719,7 +1761,8 @@ characters.
 - **Skills:**
   `^(platform|org|space/spc_<id>|personal/idn_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
 - **Tools:**
-  `^(builtin|app|mcp/con_<id>)/[a-z0-9][a-z0-9._-]{0,62}$`
+  `^(builtin|app|mcp/con_<id>|<provider>)/[a-z0-9][a-z0-9._-]{0,62}$`
+  - **Change TG-3:** tool names gain `<provider>/<tool>` for operator-configured providers. `<provider>` is a provider name: `^[a-z][a-z0-9-]{1,30}$`, not `app`, `builtin`, `mcp` or `local` (toolgw design `docs/specs/2026-12-18-toolgw-design.md` §4.2).
 - **Kin ids** (`<id>` above, and in `agent`, `grant`, citations and file
   ids) are a prefix of 2 to 4 lowercase letters, `_`, then a 26-character
   uppercase Crockford base32 ULID (`[0-9A-HJKMNP-TV-Z]{26}`), for example
@@ -2013,7 +2056,7 @@ The descriptor decides where tokens go, so it may not move them:
 8. **Report.** After `confirm`, the broker reports
    `ReportConnectCompleted{person, connection_id, scopes_granted,
    expires_at}` to Kin (`app.connections.v1.ConnectReports`) with a
-   **connect call token** (`typ: runtime-connect-call+jwt`: `iss`, `aud` =
+   **connect call token** (`typ: runtime-connect-call+jwt`: `iss`, `app` (§2.5), `aud` =
    the app's `connections` capability audience (Kin's: `kin-files`), `tenant`, `intent` = the intent's `jti`, `act` runtime,
    `scope` `connect.report`, `jti`, `iat`, `exp` ≤ 60 s), from its outbox
    until Kin answers. Kin checks that the intent is one it signed for that
@@ -2128,7 +2171,7 @@ A restore must not bring back anything Kin has destroyed or revoked.
   lost in the restore means the person connects again); job documents
   (Kin's job record retries or ends the job, §12b).
 - **Its token** is a **sync call token** (`typ: runtime-sync-call+jwt`:
-  `iss`, `aud` = the app's `restore` capability audience (Kin's: `kin-files`),
+  `iss`, `app` (§2.5), `aud` = the app's `restore` capability audience (Kin's: `kin-files`),
   `act` runtime, `scope` **`commands.sync`**, `jti`, `iat`, `exp` ≤ 60 s).
   It names no tenant. Kin chose `kin-files` for the same
   reason as `connect.report` (§12d.4): it is the audience for run-less
@@ -2235,6 +2278,58 @@ both per thread and per message.
   servers run on Node), and Envoy 60 KiB (`max_request_headers_kb`). So
   `Agent-Context` (≤ 2 KiB) plus a provider's `Authorization` token (often 1
   to 4 KiB) fits all three. The cap is not raised further.
+
+## 12f. Tool tokens (change TG-2)
+
+The tool tokens are contract objects on the §2.5 call-token model, because app tool servers verify them. toolgw, the runtime's MCP tool gateway, forwards them to an app's `tools` endpoint (§2.2, change TG-1); see the toolgw design `docs/specs/2026-12-18-toolgw-design.md`.
+
+### 12f.1 The tool call token
+
+One per `tools/call`:
+
+| Claim | Value |
+|---|---|
+| header `typ`, `alg`, `kid` | `runtime-tool+jwt`, `EdDSA`, a key from the runtime JWKS |
+| `iss` | the runtime's deployment id (the thread's deployment) |
+| `aud` | the app's `tools` audience (or, for a `runtime_token` provider, the provider's name; toolgw design `docs/specs/2026-12-18-toolgw-design.md` §4.2) |
+| `app` | as defined in §2.5 (the issuer's app key; change A-1) |
+| `sub` | the run's person, whom the app authorises in `tenant` and `space` |
+| `tenant`, `space`, `thread` | copied from the run, as §2.5 |
+| `mjti` | the run's binding (§2.9) |
+| `agent`, `grant` | copied from the run's message token, as §2.5; absent when it has none (§2.10, §12.8) |
+| `act` | `{"kind": "tool", "name": "app/<tool>"}` (§2.6; the qualified name, `<provider>/<tool>` for a provider) |
+| `scope` | exactly the **bare upstream tool name** as the app lists it (no `app_` or provider prefix) |
+| `args` | the **action hash v1** (§9.1) over `{"v": 1, "tool": <act.name>, "arguments": <the call's arguments object>}` |
+| `approval` | the approval id, present exactly when the policy required an approval for this call |
+| `label` | the run's label in the §3.1 encoding: `{"level": …, "compartments": [sorted]}` |
+| `jti` | unique; **single use at the app** per `tools/call` |
+| `iat`, `exp` | `exp − iat` ≤ 60 s; no `nbf` |
+
+### 12f.2 The list token
+
+For `tools/list` only: an app+tenant service token with its own header `typ` **`runtime-tool-list+jwt`** (so `typ` separates the two tokens, §2.7) and exactly the claims `iss`, `aud` (the app's `tools` audience), `app` (as defined in §2.5), `tenant`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, `jti`, `iat`, `exp` ≤ 60 s. No `sub`, `space`, `thread`, `mjti`, `agent`, `grant`, `label`, `args` or `approval`. The app answers with its **static, tenant-wide catalogue** (no person content); every gate is applied at call time.
+
+### 12f.3 What the app checks
+
+On every request:
+- **method bound to token kind:** `tools/list` requires `typ` `runtime-tool-list+jwt`, `act {"kind": "runtime", "name": "toolgw"}`, `scope` `tools/list`, and **no** `sub` or `mjti`; `tools/call` requires `typ` `runtime-tool+jwt` and `act.kind` `tool`; **any other MCP method is refused**. This binding, not the `/` in names, is what keeps the two tokens apart. A `runtime-call+jwt` is refused here, and both tool `typ`s are refused at every §2.5 endpoint;
+- the signature against the runtime JWKS **pinned per deployment id from the app's own configuration**, never from the token; one refetch on an unknown `kid`, then refused;
+- `iss` equals the deployment the app created the thread at (the list token: a deployment the app uses for that tenant);
+- `aud` is its `tools` audience and `app` is its own key;
+- the §2.7 rules: ±60 s leeway, lifetime from `iat`, maximum 60 s;
+- `jti` unused (kept until `exp` plus the leeway), then recorded; **for the list token too**;
+- on `tools/list`: `tenant` is a known, not suspended tenant of this app (otherwise refused);
+- `scope` equals the called tool's name in the JSON-RPC request;
+- `args` equals its own recomputation over the received arguments;
+- `mjti` names a run of a thread that has not ended (§2.9); `agent` and `grant` per §2.10 and §12.8;
+- `sub` has the right to the tool in `tenant` and `space`;
+- the tool's maximum sensitivity covers `label` (§3.1), otherwise refused;
+- `approval`, when the app's policy for the tool requires one, names a decided approval for this run and action hash;
+- **results** come back labelled per §11.2 (each item carries a `SensitivityLabel`; the runtime raises the run's label by the join).
+
+### 12f.4 What toolgw forwards
+
+The token unchanged and the JSON-RPC request unchanged (it reads only `method` and `params.name`; the `arguments` bytes are forwarded as received), so the app's `args` recomputation matches. toolgw holds no signing key (toolgw design `docs/specs/2026-12-18-toolgw-design.md` §5).
 
 ## 13. Kin obligations
 
@@ -2678,7 +2773,11 @@ matters to that app's API.
   - audience: the app's `signals` audience (Kin's: `kin-agents`), `act = runtime`, scope `run.signal`, with a call
     token (§2.5) minted fresh for each attempt, accepted in the window of §2.9;
   - the request carries `signal_id`, the run id, the run's `mjti`, the signal
-    `seq`, and one of the bodies below. **`signal_id`** is deterministic:
+    `seq`, and one of the bodies below (`ReportRunSignalRequest`, with
+    `ApprovalRequestedSignal`, `ApprovalResolvedSignal` or `RunStoppedSignal`;
+    the answer is `ReportRunSignalResponse`). `seq` is an integer from 1 to
+    2^53 − 1 (9,007,199,254,740,991): it also travels as the token's `sseq`
+    JWT number, and the §9.1 profile refuses larger integers. **`signal_id`** is deterministic:
     `"sg_"` + the first 32 hex characters of
     `sha256(run_id ‖ 0x00 ‖ transition)`, where `transition` is
     `approval_requested/<approval_id>`,
@@ -2692,12 +2791,23 @@ matters to that app's API.
       signal carries**, so Kin's recomputation over them must match.
       **Interim:** until the runtime's phase R2 maps qualified names, `tool`
       carries the runtime's own tool name (not yet the §12c form), and the
-      hash is computed over exactly that string;
+      hash is computed over exactly that string. **`tool` matches
+      `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`** (change P-1; also
+      `PendingAction.tool` in `LandRun`), which admits the interim names
+      (`write_file`), §12c names (`mcp/con_<ULID>/…`) and TG-3's
+      `<provider>/<tool>`, and nothing but ASCII letters, digits and
+      `. _ : / -`: a control, bidi or zero-width character could otherwise make
+      a destructive tool read as a harmless one on an approval card.
+      `arguments_json` is at most 65,536 characters (§9.1);
     - `approval_resolved`: approval id and outcome `decided`, `held`,
       `cancelled` or `expired`;
     - `run_stopped`: the outcome and a reason from this closed list:
       `stopped_by_app`, `thread_ended`, `stopped_by_operator`, `limit_steps`, `limit_time`,
       `policy`, `controls_unavailable`, `decision_delivery_failed`, `failed`.
+      The outcome follows from the reason (Change P-1): `cancelled` for
+      `stopped_by_app`, `thread_ended` and `stopped_by_operator`; `failed`
+      for `failed`; `stopped` for every other reason. A receiver refuses a
+      signal whose outcome does not match its reason (`invalid_argument`).
       A run that ends `cancelled` **does** emit `run_stopped`: reason
       `stopped_by_app` for the app's `cancel_run`, `thread_ended` for its
       `end_thread`, `stopped_by_operator` for an
@@ -2783,6 +2893,15 @@ matters to that app's API.
   token's `mjti`, which it recorded when it signed the message token (§2.9),
   and binds the run id from the first signal it accepts. A body whose `mjti`
   or run id differs from the token's run binding answers 400, counted.
+- **The token binds the body** (change P-1). Each attempt's call token
+  carries `sig` = the request's `signal_id` and `sseq` = its `seq` (§2.5).
+  Before it looks at `signal_id` or `seq` against what it has applied, the
+  receiver recomputes `signal_id` from the run id and the body's
+  transition, and refuses with `invalid_argument` when the recomputed id,
+  the request's `signal_id` and the token's `sig` are not all equal, or the
+  request's `seq` differs from the token's `sseq`. So a captured token cannot
+  carry another body, and cannot re-post its own signal with a larger `seq`
+  (which would make every later signal `STALE`).
 - **Retries and drop.** Retries back off from 1 s, doubling to 5 minutes,
   until acknowledged or until `max(the run's maximum life, held_until) + 24
   h` (the §2.9 window); then the signal is dropped, counted on a metric and
@@ -2817,7 +2936,8 @@ matters to that app's API.
     §12.7) and purges them.
 - **The app's safety net.** An app with `signals` keeps a per-run deadline at
   the run's maximum end (§2.9) plus a margin; past it with no landing, it
-  calls the runtime's `RunService.GetRunStatus(run_id)` **once**. An app
+  calls the runtime's `RunService.GetRunStatus(run_id)` **once**
+  (`GetRunStatusRequest`, `GetRunStatusResponse`). An app
   **without** `signals` has no pushed signals, so `GetRunStatus` is its
   reconciliation: it polls it for each run it started (no more often than
   once per 10 s per run) until `ended`, and
@@ -3232,3 +3352,41 @@ subjects. Kin accepted this erratum with two additions.
 | Per-app model key | §2.2: optional `litellm_key_ref`, exactly `model-keys/<name>`; an unreadable key refuses the model call (`model_key_unavailable`), no fallback (MET-3, MET-5). |
 | Model-call metadata | §2.2: `{app, tenancy}` with a keyed, versioned tenancy tag (`tm<v>_…`, HMAC under the runtime-only secret `runtime/telemetry/tenancy-tag`), never the `tn_` key; fails closed (MET-4, MET-6, MET-7). LiteLLM is inside the trust boundary; no callback sends metadata out. |
 | What apps sign or send | Unchanged. |
+
+### Change TG-1..TG-3 (2026-12-18, approved by the owner; reviewed by the Kin lead): tool tokens and app-hosted tools
+
+| Item | Disposition |
+|---|---|
+| TG-1 `tools` capability | §2.2 (capability row), §2.6 (the `tools` audience: unique across all capabilities; the narrowed exceptions to AUD-5 and to "`act = runtime` tokens stay inside the runtime"). |
+| TG-2 tool tokens | §12f: the call token `runtime-tool+jwt` (§12f.1) and the list token `runtime-tool-list+jwt` (§12f.2) on the §2.5 call-token model; what the app checks (§12f.3) and what toolgw forwards (§12f.4); both `typ`s in §2.7. Conformance TGW-1..TGW-24. |
+| TG-3 qualified names | §12c: `<provider>/<tool>` for operator-configured providers. |
+| Source | toolgw design `docs/specs/2026-12-18-toolgw-design.md` §7.5 at `f57fea2`, carried over word for word except for headings, cross-references to the design, the §2.2 row and §2.6 placement of TG-1, the written-out provider-name rule of TG-3, the new §2.7 `typ` table, and phase `TG` (the toolgw plan) for the TGW cases. |
+
+### Change A-1 (2026-12-18, agreed with the Kin lead): one meaning of `app` in every runtime token
+
+| Item | Disposition |
+|---|---|
+| The gap | The runtime has emitted `app` in `runtime-call+jwt` since `51152f9` (`internal/appauth/calltoken.go`) as the entry's `iss` URL (one-protocol design §12.5, R2-5), but §2.5's claim table had no row; §12f defined `app` as the `ap_` key. |
+| The decision | **Unify:** `app` is the issuer's app key `ap_…` (§12d.2) in every runtime-minted token that carries it; §2.5 holds the single definition, and §12f refers to it. The app checks it against its own key, computed once from its `iss`. |
+| Which tokens | §2.7's table: `runtime-call+jwt`, `runtime-job-call+jwt`, `runtime-connect-call+jwt`, `runtime-sync-call+jwt`, `runtime-tool+jwt`, `runtime-tool-list+jwt` carry it; `runtime-tool-context+jwt` does not (it goes to connected tools, possibly outside services). |
+| Conformance | APP-1 (missing), APP-2 (another app's key), APP-3 (an `iss` URL instead of the key): each refused; side both. |
+| Runtime code | The runtime must change its call token from the `iss` URL to the `ap_` key (and add `app` to the job, connect and sync call tokens) before an app enforces APP-3. The pin date is the owner's call. |
+
+### Fix R-1 (2026-12-18, found by the Kin lead's review): reference JCS at Decimal's exponent limits
+
+| Item | Disposition |
+|---|---|
+| The bug | `reference/jcs.py` raised an uncaught `decimal.Overflow` (a crash, not a refusal) for numbers with an exponent from about `1e1000000` to `1e999999999999999999`: `abs()` applied Python's default decimal context (`Emax` 999999). |
+| The fix | the magnitude check uses `copy_abs()`, which applies no context, and a `decimal.Overflow` is caught as `unsafe_number`. Such a number is valid JSON outside I-JSON's safe range, so `unsafe_number`; an exponent beyond `decimal.MAX_EMAX` (about 10^18) stays `invalid_json` (not readable). Tiny magnitudes (large negative exponents): `decimal` does not trap underflow, so they read as the double 0 and canonicalise to `0`, as before; beyond the smallest exponent `decimal` can read, `invalid_json`. |
+| Vectors | `fixtures/jcs-vectors.json` gains 12 boundary vectors (`exp-*`: ±999998, ±999999, ±1000000, ±1000001, ±(10^18 − 1), ±10^20), their expectations computed by the fixed `jcs.py`. |
+| Rules | **No rule change** (§9.1 is unchanged): a reference-implementation fix only. |
+
+### Change P-1 (2026-12-18): protos for GetRunStatus and ReportRunSignal
+
+| Item | Disposition |
+|---|---|
+| The gap | §2.2 and §17 define `RunService.GetRunStatus` and `app.agents.v1.RunSignals.ReportRunSignal` in prose, but no proto defined either, so neither side could generate a client or server for them. |
+| The change | `laenenai/agentruntime/v1/runtime.proto`: `RunService.GetRunStatus` (`NO_SIDE_EFFECTS`) with `GetRunStatusRequest {tenant, run_id}` and `GetRunStatusResponse {state, held_until}`, `state` a closed enum (`running`, `awaiting_approval`, `held`, `ended`, `unknown`). `tenant` is a field because the call carries no signed object and another tenant's run must answer `not_found`; it is named as the watch token's `tenant` claim. `app/agents/v1/agents.proto`: service `RunSignals.ReportRunSignal` (`IDEMPOTENT`; errors `UNAUTHENTICATED`, `INVALID_ARGUMENT`, `RATE_LIMITED`, `UNAVAILABLE`, no new `AgentsError` value) with `ReportRunSignalRequest {signal_id, run_id, mjti, seq, oneof body}`, the bodies `ApprovalRequestedSignal`, `ApprovalResolvedSignal` and `RunStoppedSignal`, the enums `ApprovalOutcome`, `RunStopOutcome` and `RunStopReason`, and `ReportRunSignalResponse.Result` (`ACCEPTED`, `DUPLICATE`, `STALE`). The arguments travel as `arguments_json`, the JCS text of the arguments object (§9.1), so the app recomputes `action_hash` over exactly what the runtime hashed; the label is `app.threads.v1.SensitivityLabel`. |
+| Wire | Additive: one new method on the runtime's `RunService`, one new service in `app.agents.v1`, and the claims `sig` (15) and `sseq` (16) in `CallTokenClaims`; no existing field, number or name changes. Bounds tightened on existing fields: `PendingAction.tool` (the pattern below, which widens it to interim and TG-3 names and narrows nothing a qualified name used), and `ApproveRequest.confirmation` and `ApprovalCommand.confirmation` (printable ASCII). |
+| Conformance | SIG-1..25, CAP-9 and the §17 prose cover both calls (SIG-5 and SIG-23 read `GetRunStatusResponse`, SIG-1 and SIG-11 read `ApprovalRequestedSignal`). New after Kin's review: SIG-26 (oversize arguments), SIG-27 (depth over 64), SIG-28 (a tool with a control, bidi or zero-width character), SIG-29 (a confirmation outside printable ASCII), SIG-30 (`sig` mismatch), SIG-31 (`sseq` mismatch), SIG-32 (`seq` and `sseq` bounds), SIG-33 (a body whose recomputed `signal_id` differs). APR-1 covers the new depth vectors in `fixtures/jcs-vectors.json`. |
+| Rules | **One rule added:** §17 named `run_stopped`'s outcome without its values. The outcome is now the closed set `cancelled`, `stopped`, `failed`, fixed by the reason (`cancelled` for `stopped_by_app`, `thread_ended`, `stopped_by_operator`; `failed` for `failed`; `stopped` otherwise), and a mismatched pair is `invalid_argument`. `RunOutcome` is not reused: it has no `cancelled` (a cancelled run does not land) and has values `run_stopped` never sends. **Rules added after Kin's review:** (1) §9.1: arrays and objects nested deeper than 64 are refused (`too_deep`), counted before parsing (`reference/jcs.py` and the Go, Python and Rust SDKs enforce it); an action whose arguments' JCS form exceeds 65,536 characters cannot be approved (`arguments_too_large`), the bound of `arguments_json`. (2) §17: `ApprovalRequestedSignal.tool` and `PendingAction.tool` match `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`, because a control, bidi or zero-width character could disguise a destructive tool on an approval card. (3) §9: every confirmation phrase field is printable ASCII, `^[\x20-\x7E]{0,200}$`, and the runtime falls back to a random code rather than generate another. (4) §2.5, §17: a `run.signal` call token carries `sig` (the `signal_id`) and `sseq` (the `seq`); the receiver recomputes `signal_id` from the run id and the body's transition and refuses (`invalid_argument`) unless the recomputed id, `signal_id` and `sig` agree and `seq` equals `sseq`. Kin asked for `sig`; `sseq` is added because a captured token could otherwise re-post its signal with the largest `seq` and make every later signal `STALE`. (5) `seq` is bounded to 1..2^53 − 1, because it travels as a JWT number and §9.1 refuses larger integers. |

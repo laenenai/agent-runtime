@@ -164,6 +164,7 @@ func TestCausationChain(t *testing.T) {
 			MessageIAT:      time.Now().Unix(),
 			StartLabel:      labels.Label{Level: "internal"},
 			StartedSettings: settings,
+			AppName:         testAppName,
 		}
 		if err := ing.Send(ctx, "Run", in.RunID, "Run", in, nil); err != nil {
 			t.Fatalf("start run: %v", err)

@@ -1,6 +1,9 @@
 package agent
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // SetModelMaxAttemptsForTest overrides the model-step retry budget and returns
 // a function that restores the previous value. It exists only in the test
@@ -42,12 +45,100 @@ func SetApprovalDeliveryRetryForTest(attempts uint, initial, ceiling time.Durati
 	}
 }
 
+// SetBeforeHoldRecordCASForTest installs a hook invoked after the hold's
+// approval pending -> held CAS has won and before the run record moves
+// running -> held. It exists only in the test binary so a test can cancel the
+// run in between the two CASes deterministically.
+func SetBeforeHoldRecordCASForTest(fn func(approvalID string) error) (restore func()) {
+	prev := beforeHoldRecordCASForTest
+	beforeHoldRecordCASForTest = fn
+	return func() { beforeHoldRecordCASForTest = prev }
+}
+
+// SetBeforeCapabilityExpiryForTest installs a hook invoked before one held run
+// is expired for a capability removal. It exists only in the test binary so a
+// test can fail one run without stopping the rest of the sweep.
+func SetBeforeCapabilityExpiryForTest(fn func(run string) error) (restore func()) {
+	prev := beforeCapabilityExpiryForTest
+	beforeCapabilityExpiryForTest = fn
+	return func() { beforeCapabilityExpiryForTest = prev }
+}
+
+// SetCapabilityRetryForTest overrides the capability-expiry retry backoff and
+// the wait function, and returns a function that restores them. It exists only
+// in the test binary so a test can observe retries without waiting out the
+// production backoff.
+func SetCapabilityRetryForTest(initial, ceiling time.Duration, wait func(context.Context, time.Duration) error) (restore func()) {
+	capabilityRetryMu.Lock()
+	prevInitial, prevCeiling, prevWait := capabilityRetryInitial, capabilityRetryMax, capabilityRetryWait
+	capabilityRetryInitial, capabilityRetryMax = initial, ceiling
+	if wait != nil {
+		capabilityRetryWait = wait
+	}
+	capabilityRetryMu.Unlock()
+	return func() {
+		capabilityRetryMu.Lock()
+		capabilityRetryInitial, capabilityRetryMax, capabilityRetryWait = prevInitial, prevCeiling, prevWait
+		capabilityRetryMu.Unlock()
+	}
+}
+
 // SetBeforeApprovalTimeoutTransitionForTest installs a hook invoked just
 // before the timeout path's pending -> expired|held CAS.
 func SetBeforeApprovalTimeoutTransitionForTest(fn func(approvalID string)) (restore func()) {
 	prev := beforeApprovalTimeoutTransition
 	beforeApprovalTimeoutTransition = fn
 	return func() { beforeApprovalTimeoutTransition = prev }
+}
+
+// SetAfterCancelApplyForTest installs a hook invoked after the AppControl/Cancel
+// handler durably writes the cancel record and before it changes any approval
+// record or resolves an awakeable. Returning a non-nil error fails the attempt
+// so Restate retries it, exercising crash recovery.
+func SetAfterCancelApplyForTest(fn func() error) (restore func()) {
+	prev := afterCancelApplyForTest
+	afterCancelApplyForTest = fn
+	return func() { afterCancelApplyForTest = prev }
+}
+
+// SetBeforeCancelApplyForTest installs a hook invoked after the cancel
+// handler's step-1 lookup and before its step-2 CAS. Returning a non-nil error
+// fails the attempt so Restate retries it. It exists only in the test binary
+// so a test can make the run move to a new pending approval between the two
+// steps.
+func SetBeforeCancelApplyForTest(fn func() error) (restore func()) {
+	prev := beforeCancelApplyForTest
+	beforeCancelApplyForTest = fn
+	return func() { beforeCancelApplyForTest = prev }
+}
+
+// SetBeforeCancelApprovalCancelForTest installs a hook invoked just before the
+// running-run branch changes a pending approval to cancelled. It exists only in
+// the test binary so a test can make a racing hold or approval win the CAS
+// deterministically instead of relying on timing.
+func SetBeforeCancelApprovalCancelForTest(fn func(approvalID string) error) (restore func()) {
+	prev := beforeCancelApprovalCancelForTest
+	beforeCancelApprovalCancelForTest = fn
+	return func() { beforeCancelApprovalCancelForTest = prev }
+}
+
+// SetAfterEndThreadListForTest installs a hook invoked after EndThread's first
+// run listing. It exists only in the test binary so a test can start a run
+// between that listing and the tombstone in the old order and prove the second
+// listing cancels it.
+func SetAfterEndThreadListForTest(fn func()) (restore func()) {
+	prev := afterEndThreadListForTest
+	afterEndThreadListForTest = fn
+	return func() { afterEndThreadListForTest = prev }
+}
+
+// SetBeforeEndThreadHeldCancelForTest installs a hook invoked just before
+// EndThread moves a held run with no pending approval to cancelled. It exists
+// only in the test binary so a test can make that transition lose.
+func SetBeforeEndThreadHeldCancelForTest(fn func(run string) error) (restore func()) {
+	prev := beforeEndThreadHeldCancelForTest
+	beforeEndThreadHeldCancelForTest = fn
+	return func() { beforeEndThreadHeldCancelForTest = prev }
 }
 
 // SetThreadStateTTLForTest overrides how long an idle thread keeps its

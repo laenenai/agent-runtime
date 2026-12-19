@@ -13,11 +13,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
@@ -44,6 +46,10 @@ const (
 var (
 	ErrNotFound = errors.New("runrecord: not found")
 	ErrConflict = errors.New("runrecord: revision conflict")
+	// ErrInvalidRecord is returned when a stored run record cannot be decoded
+	// or does not carry valid keys, ids or identifiers. It is permanent: the
+	// reader fails closed instead of treating the record as a transient error.
+	ErrInvalidRecord = errors.New("runrecord: invalid record")
 )
 
 // Record is one run's durable identity and state.
@@ -192,15 +198,15 @@ func encodeRecord(rec Record) ([]byte, error) {
 func decodeRecord(raw []byte) (Record, error) {
 	var w wireRecord
 	if err := json.Unmarshal(raw, &w); err != nil {
-		return Record{}, fmt.Errorf("runrecord: decode: %w", err)
+		return Record{}, fmt.Errorf("%w: decode: %w", ErrInvalidRecord, err)
 	}
 	tk, err := tenancy.ParseKey(w.TenantKey)
 	if err != nil {
-		return Record{}, fmt.Errorf("runrecord: decode tenant key: %w", err)
+		return Record{}, fmt.Errorf("%w: decode tenant key: %w", ErrInvalidRecord, err)
 	}
 	ik, err := tenancy.ParseIssuerKey(w.IssuerKey)
 	if err != nil {
-		return Record{}, fmt.Errorf("runrecord: decode issuer key: %w", err)
+		return Record{}, fmt.Errorf("%w: decode issuer key: %w", ErrInvalidRecord, err)
 	}
 	return Record{
 		TenantKey:       tk,
@@ -317,6 +323,56 @@ func (s *Store) SetPendingApproval(ctx context.Context, tk tenancy.Key, run, app
 
 func isRevisionConflict(err error) bool {
 	return errors.Is(err, jetstream.ErrKeyExists)
+}
+
+// Entry is one stored run record with the run id from its KV key. It is used by
+// the issuer-capability watcher, which has no run id in hand.
+type Entry struct {
+	Run    string
+	Record Record
+}
+
+// List reads every run record in the bucket. A malformed record is skipped and
+// counted on agentruntime.app.refusals{app="unknown", typ="run",
+// reason="record_undecodable"} instead of failing the whole scan; index entries
+// are skipped. A bucket read failure is still returned so the caller retries.
+func (s *Store) List(ctx context.Context) ([]Entry, error) {
+	keys, err := s.kv.Keys(ctx)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("runrecord: list runs: %w", err)
+	}
+	out := make([]Entry, 0, len(keys))
+	for _, key := range keys {
+		if strings.HasPrefix(key, mjtiPrefix) {
+			continue
+		}
+		entry, err := s.kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("runrecord: read run: %w", err)
+		}
+		rec, err := decodeRecord(entry.Value())
+		if err == nil {
+			if verr := validateRecord(rec); verr != nil {
+				err = fmt.Errorf("%w: %w", ErrInvalidRecord, verr)
+			}
+		}
+		run := ""
+		if cut := strings.LastIndexByte(key, '.'); cut > 0 {
+			run = key[cut+1:]
+		}
+		if err != nil || !natsx.ValidID(run) {
+			telemetry.Metrics().AppRefusals.Add(ctx, telemetry.UnknownAppName(), telemetry.AppTyp("run"), telemetry.RefusalRecordUndecodable)
+			continue
+		}
+		out = append(out, Entry{Run: run, Record: rec})
+	}
+	return out, nil
 }
 
 // PutMJTIIndex writes the index entry an early cancel uses to find the run for

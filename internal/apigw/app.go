@@ -24,6 +24,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appclient"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/modelcatalog"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -92,6 +93,9 @@ func (a *api) CreateThread(
 	// derived id is what both the index and the Thread object are keyed by, and
 	// it is the only form allowed in telemetry.
 	internalID := appauth.InternalThreadID(settings.Iss, settings.Thread)
+	if err := a.checkThreadEnded(ctx, tenancy.IssuerKeyFor(settings.Iss), internalID); err != nil {
+		return nil, err
+	}
 	var owner agent.ThreadOwner
 	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexClaim,
 		agent.ThreadOwner{Tenant: settings.Tenant, Thread: settings.Thread}, &owner); err != nil {
@@ -153,6 +157,9 @@ func (a *api) UpdateThreadSettings(
 	}
 
 	internalID := appauth.InternalThreadID(settings.Iss, settings.Thread)
+	if err := a.checkThreadEnded(ctx, tenancy.IssuerKeyFor(settings.Iss), internalID); err != nil {
+		return nil, err
+	}
 	var owner agent.ThreadOwner
 	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexOwner, nil, &owner); err != nil {
 		// An unknown thread id names a thread that was never created.
@@ -539,6 +546,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	if err != nil {
 		return "", appAuthError(err, "the message token was refused")
 	}
+	appName := issuer.AppName()
 	hasContext := issuer.Has(appauth.CapContext)
 	if req.hasContinuation && len(req.messages) != 0 {
 		return "", invalidMessage("a continuation carries no new message")
@@ -557,6 +565,25 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 
 	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
 	internalID := appauth.InternalThreadID(token.Iss, token.Thread)
+	if err := a.checkThreadEnded(ctx, tenancy.IssuerKeyFor(token.Iss), internalID); err != nil {
+		return "", err
+	}
+	if a.js != nil {
+		controls, err := appcontrols.Open(ctx, a.js)
+		if err != nil {
+			return "", connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+		}
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		cancelled, readErr := controls.Cancelled(cctx, tenantKey, internalID, token.JTI, time.Now().UTC())
+		cancel()
+		if readErr != nil {
+			return "", connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+		}
+		if cancelled {
+			telemetry.Metrics().AppRefusals.Add(ctx, appName, telemetry.AppTyp("run"), telemetry.RefusalCancelled)
+			return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("the message's mjti was cancelled"))
+		}
+	}
 	key := agent.ThreadKey(tenantKey, internalID)
 	var stored appauth.Settings
 	if err := a.sender.Call(ctx, threadService, key, settingsHandler, nil, &stored); err != nil {
@@ -674,7 +701,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	// lower. The ceiling covers the inputs, so the join is the ceiling.
 	start = effective.Ceiling
 
-	files, _, err := a.stageFiles(ctx, tenantKey, internalID, req.devFiles, req.inputFiles)
+	files, _, err := a.stageFiles(ctx, tenantKey, internalID, appName, req.devFiles, req.inputFiles)
 	if err != nil {
 		return "", err
 	}
@@ -705,6 +732,8 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 		Tenant:          token.Tenant,
 		TenantKey:       tenantKey,
 		Space:           effective.Space,
+		AppName:         appName,
+		LiteLLMKeyRef:   issuer.LiteLLMKeyRef,
 		Label:           start.Level,
 		MessageIAT:      token.IAT,
 		MJTI:            token.JTI,
@@ -757,7 +786,7 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 		return appauth.Settings{}, "", refused
 	}
 	callToken, err := appauth.MintCall(a.appSigner, a.appDeployment, appauth.RunBinding{
-		App:    token.Iss,
+		App:    tenancy.IssuerKeyFor(token.Iss).String(),
 		Sub:    token.Sub,
 		Tenant: token.Tenant,
 		Thread: token.Thread,
@@ -1022,6 +1051,35 @@ func appUnavailable() error {
 func holdUnavailable() error {
 	return connect.NewError(connect.CodeFailedPrecondition,
 		errors.New("hold_unavailable: approval holding needs the signals and landing capabilities"))
+}
+
+// threadEndedError is the fixed failed_precondition refusal for an ended thread.
+func threadEndedError() error {
+	return connect.NewError(connect.CodeFailedPrecondition,
+		errors.New("thread_ended: the thread has ended"))
+}
+
+// checkThreadEnded reads the permanent end_thread tombstone authoritatively. A
+// read error fails closed with Unavailable; an ended thread is refused with
+// failed_precondition thread_ended (§12.6).
+func (a *api) checkThreadEnded(ctx context.Context, issuerKey tenancy.IssuerKey, at string) error {
+	if a.js == nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	store, err := appcontrols.Open(cctx, a.js)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+	}
+	ended, err := store.Ended(cctx, issuerKey, at)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("the controls store is unavailable"))
+	}
+	if ended {
+		return threadEndedError()
+	}
+	return nil
 }
 
 // recordSettingsEnvelope appends an applied signed settings document to the

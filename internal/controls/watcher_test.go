@@ -11,7 +11,9 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -121,6 +123,58 @@ func TestWatcherKeepsLastKnownStateWhenDisconnected(t *testing.T) {
 		t.Fatal("alpha dropped after reconnect")
 	}
 	waitFor(t, 10*time.Second, func() bool { return w.StaleSeconds() == 0 }, "staleness returns to zero after reconnect")
+}
+
+// TestWatcherFailClosesOnUndecodableAppRecord proves a malformed app-control
+// record in the shared controls bucket fails closed for its whole tenant key in
+// the watcher snapshot and is counted.
+func TestWatcherFailClosesOnUndecodableAppRecord(t *testing.T) {
+	t.Parallel()
+	collect, restore := telemetry.InstallTestMetricReader()
+	defer restore()
+
+	_, js := testenv.NATS(t)
+	opCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	kv, err := js.KeyValue(opCtx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("open controls bucket: %v", err)
+	}
+	tk := tenancy.KeyFor("https://a.example", "t1")
+	key := appcontrols.StopKey(tk, "tool", "guarded", "", "")
+	if _, err := kv.Put(opCtx, key, []byte("{not-json")); err != nil {
+		t.Fatalf("put malformed app record: %v", err)
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	w, err := NewWatcher(ctx, js)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	waitReady(t, w, 5*time.Second)
+
+	if sw, ok := w.Snapshot().Stopped(KindTool, "other", tk, time.Now()); !ok || sw.Reason != "record undecodable" {
+		t.Fatalf("snapshot = %+v, %v; want the tenant failed closed", sw, ok)
+	}
+	if sw, ok := w.Snapshot().Stopped(KindRuns, "", tk, time.Now()); !ok {
+		t.Fatalf("runs stop for the failed tenant = %+v, %v", sw, ok)
+	}
+	// The watcher knows the record's tenancy key but no app, so it counts the
+	// refusal under the reserved label unknown, never an empty app.
+	var count int64
+	for _, p := range collect() {
+		if p.Name != "agentruntime.app.refusals" || p.Labels["reason"] != "record_undecodable" {
+			continue
+		}
+		if p.Labels["app"] != "unknown" {
+			t.Errorf("record_undecodable app = %q, want unknown", p.Labels["app"])
+		}
+		count += p.Value
+	}
+	if count == 0 {
+		t.Fatal("record_undecodable was not counted with app=unknown")
+	}
 }
 
 func startServer(t *testing.T, storeDir string, port int) *natsserver.Server {

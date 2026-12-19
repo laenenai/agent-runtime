@@ -1,0 +1,40 @@
+# Tool providers for toolgw (schema v1). Applied to the NATS KV bucket
+# tool_providers with `artctl tools apply -f FILE [--confirm]`; every toolgw
+# node watches the bucket, so a change is live without a restart.
+#
+# A secret never appears here: auth names OpenBao references
+# (toolgw/providers/<name>#<field>) only.
+version: 1
+providers:
+  - name: toolsd
+    endpoint: http://toolsd:13002/mcp
+    dev: true # plain http inside the compose network
+    auth:
+      mode: runtime_token # toolsd verifies the runtime's token (aud "toolsd")
+    default_policy: {risk: read, approval: none}
+    timeout: 15s
+    max_response_bytes: 262144
+    rate_limit: {per_second: 20, burst: 40}
+    grants:
+      - {app: local, tenants: ["*"]}
+
+  # Example of a third-party server (not applied in dev):
+  # - name: github
+  #   endpoint: https://api.githubcopilot.com/mcp/
+  #   auth:
+  #     mode: oauth_client_credentials
+  #     token_url: https://github.com/login/oauth/access_token
+  #     client_id: Iv1.0123456789abcdef
+  #     client_secret_ref: toolgw/providers/github#client_secret
+  #     scopes: [repo:read]
+  #   allow: [search_issues, get_issue]
+  #   tools:
+  #     search_issues: {risk: read, approval: none}
+  #     get_issue: {risk: read, approval: none}
+  #   default_policy: {risk: write, approval: single}
+  #   timeout: 20s
+  #   max_response_bytes: 1048576
+  #   rate_limit: {per_second: 5, burst: 10}
+  #   per_app_rate_limit: {per_second: 2, burst: 4}
+  #   grants:
+  #     - {app: kin, tenants: [org_01J9Z8K3M4N5P6Q7R8S9T0V1W2]}

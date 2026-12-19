@@ -8,7 +8,11 @@
 #   3. deletes the JetStream object stores named ws-* (each name is printed),
 #      the controls KV ("controls") and the RUN_EVENTS stream;
 #   4. removes the Restate container and any state volume (compose down
-#      --volumes), so Restate's state is reset as well.
+#      --volumes), so Restate's state is reset as well;
+#   5. removes agent-runtime's own OpenObserve: its container, its data volume
+#      agent-runtime-openobserve-data and the generated dev credentials file
+#      deploy/dev/openobserve/.credentials. Kin's OpenObserve and every other
+#      Kin container or volume are never touched.
 #
 # Every resource it deletes is named; no credential is ever printed.
 set -euo pipefail
@@ -119,6 +123,17 @@ fi
 # removing the containers resets both; --volumes also clears any state volume a
 # deployment mounted.
 echo "dev-reset: resetting Restate state: removing its container and any state volume"
-echo "dev-reset: stopping dev stack: ${compose[*]} down --volumes --remove-orphans"
-"${compose[@]}" down --volumes --remove-orphans
+echo "dev-reset: removing our OpenObserve container (compose service openobserve) and the forward-kin collector"
+echo "dev-reset: removing volume agent-runtime-openobserve-data"
+echo "dev-reset: stopping dev stack: ${compose[*]} --profile forward-kin down --volumes --remove-orphans"
+"${compose[@]}" --profile forward-kin down --volumes --remove-orphans
+# The named volume is this project's (compose.yaml names it explicitly); remove
+# it by name in case it outlived its project.
+if docker volume inspect agent-runtime-openobserve-data >/dev/null 2>&1; then
+  docker volume rm agent-runtime-openobserve-data >/dev/null
+fi
+if [[ -e deploy/dev/openobserve/.credentials ]]; then
+  echo "dev-reset: removing deploy/dev/openobserve/.credentials"
+  rm -f deploy/dev/openobserve/.credentials
+fi
 echo "dev-reset: done"

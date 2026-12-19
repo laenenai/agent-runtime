@@ -79,8 +79,8 @@ func controlRegistry(t *testing.T, issuers ...string) *appauth.Registry {
 	var b strings.Builder
 	b.WriteString("deployment_id: \"agent-runtime:test\"\nissuers:\n")
 	for i, iss := range issuers {
-		fmt.Fprintf(&b, "  - iss: %q\n    jwks_url: %q\n    dev: true\n",
-			iss, fmt.Sprintf("https://jwks.example/%d", i))
+		fmt.Fprintf(&b, "  - iss: %q\n    name: app-%d\n    jwks_url: %q\n    dev: true\n",
+			iss, i, fmt.Sprintf("https://jwks.example/%d", i))
 	}
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
 	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {

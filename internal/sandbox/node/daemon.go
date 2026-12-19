@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -113,6 +114,9 @@ type Daemon struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 	jobs     sync.WaitGroup
+	// failedStarts counts VM starts that failed since the last heartbeat; the
+	// heartbeat reports it on agentruntime.sandboxes{state=failed}.
+	failedStarts atomic.Int64
 
 	// free is signalled when a session ends, so a Run loop waiting for
 	// capacity wakes up instead of polling.
@@ -267,9 +271,10 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 		Tenant:    cm.TenantKey.String(),
 		Image:     cm.Image,
 	})
-	telemetry.Metrics().SandboxStart.Record(ctx, backendName(d.vms), telemetry.Image(cm.Image), time.Since(started))
+	telemetry.Metrics().SandboxStart.Record(ctx, cm.AppName, backendName(d.vms), telemetry.Image(cm.Image), time.Since(started))
 	if err != nil {
 		cancelStart()
+		d.failedStarts.Add(1)
 		d.log.Warn("sandboxd: start vm", "session", cm.SessionID, "error", err)
 		_ = msg.NakWithDelay(2 * time.Second)
 		return
@@ -919,6 +924,14 @@ func (d *Daemon) putHeartbeat(ctx context.Context, kv jetstream.KeyValue) {
 		})
 	}
 	d.mu.Unlock()
+	// Capacity on agentruntime.sandboxes: busy is the sessions this node holds,
+	// warm is zero (no pre-started pool yet), failed the starts that failed
+	// since the last heartbeat.
+	backend := backendName(d.vms)
+	gauge := telemetry.Metrics().Sandboxes
+	gauge.Record(ctx, telemetry.SandboxBusy, backend, int64(len(sandboxes)))
+	gauge.Record(ctx, telemetry.SandboxWarm, backend, 0)
+	gauge.Record(ctx, telemetry.SandboxFailed, backend, d.failedStarts.Swap(0))
 
 	b, err := json.Marshal(struct {
 		Node      string             `json:"node"`

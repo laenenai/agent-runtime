@@ -76,7 +76,7 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 			t.Errorf("stream %s: %v", name, err)
 		}
 	}
-	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls, natsx.KVIssuers, natsx.KVModelCatalog} {
+	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls, natsx.KVIssuers, natsx.KVModelCatalog, natsx.KVWatchLeases, natsx.KVToolProviders} {
 		if _, err := js.KeyValue(context.Background(), bucket); err != nil {
 			t.Errorf("kv %s: %v", bucket, err)
 		}
@@ -116,5 +116,91 @@ func TestAuditEventsStream(t *testing.T) {
 	}
 	if want := 24 * time.Hour; cfg.Duplicates != want {
 		t.Errorf("Duplicates = %v, want %v", cfg.Duplicates, want)
+	}
+}
+
+// TestWatchLeasesBucket pins the watch-lease bucket's shape: keys expire after
+// the short lease TTL and only one value per key is kept.
+func TestWatchLeasesBucket(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	kv, err := js.KeyValue(context.Background(), natsx.KVWatchLeases)
+	if err != nil {
+		t.Fatalf("watch leases bucket: %v", err)
+	}
+	status, err := kv.Status(context.Background())
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if status.Config().TTL != natsx.WatchLeaseTTL {
+		t.Errorf("TTL = %v, want %v", status.Config().TTL, natsx.WatchLeaseTTL)
+	}
+	if status.Config().History != 1 {
+		t.Errorf("History = %d, want 1", status.Config().History)
+	}
+}
+
+// TestThreadEndsBucketDisallowsDirectGet proves the threadends tombstone
+// bucket serves reads only through the stream leader: direct get may answer
+// from a lagging replica, so an Ended check right after end_thread could read
+// stale and let a revived thread through. Other buckets keep direct reads, and
+// re-running EnsureStreams does not turn them back on.
+func TestThreadEndsBucketDisallowsDirectGet(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, js := testenv.NATS(t)
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.Stream(ctx, "KV_"+natsx.KVThreadEnds)
+	if err != nil {
+		t.Fatalf("threadends stream: %v", err)
+	}
+	cfg := stream.CachedInfo().Config
+	if cfg.AllowDirect {
+		t.Errorf("threadends AllowDirect = true, want false")
+	}
+	if cfg.MaxMsgsPerSubject != 1 || cfg.MaxAge != 0 || !cfg.DenyDelete || !cfg.AllowRollup || cfg.Discard != jetstream.DiscardNew {
+		t.Errorf("threadends config = %+v, want a KV bucket with history 1, no MaxAge", cfg)
+	}
+	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != "$KV."+natsx.KVThreadEnds+".>" {
+		t.Errorf("threadends subjects = %v", cfg.Subjects)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVThreadEnds)
+	if err != nil {
+		t.Fatalf("threadends KeyValue: %v", err)
+	}
+	if _, err := kv.Create(ctx, "k1", []byte("v")); err != nil {
+		t.Fatalf("threadends Create: %v", err)
+	}
+	if entry, err := kv.Get(ctx, "k1"); err != nil || string(entry.Value()) != "v" {
+		t.Fatalf("threadends Get = %v, %v", entry, err)
+	}
+	// A bucket created earlier through the KV API (direct get on) is turned
+	// off by the next EnsureStreams, keeping its tombstones.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: natsx.KVThreadEnds, History: 1, Storage: jetstream.FileStorage, Replicas: 1,
+	}); err != nil {
+		t.Fatalf("recreate threadends through the KV API: %v", err)
+	}
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatalf("EnsureStreams over a KV-created bucket: %v", err)
+	}
+	stream, err = js.Stream(ctx, "KV_"+natsx.KVThreadEnds)
+	if err != nil {
+		t.Fatalf("threadends stream after upgrade: %v", err)
+	}
+	if stream.CachedInfo().Config.AllowDirect {
+		t.Errorf("threadends AllowDirect after upgrade = true, want false")
+	}
+	if entry, err := kv.Get(ctx, "k1"); err != nil || string(entry.Value()) != "v" {
+		t.Fatalf("threadends Get after upgrade = %v, %v", entry, err)
+	}
+	controls, err := js.Stream(ctx, "KV_"+natsx.KVControls)
+	if err != nil {
+		t.Fatalf("controls stream: %v", err)
+	}
+	if !controls.CachedInfo().Config.AllowDirect {
+		t.Errorf("controls AllowDirect = false, want unchanged (true)")
 	}
 }

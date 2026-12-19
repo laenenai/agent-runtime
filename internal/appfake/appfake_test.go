@@ -22,6 +22,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -166,7 +167,7 @@ func TestFakeRefusesWrongCallToken(t *testing.T) {
 	if len(calls) != 3 {
 		t.Fatalf("recorded calls = %d, want 3", len(calls))
 	}
-	if want := (appfake.Call{Method: "GetThreadSettings", Scope: "threads.settings"}); calls[0] != want {
+	if want := (appfake.Call{Method: "GetThreadSettings", Scope: "threads.settings", App: tenancy.IssuerKeyFor(testIss).String()}); calls[0] != want {
 		t.Fatalf("first call = %#v, want %#v", calls[0], want)
 	}
 	if calls[1].Method != "GetThreadSettings" || calls[1].Scope != "skills.fetch" {
@@ -240,11 +241,54 @@ func TestFakeRefusesWrongIssCallToken(t *testing.T) {
 }
 
 // TestFakeRefusesWrongAppCallToken proves App refuses a call token minted for
-// another app: the `app` claim must equal its own issuer.
+// another app: the `app` claim must equal its own ap_ key.
 func TestFakeRefusesWrongAppCallToken(t *testing.T) {
 	t.Parallel()
 	refuseCall(t, func(claims map[string]any) {
 		claims["app"] = "https://other.example"
+	})
+}
+
+// TestFakeCallTokenAppClaim is conformance APP-1..3 at App's side: a call
+// token missing app, naming another app's ap_ key, or carrying an iss URL in
+// its place is refused, while the app's own ap_ key is accepted.
+func TestFakeCallTokenAppClaim(t *testing.T) {
+	t.Parallel()
+	t.Run("APP-1 missing app", func(t *testing.T) {
+		refuseCall(t, func(claims map[string]any) {
+			delete(claims, "app")
+		})
+	})
+	t.Run("APP-2 another app key", func(t *testing.T) {
+		refuseCall(t, func(claims map[string]any) {
+			claims["app"] = tenancy.IssuerKeyFor("https://other.example").String()
+		})
+	})
+	t.Run("APP-3 iss URL", func(t *testing.T) {
+		refuseCall(t, func(claims map[string]any) {
+			claims["app"] = testIss
+		})
+	})
+	t.Run("correct app key accepted", func(t *testing.T) {
+		key, _, runtimeJWKS := runtimeSigner(t)
+		k := appfake.Start(t, appfake.Options{
+			Iss:            testIss,
+			DeploymentID:   testDeploymentID,
+			RuntimeJWKSURL: runtimeJWKS,
+			Clock:          func() time.Time { return fixedNow },
+		})
+		k.SetSettings(testThread, "settings-doc")
+		client := &http.Client{Timeout: 5 * time.Second}
+		status, body := postSettings(t, client, k, mintCall(t, key, "kin-skills", "threads.settings"))
+		if status != http.StatusOK {
+			t.Fatalf("correct app key: status = %d, want 200", status)
+		}
+		if body != "settings-doc" {
+			t.Fatalf("settings body = %q, want the stored document", body)
+		}
+		if calls := k.Calls(); len(calls) != 1 || calls[0].App != tenancy.IssuerKeyFor(testIss).String() {
+			t.Fatalf("recorded calls = %+v, want one with the app's ap_ key", calls)
+		}
 	})
 }
 
@@ -267,7 +311,7 @@ func TestFakeRefusesMissingMJTICallToken(t *testing.T) {
 func registryFor(t *testing.T, k *appfake.App) *appauth.Registry {
 	t.Helper()
 	entry := k.RegistryEntry()
-	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    jwks_url: %q\n    dev: %v\n    capabilities:\n      context:\n        endpoint: %q\n        audience: %q\n",
+	doc := fmt.Sprintf("deployment_id: %q\nissuers:\n  - iss: %q\n    name: app\n    jwks_url: %q\n    dev: %v\n    capabilities:\n      context:\n        endpoint: %q\n        audience: %q\n",
 		entry.DeploymentID, entry.Iss, entry.JWKSURL, entry.Dev,
 		entry.Capabilities[appauth.CapContext].URL, entry.Capabilities[appauth.CapContext].Audience)
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
@@ -320,7 +364,7 @@ func validCallClaims(aud, scope string) map[string]any {
 	return map[string]any{
 		"iss":    testDeploymentID,
 		"aud":    aud,
-		"app":    testIss,
+		"app":    tenancy.IssuerKeyFor(testIss).String(),
 		"sub":    "idn_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		"tenant": "org_01JFQ7Z8K3M9X2C4V6B8N0P1R3",
 		"space":  "spc_01JFQ7Z8K3M9X2C4V6B8N0P1R3",

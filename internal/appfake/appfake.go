@@ -24,6 +24,8 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 // The typ values and App identifiers this fake speaks. They mirror the
@@ -33,6 +35,7 @@ const (
 	typMessage        = "app-message+jwt"
 	typApproval       = "app-approval+jwt"
 	typControl        = "app-control+jwt"
+	typWatch          = "app-watch+jwt" //nolint:gosec // a JWT typ header value, not a credential
 	typCall           = "runtime-call+jwt"
 
 	appSkillsAud         = "kin-skills"
@@ -58,9 +61,11 @@ type Options struct {
 }
 
 // Call is one request the runtime made to the fake: the App RPC name, the
-// scope the call token carried if it parsed, and the W3C trace context it sent.
+// scope and app claim the call token carried if it parsed, and the W3C trace
+// context it sent.
 type Call struct {
 	Method, Scope string
+	App           string
 	Traceparent   string
 	Tracestate    string
 }
@@ -69,9 +74,10 @@ type Call struct {
 type App struct {
 	opts   Options
 	server *httptest.Server
-	key    *ecdsa.PrivateKey
+	signer *core.Signer
 	kid    string
 	jwks   []byte
+	appKey string
 
 	mu       sync.Mutex
 	settings map[string]string
@@ -87,18 +93,18 @@ func Start(t *testing.T, opts Options) *App {
 	if err != nil {
 		t.Fatalf("appfake: generate ES256 key: %v", err)
 	}
+	signer, err := core.NewSigner(key, "app-fake")
+	if err != nil {
+		t.Fatalf("appfake: create signer: %v", err)
+	}
 	k := &App{
 		opts:     opts,
-		key:      key,
-		kid:      "app-fake",
+		signer:   signer,
+		kid:      signer.KeyID(),
+		appKey:   tenancy.IssuerKeyFor(opts.Iss).String(),
 		settings: make(map[string]string),
 	}
-	k.jwks, err = json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
-		Key:       &key.PublicKey,
-		KeyID:     k.kid,
-		Algorithm: string(jose.ES256),
-		Use:       "sig",
-	}}})
+	k.jwks, err = json.Marshal(signer.JWKS())
 	if err != nil {
 		t.Fatalf("appfake: marshal JWKS: %v", err)
 	}
@@ -252,6 +258,24 @@ func (k *App) SignMessageClaims(claims map[string]any) string {
 	return k.signWithDefaults(typMessage, claims)
 }
 
+// SignWatch signs a watch token for WatchRun. Missing Iss is filled in from the
+// fake's configuration; the audience is always the fake's deployment id.
+func (k *App) SignWatch(w appauth.WatchToken) string {
+	iss := w.Iss
+	if iss == "" {
+		iss = k.opts.Iss
+	}
+	return k.sign(typWatch, map[string]any{
+		"iss":    iss,
+		"aud":    k.opts.DeploymentID,
+		"tenant": w.Tenant,
+		"run":    w.Run,
+		"jti":    w.JTI,
+		"iat":    w.IAT,
+		"exp":    w.EXP,
+	})
+}
+
 // SignControl signs an R3 control command. Missing iss and aud are filled in
 // from the fake's configuration; every other claim is the caller's.
 func (k *App) SignControl(claims map[string]any) string {
@@ -294,27 +318,12 @@ func (k *App) signWithDefaults(typ string, claims map[string]any) string {
 	return k.sign(typ, doc)
 }
 
-// sign marshals claims and returns a compact JWS with alg ES256 and typ. The
-// fake builds every payload itself, so the only failure here is an invalid
-// key, which Start already ruled out; an empty string means the test's own
-// signature check will fail loudly.
+// sign signs claims with the SDK core's Signer: alg ES256 and typ, with the
+// fake's kid. The fake builds every payload itself, so the only failure here
+// is a claims or size refusal; an empty string means the test's own signature
+// check will fail loudly.
 func (k *App) sign(typ string, claims any) string {
-	payload, err := json.Marshal(claims)
-	if err != nil {
-		return ""
-	}
-	opts := (&jose.SignerOptions{}).
-		WithType(jose.ContentType(typ)).
-		WithHeader("kid", k.kid)
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: k.key}, opts)
-	if err != nil {
-		return ""
-	}
-	obj, err := signer.Sign(payload)
-	if err != nil {
-		return ""
-	}
-	raw, err := obj.CompactSerialize()
+	raw, err := k.signer.Sign(typ, claims)
 	if err != nil {
 		return ""
 	}
@@ -386,10 +395,11 @@ func (k *App) handleGetThreadSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scope, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"), req.ThreadID)
+	scope, appClaim, ok := k.verifyCall(r.Context(), r.Header.Get("Authorization"), req.ThreadID)
 	k.record(Call{
 		Method:      getThreadSettings,
 		Scope:       scope,
+		App:         appClaim,
 		Traceparent: r.Header.Get("traceparent"),
 		Tracestate:  r.Header.Get("tracestate"),
 	})
@@ -420,27 +430,27 @@ type callHeader struct {
 // runtime's pinned JWKS, typ runtime-call+jwt, and every §2.5, §2.7 and §2.9
 // claim rule for a kin-skills GetThreadSettings call. It returns the scope it
 // read for Calls, and whether the request may proceed.
-func (k *App) verifyCall(ctx context.Context, authorization, thread string) (string, bool) {
+func (k *App) verifyCall(ctx context.Context, authorization, thread string) (string, string, bool) {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(authorization, prefix) {
-		return "", false
+		return "", "", false
 	}
 	raw := strings.TrimSpace(strings.TrimPrefix(authorization, prefix))
 	if raw == "" || k.opts.RuntimeJWKSURL == "" {
-		return "", false
+		return "", "", false
 	}
 
 	hdr, ok := parseCallHeader(raw)
 	if !ok || hdr.Alg != string(jose.EdDSA) || hdr.Typ != typCall || hdr.Kid == "" {
-		return "", false
+		return "", "", false
 	}
 	signed, err := jose.ParseSignedCompact(raw, []jose.SignatureAlgorithm{jose.EdDSA})
 	if err != nil || len(signed.Signatures) != 1 {
-		return "", false
+		return "", "", false
 	}
 	keys, err := k.runtimeKeys(ctx)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	var payload []byte
 	for _, key := range keys.Key(hdr.Kid) {
@@ -453,27 +463,27 @@ func (k *App) verifyCall(ctx context.Context, authorization, thread string) (str
 		}
 	}
 	if payload == nil {
-		return "", false
+		return "", "", false
 	}
 
 	var claims callClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return "", false
+		return "", "", false
 	}
-	if !callClaimsOK(claims, k.opts.Iss, k.opts.DeploymentID, thread, k.now()) {
-		return claims.Scope, false
+	if !callClaimsOK(claims, k.appKey, k.opts.DeploymentID, thread, k.now()) {
+		return claims.Scope, claims.App, false
 	}
-	return claims.Scope, true
+	return claims.Scope, claims.App, true
 }
 
 // callClaimsOK applies the call-token claim rules the fake can check without
 // App's registry: issuer, app, audience, scope, run binding, thread binding, the
 // actor for kin-skills, and the §2.7 time bounds.
-func callClaimsOK(claims callClaims, appIss, deploymentID, thread string, now time.Time) bool {
+func callClaimsOK(claims callClaims, appKey, deploymentID, thread string, now time.Time) bool {
 	if claims.Iss != deploymentID {
 		return false
 	}
-	if claims.App != appIss {
+	if claims.App != appKey {
 		return false
 	}
 	if claims.Aud != appSkillsAud || claims.Scope != scopeThreadsSettings {

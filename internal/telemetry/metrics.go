@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"time"
 
@@ -17,12 +18,13 @@ type Outcome string
 
 // The run outcomes of the contract, plus the per-call success/error pair.
 const (
-	OutcomeFinal      Outcome = "final"
-	OutcomeStopped    Outcome = "stopped"
-	OutcomeLimitSteps Outcome = "limit_steps"
-	OutcomeLimitTime  Outcome = "limit_time"
-	OutcomeFailed     Outcome = "failed"
-	OutcomeCancelled  Outcome = "cancelled"
+	OutcomeFinal            Outcome = "final"
+	OutcomeStopped          Outcome = "stopped"
+	OutcomeLimitSteps       Outcome = "limit_steps"
+	OutcomeLimitTime        Outcome = "limit_time"
+	OutcomeFailed           Outcome = "failed"
+	OutcomeCancelled        Outcome = "cancelled"
+	OutcomeAwaitingApproval Outcome = "awaiting_approval"
 
 	OutcomeSuccess Outcome = "success"
 	OutcomeError   Outcome = "error"
@@ -71,10 +73,12 @@ func ToolKinds() []ToolKind {
 	return []ToolKind{ToolKindBuiltin, ToolKindApp, ToolKindMCP, ToolKindSkillScript, ToolKindOther}
 }
 
-// idPatterns match the shapes of the runtime's and App's ids: a con_, at_ or
-// run_ prefixed id, a ULID, or a run of 32 or more hex digits (run ids).
+// idPatterns match the shapes of the runtime's and App's ids: a prefixed id,
+// a ULID, or a run of 32 or more hex digits (run ids). The prefixes include
+// the tenancy key (tn_), access keys (ap_, pw_), thread keys (th_) and the
+// versioned tenancy tag (tm<v>_).
 var idPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(^|[^a-z0-9])(con|at|run)_`),
+	regexp.MustCompile(`(^|[^a-z0-9])(con|at|run|tn|ap|pw|th|tm[0-9]*)_`),
 	regexp.MustCompile(`(?i)(^|[^0-9a-z])[0-7][0-9a-hjkmnp-tv-z]{25}($|[^0-9a-z])`),
 	regexp.MustCompile(`[0-9a-fA-F]{32,}`),
 }
@@ -89,6 +93,90 @@ func LooksLikeID(s string) bool {
 		}
 	}
 	return false
+}
+
+// appNamePattern is the contract's shape for an issuer's required name (§2.2).
+var appNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
+
+// AppName is the app label on every instrument, span and log line (TEL-1). It
+// is constructed only from a loaded issuer registry entry (appauth validates
+// the name and hands it over through Issuer.AppName), never from a raw iss or
+// any caller-supplied string. The value is not an id and never a URL.
+type AppName struct{ name string }
+
+// ValidAppName reports whether name is a well-formed app name: the contract
+// pattern and not id-shaped.
+func ValidAppName(name string) bool {
+	return appNamePattern.MatchString(name) && !LooksLikeID(name)
+}
+
+// AppNameFromRegistry wraps the name of a loaded registry entry; appauth's
+// Issuer.AppName is its caller. It validates again, so a string that is not a
+// registry name (an iss URL, an id, a reserved name) becomes the zero label,
+// never a value.
+func AppNameFromRegistry(name string) AppName {
+	if !ValidAppName(name) || IsReservedAppName(name) {
+		return AppName{}
+	}
+	return AppName{name: name}
+}
+
+// legacyAppName labels runs of the legacy run-token SendMessage path, which
+// has no issuer entry. TODO(R3 Task 12): remove with the legacy path.
+const legacyAppName = "legacy"
+
+// unknownAppName labels a refusal whose app cannot be known: only where the
+// runtime sees nothing but a tenancy key, such as the controls watcher reading
+// an undecodable app-control record.
+const unknownAppName = "unknown"
+
+// IsReservedAppName reports whether name is reserved for the runtime's own
+// use (legacy, unknown); no issuer entry may take it.
+func IsReservedAppName(name string) bool {
+	return name == legacyAppName || name == unknownAppName
+}
+
+// UnknownAppName is the fixed app label for a refusal whose app cannot be
+// known. Use it only where no app is known: never in place of a run's own
+// registry name.
+func UnknownAppName() AppName { return AppName{name: unknownAppName} }
+
+// LegacyAppName is the fixed app label of the legacy run-token path.
+// TODO(R3 Task 12): remove with the legacy path.
+func LegacyAppName() AppName { return AppName{name: legacyAppName} }
+
+// NewAppName validates and wraps a registry name. Registry loaders validate
+// the entry first; UnmarshalText uses this so a durable RunInput cannot carry
+// a raw issuer URL as an app label.
+func NewAppName(name string) (AppName, error) {
+	if !ValidAppName(name) {
+		return AppName{}, fmt.Errorf("telemetry: invalid app name")
+	}
+	return AppName{name: name}, nil
+}
+
+// String returns the app name.
+func (a AppName) String() string { return a.name }
+
+// IsZero reports whether the label is unset (a legacy run in tests).
+func (a AppName) IsZero() bool { return a.name == "" }
+
+// MarshalText encodes the app name for durable inputs and structured logs.
+func (a AppName) MarshalText() ([]byte, error) { return []byte(a.name), nil }
+
+// UnmarshalText decodes an app name and refuses anything that is not a valid
+// registry name, such as an issuer URL.
+func (a *AppName) UnmarshalText(b []byte) error {
+	if len(b) == 0 {
+		*a = AppName{}
+		return nil
+	}
+	name, err := NewAppName(string(b))
+	if err != nil {
+		return err
+	}
+	*a = name
+	return nil
 }
 
 // Backend is a sandbox backend name.
@@ -120,19 +208,137 @@ type AppTyp string
 // RefusalReason is a App refusal's fixed reason code.
 type RefusalReason string
 
+// The closed refusal reason set (TEL-1). A reason outside the set is recorded
+// as other.
+const (
+	RefusalSignature           RefusalReason = "signature"
+	RefusalReplay              RefusalReason = "replay"
+	RefusalRegistryStale       RefusalReason = "registry_stale"
+	RefusalRegistryUnavailable RefusalReason = "registry_unavailable"
+	RefusalUnknownTyp          RefusalReason = "unknown_typ"
+	RefusalUnknownMember       RefusalReason = "unknown_member"
+	RefusalAudience            RefusalReason = "audience"
+	RefusalExpired             RefusalReason = "expired"
+	RefusalDigestMismatch      RefusalReason = "digest_mismatch"
+	RefusalLabelAboveCeiling   RefusalReason = "label_above_ceiling"
+	RefusalHoldUnavailable     RefusalReason = "hold_unavailable"
+	RefusalCapabilityOff       RefusalReason = "capability_off"
+	RefusalRateLimited         RefusalReason = "rate_limited"
+	// RefusalDecisionDeliveryFailed counts a run stopped because its approval
+	// decision could not be delivered (R3 Task 4).
+	RefusalDecisionDeliveryFailed RefusalReason = "decision_delivery_failed"
+	// RefusalRecordUndecodable counts a stored app-control or run record that
+	// cannot be decoded. An undecodable control record stops its whole tenant
+	// key (plan global constraints); an undecodable run record is skipped by the
+	// capability sweep and counted under app unknown.
+	RefusalRecordUndecodable RefusalReason = "record_undecodable"
+	// RefusalCancelled counts a message or command refused because its mjti is
+	// cancelled (plan Task 6, §10a).
+	RefusalCancelled RefusalReason = "cancelled"
+	// RefusalHoldStateTooLarge counts a hold refused because its sealed state
+	// would exceed the held-state limit (Task 7, §9a).
+	RefusalHoldStateTooLarge RefusalReason = "hold_state_too_large"
+	RefusalOther             RefusalReason = "other"
+)
+
+// RefusalReasons returns every reason in the closed set.
+func RefusalReasons() []RefusalReason {
+	return []RefusalReason{
+		RefusalSignature, RefusalReplay, RefusalRegistryStale,
+		RefusalRegistryUnavailable, RefusalUnknownTyp, RefusalUnknownMember,
+		RefusalAudience, RefusalExpired, RefusalDigestMismatch,
+		RefusalLabelAboveCeiling, RefusalHoldUnavailable, RefusalCapabilityOff,
+		RefusalRateLimited, RefusalDecisionDeliveryFailed, RefusalRecordUndecodable,
+		RefusalCancelled, RefusalHoldStateTooLarge, RefusalOther,
+	}
+}
+
+// knownRefusalReason reports whether r is in the closed set.
+func knownRefusalReason(r RefusalReason) bool {
+	for _, known := range RefusalReasons() {
+		if r == known {
+			return true
+		}
+	}
+	return false
+}
+
+// ModelErrorKind is the bounded class of a failed model call.
+type ModelErrorKind string
+
+// The model error kinds.
+const (
+	ModelErrorTimeout        ModelErrorKind = "timeout"
+	ModelErrorRateLimited    ModelErrorKind = "rate_limited"
+	ModelErrorUpstream5xx    ModelErrorKind = "upstream_5xx"
+	ModelErrorRefused        ModelErrorKind = "refused"
+	ModelErrorKeyUnavailable ModelErrorKind = "key_unavailable"
+)
+
+// DependencyKind is the bounded class of a failed external dependency.
+type DependencyKind string
+
+// The dependency kinds.
+const (
+	DependencyNATS    DependencyKind = "nats"
+	DependencyRestate DependencyKind = "restate"
+	DependencyOpenBao DependencyKind = "openbao"
+	DependencyLiteLLM DependencyKind = "litellm"
+)
+
+// SandboxState is the bounded capacity state of sandboxes.
+type SandboxState string
+
+// The sandbox capacity states.
+const (
+	SandboxWarm   SandboxState = "warm"
+	SandboxBusy   SandboxState = "busy"
+	SandboxFailed SandboxState = "failed"
+)
+
 // Instruments is the runtime's metric set. The typed label arguments make a
 // label outside a metric's defined set impossible to pass.
 type Instruments struct {
-	Runs            RunCounter
-	RunDuration     RunDurationHistogram
-	ModelCalls      ModelCallsCounter
-	ModelDuration   ModelDurationHistogram
-	ModelTokens     ModelTokensCounter
-	ToolCalls       ToolCallsCounter
-	SandboxStart    SandboxStartHistogram
-	Approvals       ApprovalsCounter
-	AppRefusals     AppRefusalsCounter
-	InputFetchBytes InputFetchBytesHistogram
+	Runs                   RunCounter
+	RunDuration            RunDurationHistogram
+	ModelCalls             ModelCallsCounter
+	ModelDuration          ModelDurationHistogram
+	ModelTokens            ModelTokensCounter
+	ToolCalls              ToolCallsCounter
+	SandboxStart           SandboxStartHistogram
+	Approvals              ApprovalsCounter
+	AppRefusals            AppRefusalsCounter
+	InputFetchBytes        InputFetchBytesHistogram
+	ModelErrors            ModelErrorsCounter
+	ModelCatalogAge        ModelCatalogAgeGauge
+	RegistryAge            RegistryAgeGauge
+	RegistryInvalidRecords RegistryInvalidRecordsGauge
+	DependencyErrors       DependencyErrorsCounter
+	Sandboxes              SandboxesGauge
+}
+
+// MetricNames returns every instrument name in the table, in a stable order.
+// It is built from the same table Metrics uses so dashboards are checked
+// against the real set.
+func MetricNames() []string {
+	return []string{
+		"agentruntime.runs",
+		"agentruntime.run.duration",
+		"agentruntime.model.calls",
+		"agentruntime.model.duration",
+		"agentruntime.model.tokens",
+		"agentruntime.tool.calls",
+		"agentruntime.sandbox.start.duration",
+		"agentruntime.approvals",
+		"agentruntime.app.refusals",
+		"agentruntime.input.fetch.bytes",
+		"agentruntime.model.errors",
+		"agentruntime.model.catalog.age",
+		"agentruntime.registry.age",
+		"agentruntime.registry.invalid_records",
+		"agentruntime.dependency.errors",
+		"agentruntime.sandboxes",
+	}
 }
 
 // Metrics returns the spec §4.6 instruments. With no tracer/meter endpoint the
@@ -140,16 +346,22 @@ type Instruments struct {
 func Metrics() *Instruments {
 	m := otel.Meter(metricMeterName)
 	return &Instruments{
-		Runs:            RunCounter{c: counter(m, "agentruntime.runs", "Runs by outcome and thread kind.")},
-		RunDuration:     RunDurationHistogram{h: floatHistogram(m, "agentruntime.run.duration", "Run duration in seconds.", "s")},
-		ModelCalls:      ModelCallsCounter{c: counter(m, "agentruntime.model.calls", "Model calls by model, class and outcome.")},
-		ModelDuration:   ModelDurationHistogram{h: floatHistogram(m, "agentruntime.model.duration", "Model call duration in seconds.", "s")},
-		ModelTokens:     ModelTokensCounter{c: counter(m, "agentruntime.model.tokens", "Model tokens by class and direction.")},
-		ToolCalls:       ToolCallsCounter{c: counter(m, "agentruntime.tool.calls", "Tool calls by kind and outcome.")},
-		SandboxStart:    SandboxStartHistogram{h: floatHistogram(m, "agentruntime.sandbox.start.duration", "Sandbox start duration in seconds.", "s")},
-		Approvals:       ApprovalsCounter{c: counter(m, "agentruntime.approvals", "Approval decisions.")},
-		AppRefusals:     AppRefusalsCounter{c: counter(m, "agentruntime.app.refusals", "App refusals by type and reason.")},
-		InputFetchBytes: InputFetchBytesHistogram{h: intHistogram(m, "agentruntime.input.fetch.bytes", "Bytes fetched for an input.", "By")},
+		Runs:                   RunCounter{c: counter(m, "agentruntime.runs", "Runs by outcome and thread kind.")},
+		RunDuration:            RunDurationHistogram{h: floatHistogram(m, "agentruntime.run.duration", "Run duration in seconds.", "s")},
+		ModelCalls:             ModelCallsCounter{c: counter(m, "agentruntime.model.calls", "Model calls by model, class and outcome.")},
+		ModelDuration:          ModelDurationHistogram{h: floatHistogram(m, "agentruntime.model.duration", "Model call duration in seconds.", "s")},
+		ModelTokens:            ModelTokensCounter{c: counter(m, "agentruntime.model.tokens", "Model tokens by class and direction.")},
+		ToolCalls:              ToolCallsCounter{c: counter(m, "agentruntime.tool.calls", "Tool calls by kind and outcome.")},
+		SandboxStart:           SandboxStartHistogram{h: floatHistogram(m, "agentruntime.sandbox.start.duration", "Sandbox start duration in seconds.", "s")},
+		Approvals:              ApprovalsCounter{c: counter(m, "agentruntime.approvals", "Approval decisions.")},
+		AppRefusals:            AppRefusalsCounter{c: counter(m, "agentruntime.app.refusals", "App refusals by type and reason.")},
+		InputFetchBytes:        InputFetchBytesHistogram{h: intHistogram(m, "agentruntime.input.fetch.bytes", "Bytes fetched for an input.", "By")},
+		ModelErrors:            ModelErrorsCounter{c: counter(m, "agentruntime.model.errors", "Model call errors by kind.")},
+		ModelCatalogAge:        ModelCatalogAgeGauge{g: floatGauge(m, "agentruntime.model.catalog.age", "Seconds since the model catalog was last refreshed.", "s")},
+		RegistryAge:            RegistryAgeGauge{g: floatGauge(m, "agentruntime.registry.age", "Seconds since the issuer registry was last updated or checked.", "s")},
+		RegistryInvalidRecords: RegistryInvalidRecordsGauge{g: intGauge(m, "agentruntime.registry.invalid_records", "Issuer registry records currently refused.")},
+		DependencyErrors:       DependencyErrorsCounter{c: counter(m, "agentruntime.dependency.errors", "Failed external dependency calls by kind.")},
+		Sandboxes:              SandboxesGauge{g: intGauge(m, "agentruntime.sandboxes", "Sandboxes by state and backend.")},
 	}
 }
 
@@ -177,17 +389,33 @@ func intHistogram(m metric.Meter, name, desc, unit string) metric.Int64Histogram
 	return h
 }
 
+func floatGauge(m metric.Meter, name, desc, unit string) metric.Float64Gauge {
+	g, err := m.Float64Gauge(name, metric.WithDescription(desc), metric.WithUnit(unit))
+	if err != nil {
+		return nil
+	}
+	return g
+}
+
+func intGauge(m metric.Meter, name, desc string) metric.Int64Gauge {
+	g, err := m.Int64Gauge(name, metric.WithDescription(desc))
+	if err != nil {
+		return nil
+	}
+	return g
+}
+
 // RunCounter records agentruntime.runs.
 type RunCounter struct{ c metric.Int64Counter }
 
 // Add records one run outcome.
-func (m RunCounter) Add(ctx context.Context, outcome Outcome, app bool) {
-	if m.c == nil {
+func (m RunCounter) Add(ctx context.Context, outcome Outcome, app AppName) {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("outcome", string(outcome)),
-		attribute.Bool("app", app),
+		attribute.String("app", app.String()),
 	))
 }
 
@@ -195,22 +423,26 @@ func (m RunCounter) Add(ctx context.Context, outcome Outcome, app bool) {
 type RunDurationHistogram struct{ h metric.Float64Histogram }
 
 // Record records one run duration.
-func (m RunDurationHistogram) Record(ctx context.Context, outcome Outcome, d time.Duration) {
-	if m.h == nil {
+func (m RunDurationHistogram) Record(ctx context.Context, outcome Outcome, app AppName, d time.Duration) {
+	if m.h == nil || app.IsZero() {
 		return
 	}
-	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(attribute.String("outcome", string(outcome))))
+	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(
+		attribute.String("outcome", string(outcome)),
+		attribute.String("app", app.String()),
+	))
 }
 
 // ModelCallsCounter records agentruntime.model.calls.
 type ModelCallsCounter struct{ c metric.Int64Counter }
 
 // Add records one model call.
-func (m ModelCallsCounter) Add(ctx context.Context, model Model, class ModelClass, outcome Outcome) {
-	if m.c == nil {
+func (m ModelCallsCounter) Add(ctx context.Context, app AppName, model Model, class ModelClass, outcome Outcome) {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("app", app.String()),
 		attribute.String("model", string(model)),
 		attribute.String("model_class", string(class)),
 		attribute.String("outcome", string(outcome)),
@@ -221,22 +453,26 @@ func (m ModelCallsCounter) Add(ctx context.Context, model Model, class ModelClas
 type ModelDurationHistogram struct{ h metric.Float64Histogram }
 
 // Record records one model call duration.
-func (m ModelDurationHistogram) Record(ctx context.Context, class ModelClass, d time.Duration) {
-	if m.h == nil {
+func (m ModelDurationHistogram) Record(ctx context.Context, app AppName, class ModelClass, d time.Duration) {
+	if m.h == nil || app.IsZero() {
 		return
 	}
-	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(attribute.String("model_class", string(class))))
+	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(
+		attribute.String("app", app.String()),
+		attribute.String("model_class", string(class)),
+	))
 }
 
 // ModelTokensCounter records agentruntime.model.tokens.
 type ModelTokensCounter struct{ c metric.Int64Counter }
 
 // Add records one token count.
-func (m ModelTokensCounter) Add(ctx context.Context, class ModelClass, direction Direction, n int64) {
-	if m.c == nil || n <= 0 {
+func (m ModelTokensCounter) Add(ctx context.Context, app AppName, class ModelClass, direction Direction, n int64) {
+	if m.c == nil || n <= 0 || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, n, metric.WithAttributes(
+		attribute.String("app", app.String()),
 		attribute.String("model_class", string(class)),
 		attribute.String("direction", string(direction)),
 	))
@@ -246,11 +482,12 @@ func (m ModelTokensCounter) Add(ctx context.Context, class ModelClass, direction
 type ToolCallsCounter struct{ c metric.Int64Counter }
 
 // Add records one tool call.
-func (m ToolCallsCounter) Add(ctx context.Context, kind ToolKind, outcome Outcome) {
-	if m.c == nil {
+func (m ToolCallsCounter) Add(ctx context.Context, app AppName, kind ToolKind, outcome Outcome) {
+	if m.c == nil || app.IsZero() {
 		return
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("app", app.String()),
 		attribute.String("tool_kind", string(kind)),
 		attribute.String("outcome", string(outcome)),
 	))
@@ -260,11 +497,12 @@ func (m ToolCallsCounter) Add(ctx context.Context, kind ToolKind, outcome Outcom
 type SandboxStartHistogram struct{ h metric.Float64Histogram }
 
 // Record records one sandbox start duration.
-func (m SandboxStartHistogram) Record(ctx context.Context, backend Backend, image Image, d time.Duration) {
-	if m.h == nil {
+func (m SandboxStartHistogram) Record(ctx context.Context, app AppName, backend Backend, image Image, d time.Duration) {
+	if m.h == nil || app.IsZero() {
 		return
 	}
 	m.h.Record(ctx, d.Seconds(), metric.WithAttributes(
+		attribute.String("app", app.String()),
 		attribute.String("backend", string(backend)),
 		attribute.String("image", string(image)),
 	))
@@ -274,22 +512,30 @@ func (m SandboxStartHistogram) Record(ctx context.Context, backend Backend, imag
 type ApprovalsCounter struct{ c metric.Int64Counter }
 
 // Add records one approval decision.
-func (m ApprovalsCounter) Add(ctx context.Context, decision Decision) {
-	if m.c == nil {
+func (m ApprovalsCounter) Add(ctx context.Context, app AppName, decision Decision) {
+	if m.c == nil || app.IsZero() {
 		return
 	}
-	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("decision", string(decision))))
+	m.c.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("app", app.String()),
+		attribute.String("decision", string(decision)),
+	))
 }
 
 // AppRefusalsCounter records agentruntime.app.refusals.
 type AppRefusalsCounter struct{ c metric.Int64Counter }
 
-// Add records one App refusal.
-func (m AppRefusalsCounter) Add(ctx context.Context, typ AppTyp, reason RefusalReason) {
-	if m.c == nil {
+// Add records one App refusal. A reason outside the closed set is recorded as
+// other so a typo never creates a new label value.
+func (m AppRefusalsCounter) Add(ctx context.Context, app AppName, typ AppTyp, reason RefusalReason) {
+	if m.c == nil || app.IsZero() {
 		return
 	}
+	if !knownRefusalReason(reason) {
+		reason = RefusalOther
+	}
 	m.c.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("app", app.String()),
 		attribute.String("typ", string(typ)),
 		attribute.String("reason", string(reason)),
 	))
@@ -299,9 +545,82 @@ func (m AppRefusalsCounter) Add(ctx context.Context, typ AppTyp, reason RefusalR
 type InputFetchBytesHistogram struct{ h metric.Int64Histogram }
 
 // Record records one fetched input's size.
-func (m InputFetchBytesHistogram) Record(ctx context.Context, n int64) {
-	if m.h == nil {
+func (m InputFetchBytesHistogram) Record(ctx context.Context, app AppName, n int64) {
+	if m.h == nil || app.IsZero() {
 		return
 	}
-	m.h.Record(ctx, n)
+	m.h.Record(ctx, n, metric.WithAttributes(attribute.String("app", app.String())))
+}
+
+// ModelErrorsCounter records agentruntime.model.errors.
+type ModelErrorsCounter struct{ c metric.Int64Counter }
+
+// Add records one failed model call.
+func (m ModelErrorsCounter) Add(ctx context.Context, app AppName, class ModelClass, kind ModelErrorKind) {
+	if m.c == nil || app.IsZero() {
+		return
+	}
+	m.c.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("app", app.String()),
+		attribute.String("model_class", string(class)),
+		attribute.String("kind", string(kind)),
+	))
+}
+
+// ModelCatalogAgeGauge records agentruntime.model.catalog.age.
+type ModelCatalogAgeGauge struct{ g metric.Float64Gauge }
+
+// Record records the catalog's age in seconds.
+func (m ModelCatalogAgeGauge) Record(ctx context.Context, seconds float64) {
+	if m.g == nil {
+		return
+	}
+	m.g.Record(ctx, seconds)
+}
+
+// RegistryAgeGauge records agentruntime.registry.age.
+type RegistryAgeGauge struct{ g metric.Float64Gauge }
+
+// Record records the issuer registry's age in seconds.
+func (m RegistryAgeGauge) Record(ctx context.Context, seconds float64) {
+	if m.g == nil {
+		return
+	}
+	m.g.Record(ctx, seconds)
+}
+
+// RegistryInvalidRecordsGauge records agentruntime.registry.invalid_records.
+type RegistryInvalidRecordsGauge struct{ g metric.Int64Gauge }
+
+// Record records the current number of refused registry records.
+func (m RegistryInvalidRecordsGauge) Record(ctx context.Context, n int64) {
+	if m.g == nil {
+		return
+	}
+	m.g.Record(ctx, n)
+}
+
+// DependencyErrorsCounter records agentruntime.dependency.errors.
+type DependencyErrorsCounter struct{ c metric.Int64Counter }
+
+// Add records one failed dependency call.
+func (m DependencyErrorsCounter) Add(ctx context.Context, kind DependencyKind) {
+	if m.c == nil {
+		return
+	}
+	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("kind", string(kind))))
+}
+
+// SandboxesGauge records agentruntime.sandboxes.
+type SandboxesGauge struct{ g metric.Int64Gauge }
+
+// Record records the number of sandboxes in state on backend.
+func (m SandboxesGauge) Record(ctx context.Context, state SandboxState, backend Backend, n int64) {
+	if m.g == nil {
+		return
+	}
+	m.g.Record(ctx, n, metric.WithAttributes(
+		attribute.String("state", string(state)),
+		attribute.String("backend", string(backend)),
+	))
 }

@@ -55,6 +55,7 @@ func TestProductionLookupsValidateKVRecords(t *testing.T) {
 			"deployment_id": deploymentID,
 			"generation":    uint64(1),
 			"iss":           "https://app.example",
+			"name":          "app-example",
 			"jwks_url":      "https://app.example/jwks.json",
 		})
 		if unpinned, err := reg.HasUnpinnedIssuer(ctx); !errors.Is(err, appauth.ErrRefused) {
@@ -75,6 +76,7 @@ func TestProductionLookupsValidateKVRecords(t *testing.T) {
 			"deployment_id": deploymentID,
 			"generation":    uint64(1),
 			"iss":           "https://app.example",
+			"name":          "app-example",
 			"jwks_url":      "http://app.example/jwks.json",
 		})
 		if unpinned, err := reg.HasUnpinnedIssuer(ctx); !errors.Is(err, appauth.ErrRefused) {
@@ -96,6 +98,7 @@ func TestProductionLookupsValidateKVRecords(t *testing.T) {
 			"deployment_id":      deploymentID,
 			"generation":         uint64(1),
 			"iss":                "https://app.example",
+			"name":               "app-example",
 			"jwks_url":           "https://app.example/jwks.json",
 			"client_cert_sha256": pin,
 			"dev":                true,
@@ -127,6 +130,7 @@ func TestIssuerByClientCertRefusesDuplicatePinsInKV(t *testing.T) {
 		"deployment_id":      deploymentID,
 		"generation":         uint64(1),
 		"iss":                "https://a.example",
+		"name":               "a-example",
 		"jwks_url":           "https://a.example/jwks.json",
 		"client_cert_sha256": pin,
 	})
@@ -134,6 +138,7 @@ func TestIssuerByClientCertRefusesDuplicatePinsInKV(t *testing.T) {
 		"deployment_id":      deploymentID,
 		"generation":         uint64(1),
 		"iss":                "https://b.example",
+		"name":               "b-example",
 		"jwks_url":           "https://b.example/jwks.json",
 		"client_cert_sha256": strings.Repeat("a", 64),
 	})
@@ -199,6 +204,7 @@ func TestInvalidKVRecordLogsAndCounts(t *testing.T) {
 				"deployment_id":      deploymentID,
 				"generation":         uint64(1),
 				"iss":                "https://good.example",
+				"name":               "good-example",
 				"jwks_url":           "https://good.example/jwks.json",
 				"client_cert_sha256": goodPin,
 			})
@@ -206,6 +212,7 @@ func TestInvalidKVRecordLogsAndCounts(t *testing.T) {
 				"deployment_id":      deploymentID,
 				"generation":         uint64(1),
 				"iss":                "https://bad.example",
+				"name":               "bad-example",
 				"jwks_url":           "http://bad.example/jwks.json",
 				"client_cert_sha256": badPin,
 			})

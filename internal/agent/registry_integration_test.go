@@ -202,7 +202,7 @@ func TestIssuerRemovalStopsRunsWithPolicy(t *testing.T) {
 // writeIssuerFile writes an issuer file with one dev issuer and returns its path.
 func writeIssuerFile(t *testing.T, iss string) string {
 	t.Helper()
-	doc := "deployment_id: agent-runtime:test\nissuers:\n  - iss: " + iss + "\n    jwks_url: " + iss + "/jwks.json\n    dev: true\n"
+	doc := "deployment_id: agent-runtime:test\nissuers:\n  - iss: " + iss + "\n    name: app\n    jwks_url: " + iss + "/jwks.json\n    dev: true\n"
 	path := filepath.Join(t.TempDir(), "issuers.yaml")
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write issuer file: %v", err)
