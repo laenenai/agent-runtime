@@ -31,6 +31,11 @@ jobs:
           install: true
           cache: true
 
+      # The docker sandbox tests run against agent-sandbox-base:dev, which a
+      # developer builds once locally; the runner starts without it.
+      - name: sandbox image
+        run: mise run image-docker
+
       - name: check
         run: mise run check
 
