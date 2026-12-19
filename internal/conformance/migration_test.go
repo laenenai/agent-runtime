@@ -19,6 +19,7 @@ var migrationCovered = map[string][]string{
 		"internal/appauth.TestDuplicateKeyThumbprintRefused",
 	},
 	"CAP-3":  {"internal/appauth.TestCapabilityGatesObjectTyps"},
+	"CAP-4":  {"internal/runsignals.TestRunSignalOutbox/TestNoSignalsWithoutCapability"},
 	"CAP-5":  {"internal/agent.TestHoldRefusedWithoutSignalsAndLanding"},
 	"CAP-6":  {"internal/agent.TestApprovalUnavailableWhenWaitZero"},
 	"CAP-7":  {"internal/apigw.TestCapabilityOffNoCallback"},
@@ -62,7 +63,6 @@ var migrationCovered = map[string][]string{
 }
 
 var migrationPending = map[string]string{
-	"CAP-4":  "run signals are pushed only from R3",
 	"CAP-9":  "held-run continuation expiry is R3",
 	"CAP-11": "erasure and disconnect after connections is R3/R5",
 }

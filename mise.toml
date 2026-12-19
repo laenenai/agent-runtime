@@ -55,9 +55,10 @@ buf lint
 # specmerge merges docs/api/guide.md into the generated OpenAPI document as
 # its info.description and writes the YAML and JSON apigw embeds for /docs.
 [tasks.generate]
-description = "Regenerate the Connect API, its OpenAPI document and diagrams into gen/ and internal/apigw/docs/. Output is committed."
+description = "Regenerate the Connect API, the app.* protos the runtime calls, its OpenAPI document and diagrams into gen/ and internal/apigw/docs/. Output is committed."
 run = """
 buf generate
+buf generate docs/contracts/app-runtime-v1 --template buf.gen.app-go.yaml --path docs/contracts/app-runtime-v1/app/agents/v1 --path docs/contracts/app-runtime-v1/app/files/v1 --path docs/contracts/app-runtime-v1/app/memory/v1 --path docs/contracts/app-runtime-v1/app/skills/v1 --path docs/contracts/app-runtime-v1/app/threads/v1/thread_settings.proto
 go run ./internal/apigw/docs/specmerge gen/openapi/agentruntime.openapi.yaml docs/api/guide.md internal/apigw/docs
 mkdir -p internal/apigw/docs/img
 find internal/apigw/docs/img -maxdepth 1 -name '*.svg' -delete

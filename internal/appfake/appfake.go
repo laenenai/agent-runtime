@@ -24,11 +24,11 @@ import (
 	"connectrpc.com/connect"
 	"github.com/go-jose/go-jose/v4"
 
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
+	agentsv1connect "github.com/laenenai/agent-runtime/gen/go/app/agents/v1/v1connect"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/sdk/go/core"
-	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
-	agentsv1connect "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1/v1connect"
 )
 
 // The typ values and App identifiers this fake speaks. They mirror the

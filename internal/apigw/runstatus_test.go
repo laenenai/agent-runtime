@@ -174,7 +174,7 @@ func TestGetRunStatusForeignIdenticalToAbsent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
 		}
-		req, err := http.NewRequest(http.MethodPost, f.srv.URL+agentruntimev1connect.RunServiceGetRunStatusProcedure, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, f.srv.URL+agentruntimev1connect.RunServiceGetRunStatusProcedure, bytes.NewReader(body))
 		if err != nil {
 			t.Fatalf("request: %v", err)
 		}

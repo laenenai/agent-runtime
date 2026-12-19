@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
-	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
 )
 
 // TestSignalIDDeterministicUnit pins the signal id recipe (§17): "sg_" + the
@@ -22,7 +22,8 @@ func TestSignalIDDeterministicUnit(t *testing.T) {
 	if got := runsignals.SignalID("run-1", "approval_requested/aw_1"); got != want {
 		t.Fatalf("SignalID = %s, want %s", got, want)
 	}
-	if runsignals.SignalID("run-1", "run_stopped") != runsignals.SignalID("run-1", "run_stopped") {
+	first, second := runsignals.SignalID("run-1", "run_stopped"), runsignals.SignalID("run-1", "run_stopped")
+	if first != second {
 		t.Fatal("SignalID is not stable")
 	}
 	if runsignals.SignalID("run-1", "run_stopped") == runsignals.SignalID("run-2", "run_stopped") {
@@ -139,7 +140,7 @@ func TestApprovalRequestedSignalShape(t *testing.T) {
 	}
 	if _, err := runsignals.ApprovalRequested("run-1", runsignals.ApprovalRequestedInput{
 		ApprovalID: "aw_3", Tool: "write_note", ArgumentsJSON: `{}`, ActionHash: actionHashZero,
-		Confirmation: "delete ‮/a",
+		Confirmation: "delete \u202e/a",
 	}); err == nil {
 		t.Fatal("a non-ASCII confirmation was accepted")
 	}
@@ -152,8 +153,8 @@ func TestApprovalRequestedSignalShape(t *testing.T) {
 func TestApprovalRequestedRefusesInvalidToolName(t *testing.T) {
 	t.Parallel()
 	for _, bad := range []string{
-		"delete‮file",
-		"write​note",
+		"delete\u202efile",
+		"write\u200bnote",
 		"write\nnote",
 		".hidden",
 		"",

@@ -11,8 +11,8 @@ import (
 	"connectrpc.com/connect"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
-	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
-	"github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1/v1connect"
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
+	"github.com/laenenai/agent-runtime/gen/go/app/agents/v1/v1connect"
 )
 
 // AttemptTimeout bounds one ReportRunSignal attempt: at most a third of any

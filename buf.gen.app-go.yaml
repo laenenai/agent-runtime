@@ -1,0 +1,38 @@
+# Generated Go code for the contract's app.* protos the runtime itself calls
+# (app.agents.v1.RunSignals, §17), under the root module's gen/go prefix. The
+# runtime may import only sdk/go/core from the SDK module
+# (TestRuntimeImportsOnlySDKCore): the SDK's own copy under sdk/go/gen would
+# register the same proto files twice in one binary. Only the files
+# app/agents/v1/agents.proto needs are generated (see the generate task).
+#
+# Run by `mise run generate`, with --path limited to app/agents/v1,
+# app/files/v1, app/memory/v1, app/skills/v1 and
+# app/threads/v1/thread_settings.proto under docs/contracts/app-runtime-v1.
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: gen/go
+    opt:
+      - paths=source_relative
+      - Mapp/agents/v1/agents.proto=github.com/laenenai/agent-runtime/gen/go/app/agents/v1
+      - Mapp/files/v1/files.proto=github.com/laenenai/agent-runtime/gen/go/app/files/v1
+      - Mapp/memory/v1/memory.proto=github.com/laenenai/agent-runtime/gen/go/app/memory/v1
+      - Mapp/skills/v1/skills.proto=github.com/laenenai/agent-runtime/gen/go/app/skills/v1
+      - Mapp/threads/v1/thread_settings.proto=github.com/laenenai/agent-runtime/gen/go/app/threads/v1
+      - Mkin/options.proto=github.com/laenenai/agent-runtime/gen/go/kin/options
+    exclude_types:
+      - buf.validate
+      - kin
+  - local: protoc-gen-connect-go
+    out: gen/go
+    opt:
+      - paths=source_relative
+      - Mapp/agents/v1/agents.proto=github.com/laenenai/agent-runtime/gen/go/app/agents/v1
+      - Mapp/files/v1/files.proto=github.com/laenenai/agent-runtime/gen/go/app/files/v1
+      - Mapp/memory/v1/memory.proto=github.com/laenenai/agent-runtime/gen/go/app/memory/v1
+      - Mapp/skills/v1/skills.proto=github.com/laenenai/agent-runtime/gen/go/app/skills/v1
+      - Mapp/threads/v1/thread_settings.proto=github.com/laenenai/agent-runtime/gen/go/app/threads/v1
+      - Mkin/options.proto=github.com/laenenai/agent-runtime/gen/go/kin/options
+    exclude_types:
+      - buf.validate
+      - kin

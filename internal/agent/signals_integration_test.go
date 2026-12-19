@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appfake"
@@ -17,7 +20,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tools"
-	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
 )
 
 // signalKind renders one received signal as kind[/outcome or reason].
@@ -461,4 +463,41 @@ func TestRunStopReasonMapping(t *testing.T) {
 			t.Errorf("%q emits run_stopped %q, want none", stop, got)
 		}
 	}
+}
+
+// TestEndThreadEmitsThreadEnded (SIG-24): end_thread on a thread with a run
+// waiting on an approval emits approval_resolved{cancelled}, then
+// run_stopped{thread_ended}.
+func TestEndThreadEmitsThreadEnded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script:   approvalScript,
+		signals:  true,
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	waitApprovalRequest(w.ctx, t, w.js, runID)
+	now := time.Now()
+	raw := w.app.SignControl(map[string]any{
+		"tenant":           "t1",
+		"action":           "end_thread",
+		"reason":           "",
+		"seq":              1,
+		"decided":          now.Unix(),
+		"duration_seconds": 0,
+		"jti":              fmt.Sprintf("end_%d", now.UnixNano()),
+		"iat":              now.Unix(),
+		"exp":              now.Unix() + 300,
+		"target":           map[string]any{"kind": "thread", "id": "s1"},
+	})
+	res, err := w.controlA.ApplyAppControl(w.ctx, connect.NewRequest(&v1.ApplyAppControlRequest{Command: raw}))
+	if err != nil || res.Msg.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+		t.Fatalf("end_thread = %v, %v", res, err)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
+	requireSignals(t, w.waitSignals(t, runID, 3), mjti, "requested", "resolved/cancelled", "stopped/thread_ended")
 }

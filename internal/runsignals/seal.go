@@ -9,11 +9,11 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/runkeys"
 	"github.com/laenenai/agent-runtime/internal/seal"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
-	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
 )
 
 // signalRecordType is the first part of a sealed signal body's record address:

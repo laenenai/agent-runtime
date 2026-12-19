@@ -15,27 +15,25 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
-	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
 )
 
-// kinLike answers as the contract's receiver does (§17): a known signal_id is
+// contractApp answers as the contract's receiver does (§17): a known signal_id is
 // DUPLICATE (checked before seq), a seq not greater than the last applied is
 // STALE, anything else ACCEPTED. fail lists the request numbers that fail
 // before the app applies anything.
-type kinLike struct {
+type contractApp struct {
 	mu      sync.Mutex
 	seen    map[string]bool
 	last    uint64
@@ -44,11 +42,11 @@ type kinLike struct {
 	applied []string
 }
 
-func newKinLike(fail func(n int) bool) *kinLike {
-	return &kinLike{seen: map[string]bool{}, fail: fail}
+func newContractApp(fail func(n int) bool) *contractApp {
+	return &contractApp{seen: map[string]bool{}, fail: fail}
 }
 
-func (k *kinLike) answer(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
+func (k *contractApp) answer(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.fail != nil && k.fail(n) {
@@ -67,71 +65,34 @@ func (k *kinLike) answer(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.
 	return agentsv1.ReportRunSignalResponse_RESULT_ACCEPTED, false, false
 }
 
-// metricsReader installs a manual metric reader for the test's lifetime.
-func metricsReader(t *testing.T) *sdkmetric.ManualReader {
+// metricsReader installs the telemetry package's test metric reader for the
+// test's lifetime and returns its collector.
+func metricsReader(t *testing.T) func() []telemetry.TestMetricPoint {
 	t.Helper()
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	prev := otel.GetMeterProvider()
-	otel.SetMeterProvider(mp)
-	t.Cleanup(func() {
-		_ = mp.Shutdown(context.Background())
-		otel.SetMeterProvider(prev)
-	})
-	return reader
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	return collect
 }
 
 // signalCounts sums agentruntime.app.signals by outcome.
-func signalCounts(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
+func signalCounts(t *testing.T, collect func() []telemetry.TestMetricPoint) map[string]int64 {
 	t.Helper()
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(context.Background(), &rm); err != nil {
-		t.Fatalf("collect: %v", err)
-	}
 	out := map[string]int64{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != "agentruntime.app.signals" {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				o, _ := dp.Attributes.Value(attribute.Key("outcome"))
-				out[o.AsString()] += dp.Value
-			}
+	for _, p := range collect() {
+		if p.Name == "agentruntime.app.signals" {
+			out[p.Labels["outcome"]] += p.Value
 		}
 	}
 	return out
 }
 
-// metricAttrValues returns every attribute value on every collected metric.
-func metricAttrValues(t *testing.T, reader *sdkmetric.ManualReader) []string {
+// metricAttrValues returns every label value on every collected metric.
+func metricAttrValues(t *testing.T, collect func() []telemetry.TestMetricPoint) []string {
 	t.Helper()
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(context.Background(), &rm); err != nil {
-		t.Fatalf("collect: %v", err)
-	}
 	var out []string
-	add := func(set attribute.Set) {
-		for _, kv := range set.ToSlice() {
-			out = append(out, kv.Value.Emit())
-		}
-	}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			switch d := m.Data.(type) {
-			case metricdata.Sum[int64]:
-				for _, dp := range d.DataPoints {
-					add(dp.Attributes)
-				}
-			case metricdata.Sum[float64]:
-				for _, dp := range d.DataPoints {
-					add(dp.Attributes)
-				}
-			}
+	for _, p := range collect() {
+		for _, v := range p.Labels {
+			out = append(out, v)
 		}
 	}
 	return out
@@ -204,7 +165,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		h.putRun(t, run)
 		// Down for three attempts; the fourth is applied but its answer is
 		// lost; the fifth re-sends and gets DUPLICATE, which ends delivery.
-		k := newKinLike(func(n int) bool { return n <= 3 })
+		k := newContractApp(func(n int) bool { return n <= 3 })
 		h.app.setAnswer(run, func(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
 			r, fail, hang := k.answer(n, req)
 			if n == 4 {
@@ -268,7 +229,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		reset(t)
 		run := "run-order"
 		h.putRun(t, run)
-		k := newKinLike(func(n int) bool { return n <= 2 })
+		k := newContractApp(func(n int) bool { return n <= 2 })
 		h.app.setAnswer(run, k.answer)
 		h.request(t, run, "aw_1", "write_note", `{}`)
 		h.resolve(t, run, "aw_1", approvalstate.StatePending, approvalstate.StateDecided, "approve:jti-1")
@@ -327,7 +288,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		reset(t)
 		run := "run-token"
 		h.putRun(t, run)
-		h.app.setAnswer(run, newKinLike(func(n int) bool { return n <= 2 }).answer)
+		h.app.setAnswer(run, newContractApp(func(n int) bool { return n <= 2 }).answer)
 		sig := h.request(t, run, "aw_1", "write_note", `{}`)
 		reqs := h.waitRequests(t, run, 3)
 		jtis := map[string]bool{}
@@ -479,7 +440,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		reset(t)
 		run := "run-one-flight"
 		h.putRun(t, run)
-		k := newKinLike(nil)
+		k := newContractApp(nil)
 		// The first attempt hangs past the 3 s timeout; later ones answer.
 		h.app.setAnswer(run, func(n int, req *agentsv1.ReportRunSignalRequest) (agentsv1.ReportRunSignalResponse_Result, bool, bool) {
 			if n == 1 {
@@ -596,7 +557,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		}
 		for _, s := range spans.Ended() {
 			for _, a := range s.Attributes() {
-				if strings.Contains(a.Value.Emit(), canary) {
+				if strings.Contains(a.Value.String(), canary) {
 					t.Fatalf("span %s attribute %s carries the canary", s.Name(), a.Key)
 				}
 			}
@@ -676,7 +637,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		reset(t)
 		run := "run-one-chain"
 		h.putRun(t, run)
-		k := newKinLike(nil)
+		k := newContractApp(nil)
 		h.app.setAnswer(run, k.answer)
 		h.request(t, run, "aw_1", "write_note", `{}`)
 		// Enqueue as fast as the previous acknowledgement pops the queue.

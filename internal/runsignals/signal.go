@@ -12,10 +12,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/app/threads/v1"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
-	agentsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/agents/v1"
-	threadsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/app/threads/v1"
 )
 
 // The signal kinds (§17): the oneof member of ReportRunSignalRequest.body.
