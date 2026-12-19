@@ -103,7 +103,21 @@ without a continuation. A continuation run journals, after the run-start
 checks and before its first model step: the claim step; the re-check (the
 operator stop reads, the app-control check, the settings read and the cancel
 read, plus the unclaim step when one fails); the held tool's steps (step id
-`h1`); the release step and the held run's record CAS. Nothing deployed carries a continuation yet.
+`h1`); the release step and the held run's record CAS. Nothing deployed
+carries a continuation yet.
+
+**Hold sweeper (`ExpireHeldPastUntil`, and the capability-removal expiry,
+which share `expireOneHeld`):** a held run whose approval a continuation
+already decided, but whose held state no continuation holds (its start failed
+and was never retried, or its re-check gave the claim back), is no longer left
+held forever. Its held -> expired Transition still loses (nothing is queued);
+the sweeper then discards the sealed state and moves the run record
+held -> finished, so `GetRunStatus` answers `ended` and later passes stop
+listing it. No `approval_resolved{expired}` is published or queued: the app
+already got `approval_resolved{decided}`. A held run whose claim a
+continuation still holds is left alone; that continuation ends the record, and
+its Release and record CAS are no-ops if the sweeper ran first. This is not a
+journaled path (the sweeper runs outside Restate handlers).
 
 ### Ordering: WatchRun events versus RunSignals
 
