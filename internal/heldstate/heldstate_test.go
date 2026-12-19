@@ -380,13 +380,15 @@ func TestClaimRaceWithRelease(t *testing.T) {
 
 	_, err := f.store.Claim(f.ctx, at, run, "cont-b", now)
 	requireExpired(t, err)
-	entry, err := f.claimKV().Get(f.ctx, at+"."+run)
-	if err != nil {
-		t.Fatalf("B claim marker was not left for Sweep: %v", err)
+	// B finds the state released and deletes its own marker again (Kin's
+	// Task 8 review, item 1a): no orphaned claim is left behind, and a later
+	// claimant still finds the state gone.
+	if _, err := f.claimKV().Get(f.ctx, at+"."+run); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("B claim marker after an expired Claim = %v, want deleted", err)
 	}
-	if string(entry.Value()) != "cont-b" {
-		t.Fatalf("claim marker = %q, want cont-b", entry.Value())
-	}
+	restore()
+	_, err = f.store.Claim(f.ctx, at, run, "cont-c", now)
+	requireExpired(t, err)
 }
 
 func TestClaimRejectsObjectDeletedAfterRead(t *testing.T) {
@@ -692,30 +694,105 @@ func TestUnclaimKeepsStateClaimable(t *testing.T) {
 	}
 }
 
-// TestClaimedReportsLiveClaim proves Claimed reports a claim marker whatever
-// HeldUntil says, so the hold sweeper can leave a continuation that owns the
-// held state alone.
-func TestClaimedReportsLiveClaim(t *testing.T) {
+// TestClaimExpiredDropsOwnMarker proves a Claim that creates its marker and
+// then finds the state past HeldUntil or gone deletes its own marker, so no
+// orphaned claim keeps the hold sweeper from ending the held run. Another
+// claimant's marker is never removed.
+func TestClaimExpiredDropsOwnMarker(t *testing.T) {
 	f := newFixture(t)
 	now := time.Unix(1_800_000_000, 0)
 	at := threadID("iss-a", "thread-a")
-	run := "run-claimed"
-	if err := f.store.Put(f.ctx, at, run, sampleState(now)); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-	if claimed, err := f.store.Claimed(f.ctx, at, run); err != nil || claimed {
-		t.Fatalf("Claimed before Claim = %v, %v; want false", claimed, err)
-	}
-	if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); err != nil {
-		t.Fatalf("Claim: %v", err)
-	}
-	if claimed, err := f.store.Claimed(f.ctx, at, run); err != nil || !claimed {
-		t.Fatalf("Claimed after Claim = %v, %v; want true", claimed, err)
-	}
-	if err := f.store.Unclaim(f.ctx, at, run, "cont-1"); err != nil {
-		t.Fatalf("Unclaim: %v", err)
-	}
-	if claimed, err := f.store.Claimed(f.ctx, at, run); err != nil || claimed {
-		t.Fatalf("Claimed after Unclaim = %v, %v; want false", claimed, err)
-	}
+
+	t.Run("past held_until", func(t *testing.T) {
+		run := "run-claim-late"
+		st := sampleState(now)
+		if err := f.store.Put(f.ctx, at, run, st); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		_, err := f.store.Claim(f.ctx, at, run, "cont-1", time.Unix(st.HeldUntil+1, 0))
+		requireExpired(t, err)
+		if _, err := f.claimKV().Get(f.ctx, at+"."+run); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("claim marker after an expired Claim = %v, want none", err)
+		}
+	})
+
+	t.Run("object gone", func(t *testing.T) {
+		run := "run-claim-gone"
+		_, err := f.store.Claim(f.ctx, at, run, "cont-1", now)
+		requireExpired(t, err)
+		if _, err := f.claimKV().Get(f.ctx, at+"."+run); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("claim marker after a Claim of an absent state = %v, want none", err)
+		}
+	})
+
+	t.Run("another claimant's marker stays", func(t *testing.T) {
+		run := "run-claim-other"
+		st := sampleState(now)
+		if err := f.store.Put(f.ctx, at, run, st); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); err != nil {
+			t.Fatalf("Claim: %v", err)
+		}
+		_, err := f.store.Claim(f.ctx, at, run, "cont-2", time.Unix(st.HeldUntil+1, 0))
+		requireExpired(t, err)
+		entry, err := f.claimKV().Get(f.ctx, at+"."+run)
+		if err != nil || string(entry.Value()) != "cont-1" {
+			t.Fatalf("first claimant's marker = %v; want it kept", err)
+		}
+	})
+}
+
+// TestRetireBlocksLaterClaim proves Retire takes the claim marker itself before
+// it removes the state, so a continuation's Claim racing the hold sweeper
+// either holds the claim first (Retire reports it and removes nothing) or
+// finds the state gone; the held action can never run after a retire.
+func TestRetireBlocksLaterClaim(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+
+	t.Run("unclaimed state is retired", func(t *testing.T) {
+		run := "run-retire"
+		if err := f.store.Put(f.ctx, at, run, sampleState(now)); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		restore := heldstate.SetAfterRetireMarkForTest(f.store, func(ctx context.Context, at, run string) {
+			_, err := f.store.Claim(ctx, at, run, "cont-late", now)
+			requireExpired(t, err)
+		})
+		holder, err := f.store.Retire(f.ctx, at, run, "sweeper")
+		restore()
+		if err != nil || holder != "" {
+			t.Fatalf("Retire = %q, %v; want retired", holder, err)
+		}
+		if _, err := f.objectStore().GetInfo(f.ctx, at+"/"+run); !errors.Is(err, jetstream.ErrObjectNotFound) {
+			t.Fatalf("object after Retire: %v", err)
+		}
+		if _, err := f.claimKV().Get(f.ctx, at+"."+run); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("marker after Retire: %v", err)
+		}
+		_, err = f.store.Claim(f.ctx, at, run, "cont-2", now)
+		requireExpired(t, err)
+		if holder, err := f.store.Retire(f.ctx, at, run, "sweeper"); err != nil || holder != "" {
+			t.Fatalf("repeated Retire = %q, %v; want a no-op", holder, err)
+		}
+	})
+
+	t.Run("claimed state is reported, not removed", func(t *testing.T) {
+		run := "run-retire-claimed"
+		if err := f.store.Put(f.ctx, at, run, sampleState(now)); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); err != nil {
+			t.Fatalf("Claim: %v", err)
+		}
+		holder, err := f.store.Retire(f.ctx, at, run, "sweeper")
+		if err != nil || holder != "cont-1" {
+			t.Fatalf("Retire = %q, %v; want holder cont-1", holder, err)
+		}
+		if _, err := f.objectStore().GetInfo(f.ctx, at+"/"+run); err != nil {
+			t.Fatalf("Retire removed a claimed object: %v", err)
+		}
+	})
 }

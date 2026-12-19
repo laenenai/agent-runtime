@@ -79,3 +79,11 @@ func ReSealWithAddressForTest(ctx context.Context, s *Store, at, run, addressRun
 	}, bytes.NewReader(ciphertext))
 	return err
 }
+
+// SetAfterRetireMarkForTest installs a hook invoked in Retire after its marker
+// was written and before the state is removed.
+func SetAfterRetireMarkForTest(s *Store, fn func(ctx context.Context, at, run string)) (restore func()) {
+	prev := s.afterRetireMark
+	s.afterRetireMark = fn
+	return func() { s.afterRetireMark = prev }
+}

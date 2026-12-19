@@ -98,6 +98,7 @@ type Store struct {
 	// Test seams, set only from export_test.go.
 	beforeClaimCreate func(ctx context.Context, at, run string)
 	afterClaimRead    func(ctx context.Context, at, run string)
+	afterRetireMark   func(ctx context.Context, at, run string)
 }
 
 // Open opens the tenant's held-state object store and claim bucket, creating
@@ -336,9 +337,13 @@ func isExpired(st State, now time.Time) bool {
 // Claim marks the held state for (at, run) claimed by claimant FIRST, then
 // reads and decrypts it. Creating the marker before reading closes the
 // claim/Release/Create race: a marker whose object has been released cannot be
-// recreated after a purge and run the held action twice. If the read fails or
-// the state is past HeldUntil the marker is left for Sweep. The same claimant
-// may retry and receives the state again; another claimant receives ErrExpired.
+// recreated after a purge and run the held action twice. If the state turns out
+// to be absent or past HeldUntil, Claim deletes its own marker again (a
+// compare-and-delete on the marker's revision) before answering ErrExpired, so
+// no orphaned claim keeps the hold sweeper from ending the held run; a marker
+// it cannot delete is answered as unavailable, so the caller retries. The same
+// claimant may retry and receives the state again; another claimant receives
+// ErrExpired and its marker is never touched.
 func (s *Store) Claim(ctx context.Context, at, run, claimant string, now time.Time) (State, error) {
 	key, err := claimKey(at, run)
 	if err != nil {
@@ -354,7 +359,7 @@ func (s *Store) Claim(ctx context.Context, at, run, claimant string, now time.Ti
 	if s.beforeClaimCreate != nil {
 		s.beforeClaimCreate(ctx, at, run)
 	}
-	_, createErr := s.claims.Create(ctx, key, []byte(claimant))
+	rev, createErr := s.claims.Create(ctx, key, []byte(claimant))
 	switch {
 	case createErr == nil:
 	case errors.Is(createErr, jetstream.ErrKeyExists):
@@ -368,26 +373,104 @@ func (s *Store) Claim(ctx context.Context, at, run, claimant string, now time.Ti
 		if string(entry.Value()) != claimant {
 			return State{}, ErrExpired
 		}
+		rev = entry.Revision()
 	default:
 		return State{}, unavailable(createErr)
 	}
+	expired := func() (State, error) {
+		if err := s.dropMarker(ctx, key, rev); err != nil {
+			return State{}, err
+		}
+		return State{}, ErrExpired
+	}
 	st, err := s.readState(ctx, name, at, run)
+	if errors.Is(err, ErrExpired) {
+		return expired()
+	}
 	if err != nil {
 		return State{}, err
 	}
 	if isExpired(st, now) {
-		return State{}, ErrExpired
+		return expired()
 	}
 	if s.afterClaimRead != nil {
 		s.afterClaimRead(ctx, at, run)
 	}
 	if _, err := s.objects.GetInfo(ctx, name); err != nil {
 		if errors.Is(err, jetstream.ErrObjectNotFound) {
-			return State{}, ErrExpired
+			return expired()
 		}
 		return State{}, unavailable(err)
 	}
 	return st, nil
+}
+
+// dropMarker deletes the claim marker at key if it is still at revision rev.
+// A marker already gone or changed by someone else is left as it is.
+func (s *Store) dropMarker(ctx context.Context, key string, rev uint64) error {
+	err := s.claims.Purge(ctx, key, jetstream.LastRevision(rev))
+	if err == nil || errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) ||
+		revisionConflict(err) {
+		return nil
+	}
+	return unavailable(err)
+}
+
+// revisionConflict reports a compare-and-delete that lost to a newer revision.
+func revisionConflict(err error) bool {
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		return true
+	}
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence
+}
+
+// Retire ends a held state that nobody may continue any more, for the hold
+// sweeper. It takes the claim marker itself (owner) BEFORE it removes anything,
+// so a continuation racing it either already holds the claim (Retire removes
+// nothing and returns that claimant) or finds the marker taken and gets
+// ErrExpired from Claim: the held action cannot run after a retire. When the
+// marker is Retire's own (now or from an earlier try), the object and then the
+// marker are removed and the returned holder is empty. It is idempotent.
+func (s *Store) Retire(ctx context.Context, at, run, owner string) (string, error) {
+	key, err := claimKey(at, run)
+	if err != nil {
+		return "", err
+	}
+	if err := checkID("owner", owner); err != nil {
+		return "", err
+	}
+	name, err := objectName(at, run)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.claims.Create(ctx, key, []byte(owner)); err != nil {
+		if !errors.Is(err, jetstream.ErrKeyExists) {
+			return "", unavailable(err)
+		}
+		entry, err := s.claims.Get(ctx, key)
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
+			return s.Retire(ctx, at, run, owner)
+		case err != nil:
+			return "", unavailable(err)
+		}
+		if holder := string(entry.Value()); holder != owner {
+			return holder, nil
+		}
+	}
+	if s.afterRetireMark != nil {
+		s.afterRetireMark(ctx, at, run)
+	}
+	if err := s.objects.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+		return "", unavailable(err)
+	}
+	if err := s.claims.Purge(ctx, key); err != nil &&
+		!errors.Is(err, jetstream.ErrKeyNotFound) &&
+		!errors.Is(err, jetstream.ErrKeyDeleted) {
+		return "", unavailable(err)
+	}
+	return "", nil
 }
 
 // Peek reads the held state without claiming it. It returns ErrExpired when the
@@ -449,25 +532,6 @@ func (s *Store) Release(ctx context.Context, at, run, claimant string) error {
 		return unavailable(err)
 	}
 	return nil
-}
-
-// Claimed reports whether a continuation holds the claim marker for (at, run),
-// whatever the state's HeldUntil. The hold sweeper uses it to leave a held run
-// alone while the continuation that claimed it is still running.
-func (s *Store) Claimed(ctx context.Context, at, run string) (bool, error) {
-	key, err := claimKey(at, run)
-	if err != nil {
-		return false, err
-	}
-	_, err = s.claims.Get(ctx, key)
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
-		return false, nil
-	default:
-		return false, unavailable(err)
-	}
 }
 
 // Unclaim gives a claim back without consuming the state: a continuation whose
