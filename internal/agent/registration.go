@@ -33,9 +33,10 @@ const (
 )
 
 // runCancelRetryPolicy is Run/Cancel's policy: kill after about two and a
-// half minutes. Cancel only resolves the run's cancel promise and interrupts
-// its sandbox command, both idempotent, and every caller (the gateway, the
-// in-flight stopper, AppControl) sees the failure and cancels again.
+// half minutes. Resolving the durable cancel promise is Cancel's first
+// journaled effect, and the run's own cancel check also reads its cancel
+// records, so a Cancel killed after that point still stops the run; the
+// sandbox interrupt that follows only shortens the wait.
 func runCancelRetryPolicy() restate.HandlerOption {
 	return restatex.KillAfter(runCancelRetryInitial, runCancelRetryMaxInterval, runCancelRetryMaxAttempts)
 }
@@ -43,7 +44,10 @@ func runCancelRetryPolicy() restate.HandlerOption {
 // RunDefinition is the Run workflow as the runtime registers it. Run is
 // started only by Thread/Send from inside its invocation, so it is private;
 // Cancel (the gateway, the in-flight stopper) and Abandon (the stuck-run
-// sweeper) are called through the ingress.
+// sweep, sent with the idempotency key abandon:<run>) are called through the
+// ingress. Abandon checks its own eligibility inside its record CAS, so an
+// ingress caller cannot end a live run; making it private behind a scheduled
+// singleton sweeper is R4.
 func RunDefinition(w *RunWorkflow) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(w), map[string]restatex.Handler{
 		"Run":               {Retry: RunInvocationRetryPolicy()},
@@ -125,10 +129,10 @@ const (
 )
 
 // AppControlRetryPolicy is the policy of AppControl/Cancel and
-// AppControl/EndThread: kill after about eleven minutes. The gateway calls
-// them synchronously and returns the failure to the app, which re-sends the
-// same command; an equal seq redoes every step after the control record, so
-// the retried command finishes what the killed one left.
+// AppControl/EndThread: kill after about eleven minutes. The gateway returns
+// the failure to the app, whose outbox re-signs the command with a fresh jti
+// and the same seq; the equal seq redoes every remaining step and answers
+// stale only once they are done (contract change P-4, conformance CAN-10).
 func AppControlRetryPolicy() restate.HandlerOption {
 	return restatex.KillAfter(appControlRetryInitial, appControlRetryMaxInterval, appControlRetryMaxAttempts)
 }
