@@ -280,6 +280,51 @@ type ModelKeys interface {
 // not the Go type, so the name may not follow a rename of this struct.
 func (w *RunWorkflow) ServiceName() string { return "Run" }
 
+// runFailForTest, when set, can fail a run at a named step: "skills" (the
+// approved-skill load, before the loop) or "exports" (the export delivery
+// after it). Tests use it to reach exits that otherwise need a broken
+// dependency.
+var runFailForTest func(step string) error
+
+// failBeforeLoop ends a run that failed terminally after its record was
+// written and before its loop state exists: it frees the thread, finishes the
+// record with failed and sends run_stopped with that same reason, then
+// returns cause. Without it the record stayed running and the thread's
+// active-run slot was never released.
+func (w *RunWorkflow) failBeforeLoop(ctx restate.WorkflowContext, runID, attempt string, in RunInput, cause error) error {
+	d := &durableRun{
+		ctx:             ctx,
+		w:               w,
+		attempt:         attempt,
+		tenant:          in.Tenant,
+		tenantKey:       in.TenantKey,
+		user:            in.User,
+		threadID:        in.ThreadID,
+		runID:           runID,
+		space:           in.Space,
+		appName:         in.AppName,
+		appThread:       appThreadInput(in),
+		messageIAT:      in.MessageIAT,
+		mjti:            in.MJTI,
+		agent:           in.Agent,
+		grant:           in.Grant,
+		startedSettings: in.StartedSettings,
+		effective:       in.StartedSettings,
+		capabilities:    in.Capabilities,
+	}
+	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
+		return err
+	}
+	stopReason := runsignals.ReasonFailed
+	if err := d.setRunFinished(stopReason); err != nil {
+		return err
+	}
+	if err := d.emitRunStopped(stopReason); err != nil {
+		return err
+	}
+	return cause
+}
+
 // putRunRecord writes the durable run record at start for an App run. Legacy
 // runs have no App issuer and never take signed approvals, so they have no
 // record. The write is journaled so a replay does not repeat it.
@@ -424,7 +469,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if appThreadInput(in) {
 		parsed, err := labels.Parse(in.StartLabel.Level, in.StartLabel.Compartments)
 		if err != nil {
-			return RunOutput{}, restate.ToTerminalError(fmt.Errorf("agent: run start label: %w", err))
+			return RunOutput{}, w.failBeforeLoop(ctx, runID, attempt, in,
+				restate.ToTerminalError(fmt.Errorf("agent: run start label: %w", err)))
 		}
 		startLabel = parsed
 		// A App run's step budget is the thread's model_calls. A skill may still
@@ -441,8 +487,12 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	// is restricted to the token's names. The source caches by hash, so a retry
 	// of this handler (or a later turn) does not depend on the URL still working.
 	runSkills, skillsVerified, err := w.skillCatalog(ctx, in)
+	if err == nil && runFailForTest != nil {
+		err = runFailForTest("skills")
+	}
 	if err != nil {
-		return RunOutput{}, restate.ToTerminalError(fmt.Errorf("agent: load approved skills: %w", err))
+		return RunOutput{}, w.failBeforeLoop(ctx, runID, attempt, in,
+			restate.ToTerminalError(fmt.Errorf("agent: load approved skills: %w", err)))
 	}
 
 	// The caller owns the history, so the run starts at the highest level any
@@ -639,8 +689,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// A failed delivery is not a finished run: the app never received a
 		// file it was promised. End the run the same way a terminal loop error
 		// does, with the grant's own (URL-free) reason.
-		payload := runErrorMessage(err)
+		deliveryErr := err
+		payload := runErrorMessage(deliveryErr)
 		if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
+			return RunOutput{}, err
+		}
+		// One reason for the record and the run_stopped below.
+		stopReason := runsignals.ReasonFailed
+		if err := d.setRunFinished(stopReason); err != nil {
 			return RunOutput{}, err
 		}
 		finishedAt, err := journaledNow(ctx)
@@ -656,10 +712,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if err := d.publish(events.RunError, "", payload); err != nil {
 			return RunOutput{}, err
 		}
-		if serr := d.emitRunStopped(runsignals.ReasonFailed); serr != nil {
+		if serr := d.emitRunStopped(stopReason); serr != nil {
 			return RunOutput{}, serr
 		}
-		return RunOutput{}, err
+		// The delivery's own error, not the last step's (which was nil).
+		return RunOutput{}, deliveryErr
 	}
 	unexported := d.unexported()
 	result = RunOutput{Final: out.Final, StopReason: out.StopReason, Messages: out.Messages}
@@ -2266,6 +2323,11 @@ func (d *durableRun) archive() error {
 // already delivered instead of uploading twice. The grant never enters the
 // event or audit record — only the resolved key, size and plaintext hash do.
 func (d *durableRun) deliverExports() error {
+	if runFailForTest != nil {
+		if err := runFailForTest("exports"); err != nil {
+			return err
+		}
+	}
 	if len(d.exported) == 0 || d.outputGrant == nil {
 		return nil
 	}

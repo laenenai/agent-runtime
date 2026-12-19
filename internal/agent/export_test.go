@@ -229,3 +229,11 @@ func SetBeforeHeldActionForTest(fn func()) (restore func()) {
 	beforeHeldActionForTest = fn
 	return func() { beforeHeldActionForTest = prev }
 }
+
+// SetRunFailForTest installs a hook that can fail a run at a named step
+// ("skills" or "exports").
+func SetRunFailForTest(fn func(step string) error) (restore func()) {
+	prev := runFailForTest
+	runFailForTest = fn
+	return func() { runFailForTest = prev }
+}

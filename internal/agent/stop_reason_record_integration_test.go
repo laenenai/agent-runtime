@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	restate "github.com/restatedev/sdk-go"
+
 	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
@@ -159,4 +161,59 @@ func TestOperatorKillSwitchRecordsPolicy(t *testing.T) {
 	waitSwitchSeen(t, w, watcher)
 	releaseOnce.Do(func() { close(release) })
 	requireFinishedPolicy(t, w, runID, mjti)
+}
+
+// requireFinishedFailed asserts the run's one run_stopped is failed and its
+// record is finished with StopReason failed, the emitted reason.
+func requireFinishedFailed(t *testing.T, w *cancelWorld, runID, mjti string) {
+	t.Helper()
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateFinished)
+	requireSignals(t, w.waitSignals(t, runID, 1), mjti, "stopped/failed")
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished || rec.StopReason != "failed" {
+		t.Errorf("run record = %q/%q, want finished with the emitted reason failed", rec.State, rec.StopReason)
+	}
+}
+
+// TestExportDeliveryFailureFinishesRecord: an export delivery that fails
+// terminally ends the run with run_stopped{failed} and a finished record
+// carrying that reason (it used to stay running).
+func TestExportDeliveryFailureFinishesRecord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "exports" {
+			return restate.TerminalErrorf("the output grant refused the upload")
+		}
+		return nil
+	}))
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10, signals: true})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	requireFinishedFailed(t, w, runID, mjti)
+}
+
+// TestEarlyRunFailureFinishesRecord: a terminal failure after the run record
+// is written and before the loop (the approved-skill load) frees the thread,
+// finishes the record with failed and sends run_stopped{failed}; the thread
+// takes the next message.
+func TestEarlyRunFailureFinishesRecord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	var failed atomic.Bool
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "skills" && !failed.Swap(true) {
+			return restate.TerminalErrorf("approved skill bundle could not be verified")
+		}
+		return nil
+	}))
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10, signals: true})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	requireFinishedFailed(t, w, runID, mjti)
+	next := w.start(w.newMJTI())
+	if out := w.waitRunOutput(t, next); out.StopReason != "final" {
+		t.Errorf("next run StopReason = %q, want final: the thread was freed", out.StopReason)
+	}
 }

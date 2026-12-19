@@ -82,6 +82,17 @@ the AppControl service.
 12. A run ended by an app control `stop` now enqueues `run_stopped` with
     reason `policy` where it used to send `stopped_by_app`: the journaled
     `RunSignals/Enqueue` call's input differs for such a run.
+13. **Export-delivery failure:** the run now journals a run-record step
+    (`SetFinished` from running with `failed`) after `Thread/Complete` and
+    before its audit step; it used to leave the record `running`. The
+    workflow now ends with the delivery's terminal error; it used to return
+    an empty success (a shadowed error).
+14. **Terminal failure before the loop** (an invalid start label, or the
+    approved-skill load): the run now journals `Thread/Complete`, a
+    run-record step (`SetFinished` from running with `failed`), and the seal
+    and `RunSignals/Enqueue` of `run_stopped{failed}` before it returns the
+    error. It used to return at once, leaving the record `running` and the
+    thread's active-run slot taken.
 
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
@@ -110,6 +121,10 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
   that moves it to finished (`runrecord.SetFinished`). A normal finish or a
   hold records none. Finished records written before this change have no
   reason and still read.
+- A run whose export delivery fails, or that fails terminally before its
+  loop (invalid start label, approved skills that cannot be loaded), now
+  ends `finished` with `run_stopped{failed}`; it used to stay `running`
+  (and, before the loop, kept its thread busy).
 
 ### Approval continuation (§9a, R3 Task 8)
 
