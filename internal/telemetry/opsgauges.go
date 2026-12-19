@@ -201,6 +201,19 @@ type OpsSnapshot struct {
 	// ConfirmBacklog is agentruntime.ops.confirm_backlog: live entries due for
 	// a check against their record that this scan could not read.
 	ConfirmBacklog map[ScanSource]int64
+	// Leader is agentruntime.ops.leader: 1 on the instance holding the repair
+	// lease, 0 elsewhere; nil reports nothing.
+	Leader *int64
+}
+
+// OpsLeader is the Leader value for an instance that does or does not hold
+// the repair lease.
+func OpsLeader(holding bool) *int64 {
+	v := int64(0)
+	if holding {
+		v = 1
+	}
+	return &v
 }
 
 // RegisterOpsGauges registers the observable ops gauges on the global meter;
@@ -232,7 +245,9 @@ func RegisterOpsGauges(source func() OpsSnapshot) (func(), error) {
 		metric.WithDescription("Backlog entries past their stall bound whose queue could not be confirmed, by app."))
 	confirmBacklog, err10 := m.Int64ObservableGauge("agentruntime.ops.confirm_backlog",
 		metric.WithDescription("Live entries due for a check against their record that the last scan could not read."))
-	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7, err8, err9, err10); err != nil {
+	leader, err11 := m.Int64ObservableGauge("agentruntime.ops.leader",
+		metric.WithDescription("1 on the instance holding the ops repair lease, 0 elsewhere."))
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7, err8, err9, err10, err11); err != nil {
 		return nil, err
 	}
 	reg, err := m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
@@ -265,6 +280,9 @@ func RegisterOpsGauges(source func() OpsSnapshot) (func(), error) {
 				o.ObserveInt64(confirmBacklog, n, metric.WithAttributes(attribute.String("source", string(src))))
 			}
 		}
+		if snap.Leader != nil {
+			o.ObserveInt64(leader, *snap.Leader)
+		}
 		for src, age := range snap.ScanAge {
 			if knownScanSource(src) {
 				o.ObserveFloat64(scanAge, age, metric.WithAttributes(attribute.String("source", string(src))))
@@ -274,7 +292,7 @@ func RegisterOpsGauges(source func() OpsSnapshot) (func(), error) {
 			o.ObserveInt64(active, snap.ControlsActive[kind], metric.WithAttributes(attribute.String("kind", string(kind))))
 		}
 		return nil
-	}, inProgress, pending, held, backlog, oldest, active, stalled, scanAge, unconfirmed, confirmBacklog)
+	}, inProgress, pending, held, backlog, oldest, active, stalled, scanAge, unconfirmed, confirmBacklog, leader)
 	if err != nil {
 		return nil, err
 	}
@@ -305,6 +323,7 @@ func OpsGaugeNames() []string {
 		"agentruntime.ops.confirm_backlog",
 		"agentruntime.controls.active",
 		"agentruntime.ops.scan_age",
+		"agentruntime.ops.leader",
 	}
 }
 

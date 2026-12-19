@@ -66,8 +66,10 @@
   race with a delete. A pending approval whose run is missing from the live
   set is removed only when the run's record is gone or terminal. A running
   run an hour past its maximum end (or its start plus the 7-day maximum run
-  life) and a held run three hours past its held_until are not counted, and
-  the holder removes them. Every removal is guarded by the revision the scan
+  life) and a held run three hours past its held_until are not counted. The
+  holder removes the held one, and a running one with no maximum end; a
+  running one with a maximum end stays in the set for the stuck-run sweep,
+  which ends it (`Run/Abandon`, whose `SetAbandoned` clears the entry). Every removal is guarded by the revision the scan
   read, so a newer write wins.
 - **Repair pass.** Once every five minutes, one instance (the holder of the
   `live-repair` lease in the `ops_leases` bucket: KV `Create` to take it,
@@ -80,7 +82,17 @@
   that resumes from a cursor kept with the lease (or starts at now minus the
   live window, 7 days + 3 hours), reads at most 50,000 records and stores
   where it stopped, starting over once it reaches the end. Each pass is
-  bounded to one minute (20 s recent, 40 s window).
+  bounded to one minute (20 s recent, 40 s window). A walk that sees nothing
+  arrive in time ends only when the stream has nothing pending; a slow server
+  mid-range stops it not done at its sequence, so the cursor resumes instead
+  of starting over. `agentruntime.ops.leader` is 1 on the lease holder and 0
+  elsewhere. **No-holder gap:** after a holder crashes (no graceful release),
+  no instance confirms, repairs or reports the holder-only gauges until its
+  lease ages out (15 minutes) and another instance's next pass takes it (up
+  to 5 more minutes): about 20 minutes. The holder caches the run-record
+  answer for an approval whose run is missing from the live set for one
+  minute per approval revision, and a confirmed queue's cutoff answer with
+  it; removing dead entries is charged to the read budget.
   `agentruntime.ops.scan_age` shows a frozen snapshot per source.
 - **The backlog index** holds, per run with pending signals, its app name,
   each pending seq with the time it was first pending, the run's maximum end,
@@ -113,26 +125,6 @@
   body or sign the call token counts as `failed`, like a failed call. Paused
   attempts (suspended capability, unreadable registry, unknown cutoff) make no
   call and are not attempts.
-
-### Deploy: journal determinism (Task 14b)
-
-- **RunSignals: unchanged.** `signals.attempts` is recorded inside the
-  journaled counting step `Ack` and `Fail` already make, so a replay never
-  counts twice; the backlog index is written outside any step (at most
-  250 ms), as a revision-guarded absolute value.
-- **Run workflow: one step appended on some ends.** A run whose invocation
-  ends (successfully or with a terminal error) without having moved its
-  record out of `running` now journals one more step at the end: a CAS
-  `running -> finished`. Before, such a run's record stayed `running`
-  forever. It happens only on paths that never moved the record: a terminal
-  error after the record was written and before the loop (an unparseable
-  start label, approved skills that fail to load), and the export-delivery
-  failure path. Every other end already moved the record and journals
-  nothing new. The step is appended after the invocation's last entry, so
-  replaying an older journal reaches it only where that journal ended.
-- The run's start time and the hold's start are read inside the existing
-  run-record steps, whose journaled results are unchanged; the live-set writes
-  happen inside those same steps.
 
 ### Deploy: journal determinism (accepted; no runs deployed)
 
@@ -257,6 +249,20 @@ the AppControl service.
     is only set when the object has a sealer; without one (dev and test
     setups only) it is never set and only the seen-id check applies.
 
+**Stuck-work gauges (R3 Task 14b): no journal change.**
+
+19. `RunSignals` `Ack` and `Fail` record `agentruntime.signals.attempts`
+    inside the journaled counting step they already make, so a replay never
+    counts twice and the journal keeps its shape. The signal backlog index is
+    written outside any step (at most 250 ms per handler), as a
+    revision-guarded absolute value. The run's start time and the hold's
+    start are read inside the existing run-record steps, whose journaled
+    results are unchanged, and the `runs_live` and `approvals_live` writes
+    happen inside the record's own store calls (`Put`, the state CAS,
+    `SetFinished`, `SetCancelled`, `SetHeld`, `SetAbandoned`; approval
+    `Create` and `Transition`), so they journal nothing either. The new
+    `RunSignals/QueueState` handler is shared and read-only.
+
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
 in-flight `AppControl/Cancel`, `AppControl/EndThread`,
@@ -328,10 +334,13 @@ in-flight `AppControl/Cancel`, `AppControl/EndThread`,
   every app run at its next check as `controls_unavailable` (the same
   fail-closed rule as the controls records).
 - **Sweep cost.** A sweep handles at most 50 runs in a 20 s budget, but one
-  `Run/Abandon` call may take up to 30 s, so a sweep can take about 50 s;
-  `Records.List` scans the whole `runs` bucket on every sweep. It logs fixed
-  messages only. Follow-up: switch the sweep to Task 14b's `runs_live` set
-  once that lands.
+  `Run/Abandon` call may take up to 30 s, so a sweep can take about 50 s. It
+  reads Task 14b's `runs_live` set (running and held runs only), not the
+  whole `runs` bucket; a run whose live write was lost is re-added by the ops
+  repair pass within about five minutes (the repair re-adds a stuck running
+  run with a maximum end for this sweep), and the stuck-work scan leaves such
+  an entry in the set (not counted) for the sweep to end. It logs fixed
+  messages only.
 
 ### Approval continuation (§9a, R3 Task 8)
 

@@ -227,3 +227,78 @@ func TestDeadUsesMaxLifeWithoutMaxEnd(t *testing.T) {
 		t.Error("not dead two hours past the maximum life with no max end")
 	}
 }
+
+// TestLiveSetFollowsFinishedAndAbandoned proves Task 9's terminal moves leave
+// the live set: SetFinished with and without a stop reason, SetAbandoned, and
+// each one's retried own write (which answers won without writing the record
+// again) also clears an entry its first try left behind.
+func TestLiveSetFollowsFinishedAndAbandoned(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	for _, run := range []string{"r-done", "r-stopped", "r-failed", "r-abandoned"} {
+		putRunning(t, store, tk, run)
+	}
+	for run, reason := range map[string]string{"r-done": "", "r-stopped": "limit_steps", "r-failed": "failed"} {
+		if won, err := store.SetFinished(ctx, tk, run, runrecord.StateRunning, reason); err != nil || !won {
+			t.Fatalf("SetFinished %s: %v %v", run, won, err)
+		}
+	}
+	if won, err := store.SetAbandoned(ctx, tk, "r-abandoned"); err != nil || !won {
+		t.Fatalf("SetAbandoned: %v %v", won, err)
+	}
+	if live := liveStates(t, store); len(live) != 0 {
+		t.Fatalf("live set after SetFinished and SetAbandoned = %v, want empty", live)
+	}
+
+	// Retried own writes: the first try's live delete was lost.
+	for _, run := range []string{"r-stopped", "r-abandoned"} {
+		if err := store.PutLiveForTest(ctx, tk, run); err != nil {
+			t.Fatalf("PutLiveForTest: %v", err)
+		}
+	}
+	if won, err := store.SetFinished(ctx, tk, "r-stopped", runrecord.StateRunning, "limit_steps"); err != nil || !won {
+		t.Fatalf("retried SetFinished: %v %v, want its own write won", won, err)
+	}
+	if won, err := store.SetAbandoned(ctx, tk, "r-abandoned"); err != nil || !won {
+		t.Fatalf("retried SetAbandoned: %v %v, want its own write won", won, err)
+	}
+	if live := liveStates(t, store); len(live) != 0 {
+		t.Fatalf("live set after retried own writes = %v, want empty", live)
+	}
+}
+
+// TestRepairKeepsStuckRunsForAbandon proves the repair pass re-adds a running
+// run past its maximum end (it has a maximum end, so the abandon sweep, which
+// reads the live set, can end it), but not a dead held run.
+func TestRepairKeepsStuckRunsForAbandon(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	restore := runrecord.SetLiveWriteFailForTest(func() bool { return true })
+	if err := store.Put(ctx, "r-stuck", runrecord.Record{
+		TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "m-stuck",
+		State: runrecord.StateRunning, Started: time.Now().Add(-3 * time.Hour).Unix(), MaxEnd: time.Now().Add(-2 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	putRunning(t, store, tk, "r-held-dead")
+	if won, err := store.SetHeld(ctx, tk, "r-held-dead", time.Now().Add(-4*time.Hour).Unix()); err != nil || !won {
+		t.Fatalf("SetHeld: %v %v", won, err)
+	}
+	restore()
+	if n, err := store.RepairLive(ctx, time.Now()); err != nil || n != 1 {
+		t.Fatalf("RepairLive = %d, %v; want the stuck running run only", n, err)
+	}
+	if _, ok := liveStates(t, store)["r-stuck"]; !ok {
+		t.Fatal("the stuck running run is not in the live set for the abandon sweep")
+	}
+}

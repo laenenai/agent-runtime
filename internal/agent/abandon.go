@@ -290,8 +290,8 @@ func (w *RunWorkflow) abandonSignals(ctx restate.WorkflowSharedContext, runID st
 	return nil
 }
 
-// AbandonStuckRuns asks Abandon of every run whose record is still running
-// past its maximum end plus stuckRunGrace, at most abandonSweepMax runs and
+// AbandonStuckRuns asks Abandon of every run still running in the live set
+// (runrecord's runs_live) past its maximum end plus stuckRunGrace, at most abandonSweepMax runs and
 // abandonSweepBudget of wall time per sweep; the rest wait for the next one.
 // It returns how many it abandoned and logs only fixed outcomes and counts,
 // never an id. A run without a maximum end (a record written before it was
@@ -300,18 +300,23 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 	if w.Records == nil || w.Ingress == nil {
 		return 0, nil
 	}
-	entries, err := w.Records.List(ctx)
+	deadline := time.Now().Add(abandonSweepBudget)
+	// The live set (running and held runs only), not the whole runs bucket:
+	// the sweep's cost follows live work, not the 15-day retention. A run whose
+	// live write was lost is re-added by the ops repair pass within minutes.
+	sctx, cancel := context.WithDeadline(ctx, deadline)
+	entries, err := w.Records.ScanLive(sctx)
+	cancel()
 	if err != nil {
 		return 0, err
 	}
-	deadline := time.Now().Add(abandonSweepBudget)
 	abandoned, asked, failed := 0, 0, 0
 	capped := false
 	for _, e := range entries {
-		if e.Record.State != runrecord.StateRunning || e.Record.MaxEnd <= 0 {
+		if e.State != runrecord.StateRunning || e.MaxEnd <= 0 {
 			continue
 		}
-		if !now.After(time.Unix(e.Record.MaxEnd, 0).Add(stuckRunGrace)) {
+		if !now.After(time.Unix(e.MaxEnd, 0).Add(stuckRunGrace)) {
 			continue
 		}
 		if asked >= abandonSweepMax || !time.Now().Before(deadline) {

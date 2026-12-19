@@ -513,10 +513,10 @@ func TestRunScanFailureKeepsApprovals(t *testing.T) {
 	}
 }
 
-// TestDeadLiveEntriesReconciled proves the scan removes what a lost terminal
-// write left in the live sets, so it never stays in gt_1h: a running run an
-// hour past its maximum end, a held run three hours past its held_until, and a
-// pending approval whose run is no longer live.
+// TestDeadLiveEntriesReconciled proves what a lost terminal write left in the
+// live sets is never counted: a running run an hour past its maximum end (left
+// in the set for the abandon sweep), a held run three hours past its
+// held_until (removed), and a pending approval whose run is gone (removed).
 func TestDeadLiveEntriesReconciled(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
@@ -557,9 +557,16 @@ func TestDeadLiveEntriesReconciled(t *testing.T) {
 	if inProgress != 1 || held != 0 || pending != 0 {
 		t.Fatalf("in progress %d, held %d, pending %d; want only run-alive", inProgress, held, pending)
 	}
+	// The dead running run is not counted but stays in the live set: Task 9's
+	// abandon sweep reads it there and ends it (SetAbandoned clears it). The
+	// dead held run is removed.
 	live, err := e.records.ScanLive(ctx)
-	if err != nil || len(live) != 1 || live[0].Run != "run-alive" {
-		t.Fatalf("live runs after reconcile = %+v, %v; want run-alive only", live, err)
+	got := map[string]bool{}
+	for _, l := range live {
+		got[l.Run] = true
+	}
+	if err != nil || len(live) != 2 || !got["run-alive"] || !got["run-dead"] {
+		t.Fatalf("live runs after reconcile = %+v, %v; want run-alive and run-dead", live, err)
 	}
 	if left, err := e.approvals.ScanLive(ctx); err != nil || len(left) != 0 {
 		t.Fatalf("live approvals after reconcile = %+v, %v; want none", left, err)
@@ -629,6 +636,7 @@ func TestOrphanApprovalKeptWhileRunRecordLive(t *testing.T) {
 	if won, err := e.records.SetState(ctx, tk, "run-1", runrecord.StateRunning, runrecord.StateFinished); err != nil || !won {
 		t.Fatalf("SetState: %v %v", won, err)
 	}
+	e.now = e.now.Add(61 * time.Second) // past the cached run-record answer
 	snap = e.scan(t)
 	var pending int64
 	for _, n := range snap.ApprovalsPending {
@@ -865,5 +873,101 @@ func TestHeadReadsCachedAndBudgeted(t *testing.T) {
 	snap = e.scan(t)
 	if e.heads.calls != 3 || snap.SignalStalled[app] != 3 || snap.SignalStalledUnconfirmed[app] != 0 {
 		t.Fatalf("second scan: %d reads in all, stalled %d, unconfirmed %d; want 3 (two cached), 3, 0", e.heads.calls, snap.SignalStalled[app], snap.SignalStalledUnconfirmed[app])
+	}
+}
+
+// TestOrphanAnswerCached proves the run-record answer for an approval whose
+// run is missing from the live set is cached per approval revision for about
+// a minute (Kin's approval item 2).
+func TestOrphanAnswerCached(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	tk := e.putRun(t, issA, "t1", "run-1", runrecord.StateRunning, e.now)
+	key, _ := approvalstate.Key(tk, "run-1", "aw_1")
+	if _, err := e.approvals.Create(ctx, key, "run:run-1", "sha256:x"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	live, _ := e.records.ScanLive(ctx)
+	if err := e.records.DeleteLive(ctx, tk, "run-1", live[0].Revision); err != nil {
+		t.Fatalf("DeleteLive: %v", err)
+	}
+	counting := &countingRecords{RecordSource: e.records}
+	e.scanner.Records = counting
+	e.scan(t)
+	e.scan(t)
+	if counting.calls != 1 {
+		t.Fatalf("two scans within a minute read the run record %d times, want 1", counting.calls)
+	}
+	e.now = e.now.Add(61 * time.Second)
+	snap := e.scan(t)
+	if counting.calls != 2 {
+		t.Fatalf("a scan after the cache time read the run record %d times in all, want 2", counting.calls)
+	}
+	if snap.ApprovalsPending[appAge("app-a", telemetry.Age1mTo10m)] != 1 {
+		t.Fatalf("the cached answer lost the run's app: %v", snap.ApprovalsPending)
+	}
+}
+
+// TestCutoffCachedAndDeletesBudgeted proves the cutoff answer of a confirmed
+// stalled entry is cached with its queue answer, and that removing dead
+// entries is charged to the read budget, so a slow NATS cannot stretch the
+// scan (Kin's approval item 3).
+func TestCutoffCachedAndDeletesBudgeted(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	start := e.now
+	// A held run whose entry's own max end has passed: the cutoff needs the
+	// run record's held_until.
+	tk := tenancy.KeyFor(issA, "t1")
+	if err := e.records.Put(ctx, "run-h", runrecord.Record{
+		TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor(issA), AT: "at_1", MJTI: "m-h",
+		State: runrecord.StateRunning, Started: start.Unix(), MaxEnd: start.Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if won, err := e.records.SetHeld(ctx, tk, "run-h", start.Add(72*time.Hour).Unix()); err != nil || !won {
+		t.Fatalf("SetHeld: %v %v", won, err)
+	}
+	e.note(t, tk, "run-h", "app-a", start.Add(time.Hour), time.Second, 1)
+	counting := &countingRecords{RecordSource: e.records}
+	e.scanner.Records = counting
+	e.scanner.Runs = nil // only the backlog reads the record here
+	e.scanner.Approvals = nil
+	e.now = start.Add(30 * time.Hour)
+	e.scan(t)
+	e.scan(t)
+	if counting.calls != 1 || e.heads.calls != 1 {
+		t.Fatalf("two scans read the record %d and the queue %d times, want 1 and 1 (cached)", counting.calls, e.heads.calls)
+	}
+
+	// Five dead held entries, a budget of two reads: two are removed per scan.
+	e2 := newEnv(t)
+	for i := range 5 {
+		tk2 := e2.putRun(t, issA, "t1", "run-d"+itoa(int64(i)), runrecord.StateHeld, e2.now)
+		_ = tk2
+	}
+	e2.scanner.RunConfirmBudget = 2
+	e2.now = e2.now.Add(5 * time.Hour)
+	e2.scan(t)
+	if l, _ := e2.records.ScanLive(ctx); len(l) != 3 {
+		t.Fatalf("live entries after one scan with a budget of 2 = %d, want 3 left", len(l))
+	}
+}
+
+// TestLeaderGauge proves agentruntime.ops.leader is 1 on the lease holder and
+// 0 elsewhere (Kin's approval item 4).
+func TestLeaderGauge(t *testing.T) {
+	e := newEnv(t)
+	holding := false
+	e.scanner.Leader = func() bool { return holding }
+	e.scan(t)
+	points := gaugePoints(t, e.scanner)
+	if v, ok := pointValue(points["agentruntime.ops.leader"], map[string]string{}); !ok || v != 0 {
+		t.Fatalf("ops.leader on a non-holder = %d (%v), want 0", v, ok)
+	}
+	holding = true
+	points = gaugePoints(t, e.scanner)
+	if v, ok := pointValue(points["agentruntime.ops.leader"], map[string]string{}); !ok || v != 1 {
+		t.Fatalf("ops.leader on the holder = %d (%v), want 1", v, ok)
 	}
 }

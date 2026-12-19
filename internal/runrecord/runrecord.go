@@ -418,10 +418,15 @@ func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (b
 			return false, err
 		}
 		if rec.Abandoned {
-			// A retried SetAbandoned: its own write already applied.
+			// A retried SetAbandoned: its own write already applied; its live
+			// delete may not have.
+			s.syncLive(ctx, key, rec)
 			return true, nil
 		}
 		if rec.State != StateRunning {
+			if !liveState(rec.State) {
+				s.syncLive(ctx, key, rec)
+			}
 			return false, nil
 		}
 		rec.State = StateFinished
@@ -437,6 +442,7 @@ func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (b
 			}
 			return false, fmt.Errorf("runrecord: update state: %w", err)
 		}
+		s.syncLive(ctx, key, rec)
 		return true, nil
 	}
 	return false, ErrConflict

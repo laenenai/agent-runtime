@@ -75,6 +75,9 @@ const (
 	// headCacheTTL is how long a confirmed queue is trusted for the same
 	// backlog entry revision.
 	headCacheTTL = 5 * time.Minute
+	// orphanCacheTTL is how long the run-record answer for an approval whose
+	// run is missing from the live set is trusted for the same revision.
+	orphanCacheTTL = time.Minute
 	// Defaults of the per-scan budgets: record reads per source, queue reads,
 	// and the wall time all of them share (2/5 runs, 2/5 approvals, 1/5
 	// queue reads).
@@ -160,12 +163,26 @@ type Scanner struct {
 	// last confirmed. Only the scan goroutine uses them.
 	confirmed map[string]confirmMark
 	heads     map[string]confirmMark
+	// orphans caches the run-record answer for an approval whose run is
+	// missing from the live set, per approval revision, for orphanCacheTTL.
+	orphans map[string]orphanMark
+}
+
+// orphanMark is one cached orphan answer: drop the approval, or count it
+// under app.
+type orphanMark struct {
+	revision uint64
+	at       time.Time
+	drop     bool
+	app      telemetry.AppName
 }
 
 // confirmMark is one entry's last confirmation.
 type confirmMark struct {
 	revision uint64
 	at       time.Time
+	// past caches a confirmed queue's cutoff answer with it.
+	past bool
 }
 
 func (s *Scanner) now() time.Time {
@@ -207,6 +224,7 @@ func (s *Scanner) Snapshot() telemetry.OpsSnapshot {
 	}
 	s.mu.RUnlock()
 	snap.ScanAge = ages
+	snap.Leader = telemetry.OpsLeader(s.Leader == nil || s.Leader())
 	if s.Controls != nil {
 		snap.ControlsActive = s.Controls.ControlsActive(now)
 	}
@@ -337,6 +355,7 @@ func (s *Scanner) Scan(ctx context.Context) error {
 	if s.confirmed == nil {
 		s.confirmed = map[string]confirmMark{}
 		s.heads = map[string]confirmMark{}
+		s.orphans = map[string]orphanMark{}
 	}
 
 	var firstErr error
@@ -452,6 +471,11 @@ func (s *Scanner) Scan(ctx context.Context) error {
 				delete(s.confirmed, key)
 			}
 		}
+		for key := range s.orphans {
+			if !seen[key] {
+				delete(s.orphans, key)
+			}
+		}
 	}
 	return firstErr
 }
@@ -501,8 +525,12 @@ func (s *Scanner) confirmRuns(ctx context.Context, now time.Time, runs []runreco
 		key := "run." + r.TenantKey.String() + "." + r.Run
 		seen[key] = true
 		if r.Dead(now) {
-			if leader {
-				s.reconcile(ctx, func(c context.Context) error { return s.Runs.DeleteLive(c, r.TenantKey, r.Run, r.Revision) })
+			// Not counted. A dead running run with a maximum end is left for
+			// the abandon sweep, which reads the live set and ends it
+			// (SetAbandoned clears the entry); the holder removes the others,
+			// each removal charged to the read budget.
+			if leader && (r.State != runrecord.StateRunning || r.MaxEnd <= 0) && budget.take() {
+				s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Runs.DeleteLive(c, r.TenantKey, r.Run, r.Revision) })
 			}
 			continue
 		}
@@ -524,7 +552,7 @@ func (s *Scanner) confirmRuns(ctx context.Context, now time.Time, runs []runreco
 		cancel()
 		switch {
 		case errors.Is(err, runrecord.ErrNotFound) || (err == nil && rec.State != runrecord.StateRunning && rec.State != runrecord.StateHeld):
-			s.reconcile(ctx, func(c context.Context) error { return s.Runs.DeleteLive(c, r.TenantKey, r.Run, r.Revision) })
+			s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Runs.DeleteLive(c, r.TenantKey, r.Run, r.Revision) })
 			out[c.i] = runDecision{drop: true}
 			continue
 		case err != nil:
@@ -533,7 +561,7 @@ func (s *Scanner) confirmRuns(ctx context.Context, now time.Time, runs []runreco
 		}
 		s.confirmed["run."+r.TenantKey.String()+"."+r.Run] = confirmMark{revision: r.Revision, at: now}
 		if rec.State != r.State {
-			s.reconcile(ctx, func(c context.Context) error { return s.Runs.ResyncLive(c, r.TenantKey, r.Run) })
+			s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Runs.ResyncLive(c, r.TenantKey, r.Run) })
 			since := time.Unix(rec.Started, 0)
 			if rec.State == runrecord.StateHeld && rec.HeldSince > 0 {
 				since = time.Unix(rec.HeldSince, 0)
@@ -588,7 +616,7 @@ func (s *Scanner) confirmApprovals(ctx context.Context, now time.Time, approvals
 			cancel()
 			switch {
 			case errors.Is(err, approvalstate.ErrNotFound) || (err == nil && rec.State != approvalstate.StatePending):
-				s.reconcile(ctx, func(c context.Context) error { return s.Approvals.DeleteLive(c, ap.Key, ap.Revision) })
+				s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Approvals.DeleteLive(c, ap.Key, ap.Revision) })
 				out[c.i] = approvalDecision{drop: true}
 				continue
 			case err != nil:
@@ -597,7 +625,18 @@ func (s *Scanner) confirmApprovals(ctx context.Context, now time.Time, approvals
 			}
 			s.confirmed[key] = confirmMark{revision: ap.Revision, at: now}
 		}
-		if !orphan[c.i] || !budget.take() {
+		if !orphan[c.i] {
+			continue
+		}
+		if m, ok := s.orphans[key]; ok && m.revision == ap.Revision && now.Sub(m.at) < orphanCacheTTL {
+			if m.drop {
+				out[c.i] = approvalDecision{drop: true}
+			} else {
+				out[c.i] = approvalDecision{app: m.app}
+			}
+			continue
+		}
+		if !budget.take() {
 			continue
 		}
 		rc, cancel := budget.readCtx(ctx)
@@ -605,10 +644,13 @@ func (s *Scanner) confirmApprovals(ctx context.Context, now time.Time, approvals
 		cancel()
 		switch {
 		case errors.Is(err, runrecord.ErrNotFound) || (err == nil && rec.State != runrecord.StateRunning && rec.State != runrecord.StateHeld):
-			s.reconcile(ctx, func(c context.Context) error { return s.Approvals.DeleteLive(c, ap.Key, ap.Revision) })
+			s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Approvals.DeleteLive(c, ap.Key, ap.Revision) })
 			out[c.i] = approvalDecision{drop: true}
+			s.orphans[key] = orphanMark{revision: ap.Revision, at: now, drop: true}
 		case err == nil:
-			out[c.i] = approvalDecision{app: a.ofKey(rec.IssuerKey)}
+			app := a.ofKey(rec.IssuerKey)
+			out[c.i] = approvalDecision{app: app}
+			s.orphans[key] = orphanMark{revision: ap.Revision, at: now, app: app}
 		default:
 			budget.missed++
 		}
@@ -634,14 +676,15 @@ func (s *Scanner) countBacklog(ctx context.Context, now time.Time, entries []run
 		key := e.TenantKey.String() + "." + e.Run
 		live[key] = true
 		if leader && e.StallAfter > 0 && now.Sub(e.Written) > e.StallAfter {
-			switch s.queueState(ctx, key, e, budget) {
+			state, past := s.queueState(ctx, now, key, e, budget)
+			switch state {
 			case queueGone:
 				// A phantom of a lost final write: no queue, nothing to count.
-				s.reconcile(ctx, func(c context.Context) error { return s.Backlog.Delete(c, e.TenantKey, e.Run, e.Revision) })
+				s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Backlog.Delete(c, e.TenantKey, e.Run, e.Revision) })
 				continue
 			case queueConfirmed:
-				if s.pastCutoff(ctx, now, e) {
-					s.reconcile(ctx, func(c context.Context) error { return s.Backlog.Delete(c, e.TenantKey, e.Run, e.Revision) })
+				if past {
+					s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Backlog.Delete(c, e.TenantKey, e.Run, e.Revision) })
 					continue
 				}
 				stalled[app]++
@@ -669,45 +712,54 @@ const (
 )
 
 // queueState asks the authority, RunSignals/QueueState, whether the run still
-// has a queue, trusting a confirmation of the same entry revision for
-// headCacheTTL. Without a reader, out of budget, or when the read fails, the
+// has a queue and, when it has, whether the entry is past its cutoff; both
+// answers are trusted together for headCacheTTL for the same entry revision.
+// Every read (the queue's, and the run record's for the cutoff) is charged to
+// the budget. Without a reader, out of budget, or when a read fails, the
 // answer is unknown.
-func (s *Scanner) queueState(ctx context.Context, key string, e runsignals.BacklogEntry, budget *readBudget) int {
+func (s *Scanner) queueState(ctx context.Context, now time.Time, key string, e runsignals.BacklogEntry, budget *readBudget) (int, bool) {
 	if s.Heads == nil {
-		return queueUnknown
+		return queueUnknown, false
 	}
-	if m, ok := s.heads[key]; ok && m.revision == e.Revision && time.Since(m.at) < headCacheTTL {
-		return queueConfirmed
+	if m, ok := s.heads[key]; ok && m.revision == e.Revision && now.Sub(m.at) < headCacheTTL {
+		return queueConfirmed, m.past
 	}
 	if !budget.take() {
-		return queueUnknown
+		return queueUnknown, false
 	}
 	rc, cancel := budget.readCtx(ctx)
 	present, err := s.Heads.QueuePresent(rc, e.TenantKey, e.Run)
 	cancel()
 	switch {
 	case err != nil:
-		return queueUnknown
-	case present:
-		s.heads[key] = confirmMark{revision: e.Revision, at: time.Now()}
-		return queueConfirmed
-	default:
+		return queueUnknown, false
+	case !present:
 		delete(s.heads, key)
-		return queueGone
+		return queueGone, false
 	}
+	past, known := s.pastCutoff(ctx, now, e, budget)
+	if !known {
+		return queueUnknown, false
+	}
+	s.heads[key] = confirmMark{revision: e.Revision, at: now, past: past}
+	return queueConfirmed, past
 }
 
 // pastCutoff reports whether a stalled entry's signals are past their cutoff,
-// max(max end, held_until) + 24 h. The entry's own max end decides when it is
-// not yet past; only then is the run record read for its held_until. An
-// unknown cutoff is never past.
-func (s *Scanner) pastCutoff(ctx context.Context, now time.Time, e runsignals.BacklogEntry) bool {
+// max(max end, held_until) + 24 h, and whether that could be decided. The
+// entry's own max end decides when it is not yet past; only then is the run
+// record read (charged to the budget) for its held_until. An unknown cutoff is
+// never past.
+func (s *Scanner) pastCutoff(ctx context.Context, now time.Time, e runsignals.BacklogEntry, budget *readBudget) (past, known bool) {
 	if e.MaxEnd > 0 && !now.After(time.Unix(e.MaxEnd, 0).Add(runsignals.SignalWindow)) {
-		return false
+		return false, true
 	}
 	maxEnd, heldUntil := e.MaxEnd, int64(0)
 	if s.Records != nil {
-		c, cancel := context.WithTimeout(ctx, reconcileTimeout)
+		if !budget.take() {
+			return false, false
+		}
+		c, cancel := budget.readCtx(ctx)
 		rec, err := s.Records.Get(c, e.TenantKey, e.Run)
 		cancel()
 		switch {
@@ -718,17 +770,18 @@ func (s *Scanner) pastCutoff(ctx context.Context, now time.Time, e runsignals.Ba
 			heldUntil = rec.HeldUntil
 		case errors.Is(err, runrecord.ErrNotFound):
 		default:
-			return false
+			return false, false
 		}
 	}
 	end := max(maxEnd, heldUntil)
-	return end > 0 && now.After(time.Unix(end, 0).Add(runsignals.SignalWindow))
+	return end > 0 && now.After(time.Unix(end, 0).Add(runsignals.SignalWindow)), true
 }
 
-// reconcile runs one revision-guarded delete with its own short timeout; a
-// failure is counted and logged with a fixed message and retried next scan.
-func (s *Scanner) reconcile(ctx context.Context, del func(context.Context) error) {
-	cctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+// reconcileIn runs one revision-guarded delete under the phase's deadline
+// (cut to reconcileTimeout); a failure is counted and logged with a fixed
+// message and retried next scan.
+func (s *Scanner) reconcileIn(ctx context.Context, budget *readBudget, del func(context.Context) error) {
+	cctx, cancel := budget.readCtx(ctx)
 	defer cancel()
 	if err := del(cctx); err != nil {
 		telemetry.Metrics().DependencyErrors.Add(cctx, telemetry.DependencyNATS)

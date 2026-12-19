@@ -47,6 +47,7 @@ func requireAbandonedRecord(t *testing.T, w *cancelWorld, runID string) {
 	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished || rec.StopReason != "failed" || !rec.Abandoned {
 		t.Fatalf("run record = %q/%q abandoned=%v, want finished/failed/abandoned", rec.State, rec.StopReason, rec.Abandoned)
 	}
+	requireNotLive(w.ctx, t, w.records, runID)
 }
 
 // requireNoFinalEvent asserts the run published neither RUN_ERROR nor

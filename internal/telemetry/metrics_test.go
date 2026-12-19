@@ -90,6 +90,7 @@ func opsSnapshotFor(app telemetry.AppName) telemetry.OpsSnapshot {
 		ScanAge:                  map[telemetry.ScanSource]float64{telemetry.ScanSourceRuns: 3},
 		SignalStalledUnconfirmed: map[telemetry.AppName]int64{app: 1},
 		ConfirmBacklog:           map[telemetry.ScanSource]int64{telemetry.ScanSourceApprovals: 2},
+		Leader:                   telemetry.OpsLeader(true),
 	}
 }
 
@@ -167,6 +168,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.ops.scan_age":                {"s", []string{"source"}},
 		"agentruntime.signals.stalled_unconfirmed": {"", []string{"app"}},
 		"agentruntime.ops.confirm_backlog":         {"", []string{"source"}},
+		"agentruntime.ops.leader":                  {"", nil},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("collected %d metrics (%v), want %d", len(got), metricNames(got), len(want))
@@ -383,6 +385,7 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.controls.active":          true,
 		"agentruntime.ops.scan_age":             true,
 		"agentruntime.ops.confirm_backlog":      true,
+		"agentruntime.ops.leader":               true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()

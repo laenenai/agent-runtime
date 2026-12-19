@@ -142,6 +142,7 @@ func TestDashboardMetricsExist(t *testing.T) {
 			"agentruntime.signals.oldest_age", "agentruntime.controls.active",
 			"agentruntime.signals.stalled", "agentruntime.ops.scan_age",
 			"agentruntime.signals.stalled_unconfirmed", "agentruntime.ops.confirm_backlog",
+			"agentruntime.ops.leader",
 		},
 		"overview.json": {
 			"agentruntime.runs.in_progress", "agentruntime.approvals.pending",

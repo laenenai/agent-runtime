@@ -276,7 +276,8 @@ func (s *Store) RepairLive(ctx context.Context, now time.Time) (int, error) {
 // RepairLiveFrom walks run records from from (a start time, or just after a
 // stream sequence an earlier walk stopped at), reading at most limit records
 // (0 is no limit), and re-adds to the live set each running or held run that
-// is missing from it and not dead at now, as a live write that failed at the
+// is missing from it and not dead at now (a dead running run with a maximum
+// end is re-added too, for the abandon sweep), as a live write that failed at the
 // run's own transition would have left it. It reads record metadata only, and
 // returns how many entries it re-added and where it stopped. The caller runs
 // it on one instance at a time (opsgauges).
@@ -302,7 +303,9 @@ func (s *Store) RepairLiveFrom(ctx context.Context, now time.Time, from kvwalk.F
 		if rec.Started > 0 {
 			started = time.Unix(rec.Started, 0)
 		}
-		if Dead(rec.State, started, rec.MaxEnd, rec.HeldUntil, now) {
+		// A dead held run is gone for good. A dead running run with a maximum
+		// end is re-added: the abandon sweep reads the live set to end it.
+		if Dead(rec.State, started, rec.MaxEnd, rec.HeldUntil, now) && (rec.State != StateRunning || rec.MaxEnd <= 0) {
 			return
 		}
 		s.syncLive(ctx, key, rec)

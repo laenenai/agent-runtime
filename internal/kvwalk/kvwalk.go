@@ -18,11 +18,15 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// fetchBatch and fetchWait bound one fetch from the consumer.
+// fetchBatch bounds one fetch from the consumer, fetchWait how long it waits
+// for messages, and inactiveThreshold how long the server keeps an abandoned
+// walk's consumer.
 const (
-	fetchBatch = 256
-	fetchWait  = 300 * time.Millisecond
+	fetchBatch        = 256
+	inactiveThreshold = 30 * time.Second
 )
+
+var fetchWait = 300 * time.Millisecond
 
 // From is where a walk starts: just after AfterSeq when it is set, otherwise
 // at Since.
@@ -44,7 +48,7 @@ type Progress struct {
 // end of the stream, has read limit values (0 is no limit), or ctx ends.
 func Walk(ctx context.Context, js jetstream.JetStream, bucket string, from From, limit int, fn func(key string, value []byte, written time.Time)) (Progress, error) {
 	prefix := "$KV." + bucket + "."
-	cfg := jetstream.OrderedConsumerConfig{FilterSubjects: []string{prefix + ">"}}
+	cfg := jetstream.OrderedConsumerConfig{FilterSubjects: []string{prefix + ">"}, InactiveThreshold: inactiveThreshold}
 	if from.AfterSeq > 0 {
 		cfg.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
 		cfg.OptStartSeq = from.AfterSeq + 1
@@ -67,7 +71,7 @@ func Walk(ctx context.Context, js jetstream.JetStream, bucket string, from From,
 			return p, fmt.Errorf("kvwalk: fetch from %s: %w", bucket, err)
 		}
 		got := 0
-		pending := uint64(1)
+		var pending uint64
 		for msg := range batch.Messages() {
 			got++
 			meta, err := msg.Metadata()
@@ -88,8 +92,16 @@ func Walk(ctx context.Context, js jetstream.JetStream, bucket string, from From,
 		if err := batch.Error(); err != nil && !errors.Is(err, jetstream.ErrNoMessages) && !errors.Is(err, context.DeadlineExceeded) {
 			return p, fmt.Errorf("kvwalk: fetch from %s: %w", bucket, err)
 		}
-		if got == 0 || pending == 0 {
+		if got > 0 && pending == 0 {
 			p.Done = true
+			return p, nil
+		}
+		if got == 0 {
+			// Nothing arrived in time. Only an empty remainder is the end: a
+			// slow server mid-range stops the walk not done, at its sequence,
+			// so the caller resumes instead of starting over.
+			info, err := cons.Info(ctx)
+			p.Done = err == nil && info.NumPending == 0
 			return p, nil
 		}
 	}

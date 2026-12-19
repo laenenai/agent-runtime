@@ -486,6 +486,54 @@
           },
           "htmlContent": "",
           "markdownContent": ""
+        },
+        {
+          "id": "Panel_11",
+          "type": "line",
+          "title": "Repair lease held",
+          "description": "1 when an instance holds the ops repair lease; 0 means no instance confirms, repairs or reports the holder-only gauges (up to about 20 minutes after a holder crash).",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "default",
+            "decimals": 2
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "max by (service_name) (agentruntime_ops_leader{service_name=~\"agent-runtime.*\"})",
+              "customQuery": true,
+              "fields": {
+                "stream": "agentruntime_ops_leader",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 45,
+            "w": 24,
+            "h": 9,
+            "i": 11
+          },
+          "htmlContent": "",
+          "markdownContent": ""
         }
       ]
     }

@@ -176,6 +176,7 @@ func requireFinishedFailed(t *testing.T, w *cancelWorld, runID, mjti string) {
 	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished || rec.StopReason != "failed" {
 		t.Errorf("run record = %q/%q, want finished with the emitted reason failed", rec.State, rec.StopReason)
 	}
+	requireNotLive(w.ctx, t, w.records, runID)
 }
 
 // TestExportDeliveryFailureFinishesRecord: an export delivery that fails

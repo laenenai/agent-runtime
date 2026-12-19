@@ -356,6 +356,7 @@ func MetricNames() []string {
 		"agentruntime.ops.scan_age",
 		"agentruntime.signals.stalled_unconfirmed",
 		"agentruntime.ops.confirm_backlog",
+		"agentruntime.ops.leader",
 	}
 }
 

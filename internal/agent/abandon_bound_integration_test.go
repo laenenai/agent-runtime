@@ -86,3 +86,52 @@ func TestAbandonSweepBounded(t *testing.T) {
 		}
 	}
 }
+
+// TestAbandonSweepReadsLiveSet proves the stuck-run sweep reads the runs_live
+// set, not the whole runs bucket: a stuck run missing from the live set is not
+// asked (the repair pass re-adds it, and the next sweep then asks), and a
+// finished run never is.
+func TestAbandonSweepReadsLiveSet(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "t1")
+	past := time.Now().Add(-3 * time.Hour).Unix()
+	for _, run := range []string{"stuck-live", "stuck-missing", "done"} {
+		if err := records.Put(ctx, run, runrecord.Record{
+			TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_" + run,
+			State: runrecord.StateRunning, MaxEnd: past,
+		}); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+	if won, err := records.SetFinished(ctx, tk, "done", runrecord.StateRunning, ""); err != nil || !won {
+		t.Fatalf("SetFinished: %v %v", won, err)
+	}
+	live, err := records.ScanLive(ctx)
+	if err != nil {
+		t.Fatalf("ScanLive: %v", err)
+	}
+	for _, l := range live {
+		if l.Run == "stuck-missing" {
+			if err := records.DeleteLive(ctx, tk, l.Run, l.Revision); err != nil {
+				t.Fatalf("DeleteLive: %v", err)
+			}
+		}
+	}
+	ing := &countingIngress{}
+	w := &agent.RunWorkflow{Records: records, Ingress: ing}
+	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 1 || ing.calls.Load() != 1 {
+		t.Fatalf("sweep = %d, %v with %d calls; want only the live stuck run", n, err, ing.calls.Load())
+	}
+	if n, err := records.RepairLive(ctx, time.Now()); err != nil || n != 1 {
+		t.Fatalf("RepairLive = %d, %v; want the missing stuck run re-added", n, err)
+	}
+	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 2 || ing.calls.Load() != 3 {
+		t.Fatalf("sweep after repair = %d, %v with %d calls in all; want both stuck runs", n, err, ing.calls.Load())
+	}
+}
