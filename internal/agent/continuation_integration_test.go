@@ -675,7 +675,7 @@ func TestContinuationStopAfterPeekBeforeAction(t *testing.T) {
 	}{
 		{
 			name: "tool stop",
-			inject: func(t *testing.T, w *cancelWorld, _ string) error {
+			inject: func(_ *testing.T, w *cancelWorld, _ string) error {
 				cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
 				_, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
 				return err
@@ -700,7 +700,7 @@ func TestContinuationStopAfterPeekBeforeAction(t *testing.T) {
 		},
 		{
 			name: "cancel",
-			inject: func(t *testing.T, w *cancelWorld, newMJTI string) error {
+			inject: func(_ *testing.T, w *cancelWorld, newMJTI string) error {
 				res, err := w.applyCancel(w.ctx, w.controlB, newMJTI, 1)
 				if err != nil {
 					return err
