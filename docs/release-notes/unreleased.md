@@ -76,6 +76,35 @@ Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
 in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
 
+### Approval continuation (§9a, R3 Task 8)
+
+- `threads.v1.ThreadService/SendMessage` now accepts a `continuation`
+  (`prev_run_id`, `app_approval`) of a held run. The gateway checks, before it
+  answers: the app still has `signals` and `landing` (else
+  `continuation_expired`), the approval command and its bindings, the held
+  state (`continuation_expired`), the action hash and approval id
+  (`approval_mismatch`), the held label against the current ceiling
+  (`label_above_ceiling`), the app's stops for the held tool and skill
+  (`tool_not_allowed`), and last moves the approval held -> decided through
+  `RunSignals/Transition` (author `continuation:<continuation run id>`). A
+  continuation carrying messages, input files or dev files is
+  `invalid_argument`; the legacy v1 `SendMessage` refuses a continuation
+  (`unimplemented`).
+- The continued run claims the held state with its own run id, re-checks
+  operator and app stops, the ceiling and its own mjti's cancel record (or the
+  thread's end_thread tombstone) right before the held action, runs (or, on
+  reject, refuses) the held action with the stored arguments, releases the
+  state, moves the held run's record held -> finished and carries on from the
+  held transcript. A failed re-check gives the claim back (new
+  `heldstate.Store.Unclaim`) and ends the run stopped or cancelled.
+
+**Journal (Run workflow):** no existing step is added or reordered for a run
+without a continuation. A continuation run journals, after the run-start
+checks and before its first model step: the claim step; the re-check (the
+operator stop reads, the app-control check, the settings read and the cancel
+read, plus the unclaim step when one fails); the held tool's steps (step id
+`h1`); the release step and the held run's record CAS. Nothing deployed carries a continuation yet.
+
 ### Ordering: WatchRun events versus RunSignals
 
 Two paths now enqueue `run_stopped` before the run publishes `RUN_ERROR` and
