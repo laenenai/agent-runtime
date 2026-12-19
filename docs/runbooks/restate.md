@@ -96,8 +96,8 @@ register` does the same thing if the pipeline already uses it).
   (`cmd/runtime`, `cmd/apigw`, `cmd/bridge`), and only the deploy pipeline and
   operators reach the admin API.
 - Ingress-private handlers are a second line, not the first: every handler
-  that only another handler calls (for example `RunSignals/Ack`, `Fail`,
-  `Drop`, `Head` and `RunSignalDelivery/Attempt`) is registered
+  that only another handler calls (for example `RunSignals/Enqueue`, `Ack`,
+  `Fail`, `Drop`, `Head` and `RunSignalDelivery/Attempt`) is registered
   ingress-private, so even a component that reaches the ingress cannot invoke
   it; the ingress answers 4xx. [restate-handlers.md](restate-handlers.md) lists
   which handlers are public and why, and each handler's retry policy.

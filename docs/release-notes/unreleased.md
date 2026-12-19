@@ -10,26 +10,52 @@
   Until then the new runtime runs under the old options.
 - **Ingress-private handlers.** Every handler that only another handler calls
   is now ingress-private: the ingress answers it with a 4xx. That includes
-  `RunSignals/Head`, `Ack`, `Fail`, `Drop` and `RunSignalDelivery/Attempt`,
+  `RunSignals/Enqueue`, `Head`, `Ack`, `Fail`, `Drop` and
+  `RunSignalDelivery/Attempt`,
   plus `Run/Run`, `Run/DeliveryExhausted`, `Thread/SetIdleTimeout`,
   `Complete`, `Expire`, `StateKeys`, `RunSignalAudit/Publish` and
   `SandboxSession/Ensure`, `Do`, `Archive`, `SetIdleTimeout`, `Expire`,
   `Destroy`. Handlers that `cmd/apigw`, `cmd/bridge` or the runtime's own
-  sweeper, in-flight stopper and ops scanner call through the ingress stay
-  public; `RunSignals/Transition`, `Enqueue` and `QueueState` stay public.
+  sweepers, in-flight stopper and ops scanner call through the ingress stay
+  public; `RunSignals/Transition` and `QueueState` stay public.
+  **`RunSignals/Enqueue` is now private:** it had no ingress caller, and from
+  the ingress anyone could queue a forged `run_stopped` or
+  `approval_resolved` to a real app and take its signal id.
   Nothing in this repository calls a now-private handler through the ingress;
   a script or tool outside it that does must call through a Restate handler
   instead. The list with reasons: `docs/runbooks/restate-handlers.md`.
 - **Every handler has an explicit retry policy; none falls back to the server
   default** (500 ms doubling to 1 minute, 70 attempts, then a silent pause).
-  Read-only handlers are killed after about 30 seconds (200 ms doubling to
-  5 s, 10 attempts). `Run/Cancel` is killed after about 2.5 minutes. The
+  The reads only the ingress calls (`Thread/Capabilities`,
+  `ThreadIndex/Owner`, `RunSignals/QueueState`) are killed after about 30
+  seconds (200 ms doubling to 5 s, 10 attempts). Reads another handler waits
+  on (`RunSignals/Head`, `Thread/Settings`, `SandboxSession/GetAssignment`,
+  and `Thread/StateKeys`) pause after about an hour instead: a killed callee
+  is a terminal error in its Restate caller, so a runtime restart longer
+  than 30 s would otherwise stall a signal chain or fail a run for good. `Run/Cancel` is killed after about 2.5 minutes. The
   `AppControl` handlers are killed after about 11 minutes (the existing
   `Cancel` numbers; `Cancel` used to pause after them, and `EndThread` had the
-  default); the app re-sends the same command, which redoes the remaining
-  steps. `Run/Run` keeps its policy. Every handler that changes state pauses
+  default); the app re-signs the same command (fresh `jti`, same `seq`),
+  which redoes the remaining steps and answers `stale` only once they are
+  done (contract change P-4, conformance CAN-10; already the runtime's
+  behaviour, now pinned by a test). `Run/Run` keeps its policy. Every handler that changes state pauses
   after about an hour (500 ms doubling to 1 minute, 70 attempts), as before
   but now stated per handler.
+- **Run/Abandon checks its own eligibility.** It stays public (the stuck-run
+  sweep calls it through the ingress), so it now refuses, changing nothing
+  (no mark, no `run_stopped`, no live-set change), a run with no maximum end
+  or not yet past its maximum end plus the one-hour grace. The check is part
+  of the record CAS, with the clock read inside Abandon's existing journaled
+  record step (no new journal entry). The sweep sends it with the
+  idempotency key `abandon:<run>`, so sweeps on every replica attach to one
+  invocation per stuck run. A refused Abandon is remembered for Restate's
+  idempotency retention (one day by default); the sweep only asks once its
+  own check (the same condition) passes, so this matters only with clock
+  skew between replicas. Making it private behind a scheduled singleton
+  sweeper is R4.
+- **Logs.** The in-flight stopper's failure logs (stop run, stop sandbox)
+  no longer carry the run or sandbox id or the ingress error; they carry a
+  bounded `reason` (`http_4xx`, `http_5xx`, `timeout`, `transport`).
 - **Alert on any paused invocation.** Run
   `restate invocations list --status paused`, or the per-handler count in
   `docs/runbooks/restate-handlers.md` (`restatex.PausedInvocationsQuery`, also
