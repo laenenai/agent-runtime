@@ -421,7 +421,9 @@ func TestRunRecordOwnWriteRetried(t *testing.T) {
 	twice("SetCancelled", func() (bool, error) {
 		return store.SetCancelled(ctx, tk, "run-c", runrecord.StateRunning, "stopped_by_app")
 	})
-	twice("SetAbandoned", func() (bool, error) { return store.SetAbandoned(ctx, tk, "run-a", time.Now().Add(3*time.Hour), time.Hour) })
+	twice("SetAbandoned", func() (bool, error) {
+		return store.SetAbandoned(ctx, tk, "run-a", time.Now().Add(3*time.Hour), time.Hour)
+	})
 
 	// Another writer's result is a loss: a different reason, an abandoned
 	// record, or another state.

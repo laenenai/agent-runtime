@@ -357,7 +357,7 @@ func TestSetAbandonedRefusesIneligible(t *testing.T) {
 		run string
 		now time.Time
 	}{
-		{"r-live", time.Now()},                     // before its maximum end
+		{"r-live", time.Now()},                       // before its maximum end
 		{"r-live", time.Now().Add(90 * time.Minute)}, // past it, within the grace
 		{"r-no-max", time.Now().Add(240 * time.Hour)},
 	} {
