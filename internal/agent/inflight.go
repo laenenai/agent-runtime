@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 )
@@ -300,6 +302,23 @@ func stopAppInFlight(ctx context.Context, stop *controls.AppStop, ing Ingress) {
 	}
 }
 
+// ingressFailureReason is the bounded reason an in-flight stop log carries for
+// a failed ingress call. The error itself is never logged: its path and body
+// name the run or sandbox id.
+func ingressFailureReason(err error) string {
+	var httpErr *restatex.HTTPError
+	switch {
+	case errors.As(err, &httpErr) && httpErr.Status >= 500:
+		return "http_5xx"
+	case errors.As(err, &httpErr):
+		return "http_4xx"
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		return "timeout"
+	default:
+		return "transport"
+	}
+}
+
 // stopRun resolves a matching run's cancel promise through the workflow's
 // existing shared handler, so the run ends the same way a user's /cancel does.
 func stopRun(ctx context.Context, e entry, ing Ingress) {
@@ -313,7 +332,7 @@ func stopRun(ctx context.Context, e entry, ing Ingress) {
 	callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
 	defer cancel()
 	if err := ing.Call(callCtx, "Run", e.run, "Cancel", nil, nil); err != nil {
-		slog.Warn("agent: stop run: ingress", "run", e.run, "error", err)
+		slog.Warn("agent: stop run: ingress", "reason", ingressFailureReason(err))
 	}
 }
 
@@ -337,7 +356,7 @@ func stopSandbox(ctx context.Context, e entry, ing Ingress) {
 
 	var a session.Assignment
 	if err := ing.Call(callCtx, "SandboxSession", e.sandboxID, "GetAssignment", nil, &a); err != nil {
-		slog.Warn("agent: stop sandbox: assignment", "sandbox", e.sandboxID, "error", err)
+		slog.Warn("agent: stop sandbox: assignment", "reason", ingressFailureReason(err))
 		return
 	}
 	if a.CancelAwakeable == "" {
@@ -346,10 +365,10 @@ func stopSandbox(ctx context.Context, e entry, ing Ingress) {
 		return
 	}
 	if err := ing.ResolveAwakeable(callCtx, a.CancelAwakeable, session.CancelSignal); err != nil {
-		slog.Warn("agent: stop sandbox: cancel awakeable", "sandbox", e.sandboxID, "error", err)
+		slog.Warn("agent: stop sandbox: cancel awakeable", "reason", ingressFailureReason(err))
 		return
 	}
 	if err := ing.Call(callCtx, "SandboxSession", e.sandboxID, "Interrupt", nil, nil); err != nil {
-		slog.Warn("agent: stop sandbox: interrupt", "sandbox", e.sandboxID, "error", err)
+		slog.Warn("agent: stop sandbox: interrupt", "reason", ingressFailureReason(err))
 	}
 }

@@ -253,3 +253,14 @@ func SetAbandonSweepBoundsForTest(maxRuns int, budget time.Duration) (restore fu
 	abandonSweepMax, abandonSweepBudget = maxRuns, budget
 	return func() { abandonSweepMax, abandonSweepBudget = prevMax, prevBudget }
 }
+
+// StopRunForTest runs the in-flight stopper's run cancel for run through ing.
+func StopRunForTest(ctx context.Context, run string, ing Ingress) {
+	stopRun(ctx, entry{run: run}, ing)
+}
+
+// StopSandboxForTest runs the in-flight stopper's sandbox interrupt for
+// sandboxID through ing.
+func StopSandboxForTest(ctx context.Context, sandboxID string, ing Ingress) {
+	stopSandbox(ctx, entry{sandboxID: sandboxID}, ing)
+}
