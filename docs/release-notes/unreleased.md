@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+### Restate: private internal handlers and explicit retry policies (R3 Task 16)
+
+- **Upgrade: re-register after upgrade; private handlers stop answering from
+  the ingress.** Restate reads handler options only at registration
+  (`mise run restate:register`, or the deploy pipeline's `POST /deployments`).
+  Until then the new runtime runs under the old options.
+- **Ingress-private handlers.** Every handler that only another handler calls
+  is now ingress-private: the ingress answers it with a 4xx. That includes
+  `RunSignals/Head`, `Ack`, `Fail`, `Drop` and `RunSignalDelivery/Attempt`,
+  plus `Run/Run`, `Run/DeliveryExhausted`, `Thread/SetIdleTimeout`,
+  `Complete`, `Expire`, `StateKeys`, `RunSignalAudit/Publish` and
+  `SandboxSession/Ensure`, `Do`, `Archive`, `SetIdleTimeout`, `Expire`,
+  `Destroy`. Handlers that `cmd/apigw`, `cmd/bridge` or the runtime's own
+  sweeper, in-flight stopper and ops scanner call through the ingress stay
+  public; `RunSignals/Transition`, `Enqueue` and `QueueState` stay public.
+  Nothing in this repository calls a now-private handler through the ingress;
+  a script or tool outside it that does must call through a Restate handler
+  instead. The list with reasons: `docs/runbooks/restate-handlers.md`.
+- **Every handler has an explicit retry policy; none falls back to the server
+  default** (500 ms doubling to 1 minute, 70 attempts, then a silent pause).
+  Read-only handlers are killed after about 30 seconds (200 ms doubling to
+  5 s, 10 attempts). `Run/Cancel` is killed after about 2.5 minutes. The
+  `AppControl` handlers are killed after about 11 minutes (the existing
+  `Cancel` numbers; `Cancel` used to pause after them, and `EndThread` had the
+  default); the app re-sends the same command, which redoes the remaining
+  steps. `Run/Run` keeps its policy. Every handler that changes state pauses
+  after about an hour (500 ms doubling to 1 minute, 70 attempts), as before
+  but now stated per handler.
+- **Alert on any paused invocation.** Run
+  `restate invocations list --status paused`, or the per-handler count in
+  `docs/runbooks/restate-handlers.md` (`restatex.PausedInvocationsQuery`, also
+  through the admin `POST /query`), at least every 5 minutes; any row pages.
+  Resume with `restate invocations resume <id>` after fixing the cause.
+- **In-flight invocations.** No journal changes. An invocation already in
+  flight at the upgrade is not refused: ingress-private applies only to new
+  ingress requests, and every in-flight call to a now-private handler came from
+  another handler. An invocation already retrying at the re-register may
+  finish its retries under the old policy (Restate pins an invocation to its
+  deployment); new invocations get the new one. An invocation already paused under the old default
+  stays paused: list them with the query above before the upgrade and resume
+  them once the runtime is back.
+
 ### Run signals: repeated cancels finish what a failed first try left
 
 - A cancelled run record now carries the canceller's `run_stopped` reason

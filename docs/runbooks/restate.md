@@ -66,8 +66,11 @@ Register again whenever what Restate stored is out of date:
 - after the Restate server restarts with an empty state (dev `dev-down`/`dev:reset`);
 - after **any runtime change to its handlers**: a new or removed service or
   handler, or a changed handler option such as an invocation retry policy or
-  ingress-private setting. Restate only reads these at registration, so a
-  rebuilt runtime keeps running under the old options until you register;
+  ingress-private setting ([restate-handlers.md](restate-handlers.md) lists
+  every handler's). Restate only reads these at registration, so a rebuilt
+  runtime keeps running under the old options until you register: a handler
+  made private keeps answering the ingress, and a new retry policy does not
+  apply, until then;
 - after the runtime's address changes.
 
 A handler whose journal shape changed can hit a journal mismatch when an
@@ -88,9 +91,19 @@ RUNTIME_URL=http://<runtime-internal-address>:9080 \
 (the same `POST /deployments` call; the Restate CLI's `restate deployments
 register` does the same thing if the pipeline already uses it).
 
-- The Restate admin API and ingress stay on the private network. Only our own
-  components reach the ingress (`cmd/runtime`, `cmd/apigw`, `cmd/bridge`), and
-  only the deploy pipeline reaches the admin API. See the deploy notes for the
-  network and ingress-private rules (R3 Task 16).
+- The Restate admin API and ingress stay on the private network, never
+  exposed outside it. Only our own components reach the ingress
+  (`cmd/runtime`, `cmd/apigw`, `cmd/bridge`), and only the deploy pipeline and
+  operators reach the admin API.
+- Ingress-private handlers are a second line, not the first: every handler
+  that only another handler calls (for example `RunSignals/Ack`, `Fail`,
+  `Drop`, `Head` and `RunSignalDelivery/Attempt`) is registered
+  ingress-private, so even a component that reaches the ingress cannot invoke
+  it; the ingress answers 4xx. [restate-handlers.md](restate-handlers.md) lists
+  which handlers are public and why, and each handler's retry policy.
+- Alert on paused invocations (any row of the query in
+  [restate-handlers.md](restate-handlers.md#paused-invocations)).
 - Verify after registering: `GET <admin>/deployments` lists the runtime's
-  address, and `GET <admin>/services/Run` shows the expected retry policy.
+  address, `GET <admin>/services/Run` shows the expected retry policy, and
+  `GET <admin>/services/RunSignals` lists `Ack` with `"public": false`
+  (`restate services describe RunSignals` shows the same).

@@ -108,7 +108,7 @@ func ApprovalDeliveryDefinition(s *ApprovalDelivery) restate.ServiceDefinition {
 	})
 }
 
-// The AppControl policy: 200 ms doubling to 30 s, 30 attempts (about twelve
+// The AppControl policy: 200 ms doubling to 30 s, 30 attempts (about eleven
 // minutes), then kill.
 const (
 	appControlRetryInitial     = 200 * time.Millisecond
@@ -117,7 +117,7 @@ const (
 )
 
 // AppControlRetryPolicy is the policy of AppControl/Cancel and
-// AppControl/EndThread: kill after about twelve minutes. The gateway calls
+// AppControl/EndThread: kill after about eleven minutes. The gateway calls
 // them synchronously and returns the failure to the app, which re-sends the
 // same command; an equal seq redoes every step after the control record, so
 // the retried command finishes what the killed one left.
