@@ -65,6 +65,10 @@ func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.Tr
 	return f.real.Transition(ctx, in)
 }
 
+func (f *flakyRunSignals) Enqueue(ctx restate.ObjectContext, in runsignals.EnqueueInput) error {
+	return f.real.Enqueue(ctx, in)
+}
+
 // toggleCancelStore is the run's view of the app-control store. Its Cancelled
 // read can fail on demand so a test can prove a KV error never becomes a
 // cancel outcome.

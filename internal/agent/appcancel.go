@@ -252,7 +252,7 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 		if pending == "" {
 			pending = lookup.PendingApproval
 		}
-		return s.cancelHeld(ctx, in.TK, in.AT, lookup.RunID, objKey, author, pending)
+		return s.cancelHeld(ctx, in.TK, in.AT, lookup.RunID, objKey, author, runsignals.ReasonStoppedByApp, pending)
 	case runrecord.StateRunning:
 		return s.cancelRunning(ctx, in.TK, in.AT, lookup.RunID, objKey, author, current.PendingApproval, lookup.PendingApproval)
 	default:
@@ -261,12 +261,19 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 }
 
 // cancelHeld cancels a held run's approval (held -> cancelled through
-// Transition) and discards its sealed state with the owner-free Discard.
-func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, objKey, author, approvalID string) (appcontrols.Result, error) {
+// Transition) and discards its sealed state with the owner-free Discard. The
+// held run has ended, so this handler emits its last signals in the same
+// Transition, in order: approval_resolved{cancelled}, then run_stopped with
+// stopReason (stopped_by_app for cancel_run, thread_ended for end_thread).
+func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, objKey, author, stopReason, approvalID string) (appcontrols.Result, error) {
 	if approvalID != "" {
 		approvalKey, keyErr := approvalstate.Key(tk, runID, approvalID)
 		if keyErr != nil {
 			return "", cancelTerminal(http.StatusConflict, "app control: approval key is invalid")
+		}
+		signals, sigErr := cancelSignals(runID, approvalID, stopReason)
+		if sigErr != nil {
+			return "", sigErr
 		}
 		transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
 			Request(runsignals.TransitionInput{
@@ -274,6 +281,7 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 				From:        approvalstate.StateHeld,
 				To:          approvalstate.StateCancelled,
 				Author:      author,
+				Signals:     signals,
 			})
 		if err != nil {
 			return "", err
@@ -291,6 +299,17 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 	}
 	if err := s.discardHeld(ctx, tk, at, runID); err != nil {
 		return "", err
+	}
+	if approvalID == "" {
+		// No approval to resolve: run_stopped goes out on its own.
+		stopped, err := runsignals.RunStopped(runID, stopReason)
+		if err != nil {
+			return "", cancelTerminal(http.StatusConflict, "app control: stop reason is invalid")
+		}
+		if _, err := restate.Object[restate.Void](ctx, "RunSignals", objKey, "Enqueue").
+			Request(runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}); err != nil {
+			return "", fmt.Errorf("app control: enqueue run_stopped: %w", err)
+		}
 	}
 	return appcontrols.Applied, nil
 }
@@ -318,12 +337,17 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 				return "", err
 			}
 		}
+		signals, sigErr := cancelSignals(runID, approvalID, "")
+		if sigErr != nil {
+			return "", sigErr
+		}
 		transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
 			Request(runsignals.TransitionInput{
 				ApprovalKey: approvalKey,
 				From:        approvalstate.StatePending,
 				To:          approvalstate.StateCancelled,
 				Author:      author,
+				Signals:     signals,
 			})
 		if err != nil {
 			return "", err
@@ -341,7 +365,7 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 			// The approval timer moved the approval to held between the
 			// lookup and this CAS. Take the held branch so the held state and
 			// its claim do not survive an acknowledged cancel.
-			return s.cancelHeld(ctx, tk, at, runID, objKey, author, approvalID)
+			return s.cancelHeld(ctx, tk, at, runID, objKey, author, runsignals.ReasonStoppedByApp, approvalID)
 		default:
 			// The approval won (for example Approve moved it to decided). The
 			// cancel record is written; the run's post-decision checks end it
@@ -492,9 +516,21 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 				// is no longer this cancel's to discard.
 				return nil
 			}
-			return s.discardHeld(ctx, in.TK, in.AT, run.Run)
+			if err := s.discardHeld(ctx, in.TK, in.AT, run.Run); err != nil {
+				return err
+			}
+			// The held run ended: its run_stopped comes from this handler.
+			stopped, sigErr := runsignals.RunStopped(run.Run, runsignals.ReasonThreadEnded)
+			if sigErr != nil {
+				return restate.ToTerminalError(sigErr)
+			}
+			if _, err := restate.Object[restate.Void](ctx, "RunSignals", objKey, "Enqueue").
+				Request(runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}); err != nil {
+				return fmt.Errorf("app control: enqueue run_stopped: %w", err)
+			}
+			return nil
 		}
-		if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, pending); err != nil {
+		if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, runsignals.ReasonThreadEnded, pending); err != nil {
 			return err
 		}
 		return nil
@@ -507,12 +543,17 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 			if keyErr != nil {
 				return cancelTerminal(http.StatusConflict, "app control: approval key is invalid")
 			}
+			signals, sigErr := cancelSignals(run.Run, pending, "")
+			if sigErr != nil {
+				return sigErr
+			}
 			transition, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").
 				Request(runsignals.TransitionInput{
 					ApprovalKey: approvalKey,
 					From:        approvalstate.StatePending,
 					To:          approvalstate.StateCancelled,
 					Author:      author,
+					Signals:     signals,
 				})
 			if err != nil {
 				return err
@@ -524,7 +565,7 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 					By:       "app",
 				})
 			case transition.Current.State == approvalstate.StateHeld:
-				if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, pending); err != nil {
+				if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, runsignals.ReasonThreadEnded, pending); err != nil {
 					return err
 				}
 				return nil
@@ -627,4 +668,23 @@ func validateCancelInput(in CancelInput) error {
 		return cancelTerminal(http.StatusBadRequest, "app control: thread id does not match the command")
 	}
 	return nil
+}
+
+// cancelSignals lists a cancel's signals for one approval: approval_resolved
+// {cancelled}, then run_stopped with stopReason when the handler ends a held
+// run (empty for a running run, whose own final step emits run_stopped).
+func cancelSignals(runID, approvalID, stopReason string) ([]runsignals.Signal, error) {
+	resolved, err := runsignals.ApprovalResolved(runID, approvalID, runsignals.OutcomeCancelled)
+	if err != nil {
+		return nil, cancelTerminal(http.StatusConflict, "app control: approval id is invalid")
+	}
+	out := []runsignals.Signal{resolved}
+	if stopReason != "" {
+		stopped, err := runsignals.RunStopped(runID, stopReason)
+		if err != nil {
+			return nil, cancelTerminal(http.StatusConflict, "app control: stop reason is invalid")
+		}
+		out = append(out, stopped)
+	}
+	return out, nil
 }

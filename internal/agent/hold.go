@@ -288,7 +288,7 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 			return "", "", err
 		}
 	}
-	heldWon, err := d.setRunRecordState(runrecord.StateRunning, runrecord.StateHeld)
+	heldWon, err := d.setRunHeld(heldUntil)
 	if err != nil {
 		return "", "", err
 	}
@@ -374,6 +374,21 @@ func (d *durableRun) refuseHoldAtTimeout(stepID, approvalID string, level tools.
 		return "", "", err
 	}
 	return "", "", &appStop{reason: reason}
+}
+
+// setRunHeld moves the run record running -> held with its held_until in one
+// journaled CAS, so the signal cutoff and GetRunStatus read both together.
+func (d *durableRun) setRunHeld(heldUntil int64) (bool, error) {
+	if d.w.Records == nil || !d.appThread {
+		return true, nil
+	}
+	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+		return d.w.Records.SetHeld(rc, d.tenantKey, d.runID, heldUntil)
+	})
+	if err != nil {
+		return false, fmt.Errorf("agent: update run record: %w", err)
+	}
+	return won, nil
 }
 
 // publishApprovalResolvedHeld journals the held event in the same timeout path
@@ -492,7 +507,7 @@ func (w *RunWorkflow) expireEntryOnce(ctx context.Context, entry runrecord.Entry
 			return fmt.Errorf("agent: expire held approval: %w", err)
 		}
 	}
-	return w.expireOneHeld(ctx, entry)
+	return w.expireOneHeld(ctx, entry, capabilityOffAuthor, capabilityOffAuthor)
 }
 
 // expireEntriesOnce attempts each entry once. A permanent per-run failure is
@@ -633,10 +648,11 @@ func appNameForRecord(names map[tenancy.IssuerKey]telemetry.AppName, rec runreco
 	return telemetry.UnknownAppName()
 }
 
-// expireOneHeld expires one held approval, discards its sealed state, publishes
-// approval.resolved{reason: capability_off} and ends its run record. Every step
-// is idempotent so a retry after a partial failure can finish it.
-func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry) error {
+// expireOneHeld expires one held approval with author, discards its sealed
+// state, publishes approval.resolved{reason} and ends its run record. The
+// transition enqueues approval_resolved{expired} in the same handler. Every
+// step is idempotent so a retry after a partial failure can finish it.
+func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry, author, reason string) error {
 	rec := entry.Record
 	if !natsx.ValidID(entry.Run) || !natsx.ValidID(rec.PendingApproval) {
 		return fmt.Errorf("agent: expire held approval: %w", natsx.ErrInvalidID)
@@ -651,11 +667,17 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry) 
 	}
 	callCtx, callCancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
 	var result runsignals.TransitionResult
+	expired, err := runsignals.ApprovalResolved(entry.Run, rec.PendingApproval, runsignals.OutcomeExpired)
+	if err != nil {
+		callCancel()
+		return fmt.Errorf("agent: expire held approval: %w", err)
+	}
 	err = w.Ingress.Call(callCtx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
 		ApprovalKey: approvalKey,
 		From:        approvalstate.StateHeld,
 		To:          approvalstate.StateExpired,
-		Author:      capabilityOffAuthor,
+		Author:      author,
+		Signals:     []runsignals.Signal{expired},
 	}, &result)
 	callCancel()
 	if err != nil {
@@ -667,7 +689,7 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry) 
 	if err := w.discardHeldForCapability(ctx, rec, entry.Run); err != nil {
 		return err
 	}
-	if err := w.publishCapabilityResolved(ctx, entry.Run, rec); err != nil {
+	if err := w.publishHeldExpired(ctx, entry.Run, rec, reason); err != nil {
 		return err
 	}
 	stateCtx, stateCancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
@@ -697,10 +719,10 @@ func (w *RunWorkflow) discardHeldForCapability(ctx context.Context, rec runrecor
 	return nil
 }
 
-// publishCapabilityResolved emits approval.resolved{reason: capability_off} on
-// the run's event stream. The run is no longer executing, so the event id is
-// generated outside a Restate handler.
-func (w *RunWorkflow) publishCapabilityResolved(ctx context.Context, run string, rec runrecord.Record) error {
+// publishHeldExpired emits approval.resolved{reason} (capability_off or
+// expired) on the run's event stream. The run is no longer executing, so the
+// event id is derived outside a Restate handler.
+func (w *RunWorkflow) publishHeldExpired(ctx context.Context, run string, rec runrecord.Record, reason string) error {
 	if w.Pub == nil {
 		return errors.New("agent: publish approval.resolved: publisher is not configured")
 	}
@@ -708,12 +730,15 @@ func (w *RunWorkflow) publishCapabilityResolved(ctx context.Context, run string,
 		Name:       approvalResolvedName,
 		ApprovalID: rec.PendingApproval,
 		Approved:   false,
-		Reason:     capabilityOffAuthor,
+		Reason:     reason,
 	})
 	if err != nil {
 		return fmt.Errorf("agent: encode approval.resolved: %w", err)
 	}
 	eventID := capabilityOffEventID(rec.PendingApproval)
+	if reason != capabilityOffAuthor {
+		eventID = heldExpiryEventID(reason, rec.PendingApproval)
+	}
 	cctx, cancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
 	defer cancel()
 	if err := w.Pub.Publish(cctx, events.Event{
@@ -741,6 +766,73 @@ func capabilityOffEventID(approvalID string) string {
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// heldExpiryEventID is the deterministic event id of one approval's expiry at
+// held_until, so a retry or another replica derives the same id.
+func heldExpiryEventID(reason, approvalID string) string {
+	sum := sha256.Sum256([]byte("approval.resolved|" + reason + "|" + approvalID))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// heldExpiredReason is approval.resolved's reason for a hold that reached its
+// held_until.
+const heldExpiredReason = "expired"
+
+// heldSweepLog is the fixed log line of a failed held-expiry pass; it never
+// carries the ingress error, whose path contains the tenant key and run id.
+const heldSweepLog = "agent: expire held approvals at held_until failed"
+
+// ExpireHeldPastUntil is the hold sweeper's expiry pass (§9a, §17): every held
+// run whose held_until has passed moves held -> expired through
+// RunSignals/Transition with author sweeper:<held_until>, which enqueues
+// approval_resolved{expired}; its sealed state is discarded, approval.resolved
+// {expired} is published and its record ends. It returns how many runs it
+// expired; one run's failure does not stop the rest.
+func (w *RunWorkflow) ExpireHeldPastUntil(ctx context.Context, now time.Time) (int, error) {
+	if w.Records == nil || w.Ingress == nil {
+		return 0, nil
+	}
+	entries, err := w.listHeldMatching(ctx, func(rec runrecord.Record) bool {
+		return rec.HeldUntil > 0 && now.Unix() >= rec.HeldUntil
+	})
+	if err != nil {
+		return 0, err
+	}
+	expired := 0
+	var errs []error
+	for _, entry := range entries {
+		author := fmt.Sprintf("sweeper:%d", entry.Record.HeldUntil)
+		if err := w.expireOneHeld(ctx, entry, author, heldExpiredReason); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		expired++
+	}
+	return expired, errors.Join(errs...)
+}
+
+// SweepHeldExpiries runs ExpireHeldPastUntil every interval until ctx ends.
+func SweepHeldExpiries(ctx context.Context, w *RunWorkflow, interval time.Duration) {
+	if w == nil || interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := w.ExpireHeldPastUntil(ctx, time.Now()); err != nil && ctx.Err() == nil {
+				slog.Warn(heldSweepLog)
+			}
+		}
+	}
 }
 
 // The fixed watcher log messages. They never carry the ingress error, whose

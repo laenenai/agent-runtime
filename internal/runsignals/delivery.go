@@ -188,6 +188,9 @@ func (d *Delivery) decide(ctx context.Context, in AttemptInput, b *Binding) atte
 // (sig, sseq) and sends it once. Neither the body nor the token leaves this
 // step: only the answer is journaled.
 func (d *Delivery) send(ctx context.Context, in AttemptInput, b *Binding, sig Queued, endpoint appauth.Endpoint) (string, error) {
+	if d.Signer == nil {
+		return "", errors.New("run signals: no call-token signer is configured")
+	}
 	req, err := d.Sealer.open(ctx, in.TK, b.AT, in.Run, sig.ID, sig.Sealed)
 	if err != nil {
 		return "", err

@@ -234,7 +234,7 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
 	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
-	mux.Handle(runPath, appPeerTLS(runHandler))
+	mux.Handle(runPath, postOnlyStatus(appPeerTLS(runHandler)))
 	// ControlService shares the run-token verifier: its roles come from the
 	// token, never from a request header.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
@@ -251,6 +251,19 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 		registerDocs(mux)
 	}
 	return withInboundTraceContext(mux)
+}
+
+// postOnlyStatus refuses anything but POST for GetRunStatus (§17: POST only).
+// Connect would otherwise serve a side-effect-free method over GET too.
+func postOnlyStatus(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == v1connect.RunServiceGetRunStatusProcedure && r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // withInboundTraceContext drops an inbound trace-context value the W3C format
@@ -583,15 +596,6 @@ func (a *api) ListModels(
 	}), nil
 }
 
-// GetRunStatus answers a run's state to the app that owns it (contract §17).
-// It is refused as unimplemented until R3 Task 11a implements it.
-func (a *api) GetRunStatus(
-	context.Context,
-	*connect.Request[v1.GetRunStatusRequest],
-) (*connect.Response[v1.GetRunStatusResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("run status is not implemented"))
-}
-
 // CancelRun asks a run's workflow to stop. The run's owner is read from its
 // events, the same rule WatchRun applies, so another tenant's run is NotFound
 // and its workflow is never called.
@@ -758,12 +762,17 @@ func (a *api) Approve(
 	return connect.NewResponse(&v1.ApproveResponse{}), nil
 }
 
-// decideApproval makes the one pending -> decided CAS through RunSignals and
-// asks ApprovalDelivery to resolve the run's awakeable. A re-signed copy of the
+// decideApproval makes the one pending -> decided CAS through RunSignals, with
+// its approval_resolved{decided} signal enqueued in the same handler, and asks
+// ApprovalDelivery to resolve the run's awakeable. A re-signed copy of the
 // same successful decision takes E-3's original-success path and re-sends the
 // delivery (R4-3).
 func (a *api) decideApproval(ctx context.Context, cmd appauth.ApprovalCommand, approvalKey, objKey string, approvals *approvalstate.Store, decision, outcome string) error {
 	var result runsignals.TransitionResult
+	resolved, err := runsignals.ApprovalResolved(cmd.Run, cmd.Approval, runsignals.OutcomeDecided)
+	if err != nil {
+		return permissionDenied("the approval command was refused")
+	}
 	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := a.sender.Call(tctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
@@ -775,6 +784,7 @@ func (a *api) decideApproval(ctx context.Context, cmd appauth.ApprovalCommand, a
 		Approver:     cmd.Approver,
 		Confirmation: cmd.Confirmation,
 		Outcome:      outcome,
+		Signals:      []runsignals.Signal{resolved},
 	}, &result); err != nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("record the approval decision"))
 	}
@@ -1317,6 +1327,24 @@ func (a *api) WatchRun(
 	}
 	defer lease.Close(ctx)
 
+	// Events past retention answer events_expired, never an empty or silent
+	// stream (§17).
+	expired, err := watchExpired(ctx, a.js, runID, req.Msg.GetAfterSeq(), rec)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("read the run's events"))
+	}
+	if expired {
+		return errEventsExpired()
+	}
+	// The stream closes after the run's final event (Replay ends there) and at
+	// the latest at the run's maximum end, or held_until for a held run.
+	var deadline <-chan time.Time
+	if end := watchDeadline(rec); !end.IsZero() {
+		timer := time.NewTimer(max(end.Sub(a.now()), 0))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+
 	ch, err := events.Replay(ctx, a.js, runID, req.Msg.GetAfterSeq())
 	if err != nil {
 		if errors.Is(err, natsx.ErrInvalidID) {
@@ -1334,6 +1362,8 @@ func (a *api) WatchRun(
 		}
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-deadline:
 			return nil
 		case <-lease.Lost():
 			return watchReplaced()

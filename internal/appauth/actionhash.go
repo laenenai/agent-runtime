@@ -40,3 +40,10 @@ func CheckArgumentsSize(args json.RawMessage) error {
 	}
 	return nil
 }
+
+// CanonicalArguments returns the JCS form of an action's arguments under the
+// §9.1 profile: exactly the bytes ActionHash covers, which approval_requested
+// carries as arguments_json (change P-1).
+func CanonicalArguments(args json.RawMessage) ([]byte, error) {
+	return core.Canonicalize(args)
+}

@@ -82,6 +82,9 @@ const (
 	// whose approval_wait_seconds is 0 (design §9a). It carries the declared
 	// code approval_unavailable.
 	approvalUnavailableResult = "approval_unavailable: this thread does not wait for approvals; the action was not performed"
+	// invalidToolNameResult refuses an approval whose tool name the
+	// approval_requested signal cannot carry (change P-1).
+	invalidToolNameResult = "invalid_tool_name: the tool name cannot be shown for approval; the action was not performed"
 )
 
 // Event names of the approval exchange. They ride in a CUSTOM event's payload,
@@ -425,6 +428,12 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	if err := appauth.CheckArgumentsSize(arguments); err != nil {
 		return approvalOutcomeDenied, err.Error(), nil
 	}
+	// The tool travels as approval_requested's tool, which admits only ASCII
+	// letters, digits and . _ : / - (change P-1): a name with a control, bidi
+	// or zero-width character is refused before anything is asked or queued.
+	if d.appThread && !runsignals.ValidToolName(call.Name) {
+		return approvalOutcomeDenied, invalidToolNameResult, nil
+	}
 	var labelPtr *labels.Label
 	if d.appThread {
 		label := d.runLabel
@@ -457,9 +466,16 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	}
 
 	if approvalEnabled {
+		request, err := d.approvalRequestedSignal(approvalID, call.Name, arguments, actionHash, phrase, waitStarted.Add(wait))
+		if err != nil {
+			return "", "", err
+		}
+		d.pendingRequest = &request
+		d.lastApprovalID = approvalID
 		if _, err := d.transitionApproval(approvalID, runsignals.StateNone, approvalstate.StatePending, runAuthor, "", "", "", actionHash); err != nil {
 			return "", "", err
 		}
+		d.pendingRequest = nil
 		if err := d.setRunPendingApproval(approvalID); err != nil {
 			return "", "", err
 		}
@@ -654,9 +670,10 @@ func (d *durableRun) approvalStateKey(approvalID string) (string, error) {
 }
 
 // transitionApproval makes one approval state transition through the
-// RunSignals object, the only writer of approval records (W3-2). The call is
-// journaled by Restate as a call from the run's handler, never inside
-// restate.Run.
+// RunSignals object, the only writer of approval records (W3-2), together with
+// its signals: approval_requested for the creation, approval_resolved with the
+// target state otherwise. The call is journaled by Restate as a call from the
+// run's handler, never inside restate.Run.
 func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, approver, confirmation, actionHash string) (runsignals.TransitionResult, error) {
 	approvalKey, err := d.approvalStateKey(approvalID)
 	if err != nil {
@@ -665,6 +682,10 @@ func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, 
 	objKey, err := runsignals.ObjectKey(d.tenantKey, d.runID)
 	if err != nil {
 		return runsignals.TransitionResult{}, fmt.Errorf("agent: run signals key: %w", err)
+	}
+	signals, err := d.approvalSignals(approvalID, from, to)
+	if err != nil {
+		return runsignals.TransitionResult{}, err
 	}
 	res, err := restate.Object[runsignals.TransitionResult](d.ctx, "RunSignals", objKey, "Transition").Request(runsignals.TransitionInput{
 		ApprovalKey:  approvalKey,
@@ -675,6 +696,8 @@ func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, 
 		Approver:     approver,
 		Confirmation: confirmation,
 		ActionHash:   actionHash,
+		Binding:      d.signalBinding(),
+		Signals:      signals,
 	})
 	if err != nil {
 		return runsignals.TransitionResult{}, fmt.Errorf("agent: approval transition: %w", err)
@@ -1125,4 +1148,28 @@ func (d *durableRun) approvalSkills() []appcontrols.SkillRef {
 		}
 	}
 	return out
+}
+
+// approvalRequestedSignal builds the approval_requested signal: the runtime's
+// tool name (interim until R2 maps qualified names, §17), the JCS text of the
+// arguments (exactly what the action hash covers), the run's label, the
+// confirmation phrase of a destructive tool and the wait's end.
+func (d *durableRun) approvalRequestedSignal(approvalID, tool string, arguments json.RawMessage, actionHash, phrase string, expiresAt time.Time) (runsignals.Signal, error) {
+	canonical, err := appauth.CanonicalArguments(arguments)
+	if err != nil {
+		return runsignals.Signal{}, fmt.Errorf("agent: approval arguments: %w", err)
+	}
+	sig, err := runsignals.ApprovalRequested(d.runID, runsignals.ApprovalRequestedInput{
+		ApprovalID:    approvalID,
+		Tool:          tool,
+		ArgumentsJSON: string(canonical),
+		ActionHash:    actionHash,
+		Label:         d.runLabel,
+		Confirmation:  phrase,
+		ExpiresAt:     expiresAt,
+	})
+	if err != nil {
+		return runsignals.Signal{}, fmt.Errorf("agent: approval signal: %w", err)
+	}
+	return sig, nil
 }

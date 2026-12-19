@@ -75,8 +75,12 @@ type SendInput struct {
 
 	// The fields below are the verified message's context; legacy runs leave
 	// them zero.
-	MessageIAT      int64            `json:"message_iat,omitempty"`
-	MJTI            string           `json:"mjti,omitempty"`
+	MessageIAT int64  `json:"message_iat,omitempty"`
+	MJTI       string `json:"mjti,omitempty"`
+	// Agent and Grant are the message token's agent and grant claims, copied
+	// unchanged into the run's call tokens (§2.5); empty when it had none.
+	Agent           string           `json:"agent,omitempty"`
+	Grant           string           `json:"grant,omitempty"`
 	StartLabel      labels.Label     `json:"start_label,omitempty"`
 	StartedSettings appauth.Settings `json:"started_settings,omitempty"`
 
@@ -223,6 +227,8 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 		OutputGrant:     in.OutputGrant,
 		MessageIAT:      in.MessageIAT,
 		MJTI:            in.MJTI,
+		Agent:           in.Agent,
+		Grant:           in.Grant,
 		StartLabel:      in.StartLabel,
 		StartedSettings: in.StartedSettings,
 		Capabilities:    maps.Clone(settings.Capabilities),

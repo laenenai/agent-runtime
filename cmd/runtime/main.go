@@ -345,6 +345,22 @@ func run() error {
 		ModelKeys:        modelKeys,
 	}
 	go agent.WatchIssuerCapabilityRemovals(ctx, appIssuers, workflow)
+	// The hold sweeper expires held approvals at their held_until through the
+	// run's outbox, which pushes approval_resolved{expired} (§9a, §17).
+	go agent.SweepHeldExpiries(ctx, workflow, heldSweepInterval)
+
+	// Run signals (§17): the outbox object seals pending bodies under run keys
+	// and the delivery service pushes them to each app's signals endpoint.
+	signalSealer := &runsignals.Sealer{JS: js, Keys: keys}
+	signalDelivery := &runsignals.Delivery{
+		Records:      records,
+		Signer:       signer,
+		DeploymentID: envOr("DEPLOYMENT_ID", "agent-runtime:dev"),
+		Sealer:       signalSealer,
+	}
+	if appIssuers != nil {
+		signalDelivery.Issuers = appIssuers
+	}
 	sandbox := &session.Object{NC: nc, JS: js, Keys: keys}
 
 	identityKey := os.Getenv("RESTATE_IDENTITY_PUBLIC_KEY")
@@ -356,7 +372,8 @@ func run() error {
 		Bind(restate.Reflect(workflow)).
 		Bind(restate.Reflect(&agent.ThreadObject{})).
 		Bind(restate.Reflect(&agent.ThreadIndexObject{})).
-		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals})).
+		Bind(restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: signalSealer, Audit: js})).
+		Bind(restate.Reflect(signalDelivery)).
 		Bind(restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress})).
 		Bind(restate.Reflect(&agent.AppControl{
 			Controls: appControls,
@@ -399,6 +416,10 @@ func run() error {
 		return nil
 	}
 }
+
+// heldSweepInterval is how often the hold sweeper looks for held approvals
+// past their held_until.
+const heldSweepInterval = time.Minute
 
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {

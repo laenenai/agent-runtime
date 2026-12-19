@@ -129,8 +129,11 @@ func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		// Approve authenticates itself: an app_approval command plus the
 		// issuer's pinned certificate (§2.2). Without app_approval the handler
 		// answers unauthenticated for every app (RM-2), never the role path.
+		// GetRunStatus authenticates the app by its pinned client certificate
+		// alone (§17): there is no signed object and no run token.
 		if req.Spec().Procedure == v1connect.RunServiceApproveProcedure ||
-			req.Spec().Procedure == v1connect.ControlServiceApplyAppControlProcedure {
+			req.Spec().Procedure == v1connect.ControlServiceApplyAppControlProcedure ||
+			req.Spec().Procedure == v1connect.RunServiceGetRunStatusProcedure {
 			return next(ctx, req)
 		}
 		ctx, err := i.authenticate(ctx, req.Header())

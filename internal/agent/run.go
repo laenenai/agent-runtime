@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/skills"
@@ -132,6 +133,10 @@ type RunInput struct {
 	MessageIAT int64 `json:"message_iat,omitempty"`
 	// MJTI is the message token's jti: the run's correlation id on a App thread.
 	MJTI string `json:"mjti,omitempty"`
+	// Agent and Grant are the message token's agent and grant claims, copied
+	// unchanged into the run's call tokens (§2.5).
+	Agent string `json:"agent,omitempty"`
+	Grant string `json:"grant,omitempty"`
 	// StartLabel is the join of the message's input labels; a App run's label
 	// may never fall below it.
 	StartLabel labels.Label `json:"start_label,omitempty"`
@@ -285,6 +290,9 @@ func (w *RunWorkflow) putRunRecord(ctx restate.WorkflowContext, runID string, in
 		MJTI:      in.MJTI,
 		Space:     in.Space,
 		State:     runrecord.StateRunning,
+	}
+	if in.MessageIAT > 0 {
+		rec.MaxEnd = appauth.MaxRunEnd(in.MessageIAT, in.StartedSettings, in.StartedSettings).Unix()
 	}
 	if _, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
 		return struct{}{}, w.Records.Put(rc, runID, rec)
@@ -451,6 +459,8 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		appThread:       appThreadInput(in),
 		messageIAT:      in.MessageIAT,
 		mjti:            in.MJTI,
+		agent:           in.Agent,
+		grant:           in.Grant,
 		runLabel:        startLabel,
 		startedSettings: in.StartedSettings,
 		effective:       in.StartedSettings,
@@ -546,8 +556,25 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if err := w.publishAudit(ctx, d.auditRecord(outcome, finishedAt)); err != nil {
 			return RunOutput{}, err
 		}
+		// A cancelled or failed run emits run_stopped (§17): its pending
+		// approval is resolved first, then the final event is published, then
+		// the signal is enqueued by a journaled call right after it.
+		stopReason := runsignals.ReasonFailed
+		if cancelled {
+			reason, rerr := d.cancelStopReason()
+			if rerr != nil {
+				return RunOutput{}, rerr
+			}
+			stopReason = reason
+		}
+		if rerr := d.resolveOpenApproval(cancelled); rerr != nil {
+			return RunOutput{}, rerr
+		}
 		if err := d.publish(events.RunError, "", payload); err != nil {
 			return RunOutput{}, err
+		}
+		if serr := d.emitRunStopped(stopReason); serr != nil {
+			return RunOutput{}, serr
 		}
 		return RunOutput{}, err
 	}
@@ -570,8 +597,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeError, finishedAt)); err != nil {
 			return RunOutput{}, err
 		}
+		if rerr := d.resolveOpenApproval(false); rerr != nil {
+			return RunOutput{}, rerr
+		}
 		if err := d.publish(events.RunError, "", payload); err != nil {
 			return RunOutput{}, err
+		}
+		if serr := d.emitRunStopped(runsignals.ReasonFailed); serr != nil {
+			return RunOutput{}, serr
 		}
 		return RunOutput{}, err
 	}
@@ -603,8 +636,21 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		return RunOutput{}, err
 	}
 	newMessages := newMessagesFor(runID, label, out.Messages)
+	stopReason, stopped := runStopReason(out.StopReason)
+	if stopped {
+		if err := d.resolveOpenApproval(stopReason == runsignals.ReasonStoppedByApp); err != nil {
+			return RunOutput{}, err
+		}
+	}
 	if err := d.publish(events.RunFinished, "", finalPayload(out.Final, out.StopReason, unexported, d.artifacts, newMessages)); err != nil {
 		return RunOutput{}, err
+	}
+	if stopped {
+		// A stop from the closed list emits run_stopped right after the final
+		// event; a normal finish and a hold emit none (§17).
+		if err := d.emitRunStopped(stopReason); err != nil {
+			return RunOutput{}, err
+		}
 	}
 	return result, nil
 }
@@ -1372,6 +1418,14 @@ type durableRun struct {
 	// registryGeneration is the last generation a step read from the issuer
 	// registry. It is journaled with the step decision.
 	registryGeneration uint64
+	// agent and grant are the message token's claims, copied into the run's
+	// call tokens (§2.5).
+	agent, grant string
+	// pendingRequest is the approval_requested signal of the approval being
+	// created, and lastApprovalID the last approval this run asked; the final
+	// step resolves it before run_stopped (W4-1).
+	pendingRequest *runsignals.Signal
+	lastApprovalID string
 }
 
 // skillActivation is what choosing an activated skill's image changed: the

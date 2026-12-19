@@ -737,6 +737,8 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 		Label:           start.Level,
 		MessageIAT:      token.IAT,
 		MJTI:            token.JTI,
+		Agent:           token.Agent,
+		Grant:           token.Grant,
 		StartLabel:      start,
 		StartedSettings: effective,
 		OutputGrant:     outputGrant,
