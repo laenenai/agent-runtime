@@ -292,7 +292,45 @@ var runFailForTest func(step string) error
 // returns cause. Without it the record stayed running and the thread's
 // active-run slot was never released.
 func (w *RunWorkflow) failBeforeLoop(ctx restate.WorkflowContext, runID, attempt string, in RunInput, cause error) error {
-	d := &durableRun{
+	d := w.identityRun(ctx, runID, attempt, in)
+	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
+		return err
+	}
+	if runFailForTest != nil {
+		if err := runFailForTest("before-loop-failed"); err != nil {
+			return err
+		}
+	}
+	stopReason := runsignals.ReasonFailed
+	if err := d.setRunFinished(stopReason); err != nil {
+		return err
+	}
+	if err := d.emitRunStopped(stopReason); err != nil {
+		return err
+	}
+	return cause
+}
+
+// errAbandoned ends a replaying invocation whose run Abandon already ended.
+var errAbandoned = restate.TerminalErrorf("agent: run abandoned: its journaled skills could not be reloaded")
+
+// abandoned reports whether the run's record carries Abandon's mark. It reads
+// the record directly, never through the journal; a failed read counts as not
+// abandoned, so Restate keeps retrying.
+func (w *RunWorkflow) abandoned(ctx context.Context, runID string, in RunInput) bool {
+	if w.Records == nil || !appThreadInput(in) {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, appControlCheckTimeout)
+	defer cancel()
+	rec, err := w.Records.Get(cctx, in.TenantKey, runID)
+	return err == nil && rec.Abandoned
+}
+
+// identityRun is a durableRun holding only the run's identity, for the exits
+// that happen before the loop's state exists.
+func (w *RunWorkflow) identityRun(ctx restate.WorkflowContext, runID, attempt string, in RunInput) *durableRun {
+	return &durableRun{
 		ctx:             ctx,
 		w:               w,
 		attempt:         attempt,
@@ -312,22 +350,6 @@ func (w *RunWorkflow) failBeforeLoop(ctx restate.WorkflowContext, runID, attempt
 		effective:       in.StartedSettings,
 		capabilities:    in.Capabilities,
 	}
-	if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
-		return err
-	}
-	if runFailForTest != nil {
-		if err := runFailForTest("before-loop-failed"); err != nil {
-			return err
-		}
-	}
-	stopReason := runsignals.ReasonFailed
-	if err := d.setRunFinished(stopReason); err != nil {
-		return err
-	}
-	if err := d.emitRunStopped(stopReason); err != nil {
-		return err
-	}
-	return cause
 }
 
 // putRunRecord writes the durable run record at start for an App run. Legacy
@@ -461,6 +483,14 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if err := w.putRunRecord(ctx, runID, in); err != nil {
 		return RunOutput{}, err
 	}
+	if w.Records != nil && appThreadInput(in) {
+		// What Abandon needs if this invocation can never end the run itself.
+		restate.Set(ctx, stateAbandon, abandonInfo{
+			TenantKey: in.TenantKey,
+			ThreadID:  in.ThreadID,
+			Binding:   w.identityRun(ctx, runID, attempt, in).signalBinding(),
+		})
+	}
 
 	image := w.Image
 	if image == "" {
@@ -496,31 +526,49 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	// already journaled its failure path), and one that succeeded is only
 	// re-done on a replay, where a failure is retried rather than taken as a
 	// failed load.
+	// The verdict also holds the loaded set's identity (each skill's name, its
+	// approved hash and the digest of its files), so a replay runs with
+	// exactly that set or not at all. The control scope (d.skillRefs) comes
+	// from in.Skills, the token's approved refs in the journaled run input.
 	var (
 		runSkills      *skills.Catalog
 		skillsVerified bool
 		skillsLoaded   bool
 	)
-	verdict, err := restate.Run(ctx, func(rc restate.RunContext) (string, error) {
+	verdict, err := restate.Run(ctx, func(rc restate.RunContext) (skillVerdict, error) {
 		catalog, verified, lerr := w.loadSkills(rc, in)
+		var loaded []journaledSkill
+		if lerr == nil {
+			loaded, lerr = catalogIdentity(catalog, in.Skills)
+		}
 		if lerr != nil {
-			return "agent: load approved skills: " + lerr.Error(), nil
+			return skillVerdict{Failure: "agent: load approved skills: " + lerr.Error()}, nil
 		}
 		runSkills, skillsVerified, skillsLoaded = catalog, verified, true
-		return "", nil
+		return skillVerdict{Skills: loaded}, nil
 	})
 	if err != nil {
 		return RunOutput{}, err
 	}
-	if verdict != "" {
-		return RunOutput{}, w.failBeforeLoop(ctx, runID, attempt, in, restate.ToTerminalError(errors.New(verdict)))
+	if verdict.Failure != "" {
+		return RunOutput{}, w.failBeforeLoop(ctx, runID, attempt, in, restate.ToTerminalError(errors.New(verdict.Failure)))
 	}
 	if !skillsLoaded {
-		// A replay of a journaled success: load again; a failure now is
-		// transient and Restate retries the invocation.
-		runSkills, skillsVerified, err = w.loadSkills(ctx, in)
+		// A replay of a journaled success: load again, and accept only the
+		// journaled set (same names, approved hashes and files). A failure or
+		// a different set is transient: Restate retries the invocation. Each
+		// one is counted and logged. Nothing may be journaled here (the
+		// journal already holds what followed the load), so a run whose
+		// reload never works is ended by Abandon from the stuck-run sweep;
+		// once it has, this invocation ends without doing work.
+		if w.abandoned(ctx, runID, in) {
+			return RunOutput{}, errAbandoned
+		}
+		runSkills, skillsVerified, err = w.reloadSkills(ctx, in, verdict.Skills)
 		if err != nil {
-			return RunOutput{}, fmt.Errorf("agent: reload approved skills: %w", err)
+			telemetry.Metrics().DependencyErrors.Add(ctx, telemetry.DependencySkillSource)
+			slog.Warn(skillReloadFailedLog)
+			return RunOutput{}, err
 		}
 	}
 	if runFailForTest != nil {
@@ -2611,6 +2659,61 @@ func catalogList(c *skills.Catalog) []skills.Summary {
 // failure stops the run rather than starting it with an unapproved version.
 // Without one, the configured catalogue is restricted to the token's names,
 // which is the development and test path.
+// skillVerdict is the journaled outcome of the run's skill load: the failure
+// message, or the identity of the loaded set.
+type skillVerdict struct {
+	Failure string           `json:"failure,omitempty"`
+	Skills  []journaledSkill `json:"skills,omitempty"`
+}
+
+// journaledSkill is one loaded skill: its name, the hash the token approved
+// (empty when the token named none) and the digest of its files.
+type journaledSkill struct {
+	Name   string `json:"name"`
+	Ref    string `json:"ref,omitempty"`
+	Digest string `json:"digest"`
+}
+
+// catalogIdentity lists the loaded catalogue's skills by name with the
+// approved hash and the files' digest.
+func catalogIdentity(catalog *skills.Catalog, refs []authn.SkillRef) ([]journaledSkill, error) {
+	approved := make(map[string]string, len(refs))
+	for _, ref := range refs {
+		approved[ref.Name] = ref.Hash
+	}
+	summaries := catalogList(catalog)
+	out := make([]journaledSkill, 0, len(summaries))
+	for _, summary := range summaries {
+		digest, err := catalog.Digest(summary.Name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, journaledSkill{Name: summary.Name, Ref: approved[summary.Name], Digest: digest})
+	}
+	return out, nil
+}
+
+// errSkillSetChanged is a replay's reload that produced another set than the
+// one journaled: a skill missing or added, or other files under a name.
+var errSkillSetChanged = errors.New("agent: reloaded skills differ from the journaled set")
+
+// reloadSkills loads the run's skills again on a replay and accepts the result
+// only when its identity equals the journaled one. Every error is non-terminal.
+func (w *RunWorkflow) reloadSkills(ctx context.Context, in RunInput, journaled []journaledSkill) (*skills.Catalog, bool, error) {
+	catalog, verified, err := w.loadSkills(ctx, in)
+	if err != nil {
+		return nil, false, fmt.Errorf("agent: reload approved skills: %w", err)
+	}
+	got, err := catalogIdentity(catalog, in.Skills)
+	if err != nil {
+		return nil, false, fmt.Errorf("agent: reload approved skills: %w", err)
+	}
+	if !slices.Equal(got, journaled) {
+		return nil, false, errSkillSetChanged
+	}
+	return catalog, verified, nil
+}
+
 // loadSkills is skillCatalog with the test hook that can fail the load.
 func (w *RunWorkflow) loadSkills(ctx context.Context, in RunInput) (*skills.Catalog, bool, error) {
 	catalog, verified, err := w.skillCatalog(ctx, in)

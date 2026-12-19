@@ -78,6 +78,10 @@ type Record struct {
 	// stopped (SetFinished). It is empty on a normal finish, on running and
 	// held, and on a record written before it was recorded.
 	StopReason string `json:"stop_reason,omitempty"`
+	// Abandoned marks a run the stuck-run sweep ended (SetAbandoned) because
+	// its own invocation could not: finished with failed. A replay of that
+	// invocation reads it and ends without doing work.
+	Abandoned bool `json:"abandoned,omitempty"`
 }
 
 // wireRecord is the JSON shape stored in KV. tenancy.IssuerKey has no JSON
@@ -94,6 +98,7 @@ type wireRecord struct {
 	MaxEnd          int64  `json:"max_end,omitempty"`
 	HeldUntil       int64  `json:"held_until,omitempty"`
 	StopReason      string `json:"stop_reason,omitempty"`
+	Abandoned       bool   `json:"abandoned,omitempty"`
 }
 
 // Store owns the runs bucket and its mjti index.
@@ -248,6 +253,7 @@ func encodeRecord(rec Record) ([]byte, error) {
 		MaxEnd:          rec.MaxEnd,
 		HeldUntil:       rec.HeldUntil,
 		StopReason:      rec.StopReason,
+		Abandoned:       rec.Abandoned,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("runrecord: encode: %w", err)
@@ -279,6 +285,7 @@ func decodeRecord(raw []byte) (Record, error) {
 		MaxEnd:          w.MaxEnd,
 		HeldUntil:       w.HeldUntil,
 		StopReason:      w.StopReason,
+		Abandoned:       w.Abandoned,
 	}, nil
 }
 
@@ -363,6 +370,44 @@ func (s *Store) SetFinished(ctx context.Context, tk tenancy.Key, run, from, reas
 		return false, errors.New("runrecord: a cancel-class stop reason belongs to a cancelled run (SetCancelled)")
 	}
 	return s.casState(ctx, tk, run, from, StateFinished, reason)
+}
+
+// SetAbandoned moves a running run to finished with stop reason failed and
+// marks it abandoned, in one CAS. The stuck-run sweep's Abandon uses it for a
+// run whose own invocation cannot end it. It returns false when the record is
+// no longer running.
+func (s *Store) SetAbandoned(ctx context.Context, tk tenancy.Key, run string) (bool, error) {
+	key, err := Key(tk, run)
+	if err != nil {
+		return false, err
+	}
+	for range 8 {
+		rec, rev, err := s.getEntry(ctx, tk, run)
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if rec.State != StateRunning {
+			return false, nil
+		}
+		rec.State = StateFinished
+		rec.StopReason = "failed"
+		rec.Abandoned = true
+		raw, err := encodeRecord(rec)
+		if err != nil {
+			return false, err
+		}
+		if _, err := s.kv.Update(ctx, key, raw, rev); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return false, fmt.Errorf("runrecord: update state: %w", err)
+		}
+		return true, nil
+	}
+	return false, ErrConflict
 }
 
 // casState is SetState's, SetCancelled's and SetFinished's CAS; reason is

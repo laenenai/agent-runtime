@@ -284,6 +284,9 @@ const (
 	DependencyRestate DependencyKind = "restate"
 	DependencyOpenBao DependencyKind = "openbao"
 	DependencyLiteLLM DependencyKind = "litellm"
+	// DependencySkillSource is a failed reload of a run's journaled skills on
+	// a replay (the bundle cache is node-local and signed URLs expire).
+	DependencySkillSource DependencyKind = "skill_source"
 )
 
 // SandboxState is the bounded capacity state of sandboxes.

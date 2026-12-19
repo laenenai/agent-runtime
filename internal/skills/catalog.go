@@ -1,6 +1,8 @@
 package skills
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -190,4 +192,45 @@ func traversesSymlink(fsys fs.FS, rel string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// Digest identifies the named skill's files: a SHA-256 over every regular
+// file under its directory, by sorted path, with each path and content
+// length-prefixed. The same files give the same digest whatever their source,
+// so a run can tell whether a reload produced exactly the catalogue it loaded
+// before. A skill outside the catalog is an error.
+func (c *Catalog) Digest(name string) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("skills: %q is not in the catalog", name)
+	}
+	if _, ok := c.skills[name]; !ok {
+		return "", fmt.Errorf("skills: %q is not in the catalog", name)
+	}
+	sub, err := fs.Sub(c.fsys, name)
+	if err != nil {
+		return "", fmt.Errorf("skills: digest %q: %w", name, err)
+	}
+	var files []string
+	if err := fs.WalkDir(sub, ".", func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.Type().IsRegular() {
+			files = append(files, p)
+		}
+		return nil
+	}); err != nil {
+		return "", fmt.Errorf("skills: digest %q: %w", name, err)
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, p := range files {
+		data, err := fs.ReadFile(sub, p)
+		if err != nil {
+			return "", fmt.Errorf("skills: digest %q: %w", name, err)
+		}
+		_, _ = fmt.Fprintf(h, "%d:%s:%d:", len(p), p, len(data))
+		_, _ = h.Write(data)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }

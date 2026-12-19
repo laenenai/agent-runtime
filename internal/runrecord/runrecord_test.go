@@ -351,3 +351,41 @@ func TestRunRecordFinishedRecordsStopReason(t *testing.T) {
 		t.Fatalf("Get legacy = %+v, %v; want finished with no reason", got, err)
 	}
 }
+
+// TestRunRecordSetAbandoned: the stuck-run sweep's CAS moves only a running
+// record, to finished with failed and the abandoned mark, and never rewrites
+// a record that ended otherwise.
+func TestRunRecordSetAbandoned(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	rec := runrecord.Record{TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor("iss-a"), AT: "at_1", MJTI: "mjti_1", State: runrecord.StateRunning}
+	for _, run := range []string{"run-stuck", "run-done"} {
+		if err := store.Put(ctx, run, rec); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+	if won, err := store.SetFinished(ctx, tk, "run-done", runrecord.StateRunning, ""); err != nil || !won {
+		t.Fatalf("SetFinished = %v, %v", won, err)
+	}
+	if won, err := store.SetAbandoned(ctx, tk, "run-stuck"); err != nil || !won {
+		t.Fatalf("SetAbandoned = %v, %v; want true", won, err)
+	}
+	got, err := store.Get(ctx, tk, "run-stuck")
+	if err != nil || got.State != runrecord.StateFinished || got.StopReason != "failed" || !got.Abandoned {
+		t.Fatalf("Get = %+v, %v; want finished, failed, abandoned", got, err)
+	}
+	if won, err := store.SetAbandoned(ctx, tk, "run-done"); err != nil || won {
+		t.Fatalf("SetAbandoned of a finished run = %v, %v; want false", won, err)
+	}
+	if got, _ := store.Get(ctx, tk, "run-done"); got.Abandoned || got.StopReason != "" {
+		t.Fatalf("finished run = %+v after a lost SetAbandoned, want unchanged", got)
+	}
+	if won, err := store.SetAbandoned(ctx, tk, "run-absent"); err != nil || won {
+		t.Fatalf("SetAbandoned of an absent run = %v, %v; want false", won, err)
+	}
+}

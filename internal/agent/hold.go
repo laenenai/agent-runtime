@@ -978,6 +978,9 @@ func SweepHeldExpiries(ctx context.Context, w *RunWorkflow, interval time.Durati
 			if _, err := w.SweepHeldStates(ctx, time.Now()); err != nil && ctx.Err() == nil {
 				slog.Warn(heldStateSweepLog)
 			}
+			if _, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil && ctx.Err() == nil {
+				slog.Warn(abandonSweepFailedLog)
+			}
 		}
 	}
 }

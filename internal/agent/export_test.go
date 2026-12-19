@@ -237,3 +237,11 @@ func SetRunFailForTest(fn func(step string) error) (restore func()) {
 	runFailForTest = fn
 	return func() { runFailForTest = prev }
 }
+
+// SetStuckRunGraceForTest overrides how long past its maximum end a running
+// run waits before the stuck-run sweep abandons it.
+func SetStuckRunGraceForTest(d time.Duration) (restore func()) {
+	prev := stuckRunGrace
+	stuckRunGrace = d
+	return func() { stuckRunGrace = prev }
+}

@@ -1,0 +1,205 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	restate "github.com/restatedev/sdk-go"
+
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
+)
+
+// stateAbandon is the run's identity for the Abandon shared handler, written
+// once after the run record: the tenant key, the thread and the signal binding
+// the run's own final step would use. A replaying invocation never needs it.
+const stateAbandon = "abandon"
+
+// abandonInfo is what Abandon needs to end a run its own invocation cannot
+// end: the record and thread keys, and the binding for run_stopped.
+type abandonInfo struct {
+	TenantKey tenancy.Key         `json:"tenant_key"`
+	ThreadID  string              `json:"thread_id"`
+	Binding   *runsignals.Binding `json:"binding,omitempty"`
+}
+
+// stuckRunGrace is how long after its maximum end (§2.9) a run whose record is
+// still running is declared lost and abandoned. A variable so a test can
+// shorten it.
+var stuckRunGrace = time.Hour
+
+// Fixed log messages of the stuck-run path; none carries an id or the error,
+// whose text may name a skill URL, the tenant key or the run id.
+const (
+	skillReloadFailedLog  = "agent: reload of journaled skills failed; Restate retries the run"
+	abandonSweepFailedLog = "agent: abandon stuck runs failed"
+	abandonRunFailedLog   = "agent: abandon one stuck run failed"
+)
+
+// Abandon ends a run whose own invocation cannot: a run still running past its
+// maximum end plus stuckRunGrace, typically one whose replay can no longer
+// reload its journaled skills (the bundle cache is node-local and signed URLs
+// expire). It is a shared handler, so it has a journal of its own and never
+// touches the stuck invocation's. It moves the record from running to finished
+// with failed (losing the CAS means the run ended some other way, and nothing
+// else is done), resolves a pending approval cancelled, releases the thread's
+// active-run slot and sends exactly one run_stopped{failed}. The stuck
+// invocation, if it ever replays past its skill load, finds the record finished
+// and ends without doing work.
+func (w *RunWorkflow) Abandon(ctx restate.WorkflowSharedContext) (bool, error) {
+	runID := restate.Key(ctx)
+	if !natsx.ValidID(runID) {
+		return false, restate.TerminalErrorf("run id: %v", natsx.ErrInvalidID)
+	}
+	info, err := restate.Get[*abandonInfo](ctx, stateAbandon)
+	if err != nil {
+		return false, fmt.Errorf("agent: abandon: %w", err)
+	}
+	if info == nil || w.Records == nil {
+		return false, nil
+	}
+	stopReason := runsignals.ReasonFailed
+	type finishResult struct {
+		Won     bool   `json:"won"`
+		Pending string `json:"pending,omitempty"`
+	}
+	res, err := restate.Run(ctx, func(rc restate.RunContext) (finishResult, error) {
+		rec, err := w.Records.Get(rc, info.TenantKey, runID)
+		if errors.Is(err, runrecord.ErrNotFound) {
+			return finishResult{}, nil
+		}
+		if err != nil {
+			return finishResult{}, err
+		}
+		won, err := w.Records.SetAbandoned(rc, info.TenantKey, runID)
+		if err != nil {
+			return finishResult{}, err
+		}
+		return finishResult{Won: won, Pending: rec.PendingApproval}, nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("agent: abandon: record: %w", err)
+	}
+	if !res.Won {
+		return false, nil
+	}
+	if _, err := restate.Object[restate.Void](ctx, "Thread", ThreadKey(info.TenantKey, info.ThreadID), "Complete").
+		Request(CompleteInput{RunID: runID}); err != nil {
+		return false, fmt.Errorf("agent: abandon: complete thread: %w", err)
+	}
+	if err := w.abandonSignals(ctx, runID, info, res.Pending, stopReason); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// abandonSignals sends the abandoned run's signals in W-1 order: a pending
+// approval resolved cancelled, then run_stopped, both sealed under the run's
+// keys in journaled steps. A run with no binding (no app, or no signals) or a
+// world without a sealer sends none.
+func (w *RunWorkflow) abandonSignals(ctx restate.WorkflowSharedContext, runID string, info *abandonInfo, pending, stopReason string) error {
+	sealer := &runsignals.Sealer{JS: w.JS, Keys: w.Keys}
+	if info.Binding == nil || !sealer.Configured() {
+		return nil
+	}
+	objKey, err := runsignals.ObjectKey(info.TenantKey, runID)
+	if err != nil {
+		return fmt.Errorf("agent: abandon: run signals key: %w", err)
+	}
+	seal := func(sig runsignals.Signal) (runsignals.Signal, error) {
+		return restate.Run(ctx, func(rc restate.RunContext) (runsignals.Signal, error) {
+			cctx, cancel := context.WithTimeout(rc, signalSealTimeout)
+			defer cancel()
+			out, err := sealer.SealSignal(cctx, info.TenantKey, info.Binding.AT, runID, sig)
+			if err != nil {
+				return runsignals.Signal{}, errors.New("agent: abandon: seal a signal")
+			}
+			return out, nil
+		})
+	}
+	plain, err := runsignals.RunStopped(runID, stopReason)
+	if err != nil {
+		return fmt.Errorf("agent: abandon: run_stopped: %w", err)
+	}
+	stopped, err := seal(plain)
+	if err != nil {
+		return err
+	}
+	if pending != "" && natsx.ValidID(pending) {
+		approvalKey, err := approvalstate.Key(info.TenantKey, runID, pending)
+		if err != nil {
+			return fmt.Errorf("agent: abandon: approval key: %w", err)
+		}
+		resolvedPlain, err := runsignals.ApprovalResolved(runID, pending, runsignals.OutcomeCancelled)
+		if err != nil {
+			return fmt.Errorf("agent: abandon: approval signal: %w", err)
+		}
+		resolved, err := seal(resolvedPlain)
+		if err != nil {
+			return err
+		}
+		res, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").Request(runsignals.TransitionInput{
+			ApprovalKey: approvalKey,
+			From:        approvalstate.StatePending,
+			To:          approvalstate.StateCancelled,
+			Author:      "abandon:" + runID,
+			StopReason:  stopReason,
+			Binding:     info.Binding,
+			Signals:     []runsignals.Signal{resolved, stopped},
+		})
+		if err != nil {
+			return fmt.Errorf("agent: abandon: approval transition: %w", err)
+		}
+		if res.Won {
+			return nil
+		}
+	}
+	if _, err := restate.Object[restate.Void](ctx, "RunSignals", objKey, "Enqueue").Request(runsignals.EnqueueInput{
+		Binding: info.Binding,
+		Signals: []runsignals.Signal{stopped},
+	}); err != nil {
+		return fmt.Errorf("agent: abandon: enqueue run_stopped: %w", err)
+	}
+	return nil
+}
+
+// AbandonStuckRuns asks Abandon of every run whose record is still running
+// past its maximum end plus stuckRunGrace. It returns how many it abandoned.
+// A run without a maximum end (a record written before it was recorded) is
+// left alone.
+func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int, error) {
+	if w.Records == nil || w.Ingress == nil {
+		return 0, nil
+	}
+	entries, err := w.Records.List(ctx)
+	if err != nil {
+		return 0, err
+	}
+	abandoned := 0
+	for _, e := range entries {
+		if e.Record.State != runrecord.StateRunning || e.Record.MaxEnd <= 0 {
+			continue
+		}
+		if !now.After(time.Unix(e.Record.MaxEnd, 0).Add(stuckRunGrace)) {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		var won bool
+		err := w.Ingress.Call(cctx, "Run", e.Run, "Abandon", nil, &won)
+		cancel()
+		if err != nil {
+			slog.Warn(abandonRunFailedLog)
+			continue
+		}
+		if won {
+			abandoned++
+		}
+	}
+	return abandoned, nil
+}
