@@ -22,6 +22,7 @@ import (
 // empty directory has not delivered the skill the token named, and the run
 // stops rather than starting without it.
 func Resolve(ctx context.Context, src Source, tk tenancy.Key, refs []authn.SkillRef) (*Catalog, error) {
+	ctx = withResolveScope(ctx)
 	set := make(bundleSet, len(refs))
 	for _, ref := range refs {
 		if _, duplicate := set[ref.Name]; duplicate {

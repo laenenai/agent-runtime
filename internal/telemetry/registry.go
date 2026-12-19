@@ -61,3 +61,36 @@ func RecordSkillStoreIntegrity(ctx context.Context, layer SkillStoreLayer) {
 	}
 	c.Add(ctx, 1, metric.WithAttributes(attribute.String("layer", string(layer))))
 }
+
+// SkillStoreResult is the outcome of one shared skill store lookup or write.
+// It is a bounded label.
+type SkillStoreResult string
+
+// The skill store results.
+const (
+	// SkillStoreHit is a load served from the shared store.
+	SkillStoreHit SkillStoreResult = "hit"
+	// SkillStoreMiss is a load the store had no copy for.
+	SkillStoreMiss SkillStoreResult = "miss"
+	// SkillStoreFallback is a load whose stored copy could not be used
+	// (corrupt, or rewritten while it was read) and went to the source.
+	SkillStoreFallback SkillStoreResult = "fallback"
+	// SkillStoreUnavailable is a load whose store or key service failed.
+	SkillStoreUnavailable SkillStoreResult = "unavailable"
+	// SkillStoreWriteFailed is a write-through that did not complete.
+	SkillStoreWriteFailed SkillStoreResult = "write_failed"
+)
+
+// RecordSkillStoreResult increments agentruntime.skills.store.result{result}.
+// The only label is the result: skill names, hashes and tenant keys never
+// become metric label values.
+func RecordSkillStoreResult(ctx context.Context, result SkillStoreResult) {
+	c, err := otel.Meter("agent-runtime/telemetry").Int64Counter(
+		"agentruntime.skills.store.result",
+		metric.WithDescription("Shared skill store lookups and writes, by result."),
+	)
+	if err != nil {
+		return
+	}
+	c.Add(ctx, 1, metric.WithAttributes(attribute.String("result", string(result))))
+}

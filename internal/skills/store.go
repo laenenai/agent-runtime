@@ -5,11 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -26,42 +25,32 @@ import (
 
 // ErrIntegrity reports a stored skill bundle, in the local cache or the shared
 // store, whose bytes no longer match its hash or no longer decrypt, when no
-// other layer then delivered a verified bundle. The bad copy is always evicted,
+// other layer then delivered a verified bundle. The bad copy is evicted,
 // counted and logged, and the load goes on to the next layer in the same call;
 // ErrIntegrity is returned only when the source failed too, wrapping the
 // source's error. It never carries the bundle's content or URL.
 var ErrIntegrity = errors.New("skills: stored skill bundle failed its integrity check")
 
-// writeFailedLog is logged when a verified bundle could not be written to the
-// shared store. The load itself succeeded.
-const writeFailedLog = "skills: shared skill store write failed"
+// The fixed log lines. None names a skill, a hash, a tenant or a URL, and none
+// carries a raw error: NATS and key-service errors can name buckets (the
+// tenant key), subjects and KEK ids. A record's correlation id ties it to its
+// run; layer and reason are bounded values.
+const (
+	integrityLog   = "skills: stored skill bundle failed its integrity check; evicted"
+	writeFailedLog = "skills: shared skill store write failed"
+	unavailableLog = "skills: shared skill store unavailable; using the source"
+	evictFailedLog = "skills: shared skill store eviction failed"
+)
 
-// errorReason classifies a store or key-service error into a bounded value for
-// a log field. The raw error is never logged: NATS and key-service errors can
-// carry bucket names (the tenant key), subjects and KEK ids.
-func errorReason(err error) string {
-	var jsErr jetstream.JetStreamError
-	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, nats.ErrTimeout):
-		return "timeout"
-	case errors.Is(err, natsx.ErrKeyManagerRequired),
-		errors.Is(err, keyring.ErrKEKNotFound), errors.Is(err, keyring.ErrKEKDestroyed),
-		errors.Is(err, keyring.ErrUnwrapFailed), errors.Is(err, keyring.ErrPermissionDenied),
-		errors.Is(err, keyring.ErrRateLimited), errors.Is(err, keyring.ErrTransient),
-		errors.Is(err, keyring.ErrClosed), errors.Is(err, keyring.ErrInvalidWrappedDEK):
-		return "keys"
-	case errors.As(err, &jsErr), errors.Is(err, nats.ErrConnectionClosed),
-		errors.Is(err, nats.ErrNoResponders), errors.Is(err, nats.ErrBadSubscription),
-		errors.Is(err, nats.ErrDisconnected):
-		return "nats"
-	default:
-		return "other"
-	}
-}
-
-// integrityLog is the one log line for an integrity failure. It is fixed so an
-// alert can match it; its fields are the layer, the skill name and the hash.
-const integrityLog = "skills: stored skill bundle failed its integrity check; evicted"
+// The store's time bounds. A layer that does not answer within its deadline
+// is unavailable for the load, which goes on to the source; a write-through is
+// bounded more tightly because the load already has its bundle.
+const (
+	storeLayerTimeout = 10 * time.Second
+	storeWriteTimeout = 5 * time.Second
+	storeHandleTTL    = 10 * time.Minute
+	maxStoreHandles   = 1024
+)
 
 // StoreConfig configures the shared skill store in front of a source.
 type StoreConfig struct {
@@ -72,8 +61,8 @@ type StoreConfig struct {
 	// Cache is the node's local bundle cache: the first layer, and where a
 	// bundle read from the store is extracted. Nil disables the store.
 	Cache *Cache
-	// Logger receives the integrity and store-unavailable lines. Nil means
-	// slog.Default.
+	// Logger receives the integrity, write and store-unavailable lines. Nil
+	// means slog.Default.
 	Logger *slog.Logger
 	// Now overrides the clock that decides when a stored bundle is old
 	// enough to be written again. Nil means time.Now.
@@ -81,8 +70,8 @@ type StoreConfig struct {
 }
 
 // WithSharedStore puts the tenant's shared skill store between src and the
-// node's cache: local cache, then the store, then src. A verified fetch from
-// src is written through to the store and the cache, so a replay of the run on
+// node's cache: local cache, then the store, then src. A bundle the tenant's
+// own load verified is written through to its store, so a replay of the run on
 // any node, or after this node evicted the bundle, finds it without the
 // source.
 //
@@ -108,12 +97,13 @@ func WithSharedStore(src Source, cfg StoreConfig) Source {
 		cache:  cfg.Cache,
 		logger: logger,
 		now:    now,
-		stores: make(map[tenancy.Key]*natsx.SealedStore),
+		stores: make(map[tenancy.Key]storeHandle),
 	}
 }
 
 // StoredSource is a Source layered over the node's cache and the tenant's
-// shared store. Every read, from either layer, re-verifies the bundle's hash.
+// shared store. Every bundle it returns has been re-hashed against the
+// approved hash after it reached this node.
 //
 // It is safe for concurrent use.
 type StoredSource struct {
@@ -125,11 +115,32 @@ type StoredSource struct {
 	now    func() time.Time
 
 	mu     sync.Mutex
-	stores map[tenancy.Key]*natsx.SealedStore
+	stores map[tenancy.Key]storeHandle
+
+	// afterStoreRead, when set by a test, runs after a stored copy failed
+	// its first read and before it is read again.
+	afterStoreRead func()
 }
 
+type storeHandle struct {
+	store  *natsx.SkillStore
+	opened time.Time
+}
+
+// storeOutcome is what the store layer did for one load.
+type storeOutcome int
+
+const (
+	storeHit storeOutcome = iota
+	storeMiss
+	storeCorrupt
+	storeFallback
+	storeUnavailable
+)
+
 // Fetch returns the approved bundle for ref. tk must be the verified run's
-// tenant key: it is the only thing that selects the shared store.
+// tenant key: it is the only thing that selects the cache entries and the
+// shared store.
 func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
 	if err := validateNameHash(ref); err != nil {
 		return nil, err
@@ -139,29 +150,54 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 	}
 
 	// A bad copy in either layer is evicted, counted and logged, and the load
-	// goes on: the next layer's bytes are verified too, so nothing unverified
-	// is ever returned, and a run's first load does not fail on a corrupt copy.
+	// goes on: every layer's bytes are verified, so nothing unverified is
+	// returned, and a run's first load does not fail on a corrupt copy.
 	corrupt := false
 
-	// Layer 1: the local cache, re-verified.
-	if fsys, ok := s.cache.Get(ref.Hash); ok {
-		if s.matches(fsys, ref.Hash) {
-			s.ensureStored(ctx, tk, ref, fsys)
-			return fsys, nil
-		}
-		s.cache.Remove(ref.Hash)
-		s.integrityFailure(ctx, telemetry.SkillStoreLayerCache, ref)
+	// Layer 1: the tenant's local cache entry, re-verified by Get.
+	fsys, ok, err := s.cache.Get(tk, ref.Hash)
+	switch {
+	case errors.Is(err, ErrCacheCorrupt):
+		reportIntegrity(ctx, s.logger, telemetry.SkillStoreLayerCache)
 		corrupt = true
+	case err != nil:
+		return nil, err
+	case ok:
+		s.ensureStored(ctx, tk, ref, fsys)
+		return fsys, nil
 	}
 
 	// Layer 2: the tenant's shared store.
-	fsys, storeCorrupt, err := s.fromStore(ctx, tk, ref)
-	if err != nil || fsys != nil {
-		return fsys, err
+	if !storeSkipped(ctx) {
+		fsys, outcome, err := s.fromStore(ctx, tk, ref)
+		if err != nil {
+			return nil, err
+		}
+		switch outcome {
+		case storeHit:
+			if err := s.verifyServed(ctx, tk, ref, fsys); err != nil {
+				corrupt = true
+				if !errors.Is(err, ErrCacheCorrupt) {
+					return nil, err
+				}
+				break
+			}
+			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreHit)
+			return fsys, nil
+		case storeMiss:
+			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreMiss)
+		case storeCorrupt:
+			corrupt = true
+			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreFallback)
+		case storeFallback:
+			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreFallback)
+		case storeUnavailable:
+			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreUnavailable)
+		}
 	}
-	corrupt = corrupt || storeCorrupt
 
-	// Layer 3: the source, which verifies the hash itself.
+	// Layer 3: the source, which verifies the hash itself; its result is
+	// verified again here before it is returned.
 	fsys, err = s.source.Fetch(ctx, tk, ref)
 	if err != nil {
 		if corrupt {
@@ -169,177 +205,302 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 		}
 		return nil, err
 	}
+	if _, cached, cerr := s.cache.Get(tk, ref.Hash); cerr != nil || !cached {
+		// A source without the shared cache (DirSource) left it uncached;
+		// installBundle verifies the hash before caching.
+		data, err := packBundle(fsys)
+		if err != nil {
+			return nil, err
+		}
+		if fsys, err = installBundle(tk, ref, data, s.cache, s.logger); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.verifyServed(ctx, tk, ref, fsys); err != nil {
+		if errors.Is(err, ErrCacheCorrupt) {
+			return nil, ErrIntegrity
+		}
+		return nil, err
+	}
+	// Only the verified bundle is written through.
 	data, err := packBundle(fsys)
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := s.cache.Get(ref.Hash); !ok {
-		// A source without the shared cache (DirSource) left it uncached.
-		if fsys, err = installBundle(ref, data, s.cache, s.logger); err != nil {
-			return nil, err
-		}
-	}
-	s.put(ctx, tk, ref, data)
+	s.write(ctx, tk, ref.Hash, data)
 	return fsys, nil
 }
 
-// fromStore reads the bundle from the tenant's store into the local cache. It
-// returns no bundle and no error on a miss, when the store is unavailable and
-// when the stored copy was bad (corrupt reports that; the copy is evicted), so
-// the load goes on to the source.
-func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fsys fs.FS, corrupt bool, err error) {
-	store, err := s.store(ctx, tk)
-	if err != nil {
-		return nil, false, s.unavailable(ctx, err)
+// verifyServed re-hashes the bundle a layer is about to return. A mismatch
+// means the layer handed back bytes other than the approved version: the
+// tenant's cache entry it came from is evicted and the result is
+// ErrCacheCorrupt, or an ErrIntegrity error when the eviction failed.
+func (s *StoredSource) verifyServed(ctx context.Context, tk tenancy.Key, ref authn.SkillRef, fsys fs.FS) error {
+	if matches(fsys, ref.Hash) {
+		return nil
 	}
-	name := objectName(ref.Hash)
-	info, err := store.Stat(ctx, tk, natsx.SkillStoreScope, name)
+	if err := s.cache.Remove(tk, ref.Hash); err != nil {
+		return fmt.Errorf("%w: evict cache entry: %w", ErrIntegrity, err)
+	}
+	reportIntegrity(ctx, s.logger, telemetry.SkillStoreLayerCache)
+	return ErrCacheCorrupt
+}
+
+// fromStore reads the bundle from the tenant's store into the local cache.
+//
+// A stored copy that fails a content check (it does not decrypt, its digest or
+// hash does not match, it is not a valid bundle) is read once more, and evicted
+// only when the second read fails too and the object is still the version
+// that was read: a read that overlapped a rewrite falls through without
+// evicting. A key-service or NATS failure is never a content failure. The
+// error result is only for a cache that cannot be repaired (fail closed).
+func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, storeOutcome, error) {
+	lctx, cancel := context.WithTimeout(ctx, storeLayerTimeout)
+	defer cancel()
+	store, err := s.store(lctx, tk)
+	if err != nil {
+		s.unavailable(ctx, tk, err)
+		return nil, storeUnavailable, nil
+	}
+	info, err := store.Stat(lctx, tk, ref.Hash)
 	if errors.Is(err, jetstream.ErrObjectNotFound) {
-		return nil, false, nil
+		return nil, storeMiss, nil
 	}
 	if err != nil {
-		return nil, false, s.unavailable(ctx, err)
+		s.unavailable(ctx, tk, err)
+		return nil, storeUnavailable, nil
 	}
 
-	data, err := readStored(ctx, store, tk, name)
+	fsys, read, err := s.readStored(lctx, store, tk, ref)
+	if err == nil {
+		if natsx.SkillStoreStale(info.ModTime, s.now()) {
+			s.writeVerified(ctx, tk, ref.Hash, fsys)
+		}
+		return fsys, storeHit, nil
+	}
+	if !contentFailure(err) {
+		return s.notContent(ctx, tk, err)
+	}
+
+	// A content failure: confirm it before evicting a shared copy.
+	if s.afterStoreRead != nil {
+		s.afterStoreRead()
+	}
+	fsys, again, err := s.readStored(lctx, store, tk, ref)
 	switch {
 	case err == nil:
-	case integrityError(err):
-		s.evict(ctx, store, tk, name)
-		s.integrityFailure(ctx, telemetry.SkillStoreLayerStore, ref)
-		return nil, true, nil
-	default:
-		return nil, false, s.unavailable(ctx, err)
+		return fsys, storeHit, nil
+	case !contentFailure(err):
+		return s.notContent(ctx, tk, err)
+	case again.NUID == "" || again.NUID != read.NUID:
+		return nil, storeFallback, nil
 	}
-
-	quiet := slog.New(slog.DiscardHandler)
-	fsys, err = installBundle(ref, data, s.cache, quiet)
-	if err != nil {
-		if integrityError(err) {
-			s.evict(ctx, store, tk, name)
-			s.integrityFailure(ctx, telemetry.SkillStoreLayerStore, ref)
-			return nil, true, nil
-		}
-		return nil, false, err
+	current, err := store.Stat(lctx, tk, ref.Hash)
+	if err != nil || current.NUID != read.NUID {
+		return nil, storeFallback, nil
 	}
-	if s.stale(info.ModTime) {
-		s.put(ctx, tk, ref, data)
+	if err := store.Delete(lctx, tk, ref.Hash); err != nil {
+		s.logger.WarnContext(ctx, evictFailedLog, "reason", errorReason(err))
 	}
-	return fsys, false, nil
+	reportIntegrity(ctx, s.logger, telemetry.SkillStoreLayerStore)
+	return nil, storeCorrupt, nil
 }
 
-// ensureStored makes sure the tenant's store holds a bundle this node served
-// from its cache, which tenants share: a replay elsewhere depends on the run's
-// own tenant store, and on its copy outliving the run. It is best effort.
-func (s *StoredSource) ensureStored(ctx context.Context, tk tenancy.Key, ref authn.SkillRef, fsys fs.FS) {
-	store, err := s.store(ctx, tk)
+// installError marks a failure to install a bundle read from the store into
+// the local cache, as opposed to a failure to read it.
+type installError struct{ err error }
+
+func (e installError) Error() string { return e.err.Error() }
+func (e installError) Unwrap() error { return e.err }
+
+// notContent handles a store-path error that is not a content failure. A cache
+// that cannot be repaired fails the load closed; any other local install
+// failure falls through to the source; a store or key-service failure makes
+// the store unavailable for the rest of the Resolve.
+func (s *StoredSource) notContent(ctx context.Context, tk tenancy.Key, err error) (fs.FS, storeOutcome, error) {
+	var install installError
+	switch {
+	case errors.Is(err, ErrIntegrity) && !errors.Is(err, ErrCacheCorrupt):
+		return nil, storeFallback, err
+	case errors.As(err, &install):
+		if errors.Is(err, ErrCacheCorrupt) {
+			reportIntegrity(ctx, s.logger, telemetry.SkillStoreLayerCache)
+		}
+		s.logger.WarnContext(ctx, unavailableLog, "reason", "other")
+		return nil, storeFallback, nil
+	default:
+		s.unavailable(ctx, tk, err)
+		return nil, storeUnavailable, nil
+	}
+}
+
+// readStored reads one stored copy and installs it in the tenant's cache. It
+// returns the information of the version it read. A content failure of the
+// bundle itself (hash, archive) is returned as is; any other install failure
+// is an installError.
+func (s *StoredSource) readStored(ctx context.Context, store *natsx.SkillStore, tk tenancy.Key, ref authn.SkillRef) (fs.FS, natsx.SkillObjectInfo, error) {
+	data, read, err := store.Get(ctx, tk, ref.Hash, maxBundleBytes)
 	if err != nil {
-		_ = s.unavailable(ctx, err)
+		return nil, read, err
+	}
+	fsys, err := installBundle(tk, ref, data, s.cache, slog.New(slog.DiscardHandler))
+	if err != nil && !contentFailure(err) {
+		return nil, read, installError{err: err}
+	}
+	return fsys, read, err
+}
+
+// ensureStored makes sure the tenant's store holds a fresh copy of a bundle
+// this tenant's own load verified and cached: a replay elsewhere depends on
+// it. It is best effort.
+func (s *StoredSource) ensureStored(ctx context.Context, tk tenancy.Key, ref authn.SkillRef, fsys fs.FS) {
+	if storeSkipped(ctx) {
 		return
 	}
-	info, err := store.Stat(ctx, tk, natsx.SkillStoreScope, objectName(ref.Hash))
+	lctx, cancel := context.WithTimeout(ctx, storeLayerTimeout)
+	defer cancel()
+	store, err := s.store(lctx, tk)
+	if err != nil {
+		s.unavailable(ctx, tk, err)
+		return
+	}
+	info, err := store.Stat(lctx, tk, ref.Hash)
 	switch {
-	case err == nil && !s.stale(info.ModTime):
+	case err == nil && !natsx.SkillStoreStale(info.ModTime, s.now()):
 		return
 	case err != nil && !errors.Is(err, jetstream.ErrObjectNotFound):
-		_ = s.unavailable(ctx, err)
+		s.unavailable(ctx, tk, err)
 		return
 	}
+	s.writeVerified(ctx, tk, ref.Hash, fsys)
+}
+
+// writeVerified packs a verified bundle and writes it.
+func (s *StoredSource) writeVerified(ctx context.Context, tk tenancy.Key, hash string, fsys fs.FS) {
 	data, err := packBundle(fsys)
 	if err != nil {
-		s.logger.WarnContext(ctx, writeFailedLog, "reason", errorReason(err))
+		telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreWriteFailed)
+		s.logger.WarnContext(ctx, writeFailedLog, "reason", "other")
 		return
 	}
-	s.put(ctx, tk, ref, data)
+	s.put(ctx, tk, hash, data)
 }
 
-// put writes a verified bundle to the tenant's store. A failure is logged, not
-// returned: the load itself succeeded, and the next one tries again.
-func (s *StoredSource) put(ctx context.Context, tk tenancy.Key, ref authn.SkillRef, data []byte) {
-	store, err := s.store(ctx, tk)
+// write writes a verified bundle through to the tenant's store unless the
+// store already holds a fresh copy.
+func (s *StoredSource) write(ctx context.Context, tk tenancy.Key, hash string, data []byte) {
+	if storeSkipped(ctx) {
+		return
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
+	defer cancel()
+	store, err := s.store(wctx, tk)
+	if err != nil {
+		s.writeFailed(ctx, tk, err)
+		return
+	}
+	if info, err := store.Stat(wctx, tk, hash); err == nil && !natsx.SkillStoreStale(info.ModTime, s.now()) {
+		return
+	}
+	s.put(ctx, tk, hash, data)
+}
+
+// put writes a verified bundle, bounded by storeWriteTimeout. A failure is
+// counted and logged, not returned: the load itself succeeded.
+func (s *StoredSource) put(ctx context.Context, tk tenancy.Key, hash string, data []byte) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
+	defer cancel()
+	store, err := s.store(wctx, tk)
 	if err == nil {
-		_, err = store.Put(ctx, tk, natsx.SkillStoreScope, objectName(ref.Hash), bytes.NewReader(data))
+		err = store.Put(wctx, tk, hash, data)
 	}
 	if err != nil {
-		s.logger.WarnContext(ctx, writeFailedLog, "reason", errorReason(err))
+		s.writeFailed(ctx, tk, err)
 	}
 }
 
-// store opens (once per process) the tenant's skill bucket.
-func (s *StoredSource) store(ctx context.Context, tk tenancy.Key) (*natsx.SealedStore, error) {
+func (s *StoredSource) writeFailed(ctx context.Context, tk tenancy.Key, err error) {
+	telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreWriteFailed)
+	s.logger.WarnContext(ctx, writeFailedLog, "reason", errorReason(err))
+	s.forget(tk, err)
+	skipStore(ctx)
+}
+
+// unavailable logs a store or key service that failed this load, drops a stale
+// handle, and skips the store for the rest of the Resolve.
+func (s *StoredSource) unavailable(ctx context.Context, tk tenancy.Key, err error) {
+	s.logger.WarnContext(ctx, unavailableLog, "reason", errorReason(err))
+	s.forget(tk, err)
+	skipStore(ctx)
+}
+
+// store returns the tenant's skill store handle, opening it when there is
+// none or it has expired. The bucket is opened outside the lock.
+func (s *StoredSource) store(ctx context.Context, tk tenancy.Key) (*natsx.SkillStore, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if store, ok := s.stores[tk]; ok {
-		return store, nil
+	h, ok := s.stores[tk]
+	s.mu.Unlock()
+	if ok && time.Since(h.opened) < storeHandleTTL {
+		return h.store, nil
 	}
 	store, err := natsx.SkillBucket(ctx, s.js, tk, s.keys)
 	if err != nil {
 		return nil, err
 	}
-	s.stores[tk] = store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.stores) >= maxStoreHandles {
+		for key, handle := range s.stores {
+			if time.Since(handle.opened) >= storeHandleTTL {
+				delete(s.stores, key)
+			}
+		}
+		if len(s.stores) >= maxStoreHandles {
+			clear(s.stores)
+		}
+	}
+	s.stores[tk] = storeHandle{store: store, opened: time.Now()}
 	return store, nil
 }
 
-// matches re-hashes a cached bundle.
-func (s *StoredSource) matches(fsys fs.FS, hash string) bool {
+// forget drops the tenant's handle when its bucket or stream is gone, so the
+// next load opens (and recreates) it.
+func (s *StoredSource) forget(tk tenancy.Key, err error) {
+	if errors.Is(err, jetstream.ErrBucketNotFound) || errors.Is(err, jetstream.ErrStreamNotFound) ||
+		errors.Is(err, nats.ErrStreamNotFound) {
+		s.mu.Lock()
+		delete(s.stores, tk)
+		s.mu.Unlock()
+	}
+}
+
+// matches re-hashes a bundle.
+func matches(fsys fs.FS, hash string) bool {
 	hashed, err := skillhash.FromDir(fsys)
 	return err == nil && hashed.Hash == hash
 }
 
-func (s *StoredSource) stale(modTime time.Time) bool {
-	return s.now().Sub(modTime) > natsx.SkillStoreRefreshAge
-}
-
-func (s *StoredSource) evict(ctx context.Context, store *natsx.SealedStore, tk tenancy.Key, name string) {
-	if err := store.Delete(context.WithoutCancel(ctx), tk, natsx.SkillStoreScope, name); err != nil {
-		s.logger.WarnContext(ctx, "skills: shared skill store eviction failed", "reason", errorReason(err))
-	}
-}
-
-func (s *StoredSource) integrityFailure(ctx context.Context, layer telemetry.SkillStoreLayer, ref authn.SkillRef) {
+// reportIntegrity counts and logs one integrity failure.
+func reportIntegrity(ctx context.Context, logger *slog.Logger, layer telemetry.SkillStoreLayer) {
 	telemetry.RecordSkillStoreIntegrity(ctx, layer)
-	s.logger.ErrorContext(ctx, integrityLog, "layer", string(layer), "skill", ref.Name, "hash", ref.Hash)
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.ErrorContext(ctx, integrityLog, "layer", string(layer))
 }
 
-// unavailable logs a store that could not be reached and lets the load fall
-// through to the source. A cancelled load stops instead.
-func (s *StoredSource) unavailable(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+// contentFailure reports an error that means the stored bytes are bad, as
+// opposed to a store or key service that could not be reached or refused.
+// Every key-service error, an unwrap refusal included, is not a content
+// failure: a policy refusal must never delete the tenant's shared copy.
+func contentFailure(err error) bool {
+	if isKeyServiceError(err) {
+		return false
 	}
-	s.logger.WarnContext(ctx, "skills: shared skill store unavailable; using the source", "reason", errorReason(err))
-	return nil
-}
-
-// readStored reads and decrypts one stored bundle, bounded by maxBundleBytes.
-// Close authenticates any unread frames, so its error counts too.
-func readStored(ctx context.Context, store *natsx.SealedStore, tk tenancy.Key, name string) ([]byte, error) {
-	rc, err := store.Get(ctx, tk, natsx.SkillStoreScope, name)
-	if err != nil {
-		return nil, err
-	}
-	data, rerr := io.ReadAll(io.LimitReader(rc, maxBundleBytes+1))
-	cerr := rc.Close()
-	if rerr != nil {
-		return nil, rerr
-	}
-	if cerr != nil {
-		return nil, cerr
-	}
-	if int64(len(data)) > maxBundleBytes {
-		return nil, ErrBundleTooLarge
-	}
-	return data, nil
-}
-
-// integrityError reports an error that means the stored bytes are bad, as
-// opposed to a store or key service that could not be reached.
-func integrityError(err error) bool {
 	var refusal *skillhash.Refusal
 	for _, target := range []error{
 		seal.ErrCorrupt, seal.ErrLimitExceeded, seal.ErrRange, seal.ErrInvalidFrameSize, seal.ErrUnknownLength,
-		natsx.ErrNoWorkspaceKey, natsx.ErrWorkspaceKeyMismatch,
-		keyring.ErrInvalidWrappedDEK, keyring.ErrUnwrapFailed,
+		natsx.ErrNoWorkspaceKey, natsx.ErrWorkspaceKeyMismatch, keyring.ErrInvalidWrappedDEK,
 		jetstream.ErrDigestMismatch,
 		ErrHashMismatch, ErrNotGzip, ErrMalformedBundle, ErrUnsafeBundle, ErrBundleTooLarge,
 	} {
@@ -350,10 +511,36 @@ func integrityError(err error) bool {
 	return errors.As(err, &refusal)
 }
 
-// objectName is a bundle's key in the skill bucket: "sha256/<hex>". The hash
-// is validated before any caller reaches here.
-func objectName(hash string) string {
-	return strings.Replace(hash, ":", "/", 1)
+func isKeyServiceError(err error) bool {
+	for _, target := range []error{
+		natsx.ErrKeyManagerRequired,
+		keyring.ErrKEKNotFound, keyring.ErrKEKDestroyed, keyring.ErrUnwrapFailed,
+		keyring.ErrPermissionDenied, keyring.ErrRateLimited, keyring.ErrTransient,
+		keyring.ErrClosed, keyring.ErrInvalidConfig, keyring.ErrInvalidKeyMaterial,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// errorReason classifies a store or key-service error into a bounded value for
+// a log field. The raw error is never logged.
+func errorReason(err error) string {
+	var jsErr jetstream.JetStreamError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, nats.ErrTimeout):
+		return "timeout"
+	case isKeyServiceError(err):
+		return "keys"
+	case errors.As(err, &jsErr), errors.Is(err, nats.ErrConnectionClosed),
+		errors.Is(err, nats.ErrNoResponders), errors.Is(err, nats.ErrBadSubscription),
+		errors.Is(err, nats.ErrDisconnected), errors.Is(err, nats.ErrStreamNotFound):
+		return "nats"
+	default:
+		return "other"
+	}
 }
 
 // packBundle renders a verified bundle in the form the store keeps.
@@ -363,4 +550,26 @@ func packBundle(fsys fs.FS) ([]byte, error) {
 		return nil, fmt.Errorf("skills: pack bundle for the shared store: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// resolveScope is the per-Resolve state the shared store keeps in the
+// context: once the store or its key service failed, the rest of the Resolve
+// goes straight to the source instead of waiting on the store per skill.
+type resolveScope struct{ storeDown atomic.Bool }
+
+type resolveScopeKey struct{}
+
+func withResolveScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, resolveScopeKey{}, &resolveScope{})
+}
+
+func storeSkipped(ctx context.Context) bool {
+	scope, ok := ctx.Value(resolveScopeKey{}).(*resolveScope)
+	return ok && scope.storeDown.Load()
+}
+
+func skipStore(ctx context.Context) {
+	if scope, ok := ctx.Value(resolveScopeKey{}).(*resolveScope); ok {
+		scope.storeDown.Store(true)
+	}
 }

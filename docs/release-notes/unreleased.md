@@ -83,27 +83,47 @@
 ### Skills: shared per-tenant skill store (R3 Task 15)
 
 - A run's approved skill bundles reload on any node. Loads go local cache,
-  then the tenant's shared store, then the source; a verified fetch is
-  written through to the store and the cache, and a cache hit makes sure the
-  run's own tenant store holds a copy. The store is a JetStream object store
-  per tenant key, `skills-<tenant key>`, keyed by bundle hash
-  (`sha256/<hex>`). Every object is sealed with a DEK under the tenant's KEK
-  (`agent-runtime-<tenant key>`, the workspace's envelope); NATS never holds a
-  plaintext bundle.
-- Retention is the bucket TTL (the object stream's MaxAge): 16 days, the
-  longest run (7 d) plus the longest hold (7 d) plus 2 days of margin. A load
-  that finds its stored copy older than 2 days writes it again.
-- Every read, from the cache or the store, re-verifies the hash. On a
-  mismatch or a failed decryption the copy is evicted, the new counter
-  `agentruntime.skills.store.integrity{layer}` (`cache`|`store`) goes up, a
-  fixed line is logged, and the same load goes on to the next layer, whose
-  bytes are verified too. Only when no layer delivers does the load fail,
-  with `skills.ErrIntegrity` wrapping the source's error. Store and
-  key-service failures are logged with a bounded `reason`
-  (`nats`|`keys`|`timeout`|`other`), never the raw error.
+  then the tenant's shared store, then the source. A bundle the tenant's own
+  load verified is written through to its store (one bounded write, skipped
+  when the store already holds a fresh copy). The store is a JetStream object
+  store per tenant key, `skills-<tenant key>`, keyed by bundle hash
+  (`sha256/<hex>`). Every object is sealed under the tenant's KEK
+  (`agent-runtime-<tenant key>`) with a DEK minted for that object; the
+  wrapped DEK and the plaintext size are written in the same single Put as
+  the data. The DEK scope `skill.bundles` can never equal a thread id. NATS
+  never holds a plaintext bundle.
+- **The local skill cache is per tenant**: `<SKILL_CACHE_DIR>/<tenant
+  key>/<hex>`, owner-only. A hash is not a capability: tenant B naming
+  tenant A's hash gets A's bundle from neither the cache nor A's store.
+  Entries of the old layout are removed at startup. Every cache read
+  re-hashes the entry and serves an in-memory copy of exactly the verified
+  files, so removal or replacement never disturbs a reader.
+- Retention is the bucket TTL (the object stream's MaxAge): 16 days. A load
+  rewrites its stored copy once it is 12 h old (with 1 h of clock-skew
+  allowance against the server's timestamp), so a copy outlives the longest
+  run (7 d) plus the longest hold (7 d) with 35 h of margin.
+- Every bundle returned is re-hashed. A bad cached copy, or a stored copy
+  that fails twice on the same object version (it does not decrypt, its
+  digest or hash does not match), is evicted, counted on
+  `agentruntime.skills.store.integrity{layer}` and logged, and the same load
+  goes on to the next layer. `skills.ErrIntegrity` (wrapping the source's
+  error) is returned only when no layer delivers. A key-service error,
+  including a refused unwrap, or a read that overlapped a rewrite, never
+  evicts. New counter `agentruntime.skills.store.result{result}`
+  (`hit|miss|fallback|unavailable|write_failed`). Store layer deadline 10 s,
+  write 5 s; after a store or key failure the rest of the Resolve skips the
+  store.
+- Log lines are fixed messages with only `layer` and `reason`
+  (`nats|keys|timeout|other`), both now on the log allow-list: no skill name,
+  hash, tenant key or raw error. The hash-mismatch warning no longer names
+  the skill or the hashes.
 - `skills.Source.Fetch` and `skills.Resolve` take the run's verified tenant
   key. Without a key manager the store is disabled (logged once at startup)
   and loads behave as before. `SKILL_SOURCE=dir` is not wrapped.
+- **Known gap (owner decision pending):** sandbox node identities share the
+  core's NATS account and can publish to `$O.skills-*` and purge
+  `OBJ_skills-*` (they can read only ciphertext). The fix is a separate
+  account for the skill store.
 - **R5:** the tenant shred must purge `skills-<tenant key>` as well as
   `ws-<tenant key>`.
 

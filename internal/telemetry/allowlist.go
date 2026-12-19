@@ -157,13 +157,14 @@ var allowList = []allowEntry{
 	{"image", false, false, true},
 	{"decision", false, false, true},
 	{"typ", false, false, true},
-	{"reason", false, false, true},
+	{"reason", false, true, true},
 	{"signal", false, false, true},
 	{"kind", false, false, true},
 	{"state", false, false, true},
 	{"age", false, false, true},
 	{"source", false, false, true},
-	{"layer", false, false, true},
+	{"layer", false, true, true},
+	{"result", false, false, true},
 }
 
 // Allowed reports whether key may leave through sig's sink. Unknown keys are

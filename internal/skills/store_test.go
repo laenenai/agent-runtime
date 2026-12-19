@@ -3,6 +3,7 @@ package skills_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +20,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -45,6 +47,12 @@ func (s *countingSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Sk
 		return nil, skills.ErrFetchFailed
 	}
 	return s.inner.Fetch(ctx, tk, ref)
+}
+
+// productionLogger is the logger the runtime installs (telemetry's handler,
+// with its attribute allow-list) writing JSON to w.
+func productionLogger(w *bytes.Buffer) *slog.Logger {
+	return slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug})))
 }
 
 // storeWorld is one JetStream and key manager shared by several "nodes", each
@@ -79,18 +87,31 @@ func newStoreWorld(t *testing.T) *storeWorld {
 
 func (w *storeWorld) ref() authn.SkillRef { return refFor("demo", w.hash, w.url) }
 
-// node returns a fresh node: an empty local cache, the signed-URL source
-// behind a countingSource, and the shared store in front of both.
-func (w *storeWorld) node(t *testing.T, now func() time.Time) (skills.Source, *countingSource, *skills.Cache) {
+type nodeOpts struct {
+	cache *skills.Cache
+	keys  keyring.KeyManager
+	now   func() time.Time
+}
+
+// node returns a node: a local cache (fresh unless given), the signed-URL
+// source behind a countingSource, and the shared store in front of both.
+func (w *storeWorld) node(t *testing.T, opts nodeOpts) (skills.Source, *countingSource, *skills.Cache) {
 	t.Helper()
-	cache := mustCache(t)
+	cache := opts.cache
+	if cache == nil {
+		cache = mustCache(t)
+	}
+	keys := opts.keys
+	if keys == nil {
+		keys = w.km
+	}
 	inner := &countingSource{inner: newSignedSource(t, []string{w.host}, cache, w.logs)}
 	src := skills.WithSharedStore(inner, skills.StoreConfig{
 		JS:     w.js,
-		Keys:   w.km,
+		Keys:   keys,
 		Cache:  cache,
-		Logger: newSignedSourceLogger(w.logs),
-		Now:    now,
+		Logger: productionLogger(w.logs),
+		Now:    opts.now,
 	})
 	return src, inner, cache
 }
@@ -106,14 +127,83 @@ func (w *storeWorld) rawStore(t *testing.T, tk tenancy.Key) jetstream.ObjectStor
 	return raw
 }
 
-func integrityCount(collect func() []telemetry.TestMetricPoint, layer string) int64 {
+// stored reports whether the tenant's bucket holds the bundle's object.
+func (w *storeWorld) stored(t *testing.T, tk tenancy.Key) bool {
+	t.Helper()
+	raw, err := w.js.ObjectStore(w.ctx, natsx.SkillBucketName(tk))
+	if errors.Is(err, jetstream.ErrBucketNotFound) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("raw store: %v", err)
+	}
+	_, err = raw.GetInfo(w.ctx, w.objectName())
+	if errors.Is(err, jetstream.ErrObjectNotFound) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	return true
+}
+
+func (w *storeWorld) nuid(t *testing.T, tk tenancy.Key) string {
+	t.Helper()
+	info, err := w.rawStore(t, tk).GetInfo(w.ctx, w.objectName())
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	return info.NUID
+}
+
+// corruptStored rewrites the tenant's stored object with one byte flipped,
+// keeping its metadata (and so its wrapped DEK).
+func (w *storeWorld) corruptStored(t *testing.T, tk tenancy.Key) { w.corruptStoredAt(t, tk, 2) }
+
+// corruptStoredAt flips the byte at len/div of the stored object.
+func (w *storeWorld) corruptStoredAt(t *testing.T, tk tenancy.Key, div int) {
+	t.Helper()
+	raw := w.rawStore(t, tk)
+	info, err := raw.GetInfo(w.ctx, w.objectName())
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	stored, err := raw.GetBytes(w.ctx, w.objectName())
+	if err != nil {
+		t.Fatalf("raw bytes: %v", err)
+	}
+	stored[len(stored)/div] ^= 0xff
+	if _, err := raw.Put(w.ctx, jetstream.ObjectMeta{Name: w.objectName(), Metadata: info.Metadata}, bytes.NewReader(stored)); err != nil {
+		t.Fatalf("corrupt: %v", err)
+	}
+}
+
+// storedIsGood reads the tenant's stored object through a fresh node whose
+// source is down: it loads only if the store holds a good copy.
+func (w *storeWorld) storedIsGood(t *testing.T, tk tenancy.Key) bool {
+	t.Helper()
+	src, inner, _ := w.node(t, nodeOpts{})
+	inner.fail.Store(true)
+	_, err := src.Fetch(w.ctx, tk, w.ref())
+	return err == nil && inner.calls.Load() == 0
+}
+
+func metricCount(collect func() []telemetry.TestMetricPoint, name, label, value string) int64 {
 	var n int64
 	for _, p := range collect() {
-		if p.Name == "agentruntime.skills.store.integrity" && p.Labels["layer"] == layer {
+		if p.Name == name && p.Labels[label] == value {
 			n += p.Value
 		}
 	}
 	return n
+}
+
+func integrityCount(collect func() []telemetry.TestMetricPoint, layer string) int64 {
+	return metricCount(collect, "agentruntime.skills.store.integrity", "layer", layer)
+}
+
+func resultCount(collect func() []telemetry.TestMetricPoint, result string) int64 {
+	return metricCount(collect, "agentruntime.skills.store.result", "result", result)
 }
 
 // TestSharedStoreReplayOnFreshNode (R3 Task 15): a replay on a node with an
@@ -121,7 +211,7 @@ func integrityCount(collect func() []telemetry.TestMetricPoint, layer string) in
 // shared store with the same hash and the same files.
 func TestSharedStoreReplayOnFreshNode(t *testing.T) {
 	w := newStoreWorld(t)
-	first, firstInner, _ := w.node(t, nil)
+	first, firstInner, _ := w.node(t, nodeOpts{})
 	refs := []authn.SkillRef{w.ref()}
 	original, err := skills.Resolve(w.ctx, first, testTenant, refs)
 	if err != nil {
@@ -131,7 +221,7 @@ func TestSharedStoreReplayOnFreshNode(t *testing.T) {
 		t.Fatalf("first load source fetches = %d, want 1", firstInner.calls.Load())
 	}
 
-	fresh, freshInner, freshCache := w.node(t, nil)
+	fresh, freshInner, freshCache := w.node(t, nodeOpts{})
 	freshInner.fail.Store(true)
 	replayed, err := skills.Resolve(w.ctx, fresh, testTenant, refs)
 	if err != nil {
@@ -151,128 +241,138 @@ func TestSharedStoreReplayOnFreshNode(t *testing.T) {
 	if got != want {
 		t.Errorf("replayed digest = %s, want the journaled %s", got, want)
 	}
-	if _, ok := freshCache.Get(w.hash); !ok {
-		t.Error("the bundle read from the store is not in the fresh node's cache")
+	if _, ok, err := freshCache.Get(testTenant, w.hash); !ok || err != nil {
+		t.Errorf("the bundle read from the store is not in the fresh node's cache: %v", err)
 	}
 }
 
-// TestSharedStoreWriteThrough (R3 Task 15): a verified fetch writes the bundle
-// to skills-<tenant key> under its hash, sealed: the raw stored bytes are not
-// the plaintext bundle and do not contain its files.
+// TestSharedStoreWriteThrough (R3 Task 15, Kin review M6): a verified fetch
+// writes the bundle to skills-<tenant key> under its hash, sealed. No raw
+// object in the bucket contains the plaintext, and the metadata carries only
+// the wrapped DEK and the size: no skill name and no hash.
 func TestSharedStoreWriteThrough(t *testing.T) {
 	w := newStoreWorld(t)
-	src, _, cache := w.node(t, nil)
+	src, _, cache := w.node(t, nodeOpts{})
 	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if _, ok := cache.Get(w.hash); !ok {
+	if _, ok, _ := cache.Get(testTenant, w.hash); !ok {
 		t.Error("the verified bundle is not in the local cache")
 	}
 	raw := w.rawStore(t, testTenant)
-	stored, err := raw.GetBytes(w.ctx, w.objectName())
+	infos, err := raw.List(w.ctx)
 	if err != nil {
-		t.Fatalf("stored object %s: %v", w.objectName(), err)
+		t.Fatalf("list: %v", err)
 	}
-	if bytes.Equal(stored, w.bundle) {
-		t.Fatal("the stored object is the plaintext bundle")
+	if len(infos) != 1 || infos[0].Name != w.objectName() {
+		t.Fatalf("bucket objects = %d, want exactly %s", len(infos), w.objectName())
 	}
-	if bytes.Contains(stored, []byte(storeMarker)) {
-		t.Fatal("the stored object contains the bundle's plaintext")
-	}
-	info, err := raw.GetInfo(w.ctx, w.objectName())
-	if err != nil {
-		t.Fatalf("info: %v", err)
-	}
-	for key, value := range info.Metadata {
-		if strings.Contains(key+value, storeMarker) {
-			t.Errorf("metadata %q carries the plaintext", key)
+	hexHash := strings.TrimPrefix(w.hash, "sha256:")
+	for _, info := range infos {
+		stored, err := raw.GetBytes(w.ctx, info.Name)
+		if err != nil {
+			t.Fatalf("raw bytes %s: %v", info.Name, err)
+		}
+		if bytes.Equal(stored, w.bundle) || bytes.Contains(stored, []byte(storeMarker)) {
+			t.Fatalf("object %s holds the plaintext", info.Name)
+		}
+		for key, value := range info.Metadata {
+			if key != "ar-wrapped-dek" && key != "ar-plaintext-bytes" {
+				t.Errorf("unexpected metadata key %q", key)
+			}
+			if strings.Contains(value, storeMarker) || strings.Contains(value, hexHash) || strings.Contains(value, "demo") {
+				t.Errorf("metadata %q carries content, the hash or the skill name", key)
+			}
+		}
+		if info.Description != "" || len(info.Headers) != 0 {
+			t.Errorf("object %s carries a description or headers", info.Name)
 		}
 	}
 }
 
-// TestSharedStoreCacheHitWritesThrough: a node's cache is shared by tenants,
-// so a load that hits the cache still makes sure the run's own tenant store
-// holds the bundle; a replay of that run elsewhere depends on it.
-func TestSharedStoreCacheHitWritesThrough(t *testing.T) {
+// TestSharedStoreWritesOnlyOwnFetch (Kin review I5): the cache is per tenant,
+// so tenant B on the same node does not hit tenant A's entry; B's store gets
+// the bundle only from B's own verified fetch.
+func TestSharedStoreWritesOnlyOwnFetch(t *testing.T) {
 	w := newStoreWorld(t)
-	src, inner, _ := w.node(t, nil)
+	src, inner, _ := w.node(t, nodeOpts{})
 	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("tenant A fetch: %v", err)
+	}
+	if w.stored(t, otherTenant) {
+		t.Fatal("tenant A's fetch wrote to tenant B's store")
 	}
 	if _, err := src.Fetch(w.ctx, otherTenant, w.ref()); err != nil {
 		t.Fatalf("tenant B fetch: %v", err)
 	}
-	if inner.calls.Load() != 1 {
-		t.Errorf("source fetches = %d, want 1: tenant B hit the cache", inner.calls.Load())
+	if inner.calls.Load() != 2 {
+		t.Errorf("source fetches = %d, want 2: tenant B fetched for itself", inner.calls.Load())
 	}
-	if _, err := w.rawStore(t, otherTenant).GetInfo(w.ctx, w.objectName()); err != nil {
-		t.Fatalf("tenant B's store lacks the bundle after a cache hit: %v", err)
+	if !w.stored(t, otherTenant) {
+		t.Fatal("tenant B's own verified fetch was not written to its store")
 	}
 }
 
-// TestSharedStoreRefreshesAgingObject: a load that finds its stored bundle
-// older than the refresh age writes it again, so the retention is measured
-// from the latest run's load.
+// TestSharedStoreHashIsNoCapability (Kin review I5): tenant B naming tenant
+// A's hash gets A's bundle from neither the node's cache nor A's store, and
+// nothing of A's lands in B's store.
+func TestSharedStoreHashIsNoCapability(t *testing.T) {
+	w := newStoreWorld(t)
+	src, inner, cache := w.node(t, nodeOpts{})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("tenant A fetch: %v", err)
+	}
+
+	inner.fail.Store(true)
+	if _, err := src.Fetch(w.ctx, otherTenant, w.ref()); !errors.Is(err, skills.ErrFetchFailed) {
+		t.Fatalf("tenant B on A's node = %v, want the source's failure", err)
+	}
+	fresh, freshInner, _ := w.node(t, nodeOpts{})
+	freshInner.fail.Store(true)
+	if _, err := fresh.Fetch(w.ctx, otherTenant, w.ref()); !errors.Is(err, skills.ErrFetchFailed) {
+		t.Fatalf("tenant B on a fresh node = %v, want the source's failure", err)
+	}
+	if w.stored(t, otherTenant) {
+		t.Fatal("tenant B's store holds tenant A's bundle")
+	}
+
+	// The signed-URL source's own cache shortcut is per tenant too: B with a
+	// URL the source refuses does not get A's cached bundle.
+	direct := newSignedSource(t, []string{w.host}, cache, nil)
+	if _, err := direct.Fetch(w.ctx, otherTenant, refFor("demo", w.hash, "https://not-allowed.example/x")); !errors.Is(err, skills.ErrHostNotAllowed) {
+		t.Fatalf("signed-URL source for tenant B = %v, want ErrHostNotAllowed (no cache hit)", err)
+	}
+	if _, err := direct.Fetch(w.ctx, testTenant, refFor("demo", w.hash, "https://not-allowed.example/x")); err != nil {
+		t.Fatalf("signed-URL source for tenant A = %v, want its cache hit", err)
+	}
+}
+
+// TestSharedStoreRefreshesAgingObject (Kin review I4): a load that finds its
+// stored copy older than the refresh age (with the skew allowance) writes it
+// again; a younger copy is left alone.
 func TestSharedStoreRefreshesAgingObject(t *testing.T) {
 	w := newStoreWorld(t)
-	src, _, _ := w.node(t, nil)
+	src, _, _ := w.node(t, nodeOpts{})
 	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	raw := w.rawStore(t, testTenant)
-	before, err := raw.GetInfo(w.ctx, w.objectName())
-	if err != nil {
-		t.Fatalf("info: %v", err)
-	}
+	before := w.nuid(t, testTenant)
 
-	recent, _, _ := w.node(t, func() time.Time { return time.Now().Add(time.Hour) })
+	recent, _, _ := w.node(t, nodeOpts{now: func() time.Time { return time.Now().Add(time.Hour) }})
 	if _, err := recent.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("recent fetch: %v", err)
 	}
-	if info, _ := raw.GetInfo(w.ctx, w.objectName()); info == nil || info.NUID != before.NUID {
+	if w.nuid(t, testTenant) != before {
 		t.Error("a load within the refresh age rewrote the object")
 	}
 
-	later, _, _ := w.node(t, func() time.Time { return time.Now().Add(natsx.SkillStoreRefreshAge + time.Hour) })
+	later, _, _ := w.node(t, nodeOpts{now: func() time.Time { return time.Now().Add(12 * time.Hour) }})
 	if _, err := later.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("later fetch: %v", err)
 	}
-	after, err := raw.GetInfo(w.ctx, w.objectName())
-	if err != nil {
-		t.Fatalf("info after refresh: %v", err)
+	if w.nuid(t, testTenant) == before {
+		t.Error("a load at the refresh age did not rewrite the object")
 	}
-	if after.NUID == before.NUID {
-		t.Error("a load past the refresh age did not rewrite the object")
-	}
-}
-
-// corruptStored flips one byte in the middle of the tenant's stored object,
-// keeping its metadata (and so its wrapped DEK).
-func (w *storeWorld) corruptStored(t *testing.T, tk tenancy.Key) {
-	t.Helper()
-	raw := w.rawStore(t, tk)
-	info, err := raw.GetInfo(w.ctx, w.objectName())
-	if err != nil {
-		t.Fatalf("info: %v", err)
-	}
-	stored, err := raw.GetBytes(w.ctx, w.objectName())
-	if err != nil {
-		t.Fatalf("raw bytes: %v", err)
-	}
-	stored[len(stored)/2] ^= 0xff
-	if _, err := raw.Put(w.ctx, jetstream.ObjectMeta{Name: w.objectName(), Metadata: info.Metadata}, bytes.NewReader(stored)); err != nil {
-		t.Fatalf("corrupt: %v", err)
-	}
-}
-
-// storedIsGood reads the tenant's stored object through a fresh node whose
-// source is down: it loads only if the store holds a good copy.
-func (w *storeWorld) storedIsGood(t *testing.T, tk tenancy.Key) bool {
-	t.Helper()
-	src, inner, _ := w.node(t, nil)
-	inner.fail.Store(true)
-	_, err := src.Fetch(w.ctx, tk, w.ref())
-	return err == nil && inner.calls.Load() == 0
 }
 
 // TestSharedStoreIntegrity (R3 Task 15, lead review): corrupted stored bytes,
@@ -285,7 +385,7 @@ func TestSharedStoreIntegrity(t *testing.T) {
 	collect, restore := telemetry.InstallTestMetricReader()
 	t.Cleanup(restore)
 	w := newStoreWorld(t)
-	seed, _, _ := w.node(t, nil)
+	seed, _, _ := w.node(t, nodeOpts{})
 	if _, err := seed.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("seed fetch: %v", err)
 	}
@@ -294,7 +394,7 @@ func TestSharedStoreIntegrity(t *testing.T) {
 		w.corruptStored(t, testTenant)
 		before := integrityCount(collect, "store")
 
-		src, inner, _ := w.node(t, nil)
+		src, inner, _ := w.node(t, nodeOpts{})
 		fsys, err := src.Fetch(w.ctx, testTenant, w.ref())
 		if err != nil {
 			t.Fatalf("fetch with a corrupted stored bundle = %v, want the source's verified bundle", err)
@@ -314,11 +414,11 @@ func TestSharedStoreIntegrity(t *testing.T) {
 	})
 
 	t.Run("cache", func(t *testing.T) {
-		src, inner, cache := w.node(t, nil)
+		src, inner, cache := w.node(t, nodeOpts{})
 		if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 			t.Fatalf("warm the cache: %v", err)
 		}
-		entry := filepath.Join(cache.Dir(), strings.TrimPrefix(w.hash, "sha256:"))
+		entry := filepath.Join(cache.Dir(), testTenant.String(), strings.TrimPrefix(w.hash, "sha256:"))
 		if err := os.WriteFile(filepath.Join(entry, "SKILL.md"), []byte("---\nname: demo\ndescription: Tampered.\n---\n"), 0o600); err != nil {
 			t.Fatalf("corrupt cache: %v", err)
 		}
@@ -342,9 +442,9 @@ func TestSharedStoreIntegrity(t *testing.T) {
 		if got := integrityCount(collect, "store"); got != beforeStore+1 {
 			t.Errorf("integrity{layer=store} = %d, want %d", got, beforeStore+1)
 		}
-		cached, ok := cache.Get(w.hash)
-		if !ok {
-			t.Fatal("no cache entry after the load")
+		cached, ok, err := cache.Get(testTenant, w.hash)
+		if !ok || err != nil {
+			t.Fatalf("no good cache entry after the load: %v", err)
 		}
 		if body, err := fs.ReadFile(cached, "SKILL.md"); err != nil || !strings.Contains(string(body), storeMarker) {
 			t.Errorf("cache entry after the load = %q, %v; want the bad copy replaced", body, err)
@@ -357,7 +457,7 @@ func TestSharedStoreIntegrity(t *testing.T) {
 	t.Run("source fails too", func(t *testing.T) {
 		w.corruptStored(t, testTenant)
 		before := integrityCount(collect, "store")
-		src, inner, _ := w.node(t, nil)
+		src, inner, _ := w.node(t, nodeOpts{})
 		inner.fail.Store(true)
 		_, err := src.Fetch(w.ctx, testTenant, w.ref())
 		if !errors.Is(err, skills.ErrIntegrity) || !errors.Is(err, skills.ErrFetchFailed) {
@@ -369,8 +469,8 @@ func TestSharedStoreIntegrity(t *testing.T) {
 		if got := integrityCount(collect, "store"); got != before+1 {
 			t.Errorf("integrity{layer=store} = %d, want %d", got, before+1)
 		}
-		if _, err := w.rawStore(t, testTenant).GetInfo(w.ctx, w.objectName()); !errors.Is(err, jetstream.ErrObjectNotFound) {
-			t.Errorf("corrupted object after the failure: %v, want it evicted", err)
+		if w.stored(t, testTenant) {
+			t.Error("the corrupted object was not evicted")
 		}
 	})
 
@@ -378,85 +478,202 @@ func TestSharedStoreIntegrity(t *testing.T) {
 	if !strings.Contains(logs, "skills: stored skill bundle failed its integrity check; evicted") {
 		t.Errorf("no fixed integrity log line in %q", logs)
 	}
-	if strings.Contains(logs, storeMarker) || strings.Contains(logs, w.url) {
-		t.Errorf("logs carry bundle content or the URL: %q", logs)
+	if !strings.Contains(logs, `"layer":"store"`) || !strings.Contains(logs, `"layer":"cache"`) {
+		t.Errorf("the production handler dropped the layer field: %q", logs)
+	}
+	for _, leak := range []string{storeMarker, w.url, strings.TrimPrefix(w.hash, "sha256:"), `"demo"`, testTenant.String()} {
+		if strings.Contains(logs, leak) {
+			t.Errorf("logs carry %q: %q", leak, logs)
+		}
 	}
 }
 
-// failingKeys is a key manager whose DEK minting fails with an error that
-// names the tenant's KEK, as a key-service error can.
-type failingKeys struct{ keyring.KeyManager }
+// refusingKeys is a key manager whose unwrap is refused by policy, as OpenBao
+// reports a "disallowed by policy" decrypt: keyring.ErrUnwrapFailed.
+type refusingKeys struct{ keyring.KeyManager }
 
-func (f failingKeys) GenerateDEK(_ context.Context, kekID keyring.KEKID, _ keyring.KeyID) (keyring.DEK, keyring.WrappedDEK, error) {
+func (refusingKeys) UnwrapDEK(context.Context, keyring.WrappedDEK) (keyring.DEK, error) {
+	return keyring.DEK{}, fmt.Errorf("%w: refused", keyring.ErrUnwrapFailed)
+}
+
+// TestSharedStoreKeyRefusalDoesNotEvict (Kin review I2): a key-service
+// refusal is the store being unavailable, never a content failure. The shared
+// copy stays, nothing is counted as corrupt, and the load uses the source.
+func TestSharedStoreKeyRefusalDoesNotEvict(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	w := newStoreWorld(t)
+	seed, _, _ := w.node(t, nodeOpts{})
+	if _, err := seed.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("seed fetch: %v", err)
+	}
+	before := w.nuid(t, testTenant)
+	beforeStore := integrityCount(collect, "store")
+
+	src, inner, _ := w.node(t, nodeOpts{keys: refusingKeys{w.km}})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if inner.calls.Load() != 1 {
+		t.Errorf("source fetches = %d, want 1", inner.calls.Load())
+	}
+	if !w.stored(t, testTenant) || w.nuid(t, testTenant) != before {
+		t.Error("a refused unwrap removed or replaced the shared copy")
+	}
+	if got := integrityCount(collect, "store"); got != beforeStore {
+		t.Errorf("integrity{layer=store} = %d, want %d: a refusal is not corruption", got, beforeStore)
+	}
+	if got := resultCount(collect, "unavailable"); got < 1 {
+		t.Errorf("result{unavailable} = %d, want the refusal counted", got)
+	}
+}
+
+// TestSharedStoreRewriteDuringReadDoesNotEvict (Kin review I2): a content
+// failure on a read that overlapped a rewrite is not confirmed, because the
+// object is no longer the version that was read. The load falls through to
+// the source without evicting the newer object.
+func TestSharedStoreRewriteDuringReadDoesNotEvict(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	w := newStoreWorld(t)
+	seed, _, _ := w.node(t, nodeOpts{})
+	if _, err := seed.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("seed fetch: %v", err)
+	}
+	w.corruptStored(t, testTenant)
+	beforeStore := integrityCount(collect, "store")
+
+	src, inner, _ := w.node(t, nodeOpts{})
+	var rewritten string
+	skills.SetAfterStoreReadForTest(src, func() {
+		// Another writer lands a new version (here also unreadable, so the
+		// second read fails too) between the two reads.
+		w.corruptStoredAt(t, testTenant, 3)
+		rewritten = w.nuid(t, testTenant)
+	})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if inner.calls.Load() != 1 {
+		t.Errorf("source fetches = %d, want 1", inner.calls.Load())
+	}
+	if got := integrityCount(collect, "store"); got != beforeStore {
+		t.Errorf("integrity{layer=store} = %d, want %d: an unconfirmed failure is not evicted", got, beforeStore)
+	}
+	if !w.stored(t, testTenant) {
+		t.Fatal("the rewritten object was evicted")
+	}
+	if got := w.nuid(t, testTenant); got != rewritten && !w.storedIsGood(t, testTenant) {
+		t.Errorf("the stored object is neither the rewrite nor a good copy")
+	}
+}
+
+// failingWrites is a key manager whose DEK minting fails with an error that
+// names the tenant's KEK and bucket, as a key-service error can.
+type failingWrites struct{ keyring.KeyManager }
+
+func (failingWrites) GenerateDEK(_ context.Context, kekID keyring.KEKID, _ keyring.KeyID) (keyring.DEK, keyring.WrappedDEK, error) {
 	return keyring.DEK{}, keyring.WrappedDEK{}, fmt.Errorf("kek %s in bucket skills-%s: %w", kekID, testTenant, keyring.ErrKEKNotFound)
 }
 
-// TestSharedStoreLogsNoIdentifiers (lead review): a store or key-service
-// failure is logged with a fixed message and a bounded reason, never the raw
-// error, which can carry the tenant key in a bucket name, subject or KEK id.
+// TestSharedStoreLogsNoIdentifiers (lead and Kin review I7): through the
+// production log handler, a store or key-service failure is a fixed message
+// with a bounded reason. No raw error, tenant key, skill name or hash.
 func TestSharedStoreLogsNoIdentifiers(t *testing.T) {
 	w := newStoreWorld(t)
-	cache := mustCache(t)
-	inner := newSignedSource(t, []string{w.host}, cache, nil)
-	src := skills.WithSharedStore(inner, skills.StoreConfig{
-		JS:     w.js,
-		Keys:   failingKeys{w.km},
-		Cache:  cache,
-		Logger: newSignedSourceLogger(w.logs),
-	})
+	src, _, _ := w.node(t, nodeOpts{keys: failingWrites{w.km}})
 	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("fetch: %v (a failed store write must not fail the load)", err)
 	}
-	logs := w.logs.String()
-	if !strings.Contains(logs, "skills: shared skill store write failed") || !strings.Contains(logs, "reason=keys") {
-		t.Fatalf("want the fixed write-failed line with reason=keys, got %q", logs)
+	var found bool
+	for _, line := range strings.Split(strings.TrimSpace(w.logs.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		if rec["msg"] == "skills: shared skill store write failed" {
+			found = true
+			if rec["reason"] != "keys" {
+				t.Errorf("write-failed reason = %v, want keys", rec["reason"])
+			}
+		}
+		for key, value := range rec {
+			text := fmt.Sprint(value)
+			for _, leak := range []string{testTenant.String(), strings.TrimPrefix(w.hash, "sha256:"), "demo"} {
+				if strings.Contains(text, leak) {
+					t.Errorf("log attr %s carries %q: %q", key, leak, line)
+				}
+			}
+			if key == "err" || key == "skill" || key == "hash" {
+				t.Errorf("log line carries %s: %q", key, line)
+			}
+		}
 	}
-	if strings.Contains(logs, testTenant.String()) {
-		t.Errorf("logs carry the tenant key: %q", logs)
-	}
-	if strings.Contains(logs, "err=") {
-		t.Errorf("logs carry a raw error: %q", logs)
+	if !found {
+		t.Fatalf("no write-failed line in %q", w.logs.String())
 	}
 }
 
-// TestSharedStoreTenantIsolation (R3 Task 15): a bundle stored for tenant A is
-// never read by tenant B. B's load goes to its own store (empty) and then the
-// source; A's object copied into B's bucket does not open under B's KEK.
-func TestSharedStoreTenantIsolation(t *testing.T) {
+// TestSharedStoreResultCounter (Kin review M5): store lookups and writes are
+// counted by bounded result.
+func TestSharedStoreResultCounter(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
 	w := newStoreWorld(t)
-	seed, _, _ := w.node(t, nil)
-	if _, err := seed.Fetch(w.ctx, testTenant, w.ref()); err != nil {
-		t.Fatalf("tenant A fetch: %v", err)
+	src, _, _ := w.node(t, nodeOpts{})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v", err)
 	}
+	fresh, _, _ := w.node(t, nodeOpts{})
+	if _, err := fresh.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fresh fetch: %v", err)
+	}
+	broken, _, _ := w.node(t, nodeOpts{keys: failingWrites{w.km}})
+	if _, err := broken.Fetch(w.ctx, otherTenant, w.ref()); err != nil {
+		t.Fatalf("broken fetch: %v", err)
+	}
+	for result, want := range map[string]int64{"miss": 2, "hit": 1, "write_failed": 1} {
+		if got := resultCount(collect, result); got != want {
+			t.Errorf("result{%s} = %d, want %d", result, got, want)
+		}
+	}
+}
 
-	src, inner, _ := w.node(t, nil)
-	inner.fail.Store(true)
-	if _, err := src.Fetch(w.ctx, otherTenant, w.ref()); !errors.Is(err, skills.ErrFetchFailed) {
-		t.Fatalf("tenant B fetch = %v, want the source's failure: A's store is not B's", err)
+// TestSharedStoreSkippedAfterFailure (Kin review M1): once the store or its
+// key service failed in a Resolve, the rest of that Resolve does not wait on
+// the store again.
+func TestSharedStoreSkippedAfterFailure(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	w := newStoreWorld(t)
+	root := t.TempDir()
+	var refs []authn.SkillRef
+	for _, name := range []string{"alpha", "beta"} {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		doc := "---\nname: " + name + "\ndescription: Demonstrate.\n---\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hashed, err := skillhash.FromDir(os.DirFS(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, authn.SkillRef{Name: name, Hash: hashed.Hash})
 	}
-	if inner.calls.Load() != 1 {
-		t.Errorf("tenant B source fetches = %d, want 1", inner.calls.Load())
+	src := skills.WithSharedStore(skills.NewDirSource(root), skills.StoreConfig{
+		JS: w.js, Keys: failingWrites{w.km}, Cache: mustCache(t), Logger: productionLogger(w.logs),
+	})
+	if _, err := skills.Resolve(w.ctx, src, testTenant, refs); err != nil {
+		t.Fatalf("Resolve: %v", err)
 	}
-	rawB := w.rawStore(t, otherTenant)
-	if _, err := rawB.GetInfo(w.ctx, w.objectName()); !errors.Is(err, jetstream.ErrObjectNotFound) {
-		t.Errorf("tenant B's store holds the bundle: %v", err)
+	if got := resultCount(collect, "miss") + resultCount(collect, "hit"); got != 1 {
+		t.Errorf("store lookups = %d, want 1: the second skill skips a failed store", got)
 	}
-
-	// Relocation: A's sealed object, with its metadata, copied into B's bucket.
-	rawA := w.rawStore(t, testTenant)
-	info, err := rawA.GetInfo(w.ctx, w.objectName())
-	if err != nil {
-		t.Fatalf("A info: %v", err)
-	}
-	stored, err := rawA.GetBytes(w.ctx, w.objectName())
-	if err != nil {
-		t.Fatalf("A bytes: %v", err)
-	}
-	if _, err := rawB.Put(w.ctx, jetstream.ObjectMeta{Name: w.objectName(), Metadata: info.Metadata}, bytes.NewReader(stored)); err != nil {
-		t.Fatalf("copy into B: %v", err)
-	}
-	if _, err := src.Fetch(w.ctx, otherTenant, w.ref()); err == nil {
-		t.Fatal("tenant B loaded tenant A's relocated object")
+	if got := resultCount(collect, "write_failed"); got != 1 {
+		t.Errorf("result{write_failed} = %d, want 1", got)
 	}
 }
 
@@ -481,20 +698,15 @@ func TestSharedStoreDisabled(t *testing.T) {
 	}
 }
 
-// TestSharedStoreRefusesZeroTenant: the store is addressed only by a verified
-// tenant key; a load without one is refused rather than sent to a shared
-// bucket.
+// TestSharedStoreRefusesZeroTenant: the store and cache are addressed only by
+// a verified tenant key; a load without one is refused.
 func TestSharedStoreRefusesZeroTenant(t *testing.T) {
 	w := newStoreWorld(t)
-	src, inner, _ := w.node(t, nil)
+	src, inner, _ := w.node(t, nodeOpts{})
 	if _, err := src.Fetch(w.ctx, tenancy.Key{}, w.ref()); !errors.Is(err, natsx.ErrInvalidID) {
 		t.Fatalf("zero tenant fetch = %v, want ErrInvalidID", err)
 	}
 	if inner.calls.Load() != 0 {
 		t.Errorf("source fetches = %d, want 0", inner.calls.Load())
 	}
-}
-
-func newSignedSourceLogger(w *bytes.Buffer) *slog.Logger {
-	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }

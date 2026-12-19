@@ -183,8 +183,8 @@ func TestEncryptedSkillBundleDecrypted(t *testing.T) {
 }
 
 // TestHashMismatchRefused proves a bundle whose content does not hash to the
-// approved version is refused, and that the warning names the skill and both
-// hashes without the URL.
+// approved version is refused, and that the warning is a fixed message with no
+// URL, skill name or hash.
 func TestHashMismatchRefused(t *testing.T) {
 	t.Parallel()
 
@@ -206,8 +206,16 @@ func TestHashMismatchRefused(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(logs.String(), "demo") || !strings.Contains(logs.String(), wrong) || !strings.Contains(logs.String(), bundleHash) {
-		t.Errorf("warning does not name the skill and both hashes: %s", logs.String())
+	// Kin review I7 (R3 Task 15): the warning is a fixed message. It names
+	// neither the skill nor a hash; the record's correlation id ties it to its
+	// run.
+	if !strings.Contains(logs.String(), "skills: bundle does not match its approved version") {
+		t.Errorf("no fixed hash-mismatch warning: %s", logs.String())
+	}
+	for _, forbidden := range []string{`"demo"`, "skill=demo", strings.TrimPrefix(wrong, "sha256:"), strings.TrimPrefix(bundleHash, "sha256:")} {
+		if strings.Contains(logs.String(), forbidden) {
+			t.Errorf("warning carries %q: %s", forbidden, logs.String())
+		}
 	}
 }
 

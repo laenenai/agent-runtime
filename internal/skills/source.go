@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
@@ -128,7 +129,7 @@ func NewSignedURLSource(cfg SourceConfig) *SignedURLSource {
 
 // Fetch downloads ref.URL unless ref.Hash is already cached, verifies the
 // bundle's canonical hash and installs it in the cache.
-func (s *SignedURLSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
+func (s *SignedURLSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
 	if err := validateNameHash(ref); err != nil {
 		return nil, err
 	}
@@ -136,8 +137,9 @@ func (s *SignedURLSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.Sk
 		return nil, fmt.Errorf("%w: skill URL is empty", ErrInvalidRef)
 	}
 	if s.cache != nil {
-		if fsys, ok := s.cache.Get(ref.Hash); ok {
-			return fsys, nil
+		fsys, ok, err := cachedBundle(ctx, s.cache, tk, ref, s.logger)
+		if err != nil || ok {
+			return fsys, err
 		}
 	}
 
@@ -145,7 +147,7 @@ func (s *SignedURLSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.Sk
 	if err != nil {
 		return nil, err
 	}
-	return installBundle(ref, data, s.cache, s.logger)
+	return installBundle(tk, ref, data, s.cache, s.logger)
 }
 
 // read fetches the URL and returns at most maxBundleBytes. Every error it
@@ -311,8 +313,7 @@ func (s *DirSource) Fetch(_ context.Context, _ tenancy.Key, ref authn.SkillRef) 
 		return nil, fmt.Errorf("skills: hash %q: %w", ref.Name, err)
 	}
 	if hashed.Hash != ref.Hash {
-		slog.Warn("skills: bundle does not match its approved version",
-			"skill", ref.Name, "want", ref.Hash, "got", hashed.Hash)
+		slog.Warn(hashMismatchLog)
 		return nil, ErrHashMismatch
 	}
 	return fsys, nil
@@ -345,7 +346,7 @@ func NewEndpointSource(endpoint, token string, cache *Cache, logger *slog.Logger
 }
 
 // Fetch downloads, verifies and caches one skill bundle.
-func (s *EndpointSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
+func (s *EndpointSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
 	if err := validateNameHash(ref); err != nil {
 		return nil, err
 	}
@@ -353,8 +354,9 @@ func (s *EndpointSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.Ski
 		return nil, errors.New("skills: SKILLS_ENDPOINT is empty")
 	}
 	if s.cache != nil {
-		if fsys, ok := s.cache.Get(ref.Hash); ok {
-			return fsys, nil
+		fsys, ok, err := cachedBundle(ctx, s.cache, tk, ref, s.logger)
+		if err != nil || ok {
+			return fsys, err
 		}
 	}
 
@@ -384,7 +386,7 @@ func (s *EndpointSource) Fetch(ctx context.Context, _ tenancy.Key, ref authn.Ski
 	if int64(len(data)) > maxBundleBytes {
 		return nil, ErrBundleTooLarge
 	}
-	return installBundle(ref, data, s.cache, s.logger)
+	return installBundle(tk, ref, data, s.cache, s.logger)
 }
 
 // validateNameHash checks the parts of a reference every source uses. The name
@@ -401,7 +403,7 @@ func validateNameHash(ref authn.SkillRef) error {
 
 // installBundle extracts a downloaded bundle, verifies its canonical hash and
 // moves it into the cache. On any failure the temporary directory is removed.
-func installBundle(ref authn.SkillRef, data []byte, cache *Cache, logger *slog.Logger) (fs.FS, error) {
+func installBundle(tk tenancy.Key, ref authn.SkillRef, data []byte, cache *Cache, logger *slog.Logger) (fs.FS, error) {
 	var (
 		dir string
 		err error
@@ -432,25 +434,47 @@ func installBundle(ref authn.SkillRef, data []byte, cache *Cache, logger *slog.L
 		if logger == nil {
 			logger = slog.Default()
 		}
-		logger.Warn("skills: bundle does not match its approved version",
-			"skill", ref.Name, "want", ref.Hash, "got", hashed.Hash)
+		logger.Warn(hashMismatchLog)
 		return nil, ErrHashMismatch
 	}
 
 	if cache == nil {
-		// The caller owns the directory's lifetime; without a cache there is
-		// nowhere to move it, so it is deliberately left in place.
-		installed = true
-		return os.DirFS(dir), nil
+		// Without a cache nothing stays on disk: the verified files are served
+		// from memory and the directory is removed by the deferred cleanup.
+		return memoryFS(hashed), nil
 	}
-	if err := cache.Put(ref.Hash, dir); err != nil {
+	if err := cache.Put(tk, ref.Hash, dir); err != nil {
 		return nil, err
 	}
 	installed = true
-	if fsys, ok := cache.Get(ref.Hash); ok {
-		return fsys, nil
+	fsys, ok, err := cache.Get(tk, ref.Hash)
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("skills: verified bundle is not in the cache")
+	if !ok {
+		return nil, errors.New("skills: verified bundle is not in the cache")
+	}
+	return fsys, nil
+}
+
+// hashMismatchLog is logged when a fetched bundle is not the approved version.
+// It names no skill, hash or URL; the record's correlation id ties it to its
+// run.
+const hashMismatchLog = "skills: bundle does not match its approved version"
+
+// cachedBundle is a source's cache lookup for the run's tenant. A corrupt entry
+// is evicted, counted and logged, and reported as a miss so the source fetches
+// again; an entry that could not be evicted fails the load closed.
+func cachedBundle(ctx context.Context, cache *Cache, tk tenancy.Key, ref authn.SkillRef, logger *slog.Logger) (fs.FS, bool, error) {
+	if tk.IsZero() || !natsx.ValidID(tk.String()) {
+		return nil, false, fmt.Errorf("%w: tenant key", ErrInvalidRef)
+	}
+	fsys, ok, err := cache.Get(tk, ref.Hash)
+	if errors.Is(err, ErrCacheCorrupt) {
+		reportIntegrity(ctx, logger, telemetry.SkillStoreLayerCache)
+		return nil, false, nil
+	}
+	return fsys, ok, err
 }
 
 // extractTarGz writes a gzip-compressed tar below dest through os.Root. Names

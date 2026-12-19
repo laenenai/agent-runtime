@@ -5,26 +5,34 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
+const testSkillHash = "sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 // TestSkillBucketRetention (R3 Task 15) pins the shared skill store's
 // retention: the bucket's TTL (the object store's stream MaxAge) outlives the
-// longest run (7 days) plus the longest hold (7 days) plus margin, so a replay
-// anywhere in a run's life finds its approved bundles.
+// longest run (7 days) plus the longest hold (7 days) plus the refresh age and
+// clock skew, with margin.
 func TestSkillBucketRetention(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
-	if natsx.SkillStoreRetention < 15*24*time.Hour {
-		t.Fatalf("SkillStoreRetention = %s, want at least 15 days", natsx.SkillStoreRetention)
+	if natsx.SkillStoreRetention < 14*24*time.Hour+natsx.SkillStoreRefreshAge+natsx.SkillStoreClockSkew+24*time.Hour {
+		t.Fatalf("SkillStoreRetention = %s, want 14 d + refresh age + skew + at least a day", natsx.SkillStoreRetention)
+	}
+	if natsx.SkillStoreRefreshAge != 12*time.Hour || natsx.SkillStoreClockSkew < time.Hour {
+		t.Fatalf("refresh age %s, skew %s; want 12h and at least 1h", natsx.SkillStoreRefreshAge, natsx.SkillStoreClockSkew)
 	}
 	if _, err := natsx.SkillBucket(ctx, js, tenantKeyT1, testKeys(t)); err != nil {
 		t.Fatalf("SkillBucket: %v", err)
@@ -53,6 +61,36 @@ func TestSkillBucketRetention(t *testing.T) {
 	}
 }
 
+// TestSkillStoreStale pins the refresh rule: a copy is rewritten once its age
+// by the local clock, plus the skew allowance, passes the refresh age.
+func TestSkillStoreStale(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	cases := []struct {
+		age  time.Duration
+		want bool
+	}{
+		{0, false},
+		{natsx.SkillStoreRefreshAge - natsx.SkillStoreClockSkew - time.Minute, false},
+		{natsx.SkillStoreRefreshAge - natsx.SkillStoreClockSkew + time.Minute, true},
+		{natsx.SkillStoreRefreshAge, true},
+	}
+	for _, tc := range cases {
+		if got := natsx.SkillStoreStale(now.Add(-tc.age), now); got != tc.want {
+			t.Errorf("SkillStoreStale(age %s) = %v, want %v", tc.age, got, tc.want)
+		}
+	}
+}
+
+// TestSkillStoreScopeIsNoThreadID (Kin review M3): the skill store's DEK scope
+// and address component can never equal a workspace thread id.
+func TestSkillStoreScopeIsNoThreadID(t *testing.T) {
+	t.Parallel()
+	if natsx.ValidID(natsx.SkillStoreScope) {
+		t.Fatalf("ValidID(%q) = true; a thread could share the skill store's DEK scope", natsx.SkillStoreScope)
+	}
+}
+
 // TestSkillBucketRefusals proves the store is addressed only by a valid
 // tenant key and never opened without a key manager: a skill store that
 // cannot encrypt is not a state this package offers.
@@ -71,11 +109,21 @@ func TestSkillBucketRefusals(t *testing.T) {
 	if got := natsx.SkillBucketName(tenancy.Key{}); got != "" {
 		t.Errorf("SkillBucketName(zero) = %q, want empty", got)
 	}
+	store, err := natsx.SkillBucket(ctx, js, tenantKeyT1, testKeys(t))
+	if err != nil {
+		t.Fatalf("SkillBucket: %v", err)
+	}
+	for _, bad := range []string{"", "sha256:abc", "sha256:" + strings.Repeat("G", 64), "../" + testSkillHash} {
+		if err := store.Put(ctx, tenantKeyT1, bad, []byte("x")); !errors.Is(err, natsx.ErrInvalidSkillHash) {
+			t.Errorf("Put(hash %q) = %v, want ErrInvalidSkillHash", bad, err)
+		}
+	}
 }
 
 // TestSkillBucketCiphertextAndIsolation proves a stored bundle is sealed under
-// the tenant's KEK (the raw object is not the plaintext) and that another
-// tenant's store neither lists nor opens it.
+// the tenant's KEK in one write: the raw object is not the plaintext, its
+// metadata holds only the wrapped DEK and the size, and another tenant's store
+// neither opens it nor accepts the other tenant's key.
 func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
@@ -91,14 +139,12 @@ func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SkillBucket B: %v", err)
 	}
-	const (
-		name   = "sha256/0123"
-		marker = "PLAINTEXT-SKILL-MARKER"
-	)
-	body := strings.Repeat(marker, 8)
-	if _, err := storeA.Put(ctx, tenantKeyT1, natsx.SkillStoreScope, name, strings.NewReader(body)); err != nil {
+	const marker = "PLAINTEXT-SKILL-MARKER"
+	body := []byte(strings.Repeat(marker, 8))
+	if err := storeA.Put(ctx, tenantKeyT1, testSkillHash, body); err != nil {
 		t.Fatalf("put: %v", err)
 	}
+	name, _ := natsx.SkillObjectName(testSkillHash)
 	raw, err := js.ObjectStore(ctx, natsx.SkillBucketName(tenantKeyT1))
 	if err != nil {
 		t.Fatalf("raw store: %v", err)
@@ -110,15 +156,82 @@ func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
 	if bytes.Contains(ciphertext, []byte(marker)) {
 		t.Fatal("the stored skill object contains the plaintext")
 	}
-	got, err := readSealed(ctx, storeA, tenantKeyT1, natsx.SkillStoreScope, name)
-	if err != nil || string(got) != body {
+	info, err := raw.GetInfo(ctx, name)
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	for key := range info.Metadata {
+		if key != "ar-wrapped-dek" && key != "ar-plaintext-bytes" {
+			t.Errorf("unexpected metadata key %q", key)
+		}
+	}
+	got, _, err := storeA.Get(ctx, tenantKeyT1, testSkillHash, 1<<20)
+	if err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("read back = %q, %v", got, err)
 	}
 
-	if _, err := storeB.Get(ctx, tenantKeyT2, natsx.SkillStoreScope, name); err == nil {
-		t.Fatal("tenant B opened tenant A's skill object")
+	if _, err := storeB.Stat(ctx, tenantKeyT2, testSkillHash); !errors.Is(err, jetstream.ErrObjectNotFound) {
+		t.Errorf("tenant B's store has tenant A's object: %v", err)
 	}
-	if _, err := storeB.Get(ctx, tenantKeyT1, natsx.SkillStoreScope, name); !errors.Is(err, natsx.ErrTenantMismatch) {
+	if _, _, err := storeB.Get(ctx, tenantKeyT1, testSkillHash, 1<<20); !errors.Is(err, natsx.ErrTenantMismatch) {
 		t.Errorf("tenant B store addressed with A's key = %v, want ErrTenantMismatch", err)
+	}
+	// A's sealed object copied with its metadata into B's bucket does not open.
+	rawB, err := js.ObjectStore(ctx, natsx.SkillBucketName(tenantKeyT2))
+	if err != nil {
+		t.Fatalf("raw B: %v", err)
+	}
+	if _, err := rawB.Put(ctx, jetstream.ObjectMeta{Name: name, Metadata: info.Metadata}, bytes.NewReader(ciphertext)); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+	if _, _, err := storeB.Get(ctx, tenantKeyT2, testSkillHash, 1<<20); !errors.Is(err, natsx.ErrWorkspaceKeyMismatch) {
+		t.Errorf("relocated object = %v, want ErrWorkspaceKeyMismatch", err)
+	}
+}
+
+// TestSkillStoreConcurrentWriters (Kin review I3): two nodes writing the same
+// hash at once leave an object both can read. Each write is one Put carrying
+// its own wrapped DEK, so no interleaving can pair data with another write's
+// key.
+func TestSkillStoreConcurrentWriters(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	km := testKeys(t)
+	nodeA, err := natsx.SkillBucket(ctx, js, tenantKeyT1, km)
+	if err != nil {
+		t.Fatalf("node A: %v", err)
+	}
+	nodeB, err := natsx.SkillBucket(ctx, js, tenantKeyT1, km)
+	if err != nil {
+		t.Fatalf("node B: %v", err)
+	}
+	body := bytes.Repeat([]byte("bundle"), 50_000)
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := range 16 {
+		node := nodeA
+		if i%2 == 1 {
+			node = nodeB
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- node.Put(ctx, tenantKeyT1, testSkillHash, body)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent put: %v", err)
+		}
+	}
+	for name, node := range map[string]*natsx.SkillStore{"A": nodeA, "B": nodeB} {
+		got, _, err := node.Get(ctx, tenantKeyT1, testSkillHash, 1<<22)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Errorf("node %s read after concurrent writes: %d bytes, %v", name, len(got), err)
+		}
 	}
 }
