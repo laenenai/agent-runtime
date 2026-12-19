@@ -451,6 +451,37 @@ func (s *Store) Release(ctx context.Context, at, run, claimant string) error {
 	return nil
 }
 
+// Unclaim gives a claim back without consuming the state: a continuation whose
+// re-check failed after Claim (a stop, a tightened ceiling or a cancel landed
+// first) deletes its claim marker so the held action stays claimable by a later
+// continuation. Only the claimant that owns the claim may give it back; an
+// absent claim is a no-op, so a retried Unclaim is idempotent.
+func (s *Store) Unclaim(ctx context.Context, at, run, claimant string) error {
+	key, err := claimKey(at, run)
+	if err != nil {
+		return err
+	}
+	if err := checkID("claimant", claimant); err != nil {
+		return err
+	}
+	entry, err := s.claims.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		return nil
+	}
+	if err != nil {
+		return unavailable(err)
+	}
+	if string(entry.Value()) != claimant {
+		return ErrExpired
+	}
+	if err := s.claims.Purge(ctx, key, jetstream.LastRevision(entry.Revision())); err != nil &&
+		!errors.Is(err, jetstream.ErrKeyNotFound) &&
+		!errors.Is(err, jetstream.ErrKeyDeleted) {
+		return unavailable(err)
+	}
+	return nil
+}
+
 // Discard removes the held-state object and any claim for (at, run) without
 // requiring a claimant. It is idempotent and is used when a held run is
 // cancelled or shredded.

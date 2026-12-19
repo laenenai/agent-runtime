@@ -653,3 +653,41 @@ func TestRejectsInvalidIDs(t *testing.T) {
 		}
 	}
 }
+
+// TestUnclaimKeepsStateClaimable proves a continuation whose re-check failed
+// after Claim can give its claim back without consuming the state: another
+// claimant may then claim it, an Unclaim by someone other than the owner
+// changes nothing, and a repeated Unclaim is a no-op (Task 8, R3-4).
+func TestUnclaimKeepsStateClaimable(t *testing.T) {
+	f := newFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	at := threadID("iss-a", "thread-a")
+	run := "run-unclaim"
+	st := sampleState(now)
+	if err := f.store.Put(f.ctx, at, run, st); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, err := f.store.Claim(f.ctx, at, run, "cont-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if err := f.store.Unclaim(f.ctx, at, run, "cont-2"); !errors.Is(err, heldstate.ErrExpired) {
+		t.Fatalf("Unclaim by another claimant = %v, want ErrExpired", err)
+	}
+	_, err := f.store.Peek(f.ctx, at, run, now)
+	requireExpired(t, err)
+	if err := f.store.Unclaim(f.ctx, at, run, "cont-1"); err != nil {
+		t.Fatalf("Unclaim: %v", err)
+	}
+	if err := f.store.Unclaim(f.ctx, at, run, "cont-1"); err != nil {
+		t.Fatalf("repeated Unclaim: %v", err)
+	}
+	if _, err := f.objectStore().GetInfo(f.ctx, at+"/"+run); err != nil {
+		t.Fatalf("object removed by Unclaim: %v", err)
+	}
+	if got, err := f.store.Peek(f.ctx, at, run, now); err != nil || !reflect.DeepEqual(got, st) {
+		t.Fatalf("Peek after Unclaim = %+v, %v; want the state", got, err)
+	}
+	if got, err := f.store.Claim(f.ctx, at, run, "cont-2", now); err != nil || !reflect.DeepEqual(got, st) {
+		t.Fatalf("Claim by another continuation after Unclaim = %+v, %v; want the state", got, err)
+	}
+}
