@@ -566,3 +566,77 @@ func TestRunOwnHoldCancelRecordMatchesEmittedReason(t *testing.T) {
 		t.Fatalf("run record reason = %q, emitted run_stopped = %q; want equal", rec.StopReason, emitted)
 	}
 }
+
+// TestNotHeldPathKeepsCancellerReason (i): between the hold's two CASes,
+// another canceller's Transition wins held -> cancelled with its reason
+// (thread_ended) and that canceller records cancelled/thread_ended, so the
+// run's record CAS loses (heldWon false). No cancel record or tombstone exists,
+// so the run takes the !heldWon path: its own Transition loses and reads the
+// stored reason, its run_stopped{failed} is dropped, and its final path's
+// running -> finished CAS loses. The record keeps the canceller's reason,
+// which is the one run_stopped emitted, and exactly one goes out.
+func TestNotHeldPathKeepsCancellerReason(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := heldWorld(t)
+	mjti := w.newMJTI()
+	var fired atomic.Bool
+	var runID string
+	runIDs := make(chan string, 1)
+	defer agent.SetBeforeHoldRecordCASForTest(func(approvalID string) error {
+		if !fired.CompareAndSwap(false, true) {
+			return nil
+		}
+		run := <-runIDs
+		objKey, err := runsignals.ObjectKey(w.tk, run)
+		if err != nil {
+			t.Errorf("ObjectKey: %v", err)
+			return nil
+		}
+		resolved, err := runsignals.ApprovalResolved(run, approvalID, runsignals.OutcomeCancelled)
+		if err != nil {
+			t.Errorf("ApprovalResolved: %v", err)
+			return nil
+		}
+		stopped, err := runsignals.RunStopped(run, runsignals.ReasonThreadEnded)
+		if err != nil {
+			t.Errorf("RunStopped: %v", err)
+			return nil
+		}
+		var out runsignals.TransitionResult
+		if err := w.ing.Call(w.ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+			ApprovalKey: w.approvalKey(t, run, approvalID),
+			From:        approvalstate.StateHeld,
+			To:          approvalstate.StateCancelled,
+			Author:      "end_thread:other",
+			StopReason:  runsignals.ReasonThreadEnded,
+			Signals:     []runsignals.Signal{resolved, stopped},
+		}, &out); err != nil || !out.Won {
+			t.Errorf("canceller Transition = %+v, %v; want won", out, err)
+		}
+		// The canceller records its reason; the run's record is no longer
+		// running, so the run's hold CAS loses.
+		if won, err := w.records.SetCancelled(w.ctx, w.tk, run, runrecord.StateRunning, runsignals.ReasonThreadEnded); err != nil || !won {
+			t.Errorf("canceller SetCancelled = %v, %v; want won", won, err)
+		}
+		return nil
+	})()
+	runID = w.start(mjti)
+	runIDs <- runID
+	emitted := w.onlyRunStopped(t, runID)
+	if !fired.Load() {
+		t.Fatal("the hold hook never ran")
+	}
+	if emitted != runsignals.ReasonThreadEnded {
+		t.Fatalf("emitted run_stopped = %q, want the canceller's thread_ended", emitted)
+	}
+	// Let the run finish its !heldWon path and final steps.
+	time.Sleep(2 * time.Second)
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled || rec.StopReason != emitted {
+		t.Fatalf("run record = %q/%q, want cancelled with the emitted reason %q", rec.State, rec.StopReason, emitted)
+	}
+	if again := w.onlyRunStopped(t, runID); again != emitted {
+		t.Fatalf("run_stopped = %q after the run ended, want %q", again, emitted)
+	}
+}
