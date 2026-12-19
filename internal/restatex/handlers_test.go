@@ -47,8 +47,10 @@ func TestConfigureSetsVisibilityAndPolicy(t *testing.T) {
 	}
 	for name, want := range cases {
 		opts := def.Handlers()[name].GetOptions()
-		if opts.IngressPrivate == nil || *opts.IngressPrivate != want.private {
-			t.Errorf("%s: ingress private = %v, want %v", name, opts.IngressPrivate, want.private)
+		if opts.IngressPrivate == nil {
+			t.Errorf("%s: ingress visibility is not set", name)
+		} else if *opts.IngressPrivate != want.private {
+			t.Errorf("%s: ingress private = %v, want %v", name, *opts.IngressPrivate, want.private)
 		}
 		p := opts.InvocationRetryPolicy
 		if p == nil || p.OnMaxAttempts == nil || p.MaxAttempts == nil {

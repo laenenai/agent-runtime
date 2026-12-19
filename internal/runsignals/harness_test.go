@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	restate "github.com/restatedev/sdk-go"
 
 	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
 	"github.com/laenenai/agent-runtime/gen/go/app/agents/v1/v1connect"
@@ -304,7 +303,14 @@ func newHarness(t *testing.T) *harness {
 		Now:          clock.now,
 	}
 	auditSvc.js = js
-	ing := testenv.RestateEndpoint(t, restate.Reflect(object), restate.Reflect(delivery), restate.Reflect(auditSvc.svc))
+	// Bound as the runtime registers them (ingress-private delivery handlers),
+	// with the relay through which the tests reach those handlers.
+	ing := testenv.RestateEndpoint(t,
+		runsignals.ObjectDefinition(object),
+		runsignals.DeliveryDefinition(delivery),
+		runsignals.AuditDefinition(auditSvc.svc),
+		testenv.Relay(),
+	)
 	return &harness{
 		ing: ing, js: js, approvals: approvals, records: records, backlog: backlog,
 		app: app, appURL: appURL, issuers: issuers, clock: clock,
@@ -492,13 +498,14 @@ func (h *harness) waitRequests(t *testing.T, run string, n int) []received {
 	return h.app.requests(run)
 }
 
-// head reads the object's shared Head handler.
+// head reads the object's shared Head handler. Head is ingress-private, so
+// the read goes through the relay, from a Restate context.
 func (h *harness) head(t *testing.T, run string) runsignals.Head {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var out runsignals.Head
-	if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Head", nil, &out); err != nil {
+	if err := testenv.RelayCall(ctx, h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Head", nil, &out); err != nil {
 		t.Fatalf("Head: %v", err)
 	}
 	return out

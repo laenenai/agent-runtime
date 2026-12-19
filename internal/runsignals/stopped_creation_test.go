@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
@@ -28,7 +27,7 @@ func TestNoApprovalCreatedAfterRunStopped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, restate.Reflect(&runsignals.Object{Approvals: approvals}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {

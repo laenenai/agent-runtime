@@ -25,6 +25,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/opsgauges"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
@@ -159,6 +160,40 @@ func TestRunSignalOutbox(t *testing.T) {
 		}
 		if reqs[0].Req.GetSignalId() != sig.ID || reqs[0].Req.GetSeq() != 1 {
 			t.Fatalf("request = %s seq %d, want %s seq 1", reqs[0].Req.GetSignalId(), reqs[0].Req.GetSeq(), sig.ID)
+		}
+	})
+
+	t.Run("TestIngressRefusesDeliveryHandlers", func(t *testing.T) {
+		// R3 Task 16: the delivery path's own handlers are ingress-private.
+		// The ingress refuses each with a 4xx before the handler runs, and
+		// the public QueueState still answers.
+		reset(t)
+		run := "run-private"
+		h.putRun(t, run)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		key := h.objKey(t, run)
+		sigID := runsignals.SignalID(run, "approval_requested/aw_1")
+		refused := []struct {
+			service, key, handler string
+			in                    any
+		}{
+			{"RunSignals", key, "Head", nil},
+			{"RunSignals", key, "Ack", runsignals.AckInput{ChainID: "c", SignalID: sigID, Attempt: 1, Result: runsignals.ResultAccepted}},
+			{"RunSignals", key, "Fail", runsignals.FailInput{ChainID: "c", SignalID: sigID, Attempt: 1}},
+			{"RunSignals", key, "Drop", runsignals.DropInput{ChainID: "c", SignalID: sigID, Attempt: 1, Reason: runsignals.DropExpired}},
+			{runsignals.DeliveryServiceName, "", "Attempt", runsignals.AttemptInput{TK: h.tk, Run: run, ChainID: "c"}},
+		}
+		for _, r := range refused {
+			err := h.ing.Call(ctx, r.service, r.key, r.handler, r.in, nil)
+			var httpErr *restatex.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status < 400 || httpErr.Status > 499 {
+				t.Fatalf("%s/%s through the ingress = %v, want a 4xx refusal", r.service, r.handler, err)
+			}
+		}
+		var qs runsignals.QueueState
+		if err := h.ing.Call(ctx, "RunSignals", key, "QueueState", nil, &qs); err != nil {
+			t.Fatalf("QueueState through the ingress: %v", err)
 		}
 	})
 
@@ -695,15 +730,16 @@ func TestRunSignalOutbox(t *testing.T) {
 			t.Fatalf("applied %d signals with %d STALE, want 3 and 0", len(k.applied), k.stales)
 		}
 
-		// The real earlier chain's Attempt and Fail are ignored.
+		// The real earlier chain's Attempt and Fail are ignored. Both handlers
+		// are ingress-private: the relay calls them from a Restate context.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		seen := len(h.app.requests(run))
-		if err := h.ing.Call(ctx, runsignals.DeliveryServiceName, "", "Attempt",
+		if err := testenv.RelayCall(ctx, h.ing, testenv.RelayService, runsignals.DeliveryServiceName, "", "Attempt",
 			runsignals.AttemptInput{TK: h.tk, Run: run, ChainID: oldChain}, nil); err != nil {
 			t.Fatalf("stale Attempt: %v", err)
 		}
-		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Fail",
+		if err := testenv.RelayCall(ctx, h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), "Fail",
 			runsignals.FailInput{ChainID: oldChain, SignalID: runsignals.SignalID(run, "approval_requested/aw_1"), Attempt: 1}, nil); err != nil {
 			t.Fatalf("stale Fail: %v", err)
 		}
@@ -738,14 +774,15 @@ func TestRunSignalOutbox(t *testing.T) {
 			handler string
 			in      any
 		}{
-			// The real previous attempt's answers, arriving late.
+			// The real previous attempt's answers, arriving late (through the
+			// relay: Ack and Fail are ingress-private).
 			{"Ack", runsignals.AckInput{ChainID: head.ChainID, SignalID: head.Signal.ID, Attempt: head.Attempt - 1, Result: runsignals.ResultAccepted}},
 			{"Fail", runsignals.FailInput{ChainID: head.ChainID, SignalID: head.Signal.ID, Attempt: head.Attempt - 1}},
 			// The right attempt with another signal id.
 			{"Ack", runsignals.AckInput{ChainID: head.ChainID, SignalID: runsignals.SignalID(run, "approval_resolved/aw_1/expired"), Attempt: head.Attempt, Result: runsignals.ResultAccepted}},
 		}
 		for _, l := range late {
-			if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), l.handler, l.in, nil); err != nil {
+			if err := testenv.RelayCall(ctx, h.ing, testenv.RelayObject, "RunSignals", h.objKey(t, run), l.handler, l.in, nil); err != nil {
 				t.Fatalf("late %s: %v", l.handler, err)
 			}
 		}
