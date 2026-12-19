@@ -167,3 +167,24 @@ func TestIngressHTTPError(t *testing.T) {
 		t.Errorf("Body is not the server's JSON: %v", err)
 	}
 }
+
+// TestIngressCallIdempotent checks that CallIdempotent posts to the handler
+// path (a call, not /send), carries the idempotency key and decodes the
+// result.
+func TestIngressCallIdempotent(t *testing.T) {
+	var path, key string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, key = r.URL.EscapedPath(), r.Header.Get("idempotency-key")
+		_, _ = io.WriteString(w, `true`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
+	var won bool
+	if err := ing.CallIdempotent(context.Background(), "Run", "r1", "Abandon", "abandon:r1", nil, &won); err != nil {
+		t.Fatalf("CallIdempotent: %v", err)
+	}
+	if path != "/Run/r1/Abandon" || key != "abandon:r1" || !won {
+		t.Fatalf("path %q, key %q, result %v; want /Run/r1/Abandon, abandon:r1, true", path, key, won)
+	}
+}
