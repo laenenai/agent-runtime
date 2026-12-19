@@ -254,7 +254,7 @@ func run() error {
 	}
 	skillSource, err := newSkillSource(func(data []byte) ([]byte, error) {
 		return agex.DecryptIfEncrypted(data, inputIdentity)
-	})
+	}, js, keys)
 	if err != nil {
 		return err
 	}
@@ -789,7 +789,12 @@ func loadSkillCatalog(raw string) (*skills.Catalog, error) {
 // signed-url is the production default: the app's run token carries one URL
 // per skill, and the runtime holds no credential for the bundle store. dir is
 // the development source; endpoint is for a central skill service.
-func newSkillSource(decrypt func([]byte) ([]byte, error)) (skills.Source, error) {
+//
+// The signed-url and endpoint sources sit behind the tenant's shared skill
+// store (skills-<tenant key>), so a replay on any node reloads its skills
+// without the source. Without a key manager the store is disabled and the
+// source is used alone.
+func newSkillSource(decrypt func([]byte) ([]byte, error), js jetstream.JetStream, keys keyring.KeyManager) (skills.Source, error) {
 	name := envOr("SKILL_SOURCE", "signed-url")
 	switch name {
 	case "dir":
@@ -811,12 +816,12 @@ func newSkillSource(decrypt func([]byte) ([]byte, error)) (skills.Source, error)
 			slog.Warn("runtime: SKILL_URL_HOSTS is empty; every signed skill URL will be refused")
 		}
 		slog.Info("runtime: skill source", "source", name, "hosts", len(hosts))
-		return skills.NewSignedURLSource(skills.SourceConfig{
+		return withSkillStore(skills.NewSignedURLSource(skills.SourceConfig{
 			AllowedHosts: hosts,
 			Cache:        cache,
 			Logger:       slog.Default(),
 			Decrypt:      decrypt,
-		}), nil
+		}), cache, js, keys), nil
 	case "endpoint":
 		cache, err := skillCache()
 		if err != nil {
@@ -827,10 +832,22 @@ func newSkillSource(decrypt func([]byte) ([]byte, error)) (skills.Source, error)
 			return nil, errors.New("runtime: SKILLS_ENDPOINT is required when SKILL_SOURCE=endpoint")
 		}
 		slog.Info("runtime: skill source", "source", name)
-		return skills.NewEndpointSource(endpoint, os.Getenv("SKILLS_TOKEN"), cache, slog.Default()), nil
+		return withSkillStore(skills.NewEndpointSource(endpoint, os.Getenv("SKILLS_TOKEN"), cache, slog.Default()), cache, js, keys), nil
 	default:
 		return nil, fmt.Errorf("runtime: unknown SKILL_SOURCE %q (want signed-url, endpoint or dir)", name)
 	}
+}
+
+// withSkillStore puts the shared skill store in front of src. It is disabled,
+// and logged once at startup, when no key manager is configured: the store
+// never holds a bundle it cannot seal.
+func withSkillStore(src skills.Source, cache *skills.Cache, js jetstream.JetStream, keys keyring.KeyManager) skills.Source {
+	if keys == nil || js == nil {
+		slog.Warn("runtime: shared skill store disabled; no key manager is configured")
+		return src
+	}
+	slog.Info("runtime: shared skill store enabled")
+	return skills.WithSharedStore(src, skills.StoreConfig{JS: js, Keys: keys, Cache: cache, Logger: slog.Default()})
 }
 
 // skillCache builds the bounded on-disk bundle cache. A malformed limit is a

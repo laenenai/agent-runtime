@@ -46,7 +46,7 @@ func TestRuntimeSkillsDirList(t *testing.T) {
 
 	t.Setenv("SKILL_SOURCE", "dir")
 	t.Setenv("SKILLS_DIR", list)
-	source, err := newSkillSource(func(b []byte) ([]byte, error) { return b, nil })
+	source, err := newSkillSource(func(b []byte) ([]byte, error) { return b, nil }, nil, nil)
 	if err != nil {
 		t.Fatalf("newSkillSource: %v", err)
 	}

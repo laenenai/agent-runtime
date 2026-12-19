@@ -80,6 +80,29 @@
   under the old default stays paused: list them with the query above before
   the upgrade and resume them once the runtime is back.
 
+### Skills: shared per-tenant skill store (R3 Task 15)
+
+- A run's approved skill bundles reload on any node. Loads go local cache,
+  then the tenant's shared store, then the source; a verified fetch is
+  written through to the store and the cache, and a cache hit makes sure the
+  run's own tenant store holds a copy. The store is a JetStream object store
+  per tenant key, `skills-<tenant key>`, keyed by bundle hash
+  (`sha256/<hex>`). Every object is sealed with a DEK under the tenant's KEK
+  (`agent-runtime-<tenant key>`, the workspace's envelope); NATS never holds a
+  plaintext bundle.
+- Retention is the bucket TTL (the object stream's MaxAge): 16 days, the
+  longest run (7 d) plus the longest hold (7 d) plus 2 days of margin. A load
+  that finds its stored copy older than 2 days writes it again.
+- Every read, from the cache or the store, re-verifies the hash. A mismatch
+  or a failed decryption is a hard error: the copy is evicted, the new
+  counter `agentruntime.skills.store.integrity{layer}` (`cache`|`store`)
+  goes up and a fixed line is logged; the next load fetches again.
+- `skills.Source.Fetch` and `skills.Resolve` take the run's verified tenant
+  key. Without a key manager the store is disabled (logged once at startup)
+  and loads behave as before. `SKILL_SOURCE=dir` is not wrapped.
+- **R5:** the tenant shred must purge `skills-<tenant key>` as well as
+  `ws-<tenant key>`.
+
 ### Run signals: repeated cancels finish what a failed first try left
 
 - A cancelled run record now carries the canceller's `run_stopped` reason
