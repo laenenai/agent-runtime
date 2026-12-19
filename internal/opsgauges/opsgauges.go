@@ -525,13 +525,28 @@ func (s *Scanner) confirmRuns(ctx context.Context, now time.Time, runs []runreco
 		key := "run." + r.TenantKey.String() + "." + r.Run
 		seen[key] = true
 		if r.Dead(now) {
-			// Not counted. A dead running run with a maximum end is left for
-			// the abandon sweep, which reads the live set and ends it
-			// (SetAbandoned clears the entry); the holder removes the others,
-			// each removal charged to the read budget.
-			if leader && (r.State != runrecord.StateRunning || r.MaxEnd <= 0) && budget.take() {
-				s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Runs.DeleteLive(c, r.TenantKey, r.Run, r.Revision) })
+			// Not counted. The holder removes a dead held entry and a dead
+			// running entry with no maximum end, each removal charged to the
+			// read budget. A dead running entry with a maximum end is the
+			// abandon sweep's to end, but only while its record still runs:
+			// the holder reads the record (charged to the budget) and removes
+			// the entry when the record is gone or terminal, so phantoms never
+			// pile up ahead of real stuck runs in the sweep.
+			if !leader || !budget.take() {
+				continue
 			}
+			if r.State == runrecord.StateRunning && r.MaxEnd > 0 {
+				if s.Records == nil {
+					continue
+				}
+				rc, cancel := budget.readCtx(ctx)
+				rec, err := s.Records.Get(rc, r.TenantKey, r.Run)
+				cancel()
+				if !errors.Is(err, runrecord.ErrNotFound) && (err != nil || rec.State == runrecord.StateRunning || rec.State == runrecord.StateHeld) {
+					continue // still running (or unreadable): the sweep's
+				}
+			}
+			s.reconcileIn(ctx, budget, func(c context.Context) error { return s.Runs.DeleteLive(c, r.TenantKey, r.Run, r.Revision) })
 			continue
 		}
 		if !leader || s.Records == nil {

@@ -971,3 +971,30 @@ func TestLeaderGauge(t *testing.T) {
 		t.Fatalf("ops.leader on the holder = %d (%v), want 1", v, ok)
 	}
 }
+
+// TestDeadRunningPhantomRemoved proves a dead running entry with a maximum end
+// is checked against its record by the holder: when the record is finished or
+// missing, the entry is removed in one scan, so phantoms never pile up ahead
+// of real stuck runs in the abandon sweep (Kin review of 7b8c803).
+func TestDeadRunningPhantomRemoved(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	start := e.now
+	tk := e.putRun(t, issA, "t1", "run-finished", runrecord.StateFinished, start)
+	past := start.Add(-3 * time.Hour).Unix()
+	phantom := `{"issuer_key":"` + tenancy.IssuerKeyFor(issA).String() + `","state":"running","since":` + itoa(past) + `,"started":` + itoa(past) + `,"max_end":` + itoa(past) + `}`
+	e.putRaw(t, runrecord.BucketRunsLive, tk.String()+".run-finished", phantom)
+	e.putRaw(t, runrecord.BucketRunsLive, tk.String()+".run-missing", phantom)
+	// A real stuck run stays for the sweep.
+	if err := e.records.Put(ctx, "run-stuck", runrecord.Record{
+		TenantKey: tk, IssuerKey: tenancy.IssuerKeyFor(issA), AT: "at_1", MJTI: "m-stuck",
+		State: runrecord.StateRunning, Started: past, MaxEnd: past,
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	e.scan(t)
+	live, err := e.records.ScanLive(ctx)
+	if err != nil || len(live) != 1 || live[0].Run != "run-stuck" {
+		t.Fatalf("live set after one scan = %+v, %v; want only the real stuck run", live, err)
+	}
+}
