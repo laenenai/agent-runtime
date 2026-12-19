@@ -261,3 +261,91 @@ func TestRunRecordLegacyCancelledDecodes(t *testing.T) {
 		t.Fatalf("Get legacy = %+v, %v; want cancelled with no reason", got, err)
 	}
 }
+
+// TestRunRecordFinishedRecordsStopReason: a run that ends finished after a
+// stop (run_stopped sent) records that reason in the same CAS that moves it to
+// finished; a normal finish records none; an invalid reason is refused; a
+// finished record's reason is never rewritten; a legacy finished record with no
+// reason still decodes.
+func TestRunRecordFinishedRecordsStopReason(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	running := runrecord.Record{
+		TenantKey: tk,
+		IssuerKey: tenancy.IssuerKeyFor("iss-a"),
+		AT:        "at_1",
+		MJTI:      "mjti_1",
+		State:     runrecord.StateRunning,
+	}
+	for _, run := range []string{"run-stopped", "run-normal", "run-bad"} {
+		if err := store.Put(ctx, run, running); err != nil {
+			t.Fatalf("Put %s: %v", run, err)
+		}
+	}
+
+	for _, bad := range []string{"Stopped", "stopped by app", "x-y"} {
+		if won, err := store.SetFinished(ctx, tk, "run-bad", runrecord.StateRunning, bad); err == nil || won {
+			t.Errorf("SetFinished reason %q = %v, %v; want refused", bad, won, err)
+		}
+	}
+	if got, _ := store.Get(ctx, tk, "run-bad"); got.State != runrecord.StateRunning {
+		t.Errorf("record after refused SetFinished = %q, want running", got.State)
+	}
+
+	won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateRunning, "stopped_by_app")
+	if err != nil || !won {
+		t.Fatalf("SetFinished = %v, %v; want true", won, err)
+	}
+	got, err := store.Get(ctx, tk, "run-stopped")
+	if err != nil || got.State != runrecord.StateFinished || got.StopReason != "stopped_by_app" {
+		t.Fatalf("Get = %+v, %v; want finished with stopped_by_app", got, err)
+	}
+	// A lost CAS never rewrites the recorded reason, and from=finished is
+	// refused outright.
+	if won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateRunning, "policy"); err != nil || won {
+		t.Fatalf("second SetFinished = %v, %v; want false", won, err)
+	}
+	if won, err := store.SetFinished(ctx, tk, "run-stopped", runrecord.StateFinished, "policy"); err == nil || won {
+		t.Fatalf("SetFinished from finished = %v, %v; want refused", won, err)
+	}
+	if got, _ := store.Get(ctx, tk, "run-stopped"); got.StopReason != "stopped_by_app" {
+		t.Fatalf("reason = %q after refused rewrites, want stopped_by_app", got.StopReason)
+	}
+
+	if won, err := store.SetFinished(ctx, tk, "run-normal", runrecord.StateRunning, ""); err != nil || !won {
+		t.Fatalf("SetFinished without a reason = %v, %v; want true", won, err)
+	}
+	if got, _ := store.Get(ctx, tk, "run-normal"); got.State != runrecord.StateFinished || got.StopReason != "" {
+		t.Fatalf("normal finish = %+v, want finished with no reason", got)
+	}
+
+	// Put still refuses a cancelled record without a reason.
+	cancelled := running
+	cancelled.State = runrecord.StateCancelled
+	if err := store.Put(ctx, "run-c", cancelled); err == nil {
+		t.Fatal("Put of a cancelled record without a reason was accepted")
+	}
+
+	// A finished record written before reasons were recorded decodes.
+	key, err := runrecord.Key(tk, "run-old")
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, runrecord.BucketRuns)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	raw := `{"tenant_key":"` + tk.String() + `","issuer_key":"` + tenancy.IssuerKeyFor("iss-a").String() +
+		`","at":"at_1","mjti":"mjti_1","state":"finished"}`
+	if _, err := kv.Put(ctx, key, []byte(raw)); err != nil {
+		t.Fatalf("kv.Put: %v", err)
+	}
+	if got, err := store.Get(ctx, tk, "run-old"); err != nil || got.State != runrecord.StateFinished || got.StopReason != "" {
+		t.Fatalf("Get legacy = %+v, %v; want finished with no reason", got, err)
+	}
+}

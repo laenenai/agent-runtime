@@ -71,10 +71,12 @@ type Record struct {
 	// With MaxEnd it gives the signal cutoff max(MaxEnd, HeldUntil) + 24 h
 	// (§2.9, §17) and GetRunStatus's held_until.
 	HeldUntil int64 `json:"held_until,omitempty"`
-	// StopReason is the run_stopped reason (§17) of whoever moved the run to
-	// cancelled, written in the same CAS as the state (SetCancelled). A replay
-	// that re-enqueues run_stopped uses it, never its own reason. Empty on a
-	// record written before it was recorded, and on any state but cancelled.
+	// StopReason is the reason of the run_stopped (§17) the run emitted,
+	// written in the same CAS as the state. It is always set on cancelled
+	// (SetCancelled: the canceller's reason; a replay that re-enqueues
+	// run_stopped uses it, never its own), and on finished when the run was
+	// stopped (SetFinished). It is empty on a normal finish, on running and
+	// held, and on a record written before it was recorded.
 	StopReason string `json:"stop_reason,omitempty"`
 }
 
@@ -329,8 +331,24 @@ func (s *Store) SetCancelled(ctx context.Context, tk tenancy.Key, run, from, rea
 	return s.casState(ctx, tk, run, from, StateCancelled, reason)
 }
 
-// casState is SetState's and SetCancelled's CAS; reason is written only with
-// the move to cancelled.
+// SetFinished moves the run from the from state to finished and records
+// reason, the reason of the run_stopped the run emitted, in the same CAS. An
+// empty reason is a normal finish (no run_stopped). It returns false when the
+// record is no longer in the from state; a lost CAS never changes a recorded
+// reason, and from=finished is refused so a recorded reason is never
+// rewritten.
+func (s *Store) SetFinished(ctx context.Context, tk tenancy.Key, run, from, reason string) (bool, error) {
+	if from == StateFinished {
+		return false, errors.New("runrecord: a finished run's stop reason is never rewritten")
+	}
+	if reason != "" && !validStopReason(reason) {
+		return false, errors.New("runrecord: stop reason is invalid")
+	}
+	return s.casState(ctx, tk, run, from, StateFinished, reason)
+}
+
+// casState is SetState's, SetCancelled's and SetFinished's CAS; reason is
+// written only with a move to cancelled or a stopped run's move to finished.
 func (s *Store) casState(ctx context.Context, tk tenancy.Key, run, from, to, reason string) (bool, error) {
 	key, err := Key(tk, run)
 	if err != nil {
