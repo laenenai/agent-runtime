@@ -146,18 +146,16 @@ func (d *durableRun) cancelStopReason() (string, error) {
 }
 
 // resolveOpenApproval resolves the run's last approval before run_stopped is
-// enqueued, so approval_resolved always precedes run_stopped (W4-1): cancelled
-// for a cancel, expired for any other final outcome. A record already
-// resolved by someone else is left alone, and the same signal id makes a
-// second enqueue a no-op.
-func (d *durableRun) resolveOpenApproval(cancelled bool) error {
+// enqueued, so approval_resolved always precedes run_stopped (W4-1). A run
+// that stops withdraws its pending approval: pending -> cancelled, the
+// transition the cancel and undeliverable-decision paths make. A record
+// already resolved by someone else is left alone, and the same signal id makes
+// a second enqueue a no-op.
+func (d *durableRun) resolveOpenApproval() error {
 	if !d.approvalsEnabled() || d.lastApprovalID == "" {
 		return nil
 	}
-	to := approvalstate.StateExpired
-	if cancelled {
-		to = approvalstate.StateCancelled
-	}
+	to := approvalstate.StateCancelled
 	// A call to the object returns only terminal errors (Restate retries
 	// transient ones). A store that refuses the change leaves the record for
 	// the sweeper; it must not fail a run that is already ending, as the

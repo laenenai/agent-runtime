@@ -258,7 +258,14 @@ func TestRunSeesCancelBeforeHandlerTransition(t *testing.T) {
 	if !paused.Load() {
 		t.Fatal("the cancel handler was not paused before its Transition")
 	}
-	if rec := w.approvalRecord(t, w.approvalKey(t, runID, asked.ApprovalID)); rec.Author != "run:"+runID || rec.State != approvalstate.StateCancelled {
+	// The run resolves the approval in its final step, which may follow the
+	// record's state change: wait for it.
+	key := w.approvalKey(t, runID, asked.ApprovalID)
+	deadline := time.Now().Add(20 * time.Second)
+	for w.approvalRecord(t, key).State == approvalstate.StatePending && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if rec := w.approvalRecord(t, key); rec.Author != "run:"+runID || rec.State != approvalstate.StateCancelled {
 		t.Fatalf("approval = %+v, want cancelled by the run", rec)
 	}
 	releaseFn()

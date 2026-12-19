@@ -567,7 +567,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 			}
 			stopReason = reason
 		}
-		if rerr := d.resolveOpenApproval(cancelled); rerr != nil {
+		if rerr := d.resolveOpenApproval(); rerr != nil {
 			return RunOutput{}, rerr
 		}
 		if err := d.publish(events.RunError, "", payload); err != nil {
@@ -597,7 +597,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if err := w.publishAudit(ctx, d.auditRecord(audit.OutcomeError, finishedAt)); err != nil {
 			return RunOutput{}, err
 		}
-		if rerr := d.resolveOpenApproval(false); rerr != nil {
+		if rerr := d.resolveOpenApproval(); rerr != nil {
 			return RunOutput{}, rerr
 		}
 		if err := d.publish(events.RunError, "", payload); err != nil {
@@ -638,7 +638,7 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	newMessages := newMessagesFor(runID, label, out.Messages)
 	stopReason, stopped := runStopReason(out.StopReason)
 	if stopped {
-		if err := d.resolveOpenApproval(stopReason == runsignals.ReasonStoppedByApp); err != nil {
+		if err := d.resolveOpenApproval(); err != nil {
 			return RunOutput{}, err
 		}
 	}
