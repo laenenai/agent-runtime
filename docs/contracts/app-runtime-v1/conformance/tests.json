@@ -1077,6 +1077,14 @@
       "then": "the transcript holds no link, grant or token (a canary URL and token placed in a tool result never appear in it)"
     },
     {
+      "id": "LND-4",
+      "section": "12.5",
+      "side": "runtime",
+      "phase": "R4",
+      "status": "stub",
+      "then": "a run ended by an ApplyAppControl stop lands with RunOutcome STOPPED (Change P-3)"
+    },
+    {
       "id": "CON-1",
       "section": "9a",
       "side": "runtime",
@@ -2667,6 +2675,14 @@
       "phase": "R3",
       "status": "stub",
       "then": "a ReportRunSignal whose signal_id, recomputed from run_id and the body's transition, differs from the request's signal_id (for example an approval_resolved whose outcome was changed) is refused with invalid_argument, even when the token's sig equals the request's signal_id"
+    },
+    {
+      "id": "SIG-34",
+      "section": "17",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a running run ended by an ApplyAppControl stop (for example of its thread or of a tool it calls) emits run_stopped with reason policy and outcome stopped, never stopped_by_app; a run ended by cancel_run still emits stopped_by_app with outcome cancelled (Change P-3)"
     },
     {
       "id": "AUD-5",
