@@ -64,7 +64,10 @@ func TestGetRunStatus(t *testing.T) {
 		r.HeldUntil = heldUntil.Unix()
 	})
 	f.putStatusRun(watchIssuer, watchTenantID, "run-finished", func(r *runrecord.Record) { r.State = runrecord.StateFinished })
-	f.putStatusRun(watchIssuer, watchTenantID, "run-cancelled", func(r *runrecord.Record) { r.State = runrecord.StateCancelled })
+	f.putStatusRun(watchIssuer, watchTenantID, "run-cancelled", func(r *runrecord.Record) {
+		r.State = runrecord.StateCancelled
+		r.StopReason = "stopped_by_app"
+	})
 	// An owned run with events but no record (aged out): unknown.
 	f.publish(tenancy.KeyFor(watchIssuer, watchTenantID), "run-norecord", events.RunStarted)
 

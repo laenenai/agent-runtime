@@ -1,0 +1,202 @@
+package agent_test
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	restate "github.com/restatedev/sdk-go"
+
+	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
+	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/tools"
+)
+
+// requireStableSignals waits a moment and checks no further signal arrived.
+func (w *cancelWorld) requireStableSignals(t *testing.T, run, mjti string, want ...string) {
+	t.Helper()
+	time.Sleep(1500 * time.Millisecond)
+	requireSignals(t, w.acceptedSignals(run), mjti, want...)
+}
+
+// TestCancelHeldNoApprovalRepeatReemitsRunStopped: a held run with no pending
+// approval is cancelled; the run record moves to cancelled, then run_stopped's
+// enqueue is refused as Unavailable until the handler's retries run out. The
+// same command replayed (equal seq) enqueues run_stopped with the reason the
+// record holds, exactly once; a further replay after that success sends
+// nothing more.
+func TestCancelHeldNoApprovalRepeatReemitsRunStopped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	defer agent.SetTransitionRetriesForTest(2)()
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 1,
+		holdSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script:   approvalScript,
+		signals:  true,
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	w.waitHeld(t, runID)
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/held")
+	// A held run with no pending approval: the handler's own run_stopped path.
+	rec := w.runRecord(t, runID)
+	rec.PendingApproval = ""
+	if err := w.records.Put(w.ctx, runID, rec); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	w.signals.failStopEnqueue.Store(true)
+	if res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1); err == nil {
+		t.Fatalf("cancel with run_stopped refused = %v; want an error", res)
+	}
+	if got := w.signals.stopEnqueueCalls.Load(); got < 2 {
+		t.Fatalf("run_stopped enqueue tries = %d, want 2", got)
+	}
+	if got := w.runRecord(t, runID); got.State != runrecord.StateCancelled {
+		t.Fatalf("run state = %q, want cancelled", got.State)
+	}
+	w.signals.failStopEnqueue.Store(false)
+
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("repeated cancel = %v, %v; want stale", res, err)
+	}
+	sigs := w.waitSignals(t, runID, 3)
+	requireSignals(t, sigs, mjti, "requested", "resolved/held", "stopped/stopped_by_app")
+	if got := sigs[2].Req.GetRunStopped().GetOutcome(); got != agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_CANCELLED {
+		t.Fatalf("run_stopped outcome = %v, want cancelled", got)
+	}
+
+	// (c) A replay after the successful enqueue sends no second signal.
+	res, err = w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("second repeated cancel = %v, %v; want stale", res, err)
+	}
+	w.requireStableSignals(t, runID, mjti, "requested", "resolved/held", "stopped/stopped_by_app")
+	stops := 0
+	for _, s := range w.app.Signals(runID) {
+		if s.Req.GetRunStopped() != nil {
+			stops++
+		}
+	}
+	if stops != 1 {
+		t.Fatalf("run_stopped deliveries = %d, want exactly 1", stops)
+	}
+}
+
+// operatorCancelledRun starts a run that waits for an approval, cancels it as
+// an operator with run_stopped's enqueue failing, and returns once the run
+// record is cancelled. Only requested and resolved/cancelled went out.
+func operatorCancelledRun(t *testing.T, w *cancelWorld) (runID, mjti string) {
+	t.Helper()
+	// The waiting run notices an operator's cancel at its next poll.
+	defer agent.SetApprovalPollForTest(300*time.Millisecond, time.Second, 3)()
+	mjti = w.newMJTI()
+	runID = w.start(mjti)
+	waitApprovalRequest(w.ctx, t, w.js, runID)
+	restore := agent.SetBeforeRunStoppedEnqueueForTest(func() error {
+		return restate.TerminalErrorf("the signal store is unavailable")
+	})
+	defer restore()
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+		t.Fatalf("Run/Cancel: %v", err)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/cancelled")
+	time.Sleep(time.Second) // let the run's failing enqueue end the workflow
+	return runID, mjti
+}
+
+func operatorWorld(t *testing.T) *cancelWorld {
+	return newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script: func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
+		},
+		signals: true,
+	})
+}
+
+// TestCancelRepeatUsesRecordedOperatorReason: an operator cancelled the run
+// and its run_stopped enqueue failed. An app cancel_run of the same mjti
+// replayed at the seq of an earlier app command (a Repeat) re-enqueues
+// run_stopped with the reason the run record holds, stopped_by_operator, never
+// the replayer's own stopped_by_app.
+func TestCancelRepeatUsesRecordedOperatorReason(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := operatorWorld(t)
+	runID, mjti := operatorCancelledRun(t, w)
+	// An earlier app command at seq 1, written after the run chose its reason.
+	if res, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 1), time.Now().UTC()); err != nil || res != appcontrols.Applied {
+		t.Fatalf("ApplyCancel seq 1 = %v, %v; want applied", res, err)
+	}
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("replayed app cancel = %v, %v; want stale", res, err)
+	}
+	sigs := w.waitSignals(t, runID, 3)
+	requireSignals(t, sigs, mjti, "requested", "resolved/cancelled", "stopped/stopped_by_operator")
+	if got := sigs[2].Req.GetRunStopped().GetOutcome(); got != agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_CANCELLED {
+		t.Fatalf("run_stopped outcome = %v, want cancelled", got)
+	}
+}
+
+// TestCancelRepeatNoRecordedReasonEmitsNothing: a cancelled record written
+// before the stop reason was recorded decodes, and a Repeat never guesses a
+// reason: no run_stopped goes out.
+func TestCancelRepeatNoRecordedReasonEmitsNothing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := operatorWorld(t)
+	runID, mjti := operatorCancelledRun(t, w)
+	// Rewrite the record in its legacy shape, without stop_reason.
+	key, err := runrecord.Key(w.tk, runID)
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+	kv, err := w.js.KeyValue(w.ctx, runrecord.BucketRuns)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	entry, err := kv.Get(w.ctx, key)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(entry.Value(), &raw); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	delete(raw, "stop_reason")
+	legacy, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if _, err := kv.Put(w.ctx, key, legacy); err != nil {
+		t.Fatalf("Put legacy: %v", err)
+	}
+	if got := w.runRecord(t, runID); got.State != runrecord.StateCancelled {
+		t.Fatalf("legacy record state = %q, want cancelled", got.State)
+	}
+
+	if res, err := w.store.ApplyCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 1), time.Now().UTC()); err != nil || res != appcontrols.Applied {
+		t.Fatalf("ApplyCancel seq 1 = %v, %v; want applied", res, err)
+	}
+	res, err := w.applyCancel(w.ctx, w.controlA, mjti, 1)
+	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+		t.Fatalf("replayed app cancel = %v, %v; want stale", res, err)
+	}
+	w.requireStableSignals(t, runID, mjti, "requested", "resolved/cancelled")
+}

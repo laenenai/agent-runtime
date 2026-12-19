@@ -377,10 +377,11 @@ func run() error {
 		Bind(restate.Reflect(&runsignals.AuditService{JS: js})).
 		Bind(restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress})).
 		Bind(restate.Reflect(&agent.AppControl{
-			Controls: appControls,
-			Records:  records,
-			JS:       js,
-			Keys:     keys,
+			Controls:  appControls,
+			Records:   records,
+			Approvals: approvals,
+			JS:        js,
+			Keys:      keys,
 		}).ConfigureHandler("Cancel", restate.WithInvocationRetryPolicy(
 			restate.WithInitialRetryInterval(200*time.Millisecond),
 			restate.WithRetryIntervalFactor(2),

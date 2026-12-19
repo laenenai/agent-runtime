@@ -51,7 +51,7 @@ func TestRunRecordRoundTripAndStateCAS(t *testing.T) {
 	if err != nil || !won {
 		t.Fatalf("SetState running->finished = %v, %v; want true, nil", won, err)
 	}
-	won, err = store.SetState(ctx, tk, "run-1", runrecord.StateRunning, runrecord.StateCancelled)
+	won, err = store.SetCancelled(ctx, tk, "run-1", runrecord.StateRunning, "stopped_by_app")
 	if err != nil || won {
 		t.Fatalf("SetState after state changed = %v, %v; want false, nil", won, err)
 	}
@@ -174,5 +174,83 @@ func TestRunRecordMaxEndAndHeld(t *testing.T) {
 	}
 	if won, err := store.SetHeld(ctx, tk, "run-1", 3_000_000); err != nil || won {
 		t.Fatalf("SetHeld on a finished run = %v, %v; want false, nil", won, err)
+	}
+}
+
+// TestRunRecordCancelRecordsReason: the CAS that moves a run to cancelled
+// records the canceller's stop reason in the same write; no other path writes a
+// cancelled record without one.
+func TestRunRecordCancelRecordsReason(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	rec := runrecord.Record{
+		TenantKey: tk,
+		IssuerKey: tenancy.IssuerKeyFor("iss-a"),
+		AT:        "at_1",
+		MJTI:      "mjti_1",
+		State:     runrecord.StateHeld,
+	}
+	if err := store.Put(ctx, "run-1", rec); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, err := store.SetState(ctx, tk, "run-1", runrecord.StateHeld, runrecord.StateCancelled); err == nil {
+		t.Fatal("SetState to cancelled without a reason was accepted")
+	}
+	if _, err := store.SetCancelled(ctx, tk, "run-1", runrecord.StateHeld, ""); err == nil {
+		t.Fatal("SetCancelled with an empty reason was accepted")
+	}
+	won, err := store.SetCancelled(ctx, tk, "run-1", runrecord.StateHeld, "stopped_by_app")
+	if err != nil || !won {
+		t.Fatalf("SetCancelled = %v, %v; want true", won, err)
+	}
+	got, err := store.Get(ctx, tk, "run-1")
+	if err != nil || got.State != runrecord.StateCancelled || got.StopReason != "stopped_by_app" {
+		t.Fatalf("Get = %+v, %v; want cancelled with stopped_by_app", got, err)
+	}
+	// A second canceller loses and never overwrites the recorded reason.
+	won, err = store.SetCancelled(ctx, tk, "run-1", runrecord.StateHeld, "thread_ended")
+	if err != nil || won {
+		t.Fatalf("second SetCancelled = %v, %v; want false", won, err)
+	}
+	if got, _ := store.Get(ctx, tk, "run-1"); got.StopReason != "stopped_by_app" {
+		t.Fatalf("reason = %q after a lost CAS, want stopped_by_app", got.StopReason)
+	}
+	rec.State = runrecord.StateCancelled
+	if err := store.Put(ctx, "run-2", rec); err == nil {
+		t.Fatal("Put of a cancelled record without a reason was accepted")
+	}
+}
+
+// TestRunRecordLegacyCancelledDecodes: a cancelled record written before the
+// stop reason was recorded decodes with an empty reason.
+func TestRunRecordLegacyCancelledDecodes(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	key, err := runrecord.Key(tk, "run-old")
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, runrecord.BucketRuns)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	raw := `{"tenant_key":"` + tk.String() + `","issuer_key":"` + tenancy.IssuerKeyFor("iss-a").String() +
+		`","at":"at_1","mjti":"mjti_1","state":"cancelled"}`
+	if _, err := kv.Put(ctx, key, []byte(raw)); err != nil {
+		t.Fatalf("kv.Put: %v", err)
+	}
+	got, err := store.Get(ctx, tk, "run-old")
+	if err != nil || got.State != runrecord.StateCancelled || got.StopReason != "" {
+		t.Fatalf("Get legacy = %+v, %v; want cancelled with no reason", got, err)
 	}
 }

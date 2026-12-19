@@ -194,6 +194,34 @@ func (s *Store) ApplyCancel(ctx context.Context, tk tenancy.Key, at string, cmd 
 	return "", ErrConflict
 }
 
+// PeekCancel answers, without writing, how ApplyCancel would see cmd against
+// the live record: Repeat for an equal seq, Stale otherwise (a lower or higher
+// seq, or no live record). A caller that will not record a new cancel (the run
+// already ended) uses it to tell the same command's retry from anything else.
+func (s *Store) PeekCancel(ctx context.Context, tk tenancy.Key, at string, cmd appauth.ControlCommand) (Result, error) {
+	if err := checkTenantKey(tk); err != nil {
+		return "", err
+	}
+	if at == "" || cmd.Target.MJTI == "" || cmd.Seq == 0 {
+		return "", errors.New("appcontrols: cancel thread, mjti and seq are required")
+	}
+	entry, err := s.kv.Get(ctx, CancelKey(tk, at, cmd.Target.MJTI))
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		return Stale, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("appcontrols: read cancel record: %w", err)
+	}
+	cur, err := decodeCancelRecord(entry.Value())
+	if err != nil {
+		return "", err
+	}
+	if cur.Seq == cmd.Seq {
+		return Repeat, nil
+	}
+	return Stale, nil
+}
+
 // deletedPriorCancelRecord reads the last stored cancel record from history
 // when key's latest entry is a delete or purge marker.
 func (s *Store) deletedPriorCancelRecord(ctx context.Context, key string) (cancelRecord, uint64, bool, error) {

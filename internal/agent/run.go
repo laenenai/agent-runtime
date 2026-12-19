@@ -311,6 +311,42 @@ func (d *durableRun) setRunState(state string) error {
 	return err
 }
 
+// setRunCancelled moves the run record from the from state to cancelled and
+// records reason, run_stopped's reason, in the same journaled CAS. A run
+// without a record, or a legacy run, has nothing to update and counts as won.
+func (d *durableRun) setRunCancelled(from, reason string) (bool, error) {
+	if d.w.Records == nil || !d.appThread {
+		return true, nil
+	}
+	won, err := restate.Run(d.ctx, func(rc restate.RunContext) (bool, error) {
+		return d.w.Records.SetCancelled(rc, d.tenantKey, d.runID, from, reason)
+	})
+	if err != nil {
+		return false, fmt.Errorf("agent: update run record: %w", err)
+	}
+	return won, nil
+}
+
+// cancelledStopReason is run_stopped's reason for this cancelled run: policy
+// for an operator's kill switch, otherwise cancelStopReason's journaled
+// answer, read once and reused.
+func (d *durableRun) cancelledStopReason() (string, error) {
+	if d.operatorStopped {
+		// An operator's kill switch is a policy stop (outcome stopped),
+		// not a cancel: such a run still lands (ruling on P-1).
+		return runsignals.ReasonPolicy, nil
+	}
+	if d.cancelReason != "" {
+		return d.cancelReason, nil
+	}
+	reason, err := d.cancelStopReason()
+	if err != nil {
+		return "", err
+	}
+	d.cancelReason = reason
+	return reason, nil
+}
+
 // setRunRecordState moves the durable run record between two states through a
 // journaled CAS. It reports whether the CAS won; a run without a record, or a
 // legacy run, has nothing to update and counts as won.
@@ -538,11 +574,25 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if err := completeThread(ctx, in.TenantKey, in.ThreadID, runID); err != nil {
 			return RunOutput{}, err
 		}
-		state := runrecord.StateFinished
-		if cancelled {
-			state = runrecord.StateCancelled
+		// run_stopped's reason is decided before the record changes, so a
+		// cancelled record carries it in the same CAS (a replayed cancel
+		// re-enqueues run_stopped with it).
+		stopReason := runsignals.ReasonFailed
+		switch {
+		case d.operatorStopped:
+			stopReason = runsignals.ReasonPolicy
+		case cancelled:
+			reason, rerr := d.cancelledStopReason()
+			if rerr != nil {
+				return RunOutput{}, rerr
+			}
+			stopReason = reason
 		}
-		if err := d.setRunState(state); err != nil {
+		if cancelled {
+			if _, err := d.setRunCancelled(runrecord.StateRunning, stopReason); err != nil {
+				return RunOutput{}, err
+			}
+		} else if err := d.setRunState(runrecord.StateFinished); err != nil {
 			return RunOutput{}, err
 		}
 		finishedAt, nowErr := journaledNow(ctx)
@@ -559,19 +609,6 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		// A cancelled or failed run emits run_stopped (§17): its pending
 		// approval is resolved first, then the final event is published, then
 		// the signal is enqueued by a journaled call right after it.
-		stopReason := runsignals.ReasonFailed
-		switch {
-		case d.operatorStopped:
-			// An operator's kill switch is a policy stop (outcome stopped),
-			// not a cancel: such a run still lands (ruling on P-1).
-			stopReason = runsignals.ReasonPolicy
-		case cancelled:
-			reason, rerr := d.cancelStopReason()
-			if rerr != nil {
-				return RunOutput{}, rerr
-			}
-			stopReason = reason
-		}
 		if rerr := d.resolveOpenApproval(); rerr != nil {
 			return RunOutput{}, rerr
 		}
@@ -1434,6 +1471,9 @@ type durableRun struct {
 	// operatorStopped marks a run an operator's runs or model kill switch
 	// ended at a decision point; its run_stopped reason is policy.
 	operatorStopped bool
+	// cancelReason memoizes cancelledStopReason's journaled answer, so the
+	// hold path and the final step record and emit the same reason.
+	cancelReason string
 }
 
 // skillActivation is what choosing an activated skill's image changed: the

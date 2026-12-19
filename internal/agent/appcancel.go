@@ -88,8 +88,11 @@ type endThreadRun struct {
 type AppControl struct {
 	Controls *appcontrols.Store
 	// Store is an alias for Controls; tests and embeddings may set either.
-	Store     *appcontrols.Store
-	Records   *runrecord.Store
+	Store   *appcontrols.Store
+	Records *runrecord.Store
+	// Approvals reads approval records when a repeated cancel re-enqueues
+	// run_stopped; without it the store is opened from JS.
+	Approvals *approvalstate.Store
 	Held      *heldstate.Store
 	HeldStore *heldstate.Store
 	JS        jetstream.JetStream
@@ -185,8 +188,13 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 	}
 	if !lookup.NotStarted {
 		switch lookup.State {
-		case runrecord.StateFinished, runrecord.StateCancelled:
+		case runrecord.StateFinished:
 			return appcontrols.Stale, nil
+		case runrecord.StateCancelled:
+			// Nothing new is recorded for an ended run. The same command
+			// retried (equal seq) still finishes what its first try left:
+			// run_stopped, with the reason the run record holds.
+			return s.repeatOnCancelled(ctx, in, lookup.RunID)
 		case runrecord.StateRunning, runrecord.StateHeld:
 		default:
 			return "", cancelTerminal(http.StatusConflict, "app control: run state is invalid")
@@ -233,7 +241,7 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 	// Transition's author carries the seq, signal ids are deterministic, and
 	// the run record and held-state steps are CAS or delete-if-present. The
 	// answer outward stays Stale, as for any repeated command.
-	res, finishErr := s.finishCancel(ctx, in, lookup)
+	res, finishErr := s.finishCancel(ctx, in, lookup, result == appcontrols.Repeat)
 	if finishErr != nil {
 		return "", finishErr
 	}
@@ -244,8 +252,9 @@ func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Re
 }
 
 // finishCancel runs the steps after the cancel record is written: it re-reads
-// the run and cancels its held or pending approval. It is safe to repeat.
-func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup cancelLookup) (appcontrols.Result, error) {
+// the run and cancels its held or pending approval. It is safe to repeat;
+// repeat also re-enqueues run_stopped for a run already cancelled.
+func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup cancelLookup, repeat bool) (appcontrols.Result, error) {
 	if lookup.NotStarted {
 		return appcontrols.Applied, nil
 	}
@@ -270,6 +279,11 @@ func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup ca
 	case runrecord.StateFinished:
 		return appcontrols.Stale, nil
 	case runrecord.StateCancelled:
+		if repeat {
+			if err := s.reemitRunStopped(ctx, in.TK, lookup.RunID); err != nil {
+				return "", err
+			}
+		}
 		return appcontrols.Applied, nil
 	case runrecord.StateHeld:
 		pending := current.PendingApproval
@@ -282,6 +296,110 @@ func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup ca
 	default:
 		return "", cancelTerminal(http.StatusConflict, "app control: run state is invalid")
 	}
+}
+
+// repeatOnCancelled answers a cancel of a run whose record is already
+// cancelled. It writes no cancel record. For the same command again (equal
+// seq) it re-enqueues run_stopped with the recorded reason; the answer is
+// Stale either way.
+func (s *AppControl) repeatOnCancelled(ctx restate.Context, in CancelInput, runID string) (appcontrols.Result, error) {
+	controls := s.controlsStore()
+	peek, err := restate.Run(ctx, func(rc restate.RunContext) (appcontrols.Result, error) {
+		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
+		defer cancel()
+		res, err := controls.PeekCancel(cctx, in.TK, in.AT, in.Command)
+		if errors.Is(err, appcontrols.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) {
+			return "", cancelTerminal(http.StatusConflict, "app control: cancel record is invalid")
+		}
+		return res, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if peek == appcontrols.Repeat {
+		if err := s.reemitRunStopped(ctx, in.TK, runID); err != nil {
+			return "", err
+		}
+	}
+	return appcontrols.Stale, nil
+}
+
+// reemitRunStopped re-enqueues run_stopped for a cancelled run with the reason
+// its record holds, the one its canceller chose; never the caller's own. A
+// record without a reason (written before reasons were recorded) and a run
+// whose approval is still pending or held get nothing: the reason is never
+// guessed, and approval_resolved must come first. The signal id is fixed per
+// run, so a run_stopped already queued makes this a no-op.
+func (s *AppControl) reemitRunStopped(ctx restate.Context, tk tenancy.Key, runID string) error {
+	reason, err := restate.Run(ctx, func(rc restate.RunContext) (string, error) {
+		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
+		defer cancel()
+		rec, err := s.Records.Get(cctx, tk, runID)
+		if errors.Is(err, runrecord.ErrNotFound) {
+			return "", nil
+		}
+		if err != nil {
+			return "", cancelRunRecordError(err)
+		}
+		if rec.State != runrecord.StateCancelled || rec.StopReason == "" {
+			return "", nil
+		}
+		if rec.PendingApproval != "" {
+			open, err := s.approvalOpen(cctx, tk, runID, rec.PendingApproval)
+			if err != nil || open {
+				return "", err
+			}
+		}
+		return rec.StopReason, nil
+	})
+	if err != nil {
+		return err
+	}
+	if reason == "" {
+		return nil
+	}
+	stopped, sigErr := runsignals.RunStopped(runID, reason)
+	if sigErr != nil {
+		// A reason outside run_stopped's closed list is not re-sent.
+		return nil
+	}
+	objKey, keyErr := runsignals.ObjectKey(tk, runID)
+	if keyErr != nil {
+		return cancelTerminal(http.StatusConflict, "app control: run key is invalid")
+	}
+	if _, err := enqueueRetrying(ctx, objKey, runsignals.EnqueueInput{Signals: []runsignals.Signal{stopped}}); err != nil {
+		return fmt.Errorf("app control: enqueue run_stopped: %w", err)
+	}
+	return nil
+}
+
+// approvalOpen reports whether a run's approval is still pending or held. With
+// no approval store configured it answers open, so nothing is re-sent ahead of
+// an unresolved approval. A missing record is not open.
+func (s *AppControl) approvalOpen(ctx context.Context, tk tenancy.Key, runID, approvalID string) (bool, error) {
+	store := s.Approvals
+	if store == nil {
+		if s.JS == nil {
+			return true, nil
+		}
+		opened, err := approvalstate.Open(ctx, s.JS)
+		if err != nil {
+			return false, err
+		}
+		store = opened
+	}
+	key, err := approvalstate.Key(tk, runID, approvalID)
+	if err != nil {
+		return false, cancelTerminal(http.StatusConflict, "app control: approval key is invalid")
+	}
+	rec, err := store.Get(ctx, key)
+	if errors.Is(err, approvalstate.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return rec.State == approvalstate.StatePending || rec.State == approvalstate.StateHeld, nil
 }
 
 // cancelHeld cancels a held run's approval (held -> cancelled through
@@ -316,7 +434,7 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 	if _, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		return s.Records.SetState(cctx, tk, runID, runrecord.StateHeld, runrecord.StateCancelled)
+		return s.Records.SetCancelled(cctx, tk, runID, runrecord.StateHeld, stopReason)
 	}); err != nil {
 		return "", fmt.Errorf("app control: cancel held run record: %w", err)
 	}
@@ -526,7 +644,7 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 			won, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
 				cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 				defer cancel()
-				return s.Records.SetState(cctx, in.TK, run.Run, runrecord.StateHeld, runrecord.StateCancelled)
+				return s.Records.SetCancelled(cctx, in.TK, run.Run, runrecord.StateHeld, runsignals.ReasonThreadEnded)
 			})
 			if err != nil {
 				return fmt.Errorf("app control: cancel held run record: %w", err)

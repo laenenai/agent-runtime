@@ -60,6 +60,10 @@ type flakyRunSignals struct {
 	// Unavailable (503), as an outbox that cannot seal its signals does.
 	failHeldCancel  atomic.Bool
 	heldCancelCalls atomic.Int32
+	// failStopEnqueue makes every Enqueue carrying run_stopped answer
+	// Unavailable (503).
+	failStopEnqueue  atomic.Bool
+	stopEnqueueCalls atomic.Int32
 	// inputs are the JSON forms of every Transition input received.
 	inputsMu sync.Mutex
 	inputs   [][]byte
@@ -86,6 +90,15 @@ func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.Tr
 }
 
 func (f *flakyRunSignals) Enqueue(ctx restate.ObjectContext, in runsignals.EnqueueInput) error {
+	if f.failStopEnqueue.Load() {
+		for _, sig := range in.Signals {
+			if sig.Kind == runsignals.KindRunStopped {
+				f.stopEnqueueCalls.Add(1)
+				return restate.ToTerminalError(errors.New("the signal store is unavailable"),
+					restate.WithErrorCode(http.StatusServiceUnavailable))
+			}
+		}
+	}
 	return f.real.Enqueue(ctx, in)
 }
 

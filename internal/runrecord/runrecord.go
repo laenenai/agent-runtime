@@ -71,6 +71,11 @@ type Record struct {
 	// With MaxEnd it gives the signal cutoff max(MaxEnd, HeldUntil) + 24 h
 	// (§2.9, §17) and GetRunStatus's held_until.
 	HeldUntil int64 `json:"held_until,omitempty"`
+	// StopReason is the run_stopped reason (§17) of whoever moved the run to
+	// cancelled, written in the same CAS as the state (SetCancelled). A replay
+	// that re-enqueues run_stopped uses it, never its own reason. Empty on a
+	// record written before it was recorded, and on any state but cancelled.
+	StopReason string `json:"stop_reason,omitempty"`
 }
 
 // wireRecord is the JSON shape stored in KV. tenancy.IssuerKey has no JSON
@@ -86,6 +91,7 @@ type wireRecord struct {
 	PendingApproval string `json:"pending_approval,omitempty"`
 	MaxEnd          int64  `json:"max_end,omitempty"`
 	HeldUntil       int64  `json:"held_until,omitempty"`
+	StopReason      string `json:"stop_reason,omitempty"`
 }
 
 // Store owns the runs bucket and its mjti index.
@@ -189,7 +195,28 @@ func validateRecord(rec Record) error {
 	if rec.MaxEnd < 0 || rec.HeldUntil < 0 {
 		return fmt.Errorf("runrecord: times: %w", ErrInvalidRecord)
 	}
+	if rec.State == StateCancelled && rec.StopReason == "" {
+		return errors.New("runrecord: a cancelled record needs its stop reason")
+	}
+	if rec.StopReason != "" && !validStopReason(rec.StopReason) {
+		return errors.New("runrecord: stop reason is invalid")
+	}
 	return nil
+}
+
+// validStopReason accepts a short lower-case reason name such as
+// stopped_by_app. runrecord does not import the signal package; the caller
+// passes one of run_stopped's closed reasons.
+func validStopReason(reason string) bool {
+	if reason == "" || len(reason) > 64 {
+		return false
+	}
+	for _, r := range reason {
+		if (r < 'a' || r > 'z') && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func encodeRecord(rec Record) ([]byte, error) {
@@ -203,6 +230,7 @@ func encodeRecord(rec Record) ([]byte, error) {
 		PendingApproval: rec.PendingApproval,
 		MaxEnd:          rec.MaxEnd,
 		HeldUntil:       rec.HeldUntil,
+		StopReason:      rec.StopReason,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("runrecord: encode: %w", err)
@@ -233,6 +261,7 @@ func decodeRecord(raw []byte) (Record, error) {
 		PendingApproval: w.PendingApproval,
 		MaxEnd:          w.MaxEnd,
 		HeldUntil:       w.HeldUntil,
+		StopReason:      w.StopReason,
 	}, nil
 }
 
@@ -274,8 +303,29 @@ func (s *Store) getEntry(ctx context.Context, tk tenancy.Key, run string) (Recor
 
 // SetState changes the run's state from one value to another with one CAS on
 // the KV revision. It returns false when the record is no longer in the from
-// state. A revision conflict is retried a bounded number of times.
+// state. A revision conflict is retried a bounded number of times. A move to
+// cancelled goes through SetCancelled, which records the stop reason.
 func (s *Store) SetState(ctx context.Context, tk tenancy.Key, run, from, to string) (bool, error) {
+	if to == StateCancelled {
+		return false, errors.New("runrecord: a move to cancelled must record its stop reason (SetCancelled)")
+	}
+	return s.casState(ctx, tk, run, from, to, "")
+}
+
+// SetCancelled moves the run from the from state to cancelled and records the
+// canceller's run_stopped reason in the same CAS. It returns false when the
+// record is no longer in the from state; a lost CAS never changes the reason
+// another canceller recorded.
+func (s *Store) SetCancelled(ctx context.Context, tk tenancy.Key, run, from, reason string) (bool, error) {
+	if !validStopReason(reason) {
+		return false, errors.New("runrecord: stop reason is invalid")
+	}
+	return s.casState(ctx, tk, run, from, StateCancelled, reason)
+}
+
+// casState is SetState's and SetCancelled's CAS; reason is written only with
+// the move to cancelled.
+func (s *Store) casState(ctx context.Context, tk tenancy.Key, run, from, to, reason string) (bool, error) {
 	key, err := Key(tk, run)
 	if err != nil {
 		return false, err
@@ -292,6 +342,7 @@ func (s *Store) SetState(ctx context.Context, tk tenancy.Key, run, from, to stri
 			return false, nil
 		}
 		rec.State = to
+		rec.StopReason = reason
 		raw, err := encodeRecord(rec)
 		if err != nil {
 			return false, err

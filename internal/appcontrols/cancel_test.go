@@ -148,6 +148,17 @@ func TestCancelRepeatVersusLower(t *testing.T) {
 	if got, err := store.ApplyCancel(ctx, k, "at_1", lower, now); err != nil || got != Stale {
 		t.Fatalf("lower-seq cancel = %v, %v; want stale", got, err)
 	}
+	if got, err := store.PeekCancel(ctx, k, "at_1", same); err != nil || got != Repeat {
+		t.Fatalf("PeekCancel equal seq = %v, %v; want repeat", got, err)
+	}
+	if got, err := store.PeekCancel(ctx, k, "at_1", lower); err != nil || got != Stale {
+		t.Fatalf("PeekCancel lower seq = %v, %v; want stale", got, err)
+	}
+	other := cancelCmd(4, decided)
+	other.Target.MJTI = "mjti_none"
+	if got, err := store.PeekCancel(ctx, k, "at_1", other); err != nil || got != Stale {
+		t.Fatalf("PeekCancel without a record = %v, %v; want stale", got, err)
+	}
 	after := readCancelRecord(ctx, t, js, k, "at_1", "mjti_1")
 	if before["seq"] != after["seq"] || before["decided"] != after["decided"] || before["until"] != after["until"] {
 		t.Fatalf("record changed: before %v, after %v", before, after)

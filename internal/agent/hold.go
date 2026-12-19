@@ -299,7 +299,11 @@ func (d *durableRun) holdAfterTimeout(stepID, approvalID string, call llm.ToolCa
 		return "", "", err
 	}
 	if cancelled {
-		if _, err := d.setRunRecordState(runrecord.StateHeld, runrecord.StateCancelled); err != nil {
+		reason, err := d.cancelledStopReason()
+		if err != nil {
+			return "", "", err
+		}
+		if _, err := d.setRunCancelled(runrecord.StateHeld, reason); err != nil {
 			return "", "", err
 		}
 		if _, err := d.transitionApproval(approvalID, approvalstate.StateHeld, approvalstate.StateCancelled, runAuthor, "", "", "", ""); err != nil {
