@@ -53,6 +53,7 @@ var scopeActKinds = map[string]map[string]bool{
 	"run.context":          {"runtime": true},
 	"run.land":             {"runtime": true},
 	"run.transcript_grant": {"runtime": true},
+	"run.signal":           {"runtime": true},
 	"memory.search":        {"skill": true, "tool": true},
 	"memory.write":         {"skill": true, "tool": true},
 	"memory.forget":        {"skill": true, "tool": true},
@@ -91,7 +92,22 @@ type callClaims struct {
 	EXP    int64     `json:"exp"`
 	Agent  string    `json:"agent,omitempty"`
 	Grant  string    `json:"grant,omitempty"`
+	// Sig and SSeq bind a run.signal token to the one ReportRunSignal request
+	// it is minted for (change P-1); every other scope carries neither.
+	Sig  string `json:"sig,omitempty"`
+	SSeq uint64 `json:"sseq,omitempty"`
 }
+
+// scopeRunSignal is the scope of a ReportRunSignal call token (§17).
+const scopeRunSignal = "run.signal"
+
+// MaxSignalSeq is the largest signal seq: 2^53 - 1, because seq also travels
+// as the token's sseq, a JWT number, and the §9.1 profile refuses larger
+// integers (change P-1).
+const MaxSignalSeq uint64 = 1<<53 - 1
+
+// signalIDRE is the signal_id shape: "sg_" and 32 lowercase hex (§17).
+var signalIDRE = regexp.MustCompile(`^sg_[0-9a-f]{32}$`)
 
 type callActor struct {
 	Kind string `json:"kind"`
@@ -105,6 +121,28 @@ type callActor struct {
 // audience and actor kind do not allow, an incomplete binding, a malformed
 // actor and any token over the 2,048-byte limit.
 func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope string, act Act, now time.Time) (string, error) {
+	if scope == scopeRunSignal {
+		// sig and sseq are required on run.signal; only MintSignalCall sets them.
+		return "", fmt.Errorf("appauth: run.signal needs a signal binding: %w", ErrRefused)
+	}
+	return mintCall(s, deploymentID, b, aud, scope, act, now, "", 0)
+}
+
+// MintSignalCall mints the call token of one ReportRunSignal attempt (§17):
+// scope run.signal, act runtime, and the claims sig = signalID and sseq = seq
+// that bind the token to that request's body (change P-1). seq must be in
+// 1..MaxSignalSeq. The token is minted fresh for every attempt.
+func MintSignalCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, signalID string, seq uint64, now time.Time) (string, error) {
+	if !signalIDRE.MatchString(signalID) {
+		return "", fmt.Errorf("appauth: signal id is invalid: %w", ErrRefused)
+	}
+	if seq == 0 || seq > MaxSignalSeq {
+		return "", fmt.Errorf("appauth: signal seq is out of range: %w", ErrRefused)
+	}
+	return mintCall(s, deploymentID, b, aud, scopeRunSignal, Act{Kind: "runtime", Name: "agent-runtime"}, now, signalID, seq)
+}
+
+func mintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope string, act Act, now time.Time, sig string, sseq uint64) (string, error) {
 	if !deploymentPattern.MatchString(deploymentID) {
 		return "", fmt.Errorf("appauth: deployment id is invalid: %w", ErrRefused)
 	}
@@ -142,6 +180,8 @@ func MintCall(s *toolauth.Signer, deploymentID string, b RunBinding, aud, scope 
 		EXP:    issuedAt + int64(callLifetime/time.Second),
 		Agent:  b.Agent,
 		Grant:  b.Grant,
+		Sig:    sig,
+		SSeq:   sseq,
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {

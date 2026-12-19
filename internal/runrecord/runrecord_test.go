@@ -133,3 +133,46 @@ func TestRunRecordRejectsInvalidIDs(t *testing.T) {
 		t.Error("PutMJTIIndex accepted an invalid mjti")
 	}
 }
+
+// TestRunRecordMaxEndAndHeld proves the record keeps the run's maximum end
+// and that SetHeld moves running -> held with held_until in one CAS (§17's
+// signal cutoff and GetRunStatus read both).
+func TestRunRecordMaxEndAndHeld(t *testing.T) {
+	ctx := testContext(t)
+	_, js := testenv.NATS(t)
+	store, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	if err := store.Put(ctx, "run-1", runrecord.Record{
+		TenantKey: tk,
+		IssuerKey: tenancy.IssuerKeyFor("iss-a"),
+		AT:        "at_1",
+		MJTI:      "mjti_1",
+		State:     runrecord.StateRunning,
+		MaxEnd:    1_000_000,
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	won, err := store.SetHeld(ctx, tk, "run-1", 2_000_000)
+	if err != nil || !won {
+		t.Fatalf("SetHeld = %v, %v; want true, nil", won, err)
+	}
+	if won, err := store.SetHeld(ctx, tk, "run-1", 2_000_000); err != nil || !won {
+		t.Fatalf("SetHeld replay = %v, %v; want true, nil", won, err)
+	}
+	got, err := store.Get(ctx, tk, "run-1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != runrecord.StateHeld || got.HeldUntil != 2_000_000 || got.MaxEnd != 1_000_000 {
+		t.Fatalf("record = %+v, want held until 2000000 with max end 1000000", got)
+	}
+	if _, err := store.SetState(ctx, tk, "run-1", runrecord.StateHeld, runrecord.StateFinished); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+	if won, err := store.SetHeld(ctx, tk, "run-1", 3_000_000); err != nil || won {
+		t.Fatalf("SetHeld on a finished run = %v, %v; want false, nil", won, err)
+	}
+}

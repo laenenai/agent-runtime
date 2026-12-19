@@ -63,6 +63,14 @@ type Record struct {
 	Space           string `json:"space,omitempty"`
 	State           string `json:"state"`
 	PendingApproval string `json:"pending_approval,omitempty"`
+	// MaxEnd is the run's maximum end (§2.9) in Unix seconds, from the message
+	// token's iat and the started settings' max_run_seconds; zero on a record
+	// written before it was recorded.
+	MaxEnd int64 `json:"max_end,omitempty"`
+	// HeldUntil is a held run's held_until in Unix seconds; zero otherwise.
+	// With MaxEnd it gives the signal cutoff max(MaxEnd, HeldUntil) + 24 h
+	// (§2.9, §17) and GetRunStatus's held_until.
+	HeldUntil int64 `json:"held_until,omitempty"`
 }
 
 // wireRecord is the JSON shape stored in KV. tenancy.IssuerKey has no JSON
@@ -76,6 +84,8 @@ type wireRecord struct {
 	Space           string `json:"space,omitempty"`
 	State           string `json:"state"`
 	PendingApproval string `json:"pending_approval,omitempty"`
+	MaxEnd          int64  `json:"max_end,omitempty"`
+	HeldUntil       int64  `json:"held_until,omitempty"`
 }
 
 // Store owns the runs bucket and its mjti index.
@@ -176,6 +186,9 @@ func validateRecord(rec Record) error {
 	if rec.PendingApproval != "" && !natsx.ValidID(rec.PendingApproval) {
 		return fmt.Errorf("runrecord: approval: %w", natsx.ErrInvalidID)
 	}
+	if rec.MaxEnd < 0 || rec.HeldUntil < 0 {
+		return fmt.Errorf("runrecord: times: %w", ErrInvalidRecord)
+	}
 	return nil
 }
 
@@ -188,6 +201,8 @@ func encodeRecord(rec Record) ([]byte, error) {
 		Space:           rec.Space,
 		State:           rec.State,
 		PendingApproval: rec.PendingApproval,
+		MaxEnd:          rec.MaxEnd,
+		HeldUntil:       rec.HeldUntil,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("runrecord: encode: %w", err)
@@ -216,6 +231,8 @@ func decodeRecord(raw []byte) (Record, error) {
 		Space:           w.Space,
 		State:           w.State,
 		PendingApproval: w.PendingApproval,
+		MaxEnd:          w.MaxEnd,
+		HeldUntil:       w.HeldUntil,
 	}, nil
 }
 
@@ -275,6 +292,48 @@ func (s *Store) SetState(ctx context.Context, tk tenancy.Key, run, from, to stri
 			return false, nil
 		}
 		rec.State = to
+		raw, err := encodeRecord(rec)
+		if err != nil {
+			return false, err
+		}
+		if _, err := s.kv.Update(ctx, key, raw, rev); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return false, fmt.Errorf("runrecord: update state: %w", err)
+		}
+		return true, nil
+	}
+	return false, ErrConflict
+}
+
+// SetHeld moves a running run to held and records its held_until in the same
+// CAS, so a reader never sees a held run without its held_until. It returns
+// false when the record is no longer running.
+func (s *Store) SetHeld(ctx context.Context, tk tenancy.Key, run string, heldUntil int64) (bool, error) {
+	if heldUntil <= 0 {
+		return false, fmt.Errorf("runrecord: held_until: %w", ErrInvalidRecord)
+	}
+	key, err := Key(tk, run)
+	if err != nil {
+		return false, err
+	}
+	for range 8 {
+		rec, rev, err := s.getEntry(ctx, tk, run)
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if rec.State == StateHeld && rec.HeldUntil == heldUntil {
+			return true, nil // a replay of the same hold
+		}
+		if rec.State != StateRunning {
+			return false, nil
+		}
+		rec.State = StateHeld
+		rec.HeldUntil = heldUntil
 		raw, err := encodeRecord(rec)
 		if err != nil {
 			return false, err
