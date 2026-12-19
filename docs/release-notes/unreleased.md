@@ -92,7 +92,19 @@ the AppControl service.
     run-record step (`SetFinished` from running with `failed`), and the seal
     and `RunSignals/Enqueue` of `run_stopped{failed}` before it returns the
     error. It used to return at once, leaving the record `running` and the
-    thread's active-run slot taken.
+    thread's active-run slot taken. `Thread/Complete` now also runs for a
+    legacy (non-app) run whose skill load fails; the record and signal steps
+    are no-ops for it.
+15. **Skill-load verdict journaled:** the approved-skill load now runs inside
+    a new `restate.Run` step that journals its verdict (the failure message,
+    or empty on success), so a replay follows the first attempt's verdict. A
+    replay of a successful load loads the skills again outside the journal; a
+    failure there is a non-terminal error that Restate retries, never a
+    failed load.
+16. **Export-delivery exit:** the error the workflow returns after
+    journaling `RUN_ERROR` and `run_stopped` is now always terminal
+    (`restate.ToTerminalError` when it was not), so a transient error there no
+    longer retries the run forever.
 
 Workflows and invocations in flight across this deploy may hit a Restate
 journal mismatch on replay. **Before deploying, drain in-flight runs and
@@ -101,18 +113,24 @@ in-flight `AppControl/Cancel` and `AppControl/EndThread` invocations.**
 ### App control stops end with `policy` (Change P-3)
 
 - **Apps receive `policy` instead of `stopped_by_app` for app-control
-  stops.** A running run ended by an `ApplyAppControl` `stop` (tenant,
-  space, thread, run, tool, skill or agent target: the start check, the
-  step checks, the tool check, the continuation's re-check before the held
-  action and the held step itself) now emits `run_stopped` with reason
-  `policy`, outcome `stopped`, like the operator's kill switch (P-2). Such a
-  run is stopped, not cancelled: its record ends `finished`, a later
+  stops.** A running run ended by an `ApplyAppControl` `stop` now emits
+  `run_stopped` with reason `policy`, outcome `stopped`, like the operator's
+  kill switch (P-2). A stop ends a run when it covers the run itself (its
+  tenant, space, thread or run, or a skill it uses), at the start check or
+  a step check; a `tool` stop withholds the tool and the run goes on, and
+  ends a run only when it covers a continuation's held action (the
+  re-check before the action, or the held step itself). A pending approval
+  the stop covers is resolved first with `approval_resolved{cancelled}`.
+  Such a run is stopped, not cancelled: its record ends `finished`, a later
   `cancel_run` of its `mjti` answers `stale`, and it lands as `STOPPED` once
-  landing exists (R4, LND-4). `stopped_by_app` (outcome `cancelled`) is sent
-  only for the app's `cancel_run`. The run's own `RUN_FINISHED` event still
-  names its stop `stopped_by_app`, and the approval record of a pending
-  approval an app stop cancels keeps outcome `stopped_by_app`; neither is a
-  `run_stopped` reason.
+  landing exists (R4, LND-4); in R3 no `LandRun` follows, so the app treats
+  `run_stopped{policy, stopped}` as final. `stopped_by_app` (outcome
+  `cancelled`) is sent only for the app's `cancel_run`. The name
+  `stopped_by_app` survives only inside the runtime: in the workflow's
+  `RunOutput.StopReason`, in in-process telemetry, and as the outcome on the
+  approval record of a pending approval an app stop cancels. `RUN_FINISHED`
+  does not carry it (its outcome is blank for every stop but
+  `awaiting_approval`), and it is never a `run_stopped` reason for a stop.
 - **Invariant: whenever a run emits `run_stopped`, its run record's
   `stop_reason` equals that reason.** A cancelled record always carries it;
   a finished record carries it when the run was stopped (`policy`,

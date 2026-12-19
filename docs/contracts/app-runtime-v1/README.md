@@ -1316,9 +1316,14 @@ Additive to §9. A run may wait for an approval longer than it may live.
 - **Timed stops** end at `decided + duration_seconds`, whatever the delivery
   delay, so a late delivery cannot lengthen a stop. A stop that has already
   ended on arrival still records its `seq`.
-- A stop applies from the next step of every affected run. A run it ends is
-  stopped, not cancelled: `run_stopped` reason `policy`, outcome `stopped`,
-  and the run lands with `RunOutcome` `STOPPED` (§17, Change P-3).
+- A stop applies from the next step of every affected run. A pending
+  approval it covers is cancelled first (`approval_resolved{cancelled}`): the
+  approval is cancelled, not the run. A stop that covers the run itself (its
+  tenant, space, thread or run, or a skill the run uses) then ends the run at
+  its next check: stopped, not cancelled, with `run_stopped` reason `policy`,
+  outcome `stopped`, and the run lands with `RunOutcome` `STOPPED` (§17,
+  Change P-3). A `tool` stop withholds that tool and the run goes on; it ends
+  a run only when it covers a continuation's held action (§9a.6).
 - **Lifetime and retries:** 300 s is confirmed by Kin. Kin's outbox re-signs
   the same decision (same `seq` and `decided`; new `jti`, `iat` and `exp`)
   until the runtime acknowledges it; an expired command is never resent
@@ -2818,10 +2823,16 @@ matters to that app's API.
       operator's kill switch (the `runs` or `model` stop switch) is not a
       cancel: such a run ends with reason `policy` (outcome `stopped`) and
       still lands (Change P-2). The same holds for the app's own kill switch:
-      a run ended by an `ApplyAppControl` `stop` (of a tenant, space, thread,
-      run, tool, skill or agent target) ends with reason `policy` (outcome
-      `stopped`) and lands with `RunOutcome` `STOPPED`; `stopped_by_app` is
-      reserved for the app's `cancel_run` (Change P-3). A `run_stopped` with reason
+      a run ended by an `ApplyAppControl` `stop` (one of its tenant, space,
+      thread or run, or of a skill it uses; a `tool` stop withholds the tool
+      and ends a run only when it covers a continuation's held action) ends
+      with reason `policy` (outcome `stopped`) and lands with `RunOutcome`
+      `STOPPED`; `stopped_by_app` is reserved for the app's `cancel_run`
+      (Change P-3). A pending approval such a stop covers is resolved first
+      with `approval_resolved{cancelled}` (the approval is cancelled, not the
+      run); a stop that covers the run then ends it at its next check. In R3
+      no `LandRun` follows (landing is R4), so on `run_stopped{policy,
+      stopped}` the app treats the run as final. A `run_stopped` with reason
       `controls_unavailable` may belong to a run that was cancelled while the
       runtime could not read its control records, and that therefore will not
       land; the app treats it like a cancelled run (Change P-2). For a **running** run that was
@@ -2833,8 +2844,8 @@ matters to that app's API.
       makes it one signal. So `approval_resolved` always precedes
       `run_stopped`, whichever of the run and the cancel handler gets there
       first. The same holds for any other final outcome of a run with a
-      pending approval (the approval is resolved first, with the matching
-      outcome).
+      pending approval (the approval is resolved first, with outcome
+      `cancelled`).
       For a **held** run, the cancel's handler enqueues both, in the same
       order.
 - **Who emits, and the seq.** The run's outbox is a Restate virtual object
@@ -3417,6 +3428,6 @@ subjects. Kin accepted this erratum with two additions.
 | Item | Disposition |
 |---|---|
 | The gap | §17 did not say which reason a running run ended by an `ApplyAppControl` `stop` uses. Read as `stopped_by_app`, P-1's outcome rule made such a run `cancelled`, which means "does not land" (§12.5), while a stopped run lands (`RunOutcome` `STOPPED`), exactly the contradiction P-2 resolved for the operator's kill switch. |
-| The change | §10, §17: an `ApplyAppControl` `stop` is the app's kill switch, not a cancel. A run it ends (any target that ends a run: tenant, space, thread, run, tool, skill, agent) ends with reason `policy`, outcome `stopped`, and lands with `RunOutcome` `STOPPED`. `stopped_by_app` stays reserved for the app's `cancel_run` (§10a), outcome `cancelled`, no landing. |
+| The change | §10, §17: an `ApplyAppControl` `stop` is the app's kill switch, not a cancel. A stop ends a run when it covers the run itself: its tenant, space, thread or run, or a skill the run uses. A `tool` stop withholds that tool and the run goes on; it ends a run only when it covers a continuation's held action. A run so ended ends with reason `policy`, outcome `stopped`, and lands with `RunOutcome` `STOPPED`. A pending approval the stop covers is resolved first with `approval_resolved{cancelled}`: the approval is cancelled, not the run; a stop that covers the run then ends it with `policy` at its next check. In R3 no `LandRun` follows (LND-4 is R4), so on `run_stopped{policy, stopped}` the app treats the run as final. `stopped_by_app` stays reserved for the app's `cancel_run` (§10a), outcome `cancelled`, no landing. §17 also now says that a pending approval resolved before any final `run_stopped` resolves with outcome `cancelled` (it said "the matching outcome"). |
 | Wire | None: no field, value or rule of the wire changes; P-1's reason list and outcome-by-reason table are unchanged. |
-| Conformance | SIG-14 (unchanged text) is read with this clarification: `stopped_by_app` is `cancel_run` only. New SIG-34 (R3): a run ended by an app control `stop` emits `run_stopped` with reason `policy` and outcome `stopped`, and `cancel_run` still emits `stopped_by_app`, outcome `cancelled`. New LND-4 (R4): such a run lands with `RunOutcome` `STOPPED`; it is asserted when `LandRun` exists (R4), since the runtime does not land runs in R3. |
+| Conformance | SIG-14 (unchanged text) is read with this clarification: `stopped_by_app` is `cancel_run` only. New SIG-34 (R3): a run ended by an app control `stop` (of its thread, or of the tool of a continuation's held action) emits `run_stopped` with reason `policy` and outcome `stopped`, and `cancel_run` still emits `stopped_by_app`, outcome `cancelled`. New LND-4 (R4): such a run lands with `RunOutcome` `STOPPED`; it is asserted when `LandRun` exists (R4), since the runtime does not land runs in R3. |

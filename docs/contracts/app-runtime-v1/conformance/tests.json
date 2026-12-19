@@ -2682,7 +2682,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "a running run ended by an ApplyAppControl stop (for example of its thread or of a tool it calls) emits run_stopped with reason policy and outcome stopped, never stopped_by_app; a run ended by cancel_run still emits stopped_by_app with outcome cancelled (Change P-3)"
+      "then": "a running run ended by an ApplyAppControl stop (of its thread, or of the tool of a continuation's held action) emits run_stopped with reason policy and outcome stopped, never stopped_by_app; a run ended by cancel_run still emits stopped_by_app with outcome cancelled (Change P-3)"
     },
     {
       "id": "AUD-5",
