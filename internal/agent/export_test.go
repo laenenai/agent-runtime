@@ -93,8 +93,10 @@ func SetBeforeApprovalTimeoutTransitionForTest(fn func(approvalID string)) (rest
 	return func() { beforeApprovalTimeoutTransition = prev }
 }
 
-// SetAfterApprovalDecidedForTest installs a hook invoked after the approval
-// wait read a decided record and before the run acts on the decision.
+// SetAfterApprovalDecidedForTest installs the afterApprovalDecidedForTest
+// hook: called once the record wait returned an answer the run acts on (a
+// decided record, an app stop or an operator's tool switch), after the wait's
+// cancel checks and before the run acts on it.
 func SetAfterApprovalDecidedForTest(fn func(approvalID string)) (restore func()) {
 	prev := afterApprovalDecidedForTest
 	afterApprovalDecidedForTest = fn

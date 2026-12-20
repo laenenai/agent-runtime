@@ -50,9 +50,12 @@ var (
 // binary so a test can make the CAS lose to a deterministic winner.
 var beforeApprovalTimeoutTransition func(approvalID string)
 
-// afterApprovalDecidedForTest is a test seam invoked when the wait has read a
-// decided approval record and before the run acts on it. It exists only in
-// the test binary so a test can land a cancel in that window deterministically.
+// afterApprovalDecidedForTest is a test seam invoked when the record wait
+// (waitApprovalRecord) has returned an answer the run acts on, a decided
+// record (approve or reject), an app stop's cancelled record or an operator's
+// tool switch, after the wait's own cancel checks and before
+// finishApprovalDecision. It exists only in the test binary so a test can land
+// a cancel in that window deterministically.
 var afterApprovalDecidedForTest func(approvalID string)
 
 // MaxConfirmationAttempts is how many wrong typed phrases deny a destructive
@@ -568,6 +571,12 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		decision, got, timedOut, undeliverable, err := d.waitApprovalRecord(call, awakeable, approvalID, wait, waitStarted, setWake)
 		if err != nil {
 			if errors.Is(err, errCancelled) {
+				// An abandoned run publishes nothing, also when cancelled.
+				if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+					return "", "", aerr
+				} else if abandoned {
+					return "", "", errAbandoned
+				}
 				if pubErr := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); pubErr != nil {
 					return "", "", pubErr
 				}
@@ -677,6 +686,11 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	decision, got, terr := d.waitApprovalNoRecord(call, awakeable, wait, setWake)
 	if terr != nil {
 		if errors.Is(terr, errCancelled) {
+			if abandoned, aerr := d.checkAbandoned(); aerr != nil {
+				return "", "", aerr
+			} else if abandoned {
+				return "", "", errAbandoned
+			}
 			if pubErr := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); pubErr != nil {
 				return "", "", pubErr
 			}
@@ -904,7 +918,7 @@ func (d *durableRun) waitApprovalRecord(call llm.ToolCall, awakeable restate.Awa
 	exhaustedPromise := restate.Promise[*approvalDeliveryExhausted](d.ctx, approvalDeliveryExhaustedPromise(approvalID))
 	// The run's cancel promise is waited on too: a promise-only cancel ends
 	// the wait at once (§10a.4) rather than at the next poll or the deadline.
-	cancelPromise := restate.Promise[*cancelSignal](d.ctx, promiseCancel)
+	cancelPromise := d.cancelHandle()
 	for {
 		now, terr := journaledNow(d.ctx)
 		if terr != nil {
@@ -1062,7 +1076,7 @@ func (d *durableRun) waitApprovalNoRecord(call llm.ToolCall, awakeable restate.A
 	rearms := 0
 	listening := true
 	// A promise-only cancel ends the wait at once (§10a.4).
-	cancelPromise := restate.Promise[*cancelSignal](d.ctx, promiseCancel)
+	cancelPromise := d.cancelHandle()
 	for {
 		now, err := journaledNow(d.ctx)
 		if err != nil {

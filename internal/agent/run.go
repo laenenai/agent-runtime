@@ -717,6 +717,17 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	if len(heldMessages) > 0 {
 		out.Messages = append(append([]llm.Message(nil), heldMessages...), out.Messages...)
 	}
+	if err == nil && out.StopReason != stopAwaitingApproval {
+		// The finish boundary (§10a.4): a cancel accepted while the last
+		// model call streamed ends the run cancelled, before it archives,
+		// delivers exports or records a finish. A held run has already
+		// landed; a cancel of it goes through the hold's own path.
+		if cancelled, cerr := d.checkCancelled(); cerr != nil {
+			err = cerr
+		} else if cancelled {
+			err = errCancelled
+		}
+	}
 	if errors.Is(err, errAbandoned) || errors.Is(err, errRunEnded) {
 		// Abandoned from outside, or ended elsewhere: end quietly, with no event, record write
 		// or signal of this invocation's own.
@@ -1598,15 +1609,19 @@ func (d *durableRun) publish(t events.Type, cause string, payload any) error {
 // durableRun is the Durable the loop drives. Each method is one journaled
 // step.
 type durableRun struct {
-	ctx       restate.WorkflowContext
-	w         *RunWorkflow
-	tenant    string
-	tenantKey tenancy.Key
-	user      string
-	threadID  string
-	runID     string
-	sandboxID string
-	image     string
+	ctx restate.WorkflowContext
+	// cancelPromise is the run's one handle on its cancel promise, made on
+	// first use: making a handle journals a get of the promise, so every
+	// check and wait shares this one.
+	cancelPromise restate.DurablePromise[*cancelSignal]
+	w             *RunWorkflow
+	tenant        string
+	tenantKey     tenancy.Key
+	user          string
+	threadID      string
+	runID         string
+	sandboxID     string
+	image         string
 	// lastEventID is the most recently built event's id; lastStepFinished is
 	// the last STEP_FINISHED (or RUN_STARTED) event id. Together they carry
 	// the spec §4.3 causation chain across journaled steps.
@@ -1754,9 +1769,7 @@ type skillActivation struct {
 // Thread would stay locked. When the budget is exhausted Restate returns a
 // terminal error, which Run turns into RUN_ERROR.
 func (d *durableRun) Model(stepID string, req llm.CompletionRequest) (llm.Completion, error) {
-	if err := d.stopIfCancelled(); err != nil {
-		return llm.Completion{}, err
-	}
+	// checkModelStep checks for a cancel first (the cancel promise included).
 	if err := d.checkModelStep(); err != nil {
 		return llm.Completion{}, err
 	}
@@ -1975,9 +1988,7 @@ func (d *durableRun) Compact(stepID string, c ContextCompacted) error {
 // step; a sandbox tool runs outside it because its own calls to the
 // SandboxSession object are already journaled by Restate.
 func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error) {
-	if err := d.stopIfCancelled(); err != nil {
-		return tools.Result{}, err
-	}
+	// checkCancelled reads the cancel promise as well as the app records.
 	if cancelled, err := d.checkCancelled(); err != nil {
 		return tools.Result{}, err
 	} else if cancelled {
@@ -2714,9 +2725,10 @@ func (d *durableRun) publishStep(stepID, cause string, t events.Type, payload an
 }
 
 // stopIfCancelled reports errCancelled once the run's cancel promise is
-// resolved. It runs before every model step and every tool step, and once more
-// after a tool returns, so a cancelled exec ends the run without a model call
-// and without recording the interrupted tool as its answer.
+// resolved. It runs after a tool returns, so a cancelled exec ends the run
+// without recording the interrupted tool as its answer, and after each wake of
+// an approval wait. Model and tool steps check through checkCancelled, which
+// reads the same promise.
 func (d *durableRun) stopIfCancelled() error {
 	requested, err := d.cancelRequested()
 	if err != nil {
@@ -2728,11 +2740,20 @@ func (d *durableRun) stopIfCancelled() error {
 	return nil
 }
 
+// cancelHandle returns the run's handle on its cancel promise, making it on
+// first use (a journaled get of the promise, once per run).
+func (d *durableRun) cancelHandle() restate.DurablePromise[*cancelSignal] {
+	if d.cancelPromise == nil {
+		d.cancelPromise = restate.Promise[*cancelSignal](d.ctx, promiseCancel)
+	}
+	return d.cancelPromise
+}
+
 // cancelRequested peeks, without blocking, at the run's cancel promise. The
 // peek is a journaled command, so a replay sees the answer the first
 // execution saw.
 func (d *durableRun) cancelRequested() (bool, error) {
-	resolved, err := restate.Promise[*cancelSignal](d.ctx, promiseCancel).Peek()
+	resolved, err := d.cancelHandle().Peek()
 	if err != nil {
 		return false, fmt.Errorf("agent: cancel check: %w", err)
 	}

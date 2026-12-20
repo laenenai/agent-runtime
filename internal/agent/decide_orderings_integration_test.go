@@ -31,6 +31,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
@@ -88,6 +89,11 @@ func (s *orderingSender) SendIdempotent(ctx context.Context, service, key, handl
 }
 
 type orderingOpts struct {
+	// script, when set, answers the model calls; else the run asks for
+	// write_note once and then answers "done".
+	script func(n int32) []string
+	// controls wires an operator controls watcher (Controls) into the run.
+	controls     bool
 	waitSeconds  uint32
 	holdSeconds  uint32
 	caps         map[appauth.Capability]appauth.Endpoint
@@ -96,6 +102,7 @@ type orderingOpts struct {
 }
 
 type orderingHarness struct {
+	watcher   *controls.Watcher
 	runIssuer *authtest.Issuer
 	ing       *restatex.Ingress
 	js        jetstream.JetStream
@@ -115,12 +122,16 @@ type orderingHarness struct {
 func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 	t.Helper()
 
-	llmSrv := scriptedLiteLLM(t, func(n int32) []string {
-		if n == 1 {
-			return toolCall("write_note", `{"title":"test"}`)
+	script := opts.script
+	if script == nil {
+		script = func(n int32) []string {
+			if n == 1 {
+				return toolCall("write_note", `{"title":"test"}`)
+			}
+			return text("done")
 		}
-		return text("done")
-	})
+	}
+	llmSrv := scriptedLiteLLM(t, script)
 	nc, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -160,6 +171,14 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		Keys:         keys,
 		Records:      records,
 		Approvals:    reader,
+	}
+	var watcher *controls.Watcher
+	if opts.controls {
+		// The watcher outlives this setup's context: it serves the run.
+		wctx, wcancel := context.WithCancel(context.Background())
+		t.Cleanup(wcancel)
+		watcher = controlsWatcher(wctx, t, js)
+		w.Controls = watcher
 	}
 	if len(opts.caps) > 0 {
 		w.Issuers = &scriptedIssuerSource{issuer: appauth.Issuer{
@@ -243,6 +262,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		t.Fatalf("start run: %v", err)
 	}
 	return &orderingHarness{
+		watcher:   watcher,
 		runIssuer: runIssuer,
 		ing:       &ing,
 		js:        js,
@@ -766,13 +786,17 @@ func TestPromiseCancelAfterDecisionReadStopsTool(t *testing.T) {
 		{"CancelRun RPC", func(ctx context.Context, t *testing.T, h *orderingHarness) error {
 			return h.cancelRunRPC(ctx, t)
 		}},
-		{"operator stop", func(ctx context.Context, _ *testing.T, h *orderingHarness) error {
-			agent.StopInFlight(ctx, controls.Switch{Kind: controls.KindRuns, Tenant: h.tk.String(), State: "stopped"}, h.ing)
+		{"operator stop", func(ctx context.Context, t *testing.T, h *orderingHarness) error {
+			// The operator's runs switch is set first, as cmd/runtime's
+			// watcher sees it, then dispatched to the in-flight run.
+			sw := putRunsSwitch(ctx, t, h)
+			agent.StopInFlight(ctx, sw, h.ing)
 			return nil
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			agent.ResetInflightForTest()
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			reached := make(chan struct{})
@@ -787,7 +811,7 @@ func TestPromiseCancelAfterDecisionReadStopsTool(t *testing.T) {
 			})
 			defer restoreGate()
 			// Delivery is dropped: the run reads the decision from its poll.
-			h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true})
+			h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true, controls: true})
 			asked := waitApprovalRequest(ctx, t, h.js, h.runID)
 			if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
 				t.Fatalf("Approve: %v", err)
@@ -810,6 +834,55 @@ func TestPromiseCancelAfterDecisionReadStopsTool(t *testing.T) {
 			if err != nil || rec.State != approvalstate.StateDecided {
 				t.Errorf("approval record = %+v (err %v), want decided", rec, err)
 			}
+			if tc.name == "CancelRun RPC" {
+				// The tenant's direct cancel is stopped_by_operator, outcome
+				// cancelled (Change P-5).
+				run, err := h.records.Get(ctx, h.tk, h.runID)
+				if err != nil || run.State != runrecord.StateCancelled || run.StopReason != runsignals.ReasonStoppedByOperator {
+					t.Errorf("run record = %q/%q (err %v), want cancelled/%s", run.State, run.StopReason, err, runsignals.ReasonStoppedByOperator)
+				}
+			}
+			if tc.name == "operator stop" {
+				// A kill switch is a policy stop, not a cancel (P-2).
+				run, err := h.records.Get(ctx, h.tk, h.runID)
+				if err != nil || run.StopReason != runsignals.ReasonPolicy {
+					t.Errorf("run record stop reason = %q (err %v), want %q", run.StopReason, err, runsignals.ReasonPolicy)
+				}
+			}
 		})
 	}
+}
+
+// putRunsSwitch writes an operator's runs switch for the harness's tenant and
+// waits until the run's controls watcher sees it. It returns the switch as the
+// dispatcher passes it to StopInFlight.
+func putRunsSwitch(ctx context.Context, t *testing.T, h *orderingHarness) controls.Switch {
+	t.Helper()
+	key, err := controls.Key(controls.KindRuns, "", h.tk)
+	if err != nil {
+		t.Fatalf("controls.Key: %v", err)
+	}
+	kv, err := h.js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("controls bucket: %v", err)
+	}
+	sw := controls.Switch{State: "stopped", Reason: "kill", By: "tester", At: time.Now().UTC()}
+	value, err := json.Marshal(sw)
+	if err != nil {
+		t.Fatalf("encode switch: %v", err)
+	}
+	if _, err := kv.Put(ctx, key, value); err != nil {
+		t.Fatalf("put switch: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := h.watcher.Snapshot().Stopped(controls.KindRuns, "", h.tk, time.Now().UTC()); ok {
+			sw.Kind = controls.KindRuns
+			sw.Tenant = h.tk.String()
+			return sw
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("the watcher never saw the runs switch")
+	return controls.Switch{}
 }

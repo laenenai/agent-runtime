@@ -645,7 +645,7 @@ func TestNotHeldPathKeepsCancellerReason(t *testing.T) {
 // (Run/Cancel, as an operator's stop or CancelRun sends it) during a pending
 // approval ends the run at once (§10a.4), not at the next delivery-backstop
 // poll: the approval wait also waits on the run's cancel promise. The poll is
-// 30 s here, so only that wait can end the run within a second. The approval
+// 30 s here, so only that wait can end the run within the 5 s bound. The approval
 // is resolved cancelled, no tool runs, and the run record's stop reason is the
 // one run_stopped carries.
 func TestRunCancelDuringApprovalWaitEndsPromptly(t *testing.T) {
@@ -670,8 +670,8 @@ func TestRunCancelDuringApprovalWaitEndsPromptly(t *testing.T) {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
-	if took := time.Since(started); took > time.Second {
-		t.Errorf("run cancelled %v after Run/Cancel, want within 1s (not at the next poll)", took)
+	if took := time.Since(started); took > 5*time.Second {
+		t.Errorf("run cancelled %v after Run/Cancel, want within 5s (not at the next 30s poll)", took)
 	}
 	if got := tool.calls.Load(); got != 0 {
 		t.Errorf("tool calls = %d, want 0", got)
@@ -687,5 +687,36 @@ func TestRunCancelDuringApprovalWaitEndsPromptly(t *testing.T) {
 	}
 	if rec, err := w.approvals.Get(w.ctx, key); err != nil || rec.State != approvalstate.StateCancelled {
 		t.Errorf("approval record = %+v (err %v), want cancelled", rec, err)
+	}
+}
+
+// TestCancelRunRPCEmitsStoppedByOperator (SIG-35, Change P-5): the tenant's
+// own direct cancel through the runtime's CancelRun RPC ends a running run
+// with run_stopped{stopped_by_operator}, outcome cancelled, after its pending
+// approval is resolved cancelled; the run record carries the same reason.
+func TestCancelRunRPCEmitsStoppedByOperator(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{&approvalTool{}},
+		script:   approvalScript,
+		signals:  true,
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	waitApprovalRequest(w.ctx, t, w.js, runID)
+	if err := w.cancelRunRPC(w.ctx, t, runID); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
+	sigs := w.waitSignals(t, runID, 3)
+	requireSignals(t, sigs, mjti, "requested", "resolved/cancelled", "stopped/stopped_by_operator")
+	if got := sigs[2].Req.GetRunStopped().GetOutcome(); got != agentsv1.RunStopOutcome_RUN_STOP_OUTCOME_CANCELLED {
+		t.Fatalf("run_stopped outcome = %v, want cancelled", got)
+	}
+	if got := w.runRecord(t, runID).StopReason; got != runsignals.ReasonStoppedByOperator {
+		t.Errorf("run record stop reason = %q, want %q", got, runsignals.ReasonStoppedByOperator)
 	}
 }

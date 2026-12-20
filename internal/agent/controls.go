@@ -574,6 +574,13 @@ func (d *durableRun) checkRunStart() error {
 // stopped. There is no fallback to another model. A tool stop is not a run
 // stop: hiddenTools drops the stopped tools from the offered set instead.
 func (d *durableRun) checkModelStep() error {
+	// A cancel is checked first, so a cancelled run ends cancelled even when a
+	// kill switch is also set (its reason is then policy).
+	if cancelled, err := d.checkCancelled(); err != nil {
+		return err
+	} else if cancelled {
+		return errCancelled
+	}
 	if sw, stopped, err := d.stopped(controls.KindRuns, ""); err != nil {
 		return err
 	} else if stopped {
@@ -585,11 +592,6 @@ func (d *durableRun) checkModelStep() error {
 	} else if stopped {
 		d.operatorStopped = true
 		return restate.TerminalErrorf("model stopped: %s", sw.Reason)
-	}
-	if cancelled, err := d.checkCancelled(); err != nil {
-		return err
-	} else if cancelled {
-		return errCancelled
 	}
 	decision, err := d.checkAppControls(d.appRunScope(nil, nil))
 	if err != nil {

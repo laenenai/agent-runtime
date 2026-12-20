@@ -32,6 +32,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
@@ -204,6 +205,7 @@ type cancelWorldOpts struct {
 }
 
 type cancelWorld struct {
+	runIssuer  *authtest.Issuer
 	t          *testing.T
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -368,8 +370,25 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 
 	replay := authn.NewMemoryReplayCache()
 	sender := &cancelWorldSender{ing: &ing}
+	// A run-token issuer for the app's issuer id, so a test can call the
+	// token-authenticated RPCs (CancelRun) as the run's tenant.
+	runIssuer, err := authtest.New()
+	if err != nil {
+		t.Fatalf("authtest.New: %v", err)
+	}
+	runJWKS, err := runIssuer.JWKS()
+	if err != nil {
+		t.Fatalf("run issuer JWKS: %v", err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(runJWKS)
+	}))
+	t.Cleanup(jwksSrv.Close)
 	cfg := apigw.Config{
 		DevAuth:      true,
+		JWKSURL:      jwksSrv.URL,
+		Issuer:       appTestIssuer,
 		App:          reg,
 		DeploymentID: appTestDeploymentID,
 		Replay:       replay,
@@ -383,6 +402,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 	hcB := srvB.Client()
 
 	return &cancelWorld{
+		runIssuer: runIssuer,
 		t:         t,
 		ctx:       ctx,
 		cancel:    cancel,
@@ -434,6 +454,28 @@ func (k *toggleKeyManager) UnwrapDEK(ctx context.Context, w keyring.WrappedDEK) 
 		return keyring.DEK{}, errors.New("key store unavailable")
 	}
 	return k.KeyManager.UnwrapDEK(ctx, w)
+}
+
+// cancelRunRPC cancels runID through the gateway's CancelRun RPC with a run
+// token of the run's tenant (the tenant's own direct cancel).
+func (w *cancelWorld) cancelRunRPC(ctx context.Context, t *testing.T, runID string) error {
+	t.Helper()
+	raw, err := w.runIssuer.Mint(authn.RunClaims{
+		Issuer:  appTestIssuer,
+		Subject: "u1",
+		Tenant:  "t1",
+		Space:   "sp1",
+		Thread:  "s1",
+		Label:   "internal",
+		Roles:   []string{"member"},
+	}, authtest.Options{})
+	if err != nil {
+		t.Fatalf("mint run token: %v", err)
+	}
+	req := connect.NewRequest(&v1.CancelRunRequest{RunId: runID})
+	req.Header().Set("Authorization", "Bearer "+raw)
+	_, err = w.runs.CancelRun(ctx, req)
+	return err
 }
 
 func (w *cancelWorld) newMJTI() string {
