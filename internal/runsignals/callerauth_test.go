@@ -327,8 +327,15 @@ func TestGateVerifiesAtAdmission(t *testing.T) {
 		var res runsignals.TransitionResult
 		first <- runsignals.CallTransition(ctx, &w.ing, w.objKey, w.decideInput(), &res)
 	}()
-	<-verified
-	for !blocked.Load() {
+	select {
+	case <-verified:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first call was not admitted")
+	}
+	for deadline := time.Now().Add(30 * time.Second); !blocked.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the first transition never reached the object")
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	second := make(chan error, 1)
