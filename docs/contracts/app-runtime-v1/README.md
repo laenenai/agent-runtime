@@ -2539,8 +2539,9 @@ Kin's.
   awaiting approval ends the run and the approval; a cancel after the run
   finished answers `stale`; a cancel before the run starts prevents it; a
   duplicate re-signed cancel answers `stale`; a re-signed cancel after a first
-  attempt that failed after its `seq` write cancels the run and answers
-  `stale` only once the cancel record is written (Change P-4).
+  attempt that failed after its `seq` write answers `stale` only after the
+  run is cancelled: its record cancelled, any pending or held approval
+  cancelled, or, for a running run, its cancel promise resolved (Change P-4).
 - **Fail behaviour (§8.2):** with Kin unreachable, an activation within 5
   minutes of the last known answer uses it; after 5 minutes it fails closed;
   `artctl` stops apply immediately in both cases.
@@ -3451,7 +3452,7 @@ subjects. Kin accepted this erratum with two additions.
 
 | Item | Disposition |
 |---|---|
-| The gap | §10 said a command with the same `seq` and a new `jti` "is not applied and is answered `stale`". It did not say what happens when the first attempt wrote its `seq` and then failed before its remaining steps (for a `cancel_run`, the run's cancel record): a re-signed copy answered `stale` could leave the command half done, and an app reading `stale` as "superseded" would stop re-signing a command that never took full effect. |
+| The gap | §10 said a command with the same `seq` and a new `jti` "is not applied and is answered `stale`". It did not say what happens when the first attempt wrote its `seq` and then failed before its remaining steps (for a `cancel_run`: cancelling the run's record, its pending or held approval, or a running run's cancel promise): a re-signed copy answered `stale` could leave the command half done, and an app reading `stale` as "superseded" would stop re-signing a command that never took full effect. |
 | The change | §10 Lifetime and retries: a re-signed copy (same seq) also makes the runtime finish any step of that command a failed first attempt left undone, and the runtime answers only after those steps are done or durably scheduled. Its answer follows the Ordering rule: for an equal seq, `stale` means this command is already in effect (including any steps the retry finished); Kin stops re-signing it and ends that outbox entry as success, not as superseded. §10 Ordering, §13 (Kin's controls) and §14 (control ordering, run cancel) say the same. |
 | Wire | None: no field, value or rule of the wire changes; `ApplyAppControl` still answers `applied` or `stale`. |
-| Conformance | New CAN-10 (§10a, runtime, R3): kill `AppControl/Cancel` after the seq write; a re-signed copy (same seq, new jti) cancels the run and answers `stale` only after the cancel record is written. |
+| Conformance | New CAN-10 (§10a, runtime, R3): kill `AppControl/Cancel` after the seq write; a re-signed copy (same seq, new jti) answers `stale` only after the run is cancelled: its record cancelled, any pending or held approval cancelled, or, for a running run, its cancel promise resolved. |

@@ -922,7 +922,7 @@
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
-      "then": "kill AppControl/Cancel after the seq write; a re-signed copy (same seq, new jti) cancels the run and answers stale only after the cancel record is written"
+      "then": "kill AppControl/Cancel after the seq write; a re-signed copy (same seq, new jti) answers stale only after the run is cancelled: its record cancelled, any pending or held approval cancelled, or, for a running run, its cancel promise resolved."
     },
     {
       "id": "FAIL-1",

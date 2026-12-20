@@ -15,11 +15,13 @@ import (
 )
 
 // TestCancelResignedFinishesKilledFirstTry (CAN-10, contract change P-4): the
-// first AppControl/Cancel writes its seq (the cancel record) and is then
-// killed (here: a terminal failure, so Restate does not retry it) before it
-// cancels the held run. A re-signed copy (same seq, new jti) is a Repeat: it
-// cancels the run and answers stale only after that is done, so when the
-// answer comes back the run and its approval are already cancelled.
+// first AppControl/Cancel writes its seq and is then killed (here: a terminal
+// failure, so Restate does not retry it) before it cancels the held run. A
+// re-signed copy (same seq, new jti) is a Repeat that answers stale only
+// after the run is cancelled: its record cancelled, any pending or held
+// approval cancelled, or, for a running run, its cancel promise resolved. For
+// this held run, both the run record and the approval are cancelled when the
+// answer comes back.
 func TestCancelResignedFinishesKilledFirstTry(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -47,7 +49,7 @@ func TestCancelResignedFinishesKilledFirstTry(t *testing.T) {
 	}
 	// The seq is written; the run is not cancelled yet.
 	if res, err := w.store.PeekCancel(w.ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 1)); err != nil || res != appcontrols.Repeat {
-		t.Fatalf("cancel record after the killed try = %v, %v; want the seq written (repeat)", res, err)
+		t.Fatalf("seq after the killed try = %v, %v; want it written (repeat)", res, err)
 	}
 	if rec := w.runRecord(t, runID); rec.State != runrecord.StateHeld {
 		t.Fatalf("run state after the killed try = %q, want still held", rec.State)
@@ -57,11 +59,12 @@ func TestCancelResignedFinishesKilledFirstTry(t *testing.T) {
 	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
 		t.Fatalf("re-signed cancel = %v, %v; want stale", res, err)
 	}
-	// Read at once: stale is answered only after the remaining steps are done.
+	// Read at once: stale is answered only after the run is cancelled (held
+	// run: its record cancelled and its approval cancelled).
 	if rec := w.runRecord(t, runID); rec.State != runrecord.StateCancelled || rec.StopReason != "stopped_by_app" {
-		t.Errorf("run record when stale came back = %q/%q, want cancelled/stopped_by_app", rec.State, rec.StopReason)
+		t.Errorf("stale came back before the run was cancelled: run record = %q/%q, want cancelled/stopped_by_app", rec.State, rec.StopReason)
 	}
 	if rec := w.approvalRecord(t, approvalKey); rec.State != approvalstate.StateCancelled {
-		t.Errorf("approval when stale came back = %q, want cancelled", rec.State)
+		t.Errorf("stale came back before the held approval was cancelled: approval = %q, want cancelled", rec.State)
 	}
 }
