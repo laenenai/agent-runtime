@@ -31,6 +31,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
@@ -265,7 +266,7 @@ func startR3World(t *testing.T) *r3World {
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: sealer, Audit: true}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: sealer, Audit: true, Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&runsignals.Delivery{
 			Records:      records,
 			Issuers:      registry,

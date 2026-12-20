@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -25,7 +26,7 @@ func TestTransitionIsSingleWriter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {
@@ -105,7 +106,7 @@ func TestTransitionRejectsAnotherRunsApprovalKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {
@@ -145,7 +146,7 @@ func TestDecideVsTimeoutRandom(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("https://iss", "tenant-race")
 
 	for i := 0; i < 200; i++ {
@@ -235,7 +236,7 @@ func TestTransitionStoresStopReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {

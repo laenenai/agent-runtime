@@ -43,7 +43,11 @@ func auditRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour
 
 // ObjectDefinition is the RunSignals object as the runtime registers it.
 // Transition is public: the gateway and the runtime's hold and in-flight stop
-// paths call it through the ingress. QueueState is public: the ops scanner
+// paths call it through the ingress, each with a signed caller token
+// (callerauth). TransitionInternal is its ingress-private twin for callers
+// inside Restate (the run, Run/Abandon, AppControl): Restate itself refuses it
+// at the ingress, so it needs no token. Rearm is private: only the run calls
+// it, to register the awakeable it waits on. QueueState is public: the ops scanner
 // reads it through the ingress. Enqueue is private: only Restate invocations
 // (the run, Run/Abandon, AppControl) call it, and from the ingress it would let
 // anyone queue a forged signal to a real app and take its signal id. Head,
@@ -51,13 +55,15 @@ func auditRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour
 // RunSignalDelivery/Attempt, so the ingress refuses them too.
 func ObjectDefinition(o *Object) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
-		"Transition": {Public: true, Retry: outboxStateRetryPolicy()},
-		"Enqueue":    {Retry: outboxStateRetryPolicy()},
-		"QueueState": {Public: true, Retry: queueStateRetryPolicy()},
-		"Head":       {Retry: headRetryPolicy()},
-		"Ack":        {Retry: outboxStateRetryPolicy()},
-		"Fail":       {Retry: outboxStateRetryPolicy()},
-		"Drop":       {Retry: outboxStateRetryPolicy()},
+		"Transition":         {Public: true, Retry: outboxStateRetryPolicy()},
+		"TransitionInternal": {Retry: outboxStateRetryPolicy()},
+		"Rearm":              {Retry: outboxStateRetryPolicy()},
+		"Enqueue":            {Retry: outboxStateRetryPolicy()},
+		"QueueState":         {Public: true, Retry: queueStateRetryPolicy()},
+		"Head":               {Retry: headRetryPolicy()},
+		"Ack":                {Retry: outboxStateRetryPolicy()},
+		"Fail":               {Retry: outboxStateRetryPolicy()},
+		"Drop":               {Retry: outboxStateRetryPolicy()},
 	})
 }
 

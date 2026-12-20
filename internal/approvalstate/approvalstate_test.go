@@ -197,3 +197,53 @@ func TestStopReasonStoredAndLegacyDecodes(t *testing.T) {
 		t.Fatalf("legacy Get = %+v, %v; want cancelled with no reason", got, err)
 	}
 }
+
+// TestSetAwakeableCarriedAcrossTransitions proves the re-armed awakeable is
+// stored only on a pending record, survives the decision CAS (so a decider
+// reading the decided record resolves the awakeable the run waits on), and is
+// never set once the record left pending.
+func TestSetAwakeableCarriedAcrossTransitions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	key, err := approvalstate.Key(tenancy.KeyFor("iss-a", "tenant-1"), "run-1", "aw_1")
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+	if _, err := store.Create(ctx, key, "run:run-1", "sha256:h"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if got := (approvalstate.Record{}).WakeID("aw_1"); got != "aw_1" {
+		t.Errorf("WakeID without a re-arm = %q, want the approval id", got)
+	}
+	rec, err := store.SetAwakeable(ctx, key, "aw_2")
+	if err != nil {
+		t.Fatalf("SetAwakeable: %v", err)
+	}
+	if rec.Awakeable != "aw_2" || rec.State != approvalstate.StatePending || rec.Version != 1 {
+		t.Fatalf("SetAwakeable = %+v, want pending, awakeable aw_2, version unchanged", rec)
+	}
+	if _, err := store.SetAwakeable(ctx, key, "bad id/with slash"); err == nil {
+		t.Error("SetAwakeable accepted an invalid awakeable id")
+	}
+	won, cur, err := store.Transition(ctx, key,
+		approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{State: approvalstate.StateDecided, Decision: "approve", Author: "approve:j"})
+	if err != nil || !won {
+		t.Fatalf("Transition: %v %v", won, err)
+	}
+	if cur.WakeID("aw_1") != "aw_2" {
+		t.Errorf("decided record wake id = %q, want aw_2", cur.WakeID("aw_1"))
+	}
+	after, err := store.SetAwakeable(ctx, key, "aw_3")
+	if err != nil {
+		t.Fatalf("SetAwakeable after decision: %v", err)
+	}
+	if after.State != approvalstate.StateDecided || after.Awakeable != "aw_2" {
+		t.Errorf("SetAwakeable on a decided record = %+v, want it unchanged", after)
+	}
+}

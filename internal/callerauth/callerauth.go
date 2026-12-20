@@ -179,6 +179,16 @@ func (s *Signer) Sign(aud string, body []byte) (string, error) {
 	return s.signAt(s.now(), s.lifetime, aud, body, "")
 }
 
+// SignAt is Sign with an explicit clock: iat is now and exp is now + 60 s.
+// Operators use Sign; SignAt exists so tests can make expired and future
+// tokens with a real key.
+func (s *Signer) SignAt(now time.Time, aud string, body []byte) (string, error) {
+	if s == nil {
+		return "", errors.New("callerauth: no signer")
+	}
+	return s.signAt(now, s.lifetime, aud, body, "")
+}
+
 // signAt signs with an explicit clock, lifetime and (for tests) jti.
 func (s *Signer) signAt(now time.Time, lifetime time.Duration, aud string, body []byte, jti string) (string, error) {
 	if !ValidAudience(aud) {

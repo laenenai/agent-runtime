@@ -19,6 +19,8 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/laenenai/agent-runtime/internal/callerauth"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
@@ -134,7 +136,10 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 
 	ingressBase := "http://" + net.JoinHostPort(host, ingressPort.Port())
 	restateAdmins.Store(ingressBase, adminBase)
-	return restatex.Ingress{BaseURL: ingressBase}
+	// The test ingress signs its handler calls as apigw (callerauthtest), as
+	// the gateway does in production; a test that needs an unsigned caller
+	// clears Caller on a copy.
+	return restatex.Ingress{BaseURL: ingressBase, Caller: callerauthtest.Signer(callerauth.RoleAPIGW)}
 }
 
 // RestateQuery runs one SQL introspection query against the Restate container

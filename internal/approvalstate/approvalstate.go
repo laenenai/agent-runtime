@@ -75,7 +75,24 @@ type Record struct {
 	// always names the run_stopped actually sent. Empty when the transition
 	// emitted no run_stopped, and on records written before it was stored.
 	StopReason string `json:"stop_reason,omitempty"`
-	Version    int    `json:"version"`
+	// Awakeable is the awakeable the run waits on now, when it is not the
+	// approval id itself. The run re-arms its wait with a fresh awakeable
+	// after a wake the record does not explain (a resolve that did not come
+	// from a decision, Task 16b) and registers it here, through
+	// RunSignals/Rearm, so every decider resolves the one the run waits on.
+	// Empty means the approval id. It is carried across every transition.
+	Awakeable string `json:"awakeable,omitempty"`
+	Version   int    `json:"version"`
+}
+
+// WakeID is the awakeable a decider resolves to wake the run waiting on this
+// approval: the re-armed one when set, else the approval id. The payload a
+// decider sends is advisory only; the run acts on this record.
+func (r Record) WakeID(approvalID string) string {
+	if r.Awakeable != "" {
+		return r.Awakeable
+	}
+	return approvalID
 }
 
 // Store owns the approvals bucket.
@@ -265,6 +282,9 @@ func (s *Store) Transition(ctx context.Context, key string, from, to Record) (wo
 	next := to
 	// The action hash is fixed at creation and never changes across transitions.
 	next.ActionHash = cur.ActionHash
+	// The re-armed awakeable stays, so a decider that reads the record after
+	// this transition still resolves the awakeable the run waits on.
+	next.Awakeable = cur.Awakeable
 	next.Version = cur.Version + 1
 	raw, err := encode(next)
 	if err != nil {
@@ -320,6 +340,48 @@ func (s *Store) SetStopReason(ctx context.Context, key, state, reason string) (R
 				continue
 			}
 			return Record{}, fmt.Errorf("approvalstate: set stop reason: %w", err)
+		}
+		return cur, nil
+	}
+	return Record{}, ErrConflict
+}
+
+// SetAwakeable registers the awakeable the run now waits on for a pending
+// approval, in one CAS. A record that is no longer pending is returned
+// unchanged: the run reads it and acts on it instead of waiting. The version
+// (the state CAS generation) is not bumped; the state does not change.
+func (s *Store) SetAwakeable(ctx context.Context, key, awakeable string) (Record, error) {
+	if err := ValidateKey(key); err != nil {
+		return Record{}, err
+	}
+	if !natsx.ValidID(awakeable) {
+		return Record{}, fmt.Errorf("approvalstate: awakeable: %w", natsx.ErrInvalidID)
+	}
+	for range 8 {
+		entry, err := s.kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			return Record{}, ErrNotFound
+		}
+		if err != nil {
+			return Record{}, fmt.Errorf("approvalstate: get for awakeable: %w", err)
+		}
+		cur, err := decode(entry.Value())
+		if err != nil {
+			return Record{}, err
+		}
+		if cur.State != StatePending || cur.Awakeable == awakeable {
+			return cur, nil
+		}
+		cur.Awakeable = awakeable
+		raw, err := encode(cur)
+		if err != nil {
+			return Record{}, err
+		}
+		if _, err := s.kv.Update(ctx, key, raw, entry.Revision()); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return Record{}, fmt.Errorf("approvalstate: set awakeable: %w", err)
 		}
 		return cur, nil
 	}

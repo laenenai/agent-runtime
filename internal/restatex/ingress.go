@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 )
 
 // requestTimeout bounds one ingress call when the caller's context has no
@@ -42,6 +44,12 @@ type Ingress struct {
 	BaseURL string
 	// HC is the HTTP client; nil means http.DefaultClient.
 	HC *http.Client
+	// Caller signs every handler call (Call, Send and their idempotent forms)
+	// with an X-Kin-Caller token for "Service/Handler" over the exact request
+	// body. Nil sends no token, which a handler that requires a signed caller
+	// (RunSignals/Transition) refuses. Awakeable and workflow-output requests
+	// are never signed.
+	Caller *callerauth.Signer
 }
 
 // HTTPError is a non-2xx ingress response, with the server's body for
@@ -61,20 +69,20 @@ func (e *HTTPError) Error() string {
 // service or workflow call without a key, which has no key path segment. A nil
 // in sends no body, as a handler with no input requires.
 func (i *Ingress) Call(ctx context.Context, service, key, handler string, in, out any) error {
-	return i.call(ctx, i.handlerPath(service, key, handler), in, out)
+	return i.doSigned(ctx, i.handlerPath(service, key, handler), callerauth.Audience(service, handler), in, out, nil)
 }
 
 // Send invokes one handler one-way. The server returns before the handler
 // finishes.
 func (i *Ingress) Send(ctx context.Context, service, key, handler string, in, out any) error {
-	return i.call(ctx, i.handlerPath(service, key, handler)+"/send", in, out)
+	return i.doSigned(ctx, i.handlerPath(service, key, handler)+"/send", callerauth.Audience(service, handler), in, out, nil)
 }
 
 // SendIdempotent invokes one handler one-way with an idempotency key. Restate
 // deduplicates retries carrying the same key, so a resent command does not
 // start a second delivery.
 func (i *Ingress) SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error {
-	return i.doWithHeaders(ctx, http.MethodPost, i.handlerPath(service, key, handler)+"/send", in, nil,
+	return i.doSigned(ctx, i.handlerPath(service, key, handler)+"/send", callerauth.Audience(service, handler), in, nil,
 		map[string]string{"idempotency-key": idempotencyKey})
 }
 
@@ -82,7 +90,7 @@ func (i *Ingress) SendIdempotent(ctx context.Context, service, key, handler, ide
 // result. Restate runs one invocation per key (within the service's
 // idempotency retention); a repeated call attaches to it and gets its result.
 func (i *Ingress) CallIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in, out any) error {
-	return i.doWithHeaders(ctx, http.MethodPost, i.handlerPath(service, key, handler), in, out,
+	return i.doSigned(ctx, i.handlerPath(service, key, handler), callerauth.Audience(service, handler), in, out,
 		map[string]string{"idempotency-key": idempotencyKey})
 }
 
@@ -116,14 +124,51 @@ func (i *Ingress) do(ctx context.Context, method, path string, in, out any) erro
 	return i.doWithHeaders(ctx, method, path, in, out, nil)
 }
 
+// doSigned is a POST to a handler path, carrying a caller token for aud when
+// the ingress has a signer. The token covers the exact bytes sent.
+func (i *Ingress) doSigned(ctx context.Context, path, aud string, in, out any, headers map[string]string) error {
+	if i.Caller == nil || !callerauth.ValidAudience(aud) {
+		return i.doWithHeaders(ctx, http.MethodPost, path, in, out, headers)
+	}
+	raw, err := encodeBody(in)
+	if err != nil {
+		return err
+	}
+	token, err := i.Caller.Sign(aud, raw)
+	if err != nil {
+		return fmt.Errorf("restatex: sign caller token: %w", err)
+	}
+	all := map[string]string{callerauth.Header: token}
+	for k, v := range headers {
+		all[k] = v
+	}
+	return i.doRaw(ctx, http.MethodPost, path, raw, in != nil, out, all)
+}
+
+// encodeBody is the JSON body of in; nil sends none.
+func encodeBody(in any) ([]byte, error) {
+	if in == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, fmt.Errorf("restatex: encode request: %w", err)
+	}
+	return b, nil
+}
+
 func (i *Ingress) doWithHeaders(ctx context.Context, method, path string, in, out any, headers map[string]string) error {
+	raw, err := encodeBody(in)
+	if err != nil {
+		return err
+	}
+	return i.doRaw(ctx, method, path, raw, in != nil, out, headers)
+}
+
+func (i *Ingress) doRaw(ctx context.Context, method, path string, raw []byte, hasBody bool, out any, headers map[string]string) error {
 	var body io.Reader
-	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
-			return fmt.Errorf("restatex: encode request: %w", err)
-		}
-		body = bytes.NewReader(b)
+	if hasBody {
+		body = bytes.NewReader(raw)
 	}
 
 	if _, ok := ctx.Deadline(); !ok {
@@ -136,7 +181,7 @@ func (i *Ingress) doWithHeaders(ctx context.Context, method, path string, in, ou
 	if err != nil {
 		return fmt.Errorf("restatex: build request: %w", err)
 	}
-	if in != nil {
+	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	for name, value := range headers {

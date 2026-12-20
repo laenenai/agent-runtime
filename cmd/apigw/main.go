@@ -33,6 +33,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/cmdjournal"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -153,6 +154,13 @@ func run() error {
 			return errors.New("apigw: production requires TOOL_SIGNING_KEY_FILE for App")
 		}
 	}
+	// Every handler call the gateway makes carries an apigw caller token;
+	// RunSignals/Transition refuses an unsigned one. The key is apigw's own,
+	// never the tool signing key.
+	callerSigner, err := loadCallerSigner(ctx)
+	if err != nil {
+		return err
+	}
 	replay, err := authn.NewNATSReplayCache(ctx, js, 1)
 	if err != nil {
 		return fmt.Errorf("apigw: replay cache: %w", err)
@@ -235,7 +243,7 @@ func run() error {
 			Journal:      journal,
 		},
 		js,
-		&restatex.Ingress{BaseURL: ingress},
+		&restatex.Ingress{BaseURL: ingress, Caller: callerSigner},
 	)
 	httpSrv := &http.Server{
 		Addr:              listen,
@@ -386,4 +394,25 @@ func checkTokenAuth(jwksURL, issuer string, devAuth bool) error {
 		return errors.New("apigw: APP_ISSUER must be an http or https URL")
 	}
 	return nil
+}
+
+// loadCallerSigner loads the gateway's apigw caller key. Production refuses to
+// start without one; a development gateway without one runs unsigned, and the
+// runtime refuses its Transition calls.
+func loadCallerSigner(ctx context.Context) (*callerauth.Signer, error) {
+	production, err := productionEnv()
+	if err != nil {
+		return nil, err
+	}
+	signer, err := callerauth.LoadSignerFromEnv(ctx, callerauth.RoleAPIGW)
+	if err != nil {
+		return nil, fmt.Errorf("apigw: caller signing key: %w", err)
+	}
+	if signer == nil {
+		if production {
+			return nil, errors.New("apigw: production requires the apigw caller key (" + callerauth.EnvSigningKeyFile + " or " + callerauth.EnvSigningKeyBao + ")")
+		}
+		slog.Warn("apigw: no caller signing key; the runtime will refuse approval decisions", "setting", callerauth.EnvSigningKeyFile)
+	}
+	return signer, nil
 }

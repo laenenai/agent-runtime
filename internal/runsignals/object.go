@@ -36,6 +36,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -258,6 +259,10 @@ type Object struct {
 	// Backlog is the signal backlog index the ops scanner reads
 	// (agentruntime.signals.backlog, .oldest_age, .stalled). Nil writes none.
 	Backlog *BacklogStore
+	// Callers verifies the signed caller of the public Transition. Nil
+	// refuses every public Transition (fail closed); TransitionInternal and
+	// Rearm, which only Restate handlers reach, do not use it.
+	Callers *callerauth.Verifier
 }
 
 // RunSignals is an alias for the virtual object type.
@@ -280,12 +285,46 @@ func ObjectKey(tk tenancy.Key, run string) (string, error) {
 	return tk.String() + "/" + run, nil
 }
 
-// Transition is the exclusive handler. It creates the pending record when From
-// is StateNone, or CASes the record from From to To, treating a record already
-// in To by the same Author as won so a replayed call is idempotent. Then, in
-// the same handler, it enqueues in.Signals when the record is in To, whoever
-// put it there: the deterministic signal ids make a second enqueue a no-op.
+// TransitionAudience is the aud a caller token for the public Transition
+// carries.
+var TransitionAudience = callerauth.Audience("RunSignals", "Transition")
+
+// errBindingRefused refuses a caller-supplied Binding on a public non-creation
+// transition: only the run supplies its binding, and it does so through
+// TransitionInternal.
+var errBindingRefused = restate.ToTerminalError(errors.New("run signals: a binding is not accepted on this transition"), restate.WithErrorCode(http.StatusBadRequest))
+
+// Transition is the public exclusive handler, for callers outside Restate that
+// reach it through the ingress: the gateway (app decisions and continuations)
+// and the runtime's own goroutines (hold sweeper, capability-expiry watcher,
+// in-flight stopper). It first requires a signed caller listed for
+// RunSignals/Transition (callerauth, verified once in a journaled step) and
+// answers every refusal with the same opaque error. A caller-supplied Binding
+// on a non-creation transition is refused. Then it does what
+// TransitionInternal does.
 func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (TransitionResult, error) {
+	if err := callerauth.Require(ctx, o.Callers, TransitionAudience); err != nil {
+		return TransitionResult{}, err
+	}
+	if in.Binding != nil && in.From != "" && in.From != StateNone {
+		return TransitionResult{}, errBindingRefused
+	}
+	return o.transition(ctx, in)
+}
+
+// TransitionInternal is the ingress-private twin of Transition, for callers
+// inside Restate: the run, Run/Abandon and AppControl. Restate refuses it at
+// the ingress, so only another handler can call it; it needs no caller token.
+func (o *Object) TransitionInternal(ctx restate.ObjectContext, in TransitionInput) (TransitionResult, error) {
+	return o.transition(ctx, in)
+}
+
+// transition creates the pending record when From is StateNone, or CASes the
+// record from From to To, treating a record already in To by the same Author
+// as won so a replayed call is idempotent. Then, in the same handler, it
+// enqueues in.Signals when the record is in To, whoever put it there: the
+// deterministic signal ids make a second enqueue a no-op.
+func (o *Object) transition(ctx restate.ObjectContext, in TransitionInput) (TransitionResult, error) {
 	if o.Approvals == nil {
 		return TransitionResult{}, restate.TerminalErrorf("run signals: approval store is not configured")
 	}
@@ -410,6 +449,41 @@ func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (Tran
 	restate.Set(ctx, stateOutbox, st)
 	o.noteBacklog(ctx, tk, run, &st)
 	return res, nil
+}
+
+// RearmInput registers the awakeable a run waits on for its pending approval.
+type RearmInput struct {
+	ApprovalKey string `json:"approval_key"`
+	Awakeable   string `json:"awakeable"`
+}
+
+// Rearm is the ingress-private handler the run calls after a wake the record
+// did not explain: it stores the run's fresh awakeable on the still-pending
+// record (one CAS, through the single writer), so every decider resolves the
+// awakeable the run now waits on. It returns the record as stored; a record
+// that is no longer pending is returned unchanged and the run acts on it.
+func (o *Object) Rearm(ctx restate.ObjectContext, in RearmInput) (approvalstate.Record, error) {
+	if o.Approvals == nil {
+		return approvalstate.Record{}, restate.TerminalErrorf("run signals: approval store is not configured")
+	}
+	tk, run, err := parseObjectKey(restate.Key(ctx))
+	if err != nil {
+		return approvalstate.Record{}, err
+	}
+	approvalKey, err := approvalKeyForObject(tk, run, in.ApprovalKey)
+	if err != nil {
+		return approvalstate.Record{}, err
+	}
+	if !natsx.ValidID(in.Awakeable) {
+		return approvalstate.Record{}, restate.TerminalErrorf("run signals: awakeable id is invalid")
+	}
+	return restate.Run(ctx, func(rc restate.RunContext) (approvalstate.Record, error) {
+		rec, err := o.Approvals.SetAwakeable(rc, approvalKey, in.Awakeable)
+		if err != nil {
+			return approvalstate.Record{}, transportError(err)
+		}
+		return rec, nil
+	})
 }
 
 // runStoppedSeen reports whether the run's outbox already took a run_stopped.

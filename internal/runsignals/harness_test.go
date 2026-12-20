@@ -22,6 +22,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
@@ -293,6 +294,7 @@ func newHarness(t *testing.T) *harness {
 		Backlog:        backlog,
 		InitialBackoff: 100 * time.Millisecond,
 		MaxBackoff:     400 * time.Millisecond,
+		Callers:        callerauthtest.Verifier(),
 	}
 	delivery := &runsignals.Delivery{
 		Records:      records,

@@ -34,6 +34,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -231,7 +232,21 @@ func run() error {
 	// A switch must reach work that is already executing, not only the next
 	// journaled decision. The ingress is how a process outside the invocation
 	// interrupts a sandbox, denies an approval, or asks a run to cancel.
-	ingress := &restatex.Ingress{BaseURL: envOr("RESTATE_INGRESS", "http://127.0.0.1:8080")}
+	// Every handler call this process makes through the ingress carries a
+	// runtime-internal caller token; RunSignals/Transition requires one.
+	production, err := productionEnv()
+	if err != nil {
+		return err
+	}
+	callerSigner, callerRegistry, err := loadCallerAuth(ctx, production)
+	if err != nil {
+		return err
+	}
+	callerReplay, err := callerauth.OpenReplay(ctx, js)
+	if err != nil {
+		return fmt.Errorf("runtime: caller replay store: %w", err)
+	}
+	ingress := &restatex.Ingress{BaseURL: envOr("RESTATE_INGRESS", "http://127.0.0.1:8080"), Caller: callerSigner}
 	switches, stopSwitches := watcher.Subscribe()
 	defer stopSwitches()
 	go stopInFlight(ctx, switches, ingress)
@@ -253,11 +268,8 @@ func run() error {
 		return err
 	}
 	// The shared skill store has its own connection, in the SKILLS account
-	// that sandbox nodes cannot reach.
-	production, err := productionEnv()
-	if err != nil {
-		return err
-	}
+	// that sandbox nodes cannot reach. production was read above, with the
+	// caller wiring.
 	skillNC, skillJS, err := skillStoreConnection(ctx, production, natsx.Options{
 		URL:    natsURL,
 		CAFile: os.Getenv("NATS_CA"),
@@ -385,7 +397,13 @@ func run() error {
 	if appIssuers != nil {
 		signalDelivery.Issuers = appIssuers
 	}
-	signalObject := &runsignals.Object{Approvals: approvals, Sealer: signalSealer, Audit: true, Backlog: signalBacklog}
+	signalObject := &runsignals.Object{
+		Approvals: approvals,
+		Sealer:    signalSealer,
+		Audit:     true,
+		Backlog:   signalBacklog,
+		Callers:   &callerauth.Verifier{Registry: callerRegistry, Replay: callerReplay},
+	}
 	if err := signalObject.Validate(); err != nil {
 		return fmt.Errorf("runtime: run signals: %w", err)
 	}
