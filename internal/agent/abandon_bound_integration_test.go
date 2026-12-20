@@ -68,7 +68,7 @@ func TestAbandonSweepBounded(t *testing.T) {
 	// The count bound.
 	restore := agent.SetAbandonSweepBoundsForTest(2, time.Minute)
 	ing := &countingIngress{}
-	w := &agent.RunWorkflow{Records: records, Ingress: ing}
+	w := &agent.RunWorkflow{Records: records, Ingress: ing, AbandonKeys: testAbandonKeys{}}
 	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 2 || ing.calls.Load() != 2 {
 		t.Fatalf("count-bounded sweep = %d, %v with %d calls; want 2 and 2", n, err, ing.calls.Load())
 	}
@@ -77,7 +77,7 @@ func TestAbandonSweepBounded(t *testing.T) {
 	// The time bound.
 	defer agent.SetAbandonSweepBoundsForTest(100, 300*time.Millisecond)()
 	slow := &countingIngress{delay: 200 * time.Millisecond}
-	w = &agent.RunWorkflow{Records: records, Ingress: slow}
+	w = &agent.RunWorkflow{Records: records, Ingress: slow, AbandonKeys: testAbandonKeys{}}
 	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 2 || slow.calls.Load() != 2 {
 		t.Fatalf("time-bounded sweep = %d, %v with %d calls; want 2 and 2", n, err, slow.calls.Load())
 	}
@@ -130,7 +130,7 @@ func TestAbandonSweepReadsLiveSet(t *testing.T) {
 		}
 	}
 	ing := &countingIngress{}
-	w := &agent.RunWorkflow{Records: records, Ingress: ing}
+	w := &agent.RunWorkflow{Records: records, Ingress: ing, AbandonKeys: testAbandonKeys{}}
 	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 1 || ing.calls.Load() != 1 {
 		t.Fatalf("sweep = %d, %v with %d calls; want only the live stuck run", n, err, ing.calls.Load())
 	}
@@ -185,7 +185,7 @@ func TestAbandonSweepSkipsPhantoms(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 	ing := &countingIngress{}
-	w := &agent.RunWorkflow{Records: records, Ingress: ing}
+	w := &agent.RunWorkflow{Records: records, Ingress: ing, AbandonKeys: testAbandonKeys{}}
 	if n, err := w.AbandonStuckRuns(ctx, time.Now()); err != nil || n != 1 || ing.calls.Load() != 1 {
 		t.Fatalf("sweep = %d, %v with %d calls; want only the real stuck run asked", n, err, ing.calls.Load())
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -95,4 +97,28 @@ func WriteTenancyTagSecret(ctx context.Context, address, token string, rotate bo
 		return 0, false, errors.New("modelkeys: tenancy-tag write: no version in the response")
 	}
 	return doc.Data.Version, true, nil
+}
+
+// abandonKeyLabel separates the abandon idempotency key's MAC from the
+// tenancy tag computed under the same secret.
+const abandonKeyLabel = "abandon-idempotency-key"
+
+// AbandonKeyMAC is the unguessable part of the stuck-run sweep's Run/Abandon
+// idempotency key (R3 Task 16): base64url, without padding, of the first 16
+// bytes of HMAC-SHA256 under the runtime's tenancy-tag secret (OpenBao KV
+// runtime/telemetry/tenancy-tag, the same on every replica), over the
+// length-prefixed label "abandon-idempotency-key", the run id and the decimal
+// hour. Without the secret nobody at the ingress can compute a key the sweep
+// will use, so nobody can plant a refusal under it. An unreadable secret fails
+// closed (ErrKeyUnavailable).
+func (r *Resolver) AbandonKeyMAC(ctx context.Context, run string, hour int64) (string, error) {
+	secret, _, err := r.secret(ctx, mountRuntime+"/"+pathTenancyTag, mountRuntime, pathTenancyTag)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	for _, part := range []string{abandonKeyLabel, run, strconv.FormatInt(hour, 10)} {
+		writeLengthPrefixed(mac, part)
+	}
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16]), nil
 }

@@ -343,6 +343,7 @@ func run() error {
 		Records:          records,
 		Approvals:        approvals,
 		ModelKeys:        modelKeys,
+		AbandonKeys:      modelKeys,
 	}
 	go agent.WatchIssuerCapabilityRemovals(ctx, appIssuers, workflow)
 	// The hold sweeper expires held approvals at their held_until through the

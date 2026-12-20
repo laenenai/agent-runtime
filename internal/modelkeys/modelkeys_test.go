@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -492,5 +493,41 @@ func TestWriteTenancyTagSecret(t *testing.T) {
 	defer mu.Unlock()
 	if len(versions) != 2 || versions[0] == versions[1] {
 		t.Fatalf("writes = %d, distinct = %v; want two distinct random values", len(versions), len(versions) == 2 && versions[0] != versions[1])
+	}
+}
+
+// TestAbandonKeyMAC (R3 Task 16, I-A): the abandon idempotency key's MAC is
+// HMAC-SHA256 under the runtime's shared tenancy-tag secret, domain-separated
+// by its own label, over the run id and the hour; truncated to 16 bytes and
+// base64url without padding. It differs per run, per hour and from the
+// tenancy tag's MAC, and an unreadable secret fails closed.
+func TestAbandonKeyMAC(t *testing.T) {
+	const secret = "tenancy-secret-value"
+	f, srv := newFakeBao(t)
+	f.set("runtime/telemetry/tenancy-tag", secret, 2)
+	r := newResolver(t, srv, func() time.Time { return time.Unix(1_000_000, 0) })
+	got, err := r.AbandonKeyMAC(context.Background(), "run-1", 490000)
+	if err != nil {
+		t.Fatalf("AbandonKeyMAC: %v", err)
+	}
+	h := hmac.New(sha256.New, []byte(secret))
+	for _, p := range []string{"abandon-idempotency-key", "run-1", "490000"} {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(p))) //nolint:gosec // short test strings
+		h.Write(n[:])
+		h.Write([]byte(p))
+	}
+	if want := base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:16]); got != want {
+		t.Fatalf("AbandonKeyMAC = %q, want %q", got, want)
+	}
+	other, _ := r.AbandonKeyMAC(context.Background(), "run-2", 490000)
+	later, _ := r.AbandonKeyMAC(context.Background(), "run-1", 490001)
+	if other == got || later == got {
+		t.Fatal("the MAC does not depend on the run and the hour")
+	}
+	_, srv2 := newFakeBao(t)
+	r2 := newResolver(t, srv2, func() time.Time { return time.Unix(1_000_000, 0) })
+	if _, err := r2.AbandonKeyMAC(context.Background(), "run-1", 490000); !errors.Is(err, modelkeys.ErrKeyUnavailable) {
+		t.Fatalf("AbandonKeyMAC without the secret = %v, want ErrKeyUnavailable", err)
 	}
 }

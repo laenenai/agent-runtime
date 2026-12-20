@@ -259,6 +259,9 @@ type RunWorkflow struct {
 	// Nil is the legacy/test path (no key override, no metadata); production
 	// always sets it, and an app with litellm_key_ref fails closed without it.
 	ModelKeys ModelKeys
+	// AbandonKeys computes the MAC of the stuck-run sweep's Run/Abandon
+	// idempotency key. Without it the sweep does nothing.
+	AbandonKeys AbandonKeyer
 	// Lander receives a held run awaiting approval. Nil uses the R3 noopLander;
 	// R4 supplies LandRun.
 	Lander Lander

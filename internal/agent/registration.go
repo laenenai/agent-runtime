@@ -44,8 +44,8 @@ func runCancelRetryPolicy() restate.HandlerOption {
 // RunDefinition is the Run workflow as the runtime registers it. Run is
 // started only by Thread/Send from inside its invocation, so it is private;
 // Cancel (the gateway, the in-flight stopper) and Abandon (the stuck-run
-// sweep, sent with the idempotency key abandon:<run>) are called through the
-// ingress. Abandon checks its own eligibility inside its record CAS, so an
+// sweep, sent with the idempotency key abandon:<run>:<hour>:<MAC>) are called
+// through the ingress. Abandon checks its own eligibility inside its record CAS, so an
 // ingress caller cannot end a live run; making it private behind a scheduled
 // singleton sweeper is R4.
 func RunDefinition(w *RunWorkflow) restate.ServiceDefinition {

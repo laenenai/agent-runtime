@@ -2,7 +2,11 @@ package agent_test
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,9 +65,10 @@ func TestAbandonRefusedWithinGrace(t *testing.T) {
 }
 
 // TestAbandonSweepsShareOneInvocation (R3 Task 16, I2): the sweep sends
-// Run/Abandon with the idempotency key abandon:<run>, so repeated sweeps (and
-// sweeps on other replicas) attach to one invocation per stuck run instead of
-// starting another while the first still retries.
+// Run/Abandon with the idempotency key abandon:<run>:<hour>:<MAC>, so
+// repeated sweeps in one hour (and sweeps on other replicas) attach to one
+// invocation per stuck run instead of starting another while the first still
+// retries.
 func TestAbandonSweepsShareOneInvocation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -82,11 +87,14 @@ func TestAbandonSweepsShareOneInvocation(t *testing.T) {
 	<-started
 	t.Cleanup(agent.SetStuckRunGraceForTest(-time.Hour))
 
+	// Every sweep uses one clock reading, so all of them fall in the same
+	// hour and share one idempotency key.
+	sweepNow := time.Now()
 	// Two sweeps while Abandon keeps failing before its write: each call
 	// times out, and the run stays a candidate.
 	for i := 0; i < 2; i++ {
 		sctx, cancel := context.WithTimeout(w.ctx, 3*time.Second)
-		if n, err := w.wf.AbandonStuckRuns(sctx, time.Now()); err != nil || n != 0 {
+		if n, err := w.wf.AbandonStuckRuns(sctx, sweepNow); err != nil || n != 0 {
 			cancel()
 			t.Fatalf("sweep %d while failing = %d, %v; want 0", i+1, n, err)
 		}
@@ -98,7 +106,7 @@ func TestAbandonSweepsShareOneInvocation(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("the run was never abandoned")
 		}
-		if _, err := w.wf.AbandonStuckRuns(w.ctx, time.Now()); err != nil {
+		if _, err := w.wf.AbandonStuckRuns(w.ctx, sweepNow); err != nil {
 			t.Fatalf("sweep: %v", err)
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -109,4 +117,48 @@ func TestAbandonSweepsShareOneInvocation(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("Run/Abandon invocations for the run = %d, want 1: %v", len(rows), rows)
 	}
+}
+
+// testAbandonKeys computes abandon key MACs under a fixed test secret, as
+// modelkeys.Resolver does under the runtime's shared secret.
+type testAbandonKeys struct{}
+
+func (testAbandonKeys) AbandonKeyMAC(_ context.Context, run string, hour int64) (string, error) {
+	mac := hmac.New(sha256.New, []byte("test-abandon-secret"))
+	_, _ = fmt.Fprintf(mac, "%d:%s:%d", len(run), run, hour)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16]), nil
+}
+
+// TestAbandonPlantedRefusalDoesNotDelay (R3 Task 16, I-A): a refusal cached
+// under a key someone at the ingress can guess (the plain abandon:<run>, or
+// the right hour with a wrong MAC) is never the key the sweep uses, so it
+// does not delay the real abandon.
+func TestAbandonPlantedRefusalDoesNotDelay(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, _, _, started, open := blockedRunWorld(t)
+	defer open()
+	runID := w.start(w.newMJTI())
+	<-started
+
+	// Within the grace Abandon refuses; plant those refusals under guessable
+	// keys.
+	now := time.Now()
+	hour := strconv.FormatInt(now.Unix()/3600, 10)
+	for _, key := range []string{
+		"abandon:" + runID,
+		"abandon:" + runID + ":" + hour + ":AAAAAAAAAAAAAAAAAAAAAA",
+	} {
+		won := true
+		if err := w.ing.CallIdempotent(w.ctx, "Run", runID, "Abandon", key, nil, &won); err != nil || won {
+			t.Fatalf("planted Abandon under %q = %v, %v; want a refusal", key, won, err)
+		}
+	}
+
+	t.Cleanup(agent.SetStuckRunGraceForTest(-time.Hour))
+	if n, err := w.wf.AbandonStuckRuns(w.ctx, now); err != nil || n != 1 {
+		t.Fatalf("sweep after the planted refusals = %d, %v; want 1", n, err)
+	}
+	requireAbandonedRecord(t, w, runID)
 }

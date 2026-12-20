@@ -47,12 +47,21 @@
   or not yet past its maximum end plus the one-hour grace. The check is part
   of the record CAS, with the clock read inside Abandon's existing journaled
   record step (no new journal entry). The sweep sends it with the
-  idempotency key `abandon:<run>`, so sweeps on every replica attach to one
-  invocation per stuck run. A refused Abandon is remembered for Restate's
-  idempotency retention (one day by default); the sweep only asks once its
-  own check (the same condition) passes, so this matters only with clock
-  skew between replicas. Making it private behind a scheduled singleton
-  sweeper is R4.
+  idempotency key `abandon:<run>:<unix hour>:<MAC>`, the MAC being
+  HMAC-SHA256 over the run id and the hour under the runtime's tenancy-tag
+  secret (OpenBao KV `runtime/telemetry/tenancy-tag`, already read by every
+  replica; domain-separated by its own label), truncated to 16 bytes,
+  base64url. Sweeps on every replica in the same hour attach to one
+  invocation per stuck run. A refused Abandon is cached under its key for
+  Restate's idempotency retention, which is **1 day** on Restate 1.8.1 (the
+  `idempotency_retention` the dev server reports for `Run`); because the key
+  changes every hour and cannot be computed without the secret, a refusal
+  (from clock skew, or planted by someone at the ingress) delays the real
+  abandon by at most an hour, well inside the 24 h signal window after the
+  maximum end. The sweep also asks only past `stuckRunGrace` plus a 5-minute
+  skew margin, while Abandon checks `stuckRunGrace`. An unreadable secret
+  skips that run for the sweep (counted as failed) until it can be read.
+  Making Abandon private behind a scheduled singleton sweeper is R4.
 - **Logs.** The in-flight stopper's failure logs (stop run, stop sandbox)
   no longer carry the run or sandbox id or the ingress error; they carry a
   bounded `reason` (`http_4xx`, `http_5xx`, `timeout`, `transport`).

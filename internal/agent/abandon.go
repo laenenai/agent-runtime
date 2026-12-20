@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	restate "github.com/restatedev/sdk-go"
@@ -307,7 +308,7 @@ func (w *RunWorkflow) abandonSignals(ctx restate.WorkflowSharedContext, runID st
 // never an id. A run without a maximum end (a record written before it was
 // recorded) is left alone.
 func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int, error) {
-	if w.Records == nil || w.Ingress == nil {
+	if w.Records == nil || w.Ingress == nil || w.AbandonKeys == nil {
 		return 0, nil
 	}
 	deadline := time.Now().Add(abandonSweepBudget)
@@ -323,7 +324,10 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 	abandoned, asked, failed := 0, 0, 0
 	capped := false
 	for _, e := range entries {
-		if e.State != runrecord.StateRunning || !runrecord.AbandonEligible(e.MaxEnd, now, stuckRunGrace) {
+		// The sweep's margin is stuckRunGrace plus abandonSkewMargin; Abandon
+		// itself checks stuckRunGrace, so a replica whose clock runs a little
+		// ahead never asks before the handler would agree.
+		if e.State != runrecord.StateRunning || !runrecord.AbandonEligible(e.MaxEnd, now, stuckRunGrace+abandonSkewMargin) {
 			continue
 		}
 		if asked >= abandonSweepMax || !time.Now().Before(deadline) {
@@ -344,9 +348,15 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 		asked++
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		var won bool
-		// One idempotency key per run: every sweep, on every replica, attaches
-		// to the same Abandon invocation instead of starting another.
-		err := w.Ingress.CallIdempotent(cctx, "Run", e.Run, "Abandon", AbandonIdempotencyKey(e.Run), nil, &won)
+		// One idempotency key per run and hour: sweeps in the same hour, on
+		// every replica, attach to one Abandon invocation instead of starting
+		// another, and the MAC keeps anyone at the ingress from planting a
+		// refusal under the key the sweep will use.
+		key, kerr := w.abandonIdempotencyKey(cctx, e.Run, now)
+		err := kerr
+		if err == nil {
+			err = w.Ingress.CallIdempotent(cctx, "Run", e.Run, "Abandon", key, nil, &won)
+		}
 		cancel()
 		switch {
 		case err != nil:
@@ -372,9 +382,31 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 	return abandoned, nil
 }
 
-// AbandonIdempotencyKey is the idempotency key the sweep sends Run/Abandon
-// with: "abandon:<run>".
-func AbandonIdempotencyKey(run string) string { return "abandon:" + run }
+// abandonSkewMargin is added to stuckRunGrace by the sweep (not by Abandon),
+// so clock skew between replicas never makes the sweep ask before Abandon
+// agrees the run is stuck.
+const abandonSkewMargin = 5 * time.Minute
+
+// AbandonKeyer computes the MAC part of the sweep's Run/Abandon idempotency
+// key under a secret every replica shares. modelkeys.Resolver implements it
+// (HMAC-SHA256 under the runtime's tenancy-tag secret in OpenBao).
+type AbandonKeyer interface {
+	AbandonKeyMAC(ctx context.Context, run string, hour int64) (string, error)
+}
+
+// abandonIdempotencyKey is "abandon:<run>:<unix hour of now>:<MAC>". At most
+// one Abandon invocation per run per hour; a refusal cached under one key
+// (clock skew, or a key planted at the ingress) delays the next real try by an
+// hour at most, well inside the 24 h signal window, and nobody without the
+// secret can compute the key the sweep uses.
+func (w *RunWorkflow) abandonIdempotencyKey(ctx context.Context, run string, now time.Time) (string, error) {
+	hour := now.Unix() / 3600
+	mac, err := w.AbandonKeys.AbandonKeyMAC(ctx, run, hour)
+	if err != nil {
+		return "", fmt.Errorf("agent: abandon key: %w", err)
+	}
+	return "abandon:" + run + ":" + strconv.FormatInt(hour, 10) + ":" + mac, nil
+}
 
 // abandonRecordTimeout bounds the sweep's read of one candidate's record.
 const abandonRecordTimeout = 2 * time.Second

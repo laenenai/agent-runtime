@@ -273,6 +273,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 	}
 	llmSrv := scriptedLiteLLM(t, script)
 	w := &agent.RunWorkflow{
+		AbandonKeys:  testAbandonKeys{},
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        "test-model",
 		Models:       []string{"test-model"},
