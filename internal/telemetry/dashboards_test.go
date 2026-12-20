@@ -148,6 +148,11 @@ func TestDashboardMetricsExist(t *testing.T) {
 			"agentruntime.runs.in_progress", "agentruntime.approvals.pending",
 			"agentruntime.runs.held",
 		},
+		// The paused-invocation exporter and its query proxy (R3 Task 16e).
+		"restate.json": {
+			"agentruntime.restate.invocations.paused", "agentruntime.restate.exporter.up",
+			"agentruntime.restate.exporter.scrape_age", "agentruntime.restate.query_proxy.refused",
+		},
 	}
 	byDashboard := map[string]map[string]bool{}
 	for name := range required {
