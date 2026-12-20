@@ -120,10 +120,23 @@
 - `skills.Source.Fetch` and `skills.Resolve` take the run's verified tenant
   key. Without a key manager the store is disabled (logged once at startup)
   and loads behave as before. `SKILL_SOURCE=dir` is not wrapped.
-- **Known gap (owner decision pending):** sandbox node identities share the
-  core's NATS account and can publish to `$O.skills-*` and purge
-  `OBJ_skills-*` (they can read only ciphertext). The fix is a separate
-  account for the skill store.
+- **The skill store has its own NATS account.** `skills-*` buckets live in
+  the `SKILLS` account, whose only user is the runtime's second connection
+  `runtime-skills`; no exports or imports. Every other identity, sandbox
+  nodes included, is in `CORE`, where those streams do not exist, so no node
+  can see, write, read or purge a skill store.
+- **Upgrade step:** create the `SKILLS` account and the `runtime-skills`
+  user (`nsc`, see the README "NATS TLS and credentials"), mount its
+  credentials into the runtime and set `SKILL_STORE_NATS_CREDS` (dev:
+  `SKILL_STORE_NATS_USER`/`SKILL_STORE_NATS_PASSWORD`, which `mise run dev`
+  sets). With `RUNTIME_ENV=production` the runtime refuses to start without
+  it; in development it runs without the store and logs that once. The dev
+  `nats.conf` now puts every existing user in a `CORE` account with its
+  permissions unchanged.
+- **Memory:** a loaded skill is served from an in-memory copy of its
+  verified files, so each active run's catalog holds its skills in the heap,
+  up to the skill hash limit of 100 MiB uncompressed per skill (typical
+  skills are a few KiB).
 - **R5:** the tenant shred must purge `skills-<tenant key>` as well as
   `ws-<tenant key>`.
 

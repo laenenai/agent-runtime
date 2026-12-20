@@ -70,7 +70,9 @@ type storeWorld struct {
 
 func newStoreWorld(t *testing.T) *storeWorld {
 	t.Helper()
-	_, js := testenv.NATS(t)
+	// The store runs in the SKILLS account of the real dev nats.conf, as the
+	// runtime's skill-store connection does.
+	js := testenv.SkillStoreNATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	files := skillFiles("demo")
@@ -708,5 +710,60 @@ func TestSharedStoreRefusesZeroTenant(t *testing.T) {
 	}
 	if inner.calls.Load() != 0 {
 		t.Errorf("source fetches = %d, want 0", inner.calls.Load())
+	}
+}
+
+// TestSharedStoreHandleReopensAfterBucketDeleted (Kin review M2): a cached
+// bucket handle whose bucket is gone is dropped, and a later load reopens
+// (and so recreates) the bucket and writes the tenant's copy back.
+func TestSharedStoreHandleReopensAfterBucketDeleted(t *testing.T) {
+	w := newStoreWorld(t)
+	src, _, _ := w.node(t, nodeOpts{})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if err := w.js.DeleteObjectStore(w.ctx, natsx.SkillBucketName(testTenant)); err != nil {
+		t.Fatalf("delete bucket: %v", err)
+	}
+	// The next loads hit the local cache; the first finds the handle dead.
+	for i := range 2 {
+		if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+			t.Fatalf("fetch %d after the delete: %v", i, err)
+		}
+	}
+	if !w.stored(t, testTenant) {
+		t.Fatal("the store was not reopened and refilled after its bucket was deleted")
+	}
+}
+
+// TestSharedStoreFailsClosedWhenEvictionFails (Kin review I1): a corrupt cache
+// entry that cannot be evicted fails the load instead of being served or
+// left in place behind a fallback.
+func TestSharedStoreFailsClosedWhenEvictionFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	w := newStoreWorld(t)
+	src, inner, cache := w.node(t, nodeOpts{})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	tenantDir := filepath.Join(cache.Dir(), testTenant.String())
+	entry := filepath.Join(tenantDir, strings.TrimPrefix(w.hash, "sha256:"))
+	if err := os.WriteFile(filepath.Join(entry, "SKILL.md"), []byte("tampered"), 0o600); err != nil {
+		t.Fatalf("tamper: %v", err)
+	}
+	// Fault: the tenant directory refuses the rename that evicts the entry.
+	if err := os.Chmod(tenantDir, 0o500); err != nil { //nolint:gosec // a directory: the fault removes its write permission.
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tenantDir, 0o700) }) //nolint:gosec // a directory: restore owner access.
+
+	_, err := src.Fetch(w.ctx, testTenant, w.ref())
+	if !errors.Is(err, skills.ErrIntegrity) || errors.Is(err, skills.ErrCacheCorrupt) {
+		t.Fatalf("fetch = %v, want a fail-closed ErrIntegrity (not an evicted ErrCacheCorrupt)", err)
+	}
+	if inner.calls.Load() != 1 {
+		t.Errorf("source fetches = %d, want only the first: a failed eviction stops the load", inner.calls.Load())
 	}
 }

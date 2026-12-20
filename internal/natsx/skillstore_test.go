@@ -23,8 +23,7 @@ const testSkillHash = "sha256:" + "0123456789abcdef0123456789abcdef0123456789abc
 // longest run (7 days) plus the longest hold (7 days) plus the refresh age and
 // clock skew, with margin.
 func TestSkillBucketRetention(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
+	js := testenv.SkillStoreNATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
@@ -95,8 +94,7 @@ func TestSkillStoreScopeIsNoThreadID(t *testing.T) {
 // tenant key and never opened without a key manager: a skill store that
 // cannot encrypt is not a state this package offers.
 func TestSkillBucketRefusals(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
+	js := testenv.SkillStoreNATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
@@ -125,8 +123,7 @@ func TestSkillBucketRefusals(t *testing.T) {
 // metadata holds only the wrapped DEK and the size, and another tenant's store
 // neither opens it nor accepts the other tenant's key.
 func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
+	js := testenv.SkillStoreNATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	km := testKeys(t)
@@ -194,8 +191,7 @@ func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
 // its own wrapped DEK, so no interleaving can pair data with another write's
 // key.
 func TestSkillStoreConcurrentWriters(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
+	js := testenv.SkillStoreNATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	km := testKeys(t)

@@ -154,6 +154,32 @@ func (d *DevConfig) Core(t *testing.T) (*nats.Conn, jetstream.JetStream) {
 	return nc, js
 }
 
+// Users lists every user the dev nats.conf defines, in every account.
+func (d *DevConfig) Users() []string {
+	out := make([]string, 0, len(d.Options.Users))
+	for _, u := range d.Options.Users {
+		out = append(out, u.Username)
+	}
+	return out
+}
+
+// SkillStoreUser is the dev identity of the shared skill store: the only user
+// of the SKILLS account in deploy/dev/nats/nats.conf.
+const SkillStoreUser = "runtime-skills"
+
+// SkillStoreNATS starts the real dev nats.conf and returns a JetStream context
+// in its SKILLS account, as the runtime's skill-store connection sees it. It
+// is not safe with t.Parallel (see NATSDevConfig).
+func SkillStoreNATS(t *testing.T) jetstream.JetStream {
+	t.Helper()
+	dev := NATSDevConfig(t)
+	js, err := jetstream.New(dev.Connect(t, SkillStoreUser))
+	if err != nil {
+		t.Fatalf("testenv: skill store jetstream: %v", err)
+	}
+	return js
+}
+
 func (d *DevConfig) password(username string) (string, bool) {
 	for _, u := range d.Options.Users {
 		if u.Username == username {

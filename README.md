@@ -230,6 +230,15 @@ that CA. Each client also gets a per-identity inbox prefix
 `_INBOX.<identity>.`; the server permissions let it subscribe only to its own
 inbox tree, never the shared `_INBOX.>`.
 
+The shared skill store (`skills-<tenant key>` object stores) lives in a
+second account, `SKILLS`, with no exports or imports. Its only user is the
+runtime's second connection, `runtime-skills` (`SKILL_STORE_NATS_USER` and
+`SKILL_STORE_NATS_PASSWORD` in dev, `SKILL_STORE_NATS_CREDS` in production, on
+the same `NATS_URL` and `NATS_CA`). Every other identity is in `CORE`, where
+those streams do not exist, so no sandbox node can see, write, read or purge a
+skill store. With `RUNTIME_ENV=production` the runtime refuses to start
+without it; in development it runs without the store and says so once.
+
 The runtime creates the durable `sandboxd` consumer on `SANDBOX_SESSIONS` at
 startup. A sandbox node looks it up rather than creating it, and cannot create,
 update, delete or purge streams, delete consumers, read run events or audit,
@@ -238,7 +247,20 @@ touch controls, or use another client's inbox.
 Production uses no passwords and no shared `nats.conf`: issue one NATS JWT
 credentials file per identity (`nsc generate creds`, or the equivalent in your
 account server) with the same subject boundaries, mount it into the process and
-set `NATS_CREDS`. Point `NATS_CA` at the cluster's CA. Give NATS its JetStream
+set `NATS_CREDS`. The skill store needs one more account and user, kept
+separate from the account of every other identity:
+
+```bash
+nsc add account SKILLS
+nsc edit account SKILLS --js-mem-storage 0 --js-disk-storage -1 --js-streams -1 --js-consumer -1
+nsc add user --account SKILLS runtime-skills \
+  --allow-pub '$JS.API.>,$O.>,$JS.FC.>,_INBOX.runtime-skills.>' \
+  --allow-sub '_INBOX.runtime-skills.>'
+nsc generate creds --account SKILLS --name runtime-skills > runtime-skills.creds
+```
+
+Mount that file into the runtime and set `SKILL_STORE_NATS_CREDS`; add no
+exports or imports between `SKILLS` and the other account. Point `NATS_CA` at the cluster's CA. Give NATS its JetStream
 key from your secret manager; give the Restate server its request-identity
 private key with `RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE`, and give
 `cmd/runtime` the matching `publickeyv1_...` value in

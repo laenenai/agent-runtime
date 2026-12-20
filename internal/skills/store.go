@@ -464,10 +464,12 @@ func (s *StoredSource) store(ctx context.Context, tk tenancy.Key) (*natsx.SkillS
 }
 
 // forget drops the tenant's handle when its bucket or stream is gone, so the
-// next load opens (and recreates) it.
+// next load opens (and recreates) it. A request to a deleted object stream
+// gets no responders; dropping the handle then costs one idempotent reopen.
 func (s *StoredSource) forget(tk tenancy.Key, err error) {
 	if errors.Is(err, jetstream.ErrBucketNotFound) || errors.Is(err, jetstream.ErrStreamNotFound) ||
-		errors.Is(err, nats.ErrStreamNotFound) {
+		errors.Is(err, nats.ErrStreamNotFound) || errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, jetstream.ErrNoStreamResponse) {
 		s.mu.Lock()
 		delete(s.stores, tk)
 		s.mu.Unlock()

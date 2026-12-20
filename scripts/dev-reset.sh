@@ -6,7 +6,8 @@
 #   1. refuses to run unless RUNTIME_ENV is empty or dev;
 #   2. stops the dev stack;
 #   3. deletes the JetStream object stores named ws-* (each name is printed),
-#      the controls KV ("controls") and the RUN_EVENTS stream;
+#      the controls KV ("controls") and the RUN_EVENTS stream, and, in the
+#      SKILLS account (as runtime-skills), the skill stores named skills-*;
 #   4. removes the Restate container and any state volume (compose down
 #      --volumes), so Restate's state is reset as well;
 #   5. removes agent-runtime's own OpenObserve: its container, its data volume
@@ -97,6 +98,44 @@ func main() {
 		}
 	}
 
+	// The shared skill stores live in the SKILLS account, which only the
+	// runtime-skills identity reaches.
+	snc, err := natsx.Connect(natsx.Options{
+		URL:      os.Getenv("NATS_URL"),
+		Name:     "dev-reset-skills",
+		CAFile:   os.Getenv("NATS_CA"),
+		User:     os.Getenv("SKILL_STORE_NATS_USER"),
+		Password: os.Getenv("SKILL_STORE_NATS_PASSWORD"),
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "dev-reset: skill store:", err)
+		os.Exit(1)
+	}
+	defer snc.Close()
+	sjs, err := jetstream.New(snc)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "dev-reset: skill store:", err)
+		os.Exit(1)
+	}
+	skillStores := sjs.ObjectStoreNames(ctx)
+	var skillNames []string
+	for name := range skillStores.Name() {
+		if strings.HasPrefix(name, "skills-") {
+			skillNames = append(skillNames, name)
+		}
+	}
+	if err := skillStores.Error(); err != nil {
+		fmt.Fprintln(os.Stderr, "dev-reset: list skill stores:", err)
+		os.Exit(1)
+	}
+	for _, name := range skillNames {
+		fmt.Println("dev-reset: deleting skill store", name)
+		if err := sjs.DeleteObjectStore(ctx, name); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
+			fmt.Fprintf(os.Stderr, "dev-reset: delete skill store %s: %v\n", name, err)
+			os.Exit(1)
+		}
+	}
+
 	fmt.Println("dev-reset: deleting controls KV", natsx.KVControls)
 	if err := js.DeleteKeyValue(ctx, natsx.KVControls); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
 		fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVControls, err)
@@ -113,6 +152,8 @@ GO
     NATS_CA="${NATS_CA:-build/dev/certs/ca.pem}" \
     NATS_USER="${NATS_USER:-runtime}" \
     NATS_PASSWORD="${NATS_PASSWORD:-dev-runtime-password}" \
+    SKILL_STORE_NATS_USER="${SKILL_STORE_NATS_USER:-runtime-skills}" \
+    SKILL_STORE_NATS_PASSWORD="${SKILL_STORE_NATS_PASSWORD:-dev-runtime-skills-password}" \
     mise exec -- go run "$tmp"
 else
   echo "dev-reset: NATS is not running; its state is removed with its container below"

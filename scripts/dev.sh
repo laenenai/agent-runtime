@@ -66,6 +66,8 @@ nats_apigw_password="dev-apigw-password"
 nats_bridge_password="dev-bridge-password"
 nats_node_password="dev-node-password"
 nats_artctl_password="dev-artctl-password"
+# The shared skill store's identity, alone in the SKILLS account.
+nats_runtime_skills_password="dev-runtime-skills-password"
 
 # --- telemetry -------------------------------------------------------------
 #
@@ -428,6 +430,8 @@ done
     NATS_CA="$nats_ca" \
     NATS_USER=runtime \
     NATS_PASSWORD="$nats_runtime_password" \
+    SKILL_STORE_NATS_USER=runtime-skills \
+    SKILL_STORE_NATS_PASSWORD="$nats_runtime_skills_password" \
     RESTATE_IDENTITY_PUBLIC_KEY="$identity_public_key" \
     LITELLM_URL="$litellm_url" \
     LITELLM_API_KEY="$litellm_key" \

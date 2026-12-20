@@ -252,9 +252,25 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// The shared skill store has its own connection, in the SKILLS account
+	// that sandbox nodes cannot reach.
+	production, err := productionEnv()
+	if err != nil {
+		return err
+	}
+	skillNC, skillJS, err := skillStoreConnection(production, natsx.Options{
+		URL:    natsURL,
+		CAFile: os.Getenv("NATS_CA"),
+	})
+	if err != nil {
+		return err
+	}
+	if skillNC != nil {
+		defer skillNC.Close()
+	}
 	skillSource, err := newSkillSource(func(data []byte) ([]byte, error) {
 		return agex.DecryptIfEncrypted(data, inputIdentity)
-	}, js, keys)
+	}, skillJS, keys)
 	if err != nil {
 		return err
 	}
@@ -838,12 +854,53 @@ func newSkillSource(decrypt func([]byte) ([]byte, error), js jetstream.JetStream
 	}
 }
 
+// skillStoreConnection opens the shared skill store's own NATS connection, an
+// identity in the SKILLS account that no other process (sandbox nodes
+// included) belongs to. It is configured like the main connection, on the
+// same NATS_URL and NATS_CA: SKILL_STORE_NATS_CREDS names a credentials file
+// (production), or SKILL_STORE_NATS_USER and SKILL_STORE_NATS_PASSWORD give a
+// development user.
+//
+// Unconfigured, production (RUNTIME_ENV=production) refuses to start, as it
+// does without a key manager; development returns no connection and the
+// store is disabled.
+func skillStoreConnection(production bool, base natsx.Options) (*nats.Conn, jetstream.JetStream, error) {
+	creds := os.Getenv("SKILL_STORE_NATS_CREDS")
+	user := os.Getenv("SKILL_STORE_NATS_USER")
+	if creds == "" && user == "" {
+		if production {
+			return nil, nil, errors.New("runtime: SKILL_STORE_NATS_CREDS (or SKILL_STORE_NATS_USER) is required in production: the shared skill store has its own NATS account")
+		}
+		return nil, nil, nil
+	}
+	opts := base
+	opts.Name = "runtime-skills"
+	opts.CredsFile = creds
+	opts.User = user
+	opts.Password = os.Getenv("SKILL_STORE_NATS_PASSWORD")
+	nc, err := natsx.Connect(opts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("runtime: skill store NATS: %w", err)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		nc.Close()
+		return nil, nil, fmt.Errorf("runtime: skill store jetstream: %w", err)
+	}
+	return nc, js, nil
+}
+
 // withSkillStore puts the shared skill store in front of src. It is disabled,
-// and logged once at startup, when no key manager is configured: the store
-// never holds a bundle it cannot seal.
+// and logged once at startup, when no key manager or no skill store
+// connection is configured: the store never holds a bundle it cannot seal,
+// and it never lives in an account the nodes share.
 func withSkillStore(src skills.Source, cache *skills.Cache, js jetstream.JetStream, keys keyring.KeyManager) skills.Source {
-	if keys == nil || js == nil {
+	if keys == nil {
 		slog.Warn("runtime: shared skill store disabled; no key manager is configured")
+		return src
+	}
+	if js == nil {
+		slog.Warn("runtime: shared skill store disabled; SKILL_STORE_NATS_* is not configured")
 		return src
 	}
 	slog.Info("runtime: shared skill store enabled")

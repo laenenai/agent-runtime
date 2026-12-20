@@ -52,7 +52,7 @@ func TestSkillReplayOnFreshNodeUsesSharedStore(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	_, js := testenv.NATS(t)
+	js := testenv.SkillStoreNATS(t)
 	km := testenv.Keys(t)
 
 	root := t.TempDir()
