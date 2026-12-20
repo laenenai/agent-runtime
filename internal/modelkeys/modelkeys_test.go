@@ -1,7 +1,9 @@
 package modelkeys_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -497,10 +499,11 @@ func TestWriteTenancyTagSecret(t *testing.T) {
 }
 
 // TestAbandonKeyMAC (R3 Task 16, I-A): the abandon idempotency key's MAC is
-// HMAC-SHA256 under the runtime's shared tenancy-tag secret, domain-separated
-// by its own label, over the run id and the hour; truncated to 16 bytes and
-// base64url without padding. It differs per run, per hour and from the
-// tenancy tag's MAC, and an unreadable secret fails closed.
+// HMAC-SHA256, under an HKDF-SHA256 subkey of the runtime's shared
+// tenancy-tag secret (info "agent-runtime/abandon-idempotency/v1", 32 bytes),
+// over the run id and the hour; truncated to 16 bytes and base64url without
+// padding. It differs per run and per hour, and an unreadable secret fails
+// closed.
 func TestAbandonKeyMAC(t *testing.T) {
 	const secret = "tenancy-secret-value"
 	f, srv := newFakeBao(t)
@@ -510,8 +513,12 @@ func TestAbandonKeyMAC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AbandonKeyMAC: %v", err)
 	}
-	h := hmac.New(sha256.New, []byte(secret))
-	for _, p := range []string{"abandon-idempotency-key", "run-1", "490000"} {
+	subkey, err := hkdf.Key(sha256.New, []byte(secret), nil, "agent-runtime/abandon-idempotency/v1", 32)
+	if err != nil {
+		t.Fatalf("hkdf: %v", err)
+	}
+	h := hmac.New(sha256.New, subkey)
+	for _, p := range []string{"run-1", "490000"} {
 		var n [4]byte
 		binary.BigEndian.PutUint32(n[:], uint32(len(p))) //nolint:gosec // short test strings
 		h.Write(n[:])
@@ -529,5 +536,27 @@ func TestAbandonKeyMAC(t *testing.T) {
 	r2 := newResolver(t, srv2, func() time.Time { return time.Unix(1_000_000, 0) })
 	if _, err := r2.AbandonKeyMAC(context.Background(), "run-1", 490000); !errors.Is(err, modelkeys.ErrKeyUnavailable) {
 		t.Fatalf("AbandonKeyMAC without the secret = %v, want ErrKeyUnavailable", err)
+	}
+}
+
+// TestDerivedKeySeparation (R3 Task 16): a key derived from the shared
+// secret is neither the raw secret nor the output of another info string, so
+// the abandon MAC key and the tenancy tag's key never coincide.
+func TestDerivedKeySeparation(t *testing.T) {
+	const secret = "tenancy-secret-value-with-32-bytes!"
+	abandon := modelkeys.DeriveKeyForTest(secret, "agent-runtime/abandon-idempotency/v1")
+	if len(abandon) != 32 {
+		t.Fatalf("subkey length = %d, want 32", len(abandon))
+	}
+	if bytes.Equal(abandon, []byte(secret)) || bytes.Equal(abandon, []byte(secret)[:32]) {
+		t.Fatal("the abandon subkey equals the raw secret")
+	}
+	for _, info := range []string{"agent-runtime/abandon-idempotency/v2", "agent-runtime/other/v1", ""} {
+		if bytes.Equal(abandon, modelkeys.DeriveKeyForTest(secret, info)) {
+			t.Fatalf("the abandon subkey equals the subkey for info %q", info)
+		}
+	}
+	if bytes.Equal(abandon, modelkeys.DeriveKeyForTest(secret+"x", "agent-runtime/abandon-idempotency/v1")) {
+		t.Fatal("the abandon subkey does not depend on the secret")
 	}
 }

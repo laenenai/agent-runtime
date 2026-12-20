@@ -3,6 +3,7 @@ package modelkeys
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -99,25 +100,76 @@ func WriteTenancyTagSecret(ctx context.Context, address, token string, rotate bo
 	return doc.Data.Version, true, nil
 }
 
-// abandonKeyLabel separates the abandon idempotency key's MAC from the
-// tenancy tag computed under the same secret.
-const abandonKeyLabel = "abandon-idempotency-key"
+// Keys derived from a shared secret.
+//
+// Rule: every key derived from a shared secret uses HKDF-SHA256 with its own
+// versioned info string ("agent-runtime/<purpose>/v<n>"), never the raw
+// secret and never a label inside the MAC. A new purpose adds a new info
+// string; changing how a key is used bumps its version.
+
+// abandonKeyInfo is the HKDF info of the abandon idempotency key's MAC key.
+const abandonKeyInfo = "agent-runtime/abandon-idempotency/v1"
+
+// derivedKeySize is the length of every HKDF subkey.
+const derivedKeySize = 32
+
+// deriveKey is HKDF-SHA256 over secret (no salt) with info, 32 bytes.
+func deriveKey(secret, info string) ([]byte, error) {
+	k, err := hkdf.Key(sha256.New, []byte(secret), nil, info, derivedKeySize)
+	if err != nil {
+		return nil, errors.New("modelkeys: derive key")
+	}
+	return k, nil
+}
+
+// derivedKey returns the subkey for info of the secret at mount/path,
+// derived once per secret version and cached next to the secret.
+func (r *Resolver) derivedKey(ctx context.Context, mount, path, info string) ([]byte, error) {
+	cacheKey := mount + "/" + path
+	secret, version, err := r.secret(ctx, cacheKey, mount, path)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	entry, ok := r.cache[cacheKey]
+	if ok && entry.version == version && entry.derived != nil {
+		if k, ok := entry.derived[info]; ok {
+			r.mu.Unlock()
+			return k, nil
+		}
+	}
+	r.mu.Unlock()
+	k, err := deriveKey(secret, info)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if entry, ok := r.cache[cacheKey]; ok && entry.version == version {
+		if entry.derived == nil {
+			entry.derived = map[string][]byte{}
+		}
+		entry.derived[info] = k
+		r.cache[cacheKey] = entry
+	}
+	r.mu.Unlock()
+	return k, nil
+}
 
 // AbandonKeyMAC is the unguessable part of the stuck-run sweep's Run/Abandon
 // idempotency key (R3 Task 16): base64url, without padding, of the first 16
-// bytes of HMAC-SHA256 under the runtime's tenancy-tag secret (OpenBao KV
-// runtime/telemetry/tenancy-tag, the same on every replica), over the
-// length-prefixed label "abandon-idempotency-key", the run id and the decimal
-// hour. Without the secret nobody at the ingress can compute a key the sweep
-// will use, so nobody can plant a refusal under it. An unreadable secret fails
-// closed (ErrKeyUnavailable).
+// bytes of HMAC-SHA256 over the length-prefixed run id and decimal hour,
+// keyed by the HKDF subkey (info "agent-runtime/abandon-idempotency/v1") of
+// the runtime's tenancy-tag secret (OpenBao KV runtime/telemetry/tenancy-tag,
+// the same on every replica). Without the secret nobody at the ingress can
+// compute a key the sweep will use, so nobody can plant a refusal under it.
+// An unreadable secret fails closed (ErrKeyUnavailable).
 func (r *Resolver) AbandonKeyMAC(ctx context.Context, run string, hour int64) (string, error) {
-	secret, _, err := r.secret(ctx, mountRuntime+"/"+pathTenancyTag, mountRuntime, pathTenancyTag)
+	key, err := r.derivedKey(ctx, mountRuntime, pathTenancyTag, abandonKeyInfo)
 	if err != nil {
 		return "", err
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	for _, part := range []string{abandonKeyLabel, run, strconv.FormatInt(hour, 10)} {
+	mac := hmac.New(sha256.New, key)
+	for _, part := range []string{run, strconv.FormatInt(hour, 10)} {
 		writeLengthPrefixed(mac, part)
 	}
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16]), nil

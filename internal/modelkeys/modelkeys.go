@@ -73,6 +73,8 @@ type cachedSecret struct {
 	value   string
 	version int
 	lastOK  time.Time
+	// derived holds the HKDF subkeys of this version, by info string.
+	derived map[string][]byte
 }
 
 // New builds a resolver. Address must be an http or https URL; token is the
@@ -141,7 +143,12 @@ func (r *Resolver) secret(ctx context.Context, cacheKey, mount, path string) (st
 	value, version, err := r.readKV(ctx, mount, path)
 	if err == nil {
 		r.mu.Lock()
-		r.cache[cacheKey] = cachedSecret{value: value, version: version, lastOK: now}
+		next := cachedSecret{value: value, version: version, lastOK: now}
+		if prev, had := r.cache[cacheKey]; had && prev.version == version && prev.value == value {
+			// Same secret version: keep its derived subkeys.
+			next.derived = prev.derived
+		}
+		r.cache[cacheKey] = next
 		r.mu.Unlock()
 		return value, version, nil
 	}
