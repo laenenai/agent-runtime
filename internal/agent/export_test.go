@@ -93,6 +93,14 @@ func SetBeforeApprovalTimeoutTransitionForTest(fn func(approvalID string)) (rest
 	return func() { beforeApprovalTimeoutTransition = prev }
 }
 
+// SetAfterApprovalDecidedForTest installs a hook invoked after the approval
+// wait read a decided record and before the run acts on the decision.
+func SetAfterApprovalDecidedForTest(fn func(approvalID string)) (restore func()) {
+	prev := afterApprovalDecidedForTest
+	afterApprovalDecidedForTest = fn
+	return func() { afterApprovalDecidedForTest = prev }
+}
+
 // SetAfterCancelApplyForTest installs a hook invoked after the AppControl/Cancel
 // handler durably writes the cancel record and before it changes any approval
 // record or resolves an awakeable. Returning a non-nil error fails the attempt

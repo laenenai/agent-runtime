@@ -50,6 +50,11 @@ var (
 // binary so a test can make the CAS lose to a deterministic winner.
 var beforeApprovalTimeoutTransition func(approvalID string)
 
+// afterApprovalDecidedForTest is a test seam invoked when the wait has read a
+// decided approval record and before the run acts on it. It exists only in
+// the test binary so a test can land a cancel in that window deterministically.
+var afterApprovalDecidedForTest func(approvalID string)
+
 // MaxConfirmationAttempts is how many wrong typed phrases deny a destructive
 // approval. The count lives in the run's event stream, so it survives a
 // gateway restart and is the same for every gateway replica.
@@ -605,6 +610,9 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 			return "", "", &appStop{reason: stopDecisionDeliveryFailed}
 		}
 		if got {
+			if afterApprovalDecidedForTest != nil {
+				afterApprovalDecidedForTest(approvalID)
+			}
 			return d.finishApprovalDecision(stepID, approvalID, level, phrase, decision, waitStarted)
 		}
 		if !timedOut {
