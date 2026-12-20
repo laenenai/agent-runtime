@@ -17,6 +17,7 @@ var registeredHandlers = map[string][]string{
 	"Run":               {"Abandon", "Cancel", "DeliveryExhausted", "Run"},
 	"Thread":            {"Capabilities", "Complete", "CreateThread", "End", "Expire", "PutSettings", "Send", "SetIdleTimeout", "Settings", "StateKeys"},
 	"ThreadIndex":       {"Claim", "Owner"},
+	"ThreadGate":        {"Claim", "CreateThread", "End", "PutSettings", "Send"},
 	"RunSignals":        {"Ack", "Drop", "Enqueue", "Fail", "Head", "QueueState", "Rearm", "TransitionInternal"},
 	"RunSignalsGate":    {"Transition"},
 	"RunSignalDelivery": {"Attempt"},
