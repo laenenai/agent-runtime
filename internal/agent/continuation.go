@@ -12,6 +12,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -213,6 +214,15 @@ func (d *durableRun) runHeld(c *Continuation, st heldstate.State) ([]llm.Message
 	call, siblings, ok := heldCall(st)
 	if !ok {
 		return nil, nil, restate.ToTerminalError(ErrContinuationExpired)
+	}
+	// Thread/Send is reachable by anyone at the ingress, so the continuation's
+	// decision is a claim, not a fact: the approval record (written only by
+	// RunSignals) must say the same before anything runs (Task 16b, K1). A
+	// mismatch ends the run before the held action was attempted, so the
+	// cleanup gives the claim back and a genuine continuation can still take
+	// it.
+	if err := d.checkHeldRecord(c); err != nil {
+		return nil, nil, err
 	}
 
 	// The held run's label is the continuation's starting label, and its
@@ -460,4 +470,51 @@ func (d *durableRun) takeHeldDecision(call llm.ToolCall) *heldDecision {
 	held := d.heldDecision
 	d.heldDecision = nil
 	return held
+}
+
+// heldRecordRead is the journaled result of the continuation's record read.
+type heldRecordRead struct {
+	Record approvalstate.Record `json:"record"`
+	Absent bool                 `json:"absent,omitempty"`
+}
+
+// checkHeldRecord reads the held run's approval record in a journaled step and
+// requires it decided with exactly the continuation's decision, action hash
+// and approver. Anything else (no store, no record, still held, another
+// decision, hash or approver) is a terminal approval_mismatch. A store that
+// cannot be read retries the step.
+func (d *durableRun) checkHeldRecord(c *Continuation) error {
+	if d.w.Approvals == nil {
+		return restate.ToTerminalError(ErrApprovalMismatch)
+	}
+	key, err := approvalstate.Key(d.tenantKey, c.PrevRunID, c.ApprovalID)
+	if err != nil {
+		return restate.ToTerminalError(ErrApprovalMismatch)
+	}
+	read, err := restate.Run(d.ctx, func(rc restate.RunContext) (heldRecordRead, error) {
+		rec, err := d.w.Approvals.Get(rc, key)
+		if errors.Is(err, approvalstate.ErrNotFound) {
+			return heldRecordRead{Absent: true}, nil
+		}
+		if err != nil {
+			return heldRecordRead{}, fmt.Errorf("agent: read the held approval record: %w", err)
+		}
+		return heldRecordRead{Record: rec}, nil
+	}, restate.WithName("continuation.approval_record"))
+	if err != nil {
+		return err
+	}
+	if read.Absent || !heldRecordMatches(read.Record, c) {
+		return restate.ToTerminalError(ErrApprovalMismatch)
+	}
+	return nil
+}
+
+// heldRecordMatches reports whether rec is a decision that authorises the
+// continuation c.
+func heldRecordMatches(rec approvalstate.Record, c *Continuation) bool {
+	return rec.State == approvalstate.StateDecided &&
+		rec.Decision == c.Decision &&
+		rec.ActionHash != "" && rec.ActionHash == c.ActionHash &&
+		rec.Approver == c.Approver
 }

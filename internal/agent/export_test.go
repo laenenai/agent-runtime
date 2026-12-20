@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"time"
+
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
 )
 
 // SetModelMaxAttemptsForTest overrides the model-step retry budget and returns
@@ -263,4 +265,9 @@ func StopRunForTest(ctx context.Context, run string, ing Ingress) {
 // sandboxID through ing.
 func StopSandboxForTest(ctx context.Context, sandboxID string, ing Ingress) {
 	stopSandbox(ctx, entry{sandboxID: sandboxID}, ing)
+}
+
+// HeldRecordMatchesForTest exposes heldRecordMatches for a unit test.
+func HeldRecordMatchesForTest(rec approvalstate.Record, decision, actionHash, approver string) bool {
+	return heldRecordMatches(rec, &Continuation{Decision: decision, ActionHash: actionHash, Approver: approver})
 }
