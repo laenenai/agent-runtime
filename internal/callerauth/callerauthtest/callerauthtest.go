@@ -1,0 +1,60 @@
+// Package callerauthtest gives tests fixed caller keys and a registry that
+// trusts them: apigw and runtime-internal may call RunSignals/Transition, and
+// bridge may call nothing. The keys are generated once per test binary and
+// never leave it.
+package callerauthtest
+
+import (
+	"sync"
+
+	"github.com/laenenai/agent-runtime/internal/callerauth"
+)
+
+// TransitionAudience is RunSignals/Transition's aud.
+var TransitionAudience = callerauth.Audience("RunSignals", "Transition")
+
+var (
+	once     sync.Once
+	signers  map[callerauth.Role]*callerauth.Signer
+	registry *callerauth.Registry
+	initErr  error
+)
+
+func setup() {
+	signers = map[callerauth.Role]*callerauth.Signer{}
+	for _, role := range callerauth.Roles() {
+		s, err := callerauth.NewEphemeralSigner(role, "test-"+string(role))
+		if err != nil {
+			initErr = err
+			return
+		}
+		signers[role] = s
+	}
+	registry, initErr = callerauth.RegistryFor(map[callerauth.Role][]string{
+		callerauth.RoleAPIGW:           {TransitionAudience},
+		callerauth.RoleRuntimeInternal: {TransitionAudience},
+		callerauth.RoleBridge:          nil,
+	}, signers[callerauth.RoleAPIGW], signers[callerauth.RoleRuntimeInternal], signers[callerauth.RoleBridge])
+}
+
+// Signer returns the test signer of role. A setup failure returns nil, which
+// signs nothing, so a verifying handler refuses.
+func Signer(role callerauth.Role) *callerauth.Signer {
+	once.Do(setup)
+	if initErr != nil {
+		return nil
+	}
+	return signers[role]
+}
+
+// Registry returns the test registry.
+func Registry() *callerauth.Registry {
+	once.Do(setup)
+	return registry
+}
+
+// Verifier returns a verifier over the test registry with its own in-memory
+// replay store.
+func Verifier() *callerauth.Verifier {
+	return &callerauth.Verifier{Registry: Registry(), Replay: callerauth.NewMemoryReplay()}
+}

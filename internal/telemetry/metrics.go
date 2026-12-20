@@ -320,6 +320,7 @@ type Instruments struct {
 	DependencyErrors       DependencyErrorsCounter
 	Sandboxes              SandboxesGauge
 	SignalAttempts         SignalAttemptsCounter
+	CallerAuthVerify       CallerAuthVerifyCounter
 }
 
 // MetricNames returns every instrument name in the table, in a stable order.
@@ -345,6 +346,7 @@ func MetricNames() []string {
 		"agentruntime.dependency.errors",
 		"agentruntime.sandboxes",
 		"agentruntime.signals.attempts",
+		"agentruntime.callerauth.verify",
 		// The observable ops gauges (RegisterOpsGauges).
 		"agentruntime.runs.in_progress",
 		"agentruntime.approvals.pending",
@@ -383,6 +385,7 @@ func Metrics() *Instruments {
 		DependencyErrors:       DependencyErrorsCounter{c: counter(m, "agentruntime.dependency.errors", "Failed external dependency calls by kind.")},
 		Sandboxes:              SandboxesGauge{g: intGauge(m, "agentruntime.sandboxes", "Sandboxes by state and backend.")},
 		SignalAttempts:         SignalAttemptsCounter{c: counter(m, "agentruntime.signals.attempts", "Run signal delivery attempts by app, kind and outcome (§17).")},
+		CallerAuthVerify:       CallerAuthVerifyCounter{c: counter(m, "agentruntime.callerauth.verify", "Internal caller token verifications by outcome.")},
 	}
 }
 
@@ -698,4 +701,46 @@ func (m SandboxesGauge) Record(ctx context.Context, state SandboxState, backend 
 		attribute.String("state", string(state)),
 		attribute.String("backend", string(backend)),
 	))
+}
+
+// CallerAuthOutcome is the closed outcome of one internal caller verification
+// (callerauth). A value outside the set is recorded as invalid.
+type CallerAuthOutcome string
+
+// The caller verification outcomes.
+const (
+	CallerAuthOK        CallerAuthOutcome = "ok"
+	CallerAuthMissing   CallerAuthOutcome = "missing"
+	CallerAuthInvalid   CallerAuthOutcome = "invalid"
+	CallerAuthExpired   CallerAuthOutcome = "expired"
+	CallerAuthReplay    CallerAuthOutcome = "replay"
+	CallerAuthForbidden CallerAuthOutcome = "forbidden"
+)
+
+// CallerAuthOutcomes returns every caller verification outcome.
+func CallerAuthOutcomes() []CallerAuthOutcome {
+	return []CallerAuthOutcome{CallerAuthOK, CallerAuthMissing, CallerAuthInvalid, CallerAuthExpired, CallerAuthReplay, CallerAuthForbidden}
+}
+
+// CallerAuthVerifyCounter records agentruntime.callerauth.verify. It is a
+// deployment-wide instrument: it carries only the outcome, never a caller,
+// handler, jti or token.
+type CallerAuthVerifyCounter struct{ c metric.Int64Counter }
+
+// Add records one verification.
+func (m CallerAuthVerifyCounter) Add(ctx context.Context, outcome CallerAuthOutcome) {
+	if m.c == nil {
+		return
+	}
+	known := false
+	for _, o := range CallerAuthOutcomes() {
+		if o == outcome {
+			known = true
+			break
+		}
+	}
+	if !known {
+		outcome = CallerAuthInvalid
+	}
+	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", string(outcome))))
 }

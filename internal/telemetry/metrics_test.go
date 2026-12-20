@@ -72,6 +72,7 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.RegistryAge.Record(ctx, 1)
 	m.RegistryInvalidRecords.Record(ctx, 0)
 	m.SignalAttempts.Add(ctx, app, telemetry.SignalKindApprovalRequested, telemetry.SignalAttemptApplied)
+	m.CallerAuthVerify.Add(ctx, telemetry.CallerAuthOK)
 	registerOps(t, opsSnapshotFor(app))
 }
 
@@ -158,6 +159,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.dependency.errors":           {"", []string{"kind"}},
 		"agentruntime.sandboxes":                   {"", []string{"backend", "state"}},
 		"agentruntime.signals.attempts":            {"", []string{"app", "kind", "outcome"}},
+		"agentruntime.callerauth.verify":           {"", []string{"outcome"}},
 		"agentruntime.runs.in_progress":            {"", []string{"age", "app"}},
 		"agentruntime.approvals.pending":           {"", []string{"age", "app"}},
 		"agentruntime.runs.held":                   {"", []string{"age", "app"}},
@@ -238,6 +240,8 @@ func assertMetricSignatures(m *telemetry.Instruments) {
 	sandboxes(m.Sandboxes.Record)
 	signalAttempts := func(func(context.Context, telemetry.AppName, telemetry.SignalKind, telemetry.SignalAttemptOutcome)) {}
 	signalAttempts(m.SignalAttempts.Add)
+	callerAuth := func(func(context.Context, telemetry.CallerAuthOutcome)) {}
+	callerAuth(m.CallerAuthVerify.Add)
 }
 
 func metricNames(m map[string]metricdata.Metrics) []string {
@@ -386,6 +390,7 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.ops.scan_age":             true,
 		"agentruntime.ops.confirm_backlog":      true,
 		"agentruntime.ops.leader":               true,
+		"agentruntime.callerauth.verify":        true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()
