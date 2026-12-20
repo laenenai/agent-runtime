@@ -145,11 +145,11 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{
 			Tenant:   "t1",
 			Messages: userMessages("SECRET-123: use the demo skill"),
 			Skills:   []authn.SkillRef{{Name: "demo", Hash: "sha256:demo"}},
-		}, &send); err != nil {
+		}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	waitApprovalRequest(ctx, t, js, send.RunID)
@@ -275,13 +275,13 @@ func TestAuditCarriesSpace(t *testing.T) {
 	)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{
 		Tenant:   "t1",
 		User:     "u1",
 		Messages: userMessages("hello"),
 		Space:    "sp9",
 		Roles:    []string{"member", "approver"},
-	}, &send); err != nil {
+	}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -341,7 +341,7 @@ func TestCancelledRunAudited(t *testing.T) {
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages("cancel me")}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("cancel me")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	waitSandboxExec(ctx, t, &ing, sid)

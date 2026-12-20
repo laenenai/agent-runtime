@@ -345,12 +345,12 @@ func TestLegacySendRefusedOnThreadWithAppSettings(t *testing.T) {
 	}
 
 	var out agent.SendOutput
-	err := h.ing.Call(ctx, "Thread", appInternalKey("t1", "s1"), "Send", &agent.SendInput{
+	err := h.ing.Call(ctx, "Thread", appInternalKey("t1", "s1"), "Send", withTenantKey(appInternalKey("t1", "s1"), &agent.SendInput{
 		Messages: []llm.Message{{Role: "user", Content: "hi"}},
 		User:     "u1",
 		Tenant:   "t1",
 		Space:    "sp1",
-	}, &out)
+	}), &out)
 	if err == nil {
 		t.Fatal("the legacy Send started a run on a App thread")
 	}
@@ -496,7 +496,7 @@ func TestCreateThreadLaterVersionFollowsUpdateRules(t *testing.T) {
 	startRun := func(s appauth.Settings) string {
 		t.Helper()
 		var out agent.SendOutput
-		err := ing.Call(ctx, "Thread", appInternalKey(s.Tenant, s.Thread), "Send", &agent.SendInput{
+		err := ing.Call(ctx, "Thread", appInternalKey(s.Tenant, s.Thread), "Send", withTenantKey(appInternalKey(s.Tenant, s.Thread), &agent.SendInput{
 			Messages:        []llm.Message{{Role: "user", Content: "hi"}},
 			User:            "u1",
 			Tenant:          s.Tenant,
@@ -506,7 +506,7 @@ func TestCreateThreadLaterVersionFollowsUpdateRules(t *testing.T) {
 			StartLabel:      labels.Label{Level: "internal"},
 			StartedSettings: s,
 			AppName:         testAppName,
-		}, &out)
+		}), &out)
 		if err != nil {
 			t.Fatalf("Send: %v", err)
 		}
@@ -1016,7 +1016,7 @@ func (f *spaceControlsFixture) update(s appauth.Settings) {
 func (f *spaceControlsFixture) start(s appauth.Settings, runID string) string {
 	f.t.Helper()
 	var out agent.SendOutput
-	err := f.ing.Call(f.ctx, "Thread", appInternalKey(s.Tenant, s.Thread), "Send", &agent.SendInput{
+	err := f.ing.Call(f.ctx, "Thread", appInternalKey(s.Tenant, s.Thread), "Send", withTenantKey(appInternalKey(s.Tenant, s.Thread), &agent.SendInput{
 		Messages:        []llm.Message{{Role: "user", Content: "hi"}},
 		User:            "u1",
 		Tenant:          s.Tenant,
@@ -1028,7 +1028,7 @@ func (f *spaceControlsFixture) start(s appauth.Settings, runID string) string {
 		StartedSettings: s,
 		AppName:         testAppName,
 		Skills:          []authn.SkillRef{{Name: "guarded", Hash: "sha256:guarded"}},
-	}, &out)
+	}), &out)
 	if err != nil {
 		f.t.Fatalf("Send: %v", err)
 	}

@@ -575,7 +575,7 @@ func (h *keysHarness) legacySend(t *testing.T, thread string, app telemetry.AppN
 	defer cancel()
 	var send agent.SendOutput
 	if err := h.ing.Call(ctx, "Thread", testThreadKey("t1", thread), "Send",
-		agent.SendInput{Tenant: "t1", TenantKey: testTenantKey("t1"), Messages: userMessages("hello"), AppName: app}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", thread), agent.SendInput{Tenant: "t1", TenantKey: testTenantKey("t1"), Messages: userMessages("hello"), AppName: app}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput

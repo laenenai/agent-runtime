@@ -102,12 +102,21 @@ register` does the same thing if the pipeline already uses it).
   it; the ingress answers 4xx. [restate-handlers.md](restate-handlers.md) lists
   which handlers are public and why, and each handler's retry policy.
 - The private network is not a security boundary: a public handler that
-  changes approval or control state (`RunSignalsGate/Transition`,
-  `AppControl/Cancel`, `AppControl/EndThread`) also requires a signed
+  changes approval, control or thread state (`RunSignalsGate/Transition`,
+  `AppControl/Cancel`, `AppControl/EndThread`, the `ThreadGate` handlers)
+  also requires a signed
   internal caller ([caller-keys.md](caller-keys.md)), and a run woken on an
   approval awakeable acts only on the approval record, never on the
   awakeable's payload (awakeable ids leak). Provision the caller
   keys and registry before deploying the runtime.
+- Set an explicit ingress request-size limit: `[ingress] request-size-limit`
+  in the Restate 1.8.1 server config, or `RESTATE_INGRESS__REQUEST_SIZE_LIMIT`
+  in its environment (`restate-server --dump-config` shows it under
+  `[ingress]`; the default is `32.0 MiB`). Use `16 MiB`, as
+  `deploy/dev/compose.yaml` does: the gateway caps a conversation at 2 MiB of
+  text, which JSON-escapes to at most 12 MiB, and nothing else the runtime
+  sends through the ingress comes close. A larger body gets a 4xx from the
+  ingress before any handler, the signed gates included, reads it.
 - Alert on paused invocations (any row of the query in
   [restate-handlers.md](restate-handlers.md#paused-invocations)).
 - Verify after registering: `GET <admin>/deployments` lists the runtime's

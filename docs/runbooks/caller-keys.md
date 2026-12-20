@@ -84,6 +84,14 @@ field, `registry`, holding the same JSON as a string):
 }}
 ```
 
+The runtime also refuses, in production and in development, a registry that
+lists any (caller, handler) pair outside that caller's permitted set
+(`permittedCallers` in `cmd/runtime/callers.go`): `apigw` may be listed for
+`RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread` and
+the five `ThreadGate` handlers, `runtime-internal` for
+`RunSignalsGate/Transition`, and `bridge` for nothing yet. An unknown handler
+is refused the same way.
+
 Rules, checked at load (a bad registry stops the runtime): only the three
 roles; one or two keys per caller; kids match `[A-Za-z0-9._-]{1,64}` and are
 unique across callers; no public key under two callers; every `allow` entry

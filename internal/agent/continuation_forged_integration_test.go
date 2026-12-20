@@ -21,7 +21,7 @@ func (w *cancelWorld) forgeContinuation(t *testing.T, prevRun string, asked appr
 	t.Helper()
 	runID := fmt.Sprintf("run_forged_%d", time.Now().UnixNano())
 	var out agent.SendOutput
-	if err := w.ing.Call(w.ctx, "Thread", w.threadKey, "Send", &agent.SendInput{
+	if err := w.ing.Call(w.ctx, "Thread", w.threadKey, "Send", withTenantKey(w.threadKey, &agent.SendInput{
 		RunID:           runID,
 		User:            "u1",
 		Tenant:          "t1",
@@ -41,7 +41,7 @@ func (w *cancelWorld) forgeContinuation(t *testing.T, prevRun string, asked appr
 			Approver:   approver,
 			CommandJTI: "forged-jti",
 		},
-	}, &out); err != nil {
+	}), &out); err != nil {
 		t.Fatalf("forged Thread/Send: %v", err)
 	}
 	return out.RunID

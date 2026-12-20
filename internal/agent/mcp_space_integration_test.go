@@ -92,12 +92,12 @@ func TestSpaceLessThreadRunCallsMCPTool(t *testing.T) {
 	)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{
 		Tenant:   "t1",
 		User:     "u1",
 		Space:    "",
 		Messages: userMessages("call the MCP tool"),
-	}, &send); err != nil {
+	}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -115,12 +115,12 @@ func TestSpaceLessThreadRunCallsMCPTool(t *testing.T) {
 
 	// A malformed non-empty space never starts a run.
 	var badSend agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s2"), "Send", agent.SendInput{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s2"), "Send", withTenantKey(testThreadKey("t1", "s2"), agent.SendInput{
 		Tenant:   "t1",
 		User:     "u1",
 		Space:    "bad space",
 		Messages: userMessages("bad space"),
-	}, &badSend); err != nil {
+	}), &badSend); err != nil {
 		t.Fatalf("Send malformed space: %v", err)
 	}
 	var badOut agent.RunOutput

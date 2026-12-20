@@ -45,9 +45,9 @@ var threadStateTTL = 24 * time.Hour
 //
 // Tenant, TenantKey, Space, Roles, Label and Skills come from the verified run
 // token, not from the request body. The Thread key already names the tenant
-// key, so TenantKey is a consistency check rather than a second source: a
-// disagreement means the gateway passed on a token for a different tenant, and
-// the turn is refused. Tenant stays the raw tenant id, for claims only.
+// key, so TenantKey is a required consistency check rather than a second
+// source: a missing key, or a disagreement (the gateway passed on a token for
+// a different tenant), refuses the turn. Tenant stays the raw tenant id, for claims only.
 type SendInput struct {
 	Messages []llm.Message `json:"messages,omitempty"`
 	// User is the authenticated user the run belongs to.
@@ -150,9 +150,10 @@ func (o *ThreadObject) Send(ctx restate.ObjectContext, in SendInput) (SendOutput
 	if err != nil {
 		return SendOutput{}, err
 	}
-	if !in.TenantKey.IsZero() && in.TenantKey != tenantKey {
-		// The key and the token disagree about who the run is for. There is no
-		// safe way to pick one.
+	if in.TenantKey.IsZero() || in.TenantKey != tenantKey {
+		// The key and the token disagree about who the run is for, or the
+		// turn names no tenant at all. There is no safe way to pick one; the
+		// gateway always names the verified token's tenant key.
 		return SendOutput{}, restate.ToTerminalError(
 			errors.New("thread key names a different tenant"),
 			restate.WithErrorCode(400),

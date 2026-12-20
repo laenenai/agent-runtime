@@ -268,7 +268,8 @@ func TestThreadSendRequiresSignedCaller(t *testing.T) {
 // another tenant's TenantKey for that tenant's thread cannot be made without
 // the apigw key. Every other caller is refused at the gate; the private
 // handler is refused by the ingress; and even apigw, naming a tenant key the
-// thread key does not carry, is refused by Thread/Send's own check.
+// thread key does not carry, or no tenant key at all, is refused by
+// Thread/Send's own check.
 func TestThreadSendForgedTenantNeedsAPIGWKey(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -294,6 +295,15 @@ func TestThreadSendForgedTenantNeedsAPIGWKey(t *testing.T) {
 	var httpErr *restatex.HTTPError
 	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusBadRequest {
 		t.Errorf("apigw Send naming another tenant's key = %v, want 400", err)
+	}
+	// A turn with no tenant key at all is refused too (Kin M1): the key in
+	// the thread key is the only tenant the run may act for, and the gateway
+	// always names it.
+	noKey := forged
+	noKey.TenantKey = tenancy.Key{}
+	err = agent.CallThreadSend(ctx, &w.ing, victimKey, noKey, &out)
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusBadRequest {
+		t.Errorf("apigw Send with a zero tenant key = %v, want 400", err)
 	}
 	if runs := w.run.started(); len(runs) != 0 {
 		t.Fatalf("forged Sends started runs for %v", runs)
@@ -454,4 +464,59 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// TestThreadGateRetentionMatchesThread (R3 Task 16d, Kin M4): ThreadGate
+// keeps its journal and completed invocations as long as the Thread object
+// it forwards to. Neither sets its own retention, so both get the Restate
+// server defaults (1.8.1: default-journal-retention and
+// default-idempotency-retention, 1 day each).
+func TestThreadGateRetentionMatchesThread(t *testing.T) {
+	w := newGateWorld(t)
+	retention := func(service string) map[string]any {
+		var meta map[string]any
+		if err := json.Unmarshal(testenv.RestateAdminGet(t, w.ing, "/services/"+service), &meta); err != nil {
+			t.Fatalf("decode %s metadata: %v", service, err)
+		}
+		return map[string]any{
+			"journal_retention":     meta["journal_retention"],
+			"idempotency_retention": meta["idempotency_retention"],
+		}
+	}
+	gate, thread := retention(agent.ThreadGateServiceName), retention("Thread")
+	t.Logf("ThreadGate retention %v; Thread retention %v", gate, thread)
+	for k, v := range gate {
+		if v == nil || v == "" {
+			t.Errorf("ThreadGate %s is unset", k)
+		}
+		if fmt.Sprint(v) != fmt.Sprint(thread[k]) {
+			t.Errorf("ThreadGate %s = %v, Thread %v", k, v, thread[k])
+		}
+	}
+}
+
+// withTenantKey fills a turn's TenantKey from the Thread key it is sent to,
+// when the test left it zero, as the gateway always does: Thread/Send refuses
+// a turn with no tenant key (Kin M1). A turn that names a tenant key keeps it,
+// so a test of a mismatch still sends the mismatch.
+func withTenantKey(threadKey string, in any) any {
+	raw, _, _ := strings.Cut(threadKey, "/")
+	k, err := tenancy.ParseKey(raw)
+	if err != nil {
+		return in
+	}
+	switch v := in.(type) {
+	case agent.SendInput:
+		if v.TenantKey.IsZero() {
+			v.TenantKey = k
+		}
+		return v
+	case *agent.SendInput:
+		if v != nil && v.TenantKey.IsZero() {
+			c := *v
+			c.TenantKey = k
+			return &c
+		}
+	}
+	return in
 }

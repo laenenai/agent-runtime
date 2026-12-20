@@ -222,7 +222,7 @@ func TestStopToolMidCallInterruptsSandbox(t *testing.T) {
 	startInflightStopper(ctx, t, watcher, &ing)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("write then sleep")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("write then sleep")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	sid := testSandboxID("t1", "s1")
@@ -307,7 +307,7 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 		Space:    "sp1",
 		Roles:    []string{"member"},
 	}
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", sendInput, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), sendInput), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	select {
@@ -413,7 +413,7 @@ func TestKillRunsCancelsRunningRuns(t *testing.T) {
 		{testThreadKey("t2", "b1"), "t2", "quick finish"},
 	} {
 		var out agent.SendOutput
-		if err := ing.Call(ctx, "Thread", tc.thread, "Send", agent.SendInput{Tenant: tc.tenant, Messages: userMessages(tc.text)}, &out); err != nil {
+		if err := ing.Call(ctx, "Thread", tc.thread, "Send", withTenantKey(tc.thread, agent.SendInput{Tenant: tc.tenant, Messages: userMessages(tc.text)}), &out); err != nil {
 			t.Fatalf("Send %s: %v", tc.thread, err)
 		}
 		sends[tc.thread] = out
@@ -496,7 +496,7 @@ func TestPendingApprovalDeniedWhenToolStopped(t *testing.T) {
 	startInflightStopper(ctx, t, watcher, &ing)
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "a1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("write a note")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "a1"), "Send", withTenantKey(testThreadKey("t1", "a1"), agent.SendInput{Tenant: "t1", Messages: userMessages("write a note")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	asked := waitApprovalRequest(ctx, t, js, send.RunID)

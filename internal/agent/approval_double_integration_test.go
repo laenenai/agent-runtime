@@ -196,7 +196,7 @@ func (r *destructiveRun) send(ctx context.Context, t *testing.T) {
 		t.Fatalf("PutSettings: %v", err)
 	}
 	var out agent.SendOutput
-	if err := r.ing.Call(ctx, "Thread", threadKey, "Send", agent.SendInput{
+	if err := r.ing.Call(ctx, "Thread", threadKey, "Send", withTenantKey(threadKey, agent.SendInput{
 		Tenant:          "t1",
 		TenantKey:       gatewayTenantKey,
 		Messages:        userMessages("do it"),
@@ -208,7 +208,7 @@ func (r *destructiveRun) send(ctx context.Context, t *testing.T) {
 		StartLabel:      settings.Ceiling,
 		StartedSettings: settings,
 		AppName:         testAppName,
-	}, &out); err != nil {
+	}), &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	r.runID = out.RunID

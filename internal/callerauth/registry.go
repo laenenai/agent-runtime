@@ -130,6 +130,25 @@ func (r *Registry) Allows(caller Role, aud string) bool {
 	return ok && e.allow[aud]
 }
 
+// Allowed lists the handlers ("Service/Handler") caller is listed for, in a
+// stable order; none for a caller the registry does not name. The runtime's
+// start-up check uses it to refuse a pair outside a role's permitted set.
+func (r *Registry) Allowed(caller Role) []string {
+	if r == nil {
+		return nil
+	}
+	e, ok := r.callers[caller]
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(e.allow))
+	for aud := range e.allow {
+		out = append(out, aud)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // EncodePublicKey is the registry form of a public key.
 func EncodePublicKey(pub ed25519.PublicKey) string {
 	return base64.RawURLEncoding.EncodeToString(pub)

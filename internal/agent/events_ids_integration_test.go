@@ -112,7 +112,7 @@ func TestCausationChain(t *testing.T) {
 		)
 		var send agent.SendOutput
 		if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-			agent.SendInput{Tenant: "t1", Messages: userMessages("run a tool")}, &send); err != nil {
+			withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("run a tool")}), &send); err != nil {
 			t.Fatalf("Send: %v", err)
 		}
 		var out agent.RunOutput
@@ -220,7 +220,7 @@ func TestEventIDStableAcrossReplay(t *testing.T) {
 	_ = nc
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -286,7 +286,7 @@ func TestAuditRecordIDs(t *testing.T) {
 	_ = nc
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput

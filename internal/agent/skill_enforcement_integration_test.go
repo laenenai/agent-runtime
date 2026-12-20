@@ -134,7 +134,7 @@ func startSkillRun(
 
 	in.Messages = userMessages("go")
 	var out agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", in, &out); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), in), &out); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if out.RunID == "" {

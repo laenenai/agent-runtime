@@ -40,6 +40,27 @@ tenant, owner, settings and capability snapshot in their input.
   (stop the old gateway, or let its calls finish), deploy and register the
   runtime, then start the new gateway: once registered, the ingress refuses
   the old gateway's direct calls with a 4xx.
+- **Rollback: the gateway first, then the runtime.** The old gateway calls
+  `Thread/*` and `ThreadIndex/Claim` directly, which the new runtime refuses;
+  the new gateway calls `ThreadGate`, which the old runtime does not have.
+  Stop the new gateway, roll the runtime back and re-register it (the
+  handlers become public again), then start the old gateway. During the
+  window the new gateway answers a missing `ThreadGate` (404 from the
+  ingress on `CreateThread` or `UpdateThreadSettings`) with `unavailable`,
+  which the app retries, never `invalid_argument`. (A 404 from
+  `ThreadIndex/Owner`, an unknown thread id, stays `invalid_argument`.)
+- **Registry: only permitted pairs.** The runtime now refuses to start, in
+  production and in development, with a caller registry that lists any
+  (role, handler) pair outside the role's permitted set: `apigw` may be
+  listed for `RunSignalsGate/Transition`, `AppControl/Cancel`,
+  `AppControl/EndThread` and the five `ThreadGate` handlers;
+  `runtime-internal` for `RunSignalsGate/Transition`; `bridge` for nothing.
+  An unknown handler is refused the same way. Remove any extra entries
+  before upgrading.
+- **Ingress request-size limit.** Set the Restate ingress's
+  `request-size-limit` explicitly (16 MiB; `docs/runbooks/restate.md`).
+- **`Thread/Send` requires the tenant key.** A turn whose `tenant_key` is
+  empty is now refused (400), as one naming another tenant already was.
 
 ### Approvals act on the record; signed internal callers (R3 Task 16b)
 

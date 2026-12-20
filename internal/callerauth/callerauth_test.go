@@ -242,3 +242,27 @@ func TestRotationBothKidsVerify(t *testing.T) {
 		t.Errorf("old kid after removal: %q, want invalid", o)
 	}
 }
+
+// TestRegistryAllowedLists: Allowed lists a caller's handlers in a stable
+// order, and nothing for a caller the registry does not name.
+func TestRegistryAllowedLists(t *testing.T) {
+	t.Parallel()
+	s, err := NewEphemeralSigner(RoleAPIGW, "gw-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := RegistryFor(map[Role][]string{RoleAPIGW: {"B/Two", "A/One"}}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(reg.Allowed(RoleAPIGW), ","); got != "A/One,B/Two" {
+		t.Errorf("Allowed(apigw) = %q, want A/One,B/Two", got)
+	}
+	if got := reg.Allowed(RoleBridge); len(got) != 0 {
+		t.Errorf("Allowed(bridge) = %v, want none", got)
+	}
+	var nilReg *Registry
+	if got := nilReg.Allowed(RoleAPIGW); len(got) != 0 {
+		t.Errorf("nil registry Allowed = %v, want none", got)
+	}
+}

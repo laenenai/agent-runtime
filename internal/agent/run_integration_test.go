@@ -138,7 +138,7 @@ func TestRunEndToEnd(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("what is 6*7?")}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("what is 6*7?")}), &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	if first.RunID == "" {
@@ -147,7 +147,7 @@ func TestRunEndToEnd(t *testing.T) {
 
 	// The first completion is held open, so the run is certainly still active.
 	var second agent.SendOutput
-	err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("again")}, &second)
+	err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("again")}), &second)
 	if err == nil {
 		t.Fatal("second Send while a run is active succeeded, want a 409")
 	}
@@ -251,7 +251,7 @@ func TestRunReturnsNewMessages(t *testing.T) {
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages("run a tool")}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("run a tool")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -349,7 +349,7 @@ func TestThreadKeepsNoTranscript(t *testing.T) {
 	const secret = "the user message the thread must not keep"
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages(secret)}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages(secret)}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -405,7 +405,7 @@ func TestThreadStateExpires(t *testing.T) {
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t2", "s2"), "Send",
-		agent.SendInput{Tenant: "t2", Messages: userMessages("hello")}, &send); err != nil {
+		withTenantKey(testThreadKey("t2", "s2"), agent.SendInput{Tenant: "t2", Messages: userMessages("hello")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	// Check the precondition right after Send, before waiting for the run to
@@ -530,7 +530,7 @@ func TestRunUsesRequestedModel(t *testing.T) {
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages("hello"), Model: "glm"}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("hello"), Model: "glm"}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -635,7 +635,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 
 	// Run 1 writes a file and finishes; the sandbox stays for the thread.
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("write")}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("write")}), &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	var firstOut agent.RunOutput
@@ -645,7 +645,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 
 	// Run 2 sleeps in a sandbox exec and is cancelled.
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("sleep")}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("sleep")}), &second); err != nil {
 		t.Fatalf("second Send: %v", err)
 	}
 	waitSandboxExec(ctx, t, &ing, sid)
@@ -680,7 +680,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 
 	// Run 3 sees the file run 1 wrote: the sandbox was not destroyed.
 	var third agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("read")}, &third); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("read")}), &third); err != nil {
 		t.Fatalf("third Send: %v", err)
 	}
 	var thirdOut agent.RunOutput
@@ -747,7 +747,7 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("first")}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("first")}), &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	var firstOut agent.RunOutput
@@ -756,7 +756,7 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 	}
 
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("second")}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("second")}), &second); err != nil {
 		t.Fatalf("second Send: %v", err)
 	}
 	var secondOut agent.RunOutput
@@ -884,7 +884,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 	sid := testSandboxID("t1", "s1")
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("write")}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("write")}), &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 	var firstOut agent.RunOutput
@@ -895,7 +895,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 	waitForArchiveAndNoWorkspace(ctx, t, js, keys, testTenantKey("t1"), "s1", base, sid)
 
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("read")}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("read")}), &second); err != nil {
 		t.Fatalf("second Send: %v", err)
 	}
 	var secondOut agent.RunOutput
@@ -952,7 +952,7 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("export")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("export")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -1025,7 +1025,7 @@ func TestUnexportedIgnoresHiddenPaths(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("work")}, &send); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("work")}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -1123,11 +1123,11 @@ func TestRunUploadsExportWithGrant(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{
 		Tenant:      "t1",
 		Messages:    userMessages("export a report"),
 		OutputGrant: &grant,
-	}, &send); err != nil {
+	}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -1246,11 +1246,11 @@ func TestStagedInputNotListedUnexported(t *testing.T) {
 	}
 
 	var send agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{
 		Tenant:   "t1",
 		Messages: userMessages("read the csv"),
 		Files:    []sandboxproto.StageFile{{ObjectKey: uploadKey, Path: "s.csv"}},
-	}, &send); err != nil {
+	}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput
@@ -1434,7 +1434,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
 
 	var first agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}, &first); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}), &first); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
 
@@ -1468,7 +1468,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 	// The failed run cleared active_run, so the same session accepts a new
 	// message.
 	var second agent.SendOutput
-	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("try again")}, &second); err != nil {
+	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("try again")}), &second); err != nil {
 		t.Fatalf("Send after a failed run: %v", err)
 	}
 	if second.RunID == "" || second.RunID == first.RunID {
@@ -1675,7 +1675,7 @@ func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		var send agent.SendOutput
-		if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}, &send); err != nil {
+		if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}), &send); err != nil {
 			t.Fatalf("Send %d right after the previous run ended: %v", i+1, err)
 		}
 		ch, err := events.Replay(ctx, js, send.RunID, 0)

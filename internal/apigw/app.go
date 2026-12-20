@@ -103,7 +103,7 @@ func (a *api) CreateThread(
 	var owner agent.ThreadOwner
 	if err := agent.CallClaim(ctx, a.sender, internalID,
 		agent.ThreadOwner{Tenant: settings.Tenant, Thread: settings.Thread}, &owner); err != nil {
-		return nil, appIngressError(err, connect.CodeAlreadyExists,
+		return nil, appGateError(err, connect.CodeAlreadyExists,
 			"the thread id already belongs to another tenant")
 	}
 
@@ -113,7 +113,7 @@ func (a *api) CreateThread(
 		Settings:     settings,
 		Capabilities: snapshot,
 	}, &result); err != nil {
-		return nil, appIngressError(err, connect.CodeAlreadyExists,
+		return nil, appGateError(err, connect.CodeAlreadyExists,
 			"the thread already holds different settings")
 	}
 	if err := a.recordSettingsEnvelope(ctx, tenancy.KeyFor(settings.Iss, settings.Tenant), req.Msg.GetSettings()); err != nil {
@@ -197,7 +197,7 @@ func (a *api) UpdateThreadSettings(
 
 	var result agent.PutResult
 	if err := agent.CallPutSettings(ctx, a.sender, key, settings, &result); err != nil {
-		return nil, appIngressError(err, connect.CodeFailedPrecondition,
+		return nil, appGateError(err, connect.CodeFailedPrecondition,
 			"the settings version is not newer than the stored one")
 	}
 	if err := a.recordSettingsEnvelope(ctx, tenancy.KeyFor(settings.Iss, settings.Tenant), req.Msg.GetSettings()); err != nil {
@@ -1043,7 +1043,9 @@ func appClientCertOK(ctx context.Context, issuer appauth.Issuer) error {
 
 // appIngressError maps a Thread call failure onto a Connect code without
 // forwarding the ingress body. conflict is the code for a 409: already_exists
-// at CreateThread, failed_precondition at UpdateThreadSettings.
+// at CreateThread, failed_precondition at UpdateThreadSettings. A 404 is a
+// handler's own answer (ThreadIndex/Owner: the thread id is not known) and is
+// InvalidArgument; a call through ThreadGate uses appGateError instead.
 func appIngressError(err error, conflict connect.Code, reason string) error {
 	var httpErr *restatex.HTTPError
 	if errors.As(err, &httpErr) {
@@ -1057,6 +1059,19 @@ func appIngressError(err error, conflict connect.Code, reason string) error {
 			fmt.Errorf("thread ingress returned %d", httpErr.Status))
 	}
 	return connect.NewError(connect.CodeUnavailable, errors.New("thread call failed"))
+}
+
+// appGateError maps a failed ThreadGate call (Claim, CreateThread,
+// PutSettings) like appIngressError, except that a 404 is Unavailable: neither
+// the gate nor the handlers it forwards to answers 404, so it means ThreadGate
+// is not registered (a gateway newer than the runtime, e.g. a rollback done in
+// the wrong order), and the caller should retry rather than fix its settings.
+func appGateError(err error, conflict connect.Code, reason string) error {
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
+		return connect.NewError(connect.CodeUnavailable, errors.New("the thread service is unavailable"))
+	}
+	return appIngressError(err, conflict, reason)
 }
 
 // appAuthError maps an appauth refusal onto a Connect error. When the issuer

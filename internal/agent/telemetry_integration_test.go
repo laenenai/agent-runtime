@@ -50,7 +50,7 @@ func startTelemetryRun(t *testing.T, script func(int32) []string, prompt string,
 	)
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
-		agent.SendInput{Tenant: "t1", Messages: userMessages(prompt), AppName: telemetryTestApp(t)}, &send); err != nil {
+		withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages(prompt), AppName: telemetryTestApp(t)}), &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var out agent.RunOutput

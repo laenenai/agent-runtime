@@ -117,6 +117,14 @@ an object's lock.
 | RunSignals/TransitionInternal | Restate handlers only (the run, `Run/Abandon`, `AppControl`, the gate): ingress-private | none | 4xx from the ingress |
 | Thread/Send, End, CreateThread, PutSettings; ThreadIndex/Claim | `ThreadGate` only: ingress-private | none | 4xx from the ingress |
 
+`ThreadGate` sets no retention of its own, and neither does `Thread`: both
+keep their journal and completed invocations for the Restate server defaults
+(1.8.1: `default-journal-retention` and `default-idempotency-retention`, 1 day
+each). The test `TestThreadGateRetentionMatchesThread` pins that the two
+agree, so a gate invocation's journal (its `callerauth.verify` outcome and the
+forwarded call) can be inspected for as long as the Thread invocation it
+started.
+
 Still public and unsigned: the reads `Thread/Settings`,
 `Thread/Capabilities` and `ThreadIndex/Owner`; `Run/Cancel`, `Run/Abandon`,
 `ApprovalDelivery/Deliver`, `SandboxSession/*` (16c) and
