@@ -3,6 +3,7 @@ package restateadmin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,16 @@ const (
 	maxResponseBytes = 4 << 20
 	// upstreamTimeout bounds one admin API call.
 	upstreamTimeout = 15 * time.Second
+	// upstreamSlotWait bounds a request's wait for the one upstream slot.
+	//
+	// Rule: upstreamSlotWait + upstreamTimeout < ServerWriteTimeout, so a
+	// request that waits for the slot and then for the admin API can still
+	// write its answer before the server's write deadline
+	// (TestUpstreamWaitFitsWriteTimeout).
+	upstreamSlotWait = 5 * time.Second
+	// ServerWriteTimeout is the proxy server's write timeout
+	// (restatequeryproxy uses it); see the rule above.
+	ServerWriteTimeout = 30 * time.Second
 	// CacheTTL is how long a good admin answer is reused: requests inside it
 	// never reach the admin API.
 	CacheTTL = 30 * time.Second
@@ -69,14 +80,16 @@ type cached struct {
 
 // Proxy forwards the allow-listed admin queries and refuses everything else.
 type Proxy struct {
-	query       string
-	adminToken  string
-	clientToken []byte
-	hosts       map[string]bool
-	client      *http.Client
-	log         *slog.Logger
-	refused     telemetry.QueryProxyRefusedCounter
-	now         func() time.Time
+	query      string
+	adminToken string
+	// clientTokenHash is SHA-256("Bearer " + client token); the token itself
+	// is not kept.
+	clientTokenHash [sha256.Size]byte
+	hosts           map[string]bool
+	client          *http.Client
+	log             *slog.Logger
+	refused         telemetry.QueryProxyRefusedCounter
+	now             func() time.Time
 
 	// flight collapses concurrent requests for one query into one admin
 	// call; upstream caps admin calls in flight at one across all queries.
@@ -120,16 +133,16 @@ func NewProxy(cfg ProxyConfig) (*Proxy, error) {
 		now = time.Now
 	}
 	return &Proxy{
-		query:       joinQuery(base),
-		adminToken:  cfg.AdminToken,
-		clientToken: []byte("Bearer " + cfg.ClientToken),
-		hosts:       hosts,
-		client:      client,
-		log:         logger,
-		refused:     refused,
-		now:         now,
-		upstream:    make(chan struct{}, 1),
-		cache:       make(map[string]cached),
+		query:           joinQuery(base),
+		adminToken:      cfg.AdminToken,
+		clientTokenHash: sha256.Sum256([]byte("Bearer " + cfg.ClientToken)),
+		hosts:           hosts,
+		client:          client,
+		log:             logger,
+		refused:         refused,
+		now:             now,
+		upstream:        make(chan struct{}, 1),
+		cache:           make(map[string]cached),
 	}, nil
 }
 
@@ -152,6 +165,18 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
+// constantTimeCompare is subtle.ConstantTimeCompare; a test spies on it.
+var constantTimeCompare = subtle.ConstantTimeCompare
+
+// tokenMatches reports whether auth is "Bearer <client token>". It compares
+// SHA-256 digests in constant time: both inputs are always 32 bytes, so
+// neither the comparison's time nor its early exit on a length mismatch
+// tells a caller anything about the token's length.
+func (p *Proxy) tokenMatches(auth string) bool {
+	got := sha256.Sum256([]byte(auth))
+	return constantTimeCompare(got[:], p.clientTokenHash[:]) == 1
+}
+
 // queryRequest is the only body the proxy accepts.
 type queryRequest struct {
 	QueryID string `json:"query_id"`
@@ -165,7 +190,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.refuse(w, r, telemetry.QueryProxyRefusedHost)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), p.clientToken) != 1 {
+	if !p.tokenMatches(r.Header.Get("Authorization")) {
 		p.refuse(w, r, telemetry.QueryProxyRefusedAuth)
 		return
 	}
@@ -233,7 +258,7 @@ func (p *Proxy) answer(ctx context.Context, id, sql string) ([]byte, error) {
 		callCtx := context.WithoutCancel(ctx)
 		select {
 		case p.upstream <- struct{}{}:
-		case <-time.After(upstreamTimeout):
+		case <-time.After(upstreamSlotWait):
 			return nil, errors.New("admin API busy")
 		}
 		defer func() { <-p.upstream }()

@@ -20,7 +20,12 @@ variables (`RESTATE_AUTH_TOKEN`, `RESTATE_HOST`, `RESTATE_HOST_SCHEME`,
 from the v1.8.1 CLI,
 <https://github.com/restatedev/restate/blob/v1.8.1/cli/src/cli_env.rs>), is in
 its environment (`restatex.RefuseAdminSettings`). That refusal only keeps the
-credentials away from the runtime; **network policy is the real control**:
+credentials away from the runtime. **The runtime image must not contain
+a restate CLI configuration or credential either**: no `~/.config/restate`
+(or whatever `RESTATE_CLI_CONFIG_HOME` / `RESTATE_CLI_CONFIG` would point
+at), no CLI binary configured for an environment, and no admin token file;
+the environment check cannot see a file baked into the image. **Network
+policy is the real control**:
 in dev nothing stops the runtime reaching the admin port (`127.0.0.1:19070`),
 and in production only network policy does.
 
