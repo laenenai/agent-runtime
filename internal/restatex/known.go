@@ -1,0 +1,127 @@
+package restatex
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// registeredHandlers is every service and handler the runtime registers with
+// Restate (cmd/runtime restateDefinitions). It is a plain list so a process
+// that must not link the runtime's services (the paused-invocation exporter)
+// can bound its labels by it; cmd/runtime TestRegisteredHandlersMatchDefinitions
+// fails when the two differ.
+var registeredHandlers = map[string][]string{
+	"Run":               {"Abandon", "Cancel", "DeliveryExhausted", "Run"},
+	"Thread":            {"Capabilities", "Complete", "CreateThread", "End", "Expire", "PutSettings", "Send", "SetIdleTimeout", "Settings", "StateKeys"},
+	"ThreadIndex":       {"Claim", "Owner"},
+	"RunSignals":        {"Ack", "Drop", "Enqueue", "Fail", "Head", "QueueState", "Rearm", "TransitionInternal"},
+	"RunSignalsGate":    {"Transition"},
+	"RunSignalDelivery": {"Attempt"},
+	"RunSignalAudit":    {"Publish"},
+	"ApprovalDelivery":  {"Deliver"},
+	"AppControl":        {"Cancel", "EndThread"},
+	"SandboxSession":    {"Archive", "Destroy", "Do", "Ensure", "Expire", "GetAssignment", "Interrupt", "MarkExpired", "SetIdleTimeout"},
+}
+
+// OtherLabel is the label value for a service or handler outside the known set.
+const OtherLabel = "other"
+
+// HandlerSet is a fixed set of Restate services and their handlers.
+type HandlerSet struct {
+	handlers map[string]map[string]bool
+}
+
+// RegisteredHandlers returns the handlers the runtime registers.
+func RegisteredHandlers() HandlerSet {
+	s := HandlerSet{handlers: make(map[string]map[string]bool, len(registeredHandlers))}
+	for svc, hs := range registeredHandlers {
+		s.handlers[svc] = make(map[string]bool, len(hs))
+		for _, h := range hs {
+			s.handlers[svc][h] = true
+		}
+	}
+	return s
+}
+
+// NewHandlerSet returns a set of "Service/Handler" pairs. A malformed pair is
+// an error.
+func NewHandlerSet(pairs ...string) (HandlerSet, error) {
+	s := HandlerSet{handlers: make(map[string]map[string]bool)}
+	for _, p := range pairs {
+		svc, h, ok := strings.Cut(p, "/")
+		if !ok || svc == "" || h == "" || strings.Contains(h, "/") || svc == OtherLabel {
+			return HandlerSet{}, fmt.Errorf("restatex: handler %q is not Service/Handler", p)
+		}
+		if s.handlers[svc] == nil {
+			s.handlers[svc] = make(map[string]bool)
+		}
+		s.handlers[svc][h] = true
+	}
+	return s, nil
+}
+
+// Service reports whether service is in the set.
+func (s HandlerSet) Service(service string) bool {
+	_, ok := s.handlers[service]
+	return ok
+}
+
+// Handler reports whether service/handler is in the set.
+func (s HandlerSet) Handler(service, handler string) bool {
+	return s.handlers[service][handler]
+}
+
+// Pairs returns every "Service/Handler" in the set, sorted.
+func (s HandlerSet) Pairs() []string {
+	var out []string
+	for svc, hs := range s.handlers {
+		for h := range hs {
+			out = append(out, svc+"/"+h)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Labels bounds a service and handler name read from Restate to the set: a
+// known pair is returned as is, a known service with an unknown handler keeps
+// the service and gets OtherLabel as handler, and an unknown service is
+// OtherLabel for both.
+func (s HandlerSet) Labels(service, handler string) (string, string) {
+	if !s.Service(service) {
+		return OtherLabel, OtherLabel
+	}
+	if !s.Handler(service, handler) {
+		return service, OtherLabel
+	}
+	return service, handler
+}
+
+// AdminSettingPrefix is the prefix of every setting that addresses or
+// authenticates to the Restate admin API (RESTATE_ADMIN_URL,
+// RESTATE_ADMIN_TOKEN_FILE). Only the restate-query-proxy holds them.
+const AdminSettingPrefix = "RESTATE_ADMIN"
+
+// ErrAdminSettingPresent is returned when a process that must never reach the
+// Restate admin API finds an admin setting in its environment.
+var ErrAdminSettingPresent = errors.New("restatex: a Restate admin setting is present; only the restate-query-proxy may hold the admin URL or its credentials")
+
+// RefuseAdminSettings returns ErrAdminSettingPresent, naming each variable
+// (never its value), when environ (os.Environ form) holds any variable that
+// starts with AdminSettingPrefix, even empty.
+func RefuseAdminSettings(environ []string) error {
+	var names []string
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, AdminSettingPrefix) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	return fmt.Errorf("%w: %s", ErrAdminSettingPresent, strings.Join(names, ", "))
+}

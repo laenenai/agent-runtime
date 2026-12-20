@@ -62,6 +62,11 @@ func main() {
 }
 
 func run() error {
+	// The runtime never reaches the Restate admin API (R3 Task 16e): only the
+	// restate-query-proxy holds its URL and credentials.
+	if err := restatex.RefuseAdminSettings(os.Environ()); err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
