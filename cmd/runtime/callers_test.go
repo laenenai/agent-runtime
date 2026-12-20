@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/callerauth"
@@ -43,8 +44,9 @@ func writeCallerKey(t *testing.T, dir string) (string, ed25519.PublicKey) {
 
 // TestEmptyCallerRegistryFailsProduction (R3 Task 16b): a production runtime
 // with no caller registry, an empty one, or one that does not list apigw for
-// RunSignalsGate/Transition, AppControl/Cancel and AppControl/EndThread (and
-// runtime-internal for the gate), refuses to start; so does one with a
+// RunSignalsGate/Transition, AppControl/Cancel, AppControl/EndThread and every
+// ThreadGate handler (and runtime-internal for the RunSignals gate), refuses to
+// start; so does one with a
 // registry but no runtime-internal key.
 func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 	ctx := context.Background()
@@ -79,18 +81,37 @@ func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 		return path
 	}
 	// M3: apigw must be listed for every public signed handler it calls.
-	for name, allow := range map[string]string{
-		"no gate":      `"AppControl/Cancel","AppControl/EndThread"`,
-		"no cancel":    `"RunSignalsGate/Transition","AppControl/EndThread"`,
-		"no endthread": `"RunSignalsGate/Transition","AppControl/Cancel"`,
-		"old handler":  `"RunSignals/Transition","AppControl/Cancel","AppControl/EndThread"`,
-	} {
+	// R3 Task 16d adds the ThreadGate handlers.
+	apigwAllow := []string{
+		"RunSignalsGate/Transition", "AppControl/Cancel", "AppControl/EndThread",
+		"ThreadGate/Send", "ThreadGate/End", "ThreadGate/CreateThread", "ThreadGate/PutSettings", "ThreadGate/Claim",
+	}
+	allowExcept := func(drop string, extra ...string) string {
+		var parts []string
+		for _, a := range apigwAllow {
+			if a != drop {
+				parts = append(parts, `"`+a+`"`)
+			}
+		}
+		for _, a := range extra {
+			parts = append(parts, `"`+a+`"`)
+		}
+		return strings.Join(parts, ",")
+	}
+	cases := map[string]string{
+		"old handler":     allowExcept("RunSignalsGate/Transition", "RunSignals/Transition"),
+		"old Thread/Send": allowExcept("ThreadGate/Send", "Thread/Send"),
+	}
+	for _, a := range apigwAllow {
+		cases["no "+a] = allowExcept(a)
+	}
+	for name, allow := range cases {
 		t.Setenv(callerauth.EnvRegistryFile, write("partial.json", allow))
 		if _, _, err := loadCallerAuth(ctx, true); err == nil {
 			t.Errorf("production started with a registry whose apigw entry has %s", name)
 		}
 	}
-	good := write("registry.json", `"RunSignalsGate/Transition","AppControl/Cancel","AppControl/EndThread"`)
+	good := write("registry.json", allowExcept(""))
 	t.Setenv(callerauth.EnvRegistryFile, good)
 	signer, reg, err := loadCallerAuth(ctx, true)
 	if err != nil {

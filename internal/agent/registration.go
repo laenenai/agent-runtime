@@ -77,16 +77,18 @@ func threadIngressReadRetryPolicy() restate.HandlerOption { return restatex.Kill
 // a minute would fail the run for good; StateKeys follows the same rule.
 func threadHandlerReadRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
-// ThreadDefinition is the Thread object as the runtime registers it. The
-// gateway calls Send, End, CreateThread, PutSettings, Capabilities and
-// Settings; SetIdleTimeout and Complete are called by the run, Expire by the
-// thread's own timer and StateKeys by nothing outside tests.
+// ThreadDefinition is the Thread object as the runtime registers it. Send,
+// End, CreateThread and PutSettings trust the tenant, identity and grants
+// their input names, so they are ingress-private: the gateway reaches them
+// only through the signed ThreadGate. The gateway reads Capabilities and
+// Settings directly; SetIdleTimeout and Complete are called by the run, Expire
+// by the thread's own timer and StateKeys by nothing outside tests.
 func ThreadDefinition(o *ThreadObject) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
-		"Send":           {Public: true, Retry: threadStateRetryPolicy()},
-		"End":            {Public: true, Retry: threadStateRetryPolicy()},
-		"CreateThread":   {Public: true, Retry: threadStateRetryPolicy()},
-		"PutSettings":    {Public: true, Retry: threadStateRetryPolicy()},
+		"Send":           {Retry: threadStateRetryPolicy()},
+		"End":            {Retry: threadStateRetryPolicy()},
+		"CreateThread":   {Retry: threadStateRetryPolicy()},
+		"PutSettings":    {Retry: threadStateRetryPolicy()},
 		"Capabilities":   {Public: true, Retry: threadIngressReadRetryPolicy()},
 		"Settings":       {Public: true, Retry: threadHandlerReadRetryPolicy()},
 		"SetIdleTimeout": {Retry: threadStateRetryPolicy()},
@@ -97,11 +99,28 @@ func ThreadDefinition(o *ThreadObject) restate.ServiceDefinition {
 }
 
 // ThreadIndexDefinition is the ThreadIndex object as the runtime registers
-// it. The gateway calls both handlers.
+// it. Claim binds a thread id to the tenant its input names, so it is
+// ingress-private and reached only through ThreadGate/Claim; the gateway reads
+// Owner directly.
 func ThreadIndexDefinition(o *ThreadIndexObject) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
-		"Claim": {Public: true, Retry: threadStateRetryPolicy()},
+		"Claim": {Retry: threadStateRetryPolicy()},
 		"Owner": {Public: true, Retry: threadIngressReadRetryPolicy()},
+	})
+}
+
+// ThreadGateDefinition is ThreadGate as the runtime registers it. Every
+// handler is public and requires a signed caller (callerauth); each pauses
+// after about an hour like the object handler it forwards to: a kill after
+// the forward was journaled would lose the caller's answer, and a kill before
+// it would drop a turn or an end the gateway already reported as accepted.
+func ThreadGateDefinition(g *ThreadGate) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
+		"Send":         {Public: true, Retry: threadStateRetryPolicy()},
+		"End":          {Public: true, Retry: threadStateRetryPolicy()},
+		"CreateThread": {Public: true, Retry: threadStateRetryPolicy()},
+		"PutSettings":  {Public: true, Retry: threadStateRetryPolicy()},
+		"Claim":        {Public: true, Retry: threadStateRetryPolicy()},
 	})
 }
 

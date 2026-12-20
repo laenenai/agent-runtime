@@ -452,6 +452,7 @@ func run() error {
 		Run:              workflow,
 		Thread:           &agent.ThreadObject{},
 		ThreadIndex:      &agent.ThreadIndexObject{},
+		ThreadGate:       &agent.ThreadGate{Callers: callerVerifier},
 		Signals:          signalObject,
 		SignalsGate:      &runsignals.Gate{Callers: callerVerifier},
 		SignalDelivery:   signalDelivery,

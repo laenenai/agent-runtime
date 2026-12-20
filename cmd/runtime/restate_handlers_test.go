@@ -27,12 +27,12 @@ var publicHandlers = []string{
 	"SandboxSession/Interrupt",
 	"SandboxSession/MarkExpired",
 	"Thread/Capabilities",
-	"Thread/CreateThread",
-	"Thread/End",
-	"Thread/PutSettings",
-	"Thread/Send",
 	"Thread/Settings",
-	"ThreadIndex/Claim",
+	"ThreadGate/Claim",
+	"ThreadGate/CreateThread",
+	"ThreadGate/End",
+	"ThreadGate/PutSettings",
+	"ThreadGate/Send",
 	"ThreadIndex/Owner",
 }
 
@@ -41,6 +41,7 @@ func testRestateServices() restateServices {
 		Run:              &agent.RunWorkflow{},
 		Thread:           &agent.ThreadObject{},
 		ThreadIndex:      &agent.ThreadIndexObject{},
+		ThreadGate:       &agent.ThreadGate{},
 		Signals:          &runsignals.Object{},
 		SignalsGate:      &runsignals.Gate{},
 		SignalDelivery:   &runsignals.Delivery{},
@@ -108,7 +109,10 @@ func TestRestateHandlersIngressVisibility(t *testing.T) {
 	if got, exp := strings.Join(public, "\n"), strings.Join(publicHandlers, "\n"); got != exp {
 		t.Fatalf("public handlers:\n%s\nwant:\n%s", got, exp)
 	}
-	for _, id := range []string{"RunSignals/Enqueue", "RunSignals/Head", "RunSignals/Ack", "RunSignals/Fail", "RunSignals/Drop", "RunSignals/TransitionInternal", "RunSignals/Rearm", "RunSignalDelivery/Attempt"} {
+	for _, id := range []string{
+		"RunSignals/Enqueue", "RunSignals/Head", "RunSignals/Ack", "RunSignals/Fail", "RunSignals/Drop", "RunSignals/TransitionInternal", "RunSignals/Rearm", "RunSignalDelivery/Attempt",
+		"Thread/Send", "Thread/End", "Thread/CreateThread", "Thread/PutSettings", "ThreadIndex/Claim",
+	} {
 		if want[id] {
 			t.Fatalf("%s must be ingress-private", id)
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 )
@@ -24,6 +25,11 @@ func requiredCallers() []struct {
 		{callerauth.RoleAPIGW, runsignals.TransitionAudience},
 		{callerauth.RoleAPIGW, callerauth.Audience("AppControl", "Cancel")},
 		{callerauth.RoleAPIGW, callerauth.Audience("AppControl", "EndThread")},
+		{callerauth.RoleAPIGW, agent.ThreadGateSendAudience},
+		{callerauth.RoleAPIGW, agent.ThreadGateEndAudience},
+		{callerauth.RoleAPIGW, agent.ThreadGateCreateThreadAudience},
+		{callerauth.RoleAPIGW, agent.ThreadGatePutSettingsAudience},
+		{callerauth.RoleAPIGW, agent.ThreadGateClaimAudience},
 	}
 }
 
@@ -33,7 +39,7 @@ const devRuntimeKID = "dev-ephemeral-runtime"
 
 // loadCallerAuth loads the runtime's caller identity (role runtime-internal,
 // for its own goroutines' ingress calls) and the caller registry
-// RunSignalsGate/Transition and AppControl verify against. Production fails
+// RunSignalsGate/Transition, AppControl and ThreadGate verify against. Production fails
 // closed: a missing or empty registry, one that does not list every
 // requiredCallers entry, or a missing runtime key stops start-up. A development
 // runtime with no registry configured makes an ephemeral runtime-internal key
