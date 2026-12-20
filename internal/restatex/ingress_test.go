@@ -9,10 +9,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"github.com/laenenai/agent-runtime/internal/callerauth"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
@@ -186,5 +189,57 @@ func TestIngressCallIdempotent(t *testing.T) {
 	}
 	if path != "/Run/r1/Abandon" || key != "abandon:r1" || !won {
 		t.Fatalf("path %q, key %q, result %v; want /Run/r1/Abandon, abandon:r1, true", path, key, won)
+	}
+}
+
+// TestIngressSignsHandlerCalls (R3 Task 16b): with a caller signer, every
+// handler call carries an X-Kin-Caller token for "Service/Handler" over the
+// exact body sent, and an awakeable resolve carries none.
+func TestIngressSignsHandlerCalls(t *testing.T) {
+	type seen struct {
+		path, token string
+		body        []byte
+	}
+	got := make(chan seen, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- seen{path: r.URL.EscapedPath(), token: r.Header.Get(callerauth.Header), body: b}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	signer := callerauthtest.Signer(callerauth.RoleAPIGW)
+	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client(), Caller: signer}
+	ctx := context.Background()
+	if err := ing.Call(ctx, "RunSignals", "tk/run-1", "Transition", map[string]string{"from": "pending"}, nil); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if err := ing.SendIdempotent(ctx, "ApprovalDelivery", "", "Deliver", "idem", "key"); err != nil {
+		t.Fatalf("SendIdempotent: %v", err)
+	}
+	if err := ing.ResolveAwakeable(ctx, "sign_1abc", map[string]string{"ok": "yes"}); err != nil {
+		t.Fatalf("ResolveAwakeable: %v", err)
+	}
+	reg := callerauthtest.Registry()
+	call := <-got
+	if _, o := reg.Check(call.token, "RunSignals/Transition", call.body, time.Now()); o != callerauth.OutcomeOK {
+		t.Errorf("Transition call token: outcome %q, want ok", o)
+	}
+	send := <-got
+	if _, o := reg.Check(send.token, "ApprovalDelivery/Deliver", send.body, time.Now()); o != callerauth.OutcomeInvalid && o != callerauth.OutcomeForbidden {
+		t.Errorf("Deliver token outcome %q: the test registry lists apigw for Transition only", o)
+	}
+	if _, o := reg.Check(send.token, "RunSignals/Transition", send.body, time.Now()); o == callerauth.OutcomeOK {
+		t.Error("a token signed for ApprovalDelivery/Deliver verified for RunSignals/Transition")
+	}
+	if resolve := <-got; resolve.token != "" {
+		t.Error("an awakeable resolve carried a caller token")
+	}
+
+	unsigned := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client()}
+	if err := unsigned.Call(ctx, "RunSignals", "tk/run-1", "Transition", map[string]string{}, nil); err != nil {
+		t.Fatalf("unsigned Call: %v", err)
+	}
+	if c := <-got; c.token != "" {
+		t.Error("an ingress without a signer sent a caller token")
 	}
 }

@@ -17,6 +17,14 @@
 #                                      tokens (mode 0600)
 #   tool-jwks.json                     its public key set, mounted read-only
 #                                      into agentgateway (public)
+#   caller-apigw.pem                   Ed25519 key cmd/apigw signs its
+#                                      Restate handler calls with (mode 0600)
+#   caller-runtime.pem                 the same for cmd/runtime's own
+#                                      goroutines (role runtime-internal)
+#   caller-bridge.pem                  reserved for cmd/bridge (Task 16c)
+#   caller-registry.json               the caller registry cmd/runtime
+#                                      verifies RunSignals/Transition against
+#                                      (public keys only)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -154,5 +162,31 @@ cat >"$certs_dir/tool-jwks.json" <<EOF
 {"keys":[{"kty":"OKP","crv":"Ed25519","x":"$tool_pub_x","kid":"$tool_kid","alg":"EdDSA","use":"sig"}]}
 EOF
 chmod 644 "$certs_dir/tool-jwks.json"
+
+# Caller keys (docs/runbooks/caller-keys.md): one Ed25519 key per caller role,
+# separate from the tool signing key. The private keys stay in the certs
+# directory and are never printed; the registry holds only public keys.
+caller_x() {
+  "$openssl_bin" pkey -in "$1" -pubout -outform DER 2>/dev/null |
+    tail -c 32 |
+    base64 | tr '+/' '-_' | tr -d '='
+}
+for role in apigw runtime bridge; do
+  if [[ ! -s "$certs_dir/caller-$role.pem" ]]; then
+    (
+      umask 077
+      "$openssl_bin" genpkey -algorithm ed25519 -out "$certs_dir/caller-$role.pem"
+    )
+  fi
+  chmod 600 "$certs_dir/caller-$role.pem"
+done
+cat >"$certs_dir/caller-registry.json" <<EOF
+{"callers":{
+  "apigw":{"keys":{"dev-apigw-1":"$(caller_x "$certs_dir/caller-apigw.pem")"},"allow":["RunSignals/Transition"]},
+  "runtime-internal":{"keys":{"dev-runtime-1":"$(caller_x "$certs_dir/caller-runtime.pem")"},"allow":["RunSignals/Transition"]},
+  "bridge":{"keys":{"dev-bridge-1":"$(caller_x "$certs_dir/caller-bridge.pem")"},"allow":[]}
+}}
+EOF
+chmod 644 "$certs_dir/caller-registry.json"
 
 echo "dev-certs: wrote TLS material and Restate identity to $certs_dir"

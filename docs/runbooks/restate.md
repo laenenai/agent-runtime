@@ -101,6 +101,10 @@ register` does the same thing if the pipeline already uses it).
   ingress-private, so even a component that reaches the ingress cannot invoke
   it; the ingress answers 4xx. [restate-handlers.md](restate-handlers.md) lists
   which handlers are public and why, and each handler's retry policy.
+- The private network is not a security boundary: a public handler that
+  changes approval state (`RunSignals/Transition`) also requires a signed
+  internal caller ([caller-keys.md](caller-keys.md)). Provision the caller
+  keys and registry before deploying the runtime.
 - Alert on paused invocations (any row of the query in
   [restate-handlers.md](restate-handlers.md#paused-invocations)).
 - Verify after registering: `GET <admin>/deployments` lists the runtime's

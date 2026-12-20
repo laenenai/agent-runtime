@@ -69,7 +69,9 @@ Restate reads both settings only at registration. After changing either,
 | Thread | StateKeys | private | no caller outside tests | pause-1h | read only; follows the rule for reads a handler may call |
 | ThreadIndex | Claim | public | `cmd/apigw` | pause-1h | binds an App thread id; a half-done claim is not redone |
 | ThreadIndex | Owner | public | `cmd/apigw` | kill-read | read only |
-| RunSignals | Transition | public | `cmd/apigw` and the runtime's own goroutines: the hold sweeper (held approvals past `held_until`), the capability-expiry watcher (held approvals whose app lost a capability) and the in-flight stopper (app stops); also the run, Abandon and AppControl from Restate | pause-1h | moves the approval record and queues its signals in one handler; a kill between the two loses the signals |
+| RunSignals | Transition | public, **signed caller** (see below) | `cmd/apigw` and the runtime's own goroutines: the hold sweeper (held approvals past `held_until`), the capability-expiry watcher (held approvals whose app lost a capability) and the in-flight stopper (app stops) | pause-1h | moves the approval record and queues its signals in one handler; a kill between the two loses the signals |
+| RunSignals | TransitionInternal | private | the run, `Run/Abandon` and `AppControl`, from Restate; the same handler body as Transition without the caller check | pause-1h | as Transition |
+| RunSignals | Rearm | private | called only by the run, to register the fresh awakeable it waits on after a wake the approval record does not explain | pause-1h | the run waits on it from inside its invocation: a kill would fail the run |
 | RunSignals | Enqueue | private | called only from Restate (the run, Abandon, AppControl); from the ingress anyone could queue a forged `run_stopped` or `approval_resolved` to a real app and take its signal id | pause-1h | queues signals; a lost enqueue loses them |
 | RunSignals | QueueState | public | the runtime's ops scanner (`runsignals.Heads`) | kill-read | read only (presence and length) |
 | RunSignals | Head | private | called only by `RunSignalDelivery/Attempt` | pause-1h | read only, but Attempt waits on it: a killed Head ends the Attempt and stalls the chain for good |
@@ -90,6 +92,26 @@ Restate reads both settings only at registration. After changing either,
 | SandboxSession | SetIdleTimeout | private | called by the run | pause-1h | moves the timer generation |
 | SandboxSession | Expire | private | the session's own delayed self-send | pause-1h | archives and destroys an idle VM; a lost expiry leaks it |
 | SandboxSession | Destroy | private | called by `Thread/End` | pause-1h | destroys the VM; a kill part-way leaks it |
+
+## Signed callers
+
+A public handler that changes approval state accepts a call only from a
+signed internal caller ([caller-keys.md](caller-keys.md)): the ingress is
+reachable from the private network, which is not a security boundary.
+
+| Handler | Callers (registry role) | Unsigned or refused |
+|---|---|---|
+| RunSignals/Transition | `apigw` (app decisions, continuations), `runtime-internal` (hold sweeper, capability-expiry watcher, in-flight stopper) | opaque 403 `caller refused`, nothing changes; `agentruntime.callerauth.verify{outcome}` says why |
+| RunSignals/TransitionInternal | Restate handlers only (the run, `Run/Abandon`, `AppControl`): ingress-private | 4xx from the ingress |
+
+Restate 1.8.1 tells a handler nothing trustworthy about its caller (headers
+are whatever the caller sent; `invoked_by` exists only in the admin SQL
+introspection, which the runtime cannot reach), so a call from inside
+another handler is recognised by the handler it targets: the
+ingress-private twin. Those callers do not sign: a token minted inside a
+handler would be checked when the queued call runs, and a call queued
+behind the object's lock (a paused invocation during a NATS outage) for more
+than 60 s would expire and fail the run for good.
 
 ## Paused invocations
 

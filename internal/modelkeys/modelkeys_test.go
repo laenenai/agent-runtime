@@ -539,6 +539,45 @@ func TestAbandonKeyMAC(t *testing.T) {
 	}
 }
 
+// TestAbandonKeyRotation (owed from R3 Task 16): rotating the tenancy-tag
+// secret changes the abandon MAC for the same run and hour, and the new MAC is
+// the one the new secret's subkey gives. A key planted under the old secret
+// is not the key the sweep uses after the rotation.
+func TestAbandonKeyRotation(t *testing.T) {
+	fb, srv := newFakeBao(t)
+	fb.set("runtime/telemetry/tenancy-tag", "secret-v1", 1)
+	clk := &clock{now: time.Unix(1_000_000, 0)}
+	r := newResolver(t, srv, clk.Now)
+	ctx := context.Background()
+	before, err := r.AbandonKeyMAC(ctx, "run-1", 490000)
+	if err != nil {
+		t.Fatalf("AbandonKeyMAC before rotation: %v", err)
+	}
+	fb.set("runtime/telemetry/tenancy-tag", "secret-v2", 2)
+	clk.advance(5 * time.Minute)
+	after, err := r.AbandonKeyMAC(ctx, "run-1", 490000)
+	if err != nil {
+		t.Fatalf("AbandonKeyMAC after rotation: %v", err)
+	}
+	if before == after {
+		t.Fatalf("the abandon MAC did not change across the secret rotation: %q", after)
+	}
+	subkey, err := hkdf.Key(sha256.New, []byte("secret-v2"), nil, "agent-runtime/abandon-idempotency/v1", 32)
+	if err != nil {
+		t.Fatalf("hkdf: %v", err)
+	}
+	h := hmac.New(sha256.New, subkey)
+	for _, p := range []string{"run-1", "490000"} {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(p))) //nolint:gosec // short test strings
+		h.Write(n[:])
+		h.Write([]byte(p))
+	}
+	if want := base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:16]); after != want {
+		t.Fatalf("AbandonKeyMAC after rotation = %q, want the version-2 secret's MAC %q", after, want)
+	}
+}
+
 // TestDerivedKeySeparation (R3 Task 16): a key derived from the shared
 // secret is neither the raw secret nor the output of another info string, so
 // the abandon MAC key and the tenancy tag's key never coincide.

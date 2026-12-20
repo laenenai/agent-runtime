@@ -445,6 +445,9 @@ done
     OPENBAO_ADDR="$openbao_url" \
     OPENBAO_TOKEN="$openbao_token" \
     TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
+    CALLER_SIGNING_KEY_FILE="$certs_dir/caller-runtime.pem" \
+    CALLER_SIGNING_KID=dev-runtime-1 \
+    CALLER_REGISTRY_FILE="$certs_dir/caller-registry.json" \
     MCP_TARGETS=notes,tools \
     BASELINE_TOOLS=fx_convert,fx_rates,time_now,time_convert,time_add_business_days,holidays_list,weather_forecast,units_convert,notes.list,notes.get \
     SKILL_SOURCE=dir \
@@ -507,6 +510,8 @@ fi
     ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
     DEPLOYMENT_ID="agent-runtime:dev" \
     TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
+    CALLER_SIGNING_KEY_FILE="$certs_dir/caller-apigw.pem" \
+    CALLER_SIGNING_KID=dev-apigw-1 \
     OPENBAO_ADDR="$openbao_url" \
     OPENBAO_TOKEN="$openbao_token" \
     MODELS="$models_csv" \

@@ -2,6 +2,85 @@
 
 ## Unreleased
 
+### Approvals act on the record; signed internal callers (R3 Task 16b)
+
+The private network is not a security boundary, and awakeable, workflow and
+invocation ids leak (the approval id *is* the run's first awakeable id, and
+apps see it). Until now anyone who reached the Restate ingress could resolve
+an approval's awakeable with any payload, or call `RunSignals/Transition` to
+move an approval and supply a signal binding.
+
+- **Upgrade: provision the caller keys before deploying.** Each caller role
+  has its own Ed25519 key, separate from the tool signing key:
+  `apigw` (held by `cmd/apigw`), `runtime-internal` (held by `cmd/runtime`
+  for its own goroutines) and `bridge` (defined for Task 16c, used by
+  nothing yet). Give `cmd/apigw` and `cmd/runtime` their key
+  (`CALLER_SIGNING_KEY_FILE` + `CALLER_SIGNING_KID`, or
+  `CALLER_SIGNING_KEY_BAO`) and `cmd/runtime` the caller registry
+  (`CALLER_REGISTRY_FILE` or `CALLER_REGISTRY_BAO`). Under
+  `RUNTIME_ENV=production` the runtime refuses to start without a non-empty
+  registry that lists `runtime-internal` for `RunSignals/Transition`, or
+  without its own key, and the gateway refuses to start without its key.
+  `scripts/dev.sh` generates dev keys and the registry
+  (`build/dev/certs/caller-*.pem`, `caller-registry.json`). Format,
+  provisioning and rotation: `docs/runbooks/caller-keys.md`.
+- **`RunSignals/Transition` refuses unsigned callers.** It requires an
+  `X-Kin-Caller` JWS (typ `kin-caller+jwt`, EdDSA, aud
+  `RunSignals/Transition`, a body hash, at most 60 s of life, a 128-bit
+  `jti` claimed once in the new NATS KV bucket `caller_jti`) from a caller
+  the registry lists for it (`apigw`, `runtime-internal`). Every refusal is
+  the same opaque 403 `caller refused`; the reason goes only to the new
+  metric `agentruntime.callerauth.verify{outcome=ok|missing|invalid|expired|replay|forbidden}`.
+  A non-creation Transition that supplies a `Binding` is refused (400).
+- **New handlers; re-register after upgrade.** `RunSignals/TransitionInternal`
+  (ingress-private) is what the run, `Run/Abandon` and `AppControl` call
+  instead of `Transition`; `RunSignals/Rearm` (ingress-private) registers a
+  re-armed approval awakeable. Restate reads handler options only at
+  registration.
+- **Approvals act on the record, never on the awakeable payload.** A run
+  woken on its approval awakeable re-reads the approval record in a
+  journaled step and acts only on its state (decided, cancelled, expired,
+  held). A record still pending is checked for an operator's tool switch;
+  otherwise the wake is spurious and the run waits again on a fresh
+  awakeable, registered on the record (new field `awakeable`) through
+  `RunSignals/Rearm`. `ApprovalDelivery/Deliver`, the in-flight stopper and
+  `AppControl` resolve the awakeable the record names; their payload is
+  advisory. A run that keeps no approval record (a legacy, non-app thread)
+  can no longer be approved by resolving its awakeable: only an operator's
+  tool switch or the timeout ends its wait (nothing in the product decided
+  such approvals other than a direct resolve). After 32 unexplained wakes in
+  one wait, the run stops listening on an awakeable and relies on the
+  delivery-backstop poll (60 s doubling to 15 minutes).
+
+**Journal changes (run workflow, `RunSignals`, `Run/Abandon`, `AppControl`):**
+
+1. Every Restate-side approval transition (the run's own transitions,
+   `Run/Abandon`, `AppControl/Cancel`, `AppControl/EndThread`) now calls
+   `RunSignals/TransitionInternal` where it called `RunSignals/Transition`:
+   the journaled call's target handler differs.
+2. App-thread approval wait (`waitApprovalRecord`): on an awakeable wake the
+   run journals a record-read step (`readApprovalRecord`) and no longer reads
+   the awakeable's result. When the record is pending it journals the
+   operator-switch step for the tool (`d.stopped`), then, for a spurious
+   wake, a new awakeable and a `RunSignals/Rearm` call, and loops (a new
+   `journaledNow` step and timer per iteration, as the poll loop already
+   did).
+3. Non-app approval wait (`waitApprovalNoRecord`): replaces the single
+   `WaitFirst(awakeable, timer)`. It journals a `journaledNow` step for the
+   wait's start, then per iteration a `journaledNow` step and a timer for the
+   remaining wait; a wake journals the operator-switch step and, when
+   spurious, a new awakeable.
+4. Public `RunSignals/Transition` journals a new first step,
+   `callerauth.verify` (the verification outcome), before anything else.
+
+Runs and invocations in flight across this deploy may hit a Restate journal
+mismatch on replay. **Before deploying, drain in-flight runs (a run waiting
+on an approval included: decide, cancel or let it time out), in-flight
+`Run/Abandon`, `AppControl/Cancel`, `AppControl/EndThread` and
+`RunSignals/Transition` invocations; then deploy, register, and only then
+start the gateway with its caller key** (an unsigned gateway's decisions are
+refused).
+
 ### Restate: private internal handlers and explicit retry policies (R3 Task 16)
 
 - **Upgrade: re-register after upgrade; private handlers stop answering from
