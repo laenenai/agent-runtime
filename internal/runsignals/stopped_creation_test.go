@@ -27,7 +27,7 @@ func TestNoApprovalCreatedAfterRunStopped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}), runsignals.GateDefinition(&runsignals.Gate{Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {
@@ -39,7 +39,7 @@ func TestNoApprovalCreatedAfterRunStopped(t *testing.T) {
 			t.Fatalf("approvalstate.Key: %v", err)
 		}
 		var res runsignals.TransitionResult
-		return ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		return runsignals.CallTransition(ctx, &ing, objKey, runsignals.TransitionInput{
 			ApprovalKey: key,
 			From:        runsignals.StateNone,
 			To:          approvalstate.StatePending,

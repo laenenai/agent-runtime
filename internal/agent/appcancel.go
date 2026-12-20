@@ -14,6 +14,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -107,7 +108,19 @@ type AppControl struct {
 	HeldStore *heldstate.Store
 	JS        jetstream.JetStream
 	Keys      keyring.KeyManager
+	// Callers verifies the signed caller of Cancel and EndThread (the
+	// gateway, role apigw): both are public, and public means signed. Nil
+	// refuses every call (fail closed).
+	Callers *callerauth.Verifier
 }
+
+// The caller-token audiences of AppControl's public handlers. AppControl is
+// unkeyed, so a token's key claim is empty, and the check runs at admission:
+// an unkeyed service never waits on a lock.
+var (
+	appControlCancelAudience    = callerauth.Audience("AppControl", "Cancel")
+	appControlEndThreadAudience = callerauth.Audience("AppControl", "EndThread")
+)
 
 // ServiceName pins the registered service name.
 func (s *AppControl) ServiceName() string { return "AppControl" }
@@ -164,6 +177,9 @@ func (s *AppControl) readCancelRunState(ctx restate.Context, tk tenancy.Key, run
 // retried after a failure) redoes the steps after the cancel record and answers
 // Stale, so a held run whose first cancel ran out of retries still ends.
 func (s *AppControl) Cancel(ctx restate.Context, in CancelInput) (appcontrols.Result, error) {
+	if err := callerauth.Require(ctx, s.Callers, appControlCancelAudience, ""); err != nil {
+		return "", err
+	}
 	controls := s.controlsStore()
 	if controls == nil || s.Records == nil {
 		return "", cancelTerminal(http.StatusConflict, "app control: store is not configured")
@@ -593,6 +609,9 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 // run's cancel promise is resolved. Every KV operation runs in a journaled
 // step.
 func (s *AppControl) EndThread(ctx restate.Context, in EndThreadInput) (appcontrols.Result, error) {
+	if err := callerauth.Require(ctx, s.Callers, appControlEndThreadAudience, ""); err != nil {
+		return "", err
+	}
 	controls := s.controlsStore()
 	if controls == nil || s.Records == nil {
 		return "", cancelTerminal(http.StatusConflict, "app control: store is not configured")

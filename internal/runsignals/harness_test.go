@@ -294,7 +294,6 @@ func newHarness(t *testing.T) *harness {
 		Backlog:        backlog,
 		InitialBackoff: 100 * time.Millisecond,
 		MaxBackoff:     400 * time.Millisecond,
-		Callers:        callerauthtest.Verifier(),
 	}
 	delivery := &runsignals.Delivery{
 		Records:      records,
@@ -309,6 +308,7 @@ func newHarness(t *testing.T) *harness {
 	// the tests reach those handlers through the endpoint's relay.
 	ing := testenv.RestateEndpoint(t,
 		runsignals.ObjectDefinition(object),
+		runsignals.GateDefinition(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		runsignals.DeliveryDefinition(delivery),
 		runsignals.AuditDefinition(auditSvc.svc),
 	)
@@ -386,7 +386,7 @@ func (h *harness) transition(t *testing.T, run string, in runsignals.TransitionI
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var out runsignals.TransitionResult
-	if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Transition", in, &out); err != nil {
+	if err := runsignals.CallTransition(ctx, &h.ing, h.objKey(t, run), in, &out); err != nil {
 		t.Fatalf("Transition %s->%s: %v", in.From, in.To, err)
 	}
 	return out

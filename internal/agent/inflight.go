@@ -276,7 +276,7 @@ func stopAppInFlight(ctx context.Context, stop *controls.AppStop, ing Ingress) {
 		callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
 		author := "appstop:" + stop.Tenant.String() + ":" + stop.Kind + ":" + strconv.FormatUint(stop.Seq, 10)
 		var res runsignals.TransitionResult
-		err = ing.Call(callCtx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		err = runsignals.CallTransition(callCtx, ing, objKey, runsignals.TransitionInput{
 			ApprovalKey: approvalKey,
 			From:        approvalstate.StatePending,
 			To:          approvalstate.StateCancelled,

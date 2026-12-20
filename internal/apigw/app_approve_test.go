@@ -76,8 +76,9 @@ func (s *approveSender) Call(ctx context.Context, service, key, handler string, 
 	defer s.mu.Unlock()
 	if handler == "Transition" {
 		s.transitionHits++
-		s.transitionKeys = service + "/" + key + "/" + handler
-		ti, _ := in.(runsignals.TransitionInput)
+		gi, _ := in.(runsignals.GateInput)
+		s.transitionKeys = service + "/" + key + "/" + handler + " object " + gi.ObjectKey
+		ti := gi.Transition
 		s.transitionIn = ti
 		if s.transitionErr != nil {
 			return s.transitionErr
@@ -1033,7 +1034,7 @@ func TestAppApproveRecordsApprover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runsignals.ObjectKey: %v", err)
 	}
-	if want := "RunSignals/" + objKey + "/Transition"; f.sender.transitionKeys != want {
+	if want := "RunSignalsGate//Transition object " + objKey; f.sender.transitionKeys != want {
 		t.Errorf("transition call = %q, want %q", f.sender.transitionKeys, want)
 	}
 	if f.sender.deliverKey != "ApprovalDelivery//Deliver" {

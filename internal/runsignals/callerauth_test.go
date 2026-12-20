@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,7 +47,9 @@ func newCallerWorld(t *testing.T) *callerWorld {
 	verifier.Now = func() time.Time {
 		return time.Now().Add(time.Duration(clock.Load()))
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: verifier}))
+	ing := testenv.RestateEndpoint(t,
+		runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}),
+		runsignals.GateDefinition(&runsignals.Gate{Callers: verifier}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {
@@ -75,11 +76,17 @@ func (w *callerWorld) decideInput() runsignals.TransitionInput {
 	}
 }
 
-// post sends body to the public Transition with an optional caller header,
-// returning the HTTP status.
+// gateBody is the gate's input for in on this world's object.
+func (w *callerWorld) gateBody(t *testing.T, in runsignals.TransitionInput) []byte {
+	t.Helper()
+	return mustJSON(t, runsignals.GateInput{ObjectKey: w.objKey, Transition: in})
+}
+
+// post sends body to the public RunSignalsGate/Transition with an optional
+// caller header, returning the HTTP status.
 func (w *callerWorld) post(ctx context.Context, t *testing.T, body []byte, token string) int {
 	t.Helper()
-	u := strings.TrimSuffix(w.ing.BaseURL, "/") + "/RunSignals/" + url.PathEscape(w.objKey) + "/Transition"
+	u := strings.TrimSuffix(w.ing.BaseURL, "/") + "/RunSignalsGate/Transition"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -116,8 +123,9 @@ func mustJSON(t *testing.T, v any) []byte {
 	return b
 }
 
-// TestUnsignedTransitionRefused (R3 Task 16b): an unsigned Transition through
-// the ingress is refused with the opaque error, and the record is unchanged.
+// TestUnsignedTransitionRefused (R3 Task 16b): an unsigned transition through
+// the ingress (RunSignalsGate/Transition) is refused with the opaque error,
+// and the record is unchanged.
 func TestUnsignedTransitionRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -125,7 +133,7 @@ func TestUnsignedTransitionRefused(t *testing.T) {
 	unsigned := w.ing
 	unsigned.Caller = nil
 	var res runsignals.TransitionResult
-	err := unsigned.Call(ctx, "RunSignals", w.objKey, "Transition", w.decideInput(), &res)
+	err := runsignals.CallTransition(ctx, &unsigned, w.objKey, w.decideInput(), &res)
 	var httpErr *restatex.HTTPError
 	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusForbidden {
 		t.Fatalf("unsigned Transition = %v, want 403", err)
@@ -137,23 +145,31 @@ func TestUnsignedTransitionRefused(t *testing.T) {
 }
 
 // TestSignedTransitionRefusals (R3 Task 16b): a token for another handler, from
-// a caller not listed for Transition (bridge), over another body, expired, or
-// with a future iat is refused, and the record is unchanged. Each refusal is
-// the same 403.
+// a caller not listed for the gate (bridge), over another body, naming
+// another object key, expired, or with a future iat is refused, and the
+// record is unchanged. Each refusal is the same 403.
 func TestSignedTransitionRefusals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	w := newCallerWorld(t)
-	body := mustJSON(t, w.decideInput())
+	body := w.gateBody(t, w.decideInput())
 	apigw := callerauthtest.Signer(callerauth.RoleAPIGW)
 	bridge := callerauthtest.Signer(callerauth.RoleBridge)
 	now := time.Now()
 	sign := func(s *callerauth.Signer, at time.Time, aud string, b []byte) string {
-		tok, err := s.SignAt(at, aud, b)
+		tok, err := s.SignAt(at, aud, w.objKey, b)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return tok
+	}
+	otherObj, err := runsignals.ObjectKey(tenancy.KeyFor("iss-a", "tenant-1"), "run-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forOtherKey, err := apigw.SignAt(now, callerauthtest.TransitionAudience, otherObj, body)
+	if err != nil {
+		t.Fatal(err)
 	}
 	cases := []struct {
 		name  string
@@ -161,7 +177,9 @@ func TestSignedTransitionRefusals(t *testing.T) {
 	}{
 		{"wrong aud", sign(apigw, now, "RunSignals/Enqueue", body)},
 		{"caller not listed (bridge)", sign(bridge, now, callerauthtest.TransitionAudience, body)},
-		{"body hash mismatch", sign(apigw, now, callerauthtest.TransitionAudience, mustJSON(t, runsignals.TransitionInput{ApprovalKey: w.approvalKey}))},
+		{"body hash mismatch", sign(apigw, now, callerauthtest.TransitionAudience, w.gateBody(t, runsignals.TransitionInput{ApprovalKey: w.approvalKey}))},
+		{"another object key (I2)", forOtherKey},
+		{"the old handler's aud", sign(apigw, now, "RunSignals/Transition", body)},
 		{"expired", sign(apigw, now.Add(-2*time.Minute), callerauthtest.TransitionAudience, body)},
 		{"future iat", sign(apigw, now.Add(3*time.Minute), callerauthtest.TransitionAudience, body)},
 		{"not a token", "not-a-token"},
@@ -183,8 +201,8 @@ func TestReplayedCallerTokenRefused(t *testing.T) {
 	// A transition that changes nothing (the record is not held) so the
 	// first, accepted call leaves the record pending.
 	in := runsignals.TransitionInput{ApprovalKey: w.approvalKey, From: approvalstate.StateHeld, To: approvalstate.StateExpired, Author: "sweeper:1"}
-	body := mustJSON(t, in)
-	tok, err := callerauthtest.Signer(callerauth.RoleRuntimeInternal).Sign(callerauthtest.TransitionAudience, body)
+	body := w.gateBody(t, in)
+	tok, err := callerauthtest.Signer(callerauth.RoleRuntimeInternal).Sign(callerauthtest.TransitionAudience, w.objKey, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +223,7 @@ func TestCallerVerificationJournaled(t *testing.T) {
 	defer cancel()
 	w := newCallerWorld(t)
 	var failed atomic.Bool
-	restore := runsignals.SetAfterTransitionKVWriteForTest(func(string, bool) error {
+	restore := runsignals.SetAfterGateVerifyForTest(func() error {
 		if failed.CompareAndSwap(false, true) {
 			w.clock.Store(int64(10 * time.Minute))
 			return errors.New("injected failure after the caller check")
@@ -214,7 +232,7 @@ func TestCallerVerificationJournaled(t *testing.T) {
 	})
 	t.Cleanup(restore)
 	var res runsignals.TransitionResult
-	if err := w.ing.Call(ctx, "RunSignals", w.objKey, "Transition", w.decideInput(), &res); err != nil {
+	if err := runsignals.CallTransition(ctx, &w.ing, w.objKey, w.decideInput(), &res); err != nil {
 		t.Fatalf("Transition with a retry: %v", err)
 	}
 	if !failed.Load() {
@@ -234,7 +252,7 @@ func TestPublicTransitionRefusesBinding(t *testing.T) {
 	in := w.decideInput()
 	in.Binding = &runsignals.Binding{Iss: "https://evil.example", Thread: "t", AT: "at"}
 	var res runsignals.TransitionResult
-	err := w.ing.Call(ctx, "RunSignals", w.objKey, "Transition", in, &res)
+	err := runsignals.CallTransition(ctx, &w.ing, w.objKey, in, &res)
 	var httpErr *restatex.HTTPError
 	if !errors.As(err, &httpErr) || httpErr.Status < 400 || httpErr.Status >= 500 {
 		t.Fatalf("Transition with a binding = %v, want a 4xx refusal", err)
@@ -242,8 +260,9 @@ func TestPublicTransitionRefusesBinding(t *testing.T) {
 	w.assertPending(ctx, t, "a Transition with a binding")
 }
 
-// TestTransitionInternalAndRearmPrivate: the unsigned twin and Rearm are
-// ingress-private, so the ingress refuses them whatever the caller.
+// TestTransitionInternalAndRearmPrivate: the object's handlers are
+// ingress-private (and it has no public Transition any more), so the ingress
+// refuses them whatever the caller.
 func TestTransitionInternalAndRearmPrivate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -254,6 +273,10 @@ func TestTransitionInternalAndRearmPrivate(t *testing.T) {
 	if !errors.As(err, &httpErr) || httpErr.Status < 400 || httpErr.Status >= 500 {
 		t.Fatalf("TransitionInternal through the ingress = %v, want a 4xx", err)
 	}
+	err = w.ing.Call(ctx, "RunSignals", w.objKey, "Transition", w.decideInput(), &res)
+	if !errors.As(err, &httpErr) || httpErr.Status < 400 || httpErr.Status >= 500 {
+		t.Fatalf("RunSignals/Transition through the ingress = %v, want a 4xx (removed)", err)
+	}
 	var rec approvalstate.Record
 	err = w.ing.Call(ctx, "RunSignals", w.objKey, "Rearm", runsignals.RearmInput{ApprovalKey: w.approvalKey, Awakeable: "aw_forged"}, &rec)
 	if !errors.As(err, &httpErr) || httpErr.Status < 400 || httpErr.Status >= 500 {
@@ -263,5 +286,73 @@ func TestTransitionInternalAndRearmPrivate(t *testing.T) {
 	got, _ := w.approvals.Get(ctx, w.approvalKey)
 	if got.Awakeable != "" {
 		t.Errorf("a forged Rearm registered awakeable %q", got.Awakeable)
+	}
+}
+
+// TestGateVerifiesAtAdmission (R3 Task 16b, I3): the caller is verified when
+// the gate admits the call, not when the RunSignals object's lock is free. A
+// second transition queues behind a first that holds the object; while it
+// waits, the verifier's clock moves past its token's expiry. It still
+// applies, because its token was checked on admission.
+func TestGateVerifiesAtAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	w := newCallerWorld(t)
+	tk := tenancy.KeyFor("iss-a", "tenant-1")
+	secondKey, err := approvalstate.Key(tk, "run-1", "aw_2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.approvals.Create(ctx, secondKey, "run:run-1", "sha256:h"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	release := make(chan struct{})
+	var blocked atomic.Bool
+	restoreKV := runsignals.SetAfterTransitionKVWriteForTest(func(key string, _ bool) error {
+		if key == w.approvalKey && blocked.CompareAndSwap(false, true) {
+			<-release
+		}
+		return nil
+	})
+	t.Cleanup(restoreKV)
+	verified := make(chan struct{}, 4)
+	restoreGate := runsignals.SetAfterGateVerifyForTest(func() error {
+		verified <- struct{}{}
+		return nil
+	})
+	t.Cleanup(restoreGate)
+
+	first := make(chan error, 1)
+	go func() {
+		var res runsignals.TransitionResult
+		first <- runsignals.CallTransition(ctx, &w.ing, w.objKey, w.decideInput(), &res)
+	}()
+	<-verified
+	for !blocked.Load() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	second := make(chan error, 1)
+	var secondRes runsignals.TransitionResult
+	go func() {
+		second <- runsignals.CallTransition(ctx, &w.ing, w.objKey, runsignals.TransitionInput{
+			ApprovalKey: secondKey, From: approvalstate.StatePending, To: approvalstate.StateCancelled, Author: "appstop:x",
+		}, &secondRes)
+	}()
+	select {
+	case <-verified:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the second call was not admitted while the object was busy")
+	}
+	// The second call now waits on the object's lock; its token "expires".
+	w.clock.Store(int64(10 * time.Minute))
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first transition: %v", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("second transition, verified at admission: %v", err)
+	}
+	if !secondRes.Won || secondRes.Current.State != approvalstate.StateCancelled {
+		t.Errorf("second result = %+v, want it won", secondRes)
 	}
 }

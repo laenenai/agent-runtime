@@ -1,10 +1,11 @@
 # Caller keys: signed internal callers
 
-`RunSignals/Transition` moves approval records. It is public (the gateway and
-the runtime's own goroutines call it through the Restate ingress), and the
-private network is not a security boundary, so it accepts a call only when
-the call carries a short-lived signature from a caller that is listed for it.
-The code is `internal/callerauth`.
+`RunSignalsGate/Transition` (which moves approval records) and
+`AppControl/Cancel` and `AppControl/EndThread` are public: the gateway and the
+runtime's own goroutines call them through the Restate ingress. The private
+network is not a security boundary, so each accepts a call only when it
+carries a short-lived signature from a caller listed for it. Public means
+signed. The code is `internal/callerauth`.
 
 ## Roles
 
@@ -13,8 +14,8 @@ and are never the tool signing key (`TOOL_SIGNING_*`).
 
 | Role | Held by | Signs | Listed for |
 |---|---|---|---|
-| `apigw` | `cmd/apigw` only | app decisions (`Approve`) and continuations | `RunSignals/Transition` |
-| `runtime-internal` | `cmd/runtime` (every replica) | its own goroutines: hold sweeper, capability-expiry watcher, in-flight stopper, abandon sweep | `RunSignals/Transition` |
+| `apigw` | `cmd/apigw` only | app decisions (`Approve`), continuations, `cancel_run`, `end_thread` | `RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread` |
+| `runtime-internal` | `cmd/runtime` (every replica) | its own goroutines: hold sweeper, capability-expiry watcher, in-flight stopper, abandon sweep | `RunSignalsGate/Transition` |
 | `bridge` | reserved for `cmd/bridge` (Task 16c) | nothing yet | nothing yet |
 
 A leaked `apigw` key cannot sign as `runtime-internal` (a kid belongs to one
@@ -24,14 +25,18 @@ call only the handlers its entry lists.
 Callers inside Restate (the run, `Run/Abandon`, `AppControl`) do not sign:
 they call the ingress-private `RunSignals/TransitionInternal`, which the
 ingress refuses ([restate-handlers.md](restate-handlers.md#signed-callers)
-says why).
+says why). Callers outside Restate reach it only through the unkeyed
+`RunSignalsGate/Transition`, which verifies at admission, so a genuine token
+never expires while the call waits on the RunSignals object's lock.
 
 ## The token
 
 Header `X-Internal-Caller`, an Ed25519 compact JWS:
 
 - header: `alg` `EdDSA`, `typ` `internal-caller+jwt`, `kid`;
-- claims: `iss` (the role), `aud` (`Service/Handler`), `bh` (base64url
+- claims: `iss` (the role), `aud` (`Service/Handler`), `key` (the Restate
+  object or workflow key the call targets; empty for an unkeyed service; for
+  the gate, the RunSignals object key it forwards to), `bh` (base64url
   SHA-256 of the raw request body), `iat`, `exp` (at most `iat` + 60 s),
   `jti` (128 random bits, base64url).
 
@@ -39,7 +44,8 @@ The handler verifies it once, in a journaled step at its top, so a replay or
 a Restate retry of the same invocation reuses the outcome. It refuses a wrong
 `typ`, any `alg` but `EdDSA`, an unknown kid or one that belongs to another
 caller, an `aud` other than the handler, a body-hash mismatch, an expired
-token, an `iat` more than 60 s ahead, a lifetime over 60 s, a caller not
+token, a `key` other than the call's, an `iat` more than 60 s ahead, a
+lifetime over 60 s, a caller not
 listed for the handler, and a `jti` already used by another invocation
 (NATS KV bucket `caller_jti`, keys `<caller>.<Service>.<Handler>.<jti>`,
 TTL 3 minutes; written with Create). Every refusal answers the same opaque
@@ -57,11 +63,11 @@ field, `registry`, holding the same JSON as a string):
 {"callers": {
   "apigw": {
     "keys": {"apigw-2026-12": "<base64url of the 32-byte Ed25519 public key>"},
-    "allow": ["RunSignals/Transition"]
+    "allow": ["RunSignalsGate/Transition", "AppControl/Cancel", "AppControl/EndThread"]
   },
   "runtime-internal": {
     "keys": {"runtime-2026-12": "<...>"},
-    "allow": ["RunSignals/Transition"]
+    "allow": ["RunSignalsGate/Transition"]
   },
   "bridge": {"keys": {"bridge-2026-12": "<...>"}, "allow": []}
 }}
@@ -73,8 +79,10 @@ unique across callers; no public key under two callers; every `allow` entry
 is `Service/Handler`; unknown fields are refused.
 
 Under `RUNTIME_ENV=production` the runtime refuses to start with no
-registry, an empty one, one that does not list `runtime-internal` for
-`RunSignals/Transition`, or without its own key. A development runtime with
+registry, an empty one, or without its own key, and with a registry that
+does not list `runtime-internal` for `RunSignalsGate/Transition` and `apigw`
+for `RunSignalsGate/Transition`, `AppControl/Cancel` and
+`AppControl/EndThread`. A development runtime with
 no registry makes an ephemeral `runtime-internal` key and trusts only it (it
 logs a warning; the gateway's calls are then refused).
 

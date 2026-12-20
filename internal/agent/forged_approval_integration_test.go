@@ -231,7 +231,7 @@ func TestGenuineDecisionRecordWinsOverPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	var res runsignals.TransitionResult
-	if err := h.ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, h.ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: h.approvalKey(t, asked.ApprovalID),
 		From:        approvalstate.StatePending,
 		To:          approvalstate.StateDecided,
@@ -262,5 +262,55 @@ func TestGenuineDecisionRecordWinsOverPayload(t *testing.T) {
 	}
 	if !hasResolved(evs, asked.ApprovalID, false, "denied") {
 		t.Error("events lack the denied approval.resolved the record calls for")
+	}
+}
+
+// TestRearmCapBoundsDecisionLatency (R3 Task 16b, I1): after the re-arm cap
+// (33 forged wakes), the run no longer listens on an awakeable, so a genuine
+// decision reaches it only through the poll. The poll then runs at its
+// initial interval and never doubles: the decision is acted on within about
+// one initial interval. The poll is shortened here (0.5 s doubling to 16 s)
+// and left to double to its ceiling before the forgeries.
+func TestRearmCapBoundsDecisionLatency(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	const initial = 500 * time.Millisecond
+	restorePoll := agent.SetApprovalPollForTest(initial, 16*time.Second, 3)
+	t.Cleanup(restorePoll)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	h := startOrderingHarness(t, orderingOpts{waitSeconds: 600})
+	asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+	// Let the poll double up to its ceiling.
+	time.Sleep(17 * time.Second)
+
+	current := asked.ApprovalID
+	for i := 0; i < agent.ApprovalMaxRearmsForTest(); i++ {
+		if err := h.ing.ResolveAwakeable(ctx, current, map[string]any{"approved": true}); err != nil {
+			t.Fatalf("forged resolve %d: %v", i+1, err)
+		}
+		current = waitRearmed(ctx, t, h, asked.ApprovalID, current)
+	}
+	// The 33rd forgery hits the cap: the run stops listening.
+	if err := h.ing.ResolveAwakeable(ctx, current, map[string]any{"approved": true}); err != nil {
+		t.Fatalf("forged resolve past the cap: %v", err)
+	}
+	time.Sleep(time.Second)
+	assertStillWaiting(ctx, t, h, asked.ApprovalID)
+
+	started := time.Now()
+	if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
+		t.Fatalf("genuine Approve: %v", err)
+	}
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 4*initial+3*time.Second {
+		t.Errorf("the genuine decision after the cap took %s; the poll was not reset to its initial interval", elapsed)
+	}
+	if got := h.tool.calls.Load(); got != 1 {
+		t.Errorf("the tool ran %d times, want 1", got)
 	}
 }

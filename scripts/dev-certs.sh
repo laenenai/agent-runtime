@@ -23,7 +23,8 @@
 #                                      goroutines (role runtime-internal)
 #   caller-bridge.pem                  reserved for cmd/bridge (Task 16c)
 #   caller-registry.json               the caller registry cmd/runtime
-#                                      verifies RunSignals/Transition against
+#                                      verifies RunSignalsGate/Transition and
+#                                      AppControl against
 #                                      (public keys only)
 set -euo pipefail
 
@@ -182,8 +183,8 @@ for role in apigw runtime bridge; do
 done
 cat >"$certs_dir/caller-registry.json" <<EOF
 {"callers":{
-  "apigw":{"keys":{"dev-apigw-1":"$(caller_x "$certs_dir/caller-apigw.pem")"},"allow":["RunSignals/Transition"]},
-  "runtime-internal":{"keys":{"dev-runtime-1":"$(caller_x "$certs_dir/caller-runtime.pem")"},"allow":["RunSignals/Transition"]},
+  "apigw":{"keys":{"dev-apigw-1":"$(caller_x "$certs_dir/caller-apigw.pem")"},"allow":["RunSignalsGate/Transition","AppControl/Cancel","AppControl/EndThread"]},
+  "runtime-internal":{"keys":{"dev-runtime-1":"$(caller_x "$certs_dir/caller-runtime.pem")"},"allow":["RunSignalsGate/Transition"]},
   "bridge":{"keys":{"dev-bridge-1":"$(caller_x "$certs_dir/caller-bridge.pem")"},"allow":[]}
 }}
 EOF

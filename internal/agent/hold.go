@@ -707,7 +707,7 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry, 
 		callCancel()
 		return fmt.Errorf("agent: expire held approval: %w", err)
 	}
-	err = w.Ingress.Call(callCtx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	err = runsignals.CallTransition(callCtx, w.Ingress, objKey, runsignals.TransitionInput{
 		ApprovalKey: approvalKey,
 		From:        approvalstate.StateHeld,
 		To:          approvalstate.StateExpired,

@@ -15,6 +15,7 @@ type restateServices struct {
 	Thread           *agent.ThreadObject
 	ThreadIndex      *agent.ThreadIndexObject
 	Signals          *runsignals.Object
+	SignalsGate      *runsignals.Gate
 	SignalDelivery   *runsignals.Delivery
 	SignalAudit      *runsignals.AuditService
 	ApprovalDelivery *agent.ApprovalDelivery
@@ -32,6 +33,7 @@ func restateDefinitions(s restateServices) []restate.ServiceDefinition {
 		agent.ThreadDefinition(s.Thread),
 		agent.ThreadIndexDefinition(s.ThreadIndex),
 		runsignals.ObjectDefinition(s.Signals),
+		runsignals.GateDefinition(s.SignalsGate),
 		runsignals.DeliveryDefinition(s.SignalDelivery),
 		runsignals.AuditDefinition(s.SignalAudit),
 		agent.ApprovalDeliveryDefinition(s.ApprovalDelivery),

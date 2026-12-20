@@ -102,7 +102,8 @@ register` does the same thing if the pipeline already uses it).
   it; the ingress answers 4xx. [restate-handlers.md](restate-handlers.md) lists
   which handlers are public and why, and each handler's retry policy.
 - The private network is not a security boundary: a public handler that
-  changes approval state (`RunSignals/Transition`) also requires a signed
+  changes approval or control state (`RunSignalsGate/Transition`,
+  `AppControl/Cancel`, `AppControl/EndThread`) also requires a signed
   internal caller ([caller-keys.md](caller-keys.md)), and a run woken on an
   approval awakeable acts only on the approval record, never on the
   awakeable's payload (awakeable ids leak). Provision the caller

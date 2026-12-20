@@ -200,7 +200,7 @@ func TestIngressSignsHandlerCalls(t *testing.T) {
 		path, token string
 		body        []byte
 	}
-	got := make(chan seen, 4)
+	got := make(chan seen, 5)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		got <- seen{path: r.URL.EscapedPath(), token: r.Header.Get(callerauth.Header), body: b}
@@ -210,7 +210,12 @@ func TestIngressSignsHandlerCalls(t *testing.T) {
 	signer := callerauthtest.Signer(callerauth.RoleAPIGW)
 	ing := &restatex.Ingress{BaseURL: srv.URL, HC: srv.Client(), Caller: signer}
 	ctx := context.Background()
-	if err := ing.Call(ctx, "RunSignals", "tk/run-1", "Transition", map[string]string{"from": "pending"}, nil); err != nil {
+	// A gate call: the token's key is the object the input names.
+	if err := ing.Call(ctx, "RunSignalsGate", "", "Transition", gateInput{ObjectKey: "tk/run-1"}, nil); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	// A keyed call: the token's key is the call's key.
+	if err := ing.Call(ctx, "AppControl", "", "Cancel", map[string]string{"x": "y"}, nil); err != nil {
 		t.Fatalf("Call: %v", err)
 	}
 	if err := ing.SendIdempotent(ctx, "ApprovalDelivery", "", "Deliver", "idem", "key"); err != nil {
@@ -220,16 +225,24 @@ func TestIngressSignsHandlerCalls(t *testing.T) {
 		t.Fatalf("ResolveAwakeable: %v", err)
 	}
 	reg := callerauthtest.Registry()
-	call := <-got
-	if _, o := reg.Check(call.token, "RunSignals/Transition", call.body, time.Now()); o != callerauth.OutcomeOK {
-		t.Errorf("Transition call token: outcome %q, want ok", o)
+	now := time.Now()
+	gate := <-got
+	if _, o := reg.Check(gate.token, "RunSignalsGate/Transition", "tk/run-1", gate.body, now); o != callerauth.OutcomeOK {
+		t.Errorf("gate call token for its input's object: outcome %q, want ok", o)
+	}
+	if _, o := reg.Check(gate.token, "RunSignalsGate/Transition", "", gate.body, now); o == callerauth.OutcomeOK {
+		t.Error("a gate token verified without its object key")
+	}
+	cancel := <-got
+	if _, o := reg.Check(cancel.token, "AppControl/Cancel", "", cancel.body, now); o != callerauth.OutcomeOK {
+		t.Errorf("AppControl/Cancel token: outcome %q, want ok", o)
 	}
 	send := <-got
-	if _, o := reg.Check(send.token, "ApprovalDelivery/Deliver", send.body, time.Now()); o != callerauth.OutcomeInvalid && o != callerauth.OutcomeForbidden {
-		t.Errorf("Deliver token outcome %q: the test registry lists apigw for Transition only", o)
+	if _, o := reg.Check(send.token, "ApprovalDelivery/Deliver", "", send.body, now); o != callerauth.OutcomeInvalid && o != callerauth.OutcomeForbidden {
+		t.Errorf("Deliver token outcome %q: the test registry does not list apigw for it", o)
 	}
-	if _, o := reg.Check(send.token, "RunSignals/Transition", send.body, time.Now()); o == callerauth.OutcomeOK {
-		t.Error("a token signed for ApprovalDelivery/Deliver verified for RunSignals/Transition")
+	if _, o := reg.Check(send.token, "RunSignalsGate/Transition", "", send.body, now); o == callerauth.OutcomeOK {
+		t.Error("a token signed for ApprovalDelivery/Deliver verified for RunSignalsGate/Transition")
 	}
 	if resolve := <-got; resolve.token != "" {
 		t.Error("an awakeable resolve carried a caller token")
@@ -243,3 +256,10 @@ func TestIngressSignsHandlerCalls(t *testing.T) {
 		t.Error("an ingress without a signer sent a caller token")
 	}
 }
+
+// gateInput names the key its caller token carries (restatex.CallerKeyed).
+type gateInput struct {
+	ObjectKey string `json:"object_key"`
+}
+
+func (g gateInput) CallerKey() string { return g.ObjectKey }

@@ -860,7 +860,9 @@ func approvalDeliveryExhaustedPromise(approvalID string) string {
 // re-arms a fresh awakeable for. Past it the run stops listening on an
 // awakeable and relies on the delivery-backstop poll alone, so a caller that
 // keeps resolving guessed awakeable ids cannot grow the journal without bound.
-// It is a variable so a test can reach the bound quickly.
+// From then on the poll runs at approvalPollInitial (60 s) and never doubles,
+// so a genuine decision is acted on within one initial interval (I1, a
+// stopgap until the durable-promise wake of Task 16f).
 var approvalMaxRearms = 32
 
 // waitApprovalRecord waits for the awakeable, the timeout timer or a
@@ -929,6 +931,7 @@ func (d *durableRun) waitApprovalRecord(call llm.ToolCall, awakeable restate.Awa
 			}
 			if rearms >= approvalMaxRearms {
 				listening = false
+				interval = approvalPollInitial
 				continue
 			}
 			rearms++
@@ -966,7 +969,9 @@ func (d *durableRun) waitApprovalRecord(call llm.ToolCall, awakeable restate.Awa
 				return dec, g, to, false, rerr
 			}
 		}
-		interval = nextApprovalPollDelay(interval)
+		if listening {
+			interval = nextApprovalPollDelay(interval)
+		}
 	}
 }
 
@@ -1365,7 +1370,8 @@ func (d *durableRun) trackApproval(tool, approvalID string) (done func(), setWak
 			Stopped:  true,
 		})
 		if err != nil {
-			slog.Warn("agent: deny stopped approval: ingress", "run", d.runID, "error", err)
+			// The ingress error names the awakeable; log only a bounded reason.
+			slog.Warn("agent: deny stopped approval: ingress", "reason", ingressFailureReason(err))
 		}
 	}
 	return processInflight.TrackApproval(d.tenantKey.String(), tool, d.runID, at, space, d.approvalSkills(), approvalID, cancel), wake.set

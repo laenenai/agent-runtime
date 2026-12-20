@@ -18,18 +18,20 @@ type errRefused struct{}
 func (errRefused) Error() string { return "caller refused" }
 
 // Require verifies the invocation's X-Internal-Caller token for aud
-// ("Service/Handler") at the top of a handler. The check runs once, inside a
+// ("Service/Handler") and key at the top of a handler. key is the Restate key
+// the token must name: restate.Key(ctx) in a keyed handler, empty in an
+// unkeyed one, or the target object's key in a gate that forwards to it. The check runs once, inside a
 // journaled step, so a replay (when the token may have expired) or a Restate
 // retry of the same invocation reuses the recorded outcome. The jti is
 // claimed under the invocation id: a retry whose first attempt claimed it but
 // lost the step's result claims it again. Any refusal returns ErrRefused.
-func Require(ctx restate.Context, v *Verifier, aud string) error {
+func Require(ctx restate.Context, v *Verifier, aud, key string) error {
 	req := ctx.Request()
 	token := headerValue(req.Headers)
 	body := req.Body
 	owner := req.ID
 	outcome, err := restate.Run(ctx, func(rc restate.RunContext) (Outcome, error) {
-		o, err := v.Verify(rc, token, aud, body, owner)
+		o, err := v.Verify(rc, token, aud, key, body, owner)
 		if err != nil {
 			// The replay store is unavailable: retry the step rather than
 			// refuse a genuine caller or accept an unchecked jti.

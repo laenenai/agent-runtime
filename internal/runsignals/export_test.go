@@ -52,3 +52,11 @@ func SetHeadFailForTest(f func(key string) error) func() {
 	headFailForTest = f
 	return func() { headFailForTest = prev }
 }
+
+// SetAfterGateVerifyForTest installs the hook run right after the gate's
+// caller check (outside the journaled step).
+func SetAfterGateVerifyForTest(f func() error) func() {
+	prev := afterGateVerifyForTest
+	afterGateVerifyForTest = f
+	return func() { afterGateVerifyForTest = prev }
+}

@@ -42,12 +42,10 @@ func deliveryRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnH
 func auditRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
 // ObjectDefinition is the RunSignals object as the runtime registers it.
-// Transition is public: the gateway and the runtime's hold and in-flight stop
-// paths call it through the ingress, each with a signed caller token
-// (callerauth). TransitionInternal is its ingress-private twin for callers
-// inside Restate (the run, Run/Abandon, AppControl): Restate itself refuses it
-// at the ingress, so it needs no token. Rearm is private: only the run calls
-// it, to register the awakeable it waits on. QueueState is public: the ops scanner
+// Every handler but QueueState is ingress-private. TransitionInternal is
+// called by the run, Run/Abandon and AppControl from Restate, and by the
+// public, signed RunSignalsGate/Transition for callers outside Restate. Rearm
+// is called only by the run, to register the awakeable it waits on. QueueState is public: the ops scanner
 // reads it through the ingress. Enqueue is private: only Restate invocations
 // (the run, Run/Abandon, AppControl) call it, and from the ingress it would let
 // anyone queue a forged signal to a real app and take its signal id. Head,
@@ -55,7 +53,6 @@ func auditRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour
 // RunSignalDelivery/Attempt, so the ingress refuses them too.
 func ObjectDefinition(o *Object) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
-		"Transition":         {Public: true, Retry: outboxStateRetryPolicy()},
 		"TransitionInternal": {Retry: outboxStateRetryPolicy()},
 		"Rearm":              {Retry: outboxStateRetryPolicy()},
 		"Enqueue":            {Retry: outboxStateRetryPolicy()},
@@ -80,5 +77,15 @@ func DeliveryDefinition(d *Delivery) restate.ServiceDefinition {
 func AuditDefinition(a *AuditService) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(a), map[string]restatex.Handler{
 		"Publish": {Retry: auditRetryPolicy()},
+	})
+}
+
+// GateDefinition is RunSignalsGate as the runtime registers it. Transition is
+// public and requires a signed caller (callerauth); it pauses after about an
+// hour like the object handler it forwards to: a kill after the forward was
+// journaled would lose the caller's answer, not the transition.
+func GateDefinition(g *Gate) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
+		"Transition": {Public: true, Retry: outboxStateRetryPolicy()},
 	})
 }

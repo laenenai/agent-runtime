@@ -235,6 +235,23 @@ func TestApprovalDenied(t *testing.T) {
 	if !hasResolved(evs, asked.ApprovalID, false, "denied") {
 		t.Errorf("events lack a denied approval.resolved with reason denied")
 	}
+
+	// The audit record labels the app-thread approval denied (the legacy
+	// audit test, TestRunEmitsOneAuditRecord, can no longer deny one).
+	rec, raw := waitAuditRecord(ctx, t, h.js, h.tk, h.runID)
+	found := false
+	for _, use := range rec.Tools {
+		if use.Name != "write_note" {
+			continue
+		}
+		found = true
+		if use.Approval != "denied" || !use.IsError {
+			t.Errorf("write_note audit use = %+v, want a denied error result", use)
+		}
+	}
+	if !found {
+		t.Errorf("the audit record has no write_note use: %s", raw)
+	}
 }
 
 // TestLegacyApprovalForgedResolveIgnored (R3 Task 16b): a run that keeps no
@@ -335,8 +352,8 @@ func TestApprovalRequestedCarriesActionHash(t *testing.T) {
 	_, js := testenv.NATS(t)
 	w.Pub = events.NewPublisher(js)
 	w.Audit = js
-	_, signalsDef := withApprovalRecords(t, w, js)
-	h := startAppLimitsRun(t, w, settings, in, signalsDef)
+	_, signalsDefs := withApprovalRecords(t, w, js)
+	h := startAppLimitsRun(t, w, settings, in, signalsDefs...)
 
 	asked := waitApprovalRequest(ctx, t, h.js, in.RunID)
 	wantHash, err := appauth.ActionHash("mcp_notes_delete", json.RawMessage(`{"id":"7"}`))

@@ -468,7 +468,7 @@ func TestCancelThreeWayRaceRecordMatchesEmittedReason(t *testing.T) {
 	}
 	// A cancel that sends no run_stopped (as cancelRunning's pending branch).
 	var out runsignals.TransitionResult
-	if err := w.ing.Call(w.ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(w.ctx, w.ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: w.approvalKey(t, runID, asked.ApprovalID),
 		From:        approvalstate.StatePending,
 		To:          approvalstate.StateCancelled,
@@ -605,7 +605,7 @@ func TestNotHeldPathKeepsCancellerReason(t *testing.T) {
 			return nil
 		}
 		var out runsignals.TransitionResult
-		if err := w.ing.Call(w.ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		if err := runsignals.CallTransition(w.ctx, w.ing, objKey, runsignals.TransitionInput{
 			ApprovalKey: w.approvalKey(t, run, approvalID),
 			From:        approvalstate.StateHeld,
 			To:          approvalstate.StateCancelled,

@@ -51,6 +51,10 @@ linters:
           deny:
             - pkg: github.com/laenenai/agent-runtime/internal/testenv
               desc: "internal/testenv is test-only (it serves TestRelay); import it only from _test.go files"
+            # callerauthtest holds the test caller keys and a registry that
+            # trusts them; a production binary must never sign with them.
+            - pkg: github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest
+              desc: "internal/callerauth/callerauthtest is test-only (test caller keys); import it only from _test.go files or internal/testenv"
   exclusions:
     rules:
       # panic is allowed only in the main package itself: files directly

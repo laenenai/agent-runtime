@@ -42,8 +42,10 @@ func writeCallerKey(t *testing.T, dir string) (string, ed25519.PublicKey) {
 }
 
 // TestEmptyCallerRegistryFailsProduction (R3 Task 16b): a production runtime
-// with no caller registry, or an empty one, refuses to start; so does one
-// with a registry but no runtime-internal key.
+// with no caller registry, an empty one, or one that does not list apigw for
+// RunSignalsGate/Transition, AppControl/Cancel and AppControl/EndThread (and
+// runtime-internal for the gate), refuses to start; so does one with a
+// registry but no runtime-internal key.
 func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -65,11 +67,30 @@ func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 		t.Error("production started with an empty caller registry")
 	}
 
-	good := filepath.Join(dir, "registry.json")
-	doc := `{"callers":{"runtime-internal":{"keys":{"rt-1":"` + callerauth.EncodePublicKey(pub) + `"},"allow":["RunSignals/Transition"]}}}`
-	if err := os.WriteFile(good, []byte(doc), 0o600); err != nil {
-		t.Fatal(err)
+	_, apigwPub := writeCallerKey(t, t.TempDir())
+	write := func(name, apigwAllow string) string {
+		path := filepath.Join(dir, name)
+		doc := `{"callers":{` +
+			`"runtime-internal":{"keys":{"rt-1":"` + callerauth.EncodePublicKey(pub) + `"},"allow":["RunSignalsGate/Transition"]},` +
+			`"apigw":{"keys":{"gw-1":"` + callerauth.EncodePublicKey(apigwPub) + `"},"allow":[` + apigwAllow + `]}}}`
+		if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
 	}
+	// M3: apigw must be listed for every public signed handler it calls.
+	for name, allow := range map[string]string{
+		"no gate":      `"AppControl/Cancel","AppControl/EndThread"`,
+		"no cancel":    `"RunSignalsGate/Transition","AppControl/EndThread"`,
+		"no endthread": `"RunSignalsGate/Transition","AppControl/Cancel"`,
+		"old handler":  `"RunSignals/Transition","AppControl/Cancel","AppControl/EndThread"`,
+	} {
+		t.Setenv(callerauth.EnvRegistryFile, write("partial.json", allow))
+		if _, _, err := loadCallerAuth(ctx, true); err == nil {
+			t.Errorf("production started with a registry whose apigw entry has %s", name)
+		}
+	}
+	good := write("registry.json", `"RunSignalsGate/Transition","AppControl/Cancel","AppControl/EndThread"`)
 	t.Setenv(callerauth.EnvRegistryFile, good)
 	signer, reg, err := loadCallerAuth(ctx, true)
 	if err != nil {

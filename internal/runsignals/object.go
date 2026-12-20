@@ -36,7 +36,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
-	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -259,10 +258,6 @@ type Object struct {
 	// Backlog is the signal backlog index the ops scanner reads
 	// (agentruntime.signals.backlog, .oldest_age, .stalled). Nil writes none.
 	Backlog *BacklogStore
-	// Callers verifies the signed caller of the public Transition. Nil
-	// refuses every public Transition (fail closed); TransitionInternal and
-	// Rearm, which only Restate handlers reach, do not use it.
-	Callers *callerauth.Verifier
 }
 
 // RunSignals is an alias for the virtual object type.
@@ -285,36 +280,12 @@ func ObjectKey(tk tenancy.Key, run string) (string, error) {
 	return tk.String() + "/" + run, nil
 }
 
-// TransitionAudience is the aud a caller token for the public Transition
-// carries.
-var TransitionAudience = callerauth.Audience("RunSignals", "Transition")
-
-// errBindingRefused refuses a caller-supplied Binding on a public non-creation
-// transition: only the run supplies its binding, and it does so through
-// TransitionInternal.
-var errBindingRefused = restate.ToTerminalError(errors.New("run signals: a binding is not accepted on this transition"), restate.WithErrorCode(http.StatusBadRequest))
-
-// Transition is the public exclusive handler, for callers outside Restate that
-// reach it through the ingress: the gateway (app decisions and continuations)
-// and the runtime's own goroutines (hold sweeper, capability-expiry watcher,
-// in-flight stopper). It first requires a signed caller listed for
-// RunSignals/Transition (callerauth, verified once in a journaled step) and
-// answers every refusal with the same opaque error. A caller-supplied Binding
-// on a non-creation transition is refused. Then it does what
-// TransitionInternal does.
-func (o *Object) Transition(ctx restate.ObjectContext, in TransitionInput) (TransitionResult, error) {
-	if err := callerauth.Require(ctx, o.Callers, TransitionAudience); err != nil {
-		return TransitionResult{}, err
-	}
-	if in.Binding != nil && in.From != "" && in.From != StateNone {
-		return TransitionResult{}, errBindingRefused
-	}
-	return o.transition(ctx, in)
-}
-
-// TransitionInternal is the ingress-private twin of Transition, for callers
-// inside Restate: the run, Run/Abandon and AppControl. Restate refuses it at
-// the ingress, so only another handler can call it; it needs no caller token.
+// TransitionInternal is the object's only transition handler. It is
+// ingress-private: Restate refuses it at the ingress, so only another handler
+// calls it. Callers inside Restate (the run, Run/Abandon, AppControl) call it
+// directly; callers outside Restate reach it through the public, signed
+// RunSignalsGate/Transition, which verifies the caller at admission (before
+// any wait on this object's lock) and forwards here.
 func (o *Object) TransitionInternal(ctx restate.ObjectContext, in TransitionInput) (TransitionResult, error) {
 	return o.transition(ctx, in)
 }

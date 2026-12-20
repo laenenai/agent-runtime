@@ -402,8 +402,10 @@ func run() error {
 		Sealer:    signalSealer,
 		Audit:     true,
 		Backlog:   signalBacklog,
-		Callers:   &callerauth.Verifier{Registry: callerRegistry, Replay: callerReplay},
 	}
+	// One verifier for every public handler that requires a signed caller
+	// (RunSignalsGate/Transition, AppControl/Cancel and EndThread).
+	callerVerifier := &callerauth.Verifier{Registry: callerRegistry, Replay: callerReplay}
 	if err := signalObject.Validate(); err != nil {
 		return fmt.Errorf("runtime: run signals: %w", err)
 	}
@@ -451,6 +453,7 @@ func run() error {
 		Thread:           &agent.ThreadObject{},
 		ThreadIndex:      &agent.ThreadIndexObject{},
 		Signals:          signalObject,
+		SignalsGate:      &runsignals.Gate{Callers: callerVerifier},
 		SignalDelivery:   signalDelivery,
 		SignalAudit:      &runsignals.AuditService{JS: js},
 		ApprovalDelivery: &agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress},
@@ -460,6 +463,7 @@ func run() error {
 			Approvals: approvals,
 			JS:        js,
 			Keys:      keys,
+			Callers:   callerVerifier,
 		},
 		Sandbox: sandbox,
 	}) {

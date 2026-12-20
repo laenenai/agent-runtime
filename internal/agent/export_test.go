@@ -271,3 +271,6 @@ func StopSandboxForTest(ctx context.Context, sandboxID string, ing Ingress) {
 func HeldRecordMatchesForTest(rec approvalstate.Record, decision, actionHash, approver string) bool {
 	return heldRecordMatches(rec, &Continuation{Decision: decision, ActionHash: actionHash, Approver: approver})
 }
+
+// ApprovalMaxRearmsForTest is the re-arm cap.
+func ApprovalMaxRearmsForTest() int { return approvalMaxRearms }

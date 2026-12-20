@@ -277,8 +277,8 @@ func TestStopDuringApprovalWaitBlocksTool(t *testing.T) {
 			w.Pub = events.NewPublisher(js)
 			w.Audit = js
 			w.AppControls = store
-			_, signalsDef := withApprovalRecords(t, w, js)
-			h := startAppLimitsRun(t, w, settings, in, signalsDef)
+			_, signalsDefs := withApprovalRecords(t, w, js)
+			h := startAppLimitsRun(t, w, settings, in, signalsDefs...)
 
 			asked := waitApprovalRequest(ctx, t, h.js, in.RunID)
 			cmd := appStopCommand(settings, tc.target(settings), "stop during approval")
@@ -375,7 +375,8 @@ func TestAppStopCancelsPendingApproval(t *testing.T) {
 			ing := testenv.RestateEndpoint(t,
 				restate.Reflect(w),
 				restate.Reflect(&appSettingsThread{}),
-				restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
+				restate.Reflect(&runsignals.Object{Approvals: approvals}),
+				restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 			)
 			w.Ingress = &ing
 			startInflightStopper(ctx, t, watcher, &ing)

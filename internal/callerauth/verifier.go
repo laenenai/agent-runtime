@@ -120,10 +120,10 @@ type Verifier struct {
 	Now func() time.Time
 }
 
-// Verify checks token for a call to aud with body. owner is the invocation
-// that consumes the jti. A replay-store failure is an error (the caller
+// Verify checks token for a call to aud on key with body. owner is the
+// invocation that consumes the jti. A replay-store failure is an error (the caller
 // retries); every refusal is an Outcome other than OutcomeOK.
-func (v *Verifier) Verify(ctx context.Context, token, aud string, body []byte, owner string) (Outcome, error) {
+func (v *Verifier) Verify(ctx context.Context, token, aud, key string, body []byte, owner string) (Outcome, error) {
 	if v == nil || v.Registry.Empty() || v.Replay == nil {
 		if token == "" {
 			return OutcomeMissing, nil
@@ -134,7 +134,7 @@ func (v *Verifier) Verify(ctx context.Context, token, aud string, body []byte, o
 	if v.Now != nil {
 		now = v.Now
 	}
-	checked, outcome := v.Registry.Check(token, aud, body, now())
+	checked, outcome := v.Registry.Check(token, aud, key, body, now())
 	if outcome != OutcomeOK {
 		return outcome, nil
 	}

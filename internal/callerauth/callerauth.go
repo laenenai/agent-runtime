@@ -11,8 +11,10 @@
 //
 // The token travels in the X-Internal-Caller header. Its typ is internal-caller+jwt,
 // distinct from every app-facing typ, and its claims are iss (the caller),
-// aud ("Service/Handler"), bh (base64url SHA-256 of the raw request body),
-// iat, exp (at most 60 s after iat) and jti (128 random bits).
+// aud ("Service/Handler"), key (the Restate object or workflow key the call
+// targets; empty for an unkeyed service, or the target object a gate service
+// forwards to), bh (base64url SHA-256 of the raw request body), iat, exp (at
+// most 60 s after iat) and jti (128 random bits).
 //
 // Invariant: no function here logs or returns a token, a key or a claim value
 // in an error. A refusal is one Outcome from a closed set; the handler answers
@@ -132,6 +134,7 @@ func BodyHash(body []byte) string {
 type claims struct {
 	Iss string `json:"iss"`
 	Aud string `json:"aud"`
+	Key string `json:"key"`
 	BH  string `json:"bh"`
 	Iat int64  `json:"iat"`
 	Exp int64  `json:"exp"`
@@ -173,27 +176,28 @@ func (s *Signer) PublicKey() ed25519.PublicKey {
 	return pub
 }
 
-// Sign returns the header value for one call to aud ("Service/Handler") with
+// Sign returns the header value for one call to aud ("Service/Handler") on
+// key (the Restate object or workflow key; empty for an unkeyed service) with
 // this raw request body.
-func (s *Signer) Sign(aud string, body []byte) (string, error) {
+func (s *Signer) Sign(aud, key string, body []byte) (string, error) {
 	if s == nil {
 		return "", errors.New("callerauth: no signer")
 	}
-	return s.signAt(s.now(), s.lifetime, aud, body, "")
+	return s.signAt(s.now(), s.lifetime, aud, key, body, "")
 }
 
 // SignAt is Sign with an explicit clock: iat is now and exp is now + 60 s.
 // Operators use Sign; SignAt exists so tests can make expired and future
 // tokens with a real key.
-func (s *Signer) SignAt(now time.Time, aud string, body []byte) (string, error) {
+func (s *Signer) SignAt(now time.Time, aud, key string, body []byte) (string, error) {
 	if s == nil {
 		return "", errors.New("callerauth: no signer")
 	}
-	return s.signAt(now, s.lifetime, aud, body, "")
+	return s.signAt(now, s.lifetime, aud, key, body, "")
 }
 
 // signAt signs with an explicit clock, lifetime and (for tests) jti.
-func (s *Signer) signAt(now time.Time, lifetime time.Duration, aud string, body []byte, jti string) (string, error) {
+func (s *Signer) signAt(now time.Time, lifetime time.Duration, aud, key string, body []byte, jti string) (string, error) {
 	if !ValidAudience(aud) {
 		return "", errors.New("callerauth: audience is not Service/Handler")
 	}
@@ -207,6 +211,7 @@ func (s *Signer) signAt(now time.Time, lifetime time.Duration, aud string, body 
 	payload, err := json.Marshal(claims{
 		Iss: string(s.caller),
 		Aud: aud,
+		Key: key,
 		BH:  BodyHash(body),
 		Iat: now.Unix(),
 		Exp: now.Add(lifetime).Unix(),
@@ -240,11 +245,11 @@ type Checked struct {
 	Exp    time.Time
 }
 
-// Check runs every stateless check on token for a call to aud with body: the
-// typ, the algorithm, the kid (which must belong to iss), the signature, aud,
-// the body hash, the lifetime, expiry and a future iat, and whether iss is
-// listed for aud. It does not consult the replay store.
-func (r *Registry) Check(token, aud string, body []byte, now time.Time) (Checked, Outcome) {
+// Check runs every stateless check on token for a call to aud on key with
+// body: the typ, the algorithm, the kid (which must belong to iss), the
+// signature, aud, key, the body hash, the lifetime, expiry and a future iat,
+// and whether iss is listed for aud. It does not consult the replay store.
+func (r *Registry) Check(token, aud, key string, body []byte, now time.Time) (Checked, Outcome) {
 	if token == "" {
 		return Checked{}, OutcomeMissing
 	}
@@ -292,7 +297,7 @@ func (r *Registry) Check(token, aud string, body []byte, now time.Time) (Checked
 	if err := dec.Decode(&c); err != nil {
 		return Checked{}, OutcomeInvalid
 	}
-	if Role(c.Iss) != caller || c.Aud != aud || !jtiPattern.MatchString(c.JTI) {
+	if Role(c.Iss) != caller || c.Aud != aud || c.Key != key || !jtiPattern.MatchString(c.JTI) {
 		return Checked{}, OutcomeInvalid
 	}
 	if c.BH != BodyHash(body) {

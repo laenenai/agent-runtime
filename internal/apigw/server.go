@@ -109,12 +109,11 @@ const (
 )
 
 // ThreadSender is the subset of restatex.Ingress the gateway calls. It is an
-// interface so a test can answer without a Restate server.
+// interface so a test can answer without a Restate server. The gateway never
+// resolves an awakeable: a decision is written on the approval record and
+// ApprovalDelivery wakes the run, which acts only on the record.
 type ThreadSender interface {
 	Call(ctx context.Context, service, key, handler string, in, out any) error
-	// ResolveAwakeable completes an awakeable with payload. Approve uses it to
-	// hand the answer to a run that is waiting.
-	ResolveAwakeable(ctx context.Context, id string, payload any) error
 }
 
 // Config configures the gateway.
@@ -776,7 +775,7 @@ func (a *api) decideApproval(ctx context.Context, cmd appauth.ApprovalCommand, a
 	}
 	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := a.sender.Call(tctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(tctx, a.sender, objKey, runsignals.TransitionInput{
 		ApprovalKey:  approvalKey,
 		From:         approvalstate.StatePending,
 		To:           approvalstate.StateDecided,

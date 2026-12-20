@@ -69,20 +69,20 @@ func (e *HTTPError) Error() string {
 // service or workflow call without a key, which has no key path segment. A nil
 // in sends no body, as a handler with no input requires.
 func (i *Ingress) Call(ctx context.Context, service, key, handler string, in, out any) error {
-	return i.doSigned(ctx, i.handlerPath(service, key, handler), callerauth.Audience(service, handler), in, out, nil)
+	return i.doSigned(ctx, i.handlerPath(service, key, handler), callerauth.Audience(service, handler), key, in, out, nil)
 }
 
 // Send invokes one handler one-way. The server returns before the handler
 // finishes.
 func (i *Ingress) Send(ctx context.Context, service, key, handler string, in, out any) error {
-	return i.doSigned(ctx, i.handlerPath(service, key, handler)+"/send", callerauth.Audience(service, handler), in, out, nil)
+	return i.doSigned(ctx, i.handlerPath(service, key, handler)+"/send", callerauth.Audience(service, handler), key, in, out, nil)
 }
 
 // SendIdempotent invokes one handler one-way with an idempotency key. Restate
 // deduplicates retries carrying the same key, so a resent command does not
 // start a second delivery.
 func (i *Ingress) SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error {
-	return i.doSigned(ctx, i.handlerPath(service, key, handler)+"/send", callerauth.Audience(service, handler), in, nil,
+	return i.doSigned(ctx, i.handlerPath(service, key, handler)+"/send", callerauth.Audience(service, handler), key, in, nil,
 		map[string]string{"idempotency-key": idempotencyKey})
 }
 
@@ -90,7 +90,7 @@ func (i *Ingress) SendIdempotent(ctx context.Context, service, key, handler, ide
 // result. Restate runs one invocation per key (within the service's
 // idempotency retention); a repeated call attaches to it and gets its result.
 func (i *Ingress) CallIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in, out any) error {
-	return i.doSigned(ctx, i.handlerPath(service, key, handler), callerauth.Audience(service, handler), in, out,
+	return i.doSigned(ctx, i.handlerPath(service, key, handler), callerauth.Audience(service, handler), key, in, out,
 		map[string]string{"idempotency-key": idempotencyKey})
 }
 
@@ -124,9 +124,17 @@ func (i *Ingress) do(ctx context.Context, method, path string, in, out any) erro
 	return i.doWithHeaders(ctx, method, path, in, out, nil)
 }
 
-// doSigned is a POST to a handler path, carrying a caller token for aud when
-// the ingress has a signer. The token covers the exact bytes sent.
-func (i *Ingress) doSigned(ctx context.Context, path, aud string, in, out any, headers map[string]string) error {
+// CallerKeyed is an input that names the key its caller token must carry
+// when it differs from the call's own key: a gate service, which is unkeyed,
+// forwards to the object its input names.
+type CallerKeyed interface {
+	CallerKey() string
+}
+
+// doSigned is a POST to a handler path, carrying a caller token for aud and
+// key when the ingress has a signer. The token covers the exact bytes sent.
+// An input that is CallerKeyed sets the token's key instead.
+func (i *Ingress) doSigned(ctx context.Context, path, aud, key string, in, out any, headers map[string]string) error {
 	if i.Caller == nil || !callerauth.ValidAudience(aud) {
 		return i.doWithHeaders(ctx, http.MethodPost, path, in, out, headers)
 	}
@@ -134,7 +142,10 @@ func (i *Ingress) doSigned(ctx context.Context, path, aud string, in, out any, h
 	if err != nil {
 		return err
 	}
-	token, err := i.Caller.Sign(aud, raw)
+	if keyed, ok := in.(CallerKeyed); ok {
+		key = keyed.CallerKey()
+	}
+	token, err := i.Caller.Sign(aud, key, raw)
 	if err != nil {
 		return fmt.Errorf("restatex: sign caller token: %w", err)
 	}

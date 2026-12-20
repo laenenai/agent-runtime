@@ -7,8 +7,10 @@
 The private network is not a security boundary, and awakeable, workflow and
 invocation ids leak (the approval id *is* the run's first awakeable id, and
 apps see it). Until now anyone who reached the Restate ingress could resolve
-an approval's awakeable with any payload, or call `RunSignals/Transition` to
-move an approval and supply a signal binding.
+an approval's awakeable with any payload, call `RunSignals/Transition` to
+move an approval and supply a signal binding, call `AppControl/Cancel` or
+`EndThread`, or send `Thread/Send` a continuation that ran a held action
+whose approval was never decided.
 
 - **Upgrade: provision the caller keys before deploying.** Each caller role
   has its own Ed25519 key, separate from the tool signing key:
@@ -18,25 +20,32 @@ move an approval and supply a signal binding.
   (`CALLER_SIGNING_KEY_FILE` + `CALLER_SIGNING_KID`, or
   `CALLER_SIGNING_KEY_BAO`) and `cmd/runtime` the caller registry
   (`CALLER_REGISTRY_FILE` or `CALLER_REGISTRY_BAO`). Under
-  `RUNTIME_ENV=production` the runtime refuses to start without a non-empty
-  registry that lists `runtime-internal` for `RunSignals/Transition`, or
-  without its own key, and the gateway refuses to start without its key.
-  `scripts/dev.sh` generates dev keys and the registry
+  `RUNTIME_ENV=production` the runtime refuses to start without its own key
+  or a registry that lists `runtime-internal` for
+  `RunSignalsGate/Transition` and `apigw` for `RunSignalsGate/Transition`,
+  `AppControl/Cancel` and `AppControl/EndThread`; the gateway refuses to start
+  without its key. `scripts/dev.sh` generates dev keys and the registry
   (`build/dev/certs/caller-*.pem`, `caller-registry.json`). Format,
   provisioning and rotation: `docs/runbooks/caller-keys.md`.
-- **`RunSignals/Transition` refuses unsigned callers.** It requires an
-  `X-Internal-Caller` JWS (typ `internal-caller+jwt`, EdDSA, aud
-  `RunSignals/Transition`, a body hash, at most 60 s of life, a 128-bit
-  `jti` claimed once in the new NATS KV bucket `caller_jti`) from a caller
-  the registry lists for it (`apigw`, `runtime-internal`). Every refusal is
-  the same opaque 403 `caller refused`; the reason goes only to the new
-  metric `agentruntime.callerauth.verify{outcome=ok|missing|invalid|expired|replay|forbidden}`.
-  A non-creation Transition that supplies a `Binding` is refused (400).
-- **New handlers; re-register after upgrade.** `RunSignals/TransitionInternal`
-  (ingress-private) is what the run, `Run/Abandon` and `AppControl` call
-  instead of `Transition`; `RunSignals/Rearm` (ingress-private) registers a
-  re-armed approval awakeable. Restate reads handler options only at
-  registration.
+- **Public means signed.** `RunSignalsGate/Transition`, `AppControl/Cancel`
+  and `AppControl/EndThread` require an `X-Internal-Caller` JWS (typ
+  `internal-caller+jwt`, EdDSA, aud `Service/Handler`, a `key` claim, a body
+  hash, at most 60 s of life, a 128-bit `jti` claimed once in the new NATS KV
+  bucket `caller_jti`) from a caller the registry lists for that handler.
+  The `key` claim names the Restate key the call targets (empty for the
+  unkeyed `AppControl`; the target RunSignals object for the gate), so a
+  token cannot be replayed to another object. Every refusal is the same
+  opaque 403 `caller refused`; the reason goes only to the new metric
+  `agentruntime.callerauth.verify{outcome=ok|missing|invalid|expired|replay|forbidden}`.
+- **`RunSignals/Transition` is removed; callers outside Restate use the new
+  public, unkeyed `RunSignalsGate/Transition`.** It verifies the caller at
+  admission (so a genuine token never expires while waiting on the object's
+  lock), refuses a `Binding` on a non-creation transition (400), and forwards
+  to the new ingress-private `RunSignals/TransitionInternal`, which the run,
+  `Run/Abandon` and `AppControl` call directly. `RunSignals/Rearm`
+  (ingress-private) registers a re-armed approval awakeable. **Re-register
+  after upgrade.** A script that called `RunSignals/Transition` must call
+  the gate with `{"object_key": ..., "transition": {...}}` and a caller token.
 - **Approvals act on the record, never on the awakeable payload.** A run
   woken on its approval awakeable re-reads the approval record in a
   journaled step and acts only on its state (decided, cancelled, expired,
@@ -50,7 +59,13 @@ move an approval and supply a signal binding.
   tool switch or the timeout ends its wait (nothing in the product decided
   such approvals other than a direct resolve). After 32 unexplained wakes in
   one wait, the run stops listening on an awakeable and relies on the
-  delivery-backstop poll (60 s doubling to 15 minutes).
+  delivery-backstop poll, which from then on runs every 60 s without
+  doubling, so a genuine decision is acted on within about a minute.
+- **A continuation acts only on the record.** Before it runs or rejects the
+  held action, a continuation run reads the held approval's record and
+  requires it decided with the continuation's decision, action hash and
+  approver; otherwise it ends `approval_mismatch` and gives the held claim
+  back, so a genuine continuation can still take it.
 
 **Journal changes (run workflow, `RunSignals`, `Run/Abandon`, `AppControl`):**
 
@@ -70,16 +85,19 @@ move an approval and supply a signal binding.
    wait's start, then per iteration a `journaledNow` step and a timer for the
    remaining wait; a wake journals the operator-switch step and, when
    spurious, a new awakeable.
-4. Public `RunSignals/Transition` journals a new first step,
-   `callerauth.verify` (the verification outcome), before anything else.
+4. `AppControl/Cancel` and `AppControl/EndThread` journal a new first step,
+   `callerauth.verify` (the verification outcome).
+5. A continuation run journals a new step, `continuation.approval_record`
+   (the held approval's record), after its claim and before the re-check of
+   the held action.
 
 Runs and invocations in flight across this deploy may hit a Restate journal
 mismatch on replay. **Before deploying, drain in-flight runs (a run waiting
 on an approval included: decide, cancel or let it time out), in-flight
 `Run/Abandon`, `AppControl/Cancel`, `AppControl/EndThread` and
 `RunSignals/Transition` invocations; then deploy, register, and only then
-start the gateway with its caller key** (an unsigned gateway's decisions are
-refused).
+start the gateway with its caller key** (an unsigned gateway's decisions,
+continuations and controls are refused).
 
 ### Restate: private internal handlers and explicit retry policies (R3 Task 16)
 

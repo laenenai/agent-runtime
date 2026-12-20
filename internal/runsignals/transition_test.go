@@ -26,7 +26,7 @@ func TestTransitionIsSingleWriter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}), runsignals.GateDefinition(&runsignals.Gate{Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {
@@ -38,7 +38,7 @@ func TestTransitionIsSingleWriter(t *testing.T) {
 	}
 
 	var created runsignals.TransitionResult
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, &ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: approvalKey,
 		From:        "none",
 		To:          approvalstate.StatePending,
@@ -52,7 +52,7 @@ func TestTransitionIsSingleWriter(t *testing.T) {
 	}
 
 	var decided runsignals.TransitionResult
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, &ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: approvalKey,
 		From:        approvalstate.StatePending,
 		To:          approvalstate.StateDecided,
@@ -69,7 +69,7 @@ func TestTransitionIsSingleWriter(t *testing.T) {
 	}
 
 	var replay runsignals.TransitionResult
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, &ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: approvalKey,
 		From:        approvalstate.StatePending,
 		To:          approvalstate.StateDecided,
@@ -106,7 +106,7 @@ func TestTransitionRejectsAnotherRunsApprovalKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}), runsignals.GateDefinition(&runsignals.Gate{Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {
@@ -117,7 +117,7 @@ func TestTransitionRejectsAnotherRunsApprovalKey(t *testing.T) {
 		t.Fatalf("approvalstate.Key: %v", err)
 	}
 	var out runsignals.TransitionResult
-	err = ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	err = runsignals.CallTransition(ctx, &ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: otherKey,
 		From:        runsignals.StateNone,
 		To:          approvalstate.StatePending,
@@ -146,7 +146,7 @@ func TestDecideVsTimeoutRandom(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}), runsignals.GateDefinition(&runsignals.Gate{Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("https://iss", "tenant-race")
 
 	for i := 0; i < 200; i++ {
@@ -161,7 +161,7 @@ func TestDecideVsTimeoutRandom(t *testing.T) {
 			t.Fatalf("Key: %v", err)
 		}
 		var created runsignals.TransitionResult
-		if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		if err := runsignals.CallTransition(ctx, &ing, objKey, runsignals.TransitionInput{
 			ApprovalKey: key, From: runsignals.StateNone,
 			To: approvalstate.StatePending, Author: "run:" + runID,
 			ActionHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -189,7 +189,7 @@ func TestDecideVsTimeoutRandom(t *testing.T) {
 			go func(side int) {
 				defer wg.Done()
 				<-start
-				errs[side] = ing.Call(ctx, "RunSignals", objKey, "Transition", inputs[side], &results[side])
+				errs[side] = runsignals.CallTransition(ctx, &ing, objKey, inputs[side], &results[side])
 			}(side)
 		}
 		close(start)
@@ -236,7 +236,7 @@ func TestTransitionStoresStopReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
-	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}))
+	ing := testenv.RestateEndpoint(t, runsignals.ObjectDefinition(&runsignals.Object{Approvals: approvals}), runsignals.GateDefinition(&runsignals.Gate{Callers: callerauthtest.Verifier()}))
 	tk := tenancy.KeyFor("iss-a", "tenant-1")
 	objKey, err := runsignals.ObjectKey(tk, "run-1")
 	if err != nil {
@@ -247,7 +247,7 @@ func TestTransitionStoresStopReason(t *testing.T) {
 		t.Fatalf("approvalstate.Key: %v", err)
 	}
 	var out runsignals.TransitionResult
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, &ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: approvalKey, From: runsignals.StateNone, To: approvalstate.StatePending, Author: "run:run-1",
 		ActionHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}, &out); err != nil {
@@ -267,31 +267,31 @@ func TestTransitionStoresStopReason(t *testing.T) {
 		}
 	}
 	// Mismatched or missing run_stopped: refused, nothing written.
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition",
+	if err := runsignals.CallTransition(ctx, &ing, objKey,
 		cancelInput("cancel:a", runsignals.ReasonStoppedByApp, stopped(runsignals.ReasonThreadEnded)), &out); err == nil {
 		t.Fatal("a stop reason that differs from run_stopped was accepted")
 	}
 	noStop := cancelInput("cancel:a", runsignals.ReasonStoppedByApp, stopped(runsignals.ReasonStoppedByApp))
 	noStop.Signals = nil
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", noStop, &out); err == nil {
+	if err := runsignals.CallTransition(ctx, &ing, objKey, noStop, &out); err == nil {
 		t.Fatal("a stop reason without run_stopped was accepted")
 	}
 	noReason := cancelInput("cancel:a", "", stopped(runsignals.ReasonStoppedByApp))
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", noReason, &out); err == nil {
+	if err := runsignals.CallTransition(ctx, &ing, objKey, noReason, &out); err == nil {
 		t.Fatal("run_stopped on a move to cancelled without its stop reason was accepted")
 	}
 	if rec, _ := approvals.Get(ctx, approvalKey); rec.State != approvalstate.StatePending {
 		t.Fatalf("approval = %+v after refusals, want pending", rec)
 	}
 
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition",
+	if err := runsignals.CallTransition(ctx, &ing, objKey,
 		cancelInput("cancel:a", runsignals.ReasonStoppedByApp, stopped(runsignals.ReasonStoppedByApp)), &out); err != nil {
 		t.Fatalf("cancel A: %v", err)
 	}
 	if !out.Won || out.Current.StopReason != runsignals.ReasonStoppedByApp {
 		t.Fatalf("cancel A = %+v, want won with stopped_by_app", out)
 	}
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition",
+	if err := runsignals.CallTransition(ctx, &ing, objKey,
 		cancelInput("end:b", runsignals.ReasonThreadEnded, stopped(runsignals.ReasonThreadEnded)), &out); err != nil {
 		t.Fatalf("cancel B: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestTransitionStoresStopReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approvalstate.Key: %v", err)
 	}
-	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, &ing, objKey2, runsignals.TransitionInput{
 		ApprovalKey: approvalKey2, From: runsignals.StateNone, To: approvalstate.StatePending, Author: "run:run-2",
 		ActionHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}, &out); err != nil {
@@ -317,7 +317,7 @@ func TestTransitionStoresStopReason(t *testing.T) {
 	}
 	// Cancelled without run_stopped: no reason stored.
 	out = runsignals.TransitionResult{}
-	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, &ing, objKey2, runsignals.TransitionInput{
 		ApprovalKey: approvalKey2, From: approvalstate.StatePending, To: approvalstate.StateCancelled, Author: "cancel:first",
 	}, &out); err != nil || !out.Won || out.Current.StopReason != "" {
 		t.Fatalf("plain cancel = %+v, %v; want won with no reason", out, err)
@@ -336,14 +336,14 @@ func TestTransitionStoresStopReason(t *testing.T) {
 		}
 	}
 	out = runsignals.TransitionResult{}
-	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", heldCancel("cancel:b", runsignals.ReasonThreadEnded), &out); err != nil {
+	if err := runsignals.CallTransition(ctx, &ing, objKey2, heldCancel("cancel:b", runsignals.ReasonThreadEnded), &out); err != nil {
 		t.Fatalf("loser B: %v", err)
 	}
 	if out.Won || out.Current.StopReason != runsignals.ReasonThreadEnded {
 		t.Fatalf("loser B = %+v, want lost and its thread_ended stored", out)
 	}
 	out = runsignals.TransitionResult{}
-	if err := ing.Call(ctx, "RunSignals", objKey2, "Transition", heldCancel("cancel:c", runsignals.ReasonStoppedByApp), &out); err != nil {
+	if err := runsignals.CallTransition(ctx, &ing, objKey2, heldCancel("cancel:c", runsignals.ReasonStoppedByApp), &out); err != nil {
 		t.Fatalf("loser C: %v", err)
 	}
 	if out.Won || out.Current.StopReason != runsignals.ReasonThreadEnded {

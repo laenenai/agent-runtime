@@ -153,7 +153,8 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
@@ -420,7 +421,7 @@ func TestDestructiveCannotBypassGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	var decided runsignals.TransitionResult
-	if err := r.ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, r.ing, objKey, runsignals.TransitionInput{
 		ApprovalKey: approvalKey,
 		From:        approvalstate.StatePending,
 		To:          approvalstate.StateDecided,

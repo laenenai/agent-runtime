@@ -69,31 +69,31 @@ func rawSign(t *testing.T, key ed25519.PrivateKey, typ, kid string, c any) strin
 }
 
 func goodClaims(iss Role, body []byte, now time.Time) claims {
-	return claims{Iss: string(iss), Aud: transitionAud, BH: BodyHash(body), Iat: now.Unix(), Exp: now.Unix() + 30, JTI: "AAAAAAAAAAAAAAAAAAAAAA"}
+	return claims{Iss: string(iss), Aud: transitionAud, Key: "k1", BH: BodyHash(body), Iat: now.Unix(), Exp: now.Unix() + 30, JTI: "AAAAAAAAAAAAAAAAAAAAAA"}
 }
 
 func TestCallerTokenChecks(t *testing.T) {
 	w := newWorld(t)
 	body := []byte(`{"approval_key":"k"}`)
 	now := time.Now()
-	good, err := w.apigw.Sign(transitionAud, body)
+	good, err := w.apigw.Sign(transitionAud, "k1", body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, o := w.reg.Check(good, transitionAud, body, now); o != OutcomeOK || c.Caller != RoleAPIGW {
+	if c, o := w.reg.Check(good, transitionAud, "k1", body, now); o != OutcomeOK || c.Caller != RoleAPIGW {
 		t.Fatalf("a genuine apigw token: outcome %q caller %q, want ok apigw", o, c.Caller)
 	}
-	if _, o := w.reg.Check("", transitionAud, body, now); o != OutcomeMissing {
+	if _, o := w.reg.Check("", transitionAud, "k1", body, now); o != OutcomeMissing {
 		t.Errorf("no token: %q, want missing", o)
 	}
 
 	apigwKey := w.apigw.key
 	runtimeKey := w.runtime.key
-	expired, _ := w.apigw.signAt(now.Add(-2*time.Minute), MaxLifetime, transitionAud, body, "")
-	future, _ := w.apigw.signAt(now.Add(2*time.Minute), MaxLifetime, transitionAud, body, "")
-	tooLong, _ := w.apigw.signAt(now, 2*MaxLifetime, transitionAud, body, "")
-	otherAud, _ := w.apigw.Sign("RunSignals/Enqueue", body)
-	fromBridge, _ := w.bridge.Sign(transitionAud, body)
+	expired, _ := w.apigw.signAt(now.Add(-2*time.Minute), MaxLifetime, transitionAud, "k1", body, "")
+	future, _ := w.apigw.signAt(now.Add(2*time.Minute), MaxLifetime, transitionAud, "k1", body, "")
+	tooLong, _ := w.apigw.signAt(now, 2*MaxLifetime, transitionAud, "k1", body, "")
+	otherAud, _ := w.apigw.Sign("RunSignals/Enqueue", "k1", body)
+	fromBridge, _ := w.bridge.Sign(transitionAud, "k1", body)
 
 	cases := []struct {
 		name  string
@@ -106,20 +106,25 @@ func TestCallerTokenChecks(t *testing.T) {
 		{"kid of another caller", rawSign(t, runtimeKey, Typ, "rt-1", goodClaims(RoleAPIGW, body, now)), OutcomeInvalid},
 		{"signed by another key", rawSign(t, runtimeKey, Typ, "apigw-1", goodClaims(RoleAPIGW, body, now)), OutcomeInvalid},
 		{"wrong aud", otherAud, OutcomeInvalid},
-		{"body hash mismatch", func() string { s, _ := w.apigw.Sign(transitionAud, []byte(`{"other":1}`)); return s }(), OutcomeInvalid},
+		{"body hash mismatch", func() string { s, _ := w.apigw.Sign(transitionAud, "k1", []byte(`{"other":1}`)); return s }(), OutcomeInvalid},
 		{"expired", expired, OutcomeExpired},
 		{"future iat", future, OutcomeExpired},
 		{"lifetime over 60 s", tooLong, OutcomeInvalid},
 		{"caller not listed for the handler", fromBridge, OutcomeForbidden},
 		{"garbage", "a.b.c", OutcomeInvalid},
-		{"unknown claim", rawSign(t, apigwKey, Typ, "apigw-1", map[string]any{
+		{"another key", func() string { s, _ := w.apigw.Sign(transitionAud, "k2", body); return s }(), OutcomeInvalid},
+		{"no key claim", rawSign(t, apigwKey, Typ, "apigw-1", map[string]any{
 			"iss": "apigw", "aud": transitionAud, "bh": BodyHash(body), "iat": now.Unix(), "exp": now.Unix() + 30,
+			"jti": "AAAAAAAAAAAAAAAAAAAAAA",
+		}), OutcomeInvalid},
+		{"unknown claim", rawSign(t, apigwKey, Typ, "apigw-1", map[string]any{
+			"iss": "apigw", "aud": transitionAud, "key": "k1", "bh": BodyHash(body), "iat": now.Unix(), "exp": now.Unix() + 30,
 			"jti": "AAAAAAAAAAAAAAAAAAAAAA", "role": "admin",
 		}), OutcomeInvalid},
 		{"short jti", rawSign(t, apigwKey, Typ, "apigw-1", func() claims { c := goodClaims(RoleAPIGW, body, now); c.JTI = "x"; return c }()), OutcomeInvalid},
 	}
 	for _, tc := range cases {
-		if _, o := w.reg.Check(tc.token, transitionAud, body, now); o != tc.want {
+		if _, o := w.reg.Check(tc.token, transitionAud, "k1", body, now); o != tc.want {
 			t.Errorf("%s: outcome %q, want %q", tc.name, o, tc.want)
 		}
 	}
@@ -138,7 +143,7 @@ func TestAlgorithmOtherThanEdDSARefused(t *testing.T) {
 	}
 	signed, _ := signer.Sign(payload)
 	token, _ := signed.CompactSerialize()
-	if _, o := w.reg.Check(token, transitionAud, body, time.Now()); o != OutcomeInvalid {
+	if _, o := w.reg.Check(token, transitionAud, "k1", body, time.Now()); o != OutcomeInvalid {
 		t.Errorf("HS256 token: outcome %q, want invalid", o)
 	}
 }
@@ -147,29 +152,29 @@ func TestReplayRefusedSameInvocationPasses(t *testing.T) {
 	w := newWorld(t)
 	v := &Verifier{Registry: w.reg, Replay: NewMemoryReplay()}
 	body := []byte(`{}`)
-	token, err := w.apigw.Sign(transitionAud, body)
+	token, err := w.apigw.Sign(transitionAud, "k1", body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if o, err := v.Verify(ctx, token, transitionAud, body, "inv_1"); err != nil || o != OutcomeOK {
+	if o, err := v.Verify(ctx, token, transitionAud, "k1", body, "inv_1"); err != nil || o != OutcomeOK {
 		t.Fatalf("first use: %q %v, want ok", o, err)
 	}
-	if o, _ := v.Verify(ctx, token, transitionAud, body, "inv_1"); o != OutcomeOK {
+	if o, _ := v.Verify(ctx, token, transitionAud, "k1", body, "inv_1"); o != OutcomeOK {
 		t.Errorf("a retry of the same invocation: %q, want ok", o)
 	}
-	if o, _ := v.Verify(ctx, token, transitionAud, body, "inv_2"); o != OutcomeReplay {
+	if o, _ := v.Verify(ctx, token, transitionAud, "k1", body, "inv_2"); o != OutcomeReplay {
 		t.Errorf("the same jti in another invocation: %q, want replay", o)
 	}
 }
 
 func TestEmptyVerifierRefuses(t *testing.T) {
 	var v *Verifier
-	if o, _ := v.Verify(context.Background(), "x", transitionAud, nil, "i"); o == OutcomeOK {
+	if o, _ := v.Verify(context.Background(), "x", transitionAud, "", nil, "i"); o == OutcomeOK {
 		t.Error("a nil verifier accepted a token")
 	}
 	v = &Verifier{Registry: &Registry{}, Replay: NewMemoryReplay()}
-	if o, _ := v.Verify(context.Background(), "x", transitionAud, nil, "i"); o == OutcomeOK {
+	if o, _ := v.Verify(context.Background(), "x", transitionAud, "", nil, "i"); o == OutcomeOK {
 		t.Error("an empty registry accepted a token")
 	}
 }
@@ -224,16 +229,16 @@ func TestRotationBothKidsVerify(t *testing.T) {
 	}
 	only, _ := RegistryFor(map[Role][]string{RoleAPIGW: {transitionAud}}, next)
 	body := []byte(`{}`)
-	oldTok, _ := old.Sign(transitionAud, body)
-	newTok, _ := next.Sign(transitionAud, body)
+	oldTok, _ := old.Sign(transitionAud, "k1", body)
+	newTok, _ := next.Sign(transitionAud, "k1", body)
 	now := time.Now()
-	if _, o := both.Check(oldTok, transitionAud, body, now); o != OutcomeOK {
+	if _, o := both.Check(oldTok, transitionAud, "k1", body, now); o != OutcomeOK {
 		t.Errorf("old kid during rotation: %q", o)
 	}
-	if _, o := both.Check(newTok, transitionAud, body, now); o != OutcomeOK {
+	if _, o := both.Check(newTok, transitionAud, "k1", body, now); o != OutcomeOK {
 		t.Errorf("new kid during rotation: %q", o)
 	}
-	if _, o := only.Check(oldTok, transitionAud, body, now); o != OutcomeInvalid {
+	if _, o := only.Check(oldTok, transitionAud, "k1", body, now); o != OutcomeInvalid {
 		t.Errorf("old kid after removal: %q, want invalid", o)
 	}
 }

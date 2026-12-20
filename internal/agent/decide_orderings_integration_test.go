@@ -170,7 +170,8 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&appSettingsThread{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
@@ -509,7 +510,7 @@ func TestDecideOrderings(t *testing.T) {
 			t.Fatalf("runsignals.ObjectKey: %v", err)
 		}
 		var cancelled runsignals.TransitionResult
-		if err := h.ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		if err := runsignals.CallTransition(ctx, h.ing, objKey, runsignals.TransitionInput{
 			ApprovalKey: approvalKey, From: approvalstate.StatePending,
 			To: approvalstate.StateCancelled, Author: "cancel:test:1",
 		}, &cancelled); err != nil || !cancelled.Won {
@@ -543,7 +544,7 @@ func TestDecideOrderings(t *testing.T) {
 			t.Fatalf("runsignals.ObjectKey: %v", err)
 		}
 		var cancelAttempt runsignals.TransitionResult
-		if err := h.ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		if err := runsignals.CallTransition(ctx, h.ing, objKey, runsignals.TransitionInput{
 			ApprovalKey: approvalKey, From: approvalstate.StatePending,
 			To: approvalstate.StateCancelled, Author: "cancel:test:2",
 		}, &cancelAttempt); err != nil {
@@ -598,7 +599,7 @@ func TestApprovalTimeoutLosesToCancelledPublishesCancelled(t *testing.T) {
 			cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer ccancel()
 			var out runsignals.TransitionResult
-			if err := h.ing.Call(cctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+			if err := runsignals.CallTransition(cctx, h.ing, objKey, runsignals.TransitionInput{
 				ApprovalKey: approvalKey,
 				From:        approvalstate.StatePending,
 				To:          approvalstate.StateCancelled,

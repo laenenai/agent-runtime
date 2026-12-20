@@ -958,7 +958,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		var out runsignals.TransitionResult
-		err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "Transition", runsignals.TransitionInput{
+		err := runsignals.CallTransition(ctx, &h.ing, h.objKey(t, run), runsignals.TransitionInput{
 			ApprovalKey: h.approvalKey(t, run, "aw_1"), From: approvalstate.StatePending, To: approvalstate.StateDecided,
 			Author: "approve:jti-seal", Decision: "approve", Approver: "idn_1",
 			Signals: []runsignals.Signal{resolved},

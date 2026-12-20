@@ -630,9 +630,10 @@ func TestAppMaxRunAge(t *testing.T) {
 
 // withApprovalRecords gives an app-limits workflow an approval store, so its
 // approvals keep a record a decision can be written to (Task 16b: the run acts
-// only on the record), and returns the RunSignals object to register with it.
+// only on the record), and returns the RunSignals object and its signed gate
+// to register with it.
 // js must be the workflow's stream.
-func withApprovalRecords(t *testing.T, w *agent.RunWorkflow, js jetstream.JetStream) (*approvalstate.Store, restate.ServiceDefinition) {
+func withApprovalRecords(t *testing.T, w *agent.RunWorkflow, js jetstream.JetStream) (*approvalstate.Store, []restate.ServiceDefinition) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -641,11 +642,14 @@ func withApprovalRecords(t *testing.T, w *agent.RunWorkflow, js jetstream.JetStr
 		t.Fatalf("approvalstate.Open: %v", err)
 	}
 	w.Approvals = approvals
-	return approvals, restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()})
+	return approvals, []restate.ServiceDefinition{
+		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
+	}
 }
 
 // decideRecord decides a pending approval the way a signed caller does: the
-// signed RunSignals/Transition writes the decision on the record, then the
+// signed RunSignalsGate/Transition writes the decision on the record, then the
 // awakeable the record names is resolved (the payload is advisory). author is
 // "approve:<command jti>".
 func decideRecord(ctx context.Context, t *testing.T, ing *restatex.Ingress, tk tenancy.Key, runID, approvalID, decision, author, confirmation string) {
@@ -659,7 +663,7 @@ func decideRecord(ctx context.Context, t *testing.T, ing *restatex.Ingress, tk t
 		t.Fatal(err)
 	}
 	var res runsignals.TransitionResult
-	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	if err := runsignals.CallTransition(ctx, ing, objKey, runsignals.TransitionInput{
 		ApprovalKey:  approvalKey,
 		From:         approvalstate.StatePending,
 		To:           approvalstate.StateDecided,

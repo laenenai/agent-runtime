@@ -815,7 +815,8 @@ func newHoldHarness(t *testing.T, opts holdHarnessOpts) *holdHarness {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&appSettingsThread{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 	)
 	w.Ingress = &ing
 
@@ -1120,6 +1121,11 @@ func (f *scriptedExpiryIngress) Call(_ context.Context, service, key, _ string, 
 	f.calls++
 	fail := f.fail
 	f.mu.Unlock()
+	// A transition goes through the gate, which is unkeyed: the object it
+	// targets is in the input.
+	if gi, ok := in.(runsignals.GateInput); ok {
+		key = gi.ObjectKey
+	}
 	if fail != nil {
 		if err := fail(service, key); err != nil {
 			f.mu.Lock()
@@ -1129,7 +1135,8 @@ func (f *scriptedExpiryIngress) Call(_ context.Context, service, key, _ string, 
 		}
 	}
 	if res, ok := out.(*runsignals.TransitionResult); ok {
-		ti, _ := in.(runsignals.TransitionInput)
+		gi, _ := in.(runsignals.GateInput)
+		ti := gi.Transition
 		*res = runsignals.TransitionResult{
 			Won:     true,
 			Current: approvalstate.Record{State: ti.To, Author: ti.Author},

@@ -155,8 +155,9 @@ func newEndThreadWorld(t *testing.T) *endThreadWorld {
 		restate.Reflect(workflow),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
-		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
+		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys, Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
 

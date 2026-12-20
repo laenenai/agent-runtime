@@ -1,6 +1,7 @@
 // Package callerauthtest gives tests fixed caller keys and a registry that
-// trusts them: apigw and runtime-internal may call RunSignals/Transition, and
-// bridge may call nothing. The keys are generated once per test binary and
+// trusts them, as production's: apigw may call RunSignalsGate/Transition,
+// AppControl/Cancel and AppControl/EndThread; runtime-internal may call
+// RunSignalsGate/Transition; bridge may call nothing. The keys are generated once per test binary and
 // never leave it.
 package callerauthtest
 
@@ -10,8 +11,12 @@ import (
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 )
 
-// TransitionAudience is RunSignals/Transition's aud.
-var TransitionAudience = callerauth.Audience("RunSignals", "Transition")
+// The audiences of the handlers that require a signed caller.
+var (
+	TransitionAudience = callerauth.Audience("RunSignalsGate", "Transition")
+	CancelAudience     = callerauth.Audience("AppControl", "Cancel")
+	EndThreadAudience  = callerauth.Audience("AppControl", "EndThread")
+)
 
 var (
 	once     sync.Once
@@ -31,7 +36,7 @@ func setup() {
 		signers[role] = s
 	}
 	registry, initErr = callerauth.RegistryFor(map[callerauth.Role][]string{
-		callerauth.RoleAPIGW:           {TransitionAudience},
+		callerauth.RoleAPIGW:           {TransitionAudience, CancelAudience, EndThreadAudience},
 		callerauth.RoleRuntimeInternal: {TransitionAudience},
 		callerauth.RoleBridge:          nil,
 	}, signers[callerauth.RoleAPIGW], signers[callerauth.RoleRuntimeInternal], signers[callerauth.RoleBridge])

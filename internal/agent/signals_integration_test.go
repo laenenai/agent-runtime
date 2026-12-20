@@ -508,7 +508,7 @@ func TestApproveTimeoutAfterTransitionWon(t *testing.T) {
 	var lost atomic.Bool
 	lost.Store(true)
 	w.sender.afterCall = func(service, handler string, err error) error {
-		if err == nil && service == "RunSignals" && handler == "Transition" && lost.CompareAndSwap(true, false) {
+		if err == nil && service == "RunSignalsGate" && handler == "Transition" && lost.CompareAndSwap(true, false) {
 			return errors.New("deadline exceeded after the transition won")
 		}
 		return err

@@ -270,7 +270,8 @@ func startR3World(t *testing.T) *r3World {
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: sealer, Audit: true, Callers: callerauthtest.Verifier()}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: sealer, Audit: true}),
+		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&runsignals.Delivery{
 			Records:      records,
 			Issuers:      registry,
@@ -286,6 +287,7 @@ func startR3World(t *testing.T) *r3World {
 			Approvals: approvals,
 			JS:        js,
 			Keys:      keys,
+			Callers:   callerauthtest.Verifier(),
 		}),
 	)
 	ing.BaseURL = endpoint.BaseURL

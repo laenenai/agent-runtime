@@ -1310,7 +1310,7 @@ func (a *api) appContinue(ctx context.Context, r continueRequest) (string, error
 	}
 	var result runsignals.TransitionResult
 	tctx, tcancel := context.WithTimeout(ctx, continuationTransitionTimeout)
-	err = a.sender.Call(tctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+	err = runsignals.CallTransition(tctx, a.sender, objKey, runsignals.TransitionInput{
 		ApprovalKey:  approvalKey,
 		From:         approvalstate.StateHeld,
 		To:           approvalstate.StateDecided,

@@ -72,14 +72,9 @@ type flakyRunSignals struct {
 
 func (*flakyRunSignals) ServiceName() string { return "RunSignals" }
 
-// Transition is the public handler: the flaky checks, then the real (signed)
-// Transition.
-func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.TransitionInput) (runsignals.TransitionResult, error) {
-	return f.flaky(ctx, in, f.real.Transition)
-}
-
-// TransitionInternal is the ingress-private handler the run and AppControl
-// call: the same flaky checks, then the real TransitionInternal.
+// TransitionInternal is the object's transition handler (the run and
+// AppControl call it, and the signed gate forwards to it): the flaky checks,
+// then the real TransitionInternal.
 func (f *flakyRunSignals) TransitionInternal(ctx restate.ObjectContext, in runsignals.TransitionInput) (runsignals.TransitionResult, error) {
 	return f.flaky(ctx, in, f.real.TransitionInternal)
 }
@@ -280,7 +275,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 
 	reader := &toggleApprovalStore{Store: approvals}
 	runControls := &toggleCancelStore{Store: store}
-	signals := &flakyRunSignals{real: &runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}}
+	signals := &flakyRunSignals{real: &runsignals.Object{Approvals: approvals}}
 	resolver := &lateResolver{}
 	keysDown := &atomic.Bool{}
 	var keys keyring.KeyManager = &toggleKeyManager{KeyManager: testenv.Keys(t), down: keysDown}
@@ -317,7 +312,8 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(signals),
-		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys}),
+		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
+		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys, Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	}
