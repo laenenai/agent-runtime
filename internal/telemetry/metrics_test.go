@@ -74,6 +74,7 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.SignalAttempts.Add(ctx, app, telemetry.SignalKindApprovalRequested, telemetry.SignalAttemptApplied)
 	m.CallerAuthVerify.Add(ctx, telemetry.CallerAuthOK)
 	registerOps(t, opsSnapshotFor(app))
+	registerRestate(t, restateSnapshot())
 }
 
 // opsSnapshotFor is one data point for each observable ops gauge (Task 14b),
@@ -171,6 +172,10 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.signals.stalled_unconfirmed": {"", []string{"app"}},
 		"agentruntime.ops.confirm_backlog":         {"", []string{"source"}},
 		"agentruntime.ops.leader":                  {"", nil},
+		"agentruntime.restate.invocations.paused":  {"", []string{"handler", "service"}},
+		"agentruntime.restate.exporter.up":         {"", nil},
+		"agentruntime.restate.exporter.scrape_age": {"s", nil},
+		"agentruntime.restate.query_proxy.refused": {"", []string{"reason"}},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("collected %d metrics (%v), want %d", len(got), metricNames(got), len(want))
@@ -391,6 +396,11 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.ops.confirm_backlog":      true,
 		"agentruntime.ops.leader":               true,
 		"agentruntime.callerauth.verify":        true,
+		// The Restate exporter and query proxy are process-wide, not per app.
+		"agentruntime.restate.invocations.paused":  true,
+		"agentruntime.restate.exporter.up":         true,
+		"agentruntime.restate.exporter.scrape_age": true,
+		"agentruntime.restate.query_proxy.refused": true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()

@@ -359,6 +359,12 @@ func MetricNames() []string {
 		"agentruntime.signals.stalled_unconfirmed",
 		"agentruntime.ops.confirm_backlog",
 		"agentruntime.ops.leader",
+		// The restate exporter's gauges and the query proxy's refusals (R3
+		// Task 16e; RegisterRestateGauges, NewQueryProxyRefusedCounter).
+		"agentruntime.restate.invocations.paused",
+		"agentruntime.restate.exporter.up",
+		"agentruntime.restate.exporter.scrape_age",
+		"agentruntime.restate.query_proxy.refused",
 	}
 }
 

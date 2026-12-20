@@ -165,6 +165,9 @@ var allowList = []allowEntry{
 	{"source", false, false, true},
 	{"layer", false, true, true},
 	{"result", false, false, true},
+	// The restate exporter's labels, bounded to the registered handler set.
+	{"service", false, false, true},
+	{"handler", false, false, true},
 }
 
 // Allowed reports whether key may leave through sig's sink. Unknown keys are
