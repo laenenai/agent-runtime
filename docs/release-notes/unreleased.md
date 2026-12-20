@@ -127,6 +127,46 @@ until now only a runbook query showed it.
   is on `127.0.0.1:19071` (`AR_RESTATE_QUERY_PROXY_PORT`). In dev the
   runtime can still reach the admin port 19070 directly.
 
+### Promise-only cancels stop the run at every step boundary and during approval waits
+
+A cancel that only resolves the run's cancel promise (the `CancelRun` RPC, an
+operator's runs switch through `StopInFlight`, a direct `Run/Cancel`) was
+checked only at the start of a model or tool step and after an approval wait
+woke. A run that had already read an approved decision went on to run the
+tool even when the cancel had been accepted before the action started
+(§10a.4). An app's `cancel_run` was not affected: it writes the cancel record
+that the run reads before the action. It was not an approval bypass either:
+the tool ran only on a decided `approve` record with a matching action hash.
+
+- **`checkCancelled` peeks at the cancel promise first**, on every thread,
+  so every point that checks for a cancel before an effect now sees a
+  promise-only cancel: run start, each model step, each tool dispatch
+  (including after an approval decision and a held action's continuation),
+  the hold path and the continuation's re-check.
+- **The approval wait also waits on the cancel promise** (app threads and
+  non-app threads), beside the awakeable, the poll timer and the
+  delivery-exhausted promise. A cancel during a long approval wait ends the
+  run at once instead of at the next poll tick (up to 15 minutes) or at the
+  wait's deadline. The approval is resolved cancelled
+  (`approval.resolved{cancelled}`, `approval_resolved{cancelled}`) and the run
+  record's stop reason is the one `run_stopped` carries, as before.
+
+**Journal changes (run workflow):**
+
+1. Every `checkCancelled` call journals a new first command: a peek at the
+   `cancel` promise. This adds a command at run start, at each model step, at
+   each tool step (at entry and again after an approval decision), after an
+   approval wait ends (decision, timeout or no-record wake), in the hold path
+   and in the continuation's re-check.
+2. The app-thread approval wait (`waitApprovalRecord`) and the non-app wait
+   (`waitApprovalNoRecord`) each journal a get of the `cancel` promise and
+   include it in every `WaitFirst`.
+
+Runs in flight across this deploy may hit a Restate journal mismatch on
+replay. **Before deploying, drain in-flight runs**, including runs waiting on
+an approval (decide, cancel or let them time out) and runs that would replay
+past a model or tool step; then deploy and register.
+
 ### Approvals act on the record; signed internal callers (R3 Task 16b)
 
 The private network is not a security boundary, and awakeable, workflow and
