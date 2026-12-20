@@ -27,6 +27,9 @@ cannot reach: only the runtime's `runtime-skills` connection is in it.
   the purged version, checked just before the delete but not atomically. A
   writer whose new version lands in that sub-millisecond window loses it (the
   delete purges the current version's chunks); the next load fetches from the
-  source and writes it again.
+  source and writes it again. Metadata that survives its purged chunks is
+  found at once on the next read (no wait on missing chunks) and that load
+  rewrites the object; any load that could not use the stored copy writes
+  its verified copy through whatever the stored copy's age.
 - A tenant shred (R5) must purge `skills-<tenant key>` in this account as well
   as `ws-<tenant key>` in the core account.

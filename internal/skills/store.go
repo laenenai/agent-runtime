@@ -258,6 +258,10 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 	// goes on: every layer's bytes are verified, so nothing unverified is
 	// returned, and a run's first load does not fail on a corrupt copy.
 	corrupt := false
+	// forceWrite is set when the stored copy could not be used (corrupt, or
+	// rewritten unreadably while it was read): the write-through then
+	// replaces it whatever its freshness.
+	forceWrite := false
 
 	// Layer 1: the tenant's local cache entry, re-verified by Get.
 	if n, cached := s.cache.EntryBytes(tk, ref.Hash); cached {
@@ -297,9 +301,10 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 		case storeMiss:
 			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreMiss)
 		case storeCorrupt:
-			corrupt = true
+			corrupt, forceWrite = true, true
 			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreFallback)
 		case storeFallback:
+			forceWrite = true
 			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreFallback)
 		case storeUnavailable:
 			telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreUnavailable)
@@ -341,7 +346,7 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 	if err != nil {
 		return nil, err
 	}
-	s.write(ctx, tk, ref.Hash, data, bundleSize(fsys))
+	s.write(ctx, tk, ref.Hash, data, bundleSize(fsys), forceWrite)
 	return fsys, nil
 }
 
@@ -394,7 +399,9 @@ func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.
 		s.unavailable(ctx, tk, err)
 		return nil, storeUnavailable, nil
 	}
-	if err := res.reserveFor(ctx, info.BundleBytes); err != nil {
+	// The recorded bundle size is metadata anyone with write access to the
+	// bucket could understate; the ciphertext size is the store's own.
+	if err := res.reserveFor(ctx, max(info.BundleBytes, info.CipherBytes)); err != nil {
 		return nil, storeUnavailable, s.busy(ctx, err)
 	}
 
@@ -538,8 +545,8 @@ func bundleSize(fsys fs.FS) int64 {
 }
 
 // write writes a verified bundle through to the tenant's store unless the
-// store already holds a fresh copy.
-func (s *StoredSource) write(ctx context.Context, tk tenancy.Key, hash string, data []byte, size int64) {
+// store already holds a fresh copy, or always when force is set.
+func (s *StoredSource) write(ctx context.Context, tk tenancy.Key, hash string, data []byte, size int64, force bool) {
 	if storeSkipped(ctx) {
 		return
 	}
@@ -550,8 +557,10 @@ func (s *StoredSource) write(ctx context.Context, tk tenancy.Key, hash string, d
 		s.writeFailed(ctx, tk, err)
 		return
 	}
-	if info, err := store.Stat(wctx, tk, hash); err == nil && !natsx.SkillStoreStale(info.ModTime, s.now()) {
-		return
+	if !force {
+		if info, err := store.Stat(wctx, tk, hash); err == nil && !natsx.SkillStoreStale(info.ModTime, s.now()) {
+			return
+		}
 	}
 	s.put(ctx, tk, hash, data, size)
 }
@@ -654,6 +663,7 @@ func contentFailure(err error) bool {
 	for _, target := range []error{
 		seal.ErrCorrupt, seal.ErrLimitExceeded, seal.ErrRange, seal.ErrInvalidFrameSize, seal.ErrUnknownLength,
 		natsx.ErrNoWorkspaceKey, natsx.ErrWorkspaceKeyMismatch, keyring.ErrInvalidWrappedDEK,
+		natsx.ErrSkillChunksMissing,
 		jetstream.ErrDigestMismatch,
 		ErrHashMismatch, ErrNotGzip, ErrMalformedBundle, ErrUnsafeBundle, ErrBundleTooLarge,
 	} {

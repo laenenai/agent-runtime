@@ -82,6 +82,12 @@ const (
 	skillBundleSize    = "ar-bundle-bytes"
 )
 
+// ErrSkillChunksMissing is returned for a stored object whose metadata names a
+// version whose chunks are gone (purged by an eviction whose metadata delete
+// did not happen). It is a content failure, found without waiting on chunks
+// that will never arrive.
+var ErrSkillChunksMissing = errors.New("natsx: skill object chunks are missing")
+
 // ErrInvalidSkillHash is returned for a hash that is not
 // "sha256:<64 lowercase hex>".
 var ErrInvalidSkillHash = errors.New("natsx: invalid skill hash")
@@ -96,6 +102,8 @@ type SkillObjectInfo struct {
 	// object does not record it.
 	PlaintextBytes int64
 	BundleBytes    int64
+	// CipherBytes is the stored (sealed) object's size.
+	CipherBytes int64
 }
 
 // SkillStore is one tenant's shared skill store.
@@ -103,6 +111,7 @@ type SkillObjectInfo struct {
 // It is safe for concurrent use.
 type SkillStore struct {
 	js     jetstream.JetStream
+	stream jetstream.Stream
 	store  jetstream.ObjectStore
 	tenant tenancy.Key
 	km     keyring.KeyManager
@@ -139,7 +148,11 @@ func SkillBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key, km 
 	if err != nil {
 		return nil, fmt.Errorf("natsx: open skill bucket: %w", err)
 	}
-	return &SkillStore{js: js, store: store, tenant: k, km: km}, nil
+	stream, err := js.Stream(ctx, "OBJ_"+SkillBucketName(k))
+	if err != nil {
+		return nil, fmt.Errorf("natsx: open skill bucket stream: %w", err)
+	}
+	return &SkillStore{js: js, stream: stream, store: store, tenant: k, km: km}, nil
 }
 
 // SkillObjectName is a bundle's key in the skill bucket: "sha256/<hex>".
@@ -172,7 +185,7 @@ func (s *SkillStore) Stat(ctx context.Context, tenant tenancy.Key, hash string) 
 
 // skillInfo maps an object store record to the store's view.
 func skillInfo(info *jetstream.ObjectInfo) SkillObjectInfo {
-	out := SkillObjectInfo{NUID: info.NUID, ModTime: info.ModTime}
+	out := SkillObjectInfo{NUID: info.NUID, ModTime: info.ModTime, CipherBytes: ciphertextSize(info)}
 	if n, err := strconv.ParseInt(info.Metadata[skillPlaintextSize], 10, 64); err == nil && n > 0 {
 		out.PlaintextBytes = n
 	}
@@ -249,6 +262,16 @@ func (s *SkillStore) Get(ctx context.Context, tenant tenancy.Key, hash string, l
 		return nil, SkillObjectInfo{}, fmt.Errorf("natsx: skill object info: %w", err)
 	}
 	read := skillInfo(info)
+	if info.Size > 0 {
+		// The object store's reader waits for chunks until its deadline; a
+		// version whose chunks were purged is found here instead.
+		if _, err := s.stream.GetLastMsgForSubject(ctx, s.chunkSubject(info.NUID)); err != nil {
+			if errors.Is(err, jetstream.ErrMsgNotFound) {
+				return nil, read, ErrSkillChunksMissing
+			}
+			return nil, read, fmt.Errorf("natsx: skill object chunks: %w", err)
+		}
+	}
 	wrapped, err := wrappedFromInfo(info)
 	if err != nil {
 		return nil, read, err
@@ -309,15 +332,15 @@ func (s *SkillStore) PurgeVersion(ctx context.Context, tenant tenancy.Key, hash,
 	if !validNUID(nuid) {
 		return fmt.Errorf("natsx: skill object version: %w", ErrInvalidID)
 	}
-	bucket := SkillBucketName(tenant)
-	stream, err := s.js.Stream(ctx, "OBJ_"+bucket)
-	if err != nil {
-		return fmt.Errorf("natsx: skill object stream: %w", err)
-	}
-	if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+bucket+".C."+nuid)); err != nil {
+	if err := s.stream.Purge(ctx, jetstream.WithPurgeSubject(s.chunkSubject(nuid))); err != nil {
 		return fmt.Errorf("natsx: purge skill object version: %w", err)
 	}
 	return nil
+}
+
+// chunkSubject is the subject one version's chunks are stored under.
+func (s *SkillStore) chunkSubject(nuid string) string {
+	return "$O." + SkillBucketName(s.tenant) + ".C." + nuid
 }
 
 // validNUID admits a NUID as one subject token: alphanumerics only.

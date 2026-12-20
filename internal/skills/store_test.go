@@ -580,8 +580,14 @@ func TestSharedStoreRewriteDuringReadDoesNotEvict(t *testing.T) {
 	if !w.stored(t, testTenant) {
 		t.Fatal("the rewritten object was evicted")
 	}
-	if got := w.nuid(t, testTenant); got != rewritten && !w.storedIsGood(t, testTenant) {
-		t.Errorf("the stored object is neither the rewrite nor a good copy")
+	// Kin review minor (1): a load that fell back to the source writes its
+	// verified copy through whatever the stored copy's freshness, so the
+	// newer but unreadable version is replaced.
+	if w.nuid(t, testTenant) == rewritten {
+		t.Error("the fallback load did not write its verified copy over the unreadable newer version")
+	}
+	if !w.storedIsGood(t, testTenant) {
+		t.Error("the store does not hold a good copy after the fallback load")
 	}
 }
 
@@ -893,5 +899,86 @@ func TestSharedStoreSharesVerifiedCopy(t *testing.T) {
 	}
 	if skills.SameBundleForTest(first, other) {
 		t.Error("another tenant shares the tenant's in-memory copy")
+	}
+}
+
+// TestSharedStoreHealsPurgedChunks (Kin review minor 1): an object whose
+// chunks were purged while its metadata survived is a content failure found
+// at once (not a read that waits out its deadline), and the next load
+// rewrites it from the source.
+func TestSharedStoreHealsPurgedChunks(t *testing.T) {
+	w := newStoreWorld(t)
+	seed, _, _ := w.node(t, nodeOpts{})
+	if _, err := seed.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("seed fetch: %v", err)
+	}
+	store, err := natsx.SkillBucket(w.ctx, w.js, testTenant, w.km)
+	if err != nil {
+		t.Fatalf("bucket: %v", err)
+	}
+	before := w.nuid(t, testTenant)
+	if err := store.PurgeVersion(w.ctx, testTenant, w.hash, before); err != nil {
+		t.Fatalf("purge chunks: %v", err)
+	}
+	if !w.stored(t, testTenant) {
+		t.Fatal("the metadata did not survive the chunk purge; the test needs it")
+	}
+
+	src, inner, _ := w.node(t, nodeOpts{})
+	start := time.Now()
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("load took %s: missing chunks must not wait out the store deadline", took)
+	}
+	if inner.calls.Load() != 1 {
+		t.Errorf("source fetches = %d, want 1", inner.calls.Load())
+	}
+	if w.nuid(t, testTenant) == before {
+		t.Error("the object with purged chunks was not rewritten")
+	}
+	if !w.storedIsGood(t, testTenant) {
+		t.Error("the store does not hold a good copy after the load")
+	}
+}
+
+// TestSharedStoreReservesCiphertextSize (Kin review minor 2): the store
+// layer's reservation is at least the stored object's ciphertext size, even
+// when its recorded bundle size says less.
+func TestSharedStoreReservesCiphertextSize(t *testing.T) {
+	w := newStoreWorld(t)
+	seed, _, _ := w.node(t, nodeOpts{})
+	if _, err := seed.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("seed fetch: %v", err)
+	}
+	raw := w.rawStore(t, testTenant)
+	info, err := raw.GetInfo(w.ctx, w.objectName())
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	meta := info.ObjectMeta
+	meta.Metadata = map[string]string{}
+	for k, v := range info.Metadata {
+		meta.Metadata[k] = v
+	}
+	meta.Metadata["ar-bundle-bytes"] = "1"
+	if err := raw.UpdateMeta(w.ctx, w.objectName(), meta); err != nil {
+		t.Fatalf("understate the bundle size: %v", err)
+	}
+
+	src, inner, _ := w.node(t, nodeOpts{})
+	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if inner.calls.Load() != 0 {
+		t.Fatalf("source fetches = %d, want a store hit", inner.calls.Load())
+	}
+	if info.Size > 1<<30 {
+		t.Fatalf("test object is %d bytes", info.Size)
+	}
+	want := skills.LoadWeightForTest(int64(info.Size)) //nolint:gosec // bounded just above.
+	if peak := skills.LoadPeakForTest(src); peak < want {
+		t.Errorf("reserved %d bytes, want at least %d for the %d-byte ciphertext", peak, want, info.Size)
 	}
 }
