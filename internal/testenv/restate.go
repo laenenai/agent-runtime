@@ -213,6 +213,18 @@ func register(ctx context.Context, adminBase, uri string) error {
 	return nil
 }
 
+// RestateAdminURL returns the admin API base URL of the Restate container
+// RestateEndpoint started for ing, for a test that puts its own client (the
+// restate-query-proxy) in front of it.
+func RestateAdminURL(t *testing.T, ing restatex.Ingress) string {
+	t.Helper()
+	adminBase, ok := restateAdmins.Load(ing.BaseURL)
+	if !ok {
+		t.Fatalf("testenv: no Restate admin endpoint for ingress %s", ing.BaseURL)
+	}
+	return adminBase.(string)
+}
+
 // RestateAdminGet reads one admin API path (for example "/services/Run") from
 // the Restate container RestateEndpoint started for ing and returns the body.
 func RestateAdminGet(t *testing.T, ing restatex.Ingress, path string) []byte {
