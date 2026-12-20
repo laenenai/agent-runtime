@@ -48,10 +48,11 @@
   of the record CAS, with the clock read inside Abandon's existing journaled
   record step (no new journal entry). The sweep sends it with the
   idempotency key `abandon:<run>:<unix hour>:<MAC>`, the MAC being
-  HMAC-SHA256 over the run id and the hour under the runtime's tenancy-tag
+  HMAC-SHA256 over the run id and the hour, keyed by an HKDF-SHA256 subkey
+  (info `agent-runtime/abandon-idempotency/v1`) of the runtime's tenancy-tag
   secret (OpenBao KV `runtime/telemetry/tenancy-tag`, already read by every
-  replica; domain-separated by its own label), truncated to 16 bytes,
-  base64url. Sweeps on every replica in the same hour attach to one
+  replica), truncated to 16 bytes, base64url. Every key derived from a shared
+  secret now uses HKDF with its own versioned info string. Sweeps on every replica in the same hour attach to one
   invocation per stuck run. A refused Abandon is cached under its key for
   Restate's idempotency retention, which is **1 day** on Restate 1.8.1 (the
   `idempotency_retention` the dev server reports for `Run`); because the key
