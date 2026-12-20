@@ -2053,9 +2053,14 @@ func (d *durableRun) Tool(stepID string, call llm.ToolCall) (tools.Result, error
 		}
 	}
 	if approved {
-		// A cancel or stop that landed while the approval was pending applies
-		// before the approved action runs; both checks are repeated after the
-		// decision, never only before the wait.
+		// A cancel or stop that landed while the approval was pending, or
+		// after the run read the decision, applies before the approved action
+		// runs: both checks are repeated after the decision, never only before
+		// the wait. checkCancelled peeks at the run's cancel promise as well
+		// as the app cancel record, so a promise-only cancel (CancelRun, an
+		// operator's stop) is seen here too. A cancel that lands after this
+		// check finds the action already started; it stops the run at the
+		// next boundary.
 		if cancelled, err := d.checkCancelled(); err != nil {
 			return tools.Result{}, err
 		} else if cancelled {
@@ -2713,14 +2718,25 @@ func (d *durableRun) publishStep(stepID, cause string, t events.Type, payload an
 // after a tool returns, so a cancelled exec ends the run without a model call
 // and without recording the interrupted tool as its answer.
 func (d *durableRun) stopIfCancelled() error {
-	resolved, err := restate.Promise[*cancelSignal](d.ctx, promiseCancel).Peek()
+	requested, err := d.cancelRequested()
 	if err != nil {
-		return fmt.Errorf("agent: cancel check: %w", err)
+		return err
 	}
-	if resolved != nil {
+	if requested {
 		return errCancelled
 	}
 	return nil
+}
+
+// cancelRequested peeks, without blocking, at the run's cancel promise. The
+// peek is a journaled command, so a replay sees the answer the first
+// execution saw.
+func (d *durableRun) cancelRequested() (bool, error) {
+	resolved, err := restate.Promise[*cancelSignal](d.ctx, promiseCancel).Peek()
+	if err != nil {
+		return false, fmt.Errorf("agent: cancel check: %w", err)
+	}
+	return resolved != nil, nil
 }
 
 // journaledNow records an instant in the workflow journal, so a replay uses the

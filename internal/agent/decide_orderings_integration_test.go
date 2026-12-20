@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
+	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -94,6 +96,7 @@ type orderingOpts struct {
 }
 
 type orderingHarness struct {
+	runIssuer *authtest.Issuer
 	ing       *restatex.Ingress
 	js        jetstream.JetStream
 	app       *appfake.App
@@ -180,8 +183,25 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 
 	sender := &orderingSender{ing: &ing}
 	sender.dropDelivery.Store(opts.dropDelivery)
+	// A run-token issuer, so a test can call the token-authenticated RPCs
+	// (CancelRun) as the run's tenant.
+	runIssuer, err := authtest.New()
+	if err != nil {
+		t.Fatalf("authtest.New: %v", err)
+	}
+	jwks, err := runIssuer.JWKS()
+	if err != nil {
+		t.Fatalf("run issuer JWKS: %v", err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwks)
+	}))
+	t.Cleanup(jwksSrv.Close)
 	srv := httptest.NewServer(apigw.New(apigw.Config{
 		DevAuth:      true,
+		JWKSURL:      jwksSrv.URL,
+		Issuer:       authtest.DefaultIssuer,
 		App:          reg,
 		DeploymentID: destructiveDeployment,
 		Replay:       authn.NewMemoryReplayCache(),
@@ -223,6 +243,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		t.Fatalf("start run: %v", err)
 	}
 	return &orderingHarness{
+		runIssuer: runIssuer,
 		ing:       &ing,
 		js:        js,
 		app:       app,
@@ -245,6 +266,28 @@ func (h *orderingHarness) approvalKey(t *testing.T, approvalID string) string {
 		t.Fatalf("approvalstate.Key: %v", err)
 	}
 	return key
+}
+
+// cancelRunRPC cancels the run through the gateway's CancelRun RPC with a run
+// token of the run's tenant: a cancel that only resolves the run's cancel
+// promise.
+func (h *orderingHarness) cancelRunRPC(ctx context.Context, t *testing.T) error {
+	t.Helper()
+	raw, err := h.runIssuer.Mint(authn.RunClaims{
+		Subject: "u1",
+		Tenant:  "t1",
+		Space:   "sp1",
+		Thread:  "s1",
+		Label:   "internal",
+		Roles:   []string{"member"},
+	}, authtest.Options{})
+	if err != nil {
+		t.Fatalf("mint run token: %v", err)
+	}
+	req := connect.NewRequest(&v1.CancelRunRequest{RunId: h.runID})
+	req.Header().Set("Authorization", "Bearer "+raw)
+	_, err = h.runs.CancelRun(ctx, req)
+	return err
 }
 
 func (h *orderingHarness) approve(ctx context.Context, t *testing.T, approvalID string, actionHash string) error {
@@ -534,6 +577,24 @@ func TestDecideOrderings(t *testing.T) {
 	t.Run("decide first", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
+		// The decision is recorded first; the stale cancel transition and
+		// Run/Cancel follow, and both land after the run has read the decided
+		// record but before it acts on it (§10a.4: the run stops at the next
+		// step boundary, and the approved action is one). With delivery
+		// dropped the run learns of the decision only from its poll; a gate
+		// holds the run at that read until Run/Cancel has returned, so the
+		// ordering is fixed by the gate, not by the poll interval.
+		reached := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		restoreGate := agent.SetAfterApprovalDecidedForTest(func(string) {
+			once.Do(func() { close(reached) })
+			select {
+			case <-release:
+			case <-time.After(20 * time.Second):
+			}
+		})
+		defer restoreGate()
 		h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true})
 		asked := waitApprovalRequest(ctx, t, h.js, h.runID)
 		if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
@@ -554,9 +615,16 @@ func TestDecideOrderings(t *testing.T) {
 		if cancelAttempt.Won || cancelAttempt.Current.State != approvalstate.StateDecided {
 			t.Errorf("cancel after decide won=%v state=%q, want stale against decided", cancelAttempt.Won, cancelAttempt.Current.State)
 		}
+		select {
+		case <-reached:
+		case <-ctx.Done():
+			t.Fatal("the run never read the decided approval record")
+		}
 		if err := h.ing.Call(ctx, "Run", h.runID, "Cancel", nil, nil); err != nil {
+			close(release)
 			t.Fatalf("Run/Cancel: %v", err)
 		}
+		close(release)
 		waitRunState(ctx, t, h.records, h.tk, h.runID, runrecord.StateCancelled)
 		if got := h.tool.calls.Load(); got != 0 {
 			t.Errorf("tool calls = %d, want 0", got)
@@ -677,3 +745,71 @@ func waitRunState(ctx context.Context, t *testing.T, records *runrecord.Store, t
 }
 
 var _ = json.Marshal
+
+// TestPromiseCancelAfterDecisionReadStopsTool covers the cancels that only
+// resolve the run's cancel promise (no app cancel record): the gateway's
+// CancelRun RPC and an operator's runs switch (StopInFlight -> Run/Cancel).
+// Each lands after the run has read the decided (approved) record and before
+// it acts on it; the approved action never runs and the run ends cancelled
+// (§10a.4). A hook, not timing, places the cancel in the window.
+func TestPromiseCancelAfterDecisionReadStopsTool(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	restorePoll := agent.SetApprovalPollForTest(100*time.Millisecond, 400*time.Millisecond, 3)
+	t.Cleanup(restorePoll)
+
+	cases := []struct {
+		name   string
+		cancel func(ctx context.Context, t *testing.T, h *orderingHarness) error
+	}{
+		{"CancelRun RPC", func(ctx context.Context, t *testing.T, h *orderingHarness) error {
+			return h.cancelRunRPC(ctx, t)
+		}},
+		{"operator stop", func(ctx context.Context, _ *testing.T, h *orderingHarness) error {
+			agent.StopInFlight(ctx, controls.Switch{Kind: controls.KindRuns, Tenant: h.tk.String(), State: "stopped"}, h.ing)
+			return nil
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			reached := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			restoreGate := agent.SetAfterApprovalDecidedForTest(func(string) {
+				once.Do(func() { close(reached) })
+				select {
+				case <-release:
+				case <-time.After(20 * time.Second):
+				}
+			})
+			defer restoreGate()
+			// Delivery is dropped: the run reads the decision from its poll.
+			h := startOrderingHarness(t, orderingOpts{waitSeconds: 600, dropDelivery: true})
+			asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+			if err := h.approve(ctx, t, asked.ApprovalID, asked.ActionHash); err != nil {
+				t.Fatalf("Approve: %v", err)
+			}
+			select {
+			case <-reached:
+			case <-ctx.Done():
+				t.Fatal("the run never read the decided approval record")
+			}
+			err := tc.cancel(ctx, t, h)
+			close(release)
+			if err != nil {
+				t.Fatalf("cancel: %v", err)
+			}
+			waitRunState(ctx, t, h.records, h.tk, h.runID, runrecord.StateCancelled)
+			if got := h.tool.calls.Load(); got != 0 {
+				t.Errorf("tool calls = %d, want 0: the cancel was accepted before the approved action started", got)
+			}
+			rec, err := h.approvals.Get(ctx, h.approvalKey(t, asked.ApprovalID))
+			if err != nil || rec.State != approvalstate.StateDecided {
+				t.Errorf("approval record = %+v (err %v), want decided", rec, err)
+			}
+		})
+	}
+}

@@ -786,8 +786,12 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 				}
 				return nil
 			default:
-				// The approval was decided or the transition lost: the tombstone
-				// and the run's cancel promise stop the run before the action.
+				// The approval was decided or the transition lost: the cancel
+				// record written above and the run's cancel promise resolved
+				// below are both read by the run's checkCancelled after the
+				// decision, so a run that has not started the action stops
+				// before it. An action already started completes, and the run
+				// stops at its next boundary.
 			}
 		}
 		if _, err := restate.Workflow[restate.Void](ctx, "Run", run.Run, "Cancel").Request(restate.Void{}); err != nil {
