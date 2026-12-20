@@ -163,6 +163,10 @@ runtime_port="$(ar_port AR_RUNTIME_PORT)"
 apigw_port="$(ar_port AR_APIGW_PORT)"
 runtime_addr=":${runtime_port}"
 apigw_addr=":${apigw_port}"
+# The restate-query-proxy listens on loopback only; it alone holds the Restate
+# admin URL (R3 Task 16e, docs/runbooks/restate.md).
+query_proxy_port="$(ar_port AR_RESTATE_QUERY_PROXY_PORT)"
+query_proxy_addr="127.0.0.1:${query_proxy_port}"
 logs="build/dev/logs"
 
 nats_url="nats://127.0.0.1:${nats_port}"
@@ -285,6 +289,17 @@ spawn() { # name command...
   names+=("$name")
 }
 
+# drop_admin_env: unsets every RESTATE_ADMIN* variable in the calling
+# (sub)shell. Only the restate-query-proxy may hold the admin URL.
+drop_admin_env() {
+  local v
+  for v in $(compgen -e); do
+    if [[ $v == RESTATE_ADMIN* ]]; then
+      unset "$v"
+    fi
+  done
+}
+
 proc_pid() { # name
   local i
   for ((i = 0; i < ${#names[@]}; i++)); do
@@ -391,7 +406,7 @@ fi
 
 mkdir -p build/bin "$logs"
 echo "build: build/bin/"
-build_targets=(./cmd/runtime ./cmd/bridge ./cmd/sandboxd ./cmd/apigw ./cmd/devissuer)
+build_targets=(./cmd/runtime ./cmd/bridge ./cmd/sandboxd ./cmd/apigw ./cmd/devissuer ./cmd/agent-runtime)
 # cmd/artctl arrives with the chat CLI; build it here once it exists so one
 # command keeps the whole dev toolchain current.
 if [[ -d cmd/artctl ]]; then
@@ -412,7 +427,7 @@ fi
 
 # --- start -----------------------------------------------------------------
 
-echo "start: runtime, bridge, sandboxd, devissuer, apigw"
+echo "start: runtime, bridge, sandboxd, devissuer, apigw, restate-query-proxy, restate-exporter"
 
 # Kin threads only run a model whose class (local | public) is known. In dev
 # every LiteLLM model is classed public; override with AR_MODEL_CLASSES, e.g.
@@ -426,6 +441,10 @@ done
 # The key is exported in a subshell and the binary exec'd, so it reaches the
 # runtime process's environment and no other child's.
 (
+  # The runtime refuses to start with any Restate admin setting; a
+  # RESTATE_ADMIN_* left in the developer's shell (for register.sh) is not
+  # its to hold.
+  drop_admin_env
   export NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=runtime \
@@ -535,6 +554,28 @@ if ! await_port "$apigw_port" 30 apigw; then
   echo "dev: apigw did not listen on ${apigw_addr} within 30s — see $logs/apigw.log" >&2
   exit 1
 fi
+
+# The paused-invocation alerting pair (R3 Task 16e), each its own process: the
+# proxy alone gets the admin URL; the exporter knows only the proxy.
+(
+  drop_admin_env
+  export RESTATE_ADMIN_URL="http://127.0.0.1:${admin_port}" \
+    RESTATE_QUERY_PROXY_ADDR="$query_proxy_addr"
+  exec build/bin/agent-runtime serve restate-query-proxy
+) >>"$logs/restate-query-proxy.log" 2>&1 &
+children+=("$!")
+names+=(restate-query-proxy)
+if ! await_port "$query_proxy_port" 30 restate-query-proxy; then
+  echo "dev: restate-query-proxy did not listen on ${query_proxy_addr} within 30s — see $logs/restate-query-proxy.log" >&2
+  exit 1
+fi
+(
+  drop_admin_env
+  export RESTATE_QUERY_PROXY_URL="http://${query_proxy_addr}"
+  exec build/bin/agent-runtime serve restate-exporter
+) >>"$logs/restate-exporter.log" 2>&1 &
+children+=("$!")
+names+=(restate-exporter)
 
 echo "ready — run: mise run chat   (logs: build/dev/logs/)"
 

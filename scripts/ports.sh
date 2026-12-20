@@ -26,6 +26,7 @@ AR_PORTS=(
   "AR_DEV_ISSUER_PORT 18095"
   "AR_RUNTIME_PORT 9080"
   "AR_APIGW_PORT 8088"
+  "AR_RESTATE_QUERY_PROXY_PORT 19071"
 )
 
 # is_kin_port PORT: true when PORT is one of Kin's.

@@ -143,6 +143,7 @@ The stack uses offset ports so it runs next to other local projects
 | 18095 | dev issuer | `AR_DEV_ISSUER_PORT` |
 | 9080 | runtime | `AR_RUNTIME_PORT` |
 | 8088 | apigw | `AR_APIGW_PORT` |
+| 19071 | restate-query-proxy (loopback only; the exporter polls it, it alone reaches the Restate admin API) | `AR_RESTATE_QUERY_PROXY_PORT` |
 
 `mise run dev` refuses to start when a port is in Kin's reserved list or held
 by another process.

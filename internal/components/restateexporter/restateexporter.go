@@ -67,11 +67,11 @@ func (*Component) Settings() []settings.Setting {
 // setting, in the environment or on the command line.
 func (c *Component) Configure(fs *pflag.FlagSet) error {
 	if err := restatex.RefuseAdminSettings(os.Environ()); err != nil {
-		return fmt.Errorf("restate-exporter: %w", err)
+		return err
 	}
 	for _, name := range restatequeryproxy.AdminSettingNames() {
 		if settings.String(fs, name) != "" {
-			return fmt.Errorf("restate-exporter: %w: --%s", restatex.ErrAdminSettingPresent, name)
+			return fmt.Errorf("%w: --%s", restatex.ErrAdminSettingPresent, name)
 		}
 	}
 	c.proxyURL = settings.String(fs, flagProxyURL)
