@@ -565,6 +565,11 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		if lerr == nil {
 			loaded, lerr = catalogIdentity(catalog, in.Skills)
 		}
+		if errors.Is(lerr, skills.ErrLoadBusy) {
+			// This node's skill-load memory budget is full: local and
+			// transient. Restate retries the step; nothing is journaled.
+			return skillVerdict{}, fmt.Errorf("agent: load approved skills: %w", lerr)
+		}
 		if lerr != nil {
 			return skillVerdict{Failure: "agent: load approved skills: " + lerr.Error()}, nil
 		}

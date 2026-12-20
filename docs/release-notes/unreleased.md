@@ -142,7 +142,9 @@
   reserves 6× its expected uncompressed size (the cache entry's size, the
   store object's recorded `ar-bundle-bytes`, or else the 20 MiB cap) and
   waits at most 30 s; past that it fails as unavailable
-  (`result="unavailable"`), never as an integrity failure. Runs of one
+  (`result="unavailable"`), never as an integrity failure. A run's skill
+  load that hits this (`skills.ErrLoadBusy`) is retried by Restate, on the
+  first load as on a replay: it never journals a failed load. Runs of one
   tenant share one immutable verified copy of a bundle (a 64 MiB LRU), so a
   bundle is held once however many runs use it.
 - **Production checks.** With `RUNTIME_ENV=production` the skill store

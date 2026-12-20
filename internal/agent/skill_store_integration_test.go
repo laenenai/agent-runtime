@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -111,5 +113,33 @@ func TestSkillReplayOnFreshNodeUsesSharedStore(t *testing.T) {
 	got := prompts()
 	if len(got) == 0 || !strings.Contains(got[0], "guarded") {
 		t.Errorf("first prompt lacks the stored skill: %v", got)
+	}
+}
+
+// TestSkillLoadBusyRetried (lead review of 99e23b7): a first skill load that
+// finds the node's load memory budget full (skills.ErrLoadBusy) is transient
+// and local. The step is retried instead of journaling a failed verdict, and
+// the run ends final once a retry loads the skills.
+func TestSkillLoadBusyRetried(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	var loads atomic.Int32
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "skills" && loads.Add(1) == 1 {
+			return fmt.Errorf("skills: fetch %q: %w", "guarded", skills.ErrLoadBusy)
+		}
+		return nil
+	}))
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10, signals: true})
+	runID := w.start(w.newMJTI())
+	if out := w.waitRunOutput(t, runID); out.StopReason != "final" {
+		t.Fatalf("StopReason = %q, want final: a busy load is retried, not a failed verdict", out.StopReason)
+	}
+	if got := loads.Load(); got < 2 {
+		t.Errorf("skill loads = %d, want the busy load retried", got)
+	}
+	if rec := w.runRecord(t, runID); rec.State != runrecord.StateFinished || rec.StopReason != "" {
+		t.Errorf("run record = %q/%q, want finished with no stop reason", rec.State, rec.StopReason)
 	}
 }
