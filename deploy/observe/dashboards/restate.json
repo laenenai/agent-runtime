@@ -58,7 +58,7 @@
         {
           "id": "Panel_2",
           "type": "line",
-          "title": "Restate exporter up (alert: 0 for 5 min)",
+          "title": "Restate exporter up, per exporter (alert: any series 0 for 5 min, or absent)",
           "description": "",
           "config": {
             "show_legends": true,
@@ -69,7 +69,7 @@
           "queryType": "promql",
           "queries": [
             {
-              "query": "max(agentruntime_restate_exporter_up{service_name=~\"agent-runtime.*\"})",
+              "query": "agentruntime_restate_exporter_up{service_name=~\"agent-runtime.*\"}",
               "customQuery": true,
               "fields": {
                 "stream": "agentruntime_restate_exporter_up",
@@ -106,7 +106,7 @@
         {
           "id": "Panel_3",
           "type": "line",
-          "title": "Seconds since the exporter's last good scrape",
+          "title": "Seconds since each exporter's last good scrape (alert: > 300)",
           "description": "",
           "config": {
             "show_legends": true,
@@ -117,7 +117,7 @@
           "queryType": "promql",
           "queries": [
             {
-              "query": "max(agentruntime_restate_exporter_scrape_age{service_name=~\"agent-runtime.*\"})",
+              "query": "agentruntime_restate_exporter_scrape_age{service_name=~\"agent-runtime.*\"}",
               "customQuery": true,
               "fields": {
                 "stream": "agentruntime_restate_exporter_scrape_age",
@@ -192,9 +192,57 @@
           "layout": {
             "x": 0,
             "y": 18,
-            "w": 48,
+            "w": 24,
             "h": 9,
             "i": 4
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_5",
+          "type": "line",
+          "title": "Failed exporter scrapes by reason (forbidden: the proxy refused the exporter's token)",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "default",
+            "decimals": 2
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "sum by (reason) (rate(agentruntime_restate_exporter_scrape_failures{service_name=~\"agent-runtime.*\"}[5m]))",
+              "customQuery": true,
+              "fields": {
+                "stream": "agentruntime_restate_exporter_scrape_failures",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 18,
+            "w": 24,
+            "h": 9,
+            "i": 5
           },
           "htmlContent": "",
           "markdownContent": ""

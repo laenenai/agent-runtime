@@ -107,20 +107,26 @@ func RegisterRestateGauges(mp metric.MeterProvider, source func() RestateSnapsho
 // agentruntime.restate.query_proxy.refused.
 type QueryProxyRefusal string
 
-// The proxy's refusal reasons: a method other than POST, a path other than
+// The proxy's refusal reasons: a Host header other than the bound address
+// (a DNS-rebinding guard), a missing or wrong client token, a content type
+// other than application/json, a method other than POST, a path other than
 // /query, a body that is not exactly one allowed query id request, or an
 // unknown query id.
 const (
-	QueryProxyRefusedMethod  QueryProxyRefusal = "method"
-	QueryProxyRefusedPath    QueryProxyRefusal = "path"
-	QueryProxyRefusedBody    QueryProxyRefusal = "body"
-	QueryProxyRefusedQueryID QueryProxyRefusal = "query_id"
-	QueryProxyRefusedOther   QueryProxyRefusal = "other"
+	QueryProxyRefusedHost        QueryProxyRefusal = "host"
+	QueryProxyRefusedAuth        QueryProxyRefusal = "auth"
+	QueryProxyRefusedContentType QueryProxyRefusal = "content_type"
+	QueryProxyRefusedMethod      QueryProxyRefusal = "method"
+	QueryProxyRefusedPath        QueryProxyRefusal = "path"
+	QueryProxyRefusedBody        QueryProxyRefusal = "body"
+	QueryProxyRefusedQueryID     QueryProxyRefusal = "query_id"
+	QueryProxyRefusedOther       QueryProxyRefusal = "other"
 )
 
 // QueryProxyRefusals returns every refusal reason label value.
 func QueryProxyRefusals() []QueryProxyRefusal {
 	return []QueryProxyRefusal{
+		QueryProxyRefusedHost, QueryProxyRefusedAuth, QueryProxyRefusedContentType,
 		QueryProxyRefusedMethod, QueryProxyRefusedPath, QueryProxyRefusedBody,
 		QueryProxyRefusedQueryID, QueryProxyRefusedOther,
 	}
@@ -154,6 +160,59 @@ func (m QueryProxyRefusedCounter) Add(ctx context.Context, reason QueryProxyRefu
 	}
 	if !known {
 		reason = QueryProxyRefusedOther
+	}
+	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", string(reason))))
+}
+
+// RestateScrapeFailure is the reason label of
+// agentruntime.restate.exporter.scrape_failures.
+type RestateScrapeFailure string
+
+// The exporter's scrape failure reasons: the proxy unreachable (request), an
+// answer other than 200 (status) or 403 (forbidden: the proxy refused the
+// exporter, usually a token mismatch), or an answer that is not the expected
+// rows (decode).
+const (
+	RestateScrapeRequest   RestateScrapeFailure = "request"
+	RestateScrapeStatus    RestateScrapeFailure = "status"
+	RestateScrapeForbidden RestateScrapeFailure = "forbidden"
+	RestateScrapeDecode    RestateScrapeFailure = "decode"
+)
+
+// RestateScrapeFailures returns every scrape failure reason label value.
+func RestateScrapeFailures() []RestateScrapeFailure {
+	return []RestateScrapeFailure{RestateScrapeRequest, RestateScrapeStatus, RestateScrapeForbidden, RestateScrapeDecode}
+}
+
+// RestateScrapeFailuresCounter records
+// agentruntime.restate.exporter.scrape_failures.
+type RestateScrapeFailuresCounter struct{ c metric.Int64Counter }
+
+// NewRestateScrapeFailuresCounter returns the counter on mp (the global meter
+// provider when nil).
+func NewRestateScrapeFailuresCounter(mp metric.MeterProvider) RestateScrapeFailuresCounter {
+	if mp == nil {
+		mp = otel.GetMeterProvider()
+	}
+	return RestateScrapeFailuresCounter{c: counter(mp.Meter(metricMeterName),
+		"agentruntime.restate.exporter.scrape_failures",
+		"Failed restate exporter scrapes, by reason.")}
+}
+
+// Add records one failed scrape. A reason outside RestateScrapeFailures() is
+// recorded as request.
+func (m RestateScrapeFailuresCounter) Add(ctx context.Context, reason RestateScrapeFailure) {
+	if m.c == nil {
+		return
+	}
+	known := false
+	for _, r := range RestateScrapeFailures() {
+		if r == reason {
+			known = true
+		}
+	}
+	if !known {
+		reason = RestateScrapeRequest
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", string(reason))))
 }

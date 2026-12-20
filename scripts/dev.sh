@@ -57,6 +57,17 @@ chmod 600 "$js_key_file"
 # A fixed letter prefix makes it a string and keeps the key stable across
 # restarts (JetStream data is encrypted with it).
 export JS_KEY="k$(cat "$js_key_file")"
+# The bearer token the restate-exporter presents to the restate-query-proxy
+# (R3 Task 16e): generated once, mode 0600, git-ignored, never printed. Both
+# read it at start, so a new token needs both restarted.
+query_proxy_token_file="$secrets_dir/restate-query-proxy.token"
+if [[ ! -s $query_proxy_token_file ]]; then
+  (
+    umask 077
+    head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' >"$query_proxy_token_file"
+  )
+fi
+chmod 600 "$query_proxy_token_file"
 identity_public_key="$(cat "$certs_dir/restate-identity.pub")"
 
 nats_ca="$certs_dir/ca.pem"
@@ -560,7 +571,8 @@ fi
 (
   drop_admin_env
   export RESTATE_ADMIN_URL="http://127.0.0.1:${admin_port}" \
-    RESTATE_QUERY_PROXY_ADDR="$query_proxy_addr"
+    RESTATE_QUERY_PROXY_ADDR="$query_proxy_addr" \
+    RESTATE_QUERY_PROXY_TOKEN_FILE="$query_proxy_token_file"
   exec build/bin/agent-runtime serve restate-query-proxy
 ) >>"$logs/restate-query-proxy.log" 2>&1 &
 children+=("$!")
@@ -571,7 +583,8 @@ if ! await_port "$query_proxy_port" 30 restate-query-proxy; then
 fi
 (
   drop_admin_env
-  export RESTATE_QUERY_PROXY_URL="http://${query_proxy_addr}"
+  export RESTATE_QUERY_PROXY_URL="http://${query_proxy_addr}" \
+    RESTATE_QUERY_PROXY_TOKEN_FILE="$query_proxy_token_file"
   exec build/bin/agent-runtime serve restate-exporter
 ) >>"$logs/restate-exporter.log" 2>&1 &
 children+=("$!")

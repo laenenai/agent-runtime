@@ -3,6 +3,7 @@ package restatex
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -104,18 +105,34 @@ func (s HandlerSet) Labels(service, handler string) (string, string) {
 // RESTATE_ADMIN_TOKEN_FILE). Only the restate-query-proxy holds them.
 const AdminSettingPrefix = "RESTATE_ADMIN"
 
+// restateCLIAdminSettings are the restate CLI's own variables that address
+// or authenticate to the admin API, so a process holding one could reach it
+// with the CLI. The names are the CLI's, verified against Restate v1.8.1:
+// https://github.com/restatedev/restate/blob/v1.8.1/cli/src/cli_env.rs
+// (RESTATE_ADMIN_URL is covered by AdminSettingPrefix; RESTATE_INGRESS_URL
+// addresses the ingress, not the admin API, and is not refused).
+var restateCLIAdminSettings = []string{
+	"RESTATE_AUTH_TOKEN",      // bearer token for the admin API
+	"RESTATE_HOST",            // derives the admin URL
+	"RESTATE_HOST_SCHEME",     // scheme for RESTATE_HOST
+	"RESTATE_ENVIRONMENT",     // selects a configured environment (its admin URL and token)
+	"RESTATE_CLI_CONFIG",      // config file holding environments
+	"RESTATE_CLI_CONFIG_HOME", // config directory holding environments
+}
+
 // ErrAdminSettingPresent is returned when a process that must never reach the
 // Restate admin API finds an admin setting in its environment.
 var ErrAdminSettingPresent = errors.New("restatex: a Restate admin setting is present; only the restate-query-proxy may hold the admin URL or its credentials")
 
 // RefuseAdminSettings returns ErrAdminSettingPresent, naming each variable
 // (never its value), when environ (os.Environ form) holds any variable that
-// starts with AdminSettingPrefix, even empty.
+// starts with AdminSettingPrefix or is one of the restate CLI's admin
+// variables, even empty.
 func RefuseAdminSettings(environ []string) error {
 	var names []string
 	for _, kv := range environ {
 		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, AdminSettingPrefix) {
+		if strings.HasPrefix(name, AdminSettingPrefix) || slices.Contains(restateCLIAdminSettings, name) {
 			names = append(names, name)
 		}
 	}

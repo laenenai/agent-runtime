@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,7 +69,11 @@ func TestExporterRefusesAdminSettings(t *testing.T) {
 func TestExporterComponentScrapes(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	var hits atomic.Int64
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer client-token" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		hits.Add(1)
 		_, _ = io.WriteString(w, `{"rows":[]}`)
 	}))
@@ -77,7 +83,8 @@ func TestExporterComponentScrapes(t *testing.T) {
 	if !c.Standalone() || c.Name() != "restate-exporter" {
 		t.Fatalf("name %q standalone %v", c.Name(), c.Standalone())
 	}
-	if err := c.Configure(bind(t, "--restate-query-proxy-url", proxy.URL, "--restate-exporter-interval", "20ms")); err != nil {
+	if err := c.Configure(bind(t, "--restate-query-proxy-url", proxy.URL, "--restate-exporter-interval", "20ms",
+		"--restate-query-proxy-token-file", writeToken(t, "client-token\n"))); err != nil {
 		t.Fatalf("Configure: %v", err)
 	}
 	shared, err := serve.NewShared(context.Background(), serve.SharedOptions{})
@@ -103,5 +110,43 @@ func TestExporterComponentScrapes(t *testing.T) {
 	}
 	if err := r.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
+	}
+}
+
+func writeToken(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestExporterRequiresToken (review I1, M4): the exporter will not start
+// without the client token file, or with an empty one.
+func TestExporterRequiresToken(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("RESTATE_QUERY_PROXY_TOKEN_FILE", "")
+	shared, err := serve.NewShared(context.Background(), serve.SharedOptions{})
+	if err != nil {
+		t.Fatalf("NewShared: %v", err)
+	}
+	t.Cleanup(func() { _ = shared.Shutdown(context.Background()) })
+	for name, args := range map[string][]string{
+		"no token file":    nil,
+		"empty token file": {"--restate-query-proxy-token-file", writeToken(t, "\n  ")},
+	} {
+		c := restateexporter.New()
+		err := c.Configure(bind(t, args...))
+		if err == nil {
+			var r serve.Running
+			r, err = c.Start(context.Background(), shared)
+			if r != nil {
+				_ = r.Stop(context.Background())
+			}
+		}
+		if err == nil {
+			t.Errorf("%s: the exporter started", name)
+		}
 	}
 }

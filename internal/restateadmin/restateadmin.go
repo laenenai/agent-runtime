@@ -22,6 +22,8 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -50,13 +52,17 @@ func QueryIDs() []string {
 }
 
 // ValidateListenAddr accepts only a host:port whose host is localhost, a
-// loopback address or a private address (RFC 1918, IPv6 unique local). An
-// empty or unspecified host (":19071", "0.0.0.0", "::"), a public or
-// link-local address, or any other hostname is refused.
+// loopback address or a private address (RFC 1918, IPv6 unique local), and
+// whose port is a decimal number from 1 to 65535. An empty or unspecified
+// host (":19071", "0.0.0.0", "::"), a public or link-local address, any other
+// hostname, or a zero, named or out-of-range port is refused.
 func ValidateListenAddr(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("%w: listen address must be host:port", ErrInvalidConfig)
+	}
+	if !validPort(port) {
+		return fmt.Errorf("%w: listen port must be a number from 1 to 65535", ErrInvalidConfig)
 	}
 	if host == "localhost" {
 		return nil
@@ -75,13 +81,28 @@ func ValidateListenAddr(addr string) error {
 	return nil
 }
 
-// baseURL parses an absolute http(s) base URL with no path beyond "/", query
-// or fragment. The error never echoes the URL: it may carry userinfo.
+// validPort reports whether port is decimal digits only, from 1 to 65535.
+func validPort(port string) bool {
+	if port == "" || len(port) > 5 {
+		return false
+	}
+	for _, c := range port {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// baseURL parses an absolute http(s) base URL with no userinfo, no path
+// beyond "/", no query and no fragment. Credentials belong in a token file,
+// never in a URL. The error never echoes the URL.
 func baseURL(name, raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return nil, fmt.Errorf("%w: %s must be an absolute http(s) URL with no path, query or fragment", ErrInvalidConfig, name)
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || u.User != nil {
+		return nil, fmt.Errorf("%w: %s must be an absolute http(s) URL with no userinfo, path, query or fragment", ErrInvalidConfig, name)
 	}
 	u.Path = ""
 	return u, nil
@@ -90,4 +111,23 @@ func baseURL(name, raw string) (*url.URL, error) {
 // joinQuery returns base + "/query".
 func joinQuery(base *url.URL) string {
 	return strings.TrimSuffix(base.String(), "/") + "/query"
+}
+
+// ReadTokenFile reads a bearer token from path, trimmed of surrounding
+// whitespace. A missing, unreadable or empty file is ErrInvalidConfig; the
+// error names the setting, never the path's content. A token is read once at
+// start: rotating it means restarting the process.
+func ReadTokenFile(setting, path string) (string, error) {
+	if path == "" {
+		return "", fmt.Errorf("%w: %s is required", ErrInvalidConfig, setting)
+	}
+	raw, err := os.ReadFile(path) //nolint:gosec // the operator's own setting
+	if err != nil {
+		return "", fmt.Errorf("%w: cannot read %s", ErrInvalidConfig, setting)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", fmt.Errorf("%w: %s is empty", ErrInvalidConfig, setting)
+	}
+	return token, nil
 }

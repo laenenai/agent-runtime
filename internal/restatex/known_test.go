@@ -59,7 +59,13 @@ func TestKnownHandler(t *testing.T) {
 // its value; anything else passes.
 func TestRefuseAdminSettings(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"RESTATE_ADMIN_URL", "RESTATE_ADMIN_TOKEN_FILE", "RESTATE_ADMIN_TOKEN", "RESTATE_ADMIN_ANYTHING"} {
+	// The restate CLI's own admin address and credential variables (v1.8.1
+	// cli/src/cli_env.rs) are refused too.
+	for _, name := range []string{
+		"RESTATE_ADMIN_URL", "RESTATE_ADMIN_TOKEN_FILE", "RESTATE_ADMIN_TOKEN", "RESTATE_ADMIN_ANYTHING",
+		"RESTATE_AUTH_TOKEN", "RESTATE_HOST", "RESTATE_HOST_SCHEME", "RESTATE_ENVIRONMENT",
+		"RESTATE_CLI_CONFIG", "RESTATE_CLI_CONFIG_HOME",
+	} {
 		err := restatex.RefuseAdminSettings([]string{"PATH=/bin", name + "=secret-value-123"})
 		if !errors.Is(err, restatex.ErrAdminSettingPresent) {
 			t.Errorf("%s: err = %v, want ErrAdminSettingPresent", name, err)
@@ -73,7 +79,7 @@ func TestRefuseAdminSettings(t *testing.T) {
 	if err := restatex.RefuseAdminSettings([]string{"RESTATE_ADMIN_URL="}); !errors.Is(err, restatex.ErrAdminSettingPresent) {
 		t.Errorf("empty RESTATE_ADMIN_URL: err = %v, want refusal", err)
 	}
-	ok := []string{"PATH=/bin", "RESTATE_INGRESS=http://x", "AR_RESTATE_ADMIN_PORT=19070", "RESTATE_IDENTITY_PUBLIC_KEY=k", "RESTATE_QUERY_PROXY_URL=http://127.0.0.1:19071"}
+	ok := []string{"PATH=/bin", "RESTATE_INGRESS=http://x", "AR_RESTATE_ADMIN_PORT=19070", "RESTATE_IDENTITY_PUBLIC_KEY=k", "RESTATE_QUERY_PROXY_URL=http://127.0.0.1:19071", "RESTATE_INGRESS_URL=http://x", "RESTATE_HOSTNAME=x", "RESTATE_QUERY_PROXY_TOKEN_FILE=/x"}
 	if err := restatex.RefuseAdminSettings(ok); err != nil {
 		t.Errorf("RefuseAdminSettings(%v) = %v, want nil", ok, err)
 	}

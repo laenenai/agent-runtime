@@ -152,6 +152,7 @@ func TestDashboardMetricsExist(t *testing.T) {
 		"restate.json": {
 			"agentruntime.restate.invocations.paused", "agentruntime.restate.exporter.up",
 			"agentruntime.restate.exporter.scrape_age", "agentruntime.restate.query_proxy.refused",
+			"agentruntime.restate.exporter.scrape_failures",
 		},
 	}
 	byDashboard := map[string]map[string]bool{}

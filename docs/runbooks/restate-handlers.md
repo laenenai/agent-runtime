@@ -152,9 +152,12 @@ else.
 **Alert on any paused invocation.** The restate-exporter exports
 `agentruntime.restate.invocations.paused{service, handler}` through the
 allow-list restate-query-proxy ([restate.md](restate.md#paused-invocation-alerting-the-query-proxy-and-the-exporter));
-alert when it is above 0 for 5 minutes, or when
-`agentruntime.restate.exporter.up` is 0 (or missing) for 5 minutes. By hand,
-check at least every 5 minutes:
+alert, per series, when it is above 0 for 5 minutes, when
+`agentruntime.restate.exporter.up` is 0 for 5 minutes, when
+`agentruntime.restate.exporter.scrape_age` is above 300, or when an expected
+cluster's exporter has no series for 5 minutes (`absent_over_time`; the
+rules and how to list the clusters are in restate.md). By hand, check at
+least every 5 minutes:
 
 ```sh
 restate invocations list --status paused

@@ -43,14 +43,22 @@ func TestExporterReportsPausedThroughProxy(t *testing.T) {
 	defer cancel()
 
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	proxySrv := httptest.NewUnstartedServer(nil)
+	// The proxy reuses a good answer for CacheTTL; its clock lets the test
+	// move past that instead of waiting.
+	clk := &clock{now: time.Now()}
 	proxy, err := restateadmin.NewProxy(restateadmin.ProxyConfig{
-		AdminURL: testenv.RestateAdminURL(t, ing),
-		Logger:   quiet,
+		AdminURL:     testenv.RestateAdminURL(t, ing),
+		ClientToken:  clientToken,
+		AllowedHosts: []string{proxySrv.Listener.Addr().String()},
+		Logger:       quiet,
+		Now:          clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("NewProxy: %v", err)
 	}
-	proxySrv := httptest.NewServer(proxy)
+	proxySrv.Config.Handler = proxy
+	proxySrv.Start()
 	t.Cleanup(proxySrv.Close)
 
 	known, err := restatex.NewHandlerSet("PausedExporterProbe/Fine", "PausedExporterProbe/Broken")
@@ -59,6 +67,7 @@ func TestExporterReportsPausedThroughProxy(t *testing.T) {
 	}
 	exp, err := restateadmin.NewExporter(restateadmin.ExporterConfig{
 		ProxyURL: proxySrv.URL,
+		Token:    clientToken,
 		Known:    known,
 		Logger:   quiet,
 	})
@@ -106,6 +115,15 @@ func TestExporterReportsPausedThroughProxy(t *testing.T) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	// Within CacheTTL the proxy still serves the answer from before the
+	// pause; past it, the next scrape reaches Restate again.
+	if err := exp.Scrape(ctx); err != nil {
+		t.Fatalf("scrape through the proxy: %v", err)
+	}
+	if n := exp.Snapshot().Paused[broken]; n != 0 {
+		t.Fatalf("within the cache window Broken = %d, want the cached 0", n)
+	}
+	clk.Advance(restateadmin.CacheTTL + time.Second)
 	if err := exp.Scrape(ctx); err != nil {
 		t.Fatalf("scrape through the proxy: %v", err)
 	}
@@ -118,7 +136,7 @@ func TestExporterReportsPausedThroughProxy(t *testing.T) {
 	}
 
 	// The proxy in front of the real admin API still refuses raw SQL.
-	status, _ := post(t, proxySrv.URL+"/query", "application/json", `{"query":"SELECT * FROM state"}`)
+	status, _ := call{body: `{"query":"SELECT * FROM state"}`}.do(t, proxySrv.URL)
 	if status != 403 {
 		t.Errorf("raw SQL through the proxy = %d, want 403", status)
 	}

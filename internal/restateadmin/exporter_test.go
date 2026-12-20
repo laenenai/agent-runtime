@@ -28,7 +28,7 @@ type fakeProxy struct {
 func (f *fakeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
-	f.asked = append(f.asked, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+	f.asked = append(f.asked, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("Authorization")+" "+r.Header.Get("Content-Type")+" "+string(b))
 	status, body := f.status, f.body
 	f.mu.Unlock()
 	if status == 0 {
@@ -65,6 +65,7 @@ func newExporter(t *testing.T, proxyURL string, clk *clock) *restateadmin.Export
 	t.Helper()
 	e, err := restateadmin.NewExporter(restateadmin.ExporterConfig{
 		ProxyURL: proxyURL,
+		Token:    clientToken,
 		Known:    restatex.RegisteredHandlers(),
 		Now:      clk.Now,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -102,8 +103,9 @@ func TestExporterSetsPausedPerHandler(t *testing.T) {
 	fp.mu.Lock()
 	asked := append([]string(nil), fp.asked...)
 	fp.mu.Unlock()
-	if len(asked) != 1 || asked[0] != `POST /query {"query_id":"paused_invocations"}` {
-		t.Fatalf("the exporter asked %q, want exactly POST /query {\"query_id\":\"paused_invocations\"}", asked)
+	wantAsk := `POST /query Bearer ` + clientToken + ` application/json {"query_id":"paused_invocations"}`
+	if len(asked) != 1 || asked[0] != wantAsk {
+		t.Fatalf("the exporter asked %q, want exactly %q", asked, wantAsk)
 	}
 	snap := e.Snapshot()
 	if !snap.Up || snap.ScrapeAge != 0 {
@@ -217,18 +219,62 @@ func TestExporterAgeBeforeFirstScrape(t *testing.T) {
 	}
 }
 
-// TestNewExporterValidates: the proxy URL must be an absolute http(s) URL and
-// the interval positive.
+// TestNewExporterValidates: the proxy URL must be an absolute http(s) URL
+// with no userinfo, the interval positive, and the token set.
 func TestNewExporterValidates(t *testing.T) {
 	t.Parallel()
 	for _, cfg := range []restateadmin.ExporterConfig{
-		{ProxyURL: ""},
-		{ProxyURL: "127.0.0.1:19071"},
-		{ProxyURL: "file:///etc/passwd"},
-		{ProxyURL: "http://127.0.0.1:19071", Interval: -time.Second},
+		{ProxyURL: "", Token: "t"},
+		{ProxyURL: "127.0.0.1:19071", Token: "t"},
+		{ProxyURL: "file:///etc/passwd", Token: "t"},
+		{ProxyURL: "http://u:p@127.0.0.1:19071", Token: "t"}, //nolint:gosec // a refused userinfo URL
+		{ProxyURL: "http://127.0.0.1:19071", Token: "t", Interval: -time.Second},
+		{ProxyURL: "http://127.0.0.1:19071"},
 	} {
 		if _, err := restateadmin.NewExporter(cfg); !errors.Is(err, restateadmin.ErrInvalidConfig) {
 			t.Errorf("NewExporter(%+v) = %v, want ErrInvalidConfig", cfg, err)
+		}
+	}
+}
+
+// TestExporterCountsScrapeFailures (review M2): each failed scrape is
+// counted by reason; a 403 from the proxy (a token mismatch) is forbidden,
+// apart from any other status.
+func TestExporterCountsScrapeFailures(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	fp := &fakeProxy{}
+	srv := httptest.NewServer(fp)
+	clk := &clock{now: time.Unix(1_800_000_000, 0)}
+	e := newExporter(t, srv.URL, clk)
+	for _, f := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusForbidden, "forbidden"},
+		{http.StatusForbidden, "forbidden"},
+		{http.StatusBadGateway, "upstream error"},
+		{http.StatusOK, "not json"},
+	} {
+		fp.set(f.status, f.body)
+		_ = e.Scrape(context.Background())
+	}
+	srv.Close()
+	_ = e.Scrape(context.Background())
+
+	got := map[string]int64{}
+	for _, p := range collect() {
+		if p.Name == "agentruntime.restate.exporter.scrape_failures" {
+			got[p.Labels["reason"]] += p.Value
+		}
+	}
+	want := map[string]int64{"forbidden": 2, "status": 1, "decode": 1, "request": 1}
+	if len(got) != len(want) {
+		t.Errorf("scrape_failures = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("scrape_failures{reason=%s} = %d, want %d (all %v)", k, got[k], v, got)
 		}
 	}
 }

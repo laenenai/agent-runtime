@@ -34,23 +34,32 @@ type ExporterConfig struct {
 	// ProxyURL is the restate-query-proxy's base URL. It is the only address
 	// the exporter knows.
 	ProxyURL string
+	// Token is the client token the proxy requires, sent as a bearer token.
+	// Required; never logged.
+	Token string
 	// Interval is the poll period; zero is DefaultInterval.
 	Interval time.Duration
 	// Known bounds the service and handler labels; an empty set is
 	// restatex.RegisteredHandlers().
 	Known restatex.HandlerSet
-	// Client calls the proxy; nil is a client with scrapeTimeout.
+	// Client calls the proxy; nil is a client with scrapeTimeout, its own
+	// transport that ignores HTTP(S)_PROXY, and no redirects.
 	Client *http.Client
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 	// Logger receives the fixed scrape-failure line; nil is slog.Default().
 	Logger *slog.Logger
+	// Failures counts failed scrapes; nil is the counter on the global meter
+	// provider.
+	Failures *telemetry.RestateScrapeFailuresCounter
 }
 
 // Exporter polls the proxy for the paused invocations per handler and keeps
 // the last reading for the gauges.
 type Exporter struct {
 	query    string
+	token    string
+	failures telemetry.RestateScrapeFailuresCounter
 	interval time.Duration
 	known    restatex.HandlerSet
 	client   *http.Client
@@ -70,6 +79,9 @@ func NewExporter(cfg ExporterConfig) (*Exporter, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Token == "" {
+		return nil, fmt.Errorf("%w: the restate query proxy token is required", ErrInvalidConfig)
+	}
 	if cfg.Interval < 0 {
 		return nil, fmt.Errorf("%w: the scrape interval must be positive", ErrInvalidConfig)
 	}
@@ -83,10 +95,11 @@ func NewExporter(cfg ExporterConfig) (*Exporter, error) {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{
-			Timeout:       scrapeTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+		client = newHTTPClient(scrapeTimeout)
+	}
+	failures := telemetry.NewRestateScrapeFailuresCounter(nil)
+	if cfg.Failures != nil {
+		failures = *cfg.Failures
 	}
 	now := cfg.Now
 	if now == nil {
@@ -98,6 +111,8 @@ func NewExporter(cfg ExporterConfig) (*Exporter, error) {
 	}
 	return &Exporter{
 		query:    joinQuery(base),
+		token:    cfg.Token,
+		failures: failures,
 		interval: interval,
 		known:    known,
 		client:   client,
@@ -143,13 +158,12 @@ func (e *Exporter) Run(ctx context.Context) {
 	}
 }
 
-// scrapeFailure is the bounded reason of a failed scrape's log line.
-type scrapeFailure string
-
+// The bounded reasons of a failed scrape, for its log line and counter.
 const (
-	failRequest scrapeFailure = "request"
-	failStatus  scrapeFailure = "status"
-	failDecode  scrapeFailure = "decode"
+	failRequest   = telemetry.RestateScrapeRequest
+	failStatus    = telemetry.RestateScrapeStatus
+	failForbidden = telemetry.RestateScrapeForbidden
+	failDecode    = telemetry.RestateScrapeDecode
 )
 
 // Scrape asks the proxy once. On success it replaces the values: every known
@@ -161,6 +175,7 @@ func (e *Exporter) Scrape(ctx context.Context) error {
 	defer e.mu.Unlock()
 	if err != nil {
 		e.up = false
+		e.failures.Add(ctx, reason)
 		e.log.WarnContext(ctx, "restate exporter: scrape failed", "reason", string(reason))
 		return err
 	}
@@ -170,7 +185,7 @@ func (e *Exporter) Scrape(ctx context.Context) error {
 	return nil
 }
 
-func (e *Exporter) fetch(ctx context.Context) (map[telemetry.RestateHandler]int64, scrapeFailure, error) {
+func (e *Exporter) fetch(ctx context.Context) (map[telemetry.RestateHandler]int64, telemetry.RestateScrapeFailure, error) {
 	ctx, cancel := context.WithTimeout(ctx, scrapeTimeout)
 	defer cancel()
 	body, err := json.Marshal(queryRequest{QueryID: QueryPausedInvocations})
@@ -182,11 +197,15 @@ func (e *Exporter) fetch(ctx context.Context) (map[telemetry.RestateHandler]int6
 		return nil, failRequest, fmt.Errorf("restateadmin: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+e.token)
 	res, err := e.client.Do(req)
 	if err != nil {
 		return nil, failRequest, errors.New("restateadmin: query proxy unreachable")
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusForbidden {
+		return nil, failForbidden, errors.New("restateadmin: query proxy refused the exporter (check the token)")
+	}
 	if res.StatusCode != http.StatusOK {
 		return nil, failStatus, fmt.Errorf("restateadmin: query proxy answered %d", res.StatusCode)
 	}

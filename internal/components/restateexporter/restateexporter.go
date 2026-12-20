@@ -30,8 +30,9 @@ const (
 
 // Component is the restate-exporter serve component.
 type Component struct {
-	proxyURL string
-	interval time.Duration
+	proxyURL  string
+	tokenFile string
+	interval  time.Duration
 }
 
 // New returns the component; Configure reads its settings.
@@ -60,6 +61,7 @@ func (*Component) Settings() []settings.Setting {
 			Help:    "restate-exporter: how often to poll the paused invocations",
 			Kind:    settings.KindDuration,
 		},
+		restatequeryproxy.ClientTokenFileSetting(),
 	}
 }
 
@@ -76,17 +78,28 @@ func (c *Component) Configure(fs *pflag.FlagSet) error {
 	}
 	c.proxyURL = settings.String(fs, flagProxyURL)
 	c.interval = settings.Duration(fs, flagInterval)
+	c.tokenFile = settings.String(fs, restatequeryproxy.ClientTokenFileFlag)
 	return nil
 }
 
 // Start implements serve.Component: it registers the gauges on the
 // component's meter and polls the proxy until stopped.
 func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Running, error) {
-	exp, err := restateadmin.NewExporter(restateadmin.ExporterConfig{ProxyURL: c.proxyURL, Interval: c.interval})
+	token, err := restateadmin.ReadTokenFile("RESTATE_QUERY_PROXY_TOKEN_FILE", c.tokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("restate-exporter: %w", err)
 	}
 	prov, err := deps.Telemetry(c.Name())
+	if err != nil {
+		return nil, fmt.Errorf("restate-exporter: %w", err)
+	}
+	failures := telemetry.NewRestateScrapeFailuresCounter(prov.Meter)
+	exp, err := restateadmin.NewExporter(restateadmin.ExporterConfig{
+		ProxyURL: c.proxyURL,
+		Token:    token,
+		Interval: c.interval,
+		Failures: &failures,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("restate-exporter: %w", err)
 	}

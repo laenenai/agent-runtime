@@ -74,32 +74,53 @@ until now only a runbook query showed it.
   its own** (never under `serve all`, never beside another component):
   - `agent-runtime serve restate-query-proxy`: the only one of our
     processes that reaches the Restate admin API. It forwards only
-    `POST /query {"query_id": "paused_invocations"}`, as SQL fixed in code;
-    anything else is a 403, a fixed log line and
-    `agentruntime.restate.query_proxy.refused{reason}`. Settings:
-    `RESTATE_ADMIN_URL`, optional `RESTATE_ADMIN_TOKEN_FILE`,
-    `RESTATE_QUERY_PROXY_ADDR` (default `127.0.0.1:19071`; loopback or a
-    private address only, `0.0.0.0` and `::` are refused).
+    `POST /query {"query_id": "paused_invocations"}`, as SQL fixed in code,
+    from a client presenting the shared bearer token, on its own bound
+    `Host`, as `application/json`; anything else is a 403, a fixed log line
+    and `agentruntime.restate.query_proxy.refused{reason}`. Concurrent
+    requests share one admin call, a good answer is reused for 30 s, and at
+    most one admin call is in flight. Settings: `RESTATE_ADMIN_URL` (no
+    userinfo), optional `RESTATE_ADMIN_TOKEN_FILE`,
+    **required `RESTATE_QUERY_PROXY_TOKEN_FILE`**, `RESTATE_QUERY_PROXY_ADDR`
+    (default `127.0.0.1:19071`; loopback or a private address and a port
+    1-65535 only; `0.0.0.0` and `::` are refused).
   - `agent-runtime serve restate-exporter`: knows only
-    `RESTATE_QUERY_PROXY_URL`; polls every `RESTATE_EXPORTER_INTERVAL`
-    (default 60 s) and exports
+    `RESTATE_QUERY_PROXY_URL` and the same `RESTATE_QUERY_PROXY_TOKEN_FILE`;
+    polls every `RESTATE_EXPORTER_INTERVAL` (default 60 s) and exports
     `agentruntime.restate.invocations.paused{service, handler}` (labels
     bounded to the registered handlers, anything else `other`),
-    `agentruntime.restate.exporter.up` and
-    `agentruntime.restate.exporter.scrape_age`. It refuses any
-    `RESTATE_ADMIN*` setting.
-- **Upgrade: the runtime refuses to start with any `RESTATE_ADMIN*`
-  variable in its environment.** Remove such a variable from the runtime's
-  deployment (only the deploy pipeline's `register.sh` and the proxy use it).
-- **Deploy:** run the proxy and the exporter as separate workloads; allow
-  only the proxy (besides the deploy pipeline and operators) to reach the
-  admin API. `docs/runbooks/restate.md` has the network note and settings.
-- **Alert rules** (none are in the repository; add them to the monitoring
-  system): `agentruntime_restate_invocations_paused > 0` for 5 minutes;
-  `agentruntime_restate_exporter_up == 0`, or absent, for 5 minutes.
+    `agentruntime.restate.exporter.up`,
+    `agentruntime.restate.exporter.scrape_age` and
+    `agentruntime.restate.exporter.scrape_failures{reason=request|status|forbidden|decode}`.
+    It refuses any admin setting.
+  - Both refuse an empty token file. Both read their token files once:
+    **rotating a token needs a restart.** Neither HTTP client uses
+    `HTTP_PROXY`/`HTTPS_PROXY`.
+- **Upgrade: the runtime refuses to start with an admin setting in its
+  environment:** any `RESTATE_ADMIN*` variable, or the restate CLI's
+  `RESTATE_AUTH_TOKEN`, `RESTATE_HOST`, `RESTATE_HOST_SCHEME`,
+  `RESTATE_ENVIRONMENT`, `RESTATE_CLI_CONFIG` or `RESTATE_CLI_CONFIG_HOME`.
+  Remove such a variable from the runtime's deployment. This keeps the
+  credentials out of the runtime; network policy is what keeps it off the
+  admin API.
+- **Deploy:** one proxy and one exporter per Restate cluster, as separate
+  workloads; generate one client token per cluster and mount it into both;
+  give each exporter its cluster's `DEPLOYMENT_ID`; allow only the proxy
+  (besides the deploy pipeline and operators) to reach the admin API.
+  `docs/runbooks/restate.md` has the network note and settings.
+- **Alert rules, per series** (none are in the repository; add them to the
+  monitoring system, and never aggregate across exporters):
+  `agentruntime_restate_invocations_paused > 0` for 5 minutes;
+  `agentruntime_restate_exporter_up == 0` for 5 minutes;
+  `agentruntime_restate_exporter_scrape_age > 300`; and one
+  `absent_over_time(agentruntime_restate_exporter_up{<deployment id label>="<cluster>"}[5m])`
+  per expected cluster, the clusters being the Restate clusters in the
+  deploy inventory (runbook: how to list them).
 - Dashboard `deploy/observe/dashboards/restate.json` (`mise run
-  observe:dashboards:load`). Dev: `mise run dev` starts both; the proxy is on
-  `127.0.0.1:19071` (`AR_RESTATE_QUERY_PROXY_PORT`).
+  observe:dashboards:load`). Dev: `mise run dev` generates the token
+  (`build/dev/secrets/restate-query-proxy.token`) and starts both; the proxy
+  is on `127.0.0.1:19071` (`AR_RESTATE_QUERY_PROXY_PORT`). In dev the
+  runtime can still reach the admin port 19070 directly.
 
 ### Approvals act on the record; signed internal callers (R3 Task 16b)
 

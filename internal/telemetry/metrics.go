@@ -365,6 +365,7 @@ func MetricNames() []string {
 		"agentruntime.restate.exporter.up",
 		"agentruntime.restate.exporter.scrape_age",
 		"agentruntime.restate.query_proxy.refused",
+		"agentruntime.restate.exporter.scrape_failures",
 	}
 }
 
