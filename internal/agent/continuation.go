@@ -141,6 +141,15 @@ func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, []llm.Message
 	if d.w.JS == nil || d.w.Keys == nil {
 		return nil, nil, restate.TerminalErrorf("agent: held state store is not configured")
 	}
+	// Thread/Send is reachable by anyone at the ingress, so the continuation's
+	// decision is a claim, not a fact: the approval record (written only by
+	// RunSignals) must say the same before anything runs (Task 16b, K1). The
+	// check comes before the claim, so a forged continuation never touches
+	// the held state and cannot make a genuine one fail continuation_expired;
+	// a mismatch has nothing to give back.
+	if err := d.checkHeldRecord(c); err != nil {
+		return nil, nil, err
+	}
 	claimed, err := restate.Run(d.ctx, func(rc restate.RunContext) (claimDecision, error) {
 		cctx, cancel := context.WithTimeout(rc, heldStoreTimeout)
 		defer cancel()
@@ -214,15 +223,6 @@ func (d *durableRun) runHeld(c *Continuation, st heldstate.State) ([]llm.Message
 	call, siblings, ok := heldCall(st)
 	if !ok {
 		return nil, nil, restate.ToTerminalError(ErrContinuationExpired)
-	}
-	// Thread/Send is reachable by anyone at the ingress, so the continuation's
-	// decision is a claim, not a fact: the approval record (written only by
-	// RunSignals) must say the same before anything runs (Task 16b, K1). A
-	// mismatch ends the run before the held action was attempted, so the
-	// cleanup gives the claim back and a genuine continuation can still take
-	// it.
-	if err := d.checkHeldRecord(c); err != nil {
-		return nil, nil, err
 	}
 
 	// The held run's label is the continuation's starting label, and its

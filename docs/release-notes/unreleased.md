@@ -64,8 +64,10 @@ whose approval was never decided.
 - **A continuation acts only on the record.** Before it runs or rejects the
   held action, a continuation run reads the held approval's record and
   requires it decided with the continuation's decision, action hash and
-  approver; otherwise it ends `approval_mismatch` and gives the held claim
-  back, so a genuine continuation can still take it.
+  approver; otherwise it ends `approval_mismatch`. The check comes before
+  the run claims the held state, so a forged continuation never takes the
+  claim and a genuine one is never refused `continuation_expired` because of
+  it.
 
 **Journal changes (run workflow, `RunSignals`, `Run/Abandon`, `AppControl`):**
 
@@ -88,8 +90,9 @@ whose approval was never decided.
 4. `AppControl/Cancel` and `AppControl/EndThread` journal a new first step,
    `callerauth.verify` (the verification outcome).
 5. A continuation run journals a new step, `continuation.approval_record`
-   (the held approval's record), after its claim and before the re-check of
-   the held action.
+   (the held approval's record), as its first step: before the held-state
+   claim step, which used to come first. A mismatch now journals no claim
+   and no unclaim step.
 
 Runs and invocations in flight across this deploy may hit a Restate journal
 mismatch on replay. **Before deploying, drain in-flight runs (a run waiting

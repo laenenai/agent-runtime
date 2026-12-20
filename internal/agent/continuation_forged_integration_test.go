@@ -3,6 +3,8 @@ package agent_test
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,7 +85,7 @@ func (w *cancelWorld) decideHeld(t *testing.T, runID string, asked approvalAsked
 // TestForgedContinuationOfUndecidedHeldRefused (R3 Task 16b, K1): a
 // continuation sent straight to Thread/Send for a held approval that was never
 // decided does not run the held action; the run ends approval_mismatch, the
-// claim is given back, the approval stays held, and a genuine continuation
+// held state is never claimed, the approval stays held, and a genuine continuation
 // then runs the action once.
 func TestForgedContinuationOfUndecidedHeldRefused(t *testing.T) {
 	if testing.Short() {
@@ -117,7 +119,7 @@ func TestForgedContinuationOfUndecidedHeldRefused(t *testing.T) {
 // TestForgedContinuationDecidedMismatchRefused (R3 Task 16b, K1): a decided
 // record authorises only the continuation that matches it. A forged
 // continuation whose decision or approver differs from the record does not
-// run the held action and gives the claim back.
+// run the held action and never claims the held state.
 func TestForgedContinuationDecidedMismatchRefused(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -142,5 +144,68 @@ func TestForgedContinuationDecidedMismatchRefused(t *testing.T) {
 			}
 			w.requireHeldUnclaimed(t, runID)
 		})
+	}
+}
+
+// TestForgedContinuationNeverTakesTheClaim (R3 Task 16b, Kin's approval
+// note): a forged continuation is refused before it claims the held state, so
+// a genuine continuation sent while the forged one is still in flight is
+// unaffected: it claims, runs the tool once and finishes normally. The
+// first claim in this test is held open for a while; if the forged run got
+// to claim, the genuine one would be refused continuation_expired.
+func TestForgedContinuationNeverTakesTheClaim(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool, _ := newContinuationWorld(t, contOpts{})
+	runID, mjti, asked := w.holdRun(t)
+
+	claimed := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	releaseFn := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+	var first atomic.Bool
+	restore := agent.SetAfterContinuationClaimForTest(func() error {
+		if first.CompareAndSwap(false, true) {
+			claimed <- struct{}{}
+			select {
+			case <-release:
+			case <-time.After(20 * time.Second):
+			}
+		}
+		return nil
+	})
+	t.Cleanup(restore)
+
+	forged := w.forgeContinuation(t, runID, asked, "approve", destructiveApprover)
+	forgedEnded := make(chan error, 1)
+	go func() {
+		var out agent.RunOutput
+		forgedEnded <- waitWorkflowOutput(w.ctx, t, w.ing, forged, &out)
+	}()
+	// Either the forged run ends (refused before any claim) or it claims and
+	// holds the claim open.
+	select {
+	case err := <-forgedEnded:
+		if err == nil || !strings.Contains(err.Error(), "approval_mismatch") {
+			t.Fatalf("forged continuation ended with %v, want approval_mismatch", err)
+		}
+	case <-claimed:
+		t.Log("the forged continuation claimed the held state")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the forged continuation neither ended nor claimed")
+	}
+
+	genuine, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	releaseFn()
+	if err != nil {
+		t.Fatalf("genuine continuation sent while the forged one was in flight: %v", err)
+	}
+	if out := w.waitRunOutput(t, genuine); out.Final != "done" {
+		t.Errorf("genuine continuation Final = %q, want done", out.Final)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want 1", got)
 	}
 }
