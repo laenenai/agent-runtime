@@ -2833,7 +2833,8 @@ matters to that app's API.
       A run that ends `cancelled` **does** emit `run_stopped`: reason
       `stopped_by_app` for the app's `cancel_run`, `thread_ended` for its
       `end_thread`, `stopped_by_operator` for an
-      operator's cancel of that single run; Kin treats it as idempotent with
+      operator's or the tenant's own direct cancel of that single run
+      (`CancelRun`; Change P-5); Kin treats it as idempotent with
       its own cancel record (the run still does not land, §12.5). An
       operator's kill switch (the `runs` or `model` stop switch) is not a
       cancel: such a run ends with reason `policy` (outcome `stopped`) and
@@ -3456,3 +3457,12 @@ subjects. Kin accepted this erratum with two additions.
 | The change | §10 Lifetime and retries: a re-signed copy (same seq) also makes the runtime finish any step of that command a failed first attempt left undone, and the runtime answers only after those steps are done or durably scheduled. Its answer follows the Ordering rule: for an equal seq, `stale` means this command is already in effect (including any steps the retry finished); Kin stops re-signing it and ends that outbox entry as success, not as superseded. §10 Ordering, §13 (Kin's controls) and §14 (control ordering, run cancel) say the same. |
 | Wire | None: no field, value or rule of the wire changes; `ApplyAppControl` still answers `applied` or `stale`. |
 | Conformance | New CAN-10 (§10a, runtime, R3): kill `AppControl/Cancel` after the seq write; a re-signed copy (same seq, new jti) answers `stale` only after the run is cancelled: its record cancelled, any pending or held approval cancelled, or, for a running run, its cancel promise resolved. |
+
+### Change P-5 (2026-12-20): run_stopped reason for a tenant's direct cancel
+
+| Item | Disposition |
+|---|---|
+| The gap | §17 named `stopped_by_operator` only for "an operator's cancel of that single run". A run can also be cancelled by its own tenant directly, through the runtime's `CancelRun` RPC (a user's `/cancel`), which is neither the app's `cancel_run` (§10a, `stopped_by_app`) nor an operator's. §17 did not say which reason such a run's `run_stopped` carries. |
+| The change | §17: `stopped_by_operator` is an operator's or the tenant's own direct cancel of that single run (`CancelRun`), outcome `cancelled`; the run does not land. This is what the runtime already sends. `stopped_by_app` stays reserved for the app's `cancel_run` (P-3) and an operator's kill switch stays `policy` (P-2). |
+| Wire | None: no field, value or rule of the wire changes; P-1's reason list and outcome-by-reason table are unchanged. |
+| Conformance | SIG-14 (unchanged text) is read with this clarification. New SIG-35 (R3): a running run cancelled through `CancelRun` emits `run_stopped` with reason `stopped_by_operator` and outcome `cancelled`. |

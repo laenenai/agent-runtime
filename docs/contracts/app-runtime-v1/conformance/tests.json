@@ -2693,6 +2693,14 @@
       "then": "a running run ended by an ApplyAppControl stop (of its thread, or of the tool of a continuation's held action) emits run_stopped with reason policy and outcome stopped, never stopped_by_app; a run ended by cancel_run still emits stopped_by_app with outcome cancelled (Change P-3)"
     },
     {
+      "id": "SIG-35",
+      "section": "17",
+      "side": "runtime",
+      "phase": "R3",
+      "status": "stub",
+      "then": "a running run cancelled through the runtime's CancelRun RPC (the tenant's own direct cancel) emits run_stopped with reason stopped_by_operator and outcome cancelled, and does not land (Change P-5)"
+    },
+    {
       "id": "AUD-5",
       "section": "2.6",
       "side": "both",
