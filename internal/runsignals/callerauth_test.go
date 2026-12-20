@@ -31,11 +31,13 @@ type callerWorld struct {
 	clock       *atomic.Int64
 }
 
-func newCallerWorld(t *testing.T, ctx context.Context) *callerWorld {
+func newCallerWorld(t *testing.T) *callerWorld {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("needs Docker for Restate")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	_, js := testenv.NATS(t)
 	approvals, err := approvalstate.Open(ctx, js)
 	if err != nil {
@@ -119,7 +121,7 @@ func mustJSON(t *testing.T, v any) []byte {
 func TestUnsignedTransitionRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	w := newCallerWorld(t, ctx)
+	w := newCallerWorld(t)
 	unsigned := w.ing
 	unsigned.Caller = nil
 	var res runsignals.TransitionResult
@@ -141,7 +143,7 @@ func TestUnsignedTransitionRefused(t *testing.T) {
 func TestSignedTransitionRefusals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	w := newCallerWorld(t, ctx)
+	w := newCallerWorld(t)
 	body := mustJSON(t, w.decideInput())
 	apigw := callerauthtest.Signer(callerauth.RoleAPIGW)
 	bridge := callerauthtest.Signer(callerauth.RoleBridge)
@@ -177,7 +179,7 @@ func TestSignedTransitionRefusals(t *testing.T) {
 func TestReplayedCallerTokenRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	w := newCallerWorld(t, ctx)
+	w := newCallerWorld(t)
 	// A transition that changes nothing (the record is not held) so the
 	// first, accepted call leaves the record pending.
 	in := runsignals.TransitionInput{ApprovalKey: w.approvalKey, From: approvalstate.StateHeld, To: approvalstate.StateExpired, Author: "sweeper:1"}
@@ -201,7 +203,7 @@ func TestReplayedCallerTokenRefused(t *testing.T) {
 func TestCallerVerificationJournaled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	w := newCallerWorld(t, ctx)
+	w := newCallerWorld(t)
 	var failed atomic.Bool
 	restore := runsignals.SetAfterTransitionKVWriteForTest(func(string, bool) error {
 		if failed.CompareAndSwap(false, true) {
@@ -228,7 +230,7 @@ func TestCallerVerificationJournaled(t *testing.T) {
 func TestPublicTransitionRefusesBinding(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	w := newCallerWorld(t, ctx)
+	w := newCallerWorld(t)
 	in := w.decideInput()
 	in.Binding = &runsignals.Binding{Iss: "https://evil.example", Thread: "t", AT: "at"}
 	var res runsignals.TransitionResult
@@ -245,7 +247,7 @@ func TestPublicTransitionRefusesBinding(t *testing.T) {
 func TestTransitionInternalAndRearmPrivate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	w := newCallerWorld(t, ctx)
+	w := newCallerWorld(t)
 	var res runsignals.TransitionResult
 	err := w.ing.Call(ctx, "RunSignals", w.objKey, "TransitionInternal", w.decideInput(), &res)
 	var httpErr *restatex.HTTPError

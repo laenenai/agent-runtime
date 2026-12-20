@@ -276,7 +276,7 @@ func (w *RunWorkflow) abandonSignals(ctx restate.WorkflowSharedContext, runID st
 		if err != nil {
 			return err
 		}
-		res, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").Request(runsignals.TransitionInput{
+		res, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "TransitionInternal").Request(runsignals.TransitionInput{
 			ApprovalKey: approvalKey,
 			From:        approvalstate.StatePending,
 			To:          approvalstate.StateCancelled,

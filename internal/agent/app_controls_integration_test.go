@@ -19,6 +19,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
@@ -276,18 +277,17 @@ func TestStopDuringApprovalWaitBlocksTool(t *testing.T) {
 			w.Pub = events.NewPublisher(js)
 			w.Audit = js
 			w.AppControls = store
-			h := startAppLimitsRun(t, w, settings, in)
+			_, signalsDef := withApprovalRecords(t, w, js)
+			h := startAppLimitsRun(t, w, settings, in, signalsDef)
 
 			asked := waitApprovalRequest(ctx, t, h.js, in.RunID)
 			cmd := appStopCommand(settings, tc.target(settings), "stop during approval")
 			if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 				t.Fatalf("ApplyStop: %v", err)
 			}
-			if err := h.ing.ResolveAwakeable(ctx, asked.ApprovalID, map[string]any{
-				"approved": true, "by": "tester",
-			}); err != nil {
-				t.Fatalf("ResolveAwakeable: %v", err)
-			}
+			// The approval is granted on its record (Task 16b: the run acts
+			// only on the record) after the stop.
+			decideRecord(ctx, t, h.ing, tk, in.RunID, asked.ApprovalID, "approve", "approve:stop-during-wait", "")
 			out := h.finish(ctx, t, in.RunID)
 			if got := tool.calls.Load(); got != 0 {
 				t.Errorf("write_note ran %d times, want 0: the stop must apply before the tool", got)
@@ -375,7 +375,7 @@ func TestAppStopCancelsPendingApproval(t *testing.T) {
 			ing := testenv.RestateEndpoint(t,
 				restate.Reflect(w),
 				restate.Reflect(&appSettingsThread{}),
-				restate.Reflect(&runsignals.Object{Approvals: approvals}),
+				restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
 			)
 			w.Ingress = &ing
 			startInflightStopper(ctx, t, watcher, &ing)

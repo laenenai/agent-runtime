@@ -32,6 +32,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/keyring"
@@ -71,7 +72,24 @@ type flakyRunSignals struct {
 
 func (*flakyRunSignals) ServiceName() string { return "RunSignals" }
 
+// Transition is the public handler: the flaky checks, then the real (signed)
+// Transition.
 func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.TransitionInput) (runsignals.TransitionResult, error) {
+	return f.flaky(ctx, in, f.real.Transition)
+}
+
+// TransitionInternal is the ingress-private handler the run and AppControl
+// call: the same flaky checks, then the real TransitionInternal.
+func (f *flakyRunSignals) TransitionInternal(ctx restate.ObjectContext, in runsignals.TransitionInput) (runsignals.TransitionResult, error) {
+	return f.flaky(ctx, in, f.real.TransitionInternal)
+}
+
+// Rearm passes through to the real object.
+func (f *flakyRunSignals) Rearm(ctx restate.ObjectContext, in runsignals.RearmInput) (approvalstate.Record, error) {
+	return f.real.Rearm(ctx, in)
+}
+
+func (f *flakyRunSignals) flaky(ctx restate.ObjectContext, in runsignals.TransitionInput, next func(restate.ObjectContext, runsignals.TransitionInput) (runsignals.TransitionResult, error)) (runsignals.TransitionResult, error) {
 	if raw, err := json.Marshal(in); err == nil {
 		f.inputsMu.Lock()
 		f.inputs = append(f.inputs, raw)
@@ -86,7 +104,7 @@ func (f *flakyRunSignals) Transition(ctx restate.ObjectContext, in runsignals.Tr
 		return runsignals.TransitionResult{}, restate.ToTerminalError(errors.New("the signal store is unavailable"),
 			restate.WithErrorCode(http.StatusServiceUnavailable))
 	}
-	return f.real.Transition(ctx, in)
+	return next(ctx, in)
 }
 
 func (f *flakyRunSignals) Enqueue(ctx restate.ObjectContext, in runsignals.EnqueueInput) error {
@@ -262,7 +280,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 
 	reader := &toggleApprovalStore{Store: approvals}
 	runControls := &toggleCancelStore{Store: store}
-	signals := &flakyRunSignals{real: &runsignals.Object{Approvals: approvals}}
+	signals := &flakyRunSignals{real: &runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}}
 	resolver := &lateResolver{}
 	keysDown := &atomic.Bool{}
 	var keys keyring.KeyManager = &toggleKeyManager{KeyManager: testenv.Keys(t), down: keysDown}

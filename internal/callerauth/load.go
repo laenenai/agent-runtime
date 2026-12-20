@@ -160,6 +160,7 @@ func readBao(ctx context.Context, path string, out any) error {
 	endpoint := strings.TrimRight(addr, "/") + "/v1/" + strings.TrimLeft(path, "/")
 	ctx, cancel := context.WithTimeout(ctx, baoTimeout)
 	defer cancel()
+	//nolint:gosec // BAO_ADDR is operator configuration, never request data
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("callerauth: bao request: %w", err)

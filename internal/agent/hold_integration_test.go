@@ -21,6 +21,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/keyring"
@@ -814,7 +815,7 @@ func newHoldHarness(t *testing.T, opts holdHarnessOpts) *holdHarness {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&appSettingsThread{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
 	)
 	w.Ingress = &ing
 

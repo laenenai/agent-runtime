@@ -30,6 +30,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -152,7 +153,7 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 	)
@@ -388,8 +389,11 @@ func TestDestructiveNeedsPhrase(t *testing.T) {
 }
 
 // TestDestructiveCannotBypassGateway proves the run itself refuses a
-// destructive action whose awakeable was resolved without the phrase, so a
-// path that skips the gateway still cannot make the tool run.
+// destructive action whose approval was decided without the phrase, so a
+// path that skips the gateway still cannot make the tool run. Since Task 16b
+// the run acts on the approval record, never on the awakeable's payload, so
+// the bypass is a decision written straight through the signed
+// RunSignals/Transition (no gateway phrase check) and then a wake.
 func TestDestructiveCannotBypassGateway(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -407,7 +411,26 @@ func TestDestructiveCannotBypassGateway(t *testing.T) {
 	r.send(ctx, t)
 
 	asked := waitApprovals(ctx, t, r.js, r.runID, 1)[0]
-	if err := r.ing.ResolveAwakeable(ctx, asked.ApprovalID,
+	objKey, err := runsignals.ObjectKey(gatewayTenantKey, r.runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvalKey, err := approvalstate.Key(gatewayTenantKey, r.runID, asked.ApprovalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decided runsignals.TransitionResult
+	if err := r.ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey: approvalKey,
+		From:        approvalstate.StatePending,
+		To:          approvalstate.StateDecided,
+		Author:      "approve:bypass-jti",
+		Decision:    "approve",
+		Approver:    destructiveApprover,
+	}, &decided); err != nil || !decided.Won {
+		t.Fatalf("Transition pending->decided without the phrase = %+v, %v", decided, err)
+	}
+	if err := r.ing.ResolveAwakeable(ctx, decided.Current.WakeID(asked.ApprovalID),
 		map[string]any{"approved": true, "by": "u1"}); err != nil {
 		t.Fatalf("ResolveAwakeable: %v", err)
 	}

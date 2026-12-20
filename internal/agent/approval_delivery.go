@@ -44,8 +44,10 @@ type ApprovalDeliveryExhausted struct {
 
 // ApprovalDelivery is the Restate service the gateway calls one-way after it
 // wins the approval decision CAS. Deliver reads the decided approval record
-// (never the gateway's request) and resolves the run's awakeable with the
-// stored decision, retrying 10 times with 1 s doubling to a 60 s cap.
+// (never the gateway's request) and resolves the awakeable the record names
+// (the run's re-armed one, else the approval id) with the stored decision,
+// retrying 10 times with 1 s doubling to a 60 s cap. The payload is advisory:
+// the run re-reads the record and acts only on it (Task 16b).
 type ApprovalDelivery struct {
 	Approvals *approvalstate.Store
 	Resolver  AwakeableResolver
@@ -86,7 +88,7 @@ func (s *ApprovalDelivery) Deliver(ctx restate.Context, approvalKey string) erro
 	_, err = restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
 		callCtx, cancel := context.WithTimeout(rc, approvalDeliveryTimeout)
 		defer cancel()
-		err := s.Resolver.ResolveAwakeable(callCtx, approvalID, payload)
+		err := s.Resolver.ResolveAwakeable(callCtx, rec.WakeID(approvalID), payload)
 		var httpErr *restatex.HTTPError
 		if errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict {
 			return struct{}{}, nil

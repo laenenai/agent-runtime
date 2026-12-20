@@ -292,7 +292,9 @@ func stopAppInFlight(ctx context.Context, stop *controls.AppStop, ing Ingress) {
 			continue
 		}
 		if res.Won {
-			if err := ing.ResolveAwakeable(callCtx, e.approval.id, approvalDecision{
+			// The payload is advisory: the run acts on the cancelled record.
+			// The record names the awakeable the run waits on now.
+			if err := ing.ResolveAwakeable(callCtx, res.Current.WakeID(e.approval.id), approvalDecision{
 				Approved:     false,
 				StoppedByApp: true,
 				StopKind:     stop.Kind,

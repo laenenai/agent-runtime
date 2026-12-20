@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -466,7 +468,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	// an operator stops the tool. The awakeable is the only way to interrupt a
 	// durable wait, and tracking starts before the request is visible so a
 	// switch can never arrive between the two.
-	done := d.trackApproval(call.Name, approvalID)
+	done, setWake := d.trackApproval(call.Name, approvalID)
 	defer done()
 
 	// The wait is measured against the run's active seconds: limits.seconds
@@ -558,7 +560,7 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	}
 
 	if approvalEnabled {
-		decision, got, timedOut, undeliverable, err := d.waitApprovalRecord(awakeable, approvalID, wait, waitStarted)
+		decision, got, timedOut, undeliverable, err := d.waitApprovalRecord(call, awakeable, approvalID, wait, waitStarted, setWake)
 		if err != nil {
 			if errors.Is(err, errCancelled) {
 				if pubErr := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); pubErr != nil {
@@ -659,11 +661,16 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
 	}
 
-	first, terr := restate.WaitFirst(d.ctx, awakeable, restate.After(d.ctx, wait))
+	// A run without an approval record has no authority a resolve could
+	// point to: an awakeable payload is never acted on. The only answer it
+	// takes is an operator's tool switch, re-read from the controls in a
+	// journaled step; any other wake is spurious and the run waits again on
+	// a fresh awakeable (Task 16b).
+	decision, got, terr := d.waitApprovalNoRecord(call, awakeable, wait, setWake)
 	if terr != nil {
-		return "", "", fmt.Errorf("agent: wait for approval of %s: %w", call.Name, terr)
+		return "", "", terr
 	}
-	if first != awakeable {
+	if !got {
 		// The timer won: an unanswered request is a denial, not a failure.
 		if cancelled, cerr := d.checkCancelled(); cerr != nil {
 			return "", "", cerr
@@ -687,10 +694,6 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 		return approvalOutcomeTimeout, approvalTimeoutContent(wait), nil
 	}
 
-	decision, terr := awakeable.Result()
-	if terr != nil {
-		return "", "", fmt.Errorf("agent: approval of %s: %w", call.Name, terr)
-	}
 	if cancelled, cerr := d.checkCancelled(); cerr != nil {
 		return "", "", cerr
 	} else if cancelled {
@@ -713,7 +716,8 @@ func (d *durableRun) approvalStateKey(approvalID string) (string, error) {
 }
 
 // transitionApproval makes one approval state transition through the
-// RunSignals object, the only writer of approval records (W3-2), together with
+// RunSignals object (its ingress-private TransitionInternal), the only writer
+// of approval records (W3-2), together with
 // its signals: approval_requested for the creation, approval_resolved with the
 // target state otherwise. The call is journaled by Restate as a call from the
 // run's handler, never inside restate.Run.
@@ -730,7 +734,7 @@ func (d *durableRun) transitionApproval(approvalID, from, to, author, decision, 
 	if err != nil {
 		return runsignals.TransitionResult{}, err
 	}
-	res, err := restate.Object[runsignals.TransitionResult](d.ctx, "RunSignals", objKey, "Transition").Request(runsignals.TransitionInput{
+	res, err := restate.Object[runsignals.TransitionResult](d.ctx, "RunSignals", objKey, "TransitionInternal").Request(runsignals.TransitionInput{
 		ApprovalKey:  approvalKey,
 		From:         from,
 		To:           to,
@@ -781,7 +785,7 @@ func (d *durableRun) cancelApprovalStopping(approvalID, from, reason string) (ru
 			stopReason = reason
 		}
 	}
-	res, err := restate.Object[runsignals.TransitionResult](d.ctx, "RunSignals", objKey, "Transition").Request(runsignals.TransitionInput{
+	res, err := restate.Object[runsignals.TransitionResult](d.ctx, "RunSignals", objKey, "TransitionInternal").Request(runsignals.TransitionInput{
 		ApprovalKey: approvalKey,
 		From:        from,
 		To:          approvalstate.StateCancelled,
@@ -852,16 +856,35 @@ func approvalDeliveryExhaustedPromise(approvalID string) string {
 	return "approval_delivery_exhausted_" + approvalID
 }
 
+// approvalMaxRearms bounds how many unexplained wakes one approval wait
+// re-arms a fresh awakeable for. Past it the run stops listening on an
+// awakeable and relies on the delivery-backstop poll alone, so a caller that
+// keeps resolving guessed awakeable ids cannot grow the journal without bound.
+// It is a variable so a test can reach the bound quickly.
+var approvalMaxRearms = 32
+
 // waitApprovalRecord waits for the awakeable, the timeout timer or a
 // delivery-backstop poll. The poll interval starts at 60 s and doubles to a
 // 15-minute cap; a decided record is acted on at once. The run stops as
 // undeliverable only when delivery is exhausted AND three consecutive poll
 // reads failed.
-func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approvalDecision], approvalID string, wait time.Duration, waitStarted time.Time) (decision approvalDecision, got, timedOut, undeliverable bool, err error) {
+//
+// The awakeable's payload is never acted on (Task 16b): an awakeable id can
+// leak, and the ingress resolves any awakeable for whoever knows its id. A
+// wake re-reads the approval record in a journaled step and acts only on what
+// the record says (decided, cancelled, expired, held). A record still pending
+// is checked for an operator's tool switch, the one answer that changes no
+// record; otherwise the wake is spurious: the run creates a fresh awakeable,
+// registers it on the record through RunSignals/Rearm (so every decider
+// resolves it) and waits again. A forged resolve therefore never consumes the
+// run's wait.
+func (d *durableRun) waitApprovalRecord(call llm.ToolCall, awakeable restate.AwakeableFuture[approvalDecision], approvalID string, wait time.Duration, waitStarted time.Time, setWake func(string)) (decision approvalDecision, got, timedOut, undeliverable bool, err error) {
 	deadline := waitStarted.Add(wait)
 	interval := approvalPollInitial
 	readFailures := 0
 	exhausted := false
+	rearms := 0
+	listening := true
 	exhaustedPromise := restate.Promise[*approvalDeliveryExhausted](d.ctx, approvalDeliveryExhaustedPromise(approvalID))
 	for {
 		now, terr := journaledNow(d.ctx)
@@ -875,7 +898,11 @@ func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approv
 		if remaining := deadline.Sub(now); remaining < delay {
 			delay = remaining
 		}
-		futs := []restate.Future{awakeable, restate.After(d.ctx, delay)}
+		timer := restate.After(d.ctx, delay)
+		futs := []restate.Future{timer}
+		if listening {
+			futs = []restate.Future{awakeable, timer}
+		}
 		if !exhausted {
 			futs = append(futs, exhaustedPromise)
 		}
@@ -886,12 +913,36 @@ func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approv
 		if err := d.stopIfCancelled(); err != nil {
 			return approvalDecision{}, false, false, false, err
 		}
-		if first == awakeable {
-			dec, terr := awakeable.Result()
-			if terr != nil {
-				return approvalDecision{}, false, false, false, fmt.Errorf("agent: approval: %w", terr)
+		if listening && first == awakeable {
+			// The payload (and a rejection) is advisory: only the record
+			// decides.
+			rec, readErr := d.readApprovalRecord(approvalID)
+			if readErr == nil {
+				if dec, g, to, done, rerr := approvalFromRecordState(rec); done || rerr != nil {
+					return dec, g, to, false, rerr
+				}
 			}
-			return dec, true, false, false, nil
+			if stopped, serr := d.operatorStoppedTool(call); serr != nil {
+				return approvalDecision{}, false, false, false, serr
+			} else if stopped {
+				return approvalDecision{Approved: false, By: "operator", Stopped: true}, true, false, false, nil
+			}
+			if rearms >= approvalMaxRearms {
+				listening = false
+				continue
+			}
+			rearms++
+			fresh := restate.Awakeable[approvalDecision](d.ctx)
+			rec, rerr := d.rearmApproval(approvalID, fresh.Id())
+			if rerr != nil {
+				return approvalDecision{}, false, false, false, rerr
+			}
+			awakeable = fresh
+			setWake(fresh.Id())
+			if dec, g, to, done, serr := approvalFromRecordState(rec); done || serr != nil {
+				return dec, g, to, false, serr
+			}
+			continue
 		}
 		if !exhausted && first == exhaustedPromise {
 			exhausted = true
@@ -911,21 +962,111 @@ func (d *durableRun) waitApprovalRecord(awakeable restate.AwakeableFuture[approv
 			}
 		} else {
 			readFailures = 0
-			switch rec.State {
-			case approvalstate.StateDecided:
-				return decisionFromRecord(rec), true, false, false, nil
-			case approvalstate.StateExpired:
-				return approvalDecision{}, false, true, false, nil
-			case approvalstate.StateCancelled:
-				if rec.Outcome == stopAppStopped {
-					return approvalDecision{Approved: false, StoppedByApp: true}, true, false, false, nil
-				}
-				return approvalDecision{}, false, false, false, errCancelled
-			case approvalstate.StateHeld:
-				return approvalDecision{}, false, true, false, nil
+			if dec, g, to, done, rerr := approvalFromRecordState(rec); done || rerr != nil {
+				return dec, g, to, false, rerr
 			}
 		}
 		interval = nextApprovalPollDelay(interval)
+	}
+}
+
+// approvalFromRecordState maps an approval record to the wait's outcome. done
+// is false only for a record still pending, which explains no wake.
+func approvalFromRecordState(rec approvalstate.Record) (decision approvalDecision, got, timedOut, done bool, err error) {
+	switch rec.State {
+	case approvalstate.StateDecided:
+		return decisionFromRecord(rec), true, false, true, nil
+	case approvalstate.StateExpired, approvalstate.StateHeld:
+		return approvalDecision{}, false, true, true, nil
+	case approvalstate.StateCancelled:
+		if rec.Outcome == stopAppStopped {
+			return approvalDecision{Approved: false, StoppedByApp: true}, true, false, true, nil
+		}
+		return approvalDecision{}, false, false, true, errCancelled
+	}
+	return approvalDecision{}, false, false, false, nil
+}
+
+// operatorStoppedTool re-reads, in a journaled step, whether an operator's
+// tool switch now stops call: the in-flight stopper's resolve is only a wake,
+// and this is the authority it points to.
+func (d *durableRun) operatorStoppedTool(call llm.ToolCall) (bool, error) {
+	_, stopped, err := d.stopped(controls.KindTool, call.Name)
+	if err != nil {
+		return false, err
+	}
+	return stopped, nil
+}
+
+// rearmApproval registers the run's fresh awakeable on its pending approval
+// record through RunSignals/Rearm (ingress-private, the single writer). The
+// call is journaled by Restate as a call from the run's handler. It returns
+// the record as stored: one that left pending meanwhile is acted on at once.
+func (d *durableRun) rearmApproval(approvalID, awakeableID string) (approvalstate.Record, error) {
+	approvalKey, err := d.approvalStateKey(approvalID)
+	if err != nil {
+		return approvalstate.Record{}, fmt.Errorf("agent: approval key: %w", err)
+	}
+	objKey, err := runsignals.ObjectKey(d.tenantKey, d.runID)
+	if err != nil {
+		return approvalstate.Record{}, fmt.Errorf("agent: run signals key: %w", err)
+	}
+	rec, err := restate.Object[approvalstate.Record](d.ctx, "RunSignals", objKey, "Rearm").Request(runsignals.RearmInput{
+		ApprovalKey: approvalKey,
+		Awakeable:   awakeableID,
+	})
+	if err != nil {
+		return approvalstate.Record{}, fmt.Errorf("agent: re-arm approval: %w", err)
+	}
+	return rec, nil
+}
+
+// waitApprovalNoRecord is the wait of a run that keeps no approval record (a
+// run whose thread is not an app thread). Nothing can decide such an approval
+// through a record, so a wake is acted on only when an operator's tool switch
+// stops the tool (re-read in a journaled step); every other wake is spurious
+// and the run waits again on a fresh awakeable, up to approvalMaxRearms. got
+// is false when the wait ran out.
+func (d *durableRun) waitApprovalNoRecord(call llm.ToolCall, awakeable restate.AwakeableFuture[approvalDecision], wait time.Duration, setWake func(string)) (approvalDecision, bool, error) {
+	started, err := journaledNow(d.ctx)
+	if err != nil {
+		return approvalDecision{}, false, err
+	}
+	deadline := started.Add(wait)
+	rearms := 0
+	listening := true
+	for {
+		now, err := journaledNow(d.ctx)
+		if err != nil {
+			return approvalDecision{}, false, err
+		}
+		if !now.Before(deadline) {
+			return approvalDecision{}, false, nil
+		}
+		timer := restate.After(d.ctx, deadline.Sub(now))
+		futs := []restate.Future{timer}
+		if listening {
+			futs = []restate.Future{awakeable, timer}
+		}
+		first, terr := restate.WaitFirst(d.ctx, futs...)
+		if terr != nil {
+			return approvalDecision{}, false, fmt.Errorf("agent: wait for approval of %s: %w", call.Name, terr)
+		}
+		if !listening || first != awakeable {
+			continue
+		}
+		if stopped, serr := d.operatorStoppedTool(call); serr != nil {
+			return approvalDecision{}, false, serr
+		} else if stopped {
+			return approvalDecision{Approved: false, By: "operator", Stopped: true}, true, nil
+		}
+		if rearms >= approvalMaxRearms {
+			listening = false
+			continue
+		}
+		rearms++
+		awakeable = restate.Awakeable[approvalDecision](d.ctx)
+		setWake(awakeable.Id())
 	}
 }
 
@@ -1194,9 +1335,14 @@ func approvalTimeoutContent(wait time.Duration) string {
 // cancel closure resolves the awakeable through the ingress, because a durable
 // wait can only be interrupted from outside the run. Without an ingress the
 // approval still works; it just cannot be stopped before its timeout.
-func (d *durableRun) trackApproval(tool, approvalID string) func() {
+//
+// setWake records the awakeable the run re-armed its wait with, so the switch
+// wakes the one the run waits on. The payload the closure sends is advisory:
+// the run re-reads the switch itself.
+func (d *durableRun) trackApproval(tool, approvalID string) (done func(), setWake func(string)) {
+	wake := &wakeRef{id: approvalID}
 	if d.w.Ingress == nil {
-		return func() {}
+		return func() {}, wake.set
 	}
 	ing := d.w.Ingress
 	at := d.threadID
@@ -1213,7 +1359,7 @@ func (d *durableRun) trackApproval(tool, approvalID string) func() {
 	cancel := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 		defer cancel()
-		err := ing.ResolveAwakeable(ctx, approvalID, approvalDecision{
+		err := ing.ResolveAwakeable(ctx, wake.get(), approvalDecision{
 			Approved: false,
 			By:       "operator",
 			Stopped:  true,
@@ -1222,7 +1368,25 @@ func (d *durableRun) trackApproval(tool, approvalID string) func() {
 			slog.Warn("agent: deny stopped approval: ingress", "run", d.runID, "error", err)
 		}
 	}
-	return processInflight.TrackApproval(d.tenantKey.String(), tool, d.runID, at, space, d.approvalSkills(), approvalID, cancel)
+	return processInflight.TrackApproval(d.tenantKey.String(), tool, d.runID, at, space, d.approvalSkills(), approvalID, cancel), wake.set
+}
+
+// wakeRef is the awakeable a tracked approval wait listens on now.
+type wakeRef struct {
+	mu sync.Mutex
+	id string
+}
+
+func (w *wakeRef) get() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.id
+}
+
+func (w *wakeRef) set(id string) {
+	w.mu.Lock()
+	w.id = id
+	w.mu.Unlock()
 }
 
 // approvalSkills is the set of skills the run is subject to, for app stops that

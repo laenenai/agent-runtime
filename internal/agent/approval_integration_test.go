@@ -155,7 +155,9 @@ func replayEvents(ctx context.Context, t *testing.T, js jetstream.JetStream, run
 }
 
 // TestApprovalApproved proves an approved write runs, and that the answer is
-// recorded in the event stream before the tool is called.
+// recorded in the event stream before the tool is called. Since Task 16b the
+// approval is answered the only way the run acts on: a signed app decision
+// through the gateway, which writes the approval record and delivers it.
 func TestApprovalApproved(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -163,9 +165,8 @@ func TestApprovalApproved(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	r := startApprovalRun(t)
-	r.send(ctx, t)
-	asked := waitApprovalRequest(ctx, t, r.js, r.runID)
+	h := startOrderingHarness(t, orderingOpts{waitSeconds: 600})
+	asked := waitApprovalRequest(ctx, t, h.js, h.runID)
 	if asked.ApprovalID == "" {
 		t.Fatal("approval.requested carries an empty approval id")
 	}
@@ -179,33 +180,33 @@ func TestApprovalApproved(t *testing.T) {
 		t.Errorf("approval.requested arguments = %s, want the tool arguments", asked.Arguments)
 	}
 
-	if err := r.ing.ResolveAwakeable(ctx, asked.ApprovalID,
-		map[string]any{"approved": true, "by": "tester"}); err != nil {
-		t.Fatalf("ResolveAwakeable: %v", err)
+	if err := h.decide(ctx, t, asked.ApprovalID, asked.ActionHash, true); err != nil {
+		t.Fatalf("Approve: %v", err)
 	}
 
 	var out agent.RunOutput
-	if err := waitWorkflowOutput(ctx, t, r.ing, r.runID, &out); err != nil {
+	if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
 		t.Fatalf("WorkflowOutput: %v", err)
 	}
 	if out.Final != "done" {
 		t.Errorf("Final = %q, want done", out.Final)
 	}
-	if got := r.tool.calls.Load(); got != 1 {
+	if got := h.tool.calls.Load(); got != 1 {
 		t.Errorf("write_note ran %d times, want 1", got)
 	}
 	if !messagesContain(out.Messages, "note created") {
 		t.Errorf("the model did not see the tool result: %+v", out.Messages)
 	}
 
-	evs := replayEvents(ctx, t, r.js, r.runID)
+	evs := replayEvents(ctx, t, h.js, h.runID)
 	if !hasResolved(evs, asked.ApprovalID, true, "") {
 		t.Errorf("events lack an approved approval.resolved for %s", asked.ApprovalID)
 	}
 }
 
 // TestApprovalDenied proves a denied tool never runs, and that the model is
-// told the user denied it rather than that it failed.
+// told the user denied it rather than that it failed. The denial is a signed
+// app decision through the gateway (Task 16b).
 func TestApprovalDenied(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -213,12 +214,48 @@ func TestApprovalDenied(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
+	h := startOrderingHarness(t, orderingOpts{waitSeconds: 600})
+	asked := waitApprovalRequest(ctx, t, h.js, h.runID)
+	if err := h.decide(ctx, t, asked.ApprovalID, asked.ActionHash, false); err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+
+	var out agent.RunOutput
+	if err := waitWorkflowOutput(ctx, t, h.ing, h.runID, &out); err != nil {
+		t.Fatalf("WorkflowOutput: %v", err)
+	}
+	if got := h.tool.calls.Load(); got != 0 {
+		t.Errorf("the denied write_note ran %d times, want 0", got)
+	}
+	if !messagesContain(out.Messages, "the user denied this action") {
+		t.Errorf("the model did not see the denial: %+v", out.Messages)
+	}
+
+	evs := replayEvents(ctx, t, h.js, h.runID)
+	if !hasResolved(evs, asked.ApprovalID, false, "denied") {
+		t.Errorf("events lack a denied approval.resolved with reason denied")
+	}
+}
+
+// TestLegacyApprovalForgedResolveIgnored (R3 Task 16b): a run that keeps no
+// approval record (a legacy, non-app thread) is not approved or denied by a
+// resolve of its awakeable: the tool never runs, and the wait ends only by its
+// timeout.
+func TestLegacyApprovalForgedResolveIgnored(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	restore := agent.SetApprovalTimeoutForTest(5 * time.Second)
+	t.Cleanup(restore)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
 	r := startApprovalRun(t)
 	r.send(ctx, t)
 	asked := waitApprovalRequest(ctx, t, r.js, r.runID)
 	if err := r.ing.ResolveAwakeable(ctx, asked.ApprovalID,
-		map[string]any{"approved": false, "by": "tester"}); err != nil {
-		t.Fatalf("ResolveAwakeable: %v", err)
+		map[string]any{"approved": true, "by": "attacker"}); err != nil {
+		t.Fatalf("forged ResolveAwakeable: %v", err)
 	}
 
 	var out agent.RunOutput
@@ -226,15 +263,17 @@ func TestApprovalDenied(t *testing.T) {
 		t.Fatalf("WorkflowOutput: %v", err)
 	}
 	if got := r.tool.calls.Load(); got != 0 {
-		t.Errorf("the denied write_note ran %d times, want 0", got)
+		t.Errorf("write_note ran %d times after a forged approval, want 0", got)
 	}
-	if !messagesContain(out.Messages, "the user denied this action") {
-		t.Errorf("the model did not see the denial: %+v", out.Messages)
+	if !messagesContain(out.Messages, "no approval within") {
+		t.Errorf("the model was not told the approval timed out: %+v", out.Messages)
 	}
-
 	evs := replayEvents(ctx, t, r.js, r.runID)
-	if !hasResolved(evs, asked.ApprovalID, false, "denied") {
-		t.Errorf("events lack a denied approval.resolved with reason denied")
+	if !hasResolved(evs, asked.ApprovalID, false, "timeout") {
+		t.Errorf("events lack a timeout approval.resolved for %s", asked.ApprovalID)
+	}
+	if hasResolved(evs, asked.ApprovalID, true, "") {
+		t.Errorf("the forged approval was recorded as approved")
 	}
 }
 
@@ -293,7 +332,11 @@ func TestApprovalRequestedCarriesActionHash(t *testing.T) {
 	settings.ApprovalHoldSeconds = 0
 	in := appRunInput(settings, "run-action-hash", time.Now().Unix())
 	w := appRunWorkflow(llmSrv, tools.NewRegistry(tool))
-	h := startAppLimitsRun(t, w, settings, in)
+	_, js := testenv.NATS(t)
+	w.Pub = events.NewPublisher(js)
+	w.Audit = js
+	_, signalsDef := withApprovalRecords(t, w, js)
+	h := startAppLimitsRun(t, w, settings, in, signalsDef)
 
 	asked := waitApprovalRequest(ctx, t, h.js, in.RunID)
 	wantHash, err := appauth.ActionHash("mcp_notes_delete", json.RawMessage(`{"id":"7"}`))
@@ -313,13 +356,10 @@ func TestApprovalRequestedCarriesActionHash(t *testing.T) {
 		t.Errorf("approval.requested phrase = %q, want delete 7", asked.Phrase)
 	}
 
+	// The decision is written on the approval record (Task 16b: the run acts
+	// only on the record); its author carries the signing command's jti.
 	const commandJTI = "appr-command-jti-1"
-	if err := h.ing.ResolveAwakeable(ctx, asked.ApprovalID, map[string]any{
-		"approved": true, "by": "u1", "confirmation": "delete 7",
-		"approver": "idn_approver_1", "command_jti": commandJTI,
-	}); err != nil {
-		t.Fatalf("ResolveAwakeable: %v", err)
-	}
+	decideRecord(ctx, t, h.ing, in.TenantKey, in.RunID, asked.ApprovalID, "approve", "approve:"+commandJTI, "delete 7")
 	out := h.finish(ctx, t, in.RunID)
 	if out.Final != "done" {
 		t.Errorf("Final = %q, want done", out.Final)

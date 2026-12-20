@@ -101,6 +101,11 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}
+	// The run is a legacy (non-app) run, which keeps no approval record: since
+	// Task 16b nothing can decide its approval through its awakeable, so its
+	// write_note ends by the approval timeout, shortened here.
+	restore := agent.SetApprovalTimeoutForTest(3 * time.Second)
+	t.Cleanup(restore)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -147,11 +152,7 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 		}, &send); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	asked := waitApprovalRequest(ctx, t, js, send.RunID)
-	if err := ing.ResolveAwakeable(ctx, asked.ApprovalID,
-		map[string]any{"approved": false, "by": "tester"}); err != nil {
-		t.Fatalf("ResolveAwakeable: %v", err)
-	}
+	waitApprovalRequest(ctx, t, js, send.RunID)
 	var out agent.RunOutput
 	if err := waitWorkflowOutput(ctx, t, &ing, send.RunID, &out); err != nil {
 		t.Fatalf("WorkflowOutput: %v", err)
@@ -209,8 +210,8 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 			t.Errorf("%s kind = %q, want %q", want.name, use.Kind, want.kind)
 		}
 	}
-	if use := byName["write_note"]; use.Approval != "denied" || !use.IsError {
-		t.Errorf("write_note use = %+v, want a denied error result", use)
+	if use := byName["write_note"]; use.Approval != "timeout" || !use.IsError {
+		t.Errorf("write_note use = %+v, want an unanswered (timeout) error result", use)
 	}
 	for _, name := range []string{"activate_skill", "bash"} {
 		if use := byName[name]; use.Approval != "none" {

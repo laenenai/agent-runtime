@@ -551,7 +551,8 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 			// Whatever the author, an already-cancelled record counts as done
 			// (W4-1). Wake the waiting run so its post-wait cancel check ends
 			// it as cancelled, and resolve any awakeable this cancel woke.
-			restate.ResolveAwakeable(ctx, approvalID, approvalDecision{
+			// The payload is advisory; the run re-reads the record.
+			restate.ResolveAwakeable(ctx, transition.Current.WakeID(approvalID), approvalDecision{
 				Approved: false,
 				By:       "app",
 			})
@@ -756,7 +757,7 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 			}
 			switch {
 			case transition.Won || transition.Current.State == approvalstate.StateCancelled:
-				restate.ResolveAwakeable(ctx, pending, approvalDecision{
+				restate.ResolveAwakeable(ctx, transition.Current.WakeID(pending), approvalDecision{
 					Approved: false,
 					By:       "app",
 				})
@@ -893,14 +894,14 @@ var (
 	transitionRetryMax = 30 * time.Second
 )
 
-// transitionRetrying calls RunSignals/Transition and, while the object answers
+// transitionRetrying calls RunSignals/TransitionInternal and, while the object answers
 // Unavailable, retries it after a durable sleep (1 s doubling to 30 s). Each
 // try is a new journaled call, so a replay sees the same sequence. Any other
 // error is returned at once.
 func transitionRetrying(ctx restate.Context, objKey string, in runsignals.TransitionInput) (runsignals.TransitionResult, error) {
 	delay := time.Second
 	for attempt := 1; ; attempt++ {
-		res, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "Transition").Request(in)
+		res, err := restate.Object[runsignals.TransitionResult](ctx, "RunSignals", objKey, "TransitionInternal").Request(in)
 		if err == nil {
 			return res, nil
 		}

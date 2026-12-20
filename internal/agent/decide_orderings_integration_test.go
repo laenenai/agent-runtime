@@ -26,6 +26,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -169,7 +170,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&appSettingsThread{}),
-		restate.Reflect(&runsignals.Object{Approvals: approvals}),
+		restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)
@@ -246,19 +247,30 @@ func (h *orderingHarness) approvalKey(t *testing.T, approvalID string) string {
 
 func (h *orderingHarness) approve(ctx context.Context, t *testing.T, approvalID string, actionHash string) error {
 	t.Helper()
+	return h.decide(ctx, t, approvalID, actionHash, true)
+}
+
+// decide answers the approval through the gateway with a signed app command:
+// approve when approved, else reject.
+func (h *orderingHarness) decide(ctx context.Context, t *testing.T, approvalID string, actionHash string, approved bool) error {
+	t.Helper()
 	h.seq++
 	now := time.Now()
+	decision := "approve"
+	if !approved {
+		decision = "reject"
+	}
 	raw := h.app.SignApproval(map[string]any{
 		"tenant": "t1", "thread": "s1", "mjti": "mjti-1",
 		"run": h.runID, "approval": approvalID, "action_hash": actionHash,
-		"approver": destructiveApprover, "decision": "approve", "confirmation": "",
+		"approver": destructiveApprover, "decision": decision, "confirmation": "",
 		"jti": fmt.Sprintf("cmd-order-%d-%d", now.UnixNano(), h.seq),
 		"iat": now.Unix(), "exp": now.Unix() + 300,
 	})
 	_, err := h.runs.Approve(ctx, connect.NewRequest(&v1.ApproveRequest{
 		RunId:       h.runID,
 		ApprovalId:  approvalID,
-		Approved:    true,
+		Approved:    approved,
 		AppApproval: raw,
 	}))
 	return err

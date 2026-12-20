@@ -13,10 +13,13 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -118,7 +121,7 @@ func appRunInput(s appauth.Settings, runID string, msgIAT int64) agent.RunInput 
 
 // startAppLimitsRun registers the run workflow and the settings thread, stores
 // settings, and sends the App run.
-func startAppLimitsRun(t *testing.T, w *agent.RunWorkflow, settings appauth.Settings, in agent.RunInput) *appLimitsHarness {
+func startAppLimitsRun(t *testing.T, w *agent.RunWorkflow, settings appauth.Settings, in agent.RunInput, extra ...restate.ServiceDefinition) *appLimitsHarness {
 	t.Helper()
 
 	var js jetstream.JetStream
@@ -132,10 +135,11 @@ func startAppLimitsRun(t *testing.T, w *agent.RunWorkflow, settings appauth.Sett
 	default:
 		_, js = testenv.NATS(t)
 	}
-	ing := testenv.RestateEndpoint(t,
+	defs := append([]restate.ServiceDefinition{
 		restate.Reflect(w),
 		restate.Reflect(&appSettingsThread{}),
-	)
+	}, extra...)
+	ing := testenv.RestateEndpoint(t, defs...)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), in.ThreadID)
@@ -621,5 +625,52 @@ func TestAppMaxRunAge(t *testing.T) {
 	}
 	if got := modelCalls.Load(); got != 0 {
 		t.Errorf("model calls = %d, want 0: the run was already past its maximum age", got)
+	}
+}
+
+// withApprovalRecords gives an app-limits workflow an approval store, so its
+// approvals keep a record a decision can be written to (Task 16b: the run acts
+// only on the record), and returns the RunSignals object to register with it.
+// js must be the workflow's stream.
+func withApprovalRecords(t *testing.T, w *agent.RunWorkflow, js jetstream.JetStream) (*approvalstate.Store, restate.ServiceDefinition) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	approvals, err := approvalstate.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("approvalstate.Open: %v", err)
+	}
+	w.Approvals = approvals
+	return approvals, restate.Reflect(&runsignals.Object{Approvals: approvals, Callers: callerauthtest.Verifier()})
+}
+
+// decideRecord decides a pending approval the way a signed caller does: the
+// signed RunSignals/Transition writes the decision on the record, then the
+// awakeable the record names is resolved (the payload is advisory). author is
+// "approve:<command jti>".
+func decideRecord(ctx context.Context, t *testing.T, ing *restatex.Ingress, tk tenancy.Key, runID, approvalID, decision, author, confirmation string) {
+	t.Helper()
+	objKey, err := runsignals.ObjectKey(tk, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvalKey, err := approvalstate.Key(tk, runID, approvalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res runsignals.TransitionResult
+	if err := ing.Call(ctx, "RunSignals", objKey, "Transition", runsignals.TransitionInput{
+		ApprovalKey:  approvalKey,
+		From:         approvalstate.StatePending,
+		To:           approvalstate.StateDecided,
+		Author:       author,
+		Decision:     decision,
+		Approver:     "idn_approver_1",
+		Confirmation: confirmation,
+	}, &res); err != nil || !res.Won {
+		t.Fatalf("Transition pending->decided = %+v, %v", res, err)
+	}
+	if err := ing.ResolveAwakeable(ctx, res.Current.WakeID(approvalID), map[string]any{"approved": decision == "approve"}); err != nil {
+		t.Fatalf("ResolveAwakeable: %v", err)
 	}
 }
