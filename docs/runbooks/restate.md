@@ -109,17 +109,59 @@ register` does the same thing if the pipeline already uses it).
   approval awakeable acts only on the approval record, never on the
   awakeable's payload (awakeable ids leak). Provision the caller
   keys and registry before deploying the runtime.
-- Set an explicit ingress request-size limit: `[ingress] request-size-limit`
-  in the Restate 1.8.1 server config, or `RESTATE_INGRESS__REQUEST_SIZE_LIMIT`
-  in its environment (`restate-server --dump-config` shows it under
-  `[ingress]`; the default is `32.0 MiB`). Use `16 MiB`, as
-  `deploy/dev/compose.yaml` does: the gateway caps a conversation at 2 MiB of
-  text, which JSON-escapes to at most 12 MiB, and nothing else the runtime
-  sends through the ingress comes close. A larger body gets a 4xx from the
-  ingress before any handler, the signed gates included, reads it.
+- Set the ingress request-size limit to 16 MiB: see the
+  [deploy checklist](#production-deploy-checklist).
 - Alert on paused invocations (any row of the query in
   [restate-handlers.md](restate-handlers.md#paused-invocations)).
 - Verify after registering: `GET <admin>/deployments` lists the runtime's
   address, `GET <admin>/services/Run` shows the expected retry policy, and
   `GET <admin>/services/RunSignals` lists `Ack` with `"public": false`
   (`restate services describe RunSignals` shows the same).
+
+## Production deploy checklist
+
+The repository has no production deploy config for the Restate server (only
+`deploy/dev/compose.yaml`), so whoever owns the production Restate
+deployment sets and verifies these by hand on every Restate deploy or
+upgrade, and ticks each item off:
+
+- [ ] **Ingress request-size limit is 16 MiB.** Restate 1.8.1 setting
+  `[ingress] request-size-limit` (server default `32.0 MiB`). Set it in the
+  server's config file:
+
+  ```toml
+  [ingress]
+  request-size-limit = "16 MiB"
+  ```
+
+  or in its environment: `RESTATE_INGRESS__REQUEST_SIZE_LIMIT="16 MiB"` (what
+  `deploy/dev/compose.yaml` does). Why 16 MiB: the gateway caps a
+  conversation at 2 MiB of text, which JSON-escapes to at most 12 MiB, and
+  nothing else the runtime sends through the ingress comes close; a larger
+  body is refused before any handler, the signed gates included, reads it.
+
+  **Verify**, on the running server, with the same config file and
+  environment it runs under (for a container: `docker exec <restate>
+  restate-server --dump-config`; add `--config-file <file>` if the server
+  uses one):
+
+  ```sh
+  restate-server --dump-config | grep -A10 '^\[ingress\]' | grep request-size-limit
+  # want: request-size-limit = "16.0 MiB"
+  ```
+
+  The 1.8.1 admin API has no configuration view (its routes are deployments,
+  services, invocations, subscriptions, query, limits, version and health),
+  so `--dump-config` is the check. As a behavioural check, a request body
+  over 16 MiB to the ingress answers `413`:
+
+  ```sh
+  head -c 17000000 /dev/zero > /tmp/big.bin
+  curl -s -o /dev/null -w '%{http_code}\n' -H 'content-type: application/json' \
+    --data-binary @/tmp/big.bin http://<restate-ingress>:8080/ThreadGate/Send
+  # want: 413
+  ```
+- [ ] **Request identity key** is set (`RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE`;
+  [Trust](#trust-between-restate-and-the-runtime)).
+- [ ] **Registered** after the runtime rollout, and verified as described
+  under [Production](#production).

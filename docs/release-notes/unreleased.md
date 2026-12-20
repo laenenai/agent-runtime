@@ -58,7 +58,10 @@ tenant, owner, settings and capability snapshot in their input.
   An unknown handler is refused the same way. Remove any extra entries
   before upgrading.
 - **Ingress request-size limit.** Set the Restate ingress's
-  `request-size-limit` explicitly (16 MiB; `docs/runbooks/restate.md`).
+  `[ingress] request-size-limit` to 16 MiB in production and verify it with
+  `restate-server --dump-config`: the repository has no production Restate
+  config, so this is an item on the production deploy checklist in
+  `docs/runbooks/restate.md`. The dev compose sets it.
 - **`Thread/Send` requires the tenant key.** A turn whose `tenant_key` is
   empty is now refused (400), as one naming another tenant already was.
 
