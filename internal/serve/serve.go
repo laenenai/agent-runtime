@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -32,6 +33,37 @@ type Component interface {
 	Name() string
 	Settings() []settings.Setting
 	Start(ctx context.Context, deps *Shared) (Running, error)
+}
+
+// Standalone is implemented by a component that must run in its own process:
+// "serve all" never selects it, and it is refused alongside any other
+// component (the restate-query-proxy, which alone holds the Restate admin
+// URL, and the restate-exporter).
+type Standalone interface {
+	Standalone() bool
+}
+
+// Configurable is implemented by a component that reads its settings from the
+// serve command's parsed flags before it starts.
+type Configurable interface {
+	Configure(fs *pflag.FlagSet) error
+}
+
+// Configure hands fs to every component in comps that is Configurable.
+func Configure(comps []Component, fs *pflag.FlagSet) error {
+	for _, c := range comps {
+		if cf, ok := c.(Configurable); ok {
+			if err := cf.Configure(fs); err != nil {
+				return fmt.Errorf("serve: configure %s: %w", componentName(c), err)
+			}
+		}
+	}
+	return nil
+}
+
+func isStandalone(c Component) bool {
+	s, ok := c.(Standalone)
+	return ok && s.Standalone()
 }
 
 // Running is one started component. Wait blocks until the component exits; Stop
@@ -228,8 +260,9 @@ func (s *Shared) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// Select resolves serve arguments: "all" selects every registered component,
-// otherwise each argument must name a component. An unknown name is refused with
+// Select resolves serve arguments: "all" selects every registered component
+// that is not Standalone, otherwise each argument must name a component, and a
+// Standalone component must be named alone. An unknown name is refused with
 // ErrUnknownComponent and an empty, mixed or duplicate selection is refused with
 // ErrInvalidSelection.
 func Select(comps []Component, args []string) ([]Component, error) {
@@ -237,7 +270,13 @@ func Select(comps []Component, args []string) ([]Component, error) {
 		return nil, fmt.Errorf("%w: name a component or all", ErrInvalidSelection)
 	}
 	if len(args) == 1 && args[0] == "all" {
-		return append([]Component(nil), comps...), nil
+		all := make([]Component, 0, len(comps))
+		for _, c := range comps {
+			if !isStandalone(c) {
+				all = append(all, c)
+			}
+		}
+		return all, nil
 	}
 	byName := make(map[string]Component, len(comps))
 	for _, c := range comps {
@@ -260,6 +299,13 @@ func Select(comps []Component, args []string) ([]Component, error) {
 		}
 		seen[arg] = true
 		selected = append(selected, c)
+	}
+	if len(selected) > 1 {
+		for _, c := range selected {
+			if isStandalone(c) {
+				return nil, fmt.Errorf("%w: %q runs in its own process, alone", ErrInvalidSelection, c.Name())
+			}
+		}
 	}
 	return selected, nil
 }
