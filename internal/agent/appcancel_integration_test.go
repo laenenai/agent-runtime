@@ -163,7 +163,7 @@ type cancelWorldSender struct {
 }
 
 func (s *cancelWorldSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
-	if service == "Thread" && handler == "Send" && s.beforeSend != nil {
+	if service == agent.ThreadGateServiceName && handler == "Send" && s.beforeSend != nil {
 		if err := s.beforeSend(ctx); err != nil {
 			return err
 		}
@@ -310,6 +310,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 	defs := []restate.ServiceDefinition{
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(signals),
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),

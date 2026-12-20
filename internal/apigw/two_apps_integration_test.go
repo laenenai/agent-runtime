@@ -25,6 +25,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/keyring"
@@ -142,6 +143,7 @@ func startTwoAppsWorld(t *testing.T) *twoAppsWorld {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 	)
 

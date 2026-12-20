@@ -28,6 +28,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -181,6 +182,7 @@ func startOutputWorld(t *testing.T, grants *outputgrant.Uploader) *outputWorld {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 	)

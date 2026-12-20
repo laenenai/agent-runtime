@@ -141,9 +141,10 @@ func (d *durableRun) continueHeld(c *Continuation) ([]llm.Message, []llm.Message
 	if d.w.JS == nil || d.w.Keys == nil {
 		return nil, nil, restate.TerminalErrorf("agent: held state store is not configured")
 	}
-	// Thread/Send is reachable by anyone at the ingress, so the continuation's
-	// decision is a claim, not a fact: the approval record (written only by
-	// RunSignals) must say the same before anything runs (Task 16b, K1). The
+	// The continuation's decision is a claim, not a fact, even though
+	// Thread/Send now takes only a signed apigw caller (Task 16d): the
+	// approval record (written only by RunSignals) must say the same before
+	// anything runs (Task 16b, K1, kept as defence in depth). The
 	// check comes before the claim, so a forged continuation never touches
 	// the held state and cannot make a genuine one fail continuation_expired;
 	// a mismatch has nothing to give back.

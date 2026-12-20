@@ -31,6 +31,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/keyring"
@@ -325,6 +326,7 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 	)
 

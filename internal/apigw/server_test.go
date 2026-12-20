@@ -42,8 +42,10 @@ import (
 )
 
 // call records the last ingress call a fakeSender received.
+// For a ThreadGate call, target is the Thread object key the gate forwards to.
 type call struct {
 	service, key, handler string
+	target                string
 	in                    agent.SendInput
 	err                   error
 }
@@ -69,8 +71,12 @@ func (f *fakeSender) Call(_ context.Context, service, key, handler string, in, o
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.last = call{service: service, key: key, handler: handler}
-	if sendIn, ok := in.(*agent.SendInput); ok {
-		f.last.in = *sendIn
+	switch gi := in.(type) {
+	case agent.GateSendInput:
+		f.last.target = gi.ThreadKey
+		f.last.in = gi.Send
+	case agent.GateEndInput:
+		f.last.target = gi.ThreadKey
 	}
 	f.last.err = f.err
 	if f.err != nil {
@@ -284,8 +290,8 @@ func TestHistoryStructureValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SendMessage: %v", err)
 		}
-		if got := fs.snapshot(); got.service != "Thread" {
-			t.Errorf("Thread was not called for a valid history: %s/%s/%s", got.service, got.key, got.handler)
+		if got := fs.snapshot(); got.service != agent.ThreadGateServiceName {
+			t.Errorf("ThreadGate was not called for a valid history: %s/%s/%s", got.service, got.key, got.handler)
 		}
 	})
 }
@@ -313,8 +319,8 @@ func TestSendMessageStoresDevFiles(t *testing.T) {
 
 	got := fs.snapshot()
 	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
-	if got.service != "Thread" || got.key != wantKey || got.handler != "Send" {
-		t.Errorf("call = %s/%s/%s, want Thread/%s/Send", got.service, got.key, got.handler, wantKey)
+	if got.service != agent.ThreadGateServiceName || got.key != "" || got.target != wantKey || got.handler != "Send" {
+		t.Errorf("call = %s/%s/%s for %s, want ThreadGate//Send for %s", got.service, got.key, got.handler, got.target, wantKey)
 	}
 	if len(got.in.Messages) != 1 || got.in.Messages[0].Content != "count rows" {
 		t.Errorf("messages = %+v, want one user message %q", got.in.Messages, "count rows")
@@ -680,8 +686,8 @@ func TestEndThread(t *testing.T) {
 	}
 	got := fs.snapshot()
 	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
-	if got.service != "Thread" || got.key != wantKey || got.handler != "End" {
-		t.Errorf("call = %s/%s/%s, want Thread/%s/End", got.service, got.key, got.handler, wantKey)
+	if got.service != agent.ThreadGateServiceName || got.key != "" || got.target != wantKey || got.handler != "End" {
+		t.Errorf("call = %s/%s/%s for %s, want ThreadGate//End for %s", got.service, got.key, got.handler, got.target, wantKey)
 	}
 }
 

@@ -37,6 +37,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -236,6 +237,7 @@ func appThreadsEndpoint(t *testing.T) restatex.Ingress {
 	t.Helper()
 	return testenv.RestateEndpoint(t,
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 	)
 }
@@ -483,6 +485,7 @@ func TestCreateThreadLaterVersionFollowsUpdateRules(t *testing.T) {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 	)
 	client := appGateway(t, reg, ing)
@@ -975,6 +978,7 @@ func newSpaceControlsFixture(t *testing.T, llmSrv *httptest.Server, registry *to
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 	)
 	return &spaceControlsFixture{

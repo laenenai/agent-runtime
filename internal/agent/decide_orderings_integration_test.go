@@ -170,6 +170,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&appSettingsThread{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&runsignals.Object{Approvals: approvals}),
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),

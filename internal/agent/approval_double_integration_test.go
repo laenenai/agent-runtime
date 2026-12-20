@@ -153,6 +153,7 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&runsignals.Object{Approvals: approvals}),
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),

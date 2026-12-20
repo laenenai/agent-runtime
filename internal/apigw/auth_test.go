@@ -245,8 +245,8 @@ func TestThreadMismatchRejected(t *testing.T) {
 		t.Fatalf("SendMessage without a thread id: %v", err)
 	}
 	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
-	if got := fs.snapshot(); got.key != wantKey {
-		t.Errorf("Thread key = %q, want %q", got.key, wantKey)
+	if got := fs.snapshot(); got.target != wantKey {
+		t.Errorf("Thread key = %q, want %q", got.target, wantKey)
 	}
 }
 

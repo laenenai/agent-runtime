@@ -40,13 +40,13 @@ import (
 )
 
 // Restate names the App thread handlers use. They address the registered
-// objects, not Go identifiers.
+// objects, not Go identifiers. The handlers that change state
+// (ThreadIndex/Claim, Thread/CreateThread, Thread/PutSettings) are
+// ingress-private and reached through the signed ThreadGate (agent.CallClaim,
+// agent.CallCreateThread, agent.CallPutSettings).
 const (
 	threadIndexService  = "ThreadIndex"
-	threadIndexClaim    = "Claim"
 	threadIndexOwner    = "Owner"
-	createThreadHandler = "CreateThread"
-	putSettingsHandler  = "PutSettings"
 	capabilitiesHandler = "Capabilities"
 )
 
@@ -101,7 +101,7 @@ func (a *api) CreateThread(
 		return nil, err
 	}
 	var owner agent.ThreadOwner
-	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexClaim,
+	if err := agent.CallClaim(ctx, a.sender, internalID,
 		agent.ThreadOwner{Tenant: settings.Tenant, Thread: settings.Thread}, &owner); err != nil {
 		return nil, appIngressError(err, connect.CodeAlreadyExists,
 			"the thread id already belongs to another tenant")
@@ -109,7 +109,7 @@ func (a *api) CreateThread(
 
 	var result agent.PutResult
 	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), internalID)
-	if err := a.sender.Call(ctx, threadService, key, createThreadHandler, agent.CreateThreadInput{
+	if err := agent.CallCreateThread(ctx, a.sender, key, agent.CreateThreadInput{
 		Settings:     settings,
 		Capabilities: snapshot,
 	}, &result); err != nil {
@@ -196,7 +196,7 @@ func (a *api) UpdateThreadSettings(
 	}
 
 	var result agent.PutResult
-	if err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result); err != nil {
+	if err := agent.CallPutSettings(ctx, a.sender, key, settings, &result); err != nil {
 		return nil, appIngressError(err, connect.CodeFailedPrecondition,
 			"the settings version is not newer than the stored one")
 	}
@@ -750,7 +750,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	}
 
 	out := agent.SendOutput{}
-	err = a.sender.Call(ctx, threadService, key, sendHandler, &agent.SendInput{
+	err = agent.CallThreadSend(ctx, a.sender, key, agent.SendInput{
 		RunID:           runID,
 		Messages:        toLLMMessages(req.messages),
 		User:            token.Sub,
@@ -862,7 +862,7 @@ func (a *api) newerSettings(ctx context.Context, token appauth.MessageToken, sto
 // the run then takes the stricter of the two.
 func (a *api) storeNewerSettings(ctx context.Context, key string, settings appauth.Settings) (bool, error) {
 	var result agent.PutResult
-	err := a.sender.Call(ctx, threadService, key, putSettingsHandler, settings, &result)
+	err := agent.CallPutSettings(ctx, a.sender, key, settings, &result)
 	if err == nil {
 		return true, nil
 	}
@@ -1338,7 +1338,7 @@ func (a *api) appContinue(ctx context.Context, r continueRequest) (string, error
 		return "", unavailable("record the message index")
 	}
 	out := agent.SendOutput{}
-	err = a.sender.Call(ctx, threadService, r.threadKey, sendHandler, &agent.SendInput{
+	err = agent.CallThreadSend(ctx, a.sender, r.threadKey, agent.SendInput{
 		RunID:           runID,
 		User:            r.token.Sub,
 		Tenant:          r.token.Tenant,

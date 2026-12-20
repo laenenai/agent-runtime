@@ -56,7 +56,7 @@ type appSender struct {
 	putKey       string
 }
 
-func (s *appSender) Call(_ context.Context, _ string, key, handler string, in, out any) error {
+func (s *appSender) Call(_ context.Context, service, key, handler string, in, out any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch out := out.(type) {
@@ -72,25 +72,25 @@ func (s *appSender) Call(_ context.Context, _ string, key, handler string, in, o
 		*out = s.capabilities
 		return nil
 	case *agent.PutResult:
-		put, ok := in.(appauth.Settings)
-		if !ok {
-			return errors.New("apigw_test: unexpected PutSettings input type")
+		// PutSettings goes through the signed gate (R3 Task 16d).
+		put, ok := in.(agent.GatePutSettingsInput)
+		if !ok || service != agent.ThreadGateServiceName || key != "" {
+			return errors.New("apigw_test: unexpected PutSettings call")
 		}
-		s.putKey = key
-		s.puts = append(s.puts, put)
-		*out = agent.PutResult{Version: put.Version}
+		s.putKey = put.ThreadKey
+		s.puts = append(s.puts, put.Settings)
+		*out = agent.PutResult{Version: put.Settings.Version}
 		return nil
 	case *agent.SendOutput:
-		s.sendKey = key
-		if in != nil {
-			sent, ok := in.(*agent.SendInput)
-			if !ok {
-				return errors.New("apigw_test: unexpected Send input type")
-			}
-			s.last = *sent
-			s.sent = true
-			s.sends++
+		// Send goes through the signed gate (R3 Task 16d).
+		sent, ok := in.(agent.GateSendInput)
+		if !ok || service != agent.ThreadGateServiceName || key != "" {
+			return errors.New("apigw_test: unexpected Send call")
 		}
+		s.sendKey = sent.ThreadKey
+		s.last = sent.Send
+		s.sent = true
+		s.sends++
 		*out = agent.SendOutput{RunID: "r1"}
 		return nil
 	default:

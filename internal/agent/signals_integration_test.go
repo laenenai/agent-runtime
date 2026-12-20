@@ -461,7 +461,7 @@ func TestSignalBeforeSendMessageResponse(t *testing.T) {
 		signals:  true,
 	})
 	w.sender.afterCall = func(service, handler string, err error) error {
-		if err != nil || service != "Thread" || handler != "Send" {
+		if err != nil || service != agent.ThreadGateServiceName || handler != "Send" {
 			return err
 		}
 		deadline := time.Now().Add(45 * time.Second)

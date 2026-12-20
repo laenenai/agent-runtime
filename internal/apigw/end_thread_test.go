@@ -154,6 +154,7 @@ func newEndThreadWorld(t *testing.T) *endThreadWorld {
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(workflow),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(&runsignals.Object{Approvals: approvals}),
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
@@ -993,7 +994,7 @@ type endThreadRaceSender struct {
 }
 
 func (s *endThreadRaceSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
-	if service == "Thread" && handler == "Send" && s.beforeThreadSend != nil {
+	if service == agent.ThreadGateServiceName && handler == "Send" && s.beforeThreadSend != nil {
 		if s.fired.CompareAndSwap(false, true) {
 			if err := s.beforeThreadSend(ctx); err != nil {
 				return err

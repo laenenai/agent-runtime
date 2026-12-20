@@ -269,6 +269,7 @@ func startR3World(t *testing.T) *r3World {
 	endpoint := testenv.RestateEndpoint(t,
 		restate.Reflect(run),
 		restate.Reflect(&agent.ThreadObject{}),
+		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(&runsignals.Object{Approvals: approvals, Sealer: sealer, Audit: true}),
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),

@@ -91,12 +91,12 @@ const (
 )
 
 // Restate names the gateway addresses. They are the registered service name and
-// handler name, not Go identifiers.
+// handler name, not Go identifiers. Thread/Send and Thread/End are
+// ingress-private: the gateway reaches them through the signed ThreadGate
+// (agent.CallThreadSend, agent.CallThreadEnd).
 const (
 	threadService = "Thread"
 	runService    = "Run"
-	sendHandler   = "Send"
-	endHandler    = "End"
 	cancelHandler = "Cancel"
 	uploadsPrefix = "uploads/"
 
@@ -521,12 +521,11 @@ func (a *api) SendMessage(
 	}
 
 	out := agent.SendOutput{}
-	err = a.sender.Call(
+	err = agent.CallThreadSend(
 		ctx,
-		threadService,
+		a.sender,
 		agent.ThreadKey(c.tenantKey, threadID),
-		sendHandler,
-		&agent.SendInput{
+		agent.SendInput{
 			Messages:    toLLMMessages(req.Msg.GetMessages()),
 			User:        c.user,
 			Model:       model,
@@ -902,7 +901,7 @@ func (a *api) EndThread(
 	if !natsx.ValidID(threadID) {
 		return nil, invalidArgument("thread id")
 	}
-	if err := a.sender.Call(ctx, threadService, agent.ThreadKey(c.tenantKey, threadID), endHandler, nil, nil); err != nil {
+	if err := agent.CallThreadEnd(ctx, a.sender, agent.ThreadKey(c.tenantKey, threadID)); err != nil {
 		return nil, senderError(err)
 	}
 	return connect.NewResponse(&v1.EndThreadResponse{}), nil
