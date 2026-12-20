@@ -1,0 +1,107 @@
+package restateexporter_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/spf13/pflag"
+
+	"github.com/laenenai/agent-runtime/internal/components/restateexporter"
+	"github.com/laenenai/agent-runtime/internal/components/restatequeryproxy"
+	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/serve"
+	"github.com/laenenai/agent-runtime/internal/settings"
+)
+
+// bind registers every serve setting, as cmd/agent-runtime does: the proxy's
+// and the exporter's share one flag set.
+func bind(t *testing.T, args ...string) *pflag.FlagSet {
+	t.Helper()
+	fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
+	all := append(restatequeryproxy.New().Settings(), restateexporter.New().Settings()...)
+	if err := settings.Bind(fs, all); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	return fs
+}
+
+// TestExporterRefusesAdminSettings (R3 Task 16e): the exporter knows only the
+// proxy's URL; an admin setting in its environment or on its command line
+// refuses the start.
+func TestExporterRefusesAdminSettings(t *testing.T) {
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("RESTATE_ADMIN_URL", "http://127.0.0.1:1")
+		c := restateexporter.New()
+		if err := c.Configure(bind(t)); !errors.Is(err, restatex.ErrAdminSettingPresent) {
+			t.Errorf("Configure = %v, want ErrAdminSettingPresent", err)
+		}
+	})
+	// A variable no flag reads is caught by the environment check alone.
+	t.Run("env without a flag", func(t *testing.T) {
+		t.Setenv("RESTATE_ADMIN_TOKEN", "x")
+		c := restateexporter.New()
+		if err := c.Configure(bind(t)); !errors.Is(err, restatex.ErrAdminSettingPresent) {
+			t.Errorf("Configure = %v, want ErrAdminSettingPresent", err)
+		}
+	})
+	t.Run("flag", func(t *testing.T) {
+		c := restateexporter.New()
+		if err := c.Configure(bind(t, "--restate-admin-url", "http://127.0.0.1:1")); !errors.Is(err, restatex.ErrAdminSettingPresent) {
+			t.Errorf("Configure = %v, want ErrAdminSettingPresent", err)
+		}
+	})
+}
+
+// TestExporterComponentScrapes: started with a proxy URL and a short
+// interval, the component polls the proxy until stopped, and it is
+// Standalone.
+func TestExporterComponentScrapes(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	var hits atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"rows":[]}`)
+	}))
+	t.Cleanup(proxy.Close)
+
+	c := restateexporter.New()
+	if !c.Standalone() || c.Name() != "restate-exporter" {
+		t.Fatalf("name %q standalone %v", c.Name(), c.Standalone())
+	}
+	if err := c.Configure(bind(t, "--restate-query-proxy-url", proxy.URL, "--restate-exporter-interval", "20ms")); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	shared, err := serve.NewShared(context.Background(), serve.SharedOptions{})
+	if err != nil {
+		t.Fatalf("NewShared: %v", err)
+	}
+	t.Cleanup(func() { _ = shared.Shutdown(context.Background()) })
+	r, err := c.Start(context.Background(), shared)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for hits.Load() < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d scrapes", hits.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := r.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+}

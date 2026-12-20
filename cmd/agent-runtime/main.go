@@ -11,6 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/laenenai/agent-runtime/internal/components/restateexporter"
+	"github.com/laenenai/agent-runtime/internal/components/restatequeryproxy"
 	"github.com/laenenai/agent-runtime/internal/serve"
 	"github.com/laenenai/agent-runtime/internal/settings"
 )
@@ -24,7 +26,7 @@ func main() {
 }
 
 func run() error {
-	root, err := newRootCmd(nil)
+	root, err := newRootCmd(components())
 	if err != nil {
 		_, _ = io.WriteString(os.Stderr, err.Error()+"\n")
 		return err
@@ -32,6 +34,17 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return root.ExecuteContext(ctx)
+}
+
+// components is every serve component. The restate-query-proxy and the
+// restate-exporter are Standalone: serve all never selects them, and each runs
+// as its own process (agent-runtime serve restate-query-proxy, agent-runtime
+// serve restate-exporter) with its own settings.
+func components() []serve.Component {
+	return []serve.Component{
+		restatequeryproxy.New(),
+		restateexporter.New(),
+	}
 }
 
 func newRootCmd(comps []serve.Component) (*cobra.Command, error) {
@@ -64,6 +77,9 @@ func newServeCmd(comps []serve.Component) (*cobra.Command, error) {
 			selected, err := serve.Select(comps, args)
 			if err != nil {
 				_ = cmd.Usage()
+				return err
+			}
+			if err := serve.Configure(selected, cmd.Flags()); err != nil {
 				return err
 			}
 			return serve.Run(cmd.Context(), selected)
