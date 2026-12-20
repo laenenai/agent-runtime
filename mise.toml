@@ -107,7 +107,11 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
 
 [tasks.check]
 description = "The merge gate."
-depends = ["fmt-check", "lint", "build", "test-all", "generate-check", "vuln", "observe:dashboards:check", "scripts-test"]
+depends = ["fmt-check", "lint", "build", "test-all", "vuln", "observe:dashboards:check", "scripts-test"]
+# generate-check rewrites gen/ and internal/apigw/docs/ in place, so it must
+# not run while test-all compiles them (a parallel run once hit the //go:embed
+# of img/*.svg mid-copy). It runs after every dependency has finished.
+run = "mise run generate-check"
 
 [tasks.scripts-test]
 description = "Dev-script guards: default ports unique and outside Kin's list, the dashboard loader never targets Kin's OpenObserve, and (when LITELLM_URL/LITELLM_API_KEY are set) no LiteLLM callback leaves the trust boundary."
