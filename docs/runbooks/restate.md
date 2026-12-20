@@ -13,7 +13,8 @@ options (for example the `Run` workflow's invocation retry policy), stores
 that, and from then on sends invocations there.
 
 The runtime does not register itself. Registration is an explicit step, so the
-runtime never needs access to the Restate admin API.
+runtime never needs access to the Restate admin API. It refuses to start when
+any `RESTATE_ADMIN*` variable is in its environment (`restatex.RefuseAdminSettings`).
 
 ## Trust between Restate and the runtime
 
@@ -93,8 +94,11 @@ register` does the same thing if the pipeline already uses it).
 
 - The Restate admin API and ingress stay on the private network, never
   exposed outside it. Only our own components reach the ingress
-  (`cmd/runtime`, `cmd/apigw`, `cmd/bridge`), and only the deploy pipeline and
-  operators reach the admin API.
+  (`cmd/runtime`, `cmd/apigw`, `cmd/bridge`). The admin API is reached only
+  by the deploy pipeline, operators, and the **restate-query-proxy**
+  (below): network policy must allow the proxy's process and nothing else of
+  ours to reach it. The runtime refuses to start with any `RESTATE_ADMIN*`
+  setting.
 - Ingress-private handlers are a second line, not the first: every handler
   that only another handler calls (for example `RunSignals/Enqueue`, `Ack`,
   `Fail`, `Drop`, `Head` and `RunSignalDelivery/Attempt`) is registered
@@ -111,8 +115,9 @@ register` does the same thing if the pipeline already uses it).
   keys and registry before deploying the runtime.
 - Set the ingress request-size limit to 16 MiB: see the
   [deploy checklist](#production-deploy-checklist).
-- Alert on paused invocations (any row of the query in
-  [restate-handlers.md](restate-handlers.md#paused-invocations)).
+- Alert on paused invocations: run the restate-query-proxy and the
+  restate-exporter (below) and alert on their metrics
+  ([restate-handlers.md](restate-handlers.md#paused-invocations)).
 - Verify after registering: `GET <admin>/deployments` lists the runtime's
   address, `GET <admin>/services/Run` shows the expected retry policy, and
   `GET <admin>/services/RunSignals` lists `Ack` with `"public": false`
@@ -165,3 +170,67 @@ upgrade, and ticks each item off:
   [Trust](#trust-between-restate-and-the-runtime)).
 - [ ] **Registered** after the runtime rollout, and verified as described
   under [Production](#production).
+
+## Paused-invocation alerting: the query proxy and the exporter
+
+Two components of `agent-runtime serve`, each run as **its own process** with
+its own settings. Both are standalone: `serve all` never starts them, and
+`serve` refuses either beside any other component.
+
+| Process | Command | Holds | Reaches |
+|---|---|---|---|
+| restate-query-proxy | `agent-runtime serve restate-query-proxy` | `RESTATE_ADMIN_URL`, optional `RESTATE_ADMIN_TOKEN_FILE` (a bearer token file), `RESTATE_QUERY_PROXY_ADDR` | the admin API's `POST /query` only |
+| restate-exporter | `agent-runtime serve restate-exporter` | `RESTATE_QUERY_PROXY_URL`, `RESTATE_EXPORTER_INTERVAL` (default `60s`), the `OTEL_*` exporter settings | the proxy, and the OTLP endpoint |
+
+- **The proxy** accepts exactly `POST /query` with the body
+  `{"query_id": "paused_invocations"}` and sends the admin API the fixed SQL
+  for that id (`restatex.PausedInvocationsQuery`). The id-to-SQL allow-list
+  is code (`internal/restateadmin`), not configuration; the client never
+  sends SQL. Any other method, path, id, field or body is a `403 forbidden`,
+  the fixed log line `restate query proxy: refused reason=<method|path|body|query_id>`
+  and `agentruntime.restate.query_proxy.refused{reason}`; the admin API is
+  not contacted. It never follows a redirect, and an admin error is an
+  opaque 502. It listens only on loopback or a private address
+  (default `127.0.0.1:19071`); `0.0.0.0`, `::`, an empty host, a public or
+  link-local address, or a hostname other than `localhost` refuses the start.
+  Neither the admin URL nor the token is ever logged.
+- **The exporter** knows only the proxy's URL, and refuses to start with
+  any `RESTATE_ADMIN*` variable or admin flag. Every interval it asks the
+  proxy and exports, through the OTel pipeline (service
+  `agent-runtime-restate-exporter`):
+  - `agentruntime.restate.invocations.paused{service, handler}`: every
+    registered handler (`restatex.RegisteredHandlers`, which
+    `cmd/runtime` `TestRegisteredHandlersMatchDefinitions` pins to
+    `restateDefinitions`) is reported, 0 when nothing is paused; a handler
+    the set does not know is `handler="other"`, an unknown service
+    `other/other`;
+  - `agentruntime.restate.exporter.up`: 1 when the last scrape succeeded,
+    else 0. A failed scrape keeps the last paused values (stale) and shows
+    in
+  - `agentruntime.restate.exporter.scrape_age`: seconds since the last good
+    scrape.
+- Dashboard: `deploy/observe/dashboards/restate.json`.
+- **Alert** (the repository has no alert-rule files; configure these in the
+  monitoring system):
+  - `max by (service, handler) (agentruntime_restate_invocations_paused) > 0`
+    for 5 minutes;
+  - `max(agentruntime_restate_exporter_up) == 0` for 5 minutes, or no
+    `agentruntime_restate_exporter_up` series at all for 5 minutes (the
+    exporter is not running).
+
+### Deploying them
+
+- Run one proxy and one exporter per Restate cluster, as two separate
+  workloads (or two processes), not inside the runtime's.
+- Give only the proxy the admin URL and, if the admin API is behind auth,
+  the token file. Network policy: the proxy is the only thing besides the
+  deploy pipeline (and operators) that reaches the admin API.
+- Bind the proxy to loopback when the exporter runs beside it (same pod or
+  host), otherwise to the private address the exporter reaches; never
+  expose it outside the private network.
+- Give the exporter `RESTATE_QUERY_PROXY_URL` and the standard `OTEL_*`
+  settings, and nothing else.
+
+Dev: `mise run dev` starts both (`build/dev/logs/restate-query-proxy.log`,
+`restate-exporter.log`); the proxy listens on `127.0.0.1:19071`
+(`AR_RESTATE_QUERY_PROXY_PORT`).

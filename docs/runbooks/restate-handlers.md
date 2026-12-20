@@ -149,7 +149,12 @@ A paused invocation waits for an operator. It holds its virtual object's lock
 key queue behind it; a paused shared handler or plain service blocks nothing
 else.
 
-**Alert on any paused invocation.** Check at least every 5 minutes:
+**Alert on any paused invocation.** The restate-exporter exports
+`agentruntime.restate.invocations.paused{service, handler}` through the
+allow-list restate-query-proxy ([restate.md](restate.md#paused-invocation-alerting-the-query-proxy-and-the-exporter));
+alert when it is above 0 for 5 minutes, or when
+`agentruntime.restate.exporter.up` is 0 (or missing) for 5 minutes. By hand,
+check at least every 5 minutes:
 
 ```sh
 restate invocations list --status paused

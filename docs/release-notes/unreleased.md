@@ -65,6 +65,42 @@ tenant, owner, settings and capability snapshot in their input.
 - **`Thread/Send` requires the tenant key.** A turn whose `tenant_key` is
   empty is now refused (400), as one naming another tenant already was.
 
+### Restate: alerting on paused invocations (R3 Task 16e)
+
+A pause-1h handler that runs out of retries pauses and waits for an operator;
+until now only a runbook query showed it.
+
+- **Two new processes, both `agent-runtime serve` components, each run on
+  its own** (never under `serve all`, never beside another component):
+  - `agent-runtime serve restate-query-proxy`: the only one of our
+    processes that reaches the Restate admin API. It forwards only
+    `POST /query {"query_id": "paused_invocations"}`, as SQL fixed in code;
+    anything else is a 403, a fixed log line and
+    `agentruntime.restate.query_proxy.refused{reason}`. Settings:
+    `RESTATE_ADMIN_URL`, optional `RESTATE_ADMIN_TOKEN_FILE`,
+    `RESTATE_QUERY_PROXY_ADDR` (default `127.0.0.1:19071`; loopback or a
+    private address only, `0.0.0.0` and `::` are refused).
+  - `agent-runtime serve restate-exporter`: knows only
+    `RESTATE_QUERY_PROXY_URL`; polls every `RESTATE_EXPORTER_INTERVAL`
+    (default 60 s) and exports
+    `agentruntime.restate.invocations.paused{service, handler}` (labels
+    bounded to the registered handlers, anything else `other`),
+    `agentruntime.restate.exporter.up` and
+    `agentruntime.restate.exporter.scrape_age`. It refuses any
+    `RESTATE_ADMIN*` setting.
+- **Upgrade: the runtime refuses to start with any `RESTATE_ADMIN*`
+  variable in its environment.** Remove such a variable from the runtime's
+  deployment (only the deploy pipeline's `register.sh` and the proxy use it).
+- **Deploy:** run the proxy and the exporter as separate workloads; allow
+  only the proxy (besides the deploy pipeline and operators) to reach the
+  admin API. `docs/runbooks/restate.md` has the network note and settings.
+- **Alert rules** (none are in the repository; add them to the monitoring
+  system): `agentruntime_restate_invocations_paused > 0` for 5 minutes;
+  `agentruntime_restate_exporter_up == 0`, or absent, for 5 minutes.
+- Dashboard `deploy/observe/dashboards/restate.json` (`mise run
+  observe:dashboards:load`). Dev: `mise run dev` starts both; the proxy is on
+  `127.0.0.1:19071` (`AR_RESTATE_QUERY_PROXY_PORT`).
+
 ### Approvals act on the record; signed internal callers (R3 Task 16b)
 
 The private network is not a security boundary, and awakeable, workflow and

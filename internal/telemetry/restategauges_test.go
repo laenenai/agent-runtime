@@ -2,8 +2,10 @@ package telemetry_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
@@ -105,5 +107,35 @@ func TestRestateGauges(t *testing.T) {
 	}
 	if refusedMethod != 1 || refusedOther != 1 {
 		t.Errorf("refused method=%d other=%d, want 1 and 1", refusedMethod, refusedOther)
+	}
+}
+
+// TestRestateGaugesKeepRegisteredHandlers: no registered handler name is
+// mistaken for an id or a malformed name and folded into other.
+func TestRestateGaugesKeepRegisteredHandlers(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	snap := telemetry.RestateSnapshot{Paused: map[telemetry.RestateHandler]int64{}}
+	for _, pair := range restatex.RegisteredHandlers().Pairs() {
+		svc, h, _ := strings.Cut(pair, "/")
+		snap.Paused[telemetry.RestateHandler{Service: svc, Handler: h}] = 1
+	}
+	unregister, err := telemetry.RegisterRestateGauges(nil, func() telemetry.RestateSnapshot { return snap })
+	if err != nil {
+		t.Fatalf("RegisterRestateGauges: %v", err)
+	}
+	t.Cleanup(unregister)
+	seen := 0
+	for _, p := range collect() {
+		if p.Name != "agentruntime.restate.invocations.paused" {
+			continue
+		}
+		seen++
+		if p.Labels["service"] == "other" || p.Labels["handler"] == "other" || p.Value != 1 {
+			t.Errorf("registered handler folded: %v = %d", p.Labels, p.Value)
+		}
+	}
+	if seen != len(snap.Paused) {
+		t.Errorf("%d series for %d registered handlers", seen, len(snap.Paused))
 	}
 }
