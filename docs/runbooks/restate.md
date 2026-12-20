@@ -103,7 +103,9 @@ register` does the same thing if the pipeline already uses it).
   which handlers are public and why, and each handler's retry policy.
 - The private network is not a security boundary: a public handler that
   changes approval state (`RunSignals/Transition`) also requires a signed
-  internal caller ([caller-keys.md](caller-keys.md)). Provision the caller
+  internal caller ([caller-keys.md](caller-keys.md)), and a run woken on an
+  approval awakeable acts only on the approval record, never on the
+  awakeable's payload (awakeable ids leak). Provision the caller
   keys and registry before deploying the runtime.
 - Alert on paused invocations (any row of the query in
   [restate-handlers.md](restate-handlers.md#paused-invocations)).

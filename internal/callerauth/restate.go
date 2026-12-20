@@ -17,7 +17,7 @@ type errRefused struct{}
 
 func (errRefused) Error() string { return "caller refused" }
 
-// Require verifies the invocation's X-Kin-Caller token for aud
+// Require verifies the invocation's X-Internal-Caller token for aud
 // ("Service/Handler") at the top of a handler. The check runs once, inside a
 // journaled step, so a replay (when the token may have expired) or a Restate
 // retry of the same invocation reuses the recorded outcome. The jti is

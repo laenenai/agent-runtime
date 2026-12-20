@@ -45,7 +45,7 @@ type Ingress struct {
 	// HC is the HTTP client; nil means http.DefaultClient.
 	HC *http.Client
 	// Caller signs every handler call (Call, Send and their idempotent forms)
-	// with an X-Kin-Caller token for "Service/Handler" over the exact request
+	// with an X-Internal-Caller token for "Service/Handler" over the exact request
 	// body. Nil sends no token, which a handler that requires a signed caller
 	// (RunSignals/Transition) refuses. Awakeable and workflow-output requests
 	// are never signed.

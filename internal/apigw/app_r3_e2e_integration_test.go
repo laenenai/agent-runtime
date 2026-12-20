@@ -31,6 +31,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -241,7 +242,10 @@ func startR3World(t *testing.T) *r3World {
 	wait := &r3WaitTool{started: make(chan struct{}, 1), release: make(chan struct{})}
 	t.Cleanup(wait.open)
 	outbound := &tracestateRecorder{}
-	ing := &restatex.Ingress{HC: &http.Client{Transport: outbound}}
+	// The gateways and the runtime's goroutines share this ingress; it signs
+	// as apigw, which the test registry lists for RunSignals/Transition
+	// (production gives the runtime its own runtime-internal key).
+	ing := &restatex.Ingress{HC: &http.Client{Transport: outbound}, Caller: callerauthtest.Signer(callerauth.RoleAPIGW)}
 
 	run := &agent.RunWorkflow{
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),

@@ -28,9 +28,9 @@ says why).
 
 ## The token
 
-Header `X-Kin-Caller`, an Ed25519 compact JWS:
+Header `X-Internal-Caller`, an Ed25519 compact JWS:
 
-- header: `alg` `EdDSA`, `typ` `kin-caller+jwt`, `kid`;
+- header: `alg` `EdDSA`, `typ` `internal-caller+jwt`, `kid`;
 - claims: `iss` (the role), `aud` (`Service/Handler`), `bh` (base64url
   SHA-256 of the raw request body), `iat`, `exp` (at most `iat` + 60 s),
   `jti` (128 random bits, base64url).

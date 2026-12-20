@@ -193,7 +193,7 @@ func TestIngressCallIdempotent(t *testing.T) {
 }
 
 // TestIngressSignsHandlerCalls (R3 Task 16b): with a caller signer, every
-// handler call carries an X-Kin-Caller token for "Service/Handler" over the
+// handler call carries an X-Internal-Caller token for "Service/Handler" over the
 // exact body sent, and an awakeable resolve carries none.
 func TestIngressSignsHandlerCalls(t *testing.T) {
 	type seen struct {

@@ -9,7 +9,7 @@
 // here. The roles are fixed: apigw (the gateway process), runtime-internal
 // (the runtime's own goroutines) and bridge (reserved for the sandbox bridge).
 //
-// The token travels in the X-Kin-Caller header. Its typ is kin-caller+jwt,
+// The token travels in the X-Internal-Caller header. Its typ is internal-caller+jwt,
 // distinct from every app-facing typ, and its claims are iss (the caller),
 // aud ("Service/Handler"), bh (base64url SHA-256 of the raw request body),
 // iat, exp (at most 60 s after iat) and jti (128 random bits).
@@ -35,10 +35,13 @@ import (
 )
 
 const (
-	// Header is the request header carrying the caller token.
-	Header = "X-Kin-Caller"
+	// Header is the request header carrying the caller token. The task
+	// brief named it X-Kin-Caller and the typ kin-caller+jwt; the runtime's
+	// no-app-name rule (conformance TestNoKinNamesInRuntime) forbids an app
+	// name in a runtime string, so both use the neutral "internal" instead.
+	Header = "X-Internal-Caller"
 	// Typ is the JOSE typ of a caller token. No app-facing token uses it.
-	Typ = "kin-caller+jwt"
+	Typ = "internal-caller+jwt"
 	// MaxLifetime bounds exp - iat.
 	MaxLifetime = 60 * time.Second
 	// MaxFutureIAT is how far iat may be ahead of the verifier's clock.

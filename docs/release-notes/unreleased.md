@@ -25,7 +25,7 @@ move an approval and supply a signal binding.
   (`build/dev/certs/caller-*.pem`, `caller-registry.json`). Format,
   provisioning and rotation: `docs/runbooks/caller-keys.md`.
 - **`RunSignals/Transition` refuses unsigned callers.** It requires an
-  `X-Kin-Caller` JWS (typ `kin-caller+jwt`, EdDSA, aud
+  `X-Internal-Caller` JWS (typ `internal-caller+jwt`, EdDSA, aud
   `RunSignals/Transition`, a body hash, at most 60 s of life, a 128-bit
   `jti` claimed once in the new NATS KV bucket `caller_jti`) from a caller
   the registry lists for it (`apigw`, `runtime-internal`). Every refusal is
