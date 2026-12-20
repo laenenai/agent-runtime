@@ -381,23 +381,18 @@ type cancelCheckDecision struct {
 	Abandoned bool `json:",omitempty"`
 }
 
-// checkCancelled first peeks at the run's cancel promise (a non-blocking,
-// journaled command), so a promise-only cancel (CancelRun, an operator's stop,
-// a direct Run/Cancel) is seen at every point that checks for a cancel before
-// an effect, on every thread. Then, on an app thread, it reads the
-// authoritative cancel record for this run's mjti and the permanent
-// end_thread tombstone of its thread in one journaled step, retrying a failed
-// read three times 500 ms apart. A resolved promise, a cancelled mjti or an
-// ended thread is returned as true; an unavailable store ends the step with
-// &appStop{controls_unavailable}.
+// checkCancelled reads the authoritative cancel record for this run's mjti and
+// the permanent end_thread tombstone of its thread in one journaled step on an
+// app thread, retrying a failed read three times 500 ms apart, and peeks at the
+// run's cancel promise (a non-blocking, journaled command) on every thread, so
+// a promise-only cancel (CancelRun, an operator's stop, a direct Run/Cancel) is
+// seen at every point that checks for a cancel before an effect. An abandoned
+// run is reported first (errAbandoned); then a resolved promise, a cancelled
+// mjti or an ended thread is returned as true; an unavailable store ends the
+// step with &appStop{controls_unavailable}.
 func (d *durableRun) checkCancelled() (bool, error) {
-	if requested, err := d.cancelRequested(); err != nil {
-		return false, err
-	} else if requested {
-		return true, nil
-	}
 	if !d.appThread || (d.w.AppControls == nil && d.w.Records == nil) {
-		return false, nil
+		return d.cancelRequested()
 	}
 	at := d.threadID
 	if d.startedSettings.Thread != "" && at == d.startedSettings.Thread {
@@ -451,6 +446,13 @@ func (d *durableRun) checkCancelled() (bool, error) {
 	}
 	if decision.Abandoned {
 		return false, errAbandoned
+	}
+	// The promise is peeked after the record step, so an abandoned run keeps
+	// ending abandoned (no record writes) even when it was also cancelled.
+	if requested, err := d.cancelRequested(); err != nil {
+		return false, err
+	} else if requested {
+		return true, nil
 	}
 	if decision.Unavailable {
 		return false, &appStop{reason: stopControlsUnavailable}

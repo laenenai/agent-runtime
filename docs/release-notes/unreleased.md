@@ -138,8 +138,9 @@ tool even when the cancel had been accepted before the action started
 that the run reads before the action. It was not an approval bypass either:
 the tool ran only on a decided `approve` record with a matching action hash.
 
-- **`checkCancelled` peeks at the cancel promise first**, on every thread,
-  so every point that checks for a cancel before an effect now sees a
+- **`checkCancelled` also peeks at the cancel promise**, on every thread
+  (after the app-record step, so an abandoned run still ends abandoned), so
+  every point that checks for a cancel before an effect now sees a
   promise-only cancel: run start, each model step, each tool dispatch
   (including after an approval decision and a held action's continuation),
   the hold path and the continuation's re-check.
@@ -153,8 +154,9 @@ the tool ran only on a decided `approve` record with a matching action hash.
 
 **Journal changes (run workflow):**
 
-1. Every `checkCancelled` call journals a new first command: a peek at the
-   `cancel` promise. This adds a command at run start, at each model step, at
+1. Every `checkCancelled` call journals a new command: a peek at the
+   `cancel` promise, after its app-record step on an app thread (the only
+   command on another thread). This adds a command at run start, at each model step, at
    each tool step (at entry and again after an approval decision), after an
    approval wait ends (decision, timeout or no-record wake), in the hold path
    and in the continuation's re-check.
