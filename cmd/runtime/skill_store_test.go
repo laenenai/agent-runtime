@@ -48,7 +48,7 @@ func TestSkillStoreConnection(t *testing.T) {
 	t.Run("unconfigured development", func(t *testing.T) {
 		t.Setenv("SKILL_STORE_NATS_CREDS", "")
 		t.Setenv("SKILL_STORE_NATS_USER", "")
-		nc, js, err := skillStoreConnection(false, base)
+		nc, js, err := skillStoreConnection(context.Background(), false, base)
 		if err != nil || nc != nil || js != nil {
 			t.Fatalf("development without config = %v, %v, %v; want no store and no error", nc, js, err)
 		}
@@ -56,7 +56,7 @@ func TestSkillStoreConnection(t *testing.T) {
 	t.Run("unconfigured production", func(t *testing.T) {
 		t.Setenv("SKILL_STORE_NATS_CREDS", "")
 		t.Setenv("SKILL_STORE_NATS_USER", "")
-		if _, _, err := skillStoreConnection(true, base); err == nil || !strings.Contains(err.Error(), "SKILL_STORE_NATS") {
+		if _, _, err := skillStoreConnection(context.Background(), true, base); err == nil || !strings.Contains(err.Error(), "SKILL_STORE_NATS") {
 			t.Fatalf("production without config = %v, want a startup error naming SKILL_STORE_NATS_*", err)
 		}
 	})
@@ -64,7 +64,7 @@ func TestSkillStoreConnection(t *testing.T) {
 		t.Setenv("SKILL_STORE_NATS_CREDS", "")
 		t.Setenv("SKILL_STORE_NATS_USER", testenv.SkillStoreUser)
 		t.Setenv("SKILL_STORE_NATS_PASSWORD", "dev-runtime-skills-password")
-		nc, js, err := skillStoreConnection(true, base)
+		nc, js, err := skillStoreConnection(context.Background(), false, base)
 		if err != nil {
 			t.Fatalf("configured: %v", err)
 		}
@@ -84,4 +84,81 @@ func TestSkillStoreConnection(t *testing.T) {
 			t.Error("the core runtime identity sees the skill bucket")
 		}
 	})
+}
+
+// TestSkillStoreConnectionProduction (Kin review B): with
+// RUNTIME_ENV=production the skill store connection must use a credentials
+// file, and must really be in another account: it may not see the runtime's
+// RUN_EVENTS stream. A correct setup (operator-mode server, SKILLS creds)
+// starts.
+func TestSkillStoreConnectionProduction(t *testing.T) {
+	op := testenv.NATSOperator(t)
+	base := natsx.Options{URL: op.URL}
+	km := testenv.Keys(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	// The core account has the runtime's streams, as at startup.
+	core, err := natsx.Connect(natsx.Options{URL: op.URL, Name: "runtime", CredsFile: op.CoreCreds})
+	if err != nil {
+		t.Fatalf("core connect: %v", err)
+	}
+	t.Cleanup(core.Close)
+	cjs, err := jetstream.New(core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.EnsureStreams(ctx, cjs, 1); err != nil {
+		t.Fatalf("ensure streams: %v", err)
+	}
+
+	t.Run("password refused", func(t *testing.T) {
+		t.Setenv("SKILL_STORE_NATS_CREDS", "")
+		t.Setenv("SKILL_STORE_NATS_USER", "runtime-skills")
+		t.Setenv("SKILL_STORE_NATS_PASSWORD", "x")
+		if _, _, err := skillStoreConnection(ctx, true, base); err == nil || !strings.Contains(err.Error(), "SKILL_STORE_NATS_CREDS") {
+			t.Fatalf("production with a password = %v, want a refusal requiring SKILL_STORE_NATS_CREDS", err)
+		}
+	})
+	t.Run("core account refused", func(t *testing.T) {
+		t.Setenv("SKILL_STORE_NATS_CREDS", op.CoreCreds)
+		t.Setenv("SKILL_STORE_NATS_USER", "")
+		t.Setenv("SKILL_STORE_NATS_PASSWORD", "")
+		if _, _, err := skillStoreConnection(ctx, true, base); err == nil || !strings.Contains(err.Error(), natsx.StreamRunEvents) {
+			t.Fatalf("production in the core account = %v, want a refusal naming %s", err, natsx.StreamRunEvents)
+		}
+	})
+	t.Run("skills account starts", func(t *testing.T) {
+		t.Setenv("SKILL_STORE_NATS_CREDS", op.SkillsCreds)
+		t.Setenv("SKILL_STORE_NATS_USER", "")
+		t.Setenv("SKILL_STORE_NATS_PASSWORD", "")
+		nc, js, err := skillStoreConnection(ctx, true, base)
+		if err != nil {
+			t.Fatalf("production with SKILLS creds: %v", err)
+		}
+		t.Cleanup(nc.Close)
+		tk := tenancy.KeyFor("https://issuer.test", "t1")
+		if _, err := natsx.SkillBucket(ctx, js, tk, km); err != nil {
+			t.Fatalf("skill bucket: %v", err)
+		}
+	})
+}
+
+// TestSkillLoadMemory (Kin review A): SKILL_LOAD_MEMORY_BYTES sizes the
+// node-wide load budget; unset is the default, malformed is a startup error.
+func TestSkillLoadMemory(t *testing.T) {
+	t.Setenv("SKILL_LOAD_MEMORY_BYTES", "")
+	if n, err := skillLoadMemory(); err != nil || n != skills.DefaultLoadMemoryBytes {
+		t.Errorf("unset = %d, %v; want the default", n, err)
+	}
+	t.Setenv("SKILL_LOAD_MEMORY_BYTES", "1048576")
+	if n, err := skillLoadMemory(); err != nil || n != 1<<20 {
+		t.Errorf("1048576 = %d, %v", n, err)
+	}
+	for _, bad := range []string{"0", "-1", "lots"} {
+		t.Setenv("SKILL_LOAD_MEMORY_BYTES", bad)
+		if _, err := skillLoadMemory(); err == nil {
+			t.Errorf("SKILL_LOAD_MEMORY_BYTES=%q accepted", bad)
+		}
+	}
 }

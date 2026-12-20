@@ -195,3 +195,28 @@ func TestCacheRemoveUnderConcurrentReaders(t *testing.T) {
 		t.Errorf("held reader after Remove: %q, %v", body, err)
 	}
 }
+
+// TestNewCacheRemovesLeftovers (Kin review): temporary extraction and removal
+// directories can hold plaintext bundle files; a new cache removes any that a
+// crashed process left behind.
+func TestNewCacheRemovesLeftovers(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, leftover := range []string{".tmp-123", ".del-456/entry"} {
+		path := filepath.Join(dir, filepath.FromSlash(leftover))
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte("plaintext"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := skills.NewCache(dir, 0); err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+	for _, leftover := range []string{".tmp-123", ".del-456"} {
+		if _, err := os.Stat(filepath.Join(dir, leftover)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("leftover %s after NewCache: %v", leftover, err)
+		}
+	}
+}

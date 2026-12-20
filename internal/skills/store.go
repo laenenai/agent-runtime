@@ -13,6 +13,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/keyring"
@@ -40,6 +41,7 @@ const (
 	writeFailedLog = "skills: shared skill store write failed"
 	unavailableLog = "skills: shared skill store unavailable; using the source"
 	evictFailedLog = "skills: shared skill store eviction failed"
+	loadBusyLog    = "skills: skill load memory budget exhausted; load refused"
 )
 
 // The store's time bounds. A layer that does not answer within its deadline
@@ -67,7 +69,32 @@ type StoreConfig struct {
 	// Now overrides the clock that decides when a stored bundle is old
 	// enough to be written again. Nil means time.Now.
 	Now func() time.Time
+	// LoadMemoryBytes is the node-wide budget for the transient memory of
+	// concurrent loads (SKILL_LOAD_MEMORY_BYTES). Zero or less means
+	// DefaultLoadMemoryBytes.
+	LoadMemoryBytes int64
+	// LoadWait bounds how long a load waits for its reservation. Zero or
+	// less means DefaultLoadWait.
+	LoadWait time.Duration
 }
+
+// The node-wide load budget. Each load reserves loadFactor times the bundle's
+// expected uncompressed size before it reads anything: the cache entry's size
+// on a hit, the store object's recorded size on a store read, and otherwise
+// the bundle cap (maxBundleBytes, 20 MiB, the extraction limit). The factor
+// covers a load's transient copies: the downloaded or decrypted archive, the
+// extracted files read for hashing, the verification re-hash, and the packed
+// and sealed copies a write-through makes.
+const (
+	DefaultLoadMemoryBytes int64 = 256 << 20
+	DefaultLoadWait              = 30 * time.Second
+	loadFactor             int64 = 6
+)
+
+// ErrLoadBusy reports a load that could not reserve its memory within the
+// wait bound: the node is at its skill-load memory budget. It is an
+// unavailability, never an integrity failure, and a retry may succeed.
+var ErrLoadBusy = errors.New("skills: skill loads are at the node's memory budget")
 
 // WithSharedStore puts the tenant's shared skill store between src and the
 // node's cache: local cache, then the store, then src. A bundle the tenant's
@@ -98,6 +125,77 @@ func WithSharedStore(src Source, cfg StoreConfig) Source {
 		logger: logger,
 		now:    now,
 		stores: make(map[tenancy.Key]storeHandle),
+		budget: newLoadBudget(cfg.LoadMemoryBytes, cfg.LoadWait),
+	}
+}
+
+// loadWeight is the reservation for a bundle of n uncompressed bytes; an
+// unknown or implausible size weighs the bundle cap.
+func loadWeight(n int64) int64 {
+	if n <= 0 || n > maxBundleBytes {
+		n = maxBundleBytes
+	}
+	return loadFactor * n
+}
+
+// loadBudget is the node-wide byte semaphore for loads.
+type loadBudget struct {
+	sem   *semaphore.Weighted
+	max   int64
+	wait  time.Duration
+	inUse atomic.Int64
+	peak  atomic.Int64
+}
+
+func newLoadBudget(maxBytes int64, wait time.Duration) *loadBudget {
+	if maxBytes <= 0 {
+		maxBytes = DefaultLoadMemoryBytes
+	}
+	if wait <= 0 {
+		wait = DefaultLoadWait
+	}
+	return &loadBudget{sem: semaphore.NewWeighted(maxBytes), max: maxBytes, wait: wait}
+}
+
+// reservation is one load's share of the budget. It only grows: a later layer
+// that expects a larger bundle trades its reservation for a larger one.
+type reservation struct {
+	b    *loadBudget
+	held int64
+}
+
+// reserveFor makes the reservation cover a bundle of n uncompressed bytes,
+// waiting at most the budget's wait bound.
+func (r *reservation) reserveFor(ctx context.Context, n int64) error {
+	w := min(loadWeight(n), r.b.max)
+	if w <= r.held {
+		return nil
+	}
+	r.release()
+	wctx, cancel := context.WithTimeout(ctx, r.b.wait)
+	defer cancel()
+	if err := r.b.sem.Acquire(wctx, w); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrLoadBusy
+	}
+	r.held = w
+	used := r.b.inUse.Add(w)
+	for {
+		peak := r.b.peak.Load()
+		if used <= peak || r.b.peak.CompareAndSwap(peak, used) {
+			break
+		}
+	}
+	return nil
+}
+
+func (r *reservation) release() {
+	if r.held > 0 {
+		r.b.inUse.Add(-r.held)
+		r.b.sem.Release(r.held)
+		r.held = 0
 	}
 }
 
@@ -116,6 +214,8 @@ type StoredSource struct {
 
 	mu     sync.Mutex
 	stores map[tenancy.Key]storeHandle
+
+	budget *loadBudget
 
 	// afterStoreRead, when set by a test, runs after a stored copy failed
 	// its first read and before it is read again.
@@ -149,12 +249,22 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 		return nil, fmt.Errorf("skills: shared store tenant key: %w", natsx.ErrInvalidID)
 	}
 
+	// Every layer reserves its expected transient bytes from the node-wide
+	// budget before it reads; the reservation is held until the load returns.
+	res := &reservation{b: s.budget}
+	defer res.release()
+
 	// A bad copy in either layer is evicted, counted and logged, and the load
 	// goes on: every layer's bytes are verified, so nothing unverified is
 	// returned, and a run's first load does not fail on a corrupt copy.
 	corrupt := false
 
 	// Layer 1: the tenant's local cache entry, re-verified by Get.
+	if n, cached := s.cache.EntryBytes(tk, ref.Hash); cached {
+		if err := res.reserveFor(ctx, n); err != nil {
+			return nil, s.busy(ctx, err)
+		}
+	}
 	fsys, ok, err := s.cache.Get(tk, ref.Hash)
 	switch {
 	case errors.Is(err, ErrCacheCorrupt):
@@ -169,7 +279,7 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 
 	// Layer 2: the tenant's shared store.
 	if !storeSkipped(ctx) {
-		fsys, outcome, err := s.fromStore(ctx, tk, ref)
+		fsys, outcome, err := s.fromStore(ctx, tk, ref, res)
 		if err != nil {
 			return nil, err
 		}
@@ -197,7 +307,11 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 	}
 
 	// Layer 3: the source, which verifies the hash itself; its result is
-	// verified again here before it is returned.
+	// verified again here before it is returned. Its size is unknown until it
+	// arrives, so it weighs the bundle cap.
+	if err := res.reserveFor(ctx, maxBundleBytes); err != nil {
+		return nil, s.busy(ctx, err)
+	}
 	fsys, err = s.source.Fetch(ctx, tk, ref)
 	if err != nil {
 		if corrupt {
@@ -205,7 +319,7 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 		}
 		return nil, err
 	}
-	if _, cached, cerr := s.cache.Get(tk, ref.Hash); cerr != nil || !cached {
+	if !s.cache.Has(tk, ref.Hash) {
 		// A source without the shared cache (DirSource) left it uncached;
 		// installBundle verifies the hash before caching.
 		data, err := packBundle(fsys)
@@ -227,8 +341,18 @@ func (s *StoredSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.Skil
 	if err != nil {
 		return nil, err
 	}
-	s.write(ctx, tk, ref.Hash, data)
+	s.write(ctx, tk, ref.Hash, data, bundleSize(fsys))
 	return fsys, nil
+}
+
+// busy counts and logs a load that could not reserve its memory, and returns
+// the error the load fails with.
+func (s *StoredSource) busy(ctx context.Context, err error) error {
+	if errors.Is(err, ErrLoadBusy) {
+		telemetry.RecordSkillStoreResult(ctx, telemetry.SkillStoreUnavailable)
+		s.logger.WarnContext(ctx, loadBusyLog, "reason", "memory")
+	}
+	return err
 }
 
 // verifyServed re-hashes the bundle a layer is about to return. A mismatch
@@ -254,7 +378,7 @@ func (s *StoredSource) verifyServed(ctx context.Context, tk tenancy.Key, ref aut
 // that was read: a read that overlapped a rewrite falls through without
 // evicting. A key-service or NATS failure is never a content failure. The
 // error result is only for a cache that cannot be repaired (fail closed).
-func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, storeOutcome, error) {
+func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.SkillRef, res *reservation) (fs.FS, storeOutcome, error) {
 	lctx, cancel := context.WithTimeout(ctx, storeLayerTimeout)
 	defer cancel()
 	store, err := s.store(lctx, tk)
@@ -269,6 +393,9 @@ func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.
 	if err != nil {
 		s.unavailable(ctx, tk, err)
 		return nil, storeUnavailable, nil
+	}
+	if err := res.reserveFor(ctx, info.BundleBytes); err != nil {
+		return nil, storeUnavailable, s.busy(ctx, err)
 	}
 
 	fsys, read, err := s.readStored(lctx, store, tk, ref)
@@ -299,8 +426,17 @@ func (s *StoredSource) fromStore(ctx context.Context, tk tenancy.Key, ref authn.
 	if err != nil || current.NUID != read.NUID {
 		return nil, storeFallback, nil
 	}
-	if err := store.Delete(lctx, tk, ref.Hash); err != nil {
+	// Purge only the chunks of the version that failed: a newer version
+	// written meanwhile has another NUID and keeps its chunks. Then remove
+	// the metadata if it still names that version, so later readers do not
+	// wait on chunks that are gone (see docs/runbooks/skill-store.md for the
+	// window that remains).
+	if err := store.PurgeVersion(lctx, tk, ref.Hash, read.NUID); err != nil {
 		s.logger.WarnContext(ctx, evictFailedLog, "reason", errorReason(err))
+	} else if now, err := store.Stat(lctx, tk, ref.Hash); err == nil && now.NUID == read.NUID {
+		if err := store.Delete(lctx, tk, ref.Hash); err != nil {
+			s.logger.WarnContext(ctx, evictFailedLog, "reason", errorReason(err))
+		}
 	}
 	reportIntegrity(ctx, s.logger, telemetry.SkillStoreLayerStore)
 	return nil, storeCorrupt, nil
@@ -383,12 +519,27 @@ func (s *StoredSource) writeVerified(ctx context.Context, tk tenancy.Key, hash s
 		s.logger.WarnContext(ctx, writeFailedLog, "reason", "other")
 		return
 	}
-	s.put(ctx, tk, hash, data)
+	s.put(ctx, tk, hash, data, bundleSize(fsys))
+}
+
+// bundleSize is a bundle's uncompressed size: the sum of its files.
+func bundleSize(fsys fs.FS) int64 {
+	var total int64
+	_ = fs.WalkDir(fsys, ".", func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil
+		}
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // write writes a verified bundle through to the tenant's store unless the
 // store already holds a fresh copy.
-func (s *StoredSource) write(ctx context.Context, tk tenancy.Key, hash string, data []byte) {
+func (s *StoredSource) write(ctx context.Context, tk tenancy.Key, hash string, data []byte, size int64) {
 	if storeSkipped(ctx) {
 		return
 	}
@@ -402,17 +553,17 @@ func (s *StoredSource) write(ctx context.Context, tk tenancy.Key, hash string, d
 	if info, err := store.Stat(wctx, tk, hash); err == nil && !natsx.SkillStoreStale(info.ModTime, s.now()) {
 		return
 	}
-	s.put(ctx, tk, hash, data)
+	s.put(ctx, tk, hash, data, size)
 }
 
 // put writes a verified bundle, bounded by storeWriteTimeout. A failure is
 // counted and logged, not returned: the load itself succeeded.
-func (s *StoredSource) put(ctx context.Context, tk tenancy.Key, hash string, data []byte) {
+func (s *StoredSource) put(ctx context.Context, tk tenancy.Key, hash string, data []byte, size int64) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
 	defer cancel()
 	store, err := s.store(wctx, tk)
 	if err == nil {
-		err = store.Put(wctx, tk, hash, data)
+		err = store.Put(wctx, tk, hash, data, size)
 	}
 	if err != nil {
 		s.writeFailed(ctx, tk, err)

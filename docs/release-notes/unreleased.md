@@ -133,10 +133,24 @@
   it; in development it runs without the store and logs that once. The dev
   `nats.conf` now puts every existing user in a `CORE` account with its
   permissions unchanged.
-- **Memory:** a loaded skill is served from an in-memory copy of its
-  verified files, so each active run's catalog holds its skills in the heap,
-  up to the skill hash limit of 100 MiB uncompressed per skill (typical
-  skills are a few KiB).
+- **Memory.** A bundle is capped at 20 MiB, compressed and uncompressed
+  (the extraction limit; skill hash v1 itself allows 100 MiB, which only the
+  development `SKILL_SOURCE=dir` can reach). A load's transient cost is about
+  4–6× its bundle (archive, extracted files, verification copy, and the
+  packed and sealed write-through copies). Concurrent loads share a
+  node-wide budget, `SKILL_LOAD_MEMORY_BYTES` (default 256 MiB): each
+  reserves 6× its expected uncompressed size (the cache entry's size, the
+  store object's recorded `ar-bundle-bytes`, or else the 20 MiB cap) and
+  waits at most 30 s; past that it fails as unavailable
+  (`result="unavailable"`), never as an integrity failure. Runs of one
+  tenant share one immutable verified copy of a bundle (a 64 MiB LRU), so a
+  bundle is held once however many runs use it.
+- **Production checks.** With `RUNTIME_ENV=production` the skill store
+  connection takes `SKILL_STORE_NATS_CREDS` only and the runtime refuses to
+  start if that connection can see `RUN_EVENTS`. The `SKILLS` account has
+  finite JetStream limits (README).
+- Eviction of a corrupt stored copy purges only the chunks of the version
+  that was read; see docs/runbooks/skill-store.md for the remaining window.
 - **R5:** the tenant shred must purge `skills-<tenant key>` as well as
   `ws-<tenant key>`.
 

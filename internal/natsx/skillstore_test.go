@@ -112,7 +112,7 @@ func TestSkillBucketRefusals(t *testing.T) {
 		t.Fatalf("SkillBucket: %v", err)
 	}
 	for _, bad := range []string{"", "sha256:abc", "sha256:" + strings.Repeat("G", 64), "../" + testSkillHash} {
-		if err := store.Put(ctx, tenantKeyT1, bad, []byte("x")); !errors.Is(err, natsx.ErrInvalidSkillHash) {
+		if err := store.Put(ctx, tenantKeyT1, bad, []byte("x"), 1); !errors.Is(err, natsx.ErrInvalidSkillHash) {
 			t.Errorf("Put(hash %q) = %v, want ErrInvalidSkillHash", bad, err)
 		}
 	}
@@ -138,7 +138,7 @@ func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
 	}
 	const marker = "PLAINTEXT-SKILL-MARKER"
 	body := []byte(strings.Repeat(marker, 8))
-	if err := storeA.Put(ctx, tenantKeyT1, testSkillHash, body); err != nil {
+	if err := storeA.Put(ctx, tenantKeyT1, testSkillHash, body, int64(len(body))); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	name, _ := natsx.SkillObjectName(testSkillHash)
@@ -158,7 +158,7 @@ func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
 		t.Fatalf("info: %v", err)
 	}
 	for key := range info.Metadata {
-		if key != "ar-wrapped-dek" && key != "ar-plaintext-bytes" {
+		if key != "ar-wrapped-dek" && key != "ar-plaintext-bytes" && key != "ar-bundle-bytes" {
 			t.Errorf("unexpected metadata key %q", key)
 		}
 	}
@@ -214,7 +214,7 @@ func TestSkillStoreConcurrentWriters(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs <- node.Put(ctx, tenantKeyT1, testSkillHash, body)
+			errs <- node.Put(ctx, tenantKeyT1, testSkillHash, body, int64(len(body)))
 		}()
 	}
 	wg.Wait()
@@ -229,5 +229,69 @@ func TestSkillStoreConcurrentWriters(t *testing.T) {
 		if err != nil || !bytes.Equal(got, body) {
 			t.Errorf("node %s read after concurrent writes: %d bytes, %v", name, len(got), err)
 		}
+	}
+}
+
+// TestSkillStoreRecordsSizes (Kin review A): Stat reports the stored copy's
+// sealed plaintext size and the bundle's uncompressed size, which a loader
+// weighs its memory reservation by before reading anything.
+func TestSkillStoreRecordsSizes(t *testing.T) {
+	js := testenv.SkillStoreNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	store, err := natsx.SkillBucket(ctx, js, tenantKeyT1, testKeys(t))
+	if err != nil {
+		t.Fatalf("SkillBucket: %v", err)
+	}
+	body := bytes.Repeat([]byte("z"), 1000)
+	if err := store.Put(ctx, tenantKeyT1, testSkillHash, body, 4096); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	info, err := store.Stat(ctx, tenantKeyT1, testSkillHash)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.PlaintextBytes != 1000 || info.BundleBytes != 4096 {
+		t.Errorf("sizes = %d plaintext, %d bundle; want 1000 and 4096", info.PlaintextBytes, info.BundleBytes)
+	}
+}
+
+// TestSkillStorePurgeVersion (Kin review, I2 window): evicting purges only the
+// chunks of the version that was read. A newer version written meanwhile
+// keeps its chunks and stays readable; purging the current version makes it
+// unreadable.
+func TestSkillStorePurgeVersion(t *testing.T) {
+	js := testenv.SkillStoreNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	store, err := natsx.SkillBucket(ctx, js, tenantKeyT1, testKeys(t))
+	if err != nil {
+		t.Fatalf("SkillBucket: %v", err)
+	}
+	if err := store.Put(ctx, tenantKeyT1, testSkillHash, []byte("old"), 3); err != nil {
+		t.Fatalf("put old: %v", err)
+	}
+	old, err := store.Stat(ctx, tenantKeyT1, testSkillHash)
+	if err != nil {
+		t.Fatalf("stat old: %v", err)
+	}
+	if err := store.Put(ctx, tenantKeyT1, testSkillHash, []byte("new"), 3); err != nil {
+		t.Fatalf("put new: %v", err)
+	}
+	if err := store.PurgeVersion(ctx, tenantKeyT1, testSkillHash, old.NUID); err != nil {
+		t.Fatalf("purge old version: %v", err)
+	}
+	got, current, err := store.Get(ctx, tenantKeyT1, testSkillHash, 1<<20)
+	if err != nil || string(got) != "new" {
+		t.Fatalf("newer version after purging the old one = %q, %v", got, err)
+	}
+	if err := store.PurgeVersion(ctx, tenantKeyT1, testSkillHash, current.NUID); err != nil {
+		t.Fatalf("purge current version: %v", err)
+	}
+	if got, _, err := store.Get(ctx, tenantKeyT1, testSkillHash, 1<<20); err == nil {
+		t.Fatalf("purged version still reads: %q", got)
+	}
+	if err := store.PurgeVersion(ctx, tenantKeyT1, testSkillHash, "bad.nuid>"); err == nil {
+		t.Error("PurgeVersion accepted a NUID that is not a subject token")
 	}
 }

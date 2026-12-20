@@ -71,11 +71,16 @@ func SkillStoreStale(modTime, now time.Time) bool {
 	return now.Sub(modTime)+SkillStoreClockSkew > SkillStoreRefreshAge
 }
 
-// skillPlaintextSize is the metadata key for an object's plaintext size, which
-// bounds decryption. The wrapped DEK (metadataWrappedDEK) names the tenant's
-// KEK and the scope. Neither carries a skill name or hash; the object name is
-// the hash, which the design needs as the key.
-const skillPlaintextSize = "ar-plaintext-bytes"
+// The skill store's metadata keys besides the wrapped DEK (metadataWrappedDEK,
+// which names the tenant's KEK and the scope): the sealed plaintext's size,
+// which bounds decryption, and the bundle's uncompressed size, which a loader
+// weighs its memory reservation by before it reads anything. None carries a
+// skill name or hash; the object name is the hash, which the design needs as
+// the key.
+const (
+	skillPlaintextSize = "ar-plaintext-bytes"
+	skillBundleSize    = "ar-bundle-bytes"
+)
 
 // ErrInvalidSkillHash is returned for a hash that is not
 // "sha256:<64 lowercase hex>".
@@ -86,12 +91,18 @@ var ErrInvalidSkillHash = errors.New("natsx: invalid skill hash")
 type SkillObjectInfo struct {
 	NUID    string
 	ModTime time.Time
+	// PlaintextBytes is the sealed plaintext's size (the compressed
+	// bundle), BundleBytes the bundle's uncompressed size; 0 when the
+	// object does not record it.
+	PlaintextBytes int64
+	BundleBytes    int64
 }
 
 // SkillStore is one tenant's shared skill store.
 //
 // It is safe for concurrent use.
 type SkillStore struct {
+	js     jetstream.JetStream
 	store  jetstream.ObjectStore
 	tenant tenancy.Key
 	km     keyring.KeyManager
@@ -128,7 +139,7 @@ func SkillBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key, km 
 	if err != nil {
 		return nil, fmt.Errorf("natsx: open skill bucket: %w", err)
 	}
-	return &SkillStore{store: store, tenant: k, km: km}, nil
+	return &SkillStore{js: js, store: store, tenant: k, km: km}, nil
 }
 
 // SkillObjectName is a bundle's key in the skill bucket: "sha256/<hex>".
@@ -156,13 +167,26 @@ func (s *SkillStore) Stat(ctx context.Context, tenant tenancy.Key, hash string) 
 	if err != nil {
 		return SkillObjectInfo{}, fmt.Errorf("natsx: stat skill object: %w", err)
 	}
-	return SkillObjectInfo{NUID: info.NUID, ModTime: info.ModTime}, nil
+	return skillInfo(info), nil
+}
+
+// skillInfo maps an object store record to the store's view.
+func skillInfo(info *jetstream.ObjectInfo) SkillObjectInfo {
+	out := SkillObjectInfo{NUID: info.NUID, ModTime: info.ModTime}
+	if n, err := strconv.ParseInt(info.Metadata[skillPlaintextSize], 10, 64); err == nil && n > 0 {
+		out.PlaintextBytes = n
+	}
+	if n, err := strconv.ParseInt(info.Metadata[skillBundleSize], 10, 64); err == nil && n > 0 {
+		out.BundleBytes = n
+	}
+	return out
 }
 
 // Put seals data under a freshly minted DEK and writes it in one Put, its
-// wrapped DEK and plaintext size in the same object metadata. There is no
-// second write that a reader or a concurrent writer could observe half done.
-func (s *SkillStore) Put(ctx context.Context, tenant tenancy.Key, hash string, data []byte) error {
+// wrapped DEK, plaintext size and the bundle's uncompressed size (bundleBytes)
+// in the same object metadata. There is no second write that a reader or a
+// concurrent writer could observe half done.
+func (s *SkillStore) Put(ctx context.Context, tenant tenancy.Key, hash string, data []byte, bundleBytes int64) error {
 	name, err := s.target(tenant, hash)
 	if err != nil {
 		return err
@@ -196,6 +220,7 @@ func (s *SkillStore) Put(ctx context.Context, tenant tenancy.Key, hash string, d
 		Metadata: map[string]string{
 			metadataWrappedDEK: encoded,
 			skillPlaintextSize: strconv.Itoa(len(data)),
+			skillBundleSize:    strconv.FormatInt(bundleBytes, 10),
 		},
 	}
 	if _, err := s.store.Put(ctx, meta, &sealed); err != nil {
@@ -223,7 +248,7 @@ func (s *SkillStore) Get(ctx context.Context, tenant tenancy.Key, hash string, l
 	if err != nil {
 		return nil, SkillObjectInfo{}, fmt.Errorf("natsx: skill object info: %w", err)
 	}
-	read := SkillObjectInfo{NUID: info.NUID, ModTime: info.ModTime}
+	read := skillInfo(info)
 	wrapped, err := wrappedFromInfo(info)
 	if err != nil {
 		return nil, read, err
@@ -269,6 +294,43 @@ func (s *SkillStore) Delete(ctx context.Context, tenant tenancy.Key, hash string
 		return fmt.Errorf("natsx: delete skill object: %w", err)
 	}
 	return nil
+}
+
+// PurgeVersion removes the chunks of one version of the stored object, the
+// version whose NUID a reader saw fail. A newer version written meanwhile has
+// another NUID, so its chunks are never touched. The object's metadata is
+// left in place: if it still names the purged version, reads of it fail as a
+// content failure until the next write replaces it (a load that falls back to
+// the source writes it back) or the TTL expires it.
+func (s *SkillStore) PurgeVersion(ctx context.Context, tenant tenancy.Key, hash, nuid string) error {
+	if _, err := s.target(tenant, hash); err != nil {
+		return err
+	}
+	if !validNUID(nuid) {
+		return fmt.Errorf("natsx: skill object version: %w", ErrInvalidID)
+	}
+	bucket := SkillBucketName(tenant)
+	stream, err := s.js.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		return fmt.Errorf("natsx: skill object stream: %w", err)
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+bucket+".C."+nuid)); err != nil {
+		return fmt.Errorf("natsx: purge skill object version: %w", err)
+	}
+	return nil
+}
+
+// validNUID admits a NUID as one subject token: alphanumerics only.
+func validNUID(nuid string) bool {
+	if nuid == "" || len(nuid) > 64 {
+		return false
+	}
+	for _, r := range nuid {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 // target refuses a caller addressing another tenant's store and maps the hash

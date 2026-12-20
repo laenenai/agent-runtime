@@ -48,6 +48,11 @@ type Cache struct {
 	dir string
 	max int64
 	mu  sync.Mutex
+
+	// shared holds one immutable verified copy per (tenant, hash), so
+	// concurrent runs of one tenant share a bundle instead of each holding
+	// its own.
+	shared *sharedCopies
 }
 
 // DefaultCacheDir returns the cache directory used when SKILL_CACHE_DIR is
@@ -75,12 +80,20 @@ func NewCache(dir string, maxBytes int64) (*Cache, error) {
 	}
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, entry := range entries {
-			if _, legacy := cacheEntry("sha256:" + entry.Name()); legacy && entry.IsDir() {
-				_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+			if !entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			_, legacy := cacheEntry("sha256:" + name)
+			// Temporary extraction and removal directories a crashed
+			// process left behind can hold plaintext bundle files.
+			leftover := strings.HasPrefix(name, ".tmp-") || strings.HasPrefix(name, ".del-")
+			if legacy || leftover {
+				_ = os.RemoveAll(filepath.Join(dir, name))
 			}
 		}
 	}
-	return &Cache{dir: dir, max: maxBytes}, nil
+	return &Cache{dir: dir, max: maxBytes, shared: newSharedCopies(defaultSharedBytes)}, nil
 }
 
 // Dir is the cache's root. It is a directory the process owns.
@@ -116,7 +129,7 @@ func (c *Cache) Get(tk tenancy.Key, hash string) (fs.FS, bool, error) {
 	if err == nil && hashed.Hash == hash {
 		now := time.Now()
 		_ = os.Chtimes(dir, now, now)
-		return memoryFS(hashed), true, nil
+		return c.shared.get(sharedKey{tk: tk, hash: hash}, hashed), true, nil
 	}
 	// Confirm under the lock, which Put and Remove hold: the first read may
 	// have overlapped a removal or a replacement.
@@ -127,8 +140,9 @@ func (c *Cache) Get(tk tenancy.Key, hash string) (fs.FS, bool, error) {
 	}
 	hashed, err = skillhash.FromDir(os.DirFS(dir))
 	if err == nil && hashed.Hash == hash {
-		return memoryFS(hashed), true, nil
+		return c.shared.get(sharedKey{tk: tk, hash: hash}, hashed), true, nil
 	}
+	c.shared.drop(sharedKey{tk: tk, hash: hash})
 	if err := c.discardLocked(dir); err != nil {
 		return nil, false, fmt.Errorf("%w: evict corrupt cache entry: %w", ErrIntegrity, err)
 	}
@@ -177,9 +191,31 @@ func (c *Cache) Remove(tk tenancy.Key, hash string) error {
 	if !ok {
 		return nil
 	}
+	c.shared.drop(sharedKey{tk: tk, hash: hash})
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.discardLocked(dest)
+}
+
+// Has reports whether the tenant has a cache entry for hash, without reading
+// or verifying it.
+func (c *Cache) Has(tk tenancy.Key, hash string) bool {
+	dir, ok := c.entryDir(tk, hash)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+// EntryBytes is the size of the tenant's cache entry for hash: the bundle's
+// uncompressed size. The second result is false when there is no entry.
+func (c *Cache) EntryBytes(tk tenancy.Key, hash string) (int64, bool) {
+	if !c.Has(tk, hash) {
+		return 0, false
+	}
+	dir, _ := c.entryDir(tk, hash)
+	return treeSize(dir), true
 }
 
 // discardLocked renames dest aside and deletes it.
@@ -264,6 +300,80 @@ func (c *Cache) evictLocked(keep string) {
 		if err := c.discardLocked(item.path); err == nil {
 			total -= item.size
 		}
+	}
+}
+
+// defaultSharedBytes bounds the verified copies the cache keeps for sharing.
+// A copy evicted from it stays alive for the runs that hold it; the next load
+// makes a new one.
+const defaultSharedBytes int64 = 64 << 20
+
+type sharedKey struct {
+	tk   tenancy.Key
+	hash string
+}
+
+type sharedCopy struct {
+	fsys  fs.FS
+	bytes int64
+	used  uint64
+}
+
+// sharedCopies is a small LRU of immutable verified bundle copies, bounded by
+// their bytes. A copy is shared only within one tenant.
+type sharedCopies struct {
+	mu    sync.Mutex
+	max   int64
+	total int64
+	tick  uint64
+	m     map[sharedKey]*sharedCopy
+}
+
+func newSharedCopies(maxBytes int64) *sharedCopies {
+	return &sharedCopies{max: maxBytes, m: make(map[sharedKey]*sharedCopy)}
+}
+
+// get returns the shared copy for key, or makes one from a fresh hash check.
+// The caller has just verified hashed against key's hash, so either copy is
+// the approved bundle.
+func (s *sharedCopies) get(key sharedKey, hashed skillhash.Result) fs.FS {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tick++
+	if c, ok := s.m[key]; ok {
+		c.used = s.tick
+		return c.fsys
+	}
+	c := &sharedCopy{fsys: memoryFS(hashed), used: s.tick}
+	for _, f := range hashed.Files {
+		c.bytes += int64(len(f.Data))
+	}
+	if c.bytes > s.max {
+		return c.fsys
+	}
+	s.m[key] = c
+	s.total += c.bytes
+	for s.total > s.max {
+		var oldest sharedKey
+		var oldestUsed uint64
+		first := true
+		for k, v := range s.m {
+			if first || v.used < oldestUsed {
+				oldest, oldestUsed, first = k, v.used, false
+			}
+		}
+		s.total -= s.m[oldest].bytes
+		delete(s.m, oldest)
+	}
+	return c.fsys
+}
+
+func (s *sharedCopies) drop(key sharedKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.m[key]; ok {
+		s.total -= c.bytes
+		delete(s.m, key)
 	}
 }
 

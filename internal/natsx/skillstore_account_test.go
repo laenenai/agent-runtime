@@ -21,6 +21,7 @@ import (
 // account the stream does not exist.
 func TestSkillStoreAccountDevConfig(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
+	_, _ = dev.Core(t) // CORE has every runtime stream, as at startup.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	km := testKeys(t)
@@ -33,12 +34,41 @@ func TestSkillStoreAccountDevConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
+
+	t.Run("SKILLS has exactly one user", func(t *testing.T) {
+		var skillsUsers []string
+		for _, u := range dev.Options.Users {
+			if u.Account != nil && u.Account.Name == "SKILLS" {
+				skillsUsers = append(skillsUsers, u.Username)
+			}
+		}
+		if len(skillsUsers) != 1 || skillsUsers[0] != testenv.SkillStoreUser {
+			t.Fatalf("SKILLS users = %v, want only %s", skillsUsers, testenv.SkillStoreUser)
+		}
+	})
+	t.Run("SKILLS has finite JetStream limits", func(t *testing.T) {
+		info, err := sjs.AccountInfo(ctx)
+		if err != nil {
+			t.Fatalf("account info: %v", err)
+		}
+		if info.Limits.MaxStore <= 0 || info.Limits.MaxMemory != 0 {
+			t.Fatalf("SKILLS limits = %d file, %d memory; want a finite file limit and no memory", info.Limits.MaxStore, info.Limits.MaxMemory)
+		}
+	})
+	t.Run("runtime-skills sees no CORE stream", func(t *testing.T) {
+		if _, err := sjs.Stream(ctx, natsx.StreamRunEvents); !errors.Is(err, jetstream.ErrStreamNotFound) {
+			t.Fatalf("runtime-skills Stream(%s) = %v, want stream not found", natsx.StreamRunEvents, err)
+		}
+		for name := range sjs.StreamNames(ctx).Name() {
+			t.Errorf("runtime-skills sees stream %s before any skill bucket exists", name)
+		}
+	})
 	t.Run("runtime-skills does the store's work", func(t *testing.T) {
 		store, err := natsx.SkillBucket(ctx, sjs, tenantKeyT1, km)
 		if err != nil {
 			t.Fatalf("create bucket: %v", err)
 		}
-		if err := store.Put(ctx, tenantKeyT1, testSkillHash, body); err != nil {
+		if err := store.Put(ctx, tenantKeyT1, testSkillHash, body, int64(len(body))); err != nil {
 			t.Fatalf("put: %v", err)
 		}
 		if _, err := store.Stat(ctx, tenantKeyT1, testSkillHash); err != nil {
@@ -54,7 +84,7 @@ func TestSkillStoreAccountDevConfig(t *testing.T) {
 		if _, err := store.Stat(ctx, tenantKeyT1, testSkillHash); !errors.Is(err, jetstream.ErrObjectNotFound) {
 			t.Fatalf("stat after delete = %v, want not found", err)
 		}
-		if err := store.Put(ctx, tenantKeyT1, testSkillHash, body); err != nil {
+		if err := store.Put(ctx, tenantKeyT1, testSkillHash, body, int64(len(body))); err != nil {
 			t.Fatalf("put again: %v", err)
 		}
 	})

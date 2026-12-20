@@ -39,10 +39,20 @@ type countingSource struct {
 	inner skills.Source
 	fail  atomic.Bool
 	calls atomic.Int32
+	// hold, when set, is waited on before each fetch, so a test can keep
+	// a load in flight.
+	hold chan struct{}
 }
 
 func (s *countingSource) Fetch(ctx context.Context, tk tenancy.Key, ref authn.SkillRef) (fs.FS, error) {
 	s.calls.Add(1)
+	if s.hold != nil {
+		select {
+		case <-s.hold:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if s.fail.Load() {
 		return nil, skills.ErrFetchFailed
 	}
@@ -90,9 +100,12 @@ func newStoreWorld(t *testing.T) *storeWorld {
 func (w *storeWorld) ref() authn.SkillRef { return refFor("demo", w.hash, w.url) }
 
 type nodeOpts struct {
-	cache *skills.Cache
-	keys  keyring.KeyManager
-	now   func() time.Time
+	cache    *skills.Cache
+	keys     keyring.KeyManager
+	now      func() time.Time
+	memory   int64
+	loadWait time.Duration
+	hold     chan struct{}
 }
 
 // node returns a node: a local cache (fresh unless given), the signed-URL
@@ -107,13 +120,15 @@ func (w *storeWorld) node(t *testing.T, opts nodeOpts) (skills.Source, *counting
 	if keys == nil {
 		keys = w.km
 	}
-	inner := &countingSource{inner: newSignedSource(t, []string{w.host}, cache, w.logs)}
+	inner := &countingSource{inner: newSignedSource(t, []string{w.host}, cache, w.logs), hold: opts.hold}
 	src := skills.WithSharedStore(inner, skills.StoreConfig{
-		JS:     w.js,
-		Keys:   keys,
-		Cache:  cache,
-		Logger: productionLogger(w.logs),
-		Now:    opts.now,
+		JS:              w.js,
+		Keys:            keys,
+		Cache:           cache,
+		Logger:          productionLogger(w.logs),
+		Now:             opts.now,
+		LoadMemoryBytes: opts.memory,
+		LoadWait:        opts.loadWait,
 	})
 	return src, inner, cache
 }
@@ -279,7 +294,7 @@ func TestSharedStoreWriteThrough(t *testing.T) {
 			t.Fatalf("object %s holds the plaintext", info.Name)
 		}
 		for key, value := range info.Metadata {
-			if key != "ar-wrapped-dek" && key != "ar-plaintext-bytes" {
+			if key != "ar-wrapped-dek" && key != "ar-plaintext-bytes" && key != "ar-bundle-bytes" {
 				t.Errorf("unexpected metadata key %q", key)
 			}
 			if strings.Contains(value, storeMarker) || strings.Contains(value, hexHash) || strings.Contains(value, "demo") {
@@ -765,5 +780,118 @@ func TestSharedStoreFailsClosedWhenEvictionFails(t *testing.T) {
 	}
 	if inner.calls.Load() != 1 {
 		t.Errorf("source fetches = %d, want only the first: a failed eviction stops the load", inner.calls.Load())
+	}
+}
+
+// TestSharedStoreLoadMemoryCap (Kin review A): concurrent loads on one node
+// reserve their expected transient bytes from one node-wide budget, and the
+// reservations in use never exceed it.
+func TestSharedStoreLoadMemoryCap(t *testing.T) {
+	w := newStoreWorld(t)
+	const budget = 300 << 20
+	hold := make(chan struct{})
+	src, inner, _ := w.node(t, nodeOpts{memory: budget, loadWait: time.Minute, hold: hold})
+	const loads = 8
+	errs := make(chan error, loads)
+	for i := range loads {
+		tk := tenancy.KeyFor("https://issuer.test", fmt.Sprintf("cap-%d", i))
+		go func() {
+			_, err := src.Fetch(w.ctx, tk, w.ref())
+			errs <- err
+		}()
+	}
+	// Every load is a miss that reaches the source and weighs the bundle
+	// cap times the load factor; let them through one at a time.
+	go func() {
+		for range loads {
+			select {
+			case hold <- struct{}{}:
+			case <-w.ctx.Done():
+				return
+			}
+		}
+	}()
+	for range loads {
+		if err := <-errs; err != nil {
+			t.Fatalf("load: %v", err)
+		}
+	}
+	if inner.calls.Load() != loads {
+		t.Errorf("source fetches = %d, want %d", inner.calls.Load(), loads)
+	}
+	peak := skills.LoadPeakForTest(src)
+	if peak <= 0 || peak > budget {
+		t.Fatalf("peak reserved = %d bytes, want within (0, %d]", peak, budget)
+	}
+	if peak < skills.LoadWeightForTest(skills.MaxBundleBytesForTest) {
+		t.Errorf("peak reserved = %d, want at least one miss's reservation", peak)
+	}
+	if inUse := skills.LoadInUseForTest(src); inUse != 0 {
+		t.Errorf("reservations still held after every load returned: %d bytes", inUse)
+	}
+}
+
+// TestSharedStoreLoadWaitBounded (Kin review A): a load that cannot reserve
+// its memory within the wait bound fails as unavailable (counted with
+// result=unavailable), never as an integrity failure.
+func TestSharedStoreLoadWaitBounded(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	w := newStoreWorld(t)
+	hold := make(chan struct{})
+	src, _, _ := w.node(t, nodeOpts{memory: 1 << 20, loadWait: 100 * time.Millisecond, hold: hold})
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := src.Fetch(w.ctx, testTenant, w.ref())
+		first <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for skills.LoadInUseForTest(src) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the first load never reserved its memory")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	beforeUnavailable := resultCount(collect, "unavailable")
+	_, err := src.Fetch(w.ctx, otherTenant, w.ref())
+	if !errors.Is(err, skills.ErrLoadBusy) || errors.Is(err, skills.ErrIntegrity) {
+		t.Fatalf("second load = %v, want ErrLoadBusy and not ErrIntegrity", err)
+	}
+	if got := resultCount(collect, "unavailable"); got != beforeUnavailable+1 {
+		t.Errorf("result{unavailable} = %d, want %d", got, beforeUnavailable+1)
+	}
+	if got := integrityCount(collect, "cache") + integrityCount(collect, "store"); got != 0 {
+		t.Errorf("integrity count = %d, want 0", got)
+	}
+	close(hold)
+	if err := <-first; err != nil {
+		t.Fatalf("first load: %v", err)
+	}
+}
+
+// TestSharedStoreSharesVerifiedCopy (Kin review A): concurrent runs of one
+// tenant share one immutable verified copy of a bundle; another tenant never
+// gets it.
+func TestSharedStoreSharesVerifiedCopy(t *testing.T) {
+	w := newStoreWorld(t)
+	src, _, _ := w.node(t, nodeOpts{})
+	first, err := src.Fetch(w.ctx, testTenant, w.ref())
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	second, err := src.Fetch(w.ctx, testTenant, w.ref())
+	if err != nil {
+		t.Fatalf("second fetch: %v", err)
+	}
+	if !skills.SameBundleForTest(first, second) {
+		t.Error("two loads of one bundle for one tenant hold separate copies")
+	}
+	other, err := src.Fetch(w.ctx, otherTenant, w.ref())
+	if err != nil {
+		t.Fatalf("other tenant fetch: %v", err)
+	}
+	if skills.SameBundleForTest(first, other) {
+		t.Error("another tenant shares the tenant's in-memory copy")
 	}
 }

@@ -258,7 +258,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	skillNC, skillJS, err := skillStoreConnection(production, natsx.Options{
+	skillNC, skillJS, err := skillStoreConnection(ctx, production, natsx.Options{
 		URL:    natsURL,
 		CAFile: os.Getenv("NATS_CA"),
 	})
@@ -267,6 +267,9 @@ func run() error {
 	}
 	if skillNC != nil {
 		defer skillNC.Close()
+	}
+	if _, err := skillLoadMemory(); err != nil {
+		return err
 	}
 	skillSource, err := newSkillSource(func(data []byte) ([]byte, error) {
 		return agex.DecryptIfEncrypted(data, inputIdentity)
@@ -863,13 +866,19 @@ func newSkillSource(decrypt func([]byte) ([]byte, error), js jetstream.JetStream
 //
 // Unconfigured, production (RUNTIME_ENV=production) refuses to start, as it
 // does without a key manager; development returns no connection and the
-// store is disabled.
-func skillStoreConnection(production bool, base natsx.Options) (*nats.Conn, jetstream.JetStream, error) {
+// store is disabled. Production also takes credentials only (no user and
+// password), and refuses a connection that can see the runtime's RUN_EVENTS
+// stream: that connection is not in an account of its own.
+func skillStoreConnection(ctx context.Context, production bool, base natsx.Options) (*nats.Conn, jetstream.JetStream, error) {
 	creds := os.Getenv("SKILL_STORE_NATS_CREDS")
 	user := os.Getenv("SKILL_STORE_NATS_USER")
+	password := os.Getenv("SKILL_STORE_NATS_PASSWORD")
+	if production && (user != "" || password != "") {
+		return nil, nil, errors.New("runtime: in production the skill store connection takes SKILL_STORE_NATS_CREDS only, not SKILL_STORE_NATS_USER/PASSWORD")
+	}
 	if creds == "" && user == "" {
 		if production {
-			return nil, nil, errors.New("runtime: SKILL_STORE_NATS_CREDS (or SKILL_STORE_NATS_USER) is required in production: the shared skill store has its own NATS account")
+			return nil, nil, errors.New("runtime: SKILL_STORE_NATS_CREDS is required in production: the shared skill store has its own NATS account")
 		}
 		return nil, nil, nil
 	}
@@ -877,7 +886,7 @@ func skillStoreConnection(production bool, base natsx.Options) (*nats.Conn, jets
 	opts.Name = "runtime-skills"
 	opts.CredsFile = creds
 	opts.User = user
-	opts.Password = os.Getenv("SKILL_STORE_NATS_PASSWORD")
+	opts.Password = password
 	nc, err := natsx.Connect(opts)
 	if err != nil {
 		return nil, nil, fmt.Errorf("runtime: skill store NATS: %w", err)
@@ -887,7 +896,45 @@ func skillStoreConnection(production bool, base natsx.Options) (*nats.Conn, jets
 		nc.Close()
 		return nil, nil, fmt.Errorf("runtime: skill store jetstream: %w", err)
 	}
+	if production {
+		if err := checkSkillAccount(ctx, js); err != nil {
+			nc.Close()
+			return nil, nil, err
+		}
+	}
 	return nc, js, nil
+}
+
+// checkSkillAccount proves the skill store connection is in another account
+// than the runtime's: there, the RUN_EVENTS stream the runtime ensured at
+// startup does not exist.
+func checkSkillAccount(ctx context.Context, js jetstream.JetStream) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := js.Stream(ctx, natsx.StreamRunEvents)
+	switch {
+	case errors.Is(err, jetstream.ErrStreamNotFound):
+		return nil
+	case err == nil:
+		return fmt.Errorf("runtime: the skill store connection sees the %s stream: it must be in its own NATS account", natsx.StreamRunEvents)
+	default:
+		return fmt.Errorf("runtime: check the skill store account (looking up %s): %w", natsx.StreamRunEvents, err)
+	}
+}
+
+// skillLoadMemory reads SKILL_LOAD_MEMORY_BYTES, the node-wide budget for the
+// transient memory of concurrent skill loads. A malformed value is a startup
+// error rather than a silent default.
+func skillLoadMemory() (int64, error) {
+	raw := os.Getenv("SKILL_LOAD_MEMORY_BYTES")
+	if raw == "" {
+		return skills.DefaultLoadMemoryBytes, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, errors.New("runtime: SKILL_LOAD_MEMORY_BYTES must be a positive integer")
+	}
+	return n, nil
 }
 
 // withSkillStore puts the shared skill store in front of src. It is disabled,
@@ -903,8 +950,15 @@ func withSkillStore(src skills.Source, cache *skills.Cache, js jetstream.JetStre
 		slog.Warn("runtime: shared skill store disabled; SKILL_STORE_NATS_* is not configured")
 		return src
 	}
+	memory, err := skillLoadMemory()
+	if err != nil {
+		// run() refused a malformed value at startup; this keeps the default.
+		memory = skills.DefaultLoadMemoryBytes
+	}
 	slog.Info("runtime: shared skill store enabled")
-	return skills.WithSharedStore(src, skills.StoreConfig{JS: js, Keys: keys, Cache: cache, Logger: slog.Default()})
+	return skills.WithSharedStore(src, skills.StoreConfig{
+		JS: js, Keys: keys, Cache: cache, Logger: slog.Default(), LoadMemoryBytes: memory,
+	})
 }
 
 // skillCache builds the bounded on-disk bundle cache. A malformed limit is a
