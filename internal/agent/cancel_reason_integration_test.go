@@ -100,7 +100,7 @@ func TestCancelHeldNoApprovalRepeatReemitsRunStopped(t *testing.T) {
 // record is cancelled. Only requested and resolved/cancelled went out.
 func operatorCancelledRun(t *testing.T, w *cancelWorld) (runID, mjti string) {
 	t.Helper()
-	// The waiting run notices an operator's cancel at its next poll.
+	// The waiting run's approval wait also waits on its cancel promise.
 	defer agent.SetApprovalPollForTest(300*time.Millisecond, time.Second, 3)()
 	mjti = w.newMJTI()
 	runID = w.start(mjti)
@@ -638,5 +638,54 @@ func TestNotHeldPathKeepsCancellerReason(t *testing.T) {
 	}
 	if again := w.onlyRunStopped(t, runID); again != emitted {
 		t.Fatalf("run_stopped = %q after the run ended, want %q", again, emitted)
+	}
+}
+
+// TestRunCancelDuringApprovalWaitEndsPromptly: a promise-only cancel
+// (Run/Cancel, as an operator's stop or CancelRun sends it) during a pending
+// approval ends the run at once (§10a.4), not at the next delivery-backstop
+// poll: the approval wait also waits on the run's cancel promise. The poll is
+// 30 s here, so only that wait can end the run within a second. The approval
+// is resolved cancelled, no tool runs, and the run record's stop reason is the
+// one run_stopped carries.
+func TestRunCancelDuringApprovalWaitEndsPromptly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	defer agent.SetApprovalPollForTest(30*time.Second, 30*time.Second, 3)()
+	tool := &approvalTool{}
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 600,
+		regTools: []tools.Tool{tool},
+		script:   approvalScript,
+		signals:  true,
+	})
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	asked := waitApprovalRequest(w.ctx, t, w.js, runID)
+	// Let the run settle into its wait before the cancel lands.
+	time.Sleep(300 * time.Millisecond)
+	started := time.Now()
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+		t.Fatalf("Run/Cancel: %v", err)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
+	if took := time.Since(started); took > time.Second {
+		t.Errorf("run cancelled %v after Run/Cancel, want within 1s (not at the next poll)", took)
+	}
+	if got := tool.calls.Load(); got != 0 {
+		t.Errorf("tool calls = %d, want 0", got)
+	}
+	sigs := w.waitSignals(t, runID, 3)
+	requireSignals(t, sigs, mjti, "requested", "resolved/cancelled", "stopped/stopped_by_operator")
+	if got := w.runRecord(t, runID).StopReason; got != runsignals.ReasonStoppedByOperator {
+		t.Errorf("run record stop reason = %q, want %q (run_stopped's)", got, runsignals.ReasonStoppedByOperator)
+	}
+	key, err := approvalstate.Key(w.tk, runID, asked.ApprovalID)
+	if err != nil {
+		t.Fatalf("approvalstate.Key: %v", err)
+	}
+	if rec, err := w.approvals.Get(w.ctx, key); err != nil || rec.State != approvalstate.StateCancelled {
+		t.Errorf("approval record = %+v (err %v), want cancelled", rec, err)
 	}
 }

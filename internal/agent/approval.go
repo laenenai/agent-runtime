@@ -676,6 +676,11 @@ func (d *durableRun) requestApproval(stepID string, call llm.ToolCall, level too
 	// a fresh awakeable (Task 16b).
 	decision, got, terr := d.waitApprovalNoRecord(call, awakeable, wait, setWake)
 	if terr != nil {
+		if errors.Is(terr, errCancelled) {
+			if pubErr := d.publishApprovalResolved(stepID, approvalID, false, "cancelled", ""); pubErr != nil {
+				return "", "", pubErr
+			}
+		}
 		return "", "", terr
 	}
 	if !got {
@@ -873,8 +878,9 @@ func approvalDeliveryExhaustedPromise(approvalID string) string {
 // stopgap until the durable-promise wake of Task 16f).
 var approvalMaxRearms = 32
 
-// waitApprovalRecord waits for the awakeable, the timeout timer or a
-// delivery-backstop poll. The poll interval starts at 60 s and doubles to a
+// waitApprovalRecord waits for the awakeable, the timeout timer, a
+// delivery-backstop poll or the run's cancel promise (which ends the wait with
+// errCancelled at once). The poll interval starts at 60 s and doubles to a
 // 15-minute cap; a decided record is acted on at once. The run stops as
 // undeliverable only when delivery is exhausted AND three consecutive poll
 // reads failed.
@@ -896,6 +902,9 @@ func (d *durableRun) waitApprovalRecord(call llm.ToolCall, awakeable restate.Awa
 	rearms := 0
 	listening := true
 	exhaustedPromise := restate.Promise[*approvalDeliveryExhausted](d.ctx, approvalDeliveryExhaustedPromise(approvalID))
+	// The run's cancel promise is waited on too: a promise-only cancel ends
+	// the wait at once (§10a.4) rather than at the next poll or the deadline.
+	cancelPromise := restate.Promise[*cancelSignal](d.ctx, promiseCancel)
 	for {
 		now, terr := journaledNow(d.ctx)
 		if terr != nil {
@@ -909,9 +918,9 @@ func (d *durableRun) waitApprovalRecord(call llm.ToolCall, awakeable restate.Awa
 			delay = remaining
 		}
 		timer := restate.After(d.ctx, delay)
-		futs := []restate.Future{timer}
+		futs := []restate.Future{timer, cancelPromise}
 		if listening {
-			futs = []restate.Future{awakeable, timer}
+			futs = []restate.Future{awakeable, timer, cancelPromise}
 		}
 		if !exhausted {
 			futs = append(futs, exhaustedPromise)
@@ -919,6 +928,9 @@ func (d *durableRun) waitApprovalRecord(call llm.ToolCall, awakeable restate.Awa
 		first, terr := restate.WaitFirst(d.ctx, futs...)
 		if terr != nil {
 			return approvalDecision{}, false, false, false, fmt.Errorf("agent: wait for approval: %w", terr)
+		}
+		if first == cancelPromise {
+			return approvalDecision{}, false, false, false, errCancelled
 		}
 		if err := d.stopIfCancelled(); err != nil {
 			return approvalDecision{}, false, false, false, err
@@ -1038,8 +1050,9 @@ func (d *durableRun) rearmApproval(approvalID, awakeableID string) (approvalstat
 // run whose thread is not an app thread). Nothing can decide such an approval
 // through a record, so a wake is acted on only when an operator's tool switch
 // stops the tool (re-read in a journaled step); every other wake is spurious
-// and the run waits again on a fresh awakeable, up to approvalMaxRearms. got
-// is false when the wait ran out.
+// and the run waits again on a fresh awakeable, up to approvalMaxRearms. The
+// run's cancel promise ends the wait with errCancelled at once. got is false
+// when the wait ran out.
 func (d *durableRun) waitApprovalNoRecord(call llm.ToolCall, awakeable restate.AwakeableFuture[approvalDecision], wait time.Duration, setWake func(string)) (approvalDecision, bool, error) {
 	started, err := journaledNow(d.ctx)
 	if err != nil {
@@ -1048,6 +1061,8 @@ func (d *durableRun) waitApprovalNoRecord(call llm.ToolCall, awakeable restate.A
 	deadline := started.Add(wait)
 	rearms := 0
 	listening := true
+	// A promise-only cancel ends the wait at once (§10a.4).
+	cancelPromise := restate.Promise[*cancelSignal](d.ctx, promiseCancel)
 	for {
 		now, err := journaledNow(d.ctx)
 		if err != nil {
@@ -1057,13 +1072,16 @@ func (d *durableRun) waitApprovalNoRecord(call llm.ToolCall, awakeable restate.A
 			return approvalDecision{}, false, nil
 		}
 		timer := restate.After(d.ctx, deadline.Sub(now))
-		futs := []restate.Future{timer}
+		futs := []restate.Future{timer, cancelPromise}
 		if listening {
-			futs = []restate.Future{awakeable, timer}
+			futs = []restate.Future{awakeable, timer, cancelPromise}
 		}
 		first, terr := restate.WaitFirst(d.ctx, futs...)
 		if terr != nil {
 			return approvalDecision{}, false, fmt.Errorf("agent: wait for approval of %s: %w", call.Name, terr)
+		}
+		if first == cancelPromise {
+			return approvalDecision{}, false, errCancelled
 		}
 		if !listening || first != awakeable {
 			continue
