@@ -183,7 +183,7 @@ for role in apigw runtime bridge; do
 done
 cat >"$certs_dir/caller-registry.json" <<EOF
 {"callers":{
-  "apigw":{"keys":{"dev-apigw-1":"$(caller_x "$certs_dir/caller-apigw.pem")"},"allow":["RunSignalsGate/Transition","AppControl/Cancel","AppControl/EndThread"]},
+  "apigw":{"keys":{"dev-apigw-1":"$(caller_x "$certs_dir/caller-apigw.pem")"},"allow":["RunSignalsGate/Transition","AppControl/Cancel","AppControl/EndThread","ThreadGate/Send","ThreadGate/End","ThreadGate/CreateThread","ThreadGate/PutSettings","ThreadGate/Claim"]},
   "runtime-internal":{"keys":{"dev-runtime-1":"$(caller_x "$certs_dir/caller-runtime.pem")"},"allow":["RunSignalsGate/Transition"]},
   "bridge":{"keys":{"dev-bridge-1":"$(caller_x "$certs_dir/caller-bridge.pem")"},"allow":[]}
 }}

@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Thread writes require a signed caller (R3 Task 16d)
+
+`Thread/Send` trusted the tenant key, roles, LiteLLM key reference, skills
+and output grant it was given, so anyone who reached the Restate ingress
+could start a run as any tenant. `Thread/End`, `Thread/CreateThread`,
+`Thread/PutSettings` and `ThreadIndex/Claim` likewise trusted the thread,
+tenant, owner, settings and capability snapshot in their input.
+
+- **Upgrade: provision the registry entries before deploying.** The caller
+  registry's `apigw` entry must also list `ThreadGate/Send`, `ThreadGate/End`,
+  `ThreadGate/CreateThread`, `ThreadGate/PutSettings` and `ThreadGate/Claim`.
+  Under `RUNTIME_ENV=production` the runtime refuses to start without them.
+  `scripts/dev-certs.sh` writes them for development.
+- **New public, unkeyed `ThreadGate` service.** Each handler verifies an
+  `apigw` caller token (aud `ThreadGate/<Handler>`, `key` the target Thread
+  object key, or the internal thread id for `Claim`) at admission, then
+  forwards to the handler of the same name on `Thread` (or `ThreadIndex`
+  for `Claim`). Its input names the target explicitly:
+  `{"thread_key", "send"}`, `{"thread_key"}`, `{"thread_key", "create"}`,
+  `{"thread_key", "settings"}`, `{"thread_id", "owner"}`. A refusal is the
+  opaque 403 `caller refused`. `runtime-internal` and `bridge` are not
+  listed: nothing outside Restate but the gateway calls these handlers.
+- **`Thread/Send`, `End`, `CreateThread`, `PutSettings` and
+  `ThreadIndex/Claim` are ingress-private.** The gateway calls them only
+  through the gate. A script that called them through the ingress must call
+  the gate with an `apigw` caller token. `Thread/Settings`,
+  `Thread/Capabilities` and `ThreadIndex/Owner` (reads) stay public and
+  unsigned. **Re-register after upgrade.**
+- **Deploy order: drain, runtime, register, then gateway.** No existing
+  handler's journal changes: the Thread and ThreadIndex handlers keep their
+  code, so an invocation already admitted to them before the deploy
+  replays unchanged. The new `ThreadGate` handlers journal a
+  `callerauth.verify` step and then the call to the Thread or ThreadIndex
+  handler. Drain in-flight public `Thread/Send`, `Thread/End`,
+  `Thread/CreateThread`, `Thread/PutSettings` and `ThreadIndex/Claim` calls
+  (stop the old gateway, or let its calls finish), deploy and register the
+  runtime, then start the new gateway: once registered, the ingress refuses
+  the old gateway's direct calls with a 4xx.
+
 ### Approvals act on the record; signed internal callers (R3 Task 16b)
 
 The private network is not a security boundary, and awakeable, workflow and

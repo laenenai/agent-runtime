@@ -1,8 +1,10 @@
 # Caller keys: signed internal callers
 
-`RunSignalsGate/Transition` (which moves approval records) and
-`AppControl/Cancel` and `AppControl/EndThread` are public: the gateway and the
-runtime's own goroutines call them through the Restate ingress. The private
+`RunSignalsGate/Transition` (which moves approval records),
+`AppControl/Cancel` and `AppControl/EndThread`, and the `ThreadGate` handlers
+(`Send`, `End`, `CreateThread`, `PutSettings`, `Claim`: every Thread and
+ThreadIndex write) are public: the gateway and the runtime's own goroutines
+call them through the Restate ingress. The private
 network is not a security boundary, so each accepts a call only when it
 carries a short-lived signature from a caller listed for it. Public means
 signed. The code is `internal/callerauth`.
@@ -14,7 +16,7 @@ and are never the tool signing key (`TOOL_SIGNING_*`).
 
 | Role | Held by | Signs | Listed for |
 |---|---|---|---|
-| `apigw` | `cmd/apigw` only | app decisions (`Approve`), continuations, `cancel_run`, `end_thread` | `RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread` |
+| `apigw` | `cmd/apigw` only | app decisions (`Approve`), continuations, `cancel_run`, `end_thread`, every message, thread creation, settings update, thread-id claim and legacy end | `RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread`, `ThreadGate/Send`, `ThreadGate/End`, `ThreadGate/CreateThread`, `ThreadGate/PutSettings`, `ThreadGate/Claim` |
 | `runtime-internal` | `cmd/runtime` (every replica) | its own goroutines: hold sweeper, capability-expiry watcher, in-flight stopper, abandon sweep | `RunSignalsGate/Transition` |
 | `bridge` | reserved for `cmd/bridge` (Task 16c) | nothing yet | nothing yet |
 
@@ -27,7 +29,12 @@ they call the ingress-private `RunSignals/TransitionInternal`, which the
 ingress refuses ([restate-handlers.md](restate-handlers.md#signed-callers)
 says why). Callers outside Restate reach it only through the unkeyed
 `RunSignalsGate/Transition`, which verifies at admission, so a genuine token
-never expires while the call waits on the RunSignals object's lock.
+never expires while the call waits on the RunSignals object's lock. The
+Thread and ThreadIndex writes follow the same pattern: they are
+ingress-private, and the gateway reaches them only through the unkeyed
+`ThreadGate`. No Restate handler calls them, and nothing outside Restate but
+the gateway does, so `runtime-internal` and `bridge` are not listed for the
+gate.
 
 ## The token
 
@@ -36,7 +43,9 @@ Header `X-Internal-Caller`, an Ed25519 compact JWS:
 - header: `alg` `EdDSA`, `typ` `internal-caller+jwt`, `kid`;
 - claims: `iss` (the role), `aud` (`Service/Handler`), `key` (the Restate
   object or workflow key the call targets; empty for an unkeyed service; for
-  the gate, the RunSignals object key it forwards to), `bh` (base64url
+  a gate, the object key it forwards to: the RunSignals object for
+  `RunSignalsGate`, the Thread object or, for `Claim`, the ThreadIndex
+  object for `ThreadGate`), `bh` (base64url
   SHA-256 of the raw request body), `iat`, `exp` (at most `iat` + 60 s),
   `jti` (128 random bits, base64url).
 
@@ -63,7 +72,9 @@ field, `registry`, holding the same JSON as a string):
 {"callers": {
   "apigw": {
     "keys": {"apigw-2026-12": "<base64url of the 32-byte Ed25519 public key>"},
-    "allow": ["RunSignalsGate/Transition", "AppControl/Cancel", "AppControl/EndThread"]
+    "allow": ["RunSignalsGate/Transition", "AppControl/Cancel", "AppControl/EndThread",
+              "ThreadGate/Send", "ThreadGate/End", "ThreadGate/CreateThread",
+              "ThreadGate/PutSettings", "ThreadGate/Claim"]
   },
   "runtime-internal": {
     "keys": {"runtime-2026-12": "<...>"},
@@ -81,8 +92,8 @@ is `Service/Handler`; unknown fields are refused.
 Under `RUNTIME_ENV=production` the runtime refuses to start with no
 registry, an empty one, or without its own key, and with a registry that
 does not list `runtime-internal` for `RunSignalsGate/Transition` and `apigw`
-for `RunSignalsGate/Transition`, `AppControl/Cancel` and
-`AppControl/EndThread`. A development runtime with
+for `RunSignalsGate/Transition`, `AppControl/Cancel`,
+`AppControl/EndThread` and every `ThreadGate` handler. A development runtime with
 no registry makes an ephemeral `runtime-internal` key and trusts only it (it
 logs a warning; the gateway's calls are then refused).
 
