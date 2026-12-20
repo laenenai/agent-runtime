@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/restateadmin"
+	"github.com/laenenai/agent-runtime/internal/restateadmin/restateadmintest"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
@@ -220,7 +222,8 @@ func TestExporterAgeBeforeFirstScrape(t *testing.T) {
 }
 
 // TestNewExporterValidates: the proxy URL must be an absolute http(s) URL
-// with no userinfo, the interval positive, and the token set.
+// with no userinfo, the interval positive, and the token set; plain http only
+// to a loopback host, https only with a CA file.
 func TestNewExporterValidates(t *testing.T) {
 	t.Parallel()
 	for _, cfg := range []restateadmin.ExporterConfig{
@@ -230,6 +233,11 @@ func TestNewExporterValidates(t *testing.T) {
 		{ProxyURL: "http://u:p@127.0.0.1:19071", Token: "t"}, //nolint:gosec // a refused userinfo URL
 		{ProxyURL: "http://127.0.0.1:19071", Token: "t", Interval: -time.Second},
 		{ProxyURL: "http://127.0.0.1:19071"},
+		// Plain HTTP only to loopback; https needs a CA file that holds one.
+		{ProxyURL: "http://10.0.0.5:19071", Token: "t"},
+		{ProxyURL: "http://restate-query-proxy.internal:19071", Token: "t"},
+		{ProxyURL: "https://10.0.0.5:19071", Token: "t"},
+		{ProxyURL: "https://10.0.0.5:19071", Token: "t", CAFile: "/nonexistent/ca.pem"},
 	} {
 		if _, err := restateadmin.NewExporter(cfg); !errors.Is(err, restateadmin.ErrInvalidConfig) {
 			t.Errorf("NewExporter(%+v) = %v, want ErrInvalidConfig", cfg, err)
@@ -276,5 +284,26 @@ func TestExporterCountsScrapeFailures(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("scrape_failures{reason=%s} = %d, want %d (all %v)", k, got[k], v, got)
 		}
+	}
+}
+
+// TestNewExporterAcceptsTLSAndLoopback (16e TLS): plain http to localhost or
+// a loopback IP, and https with a readable CA, are accepted; a CA file with
+// no certificate is not.
+func TestNewExporterAcceptsTLSAndLoopback(t *testing.T) {
+	t.Parallel()
+	certs := restateadmintest.WriteCerts(t, net.ParseIP("127.0.0.1"))
+	for _, cfg := range []restateadmin.ExporterConfig{
+		{ProxyURL: "http://127.0.0.1:19071", Token: "t"},
+		{ProxyURL: "http://localhost:19071", Token: "t"},
+		{ProxyURL: "http://[::1]:19071", Token: "t"},
+		{ProxyURL: "https://10.0.0.5:19071", Token: "t", CAFile: certs.CAFile},
+	} {
+		if _, err := restateadmin.NewExporter(cfg); err != nil {
+			t.Errorf("NewExporter(%s) = %v, want nil", cfg.ProxyURL, err)
+		}
+	}
+	if _, err := restateadmin.NewExporter(restateadmin.ExporterConfig{ProxyURL: "https://10.0.0.5:19071", Token: "t", CAFile: certs.KeyFile}); !errors.Is(err, restateadmin.ErrInvalidConfig) {
+		t.Errorf("CA file without a certificate = %v, want ErrInvalidConfig", err)
 	}
 }

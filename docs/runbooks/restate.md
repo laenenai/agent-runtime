@@ -192,8 +192,8 @@ its own settings. Both are standalone: `serve all` never starts them, and
 
 | Process | Command | Holds | Reaches |
 |---|---|---|---|
-| restate-query-proxy | `agent-runtime serve restate-query-proxy` | `RESTATE_ADMIN_URL` (no userinfo), optional `RESTATE_ADMIN_TOKEN_FILE`, `RESTATE_QUERY_PROXY_TOKEN_FILE`, `RESTATE_QUERY_PROXY_ADDR` | the admin API's `POST /query` only |
-| restate-exporter | `agent-runtime serve restate-exporter` | `RESTATE_QUERY_PROXY_URL`, `RESTATE_QUERY_PROXY_TOKEN_FILE`, `RESTATE_EXPORTER_INTERVAL` (default `60s`), the `OTEL_*` exporter settings | the proxy, and the OTLP endpoint |
+| restate-query-proxy | `agent-runtime serve restate-query-proxy` | `RESTATE_ADMIN_URL` (no userinfo), optional `RESTATE_ADMIN_TOKEN_FILE`, `RESTATE_QUERY_PROXY_TOKEN_FILE`, `RESTATE_QUERY_PROXY_ADDR`, `RESTATE_QUERY_PROXY_TLS_CERT_FILE` + `RESTATE_QUERY_PROXY_TLS_KEY_FILE` (required on a private address) | the admin API's `POST /query` only |
+| restate-exporter | `agent-runtime serve restate-exporter` | `RESTATE_QUERY_PROXY_URL`, `RESTATE_QUERY_PROXY_TOKEN_FILE`, `RESTATE_QUERY_PROXY_CA_FILE` (required for `https`), `RESTATE_EXPORTER_INTERVAL` (default `60s`), the `OTEL_*` exporter settings | the proxy, and the OTLP endpoint |
 
 ### The proxy
 
@@ -222,6 +222,12 @@ client and limits what it costs the admin API.
   is fresh; a paused invocation shows at most 30 s late.
 - **Upstream.** Its own HTTP transport ignores `HTTP_PROXY`/`HTTPS_PROXY`,
   it never follows a redirect, and an admin error is an opaque 502.
+- **TLS.** On a private address the proxy serves only TLS (1.2 at least;
+  1.3 when the client offers it) with `RESTATE_QUERY_PROXY_TLS_CERT_FILE` and
+  `RESTATE_QUERY_PROXY_TLS_KEY_FILE`, and refuses to start without them (or
+  with only one). Plain HTTP is allowed on loopback only (`127.0.0.0/8`,
+  `::1`, `localhost`); TLS there is optional. The certificate must name the
+  address the exporter dials (an IP SAN for an IP).
 - **Listener.** Loopback or a private address with a numeric port 1-65535
   (default `127.0.0.1:19071`). `0.0.0.0`, `::`, an empty host, a public or
   link-local address, a hostname other than `localhost`, or port 0 refuses
@@ -235,7 +241,11 @@ client and limits what it costs the admin API.
 
 It knows only the proxy's URL and the client token, and refuses to start
 with any admin setting (as the runtime does) or admin flag. Its HTTP
-transport also ignores `HTTP_PROXY`/`HTTPS_PROXY`. Every interval it asks the
+transport also ignores `HTTP_PROXY`/`HTTPS_PROXY`. It talks plain `http` only
+to a loopback proxy; any other proxy URL must be `https`, verified against
+`RESTATE_QUERY_PROXY_CA_FILE` only (TLS 1.2 at least). A proxy whose
+certificate does not chain to that CA fails the scrape with
+`scrape_failures{reason="request"}`, and nothing is sent to it. Every interval it asks the
 proxy and exports, through the OTel pipeline (service
 `agent-runtime-restate-exporter`):
 
@@ -301,9 +311,14 @@ whose exporter never started has no series at all, so only the
   the admin token file. Network policy: the proxy is the only thing besides
   the deploy pipeline (and operators) that reaches the admin API.
 - Bind the proxy to loopback when the exporter runs beside it (same pod or
-  host), otherwise to the private address the exporter reaches, and give the
-  exporter exactly that address in `RESTATE_QUERY_PROXY_URL` (the Host check
-  compares it). Never expose the proxy outside the private network.
+  host); plain HTTP is fine there. Otherwise bind it to the private address
+  the exporter reaches, **with TLS**: issue it a server certificate for that
+  address from your internal CA, mount the certificate and key into the
+  proxy, and the CA certificate into the exporter
+  (`RESTATE_QUERY_PROXY_CA_FILE`, with `RESTATE_QUERY_PROXY_URL=https://<address>`).
+  Give the exporter exactly the bound address (the Host check compares it).
+  Never expose the proxy outside the private network. Certificates are read
+  at start: renewing one needs a restart.
 - Give the exporter `RESTATE_QUERY_PROXY_URL`, the token file, its
   cluster's `DEPLOYMENT_ID` and the standard `OTEL_*` settings, and nothing
   else.
@@ -311,5 +326,6 @@ whose exporter never started has no series at all, so only the
 Dev: `mise run dev` generates the token (`build/dev/secrets/restate-query-proxy.token`,
 0600, git-ignored) and starts both (`build/dev/logs/restate-query-proxy.log`,
 `restate-exporter.log`); the proxy listens on `127.0.0.1:19071`
-(`AR_RESTATE_QUERY_PROXY_PORT`). In dev the runtime can still reach the
+(`AR_RESTATE_QUERY_PROXY_PORT`), plain HTTP, so dev needs no
+certificates. In dev the runtime can still reach the
 Restate admin port `127.0.0.1:19070` directly: there is no network policy.

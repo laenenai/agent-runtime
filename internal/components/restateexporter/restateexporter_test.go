@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/components/restateexporter"
 	"github.com/laenenai/agent-runtime/internal/components/restatequeryproxy"
+	"github.com/laenenai/agent-runtime/internal/restateadmin"
+	"github.com/laenenai/agent-runtime/internal/restateadmin/restateadmintest"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/serve"
 	"github.com/laenenai/agent-runtime/internal/settings"
@@ -147,6 +150,45 @@ func TestExporterRequiresToken(t *testing.T) {
 		}
 		if err == nil {
 			t.Errorf("%s: the exporter started", name)
+		}
+	}
+}
+
+// TestExporterTLSSettings (16e TLS): an https proxy URL needs
+// RESTATE_QUERY_PROXY_CA_FILE; with it the exporter starts; plain http to a
+// non-loopback proxy is refused.
+func TestExporterTLSSettings(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	shared, err := serve.NewShared(context.Background(), serve.SharedOptions{})
+	if err != nil {
+		t.Fatalf("NewShared: %v", err)
+	}
+	t.Cleanup(func() { _ = shared.Shutdown(context.Background()) })
+	token := writeToken(t, "client-token")
+	ca := restateadmintest.WriteCerts(t, net.ParseIP("10.0.0.5")).CAFile
+	for name, tc := range map[string]struct {
+		args []string
+		ok   bool
+	}{
+		"https without CA": {[]string{"--restate-query-proxy-url", "https://10.0.0.5:19071"}, false},
+		"https with CA":    {[]string{"--restate-query-proxy-url", "https://10.0.0.5:19071", "--restate-query-proxy-ca-file", ca}, true},
+		"http to private":  {[]string{"--restate-query-proxy-url", "http://10.0.0.5:19071"}, false},
+	} {
+		c := restateexporter.New()
+		if err := c.Configure(bind(t, append(tc.args, "--restate-query-proxy-token-file", token)...)); err != nil {
+			t.Fatalf("%s: Configure: %v", name, err)
+		}
+		r, err := c.Start(context.Background(), shared)
+		if r != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = r.Stop(ctx)
+			cancel()
+		}
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: Start = %v, want ok=%v", name, err, tc.ok)
+		}
+		if err != nil && !errors.Is(err, restateadmin.ErrInvalidConfig) {
+			t.Errorf("%s: Start = %v, want ErrInvalidConfig", name, err)
 		}
 	}
 }

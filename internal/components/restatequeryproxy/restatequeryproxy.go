@@ -7,6 +7,7 @@ package restatequeryproxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -27,6 +28,8 @@ const (
 	flagAdminURL        = "restate-admin-url"
 	flagAdminTokenFile  = "restate-admin-token-file"
 	flagClientTokenFile = "restate-query-proxy-token-file" //nolint:gosec // a flag name, not a credential
+	flagTLSCertFile     = "restate-query-proxy-tls-cert-file"
+	flagTLSKeyFile      = "restate-query-proxy-tls-key-file"
 )
 
 // DefaultAddr is the proxy's default listen address: loopback only.
@@ -66,6 +69,8 @@ type Component struct {
 	adminURL        string
 	adminTokenFile  string
 	clientTokenFile string
+	tlsCertFile     string
+	tlsKeyFile      string
 }
 
 // New returns the component; Configure reads its settings.
@@ -102,6 +107,20 @@ func (*Component) Settings() []settings.Setting {
 			Kind:    settings.KindString,
 		},
 		ClientTokenFileSetting(),
+		{
+			Name:    flagTLSCertFile,
+			Env:     "RESTATE_QUERY_PROXY_TLS_CERT_FILE",
+			Default: "",
+			Help:    "restate-query-proxy: TLS certificate file; required (with the key) on a private address, optional on loopback",
+			Kind:    settings.KindString,
+		},
+		{
+			Name:    flagTLSKeyFile,
+			Env:     "RESTATE_QUERY_PROXY_TLS_KEY_FILE",
+			Default: "",
+			Help:    "restate-query-proxy: TLS private key file for the certificate",
+			Kind:    settings.KindString,
+		},
 	}
 }
 
@@ -111,6 +130,8 @@ func (c *Component) Configure(fs *pflag.FlagSet) error {
 	c.adminURL = settings.String(fs, flagAdminURL)
 	c.adminTokenFile = settings.String(fs, flagAdminTokenFile)
 	c.clientTokenFile = settings.String(fs, flagClientTokenFile)
+	c.tlsCertFile = settings.String(fs, flagTLSCertFile)
+	c.tlsKeyFile = settings.String(fs, flagTLSKeyFile)
 	return restateadmin.ValidateListenAddr(c.addr)
 }
 
@@ -124,6 +145,10 @@ func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Runnin
 	}
 	if c.adminURL == "" {
 		return nil, errors.New("restate-query-proxy: RESTATE_ADMIN_URL is required")
+	}
+	tlsCfg, err := c.serverTLS()
+	if err != nil {
+		return nil, fmt.Errorf("restate-query-proxy: %w", err)
 	}
 	clientToken, err := restateadmin.ReadTokenFile("RESTATE_QUERY_PROXY_TOKEN_FILE", c.clientTokenFile)
 	if err != nil {
@@ -162,11 +187,34 @@ func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Runnin
 	if err != nil {
 		return nil, fmt.Errorf("restate-query-proxy: listen: %w", err)
 	}
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
 	srv := newServer(proxy)
 	compCtx, cancel := context.WithCancel(ctx)
 	r := &running{compCtx: compCtx, cancel: cancel, srv: srv, addr: ln.Addr().String(), errCh: make(chan error, 1)}
 	go func() { r.errCh <- srv.Serve(ln) }()
 	return r, nil
+}
+
+// serverTLS is the listener's TLS configuration: required on a private
+// address, optional on loopback (nil there means plain HTTP). A certificate
+// without its key, or a key without its certificate, is refused.
+func (c *Component) serverTLS() (*tls.Config, error) {
+	if (c.tlsCertFile == "") != (c.tlsKeyFile == "") {
+		return nil, fmt.Errorf("%w: RESTATE_QUERY_PROXY_TLS_CERT_FILE and RESTATE_QUERY_PROXY_TLS_KEY_FILE go together", restateadmin.ErrInvalidConfig)
+	}
+	host, _, err := net.SplitHostPort(c.addr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listen address must be host:port", restateadmin.ErrInvalidConfig)
+	}
+	if c.tlsCertFile == "" {
+		if !restateadmin.IsLoopbackHost(host) {
+			return nil, fmt.Errorf("%w: a private listen address requires TLS (RESTATE_QUERY_PROXY_TLS_CERT_FILE and RESTATE_QUERY_PROXY_TLS_KEY_FILE); plain HTTP is for loopback only", restateadmin.ErrInvalidConfig)
+		}
+		return nil, nil
+	}
+	return restateadmin.ServerTLSConfig(c.tlsCertFile, c.tlsKeyFile)
 }
 
 // newServer is the proxy's HTTP server, bounded in every phase.

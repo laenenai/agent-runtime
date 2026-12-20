@@ -3,6 +3,7 @@ package restateadmin
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,8 +33,11 @@ const (
 // ExporterConfig configures an Exporter.
 type ExporterConfig struct {
 	// ProxyURL is the restate-query-proxy's base URL. It is the only address
-	// the exporter knows.
+	// the exporter knows. Plain http only to a loopback host; otherwise https.
 	ProxyURL string
+	// CAFile holds the CA certificate(s) the exporter verifies the proxy's
+	// TLS certificate against; required for an https ProxyURL.
+	CAFile string
 	// Token is the client token the proxy requires, sent as a bearer token.
 	// Required; never logged.
 	Token string
@@ -93,9 +97,21 @@ func NewExporter(cfg ExporterConfig) (*Exporter, error) {
 	if len(known.Pairs()) == 0 {
 		known = restatex.RegisteredHandlers()
 	}
+	var tlsCfg *tls.Config
+	switch {
+	case base.Scheme == "https":
+		if cfg.CAFile == "" {
+			return nil, fmt.Errorf("%w: an https restate query proxy URL needs a CA file", ErrInvalidConfig)
+		}
+		if tlsCfg, err = clientTLSConfig(cfg.CAFile); err != nil {
+			return nil, err
+		}
+	case !IsLoopbackHost(base.Hostname()):
+		return nil, fmt.Errorf("%w: plain http to the restate query proxy is allowed on loopback only; use https", ErrInvalidConfig)
+	}
 	client := cfg.Client
 	if client == nil {
-		client = newHTTPClient(scrapeTimeout)
+		client = newHTTPClient(scrapeTimeout, tlsCfg)
 	}
 	failures := telemetry.NewRestateScrapeFailuresCounter(nil)
 	if cfg.Failures != nil {

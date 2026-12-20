@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/restateadmin"
+	"github.com/laenenai/agent-runtime/internal/restateadmin/restateadmintest"
 )
 
 const envProxyChild = "RESTATEADMIN_ENVPROXY_CHILD"
@@ -99,7 +100,8 @@ func envProxyChildRun(t *testing.T) {
 	}
 
 	e, err := restateadmin.NewExporter(restateadmin.ExporterConfig{
-		ProxyURL: "http://restate-query-proxy.invalid:19071",
+		ProxyURL: "https://restate-query-proxy.invalid:19071",
+		CAFile:   restateadmintest.WriteCerts(t).CAFile,
 		Token:    clientToken,
 		Logger:   quiet,
 	})

@@ -26,12 +26,14 @@ import (
 const (
 	flagProxyURL = "restate-query-proxy-url"
 	flagInterval = "restate-exporter-interval"
+	flagCAFile   = "restate-query-proxy-ca-file"
 )
 
 // Component is the restate-exporter serve component.
 type Component struct {
 	proxyURL  string
 	tokenFile string
+	caFile    string
 	interval  time.Duration
 }
 
@@ -51,7 +53,7 @@ func (*Component) Settings() []settings.Setting {
 			Name:    flagProxyURL,
 			Env:     "RESTATE_QUERY_PROXY_URL",
 			Default: "http://" + restatequeryproxy.DefaultAddr,
-			Help:    "restate-exporter: base URL of the restate-query-proxy",
+			Help:    "restate-exporter: base URL of the restate-query-proxy (http on loopback only, otherwise https)",
 			Kind:    settings.KindString,
 		},
 		{
@@ -62,6 +64,13 @@ func (*Component) Settings() []settings.Setting {
 			Kind:    settings.KindDuration,
 		},
 		restatequeryproxy.ClientTokenFileSetting(),
+		{
+			Name:    flagCAFile,
+			Env:     "RESTATE_QUERY_PROXY_CA_FILE",
+			Default: "",
+			Help:    "restate-exporter: CA file to verify the proxy's TLS certificate (required for an https proxy URL)",
+			Kind:    settings.KindString,
+		},
 	}
 }
 
@@ -79,6 +88,7 @@ func (c *Component) Configure(fs *pflag.FlagSet) error {
 	c.proxyURL = settings.String(fs, flagProxyURL)
 	c.interval = settings.Duration(fs, flagInterval)
 	c.tokenFile = settings.String(fs, restatequeryproxy.ClientTokenFileFlag)
+	c.caFile = settings.String(fs, flagCAFile)
 	return nil
 }
 
@@ -96,6 +106,7 @@ func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Runnin
 	failures := telemetry.NewRestateScrapeFailuresCounter(prov.Meter)
 	exp, err := restateadmin.NewExporter(restateadmin.ExporterConfig{
 		ProxyURL: c.proxyURL,
+		CAFile:   c.caFile,
 		Token:    token,
 		Interval: c.interval,
 		Failures: &failures,

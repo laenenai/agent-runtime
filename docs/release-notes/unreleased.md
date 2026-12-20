@@ -83,9 +83,14 @@ until now only a runbook query showed it.
     userinfo), optional `RESTATE_ADMIN_TOKEN_FILE`,
     **required `RESTATE_QUERY_PROXY_TOKEN_FILE`**, `RESTATE_QUERY_PROXY_ADDR`
     (default `127.0.0.1:19071`; loopback or a private address and a port
-    1-65535 only; `0.0.0.0` and `::` are refused).
+    1-65535 only; `0.0.0.0` and `::` are refused). **On a private address
+    it requires TLS** (`RESTATE_QUERY_PROXY_TLS_CERT_FILE` and
+    `RESTATE_QUERY_PROXY_TLS_KEY_FILE`, TLS 1.2 at least) and refuses to
+    start without it; plain HTTP is for loopback only.
   - `agent-runtime serve restate-exporter`: knows only
-    `RESTATE_QUERY_PROXY_URL` and the same `RESTATE_QUERY_PROXY_TOKEN_FILE`;
+    `RESTATE_QUERY_PROXY_URL` and the same `RESTATE_QUERY_PROXY_TOKEN_FILE`
+    (plus `RESTATE_QUERY_PROXY_CA_FILE` for an `https` URL, which it must
+    be unless the proxy is on loopback);
     polls every `RESTATE_EXPORTER_INTERVAL` (default 60 s) and exports
     `agentruntime.restate.invocations.paused{service, handler}` (labels
     bounded to the registered handlers, anything else `other`),

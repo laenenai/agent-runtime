@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,7 +119,7 @@ func NewProxy(cfg ProxyConfig) (*Proxy, error) {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = newHTTPClient(upstreamTimeout)
+		client = newHTTPClient(upstreamTimeout, nil)
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -149,7 +150,7 @@ func NewProxy(cfg ProxyConfig) (*Proxy, error) {
 // newHTTPClient is a client with its own transport that never uses a proxy
 // from the environment (HTTP_PROXY, HTTPS_PROXY), so a bearer token never
 // goes through one, and never follows a redirect.
-func newHTTPClient(timeout time.Duration) *http.Client {
+func newHTTPClient(timeout time.Duration, tlsCfg *tls.Config) *http.Client {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	var tr *http.Transport
 	if ok {
@@ -158,6 +159,9 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 		tr = &http.Transport{}
 	}
 	tr.Proxy = nil
+	if tlsCfg != nil {
+		tr.TLSClientConfig = tlsCfg
+	}
 	return &http.Client{
 		Timeout:       timeout,
 		Transport:     tr,
