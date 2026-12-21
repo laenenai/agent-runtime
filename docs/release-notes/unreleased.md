@@ -187,8 +187,9 @@ hash.
    peek-promise command each).
 3. Every `checkCancelled` journals one peek-promise command, after its
    app-record step on an app thread (the only command on another thread).
-   `checkModelStep` now makes its `checkCancelled` first, before the
-   operator-switch steps.
+   `checkRunStart` and `checkModelStep` now make their `checkCancelled`
+   first, before the operator-switch steps, so a cancel plus a kill switch
+   ends cancelled at every boundary.
 4. The finish boundary journals a `checkCancelled` (app-record step and
    peek-promise) after the loop returns, before archiving.
 5. Both approval waits include the `cancel` promise in every `WaitFirst` (no
