@@ -362,6 +362,7 @@ func (d *devIssuer) handler() http.Handler {
 	mux.HandleFunc("POST /message", d.serveMessage)
 	mux.HandleFunc("POST /grant", d.serveGrant)
 	mux.HandleFunc("POST /input", d.serveInput)
+	mux.HandleFunc("POST /export", d.serveExport)
 	mux.HandleFunc("POST /watch", d.serveWatch)
 	mux.HandleFunc("POST /approval", d.serveApproval)
 	mux.HandleFunc("POST /control", d.serveControl)
@@ -557,6 +558,62 @@ func (d *devIssuer) putObject(ctx context.Context, prefix, key, name string, pay
 		return fmt.Errorf("devissuer: the dev bucket answered %d", res.StatusCode)
 	}
 	return nil
+}
+
+// exportRequest asks for a link to one export the runtime delivered through a
+// grant this issuer minted: the thread the grant was for and the object key
+// the run reported.
+type exportRequest struct {
+	Thread string `json:"thread"`
+	Key    string `json:"key"`
+}
+
+// exportResponse carries the presigned GET link to the export. It is a bearer
+// credential and is never logged.
+type exportResponse struct {
+	URL string `json:"url"`
+}
+
+// grantRunRE is the shape of the run directory serveGrant puts in every key.
+var grantRunRE = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// validExportKey reports whether key is one serveGrant's template for thread
+// can produce: dev/<thread>/<16 hex>/<one plain file name>. Nothing else in
+// the dev bucket can be reached through POST /export.
+func validExportKey(thread, key string) bool {
+	rest, ok := strings.CutPrefix(key, "dev/"+thread+"/")
+	if !ok {
+		return false
+	}
+	run, name, ok := strings.Cut(rest, "/")
+	return ok && grantRunRE.MatchString(run) && validInputName(name)
+}
+
+// serveExport presigns a GET link to one export in the dev app's storage. It
+// stands in for App's backend, which serves the files its own grants received:
+// the runtime has no download path for an app thread's exports.
+func (d *devIssuer) serveExport(w http.ResponseWriter, r *http.Request) {
+	var req exportRequest
+	if !decodeStrict(w, r, &req) {
+		badRequest(w, "request body must be JSON with thread and key")
+		return
+	}
+	if !natsx.ValidID(req.Thread) {
+		badRequest(w, "thread must be a valid identifier")
+		return
+	}
+	if !validExportKey(req.Thread, req.Key) {
+		badRequest(w, "key must name an export delivered to this thread's grant")
+		return
+	}
+	link, err := s3post.PresignGet(d.storage, req.Key, inputTTL, time.Now())
+	if err != nil {
+		http.Error(w, "cannot presign the export", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(exportResponse{URL: link})
 }
 
 // validInputName accepts one plain path segment, the rule the runtime applies

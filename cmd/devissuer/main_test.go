@@ -755,3 +755,100 @@ func TestDevRefusedInProduction(t *testing.T) {
 		t.Fatalf("LoadIssuers(production) = %v, want %v", err, appauth.ErrRefused)
 	}
 }
+
+// TestIssuerExportPresigns proves POST /export presigns a GET link to an
+// export delivered under one of this thread's grants, and refuses any key the
+// grant template for that thread cannot produce.
+func TestIssuerExportPresigns(t *testing.T) {
+	sw := testenv.StartSeaweedFS(t)
+	dev, err := newDevIssuer(config{
+		Addr:         "127.0.0.1:0",
+		Issuer:       "https://dev.example",
+		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
+		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
+		DeploymentID: "agent-runtime:dev",
+		S3URL:        sw.S3URL,
+		S3Bucket:     sw.Bucket,
+		S3AccessKey:  sw.AccessKey,
+		S3SecretKey:  sw.SecretKey,
+	})
+	if err != nil {
+		t.Fatalf("newDevIssuer: %v", err)
+	}
+	srv := httptest.NewServer(dev.handler())
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	// Put an object where a grant for thread s-1 delivers exports.
+	body := []byte("age-encryption.org/v1\nnot really ciphertext\n")
+	const prefix = "dev/s-1/0123456789abcdef/"
+	spool, err := os.CreateTemp(t.TempDir(), "export")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	if _, err := spool.Write(body); err != nil {
+		t.Fatalf("write spool: %v", err)
+	}
+	if err := dev.putObject(ctx, prefix, prefix+"report.pdf", "report.pdf", spool, int64(len(body))); err != nil {
+		t.Fatalf("putObject: %v", err)
+	}
+	_ = spool.Close()
+
+	post := func(thread, key string) (int, []byte) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"thread": thread, "key": key})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/export", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("build POST /export: %v", err)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST /export: %v", err)
+		}
+		out, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		return res.StatusCode, out
+	}
+
+	status, raw := post("s-1", prefix+"report.pdf")
+	if status != http.StatusOK {
+		t.Fatalf("POST /export status = %d: %s", status, raw)
+	}
+	var got struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode POST /export: %v", err)
+	}
+	if strings.Contains(string(raw), sw.SecretKey) {
+		t.Error("the answer contains the S3 secret key")
+	}
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, got.URL, nil)
+	if err != nil {
+		t.Fatalf("build GET: %v", err)
+	}
+	getRes, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal("GET the presigned export failed")
+	}
+	fetched, _ := io.ReadAll(getRes.Body)
+	_ = getRes.Body.Close()
+	if getRes.StatusCode != http.StatusOK || !bytes.Equal(fetched, body) {
+		t.Fatalf("presigned GET = %d %q, want 200 %q", getRes.StatusCode, fetched, body)
+	}
+
+	for _, bad := range []struct{ thread, key string }{
+		{"s-2", prefix + "report.pdf"},                   // another thread's export
+		{"s-1", "inputs/0123456789abcdef/report.pdf"},    // not an export
+		{"s-1", "dev/s-1/0123456789abcdef/../x/report"},  // traversal
+		{"s-1", "dev/s-1/0123456789abcdef/a/report.pdf"}, // nested
+		{"s-1", "dev/s-1/not-a-run-dir/report.pdf"},      // not a grant's run dir
+		{"s-1", "dev/s-1/0123456789abcdef/"},             // no file name
+		{"../s-1", prefix + "report.pdf"},                // invalid thread
+	} {
+		if status, _ := post(bad.thread, bad.key); status != http.StatusBadRequest {
+			t.Errorf("thread %q key %q: status = %d, want 400", bad.thread, bad.key, status)
+		}
+	}
+}
