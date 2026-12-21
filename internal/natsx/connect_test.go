@@ -12,6 +12,9 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
+	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -347,4 +350,109 @@ func TestNodeDeniedOnEveryNonObjectStream(t *testing.T) {
 			t.Run(subject, func(t *testing.T) { assertPublishDenied(t, dev, "node-a", subject) })
 		}
 	}
+}
+
+// TestRuntimeAppControlPermissions runs the real dev nats.conf: the runtime's
+// AppControl/Cancel writes its cancel records into app_cancels through the
+// same appcontrols store it uses in production; the controls bucket is the
+// API gateway's alone, so the runtime is refused on every key there (the
+// original guardrail subject, a prefix no one uses yet, and each kind of
+// gateway record); and the runtime's controls watcher still reads both
+// buckets.
+func TestRuntimeAppControlPermissions(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	nc := dev.Connect(t, "runtime")
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatalf("runtime EnsureStreams: %v", err)
+	}
+	tk := tenancy.KeyFor("https://issuer.test", "t1")
+
+	store, err := appcontrols.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("appcontrols.Open: %v", err)
+	}
+	now := time.Now()
+	res, err := store.ApplyCancel(ctx, tk, "at_1", appauth.ControlCommand{
+		Iss: "https://issuer.test", Tenant: "t1", Action: "cancel_run",
+		Target: appauth.ControlTarget{Kind: "thread", ID: "thr_1", MJTI: "mjti_1"},
+		Seq:    1, Decided: now.Unix(),
+	}, now)
+	if err != nil || res != appcontrols.Applied {
+		t.Fatalf("runtime ApplyCancel = %q, %v; want applied", res, err)
+	}
+	cancels, err := js.KeyValue(ctx, natsx.KVAppCancels)
+	if err != nil {
+		t.Fatalf("open app_cancels: %v", err)
+	}
+	if _, err := cancels.Get(ctx, appcontrols.CancelKey(tk, "at_1", "mjti_1")); err != nil {
+		t.Fatalf("the cancel record is not in app_cancels: %v", err)
+	}
+
+	for _, subject := range []string{
+		"$KV.controls.tool.fx_convert",
+		"$KV.controls.futureprefix.x",
+		"$KV.controls.appcancel." + tk.String() + ".at_1.mjti_2",
+		"$KV.controls.app." + tk.String() + ".thread.thr_1._._",
+		"$KV.controls.global.runs",
+		"$KV.controls.tenant." + tk.String() + ".runs",
+		"$KV.issuers.probe",
+	} {
+		t.Run("deny "+subject, func(t *testing.T) {
+			assertPublishDenied(t, dev, "runtime", subject)
+		})
+	}
+
+	t.Run("the runtime's controls watcher reads both buckets", func(t *testing.T) {
+		apigwJS, err := jetstream.New(dev.Connect(t, "apigw"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gwKV, err := apigwJS.KeyValue(ctx, natsx.KVControls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalTool, err := controls.Key(controls.KindTool, "fx_convert", tenancy.Key{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gwKV.Put(ctx, globalTool, []byte(`{"state":"stopped","reason":"probe","by":"op"}`)); err != nil {
+			t.Fatalf("apigw puts a switch: %v", err)
+		}
+		stopped := tenancy.KeyFor("https://issuer.test", "t2")
+		if _, err := gwKV.Put(ctx, appcontrols.StopKey(stopped, "tool", "x", "", ""), []byte("{not-json")); err != nil {
+			t.Fatalf("apigw puts an app stop record: %v", err)
+		}
+		failed := tenancy.KeyFor("https://issuer.test", "t3")
+		if _, err := cancels.Put(ctx, appcontrols.CancelKey(failed, "at_1", "mjti_1"), []byte("{not-json")); err != nil {
+			t.Fatalf("runtime puts a cancel record: %v", err)
+		}
+		wctx, wcancel := context.WithCancel(ctx)
+		defer wcancel()
+		w, err := controls.NewWatcher(wctx, js)
+		if err != nil {
+			t.Fatalf("runtime NewWatcher: %v", err)
+		}
+		select {
+		case <-w.Ready():
+		case <-time.After(10 * time.Second):
+			t.Fatal("the runtime's controls watcher never became ready")
+		}
+		snap := w.Snapshot()
+		if _, ok := snap.Stopped(controls.KindTool, "fx_convert", tenancy.Key{}, time.Now()); !ok {
+			t.Error("the watcher did not read the operator switch from controls")
+		}
+		if _, ok := snap.RunsStopped(stopped, time.Now()); !ok {
+			t.Error("the watcher did not read the app stop record from controls")
+		}
+		if _, ok := snap.RunsStopped(failed, time.Now()); !ok {
+			t.Error("the watcher did not read the cancel record from app_cancels")
+		}
+	})
 }
