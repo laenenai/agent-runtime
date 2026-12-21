@@ -659,9 +659,6 @@ func (s *Store) FindRun(ctx context.Context, run string) (Entry, error) {
 		return Entry{}, fmt.Errorf("runrecord: run: %w", natsx.ErrInvalidID)
 	}
 	lister, err := s.kv.ListKeysFiltered(ctx, "*."+run)
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return Entry{}, ErrNotFound
-	}
 	if err != nil {
 		return Entry{}, fmt.Errorf("runrecord: find run: %w", err)
 	}
