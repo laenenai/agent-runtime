@@ -110,6 +110,9 @@ func WriteTenancyTagSecret(ctx context.Context, address, token string, rotate bo
 // abandonKeyInfo is the HKDF info of the abandon idempotency key's MAC key.
 const abandonKeyInfo = "agent-runtime/abandon-idempotency/v1"
 
+// mcpKeyInfo is the HKDF info of the MCP Idempotency-Key's MAC key.
+const mcpKeyInfo = "agent-runtime/mcp-idempotency/v1"
+
 // derivedKeySize is the length of every HKDF subkey.
 const derivedKeySize = 32
 
@@ -173,4 +176,27 @@ func (r *Resolver) AbandonKeyMAC(ctx context.Context, run string, hour int64) (s
 		writeLengthPrefixed(mac, part)
 	}
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16]), nil
+}
+
+// MCPIdempotencyKey is the Idempotency-Key of one MCP tool call (R3 Task
+// 16g): "mcp:" + base64url, without padding, of the first 16 bytes of
+// HMAC-SHA256 over the length-prefixed run and step ids, keyed by the HKDF
+// subkey (info "agent-runtime/mcp-idempotency/v1") of the runtime's
+// tenancy-tag secret. The same run and step give the same key on every
+// replica and every replay; without the secret nobody can derive it from the
+// ids. An unreadable secret fails closed (ErrKeyUnavailable).
+func (r *Resolver) MCPIdempotencyKey(ctx context.Context, run, step string) (string, error) {
+	key, err := r.derivedKey(ctx, mountRuntime, pathTenancyTag, mcpKeyInfo)
+	if err != nil {
+		return "", err
+	}
+	return MCPIdempotencyKeyWith(key, run, step), nil
+}
+
+// MCPIdempotencyKeyWith is MCPIdempotencyKey under an already derived key.
+func MCPIdempotencyKeyWith(key []byte, run, step string) string {
+	mac := hmac.New(sha256.New, key)
+	writeLengthPrefixed(mac, run)
+	writeLengthPrefixed(mac, step)
+	return "mcp:" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16])
 }

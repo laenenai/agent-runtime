@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -127,6 +128,14 @@ func (testAbandonKeys) AbandonKeyMAC(_ context.Context, run string, hour int64) 
 	mac := hmac.New(sha256.New, []byte("test-abandon-secret"))
 	_, _ = fmt.Fprintf(mac, "%d:%s:%d", len(run), run, hour)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16]), nil
+}
+
+// testMCPKeys computes MCP idempotency keys under a fixed test secret, as
+// modelkeys.Resolver does under the runtime's shared secret (R3 Task 16g).
+type testMCPKeys struct{}
+
+func (testMCPKeys) MCPIdempotencyKey(_ context.Context, run, step string) (string, error) {
+	return modelkeys.MCPIdempotencyKeyWith([]byte("test-mcp-secret"), run, step), nil
 }
 
 // TestAbandonPlantedRefusalDoesNotDelay (R3 Task 16, I-A): a refusal cached

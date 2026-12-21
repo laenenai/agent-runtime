@@ -282,6 +282,8 @@ func (d *durableRun) mcpAuth() *tools.MCPAuth {
 		ActiveSkills:  names,
 		BaselineTools: d.w.BaselineTools,
 		Stopped:       d.toolStopped,
+		// A nil keyer refuses every MCP call (fail closed).
+		IdempotencyKeys: d.w.MCPKeys,
 	}
 }
 

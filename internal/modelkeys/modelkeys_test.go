@@ -599,3 +599,61 @@ func TestDerivedKeySeparation(t *testing.T) {
 		t.Fatal("the abandon subkey does not depend on the secret")
 	}
 }
+
+// TestMCPIdempotencyKey (R3 Task 16g): an MCP call's Idempotency-Key is
+// "mcp:" + HMAC-SHA256, under the HKDF-SHA256 subkey (info
+// "agent-runtime/mcp-idempotency/v1") of the shared tenancy-tag secret, over
+// the length-prefixed run and step ids, truncated to 16 bytes, base64url. It
+// is the same for the same run and step (replay), differs per run and per
+// step, is not the old "<run>/<step>" nor contains either id, differs under
+// another secret, and an unreadable secret fails closed.
+func TestMCPIdempotencyKey(t *testing.T) {
+	const secret = "tenancy-secret-value"
+	f, srv := newFakeBao(t)
+	f.set("runtime/telemetry/tenancy-tag", secret, 2)
+	r := newResolver(t, srv, func() time.Time { return time.Unix(1_000_000, 0) })
+	ctx := context.Background()
+	got, err := r.MCPIdempotencyKey(ctx, "run-1", "step-7")
+	if err != nil {
+		t.Fatalf("MCPIdempotencyKey: %v", err)
+	}
+	subkey, err := hkdf.Key(sha256.New, []byte(secret), nil, "agent-runtime/mcp-idempotency/v1", 32)
+	if err != nil {
+		t.Fatalf("hkdf: %v", err)
+	}
+	h := hmac.New(sha256.New, subkey)
+	for _, p := range []string{"run-1", "step-7"} {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(p))) //nolint:gosec // short test strings
+		h.Write(n[:])
+		h.Write([]byte(p))
+	}
+	if want := "mcp:" + base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:16]); got != want {
+		t.Fatalf("MCPIdempotencyKey = %q, want %q", got, want)
+	}
+	again, _ := r.MCPIdempotencyKey(ctx, "run-1", "step-7")
+	if again != got {
+		t.Fatalf("the key is not deterministic: %q then %q", got, again)
+	}
+	otherRun, _ := r.MCPIdempotencyKey(ctx, "run-2", "step-7")
+	otherStep, _ := r.MCPIdempotencyKey(ctx, "run-1", "step-8")
+	// Length prefixes: ("run-1", "step-7") and ("run-1s", "tep-7") differ.
+	shifted, _ := r.MCPIdempotencyKey(ctx, "run-1s", "tep-7")
+	if otherRun == got || otherStep == got || shifted == got {
+		t.Fatal("the key does not bind the run and the step")
+	}
+	if got == "run-1/step-7" || strings.Contains(got, "run-1") || strings.Contains(got, "step-7") {
+		t.Fatalf("the key %q is derivable from the run and step ids", got)
+	}
+	if modelkeys.MCPIdempotencyKeyWith(modelkeys.DeriveKeyForTest(secret+"x", "agent-runtime/mcp-idempotency/v1"), "run-1", "step-7") == got {
+		t.Fatal("the key does not depend on the secret")
+	}
+	if modelkeys.MCPIdempotencyKeyWith(modelkeys.DeriveKeyForTest(secret, "agent-runtime/abandon-idempotency/v1"), "run-1", "step-7") == got {
+		t.Fatal("the MCP key shares the abandon key's subkey")
+	}
+	_, srv2 := newFakeBao(t)
+	r2 := newResolver(t, srv2, func() time.Time { return time.Unix(1_000_000, 0) })
+	if _, err := r2.MCPIdempotencyKey(ctx, "run-1", "step-7"); !errors.Is(err, modelkeys.ErrKeyUnavailable) {
+		t.Fatalf("MCPIdempotencyKey without the secret = %v, want ErrKeyUnavailable", err)
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -262,39 +263,91 @@ func TestMCPInvokeErrorResult(t *testing.T) {
 	}
 }
 
+// TestMCPIdempotencyHeader (R3 Task 16g): every request of an MCP call
+// carries the Idempotency-Key the run's keyer computes over its run and step
+// ids: the same key for the same run and step (a retried or replayed step),
+// another for another step, and never "<run>/<step>" or anything else
+// derivable from the ids alone. Without a keyer the call is refused before
+// any request.
 func TestMCPIdempotencyHeader(t *testing.T) {
 	t.Parallel()
 
 	var (
 		mu   sync.Mutex
 		keys []string
+		reqs int
 	)
 	ts := newMCPTestServer(t, func(r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		reqs++
 		if key := r.Header.Get("Idempotency-Key"); key != "" {
-			mu.Lock()
 			keys = append(keys, key)
-			mu.Unlock()
 		}
 	})
 	tool := discoverForTarget(t, ts.URL, "notes")["mcp_notes_list"]
+	invoke := func(env tools.Env, step string) []string {
+		t.Helper()
+		mu.Lock()
+		keys = nil
+		mu.Unlock()
+		env.RunID = "run-42"
+		env.StepID = step
+		env.Context.Run = "run-42"
+		if _, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`)); err != nil {
+			t.Fatalf("Invoke(mcp_notes_list): %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), keys...)
+	}
+	single := func(got []string) string {
+		t.Helper()
+		if len(got) == 0 {
+			t.Fatal("no request carried an Idempotency-Key")
+		}
+		for _, k := range got {
+			if k != got[0] {
+				t.Fatalf("one call carried two Idempotency-Keys: %v", got)
+			}
+		}
+		return got[0]
+	}
 
 	env, _ := mcpTestEnv(t, "notes.list")
-	env.RunID = "run-42"
-	env.StepID = "step-7"
-	env.Context.Run = "run-42"
-	if _, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`)); err != nil {
-		t.Fatalf("Invoke(mcp_notes_list): %v", err)
+	first := single(invoke(env, "step-7"))
+	want := modelkeys.MCPIdempotencyKeyWith([]byte("test-mcp-secret"), "run-42", "step-7")
+	if first != want {
+		t.Fatalf("Idempotency-Key = %q, want the keyer's %q", first, want)
+	}
+	if first == "run-42/step-7" || strings.Contains(first, "run-42") || strings.Contains(first, "step-7") {
+		t.Fatalf("Idempotency-Key %q is derivable from the run and step ids", first)
+	}
+	if replay := single(invoke(env, "step-7")); replay != first {
+		t.Fatalf("a replayed step carried %q, want the same key %q", replay, first)
+	}
+	if next := single(invoke(env, "step-8")); next == first {
+		t.Fatal("another step carried the same key")
+	}
+	other, _ := mcpTestEnv(t, "notes.list")
+	other.MCP.IdempotencyKeys = testMCPKeys{secret: "another-secret"}
+	if k := single(invoke(other, "step-7")); k == first {
+		t.Fatal("the key does not depend on the secret")
 	}
 
+	none, _ := mcpTestEnv(t, "notes.list")
+	none.MCP.IdempotencyKeys = nil
+	mu.Lock()
+	reqs = 0
+	mu.Unlock()
+	none.RunID, none.StepID, none.Context.Run = "run-42", "step-9", "run-42"
+	res, err := tool.Invoke(context.Background(), none, json.RawMessage(`{}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Content, "idempotency key unavailable") {
+		t.Fatalf("Invoke without a keyer = %+v, %v; want refused", res, err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	const want = "run-42/step-7"
-	if !slices.Contains(keys, want) {
-		t.Fatalf("no request carried Idempotency-Key %q; saw %v", want, keys)
-	}
-	for _, key := range keys {
-		if key != want {
-			t.Errorf("Idempotency-Key = %q, want %q", key, want)
-		}
+	if reqs != 0 {
+		t.Fatalf("Invoke without a keyer sent %d requests", reqs)
 	}
 }

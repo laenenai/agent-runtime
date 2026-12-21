@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
@@ -46,8 +47,16 @@ func mcpTestEnv(t *testing.T, baseline ...string) (tools.Env, *toolauth.Signer) 
 		Claims: &toolctx.TokenClaims{Space: "s1", Roles: []string{"member"}},
 	}
 	signer := newTestSigner(t)
-	env.MCP = &tools.MCPAuth{Signer: signer, BaselineTools: baseline}
+	env.MCP = &tools.MCPAuth{Signer: signer, BaselineTools: baseline, IdempotencyKeys: testMCPKeys{secret: "test-mcp-secret"}}
 	return env, signer
+}
+
+// testMCPKeys computes MCP idempotency keys under a fixed test secret, as
+// modelkeys.Resolver does under the runtime's shared secret.
+type testMCPKeys struct{ secret string }
+
+func (k testMCPKeys) MCPIdempotencyKey(_ context.Context, run, step string) (string, error) {
+	return modelkeys.MCPIdempotencyKeyWith([]byte(k.secret), run, step), nil
 }
 
 // discoverForTarget discovers a single-target test server, whose tool names are

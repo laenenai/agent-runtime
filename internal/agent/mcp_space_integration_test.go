@@ -82,6 +82,7 @@ func TestSpaceLessThreadRunCallsMCPTool(t *testing.T) {
 		Models:        []string{"test-model"},
 		MaxSteps:      5,
 		Registry:      tools.NewRegistry(discovered...),
+		MCPKeys:       testMCPKeys{},
 		Pub:           events.NewPublisher(js),
 		Audit:         js,
 		Signer:        toolauth.NewSigner(priv, kid),

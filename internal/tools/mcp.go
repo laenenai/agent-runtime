@@ -64,6 +64,20 @@ type MCPAuth struct {
 	// Stopped reports whether a runtime tool name (and the server-side scope
 	// the call will use) is stopped by a kill switch. nil means no switch.
 	Stopped func(runtimeName, scope string) bool
+	// IdempotencyKeys computes each call's Idempotency-Key (R3 Task 16g).
+	// Nil refuses every call: a key anyone could derive from the run and step
+	// would let them pre-empt a tool server's deduplication.
+	IdempotencyKeys MCPIdempotencyKeyer
+}
+
+// MCPIdempotencyKeyer computes the Idempotency-Key an MCP call carries to its
+// tool server (and that toolgw forwards): a MAC over the run and step ids
+// under a secret every runtime replica shares (modelkeys.Resolver: HKDF info
+// "agent-runtime/mcp-idempotency/v1"). It is deterministic, so a retried or
+// replayed step carries the same key, and nobody without the secret can
+// derive it from the run and step ids alone.
+type MCPIdempotencyKeyer interface {
+	MCPIdempotencyKey(ctx context.Context, run, step string) (string, error)
 }
 
 // permits reports whether the call may be minted. The run can call a tool only
@@ -294,10 +308,18 @@ func (t *mcpTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Re
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
 	defer cancel()
 
-	// The idempotency key is derived from the journaled step, so a retry after
-	// a crash carries the same key and the MCP server can recognise the call it
-	// may already have performed.
-	sess, err := mcpConnect(ctx, t.endpoint, env.RunID+"/"+env.StepID, token, mcpCallTimeout)
+	// The idempotency key is a MAC over the journaled run and step ids, so a
+	// retry after a crash carries the same key and the MCP server can
+	// recognise the call it may already have performed, while nobody without
+	// the runtime's secret can compute it in advance.
+	if env.MCP.IdempotencyKeys == nil {
+		return Result{IsError: true, Content: "mcp: idempotency key unavailable"}, nil
+	}
+	idem, err := env.MCP.IdempotencyKeys.MCPIdempotencyKey(ctx, env.RunID, env.StepID)
+	if err != nil || idem == "" {
+		return Result{IsError: true, Content: "mcp: idempotency key unavailable"}, nil
+	}
+	sess, err := mcpConnect(ctx, t.endpoint, idem, token, mcpCallTimeout)
 	if err != nil {
 		return Result{}, err
 	}

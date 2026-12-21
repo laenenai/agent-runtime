@@ -296,6 +296,7 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 		Models:        []string{"test-model"},
 		MaxSteps:      5,
 		Registry:      tools.NewRegistry(discovered...),
+		MCPKeys:       testMCPKeys{},
 		Pub:           events.NewPublisher(js),
 		Audit:         js,
 		Controls:      watcher,

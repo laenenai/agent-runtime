@@ -12,6 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/toolctx"
 	"github.com/laenenai/agent-runtime/internal/toolgw"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -77,7 +78,7 @@ func TestToolsdThroughToolgw(t *testing.T) {
 			Tenant: "t1", User: "u1", Thread: "th1", Run: "r1",
 			Claims: &toolctx.TokenClaims{Space: "s1"},
 		},
-		MCP: &tools.MCPAuth{Signer: e.signer, BaselineTools: []string{"fx_convert"}},
+		MCP: &tools.MCPAuth{Signer: e.signer, BaselineTools: []string{"fx_convert"}, IdempotencyKeys: gwMCPKeys{}},
 	}
 	res, err := byName["mcp_toolsd_fx_convert"].Invoke(e.ctx, env, json.RawMessage(`{"amount":100,"from":"EUR","to":"USD"}`))
 	if err != nil {
@@ -659,4 +660,12 @@ func TestTypelessTokenRefusedAfterT1(t *testing.T) {
 			t.Fatal("token without typ/app was accepted")
 		}
 	}
+}
+
+// gwMCPKeys computes MCP idempotency keys under a fixed test secret (R3 Task
+// 16g): the call's key is an HMAC, which toolgw forwards unchanged.
+type gwMCPKeys struct{}
+
+func (gwMCPKeys) MCPIdempotencyKey(_ context.Context, run, step string) (string, error) {
+	return modelkeys.MCPIdempotencyKeyWith([]byte("toolgw-test-secret"), run, step), nil
 }

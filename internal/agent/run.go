@@ -259,6 +259,9 @@ type RunWorkflow struct {
 	// Nil is the legacy/test path (no key override, no metadata); production
 	// always sets it, and an app with litellm_key_ref fails closed without it.
 	ModelKeys ModelKeys
+	// MCPKeys computes each MCP call's Idempotency-Key (R3 Task 16g):
+	// modelkeys.Resolver in production. Nil refuses every MCP call.
+	MCPKeys tools.MCPIdempotencyKeyer
 	// AbandonKeys computes the MAC of the stuck-run sweep's Run/Abandon
 	// idempotency key. Without it the sweep does nothing.
 	AbandonKeys AbandonKeyer
