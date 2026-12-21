@@ -37,17 +37,49 @@ func main() {
 	}
 }
 
+// flags are the bridge's command-line settings.
+type flags struct {
+	natsURL, natsCA, natsUser, natsPassword, natsCreds string
+	restateIngress, ingressCA                          string
+}
+
+// bindFlags declares the bridge's flags on fs. --restate-ingress has no
+// default (RESTATE_INGRESS, else unset): the bridge reaches Restate only
+// through the restate-ingress-guard, and an unset value must not fall
+// through to Restate's own ingress.
+func bindFlags(fs *flag.FlagSet) *flags {
+	f := &flags{}
+	fs.StringVar(&f.natsURL, "nats-url", nats.DefaultURL, "NATS server URL")
+	fs.StringVar(&f.natsCA, "nats-ca", os.Getenv("NATS_CA"), "path to the CA certificate for NATS TLS")
+	fs.StringVar(&f.natsUser, "nats-user", os.Getenv("NATS_USER"), "NATS username")
+	fs.StringVar(&f.natsPassword, "nats-password", os.Getenv("NATS_PASSWORD"), "NATS password")
+	fs.StringVar(&f.natsCreds, "nats-creds", os.Getenv("NATS_CREDS"), "path to a NATS credentials file (production)")
+	fs.StringVar(&f.restateIngress, "restate-ingress", os.Getenv("RESTATE_INGRESS"), "the restate-ingress-guard's base URL (required; default RESTATE_INGRESS)")
+	fs.StringVar(&f.ingressCA, "restate-ingress-ca", os.Getenv(restatex.IngressCAFileEnv), "CA certificate file for an https ingress guard")
+	return f
+}
+
+// newIngress is the bridge's ingress client: the guard at f.restateIngress,
+// required, verified against f.ingressCA for https.
+func newIngress(f *flags, signer *callerauth.Signer) (*restatex.Ingress, error) {
+	if f.restateIngress == "" {
+		return nil, errors.New("bridge: --restate-ingress (or RESTATE_INGRESS), the restate-ingress-guard's URL, is required")
+	}
+	hc, err := restatex.NewIngressClient(f.restateIngress, f.ingressCA)
+	if err != nil {
+		return nil, fmt.Errorf("bridge: %w", err)
+	}
+	return &restatex.Ingress{BaseURL: f.restateIngress, HC: hc, Caller: signer}, nil
+}
+
 func run() error {
-	var (
-		natsURL        = flag.String("nats-url", nats.DefaultURL, "NATS server URL")
-		natsCA         = flag.String("nats-ca", os.Getenv("NATS_CA"), "path to the CA certificate for NATS TLS")
-		natsUser       = flag.String("nats-user", os.Getenv("NATS_USER"), "NATS username")
-		natsPassword   = flag.String("nats-password", os.Getenv("NATS_PASSWORD"), "NATS password")
-		natsCreds      = flag.String("nats-creds", os.Getenv("NATS_CREDS"), "path to a NATS credentials file (production)")
-		restateIngress = flag.String("restate-ingress", "http://127.0.0.1:8080", "Restate ingress base URL (the restate-ingress-guard)")
-		ingressCA      = flag.String("restate-ingress-ca", os.Getenv(restatex.IngressCAFileEnv), "CA certificate file for an https ingress guard")
-	)
+	cfg := bindFlags(flag.CommandLine)
 	flag.Parse()
+	// Refuse a missing ingress before connecting to anything.
+	if _, err := newIngress(cfg, nil); err != nil {
+		return err
+	}
+	natsURL, natsCA, natsUser, natsPassword, natsCreds := &cfg.natsURL, &cfg.natsCA, &cfg.natsUser, &cfg.natsPassword, &cfg.natsCreds
 
 	nc, err := natsx.Connect(natsx.Options{
 		URL:       *natsURL,
@@ -88,11 +120,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	ingressHC, err := restatex.NewIngressClient(*restateIngress, *ingressCA)
+	ing, err := newIngress(cfg, signer)
 	if err != nil {
-		return fmt.Errorf("bridge: %w", err)
+		return err
 	}
-	ing := &restatex.Ingress{BaseURL: *restateIngress, HC: ingressHC, Caller: signer}
 	b := bridge.New(js, nc, bridge.RestateIngress{Ingress: ing}, events.NewPublisher(js))
 	return b.Run(ctx)
 }

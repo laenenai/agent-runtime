@@ -395,10 +395,13 @@ ISSUERS_FILE=deploy/dev/issuers.yaml NATS_URL=nats://127.0.0.1:14222 NATS_CA=bui
 OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
   mise exec -- go run ./cmd/artctl tenancy-tag init
 
-# 2. bridge, sandbox node, dev issuer, API gateway
+# 2. the ingress guard, bridge, sandbox node, dev issuer, API gateway
+#    (the bridge reaches Restate only through the guard; docs/runbooks/restate.md)
+RESTATE_INGRESS_GUARD_UPSTREAM=http://127.0.0.1:18080 \
+  mise exec -- go run ./cmd/agent-runtime serve restate-ingress-guard   # on 127.0.0.1:19072
 mise exec -- go run ./cmd/bridge --nats-url nats://127.0.0.1:14222 \
   --nats-ca build/dev/certs/ca.pem --nats-user bridge --nats-password dev-bridge-password \
-  --restate-ingress http://127.0.0.1:18080
+  --restate-ingress http://127.0.0.1:19072
 
 mise exec -- go run ./cmd/sandboxd --node-id dev-1 --nats-url nats://127.0.0.1:14222 \
   --nats-ca build/dev/certs/ca.pem --nats-user node-dev-1 --nats-password dev-node-password \
