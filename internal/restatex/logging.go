@@ -3,6 +3,8 @@ package restatex
 import (
 	"context"
 	"log/slog"
+
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // InvocationIDLogKey is the attribute the Restate SDK adds to every log line
@@ -27,7 +29,13 @@ func (h invocationIDAtDebug) Enabled(ctx context.Context, l slog.Level) bool {
 }
 
 func (h invocationIDAtDebug) Handle(ctx context.Context, r slog.Record) error {
-	keep := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	msg := r.Message
+	if r.Level > slog.LevelDebug {
+		// The SDK's wasm core writes free text with its span fields (the
+		// invocation id among them) into the message.
+		msg = telemetry.RedactRestateIDs(msg)
+	}
+	keep := slog.NewRecord(r.Time, r.Level, msg, r.PC)
 	r.Attrs(func(a slog.Attr) bool {
 		if a.Key != InvocationIDLogKey || r.Level <= slog.LevelDebug {
 			keep.AddAttrs(a)

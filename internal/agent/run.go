@@ -1427,14 +1427,28 @@ func traceIDFromContext(ctx context.Context) string {
 // replays the journal. logCtx supplies the trace, span and correlation ids; the
 // attrs must be allow-listed ids or enums, never content.
 //
-// The INFO line reaches shared log storage, so the process's log handler
-// drops its run id and at_ thread key (R3 Task 16h: they leave on DEBUG lines
-// only); it correlates through trace_id and correlation_id. The same line at
-// DEBUG keeps the ids for local diagnosis.
+// The line is written once, at INFO, without the run id and at_ thread key
+// (R3 Task 16h: they leave on DEBUG lines only; the INFO line correlates
+// through trace_id and correlation_id). Only when DEBUG is enabled is a
+// second, DEBUG line written with just the ids.
 func runLog(logCtx context.Context, rc restate.Context, msg string, attrs ...slog.Attr) {
-	rc.Log().LogAttrs(logCtx, slog.LevelInfo, msg, attrs...)
-	rc.Log().LogAttrs(logCtx, slog.LevelDebug, msg, attrs...)
+	var ids, rest []slog.Attr
+	for _, a := range attrs {
+		if runIDLogKeys[a.Key] {
+			ids = append(ids, a)
+			continue
+		}
+		rest = append(rest, a)
+	}
+	l := rc.Log()
+	l.LogAttrs(logCtx, slog.LevelInfo, msg, rest...)
+	if len(ids) > 0 && l.Enabled(logCtx, slog.LevelDebug) {
+		l.LogAttrs(logCtx, slog.LevelDebug, msg, ids...)
+	}
 }
+
+// runIDLogKeys are runLogAttrs' id keys: the run id and the at_ thread key.
+var runIDLogKeys = map[string]bool{"run": true, "at": true}
 
 // runLogAttrs identifies a run in its log lines: the run id and, for a App
 // thread, its derived at_ key. A legacy thread id is client-chosen and stays

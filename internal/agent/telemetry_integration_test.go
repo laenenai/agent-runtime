@@ -439,6 +439,9 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 	// correlation_id; its DEBUG lines carry the correlation_id.
 	seen := map[string]map[string]any{}
 	debugCorrelated := false
+	// runLog writes each line once at INFO, without ids, and (DEBUG enabled
+	// here) one DEBUG line with only the ids.
+	infoCount, debugCount := map[string]int{}, map[string]int{}
 	for _, fields := range sink.lines(t) {
 		for key, value := range fields {
 			if !base[key] && !telemetry.Allowed(telemetry.SignalLogs, key) {
@@ -450,6 +453,13 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 		}
 		if fields["level"] == "DEBUG" {
 			debugCorrelated = debugCorrelated || fields["correlation_id"] == runID
+			if fields["run"] == runID {
+				msg, _ := fields["msg"].(string)
+				debugCount[msg]++
+				if _, extra := fields[telemetry.AttrOutcome]; extra {
+					t.Errorf("the DEBUG id line repeats the INFO line's attributes: %v", fields)
+				}
+			}
 			continue
 		}
 		if fields["trace_id"] != traceID {
@@ -459,6 +469,7 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 			t.Errorf("an INFO-or-above line of the legacy run carries correlation_id: %v", fields)
 		}
 		msg, _ := fields["msg"].(string)
+		infoCount[msg]++
 		if _, dup := seen[msg]; !dup {
 			seen[msg] = fields
 		}
@@ -489,6 +500,11 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 		// correlates through correlation_id (checked above) and trace_id.
 		if _, named := f["run"]; named || f["at"] != nil || f[telemetry.AttrOutcome] != string(telemetry.OutcomeFinal) {
 			t.Errorf("run finished = %v, want outcome %s and no run or at", f, telemetry.OutcomeFinal)
+		}
+	}
+	for _, msg := range []string{"run started", "run finished"} {
+		if infoCount[msg] != 1 || debugCount[msg] != 1 {
+			t.Errorf("%q written %d time(s) at INFO and %d at DEBUG with the run id, want once each", msg, infoCount[msg], debugCount[msg])
 		}
 	}
 	if !debugCorrelated {

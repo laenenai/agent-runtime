@@ -79,3 +79,29 @@ func TestLegacyRunCorrelationOnlyAtDebug(t *testing.T) {
 		t.Errorf("an App run's INFO line lost its mjti correlation_id: %s", buf.String())
 	}
 }
+
+// TestNoInvocationIDTextAboveDebug (R3 Task 16h review): a Restate
+// invocation id ("inv_...") or awakeable id ("sign_1...", which embeds one)
+// in the message text or a string attribute of a line above DEBUG is
+// redacted. The Restate SDK's wasm core writes free text through slog, with
+// its tracing span fields (restate.invocation.id) in the message, and before
+// an invocation's context exists it writes to slog.Default directly.
+func TestNoInvocationIDTextAboveDebug(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	log.Warn("vm{restate.invocation.id=inv_1SECRETabcDEF123}: Errored while waiting on sign_1SECRETab-c_d",
+		"err", "journal mismatch in inv_1SECRET999", "reason", "inv_1SECRET42")
+	log.Info("Start invocation inv_1SECRETx")
+	above := buf.String()
+	if strings.Contains(above, "SECRET") {
+		t.Fatalf("a line above DEBUG carries an invocation or awakeable id: %s", above)
+	}
+	if !strings.Contains(above, "Errored while waiting on") || !strings.Contains(above, "journal mismatch") {
+		t.Fatalf("the redaction removed more than the ids: %s", above)
+	}
+	buf.Reset()
+	log.Debug("vm{restate.invocation.id=inv_1SECRETdebug}")
+	if !strings.Contains(buf.String(), "inv_1SECRETdebug") {
+		t.Errorf("the DEBUG line lost the invocation id: %s", buf.String())
+	}
+}

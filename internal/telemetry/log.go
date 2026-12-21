@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -163,12 +164,22 @@ func addLogContextAttrs(ctx context.Context, r *slog.Record, withTrace bool) {
 // filterLogRecord drops every attribute outside the log allow-list from r and
 // counts the drops under signal="logs".
 func filterLogRecord(ctx context.Context, r slog.Record) slog.Record {
+	msg := r.Message
+	if r.Level > slog.LevelDebug {
+		msg = RedactRestateIDs(msg)
+	}
 	kept := make([]slog.Attr, 0, r.NumAttrs())
 	var dropped int64
 	changed := false
 	r.Attrs(func(a slog.Attr) bool {
 		fa, n := filterLogAttr(a, r.Level)
 		dropped += n
+		if r.Level > slog.LevelDebug && fa.Value.Kind() == slog.KindString {
+			if red := RedactRestateIDs(fa.Value.String()); red != fa.Value.String() {
+				fa.Value = slog.StringValue(red)
+				changed = true
+			}
+		}
 		if fa.Key != "" || fa.Value.Kind() == slog.KindGroup {
 			kept = append(kept, fa)
 		} else if a.Key != "" {
@@ -179,10 +190,10 @@ func filterLogRecord(ctx context.Context, r slog.Record) slog.Record {
 	if dropped > 0 {
 		addLogRedacted(ctx, dropped)
 	}
-	if dropped == 0 && !changed {
+	if dropped == 0 && !changed && msg == r.Message {
 		return r
 	}
-	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	out := slog.NewRecord(r.Time, r.Level, msg, r.PC)
 	out.AddAttrs(kept...)
 	return out
 }
@@ -246,4 +257,26 @@ func addLogRedacted(ctx context.Context, n int64) {
 		return
 	}
 	logRedacted.counter.Add(ctx, n, metric.WithAttributes(attribute.String("signal", SignalLogs.String())))
+}
+
+// restateIDPattern matches a Restate invocation id ("inv_" and its base62
+// body) and an awakeable or signal id ("sign_1" and its base64url body),
+// which embeds the invocation id.
+var restateIDPattern = regexp.MustCompile(`\b(inv_[0-9A-Za-z]+|sign_1[0-9A-Za-z_-]+)`)
+
+// RedactRestateIDs replaces every Restate invocation or awakeable id in s
+// with a fixed placeholder (R3 Task 16h). An invocation id is enough to
+// cancel that invocation through the ingress, so free text above DEBUG (the
+// Restate SDK's wasm core writes its tracing span fields, the invocation id
+// among them, into the message) never carries one.
+func RedactRestateIDs(s string) string {
+	if !strings.Contains(s, "inv_") && !strings.Contains(s, "sign_1") {
+		return s
+	}
+	return restateIDPattern.ReplaceAllStringFunc(s, func(m string) string {
+		if strings.HasPrefix(m, "inv_") {
+			return "inv_<redacted>"
+		}
+		return "sign_<redacted>"
+	})
 }
