@@ -184,6 +184,13 @@ func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key,
 	return &SealedStore{store: store, tenant: k, km: km, keys: make(map[string]threadKey)}, nil
 }
 
+// IsWorkspaceBucket reports whether name is a tenant's workspace object
+// store, as WorkspaceBucket names it.
+func IsWorkspaceBucket(name string) bool {
+	rest, ok := strings.CutPrefix(name, workspaceBucketPrefix)
+	return ok && rest != "" && ValidID(rest)
+}
+
 // WithThreadKey returns a node-side view of the store that encrypts and
 // decrypts with one thread's plaintext DEK, as delivered in a CreateMsg. It
 // fails closed for a key that does not belong to this tenant and thread, so a
