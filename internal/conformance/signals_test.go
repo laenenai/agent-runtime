@@ -86,7 +86,7 @@ var signalsCovered = map[string][]string{
 	},
 	"SIG-35": {
 		"internal/agent.TestCancelRunRPCEmitsStoppedByOperator",
-		"internal/agent.TestPromiseCancelAfterDecisionReadStopsTool",
+		"internal/agent.TestPromiseCancelAfterDecisionReadStopsTool/CancelRun_RPC",
 	},
 	"WAT-1":  {"internal/natsx.TestRunEventsRetention8Days"},
 	"WAT-2":  {"internal/apigw.TestWatchRunEventsExpired"},

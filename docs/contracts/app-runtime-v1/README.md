@@ -3458,7 +3458,7 @@ subjects. Kin accepted this erratum with two additions.
 | Wire | None: no field, value or rule of the wire changes; `ApplyAppControl` still answers `applied` or `stale`. |
 | Conformance | New CAN-10 (§10a, runtime, R3): kill `AppControl/Cancel` after the seq write; a re-signed copy (same seq, new jti) answers `stale` only after the run is cancelled: its record cancelled, any pending or held approval cancelled, or, for a running run, its cancel promise resolved. |
 
-### Change P-5 (2026-12-20): run_stopped reason for a tenant's direct cancel
+### Change P-5 (2026-12-20, Kin accepted 2026-12-21): run_stopped reason for a tenant's direct cancel
 
 | Item | Disposition |
 |---|---|

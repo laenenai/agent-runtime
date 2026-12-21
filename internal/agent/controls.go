@@ -533,6 +533,14 @@ func (d *durableRun) registryToolNames() []string {
 // checkRunStart refuses a run before any side effect when the first control
 // snapshot has not loaded, or when every run of the tenant is stopped.
 func (d *durableRun) checkRunStart() error {
+	// A cancel (the app's cancel record, the cancel promise) is checked
+	// first, as in checkModelStep, so a cancelled start ends cancelled even
+	// when a kill switch is also set; a cancelled start never lands.
+	if cancelled, err := d.checkCancelled(); err != nil {
+		return err
+	} else if cancelled {
+		return errCancelled
+	}
 	if d.w.Controls != nil {
 		select {
 		case <-d.w.Controls.Ready():
@@ -547,13 +555,6 @@ func (d *durableRun) checkRunStart() error {
 	if stopped {
 		d.operatorStopped = true
 		return restate.TerminalErrorf("runs are stopped for this tenant: %s", sw.Reason)
-	}
-	// A cancel record from the authoritative KV is checked before any model
-	// call; a cancelled start ends cancelled without landing.
-	if cancelled, err := d.checkCancelled(); err != nil {
-		return err
-	} else if cancelled {
-		return errCancelled
 	}
 	// A tool stop hides that tool from the offered set; it never refuses the
 	// run. Run-start checks only run-scoped targets.

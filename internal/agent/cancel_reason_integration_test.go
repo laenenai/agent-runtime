@@ -1,8 +1,10 @@
 package agent_test
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +17,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -698,11 +702,21 @@ func TestCancelRunRPCEmitsStoppedByOperator(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
 	}
+	var mu sync.Mutex
+	steps := map[string]bool{}
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		mu.Lock()
+		steps[step] = true
+		mu.Unlock()
+		return nil
+	}))
+	lander := &recordingLander{}
 	w := newCancelWorld(t, cancelWorldOpts{
 		waitSecs: 600,
 		regTools: []tools.Tool{&approvalTool{}},
 		script:   approvalScript,
 		signals:  true,
+		lander:   lander,
 	})
 	mjti := w.newMJTI()
 	runID := w.start(mjti)
@@ -718,5 +732,61 @@ func TestCancelRunRPCEmitsStoppedByOperator(t *testing.T) {
 	}
 	if got := w.runRecord(t, runID).StopReason; got != runsignals.ReasonStoppedByOperator {
 		t.Errorf("run record stop reason = %q, want %q", got, runsignals.ReasonStoppedByOperator)
+	}
+	// It does not land: no finished record, no RUN_FINISHED, no export
+	// delivery, no finish step and no landing.
+	if got := w.runRecord(t, runID).State; got != runrecord.StateCancelled {
+		t.Errorf("run record state = %q, want cancelled (never finished)", got)
+	}
+	requireNoRunEvent(w.ctx, t, w, runID, events.RunFinished, "")
+	mu.Lock()
+	exports, finish := steps["exports"], steps["before-finish"]
+	mu.Unlock()
+	if exports || finish {
+		t.Errorf("finish path reached (exports=%v before-finish=%v), want neither", exports, finish)
+	}
+	if got := len(lander.snapshot()); got != 0 {
+		t.Errorf("landings = %d, want 0", got)
+	}
+}
+
+// TestCancelAndKillSwitchAtStartEndsCancelled: a run whose message was
+// cancelled (cancel_run) just before it started, while an operator's runs
+// switch is also set, ends cancelled at run start, the same way a cancel plus
+// a kill switch ends at a model step: the cancel is checked before the kill
+// switches (checkRunStart and checkModelStep share the order).
+func TestCancelAndKillSwitchAtStartEndsCancelled(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	var modelCalls atomic.Int32
+	w := newCancelWorld(t, cancelWorldOpts{
+		waitSecs: 10,
+		script: func(int32) []string {
+			modelCalls.Add(1)
+			return text("done")
+		},
+		signals: true,
+	})
+	watcher := controlsWatcher(w.ctx, t, w.js)
+	w.wf.Controls = watcher
+	w.putTenantSwitch(t, controls.KindRuns, "")
+	waitSwitchSeen(t, w, watcher)
+	mjti := w.newMJTI()
+	var once sync.Once
+	w.sender.beforeSend = func(ctx context.Context) error {
+		var err error
+		once.Do(func() {
+			_, err = w.store.ApplyCancel(ctx, w.tk, w.at, w.cancelStoreCommand(mjti, 1), time.Now().UTC())
+		})
+		return err
+	}
+	runID := w.start(mjti)
+	rec := waitRunEnded(t, w, runID)
+	if rec.State != runrecord.StateCancelled || rec.StopReason != runsignals.ReasonStoppedByApp {
+		t.Errorf("run record = %q/%q, want cancelled/%s (the cancel before the kill switch)", rec.State, rec.StopReason, runsignals.ReasonStoppedByApp)
+	}
+	if got := modelCalls.Load(); got != 0 {
+		t.Errorf("model calls = %d, want 0", got)
 	}
 }
