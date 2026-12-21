@@ -483,7 +483,7 @@ done
     CALLER_SIGNING_KID=dev-runtime-1 \
     CALLER_REGISTRY_FILE="$certs_dir/caller-registry.json" \
     MCP_TARGETS=notes,tools \
-    BASELINE_TOOLS=fx_convert,fx_rates,time_now,time_convert,time_add_business_days,holidays_list,weather_forecast,units_convert,notes.list,notes.get \
+    BASELINE_TOOLS=fx_convert,fx_rates,time_now,time_convert,time_add_business_days,holidays_list,weather_forecast,units_convert,notes.list,notes.get,notes.create,notes.delete \
     SKILL_SOURCE=dir \
     SKILLS_DIR=skills/examples,skills/vendor/anthropic \
     SKILL_URL_HOSTS=file \
