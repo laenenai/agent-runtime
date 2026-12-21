@@ -14,6 +14,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
+// beforeCancelHeldRunLookupForTest is invoked in Run/Cancel after the cancel
+// promise is resolved and before the run record is read. It exists only in the
+// test binary so a test can let a continuation claim the held run first.
+var beforeCancelHeldRunLookupForTest func(runID string)
+
 // heldCancelTarget is Run/Cancel's journaled read of the run's record: whether
 // the run is held and, if so, the keys its held cancel needs.
 type heldCancelTarget struct {
@@ -43,6 +48,9 @@ type heldCancelTarget struct {
 func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, runID string) error {
 	if w.Records == nil {
 		return nil
+	}
+	if beforeCancelHeldRunLookupForTest != nil {
+		beforeCancelHeldRunLookupForTest(runID)
 	}
 	target, err := restate.Run(ctx, func(rc restate.RunContext) (heldCancelTarget, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)

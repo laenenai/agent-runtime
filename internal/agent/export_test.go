@@ -285,3 +285,11 @@ func HeldRecordMatchesForTest(rec approvalstate.Record, decision, actionHash, ap
 
 // ApprovalMaxRearmsForTest is the re-arm cap.
 func ApprovalMaxRearmsForTest() int { return approvalMaxRearms }
+
+// SetBeforeCancelHeldRunLookupForTest installs a hook invoked in Run/Cancel
+// after the cancel promise is resolved and before the run record is read.
+func SetBeforeCancelHeldRunLookupForTest(fn func(runID string)) (restore func()) {
+	prev := beforeCancelHeldRunLookupForTest
+	beforeCancelHeldRunLookupForTest = fn
+	return func() { beforeCancelHeldRunLookupForTest = prev }
+}

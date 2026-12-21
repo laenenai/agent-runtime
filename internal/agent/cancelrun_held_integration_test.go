@@ -2,6 +2,8 @@ package agent_test
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"connectrpc.com/connect"
 
 	agentsv1 "github.com/laenenai/agent-runtime/gen/go/app/agents/v1"
+	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
@@ -172,5 +175,131 @@ func TestCancelRunRacesContinuation(t *testing.T) {
 		}
 	default:
 		t.Fatalf("approval state = %q, want cancelled or decided", approval.State)
+	}
+}
+
+// TestCancelRunLosesToClaimedContinuation (R3 Task 16i) is the deterministic
+// continuation-wins ordering of TestCancelRunRacesContinuation. CancelRun of a
+// held run is held after its cancel promise and before it reads the run
+// record, until a genuine continuation has claimed the held state; the
+// continuation is then held after its claim until CancelRun has answered.
+// The approval is decided and the record still held when the cancel reads
+// it, so the cancel's held -> cancelled Transition loses: CancelRun answers OK
+// and emits nothing, the run is not cancelled, and the held action runs
+// exactly once.
+func TestCancelRunLosesToClaimedContinuation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w, tool := heldSignalWorld(t)
+	mjti := w.newMJTI()
+	runID := w.start(mjti)
+	asked := w.waitHeld(t, runID)
+	if out := w.waitRunOutput(t, runID); out.StopReason != "awaiting_approval" {
+		t.Fatalf("StopReason = %q, want awaiting_approval", out.StopReason)
+	}
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "requested", "resolved/held")
+
+	cancelEntered := make(chan struct{})
+	releaseCancel := make(chan struct{})
+	var cancelOnce sync.Once
+	t.Cleanup(agent.SetBeforeCancelHeldRunLookupForTest(func(run string) {
+		if run != runID {
+			return
+		}
+		cancelOnce.Do(func() {
+			close(cancelEntered)
+			select {
+			case <-releaseCancel:
+			case <-time.After(60 * time.Second):
+			}
+		})
+	}))
+	claimed := make(chan struct{})
+	releaseCont := make(chan struct{})
+	var claimOnce sync.Once
+	t.Cleanup(agent.SetAfterContinuationClaimForTest(func() error {
+		claimOnce.Do(func() {
+			close(claimed)
+			select {
+			case <-releaseCont:
+			case <-time.After(60 * time.Second):
+			}
+		})
+		return nil
+	}))
+	// Whatever happens, never leave a hook blocking a handler at cleanup.
+	var releaseAll sync.Once
+	release := func() {
+		releaseAll.Do(func() {
+			select {
+			case <-releaseCancel:
+			default:
+				close(releaseCancel)
+			}
+			close(releaseCont)
+		})
+	}
+	t.Cleanup(release)
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- w.cancelRunRPC(w.ctx, t, runID) }()
+	select {
+	case <-cancelEntered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run/Cancel never reached its held-run lookup")
+	}
+
+	newRun, _, err := w.continueHeld(runID, mjti, asked, "approve")
+	if err != nil {
+		t.Fatalf("continuation: %v", err)
+	}
+	select {
+	case <-claimed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the continuation never claimed the held state")
+	}
+	if got := w.approvalRecord(t, w.approvalKey(t, runID, asked.ApprovalID)); got.State != approvalstate.StateDecided {
+		t.Fatalf("approval state after the claim = %q, want decided", got.State)
+	}
+	if got := w.runRecord(t, runID); got.State != runrecord.StateHeld {
+		t.Fatalf("held run record after the claim = %q, want still held", got.State)
+	}
+	before := kindsOfSignals(w.acceptedSignals(runID))
+
+	close(releaseCancel)
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("CancelRun: %v, want OK", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("CancelRun never answered")
+	}
+	// The cancel lost: nothing changed and nothing was emitted.
+	if got := w.approvalRecord(t, w.approvalKey(t, runID, asked.ApprovalID)); got.State != approvalstate.StateDecided {
+		t.Errorf("approval state after CancelRun = %q, want decided", got.State)
+	}
+	if got := w.runRecord(t, runID); got.State != runrecord.StateHeld {
+		t.Errorf("held run record after CancelRun = %s/%s, want held", got.State, got.StopReason)
+	}
+	time.Sleep(1500 * time.Millisecond) // a signal from the cancel would arrive now
+	if after := kindsOfSignals(w.acceptedSignals(runID)); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("signals after CancelRun = %v, want unchanged %v", after, before)
+	}
+
+	release()
+	w.waitRunOutput(t, newRun)
+	if got := tool.calls.Load(); got != 1 {
+		t.Errorf("write_note ran %d times, want exactly 1", got)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateFinished)
+	if got := w.runRecord(t, runID); got.StopReason != "" {
+		t.Errorf("held run record stop reason = %q, want none (consumed by the continuation)", got.StopReason)
+	}
+	for _, kind := range kindsOfSignals(w.acceptedSignals(runID)) {
+		if strings.Contains(kind, "cancelled") || strings.Contains(kind, "stopped_by_operator") {
+			t.Errorf("held run signals %v include %q after the continuation won", kindsOfSignals(w.acceptedSignals(runID)), kind)
+		}
 	}
 }
