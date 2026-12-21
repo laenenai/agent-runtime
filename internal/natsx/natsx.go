@@ -205,14 +205,16 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 	}
 	// controls holds the operator's kill switches. History keeps the last 10
 	// values per key for forensics; the bucket itself never expires, because a
-	// switch stays in force until someone removes or replaces it.
-	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+	// switch stays in force until someone removes or replaces it. The runtime
+	// only creates it when it is missing: it may not update, purge or delete
+	// the stream (see createKVIfMissing).
+	if err := createKVIfMissing(ctx, js, jetstream.KeyValueConfig{
 		Bucket:   KVControls,
 		History:  10,
 		Storage:  jetstream.FileStorage,
 		Replicas: replicas,
 	}); err != nil {
-		return fmt.Errorf("natsx: ensure kv %s: %w", KVControls, err)
+		return err
 	}
 	// app_cancels holds the cancel_run records the runtime's AppControl/Cancel
 	// writes. It is its own bucket so the runtime never needs write access to
@@ -231,14 +233,15 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVThreadEnds, err)
 	}
 	// issuers holds the operator-managed issuer registry. Only artctl writes
-	// it; every node watches it. History 1 keeps just the current entry per key.
-	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+	// it; every node watches it. History 1 keeps just the current entry per
+	// key. Like controls, it is only created when missing.
+	if err := createKVIfMissing(ctx, js, jetstream.KeyValueConfig{
 		Bucket:   KVIssuers,
 		History:  1,
 		Storage:  jetstream.FileStorage,
 		Replicas: replicas,
 	}); err != nil {
-		return fmt.Errorf("natsx: ensure kv %s: %w", KVIssuers, err)
+		return err
 	}
 	// tool_providers holds the operator-managed provider records. Only artctl
 	// writes it; every toolgw node watches it. History 5 keeps the last five
@@ -361,4 +364,23 @@ func auditRetention() (time.Duration, error) {
 // the caller; this function only joins.
 func ArtifactKey(threadID, runID, artifactPath string) string {
 	return "artifacts/" + threadID + "/" + runID + "/" + artifactPath
+}
+
+// createKVIfMissing creates a bucket that the caller may create but never
+// manage. The runtime's NATS identity is denied STREAM.UPDATE, PURGE, DELETE
+// and MSG.DELETE on the controls and issuers streams, so a kill switch or an
+// issuer entry can never be wiped through it. An existing bucket is left as
+// it is, even when its configuration differs from cfg: changing it is an
+// operator's job with an identity allowed to update the stream.
+func createKVIfMissing(ctx context.Context, js jetstream.JetStream, cfg jetstream.KeyValueConfig) error {
+	if _, err := js.KeyValue(ctx, cfg.Bucket); err == nil {
+		return nil
+	} else if !errors.Is(err, jetstream.ErrBucketNotFound) {
+		return fmt.Errorf("natsx: ensure kv %s: %w", cfg.Bucket, err)
+	}
+	_, err := js.CreateKeyValue(ctx, cfg)
+	if err == nil || errors.Is(err, jetstream.ErrBucketExists) {
+		return nil
+	}
+	return fmt.Errorf("natsx: ensure kv %s: %w", cfg.Bucket, err)
 }

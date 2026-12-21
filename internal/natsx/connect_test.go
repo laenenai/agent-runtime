@@ -456,3 +456,55 @@ func TestRuntimeAppControlPermissions(t *testing.T) {
 		}
 	})
 }
+
+// TestRuntimeCannotManageControlsOrIssuers runs the real dev nats.conf: the
+// runtime creates the controls and issuers streams when they are missing but
+// may not update, purge or delete them, or delete a message from them,
+// through the JetStream API; its EnsureStreams still succeeds.
+func TestRuntimeCannotManageControlsOrIssuers(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	js, err := jetstream.New(dev.Connect(t, "runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatalf("runtime EnsureStreams: %v", err)
+	}
+	for _, stream := range []string{"KV_" + natsx.KVControls, "KV_" + natsx.KVIssuers} {
+		t.Run(stream, func(t *testing.T) {
+			for _, op := range []string{"UPDATE", "PURGE", "DELETE", "MSG.DELETE"} {
+				assertPublishDenied(t, dev, "runtime", "$JS.API.STREAM."+op+"."+stream)
+			}
+			s, err := js.Stream(ctx, stream)
+			if err != nil {
+				t.Fatalf("runtime stream info %s: %v", stream, err)
+			}
+			cfg := s.CachedInfo().Config
+			cfg.MaxMsgsPerSubject = 1
+			uctx, ucancel := context.WithTimeout(ctx, 2*time.Second)
+			defer ucancel()
+			if _, err := js.UpdateStream(uctx, cfg); err == nil {
+				t.Fatalf("runtime updated %s", stream)
+			}
+			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+			defer pcancel()
+			if err := s.Purge(pctx); err == nil {
+				t.Fatalf("runtime purged %s", stream)
+			}
+			dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
+			defer dcancel()
+			if err := js.DeleteStream(dctx, stream); err == nil {
+				t.Fatalf("runtime deleted %s", stream)
+			}
+			if _, err := js.Stream(ctx, stream); err != nil {
+				t.Fatalf("%s is gone after the refused delete: %v", stream, err)
+			}
+		})
+	}
+	// EnsureStreams (create when missing) still works after the refusals.
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatalf("runtime EnsureStreams again: %v", err)
+	}
+}
