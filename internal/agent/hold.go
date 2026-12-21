@@ -722,6 +722,11 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry, 
 		// back). Without this the run record stays held forever.
 		return w.endDecidedHeld(ctx, entry)
 	}
+	if !result.Won && result.Current.State == approvalstate.StateCancelled {
+		// A canceller's Transition won but it never finished (Run/Cancel or
+		// AppControl stopped between the Transition and the record CAS).
+		return w.endCancelledHeld(ctx, entry, result.Current.StopReason)
+	}
 	if !result.Won && result.Current.State != approvalstate.StateExpired {
 		return nil
 	}
@@ -738,6 +743,30 @@ func (w *RunWorkflow) expireOneHeld(ctx context.Context, entry runrecord.Entry, 
 		return fmt.Errorf("agent: end expired held run: %w", stateErr)
 	}
 	return nil
+}
+
+// endCancelledHeld finishes a held run whose approval a canceller already
+// moved to cancelled but whose run record is still held: the canceller stopped
+// between its held -> cancelled Transition and its record CAS (a killed or
+// paused Run/Cancel, an AppControl cancel or end_thread out of retries). The
+// record moves held -> cancelled with the approval's stored stop reason, the
+// reason of the run_stopped that Transition sent (RunSignals stores the reason
+// only with its run_stopped in the same Transition, so nothing is sent again
+// and the record names the run_stopped emitted), and the held state is
+// discarded. An approval without a stored reason (cancelled while pending)
+// sent no run_stopped; its reason is never guessed and the record is left.
+func (w *RunWorkflow) endCancelledHeld(ctx context.Context, entry runrecord.Entry, stopReason string) error {
+	if stopReason == "" {
+		return nil
+	}
+	rec := entry.Record
+	stateCtx, stateCancel := context.WithTimeout(ctx, capabilityTransitionTimeout)
+	_, err := w.Records.SetCancelled(stateCtx, rec.TenantKey, entry.Run, runrecord.StateHeld, stopReason)
+	stateCancel()
+	if err != nil {
+		return fmt.Errorf("agent: cancel held run record: %w", err)
+	}
+	return w.discardHeldForCapability(ctx, rec, entry.Run)
 }
 
 // sweeperRetireOwner is the claim-marker value the hold sweeper writes while
