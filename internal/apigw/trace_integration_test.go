@@ -145,7 +145,7 @@ func waitRunOutput(ctx context.Context, ing *restatex.Ingress, runID string) err
 			return err
 		}
 		notReady := httpErr.Status == 470 ||
-			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Body, "invocation not found"))
+			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Debug(), "invocation not found"))
 		if !notReady {
 			return err
 		}

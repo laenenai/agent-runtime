@@ -138,8 +138,8 @@ func TestUnsignedTransitionRefused(t *testing.T) {
 	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusForbidden {
 		t.Fatalf("unsigned Transition = %v, want 403", err)
 	}
-	if !strings.Contains(httpErr.Body, "caller refused") || strings.Contains(httpErr.Body, "aw_1") || strings.Contains(httpErr.Body, "run-1") {
-		t.Errorf("refusal body is not the opaque one: %q", httpErr.Body)
+	if !strings.Contains(httpErr.Debug(), "caller refused") || strings.Contains(httpErr.Debug(), "aw_1") || strings.Contains(httpErr.Debug(), "run-1") {
+		t.Errorf("refusal body is not the opaque one: %q", httpErr.Debug())
 	}
 	w.assertPending(ctx, t, "an unsigned Transition")
 }

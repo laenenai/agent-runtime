@@ -277,7 +277,7 @@ func (w *twoAppsWorld) runOutput(ctx context.Context, t *testing.T, runID string
 			t.Fatalf("WorkflowOutput(%s): %v", runID, err)
 		}
 		notReady := httpErr.Status == 470 ||
-			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Body, "invocation not found"))
+			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Debug(), "invocation not found"))
 		if !notReady || time.Now().After(deadline) {
 			t.Fatalf("WorkflowOutput(%s): %v", runID, err)
 		}

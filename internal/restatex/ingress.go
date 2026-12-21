@@ -16,10 +16,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,18 +55,37 @@ type Ingress struct {
 	Caller *callerauth.Signer
 }
 
-// HTTPError is a non-2xx ingress response, with the server's body for
-// diagnosis.
+// HTTPError is a non-2xx ingress response. Callers branch on Status.
+//
+// The server's raw body is kept behind Debug() only (R3 Task 16h): a Restate
+// error document can name an invocation id (enough to cancel that invocation
+// through the ingress) or echo a key, so it never reaches Error(), any fmt
+// verb, slog or JSON.
 type HTTPError struct {
 	Status int
-	Body   string
+	body   string
 }
 
-// Error implements error. The body is the server's error document, which names
-// the rejection; it never carries a request payload.
-func (e *HTTPError) Error() string {
-	return fmt.Sprintf("restatex: ingress returned %d: %s", e.Status, e.Body)
+// NewHTTPError returns an HTTPError with status and the server's raw body.
+func NewHTTPError(status int, body string) *HTTPError {
+	return &HTTPError{Status: status, body: body}
 }
+
+// Error implements error. It names the status only.
+func (e *HTTPError) Error() string { return e.render() }
+
+func (e HTTPError) render() string { return "restatex: ingress returned " + strconv.Itoa(e.Status) }
+
+// Format renders the error for every fmt verb, %#v included, so reflection
+// never reaches the body.
+func (e HTTPError) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, e.render()) }
+
+// LogValue keeps the body out of slog under every handler.
+func (e HTTPError) LogValue() slog.Value { return slog.StringValue(e.render()) }
+
+// Debug returns the server's raw response body (at most 1 KiB) for local
+// diagnosis. Never log it above DEBUG.
+func (e *HTTPError) Debug() string { return e.body }
 
 // Call invokes one handler and decodes its output into out. An empty key is a
 // service or workflow call without a key, which has no key path segment. A nil
@@ -203,13 +225,21 @@ func (i *Ingress) doRaw(ctx context.Context, method, path string, raw []byte, ha
 
 	resp, err := i.client().Do(req)
 	if err != nil {
-		return fmt.Errorf("restatex: %s %s: %w", method, path, err)
+		// Neither the URL nor the path is named: a path can carry an
+		// awakeable id (which embeds an invocation id), a run id or a tenant
+		// key. The url.Error is unwrapped for the same reason; its cause
+		// (a dial failure, a deadline) is kept for errors.Is.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return fmt.Errorf("restatex: %s request failed: %w", method, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		return &HTTPError{Status: resp.StatusCode, Body: string(b)}
+		return &HTTPError{Status: resp.StatusCode, body: string(b)}
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))

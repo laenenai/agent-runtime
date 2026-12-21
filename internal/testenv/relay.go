@@ -3,6 +3,7 @@ package testenv
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	restate "github.com/restatedev/sdk-go"
@@ -135,4 +136,19 @@ func relayRequest(kind, service, key, handler string, in any) (RelayRequest, err
 		req.Input = b
 	}
 	return req, nil
+}
+
+// ErrDetail is err's text plus, for an ingress *restatex.HTTPError anywhere in
+// its chain, the server's raw body (HTTPError.Debug), which Error() no longer
+// carries (R3 Task 16h). A test that asserts on a handler's terminal message
+// reads it through this; production code never sees the body above DEBUG.
+func ErrDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var herr *restatex.HTTPError
+	if errors.As(err, &herr) {
+		return err.Error() + ": " + herr.Debug()
+	}
+	return err.Error()
 }

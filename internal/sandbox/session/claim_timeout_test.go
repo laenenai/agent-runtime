@@ -34,7 +34,7 @@ func TestEnsureWithoutNodeTimesOut(t *testing.T) {
 	if err == nil {
 		t.Fatal("Ensure succeeded without a node")
 	}
-	if !strings.Contains(err.Error(), "no sandbox capacity") {
+	if !strings.Contains(testenv.ErrDetail(err), "no sandbox capacity") {
 		t.Fatalf("Ensure error = %v, want it to mention no sandbox capacity", err)
 	}
 

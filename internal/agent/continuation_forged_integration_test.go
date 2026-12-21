@@ -12,6 +12,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
 // forgeContinuation calls Thread/Send through the ingress the way the gateway
@@ -56,7 +57,7 @@ func (w *cancelWorld) requireMismatchEnd(t *testing.T, runID string) {
 	if err == nil {
 		t.Fatalf("the forged continuation run finished normally: %+v", out)
 	}
-	if !strings.Contains(err.Error(), "approval_mismatch") {
+	if !strings.Contains(testenv.ErrDetail(err), "approval_mismatch") {
 		t.Fatalf("the forged continuation run ended with %v, want approval_mismatch", err)
 	}
 }
@@ -188,7 +189,7 @@ func TestForgedContinuationNeverTakesTheClaim(t *testing.T) {
 	// holds the claim open.
 	select {
 	case err := <-forgedEnded:
-		if err == nil || !strings.Contains(err.Error(), "approval_mismatch") {
+		if err == nil || !strings.Contains(testenv.ErrDetail(err), "approval_mismatch") {
 			t.Fatalf("forged continuation ended with %v, want approval_mismatch", err)
 		}
 	case <-claimed:

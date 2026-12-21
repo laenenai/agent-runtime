@@ -120,7 +120,7 @@ func TestCancelPermanentErrorsNotUnavailable(t *testing.T) {
 	}{
 		{
 			name: "bad ids",
-			err:  &restatex.HTTPError{Status: 400, Body: `{"code":400,"message":"bad ids"}`},
+			err:  restatex.NewHTTPError(400, `{"code":400,"message":"bad ids"}`),
 			want: connect.CodeInvalidArgument,
 		},
 		{
@@ -130,17 +130,17 @@ func TestCancelPermanentErrorsNotUnavailable(t *testing.T) {
 		},
 		{
 			name: "purged or undecodable record",
-			err:  &restatex.HTTPError{Status: 409, Body: `{"code":409,"message":"record cannot be ordered"}`},
+			err:  restatex.NewHTTPError(409, `{"code":409,"message":"record cannot be ordered"}`),
 			want: connect.CodeFailedPrecondition,
 		},
 		{
 			name: "unprocessable record",
-			err:  &restatex.HTTPError{Status: 422, Body: `{"code":422,"message":"bad record"}`},
+			err:  restatex.NewHTTPError(422, `{"code":422,"message":"bad record"}`),
 			want: connect.CodeFailedPrecondition,
 		},
 		{
 			name: "restate unavailable",
-			err:  &restatex.HTTPError{Status: 503, Body: `{"code":503,"message":"unavailable"}`},
+			err:  restatex.NewHTTPError(503, `{"code":503,"message":"unavailable"}`),
 			want: connect.CodeUnavailable,
 		},
 	}

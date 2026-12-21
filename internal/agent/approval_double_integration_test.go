@@ -288,7 +288,7 @@ func workflowPending(ctx context.Context, ing *restatex.Ingress, runID string) b
 		return false
 	}
 	return httpErr.Status == 470 ||
-		(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Body, "invocation not found"))
+		(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Debug(), "invocation not found"))
 }
 
 // TestDestructiveNeedsPhrase proves a destructive tool does not run on a bare

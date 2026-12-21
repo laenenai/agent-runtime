@@ -114,7 +114,7 @@ func (s *controlSender) Call(ctx context.Context, service, key, handler string, 
 			}
 		}
 		if !ok {
-			return &restatex.HTTPError{Status: http.StatusNotFound, Body: "thread id is not known"}
+			return restatex.NewHTTPError(http.StatusNotFound, "thread id is not known")
 		}
 		if out, isOwner := out.(*agent.ThreadOwner); isOwner {
 			*out = owner
@@ -124,7 +124,7 @@ func (s *controlSender) Call(ctx context.Context, service, key, handler string, 
 	if service == "Thread" && handler == "Settings" {
 		got, ok := s.settings[key]
 		if !ok {
-			return &restatex.HTTPError{Status: http.StatusNotFound, Body: "thread has no App settings"}
+			return restatex.NewHTTPError(http.StatusNotFound, "thread has no App settings")
 		}
 		if out, ok := out.(*appauth.Settings); ok {
 			*out = got

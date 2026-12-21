@@ -12,6 +12,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -94,7 +95,7 @@ func TestAbandonedRunRecoversQuietly(t *testing.T) {
 	open() // the stuck tool returns: the invocation recovers
 	var out agent.RunOutput
 	err := waitWorkflowOutput(w.ctx, t, w.ing, runID, &out)
-	if err == nil || !strings.Contains(err.Error(), "abandoned") {
+	if err == nil || !strings.Contains(testenv.ErrDetail(err), "abandoned") {
 		t.Fatalf("workflow output = %+v, %v; want the abandoned terminal error", out, err)
 	}
 	if got := modelCalls.Load(); got != 1 {
@@ -164,7 +165,7 @@ func TestAbandonRacesFinish(t *testing.T) {
 			if tc.wantAbandoned {
 				// The loser ends quietly: no final event of its own.
 				var out agent.RunOutput
-				if err := waitWorkflowOutput(w.ctx, t, w.ing, runID, &out); err == nil || !strings.Contains(err.Error(), "abandoned") {
+				if err := waitWorkflowOutput(w.ctx, t, w.ing, runID, &out); err == nil || !strings.Contains(testenv.ErrDetail(err), "abandoned") {
 					t.Fatalf("workflow output = %+v, %v; want the abandoned terminal error", out, err)
 				}
 				requireNoFinalEvent(t, w, runID)

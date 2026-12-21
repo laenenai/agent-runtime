@@ -51,7 +51,7 @@ func TestDoFencesAbandonedRun(t *testing.T) {
 		err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "s1", "Do", cmd, &r)
 		return r, err
 	}
-	if _, err := exec("run-abandoned"); err == nil || !strings.Contains(err.Error(), "abandoned") {
+	if _, err := exec("run-abandoned"); err == nil || !strings.Contains(testenv.ErrDetail(err), "abandoned") {
 		t.Fatalf("Do for an abandoned run = %v, want refused", err)
 	}
 	r, err := exec("run-live")

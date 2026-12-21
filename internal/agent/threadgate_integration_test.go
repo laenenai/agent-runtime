@@ -159,7 +159,7 @@ func requireIngressRefused(t *testing.T, what string, err error) {
 func requireCallerRefused(t *testing.T, what string, err error) {
 	t.Helper()
 	var httpErr *restatex.HTTPError
-	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusForbidden || !strings.Contains(httpErr.Body, "caller refused") {
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusForbidden || !strings.Contains(httpErr.Debug(), "caller refused") {
 		t.Fatalf("%s = %v, want the opaque 403", what, err)
 	}
 }

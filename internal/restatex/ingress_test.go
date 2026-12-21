@@ -160,13 +160,13 @@ func TestIngressHTTPError(t *testing.T) {
 	if herr.Status != http.StatusConflict {
 		t.Errorf("Status = %d, want %d", herr.Status, http.StatusConflict)
 	}
-	if herr.Body != `{"code":"META0003"}` {
-		t.Errorf("Body = %q", herr.Body)
+	if herr.Debug() != `{"code":"META0003"}` {
+		t.Errorf("Debug() = %q", herr.Debug())
 	}
 
-	// The error renders both parts, so an operator can tell a 404 from a 500.
+	// Debug() is the server's own document, for an operator's local look.
 	var raw map[string]any
-	if err := json.Unmarshal([]byte(herr.Body), &raw); err != nil {
+	if err := json.Unmarshal([]byte(herr.Debug()), &raw); err != nil {
 		t.Errorf("Body is not the server's JSON: %v", err)
 	}
 }

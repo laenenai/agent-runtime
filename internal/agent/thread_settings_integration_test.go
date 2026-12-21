@@ -359,7 +359,7 @@ func TestLegacySendRefusedOnThreadWithAppSettings(t *testing.T) {
 		t.Fatalf("Send error = %T %v, want *restatex.HTTPError", err, err)
 	}
 	if httpErr.Status != http.StatusForbidden {
-		t.Fatalf("Send status = %d, want 403 (body: %s)", httpErr.Status, httpErr.Body)
+		t.Fatalf("Send status = %d, want 403 (body: %s)", httpErr.Status, httpErr.Debug())
 	}
 }
 

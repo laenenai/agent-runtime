@@ -154,7 +154,7 @@ func TestRunEndToEnd(t *testing.T) {
 	if err == nil {
 		t.Fatal("second Send while a run is active succeeded, want a 409")
 	}
-	if !strings.Contains(err.Error(), "run in progress") {
+	if !strings.Contains(testenv.ErrDetail(err), "run in progress") {
 		t.Fatalf("second Send error = %v, want it to mention \"run in progress\"", err)
 	}
 
@@ -1507,7 +1507,7 @@ func waitWorkflowOutput(ctx context.Context, t *testing.T, ing *restatex.Ingress
 			return err
 		}
 		notReady := httpErr.Status == 470 ||
-			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Body, "invocation not found"))
+			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Debug(), "invocation not found"))
 		if !notReady {
 			return err
 		}

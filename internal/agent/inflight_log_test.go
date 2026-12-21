@@ -25,7 +25,7 @@ func (i idIngress) Call(_ context.Context, service, key, handler string, in, out
 		*i.calls = append(*i.calls, service+"/"+key+"/"+handler+" "+string(body))
 	}
 	if i.failing[handler] {
-		return &restatex.HTTPError{Status: 503, Body: "unavailable: /" + service + "/" + key + "/" + handler}
+		return restatex.NewHTTPError(503, "unavailable: /"+service+"/"+key+"/"+handler)
 	}
 	if handler == "GetAssignment" {
 		return json.Unmarshal([]byte(`{"cancel_awakeable":"awk"}`), out)

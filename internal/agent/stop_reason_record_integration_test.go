@@ -323,7 +323,7 @@ func TestExportFailureNonTerminalEnds(t *testing.T) {
 		err := w.ing.WorkflowOutput(w.ctx, "Run", runID, &out)
 		var httpErr *restatex.HTTPError
 		notReady := errors.As(err, &httpErr) && (httpErr.Status == 470 ||
-			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Body, "invocation not found")))
+			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Debug(), "invocation not found")))
 		if err != nil && !notReady {
 			break // the workflow ended with its terminal error
 		}

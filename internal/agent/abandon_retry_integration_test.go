@@ -11,6 +11,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/tools"
 )
 
@@ -263,7 +264,7 @@ func TestCompleteThreadConflictAfterAbandon(t *testing.T) {
 	runID := w.start(mjti)
 	var out agent.RunOutput
 	err := waitWorkflowOutput(w.ctx, t, w.ing, runID, &out)
-	if err == nil || !strings.Contains(err.Error(), "abandoned") {
+	if err == nil || !strings.Contains(testenv.ErrDetail(err), "abandoned") {
 		t.Fatalf("workflow output = %+v, %v; want the abandoned terminal error", out, err)
 	}
 	requireNoFinalEvent(t, w, runID)

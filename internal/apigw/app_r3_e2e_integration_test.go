@@ -421,7 +421,7 @@ func (w *r3World) output(t *testing.T, runID string) agent.RunOutput {
 		}
 		var httpErr *restatex.HTTPError
 		notReady := errors.As(err, &httpErr) && (httpErr.Status == 470 ||
-			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Body, "invocation not found")))
+			(httpErr.Status == http.StatusNotFound && strings.Contains(httpErr.Debug(), "invocation not found")))
 		if !notReady || time.Now().After(deadline) {
 			t.Fatalf("WorkflowOutput(%s): %v", runID, err)
 		}

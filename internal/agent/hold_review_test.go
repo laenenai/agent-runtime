@@ -120,7 +120,7 @@ func TestCapabilityWatcherSkipsPermanentFailure(t *testing.T) {
 		mu.Unlock()
 		switch run {
 		case run4xx:
-			return &restatex.HTTPError{Status: http.StatusConflict, Body: `{"message":"approval not found"}`}
+			return restatex.NewHTTPError(http.StatusConflict, `{"message":"approval not found"}`)
 		case runPurged:
 			return restate.TerminalErrorf("run signals: approval record is not found")
 		}
@@ -203,7 +203,7 @@ func TestCapabilityExpiry404IsRetried(t *testing.T) {
 		n := calls
 		mu.Unlock()
 		if n == 1 {
-			return &restatex.HTTPError{Status: http.StatusNotFound, Body: `{"message":"service not found"}`}
+			return restatex.NewHTTPError(http.StatusNotFound, `{"message":"service not found"}`)
 		}
 		return nil
 	}
@@ -533,8 +533,8 @@ func TestHoldRecordCASLossTerminal(t *testing.T) {
 		var httpErr *restatex.HTTPError
 		if errors.As(err, &httpErr) &&
 			httpErr.Status != 470 &&
-			(httpErr.Status != http.StatusNotFound || !strings.Contains(httpErr.Body, "invocation not found")) {
-			if !strings.Contains(httpErr.Body, "hold run record did not move to held") &&
+			(httpErr.Status != http.StatusNotFound || !strings.Contains(httpErr.Debug(), "invocation not found")) {
+			if !strings.Contains(httpErr.Debug(), "hold run record did not move to held") &&
 				!strings.Contains(err.Error(), "hold run record did not move to held") {
 				t.Fatalf("terminal error = %v, want fixed reason hold run record did not move to held", err)
 			}
