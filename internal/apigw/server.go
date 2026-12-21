@@ -593,7 +593,8 @@ func (a *api) ListModels(
 
 // CancelRun asks a run's workflow to stop. The run's owner is read from its
 // events, the same rule WatchRun applies, so another tenant's run is NotFound
-// and its workflow is never called.
+// and its workflow is never called. Run/Cancel stops a running run through
+// its cancel promise and ends a held run itself (stopped_by_operator).
 func (a *api) CancelRun(
 	ctx context.Context,
 	req *connect.Request[v1.CancelRunRequest],

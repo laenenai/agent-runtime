@@ -1149,8 +1149,10 @@ func (w *RunWorkflow) DeliveryExhausted(ctx restate.WorkflowSharedContext, in Ap
 var errCancelTenant = restate.ToTerminalError(errors.New("run not found"), restate.WithErrorCode(http.StatusNotFound))
 
 // Cancel asks the run to stop. It resolves the durable cancel promise the loop
-// peeks before every step, then releases a sandbox command that is waiting on a
-// node so a long exec does not delay the stop. Cancelling twice is a no-op.
+// peeks before every step, ends a HELD run (whose invocation has already ended,
+// so nothing would see the promise) through cancelHeldRun, then releases a
+// sandbox command that is waiting on a node so a long exec does not delay the
+// stop. Cancelling twice is a no-op.
 //
 // in.TenantKey is the tenant key the caller holds the run under (R3 Task 16g):
 // it is required, and a run that recorded its own tenant key (an App-thread
@@ -1183,6 +1185,11 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInpu
 		if err := promise.Resolve(&cancelSignal{}); err != nil {
 			return fmt.Errorf("agent: cancel: %w", err)
 		}
+	}
+	// After the promise: a run still moving to held checks for the cancel
+	// after its record CAS, so either it sees the promise or this sees held.
+	if err := w.cancelHeldRun(ctx, runID); err != nil {
+		return err
 	}
 
 	// Releasing an in-flight command runs on every call, not only the one that
