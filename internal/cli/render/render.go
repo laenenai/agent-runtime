@@ -26,9 +26,9 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
-	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
+	v1 "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1"
 )
 
 // ANSI attributes. They are applied only when Options.Color is set, so the
@@ -421,18 +421,18 @@ func ApprovalDisplay(tool string, arguments json.RawMessage, actionHash string) 
 	if actionHash == "" {
 		return "", errors.New("the approval request carries no action hash")
 	}
-	canonical, err := appauth.CanonicalArguments(arguments)
+	canonical, err := core.Canonicalize(arguments)
 	if err != nil {
 		return "", fmt.Errorf("cannot read the arguments: %w", err)
 	}
-	got, err := appauth.ActionHash(tool, arguments)
+	got, err := core.ActionHash(tool, arguments)
 	if err != nil {
 		return "", fmt.Errorf("cannot hash the action: %w", err)
 	}
 	if got != actionHash {
 		return "", errors.New("the approval request's action hash does not match its tool and arguments")
 	}
-	if utf8.RuneCount(canonical) > appauth.MaxArgumentsChars {
+	if utf8.RuneCount(canonical) > core.MaxArgumentsChars {
 		return "", errors.New("the arguments are too long to show in full")
 	}
 	return escapeInvisible(string(canonical)), nil

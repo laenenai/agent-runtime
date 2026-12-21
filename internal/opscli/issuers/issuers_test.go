@@ -1,4 +1,4 @@
-package main
+package issuers_test
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/opscli/issuers"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -48,7 +49,7 @@ func TestApplyNeedsConfirmForRemoval(t *testing.T) {
 
 	initial := writeIssuersFile(t, testIssuersFile)
 	var out bytes.Buffer
-	if err := applyIssuersFile(ctx, js, initial, false, false, &out); err != nil {
+	if err := issuers.ApplyFile(ctx, js, initial, false, false, &out); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 	if diff := out.String(); !strings.Contains(diff, "+ entry https://app.example") {
@@ -63,7 +64,7 @@ func TestApplyNeedsConfirmForRemoval(t *testing.T) {
 		"    capabilities:\n      context:\n        endpoint: https://app.example/svc\n        audience: app-context\n", "", 1)
 	path := writeIssuersFile(t, withoutCapability)
 	out.Reset()
-	err := applyIssuersFile(ctx, js, path, false, false, &out)
+	err := issuers.ApplyFile(ctx, js, path, false, false, &out)
 	if err == nil || !strings.Contains(err.Error(), "--confirm") {
 		t.Fatalf("capability removal without --confirm = %v, want an error naming --confirm", err)
 	}
@@ -81,7 +82,7 @@ func TestApplyNeedsConfirmForRemoval(t *testing.T) {
 
 	// The same capability removal with --confirm is applied.
 	out.Reset()
-	if err := applyIssuersFile(ctx, js, path, false, true, &out); err != nil {
+	if err := issuers.ApplyFile(ctx, js, path, false, true, &out); err != nil {
 		t.Fatalf("capability removal with --confirm: %v", err)
 	}
 	if diff := out.String(); !strings.Contains(diff, "- capability https://app.example/context") {
@@ -106,7 +107,7 @@ issuers:
 `
 	path = writeIssuersFile(t, issuerRemoval)
 	out.Reset()
-	err = applyIssuersFile(ctx, js, path, false, false, &out)
+	err = issuers.ApplyFile(ctx, js, path, false, false, &out)
 	if err == nil || !strings.Contains(err.Error(), "--confirm") {
 		t.Fatalf("entry removal without --confirm = %v, want an error naming --confirm", err)
 	}
@@ -123,7 +124,7 @@ issuers:
 
 	// The entry removal with --confirm is applied.
 	out.Reset()
-	if err := applyIssuersFile(ctx, js, path, false, true, &out); err != nil {
+	if err := issuers.ApplyFile(ctx, js, path, false, true, &out); err != nil {
 		t.Fatalf("entry removal with --confirm: %v", err)
 	}
 	node, err = appauth.LoadIssuersFromKV(ctx, js, false)

@@ -47,20 +47,90 @@ func TestSDKImportsNoRuntimeInternals(t *testing.T) {
 	}
 }
 
+// sdkModule is the Go SDK's module path; sdkCore is the one package of it the
+// runtime itself shares.
+const (
+	sdkModule = "github.com/laenenai/agent-runtime/sdk/go"
+	sdkCore   = sdkModule + "/core"
+	rootGen   = "github.com/laenenai/agent-runtime/gen/go"
+	sdkGen    = sdkModule + "/gen"
+)
+
+// sdkReferenceApp reports whether pkg is part of artctl's app side, the Go
+// SDK's reference app (cmd/artctl and internal/cli/...). Only it may use the
+// SDK beyond sdk/go/core.
+func sdkReferenceApp(pkg string) bool {
+	const mod = "github.com/laenenai/agent-runtime/"
+	return pkg == mod+"cmd/artctl" || pkg == mod+"internal/cli" || strings.HasPrefix(pkg, mod+"internal/cli/")
+}
+
+// hasPrefixPath reports whether pkg is prefix or a package under it.
+func hasPrefixPath(pkg, prefix string) bool {
+	return pkg == prefix || strings.HasPrefix(pkg, prefix+"/")
+}
+
+// listWithDeps lists every package of the root module and every test variant
+// with its full dependency closure. A test variant is named for the package it
+// tests: "p [p.test]", "p_test [p.test]" and "p.test" all become p.
+func listWithDeps(t *testing.T, dir string) map[string][][]string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "list", "-test", "-f", "{{.ImportPath}}\t{{join .Deps \" \"}}", "./...")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list -test ./... in %s: %v", dir, err)
+	}
+	pkgs := map[string][][]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		name, deps, _ := strings.Cut(line, "\t")
+		name, _, _ = strings.Cut(name, " ")
+		name = strings.TrimSuffix(strings.TrimSuffix(name, ".test"), "_test")
+		pkgs[name] = append(pkgs[name], strings.Fields(deps))
+	}
+	return pkgs
+}
+
 // TestRuntimeImportsOnlySDKCore proves the runtime shares the SDK's signing
-// core and nothing else from the SDK module: generated code registered twice
-// would collide at init.
+// core and nothing else from the SDK module. The one exception is artctl's app
+// side, the SDK's reference app, which uses the SDK client and its generated
+// code (TestNoProtoRegisteredTwice keeps that from colliding).
 func TestRuntimeImportsOnlySDKCore(t *testing.T) {
 	root := filepath.Join("..", "..")
-	const sdkPrefix = "github.com/laenenai/agent-runtime/sdk/go"
-	const corePkg = sdkPrefix + "/core"
-	deps := goListDeps(t, root)
-	for _, dep := range deps {
-		if dep != sdkPrefix && !strings.HasPrefix(dep, sdkPrefix+"/") {
+	for pkg, closures := range listWithDeps(t, root) {
+		if sdkReferenceApp(pkg) {
 			continue
 		}
-		if dep != corePkg {
-			t.Errorf("root module imports %s, want only %s from sdk/go", dep, corePkg)
+		for _, deps := range closures {
+			for _, dep := range deps {
+				if hasPrefixPath(dep, sdkModule) && dep != sdkCore {
+					t.Errorf("%s depends on %s, want only %s from sdk/go", pkg, dep, sdkCore)
+				}
+			}
+		}
+	}
+}
+
+// TestNoProtoRegisteredTwice proves no binary or test binary links both the
+// root module's generated code and the SDK's: they register the same proto
+// files, and a second registration panics at init.
+func TestNoProtoRegisteredTwice(t *testing.T) {
+	root := filepath.Join("..", "..")
+	for pkg, closures := range listWithDeps(t, root) {
+		for _, deps := range closures {
+			var rootDep, sdkDep string
+			for _, dep := range deps {
+				switch {
+				case hasPrefixPath(dep, rootGen):
+					rootDep = dep
+				case hasPrefixPath(dep, sdkGen):
+					sdkDep = dep
+				}
+			}
+			if rootDep != "" && sdkDep != "" {
+				t.Errorf("%s links both %s and %s; the same protos would register twice", pkg, rootDep, sdkDep)
+			}
 		}
 	}
 }

@@ -62,6 +62,12 @@ type InputEntry struct {
 	Label  Label  `json:"label"`
 }
 
+// MaxArgumentsChars bounds the JCS form of an action's arguments, in
+// characters (contract §9.1): an approval request carries the arguments as
+// arguments_json up to this length, and an action whose arguments are longer
+// cannot be approved (arguments_too_large).
+const MaxArgumentsChars = 65536
+
 // ActionHash returns action hash v1 (README §9.1):
 //
 //	"sha256:" + hex(sha256(JCS({"v":1,"tool":<tool>,"arguments":<args>})))

@@ -1,11 +1,14 @@
-// Command artctl is the operator client for the runtime's public API. Today it
-// has one command, chat, which talks to apigw over Connect: it sends one user
-// turn at a time and streams the run's AG-UI events back.
+// Command artctl is the runtime's command-line client. Its chat command is the
+// reference app of the Go SDK (sdk/go): it talks to apigw only through
+// sdk/go/client, with digests and action hashes from sdk/go/core, and every
+// signed object it sends comes from the dev issuer (--issuer), which signs as
+// the dev app with the SDK. It sends one user turn at a time and streams the
+// run's AG-UI events back. Colour is enabled only when stdout is a terminal and
+// NO_COLOR is unset.
 //
-// Configuration is per invocation. The CLI gets a run token from the dev issuer
-// (--issuer) for each request; the token carries the identity (--tenant,
-// --user, --space, --roles) and the gateway verifies it. Colour is enabled only
-// when stdout is a terminal and NO_COLOR is unset.
+// The other commands are operator tools (kill, resume, controls, issuers,
+// tools, tenancy-tag). The ones that write the runtime's own registries live
+// in internal/opscli, outside artctl's app side.
 package main
 
 import (
@@ -24,14 +27,14 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
-	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
-	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
-	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	controlcli "github.com/laenenai/agent-runtime/internal/cli/control"
-	toolscli "github.com/laenenai/agent-runtime/internal/cli/tools"
 	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/opscli/issuers"
+	toolscli "github.com/laenenai/agent-runtime/internal/opscli/tools"
+	"github.com/laenenai/agent-runtime/sdk/go/client"
+	v1connect "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1/agentruntimev1connect"
 )
 
 func main() {
@@ -185,7 +188,7 @@ func issuersCmd(args []string) error {
 	if err != nil {
 		return fmt.Errorf("artctl: %w", err)
 	}
-	return applyIssuersFile(ctx, js, path, production, *confirm, os.Stdout)
+	return issuers.ApplyFile(ctx, js, path, production, *confirm, os.Stdout)
 }
 
 // toolsCmd runs the tools subcommand group (today only apply).
@@ -195,17 +198,6 @@ func toolsCmd(args []string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	return toolscli.Run(ctx, args, os.Stdout)
-}
-
-// applyIssuersFile loads one operator issuer file, validates it and applies it
-// through appauth. It is separate so a test can exercise the diff and confirm
-// rule without starting the CLI process.
-func applyIssuersFile(ctx context.Context, js jetstream.JetStream, path string, production, confirm bool, out io.Writer) error {
-	desired, err := appauth.LoadIssuers(path, production)
-	if err != nil {
-		return fmt.Errorf("artctl: %w", err)
-	}
-	return appauth.ApplyIssuers(ctx, js, desired, confirm, out)
 }
 
 // productionEnv reads RUNTIME_ENV. An unknown value is a startup error, not a
@@ -270,6 +262,10 @@ func chatCmd(args []string) error {
 	// WatchRun is a long-lived server stream, so the client has no overall
 	// timeout; cancellation comes from the interrupt context below.
 	hc := &http.Client{}
+	app, err := client.New(*api, client.WithHTTPClient(hc))
+	if err != nil {
+		return fmt.Errorf("artctl: --api: %w", err)
+	}
 	ctx, stop := interruptContext()
 	defer stop()
 
@@ -293,10 +289,8 @@ func chatCmd(args []string) error {
 		os.Stdin,
 		os.Stdout,
 		chat.Clients{
-			Threads: v1connect.NewThreadServiceClient(hc, *api),
-			Runs:    v1connect.NewRunServiceClient(hc, *api),
-			App:     threadsv1connect.NewThreadServiceClient(hc, *api),
-			Control: v1connect.NewControlServiceClient(hc, *api),
+			App:    app,
+			Legacy: v1connect.NewThreadServiceClient(hc, *api),
 		},
 	)
 }

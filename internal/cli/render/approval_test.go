@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
-	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/render"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
+	v1 "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1"
 )
 
 // approvalEvent builds an approval.requested event for tool and args. hash ""
@@ -17,7 +17,7 @@ func approvalEvent(t *testing.T, tool, level, args, hash string) []*v1.RunEvent 
 	t.Helper()
 	if hash == "" {
 		var err error
-		hash, err = appauth.ActionHash(tool, json.RawMessage(args))
+		hash, err = core.ActionHash(tool, json.RawMessage(args))
 		if err != nil {
 			t.Fatalf("ActionHash: %v", err)
 		}
@@ -81,7 +81,7 @@ func TestApprovalEscapesInvisibleRunes(t *testing.T) {
 // reproduce is refused: no question, and with --yes no "(auto-approved)".
 func TestApprovalHashMismatchRefuses(t *testing.T) {
 	t.Parallel()
-	wrong, err := appauth.ActionHash("write_file", json.RawMessage(`{"path":"other"}`))
+	wrong, err := core.ActionHash("write_file", json.RawMessage(`{"path":"other"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestApprovalHashMismatchRefuses(t *testing.T) {
 // full are refused rather than cut.
 func TestApprovalTooLongToShowRefuses(t *testing.T) {
 	t.Parallel()
-	args := `{"note":"` + strings.Repeat("x", appauth.MaxArgumentsChars) + `"}`
+	args := `{"note":"` + strings.Repeat("x", core.MaxArgumentsChars) + `"}`
 	got, _ := renderRun(t, approvalEvent(t, "write_file", "single", args, ""), render.Options{AutoApprove: true})
 	if !strings.Contains(got, "not answering: the arguments are too long to show in full") {
 		t.Fatalf("no refusal for arguments too long to show:\n%.300s", got)
@@ -123,7 +123,7 @@ func TestApprovalTooLongToShowRefuses(t *testing.T) {
 func TestApprovalDisplayAgreesWithRenderer(t *testing.T) {
 	t.Parallel()
 	args := json.RawMessage(`{"b":1,"a":"` + "\u200b" + `"}`)
-	hash, err := appauth.ActionHash("t", args)
+	hash, err := core.ActionHash("t", args)
 	if err != nil {
 		t.Fatal(err)
 	}

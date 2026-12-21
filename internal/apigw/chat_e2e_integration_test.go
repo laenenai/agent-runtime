@@ -1,26 +1,60 @@
 package apigw_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
-	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
-	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	"github.com/laenenai/agent-runtime/internal/labels"
 )
+
+// buildArtctl builds cmd/artctl into a temporary directory. The chat runs as
+// that binary, not in this process: artctl speaks through the Go SDK, whose
+// generated code registers the same proto files as the gateway's, and one
+// process cannot register them twice.
+func buildArtctl(ctx context.Context, t *testing.T) string {
+	t.Helper()
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("the chat end-to-end test builds artctl and needs the go command: %v", err)
+	}
+	bin := filepath.Join(t.TempDir(), "artctl")
+	bctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(bctx, goBin, "build", "-o", bin, "github.com/laenenai/agent-runtime/cmd/artctl")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build ./cmd/artctl: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// runChat runs `artctl chat` with in as its terminal input. stdout is the
+// chat's transcript; a failed run reports stderr too.
+func runChat(ctx context.Context, bin string, in string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, bin, append([]string{"chat"}, args...)...)
+	cmd.Stdin = strings.NewReader(in)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
 
 // chatE2EIssuer stands in for cmd/devissuer in front of the fake app: it
 // serves the dev issuer's endpoints the chat calls and signs each object with
@@ -95,8 +129,8 @@ func (i *chatE2EIssuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// TestChatAppPathEndToEnd drives artctl chat's REPL (internal/cli/chat)
-// against the real gateway and the real runtime on Restate and NATS: /models
+// TestChatAppPathEndToEnd drives artctl chat's REPL (internal/cli/chat, run as
+// the artctl binary) against the real gateway and the real runtime on Restate and NATS: /models
 // lists the catalog through threads.v1 ListModels, a message starts a run
 // whose events arrive through WatchRun with an app watch token, the run asks
 // for approval of a write tool, the person's "y" reaches Approve as an
@@ -127,26 +161,20 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 	})
 
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	hc := gw.Client()
-	var out strings.Builder
+	t.Setenv("NO_COLOR", "1")
+	bin := buildArtctl(w.ctx, t)
 	ctx, cancel := context.WithTimeout(w.ctx, e2eRunDeadline)
 	defer cancel()
-	err := chat.Run(ctx, chat.Config{
-		API:    gw.URL,
-		Issuer: issuerSrv.URL,
-		Tenant: "chattenant",
-		User:   "chatuser",
-		Space:  "chatspace",
-	}, strings.NewReader("/models\nplease write a note\ny\n/quit\n"), &out, chat.Clients{
-		Threads: agentruntimev1connect.NewThreadServiceClient(hc, gw.URL),
-		Runs:    agentruntimev1connect.NewRunServiceClient(hc, gw.URL),
-		App:     threadsv1connect.NewThreadServiceClient(hc, gw.URL),
-		Control: agentruntimev1connect.NewControlServiceClient(hc, gw.URL),
-	})
+	text, err := runChat(ctx, bin, "/models\nplease write a note\ny\n/quit\n",
+		"--api", gw.URL,
+		"--issuer", issuerSrv.URL,
+		"--tenant", "chattenant",
+		"--user", "chatuser",
+		"--space", "chatspace",
+	)
 	if err != nil {
-		t.Fatalf("chat.Run: %v\n%s", err, out.String())
+		t.Fatalf("artctl chat: %v\n%s", err, text)
 	}
-	text := out.String()
 	t.Logf("chat transcript:\n%s", text)
 
 	if strings.Contains(text, "✗") {

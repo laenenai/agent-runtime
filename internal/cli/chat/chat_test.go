@@ -23,13 +23,14 @@ import (
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
-	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
-	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
-	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
-	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/sdk/go/client"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
+	threadsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/threads/v1"
+	threadsv1connect "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/threads/v1/v1connect"
+	v1 "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1"
+	v1connect "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1/agentruntimev1connect"
 )
 
 // fakeAppThreads adapts fakeThreads to the App ThreadService, whose ListModels
@@ -675,18 +676,18 @@ func TestChatSendsMessagesDigest(t *testing.T) {
 		t.Fatalf("token requests = %d, sends = %d, want equal and non-zero", len(requests), len(sends))
 	}
 	for i := range sends {
-		messages := make([]appauth.DigestMessage, 0, len(sends[i].GetMessages()))
+		messages := make([]core.DigestMessage, 0, len(sends[i].GetMessages()))
 		for _, m := range sends[i].GetMessages() {
-			dm := appauth.DigestMessage{
+			dm := core.DigestMessage{
 				ID:         m.GetId(),
 				Role:       m.GetRole(),
 				Content:    m.GetContent(),
 				ToolCallID: m.GetToolCallId(),
 				Label:      m.GetLabel(),
 			}
-			dm.ToolCalls = make([]appauth.DigestToolCall, 0, len(m.GetToolCalls()))
+			dm.ToolCalls = make([]core.ToolCall, 0, len(m.GetToolCalls()))
 			for _, call := range m.GetToolCalls() {
-				dm.ToolCalls = append(dm.ToolCalls, appauth.DigestToolCall{
+				dm.ToolCalls = append(dm.ToolCalls, core.ToolCall{
 					ID:            call.GetId(),
 					Name:          call.GetName(),
 					ArgumentsJSON: call.GetArgumentsJson(),
@@ -694,7 +695,7 @@ func TestChatSendsMessagesDigest(t *testing.T) {
 			}
 			messages = append(messages, dm)
 		}
-		want, err := appauth.MessagesDigest(messages)
+		want, err := core.MessagesDigest(messages)
 		if err != nil {
 			t.Fatalf("MessagesDigest: %v", err)
 		}
@@ -752,15 +753,15 @@ func TestChatSignsOutputsDigest(t *testing.T) {
 		t.Errorf("request grant = %+v, want the issuer's grant with whole-second expiry", wireGrant)
 	}
 	var names []string
-	orderedFields := make([]appauth.DigestFormField, 0, len(wireGrant.GetFields()))
+	orderedFields := make([]core.FormField, 0, len(wireGrant.GetFields()))
 	for _, f := range wireGrant.GetFields() {
 		names = append(names, f.GetName())
-		orderedFields = append(orderedFields, appauth.DigestFormField{Name: f.GetName(), Value: f.GetValue()})
+		orderedFields = append(orderedFields, core.FormField{Name: f.GetName(), Value: f.GetValue()})
 	}
 	if !slices.Equal(names, []string{"key", "policy", "x-amz-signature"}) {
 		t.Errorf("request grant fields = %v, want sorted names", names)
 	}
-	wantOutputs, err := appauth.OutputsDigest(appauth.DigestOutputGrant{
+	wantOutputs, err := core.OutputsDigest(core.OutputGrant{
 		URL:         wireGrant.GetUrl(),
 		Fields:      orderedFields,
 		MaxBytes:    wireGrant.GetMaxBytes(),
@@ -806,11 +807,20 @@ func TestChatWritesNothingSecret(t *testing.T) {
 // httptest server.
 // directClients are clients for base with no fake behind them.
 func directClients(base string) chat.Clients {
+	return sdkClients(http.DefaultClient, base)
+}
+
+// sdkClients are the clients cmd/artctl builds: the Go SDK client, and the
+// legacy thread service /get uses.
+func sdkClients(hc *http.Client, base string) chat.Clients {
+	app, err := client.New(base, client.WithHTTPClient(hc))
+	if err != nil {
+		// chat.Run refuses clients without an App, so the test fails there.
+		return chat.Clients{}
+	}
 	return chat.Clients{
-		Threads: v1connect.NewThreadServiceClient(http.DefaultClient, base),
-		Runs:    v1connect.NewRunServiceClient(http.DefaultClient, base),
-		App:     threadsv1connect.NewThreadServiceClient(http.DefaultClient, base),
-		Control: v1connect.NewControlServiceClient(http.DefaultClient, base),
+		App:    app,
+		Legacy: v1connect.NewThreadServiceClient(hc, base),
 	}
 }
 
@@ -836,12 +846,7 @@ func newClients(
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	issuerLog.reset()
-	return chat.Clients{
-		Threads: v1connect.NewThreadServiceClient(srv.Client(), srv.URL),
-		Runs:    v1connect.NewRunServiceClient(srv.Client(), srv.URL),
-		App:     threadsv1connect.NewThreadServiceClient(srv.Client(), srv.URL),
-		Control: v1connect.NewControlServiceClient(srv.Client(), srv.URL),
-	}
+	return sdkClients(srv.Client(), srv.URL)
 }
 
 // runEvents is one finished run with a single text message.
@@ -1323,7 +1328,7 @@ func TestEndCommand(t *testing.T) {
 // A fixture it cannot hash gets a hash no action has, so the test that uses it
 // fails on the refused approval instead of passing on a wrong one.
 func actionHash(tool, args string) string {
-	hash, err := appauth.ActionHash(tool, json.RawMessage(args))
+	hash, err := core.ActionHash(tool, json.RawMessage(args))
 	if err != nil {
 		return "sha256:" + strings.Repeat("0", 64)
 	}
