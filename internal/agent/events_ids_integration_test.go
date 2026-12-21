@@ -98,6 +98,7 @@ func TestCausationChain(t *testing.T) {
 		})
 		nc, js := testenv.NATS(t)
 		w := &agent.RunWorkflow{
+			Issuers:  anyIssuer{},
 			LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 			Model:    "test-model",
 			Models:   []string{"test-model"},
@@ -136,6 +137,7 @@ func TestCausationChain(t *testing.T) {
 		_, js := testenv.NATS(t)
 		settings := appLimitSettings("t1", "s1")
 		w := &agent.RunWorkflow{
+			Issuers:      anyIssuer{},
 			LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 			Model:        "test-model",
 			Models:       []string{"test-model"},
@@ -205,6 +207,7 @@ func TestEventIDStableAcrossReplay(t *testing.T) {
 
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -271,6 +274,7 @@ func TestAuditRecordIDs(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},

@@ -36,6 +36,7 @@ func startTelemetryRun(t *testing.T, script func(int32) []string, prompt string,
 	llmSrv := scriptedLiteLLM(t, script)
 	_, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},

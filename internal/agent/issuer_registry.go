@@ -20,7 +20,7 @@ type IssuerRegistry interface {
 
 // noIssuerRegistryMsg is the one fixed log line for an app run stopped because
 // the runtime holds a nil issuer registry.
-const noIssuerRegistryMsg = "run stopped: the runtime has no issuer registry (ISSUERS_FILE is unset), so no app issuer can be checked"
+const noIssuerRegistryMsg = "run stopped: the runtime has no issuer registry, so no app issuer can be checked"
 
 // nilRegistry reports whether r is an interface holding a nil pointer, such
 // as a nil *appauth.Registry: such an interface is not == nil.
@@ -46,13 +46,13 @@ type registryDecision struct {
 // the registry changed since. KV unreachable fails closed with
 // registry_unavailable; a removed issuer stops with policy.
 func (d *durableRun) checkIssuerRegistry() (string, error) {
-	if !d.appThread || d.w.Issuers == nil {
+	if !d.appThread {
 		return "", nil
 	}
-	if nilRegistry(d.w.Issuers) {
+	if d.w.Issuers == nil || nilRegistry(d.w.Issuers) {
 		// cmd/runtime refuses to start without a registry; this is the
-		// defence if a nil one still reaches the workflow. Its Current would
-		// answer "removed" and stop every app run with no word why.
+		// defence if none reaches the workflow anyway. An app run is never
+		// checked against nothing: it stops, and the log says why.
 		slog.Default().Error(noIssuerRegistryMsg)
 		return stopRegistryPolicy, nil
 	}

@@ -34,6 +34,7 @@ func TestRunLabelIsMaxOfHistory(t *testing.T) {
 	llmSrv := scriptedLiteLLM(t, func(int32) []string { return text("ok") })
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:      anyIssuer{},
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        "test-model",
 		DefaultLabel: "internal",
@@ -80,6 +81,7 @@ func TestCallerToolMessagesWrapped(t *testing.T) {
 	llmSrv, requested := capturingLiteLLM(t, func(int32) []string { return text("done") })
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		MaxSteps: 5,
@@ -143,6 +145,7 @@ func TestNewMessagesCarryLabel(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		MaxSteps: 5,

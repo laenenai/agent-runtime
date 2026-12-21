@@ -207,6 +207,7 @@ func TestStopToolMidCallInterruptsSandbox(t *testing.T) {
 		}
 	})
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -288,6 +289,7 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 		t.Fatalf("tool key id: %v", err)
 	}
 	w := &agent.RunWorkflow{
+		Issuers:       anyIssuer{},
 		LLM:           llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:         "test-model",
 		Models:        []string{"test-model"},
@@ -390,6 +392,7 @@ func TestKillRunsCancelsRunningRuns(t *testing.T) {
 	t.Cleanup(llmSrv.Close)
 
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -488,6 +491,7 @@ func TestPendingApprovalDeniedWhenToolStopped(t *testing.T) {
 	})
 	tool := &approvalTool{}
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},

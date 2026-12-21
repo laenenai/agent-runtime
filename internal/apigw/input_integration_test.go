@@ -63,6 +63,7 @@ func startInputRun(t *testing.T, inputs *inputfetch.Fetcher) *inputRun {
 	nc, js := testenv.NATS(t)
 	keys := testenv.Keys(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},

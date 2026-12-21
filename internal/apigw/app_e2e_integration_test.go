@@ -315,6 +315,7 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 
 	model, llmSrv := newE2ELLM(t)
 	run := &agent.RunWorkflow{
+		Issuers:      anyIssuer{},
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        e2eModel,
 		Models:       []string{e2eModel},

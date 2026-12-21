@@ -206,6 +206,7 @@ func newKeysHarnessWith(t *testing.T, baoURL string, thread any) *keysHarness {
 	}
 	_, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:      anyIssuer{},
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, deploymentKey, nil),
 		Model:        "test-model",
 		Models:       []string{"test-model"},

@@ -90,6 +90,7 @@ func startImageRunOpts(
 	nc, js := testenv.NATS(t)
 	llmSrv := scriptedLiteLLM(t, response)
 	w := &agent.RunWorkflow{
+		Issuers:       anyIssuer{},
 		LLM:           llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:         "test-model",
 		Models:        []string{"test-model"},

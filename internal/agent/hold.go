@@ -122,14 +122,12 @@ func (d *durableRun) timeoutHoldSeconds() (uint32, error) {
 	if !d.appThread {
 		return 0, nil
 	}
-	if d.w.Issuers != nil {
-		reason, err := d.checkIssuerRegistry()
-		if err != nil {
-			return 0, err
-		}
-		if reason != "" {
-			return 0, &appStop{reason: reason}
-		}
+	reason, err := d.checkIssuerRegistry()
+	if err != nil {
+		return 0, err
+	}
+	if reason != "" {
+		return 0, &appStop{reason: reason}
 	}
 	effective, err := d.effectiveSettings()
 	if err != nil {

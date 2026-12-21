@@ -262,6 +262,7 @@ func TestRunRefusedBeforeControlsReady(t *testing.T) {
 	llmSrv := scriptedLiteLLM(t, func(int32) []string { return text("should not run") })
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -300,6 +301,7 @@ func TestRunsStoppedForTenant(t *testing.T) {
 
 	llmSrv, requested := recordingLiteLLM(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -341,6 +343,7 @@ func TestStopModelEndsRun(t *testing.T) {
 
 	llmSrv, requested := recordingLiteLLM(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -387,6 +390,7 @@ func TestStoppedToolHiddenFromModel(t *testing.T) {
 	catalog := testSkillCatalog(t, "closed-skill", "skill_only_tool", "skill body")
 	llmSrv, requested := recordingToolsLiteLLM(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -451,6 +455,7 @@ func TestStoppedToolCallReturnsErrorResult(t *testing.T) {
 		return text("done")
 	})
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -502,6 +507,7 @@ func TestStoppedSkillCannotActivate(t *testing.T) {
 		return text("done")
 	})
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -612,6 +618,7 @@ func TestReplaySeesSameDecision(t *testing.T) {
 		}
 	})
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -665,6 +672,7 @@ func TestControlAppliedEventOnce(t *testing.T) {
 		return text("done")
 	})
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},

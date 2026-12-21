@@ -67,6 +67,7 @@ func startApprovalRun(t *testing.T) *approvalRun {
 	tool := &approvalTool{}
 
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},

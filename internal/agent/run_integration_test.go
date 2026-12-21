@@ -122,6 +122,7 @@ func TestRunEndToEnd(t *testing.T) {
 	nc, js := testenv.NATS(t)
 
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Image:    "base",
@@ -239,6 +240,7 @@ func TestRunReturnsNewMessages(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		MaxSteps: 5,
@@ -337,6 +339,7 @@ func TestThreadKeepsNoTranscript(t *testing.T) {
 	llmSrv := scriptedLiteLLM(t, func(int32) []string { return text("ok") })
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		MaxSteps: 5,
@@ -395,6 +398,7 @@ func TestThreadStateExpires(t *testing.T) {
 	llmSrv := scriptedLiteLLM(t, func(int32) []string { return text("ok") })
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		MaxSteps: 5,
@@ -519,6 +523,7 @@ func TestRunUsesRequestedModel(t *testing.T) {
 	nc, js := testenv.NATS(t)
 
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model", "glm"},
@@ -621,6 +626,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 	t.Cleanup(func() { _ = nc.Flush() })
 
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -736,6 +742,7 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -871,6 +878,7 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -943,6 +951,7 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -1017,6 +1026,7 @@ func TestUnexportedIgnoresHiddenPaths(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -1107,6 +1117,7 @@ func TestRunUploadsExportWithGrant(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	keys := testenv.Keys(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -1230,6 +1241,7 @@ func TestStagedInputNotListedUnexported(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	keys := testenv.Keys(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -1430,6 +1442,7 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Image:    "base",
@@ -1671,6 +1684,7 @@ func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
 	llmSrv, _ := recordingLiteLLM(t)
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Image:    "base",

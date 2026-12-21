@@ -125,6 +125,7 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 	tool := &approvalTool{}
 	registry := tools.NewRegistry(append(append(tools.Builtins(), tools.SandboxTools()...), tool)...)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -261,6 +262,7 @@ func TestAuditCarriesSpace(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},
@@ -320,6 +322,7 @@ func TestCancelledRunAudited(t *testing.T) {
 	})
 	nc, js := testenv.NATS(t)
 	w := &agent.RunWorkflow{
+		Issuers:  anyIssuer{},
 		LLM:      llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:    "test-model",
 		Models:   []string{"test-model"},

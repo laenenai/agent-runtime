@@ -76,6 +76,7 @@ func TestSpaceLessThreadRunCallsMCPTool(t *testing.T) {
 		t.Fatalf("tool key id: %v", err)
 	}
 	w := &agent.RunWorkflow{
+		Issuers:       anyIssuer{},
 		LLM:           llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:         "test-model",
 		Models:        []string{"test-model"},

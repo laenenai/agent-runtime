@@ -129,6 +129,7 @@ func startTwoAppsWorld(t *testing.T) *twoAppsWorld {
 
 	model, llmSrv := newE2ELLM(t)
 	run := &agent.RunWorkflow{
+		Issuers:      anyIssuer{},
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        twoAppsModel,
 		Models:       []string{twoAppsModel},

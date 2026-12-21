@@ -178,9 +178,10 @@ func (h *appLimitsHarness) finish(ctx context.Context, t *testing.T, runID strin
 // sandbox, and a scripted model.
 func appRunWorkflow(llmSrv *httptest.Server, registry *tools.Registry) *agent.RunWorkflow {
 	return &agent.RunWorkflow{
-		LLM:    llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
-		Model:  "test-model",
-		Models: []string{"test-model"},
+		Issuers: anyIssuer{},
+		LLM:     llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
+		Model:   "test-model",
+		Models:  []string{"test-model"},
 		// Every existing App limits test runs a local model.
 		ModelClasses: map[string]string{"test-model": "local"},
 		MaxSteps:     5,
