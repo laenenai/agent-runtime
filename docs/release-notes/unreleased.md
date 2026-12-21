@@ -153,6 +153,98 @@ defend against it, so the ingress now sits behind a guard.
 - **No invocation id above DEBUG in test logs either.** `internal/testenv`'s
   Restate endpoint logs through the same filter as the runtime
   (`restatex.InvocationIDAtDebug`).
+### Every public Restate handler requires a signed caller (R3 Task 16g)
+
+Public means signed, with no exceptions, reads included. Until now
+`Run/Cancel`, `Run/Abandon`, `ApprovalDelivery/Deliver`,
+`Thread/Capabilities`, `Thread/Settings`, `ThreadIndex/Owner` and
+`RunSignals/QueueState` answered the ingress without a caller token: anyone
+on the private network could cancel any run, read a thread's settings and
+capability endpoints, or squat the approval delivery's predictable
+idempotency key (Restate caches a refusal under it for a day, so the genuine
+delivery would attach to it).
+
+- **Upgrade: provision the registry entries before deploying.** The caller
+  registry's `apigw` entry must also list `ThreadGate/Capabilities`,
+  `ThreadGate/Settings`, `ThreadGate/Owner`, `RunGate/Cancel` and
+  `ApprovalDeliveryGate/Deliver`; `runtime-internal` must also list
+  `RunGate/Cancel`, `RunGate/Abandon` and `RunSignalsGate/QueueState`. Under
+  `RUNTIME_ENV=production` the runtime refuses to start without them, and
+  with any other caller listed for `RunGate/Abandon` or
+  `RunSignalsGate/QueueState` (runtime-internal only), or for
+  `ApprovalDeliveryGate/Deliver` or the three `ThreadGate` reads (apigw
+  only). `scripts/dev-certs.sh` writes them for development; the test
+  `TestDevCertsRegistryMatchesRequiredCallers` keeps it equal to
+  `requiredCallers`.
+- **New public, signed, unkeyed gates; the handlers behind them are
+  ingress-private.** **Re-register after upgrade.**
+  - `RunGate/Cancel({tenant_key, run_id})` (apigw `CancelRun`, the in-flight
+    stopper). The token's key claim is the run id; the tenant key is bound
+    by the token's body hash, so a token for (tenant A, run) is refused over
+    a body naming (tenant B, run). The gate validates both with
+    `natsx.ValidID` and forwards the tenant key to `Run/Cancel`, which now
+    takes `{tenant_key}`: it refuses an empty one (400), and a run that
+    recorded its own tenant (an App-thread run) refuses another tenant's
+    with 404 before anything changes. R3 Task 16i will look the run up under
+    `<tenant>.<run>` only. AppControl passes its tenant key too.
+  - `RunGate/Abandon({run_id})` (runtime-internal only, the stuck-run
+    sweep, with the same `abandon:<run>:<hour>:<MAC>` idempotency key, now
+    on the gate). `Run/Abandon` keeps its eligibility check inside its
+    record CAS.
+  - `ThreadGate/Capabilities({thread_key})`, `ThreadGate/Settings({thread_key})`,
+    `ThreadGate/Owner({thread_id})` (apigw only); kill after about 30 s.
+    `Thread/Capabilities` and `ThreadIndex/Owner` now pause instead of kill
+    (the gate waits on them), like `Thread/Settings`.
+  - `RunSignalsGate/QueueState({object_key})` (runtime-internal only, the ops
+    scanner); kills after about 30 s. `RunSignals/QueueState` now pauses.
+  - `ApprovalDeliveryGate/Deliver({approval_key})` (apigw only). The gateway
+    now **calls** it (waiting at most 10 s), with **no idempotency key**; the
+    gate verifies the caller and sends `ApprovalDelivery/Deliver` one-way
+    from inside Restate. A repeated delivery is harmless (an already
+    resolved awakeable counts as success; the run acts only on the record).
+    A runtime that does not answer within 10 s gives the app `unavailable`,
+    and the app's re-signed decision takes the re-delivery path (E-3).
+- **MCP `Idempotency-Key` is an HMAC.** The key the runtime sends to tool
+  servers (and toolgw forwards) was `<run>/<step>`; it is now `mcp:` +
+  base64url of the first 16 bytes of HMAC-SHA256 over the length-prefixed
+  run and step ids, under the HKDF subkey (info
+  `agent-runtime/mcp-idempotency/v1`) of the runtime's tenancy-tag secret.
+  It is the same on every replica and replay, and nobody without the secret
+  can derive it. A tool server that deduplicated on the old format sees a
+  new key for a step retried across the upgrade. Rotating the tenancy-tag
+  secret changes the key for a step retried after the rotation.
+- **Orphaned backstop archives are swept.** The ops-lease holder deletes,
+  every hour and at most 500 per pass, every
+  `threads/<t>/backstop/<claim>.tar.gz` older than the sandbox maximum
+  lifetime plus one day (32 h by default) from the tenant workspace
+  buckets. A thread idle for a day has lost its coordination state and,
+  with the default `WORKSPACE_TTL`, its workspace; with a longer
+  `WORKSPACE_TTL`, a thread resumed after that age restores from its
+  workspace archive instead of a newer backstop.
+- **Guardrails.** `TestNoUnsignedPublicHandlers` fails unless every public
+  handler opens with `callerauth.Require` for its own audience (and its
+  target key unless the target is unkeyed) and is in `requiredCallers` and
+  `permittedCallers`; its allow-list of unsigned public handlers is empty.
+  `TestPublicIdempotencyKeysUnguessable` fails on any idempotency key sent
+  that is not from a registered builder (an HMAC or a hash over
+  secret-bearing content).
+- **Deploy order: drain, runtime, register, then gateway.** Drain in-flight
+  `Run/Cancel` invocations (they are short; `restate invocations list`)
+  before deploying: its input and journal change (a `{tenant_key}` input
+  and a state read before the promise). No other existing handler's journal
+  changes. Stop the old gateway (or let its calls finish), deploy and
+  register the runtime, then start the new gateway: once registered, the
+  ingress refuses the old gateway's direct calls to the now-private handlers
+  with a 4xx (`CancelRun`, approvals and thread reads answer `unavailable`
+  in that window). An MCP call in flight across the upgrade is retried with
+  the new key format.
+- **Rollback: the gateway first, then the runtime**, re-registering the old
+  runtime so the handlers become public again.
+
+**Journal changes:** `Run/Cancel` takes `{tenant_key}` and reads the run's
+abandon state first; AppControl's cancel call carries the input. The new
+gates journal `callerauth.verify` and then their forward. The MCP
+idempotency key is computed inside the tool step (no journal entry).
 
 ### Thread writes require a signed caller (R3 Task 16d)
 
@@ -366,7 +458,7 @@ or cancel a command with any result.
   `agentruntime.sandbox.signal_refused{reason=undecodable|rejected}`.
 - **Not fixed here.** `Run/Cancel` is still public and unsigned: anyone at the
   ingress can cancel a run (and so its sandbox command). Signing it is a
-  separate R3 task (16g). Separately, Restate 1.8.1's ingress cancels any
+  separate R3 task (16g, done above). Separately, Restate 1.8.1's ingress cancels any
   invocation whose id is known, through the awakeable endpoint at signal
   index 1 (pinned by `TestKnownPlatformBehaviourAwakeableIndex1Cancels`); the
   edge mitigation is its own task. The runtime no longer logs invocation ids

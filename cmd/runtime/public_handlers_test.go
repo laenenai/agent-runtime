@@ -289,7 +289,7 @@ func TestNoUnsignedPublicHandlers(t *testing.T) {
 			}
 			key, isLit := pkg.stringValue(call.Args[3])
 			switch {
-			case unkeyedPublicHandlers[id] && !(isLit && key == ""):
+			case unkeyedPublicHandlers[id] && (!isLit || key != ""):
 				t.Errorf("%s targets an unkeyed service; its key claim must be empty", id)
 			case !unkeyedPublicHandlers[id] && isLit:
 				t.Errorf("%s forwards to a keyed target; its key claim must be the target key, not %q", id, key)
@@ -488,7 +488,7 @@ func keyArgOK(rel string, fn *ast.FuncDecl, arg ast.Expr) bool {
 				rhs = as.Rhs[0] // multi-value call: key, err := builder(...)
 			}
 			lit, isLit := rhs.(*ast.BasicLit)
-			if !(isLit && lit.Value == `""`) && !isBuilderCall(rel, rhs) {
+			if (!isLit || lit.Value != `""`) && !isBuilderCall(rel, rhs) {
 				good = false
 			}
 		}

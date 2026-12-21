@@ -1,16 +1,17 @@
 # Caller keys: signed internal callers
 
-`RunSignalsGate/Transition` (which moves approval records),
+Every public Restate handler is a gate that requires a signed caller, reads
+included (R3 Task 16g): `RunSignalsGate/Transition` and `QueueState`,
 `AppControl/Cancel` and `AppControl/EndThread`, the `ThreadGate` handlers
-(`Send`, `End`, `CreateThread`, `PutSettings`, `Claim`: every Thread and
-ThreadIndex write), and `SandboxGate/DeliverResult`,
-`SandboxGate/GetAssignment` and `SandboxGate/StopCommand` (which hand a
-sandbox command its result, read a session's relay view, or stop a command)
-are public: the gateway, the bridge and the runtime's own goroutines call them
-through the Restate ingress. The private
-network is not a security boundary, so each accepts a call only when it
-carries a short-lived signature from a caller listed for it. Public means
-signed. The code is `internal/callerauth`.
+(`Send`, `End`, `CreateThread`, `PutSettings`, `Claim`, and the reads
+`Capabilities`, `Settings`, `Owner`), `RunGate/Cancel` and `RunGate/Abandon`,
+`ApprovalDeliveryGate/Deliver`, and `SandboxGate/DeliverResult`,
+`GetAssignment` and `StopCommand`. The gateway, the bridge and the runtime's
+own goroutines call them through the Restate ingress. The private network is
+not a security boundary, so each accepts a call only when it carries a
+short-lived signature from a caller listed for it. Public means signed, with
+no exceptions (`cmd/runtime` `TestNoUnsignedPublicHandlers`). The code is
+`internal/callerauth`.
 
 ## Roles
 
@@ -19,8 +20,8 @@ and are never the tool signing key (`TOOL_SIGNING_*`).
 
 | Role | Held by | Signs | Listed for |
 |---|---|---|---|
-| `apigw` | `cmd/apigw` only | app decisions (`Approve`), continuations, `cancel_run`, `end_thread`, every message, thread creation, settings update, thread-id claim and legacy end | `RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread`, `ThreadGate/Send`, `ThreadGate/End`, `ThreadGate/CreateThread`, `ThreadGate/PutSettings`, `ThreadGate/Claim` |
-| `runtime-internal` | `cmd/runtime` (every replica) | its own goroutines: hold sweeper, capability-expiry watcher, in-flight stopper, abandon sweep | `RunSignalsGate/Transition`, `SandboxGate/StopCommand` (its alone) |
+| `apigw` | `cmd/apigw` only | app decisions (`Approve`) and their delivery, continuations, `cancel_run`, `end_thread`, `CancelRun`, every message, thread creation, settings update, thread-id claim, legacy end, and the thread reads | `RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread`, `ThreadGate/Send`, `ThreadGate/End`, `ThreadGate/CreateThread`, `ThreadGate/PutSettings`, `ThreadGate/Claim`, `RunGate/Cancel`, and its alone: `ThreadGate/Capabilities`, `ThreadGate/Settings`, `ThreadGate/Owner`, `ApprovalDeliveryGate/Deliver` |
+| `runtime-internal` | `cmd/runtime` (every replica) | its own goroutines: hold sweeper, capability-expiry watcher, in-flight stopper, abandon sweep, ops scanner | `RunSignalsGate/Transition`, `RunGate/Cancel`, and its alone: `SandboxGate/StopCommand`, `RunGate/Abandon`, `RunSignalsGate/QueueState` |
 | `bridge` | `cmd/bridge` only | each sandbox node result it delivers and each relay read | `SandboxGate/DeliverResult`, `SandboxGate/GetAssignment` (its alone) |
 
 A leaked `apigw` key cannot sign as `runtime-internal` (a kid belongs to one
@@ -37,7 +38,14 @@ Thread and ThreadIndex writes follow the same pattern: they are
 ingress-private, and the gateway reaches them only through the unkeyed
 `ThreadGate`. No Restate handler calls them, and nothing outside Restate but
 the gateway does, so `runtime-internal` and `bridge` are not listed for the
-gate.
+gate. The same holds for `Run/Cancel` and `Run/Abandon` (behind `RunGate`),
+the Thread and ThreadIndex reads (behind `ThreadGate`),
+`RunSignals/QueueState` (behind `RunSignalsGate`) and
+`ApprovalDelivery/Deliver` (behind `ApprovalDeliveryGate`): all are
+ingress-private. `RunGate/Cancel`'s body also names the tenant key the
+caller holds the run under; the body hash (`bh`) binds it, so a token for
+(tenant A, run) cannot be replayed for (tenant B, run), and `Run/Cancel`
+refuses a run that recorded another tenant.
 
 ## The token
 
@@ -47,8 +55,10 @@ Header `X-Internal-Caller`, an Ed25519 compact JWS:
 - claims: `iss` (the role), `aud` (`Service/Handler`), `key` (the Restate
   object or workflow key the call targets; empty for an unkeyed service; for
   a gate, the object key it forwards to: the RunSignals object for
-  `RunSignalsGate`, the Thread object or, for `Claim`, the ThreadIndex
-  object for `ThreadGate`, the SandboxSession object for `SandboxGate`), `bh` (base64url
+  `RunSignalsGate`, the Thread object or, for `Claim` and `Owner`, the
+  ThreadIndex object for `ThreadGate`, the Run workflow (run id) for
+  `RunGate`, the SandboxSession object for `SandboxGate`; empty for
+  `ApprovalDeliveryGate`, whose target is unkeyed), `bh` (base64url
   SHA-256 of the raw request body), `iat`, `exp` (at most `iat` + 60 s),
   `jti` (128 random bits, base64url).
 
@@ -77,11 +87,14 @@ field, `registry`, holding the same JSON as a string):
     "keys": {"apigw-2026-12": "<base64url of the 32-byte Ed25519 public key>"},
     "allow": ["RunSignalsGate/Transition", "AppControl/Cancel", "AppControl/EndThread",
               "ThreadGate/Send", "ThreadGate/End", "ThreadGate/CreateThread",
-              "ThreadGate/PutSettings", "ThreadGate/Claim"]
+              "ThreadGate/PutSettings", "ThreadGate/Claim",
+              "ThreadGate/Capabilities", "ThreadGate/Settings", "ThreadGate/Owner",
+              "RunGate/Cancel", "ApprovalDeliveryGate/Deliver"]
   },
   "runtime-internal": {
     "keys": {"runtime-2026-12": "<...>"},
-    "allow": ["RunSignalsGate/Transition", "SandboxGate/StopCommand"]
+    "allow": ["RunSignalsGate/Transition", "SandboxGate/StopCommand",
+              "RunGate/Cancel", "RunGate/Abandon", "RunSignalsGate/QueueState"]
   },
   "bridge": {
     "keys": {"bridge-2026-12": "<...>"},
@@ -93,11 +106,13 @@ field, `registry`, holding the same JSON as a string):
 The runtime also refuses, in production and in development, a registry that
 lists any (caller, handler) pair outside that caller's permitted set
 (`permittedCallers` in `cmd/runtime/callers.go`): `apigw` may be listed for
-`RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread` and
-the five `ThreadGate` handlers, `runtime-internal` for
-`RunSignalsGate/Transition` and `SandboxGate/StopCommand`, and `bridge` for
-`SandboxGate/DeliverResult` and `SandboxGate/GetAssignment`. An unknown handler
-is refused the same way.
+`RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread`, the
+eight `ThreadGate` handlers, `RunGate/Cancel` and
+`ApprovalDeliveryGate/Deliver`; `runtime-internal` for
+`RunSignalsGate/Transition`, `RunSignalsGate/QueueState`,
+`SandboxGate/StopCommand`, `RunGate/Cancel` and `RunGate/Abandon`; and
+`bridge` for `SandboxGate/DeliverResult` and `SandboxGate/GetAssignment`. An
+unknown handler is refused the same way.
 
 Rules, checked at load (a bad registry stops the runtime): only the three
 roles; one or two keys per caller; kids match `[A-Za-z0-9._-]{1,64}` and are
@@ -106,11 +121,11 @@ is `Service/Handler`; unknown fields are refused.
 
 Under `RUNTIME_ENV=production` the runtime refuses to start with no
 registry, an empty one, or without its own key, and with a registry that
-does not list `runtime-internal` for `RunSignalsGate/Transition` and
-`SandboxGate/StopCommand`, `apigw` for `RunSignalsGate/Transition`,
-`AppControl/Cancel`, `AppControl/EndThread` and every `ThreadGate` handler,
-and `bridge` for `SandboxGate/DeliverResult` and `SandboxGate/GetAssignment`,
-or that lists any other caller for those three sandbox gate handlers. The
+does not list every pair `requiredCallers` names (each role for every
+handler its process calls, as in the example above), or that lists another
+caller for a handler that is one role's alone (`exclusiveCallers`: the three
+`SandboxGate` handlers, `RunGate/Abandon`, `RunSignalsGate/QueueState`,
+`ApprovalDeliveryGate/Deliver` and the three `ThreadGate` reads). The
 bridge, under `RUNTIME_ENV=production`, refuses to start without its key; a
 development bridge without one runs unsigned and every result it delivers is
 refused. A development runtime with

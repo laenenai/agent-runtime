@@ -7,6 +7,7 @@ when its invocation keeps failing. The source of truth is each service's
 `internal/runsignals/registration.go`,
 `internal/sandbox/session/registration.go`); the test
 `cmd/runtime` `TestRestateHandlersIngressVisibility` pins the public list,
+`TestNoUnsignedPublicHandlers` that every public handler is a signed gate,
 `TestRestateHandlersKillOnlyWhereSafe` pins the handlers that kill, and
 `TestRestateHandlersHaveExplicitPolicy` fails on any handler without an
 explicit policy.
@@ -20,7 +21,8 @@ Restate reads both settings only at registration. After changing either,
   Restate invocation calls it through the ingress: `cmd/apigw`, `cmd/bridge`,
   or one of the runtime's own goroutines (the stuck-run sweep and the hold
   sweeper, the capability-expiry watcher, the in-flight stopper, the ops
-  scanner). The CLI calls no handler. The hold sweeper (`SweepHeldExpiries`,
+  scanner), and every such handler is a gate that requires a signed caller.
+  The CLI calls no handler. The hold sweeper (`SweepHeldExpiries`,
   which also runs the abandon sweep) and the capability-expiry watcher run on
   **every runtime replica**, not on one leader, so the handlers they call
   must tolerate concurrent duplicate calls. Every other handler is
@@ -44,7 +46,7 @@ Restate reads both settings only at registration. After changing either,
 | Name | Retries | Then |
 |---|---|---|
 | pause-1h (`restatex.PauseAfterAnHour`) | 500 ms doubling to 1 min, 70 attempts (about 1 h) | pause |
-| kill-read (`restatex.KillReadAfterRetries`) | 200 ms doubling to 5 s, 10 attempts (about 30 s) | kill; only Thread/Capabilities, ThreadIndex/Owner, RunSignals/QueueState and SandboxGate/GetAssignment, the reads no handler calls |
+| kill-read (`restatex.KillReadAfterRetries`) | 200 ms doubling to 5 s, 10 attempts (about 30 s) | kill; only the gate reads no handler calls: ThreadGate/Capabilities, Settings and Owner, RunSignalsGate/QueueState and SandboxGate/GetAssignment |
 | kill-cancel (`agent` `runCancelRetryPolicy`) | 200 ms doubling to 10 s, 20 attempts (about 2.5 min) | kill |
 | kill-control (`agent.AppControlRetryPolicy`) | 200 ms doubling to 30 s, 30 attempts (about 11 min) | kill |
 | kill-run (`agent.RunInvocationRetryPolicy`) | 1 s doubling to 5 min, 2,340 attempts (about 8 days 1 h) | kill |
@@ -54,38 +56,45 @@ Restate reads both settings only at registration. After changing either,
 | Service | Handler | Ingress | Why | Retry policy | Why |
 |---|---|---|---|---|---|
 | Run | Run | private | started only by `Thread/Send` (`WorkflowSend`) | kill-run | covers the 7-day run life plus the abandon margin; a run stuck past that is ended by `Run/Abandon` |
-| Run | Abandon | public | the runtime's stuck-run sweep calls it through the ingress, on every replica, with the idempotency key `abandon:<run>:<unix hour>:<MAC>` (MAC: HMAC-SHA256 under an HKDF subkey, info `agent-runtime/abandon-idempotency/v1`, of the runtime's shared tenancy-tag secret), so one invocation per stuck run per hour, and a refusal cached under a guessed key (Restate 1.8.1 keeps it for its 1-day idempotency retention) is never the key the sweep uses. The sweep asks only past the grace plus a 5-minute skew margin. It checks eligibility itself, inside its record CAS (maximum end set and passed by more than the grace, clock read in a journaled step), and otherwise refuses and changes nothing, so an ingress caller cannot end a live run. Making it private with a scheduled singleton sweeper is R4 | pause-1h | its record CAS is the first step; a kill after it leaves the thread slot held and `run_stopped` unsent, and the sweeper never picks a finished run again |
-| Run | Cancel | public | `cmd/apigw` (CancelRun) and the runtime's in-flight stopper (also AppControl, from Restate) | kill-cancel | resolving the durable cancel promise is its first journaled effect, and the run's own cancel check also reads its cancel records, so a Cancel killed after that point still stops the run; the sandbox interrupt it does next only shortens the wait |
+| Run | Abandon | private | called only by `RunGate/Abandon` (the stuck-run sweep). It still checks eligibility itself, inside its record CAS (maximum end set and passed by more than the grace, clock read in a journaled step), and otherwise refuses and changes nothing, as defence in depth | pause-1h | its record CAS is the first step; a kill after it leaves the thread slot held and `run_stopped` unsent, and the sweeper never picks a finished run again |
+| Run | Cancel | private | `RunGate/Cancel` (for `cmd/apigw` CancelRun and the in-flight stopper) and AppControl, from Restate. Takes `{tenant_key}`: refuses an empty one, and a run that recorded its own tenant refuses another's (404) before anything changes | kill-cancel | resolving the durable cancel promise is its first journaled effect, and the run's own cancel check also reads its cancel records, so a Cancel killed after that point still stops the run; the sandbox interrupt it does next only shortens the wait |
 | Run | DeliveryExhausted | private | sent only by `ApprovalDelivery/Deliver` | pause-1h | sent once; a kill would lose the notice |
 | Thread | Send | private | called only by `ThreadGate/Send`: it trusts the tenant key, roles, LiteLLM key reference, skills and output grant in its input | pause-1h | a kill part-way leaves the active-run slot taken with no run |
 | Thread | End | private | called only by `ThreadGate/End` | pause-1h | archives and destroys the sandbox, then frees the slot; nothing redoes a half-done end |
 | Thread | CreateThread | private | called only by `ThreadGate/CreateThread`: it trusts the settings document and capability snapshot in its input | pause-1h | writes the thread's settings |
 | Thread | PutSettings | private | called only by `ThreadGate/PutSettings`: it trusts the settings document in its input | pause-1h | writes the thread's settings |
-| Thread | Capabilities | public | `cmd/apigw` | kill-read | read only |
-| Thread | Settings | public | `cmd/apigw` (also the run, from Restate) | pause-1h | read only, but the run waits on it from inside its invocation: a kill would fail the run |
+| Thread | Capabilities | private | called only by `ThreadGate/Capabilities` | pause-1h | read only, but the gate waits on it |
+| Thread | Settings | private | `ThreadGate/Settings` and the run, from Restate | pause-1h | read only, but the run and the gate wait on it from inside their invocations: a kill would fail them |
 | Thread | SetIdleTimeout | private | called only by the run | pause-1h | writes the thread's settings |
 | Thread | Complete | private | called only by the run and `Run/Abandon` | pause-1h | releases the active-run slot; a kill leaves the thread blocked |
 | Thread | Expire | private | the thread's own delayed self-send | pause-1h | clears the thread's state; a lost expiry keeps it forever |
 | Thread | StateKeys | private | no caller outside tests | pause-1h | read only; follows the rule for reads a handler may call |
 | ThreadIndex | Claim | private | called only by `ThreadGate/Claim`: it binds the thread id to the tenant its input names | pause-1h | binds an App thread id; a half-done claim is not redone |
-| ThreadIndex | Owner | public | `cmd/apigw` | kill-read | read only |
+| ThreadIndex | Owner | private | called only by `ThreadGate/Owner` | pause-1h | read only, but the gate waits on it |
 | ThreadGate | Send | public, **signed caller** | `cmd/apigw` (every message, continuations included). Unkeyed: verifies the caller at admission, then forwards to `Thread/Send` | pause-1h | as `Thread/Send`: a kill after the forward was journaled loses the gateway's answer, one before it drops a turn |
 | ThreadGate | End | public, **signed caller** | `cmd/apigw` (legacy `EndThread`); forwards to `Thread/End` | pause-1h | as `Thread/End` |
 | ThreadGate | CreateThread | public, **signed caller** | `cmd/apigw`; forwards to `Thread/CreateThread` | pause-1h | as `Thread/CreateThread` |
 | ThreadGate | PutSettings | public, **signed caller** | `cmd/apigw`; forwards to `Thread/PutSettings` | pause-1h | as `Thread/PutSettings` |
 | ThreadGate | Claim | public, **signed caller** | `cmd/apigw`; forwards to `ThreadIndex/Claim` | pause-1h | as `ThreadIndex/Claim` |
+| ThreadGate | Capabilities | public, **signed caller** | `cmd/apigw` (apigw only); reads `Thread/Capabilities` | kill-read | read only; the gateway sees the failure and asks again |
+| ThreadGate | Settings | public, **signed caller** | `cmd/apigw` (apigw only); reads `Thread/Settings` | kill-read | as Capabilities |
+| ThreadGate | Owner | public, **signed caller** | `cmd/apigw` (apigw only); reads `ThreadIndex/Owner` | kill-read | as Capabilities |
+| RunGate | Cancel | public, **signed caller** | `cmd/apigw` (CancelRun) and the runtime's in-flight stopper. Unkeyed: verifies at admission, then forwards `{tenant_key}` to `Run/Cancel` | kill-cancel | as `Run/Cancel`: the caller sees the failure and cancels again |
+| RunGate | Abandon | public, **signed caller** | the runtime's stuck-run sweep only (runtime-internal), on every replica, with the idempotency key `abandon:<run>:<unix hour>:<MAC>` (MAC: HMAC-SHA256 under an HKDF subkey, info `agent-runtime/abandon-idempotency/v1`, of the runtime's shared tenancy-tag secret), so one invocation per stuck run per hour, and a refusal cached under a guessed key (Restate 1.8.1 keeps it for its 1-day idempotency retention) is never the key the sweep uses. The sweep asks only past the grace plus a 5-minute skew margin. Forwards to `Run/Abandon` | pause-1h | a kill before the forward would drop an abandon the sweep's next calls in the hour attach to |
 | RunSignals | TransitionInternal | private | the run, `Run/Abandon` and `AppControl` from Restate, and `RunSignalsGate/Transition` for callers outside Restate. (The public `RunSignals/Transition` is removed.) | pause-1h | moves the approval record and queues its signals in one handler; a kill between the two loses the signals |
 | RunSignalsGate | Transition | public, **signed caller** (see below) | `cmd/apigw` and the runtime's own goroutines: the hold sweeper (held approvals past `held_until`), the capability-expiry watcher (held approvals whose app lost a capability) and the in-flight stopper (app stops). Unkeyed: it verifies the caller at admission, never waiting on the object's lock, then forwards to `RunSignals/TransitionInternal` | pause-1h | a kill after the forward was journaled loses the caller's answer; the caller retries and the transition is idempotent by author |
 | RunSignals | Rearm | private | called only by the run, to register the fresh awakeable it waits on after a wake the approval record does not explain | pause-1h | the run waits on it from inside its invocation: a kill would fail the run |
 | RunSignals | Enqueue | private | called only from Restate (the run, Abandon, AppControl); from the ingress anyone could queue a forged `run_stopped` or `approval_resolved` to a real app and take its signal id | pause-1h | queues signals; a lost enqueue loses them |
-| RunSignals | QueueState | public | the runtime's ops scanner (`runsignals.Heads`) | kill-read | read only (presence and length) |
+| RunSignals | QueueState | private | called only by `RunSignalsGate/QueueState` | pause-1h | read only (presence and length), but the gate waits on it |
+| RunSignalsGate | QueueState | public, **signed caller** | the runtime's ops scanner (`runsignals.Heads`), runtime-internal only; reads `RunSignals/QueueState` | kill-read | read only; the scanner reads again next scan |
 | RunSignals | Head | private | called only by `RunSignalDelivery/Attempt` | pause-1h | read only, but Attempt waits on it: a killed Head ends the Attempt and stalls the chain for good |
 | RunSignals | Ack | private | called only by `RunSignalDelivery/Attempt` | pause-1h | ends the head's delivery and starts the next; a kill stalls the chain |
 | RunSignals | Fail | private | called only by `RunSignalDelivery/Attempt` | pause-1h | schedules the next attempt; a kill stalls the chain |
 | RunSignals | Drop | private | called only by `RunSignalDelivery/Attempt` | pause-1h | drops the head and starts the next; a kill stalls the chain |
 | RunSignalDelivery | Attempt | private | sent only by the RunSignals object | pause-1h | a kill leaves the head with no attempt scheduled, and no sweeper sends one |
 | RunSignalAudit | Publish | private | sent only by the RunSignals object | pause-1h | an anomaly's audit record must not be dropped while the audit stream is down |
-| ApprovalDelivery | Deliver | public | `cmd/apigw` sends it after the decision CAS | pause-1h | bounds its own resolve attempts; only a runtime that cannot run it retries the invocation, and a kill would leave a decided approval whose run never hears of it |
+| ApprovalDelivery | Deliver | private | sent one-way only by `ApprovalDeliveryGate/Deliver` | pause-1h | bounds its own resolve attempts; only a runtime that cannot run it retries the invocation, and a kill would leave a decided approval whose run never hears of it |
+| ApprovalDeliveryGate | Deliver | public, **signed caller** | `cmd/apigw` (apigw only) calls it after the decision CAS, with no idempotency key (a predictable key could be squatted with a cached refusal). Unkeyed: verifies at admission, then sends `ApprovalDelivery/Deliver` one-way | pause-1h | as Deliver: a kill before the send was journaled would leave a decided approval whose run never hears of it (the app's re-signed decision re-delivers) |
 | AppControl | Cancel | public, **signed caller** | `cmd/apigw` (app `cancel_run`) | kill-control | after a kill the gateway returns the failure to the app (Kin), whose outbox re-signs the command with a fresh `jti` and the same `seq`; the equal `seq` (a Repeat) redoes every remaining step and answers `stale` only once they are done, which the app takes as "in effect" (contract change P-4, conformance CAN-10) |
 | AppControl | EndThread | public, **signed caller** | `cmd/apigw` (app `end_thread`) | kill-control | as Cancel (P-4): the re-signed command (fresh `jti`, same `seq`) redoes both cancel passes before it answers |
 | SandboxGate | DeliverResult | public, **signed caller** | `cmd/bridge`, one call per node result (idempotency key `result:` + hex SHA-256 over the length-prefixed kid, stream sequence and raw result bytes: the raw result carries the secret command id, so an outsider cannot squat the key with a refusal Restate would cache for a day), with the node its result subject named. Unkeyed: it verifies the caller at admission, then forwards an expiry to `SandboxSession/MarkExpired` and any other result to `SandboxSession/DeliverResult` | pause-1h | a kill after the forward was journaled loses only the bridge's answer; the bridge redelivers, and a result already delivered is refused as stale (409) once the command finished |
@@ -108,10 +117,15 @@ Restate reads both settings only at registration. After changing either,
 
 ## Signed callers
 
-A public handler that changes approval, control, thread or sandbox state accepts a call only
-from a signed internal caller ([caller-keys.md](caller-keys.md)): the ingress
-is reachable from the private network, which is not a security boundary.
-Public means signed for every such handler. The check runs at admission, in
+Every public handler accepts a call only from a signed internal caller
+([caller-keys.md](caller-keys.md)), reads included: the ingress is reachable
+from the private network, which is not a security boundary. Public means
+signed, with no exceptions (R3 Task 16g); `cmd/runtime`
+`TestNoUnsignedPublicHandlers` fails on any public handler that does not open
+with `callerauth.Require`, and its allow-list of unsigned public handlers is
+empty (an entry needs Kin's written approval). Every idempotency key sent to a
+public handler carries a secret or a hash over secret-bearing content
+(`TestPublicIdempotencyKeysUnguessable`). The check runs at admission, in
 an unkeyed service, so a genuine token never expires while its call waits on
 an object's lock.
 
@@ -122,6 +136,12 @@ an object's lock.
 | AppControl/EndThread | `apigw` | empty (unkeyed) | as above |
 | ThreadGate/Send, ThreadGate/End, ThreadGate/CreateThread, ThreadGate/PutSettings | `apigw` | the target Thread object key (the input's `thread_key`) | as above |
 | ThreadGate/Claim | `apigw` | the target ThreadIndex object key, the internal thread id (the input's `thread_id`) | as above |
+| ThreadGate/Capabilities, ThreadGate/Settings | `apigw` only | the target Thread object key (`thread_key`) | as above |
+| ThreadGate/Owner | `apigw` only | the internal thread id (`thread_id`) | as above |
+| RunGate/Cancel | `apigw`, `runtime-internal` (in-flight stopper) | the run id (`run_id`); the body hash binds `tenant_key` | as above; a tenant key that is not the run's: 404 from `Run/Cancel`, nothing changes |
+| RunGate/Abandon | `runtime-internal` only (stuck-run sweep) | the run id (`run_id`) | as above |
+| RunSignalsGate/QueueState | `runtime-internal` only (ops scanner) | the target RunSignals object key (`object_key`) | as above |
+| ApprovalDeliveryGate/Deliver | `apigw` only | empty (unkeyed target) | as above |
 | SandboxGate/DeliverResult | `bridge` only | the target SandboxSession key (the input's `session_id`) | as above. A result the session then refuses changes nothing: 409 `sandbox result stale` (no command waiting, or another one; the bridge acks it at info) or 422 `sandbox result refused` (wrong node, session, status or kind; the bridge acks it and logs a security event) |
 | SandboxGate/GetAssignment | `bridge` only | the target SandboxSession key | as above |
 | SandboxGate/StopCommand | `runtime-internal` only (in-flight stopper) | the target SandboxSession key | as above |
@@ -141,14 +161,11 @@ forwards exactly the signed public handlers above, derived from the
 registration, and no `/restate/*` route. An unsigned public handler is not
 reachable through it.
 
-Still public and unsigned: the reads `Thread/Settings`,
-`Thread/Capabilities` and `ThreadIndex/Owner`; `Run/Cancel` (signing it is
-R3 Task 16g), `Run/Abandon`, `ApprovalDelivery/Deliver` and
-`RunSignals/QueueState`. Every Thread and ThreadIndex handler that changes
-state is private behind the signed `ThreadGate` (16d), and every
-`SandboxSession` handler is private behind the signed `SandboxGate` (16c). A
-continuation still acts only on a decided approval record that matches it
-(K1), as defence in depth.
+Still public and unsigned: none. Every Thread, ThreadIndex, Run,
+RunSignals, ApprovalDelivery and SandboxSession handler is private behind
+its signed gate (16c, 16d, 16g). A continuation still acts only on a decided
+approval record that matches it (K1), and `Run/Abandon` still checks
+eligibility in its record CAS, as defence in depth.
 
 **Alert on refused callers.** A refusal of a genuine caller (a key not in the
 registry, a clock skew past 60 s) stops that caller's work silently from its
