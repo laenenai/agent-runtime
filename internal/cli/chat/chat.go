@@ -19,8 +19,11 @@
 // signed for that one call (a message token for SendMessage, a watch token for
 // WatchRun, an approval command for Approve, a control command for cancel and
 // end), fetched fresh because the gateway records each jti and refuses a
-// replay. ListModels needs no signed object on loopback in development. Only
-// /get still uses a legacy run token: GetArtifact has no app path. Tokens are
+// replay. ListModels needs no signed object on loopback in development. Every
+// message carries an output grant unless OutputGrant is off, because the grant
+// is the only way an app thread's exports leave the runtime: /get fetches an
+// export from the dev app's storage and decrypts it with the grant's age
+// identity, which lives only in this process. Tokens, links and identities are
 // credentials and are never printed. Rendering is delegated to render, so no event
 // payload is printed through an error. A cancelled context is a viewer leaving,
 // not a failed run: the REPL prints that it stopped watching, offers to cancel
@@ -34,6 +37,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,7 +54,6 @@ import (
 	"connectrpc.com/connect"
 	"filippo.io/age"
 
-	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/cli/render"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -77,10 +80,9 @@ type Config struct {
 	// Issuer is the dev issuer that signs this client's app objects; the
 	// gateway verifies them against the same issuer's JWKS.
 	Issuer string
-	// Tenant, User, Space and Roles are the identity its tokens carry. The
+	// Tenant, User and Space are the identity its signed objects carry. The
 	// gateway takes every one of them from the token, never from a header.
 	Tenant, User, Space string
-	Roles               []string
 	// Thread is the conversation to continue; empty starts a fresh one.
 	Thread string
 	// Verbose shows tool arguments and live sandbox output.
@@ -96,7 +98,8 @@ type Config struct {
 	YesDestructive bool
 	// OutputGrant asks the dev issuer for a presigned POST grant per message,
 	// so exports go to the development app's storage encrypted to a key the
-	// CLI keeps for /get.
+	// CLI keeps for /get. artctl turns it on; without it a run's exports have
+	// nowhere to go and /get has nothing to fetch.
 	OutputGrant bool
 	// InputURLs makes /attach upload the file to the dev issuer's storage and
 	// send the presigned link it returns as an InputFile, instead of sending
@@ -162,10 +165,70 @@ type repl struct {
 	// history is the conversation this thread owns. It is sent with every
 	// message and saved on disk after each turn.
 	history []storedMessage
-	// ageIdentity opens an export fetched by /get when the app's storage held
-	// age ciphertext. It is set from the dev issuer's grant response and is
-	// never printed.
-	ageIdentity string
+	// exports are the files this session's runs delivered through their
+	// output grants, oldest first. Each keeps the age identity of its grant,
+	// which is never printed or saved.
+	exports []export
+}
+
+// export is one file a run reported as delivered to the app's storage.
+type export struct {
+	thread, run string
+	name, key   string
+	size        int64
+	sha256      string
+	identity    string
+}
+
+// deliveredArtifact is one entry of the artifacts a run reports, in the
+// artifact.exported event and in RUN_FINISHED.
+type deliveredArtifact struct {
+	Name   string `json:"name"`
+	Key    string `json:"key"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// recordExports keeps the exports e reports for the run, with the identity of
+// the grant the run's message carried. A key already known is not added
+// twice: the live event and RUN_FINISHED report the same files.
+func (r *repl) recordExports(runID, identity string, e *runtimev1.RunEvent) {
+	if e.GetType() != string(events.Custom) && e.GetType() != string(events.RunFinished) {
+		return
+	}
+	var p struct {
+		Name      string              `json:"name"`
+		Artifacts []deliveredArtifact `json:"artifacts"`
+	}
+	if json.Unmarshal([]byte(e.GetPayloadJson()), &p) != nil {
+		return
+	}
+	if e.GetType() == string(events.Custom) && p.Name != "artifact.exported" {
+		return
+	}
+	for _, a := range p.Artifacts {
+		if a.Key == "" || !validInputName(a.Name) || slices.ContainsFunc(r.exports, func(x export) bool { return x.key == a.Key }) {
+			continue
+		}
+		r.exports = append(r.exports, export{
+			thread: r.cfg.Thread, run: runID,
+			name: a.Name, key: a.Key, size: a.Size, sha256: a.SHA256,
+			identity: identity,
+		})
+	}
+}
+
+// findExport returns the newest export of this thread named like remote,
+// limited to runID when one is given.
+func (r *repl) findExport(remote, runID string) (export, bool) {
+	name := path.Base(remote)
+	for i := len(r.exports) - 1; i >= 0; i-- {
+		x := r.exports[i]
+		if x.thread == r.cfg.Thread && x.name == name && (runID == "" || x.run == runID) {
+			return x, true
+		}
+	}
+	return export{}, false
 }
 
 // Run is the chat REPL. It reads lines from in and writes the prompt, rendered
@@ -371,7 +434,7 @@ const help = `commands:
   /model <name>         choose the model for the following messages
   /models               list the allowed models
   /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
-  /get <name|path> [local]  (quote names with spaces)   download an exported file; /get! overwrites
+  /get <name|path> [local]  (quote names with spaces)   fetch an export from the app's storage; /get! overwrites
   /cancel               cancel the run whose watch you stopped
   /end                  end this thread (it takes no more messages)
   /new                  start a new thread
@@ -508,154 +571,118 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 		}
 	}
 
+	x, found := r.findExport(remote, runID)
+	if !found {
+		if !r.cfg.OutputGrant {
+			writef(out, "  ✗ no exports: this chat sends no output grant, the only way a run's exports leave the runtime\n")
+			return
+		}
+		writef(out, "  ✗ no export named %q in this session; /get fetches what this session's runs delivered to the app's storage\n", path.Base(remote))
+		return
+	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
-	stream, err := r.app.GetArtifact(cctx, r.cfg.Thread, runID, remote)
+	body, err := r.app.FetchExport(cctx, x.thread, x.key)
 	if err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
 	}
-
-	flags := os.O_WRONLY | os.O_CREATE
-	if force {
-		flags |= os.O_TRUNC
-	} else {
-		flags |= os.O_EXCL
-	}
-
-	// With an output grant the dev issuer also gave this client the age
-	// identity. The bytes may therefore be ciphertext: save to a temporary
-	// file first, inspect the header, and only then write the user's file.
-	if r.ageIdentity != "" {
-		r.savePossiblyEncrypted(stream, local, force, out)
-		return
-	}
-
-	f, err := os.OpenFile(local, flags, 0o600) // #nosec G304 -- the user chose the local path.
-	if err != nil {
-		writef(out, "  ✗ %v\n", err)
-		return
-	}
-	var written int64
-	for stream.Receive() {
-		data := stream.Msg().GetData()
-		if len(data) == 0 {
-			continue
-		}
-		n, err := f.Write(data)
-		written += int64(n)
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(local)
-			writef(out, "  ✗ write %s: %v\n", local, err)
-			return
-		}
-	}
-	if err := stream.Err(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(local)
-		writef(out, "  ✗ %s\n", r.errorLine(err))
-		return
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(local)
-		writef(out, "  ✗ %v\n", err)
-		return
-	}
-	writef(out, "saved %s (%s)\n", local, formatBytes(int(written)))
+	defer func() { _ = body.Close() }()
+	r.saveExport(body, x, local, force, out)
 }
 
-// savePossiblyEncrypted spools a download, then either decrypts an age
-// ciphertext with the identity the grant response carried or moves the bytes
-// into place unchanged. The plaintext never appears in an error; only the
-// local path the user chose does.
-func (r *repl) savePossiblyEncrypted(stream ArtifactStream, local string, force bool, out io.Writer) {
+// ageHeader is the first line of every age file (age-encryption.org/v1).
+const ageHeader = "age-encryption.org/v1\n"
+
+// maxExportOverhead bounds age's framing around an export's plaintext: the
+// header, and 16 bytes per 64 KiB chunk.
+const maxExportOverhead = 64 << 10
+
+// saveExport spools a download, decrypts it with the grant's identity when it
+// is age ciphertext, checks the plaintext against the size and sha256 the run
+// reported, and only then moves it into place. The plaintext never appears in
+// an error; only the local path the user chose does.
+func (r *repl) saveExport(body io.Reader, x export, local string, force bool, out io.Writer) {
 	dir := filepath.Dir(local)
-	tmp, err := os.CreateTemp(dir, ".artifact-*")
+	spool, err := os.CreateTemp(dir, ".export-*")
 	if err != nil {
 		writef(out, "  ✗ %v\n", err)
 		return
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-
-	var written int64
-	for stream.Receive() {
-		data := stream.Msg().GetData()
-		if len(data) == 0 {
-			continue
-		}
-		n, err := tmp.Write(data)
-		written += int64(n)
-		if err != nil {
-			_ = tmp.Close()
-			writef(out, "  ✗ write the download: %v\n", err)
-			return
-		}
+	spoolName := spool.Name()
+	defer func() { _ = os.Remove(spoolName) }()
+	limit := x.size + x.size/1024 + maxExportOverhead
+	n, err := io.Copy(spool, io.LimitReader(body, limit+1))
+	if cerr := spool.Close(); err == nil {
+		err = cerr
 	}
-	if err := stream.Err(); err != nil {
-		_ = tmp.Close()
-		writef(out, "  ✗ %s\n", r.errorLine(err))
+	if err != nil {
+		writef(out, "  ✗ download %s: %v\n", x.name, err)
 		return
 	}
-	if err := tmp.Close(); err != nil {
-		writef(out, "  ✗ %v\n", err)
+	if n > limit {
+		writef(out, "  ✗ the stored export is larger than the run reported\n")
 		return
 	}
 
-	head := make([]byte, len(agex.Header))
-	src, err := os.Open(tmpName) // #nosec G304 -- a temp file this function created.
+	src, err := os.Open(spoolName) // #nosec G304 -- a temp file this function created.
 	if err != nil {
 		writef(out, "  ✗ %v\n", err)
 		return
 	}
-	n, _ := io.ReadFull(src, head)
-	_ = src.Close()
-	if n == len(head) && agex.IsEncrypted(head) {
-		identity, err := age.ParseX25519Identity(r.ageIdentity)
-		if err != nil {
-			writef(out, "  ✗ the client's age identity is not valid\n")
-			return
-		}
-		ciphertext, err := os.Open(tmpName) // #nosec G304 -- see above.
-		if err != nil {
+	defer func() { _ = src.Close() }()
+	var plaintext io.Reader = src
+	head := make([]byte, len(ageHeader))
+	if m, _ := io.ReadFull(src, head); m == len(head) && string(head) == ageHeader {
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
 			writef(out, "  ✗ %v\n", err)
 			return
 		}
-		defer func() { _ = ciphertext.Close() }()
-		plaintext, err := age.Decrypt(ciphertext, identity)
+		identities, err := age.ParseIdentities(strings.NewReader(x.identity))
 		if err != nil {
-			writef(out, "  ✗ the export cannot be decrypted with the client's key\n")
+			writef(out, "  ✗ the export is encrypted and this session holds no valid key for it\n")
 			return
 		}
-		flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-		dest, err := os.OpenFile(local, flags, 0o600) // #nosec G304 -- the user chose the local path.
-		if err != nil {
-			writef(out, "  ✗ %v\n", err)
+		if plaintext, err = age.Decrypt(src, identities...); err != nil {
+			writef(out, "  ✗ the export cannot be decrypted with the grant's key\n")
 			return
 		}
-		if _, err := io.Copy(dest, plaintext); err != nil {
-			_ = dest.Close()
-			_ = os.Remove(local)
-			writef(out, "  ✗ write %s: %v\n", local, err)
-			return
-		}
-		if err := dest.Close(); err != nil {
-			_ = os.Remove(local)
-			writef(out, "  ✗ %v\n", err)
-			return
-		}
-		writef(out, "saved %s (decrypted)\n", local)
+	} else if _, err := src.Seek(0, io.SeekStart); err != nil {
+		writef(out, "  ✗ %v\n", err)
 		return
 	}
 
+	dest, err := os.CreateTemp(dir, ".export-*")
+	if err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	destName := dest.Name()
+	defer func() { _ = os.Remove(destName) }()
+	sum := sha256.New()
+	written, err := io.Copy(io.MultiWriter(dest, sum), io.LimitReader(plaintext, x.size+1))
+	if cerr := dest.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		writef(out, "  ✗ the export cannot be decrypted with the grant's key\n")
+		return
+	}
+	if written != x.size || (x.sha256 != "" && hex.EncodeToString(sum.Sum(nil)) != x.sha256) {
+		writef(out, "  ✗ the export does not match the size and sha256 the run reported\n")
+		return
+	}
 	if !force {
 		if _, err := os.Stat(local); err == nil {
 			writef(out, "  ✗ %s exists; use /get! to overwrite\n", local)
 			return
 		}
 	}
-	if err := os.Rename(tmpName, local); err != nil {
+	if err := os.Chmod(destName, 0o600); err != nil {
+		writef(out, "  ✗ %v\n", err)
+		return
+	}
+	if err := os.Rename(destName, local); err != nil {
 		writef(out, "  ✗ %v\n", err)
 		return
 	}
@@ -870,14 +897,17 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	user := storedMessage{ID: newMessageID(), Role: "user", Content: text}
 	conversation := append(append([]storedMessage(nil), r.history...), user)
 
-	var grant *threadsv1.OutputGrant
+	var (
+		grant         *threadsv1.OutputGrant
+		grantIdentity string
+	)
 	if r.cfg.OutputGrant {
 		g, identity, err := r.app.OutputGrant(ctx, r.cfg.Thread)
 		if err != nil {
 			writef(out, "  ✗ %s\n", r.errorLine(err))
 			return
 		}
-		r.ageIdentity = identity
+		grantIdentity = identity
 		grant = g
 	}
 
@@ -939,6 +969,7 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	for stream.Receive() {
 		e := stream.Msg()
 		rd.Event(e)
+		r.recordExports(runID, grantIdentity, e)
 		if approval, ok := pendingApprovalOf(e); ok {
 			r.answerApproval(ctx, runRef{id: runID, mjti: mjti}, approval, rd, out)
 		}

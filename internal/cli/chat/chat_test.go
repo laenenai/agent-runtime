@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"filippo.io/age"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
@@ -810,18 +812,14 @@ func directClients(base string) chat.Clients {
 	return sdkClients(http.DefaultClient, base)
 }
 
-// sdkClients are the clients cmd/artctl builds: the Go SDK client, and the
-// legacy thread service /get uses.
+// sdkClients are the clients cmd/artctl builds: the Go SDK client.
 func sdkClients(hc *http.Client, base string) chat.Clients {
 	app, err := client.New(base, client.WithHTTPClient(hc))
 	if err != nil {
 		// chat.Run refuses clients without an App, so the test fails there.
 		return chat.Clients{}
 	}
-	return chat.Clients{
-		App:    app,
-		Legacy: v1connect.NewThreadServiceClient(hc, base),
-	}
+	return chat.Clients{App: app}
 }
 
 func newClients(
@@ -874,7 +872,6 @@ func testConfig(api string) chat.Config {
 		Tenant: "dev",
 		User:   "dev",
 		Space:  "space1",
-		Roles:  []string{"member"},
 		Thread: "s-test",
 	}
 }
@@ -1233,34 +1230,129 @@ func requireCancelRun(t *testing.T, runs *fakeRuns) {
 	}
 }
 
-// TestGetWritesFileAndRefusesOverwrite downloads an artifact to its default
-// local name and refuses to replace an existing file unless /get! is used.
+// exportStore is the dev app's storage with a dev issuer in front of it, for
+// the /get tests: POST /grant answers with a real age identity, the run's
+// events report each export, and POST /export presigns a link to the stored
+// ciphertext. It records which keys were asked for.
+type exportStore struct {
+	mu       sync.Mutex
+	objects  map[string][]byte
+	asked    []string
+	identity *age.X25519Identity
+}
+
+// newExportStore stores each named plaintext as age ciphertext under a grant
+// key for thread s-test and returns the issuer URL and the events of a run
+// that reports those exports.
+func newExportStore(t *testing.T, files map[string][]byte) (*exportStore, string, []*v1.RunEvent) {
+	t.Helper()
+	identity, err := age.GenerateX25519Identity() //nolint:staticcheck // X25519 is the grant recipient format the dev issuer mints (§13a).
+	if err != nil {
+		t.Fatalf("GenerateX25519Identity: %v", err)
+	}
+	f := &exportStore{objects: map[string][]byte{}, identity: identity}
+	var artifacts []map[string]any
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		var ct strings.Builder
+		w, err := age.Encrypt(&ct, identity.Recipient())
+		if err != nil {
+			t.Fatalf("age.Encrypt: %v", err)
+		}
+		_, _ = w.Write(files[name])
+		if err := w.Close(); err != nil {
+			t.Fatalf("age close: %v", err)
+		}
+		key := "dev/s-test/0123456789abcdef/" + name
+		f.objects[key] = []byte(ct.String())
+		sum := sha256.Sum256(files[name])
+		artifacts = append(artifacts, map[string]any{
+			"name": name, "key": key, "size": len(files[name]), "sha256": hex.EncodeToString(sum[:]),
+		})
+	}
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/obj/"))
+		f.mu.Lock()
+		body, ok := f.objects[key]
+		f.mu.Unlock()
+		if r.Method != http.MethodGet || !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(storage.Close)
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/settings":
+			_, _ = io.WriteString(w, `{"settings":"test-settings","settings_version":1}`)
+		case "/message":
+			_, _ = io.WriteString(w, `{"token":"test-token","jti":"mjti-test","expires_in":900}`)
+		case "/watch":
+			_, _ = io.WriteString(w, `{"token":"watch-token","jti":"wjti","expires_in":60}`)
+		case "/grant":
+			_ = json.NewEncoder(w).Encode(chatGrantResponse{
+				URL:       storage.URL + "/app-artifacts",
+				Fields:    map[string]string{"key": "dev/s-test/0123456789abcdef/${filename}", "policy": "p"},
+				MaxBytes:  1 << 20,
+				Expires:   time.Now().Add(time.Hour).UTC().Truncate(time.Second),
+				Recipient: identity.Recipient().String(),
+				Identity:  identity.String(),
+			})
+		case "/export":
+			var req struct{ Thread, Key string }
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			f.mu.Lock()
+			f.asked = append(f.asked, req.Thread+" "+req.Key)
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"url": storage.URL + "/obj/" + url.PathEscape(req.Key)})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(issuer.Close)
+	payload, err := json.Marshal(map[string]any{"final": "exported", "artifacts": artifacts, "new_messages": []any{}})
+	if err != nil {
+		t.Fatalf("marshal RUN_FINISHED: %v", err)
+	}
+	ts := timestamppb.New(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+	return f, issuer.URL, []*v1.RunEvent{{Type: "RUN_FINISHED", PayloadJson: string(payload), Ts: ts}}
+}
+
+// exportConfig is testConfig with an output grant from issuer.
+func exportConfig(issuer string) chat.Config {
+	cfg := testConfig("http://api.test")
+	cfg.Issuer = issuer
+	cfg.OutputGrant = true
+	return cfg
+}
+
+// TestGetWritesFileAndRefusesOverwrite proves /get saves an export the run
+// delivered through its grant, decrypted, under its base name as the local
+// name, and refuses to replace an existing file unless /get! is used.
 func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if err := os.WriteFile("a.txt", []byte("old"), 0o600); err != nil {
 		t.Fatalf("seed local file: %v", err)
 	}
-	threads := &fakeThreads{artifacts: map[string][]byte{
-		"s-test//out/a.txt": []byte("new"),
-	}}
-	cl := newClients(t, threads, &fakeRuns{})
+	store, issuer, events := newExportStore(t, map[string][]byte{"a.txt": []byte("new")})
+	cl := newClients(t, &fakeThreads{}, &fakeRuns{events: events})
 
 	var out strings.Builder
-	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get out/a.txt\n/quit\n"), &out, cl); err != nil {
+	if err := chat.Run(context.Background(), exportConfig(issuer),
+		strings.NewReader("export it\n/get out/a.txt\n/get! out/a.txt\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "exists; use /get!") {
 		t.Errorf("output does not refuse the overwrite:\n%s", out.String())
-	}
-	if got, err := os.ReadFile("a.txt"); err != nil || string(got) != "old" {
-		t.Fatalf("local file = %q (err %v), want the original content", got, err)
-	}
-
-	out.Reset()
-	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get! out/a.txt\n/quit\n"), &out, cl); err != nil {
-		t.Fatalf("chat.Run: %v", err)
 	}
 	if got, err := os.ReadFile("a.txt"); err != nil || string(got) != "new" {
 		t.Fatalf("local file = %q (err %v), want the downloaded content", got, err)
@@ -1268,19 +1360,29 @@ func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
 	if !strings.Contains(out.String(), "saved ./a.txt (3 B)") {
 		t.Errorf("output does not report the saved file:\n%s", out.String())
 	}
+	store.mu.Lock()
+	asked := slices.Clone(store.asked)
+	store.mu.Unlock()
+	if want := "s-test dev/s-test/0123456789abcdef/a.txt"; len(asked) != 1 || asked[0] != want {
+		t.Errorf("export links asked = %q, want one for %q (the refused /get fetches nothing)", asked, want)
+	}
+	if strings.Contains(out.String(), store.identity.String()) || strings.Contains(out.String(), "/obj/") {
+		t.Errorf("the output carries the identity or the export link:\n%s", out.String())
+	}
+	if n := len(issuerLog.at("/token")); n != 0 {
+		t.Errorf("/get asked for %d legacy run tokens, want none", n)
+	}
 }
 
-// TestGetQuotedNameWithSpaces downloads an export whose name has spaces when
-// it is quoted, to the same name locally, and also with a quoted local path.
+// TestGetQuotedNameWithSpaces proves quoted names with spaces reach the
+// export and the local path, and an unterminated quote is refused.
 func TestGetQuotedNameWithSpaces(t *testing.T) {
 	t.Chdir(t.TempDir())
-	threads := &fakeThreads{artifacts: map[string][]byte{
-		"s-test//04 - Deck vF7.pdf": []byte("pdf"),
-	}}
-	cl := newClients(t, threads, &fakeRuns{})
+	_, issuer, events := newExportStore(t, map[string][]byte{"04 - Deck vF7.pdf": []byte("pdf")})
+	cl := newClients(t, &fakeThreads{}, &fakeRuns{events: events})
 	var out strings.Builder
-	in := "/get \"04 - Deck vF7.pdf\"\n/get '04 - Deck vF7.pdf' 'my copy.pdf'\n/quit\n"
-	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+	in := "export it\n/get \"04 - Deck vF7.pdf\"\n/get '04 - Deck vF7.pdf' 'my copy.pdf'\n/get \"unterminated\n/quit\n"
+	if err := chat.Run(context.Background(), exportConfig(issuer),
 		strings.NewReader(in), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
@@ -1289,13 +1391,70 @@ func TestGetQuotedNameWithSpaces(t *testing.T) {
 			t.Errorf("%s = %q (err %v), want the export", name, got, err)
 		}
 	}
-	out.Reset()
-	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get \"unterminated\n/quit\n"), &out, cl); err != nil {
-		t.Fatalf("chat.Run: %v", err)
-	}
 	if !strings.Contains(out.String(), "usage: /get") {
 		t.Errorf("an unterminated quote is not refused:\n%s", out.String())
+	}
+}
+
+// TestGetRefusesTamperedExport proves /get saves nothing when the stored
+// export does not decrypt to the sha256 the run reported.
+func TestGetRefusesTamperedExport(t *testing.T) {
+	t.Chdir(t.TempDir())
+	store, issuer, events := newExportStore(t, map[string][]byte{"a.txt": []byte("new")})
+	other, _, _ := newExportStore(t, map[string][]byte{"a.txt": []byte("bad")})
+	store.mu.Lock()
+	// Same key, ciphertext of other bytes to the wrong key: the decryption
+	// fails. Then right key, wrong bytes: the digest check fails.
+	store.objects["dev/s-test/0123456789abcdef/a.txt"] = other.objects["dev/s-test/0123456789abcdef/a.txt"]
+	store.mu.Unlock()
+	cl := newClients(t, &fakeThreads{}, &fakeRuns{events: events})
+	var out strings.Builder
+	if err := chat.Run(context.Background(), exportConfig(issuer),
+		strings.NewReader("export it\n/get a.txt\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "cannot be decrypted") {
+		t.Errorf("a foreign ciphertext was not refused:\n%s", out.String())
+	}
+	if _, err := os.Stat("a.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a.txt exists after a refused download (err %v)", err)
+	}
+
+	var ct strings.Builder
+	w, err := age.Encrypt(&ct, store.identity.Recipient())
+	if err != nil {
+		t.Fatalf("age.Encrypt: %v", err)
+	}
+	_, _ = w.Write([]byte("bad"))
+	_ = w.Close()
+	store.mu.Lock()
+	store.objects["dev/s-test/0123456789abcdef/a.txt"] = []byte(ct.String())
+	store.mu.Unlock()
+	out.Reset()
+	if err := chat.Run(context.Background(), exportConfig(issuer),
+		strings.NewReader("export it\n/get a.txt\n/quit\n"), &out, newClients(t, &fakeThreads{}, &fakeRuns{events: events})); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "does not match the size and sha256") {
+		t.Errorf("an export with other bytes was not refused:\n%s", out.String())
+	}
+	if _, err := os.Stat("a.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a.txt exists after a refused download (err %v)", err)
+	}
+}
+
+// TestGetWithoutGrantExplains proves /get without an output grant says why
+// there is nothing to fetch, and calls nothing.
+func TestGetWithoutGrantExplains(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cl := newClients(t, &fakeThreads{}, &fakeRuns{events: runEvents()})
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\n/get a.txt\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "sends no output grant") {
+		t.Errorf("/get without a grant does not explain:\n%s", out.String())
 	}
 }
 

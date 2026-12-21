@@ -45,7 +45,13 @@ func buildArtctl(ctx context.Context, t *testing.T) string {
 // runChat runs `artctl chat` with in as its terminal input. stdout is the
 // chat's transcript; a failed run reports stderr too.
 func runChat(ctx context.Context, bin string, in string, args ...string) (string, error) {
+	return runChatIn(ctx, "", bin, in, args...)
+}
+
+// runChatIn is runChat with dir as the working directory, where /get saves.
+func runChatIn(ctx context.Context, dir, bin string, in string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, append([]string{"chat"}, args...)...) // #nosec G204 -- the artctl this test built, with the test's own flags.
+	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(in)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -171,6 +177,9 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 		"--tenant", "chattenant",
 		"--user", "chatuser",
 		"--space", "chatspace",
+		// This issuer stand-in mints no grants; the export path has its own
+		// test, TestChatGetsExportFromAppStorage.
+		"--output-grant=false",
 	)
 	if err != nil {
 		t.Fatalf("artctl chat: %v\n%s", err, text)

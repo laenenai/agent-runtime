@@ -35,6 +35,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
 	"github.com/laenenai/agent-runtime/internal/restatex"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -165,6 +166,12 @@ func startOutputWorld(t *testing.T, grants *outputgrant.Uploader) *outputWorld {
 	if err != nil {
 		t.Fatalf("NewNATSReplayCache: %v", err)
 	}
+	// The run record is what an app watch token is checked against, so a
+	// client can follow the run through WatchRun on the app path.
+	records, err := runrecord.Open(ctx, js)
+	if err != nil {
+		t.Fatalf("runrecord.Open: %v", err)
+	}
 	run := &agent.RunWorkflow{
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        e2eModel,
@@ -178,6 +185,8 @@ func startOutputWorld(t *testing.T, grants *outputgrant.Uploader) *outputWorld {
 		JS:           js,
 		Keys:         keys,
 		ModelClasses: map[string]string{e2eModel: agent.ModelClassLocal},
+		Issuers:      registry,
+		Records:      records,
 	}
 	ing := testenv.RestateEndpoint(t,
 		restate.Reflect(run),

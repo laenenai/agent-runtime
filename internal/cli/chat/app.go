@@ -10,6 +10,12 @@ package chat
 // every signed object comes from the app's signer. Here the signer is the dev
 // issuer, which holds the dev app's key and signs with sdk/go/core; an app
 // that holds its own key calls the SDK's *WithSigner methods instead.
+//
+// An app thread's exports leave the runtime only through the message's output
+// grant: the runtime age-encrypts each file to the grant's recipient and posts
+// it to the app's storage. There is no runtime call that returns an export.
+// The app fetches it from its own storage (here the dev issuer presigns a GET
+// for the key the run reported) and decrypts it with its own age identity.
 
 import (
 	"bytes"
@@ -24,37 +30,25 @@ import (
 	"strings"
 	"time"
 
-	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/laenenai/agent-runtime/sdk/go/client"
 	threadsv1 "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/threads/v1"
 	runtimev1 "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1"
-	"github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1/agentruntimev1connect"
 )
 
 // Clients are the gateway clients the chat calls.
 type Clients struct {
-	// App is the Go SDK client. Every app call goes through it: CreateThread,
-	// ListModels, SendMessage, WatchRun, Approve and ApplyAppControl.
+	// App is the Go SDK client. Every gateway call goes through it:
+	// CreateThread, ListModels, SendMessage, WatchRun, Approve and
+	// ApplyAppControl.
 	App *client.Client
-	// Legacy is the runtime's legacy thread service. Only /get uses it:
-	// GetArtifact has no app path yet, so it still carries a legacy run token.
-	Legacy agentruntimev1connect.ThreadServiceClient
 }
 
 // EventStream is one run's event stream as WatchRun returns it.
 type EventStream interface {
 	Receive() bool
 	Msg() *runtimev1.RunEvent
-	Err() error
-	Close() error
-}
-
-// ArtifactStream is one export's chunks as GetArtifact returns them.
-type ArtifactStream interface {
-	Receive() bool
-	Msg() *runtimev1.ArtifactChunk
 	Err() error
 	Close() error
 }
@@ -101,18 +95,18 @@ type App interface {
 	// Control applies one signed thread control: cancel_run (with the run's
 	// mjti) or end_thread.
 	Control(ctx context.Context, thread, action, mjti string) (runtimev1.ApplyAppControlResponse_Result, error)
-	// GetArtifact opens one exported file's stream. It is the one legacy
-	// call: it carries a run token, because GetArtifact has no app path.
-	GetArtifact(ctx context.Context, thread, runID, path string) (ArtifactStream, error)
+	// FetchExport opens one export the runtime delivered to the app's
+	// storage through an output grant for thread: key is the object key the
+	// run reported. The body is what the storage holds, age ciphertext when
+	// the grant named a recipient.
+	FetchExport(ctx context.Context, thread, key string) (io.ReadCloser, error)
 }
 
 // devApp is App for the dev stack: the dev issuer signs, the SDK sends.
 type devApp struct {
 	issuer              string
 	tenant, user, space string
-	roles               []string
 	api                 *client.Client
-	legacy              agentruntimev1connect.ThreadServiceClient
 	// http asks the issuer for signed objects. It is bounded, so a dead
 	// issuer cannot hold a turn open.
 	http *http.Client
@@ -121,7 +115,7 @@ type devApp struct {
 // NewDevApp returns the App the chat uses against the dev stack: cfg names
 // the dev issuer and the identity its objects carry, clients the gateway.
 func NewDevApp(cfg Config, clients Clients) (App, error) {
-	if clients.App == nil || clients.Legacy == nil {
+	if clients.App == nil {
 		return nil, errors.New("chat: missing API client")
 	}
 	return &devApp{
@@ -129,9 +123,7 @@ func NewDevApp(cfg Config, clients Clients) (App, error) {
 		tenant: cfg.Tenant,
 		user:   cfg.User,
 		space:  cfg.Space,
-		roles:  cfg.Roles,
 		api:    clients.App,
-		legacy: clients.Legacy,
 		http:   &http.Client{Timeout: 10 * time.Second},
 	}, nil
 }
@@ -151,17 +143,6 @@ type settingsRequest struct {
 type settingsResponse struct {
 	Settings        string `json:"settings"`
 	SettingsVersion uint64 `json:"settings_version"`
-}
-
-// tokenRequest is the body of the dev issuer's legacy POST /token. It carries
-// no credential: it is the CLI's stand-in for the app identifying its user.
-// Only /get still needs a run token: GetArtifact has no app path.
-type tokenRequest struct {
-	User   string   `json:"user"`
-	Tenant string   `json:"tenant"`
-	Space  string   `json:"space"`
-	Thread string   `json:"thread"`
-	Roles  []string `json:"roles,omitempty"`
 }
 
 // tokenResponse is what the issuer answers with for every signed object. JTI
@@ -424,22 +405,45 @@ func (a *devApp) Control(ctx context.Context, thread, action, mjti string) (runt
 	return res.GetResult(), nil
 }
 
-// GetArtifact opens one export with a fresh legacy run token. It is fetched
-// per request: the gateway records every jti it accepts.
-func (a *devApp) GetArtifact(ctx context.Context, thread, runID, path string) (ArtifactStream, error) {
-	signed, err := a.sign(ctx, "/token", tokenRequest{
-		User:   a.user,
-		Tenant: a.tenant,
-		Space:  a.space,
-		Thread: thread,
-		Roles:  a.roles,
-	}, "a run token")
-	if err != nil {
+// exportRequest is the body of POST /export: one key a run reported for an
+// export delivered through a grant for thread.
+type exportRequest struct {
+	Thread string `json:"thread"`
+	Key    string `json:"key"`
+}
+
+// FetchExport asks the dev issuer, standing in for App's backend, for a
+// presigned GET link to one export in the dev app's storage and opens it. The
+// link is a bearer credential: it reaches one request and no error.
+func (a *devApp) FetchExport(ctx context.Context, thread, key string) (io.ReadCloser, error) {
+	var link struct {
+		URL string `json:"url"`
+	}
+	if err := a.post(ctx, "/export", exportRequest{Thread: thread, Key: key}, &link, "an export link"); err != nil {
 		return nil, err
 	}
-	req := connect.NewRequest(&runtimev1.GetArtifactRequest{ThreadId: thread, RunId: runID, Path: path})
-	req.Header().Set("Authorization", "Bearer "+signed.Token)
-	return a.legacy.GetArtifact(ctx, req)
+	if link.URL == "" {
+		return nil, errors.New("chat: the issuer returned no export link")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
+	if err != nil {
+		return nil, errors.New("chat: the export link is not a URL")
+	}
+	// The shared client's 10 s limit suits a token request; a download is
+	// bounded by ctx. A redirect is not followed: the link names the object.
+	hc := *a.http
+	hc.Timeout = 0
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := hc.Do(req)
+	if err != nil {
+		// Not wrapped: *url.Error carries the presigned URL.
+		return nil, errors.New("chat: the app's storage is unreachable")
+	}
+	if res.StatusCode != http.StatusOK {
+		_ = res.Body.Close()
+		return nil, fmt.Errorf("chat: the app's storage answered %d for the export", res.StatusCode)
+	}
+	return res.Body, nil
 }
 
 // sign asks the dev issuer to sign one object. what names the object in an

@@ -109,10 +109,11 @@ control commands:
   --role (default platform-admin) sets X-Role for development
 
 chat flags:
-  --issuer URL          dev issuer that mints run tokens (default http://127.0.0.1:18095)
-  --tenant, --user      identity the token names
-  --space               space the token names (default dev)
-  --roles               comma-separated roles (default member)
+  --issuer URL          dev issuer that signs the dev app's objects (default http://127.0.0.1:18095)
+  --tenant, --user      identity the signed objects name
+  --space               space the thread belongs to (default dev)
+  --output-grant        send exports to the dev app's storage (default true;
+                        /get fetches them from there); =false sends none
 `)
 }
 
@@ -245,12 +246,11 @@ func chatCmd(args []string) error {
 	tenant := fs.String("tenant", "dev", "tenant the signed objects name")
 	user := fs.String("user", "dev", "user (and approver) the signed objects name")
 	space := fs.String("space", "dev", "space the thread belongs to")
-	roles := fs.String("roles", "member", "comma-separated roles of the legacy run token /get still uses")
 	thread := fs.String("thread", "", "thread ID to continue (default: a new one)")
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
 	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
 	yesDestructive := fs.Bool("yes-destructive", false, "with --yes, also approve destructive tools by repeating their phrase")
-	outputGrant := fs.Bool("output-grant", false, "send exports to the dev app's storage through a presigned POST grant")
+	outputGrant := fs.Bool("output-grant", true, "send each message with an output grant, the only way a run's exports reach the dev app's storage (and /get); --output-grant=false sends none")
 	inputURLs := fs.Bool("input-urls", false, "/attach uploads to the dev app's storage and sends a presigned link instead of the file")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -277,7 +277,6 @@ func chatCmd(args []string) error {
 			Tenant:         *tenant,
 			User:           *user,
 			Space:          *space,
-			Roles:          splitRoles(*roles),
 			Thread:         *thread,
 			Verbose:        *verbose,
 			Yes:            *yes,
@@ -288,23 +287,8 @@ func chatCmd(args []string) error {
 		},
 		os.Stdin,
 		os.Stdout,
-		chat.Clients{
-			App:    app,
-			Legacy: v1connect.NewThreadServiceClient(hc, *api),
-		},
+		chat.Clients{App: app},
 	)
-}
-
-// splitRoles turns "member,approver" into the list a token carries. Empty
-// entries are dropped, so a trailing comma is not a role called "".
-func splitRoles(raw string) []string {
-	var roles []string
-	for _, role := range strings.Split(raw, ",") {
-		if role = strings.TrimSpace(role); role != "" {
-			roles = append(roles, role)
-		}
-	}
-	return roles
 }
 
 // colorEnabled reports whether stdout may carry ANSI attributes: a terminal,

@@ -214,6 +214,8 @@ func e2eRegistry(t *testing.T, app *appfake.App, deployment string) *appauth.Reg
 // e2eGateway is one apigw instance: the App-facing thread service and the
 // runtime API's thread, run and control services.
 type e2eGateway struct {
+	// url is the gateway's base URL, for a client in another process.
+	url     string
 	app     threadsv1connect.ThreadServiceClient
 	threads agentruntimev1connect.ThreadServiceClient
 	runs    agentruntimev1connect.RunServiceClient
@@ -226,6 +228,7 @@ func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
 	return e2eGateway{
+		url:     srv.URL,
 		app:     threadsv1connect.NewThreadServiceClient(hc, srv.URL),
 		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
 		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
