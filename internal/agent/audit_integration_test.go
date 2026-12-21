@@ -138,10 +138,11 @@ func TestRunEmitsOneAuditRecord(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send",
@@ -272,6 +273,7 @@ func TestAuditCarriesSpace(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	var send agent.SendOutput
@@ -331,10 +333,11 @@ func TestCancelledRunAudited(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 	// Local backend: the sandbox is an in-process envd, so there is no Docker
 	// container to clean up.
 	sid := testSandboxID("t1", "s1")

@@ -124,7 +124,7 @@ func (s *restateSandbox) ensure() error {
 	if !natsx.ValidID(s.sid) {
 		return fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
 	}
-	a, err := restate.Object[Assignment](s.ctx, "SandboxSession", s.sid, "Ensure").Request(s.req)
+	a, err := restate.Object[AssignmentView](s.ctx, "SandboxSession", s.sid, "Ensure").Request(s.req)
 	if err != nil {
 		return fmt.Errorf("session: ensure sandbox: %w", err)
 	}
@@ -167,7 +167,7 @@ func Interrupt(ctx restate.Context, sid string) error {
 	if !natsx.ValidID(sid) {
 		return fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
 	}
-	if _, err := restate.Object[restate.Void](ctx, "SandboxSession", sid, "Interrupt").Request(restate.Void{}); err != nil {
+	if _, err := restate.Object[restate.Void](ctx, "SandboxSession", sid, "Interrupt").Request(InterruptInput{}); err != nil {
 		return fmt.Errorf("session: interrupt sandbox: %w", err)
 	}
 	return nil
@@ -180,11 +180,24 @@ func CurrentImage(ctx restate.Context, sid string) (image string, ok bool, err e
 	if !natsx.ValidID(sid) {
 		return "", false, fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
 	}
-	a, err := restate.Object[Assignment](ctx, "SandboxSession", sid, "GetAssignment").Request(restate.Void{})
+	a, err := restate.Object[ImageView](ctx, "SandboxSession", sid, "ImageView").Request(restate.Void{})
 	if err != nil {
 		return "", false, fmt.Errorf("session: read sandbox assignment: %w", err)
 	}
 	return a.Image, a.Status == StatusActive, nil
+}
+
+// CancelCommand cancels the command the session is running, if any, from a
+// handler inside Restate (the run's Cancel). The session resolves its own
+// cancel signal; the caller learns nothing of the command.
+func CancelCommand(ctx restate.Context, sid string) error {
+	if !natsx.ValidID(sid) {
+		return fmt.Errorf("session: sandbox id: %w", natsx.ErrInvalidID)
+	}
+	if _, err := restate.Object[restate.Void](ctx, "SandboxSession", sid, "CancelCommand").Request(restate.Void{}); err != nil {
+		return fmt.Errorf("session: cancel sandbox command: %w", err)
+	}
+	return nil
 }
 
 // SetIdleTimeout changes the sandbox's idle timeout from now on.

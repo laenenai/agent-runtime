@@ -37,11 +37,11 @@ func TestDoFencesAbandonedRun(t *testing.T) {
 	defer cancel()
 	nc, js := testenv.NATS(t)
 	fence := &abandonFence{abandoned: "run-abandoned"}
-	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t), Fence: fence}))
+	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t), Fence: fence}), gateDefinition())
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
-	var a session.Assignment
+	var a session.AssignmentView
 	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "s1", "Ensure", session.EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}

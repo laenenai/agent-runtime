@@ -107,7 +107,8 @@ func TestClaimSurvivesSlowStart(t *testing.T) {
 		SessionID:    "s1",
 		TenantKey:    internalTenantKey,
 		Thread:       "th1",
-		AwakeableID:  "aw1",
+		V:            proto.ProtocolVersion,
+		CommandID:    "aw1",
 		WorkspaceKey: nodeThreadKey(t, js, internalTenantKey, "th1"),
 	}
 	b, err := proto.EncodeCreateMsg(msg)

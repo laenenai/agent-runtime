@@ -24,7 +24,11 @@ var registeredHandlers = map[string][]string{
 	"RunSignalAudit":    {"Publish"},
 	"ApprovalDelivery":  {"Deliver"},
 	"AppControl":        {"Cancel", "EndThread"},
-	"SandboxSession":    {"Archive", "Destroy", "Do", "Ensure", "Expire", "GetAssignment", "Interrupt", "MarkExpired", "SetIdleTimeout"},
+	"SandboxSession": {
+		"Archive", "CancelCommand", "DeliverResult", "Destroy", "Do", "Ensure", "Expire", "GetAssignment",
+		"ImageView", "Interrupt", "MarkExpired", "RelayView", "SetIdleTimeout", "StopCommand",
+	},
+	"SandboxGate": {"DeliverResult", "GetAssignment", "StopCommand"},
 }
 
 // OtherLabel is the label value for a service or handler outside the known set.

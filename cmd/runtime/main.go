@@ -409,7 +409,8 @@ func run() error {
 		Backlog:   signalBacklog,
 	}
 	// One verifier for every public handler that requires a signed caller
-	// (RunSignalsGate/Transition, AppControl/Cancel and EndThread).
+	// (RunSignalsGate/Transition, AppControl/Cancel and EndThread,
+	// SandboxGate/DeliverResult and StopCommand).
 	callerVerifier := &callerauth.Verifier{Registry: callerRegistry, Replay: callerReplay}
 	if err := signalObject.Validate(); err != nil {
 		return fmt.Errorf("runtime: run signals: %w", err)
@@ -471,7 +472,8 @@ func run() error {
 			Keys:      keys,
 			Callers:   callerVerifier,
 		},
-		Sandbox: sandbox,
+		Sandbox:     sandbox,
+		SandboxGate: &session.Gate{Callers: callerVerifier},
 	}) {
 		registered = registered.Bind(def)
 	}
@@ -550,7 +552,8 @@ func boolEnvDefault(key string, fallback bool) bool {
 // the private key the Restate server signs with. It is deliberately a helper
 // so the endpoint's identity requirement is exercised by a test.
 func newRestateServer(identityKey string) *server.Restate {
-	srv := server.NewRestate()
+	// The SDK logs every invocation's id; keep it to debug lines.
+	srv := server.NewRestate().WithLogger(withoutInvocationIDs(slog.Default().Handler()), true)
 	if identityKey != "" {
 		srv = srv.WithIdentityV1(identityKey)
 	}

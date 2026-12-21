@@ -79,6 +79,7 @@ func startApprovalRun(t *testing.T) *approvalRun {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	return &approvalRun{ing: &ing, js: js, tool: tool}
 }

@@ -3,6 +3,7 @@ package node_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -46,11 +47,11 @@ func TestCreateAssignsAndStagesFiles(t *testing.T) {
 	startDaemon(t, nc, js, node.Config{NodeID: "a", Capacity: 2})
 
 	res := createSession(t, js, proto.CreateMsg{
-		SessionID:   "s1",
-		TenantKey:   testTenantKey,
-		Thread:      "th1",
-		AwakeableID: "aw1",
-		Files:       []proto.StageFile{{ObjectKey: "uploads/s1/a.csv", Path: "a.csv"}},
+		SessionID: "s1",
+		TenantKey: testTenantKey,
+		Thread:    "th1",
+		CommandID: "aw1",
+		Files:     []proto.StageFile{{ObjectKey: "uploads/s1/a.csv", Path: "a.csv"}},
 	})
 	if res.Kind != proto.ResultAssigned {
 		t.Errorf("kind = %q, want %q", res.Kind, proto.ResultAssigned)
@@ -58,8 +59,8 @@ func TestCreateAssignsAndStagesFiles(t *testing.T) {
 	if res.NodeID != "a" {
 		t.Errorf("node id = %q, want %q", res.NodeID, "a")
 	}
-	if res.AwakeableID != "aw1" {
-		t.Errorf("awakeable id = %q, want %q", res.AwakeableID, "aw1")
+	if res.CommandID != "aw1" {
+		t.Errorf("command id = %q, want %q", res.CommandID, "aw1")
 	}
 
 	r := command(t, coreNC, "a", "s1", proto.Command{JobID: "j1", Op: proto.OpReadFile, Path: "a.csv"})
@@ -72,8 +73,8 @@ func TestCapacityLimitsClaims(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
-	publishCreate(t, js, proto.CreateMsg{SessionID: "s2", TenantKey: testTenantKey, Thread: "th2", AwakeableID: "aw2"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw1"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "s2", TenantKey: testTenantKey, Thread: "th2", CommandID: "aw2"})
 
 	if _, ok := awaitAssigned(t, js, "s1", 5*time.Second); !ok {
 		t.Fatal("s1 was not assigned")
@@ -95,7 +96,7 @@ func TestCapacityLimitsClaims(t *testing.T) {
 func TestExecStreamsAndTruncates(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw1"})
 
 	var frames atomic.Int64
 	var tagged atomic.Bool
@@ -151,7 +152,7 @@ func TestExecStreamsAndTruncates(t *testing.T) {
 func TestDuplicateJobExecutesOnce(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw1"})
 
 	cmd := proto.Command{
 		JobID: "j3", Op: proto.OpExec,
@@ -172,7 +173,7 @@ func TestDuplicateJobExecutesOnce(t *testing.T) {
 func TestExport(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw1"})
 
 	const content = "<h1>hi</h1>"
 	w := command(t, nc, "n1", "s1", proto.Command{JobID: "j5", Op: proto.OpWriteFile, Path: "out.html", Data: []byte(content)})
@@ -228,9 +229,9 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 	// not well-formed, both leave the work queue for good. A typed key cannot
 	// be malformed, so the tenant case is the raw form a bad publisher could
 	// send; the node refuses it when it decodes the message.
-	publishCreate(t, js, proto.CreateMsg{SessionID: "../escape", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw1"})
+	publishCreate(t, js, proto.CreateMsg{SessionID: "../escape", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw1"})
 	awaitQueueDrained(t, js)
-	badKey := []byte(`{"session_id":"s0","tenant_key":"../t1","thread":"th1","awakeable_id":"aw2"}`)
+	badKey := []byte(`{"session_id":"s0","tenant_key":"../t1","thread":"th1","command_id":"aw2"}`)
 	pctx, pcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer pcancel()
 	if _, err := js.Publish(pctx, proto.SubjCreate, badKey, jetstream.WithMsgID("s0")); err != nil {
@@ -240,7 +241,7 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 
 	// A create with no workspace key is terminated too: the node could stage
 	// no inputs and write no archive, and it must not invent a key.
-	keyless := proto.CreateMsg{SessionID: "s2", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw4"}
+	keyless := proto.CreateMsg{V: proto.ProtocolVersion, SessionID: "s2", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw4"}
 	keylessBody, err := proto.EncodeCreateMsg(keyless)
 	must(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -252,13 +253,13 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 
 	// A create whose key belongs to another thread is terminated as well.
 	publishCreate(t, js, proto.CreateMsg{
-		SessionID: "s3", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw5",
+		SessionID: "s3", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw5",
 		WorkspaceKey: threadKey(t, js, testTenantKey, "th2"),
 	})
 	awaitQueueDrained(t, js)
 
 	// The node is still healthy and claims a valid session afterwards.
-	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", AwakeableID: "aw3"})
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", CommandID: "aw3"})
 
 	for _, cmd := range []proto.Command{
 		{JobID: "j1", Op: proto.OpExport, Path: "../x"},
@@ -278,6 +279,50 @@ func TestInvalidInputsAreRefused(t *testing.T) {
 	}
 	if ack := requestAck(t, nc, "n1", "s1", mismatched); ack.Accepted {
 		t.Error("accepted a command carrying another thread's workspace key")
+	}
+}
+
+// TestUnversionedOrUnnamedInputsAreRefused (R3 Task 16c, M5): a create or a
+// command of another protocol version, and a command with no valid command
+// id, are refused before anything runs.
+func TestUnversionedOrUnnamedInputsAreRefused(t *testing.T) {
+	nc, js := testenv.NATS(t)
+	startDaemon(t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
+
+	for _, v := range []int{0, proto.ProtocolVersion + 1} {
+		cm := proto.CreateMsg{
+			V: v, SessionID: fmt.Sprintf("sv%d", v), TenantKey: testTenantKey, Thread: "th1", CommandID: "c1",
+			WorkspaceKey: threadKey(t, js, testTenantKey, "th1"),
+		}
+		b, err := proto.EncodeCreateMsg(cm)
+		must(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if _, err := js.Publish(ctx, proto.SubjCreate, b, jetstream.WithMsgID(cm.SessionID)); err != nil {
+			cancel()
+			t.Fatalf("publish create: %v", err)
+		}
+		cancel()
+		awaitQueueDrained(t, js)
+		if _, ok := awaitAssigned(t, js, cm.SessionID, time.Second); ok {
+			t.Errorf("a create of protocol version %d was claimed", v)
+		}
+	}
+
+	createSession(t, js, proto.CreateMsg{SessionID: "s1", TenantKey: testTenantKey, Thread: "th1", CommandID: "c1"})
+	for name, cmd := range map[string]proto.Command{
+		"version 0":          {V: 0, JobID: "j1", SessionID: "s1", CommandID: "c2", Op: proto.OpList},
+		"version too new":    {V: proto.ProtocolVersion + 1, JobID: "j2", SessionID: "s1", CommandID: "c3", Op: proto.OpList},
+		"no command id":      {V: proto.ProtocolVersion, JobID: "j3", SessionID: "s1", Op: proto.OpList},
+		"invalid command id": {V: proto.ProtocolVersion, JobID: "j4", SessionID: "s1", CommandID: "../c", Op: proto.OpList},
+	} {
+		b, err := proto.EncodeCommand(cmd)
+		must(t, err)
+		if ack := requestRaw(t, nc, "n1", "s1", b); ack.Accepted {
+			t.Errorf("accepted a command with %s", name)
+		}
+	}
+	if r := command(t, nc, "n1", "s1", proto.Command{JobID: "j5", Op: proto.OpList}); r.V != proto.ProtocolVersion || r.CommandID != "cmd-j5" {
+		t.Errorf("result version %d, command id %q; want %d and the command's own", r.V, r.CommandID, proto.ProtocolVersion)
 	}
 }
 
@@ -400,6 +445,9 @@ func threadKey(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thre
 
 func publishCreate(t *testing.T, js jetstream.JetStream, msg proto.CreateMsg) {
 	t.Helper()
+	if msg.V == 0 {
+		msg.V = proto.ProtocolVersion
+	}
 	if msg.WorkspaceKey == nil && !msg.TenantKey.IsZero() && natsx.ValidID(msg.Thread) {
 		msg.WorkspaceKey = threadKey(t, js, msg.TenantKey, msg.Thread)
 	}
@@ -456,6 +504,7 @@ func awaitAssigned(t *testing.T, js jetstream.JetStream, sid string, d time.Dura
 func command(t *testing.T, nc *nats.Conn, nodeID, sid string, cmd proto.Command) proto.Result {
 	t.Helper()
 	cmd.SessionID = sid
+	cmd = versioned(cmd)
 
 	sub, err := nc.SubscribeSync(proto.SubjResult(nodeID, sid))
 	must(t, err)
@@ -522,11 +571,29 @@ func awaitQueueDrained(t *testing.T, js jetstream.JetStream) {
 func requestAck(t *testing.T, nc *nats.Conn, nodeID, sid string, cmd proto.Command) proto.Ack {
 	t.Helper()
 	cmd.SessionID = sid
-	b, err := proto.EncodeCommand(cmd)
+	b, err := proto.EncodeCommand(versioned(cmd))
 	must(t, err)
+	return requestRaw(t, nc, nodeID, sid, b)
+}
+
+// versioned fills a test command's protocol version and command id when the
+// test left them out.
+func versioned(cmd proto.Command) proto.Command {
+	if cmd.V == 0 {
+		cmd.V = proto.ProtocolVersion
+	}
+	if cmd.CommandID == "" {
+		cmd.CommandID = "cmd-" + strings.ReplaceAll(cmd.JobID, "/", "-")
+	}
+	return cmd
+}
+
+// requestRaw sends raw command bytes and returns the node's reply.
+func requestRaw(t *testing.T, nc *nats.Conn, nodeID, sid string, b []byte) proto.Ack {
+	t.Helper()
 	msg, err := nc.Request(proto.SubjCmd(nodeID, sid), b, 5*time.Second)
 	if err != nil {
-		t.Fatalf("command %s: %v", cmd.JobID, err)
+		t.Fatalf("command: %v", err)
 	}
 	var ack proto.Ack
 	must(t, json.Unmarshal(msg.Data, &ack))

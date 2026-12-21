@@ -185,12 +185,13 @@ func startOutputWorld(t *testing.T, grants *outputgrant.Uploader) *outputWorld {
 		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	)
 
 	base := t.TempDir()
 	startInputDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2}, node.NewLocalManager(base))
 	waitInputNode(ctx, t, js, "n1")
-	startInputBridge(ctx, t, js, nc, inputIngress{&ing}, events.NewPublisher(js))
+	startInputBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	gw := startE2EGateway(t, apigw.Config{
 		DevAuth:      true,

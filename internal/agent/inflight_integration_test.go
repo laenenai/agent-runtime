@@ -17,6 +17,8 @@ import (
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/agent"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -35,6 +37,11 @@ func startInflightStopper(ctx context.Context, t *testing.T, watcher *controls.W
 	t.Helper()
 	switches, stop := watcher.Subscribe()
 	t.Cleanup(stop)
+	// The runtime's own ingress signs as runtime-internal, the caller
+	// SandboxGate/StopCommand and RunSignalsGate/Transition list.
+	rt := *ing
+	rt.Caller = callerauthtest.Signer(callerauth.RoleRuntimeInternal)
+	ing = &rt
 	go func() {
 		for {
 			select {
@@ -214,11 +221,12 @@ func TestStopToolMidCallInterruptsSandbox(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	w.Ingress = &ing
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 	startInflightStopper(ctx, t, watcher, &ing)
 
 	var send agent.SendOutput
@@ -295,6 +303,7 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	w.Ingress = &ing
 	startInflightStopper(ctx, t, watcher, &ing)
@@ -395,11 +404,12 @@ func TestKillRunsCancelsRunningRuns(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	w.Ingress = &ing
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 3})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 	startInflightStopper(ctx, t, watcher, &ing)
 
 	sends := make(map[string]agent.SendOutput, 3)
@@ -491,6 +501,7 @@ func TestPendingApprovalDeniedWhenToolStopped(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	w.Ingress = &ing
 	startInflightStopper(ctx, t, watcher, &ing)

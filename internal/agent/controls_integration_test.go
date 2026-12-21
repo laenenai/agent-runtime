@@ -275,6 +275,7 @@ func TestRunRefusedBeforeControlsReady(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "hello")
@@ -312,6 +313,7 @@ func TestRunsStoppedForTenant(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "hello")
@@ -352,6 +354,7 @@ func TestStopModelEndsRun(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "hello")
@@ -398,6 +401,7 @@ func TestStoppedToolHiddenFromModel(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "use a tool", "closed-skill")
@@ -460,6 +464,7 @@ func TestStoppedToolCallReturnsErrorResult(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "call the tool")
@@ -511,6 +516,7 @@ func TestStoppedSkillCannotActivate(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "activate the skill", "closed-skill")
@@ -619,6 +625,7 @@ func TestReplaySeesSameDecision(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "call both tools")
@@ -671,6 +678,7 @@ func TestControlAppliedEventOnce(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	runID := sendControlRun(ctx, t, &ing, "call it twice")

@@ -1,8 +1,9 @@
 // Package callerauthtest gives tests fixed caller keys and a registry that
 // trusts them, as production's: apigw may call RunSignalsGate/Transition,
 // AppControl/Cancel, AppControl/EndThread and every ThreadGate handler;
-// runtime-internal may call
-// RunSignalsGate/Transition; bridge may call nothing. The keys are generated once per test binary and
+// runtime-internal may call RunSignalsGate/Transition and
+// SandboxGate/StopCommand; bridge may call SandboxGate/DeliverResult and
+// SandboxGate/GetAssignment. The keys are generated once per test binary and
 // never leave it.
 package callerauthtest
 
@@ -24,6 +25,10 @@ var (
 	ThreadCreateThreadAudience = callerauth.Audience("ThreadGate", "CreateThread")
 	ThreadPutSettingsAudience  = callerauth.Audience("ThreadGate", "PutSettings")
 	ThreadClaimAudience        = callerauth.Audience("ThreadGate", "Claim")
+	// The SandboxGate handlers (R3 Task 16c).
+	DeliverResultAudience = callerauth.Audience("SandboxGate", "DeliverResult")
+	GetAssignmentAudience = callerauth.Audience("SandboxGate", "GetAssignment")
+	StopCommandAudience   = callerauth.Audience("SandboxGate", "StopCommand")
 )
 
 var (
@@ -48,8 +53,8 @@ func setup() {
 			TransitionAudience, CancelAudience, EndThreadAudience,
 			ThreadSendAudience, ThreadEndAudience, ThreadCreateThreadAudience, ThreadPutSettingsAudience, ThreadClaimAudience,
 		},
-		callerauth.RoleRuntimeInternal: {TransitionAudience},
-		callerauth.RoleBridge:          nil,
+		callerauth.RoleRuntimeInternal: {TransitionAudience, StopCommandAudience},
+		callerauth.RoleBridge:          {DeliverResultAudience, GetAssignmentAudience},
 	}, signers[callerauth.RoleAPIGW], signers[callerauth.RoleRuntimeInternal], signers[callerauth.RoleBridge])
 }
 

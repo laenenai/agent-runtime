@@ -9,6 +9,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
+	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 )
 
 // requiredCallers is what a production registry must allow: every public
@@ -23,6 +24,9 @@ func requiredCallers() []struct {
 		aud  string
 	}{
 		{callerauth.RoleRuntimeInternal, runsignals.TransitionAudience},
+		{callerauth.RoleRuntimeInternal, session.StopCommandAudience},
+		{callerauth.RoleBridge, session.DeliverResultAudience},
+		{callerauth.RoleBridge, session.GetAssignmentAudience},
 		{callerauth.RoleAPIGW, runsignals.TransitionAudience},
 		{callerauth.RoleAPIGW, callerauth.Audience("AppControl", "Cancel")},
 		{callerauth.RoleAPIGW, callerauth.Audience("AppControl", "EndThread")},
@@ -38,7 +42,7 @@ func requiredCallers() []struct {
 // handlers each role's process actually calls. A registry that lists any other
 // pair, or an aud no role calls, stops the runtime, in production and in
 // development: a bridge or runtime-internal key listed for ThreadGate/Send
-// could start a run as any tenant. bridge calls nothing yet.
+// could start a run as any tenant.
 func permittedCallers() map[callerauth.Role]map[string]bool {
 	return map[callerauth.Role]map[string]bool{
 		callerauth.RoleAPIGW: {
@@ -53,8 +57,12 @@ func permittedCallers() map[callerauth.Role]map[string]bool {
 		},
 		callerauth.RoleRuntimeInternal: {
 			runsignals.TransitionAudience: true,
+			session.StopCommandAudience:   true,
 		},
-		callerauth.RoleBridge: {},
+		callerauth.RoleBridge: {
+			session.DeliverResultAudience: true,
+			session.GetAssignmentAudience: true,
+		},
 	}
 }
 
@@ -72,19 +80,32 @@ func checkPermittedCallers(registry *callerauth.Registry) error {
 	return nil
 }
 
+// exclusiveCallers names the handlers a production registry may list for
+// one caller only: the sandbox gate's (R3 Task 16c). Another role there would
+// let a leaked key of that role deliver results or stop commands.
+// permittedCallers already implies it; this check states it on its own, so
+// widening permittedCallers cannot widen the sandbox gate by accident.
+func exclusiveCallers() map[string]callerauth.Role {
+	return map[string]callerauth.Role{
+		session.DeliverResultAudience: callerauth.RoleBridge,
+		session.GetAssignmentAudience: callerauth.RoleBridge,
+		session.StopCommandAudience:   callerauth.RoleRuntimeInternal,
+	}
+}
+
 // devRuntimeKID is the kid of the ephemeral runtime-internal key a
 // development runtime makes when no caller key is configured.
 const devRuntimeKID = "dev-ephemeral-runtime"
 
 // loadCallerAuth loads the runtime's caller identity (role runtime-internal,
 // for its own goroutines' ingress calls) and the caller registry
-// RunSignalsGate/Transition, AppControl and ThreadGate verify against. Production fails
-// closed: a missing or empty registry, one that does not list every
-// requiredCallers entry, or a missing runtime key stops start-up. A development
-// runtime with no registry configured makes an ephemeral runtime-internal key
-// and trusts only it, so its own goroutines work and every other caller
-// (apigw included) is refused until CALLER_REGISTRY_FILE is set (dev.sh sets
-// it).
+// RunSignalsGate/Transition, AppControl, ThreadGate and SandboxGate verify
+// against. Production fails closed: a missing or empty registry, one that does
+// not list every requiredCallers entry, or a missing runtime key stops
+// start-up. A development runtime with no registry configured makes an
+// ephemeral runtime-internal key and trusts only it, so its own goroutines
+// work and every other caller (apigw and the bridge included) is refused until
+// CALLER_REGISTRY_FILE is set (dev.sh sets it).
 func loadCallerAuth(ctx context.Context, production bool) (*callerauth.Signer, *callerauth.Registry, error) {
 	signer, err := callerauth.LoadSignerFromEnv(ctx, callerauth.RoleRuntimeInternal)
 	if err != nil {
@@ -109,6 +130,13 @@ func loadCallerAuth(ctx context.Context, production bool) (*callerauth.Signer, *
 				return nil, nil, fmt.Errorf("runtime: the caller registry does not list %s for %s", need.role, need.aud)
 			}
 		}
+		for aud, only := range exclusiveCallers() {
+			for _, role := range callerauth.Roles() {
+				if role != only && registry.Allows(role, aud) {
+					return nil, nil, fmt.Errorf("runtime: the caller registry lists %s for %s, which only %s may call", role, aud, only)
+				}
+			}
+		}
 		return signer, registry, nil
 	}
 	if registry.Empty() {
@@ -119,7 +147,7 @@ func loadCallerAuth(ctx context.Context, production bool) (*callerauth.Signer, *
 			}
 		}
 		registry, err = callerauth.RegistryFor(map[callerauth.Role][]string{
-			callerauth.RoleRuntimeInternal: {runsignals.TransitionAudience},
+			callerauth.RoleRuntimeInternal: {runsignals.TransitionAudience, session.StopCommandAudience},
 		}, signer)
 		if err != nil {
 			return nil, nil, fmt.Errorf("runtime: caller registry: %w", err)
@@ -127,7 +155,7 @@ func loadCallerAuth(ctx context.Context, production bool) (*callerauth.Signer, *
 		if err := checkPermittedCallers(registry); err != nil {
 			return nil, nil, err
 		}
-		slog.Warn("runtime: no caller registry; RunSignals/Transition trusts only this runtime's own key and refuses apigw",
+		slog.Warn("runtime: no caller registry; the signed handlers trust only this runtime's own key and refuse apigw and the bridge",
 			"setting", callerauth.EnvRegistryFile)
 		return signer, registry, nil
 	}

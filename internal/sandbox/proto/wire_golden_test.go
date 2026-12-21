@@ -34,11 +34,12 @@ func TestWireEncodingGolden(t *testing.T) {
 	key := proto.NewThreadKey(dek, wrapped)
 
 	create, err := proto.EncodeCreateMsg(proto.CreateMsg{
+		V:            proto.ProtocolVersion,
 		SessionID:    "s1",
 		TenantKey:    tenancy.KeyFor("https://issuer.test", "t1"),
 		Thread:       "th1",
 		Image:        "base",
-		AwakeableID:  "aw1",
+		CommandID:    "c1",
 		IdleTimeout:  30 * time.Second,
 		MaxLifetime:  time.Hour,
 		ExpiresAt:    time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
@@ -50,11 +51,12 @@ func TestWireEncodingGolden(t *testing.T) {
 	}
 
 	command, err := proto.EncodeCommand(proto.Command{
+		V:            proto.ProtocolVersion,
 		JobID:        "j1",
 		SessionID:    "s1",
 		Thread:       "th1",
 		RunID:        "r1",
-		AwakeableID:  "aw1",
+		CommandID:    "c1",
 		Op:           proto.OpExec,
 		Exec:         &proto.ExecRequest{Lang: "bash", Code: "echo hi", TimeoutSec: 5},
 		WorkspaceKey: key,
@@ -80,15 +82,32 @@ func TestWireEncodingGolden(t *testing.T) {
 		t.Fatalf("marshal FileInfo: %v", err)
 	}
 
+	result, err := json.Marshal(proto.Result{
+		V:         proto.ProtocolVersion,
+		Kind:      proto.ResultCommand,
+		NodeID:    "n1",
+		JobID:     "j1",
+		SessionID: "s1",
+		CommandID: "c1",
+	})
+	if err != nil {
+		t.Fatalf("marshal Result: %v", err)
+	}
+
 	got := map[string]string{
+		"result":  string(result),
 		"create":  string(create),
 		"command": string(command),
 		"frame":   string(frame),
 		"files":   string(files),
 	}
 	want := map[string]string{
-		"create":  `{"session_id":"s1","tenant_key":"tn_97746df1b37a797ab3d8db2f126a998e","thread":"th1","image":"base","app_name":"","awakeable_id":"aw1","idle_timeout":30000000000,"max_lifetime":3600000000000,"expires_at":"2026-12-18T12:00:00Z","files":[{"object_key":"obj/1","path":"a.txt"}],"workspace_key":{"dek":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","wrapped":"AQAAAAh0ZW5hbnQtMQAAAAEAAAAIdGhyZWFkLTEAAAAIbG9jYWwvdjEAAAARZ29sZGVuLWNpcGhlcnRleHQ"}}`,
-		"command": `{"job_id":"j1","session_id":"s1","thread":"th1","run_id":"r1","awakeable_id":"aw1","op":"exec","exec":{"lang":"bash","code":"echo hi","timeout_sec":5},"workspace_key":{"dek":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","wrapped":"AQAAAAh0ZW5hbnQtMQAAAAEAAAAIdGhyZWFkLTEAAAAIbG9jYWwvdjEAAAARZ29sZGVuLWNpcGhlcnRleHQ"}}`,
+		// The node echoes the command id it was given; it never sees an
+		// awakeable id. Every message carries the protocol version
+		// (R3 Task 16c).
+		"result":  `{"v":1,"kind":"command","node_id":"n1","job_id":"j1","session_id":"s1","command_id":"c1"}`,
+		"create":  `{"v":1,"session_id":"s1","tenant_key":"tn_97746df1b37a797ab3d8db2f126a998e","thread":"th1","image":"base","app_name":"","command_id":"c1","idle_timeout":30000000000,"max_lifetime":3600000000000,"expires_at":"2026-12-18T12:00:00Z","files":[{"object_key":"obj/1","path":"a.txt"}],"workspace_key":{"dek":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","wrapped":"AQAAAAh0ZW5hbnQtMQAAAAEAAAAIdGhyZWFkLTEAAAAIbG9jYWwvdjEAAAARZ29sZGVuLWNpcGhlcnRleHQ"}}`,
+		"command": `{"v":1,"job_id":"j1","session_id":"s1","thread":"th1","run_id":"r1","command_id":"c1","op":"exec","exec":{"lang":"bash","code":"echo hi","timeout_sec":5},"workspace_key":{"dek":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","wrapped":"AQAAAAh0ZW5hbnQtMQAAAAEAAAAIdGhyZWFkLTEAAAAIbG9jYWwvdjEAAAARZ29sZGVuLWNpcGhlcnRleHQ"}}`,
 		"frame":   `{"stream":"stdout","data":"hello","exit":{"code":0}}`,
 		"files":   `[{"path":"a.txt","size":3,"mod_time":"2026-12-18T12:00:00Z"}]`,
 	}

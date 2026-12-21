@@ -21,10 +21,11 @@
 #                                      Restate handler calls with (mode 0600)
 #   caller-runtime.pem                 the same for cmd/runtime's own
 #                                      goroutines (role runtime-internal)
-#   caller-bridge.pem                  reserved for cmd/bridge (Task 16c)
+#   caller-bridge.pem                  the same for cmd/bridge's result
+#                                      delivery (role bridge)
 #   caller-registry.json               the caller registry cmd/runtime
-#                                      verifies RunSignalsGate/Transition and
-#                                      AppControl against
+#                                      verifies RunSignalsGate/Transition,
+#                                      AppControl and SandboxGate against
 #                                      (public keys only)
 set -euo pipefail
 
@@ -184,8 +185,8 @@ done
 cat >"$certs_dir/caller-registry.json" <<EOF
 {"callers":{
   "apigw":{"keys":{"dev-apigw-1":"$(caller_x "$certs_dir/caller-apigw.pem")"},"allow":["RunSignalsGate/Transition","AppControl/Cancel","AppControl/EndThread","ThreadGate/Send","ThreadGate/End","ThreadGate/CreateThread","ThreadGate/PutSettings","ThreadGate/Claim"]},
-  "runtime-internal":{"keys":{"dev-runtime-1":"$(caller_x "$certs_dir/caller-runtime.pem")"},"allow":["RunSignalsGate/Transition"]},
-  "bridge":{"keys":{"dev-bridge-1":"$(caller_x "$certs_dir/caller-bridge.pem")"},"allow":[]}
+  "runtime-internal":{"keys":{"dev-runtime-1":"$(caller_x "$certs_dir/caller-runtime.pem")"},"allow":["RunSignalsGate/Transition","SandboxGate/StopCommand"]},
+  "bridge":{"keys":{"dev-bridge-1":"$(caller_x "$certs_dir/caller-bridge.pem")"},"allow":["SandboxGate/DeliverResult","SandboxGate/GetAssignment"]}
 }}
 EOF
 chmod 644 "$certs_dir/caller-registry.json"

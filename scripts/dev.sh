@@ -517,7 +517,9 @@ if ! (
   exit 1
 fi
 
-spawn bridge build/bin/bridge --nats-url "$nats_url" \
+spawn bridge env CALLER_SIGNING_KEY_FILE="$certs_dir/caller-bridge.pem" \
+  CALLER_SIGNING_KID=dev-bridge-1 \
+  build/bin/bridge --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user bridge --nats-password "$nats_bridge_password" \
   --restate-ingress "$ingress_url"
 spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \

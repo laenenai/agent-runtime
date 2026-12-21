@@ -126,6 +126,107 @@ until now only a runbook query showed it.
   (`build/dev/secrets/restate-query-proxy.token`) and starts both; the proxy
   is on `127.0.0.1:19071` (`AR_RESTATE_QUERY_PROXY_PORT`). In dev the
   runtime can still reach the admin port 19070 directly.
+### Sandbox results can't be forged; no awakeable id leaves Restate (R3 Task 16c)
+
+Until now the public `SandboxSession/GetAssignment` answered the awakeable a
+sandbox command waits on and its cancel awakeable, each node received the
+awakeable id and echoed it, and the bridge and the in-flight stopper resolved
+them through the ingress. Anyone at the ingress could read an id and complete
+or cancel a command with any result.
+
+- **Node protocol version 1; upgrade runtime, bridge and every sandboxd in
+  lockstep.** Every `CreateMsg`, `Command` and `Result` now carries `"v": 1`
+  (`proto.ProtocolVersion`); sandboxd refuses a create or command of any other
+  version, and the bridge terminates a result of any other version. The
+  `awakeable_id` fields are replaced by `command_id`: an opaque random id
+  (128 bits, hex) the session stores and the node echoes. sandboxd refuses a
+  command without a valid `command_id` before running anything. A backstop
+  expiry now names the claim that created the sandbox (`command_id` of the
+  claim), and the session refuses a late expiry of an earlier sandbox.
+- **Drain before upgrading.** Stop new runs and wait until no `Run/Run`
+  invocation and no `SandboxSession` invocation (`Ensure`, `Do`, `Archive`,
+  `Destroy`, `Expire`, `Interrupt`) is running (`restate invocations list`).
+  Their journals change (below): the run's `CurrentImage` read and `Run/Cancel`
+  call other handlers, and the session's waits use other journal entries, so
+  an invocation that resumes on the new code fails its replay. A stuck one
+  must be cancelled and its run retried.
+- **The bridge signs.** `cmd/bridge` now needs the `bridge` caller key
+  (`CALLER_SIGNING_KEY_FILE` + `CALLER_SIGNING_KID`, or
+  `CALLER_SIGNING_KEY_BAO`; under `RUNTIME_ENV=production` it refuses to start
+  without one). The runtime's production registry must list `bridge` for
+  `SandboxGate/DeliverResult` and `SandboxGate/GetAssignment` and
+  `runtime-internal` for `SandboxGate/StopCommand`, and may list no other
+  caller for those three (production refuses to start otherwise).
+  `scripts/dev-certs.sh` writes this into
+  `build/dev/certs/caller-registry.json`, which it rewrites on every
+  `mise run dev`, and `scripts/dev.sh` gives the bridge its dev key.
+- **New public, signed, unkeyed `SandboxGate`; every `SandboxSession` handler
+  is ingress-private.** **Re-register after upgrade.**
+  - `DeliverResult({session_id, node_id, result})` (caller `bridge`, token key
+    = session id) forwards an expiry to `SandboxSession/MarkExpired` and any
+    other result to `SandboxSession/DeliverResult`, which re-reads the
+    assignment, verifies node, session, status and command id inside Restate
+    and only then wakes the waiting handler. A stale result (no command
+    waiting, or another one: late after a timeout, a redelivery after a
+    success, a late expiry) answers 409 and the bridge acks it at info
+    (`reason=stale`); a result that does not fit the session answers 422 and
+    the bridge acks it and logs a security event. The bridge calls it with the
+    idempotency key `result:` + hex SHA-256 over the length-prefixed kid,
+    stream sequence and raw result bytes. The raw result carries the secret
+    command id, so an outsider cannot pre-send an unsigned call under a future
+    key and have Restate cache its 403 for the genuine result (a guessable
+    `result:<kid>:<seq>` would allow exactly that). It retries other failures
+    with a backoff (1 s doubling to 1 min) and dead-letters a result after 50
+    deliveries (an error log `bridge: dead letter`; the consumer's
+    `MaxDeliver` is 50).
+  - `GetAssignment({session_id})` (caller `bridge`) answers only node, status
+    and tenant key, for the bridge's frame relay; it kills after about 30 s.
+  - `StopCommand({session_id})` (caller `runtime-internal`) forwards to the
+    private `SandboxSession/StopCommand`, which cancels the running command
+    and queues an `Interrupt` for that command in one step; the in-flight
+    stopper uses it. `Interrupt` now takes the command id and does nothing
+    once a later command started.
+  - The run's `Run/Cancel` calls the new private `SandboxSession/CancelCommand`;
+    `CurrentImage` reads the new private `ImageView`. No handler answers an
+    awakeable id, command id, signal name or invocation id.
+- **The waiting handler listens on named signals, not awakeables.** Ensure,
+  Do and the archive, destroy and interrupt waits wait on
+  `sandbox.result.<command id>` and `sandbox.cancel.<command id>` of their own
+  invocation. Only `DeliverResult` and `CancelCommand` resolve them, from inside
+  Restate; no ingress path reaches a named signal (pinned by
+  `TestNamedSignalNotResolvableFromIngress` against Restate 1.8.1). Payloads
+  are bytes decoded by hand, so a malformed payload is refused instead of
+  panicking in the SDK and wedging the session.
+- **A cancelled Ensure or Do leaves a clean session.** If Restate cancels one
+  while it waits, or around its publish, Do forgets the command and interrupts
+  the node job; Ensure keeps waiting (up to the claim timeout) for the claim it
+  asked for and destroys that sandbox, so no VM is orphaned. Both then return
+  the cancellation.
+- **Backstop archives are fenced by the claim.** sandboxd's backstop now
+  writes the workspace archive to `threads/<thread>/backstop/<claim>.tar.gz`
+  and names it in the expiry, never over `threads/<thread>/workspace.tar.gz`,
+  so an orphaned sandbox of an earlier claim cannot overwrite a newer
+  workspace. The session records the key only from an expiry of its current
+  claim, and the next Ensure restores it before the workspace archive. Older
+  backstop objects stay in the bucket.
+- **Refused signal payloads are alerted on.** A result or cancel signal
+  payload a waiting handler refuses is logged at error and counted in the new
+  `agentruntime.sandbox.signal_refused{reason=undecodable|rejected}`.
+- **Not fixed here.** `Run/Cancel` is still public and unsigned: anyone at the
+  ingress can cancel a run (and so its sandbox command). Signing it is a
+  separate R3 task (16g). Separately, Restate 1.8.1's ingress cancels any
+  invocation whose id is known, through the awakeable endpoint at signal
+  index 1 (pinned by `TestKnownPlatformBehaviourAwakeableIndex1Cancels`); the
+  edge mitigation is its own task. The runtime no longer logs invocation ids
+  above debug.
+
+**Journal changes:** SandboxSession Ensure, Do and every archive, destroy and
+interrupt wait journal a `sandbox.command` Run step (the command id) and
+named-signal entries instead of awakeables; a cancelled Do adds an interrupt
+send; `MarkExpired` takes `{node_id, result}` and `Interrupt` takes
+`{command_id}`. `Run/Cancel` calls `SandboxSession/CancelCommand` where it
+read `GetAssignment` and resolved an awakeable, and `CurrentImage` calls
+`SandboxSession/ImageView` where it called `GetAssignment`.
 
 ### Promise-only cancels stop the run at every step boundary, during approval waits and at the finish
 
@@ -216,8 +317,8 @@ whose approval was never decided.
 - **Upgrade: provision the caller keys before deploying.** Each caller role
   has its own Ed25519 key, separate from the tool signing key:
   `apigw` (held by `cmd/apigw`), `runtime-internal` (held by `cmd/runtime`
-  for its own goroutines) and `bridge` (defined for Task 16c, used by
-  nothing yet). Give `cmd/apigw` and `cmd/runtime` their key
+  for its own goroutines) and `bridge` (held by `cmd/bridge` since Task 16c,
+  above). Give `cmd/apigw` and `cmd/runtime` their key
   (`CALLER_SIGNING_KEY_FILE` + `CALLER_SIGNING_KID`, or
   `CALLER_SIGNING_KEY_BAO`) and `cmd/runtime` the caller registry
   (`CALLER_REGISTRY_FILE` or `CALLER_REGISTRY_BAO`). Under

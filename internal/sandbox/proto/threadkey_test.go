@@ -47,7 +47,7 @@ func TestThreadKeyRoundTrip(t *testing.T) {
 		SessionID:    "s1",
 		TenantKey:    tenancy.KeyFor("https://issuer.test", "t1"),
 		Thread:       "th1",
-		AwakeableID:  "aw1",
+		CommandID:    "aw1",
 		WorkspaceKey: key,
 	}
 	body, err := proto.EncodeCreateMsg(cm)
@@ -128,7 +128,7 @@ func TestThreadKeyNeverRenders(t *testing.T) {
 
 	// A whole message marshalled for a log line or an event must not carry
 	// the key: the wire encoding is a separate, explicit path.
-	cm := proto.CreateMsg{SessionID: "s1", TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", AwakeableID: "aw1", WorkspaceKey: key}
+	cm := proto.CreateMsg{SessionID: "s1", TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", CommandID: "aw1", WorkspaceKey: key}
 	msg, err := json.Marshal(cm)
 	if err != nil {
 		t.Fatalf("marshal create message: %v", err)
@@ -157,7 +157,7 @@ func TestThreadKeyNeverRenders(t *testing.T) {
 func TestDecodeCreateMsgRefusesMalformedKey(t *testing.T) {
 	t.Parallel()
 	key, dek := testKey(t)
-	cm := proto.CreateMsg{SessionID: "s1", TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", AwakeableID: "aw1", WorkspaceKey: key}
+	cm := proto.CreateMsg{SessionID: "s1", TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", CommandID: "aw1", WorkspaceKey: key}
 	body, err := proto.EncodeCreateMsg(cm)
 	if err != nil {
 		t.Fatalf("encode: %v", err)

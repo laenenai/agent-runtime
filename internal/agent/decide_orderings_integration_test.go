@@ -197,6 +197,7 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	)
 	resolver.ing.Store(&ing)
 

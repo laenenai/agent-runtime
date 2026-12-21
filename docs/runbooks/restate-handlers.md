@@ -33,7 +33,7 @@ Restate reads both settings only at registration. After changing either,
     ingress calls, or work its caller redoes (the caller sees the failure).
     A killed callee is a terminal error in a Restate caller that waits on
     it, so a read another handler waits on (Head, Thread/Settings,
-    GetAssignment) never kills: a runtime restart longer than its retries
+    the SandboxSession reads) never kills: a runtime restart longer than its retries
     would fail the caller for good.
   - **Pause**, where a kill part-way through would lose or corrupt state that
     nothing redoes. A paused invocation keeps its journal and resumes once the
@@ -44,7 +44,7 @@ Restate reads both settings only at registration. After changing either,
 | Name | Retries | Then |
 |---|---|---|
 | pause-1h (`restatex.PauseAfterAnHour`) | 500 ms doubling to 1 min, 70 attempts (about 1 h) | pause |
-| kill-read (`restatex.KillReadAfterRetries`) | 200 ms doubling to 5 s, 10 attempts (about 30 s) | kill; only Thread/Capabilities, ThreadIndex/Owner and RunSignals/QueueState, the reads no handler calls |
+| kill-read (`restatex.KillReadAfterRetries`) | 200 ms doubling to 5 s, 10 attempts (about 30 s) | kill; only Thread/Capabilities, ThreadIndex/Owner, RunSignals/QueueState and SandboxGate/GetAssignment, the reads no handler calls |
 | kill-cancel (`agent` `runCancelRetryPolicy`) | 200 ms doubling to 10 s, 20 attempts (about 2.5 min) | kill |
 | kill-control (`agent.AppControlRetryPolicy`) | 200 ms doubling to 30 s, 30 attempts (about 11 min) | kill |
 | kill-run (`agent.RunInvocationRetryPolicy`) | 1 s doubling to 5 min, 2,340 attempts (about 8 days 1 h) | kill |
@@ -88,9 +88,17 @@ Restate reads both settings only at registration. After changing either,
 | ApprovalDelivery | Deliver | public | `cmd/apigw` sends it after the decision CAS | pause-1h | bounds its own resolve attempts; only a runtime that cannot run it retries the invocation, and a kill would leave a decided approval whose run never hears of it |
 | AppControl | Cancel | public, **signed caller** | `cmd/apigw` (app `cancel_run`) | kill-control | after a kill the gateway returns the failure to the app (Kin), whose outbox re-signs the command with a fresh `jti` and the same `seq`; the equal `seq` (a Repeat) redoes every remaining step and answers `stale` only once they are done, which the app takes as "in effect" (contract change P-4, conformance CAN-10) |
 | AppControl | EndThread | public, **signed caller** | `cmd/apigw` (app `end_thread`) | kill-control | as Cancel (P-4): the re-signed command (fresh `jti`, same `seq`) redoes both cancel passes before it answers |
-| SandboxSession | GetAssignment | public | `cmd/bridge` and the runtime's in-flight stopper (also the run, from Restate) | pause-1h | read only, but the run waits on it from inside its invocation: a kill would fail the run |
-| SandboxSession | MarkExpired | public | `cmd/bridge` | pause-1h | records the backstop's expiry; a lost one leaves the session thinking the VM is alive |
-| SandboxSession | Interrupt | public | the runtime's in-flight stopper (also the run, from Restate) | pause-1h | changes session state; holds the object's lock |
+| SandboxGate | DeliverResult | public, **signed caller** | `cmd/bridge`, one call per node result (idempotency key `result:` + hex SHA-256 over the length-prefixed kid, stream sequence and raw result bytes: the raw result carries the secret command id, so an outsider cannot squat the key with a refusal Restate would cache for a day), with the node its result subject named. Unkeyed: it verifies the caller at admission, then forwards an expiry to `SandboxSession/MarkExpired` and any other result to `SandboxSession/DeliverResult` | pause-1h | a kill after the forward was journaled loses only the bridge's answer; the bridge redelivers, and a result already delivered is refused as stale (409) once the command finished |
+| SandboxGate | GetAssignment | public, **signed caller** | `cmd/bridge`'s frame relay. Unkeyed: verifies at admission, then reads `SandboxSession/RelayView` (node, status, tenant key only) | kill-read | read only, and only the ingress calls it: the bridge reads again on the next frame |
+| SandboxGate | StopCommand | public, **signed caller** | the runtime's in-flight stopper. Unkeyed: verifies at admission, then forwards to `SandboxSession/StopCommand` | pause-1h | as DeliverResult; the stopper's next switch stops again |
+| SandboxSession | GetAssignment | private | tests and operators, from Restate; the assignment without command id, waiting invocation or claim | pause-1h | read only; follows the rule for reads a handler may call |
+| SandboxSession | RelayView | private | called only by `SandboxGate/GetAssignment` | pause-1h | read only, but the gate waits on it |
+| SandboxSession | ImageView | private | the run (`CurrentImage`), from Restate: image and status only | pause-1h | read only, but the run waits on it from inside its invocation: a kill would fail the run |
+| SandboxSession | DeliverResult | private | called only by `SandboxGate/DeliverResult`. Shared (Ensure and Do hold the lock while they wait): re-reads the assignment, verifies node, session, status and command id, then resolves the waiting invocation's named result signal | pause-1h | a kill loses a verified result; the command would wait out its timeout |
+| SandboxSession | CancelCommand | private | the run's `Run/Cancel`, from Restate. Shared: resolves the running command's named cancel signal | pause-1h | a kill loses the cancel; the run's own cancel check still stops it after the command |
+| SandboxSession | StopCommand | private | called only by `SandboxGate/StopCommand`. Shared: resolves the running command's cancel signal and queues an `Interrupt` for that command | pause-1h | a kill loses the stop; the command runs to its timeout |
+| SandboxSession | MarkExpired | private | called only by `SandboxGate/DeliverResult`, for a backstop expiry from the node the active sandbox runs on, naming the claim that created it (verified here) | pause-1h | records the backstop's expiry; a lost one leaves the session thinking the VM is alive |
+| SandboxSession | Interrupt | private | the run, from Restate, and `SandboxSession/StopCommand` (a queued send, with the command id; it does nothing once a later command started) | pause-1h | changes session state; holds the object's lock |
 | SandboxSession | Ensure | private | called only by the run | pause-1h | creates or restores the VM; a kill part-way leaks a VM the session does not know |
 | SandboxSession | Do | private | called only by the run | pause-1h | runs one command under the session's counter |
 | SandboxSession | Archive | private | called by the run and `Thread/End` | pause-1h | saves the workspace |
@@ -100,7 +108,7 @@ Restate reads both settings only at registration. After changing either,
 
 ## Signed callers
 
-A public handler that changes approval, control or thread state accepts a call only
+A public handler that changes approval, control, thread or sandbox state accepts a call only
 from a signed internal caller ([caller-keys.md](caller-keys.md)): the ingress
 is reachable from the private network, which is not a security boundary.
 Public means signed for every such handler. The check runs at admission, in
@@ -114,6 +122,9 @@ an object's lock.
 | AppControl/EndThread | `apigw` | empty (unkeyed) | as above |
 | ThreadGate/Send, ThreadGate/End, ThreadGate/CreateThread, ThreadGate/PutSettings | `apigw` | the target Thread object key (the input's `thread_key`) | as above |
 | ThreadGate/Claim | `apigw` | the target ThreadIndex object key, the internal thread id (the input's `thread_id`) | as above |
+| SandboxGate/DeliverResult | `bridge` only | the target SandboxSession key (the input's `session_id`) | as above. A result the session then refuses changes nothing: 409 `sandbox result stale` (no command waiting, or another one; the bridge acks it at info) or 422 `sandbox result refused` (wrong node, session, status or kind; the bridge acks it and logs a security event) |
+| SandboxGate/GetAssignment | `bridge` only | the target SandboxSession key | as above |
+| SandboxGate/StopCommand | `runtime-internal` only (in-flight stopper) | the target SandboxSession key | as above |
 | RunSignals/TransitionInternal | Restate handlers only (the run, `Run/Abandon`, `AppControl`, the gate): ingress-private | none | 4xx from the ingress |
 | Thread/Send, End, CreateThread, PutSettings; ThreadIndex/Claim | `ThreadGate` only: ingress-private | none | 4xx from the ingress |
 
@@ -126,12 +137,22 @@ forwarded call) can be inspected for as long as the Thread invocation it
 started.
 
 Still public and unsigned: the reads `Thread/Settings`,
-`Thread/Capabilities` and `ThreadIndex/Owner`; `Run/Cancel`, `Run/Abandon`,
-`ApprovalDelivery/Deliver`, `SandboxSession/*` (16c) and
+`Thread/Capabilities` and `ThreadIndex/Owner`; `Run/Cancel` (signing it is
+R3 Task 16g), `Run/Abandon`, `ApprovalDelivery/Deliver` and
 `RunSignals/QueueState`. Every Thread and ThreadIndex handler that changes
-state is private behind the signed `ThreadGate` (16d). A continuation still
-acts only on a decided approval record that matches it (K1), as defence in
-depth.
+state is private behind the signed `ThreadGate` (16d), and every
+`SandboxSession` handler is private behind the signed `SandboxGate` (16c). A
+continuation still acts only on a decided approval record that matches it
+(K1), as defence in depth.
+
+**Alert on refused callers.** A refusal of a genuine caller (a key not in the
+registry, a clock skew past 60 s) stops that caller's work silently from its
+side: the bridge retries and finally dead-letters results. Alert on any
+`agentruntime.callerauth.verify{outcome!="ok"}` and on the bridge's
+`bridge: dead letter` error log. Alert as well on any
+`agentruntime.sandbox.signal_refused{reason}` (error log `sandbox: refused a
+signal payload`): only the session's own handlers resolve its signals, so a
+refused payload is a bug or a breach.
 
 Restate 1.8.1 tells a handler nothing trustworthy about its caller (headers
 are whatever the caller sent; `invoked_by` exists only in the admin SQL

@@ -28,7 +28,7 @@ type entry struct {
 //	  "apigw": {"keys": {"<kid>": "<base64url Ed25519 public key>"},
 //	            "allow": ["RunSignals/Transition"]},
 //	  "runtime-internal": {...},
-//	  "bridge": {"keys": {...}, "allow": []}}}
+//	  "bridge": {"keys": {...}, "allow": ["SandboxGate/DeliverResult"]}}}
 //
 // A caller may have at most two keys (rotation), every caller must be a known
 // role, and a kid may appear under one caller only.

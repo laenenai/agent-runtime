@@ -7,7 +7,7 @@
 // Every caller role has its own key, separate from every other purpose: the
 // tool-token key (toolauth) signs tokens that apps receive and is never used
 // here. The roles are fixed: apigw (the gateway process), runtime-internal
-// (the runtime's own goroutines) and bridge (reserved for the sandbox bridge).
+// (the runtime's own goroutines) and bridge (the sandbox results bridge).
 //
 // The token travels in the X-Internal-Caller header. Its typ is internal-caller+jwt,
 // distinct from every app-facing typ, and its claims are iss (the caller),
@@ -67,8 +67,8 @@ const (
 	// goroutines (hold sweeper, capability-expiry watcher, in-flight stopper,
 	// abandon sweep).
 	RoleRuntimeInternal Role = "runtime-internal"
-	// RoleBridge is reserved for the sandbox bridge (R3 Task 16c). Nothing
-	// signs with it yet.
+	// RoleBridge is held by cmd/bridge, which delivers sandbox results
+	// through SandboxGate/DeliverResult (R3 Task 16c).
 	RoleBridge Role = "bridge"
 )
 

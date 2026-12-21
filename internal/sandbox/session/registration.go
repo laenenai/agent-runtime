@@ -8,31 +8,52 @@ import (
 
 // sessionStateRetryPolicy is the policy of the SandboxSession handlers that
 // change the session (Ensure, Do, Archive, Interrupt, SetIdleTimeout, Expire,
-// MarkExpired, Destroy): pause after about an hour. A kill part-way through
-// would leave a VM the session no longer knows of, a workspace never archived
-// or a timer generation out of step, and nothing redoes any of them. A paused
-// one keeps the object's lock, so later calls for the same sandbox queue
-// behind it; PausedInvocationsQuery shows it. GetAssignment, a read, pauses
-// too: the run waits on it from inside its invocation, and a killed callee is
-// a terminal error in its caller, so a runtime restart longer than half a
-// minute would fail the run for good.
+// MarkExpired, Destroy) or hand a waiting command its answer (DeliverResult,
+// StopCommand): pause after about an hour. A kill part-way through would
+// leave a VM the session no longer knows of, a workspace never archived, a
+// timer generation out of step or a result lost, and nothing redoes any of
+// them. A paused one keeps the object's lock, so later calls for the same
+// sandbox queue behind it; PausedInvocationsQuery shows it.
+// The reads pause too: the run (ImageView) and the gate wait on them from
+// inside an invocation, and a killed callee is a terminal error in its
+// caller, so a runtime restart longer than half a minute would fail it.
 func sessionStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
 // Definition is the SandboxSession object as the runtime registers it and its
-// retry policy per handler. The bridge calls GetAssignment and MarkExpired and
-// the runtime's in-flight stopper calls GetAssignment and Interrupt through
-// the ingress; every other handler is called only by a run or a thread, or by
-// the session's own timer, so it is private.
+// retry policy per handler. Every handler is ingress-private: callers outside
+// Restate reach the session only through the signed SandboxGate. The reads
+// (GetAssignment, RelayView, ImageView) pause like the other reads a handler
+// waits on.
 func Definition(o *Object) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
-		"GetAssignment":  {Public: true, Retry: sessionStateRetryPolicy()},
-		"MarkExpired":    {Public: true, Retry: sessionStateRetryPolicy()},
-		"Interrupt":      {Public: true, Retry: sessionStateRetryPolicy()},
+		"GetAssignment":  {Retry: sessionStateRetryPolicy()},
+		"RelayView":      {Retry: sessionStateRetryPolicy()},
+		"ImageView":      {Retry: sessionStateRetryPolicy()},
+		"DeliverResult":  {Retry: sessionStateRetryPolicy()},
+		"CancelCommand":  {Retry: sessionStateRetryPolicy()},
+		"StopCommand":    {Retry: sessionStateRetryPolicy()},
+		"MarkExpired":    {Retry: sessionStateRetryPolicy()},
+		"Interrupt":      {Retry: sessionStateRetryPolicy()},
 		"Ensure":         {Retry: sessionStateRetryPolicy()},
 		"Do":             {Retry: sessionStateRetryPolicy()},
 		"Archive":        {Retry: sessionStateRetryPolicy()},
 		"SetIdleTimeout": {Retry: sessionStateRetryPolicy()},
 		"Expire":         {Retry: sessionStateRetryPolicy()},
 		"Destroy":        {Retry: sessionStateRetryPolicy()},
+	})
+}
+
+// GateDefinition is SandboxGate as the runtime registers it. Every handler is
+// public and requires a signed caller (callerauth). DeliverResult and
+// StopCommand pause after about an hour like the object handlers they forward
+// to: a kill after the forward was journaled loses only the caller's answer,
+// and the caller redelivers. GetAssignment, a read only the bridge calls
+// through the ingress, kills after about half a minute; the bridge reads
+// again on the next frame.
+func GateDefinition(g *Gate) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
+		"DeliverResult": {Public: true, Retry: sessionStateRetryPolicy()},
+		"GetAssignment": {Public: true, Retry: restatex.KillReadAfterRetries()},
+		"StopCommand":   {Public: true, Retry: sessionStateRetryPolicy()},
 	})
 }

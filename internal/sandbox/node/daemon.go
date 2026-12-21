@@ -248,8 +248,11 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 	defer span.End()
 
 	// A redelivery for a session this node already holds is still an
-	// assignment request: answer it with the new awakeable and keep the VM.
+	// assignment request: answer it with the new command id and keep the VM.
 	if s := d.session(cm.SessionID); s != nil {
+		s.mu.Lock()
+		s.claimID = cm.CommandID
+		s.mu.Unlock()
 		if err := d.publishAssigned(ctx, cm); err != nil {
 			d.log.Warn("sandboxd: publish assignment", "error", err)
 			_ = msg.NakWithDelay(2 * time.Second)
@@ -297,6 +300,7 @@ func (d *Daemon) createSession(ctx context.Context, msg jetstream.Msg) {
 	now := time.Now()
 	s := &session{
 		id:           cm.SessionID,
+		claimID:      cm.CommandID,
 		tenant:       cm.TenantKey,
 		thread:       cm.Thread,
 		image:        cm.Image,
@@ -513,11 +517,11 @@ func (d *Daemon) runCommand(ctx context.Context, s *session, cmd proto.Command) 
 	defer cancel()
 
 	res := proto.Result{
-		Kind:        proto.ResultCommand,
-		NodeID:      d.cfg.NodeID,
-		JobID:       cmd.JobID,
-		SessionID:   s.id,
-		AwakeableID: cmd.AwakeableID,
+		Kind:      proto.ResultCommand,
+		NodeID:    d.cfg.NodeID,
+		JobID:     cmd.JobID,
+		SessionID: s.id,
+		CommandID: cmd.CommandID,
 	}
 	switch cmd.Op {
 	case proto.OpExec:
@@ -662,7 +666,7 @@ func (d *Daemon) archiveWorkspace(ctx context.Context, s *session, res *proto.Re
 		res.Error = "sandboxd: archive failed"
 		return
 	}
-	key, tooLarge, err := d.writeArchive(ctx, s)
+	key, tooLarge, err := d.writeArchive(ctx, s, archiveObject+s.thread+"/workspace.tar.gz")
 	if err != nil {
 		res.Error = "sandboxd: archive failed"
 		d.log.Warn("sandboxd: archive", "session", s.id, "error", err)
@@ -676,9 +680,10 @@ func (d *Daemon) archiveWorkspace(ctx context.Context, s *session, res *proto.Re
 }
 
 // writeArchive downloads the workspace archive and puts it in the tenant's
-// workspace bucket. It reports tooLarge instead of uploading when the limit is
-// crossed.
-func (d *Daemon) writeArchive(ctx context.Context, s *session) (key string, tooLarge bool, err error) {
+// workspace bucket under key: the thread's workspace archive for a session's
+// OpArchive, the claim-fenced backstop key for the backstop. It reports
+// tooLarge instead of uploading when the limit is crossed.
+func (d *Daemon) writeArchive(ctx context.Context, s *session, key string) (written string, tooLarge bool, err error) {
 	rc, err := s.vm.Envd().Archive(ctx)
 	if err != nil {
 		return "", false, err
@@ -710,7 +715,6 @@ func (d *Daemon) writeArchive(ctx context.Context, s *session) (key string, tooL
 		return "", false, err
 	}
 	defer dek.Destroy()
-	key = archiveObject + s.thread + "/workspace.tar.gz"
 	if _, err := store.Put(ctx, s.tenant, s.thread, key, tmp); err != nil {
 		return "", false, err
 	}
@@ -769,10 +773,10 @@ func (d *Daemon) publishFrame(sid, jobID string, f proto.OutputFrame) {
 // publishAssigned tells the waiting SandboxSession which node claimed it.
 func (d *Daemon) publishAssigned(ctx context.Context, cm proto.CreateMsg) error {
 	return d.publishResult(ctx, cm.SessionID, proto.Result{
-		Kind:        proto.ResultAssigned,
-		NodeID:      d.cfg.NodeID,
-		SessionID:   cm.SessionID,
-		AwakeableID: cm.AwakeableID,
+		Kind:      proto.ResultAssigned,
+		NodeID:    d.cfg.NodeID,
+		SessionID: cm.SessionID,
+		CommandID: cm.CommandID,
 	})
 }
 
@@ -787,6 +791,7 @@ func (d *Daemon) publishResult(ctx context.Context, sid string, res proto.Result
 	if subj == "" {
 		return fmt.Errorf("sandboxd: result subject: %w", natsx.ErrInvalidID)
 	}
+	res.V = proto.ProtocolVersion
 	b, err := json.Marshal(res)
 	if err != nil {
 		return fmt.Errorf("sandboxd: encode result: %w", err)
@@ -873,15 +878,29 @@ func (d *Daemon) expireSession(ctx context.Context, s *session) {
 	// The backstop is expected to lose the race to Restate's timer; WARN is
 	// for the operator, because a run here means a timer did not fire.
 	d.log.Warn("sandboxd: backstop expired sandbox", "session", s.id)
-	if _, _, err := d.writeArchive(ctx, s); err != nil {
+	s.mu.Lock()
+	claim := s.claimID
+	s.mu.Unlock()
+	// The backstop archive is fenced by the claim: the node cannot tell
+	// whether its claim is still the session's, so it never writes the
+	// thread's workspace archive. The session restores this one only when the
+	// expiry naming it is for its current claim.
+	archived := ""
+	if key := proto.BackstopArchiveKey(s.thread, claim); key == "" {
+		d.log.Warn("sandboxd: backstop archive skipped: no valid claim", "session", s.id)
+	} else if _, tooLarge, err := d.writeArchive(ctx, s, key); err != nil {
 		d.log.Warn("sandboxd: backstop archive", "session", s.id, "error", err)
+	} else if !tooLarge {
+		archived = key
 	}
 	d.destroyVM(ctx, s.vm)
 	d.forgetSession(s)
 	if err := d.publishResult(ctx, s.id, proto.Result{
-		Kind:      proto.ResultExpired,
-		NodeID:    d.cfg.NodeID,
-		SessionID: s.id,
+		Kind:       proto.ResultExpired,
+		NodeID:     d.cfg.NodeID,
+		SessionID:  s.id,
+		CommandID:  claim,
+		ArchiveKey: archived,
 	}); err != nil {
 		d.log.Warn("sandboxd: publish expired", "session", s.id, "error", err)
 	}
@@ -1048,7 +1067,11 @@ type session struct {
 	idleTimeout time.Duration
 	maxLifetime time.Duration
 
-	mu           sync.Mutex
+	mu sync.Mutex
+	// claimID is the command id of the claim the session last answered; a
+	// backstop expiry names it, so the session can refuse a late expiry of
+	// an earlier sandbox.
+	claimID      string
 	lastActivity time.Time
 	expiring     bool
 	results      map[string]proto.Result
@@ -1152,8 +1175,10 @@ func validateCreate(cm proto.CreateMsg) error {
 		// An empty image means the backend's default; a set one names a
 		// root filesystem, so it must not be able to name a path elsewhere.
 		return fmt.Errorf("image: %w", natsx.ErrInvalidID)
-	case cm.AwakeableID == "":
-		return errors.New("missing awakeable id")
+	case cm.V != proto.ProtocolVersion:
+		return errors.New("unsupported protocol version")
+	case !natsx.ValidID(cm.CommandID):
+		return fmt.Errorf("command id: %w", natsx.ErrInvalidID)
 	}
 	// The thread's workspace key is not optional: without it the node could
 	// neither stage the session's files nor archive them.
@@ -1188,6 +1213,14 @@ func validateCreate(cm proto.CreateMsg) error {
 // or object key, whose session does not match its subject, or whose operation
 // is unknown.
 func validateCommand(cmd proto.Command, sid, thread string) error {
+	if cmd.V != proto.ProtocolVersion {
+		return errors.New("unsupported protocol version")
+	}
+	// A command whose result could not name it is refused before anything
+	// runs: the session would refuse its result anyway.
+	if !natsx.ValidID(cmd.CommandID) {
+		return fmt.Errorf("command id: %w", natsx.ErrInvalidID)
+	}
 	if !natsx.ValidID(cmd.JobID) {
 		return fmt.Errorf("job id: %w", natsx.ErrInvalidID)
 	}

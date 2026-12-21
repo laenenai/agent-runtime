@@ -1,10 +1,13 @@
 # Caller keys: signed internal callers
 
 `RunSignalsGate/Transition` (which moves approval records),
-`AppControl/Cancel` and `AppControl/EndThread`, and the `ThreadGate` handlers
+`AppControl/Cancel` and `AppControl/EndThread`, the `ThreadGate` handlers
 (`Send`, `End`, `CreateThread`, `PutSettings`, `Claim`: every Thread and
-ThreadIndex write) are public: the gateway and the runtime's own goroutines
-call them through the Restate ingress. The private
+ThreadIndex write), and `SandboxGate/DeliverResult`,
+`SandboxGate/GetAssignment` and `SandboxGate/StopCommand` (which hand a
+sandbox command its result, read a session's relay view, or stop a command)
+are public: the gateway, the bridge and the runtime's own goroutines call them
+through the Restate ingress. The private
 network is not a security boundary, so each accepts a call only when it
 carries a short-lived signature from a caller listed for it. Public means
 signed. The code is `internal/callerauth`.
@@ -17,8 +20,8 @@ and are never the tool signing key (`TOOL_SIGNING_*`).
 | Role | Held by | Signs | Listed for |
 |---|---|---|---|
 | `apigw` | `cmd/apigw` only | app decisions (`Approve`), continuations, `cancel_run`, `end_thread`, every message, thread creation, settings update, thread-id claim and legacy end | `RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread`, `ThreadGate/Send`, `ThreadGate/End`, `ThreadGate/CreateThread`, `ThreadGate/PutSettings`, `ThreadGate/Claim` |
-| `runtime-internal` | `cmd/runtime` (every replica) | its own goroutines: hold sweeper, capability-expiry watcher, in-flight stopper, abandon sweep | `RunSignalsGate/Transition` |
-| `bridge` | reserved for `cmd/bridge` (Task 16c) | nothing yet | nothing yet |
+| `runtime-internal` | `cmd/runtime` (every replica) | its own goroutines: hold sweeper, capability-expiry watcher, in-flight stopper, abandon sweep | `RunSignalsGate/Transition`, `SandboxGate/StopCommand` (its alone) |
+| `bridge` | `cmd/bridge` only | each sandbox node result it delivers and each relay read | `SandboxGate/DeliverResult`, `SandboxGate/GetAssignment` (its alone) |
 
 A leaked `apigw` key cannot sign as `runtime-internal` (a kid belongs to one
 caller, and a public key may appear under one caller only), and a caller can
@@ -45,7 +48,7 @@ Header `X-Internal-Caller`, an Ed25519 compact JWS:
   object or workflow key the call targets; empty for an unkeyed service; for
   a gate, the object key it forwards to: the RunSignals object for
   `RunSignalsGate`, the Thread object or, for `Claim`, the ThreadIndex
-  object for `ThreadGate`), `bh` (base64url
+  object for `ThreadGate`, the SandboxSession object for `SandboxGate`), `bh` (base64url
   SHA-256 of the raw request body), `iat`, `exp` (at most `iat` + 60 s),
   `jti` (128 random bits, base64url).
 
@@ -78,9 +81,12 @@ field, `registry`, holding the same JSON as a string):
   },
   "runtime-internal": {
     "keys": {"runtime-2026-12": "<...>"},
-    "allow": ["RunSignalsGate/Transition"]
+    "allow": ["RunSignalsGate/Transition", "SandboxGate/StopCommand"]
   },
-  "bridge": {"keys": {"bridge-2026-12": "<...>"}, "allow": []}
+  "bridge": {
+    "keys": {"bridge-2026-12": "<...>"},
+    "allow": ["SandboxGate/DeliverResult", "SandboxGate/GetAssignment"]
+  }
 }}
 ```
 
@@ -89,7 +95,8 @@ lists any (caller, handler) pair outside that caller's permitted set
 (`permittedCallers` in `cmd/runtime/callers.go`): `apigw` may be listed for
 `RunSignalsGate/Transition`, `AppControl/Cancel`, `AppControl/EndThread` and
 the five `ThreadGate` handlers, `runtime-internal` for
-`RunSignalsGate/Transition`, and `bridge` for nothing yet. An unknown handler
+`RunSignalsGate/Transition` and `SandboxGate/StopCommand`, and `bridge` for
+`SandboxGate/DeliverResult` and `SandboxGate/GetAssignment`. An unknown handler
 is refused the same way.
 
 Rules, checked at load (a bad registry stops the runtime): only the three
@@ -99,9 +106,14 @@ is `Service/Handler`; unknown fields are refused.
 
 Under `RUNTIME_ENV=production` the runtime refuses to start with no
 registry, an empty one, or without its own key, and with a registry that
-does not list `runtime-internal` for `RunSignalsGate/Transition` and `apigw`
-for `RunSignalsGate/Transition`, `AppControl/Cancel`,
-`AppControl/EndThread` and every `ThreadGate` handler. A development runtime with
+does not list `runtime-internal` for `RunSignalsGate/Transition` and
+`SandboxGate/StopCommand`, `apigw` for `RunSignalsGate/Transition`,
+`AppControl/Cancel`, `AppControl/EndThread` and every `ThreadGate` handler,
+and `bridge` for `SandboxGate/DeliverResult` and `SandboxGate/GetAssignment`,
+or that lists any other caller for those three sandbox gate handlers. The
+bridge, under `RUNTIME_ENV=production`, refuses to start without its key; a
+development bridge without one runs unsigned and every result it delivers is
+refused. A development runtime with
 no registry makes an ephemeral `runtime-internal` key and trusts only it (it
 logs a warning; the gateway's calls are then refused).
 
@@ -121,16 +133,17 @@ logs a warning; the gateway's calls are then refused).
    `CALLER_SIGNING_KEY_BAO` to its path (or, with a mounted secret, a 0600
    file in `CALLER_SIGNING_KEY_FILE` plus `CALLER_SIGNING_KID`). The gateway's
    policy reads the `apigw` key only, the runtime's the `runtime-internal`
-   key only.
+   key only, the bridge's the `bridge` key only.
 3. Write the registry (public keys only) and point `CALLER_REGISTRY_FILE` or
    `CALLER_REGISTRY_BAO` at it on every runtime replica.
-4. Deploy the runtime, register it with Restate, then the gateway.
+4. Deploy the runtime, register it with Restate, then the gateway and the
+   bridge.
 
 Development: `scripts/dev-certs.sh` (run by `mise run dev`) writes
 `build/dev/certs/caller-{apigw,runtime,bridge}.pem` and
 `caller-registry.json` once (kids `dev-apigw-1`, `dev-runtime-1`,
-`dev-bridge-1`), and `scripts/dev.sh` passes them to the runtime and the
-gateway. Delete them to rotate.
+`dev-bridge-1`), and `scripts/dev.sh` passes them to the runtime, the gateway
+and the bridge. Delete them to rotate.
 
 ## Rotation
 

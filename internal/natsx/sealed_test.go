@@ -387,14 +387,14 @@ func TestNodeGetsOnlyItsThreadKeys(t *testing.T) {
 		SessionID:    "sA",
 		TenantKey:    tenantKeyT1,
 		Thread:       "thA",
-		AwakeableID:  "awA",
+		CommandID:    "awA",
 		WorkspaceKey: proto.NewThreadKey(dekA, wrappedA),
 	}
 	createB := proto.CreateMsg{
 		SessionID:    "sB",
 		TenantKey:    tenantKeyT1,
 		Thread:       "thB",
-		AwakeableID:  "awB",
+		CommandID:    "awB",
 		WorkspaceKey: proto.NewThreadKey(dekB, wrappedB),
 	}
 

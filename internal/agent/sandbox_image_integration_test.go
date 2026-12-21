@@ -106,13 +106,14 @@ func startImageRunOpts(
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	if opts.onIngress != nil {
 		opts.onIngress(&ing)
 	}
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	in.Messages = userMessages("go")
 	var out agent.SendOutput
@@ -172,7 +173,7 @@ func TestSkillChoosesSandboxImage(t *testing.T) {
 		t.Errorf("the model did not see the switch notice: %+v", out.Messages)
 	}
 
-	var a session.Assignment
+	var a session.AssignmentView
 	sid := testSandboxID("t1", "s1")
 	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
@@ -221,7 +222,7 @@ func TestSkillImageNotAllowedRefused(t *testing.T) {
 		t.Errorf("the model did not see %q: %+v", want, out.Messages)
 	}
 
-	var a session.Assignment
+	var a session.AssignmentView
 	sid := testSandboxID("t1", "s1")
 	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
@@ -247,7 +248,7 @@ func TestDefaultImageWithoutSkill(t *testing.T) {
 		})
 
 	r.output()
-	var a session.Assignment
+	var a session.AssignmentView
 	sid := testSandboxID("t1", "s1")
 	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
@@ -376,7 +377,7 @@ func TestSkillFilesPresentAfterImageSwitch(t *testing.T) {
 		t.Errorf("the skill's script is not in the switched sandbox: %q", contents)
 	}
 
-	var a session.Assignment
+	var a session.AssignmentView
 	if err := r.ing.Call(r.ctx, "SandboxSession", testSandboxID("t1", "s1"), "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
 	}
@@ -426,7 +427,7 @@ func TestSkillFilesRestagedAfterRecreate(t *testing.T) {
 		t.Errorf("the skill's script is missing after the sandbox was recreated: %q", contents[2])
 	}
 
-	var a session.Assignment
+	var a session.AssignmentView
 	if err := r.ing.Call(r.ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
 	}

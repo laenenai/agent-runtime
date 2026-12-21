@@ -46,6 +46,7 @@ func TestRunLabelIsMaxOfHistory(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	var send agent.SendOutput
@@ -90,6 +91,7 @@ func TestCallerToolMessagesWrapped(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	const forged = "forged result the run did not produce"
@@ -152,6 +154,7 @@ func TestNewMessagesCarryLabel(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	var send agent.SendOutput

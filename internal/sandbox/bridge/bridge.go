@@ -3,25 +3,33 @@
 //
 // A node publishes a result to "sandbox.results.<node>.<sid>", but it may not
 // touch Restate, and it may not address another session's subject. The bridge
-// is the only process that both speaks NATS and speaks Restate: it checks the
-// result against the session's current assignment before resolving the
-// awakeable the session is waiting on. A result that fails any check is a
-// security event: it is logged, acked and never delivered.
+// is the only process that both speaks NATS and speaks Restate: it delivers
+// each result, with the node its subject named, through the signed
+// SandboxGate/DeliverResult (caller role bridge). The session verifies it
+// against its assignment inside Restate (session.VerifyResult) and only then
+// hands it to the waiting handler; the bridge never sees an awakeable id. A
+// result the session refuses is a security event: it is logged, acked and
+// never delivered.
 //
 // It also relays a session's stdout/stderr frames to run events. Nodes may not
 // publish run events directly, so the bridge converts each frame into a CUSTOM
 // event only when the session's assignment says that node is active.
 //
-// Invariant: no result reaches a handler without Verify accepting it, and no
-// frame becomes an event unless the assignment names that node and is active.
+// Invariant: no result reaches a handler without session.VerifyResult
+// accepting it inside Restate, and no frame becomes an event unless the
+// assignment names that node and is active.
 package bridge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +39,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 )
@@ -48,15 +57,87 @@ const (
 	assignmentTTL = 10 * time.Second
 
 	relayTimeout = 5 * time.Second
-	nakDelay     = time.Second
+
+	// maxDeliver bounds how often one result is offered to the bridge. With
+	// the backoff below (1 s doubling to 1 min) it is about 45 minutes of
+	// retries; a result still undeliverable then is dead-lettered: logged at
+	// error and terminated.
+	maxDeliver  = 50
+	nakDelayMin = time.Second
+	nakDelayMax = time.Minute
 )
+
+// nakDelay is the delay before the n-th redelivery of a result (n from 1).
+func nakDelay(delivered uint64) time.Duration {
+	d := nakDelayMin
+	for i := uint64(1); i < delivered && d < nakDelayMax; i++ {
+		d *= 2
+	}
+	if d > nakDelayMax {
+		return nakDelayMax
+	}
+	return d
+}
 
 // Ingress is the slice of the Restate ingress client this package needs. It is
 // declared here so the bridge can be tested without a Restate server.
 type Ingress interface {
-	GetAssignment(ctx context.Context, sid string) (session.Assignment, error)
-	ResolveAwakeable(ctx context.Context, id string, payload any) error
-	MarkExpired(ctx context.Context, sid string) error
+	// GetAssignment reads the relay view through SandboxGate/GetAssignment.
+	GetAssignment(ctx context.Context, sid string) (session.RelayView, error)
+	// DeliverResult delivers one result through SandboxGate/DeliverResult.
+	// seq is the result's stream sequence and raw its exact bytes: together
+	// they name one Restate invocation per message (IdempotencyKey).
+	DeliverResult(ctx context.Context, seq uint64, raw []byte, sid, nodeID string, r proto.Result) error
+}
+
+// RestateIngress is the production Ingress: the Restate ingress client,
+// whose Caller must hold the bridge's caller key.
+type RestateIngress struct {
+	Ingress *restatex.Ingress
+}
+
+// GetAssignment reads the session's relay view through the signed gate. sid
+// is the result or frame subject's, already validated.
+func (r RestateIngress) GetAssignment(ctx context.Context, sid string) (session.RelayView, error) {
+	return session.CallGetAssignment(ctx, r.Ingress, sid)
+}
+
+// DeliverResult delivers one result through the signed gate, with the
+// idempotency key IdempotencyKey(kid, seq, raw).
+func (r RestateIngress) DeliverResult(ctx context.Context, seq uint64, raw []byte, sid, nodeID string, res proto.Result) error {
+	kid := "unsigned"
+	if r.Ingress.Caller != nil {
+		kid = r.Ingress.Caller.KeyID()
+	}
+	key := ""
+	if seq > 0 {
+		key = IdempotencyKey(kid, seq, raw)
+	}
+	return session.CallDeliverResult(ctx, r.Ingress, key, sid, nodeID, res)
+}
+
+// IdempotencyKey is the Restate idempotency key of one result delivery:
+// "result:" + hex(SHA-256(kid, stream sequence, raw result bytes)), each field
+// length-prefixed. Restate caches an invocation's answer under its key for a
+// day, refusals included, so a key an outsider can compute is a key an
+// outsider can squat with an unsigned call, and the genuine result would get
+// the cached 403. The raw result carries the command's random 128-bit id,
+// which no outsider knows. The kid is in it so that after a key fix a refusal
+// cached under the old key is not replayed.
+func IdempotencyKey(kid string, seq uint64, raw []byte) string {
+	h := sha256.New()
+	field := func(b []byte) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
+		h.Write(n[:])
+		h.Write(b)
+	}
+	var s [8]byte
+	binary.BigEndian.PutUint64(s[:], seq)
+	field([]byte(kid))
+	field(s[:])
+	field(raw)
+	return "result:" + hex.EncodeToString(h.Sum(nil))
 }
 
 // Bridge consumes verified node results and relays session output frames.
@@ -76,7 +157,7 @@ type Bridge struct {
 }
 
 type cachedAssignment struct {
-	a   session.Assignment
+	a   session.RelayView
 	exp time.Time
 }
 
@@ -110,6 +191,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 		AckWait:       60 * time.Second,
+		MaxDeliver:    maxDeliver,
 	})
 	if err != nil {
 		return fmt.Errorf("bridge: consumer %s: %w", consumerName, err)
@@ -141,10 +223,11 @@ func (b *Bridge) Run(ctx context.Context) error {
 	}
 }
 
-// handle verifies one result and completes the awakeable it belongs to. A
-// result that fails verification is a security event and is acked, so a
-// hostile node cannot make the server redeliver it. An ingress failure is
-// transient and is retried.
+// handle delivers one result through the signed gate. A stale result (409)
+// is acked at info; a result the session refuses (422) is a security event and
+// is acked, so a hostile node cannot make the server redeliver it. Any other
+// failure is retried with backoff until the last delivery attempt, then
+// dead-lettered.
 func (b *Bridge) handle(ctx context.Context, msg jetstream.Msg) {
 	nodeID, sid, ok := proto.ParseResultSubject(msg.Subject())
 	if !ok {
@@ -158,39 +241,71 @@ func (b *Bridge) handle(ctx context.Context, msg jetstream.Msg) {
 		_ = msg.Term()
 		return
 	}
+	if r.V != proto.ProtocolVersion {
+		b.log.Warn("bridge: refused a result of an unsupported protocol version", "node", nodeID, "session", sid)
+		_ = msg.Term()
+		return
+	}
+	var seq, delivered uint64
+	if md, err := msg.Metadata(); err == nil {
+		seq, delivered = md.Sequence.Stream, md.NumDelivered
+	}
 
 	mctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	a, err := b.ing.GetAssignment(mctx, sid)
-	if err != nil {
-		b.log.Warn("bridge: get assignment", "node", nodeID, "session", sid, "error", err)
-		_ = msg.NakWithDelay(nakDelay)
-		return
-	}
-	if err := Verify(nodeID, sid, a, r); err != nil {
-		b.log.Warn("bridge: security: rejected sandbox result", "node", nodeID, "session", sid, "reason", err)
+	err := b.ing.DeliverResult(mctx, seq, msg.Data(), sid, nodeID, r)
+	switch {
+	case err == nil:
 		_ = msg.Ack()
-		return
-	}
-	if r.Kind == proto.ResultExpired {
-		// A backstop expiry is not an answer to an awakeable: the node
-		// archived and destroyed the sandbox, and the session must move to
-		// expired so the next Ensure restores the files.
-		if err := b.ing.MarkExpired(mctx, sid); err != nil {
-			b.log.Warn("bridge: mark expired", "node", nodeID, "session", sid, "error", err)
-			_ = msg.NakWithDelay(nakDelay)
-			return
-		}
+	case httpStatus(err) == http.StatusConflict:
+		// The result answers no current command: late after a timeout, or a
+		// redelivery after a success.
+		b.log.Info("bridge: stale sandbox result", "node", nodeID, "session", sid, "reason", "stale")
 		_ = msg.Ack()
-		return
+	case httpStatus(err) == http.StatusUnprocessableEntity:
+		// The session verified the result against its assignment and
+		// refused it (wrong node, session, status or kind).
+		b.log.Warn("bridge: security: rejected sandbox result", "node", nodeID, "session", sid)
+		_ = msg.Ack()
+	case delivered >= maxDeliver:
+		b.log.Error("bridge: dead letter: sandbox result dropped after the last delivery attempt",
+			"node", nodeID, "session", sid, "reason", deliverFailureReason(err), "deliveries", delivered)
+		_ = msg.Term()
+	default:
+		// Retried, a refused caller (403: a misconfigured key or clock)
+		// included: the result stays in the stream until it can be delivered
+		// or is dead-lettered.
+		b.log.Warn("bridge: deliver result", "node", nodeID, "session", sid, "reason", deliverFailureReason(err))
+		_ = msg.NakWithDelay(nakDelay(delivered))
 	}
-	if err := b.ing.ResolveAwakeable(mctx, r.AwakeableID, r); err != nil {
-		b.log.Warn("bridge: resolve awakeable", "node", nodeID, "session", sid, "error", err)
-		_ = msg.NakWithDelay(nakDelay)
-		return
+}
+
+// httpStatus is the ingress status of err, 0 for any other failure.
+func httpStatus(err error) int {
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Status
 	}
-	_ = msg.Ack()
+	return 0
+}
+
+// deliverFailureReason is the bounded reason a failed delivery's log carries;
+// the error itself may echo the request.
+func deliverFailureReason(err error) string {
+	status := httpStatus(err)
+	switch {
+	case status == http.StatusForbidden:
+		return "caller_refused"
+	case status >= 500:
+		return "http_5xx"
+	case status != 0:
+		return "http_4xx"
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		return "timeout"
+	default:
+		return "transport"
+	}
 }
 
 // relay turns one output frame into a run event, using a briefly cached
@@ -218,7 +333,7 @@ func (b *Bridge) relay(m *nats.Msg) {
 // assignment returns the cached assignment when it is fresh, otherwise fetches
 // it. Cache misses cannot distinguish a new session from a slow one, so a
 // failed fetch simply drops the frame.
-func (b *Bridge) assignment(ctx context.Context, sid string) (session.Assignment, error) {
+func (b *Bridge) assignment(ctx context.Context, sid string) (session.RelayView, error) {
 	b.mu.Lock()
 	cached, ok := b.cache[sid]
 	b.mu.Unlock()
@@ -228,7 +343,7 @@ func (b *Bridge) assignment(ctx context.Context, sid string) (session.Assignment
 
 	a, err := b.ing.GetAssignment(ctx, sid)
 	if err != nil {
-		return session.Assignment{}, err
+		return session.RelayView{}, err
 	}
 	b.mu.Lock()
 	b.cache[sid] = cachedAssignment{a: a, exp: time.Now().Add(assignmentTTL)}
@@ -236,65 +351,10 @@ func (b *Bridge) assignment(ctx context.Context, sid string) (session.Assignment
 	return a, nil
 }
 
-// Verify is the trust boundary for one node result. Every rule is necessary:
-// the subject names the node and session, the assignment names the awakeable
-// the handler is waiting on, and only a node that is pending may claim a
-// session or an active node may answer its commands.
-func Verify(subjNode, subjSID string, a session.Assignment, r proto.Result) error {
-	switch {
-	case !natsx.ValidID(subjNode):
-		return fmt.Errorf("verify: node id: %w", natsx.ErrInvalidID)
-	case !natsx.ValidID(subjSID):
-		return fmt.Errorf("verify: session id: %w", natsx.ErrInvalidID)
-	case r.SessionID != subjSID:
-		return errors.New("verify: result session does not match its subject")
-	}
-
-	// A backstop expiry answers no awakeable: it is a lifecycle notice from
-	// the node that held the sandbox. Only that node, and only while the
-	// sandbox is active, may send one.
-	if r.Kind == proto.ResultExpired {
-		switch {
-		case a.Status != session.StatusActive:
-			return errors.New("verify: session is not active")
-		case a.NodeID != subjNode:
-			return errors.New("verify: node is not the session's assigned node")
-		}
-		return nil
-	}
-
-	switch {
-	case a.PendingAwakeable == "":
-		return errors.New("verify: session is not waiting on a result")
-	case r.AwakeableID != a.PendingAwakeable:
-		return errors.New("verify: result does not answer the pending awakeable")
-	}
-
-	switch r.Kind {
-	case proto.ResultAssigned:
-		switch {
-		case a.Status != session.StatusPending:
-			return errors.New("verify: session is not waiting for an assignment")
-		case r.NodeID != subjNode:
-			return errors.New("verify: assignment names a different node")
-		}
-	case proto.ResultCommand:
-		switch {
-		case a.Status != session.StatusActive:
-			return errors.New("verify: session is not active")
-		case a.NodeID != subjNode:
-			return errors.New("verify: node is not the session's assigned node")
-		}
-	default:
-		return errors.New("verify: unknown result kind")
-	}
-	return nil
-}
-
 // RelayFrame converts one node output frame into a CUSTOM run event. The node
 // in the argument is the node the frame's subject named, so a frame published
 // on another node's subject is refused here even if it reached the bridge.
-func RelayFrame(subjNode, sid string, a session.Assignment, frame []byte, pub events.Publisher) error {
+func RelayFrame(subjNode, sid string, a session.RelayView, frame []byte, pub events.Publisher) error {
 	switch {
 	case !natsx.ValidID(subjNode) || !natsx.ValidID(sid):
 		return natsx.ErrInvalidID

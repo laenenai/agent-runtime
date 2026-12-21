@@ -23,9 +23,9 @@ var publicHandlers = []string{
 	"Run/Cancel",
 	"RunSignals/QueueState",
 	"RunSignalsGate/Transition",
-	"SandboxSession/GetAssignment",
-	"SandboxSession/Interrupt",
-	"SandboxSession/MarkExpired",
+	"SandboxGate/DeliverResult",
+	"SandboxGate/GetAssignment",
+	"SandboxGate/StopCommand",
 	"Thread/Capabilities",
 	"Thread/Settings",
 	"ThreadGate/Claim",
@@ -49,6 +49,7 @@ func testRestateServices() restateServices {
 		ApprovalDelivery: &agent.ApprovalDelivery{},
 		AppControl:       &agent.AppControl{},
 		Sandbox:          &session.Object{},
+		SandboxGate:      &session.Gate{},
 	}
 }
 
@@ -112,6 +113,11 @@ func TestRestateHandlersIngressVisibility(t *testing.T) {
 	for _, id := range []string{
 		"RunSignals/Enqueue", "RunSignals/Head", "RunSignals/Ack", "RunSignals/Fail", "RunSignals/Drop", "RunSignals/TransitionInternal", "RunSignals/Rearm", "RunSignalDelivery/Attempt",
 		"Thread/Send", "Thread/End", "Thread/CreateThread", "Thread/PutSettings", "ThreadIndex/Claim",
+		// R3 Task 16c: no read, result or stop path of a sandbox session is
+		// reachable from the ingress except through the signed SandboxGate.
+		"SandboxSession/GetAssignment", "SandboxSession/RelayView", "SandboxSession/ImageView",
+		"SandboxSession/DeliverResult", "SandboxSession/CancelCommand", "SandboxSession/StopCommand",
+		"SandboxSession/MarkExpired", "SandboxSession/Interrupt",
 	} {
 		if want[id] {
 			t.Fatalf("%s must be ingress-private", id)
@@ -134,16 +140,17 @@ func TestRestateDefinitionsHaveNoTestRelay(t *testing.T) {
 // killedHandlers is every handler whose retry policy kills. A killed callee is
 // a terminal error in a Restate caller that waits on it, so a kill policy is
 // only for work its caller redoes: the reads only the ingress calls
-// (Capabilities, Owner, QueueState), Run/Run's own long policy, Run/Cancel and
-// the AppControl handlers (the app re-signs, contract P-4). Every read another
-// handler calls (RunSignals/Head, Thread/Settings,
-// SandboxSession/GetAssignment) pauses instead.
+// (Capabilities, Owner, QueueState, SandboxGate/GetAssignment), Run/Run's
+// own long policy, Run/Cancel and the AppControl handlers (the app re-signs,
+// contract P-4). Every read another handler calls (RunSignals/Head,
+// Thread/Settings, the SandboxSession reads) pauses instead.
 var killedHandlers = []string{
 	"AppControl/Cancel",
 	"AppControl/EndThread",
 	"Run/Cancel",
 	"Run/Run",
 	"RunSignals/QueueState",
+	"SandboxGate/GetAssignment",
 	"Thread/Capabilities",
 	"ThreadIndex/Owner",
 }

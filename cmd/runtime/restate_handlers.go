@@ -22,6 +22,7 @@ type restateServices struct {
 	ApprovalDelivery *agent.ApprovalDelivery
 	AppControl       *agent.AppControl
 	Sandbox          *session.Object
+	SandboxGate      *session.Gate
 }
 
 // restateDefinitions is every service definition the runtime registers, each
@@ -41,5 +42,6 @@ func restateDefinitions(s restateServices) []restate.ServiceDefinition {
 		agent.ApprovalDeliveryDefinition(s.ApprovalDelivery),
 		agent.AppControlDefinition(s.AppControl),
 		session.Definition(s.Sandbox),
+		session.GateDefinition(s.SandboxGate),
 	}
 }

@@ -207,7 +207,7 @@ func matchesSwitch(sw controls.Switch, e *entry) bool {
 }
 
 // Ingress is the outbound Restate surface the runtime uses to stop work that
-// is already executing: a sandbox's Interrupt handler, a run's Cancel handler,
+// is already executing: SandboxGate/StopCommand, a run's Cancel handler,
 // an approval awakeable, and the stuck-run sweep's Abandon. internal/restatex.Ingress implements it.
 type Ingress interface {
 	Call(ctx context.Context, service, key, handler string, in, out any) error
@@ -341,13 +341,13 @@ func stopRun(ctx context.Context, e entry, ing Ingress) {
 	}
 }
 
-// stopSandbox interrupts a running sandbox command. The object's Interrupt
-// handler is exclusive, so it cannot run while the command's own Do handler
-// holds the object. The dispatcher therefore first resolves the pending
-// command's cancel awakeable - the same signal a user /cancel sends - which
-// makes Do return, and then sends OpInterrupt through the existing handler to
-// kill the node job and restart the Python kernel. The sandbox and its files
-// stay.
+// stopSandbox stops a running sandbox command through the signed
+// SandboxGate/StopCommand (caller runtime-internal). Inside Restate, the
+// session resolves the command's cancel awakeable - the same signal a user
+// /cancel sends - which makes Do return, and queues an Interrupt behind it to
+// kill the node job and restart the Python kernel; with no command running it
+// does nothing. The sandbox and its files stay. No awakeable id leaves
+// Restate.
 func stopSandbox(ctx context.Context, e entry, ing Ingress) {
 	if ing == nil {
 		return
@@ -358,22 +358,7 @@ func stopSandbox(ctx context.Context, e entry, ing Ingress) {
 	}
 	callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
 	defer cancel()
-
-	var a session.Assignment
-	if err := ing.Call(callCtx, "SandboxSession", e.sandboxID, "GetAssignment", nil, &a); err != nil {
-		slog.Warn("agent: stop sandbox: assignment", "reason", ingressFailureReason(err))
-		return
-	}
-	if a.CancelAwakeable == "" {
-		// No command is waiting on a result: there is nothing to release, and
-		// an OpInterrupt now could reach the next command instead.
-		return
-	}
-	if err := ing.ResolveAwakeable(callCtx, a.CancelAwakeable, session.CancelSignal); err != nil {
-		slog.Warn("agent: stop sandbox: cancel awakeable", "reason", ingressFailureReason(err))
-		return
-	}
-	if err := ing.Call(callCtx, "SandboxSession", e.sandboxID, "Interrupt", nil, nil); err != nil {
-		slog.Warn("agent: stop sandbox: interrupt", "reason", ingressFailureReason(err))
+	if err := session.CallStopCommand(callCtx, ing, e.sandboxID); err != nil {
+		slog.Warn("agent: stop sandbox: stop command", "reason", ingressFailureReason(err))
 	}
 }

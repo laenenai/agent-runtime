@@ -176,6 +176,7 @@ func TestSameTenantTwoIssuersSeparateThreads(t *testing.T) {
 		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	)
 
 	srv := httptest.NewServer(apigw.New(apigw.Config{

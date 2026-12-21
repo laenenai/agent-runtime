@@ -8,7 +8,10 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/callerauth"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
@@ -19,22 +22,26 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// ingress adapts the Restate ingress client to the two calls the bridge makes.
-// It is what cmd/bridge uses in production, minus the flag plumbing.
-type ingress struct{ ing *restatex.Ingress }
-
-func (i ingress) GetAssignment(ctx context.Context, sid string) (session.Assignment, error) {
-	var a session.Assignment
-	err := i.ing.Call(ctx, "SandboxSession", sid, "GetAssignment", nil, &a)
-	return a, err
+// signedAs is a copy of ing that signs its handler calls as role (nil:
+// unsigned).
+func signedAs(ing *restatex.Ingress, role callerauth.Role) *restatex.Ingress {
+	c := *ing
+	c.Caller = nil
+	if role != "" {
+		c.Caller = callerauthtest.Signer(role)
+	}
+	return &c
 }
 
-func (i ingress) ResolveAwakeable(ctx context.Context, id string, payload any) error {
-	return i.ing.ResolveAwakeable(ctx, id, payload)
+// bridgeIngress is what cmd/bridge uses in production, minus the flag
+// plumbing: the ingress, signed with the bridge's caller key.
+func bridgeIngress(ing *restatex.Ingress) bridge.Ingress {
+	return bridge.RestateIngress{Ingress: signedAs(ing, callerauth.RoleBridge)}
 }
 
-func (i ingress) MarkExpired(ctx context.Context, sid string) error {
-	return i.ing.Call(ctx, "SandboxSession", sid, "MarkExpired", nil, nil)
+// gateDefinition is SandboxGate with the test caller registry.
+func gateDefinition() restate.ServiceDefinition {
+	return session.GateDefinition(&session.Gate{Callers: callerauthtest.Verifier()})
 }
 
 // TestSandboxSessionEndToEnd runs the whole sandbox path against a real Restate
@@ -49,11 +56,11 @@ func TestSandboxSessionEndToEnd(t *testing.T) {
 	defer cancel()
 
 	nc, js := testenv.NATS(t)
-	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
+	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}), gateDefinition())
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
-	var a session.Assignment
+	var a session.AssignmentView
 	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "s1", "Ensure", session.EnsureRequest{TenantKey: tenancy.KeyFor("https://issuer.test", "t1"), Thread: "th1", Image: "base"}, &a); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
@@ -93,18 +100,18 @@ func TestEnsureSwitchesImage(t *testing.T) {
 	defer cancel()
 
 	nc, js := testenv.NATS(t)
-	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}))
+	ing := testenv.RestateEndpoint(t, session.Definition(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}), gateDefinition())
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	const (
 		tenant = "t1"
 		thread = "th1"
 		sid    = "s-img"
 	)
-	ensure := func(image string) session.Assignment {
+	ensure := func(image string) session.AssignmentView {
 		t.Helper()
-		var a session.Assignment
+		var a session.AssignmentView
 		if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", sid, "Ensure", session.EnsureRequest{
 			TenantKey: tenancy.KeyFor("https://issuer.test", tenant),
 			Thread:    thread,
@@ -126,10 +133,10 @@ func TestEnsureSwitchesImage(t *testing.T) {
 		}
 		return r.Stdout
 	}
-	assignment := func() session.Assignment {
+	assignment := func() session.AssignmentView {
 		t.Helper()
-		var a session.Assignment
-		if err := ing.Call(ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
+		var a session.AssignmentView
+		if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
 			t.Fatalf("GetAssignment: %v", err)
 		}
 		return a

@@ -158,6 +158,7 @@ func startDestructiveRun(t *testing.T, tool *destructiveTool, script func(n int3
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	resolver.ing.Store(&ing)
 	srv := httptest.NewServer(apigw.New(apigw.Config{

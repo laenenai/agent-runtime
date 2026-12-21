@@ -1167,13 +1167,10 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext) error {
 		// enough for the loop to stop at its next step.
 		return nil
 	}
-	a, err := restate.Object[session.Assignment](ctx, "SandboxSession", sandboxID, "GetAssignment").
-		Request(restate.Void{})
-	if err != nil {
-		return fmt.Errorf("agent: cancel: read sandbox assignment: %w", err)
-	}
-	if a.CancelAwakeable != "" {
-		restate.ResolveAwakeable(ctx, a.CancelAwakeable, session.CancelSignal)
+	// The session cancels its running command inside the object: no command
+	// id or signal name reaches this journal.
+	if err := session.CancelCommand(ctx, sandboxID); err != nil {
+		return fmt.Errorf("agent: cancel: %w", err)
 	}
 	return nil
 }

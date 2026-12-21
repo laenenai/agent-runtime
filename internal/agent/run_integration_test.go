@@ -25,6 +25,8 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/callerauth"
+	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	restate "github.com/restatedev/sdk-go"
 
@@ -132,10 +134,11 @@ func TestRunEndToEnd(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	var first agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("what is 6*7?")}), &first); err != nil {
@@ -247,6 +250,7 @@ func TestRunReturnsNewMessages(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	var send agent.SendOutput
@@ -344,6 +348,7 @@ func TestThreadKeepsNoTranscript(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	const secret = "the user message the thread must not keep"
@@ -401,6 +406,7 @@ func TestThreadStateExpires(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	var send agent.SendOutput
@@ -526,6 +532,7 @@ func TestRunUsesRequestedModel(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	var send agent.SendOutput
@@ -627,10 +634,11 @@ func TestCancelKeepsSandbox(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 	sid := testSandboxID("t1", "s1")
 
 	// Run 1 writes a file and finishes; the sandbox stays for the thread.
@@ -741,10 +749,11 @@ func TestSandboxPersistsAcrossRuns(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemonWith(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1}, vms)
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	var first agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("first")}), &first); err != nil {
@@ -876,11 +885,12 @@ func TestIdleExpiryArchivesAndRestores(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	)
 	base := t.TempDir()
 	startDaemonWith(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1}, node.NewLocalManager(base))
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 	sid := testSandboxID("t1", "s1")
 
 	var first agent.SendOutput
@@ -946,10 +956,11 @@ func TestRunFinishedListsUnexported(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("export")}), &send); err != nil {
@@ -1019,10 +1030,11 @@ func TestUnexportedIgnoresHiddenPaths(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("work")}), &send); err != nil {
@@ -1117,10 +1129,11 @@ func TestRunUploadsExportWithGrant(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	var send agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{
@@ -1231,10 +1244,11 @@ func TestStagedInputNotListedUnexported(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), keys)
 	if err != nil {
@@ -1380,9 +1394,9 @@ func waitSandboxExec(ctx context.Context, t *testing.T, ing *restatex.Ingress, s
 	t.Helper()
 	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
-		var a session.Assignment
+		var a session.AssignmentView
 		if err := ing.Call(ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err == nil {
-			if a.Status == session.StatusActive && a.PendingAwakeable != "" {
+			if a.Status == session.StatusActive && a.Busy {
 				return
 			}
 		}
@@ -1428,10 +1442,11 @@ func TestRunEndsWhenModelKeepsFailing(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2})
 	waitForNode(ctx, t, js, "n1")
-	startBridge(ctx, t, js, nc, ingress{&ing}, events.NewPublisher(js))
+	startBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	var first agent.SendOutput
 	if err := ing.Call(ctx, "Thread", testThreadKey("t1", "s1"), "Send", withTenantKey(testThreadKey("t1", "s1"), agent.SendInput{Tenant: "t1", Messages: userMessages("hello")}), &first); err != nil {
@@ -1507,21 +1522,18 @@ func waitWorkflowOutput(ctx context.Context, t *testing.T, ing *restatex.Ingress
 	}
 }
 
-// ingress adapts the Restate ingress client to the two calls the bridge makes.
-type ingress struct{ ing *restatex.Ingress }
-
-func (i ingress) GetAssignment(ctx context.Context, sid string) (session.Assignment, error) {
-	var a session.Assignment
-	err := i.ing.Call(ctx, "SandboxSession", sid, "GetAssignment", nil, &a)
-	return a, err
+// bridgeIngress is the bridge's production Ingress over ing, signed with the
+// bridge's caller key, as cmd/bridge runs it.
+func bridgeIngress(ing *restatex.Ingress) bridge.Ingress {
+	c := *ing
+	c.Caller = callerauthtest.Signer(callerauth.RoleBridge)
+	return bridge.RestateIngress{Ingress: &c}
 }
 
-func (i ingress) ResolveAwakeable(ctx context.Context, id string, payload any) error {
-	return i.ing.ResolveAwakeable(ctx, id, payload)
-}
-
-func (i ingress) MarkExpired(ctx context.Context, sid string) error {
-	return i.ing.Call(ctx, "SandboxSession", sid, "MarkExpired", nil, nil)
+// sandboxGate is SandboxGate over the test caller registry: the bridge
+// delivers results and the in-flight stopper stops commands through it.
+func sandboxGate() restate.ServiceDefinition {
+	return session.GateDefinition(&session.Gate{Callers: callerauthtest.Verifier()})
 }
 
 func startDaemon(ctx context.Context, t *testing.T, nc *nats.Conn, js jetstream.JetStream, cfg node.Config) {
@@ -1671,6 +1683,7 @@ func TestThreadFreeWhenRunEndIsPublished(t *testing.T) {
 		restate.Reflect(w),
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
+		sandboxGate(),
 	)
 
 	for i := 0; i < 3; i++ {

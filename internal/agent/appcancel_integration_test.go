@@ -319,6 +319,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys, Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	}
 	if opts.signals {
 		sealer := &runsignals.Sealer{JS: js, Keys: keys}

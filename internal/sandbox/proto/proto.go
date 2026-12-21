@@ -37,6 +37,12 @@ const (
 	MaxExecTimeout = wire.MaxExecTimeout
 )
 
+// ProtocolVersion is the node protocol version: the "v" of every CreateMsg,
+// Command and Result. A node and the bridge refuse a message of any other
+// version; the session stamps this one. Version 1 is the first versioned
+// protocol (R3 Task 16c): command ids instead of awakeable ids.
+const ProtocolVersion = 1
+
 // SubjCreate is the work-queue subject a SandboxSession uses to ask any node
 // with free capacity for a VM.
 const SubjCreate = "sandbox.sessions.create"
@@ -64,17 +70,21 @@ type FileInfo = wire.FileInfo
 // prefix and RunID names the artifact prefix; both are validated where they
 // reach an object key.
 type CreateMsg struct {
+	V         int         `json:"v"`
 	SessionID string      `json:"session_id"`
 	TenantKey tenancy.Key `json:"tenant_key"`
 	Thread    string      `json:"thread"`
 	Image     string      `json:"image"`
 	// AppName is the app label for the sandbox start metric (TEL-1).
-	AppName     telemetry.AppName `json:"app_name,omitempty"`
-	AwakeableID string            `json:"awakeable_id"`
-	IdleTimeout time.Duration     `json:"idle_timeout,omitempty"`
-	MaxLifetime time.Duration     `json:"max_lifetime,omitempty"`
-	ExpiresAt   time.Time         `json:"expires_at,omitempty"`
-	Files       []StageFile       `json:"files,omitempty"`
+	AppName telemetry.AppName `json:"app_name,omitempty"`
+	// CommandID is the opaque, random id of this claim request. The node
+	// echoes it in its ResultAssigned; it is not an awakeable id, and no
+	// Restate id ever reaches a node.
+	CommandID   string        `json:"command_id"`
+	IdleTimeout time.Duration `json:"idle_timeout,omitempty"`
+	MaxLifetime time.Duration `json:"max_lifetime,omitempty"`
+	ExpiresAt   time.Time     `json:"expires_at,omitempty"`
+	Files       []StageFile   `json:"files,omitempty"`
 
 	// WorkspaceKey is the thread's DEK for the workspace objects this node
 	// will stage, write and read. It is never part of the message struct's
@@ -111,16 +121,20 @@ const (
 // idempotency key: a node executes a JobID once and re-publishes the cached
 // result for every repeat. Thread and RunID are the archive and artifact
 // prefixes; the node validates both before either names an object key.
+// CommandID is the opaque, random id the session stored for this command; the
+// node echoes it in the result, and the session accepts only a result that
+// names its current command.
 type Command struct {
-	JobID       string       `json:"job_id"`
-	SessionID   string       `json:"session_id"`
-	Thread      string       `json:"thread,omitempty"`
-	RunID       string       `json:"run_id,omitempty"`
-	AwakeableID string       `json:"awakeable_id"`
-	Op          Op           `json:"op"`
-	Exec        *ExecRequest `json:"exec,omitempty"`
-	Path        string       `json:"path,omitempty"`
-	Data        []byte       `json:"data,omitempty"`
+	V         int          `json:"v"`
+	JobID     string       `json:"job_id"`
+	SessionID string       `json:"session_id"`
+	Thread    string       `json:"thread,omitempty"`
+	RunID     string       `json:"run_id,omitempty"`
+	CommandID string       `json:"command_id"`
+	Op        Op           `json:"op"`
+	Exec      *ExecRequest `json:"exec,omitempty"`
+	Path      string       `json:"path,omitempty"`
+	Data      []byte       `json:"data,omitempty"`
 
 	// WorkspaceKey is the thread's DEK, present on the operations that may
 	// read or write the workspace. EncodeCommand carries it explicitly.
@@ -154,11 +168,12 @@ const (
 // Stderr are capped at MaxStreamBytes each; when Truncated is set the full
 // output is stored in the tenant's workspace bucket under FullOutputKey.
 type Result struct {
+	V               int        `json:"v"`
 	Kind            ResultKind `json:"kind"`
 	NodeID          string     `json:"node_id,omitempty"`
 	JobID           string     `json:"job_id,omitempty"`
 	SessionID       string     `json:"session_id"`
-	AwakeableID     string     `json:"awakeable_id,omitempty"`
+	CommandID       string     `json:"command_id,omitempty"`
 	Exit            *ExitInfo  `json:"exit,omitempty"`
 	Stdout          string     `json:"stdout,omitempty"`
 	Stderr          string     `json:"stderr,omitempty"`
@@ -170,6 +185,19 @@ type Result struct {
 	ArchiveKey      string     `json:"archive_key,omitempty"`
 	ArchiveTooLarge bool       `json:"archive_too_large,omitempty"`
 	Error           string     `json:"error,omitempty"`
+}
+
+// BackstopArchiveKey is where sandboxd's backstop writes a thread's
+// workspace archive: under the claim that created the sandbox, never over the
+// thread's workspace archive, so an orphaned sandbox of an earlier claim
+// cannot overwrite a newer workspace. The session restores it only when the
+// expiry that names it is the current claim's. It is "" for an invalid thread
+// or claim id.
+func BackstopArchiveKey(thread, claimID string) string {
+	if !natsx.ValidID(thread) || !natsx.ValidID(claimID) {
+		return ""
+	}
+	return "threads/" + thread + "/backstop/" + claimID + ".tar.gz"
 }
 
 // SubjCmd is the request-reply subject for one session's commands.

@@ -13,12 +13,17 @@ import (
 )
 
 // idIngress fails the handlers chosen by failing with an ingress error whose
-// body names the target, and answers GetAssignment with a waiting command.
+// body names the target, and records every call.
 type idIngress struct {
 	failing map[string]bool
+	calls   *[]string
 }
 
-func (i idIngress) Call(_ context.Context, service, key, handler string, _, out any) error {
+func (i idIngress) Call(_ context.Context, service, key, handler string, in, out any) error {
+	if i.calls != nil {
+		body, _ := json.Marshal(in)
+		*i.calls = append(*i.calls, service+"/"+key+"/"+handler+" "+string(body))
+	}
 	if i.failing[handler] {
 		return &restatex.HTTPError{Status: 503, Body: "unavailable: /" + service + "/" + key + "/" + handler}
 	}
@@ -29,6 +34,9 @@ func (i idIngress) Call(_ context.Context, service, key, handler string, _, out 
 }
 
 func (i idIngress) ResolveAwakeable(context.Context, string, any) error {
+	if i.calls != nil {
+		*i.calls = append(*i.calls, "ResolveAwakeable")
+	}
 	if i.failing["ResolveAwakeable"] {
 		return errors.New("resolve failed for an id")
 	}
@@ -52,9 +60,7 @@ func TestInflightStopLogsCarryNoIDs(t *testing.T) {
 	const run, sandbox = "run-CANARY-7f1a", "sbx-CANARY-2c4d"
 	ctx := context.Background()
 	agent.StopRunForTest(ctx, run, idIngress{failing: map[string]bool{"Cancel": true}})
-	agent.StopSandboxForTest(ctx, sandbox, idIngress{failing: map[string]bool{"GetAssignment": true}})
-	agent.StopSandboxForTest(ctx, sandbox, idIngress{failing: map[string]bool{"ResolveAwakeable": true}})
-	agent.StopSandboxForTest(ctx, sandbox, idIngress{failing: map[string]bool{"Interrupt": true}})
+	agent.StopSandboxForTest(ctx, sandbox, idIngress{failing: map[string]bool{"StopCommand": true}})
 
 	out := logs.String()
 	for _, id := range []string{run, sandbox, "CANARY"} {
@@ -62,12 +68,25 @@ func TestInflightStopLogsCarryNoIDs(t *testing.T) {
 			t.Fatalf("in-flight stop log carried %q: %s", id, out)
 		}
 	}
-	for _, msg := range []string{"agent: stop run: ingress", "agent: stop sandbox: assignment", "agent: stop sandbox: cancel awakeable", "agent: stop sandbox: interrupt"} {
+	for _, msg := range []string{"agent: stop run: ingress", "agent: stop sandbox: stop command"} {
 		if !strings.Contains(out, msg) {
 			t.Errorf("log = %s, want %q", out, msg)
 		}
 	}
 	if !strings.Contains(out, `"reason":"http_5xx"`) {
 		t.Errorf("log = %s, want the bounded reason http_5xx", out)
+	}
+}
+
+// TestStopSandboxUsesSignedGate (R3 Task 16c): the in-flight stopper stops a
+// sandbox command with one call to the signed SandboxGate/StopCommand, keyed
+// by the sandbox id in its input. It reads no assignment and resolves no
+// awakeable through the ingress.
+func TestStopSandboxUsesSignedGate(t *testing.T) {
+	var calls []string
+	agent.StopSandboxForTest(context.Background(), "sbx1", idIngress{calls: &calls})
+	want := `SandboxGate//StopCommand {"session_id":"sbx1"}`
+	if len(calls) != 1 || calls[0] != want {
+		t.Fatalf("stopper calls = %q, want only %q", calls, want)
 	}
 }

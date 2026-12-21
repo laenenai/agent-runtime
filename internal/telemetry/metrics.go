@@ -321,6 +321,7 @@ type Instruments struct {
 	Sandboxes              SandboxesGauge
 	SignalAttempts         SignalAttemptsCounter
 	CallerAuthVerify       CallerAuthVerifyCounter
+	SandboxSignalRefused   SandboxSignalRefusedCounter
 }
 
 // MetricNames returns every instrument name in the table, in a stable order.
@@ -347,6 +348,7 @@ func MetricNames() []string {
 		"agentruntime.sandboxes",
 		"agentruntime.signals.attempts",
 		"agentruntime.callerauth.verify",
+		"agentruntime.sandbox.signal_refused",
 		// The observable ops gauges (RegisterOpsGauges).
 		"agentruntime.runs.in_progress",
 		"agentruntime.approvals.pending",
@@ -393,6 +395,7 @@ func Metrics() *Instruments {
 		Sandboxes:              SandboxesGauge{g: intGauge(m, "agentruntime.sandboxes", "Sandboxes by state and backend.")},
 		SignalAttempts:         SignalAttemptsCounter{c: counter(m, "agentruntime.signals.attempts", "Run signal delivery attempts by app, kind and outcome (§17).")},
 		CallerAuthVerify:       CallerAuthVerifyCounter{c: counter(m, "agentruntime.callerauth.verify", "Internal caller token verifications by outcome.")},
+		SandboxSignalRefused:   SandboxSignalRefusedCounter{c: counter(m, "agentruntime.sandbox.signal_refused", "Sandbox result or cancel signal payloads a waiting handler refused, by reason.")},
 	}
 }
 
@@ -750,4 +753,33 @@ func (m CallerAuthVerifyCounter) Add(ctx context.Context, outcome CallerAuthOutc
 		outcome = CallerAuthInvalid
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", string(outcome))))
+}
+
+// SignalRefusal is the closed reason a sandbox wait refused a signal payload.
+// A value outside the set is recorded as undecodable.
+type SignalRefusal string
+
+// The signal refusal reasons.
+const (
+	// SignalUndecodable: the result signal's bytes are not a result.
+	SignalUndecodable SignalRefusal = "undecodable"
+	// SignalRejected: the signal was rejected rather than resolved.
+	SignalRejected SignalRefusal = "rejected"
+)
+
+// SandboxSignalRefusedCounter records agentruntime.sandbox.signal_refused.
+// Only the object's own handlers resolve these signals, so any refusal is a
+// bug or a breach worth an alert. It carries only the reason, never a session
+// or command id.
+type SandboxSignalRefusedCounter struct{ c metric.Int64Counter }
+
+// Add records one refused payload.
+func (m SandboxSignalRefusedCounter) Add(ctx context.Context, reason SignalRefusal) {
+	if m.c == nil {
+		return
+	}
+	if reason != SignalRejected {
+		reason = SignalUndecodable
+	}
+	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", string(reason))))
 }

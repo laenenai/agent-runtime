@@ -3,8 +3,10 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +25,9 @@ import (
 
 // TestSandboxdBackstopExpires proves the node's own reaper is a real backstop:
 // with no Restate timer running, an idle sandbox is archived, destroyed and
-// reported as expired.
+// reported as expired. The archive is fenced by the claim (R3 Task 16c,
+// M-b): it goes to the claim's backstop key, and the thread's workspace
+// archive, which a newer sandbox may have written, is left as it was.
 func TestSandboxdBackstopExpires(t *testing.T) {
 	oldGrace, oldInterval := backstopGrace, reapInterval
 	backstopGrace = time.Second
@@ -52,6 +56,8 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// A newer workspace archive the orphan must not overwrite.
+	putWorkspaceObject(t, js, "threads/th1/workspace.tar.gz", "newer")
 	d := New(Config{NodeID: "n1", Capacity: 2}, nc, js, NewLocalManager(base))
 	go func() { _ = d.Run(ctx) }()
 	t.Cleanup(cancel)
@@ -60,7 +66,8 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 		SessionID:    "s1",
 		TenantKey:    internalTenantKey,
 		Thread:       "th1",
-		AwakeableID:  "aw1",
+		V:            proto.ProtocolVersion,
+		CommandID:    "aw1",
 		IdleTimeout:  time.Second,
 		MaxLifetime:  time.Hour,
 		WorkspaceKey: nodeThreadKey(t, js, internalTenantKey, "th1"),
@@ -85,7 +92,19 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 			if r.NodeID != "n1" || r.SessionID != "s1" {
 				t.Fatalf("expired result = %+v, want node n1 session s1", r)
 			}
-			assertArchived(t, js, internalTenantKey, "th1")
+			// R3 Task 16c (M2): the expiry names the claim that created
+			// the sandbox, and the protocol version.
+			if r.CommandID != "aw1" || r.V != proto.ProtocolVersion {
+				t.Fatalf("expired result names claim %q, version %d; want aw1, %d", r.CommandID, r.V, proto.ProtocolVersion)
+			}
+			fenced := proto.BackstopArchiveKey("th1", "aw1")
+			if r.ArchiveKey != fenced {
+				t.Fatalf("expired result names archive %q, want the claim-fenced %q", r.ArchiveKey, fenced)
+			}
+			assertArchived(t, js, internalTenantKey, "th1", fenced)
+			if got := readWorkspaceObject(t, js, "threads/th1/workspace.tar.gz"); got != "newer" {
+				t.Fatalf("the backstop overwrote the thread's workspace archive (%d bytes)", len(got))
+			}
 			if _, err := os.Stat(filepath.Join(base, "s1")); !os.IsNotExist(err) {
 				t.Fatalf("sandbox workspace still exists after expiry (err %v)", err)
 			}
@@ -96,8 +115,43 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 	}
 }
 
-// assertArchived checks that the thread's archive object exists.
-func assertArchived(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thread string) {
+// putWorkspaceObject writes one object to the test tenant's workspace bucket.
+func putWorkspaceObject(t *testing.T, js jetstream.JetStream, key, data string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, err := natsx.WorkspaceBucket(ctx, js, internalTenantKey, nodeTestKeys(t))
+	if err != nil {
+		t.Fatalf("workspace bucket: %v", err)
+	}
+	if _, err := store.Put(ctx, internalTenantKey, "th1", key, strings.NewReader(data)); err != nil {
+		t.Fatalf("put %s: %v", key, err)
+	}
+}
+
+// readWorkspaceObject reads one object of the test tenant's workspace bucket.
+func readWorkspaceObject(t *testing.T, js jetstream.JetStream, key string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, err := natsx.WorkspaceBucket(ctx, js, internalTenantKey, nodeTestKeys(t))
+	if err != nil {
+		t.Fatalf("workspace bucket: %v", err)
+	}
+	rc, err := store.Get(ctx, internalTenantKey, "th1", key)
+	if err != nil {
+		t.Fatalf("get %s: %v", key, err)
+	}
+	defer func() { _ = rc.Close() }()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read %s: %v", key, err)
+	}
+	return string(b)
+}
+
+// assertArchived checks that an archive object exists.
+func assertArchived(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thread, key string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -105,8 +159,8 @@ func assertArchived(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key,
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	if _, err := store.Stat(ctx, tenantKey, thread, "threads/"+thread+"/workspace.tar.gz"); err != nil {
-		t.Fatalf("archive object %s: %v", "threads/"+thread+"/workspace.tar.gz", err)
+	if _, err := store.Stat(ctx, tenantKey, thread, key); err != nil {
+		t.Fatalf("archive object %s: %v", key, err)
 	}
 }
 

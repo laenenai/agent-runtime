@@ -125,11 +125,19 @@ func SetLifecycle(idle, maximum time.Duration) {
 // after a test overrides them.
 func Lifecycle() (idle, maximum time.Duration) { return idleTimeout, maxLifetime }
 
-// Assignment is the session's view of where it runs. PendingAwakeable is the
-// awakeable the current Ensure or Do call is waiting on; the bridge checks a
-// result against it, so a stale or forged result cannot complete a command.
-// CancelAwakeable is the one a running command waits on for a cancellation, so
-// a Cancel reaches the command itself instead of queueing behind it.
+// Assignment is the session's state. It never leaves Restate as it is: every
+// handler answers a view without the fields marked internal.
+//
+// CommandID is the opaque, random id of the claim or command the session is
+// waiting on; the node receives it and echoes it in its result, and
+// DeliverResult refuses a result that names another. Waiter is the invocation
+// waiting on it (Ensure, Do or one of their operations): DeliverResult and
+// CancelCommand resolve that invocation's named signals, "sandbox.result.<id>"
+// and "sandbox.cancel.<id>", from inside Restate. No ingress path reaches a
+// named signal (TestNamedSignalNotResolvableFromIngress). ClaimID is the
+// claim that created the active sandbox, so a backstop expiry from an earlier
+// sandbox of the session is refused. LastCommand is the most recent command
+// Do started, so a queued Interrupt for an earlier one does nothing.
 //
 // Gen is the activity generation: each Ensure and Do bumps it and schedules an
 // Expire for that generation, so a superseded timer does nothing. CreatedAt
@@ -139,18 +147,83 @@ func Lifecycle() (idle, maximum time.Duration) { return idleTimeout, maxLifetime
 // image the active sandbox was created with, so Ensure can refuse to keep
 // serving an assignment the caller did not ask for.
 type Assignment struct {
-	TenantKey        tenancy.Key   `json:"tenant_key,omitzero"`
-	Thread           string        `json:"thread,omitempty"`
-	Image            string        `json:"image,omitempty"`
-	NodeID           string        `json:"node_id"`
-	Status           string        `json:"status"`
-	Gen              int           `json:"gen,omitempty"`
-	CreatedAt        time.Time     `json:"created_at,omitzero"`
-	IdleTimeout      time.Duration `json:"idle_timeout,omitempty"`
-	MaxLifetime      time.Duration `json:"max_lifetime,omitempty"`
-	Restored         bool          `json:"restored,omitempty"`
-	PendingAwakeable string        `json:"pending_awakeable"`
-	CancelAwakeable  string        `json:"cancel_awakeable,omitempty"`
+	TenantKey   tenancy.Key   `json:"tenant_key,omitzero"`
+	Thread      string        `json:"thread,omitempty"`
+	Image       string        `json:"image,omitempty"`
+	NodeID      string        `json:"node_id"`
+	Status      string        `json:"status"`
+	Gen         int           `json:"gen,omitempty"`
+	CreatedAt   time.Time     `json:"created_at,omitzero"`
+	IdleTimeout time.Duration `json:"idle_timeout,omitempty"`
+	MaxLifetime time.Duration `json:"max_lifetime,omitempty"`
+	Restored    bool          `json:"restored,omitempty"`
+
+	// Internal: never in a handler's output.
+	CommandID   string `json:"command_id,omitempty"`
+	Waiter      string `json:"waiter,omitempty"`
+	ClaimID     string `json:"claim_id,omitempty"`
+	LastCommand string `json:"last_command,omitempty"`
+	// BackstopArchive is the claim-fenced archive sandboxd's backstop wrote
+	// for the current claim, recorded by MarkExpired; the next Ensure
+	// restores it before the thread's workspace archive.
+	BackstopArchive string `json:"backstop_archive,omitempty"`
+}
+
+// AssignmentView is the assignment as Ensure and the private GetAssignment
+// answer it: no command id, waiting invocation or claim id. Busy says a claim
+// or command is in flight.
+type AssignmentView struct {
+	TenantKey   tenancy.Key   `json:"tenant_key,omitzero"`
+	Thread      string        `json:"thread,omitempty"`
+	Image       string        `json:"image,omitempty"`
+	NodeID      string        `json:"node_id"`
+	Status      string        `json:"status"`
+	Gen         int           `json:"gen,omitempty"`
+	CreatedAt   time.Time     `json:"created_at,omitzero"`
+	IdleTimeout time.Duration `json:"idle_timeout,omitempty"`
+	MaxLifetime time.Duration `json:"max_lifetime,omitempty"`
+	Restored    bool          `json:"restored,omitempty"`
+	Busy        bool          `json:"busy,omitempty"`
+}
+
+// View is a without its internal fields.
+func (a Assignment) View() AssignmentView {
+	return AssignmentView{
+		TenantKey:   a.TenantKey,
+		Thread:      a.Thread,
+		Image:       a.Image,
+		NodeID:      a.NodeID,
+		Status:      a.Status,
+		Gen:         a.Gen,
+		CreatedAt:   a.CreatedAt,
+		IdleTimeout: a.IdleTimeout,
+		MaxLifetime: a.MaxLifetime,
+		Restored:    a.Restored,
+		Busy:        a.CommandID != "",
+	}
+}
+
+// RelayView is what the bridge's frame relay needs, through
+// SandboxGate/GetAssignment: the node a frame must come from, whether the
+// sandbox is active, and the tenant the event belongs to.
+type RelayView struct {
+	TenantKey tenancy.Key `json:"tenant_key,omitzero"`
+	NodeID    string      `json:"node_id"`
+	Status    string      `json:"status"`
+}
+
+// ImageView is what CurrentImage needs.
+type ImageView struct {
+	Image  string `json:"image,omitempty"`
+	Status string `json:"status"`
+}
+
+// clearCommand forgets the claim or command a has been waiting on, so a later
+// result cannot be delivered to a finished command and a stale cancellation
+// cannot end the next one.
+func (a *Assignment) clearCommand() {
+	a.CommandID = ""
+	a.Waiter = ""
 }
 
 // EnsureRequest creates a session with an image and optional staged files.
@@ -197,6 +270,12 @@ type Object struct {
 	// stuck-run sweep abandoned gets no further command executed. Nil runs
 	// every command (tests, and deployments without run records).
 	Fence RunFence
+
+	// afterSend, when set, replaces the error Do's publish of cmd returned.
+	// Only the test binary sets it (export_test.go), to stand in for a
+	// Restate cancellation that lands around the publish; production never
+	// does, and it is per object, not package state.
+	afterSend func(cmd proto.Command, err error) error
 }
 
 // RunFence reports whether a run was abandoned from outside (its record's
@@ -237,7 +316,15 @@ func workspaceArchiveKey(thread string) string {
 // cannot start a second VM. When the request names another image, the active
 // sandbox's workspace is archived, the sandbox destroyed and a new one created
 // with the requested image; the archive is restored through the normal path.
-func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignment, error) {
+func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (AssignmentView, error) {
+	a, err := o.ensure(ctx, req)
+	if err != nil {
+		return AssignmentView{}, err
+	}
+	return a.View(), nil
+}
+
+func (o *Object) ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignment, error) {
 	sid := restate.Key(ctx)
 	if err := o.validateSession(sid, req); err != nil {
 		return Assignment{}, err
@@ -272,8 +359,7 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		}
 		a.Status = StatusExpired
 		a.Restored = false
-		a.PendingAwakeable = ""
-		a.CancelAwakeable = ""
+		a.clearCommand()
 		setAssignment(ctx, a)
 	}
 
@@ -287,7 +373,8 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	}
 
 	files := req.Files
-	restored, err := o.restoreArchive(ctx, req.TenantKey, req.Thread, &files)
+	restoredKey, err := o.restoreArchive(ctx, req.TenantKey, req.Thread, a.BackstopArchive, &files)
+	restored := restoredKey != ""
 	if err != nil {
 		return Assignment{}, err
 	}
@@ -299,20 +386,28 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	// A recreated sandbox continues the previous generation, so an Expire
 	// timer armed for an earlier sandbox of this session never matches it.
 	prevGen := a.Gen
-	aw := restate.Awakeable[proto.Result](ctx)
+	claim, err := newCommand(ctx)
+	if err != nil {
+		return Assignment{}, err
+	}
 	a = Assignment{
-		TenantKey:        req.TenantKey,
-		Thread:           req.Thread,
-		Image:            req.Image,
-		Status:           StatusPending,
-		Gen:              prevGen + 1,
-		CreatedAt:        createdAt,
-		IdleTimeout:      idle,
-		MaxLifetime:      maximum,
-		Restored:         restored,
-		PendingAwakeable: aw.Id(),
+		TenantKey:   req.TenantKey,
+		Thread:      req.Thread,
+		Image:       req.Image,
+		Status:      StatusPending,
+		Gen:         prevGen + 1,
+		CreatedAt:   createdAt,
+		IdleTimeout: idle,
+		MaxLifetime: maximum,
+		Restored:    restored,
+		CommandID:   claim,
+		Waiter:      ctx.Request().ID,
+		// Kept until a sandbox is active again, so an Ensure that fails
+		// before then does not lose the newer backstop archive.
+		BackstopArchive: a.BackstopArchive,
 	}
 	setAssignment(ctx, a)
+	wait := newWait(ctx, claim, false)
 
 	expiresAt := req.ExpiresAt
 	if expiresAt.IsZero() {
@@ -324,7 +419,8 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		Thread:      req.Thread,
 		Image:       req.Image,
 		AppName:     req.AppName,
-		AwakeableID: aw.Id(),
+		V:           proto.ProtocolVersion,
+		CommandID:   claim,
 		IdleTimeout: idle,
 		MaxLifetime: maximum,
 		ExpiresAt:   expiresAt,
@@ -333,38 +429,47 @@ func (o *Object) Ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 	if err := restate.RunVoid(ctx, func(rctx restate.RunContext) error {
 		return o.publishCreate(rctx, create)
 	}); err != nil {
+		if isCancellation(err) {
+			// Restate cancelled Ensure around the publish: the create may be
+			// out, so compensate as for a cancellation during the wait.
+			return Assignment{}, o.abandonClaim(ctx, sid, a, wait, err)
+		}
+		setAssignment(ctx, Assignment{TenantKey: req.TenantKey, Thread: req.Thread, Gen: a.Gen, BackstopArchive: a.BackstopArchive})
 		return Assignment{}, err
 	}
 
-	after := restate.After(ctx, claimTimeout)
-	first, terr := restate.WaitFirst(ctx, aw, after)
-	if terr != nil {
-		return Assignment{}, terr
+	res, outcome, err := o.await(ctx, wait, restate.After(ctx, claimTimeout))
+	if outcome == waitAborted {
+		return Assignment{}, o.abandonClaim(ctx, sid, a, wait, err)
 	}
-	if _, timedOut := first.(restate.AfterFuture); timedOut {
+	if err != nil {
+		return Assignment{}, err
+	}
+	if outcome == waitTimedOut {
 		// No node claimed the session. Clear the assignment rather than leave
 		// it pending, so a later claim's result is rejected instead of
 		// completing a GiveUp that nobody is waiting for, and a retried Ensure
 		// starts from scratch.
-		setAssignment(ctx, Assignment{TenantKey: req.TenantKey, Thread: req.Thread})
+		setAssignment(ctx, Assignment{TenantKey: req.TenantKey, Thread: req.Thread, Gen: a.Gen, BackstopArchive: a.BackstopArchive})
 		return Assignment{}, restate.ToTerminalError(
 			errors.New("no sandbox capacity"),
 			restate.WithErrorCode(503),
 		)
 	}
 
-	res, terr := aw.Result()
-	if terr != nil {
-		return Assignment{}, terr
-	}
 	if !natsx.ValidID(res.NodeID) {
 		return Assignment{}, restate.TerminalErrorf("sandbox assignment for %s carried no valid node", sid)
 	}
 
 	a.NodeID = res.NodeID
 	a.Status = StatusActive
-	a.PendingAwakeable = ""
+	a.ClaimID = claim
+	a.BackstopArchive = ""
+	a.clearCommand()
 	setAssignment(ctx, a)
+	if restoredKey != "" && restoredKey != workspaceArchiveKey(req.Thread) {
+		o.dropBackstopArchive(ctx, req.TenantKey, req.Thread, restoredKey)
+	}
 	// The idle timer is superseded by every later Ensure and Do; the maximum
 	// lifetime timer is not, because nothing may extend it.
 	o.scheduleExpire(ctx, sid, ExpireInput{Gen: a.Gen}, a.IdleTimeout)
@@ -414,39 +519,55 @@ func (o *Object) Do(ctx restate.ObjectContext, cmd proto.Command) (proto.Result,
 	cmd.SessionID = sid
 	cmd.Thread = a.Thread
 
-	aw := restate.Awakeable[proto.Result](ctx)
-	// The cancellation is a second awakeable rather than the same one: a
-	// rejected command would otherwise be indistinguishable from a result the
-	// bridge could not verify, and the run has to tell "the user stopped this"
-	// from "the sandbox broke".
-	cancelAw := restate.Awakeable[string](ctx)
-	cmd.AwakeableID = aw.Id()
-	a.PendingAwakeable = aw.Id()
-	a.CancelAwakeable = cancelAw.Id()
+	command, err := newCommand(ctx)
+	if err != nil {
+		return proto.Result{}, err
+	}
+	cmd.CommandID = command
+	cmd.V = proto.ProtocolVersion
+	a.CommandID = command
+	a.Waiter = ctx.Request().ID
+	a.LastCommand = command
 	setAssignment(ctx, a)
 	defer o.clearPending(ctx)
+	// The cancellation is a second signal rather than the result one: the
+	// run has to tell "the user stopped this" from "the sandbox broke". Both
+	// are registered before the command can be answered.
+	wait := newWait(ctx, command, true)
 
-	if err := o.send(ctx, a, sid, cmd); err != nil {
+	err = o.send(ctx, a, sid, cmd)
+	if o.afterSend != nil {
+		err = o.afterSend(cmd, err)
+	}
+	if err != nil {
+		if isCancellation(err) {
+			// Restate cancelled Do around the publish: the node may have
+			// accepted the command, so its job is interrupted as for a
+			// cancellation during the wait.
+			o.interruptNode(ctx, sid, a)
+		}
 		return proto.Result{}, err
 	}
 
 	timeout := execTimeout(cmd) + execGrace
-	after := restate.After(ctx, timeout)
-	first, terr := restate.WaitFirst(ctx, aw, after, cancelAw)
-	if terr != nil {
-		return proto.Result{}, terr
+	res, outcome, err := o.await(ctx, wait, restate.After(ctx, timeout))
+	if outcome == waitAborted {
+		// Restate cancelled this invocation. Leave a clean session: the
+		// deferred clearPending forgets the command, and the node's job is
+		// interrupted so nothing keeps running for a command nobody waits on.
+		o.interruptNode(ctx, sid, a)
+		return proto.Result{}, err
 	}
-	switch first.(type) {
-	case restate.AwakeableFuture[string]:
+	if err != nil {
+		return proto.Result{}, err
+	}
+	switch outcome {
+	case waitCancelled:
 		// The run cancelled this command. Its node job is interrupted by the
 		// run's OpInterrupt next; the sandbox and its files stay.
 		return o.touchResult(ctx, a, proto.Result{Error: CancelSignal})
-	case restate.AfterFuture:
+	case waitTimedOut:
 		return o.touchResult(ctx, a, proto.Result{Error: "sandbox timeout"})
-	}
-	res, terr := aw.Result()
-	if terr != nil {
-		return proto.Result{}, terr
 	}
 	return o.touchResult(ctx, a, res)
 }
@@ -471,8 +592,10 @@ func (o *Object) Archive(ctx restate.ObjectContext) (ArchiveResult, error) {
 
 // Interrupt stops the sandbox's running work without destroying its files or
 // its sandbox: bash process groups are killed and the Python kernel restarts.
-// The cancel path uses it instead of Destroy.
-func (o *Object) Interrupt(ctx restate.ObjectContext) error {
+// The cancel path uses it instead of Destroy. It is ingress-private: the run
+// calls it with no command id, and StopCommand queues it with the id of the
+// command it cancelled; that one does nothing once a later command started.
+func (o *Object) Interrupt(ctx restate.ObjectContext, in InterruptInput) error {
 	sid := restate.Key(ctx)
 	if !natsx.ValidID(sid) {
 		return restate.TerminalErrorf("sandbox session id: %v", natsx.ErrInvalidID)
@@ -482,6 +605,11 @@ func (o *Object) Interrupt(ctx restate.ObjectContext) error {
 		return err
 	}
 	if a.Status != StatusActive {
+		return nil
+	}
+	if in.CommandID != "" && in.CommandID != a.LastCommand {
+		// A later command started since the one this Interrupt was queued
+		// for: interrupting now could reach that one instead.
 		return nil
 	}
 	if _, err := o.runOp(ctx, sid, a, proto.OpInterrupt, proto.DefaultExecTimeout); err != nil {
@@ -549,16 +677,18 @@ func (o *Object) Expire(ctx restate.ObjectContext, in ExpireInput) error {
 	}
 	a.Status = StatusExpired
 	a.Restored = false
-	a.PendingAwakeable = ""
-	a.CancelAwakeable = ""
+	a.clearCommand()
 	setAssignment(ctx, a)
 	return nil
 }
 
 // MarkExpired records that sandboxd's backstop archived and destroyed the
-// sandbox. The bridge calls it on an expired result. The next Ensure restores
-// the archive.
-func (o *Object) MarkExpired(ctx restate.ObjectContext) error {
+// sandbox. It is ingress-private: the bridge reaches it only through the
+// signed SandboxGate/DeliverResult, with the node its result subject named.
+// The expiry is verified here, against the assignment this handler holds the
+// lock on: only the node the active sandbox runs on may report one. The next
+// Ensure restores the archive.
+func (o *Object) MarkExpired(ctx restate.ObjectContext, in DeliverInput) error {
 	sid := restate.Key(ctx)
 	if !natsx.ValidID(sid) {
 		return restate.TerminalErrorf("sandbox session id: %v", natsx.ErrInvalidID)
@@ -567,13 +697,16 @@ func (o *Object) MarkExpired(ctx restate.ObjectContext) error {
 	if err != nil {
 		return err
 	}
-	if a.Status != StatusActive {
-		return nil
+	if in.Result.Kind != proto.ResultExpired {
+		return errResultRefused
 	}
+	if err := VerifyResult(in.NodeID, sid, a, in.Result); err != nil {
+		return refuseResult(ctx, sid, err)
+	}
+	a.BackstopArchive = acceptedBackstopArchive(a, in.Result)
 	a.Status = StatusExpired
 	a.Restored = false
-	a.PendingAwakeable = ""
-	a.CancelAwakeable = ""
+	a.clearCommand()
 	setAssignment(ctx, a)
 	return nil
 }
@@ -597,19 +730,22 @@ func (o *Object) Destroy(ctx restate.ObjectContext) error {
 	}
 
 	a.Status = StatusDestroyed
-	a.PendingAwakeable = ""
+	a.clearCommand()
 	setAssignment(ctx, a)
 	return nil
 }
 
-// GetAssignment is the read side the bridge uses to verify a result. It returns
-// the zero assignment for a session that does not exist yet, which the bridge
-// then rejects.
-func (o *Object) GetAssignment(ctx restate.ObjectSharedContext) (Assignment, error) {
+// GetAssignment reads the session's assignment without its internal fields.
+// It is ingress-private; tests and operators read it from Restate.
+func (o *Object) GetAssignment(ctx restate.ObjectSharedContext) (AssignmentView, error) {
 	if sid := restate.Key(ctx); !natsx.ValidID(sid) {
-		return Assignment{}, restate.TerminalErrorf("sandbox session id: %v", natsx.ErrInvalidID)
+		return AssignmentView{}, restate.TerminalErrorf("sandbox session id: %v", natsx.ErrInvalidID)
 	}
-	return getAssignment(ctx)
+	a, err := getAssignment(ctx)
+	if err != nil {
+		return AssignmentView{}, err
+	}
+	return a.View(), nil
 }
 
 // touch records activity: it bumps the generation, writes it, and schedules the
@@ -629,6 +765,8 @@ func (o *Object) touchResult(ctx restate.ObjectContext, a Assignment, res proto.
 	if _, err := o.touch(ctx, a); err != nil {
 		return proto.Result{}, err
 	}
+	// The command id stays in the object: the run's journal never holds one.
+	res.CommandID = ""
 	return res, nil
 }
 
@@ -662,31 +800,61 @@ func (o *Object) scheduleExpire(ctx restate.ObjectContext, sid string, in Expire
 
 // restoreArchive checks for the thread's archive and, when it exists, prepends
 // a StageFile that asks the node to unpack it before any uploaded file.
-func (o *Object) restoreArchive(ctx restate.ObjectContext, tenantKey tenancy.Key, thread string, files *[]proto.StageFile) (bool, error) {
+func (o *Object) restoreArchive(ctx restate.ObjectContext, tenantKey tenancy.Key, thread, backstop string, files *[]proto.StageFile) (string, error) {
 	if thread == "" {
-		return false, nil
+		return "", nil
 	}
-	exists, err := restate.Run(ctx, func(rctx restate.RunContext) (bool, error) {
+	// The current claim's backstop archive, when MarkExpired recorded one,
+	// is newer than the thread's workspace archive.
+	candidates := []string{workspaceArchiveKey(thread)}
+	if backstop != "" {
+		candidates = append([]string{backstop}, candidates...)
+	}
+	key, err := restate.Run(ctx, func(rctx restate.RunContext) (string, error) {
 		store, err := natsx.WorkspaceBucket(rctx, o.JS, tenantKey, o.Keys)
 		if err != nil {
-			return false, err
+			return "", err
 		}
-		_, err = store.Stat(rctx, tenantKey, thread, workspaceArchiveKey(thread))
-		if errors.Is(err, jetstream.ErrObjectNotFound) {
-			return false, nil
+		for _, k := range candidates {
+			_, err = store.Stat(rctx, tenantKey, thread, k)
+			if errors.Is(err, jetstream.ErrObjectNotFound) {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			return k, nil
 		}
-		if err != nil {
-			return false, err
-		}
-		return true, nil
+		return "", nil
 	})
-	if err != nil || !exists {
-		return false, err
+	if err != nil || key == "" {
+		return "", err
 	}
 	restored := make([]proto.StageFile, 0, len(*files)+1)
-	restored = append(restored, proto.StageFile{ObjectKey: workspaceArchiveKey(thread), Unpack: true})
+	restored = append(restored, proto.StageFile{ObjectKey: key, Unpack: true})
 	*files = append(restored, *files...)
-	return true, nil
+	return key, nil
+}
+
+// dropBackstopArchive deletes a claim-fenced backstop archive once a new
+// sandbox restored it: from then on the sandbox, and its own archives to the
+// thread's workspace archive, hold that state. A failed delete is only
+// logged; the object is then left in the bucket. (A backstop archive no
+// Ensure ever restores is cleaned up elsewhere, not here.)
+func (o *Object) dropBackstopArchive(ctx restate.ObjectContext, tenantKey tenancy.Key, thread, key string) {
+	err := restate.RunVoid(ctx, func(rctx restate.RunContext) error {
+		store, err := natsx.WorkspaceBucket(rctx, o.JS, tenantKey, o.Keys)
+		if err != nil {
+			return err
+		}
+		if err := store.Delete(rctx, tenantKey, thread, key); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+			return restate.ToTerminalError(err)
+		}
+		return nil
+	}, restate.WithName("sandbox.drop_backstop_archive"))
+	if err != nil {
+		ctx.Log().Warn("sandbox: delete a restored backstop archive", "session", restate.Key(ctx))
+	}
 }
 
 // archive sends OpArchive and waits for its result. A workspace over the
@@ -719,28 +887,37 @@ func (o *Object) runOp(ctx restate.ObjectContext, sid string, a Assignment, op p
 	if err != nil {
 		return proto.Result{}, err
 	}
-	aw := restate.Awakeable[proto.Result](ctx)
-	a.PendingAwakeable = aw.Id()
+	command, err := newCommand(ctx)
+	if err != nil {
+		return proto.Result{}, err
+	}
+	a.CommandID = command
+	a.Waiter = ctx.Request().ID
 	setAssignment(ctx, a)
 	defer o.clearPending(ctx)
+	wait := newWait(ctx, command, false)
 
 	cmd := proto.Command{
-		JobID:       jobID,
-		SessionID:   sid,
-		Thread:      a.Thread,
-		AwakeableID: aw.Id(),
-		Op:          op,
+		V:         proto.ProtocolVersion,
+		JobID:     jobID,
+		SessionID: sid,
+		Thread:    a.Thread,
+		CommandID: command,
+		Op:        op,
 	}
 	if err := o.send(ctx, a, sid, cmd); err != nil {
 		return proto.Result{}, err
 	}
-	after := restate.After(ctx, timeout+execGrace)
-	if first, terr := restate.WaitFirst(ctx, aw, after); terr != nil {
-		return proto.Result{}, terr
-	} else if _, timedOut := first.(restate.AfterFuture); timedOut {
+	// A Restate cancellation (waitAborted) returns its error; the deferred
+	// clearPending forgets the command.
+	res, outcome, err := o.await(ctx, wait, restate.After(ctx, timeout+execGrace))
+	if err != nil {
+		return proto.Result{}, err
+	}
+	if outcome == waitTimedOut {
 		return proto.Result{Error: "sandbox timeout"}, nil
 	}
-	return aw.Result()
+	return res, nil
 }
 
 // validateSession checks every value that reaches a subject, a bucket or a VM
@@ -941,16 +1118,63 @@ func journaledNow(ctx restate.ObjectContext) (time.Time, error) {
 	})
 }
 
-// clearPending removes the awakeables a Do call waited on, so a later result
-// cannot be verified against a finished command and a stale cancellation cannot
-// end the next one.
+// abandonClaim is Ensure's compensation when Restate cancels it while it
+// waits for a node to claim the session: nothing the create message may
+// start is left without an owner. It keeps waiting, up to claimTimeout, for
+// the claim it asked for; a node that claims meanwhile gets its new sandbox
+// destroyed at once. Either way the session ends with no claim pending (the
+// next Ensure starts afresh) and Ensure returns the cancellation. A node that
+// claims even later is refused as stale and its own backstop destroys the VM.
+func (o *Object) abandonClaim(ctx restate.ObjectContext, sid string, a Assignment, wait *commandWait, cause error) error {
+	ctx.Log().Info("sandbox: Ensure cancelled while waiting for a claim; compensating", "session", sid)
+	res, outcome, _ := o.await(ctx, wait, restate.After(ctx, claimTimeout))
+	if outcome == waitResult && natsx.ValidID(res.NodeID) {
+		a.NodeID = res.NodeID
+		a.Status = StatusActive
+		a.ClaimID = a.CommandID
+		a.clearCommand()
+		setAssignment(ctx, a)
+		if err := o.destroyActive(ctx, sid, a); err != nil {
+			ctx.Log().Warn("sandbox: destroy an abandoned claim's sandbox", "session", sid)
+		}
+		a.Status = StatusExpired
+		a.Restored = false
+		a.ClaimID = ""
+		setAssignment(ctx, a)
+		return cause
+	}
+	setAssignment(ctx, Assignment{TenantKey: a.TenantKey, Thread: a.Thread, Gen: a.Gen, BackstopArchive: a.BackstopArchive})
+	return cause
+}
+
+// interruptNode is Do's compensation when Restate cancels it while the node
+// runs the command: it sends OpInterrupt without waiting for its result (the
+// result is refused as stale), so the node job ends. A node that cannot be
+// reached is only logged: the session's idle timer still bounds the VM.
+func (o *Object) interruptNode(ctx restate.ObjectContext, sid string, a Assignment) {
+	jobID, err := o.nextJobID(ctx, sid)
+	if err != nil {
+		return
+	}
+	command, err := newCommand(ctx)
+	if err != nil {
+		return
+	}
+	cmd := proto.Command{V: proto.ProtocolVersion, JobID: jobID, SessionID: sid, Thread: a.Thread, CommandID: command, Op: proto.OpInterrupt}
+	if err := o.send(ctx, a, sid, cmd); err != nil {
+		ctx.Log().Warn("sandbox: interrupt a cancelled command's node job", "session", sid)
+	}
+}
+
+// clearPending forgets the command a Do or runOp call waited on, so a later
+// result cannot be delivered to a finished command and a stale cancellation
+// cannot end the next one.
 func (o *Object) clearPending(ctx restate.ObjectContext) {
 	a, err := getAssignment(ctx)
 	if err != nil {
 		return
 	}
-	a.PendingAwakeable = ""
-	a.CancelAwakeable = ""
+	a.clearCommand()
 	setAssignment(ctx, a)
 }
 

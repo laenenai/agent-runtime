@@ -159,15 +159,26 @@ func RestateQuery(t *testing.T, ing restatex.Ingress, query string) []map[string
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, adminBase.(string)+"/query", bytes.NewReader(payload))
-	if err != nil {
-		t.Fatalf("testenv: build query: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("testenv: query Restate: %v", err)
+	// A query right after the server started can fail with a 5xx while a
+	// partition is still being placed ("node lookup for partition N
+	// failed"); it is retried for a few seconds.
+	var res *http.Response
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, adminBase.(string)+"/query", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("testenv: build query: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		res, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("testenv: query Restate: %v", err)
+		}
+		if res.StatusCode < 500 || attempt >= 20 {
+			break
+		}
+		_ = res.Body.Close()
+		time.Sleep(500 * time.Millisecond)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {

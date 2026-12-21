@@ -104,11 +104,11 @@ func TestCreatePublishCarriesTraceHeaders(t *testing.T) {
 	ctx := trace.ContextWithSpanContext(context.Background(), sc)
 
 	create := proto.CreateMsg{
-		SessionID:   "s1",
-		TenantKey:   tenancy.KeyFor("https://issuer.test", "t1"),
-		Thread:      "th1",
-		Image:       "base",
-		AwakeableID: "aw1",
+		SessionID: "s1",
+		TenantKey: tenancy.KeyFor("https://issuer.test", "t1"),
+		Thread:    "th1",
+		Image:     "base",
+		CommandID: "aw1",
 	}
 	if err := o.publishCreate(ctx, create); err != nil {
 		t.Fatalf("publishCreate: %v", err)

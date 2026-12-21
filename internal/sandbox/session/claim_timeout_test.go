@@ -38,15 +38,15 @@ func TestEnsureWithoutNodeTimesOut(t *testing.T) {
 		t.Fatalf("Ensure error = %v, want it to mention no sandbox capacity", err)
 	}
 
-	var got Assignment
-	if err := ing.Call(ctx, "SandboxSession", "nocap", "GetAssignment", nil, &got); err != nil {
+	var got AssignmentView
+	if err := testenv.RelayCall(ctx, &ing, testenv.RelayObject, "SandboxSession", "nocap", "GetAssignment", nil, &got); err != nil {
 		t.Fatalf("GetAssignment: %v", err)
 	}
 	if got.Status != "" {
 		t.Fatalf("status after claim timeout = %q, want empty", got.Status)
 	}
-	if got.PendingAwakeable != "" {
-		t.Fatalf("pending awakeable after claim timeout = %q, want empty", got.PendingAwakeable)
+	if got.Busy {
+		t.Fatal("the claim survived the claim timeout")
 	}
 }
 

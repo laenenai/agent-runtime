@@ -1,11 +1,11 @@
-// Command bridge is the trusted results bridge. It consumes verified sandbox
-// results from NATS, completes the SandboxSession awakeables they answer, and
-// relays session output frames to run events.
+// Command bridge is the trusted results bridge. It consumes sandbox results
+// from NATS, delivers each through the signed SandboxGate/DeliverResult
+// (caller role bridge), and relays session output frames to run events.
 //
 // It is the only process that both speaks NATS and speaks Restate. A sandbox
 // node never talks to Restate, and a Restate service never talks to a node
-// directly; this process checks each result against the session's assignment
-// before anything crosses.
+// directly; the session verifies each result against its assignment inside
+// Restate before it reaches the waiting handler.
 package main
 
 import (
@@ -16,16 +16,17 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/bridge"
-	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
@@ -82,33 +83,38 @@ func run() error {
 	defer func() { _ = shutdownTelemetry(context.Background()) }()
 	telemetry.InstallLogger("bridge")
 
-	ing := &restatex.Ingress{BaseURL: *restateIngress}
-	b := bridge.New(js, nc, restateIngressClient{ing: ing}, events.NewPublisher(js))
+	signer, err := loadCallerSigner(ctx)
+	if err != nil {
+		return err
+	}
+	ing := &restatex.Ingress{BaseURL: *restateIngress, Caller: signer}
+	b := bridge.New(js, nc, bridge.RestateIngress{Ingress: ing}, events.NewPublisher(js))
 	return b.Run(ctx)
 }
 
-// restateIngressClient adapts the ingress client to the two calls the bridge
-// makes. GetAssignment names the object key from the result's subject, which
-// the bridge has already validated.
-type restateIngressClient struct {
-	ing *restatex.Ingress
-}
-
-func (c restateIngressClient) GetAssignment(ctx context.Context, sid string) (session.Assignment, error) {
-	var a session.Assignment
-	if err := c.ing.Call(ctx, "SandboxSession", sid, "GetAssignment", nil, &a); err != nil {
-		return session.Assignment{}, err
+// loadCallerSigner loads the bridge's caller key (role bridge), configured
+// like the gateway's: CALLER_SIGNING_KEY_FILE with CALLER_SIGNING_KID, or
+// CALLER_SIGNING_KEY_BAO. Production (RUNTIME_ENV=production) refuses to
+// start without one; a development bridge without one runs unsigned, and the
+// runtime refuses every result it delivers.
+func loadCallerSigner(ctx context.Context) (*callerauth.Signer, error) {
+	production := false
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RUNTIME_ENV"))) {
+	case "", "dev", "development":
+	case "production":
+		production = true
+	default:
+		return nil, errors.New("bridge: RUNTIME_ENV must be production, development or empty")
 	}
-	return a, nil
-}
-
-func (c restateIngressClient) ResolveAwakeable(ctx context.Context, id string, payload any) error {
-	if id == "" {
-		return errors.New("bridge: empty awakeable id")
+	signer, err := callerauth.LoadSignerFromEnv(ctx, callerauth.RoleBridge)
+	if err != nil {
+		return nil, fmt.Errorf("bridge: caller signing key: %w", err)
 	}
-	return c.ing.ResolveAwakeable(ctx, id, payload)
-}
-
-func (c restateIngressClient) MarkExpired(ctx context.Context, sid string) error {
-	return c.ing.Call(ctx, "SandboxSession", sid, "MarkExpired", nil, nil)
+	if signer == nil {
+		if production {
+			return nil, errors.New("bridge: production requires the bridge caller key (" + callerauth.EnvSigningKeyFile + " or " + callerauth.EnvSigningKeyBao + ")")
+		}
+		slog.Warn("bridge: no caller signing key; the runtime will refuse every sandbox result", "setting", callerauth.EnvSigningKeyFile)
+	}
+	return signer, nil
 }

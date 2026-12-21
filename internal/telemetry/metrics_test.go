@@ -73,6 +73,7 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.RegistryInvalidRecords.Record(ctx, 0)
 	m.SignalAttempts.Add(ctx, app, telemetry.SignalKindApprovalRequested, telemetry.SignalAttemptApplied)
 	m.CallerAuthVerify.Add(ctx, telemetry.CallerAuthOK)
+	m.SandboxSignalRefused.Add(ctx, telemetry.SignalUndecodable)
 	registerOps(t, opsSnapshotFor(app))
 	registerRestate(t, restateSnapshot())
 }
@@ -161,6 +162,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.sandboxes":                        {"", []string{"backend", "state"}},
 		"agentruntime.signals.attempts":                 {"", []string{"app", "kind", "outcome"}},
 		"agentruntime.callerauth.verify":                {"", []string{"outcome"}},
+		"agentruntime.sandbox.signal_refused":           {"", []string{"reason"}},
 		"agentruntime.runs.in_progress":                 {"", []string{"age", "app"}},
 		"agentruntime.approvals.pending":                {"", []string{"age", "app"}},
 		"agentruntime.runs.held":                        {"", []string{"age", "app"}},
@@ -248,6 +250,8 @@ func assertMetricSignatures(m *telemetry.Instruments) {
 	signalAttempts(m.SignalAttempts.Add)
 	callerAuth := func(func(context.Context, telemetry.CallerAuthOutcome)) {}
 	callerAuth(m.CallerAuthVerify.Add)
+	signalRefused := func(func(context.Context, telemetry.SignalRefusal)) {}
+	signalRefused(m.SandboxSignalRefused.Add)
 }
 
 func metricNames(m map[string]metricdata.Metrics) []string {
@@ -403,6 +407,7 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.restate.exporter.scrape_age":      true,
 		"agentruntime.restate.query_proxy.refused":      true,
 		"agentruntime.restate.exporter.scrape_failures": true,
+		"agentruntime.sandbox.signal_refused":           true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()

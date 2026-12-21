@@ -17,10 +17,10 @@ func TestCreateMsgCarriesTenantKey(t *testing.T) {
 	t.Parallel()
 	key := tenancy.KeyFor("https://a", "t1")
 	cm := proto.CreateMsg{
-		SessionID:   "s1",
-		TenantKey:   key,
-		Thread:      "th1",
-		AwakeableID: "aw1",
+		SessionID: "s1",
+		TenantKey: key,
+		Thread:    "th1",
+		CommandID: "aw1",
 	}
 
 	body, err := proto.EncodeCreateMsg(cm)
@@ -60,7 +60,7 @@ func TestCreateMsgCarriesTenantKey(t *testing.T) {
 	// A value that is not a well-formed key is refused, never used as an
 	// address. These are the forms a wire message could carry.
 	for _, bad := range []string{`"t1"`, `"tn_XYZ"`, `""`, `"../t1"`, `"tn_0123456789abcdef0123456789abcdef\n"`} {
-		message := []byte(`{"session_id":"s1","tenant_key":` + bad + `,"thread":"th1","awakeable_id":"aw1"}`)
+		message := []byte(`{"session_id":"s1","tenant_key":` + bad + `,"thread":"th1","command_id":"aw1"}`)
 		if _, err := proto.DecodeCreateMsg(message); err == nil {
 			t.Errorf("create message with tenant_key %s was accepted", bad)
 		}

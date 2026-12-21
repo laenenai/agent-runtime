@@ -27,6 +27,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
@@ -77,12 +78,13 @@ func startInputRun(t *testing.T, inputs *inputfetch.Fetcher) *inputRun {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
+		sandboxGate(),
 	)
 
 	base := t.TempDir()
 	startInputDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 2}, node.NewLocalManager(base))
 	waitInputNode(ctx, t, js, "n1")
-	startInputBridge(ctx, t, js, nc, inputIngress{&ing}, events.NewPublisher(js))
+	startInputBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
 	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: keys}, js, &ing)
 	return &inputRun{js: js, ing: ing, clients: c, base: base}
@@ -459,21 +461,18 @@ func uploadS3Input(t *testing.T, cfg s3post.Config, keyTemplate, name string, bo
 	}
 }
 
-// inputIngress adapts the Restate ingress to the calls the bridge makes.
-type inputIngress struct{ ing *restatex.Ingress }
-
-func (i inputIngress) GetAssignment(ctx context.Context, sid string) (session.Assignment, error) {
-	var a session.Assignment
-	err := i.ing.Call(ctx, "SandboxSession", sid, "GetAssignment", nil, &a)
-	return a, err
+// bridgeIngress is the bridge's production Ingress over ing, signed with the
+// bridge's caller key, as cmd/bridge runs it.
+func bridgeIngress(ing *restatex.Ingress) bridge.Ingress {
+	c := *ing
+	c.Caller = callerauthtest.Signer(callerauth.RoleBridge)
+	return bridge.RestateIngress{Ingress: &c}
 }
 
-func (i inputIngress) ResolveAwakeable(ctx context.Context, id string, payload any) error {
-	return i.ing.ResolveAwakeable(ctx, id, payload)
-}
-
-func (i inputIngress) MarkExpired(ctx context.Context, sid string) error {
-	return i.ing.Call(ctx, "SandboxSession", sid, "MarkExpired", nil, nil)
+// sandboxGate is SandboxGate over the test caller registry: the bridge
+// delivers results and the in-flight stopper stops commands through it.
+func sandboxGate() restate.ServiceDefinition {
+	return session.GateDefinition(&session.Gate{Callers: callerauthtest.Verifier()})
 }
 
 func startInputDaemon(ctx context.Context, t *testing.T, nc *nats.Conn, js jetstream.JetStream, cfg node.Config, vms node.VMManager) {
