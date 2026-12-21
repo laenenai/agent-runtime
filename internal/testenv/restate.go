@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -56,7 +57,9 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 	}
 	testcontainers.SkipIfProviderIsNotHealthy(t)
 
-	srv := server.NewRestate().Bind(relayDefinition())
+	// The SDK logs through the same invocation-id filter as cmd/runtime, so
+	// shared test logs carry no invocation id above DEBUG (R3 Task 16h).
+	srv := server.NewRestate().WithLogger(restatex.InvocationIDAtDebug(slog.Default().Handler()), true).Bind(relayDefinition())
 	for _, def := range defs {
 		srv = srv.Bind(def)
 	}
