@@ -22,11 +22,17 @@ type IssuerRegistry interface {
 // the runtime holds a nil issuer registry.
 const noIssuerRegistryMsg = "run stopped: the runtime has no issuer registry, so no app issuer can be checked"
 
-// nilRegistry reports whether r is an interface holding a nil pointer, such
-// as a nil *appauth.Registry: such an interface is not == nil.
+// nilRegistry reports whether r is an interface holding a nil concrete value,
+// such as a nil *appauth.Registry: such an interface is not == nil. Named
+// functions, maps, slices and channels may implement the interface too.
 func nilRegistry(r IssuerRegistry) bool {
 	v := reflect.ValueOf(r)
-	return v.Kind() == reflect.Pointer && v.IsNil()
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 // registryDecision is the journaled answer to one run step's registry check.

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"strings"
@@ -57,4 +58,53 @@ func TestNilRegistryStopsWithAReason(t *testing.T) {
 	if reason, err := d.checkIssuerRegistry(); err != nil || reason != "" {
 		t.Fatalf("legacy run: %q, %v; want no stop", reason, err)
 	}
+}
+
+// TestNilRegistryIncludesAllNilableKinds proves a concrete nil value cannot
+// evade the fail-closed guard merely because it implements IssuerRegistry with
+// a function, map, slice or channel instead of a pointer.
+func TestNilRegistryIncludesAllNilableKinds(t *testing.T) {
+	var function registryFunc
+	var mapping registryMap
+	var slice registrySlice
+	var channel registryChan
+	for _, tc := range []struct {
+		name     string
+		registry IssuerRegistry
+	}{
+		{"function", function},
+		{"map", mapping},
+		{"slice", slice},
+		{"channel", channel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !nilRegistry(tc.registry) {
+				t.Fatalf("nilRegistry(%T) = false, want true", tc.registry)
+			}
+		})
+	}
+}
+
+type registryFunc func(context.Context, string) (appauth.Issuer, error)
+
+func (r registryFunc) Current(ctx context.Context, iss string) (appauth.Issuer, error) {
+	return r(ctx, iss)
+}
+
+type registryMap map[string]appauth.Issuer
+
+func (registryMap) Current(context.Context, string) (appauth.Issuer, error) {
+	return appauth.Issuer{}, nil
+}
+
+type registrySlice []appauth.Issuer
+
+func (registrySlice) Current(context.Context, string) (appauth.Issuer, error) {
+	return appauth.Issuer{}, nil
+}
+
+type registryChan chan appauth.Issuer
+
+func (registryChan) Current(context.Context, string) (appauth.Issuer, error) {
+	return appauth.Issuer{}, nil
 }
