@@ -44,7 +44,8 @@ func run() error {
 		natsUser       = flag.String("nats-user", os.Getenv("NATS_USER"), "NATS username")
 		natsPassword   = flag.String("nats-password", os.Getenv("NATS_PASSWORD"), "NATS password")
 		natsCreds      = flag.String("nats-creds", os.Getenv("NATS_CREDS"), "path to a NATS credentials file (production)")
-		restateIngress = flag.String("restate-ingress", "http://127.0.0.1:8080", "Restate ingress base URL")
+		restateIngress = flag.String("restate-ingress", "http://127.0.0.1:8080", "Restate ingress base URL (the restate-ingress-guard)")
+		ingressCA      = flag.String("restate-ingress-ca", os.Getenv(restatex.IngressCAFileEnv), "CA certificate file for an https ingress guard")
 	)
 	flag.Parse()
 
@@ -87,7 +88,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	ing := &restatex.Ingress{BaseURL: *restateIngress, Caller: signer}
+	ingressHC, err := restatex.NewIngressClient(*restateIngress, *ingressCA)
+	if err != nil {
+		return fmt.Errorf("bridge: %w", err)
+	}
+	ing := &restatex.Ingress{BaseURL: *restateIngress, HC: ingressHC, Caller: signer}
 	b := bridge.New(js, nc, bridge.RestateIngress{Ingress: ing}, events.NewPublisher(js))
 	return b.Run(ctx)
 }

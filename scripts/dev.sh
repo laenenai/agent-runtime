@@ -178,6 +178,13 @@ apigw_addr=":${apigw_port}"
 # admin URL (R3 Task 16e, docs/runbooks/restate.md).
 query_proxy_port="$(ar_port AR_RESTATE_QUERY_PROXY_PORT)"
 query_proxy_addr="127.0.0.1:${query_proxy_port}"
+# The restate-ingress-guard (R3 Task 16h) is the default-deny edge in front
+# of the Restate ingress: it forwards only the signed gates and no /restate/*
+# route. Loopback, plain HTTP in dev. Restate's own ingress port stays bound
+# to 127.0.0.1 (deploy/dev/compose.yaml).
+guard_port="$(ar_port AR_RESTATE_INGRESS_GUARD_PORT)"
+guard_addr="127.0.0.1:${guard_port}"
+guard_url="http://${guard_addr}"
 logs="build/dev/logs"
 
 nats_url="nats://127.0.0.1:${nats_port}"
@@ -438,7 +445,22 @@ fi
 
 # --- start -----------------------------------------------------------------
 
-echo "start: runtime, bridge, sandboxd, devissuer, apigw, restate-query-proxy, restate-exporter"
+echo "start: restate-ingress-guard, runtime, bridge, sandboxd, devissuer, apigw, restate-query-proxy, restate-exporter"
+
+# The ingress guard first: it holds only the ingress URL, never an admin
+# setting (it refuses one).
+(
+  drop_admin_env
+  export RESTATE_INGRESS_GUARD_ADDR="$guard_addr" \
+    RESTATE_INGRESS_GUARD_UPSTREAM="$ingress_url"
+  exec build/bin/agent-runtime serve restate-ingress-guard
+) >>"$logs/restate-ingress-guard.log" 2>&1 &
+children+=("$!")
+names+=(restate-ingress-guard)
+if ! await_port "$guard_port" 30 restate-ingress-guard; then
+  echo "dev: restate-ingress-guard did not listen on ${guard_addr} within 30s — see $logs/restate-ingress-guard.log" >&2
+  exit 1
+fi
 
 # Kin threads only run a model whose class (local | public) is known. In dev
 # every LiteLLM model is classed public; override with AR_MODEL_CLASSES, e.g.
@@ -451,6 +473,13 @@ done
 
 # The key is exported in a subshell and the binary exec'd, so it reaches the
 # runtime process's environment and no other child's.
+#
+# The runtime still reaches the ingress directly, not through the guard: it
+# resolves approval awakeables through /restate/awakeables (ApprovalDelivery,
+# the in-flight stopper) and calls Run/Cancel, Run/Abandon and
+# RunSignals/QueueState unsigned, all of which the guard refuses. It moves to
+# "$guard_url" once those calls are signed gates (R3 Task 16g) and the
+# awakeable resolves run inside Restate (open, see the 16h report).
 (
   # The runtime refuses to start with any Restate admin setting; a
   # RESTATE_ADMIN_* left in the developer's shell (for register.sh) is not
@@ -524,7 +553,7 @@ spawn bridge env CALLER_SIGNING_KEY_FILE="$certs_dir/caller-bridge.pem" \
   CALLER_SIGNING_KID=dev-bridge-1 \
   build/bin/bridge --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user bridge --nats-password "$nats_bridge_password" \
-  --restate-ingress "$ingress_url"
+  --restate-ingress "$guard_url"
 spawn sandboxd build/bin/sandboxd --node-id dev-1 --nats-url "$nats_url" \
   --nats-ca "$nats_ca" --nats-user node-dev-1 --nats-password "$nats_node_password" \
   --backend docker --allow-dev-backends
@@ -536,6 +565,9 @@ if ! await_port "${devissuer_addr##*:}" 30 devissuer; then
   echo "dev: the dev issuer did not listen on ${devissuer_addr} within 30s — see $logs/devissuer.log" >&2
   exit 1
 fi
+# apigw still reaches the ingress directly: it calls ApprovalDelivery/Deliver,
+# Run/Cancel, Thread/Settings, Thread/Capabilities and ThreadIndex/Owner
+# unsigned, which the guard refuses. It moves to "$guard_url" with R3 Task 16g.
 (
   export DEV_AUTH=true \
     LISTEN="$apigw_addr" \

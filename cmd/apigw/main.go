@@ -71,6 +71,12 @@ func run() error {
 	if ingress == "" {
 		return errors.New("apigw: RESTATE_INGRESS is required")
 	}
+	// An https ingress (the restate-ingress-guard on a private address) is
+	// verified against RESTATE_INGRESS_CA_FILE only.
+	ingressHC, err := restatex.NewIngressClient(ingress, os.Getenv(restatex.IngressCAFileEnv))
+	if err != nil {
+		return fmt.Errorf("apigw: %w", err)
+	}
 	devAuth := false
 	if raw := os.Getenv("DEV_AUTH"); raw != "" {
 		v, err := strconv.ParseBool(raw)
@@ -243,7 +249,7 @@ func run() error {
 			Journal:      journal,
 		},
 		js,
-		&restatex.Ingress{BaseURL: ingress, Caller: callerSigner},
+		&restatex.Ingress{BaseURL: ingress, HC: ingressHC, Caller: callerSigner},
 	)
 	httpSrv := &http.Server{
 		Addr:              listen,

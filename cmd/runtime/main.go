@@ -251,7 +251,12 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("runtime: caller replay store: %w", err)
 	}
-	ingress := &restatex.Ingress{BaseURL: envOr("RESTATE_INGRESS", "http://127.0.0.1:8080"), Caller: callerSigner}
+	ingressURL := envOr("RESTATE_INGRESS", "http://127.0.0.1:8080")
+	ingressHC, err := restatex.NewIngressClient(ingressURL, os.Getenv(restatex.IngressCAFileEnv))
+	if err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
+	ingress := &restatex.Ingress{BaseURL: ingressURL, HC: ingressHC, Caller: callerSigner}
 	switches, stopSwitches := watcher.Subscribe()
 	defer stopSwitches()
 	go stopInFlight(ctx, switches, ingress)
