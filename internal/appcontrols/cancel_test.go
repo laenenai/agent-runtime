@@ -28,7 +28,7 @@ func cancelCmd(seq uint64, decided int64) appauth.ControlCommand {
 
 func readCancelRecord(ctx context.Context, t *testing.T, js jetstream.JetStream, tk tenancy.Key, at, mjti string) map[string]any {
 	t.Helper()
-	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	kv, err := js.KeyValue(ctx, natsx.KVAppCancels)
 	if err != nil {
 		t.Fatalf("KeyValue: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestSweepCancels(t *testing.T) {
 	if err != nil || removed != 1 {
 		t.Fatalf("SweepCancels at until = %d, %v; want 1", removed, err)
 	}
-	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	kv, err := js.KeyValue(ctx, natsx.KVAppCancels)
 	if err != nil {
 		t.Fatalf("KeyValue: %v", err)
 	}
@@ -260,7 +260,7 @@ func TestCancelPurgeDoesNotResetSeq(t *testing.T) {
 	if got, err := store.ApplyCancel(ctx, k, "at_1", cmd, now); err != nil || got != Applied {
 		t.Fatalf("cancel seq 5 = %v, %v", got, err)
 	}
-	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	kv, err := js.KeyValue(ctx, natsx.KVAppCancels)
 	if err != nil {
 		t.Fatalf("KeyValue: %v", err)
 	}

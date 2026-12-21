@@ -31,11 +31,15 @@ const (
 	StreamAuditEvents     = "AUDIT_EVENTS"
 	KVSandboxNodes        = "sandbox_nodes"
 	KVControls            = "controls"
-	KVThreadEnds          = "threadends"
-	KVIssuers             = "issuers"
-	KVModelCatalog        = "model_catalog"
-	KVWatchLeases         = "watch-leases"
-	KVToolProviders       = "tool_providers"
+	// KVAppCancels holds the runtime's own app cancel records
+	// (appcancel.<tenant key>.<thread>.<mjti>), apart from controls, which
+	// only the API gateway writes.
+	KVAppCancels    = "app_cancels"
+	KVThreadEnds    = "threadends"
+	KVIssuers       = "issuers"
+	KVModelCatalog  = "model_catalog"
+	KVWatchLeases   = "watch-leases"
+	KVToolProviders = "tool_providers"
 
 	// SandboxConsumer is the single durable pull consumer over
 	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
@@ -209,6 +213,17 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVControls, err)
+	}
+	// app_cancels holds the cancel_run records the runtime's AppControl/Cancel
+	// writes. It is its own bucket so the runtime never needs write access to
+	// controls; history matches controls for the CAS and forensics.
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   KVAppCancels,
+		History:  10,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVAppCancels, err)
 	}
 	// threadends holds permanent end_thread tombstones. See
 	// ThreadEndsStreamConfig for why it is created as a stream.

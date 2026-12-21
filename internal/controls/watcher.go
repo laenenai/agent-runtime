@@ -29,7 +29,8 @@ const (
 	subscribeBuffer = 64
 )
 
-// Watcher holds a live snapshot of every switch in the controls bucket.
+// Watcher holds a live snapshot of every switch in the controls bucket, and of
+// the app-control records in controls (app.…) and app_cancels (appcancel.…).
 //
 // It watches the bucket for updates, survives NATS outages by keeping the last
 // known snapshot, and rebuilds that snapshot from the current values as soon
@@ -58,8 +59,10 @@ func NewWatcher(ctx context.Context, js jetstream.JetStream) (*Watcher, error) {
 	if js == nil {
 		return nil, errors.New("controls: nil JetStream")
 	}
-	if _, err := js.KeyValue(ctx, natsx.KVControls); err != nil {
-		return nil, fmt.Errorf("controls: open kv %s: %w", natsx.KVControls, err)
+	for _, bucket := range []string{natsx.KVControls, natsx.KVAppCancels} {
+		if _, err := js.KeyValue(ctx, bucket); err != nil {
+			return nil, fmt.Errorf("controls: open kv %s: %w", bucket, err)
+		}
 	}
 	w := &Watcher{
 		js:       js,
@@ -190,20 +193,16 @@ func (w *Watcher) run(ctx context.Context) {
 			continue
 		}
 
-		reqCtx, cancel := context.WithTimeout(ctx, apiTimeout)
-		kv, err := w.js.KeyValue(reqCtx, natsx.KVControls)
-		cancel()
-		if err != nil {
-			w.markStale()
-			if !sleepContext(ctx, reconnectWait) {
-				return
-			}
-			continue
-		}
-
 		watchCtx, stopWatch := context.WithCancel(ctx)
-		kw, err := kv.WatchAll(watchCtx)
-		if err != nil {
+		kwControls, errControls := w.watchBucket(watchCtx, natsx.KVControls)
+		kwCancels, errCancels := w.watchBucket(watchCtx, natsx.KVAppCancels)
+		if errControls != nil || errCancels != nil {
+			if kwControls != nil {
+				_ = kwControls.Stop()
+			}
+			if kwCancels != nil {
+				_ = kwCancels.Stop()
+			}
 			stopWatch()
 			w.markStale()
 			if !sleepContext(ctx, reconnectWait) {
@@ -212,21 +211,38 @@ func (w *Watcher) run(ctx context.Context) {
 			continue
 		}
 		w.markLive()
-		w.consume(watchCtx, kw, statusCh)
-		_ = kw.Stop()
+		w.consume(watchCtx, kwControls, kwCancels, statusCh)
+		_ = kwControls.Stop()
+		_ = kwCancels.Stop()
 		stopWatch()
 	}
 }
 
-// consume applies watch entries until the channel closes, a reconnect asks for
-// a rebuild, or ctx ends. While the first values load it builds a fresh
-// snapshot and keeps the previous one available until that load completes.
-func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh <-chan nats.Status) {
+// watchBucket opens one bucket and watches all of its keys.
+func (w *Watcher) watchBucket(ctx context.Context, bucket string) (jetstream.KeyWatcher, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, apiTimeout)
+	kv, err := w.js.KeyValue(reqCtx, bucket)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	return kv.WatchAll(ctx)
+}
+
+// consume applies watch entries from controls and app_cancels until a channel
+// closes, a reconnect asks for a rebuild, or ctx ends. While the first values
+// load it builds a fresh snapshot and keeps the previous one available until
+// both buckets' initial values are in: the Ready gate covers app cancel
+// records as well as switches and app stops.
+func (w *Watcher) consume(ctx context.Context, kwControls, kwCancels jetstream.KeyWatcher, statusCh <-chan nats.Status) {
 	fresh := make(map[string]Switch)
 	freshFailed := make(map[string]string)
 	freshApps := make(map[string]appStop)
 	pending := make([]Switch, 0)
 	loading := true
+	// initial counts the buckets whose initial values are still loading.
+	initial := 2
+	controlsUpdates, cancelsUpdates := kwControls.Updates(), kwCancels.Updates()
 
 	for {
 		select {
@@ -246,102 +262,135 @@ func (w *Watcher) consume(ctx context.Context, kw jetstream.KeyWatcher, statusCh
 			default:
 				w.markStale()
 			}
-		case entry, ok := <-kw.Updates():
+		case entry, ok := <-controlsUpdates:
 			if !ok {
 				w.markStale()
 				return
 			}
 			if entry == nil {
-				w.mu.Lock()
-				w.switches = fresh
-				w.failed = freshFailed
-				w.apps = freshApps
-				w.mu.Unlock()
-				loading = false
-				w.readyOnce.Do(func() { close(w.ready) })
-				for _, sw := range pending {
-					w.publish(sw)
-				}
-				pending = nil
-				continue
+				initial--
+			} else {
+				pending = w.apply(ctx, entry, false, loading, fresh, freshFailed, freshApps, pending)
 			}
-			key := entry.Key()
-			if entry.Operation() != jetstream.KeyValuePut {
-				w.mu.Lock()
-				if loading {
-					delete(fresh, key)
-					delete(freshFailed, key)
-					delete(freshApps, key)
-				} else {
-					delete(w.switches, key)
-					delete(w.failed, key)
-					delete(w.apps, key)
-				}
-				w.mu.Unlock()
-				continue
-			}
-			if strings.HasPrefix(key, "app.") || strings.HasPrefix(key, "appcancel.") {
-				// App-control records share the watcher's Ready gate: the first
-				// snapshot is not complete until they have been read too. An
-				// undecodable record fails closed for its whole tenant key and
-				// is counted.
-				valid := appcontrols.ValidStoredRecord(key, entry.Value())
-				tenant, attributed := appcontrols.TenantKeyOfKey(key)
-				if !valid {
-					// The record key names a tenancy key and no app, so the
-					// refusal is counted under the reserved label unknown,
-					// never an empty app; a run's own check counts it under
-					// the run's app (appcontrols.CheckRun).
-					telemetry.Metrics().AppRefusals.Add(ctx, telemetry.UnknownAppName(), telemetry.AppTyp("control"), telemetry.RefusalRecordUndecodable)
-				}
-				stop, isStop := appStopOf(key, entry.Value())
-				w.mu.Lock()
-				apps := w.apps
-				if loading {
-					apps = freshApps
-				}
-				if valid && isStop {
-					apps[key] = stop
-				} else {
-					delete(apps, key)
-				}
-				switch {
-				case loading && valid:
-					delete(freshFailed, key)
-				case loading && attributed:
-					freshFailed[key] = tenant.String()
-				case valid:
-					delete(w.failed, key)
-				case attributed:
-					w.failed[key] = tenant.String()
-				}
-				w.mu.Unlock()
-				if valid {
-					if sw, ok := appStopEvent(key, entry.Value()); ok {
-						if loading {
-							pending = append(pending, sw)
-						} else {
-							w.publish(sw)
-						}
-					}
-				}
-				continue
-			}
-			sw, ok := decodeSwitch(key, entry.Value())
+		case entry, ok := <-cancelsUpdates:
 			if !ok {
-				continue
+				w.markStale()
+				return
 			}
-			if loading {
-				fresh[key] = sw
-				pending = append(pending, sw)
-				continue
+			if entry == nil {
+				initial--
+			} else {
+				pending = w.apply(ctx, entry, true, loading, fresh, freshFailed, freshApps, pending)
 			}
+		}
+		if loading && initial == 0 {
 			w.mu.Lock()
-			w.switches[key] = sw
+			w.switches = fresh
+			w.failed = freshFailed
+			w.apps = freshApps
 			w.mu.Unlock()
-			w.publish(sw)
+			loading = false
+			w.readyOnce.Do(func() { close(w.ready) })
+			for _, sw := range pending {
+				w.publish(sw)
+			}
+			pending = nil
 		}
 	}
+}
+
+// apply applies one watch entry. fromCancels says the entry came from
+// app_cancels, where only appcancel records count; in controls only switches
+// and app stop records count, so an appcancel key left there by an older
+// release is ignored. While loading it fills the fresh maps and queues events
+// in pending, which it returns.
+func (w *Watcher) apply(ctx context.Context, entry jetstream.KeyValueEntry, fromCancels, loading bool,
+	fresh map[string]Switch, freshFailed map[string]string, freshApps map[string]appStop, pending []Switch,
+) []Switch {
+	key := entry.Key()
+	appRecord := (fromCancels && strings.HasPrefix(key, "appcancel.")) ||
+		(!fromCancels && strings.HasPrefix(key, "app."))
+	if fromCancels && !appRecord {
+		return pending
+	}
+	if !fromCancels && strings.HasPrefix(key, "appcancel.") {
+		// An orphan from before app_cancels existed: it never applies.
+		return pending
+	}
+	if entry.Operation() != jetstream.KeyValuePut {
+		w.mu.Lock()
+		if loading {
+			delete(fresh, key)
+			delete(freshFailed, key)
+			delete(freshApps, key)
+		} else {
+			delete(w.switches, key)
+			delete(w.failed, key)
+			delete(w.apps, key)
+		}
+		w.mu.Unlock()
+		return pending
+	}
+	if appRecord {
+		// App-control records share the watcher's Ready gate: the first
+		// snapshot is not complete until they have been read too. An
+		// undecodable record fails closed for its whole tenant key and
+		// is counted.
+		valid := appcontrols.ValidStoredRecord(key, entry.Value())
+		tenant, attributed := appcontrols.TenantKeyOfKey(key)
+		if !valid {
+			// The record key names a tenancy key and no app, so the
+			// refusal is counted under the reserved label unknown,
+			// never an empty app; a run's own check counts it under
+			// the run's app (appcontrols.CheckRun).
+			telemetry.Metrics().AppRefusals.Add(ctx, telemetry.UnknownAppName(), telemetry.AppTyp("control"), telemetry.RefusalRecordUndecodable)
+		}
+		stop, isStop := appStopOf(key, entry.Value())
+		w.mu.Lock()
+		apps := w.apps
+		if loading {
+			apps = freshApps
+		}
+		if valid && isStop {
+			apps[key] = stop
+		} else {
+			delete(apps, key)
+		}
+		switch {
+		case loading && valid:
+			delete(freshFailed, key)
+		case loading && attributed:
+			freshFailed[key] = tenant.String()
+		case valid:
+			delete(w.failed, key)
+		case attributed:
+			w.failed[key] = tenant.String()
+		}
+		w.mu.Unlock()
+		if valid {
+			if sw, ok := appStopEvent(key, entry.Value()); ok {
+				if loading {
+					pending = append(pending, sw)
+				} else {
+					w.publish(sw)
+				}
+			}
+		}
+		return pending
+	}
+	sw, ok := decodeSwitch(key, entry.Value())
+	if !ok {
+		return pending
+	}
+	if loading {
+		fresh[key] = sw
+		return append(pending, sw)
+	}
+	w.mu.Lock()
+	w.switches[key] = sw
+	w.mu.Unlock()
+	w.publish(sw)
+	return pending
 }
 
 // appStopEvent turns a newly stored app stop record into the event delivered to

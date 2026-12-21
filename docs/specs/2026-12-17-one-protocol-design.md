@@ -188,6 +188,9 @@ the runtime only through it: thread settings, message tokens (with the
    becomes `app-…`; `KinControl`, `KinSignals`, `kincontrols`, `kincred`
    become `AppControl`, `RunSignals`, `appcontrols`, `appcred`; KV prefixes
    `kin.`, `kincancel.`, `kinmjti.` become `app.`, `appcancel.`, `appmjti.`.
+   (`app.` records stay in the `controls` bucket; `appcancel.` records moved
+   to their own `app_cancels` bucket in R3 Task 12a, so the runtime, which
+   writes them, never needs write access to `controls`.)
 2. **"Kin thread" checks** become "every thread": signed approvals and signed
    controls apply to all apps. The durable run record still decides fail-closed
    behaviour, but no longer stores a Kin/lite flag.

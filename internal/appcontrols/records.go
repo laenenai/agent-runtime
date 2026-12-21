@@ -82,17 +82,31 @@ type Record struct {
 // Store owns the app-control records inside the controls KV bucket and the
 // permanent end_thread tombstones inside the threadends bucket.
 type Store struct {
-	kv   jetstream.KeyValue
-	ends jetstream.KeyValue
+	// kv is the controls bucket: the app stop and resume records (app.…),
+	// which only the API gateway writes.
+	kv jetstream.KeyValue
+	// cancels is the app_cancels bucket: the cancel_run records
+	// (appcancel.…) the runtime's AppControl/Cancel writes.
+	cancels jetstream.KeyValue
+	ends    jetstream.KeyValue
+}
+
+// bucketFor is the bucket that holds key: app_cancels for an appcancel
+// record, controls for everything else.
+func (s *Store) bucketFor(key string) jetstream.KeyValue {
+	if strings.HasPrefix(key, appCancelPrefix) {
+		return s.cancels
+	}
+	return s.kv
 }
 
 // recordHook is an unexported test seam called after the read and before the
 // write of one CAS attempt, so a test can interleave two stores deterministically.
 var recordHook func(seq uint64)
 
-// Open opens the controls KV bucket. The bucket is created by the shared NATS
-// topology (natsx.EnsureStreams) and never carries a MaxAge: expiry is a field
-// in the record, checked on read.
+// Open opens the controls, app_cancels and thread-ends KV buckets. They are
+// created by the shared NATS topology (natsx.EnsureStreams) and never carry a
+// MaxAge: expiry is a field in the record, checked on read.
 func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	if js == nil {
 		return nil, errors.New("appcontrols: jetstream is required")
@@ -101,11 +115,15 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("appcontrols: open %s: %w", natsx.KVControls, err)
 	}
+	cancels, err := js.KeyValue(ctx, natsx.KVAppCancels)
+	if err != nil {
+		return nil, fmt.Errorf("appcontrols: open %s: %w", natsx.KVAppCancels, err)
+	}
 	ends, err := js.KeyValue(ctx, natsx.KVThreadEnds)
 	if err != nil {
 		return nil, fmt.Errorf("appcontrols: open %s: %w", natsx.KVThreadEnds, err)
 	}
-	return &Store{kv: kv, ends: ends}, nil
+	return &Store{kv: kv, cancels: cancels, ends: ends}, nil
 }
 
 // StopKey builds the KV key of one stop target:

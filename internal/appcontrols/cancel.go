@@ -123,7 +123,7 @@ func (s *Store) ApplyCancel(ctx context.Context, tk tenancy.Key, at string, cmd 
 	}
 
 	for range maxCASRetries {
-		entry, getErr := s.kv.Get(ctx, key)
+		entry, getErr := s.cancels.Get(ctx, key)
 		create := false
 		var rev uint64
 		switch {
@@ -147,7 +147,7 @@ func (s *Store) ApplyCancel(ctx context.Context, tk tenancy.Key, at string, cmd 
 				if recordHook != nil {
 					recordHook(cmd.Seq)
 				}
-				if _, err := s.kv.Update(ctx, key, raw, markerRev); err != nil {
+				if _, err := s.cancels.Update(ctx, key, raw, markerRev); err != nil {
 					if errors.Is(err, jetstream.ErrKeyExists) {
 						continue
 					}
@@ -180,9 +180,9 @@ func (s *Store) ApplyCancel(ctx context.Context, tk tenancy.Key, at string, cmd 
 		}
 		var writeErr error
 		if create {
-			_, writeErr = s.kv.Create(ctx, key, raw)
+			_, writeErr = s.cancels.Create(ctx, key, raw)
 		} else {
-			_, writeErr = s.kv.Update(ctx, key, raw, rev)
+			_, writeErr = s.cancels.Update(ctx, key, raw, rev)
 		}
 		if writeErr == nil {
 			return Applied, nil
@@ -205,7 +205,7 @@ func (s *Store) PeekCancel(ctx context.Context, tk tenancy.Key, at string, cmd a
 	if at == "" || cmd.Target.MJTI == "" || cmd.Seq == 0 {
 		return "", errors.New("appcontrols: cancel thread, mjti and seq are required")
 	}
-	entry, err := s.kv.Get(ctx, CancelKey(tk, at, cmd.Target.MJTI))
+	entry, err := s.cancels.Get(ctx, CancelKey(tk, at, cmd.Target.MJTI))
 	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
 		return Stale, nil
 	}
@@ -225,7 +225,7 @@ func (s *Store) PeekCancel(ctx context.Context, tk tenancy.Key, at string, cmd a
 // deletedPriorCancelRecord reads the last stored cancel record from history
 // when key's latest entry is a delete or purge marker.
 func (s *Store) deletedPriorCancelRecord(ctx context.Context, key string) (cancelRecord, uint64, bool, error) {
-	entries, err := s.kv.History(ctx, key)
+	entries, err := s.cancels.History(ctx, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return cancelRecord{}, 0, false, nil
 	}
@@ -269,7 +269,7 @@ func (s *Store) Cancelled(ctx context.Context, tk tenancy.Key, at, mjti string, 
 		return false, errors.New("appcontrols: cancel thread and mjti are required")
 	}
 	key := CancelKey(tk, at, mjti)
-	entry, err := s.kv.Get(ctx, key)
+	entry, err := s.cancels.Get(ctx, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
 		return false, nil
 	}
@@ -289,7 +289,7 @@ func (s *Store) Cancelled(ctx context.Context, tk tenancy.Key, at, mjti string, 
 // SweepCancels removes expired cancel records. Malformed records are left in
 // place so readers keep failing closed on them.
 func (s *Store) SweepCancels(ctx context.Context, now time.Time) (int, error) {
-	lister, err := s.kv.ListKeysFiltered(ctx, appCancelPrefix+">")
+	lister, err := s.cancels.ListKeysFiltered(ctx, appCancelPrefix+">")
 	if errors.Is(err, jetstream.ErrNoKeysFound) {
 		return 0, nil
 	}
@@ -308,7 +308,7 @@ func (s *Store) SweepCancels(ctx context.Context, now time.Time) (int, error) {
 	}
 	removed := 0
 	for _, key := range keys {
-		entry, getErr := s.kv.Get(ctx, key)
+		entry, getErr := s.cancels.Get(ctx, key)
 		if errors.Is(getErr, jetstream.ErrKeyNotFound) || errors.Is(getErr, jetstream.ErrKeyDeleted) {
 			continue
 		}
@@ -322,7 +322,7 @@ func (s *Store) SweepCancels(ctx context.Context, now time.Time) (int, error) {
 		if now.Unix() < rec.Until {
 			continue
 		}
-		if err := s.kv.Delete(ctx, key); err != nil &&
+		if err := s.cancels.Delete(ctx, key); err != nil &&
 			!errors.Is(err, jetstream.ErrKeyNotFound) &&
 			!errors.Is(err, jetstream.ErrKeyDeleted) {
 			return removed, fmt.Errorf("appcontrols: delete expired cancel: %w", err)

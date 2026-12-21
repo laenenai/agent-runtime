@@ -332,23 +332,25 @@ func TestCheckRunListsOnlyTenantKeys(t *testing.T) {
 	}
 	rec := &recordingKV{KeyValue: store.kv}
 	store.kv = rec
+	cancels := &recordingKV{KeyValue: store.cancels}
+	store.cancels = cancels
 	sc := RunScope{TK: k, AT: "at_1", Run: "run-1", SpaceKnown: true, Tools: []string{"guarded"}}
 	stop, stopped, err := store.CheckRun(ctx, sc, now)
 	if err != nil || !stopped || stop.Kind != "tool" {
 		t.Fatalf("CheckRun = %+v, %v, %v; want the tenant's tool stop", stop, stopped, err)
 	}
-	if rec.keysCalled != 0 {
-		t.Fatalf("CheckRun used the unfiltered Keys listing %d times", rec.keysCalled)
-	}
-	if len(rec.filters) != 1 || len(rec.filters[0]) != 2 {
-		t.Fatalf("ListKeysFiltered filters = %v, want two tenant filters", rec.filters)
+	if rec.keysCalled != 0 || cancels.keysCalled != 0 {
+		t.Fatalf("CheckRun used the unfiltered Keys listing %d times", rec.keysCalled+cancels.keysCalled)
 	}
 	wantApp := "app." + k.String() + ".>"
 	wantCancel := "appcancel." + k.String() + ".>"
-	if rec.filters[0][0] != wantApp || rec.filters[0][1] != wantCancel {
-		t.Errorf("filters = %v, want [%q %q]", rec.filters[0], wantApp, wantCancel)
+	if len(rec.filters) != 1 || len(rec.filters[0]) != 1 || rec.filters[0][0] != wantApp {
+		t.Errorf("controls filters = %v, want [[%q]]", rec.filters, wantApp)
 	}
-	for _, key := range rec.gets {
+	if len(cancels.filters) != 1 || len(cancels.filters[0]) != 1 || cancels.filters[0][0] != wantCancel {
+		t.Errorf("app_cancels filters = %v, want [[%q]]", cancels.filters, wantCancel)
+	}
+	for _, key := range append(rec.gets, cancels.gets...) {
 		if tk, ok := TenantKeyOfKey(key); !ok || tk != k {
 			t.Errorf("CheckRun read another tenant's key %q", key)
 		}
@@ -372,11 +374,12 @@ func TestUnknownSpaceAccepted(t *testing.T) {
 func TestAppRecordUndecodableFailsClosed(t *testing.T) {
 	k := tenancy.KeyFor(testIssuer, testTenant)
 	cases := []struct {
-		name string
-		key  string
+		name   string
+		key    string
+		bucket string
 	}{
-		{"app record", StopKey(k, "tool", "other", "", "")},
-		{"appcancel record", "appcancel." + k.String() + ".at_1.mjti_1"},
+		{"app record", StopKey(k, "tool", "other", "", ""), natsx.KVControls},
+		{"appcancel record", "appcancel." + k.String() + ".at_1.mjti_1", natsx.KVAppCancels},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,7 +388,7 @@ func TestAppRecordUndecodableFailsClosed(t *testing.T) {
 			store, js, k := openRecordsStore(t)
 			ctx := recordsContext(t)
 			now := time.Now().UTC()
-			kv, err := js.KeyValue(ctx, natsx.KVControls)
+			kv, err := js.KeyValue(ctx, tc.bucket)
 			if err != nil {
 				t.Fatalf("KeyValue: %v", err)
 			}

@@ -45,6 +45,17 @@ func TestToolgwNATSPermissions(t *testing.T) {
 	if _, err := controlsKV.Put(ctx, "tool.probe", []byte("controls-probe")); err != nil {
 		t.Fatalf("seed controls: %v", err)
 	}
+	runtimeJS, err := jetstream.New(dev.Connect(t, "runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelsKV, err := runtimeJS.KeyValue(ctx, natsx.KVAppCancels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cancelsKV.Put(ctx, "appcancel.probe", []byte("cancels-probe")); err != nil {
+		t.Fatalf("seed app_cancels: %v", err)
+	}
 	providersKV, err := coreJS.KeyValue(ctx, natsx.KVToolProviders)
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +101,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 		}{
 			natsx.KVIssuers:       {"probe", "issuer-probe"},
 			natsx.KVControls:      {"tool.probe", "controls-probe"},
+			natsx.KVAppCancels:    {"appcancel.probe", "cancels-probe"},
 			natsx.KVToolProviders: {"probe", string(record)},
 		}
 		for bucket, seed := range want {
@@ -145,7 +157,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 			t.Fatal("providers watch did not load the seeded provider")
 		}
 
-		for _, subject := range []string{"$KV.issuers.>", "$KV.controls.>", "$KV.tool_providers.>"} {
+		for _, subject := range []string{"$KV.issuers.>", "$KV.controls.>", "$KV.app_cancels.>", "$KV.tool_providers.>"} {
 			sub, err := nc.SubscribeSync(subject)
 			if err != nil {
 				t.Fatalf("toolgw subscribe %s: %v", subject, err)
@@ -162,6 +174,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 		for _, bucket := range []string{
 			natsx.KVSandboxNodes,
 			natsx.KVControls,
+			natsx.KVAppCancels,
 			natsx.KVIssuers,
 			natsx.KVModelCatalog,
 			natsx.KVWatchLeases,

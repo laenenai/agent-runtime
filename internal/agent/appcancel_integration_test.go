@@ -1709,7 +1709,7 @@ func TestCancelPurgedRecordTerminal(t *testing.T) {
 	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("first cancel = %v, %v; want applied", res, err)
 	}
-	kv, err := w.js.KeyValue(w.ctx, natsx.KVControls)
+	kv, err := w.js.KeyValue(w.ctx, natsx.KVAppCancels)
 	if err != nil {
 		t.Fatalf("KeyValue(controls): %v", err)
 	}
@@ -1751,7 +1751,7 @@ func TestCancelUndecodableRecordsTerminal(t *testing.T) {
 	})
 	t.Run("cancel record", func(t *testing.T) {
 		mjti := w.newMJTI()
-		ky, err := w.js.KeyValue(w.ctx, natsx.KVControls)
+		ky, err := w.js.KeyValue(w.ctx, natsx.KVAppCancels)
 		if err != nil {
 			t.Fatalf("KeyValue(controls): %v", err)
 		}

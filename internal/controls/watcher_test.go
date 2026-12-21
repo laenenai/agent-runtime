@@ -177,6 +177,58 @@ func TestWatcherFailClosesOnUndecodableAppRecord(t *testing.T) {
 	}
 }
 
+// TestWatcherReadsAppCancelsBucket proves the watcher reads the app cancel
+// records from app_cancels: an undecodable one there fails its tenant closed,
+// both in the first snapshot (the Ready gate waits for app_cancels too) and
+// when it arrives later, while an appcancel key left in controls by an older
+// release is ignored.
+func TestWatcherReadsAppCancelsBucket(t *testing.T) {
+	t.Parallel()
+
+	_, js := testenv.NATS(t)
+	opCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	controlsKV, err := js.KeyValue(opCtx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("open controls bucket: %v", err)
+	}
+	cancelsKV, err := js.KeyValue(opCtx, natsx.KVAppCancels)
+	if err != nil {
+		t.Fatalf("open app_cancels bucket: %v", err)
+	}
+	early := tenancy.KeyFor("https://a.example", "early")
+	late := tenancy.KeyFor("https://a.example", "late")
+	orphan := tenancy.KeyFor("https://a.example", "orphan")
+	if _, err := cancelsKV.Put(opCtx, appcontrols.CancelKey(early, "at_1", "mjti_1"), []byte("{not-json")); err != nil {
+		t.Fatalf("put malformed cancel record: %v", err)
+	}
+	if _, err := controlsKV.Put(opCtx, appcontrols.CancelKey(orphan, "at_1", "mjti_1"), []byte("{not-json")); err != nil {
+		t.Fatalf("put orphan cancel record: %v", err)
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	w, err := NewWatcher(ctx, js)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	waitReady(t, w, 5*time.Second)
+
+	if _, ok := w.Snapshot().Stopped(KindRuns, "", early, time.Now()); !ok {
+		t.Fatal("an undecodable app_cancels record present at start did not fail its tenant closed")
+	}
+	if sw, ok := w.Snapshot().Stopped(KindRuns, "", orphan, time.Now()); ok {
+		t.Fatalf("an appcancel key in controls was applied: %+v", sw)
+	}
+	if _, err := cancelsKV.Put(opCtx, appcontrols.CancelKey(late, "at_1", "mjti_1"), []byte("{not-json")); err != nil {
+		t.Fatalf("put late malformed cancel record: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		_, ok := w.Snapshot().Stopped(KindRuns, "", late, time.Now())
+		return ok
+	}, "a later undecodable app_cancels record fails its tenant closed")
+}
+
 func startServer(t *testing.T, storeDir string, port int) *natsserver.Server {
 	t.Helper()
 	srv, err := natsserver.NewServer(&natsserver.Options{

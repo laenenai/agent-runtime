@@ -103,7 +103,7 @@ func (s *Store) loadRecords(ctx context.Context, sc RunScope) (map[string]Record
 	}
 	records := make(map[string]Record, len(keys))
 	for _, key := range keys {
-		entry, getErr := s.kv.Get(ctx, key)
+		entry, getErr := s.bucketFor(key).Get(ctx, key)
 		if errors.Is(getErr, jetstream.ErrKeyNotFound) || errors.Is(getErr, jetstream.ErrKeyDeleted) {
 			continue
 		}
@@ -249,31 +249,35 @@ func (r Record) active(now time.Time) bool { return r.Active(now) }
 // are not an error. The listing is filtered by the tenant key prefix, so a
 // growing bucket of other tenants' records is never scanned on every check.
 func (s *Store) tenantRecordKeys(ctx context.Context, tk tenancy.Key) ([]string, error) {
-	filters := []string{
-		appPrefix + tk.String() + ".>",
-		appCancelPrefix + tk.String() + ".>",
-	}
-	lister, err := s.kv.ListKeysFiltered(ctx, filters...)
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("appcontrols: list records: %w", err)
-	}
 	seen := make(map[string]bool)
 	out := make([]string, 0)
-	for key := range lister.Keys() {
-		if keyTenant, ok := TenantKeyOfKey(key); !ok || keyTenant != tk {
+	for _, src := range []struct {
+		kv     jetstream.KeyValue
+		filter string
+	}{
+		{s.kv, appPrefix + tk.String() + ".>"},
+		{s.cancels, appCancelPrefix + tk.String() + ".>"},
+	} {
+		lister, err := src.kv.ListKeysFiltered(ctx, src.filter)
+		if errors.Is(err, jetstream.ErrNoKeysFound) {
 			continue
 		}
-		if seen[key] {
-			continue
+		if err != nil {
+			return nil, fmt.Errorf("appcontrols: list records: %w", err)
 		}
-		seen[key] = true
-		out = append(out, key)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("appcontrols: list records: %w", err)
+		for key := range lister.Keys() {
+			if keyTenant, ok := TenantKeyOfKey(key); !ok || keyTenant != tk {
+				continue
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, key)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("appcontrols: list records: %w", err)
+		}
 	}
 	sort.Strings(out)
 	return out, nil

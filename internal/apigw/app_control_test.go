@@ -25,6 +25,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -233,20 +234,27 @@ func applyControl(ctx context.Context, c agentruntimev1connect.ControlServiceCli
 	return res.Msg, nil
 }
 
+// appControlKeys lists the app stop records in controls and the app cancel
+// records in app_cancels.
 func appControlKeys(ctx context.Context, t *testing.T, js jetstream.JetStream) []string {
 	t.Helper()
-	kv, err := js.KeyValue(ctx, "controls")
-	if err != nil {
-		t.Fatalf("controls bucket: %v", err)
-	}
-	keys, err := kv.Keys(ctx)
-	if err != nil {
-		return nil
-	}
 	var out []string
-	for _, key := range keys {
-		if strings.HasPrefix(key, "app.") || strings.HasPrefix(key, "appcancel.") {
-			out = append(out, key)
+	for _, src := range []struct{ bucket, prefix string }{
+		{natsx.KVControls, "app."},
+		{natsx.KVAppCancels, "appcancel."},
+	} {
+		kv, err := js.KeyValue(ctx, src.bucket)
+		if err != nil {
+			t.Fatalf("%s bucket: %v", src.bucket, err)
+		}
+		keys, err := kv.Keys(ctx)
+		if err != nil {
+			continue
+		}
+		for _, key := range keys {
+			if strings.HasPrefix(key, src.prefix) {
+				out = append(out, key)
+			}
 		}
 	}
 	return out
