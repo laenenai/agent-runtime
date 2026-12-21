@@ -1791,7 +1791,7 @@ func TestApprovalDeniedIsAppSigned(t *testing.T) {
 
 // TestApprovalWithWrongHashIsNotAnswered proves the CLI signs nothing for an
 // approval whose action hash it cannot reproduce from the tool and arguments,
-// and that the typed answer is not sent as the next message.
+// and asks no question it would not act on.
 func TestApprovalWithWrongHashIsNotAnswered(t *testing.T) {
 	ts := timestamppb.New(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
 	threads := &fakeThreads{}
@@ -1806,8 +1806,11 @@ func TestApprovalWithWrongHashIsNotAnswered(t *testing.T) {
 	cl := newClients(t, threads, runs)
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\ny\n/quit\n"), &out, cl); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
+	}
+	if strings.Contains(out.String(), "[y/N]") {
+		t.Errorf("a refused approval still asked:\n%s", out.String())
 	}
 	if n := len(issuerLog.at("/approval")); n != 0 {
 		t.Errorf("approval requests = %d, want 0", n)
@@ -1864,5 +1867,69 @@ func TestUnauthenticatedShowsGatewayReason(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "run token") {
 		t.Errorf("output still blames a run token:\n%s", out.String())
+	}
+}
+
+// TestYesDoesNotAutoApproveAHashMismatch proves --yes (and --yes-destructive)
+// never prints "(auto-approved)" or signs anything for an approval whose
+// action hash the CLI cannot reproduce; it shows the refusal instead.
+func TestYesDoesNotAutoApproveAHashMismatch(t *testing.T) {
+	ts := timestamppb.New(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+	runs := &fakeRuns{events: []*v1.RunEvent{
+		{
+			Type: "CUSTOM", StepId: "t1-0", Ts: ts,
+			PayloadJson: `{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_create","arguments":{"title":"test"},"action_hash":"` +
+				actionHash("mcp_notes_create", `{"title":"other"}`) + `","timeout_sec":600}`,
+		},
+		{Type: "RUN_FINISHED", PayloadJson: `{"final":"done"}`, Ts: ts},
+	}}
+	cl := newClients(t, &fakeThreads{}, runs)
+	cfg := testConfig("http://api.test")
+	cfg.Yes, cfg.YesDestructive = true, true
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg, strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if strings.Contains(out.String(), "auto-approved") {
+		t.Errorf("--yes auto-approved a hash mismatch:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "not answering: the approval request's action hash does not match") {
+		t.Errorf("output lacks the mismatch refusal:\n%s", out.String())
+	}
+	if n := len(issuerLog.at("/approval")); n != 0 {
+		t.Errorf("approval requests = %d, want 0", n)
+	}
+	if got := runs.answers(); len(got) != 0 {
+		t.Errorf("Approve calls = %+v, want none", got)
+	}
+}
+
+// TestApprovalPromptShowsTheWholeCanonicalAction proves the chat's prompt
+// shows the full canonical arguments, so a long first field cannot hide "id",
+// and that answering yes signs the action hash of exactly those arguments.
+func TestApprovalPromptShowsTheWholeCanonicalAction(t *testing.T) {
+	ts := timestamppb.New(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+	long := strings.Repeat("a", 500)
+	args := `{"body":"` + long + `","id":"42"}`
+	runs := &fakeRuns{events: []*v1.RunEvent{
+		{
+			Type: "CUSTOM", StepId: "t1-0", Ts: ts,
+			PayloadJson: `{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_delete","arguments":` + args +
+				`,"action_hash":"` + actionHash("mcp_notes_delete", args) + `","timeout_sec":600}`,
+		},
+		{Type: "RUN_FINISHED", PayloadJson: `{"final":"done"}`, Ts: ts},
+	}}
+	cl := newClients(t, &fakeThreads{}, runs)
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"), strings.NewReader("hi\ny\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	want := `? approve mcp_notes_delete {"body":"` + long + `","id":"42"}  [y/N] `
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("the prompt does not show the whole canonical action:\n%s", out.String())
+	}
+	asked := issuerLog.at("/approval")
+	if len(asked) != 1 || asked[0]["action_hash"] != actionHash("mcp_notes_delete", args) || asked[0]["decision"] != "approve" {
+		t.Errorf("approval requests = %v, want one approve of the shown action", asked)
 	}
 }

@@ -16,14 +16,18 @@ package render
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/events"
 )
 
@@ -335,20 +339,21 @@ func (r *Renderer) plan(e *v1.RunEvent) {
 // for control.
 func (r *Renderer) custom(e *v1.RunEvent) {
 	var p struct {
-		Name      string          `json:"name"`
-		Data      string          `json:"data"`
-		Tool      string          `json:"tool"`
-		Level     string          `json:"level"`
-		Phrase    string          `json:"phrase"`
-		Target    string          `json:"target"`
-		Reason    string          `json:"reason"`
-		Arguments json.RawMessage `json:"arguments"`
+		Name       string          `json:"name"`
+		Data       string          `json:"data"`
+		Tool       string          `json:"tool"`
+		Level      string          `json:"level"`
+		Phrase     string          `json:"phrase"`
+		Target     string          `json:"target"`
+		Reason     string          `json:"reason"`
+		Arguments  json.RawMessage `json:"arguments"`
+		ActionHash string          `json:"action_hash"`
 	}
 	if !decode(e.GetPayloadJson(), &p) {
 		return
 	}
 	if p.Name == "approval.requested" {
-		r.approval(p.Tool, p.Level, p.Phrase, p.Arguments)
+		r.approval(p.Tool, p.Level, p.Phrase, p.Arguments, p.ActionHash)
 		return
 	}
 	if p.Name == "control.applied" {
@@ -363,16 +368,23 @@ func (r *Renderer) custom(e *v1.RunEvent) {
 	r.write(r.colorize(ansiFaint, p.Data))
 }
 
-// approval prints the question a write tool is waiting on. Without --yes the
-// line stays open for the answer; a destructive action follows it with the
-// phrase the person must type. A destructive action is not approved by --yes
-// alone: the scripted path opts in with --yes-destructive.
-func (r *Renderer) approval(tool, level, phrase string, arguments json.RawMessage) {
+// approval prints the question a write tool is waiting on. The arguments are
+// shown as their canonical (JCS) form, in full: the exact bytes the action
+// hash covers, with invisible runes escaped (ApprovalDisplay). An approval the
+// CLI cannot show in full, or whose hash it cannot reproduce, is refused: no
+// question is asked and nothing is auto-approved. Without --yes the line
+// stays open for the answer; a destructive action follows it with the phrase
+// the person must type. A destructive action is not approved by --yes alone:
+// the scripted path opts in with --yes-destructive.
+func (r *Renderer) approval(tool, level, phrase string, arguments json.RawMessage, actionHash string) {
 	r.newlineIfNeeded()
-	r.write("  ? approve " + tool)
-	if len(arguments) > 0 {
-		r.write(" " + capApprovalArgs(string(arguments)))
+	r.write("  ? approve " + escapeInvisible(tool))
+	shown, err := ApprovalDisplay(tool, arguments, actionHash)
+	if err != nil {
+		r.write("\n  " + r.colorize(ansiRed, "✗ not answering: "+err.Error()) + "\n")
+		return
 	}
+	r.write(" " + shown)
 	// The level is the wire value internal/agent writes into the event.
 	if level == "double" {
 		switch {
@@ -396,22 +408,55 @@ func (r *Renderer) approval(tool, level, phrase string, arguments json.RawMessag
 // Confirm prints the typed-phrase prompt for a destructive approval. The CLI
 // calls it again after a mismatch, so every attempt asks in the same place.
 func (r *Renderer) Confirm(phrase string) {
-	r.write("\n  Type  " + phrase + "  to confirm: ")
+	r.write("\n  Type  " + escapeInvisible(phrase) + "  to confirm: ")
 }
 
-// maxApprovalArgsBytes bounds the arguments shown with an approval question.
-const maxApprovalArgsBytes = 400
+// ApprovalDisplay checks one approval request the way an app must before it
+// shows or signs a decision (README §9, §9.1) and returns the arguments as the
+// person sees them: the canonical (JCS) form the action hash covers, in full,
+// with invisible runes escaped. It refuses a request without an action hash,
+// one whose hash it cannot reproduce from the tool and arguments, and one whose
+// arguments are too long to show in full; the CLI signs nothing for those.
+func ApprovalDisplay(tool string, arguments json.RawMessage, actionHash string) (string, error) {
+	if actionHash == "" {
+		return "", errors.New("the approval request carries no action hash")
+	}
+	canonical, err := appauth.CanonicalArguments(arguments)
+	if err != nil {
+		return "", fmt.Errorf("cannot read the arguments: %w", err)
+	}
+	got, err := appauth.ActionHash(tool, arguments)
+	if err != nil {
+		return "", fmt.Errorf("cannot hash the action: %w", err)
+	}
+	if got != actionHash {
+		return "", errors.New("the approval request's action hash does not match its tool and arguments")
+	}
+	if utf8.RuneCount(canonical) > appauth.MaxArgumentsChars {
+		return "", errors.New("the arguments are too long to show in full")
+	}
+	return escapeInvisible(string(canonical)), nil
+}
 
-// capApprovalArgs shortens a long argument object without splitting a rune.
-func capApprovalArgs(args string) string {
-	if len(args) <= maxApprovalArgsBytes {
-		return args
+// escapeInvisible writes control, format (bidi and zero-width) and line or
+// paragraph separator runes as \uXXXX (a surrogate pair above U+FFFF), so the
+// terminal shows every rune the person is asked about. Everything else is
+// kept as is.
+func escapeInvisible(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if !unicode.IsControl(r) && !unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) && r != utf8.RuneError {
+			b.WriteRune(r)
+			continue
+		}
+		if r > 0xFFFF {
+			hi, lo := utf16.EncodeRune(r)
+			fmt.Fprintf(&b, `\u%04x\u%04x`, hi, lo)
+			continue
+		}
+		fmt.Fprintf(&b, `\u%04x`, r)
 	}
-	cut := maxApprovalArgsBytes
-	for cut > 0 && !utf8.RuneStart(args[cut]) {
-		cut--
-	}
-	return args[:cut] + "…"
+	return b.String()
 }
 
 // runFinished prints the closing line: step count and wall time. It then

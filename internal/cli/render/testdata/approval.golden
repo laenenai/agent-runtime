@@ -1,1 +1,1 @@
-  ? approve mcp_notes_create {"title":"test","body":"hello"}  [y/N] 
+  ? approve mcp_notes_create {"body":"hello","title":"test"}  [y/N] 

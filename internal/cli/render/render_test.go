@@ -168,10 +168,7 @@ func TestRenderUnexported(t *testing.T) {
 // and its arguments, and `(auto-approved)` instead of the prompt in --yes mode.
 func TestRenderApprovalRequest(t *testing.T) {
 	t.Parallel()
-	e := []*v1.RunEvent{
-		event(events.Custom, "t1-0", "", 0,
-			`{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_create","arguments":{"title":"test","body":"hello"},"timeout_sec":600}`),
-	}
+	e := approvalEvent(t, "mcp_notes_create", "", `{"title":"test","body":"hello"}`, "")
 	got, _ := renderRun(t, e, render.Options{})
 	requireGolden(t, got, "approval")
 
@@ -188,10 +185,7 @@ func TestRenderApprovalRequest(t *testing.T) {
 // needs, and proves --yes alone does not treat it as approved.
 func TestRenderApprovalDouble(t *testing.T) {
 	t.Parallel()
-	e := []*v1.RunEvent{
-		event(events.Custom, "t1-0", "", 0,
-			`{"name":"approval.requested","approval_id":"aw-2","tool":"mcp_notes_delete","level":"double","phrase":"delete 7","arguments":{"id":"7"},"args":{"id":"7"},"args_sha256":"abc","timeout_sec":600}`),
-	}
+	e := approvalEvent(t, "mcp_notes_delete", "double", `{"id":"7"}`, "")
 	got, _ := renderRun(t, e, render.Options{})
 	requireGolden(t, got, "approval_double")
 
