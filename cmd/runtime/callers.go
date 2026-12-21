@@ -8,34 +8,30 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/callerauth"
+	"github.com/laenenai/agent-runtime/internal/restatereg"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 )
 
 // requiredCallers is what a production registry must allow: every public
-// handler that requires a signed caller, for each process that calls it.
+// handler that requires a signed caller, for each process that calls it
+// (restatereg.RequiredCallers, which the ingress guard also reads).
 // permittedCallers is the upper bound: a registry may list nothing outside it.
 func requiredCallers() []struct {
 	role callerauth.Role
 	aud  string
 } {
-	return []struct {
+	var out []struct {
 		role callerauth.Role
 		aud  string
-	}{
-		{callerauth.RoleRuntimeInternal, runsignals.TransitionAudience},
-		{callerauth.RoleRuntimeInternal, session.StopCommandAudience},
-		{callerauth.RoleBridge, session.DeliverResultAudience},
-		{callerauth.RoleBridge, session.GetAssignmentAudience},
-		{callerauth.RoleAPIGW, runsignals.TransitionAudience},
-		{callerauth.RoleAPIGW, callerauth.Audience("AppControl", "Cancel")},
-		{callerauth.RoleAPIGW, callerauth.Audience("AppControl", "EndThread")},
-		{callerauth.RoleAPIGW, agent.ThreadGateSendAudience},
-		{callerauth.RoleAPIGW, agent.ThreadGateEndAudience},
-		{callerauth.RoleAPIGW, agent.ThreadGateCreateThreadAudience},
-		{callerauth.RoleAPIGW, agent.ThreadGatePutSettingsAudience},
-		{callerauth.RoleAPIGW, agent.ThreadGateClaimAudience},
 	}
+	for _, rc := range restatereg.RequiredCallers() {
+		out = append(out, struct {
+			role callerauth.Role
+			aud  string
+		}{rc.Role, rc.Aud})
+	}
+	return out
 }
 
 // permittedCallers is every (role, aud) pair a registry may list: the

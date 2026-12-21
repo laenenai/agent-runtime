@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/laenenai/agent-runtime/internal/components/restateexporter"
+	"github.com/laenenai/agent-runtime/internal/components/restateingressguard"
 	"github.com/laenenai/agent-runtime/internal/components/restatequeryproxy"
 	"github.com/laenenai/agent-runtime/internal/serve"
 	"github.com/laenenai/agent-runtime/internal/settings"
@@ -36,14 +37,15 @@ func run() error {
 	return root.ExecuteContext(ctx)
 }
 
-// components is every serve component. The restate-query-proxy and the
-// restate-exporter are Standalone: serve all never selects them, and each runs
-// as its own process (agent-runtime serve restate-query-proxy, agent-runtime
-// serve restate-exporter) with its own settings.
+// components is every serve component. The restate-query-proxy, the
+// restate-exporter and the restate-ingress-guard are Standalone: serve all
+// never selects them, and each runs as its own process (agent-runtime serve
+// <name>) with its own settings.
 func components() []serve.Component {
 	return []serve.Component{
 		restatequeryproxy.New(),
 		restateexporter.New(),
+		restateingressguard.New(),
 	}
 }
 
