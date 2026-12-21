@@ -258,47 +258,70 @@ held action. Only the app's `cancel_run` ended a held run.
   through the same code (`heldCanceller`, now shared by `AppControl/Cancel`,
   `AppControl/EndThread` and `Run/Cancel`): the held approval moves
   held -> cancelled through `RunSignals/TransitionInternal`, which emits
-  `approval_resolved{cancelled}` then `run_stopped{stopped_by_operator}`
-  (outcome `cancelled`, contract §17, Change P-5); the run record moves
-  held -> cancelled with `stop_reason: stopped_by_operator`; the sealed held
-  state is discarded. A continuation after that is refused
-  `continuation_expired` and runs nothing. When another canceller's
-  Transition won first, its reason is the one recorded and sent, as before.
-- **Idempotent.** A second `CancelRun` answers OK and changes nothing. A
-  held approval a continuation already decided is left alone: exactly one
-  of the cancel and the continuation wins, and if the cancel wins the held
-  action never runs. Running, pending and finished runs keep their
-  behaviour (the cancel promise, then the sandbox interrupt).
+  `approval_resolved{cancelled}` then `run_stopped{reason}`; the run record
+  moves held -> cancelled with the same `stop_reason`; the sealed held state
+  is discarded. A continuation after that is refused `continuation_expired`
+  and runs nothing. When another canceller's Transition won first, its
+  reason is the one recorded and sent, as before.
+- **The reason is the one the run itself would take.** `Run/Cancel` decides
+  it with the run's own rule (`decideCancelReason`, shared with the run's
+  `cancelStopReason`): `thread_ended` if the app ended the thread,
+  `stopped_by_app` if the app's `cancel_run` names the run's mjti, `policy`
+  if an operator's runs kill switch covers the tenant, otherwise
+  `stopped_by_operator` (outcome `cancelled`, contract §17, Change P-5);
+  `controls_unavailable` if those records stay unreadable. A model kill
+  switch is not consulted for a held run (its record does not name the
+  model). This removes the earlier known limit where a concurrent stop's
+  reason could be replaced by `stopped_by_operator`.
+- **Idempotent; the loser is told.** A second `CancelRun` answers OK and
+  changes nothing. Exactly one of a cancel and a continuation wins the held
+  approval; if the cancel wins the held action never runs. If the
+  continuation (or the hold's expiry) decided the approval first, the cancel
+  changes nothing and `CancelRun` answers **FailedPrecondition** "the run is
+  no longer held" (Run/Cancel's terminal 409 `run_not_held`).
+  `AppControl/EndThread`, which also calls `Run/Cancel`, treats that answer
+  as done. A run record that cannot be acted on answers **Internal** "its run
+  record is invalid" (a terminal 422), no longer `Unavailable` "run ingress
+  returned 409". Running, pending and finished runs keep their behaviour
+  (the cancel promise, then the sandbox interrupt).
 - **Reach is unchanged.** The held branch lives in `Run/Cancel` itself, so
   it is reachable exactly by what already reaches `Run/Cancel` (the
   gateway's `CancelRun`, the in-flight stopper, `AppControl/EndThread`),
   for the run named by its key. No new handler, caller-registry entry or
   gateway call.
-- **The run is found from its id alone.** A hold outlives the `Run`
-  invocation by up to seven days, longer than Restate keeps a finished
-  workflow's state, so `Run/Cancel` reads the record with the new
+- **The run is found from its id alone (until Task 16g).** A hold outlives
+  the `Run` invocation by up to seven days, longer than Restate keeps a
+  finished workflow's state, so `Run/Cancel` reads the record with the new
   `runrecord.FindRun`: a server-side filtered key listing (`*.<run>`) of the
   `runs` bucket, never a full scan. A run id under two tenant keys is
-  refused (409), never guessed.
-- **Known race:** when another stop calls `Run/Cancel` in the instant the
-  run moves to held (an operator's kill switch through the in-flight
-  stopper, whose reason is `policy`, or `end_thread` on a run it read as
-  running with no approval, whose reason is `thread_ended`), the held
-  approval can be ended `stopped_by_operator` instead: whichever held ->
-  cancelled Transition wins names the reason. The record and `run_stopped`
-  still agree.
+  refused, never guessed. Once 16g signs `Run/Cancel`, the lookup becomes
+  `Records.Get` with the signed tenant key.
+- **`Run/Cancel` now pauses instead of being killed.** It does durable work
+  for a held run, so its retry policy is pause-1h (as `Run/Abandon`), no
+  longer kill after about 2.5 minutes. A paused `Run/Cancel` waits for an
+  operator ([Paused invocations](../runbooks/restate-handlers.md)); the
+  runbook's `kill-cancel` row is out of date until it is updated.
+- **The hold sweeper finishes an interrupted cancel.** If a canceller
+  (`Run/Cancel`, or `AppControl` out of retries) stopped between the held
+  approval's Transition and the run-record CAS, the approval is cancelled
+  but the record stayed held. The sweeper's pass at `held_until`
+  (`ExpireHeldPastUntil`, and the capability-off sweep) now moves such a
+  record held -> cancelled with the approval's stored reason and discards
+  the held state. `run_stopped` went out in that Transition already and is
+  not sent again.
 
 **Journal changes:** `Run/Cancel` journals, after it resolves the cancel
 promise and before it reads the sandbox id, one run step (the record
-lookup) and, for a held run, the calls and steps of the held cancel
-(`RunSignals/TransitionInternal`, the record CAS, the held-state discard,
-and `RunSignals/Enqueue` when the run has no pending approval). The `Run`
-handler and the `AppControl` handlers are unchanged (the refactor moved
-code, not journaled commands). A `Run/Cancel` invocation in flight across
-the deploy hits a journal mismatch on replay. **Drain in-flight
-`Run/Cancel` invocations before deploying** (they are killed after about
-two and a half minutes of retries, so stopping the gateway and the runtime's
-in-flight stopper for that long drains them), or register the new code as
+lookup) and, for a held run, the stop-reason step, then the calls and steps
+of the held cancel (`RunSignals/TransitionInternal`, the record CAS, the
+held-state discard, and `RunSignals/Enqueue` when the run has no pending
+approval). The `Run` handler's stop-reason step is unchanged (same step,
+same retry options; the code moved into `decideCancelReason`), and the
+`AppControl` handlers are unchanged. A `Run/Cancel` invocation in flight
+across the deploy hits a journal mismatch on replay. **Drain in-flight
+`Run/Cancel` invocations before deploying**: stop the gateway and the
+runtime's in-flight stopper and let them finish (with the old kill policy
+they end within about two and a half minutes), or register the new code as
 a new deployment endpoint and let the old one finish its invocations.
 ### Thread writes require a signed caller (R3 Task 16d)
 

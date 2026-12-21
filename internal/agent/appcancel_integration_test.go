@@ -161,9 +161,15 @@ type cancelWorldSender struct {
 	// replace its result, so a test can lose a call's answer after it took
 	// effect.
 	afterCall func(service, handler string, err error) error
+	// beforeCall, when set, runs before every forwarded call, so a test can
+	// hold one call (a continuation's decision) at a chosen point.
+	beforeCall func(service, handler string)
 }
 
 func (s *cancelWorldSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
+	if s.beforeCall != nil {
+		s.beforeCall(service, handler)
+	}
 	if service == agent.ApprovalDeliveryGateServiceName {
 		s.deliveries.Add(1)
 		if s.dropDelivery.Load() {

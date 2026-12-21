@@ -8,6 +8,7 @@ import (
 
 	restate "github.com/restatedev/sdk-go"
 
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
@@ -19,32 +20,51 @@ import (
 // test binary so a test can let a continuation claim the held run first.
 var beforeCancelHeldRunLookupForTest func(runID string)
 
+// errRunNotHeldMessage is Run/Cancel's answer when a held run's approval was decided
+// before the cancel reached it (a continuation won, or the hold expired): a
+// terminal 409, so the gateway tells the caller its cancel lost.
+const errRunNotHeldMessage = "run_not_held: a continuation or the hold's expiry decided the approval first"
+
 // heldCancelTarget is Run/Cancel's journaled read of the run's record: whether
-// the run is held and, if so, the keys its held cancel needs.
+// the run is held and, if so, the keys its held cancel needs. Keys travel in
+// their wire form: a zero tenancy.Key does not round-trip through the journal,
+// and a run that is not held has none.
 type heldCancelTarget struct {
-	Held bool `json:"held"`
-	// TK is the tenant key's wire form: a zero tenancy.Key does not
-	// round-trip through the journal, and a run that is not held has none.
+	Held            bool   `json:"held"`
 	TK              string `json:"tk,omitempty"`
-	AT              string `json:"at"`
+	IssuerKey       string `json:"issuer_key,omitempty"`
+	AT              string `json:"at,omitempty"`
+	MJTI            string `json:"mjti,omitempty"`
 	PendingApproval string `json:"pending_approval,omitempty"`
 }
 
+// heldRunRecord reads the run record Run/Cancel acts on. It is the one place
+// the record is looked up: today from the run id alone (runrecord.FindRun);
+// once Run/Cancel is signed (Task 16g) it becomes Records.Get with the signed
+// tenant key.
+func (w *RunWorkflow) heldRunRecord(ctx context.Context, runID string) (runrecord.Record, error) {
+	entry, err := w.Records.FindRun(ctx, runID)
+	return entry.Record, err
+}
+
 // cancelHeldRun ends a HELD run for Run/Cancel (the tenant's CancelRun RPC):
-// the same heldCanceller path the app's cancel_run takes, with
-// stopped_by_operator (§17, Change P-5). The held approval moves held ->
-// cancelled through RunSignals/TransitionInternal with approval_resolved
-// {cancelled} then run_stopped{stopped_by_operator}, the record moves held ->
-// cancelled with that reason (or the reason of a canceller whose Transition
-// won first), and the held state is discarded so a later continuation is
-// refused continuation_expired. A run that is not held (running, pending,
-// finished, cancelled or unknown) is left to the cancel promise, as before,
-// so a second call changes nothing. A held approval already decided (a
-// continuation won it) is left alone.
+// the same heldCanceller path the app's cancel_run takes. The stop reason is
+// decided the way the run decides it (decideCancelReason: thread_ended for an
+// ended thread, stopped_by_app for the app's cancel_run of its mjti, policy
+// for an operator's runs switch, otherwise stopped_by_operator, §17 Change
+// P-5). The held approval moves held -> cancelled through
+// RunSignals/TransitionInternal with approval_resolved{cancelled} then
+// run_stopped{reason}, the record moves held -> cancelled with that reason (or
+// the reason of a canceller whose Transition won first), and the held state is
+// discarded so a later continuation is refused continuation_expired. A run
+// that is not held (running, pending, finished, cancelled or unknown) is left
+// to the cancel promise, as before, so a second call changes nothing. A held
+// approval already decided or expired is left alone and answered with a
+// terminal 409 (errRunNotHeldMessage). An invalid record is a terminal 422.
 //
-// The run's record is found from the run id alone (runrecord.FindRun), not
-// from the workflow's state: a hold outlives the Run invocation by up to seven
-// days, longer than Restate keeps a finished workflow's state.
+// The record is found from the run id alone (heldRunRecord), not from the
+// workflow's state: a hold outlives the Run invocation by up to seven days,
+// longer than Restate keeps a finished workflow's state.
 func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, runID string) error {
 	if w.Records == nil {
 		return nil
@@ -55,18 +75,27 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, runID str
 	target, err := restate.Run(ctx, func(rc restate.RunContext) (heldCancelTarget, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		entry, err := w.Records.FindRun(cctx, runID)
+		rec, err := w.heldRunRecord(cctx, runID)
 		if errors.Is(err, runrecord.ErrNotFound) {
 			return heldCancelTarget{}, nil
 		}
-		if err != nil {
-			return heldCancelTarget{}, cancelRunRecordError(err)
+		if errors.Is(err, runrecord.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) {
+			return heldCancelTarget{}, invalidHeldRecord()
 		}
-		rec := entry.Record
+		if err != nil {
+			return heldCancelTarget{}, err
+		}
 		if rec.State != runrecord.StateHeld {
 			return heldCancelTarget{}, nil
 		}
-		return heldCancelTarget{Held: true, TK: rec.TenantKey.String(), AT: rec.AT, PendingApproval: rec.PendingApproval}, nil
+		return heldCancelTarget{
+			Held:            true,
+			TK:              rec.TenantKey.String(),
+			IssuerKey:       rec.IssuerKey.String(),
+			AT:              rec.AT,
+			MJTI:            rec.MJTI,
+			PendingApproval: rec.PendingApproval,
+		}, nil
 	})
 	if err != nil {
 		return fmt.Errorf("agent: cancel: read run record: %w", err)
@@ -76,19 +105,47 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, runID str
 	}
 	tk, keyErr := tenancy.ParseKey(target.TK)
 	if keyErr != nil {
-		return cancelTerminal(http.StatusConflict, "agent: cancel: held run's tenant key is invalid")
+		return invalidHeldRecord()
 	}
-	if !natsx.ValidID(target.AT) {
-		return cancelTerminal(http.StatusConflict, "agent: cancel: held run's thread id is invalid")
+	issuerKey, keyErr := tenancy.ParseIssuerKey(target.IssuerKey)
+	if keyErr != nil {
+		return invalidHeldRecord()
+	}
+	if !natsx.ValidID(target.AT) || (target.MJTI != "" && !natsx.ValidID(target.MJTI)) {
+		return invalidHeldRecord()
 	}
 	objKey, keyErr := runsignals.ObjectKey(tk, runID)
 	if keyErr != nil {
-		return cancelTerminal(http.StatusConflict, "agent: cancel: run key is invalid")
+		return invalidHeldRecord()
+	}
+	reason, reasonErr := w.decideCancelReason(ctx, cancelReasonScope{
+		TK:        tk,
+		IssuerKey: issuerKey,
+		HasIssuer: true,
+		AT:        target.AT,
+		MJTI:      target.MJTI,
+	})
+	if reasonErr != nil {
+		return fmt.Errorf("agent: cancel: decide the stop reason: %w", reasonErr)
 	}
 	held := &heldCanceller{Records: w.Records, JS: w.JS, Keys: w.Keys}
-	if _, err := held.cancelHeld(ctx, tk, target.AT, runID, objKey, "cancel_rpc:"+runID,
-		runsignals.ReasonStoppedByOperator, target.PendingApproval); err != nil {
-		return fmt.Errorf("agent: cancel held run: %w", err)
+	res, cancelErr := held.cancelHeld(ctx, tk, target.AT, runID, objKey, "cancel_rpc:"+runID, reason, target.PendingApproval)
+	if cancelErr != nil {
+		if terr := restate.AsTerminalError(cancelErr); terr != nil && terr.Code() == http.StatusConflict {
+			// heldCanceller's own 409s name an invalid key or id; 409 is
+			// reserved here for errRunNotHeldMessage.
+			return invalidHeldRecord()
+		}
+		return fmt.Errorf("agent: cancel held run: %w", cancelErr)
+	}
+	if res == appcontrols.Stale {
+		return cancelTerminal(http.StatusConflict, errRunNotHeldMessage)
 	}
 	return nil
+}
+
+// invalidHeldRecord is Run/Cancel's terminal 422 for a run record (or a key
+// or id in it) that cannot be acted on.
+func invalidHeldRecord() error {
+	return cancelTerminal(http.StatusUnprocessableEntity, "agent: cancel: run record is invalid")
 }

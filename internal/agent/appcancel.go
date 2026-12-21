@@ -796,6 +796,12 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 			}
 		}
 		if _, err := restate.Workflow[restate.Void](ctx, "Run", run.Run, "Cancel").Request(RunCancelInput{TenantKey: in.TK}); err != nil {
+			if terr := restate.AsTerminalError(err); terr != nil && terr.Code() == http.StatusConflict {
+				// Run/Cancel's run_not_held: the run moved to held and a
+				// continuation or its expiry decided it first. Nothing is
+				// left for this cancel to stop.
+				return nil
+			}
 			return fmt.Errorf("app control: cancel running run: %w", err)
 		}
 		return nil

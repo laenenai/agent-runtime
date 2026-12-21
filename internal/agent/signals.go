@@ -133,26 +133,51 @@ var cancelReasonRetryDuration = 30 * time.Second
 // errCancelReasonRead marks a failed read; the step is retried.
 var errCancelReasonRead = errors.New("agent: read why the run was cancelled")
 
-// cancelStopReason reads, in one journaled step, why a cancelled run stopped:
-// the app's cancel_run of this run's mjti (stopped_by_app), the app's
-// end_thread of its thread (thread_ended), an operator's runs or model kill
-// switch (policy: such a run is stopped, not cancelled), or otherwise an
-// operator's cancel of this one run (stopped_by_operator). A failed read is
-// never taken as "nothing found": the step is retried for up to
-// cancelReasonRetryDuration, and if the stores stay unreadable the reason is
-// controls_unavailable, the closed list's reason for exactly that.
+// cancelStopReason reads, in one journaled step, why a cancelled run stopped
+// (decideCancelReason). A run off an app thread has no app records: an
+// operator's cancel of this one run (stopped_by_operator).
 func (d *durableRun) cancelStopReason() (string, error) {
 	if !d.appThread {
 		return runsignals.ReasonStoppedByOperator, nil
 	}
-	at := d.internalThreadID()
-	issuerKey := tenancy.IssuerKeyFor(d.startedSettings.Iss)
-	dec, err := restate.Run(d.ctx, func(rc restate.RunContext) (cancelDecision, error) {
-		if d.w.AppControls != nil {
+	return d.w.decideCancelReason(d.ctx, cancelReasonScope{
+		TK:        d.tenantKey,
+		IssuerKey: tenancy.IssuerKeyFor(d.startedSettings.Iss),
+		HasIssuer: d.startedSettings.Iss != "",
+		AT:        d.internalThreadID(),
+		MJTI:      d.mjti,
+		Model:     d.model,
+	})
+}
+
+// cancelReasonScope names what a cancelled run's stop reason is read from.
+// An empty MJTI skips the cancel_run record, HasIssuer false the end_thread
+// tombstone, and an empty Model the model kill switch.
+type cancelReasonScope struct {
+	TK        tenancy.Key
+	IssuerKey tenancy.IssuerKey
+	HasIssuer bool
+	AT        string
+	MJTI      string
+	Model     string
+}
+
+// decideCancelReason reads, in one journaled step on ctx, why a cancelled run
+// stopped: the app's cancel_run of the run's mjti (stopped_by_app), the app's
+// end_thread of its thread (thread_ended), an operator's runs or model kill
+// switch (policy: such a run is stopped, not cancelled), or otherwise an
+// operator's cancel of this one run (stopped_by_operator). The run and
+// Run/Cancel (for a held run) both decide with it. A failed read is never
+// taken as "nothing found": the step is retried for up to
+// cancelReasonRetryDuration, and if the stores stay unreadable the reason is
+// controls_unavailable, the closed list's reason for exactly that.
+func (w *RunWorkflow) decideCancelReason(ctx restate.Context, sc cancelReasonScope) (string, error) {
+	dec, err := restate.Run(ctx, func(rc restate.RunContext) (cancelDecision, error) {
+		if w.AppControls != nil {
 			cctx, cancel := context.WithTimeout(rc, appControlCheckTimeout)
 			defer cancel()
-			if d.mjti != "" {
-				cancelled, err := d.w.AppControls.Cancelled(cctx, d.tenantKey, at, d.mjti, time.Now().UTC())
+			if sc.MJTI != "" {
+				cancelled, err := w.AppControls.Cancelled(cctx, sc.TK, sc.AT, sc.MJTI, time.Now().UTC())
 				if err != nil {
 					return cancelDecision{}, errCancelReasonRead
 				}
@@ -160,8 +185,8 @@ func (d *durableRun) cancelStopReason() (string, error) {
 					return cancelDecision{Reason: runsignals.ReasonStoppedByApp}, nil
 				}
 			}
-			if d.startedSettings.Iss != "" {
-				ended, err := d.w.AppControls.Ended(cctx, issuerKey, at)
+			if sc.HasIssuer {
+				ended, err := w.AppControls.Ended(cctx, sc.IssuerKey, sc.AT)
 				if err != nil {
 					return cancelDecision{}, errCancelReasonRead
 				}
@@ -170,14 +195,16 @@ func (d *durableRun) cancelStopReason() (string, error) {
 				}
 			}
 		}
-		if d.w.Controls != nil {
-			snapshot := d.w.Controls.Snapshot()
+		if w.Controls != nil {
+			snapshot := w.Controls.Snapshot()
 			now := time.Now().UTC()
-			if _, ok := snapshot.Stopped(controls.KindRuns, "", d.tenantKey, now); ok {
+			if _, ok := snapshot.Stopped(controls.KindRuns, "", sc.TK, now); ok {
 				return cancelDecision{Reason: runsignals.ReasonPolicy}, nil
 			}
-			if _, ok := snapshot.Stopped(controls.KindModel, d.model, d.tenantKey, now); ok {
-				return cancelDecision{Reason: runsignals.ReasonPolicy}, nil
+			if sc.Model != "" {
+				if _, ok := snapshot.Stopped(controls.KindModel, sc.Model, sc.TK, now); ok {
+					return cancelDecision{Reason: runsignals.ReasonPolicy}, nil
+				}
 			}
 		}
 		return cancelDecision{Reason: runsignals.ReasonStoppedByOperator}, nil
