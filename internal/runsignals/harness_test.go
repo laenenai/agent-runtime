@@ -22,6 +22,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/audit"
+	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -546,4 +547,12 @@ func distinct(reqs []received) []received {
 		out = append(out, r)
 	}
 	return out
+}
+
+// runtimeIngress is the harness ingress signed as runtime-internal, as the
+// runtime's ops scanner reads RunSignalsGate/QueueState (R3 Task 16g).
+func (h *harness) runtimeIngress() *restatex.Ingress {
+	c := h.ing
+	c.Caller = callerauthtest.Signer(callerauth.RoleRuntimeInternal)
+	return &c
 }

@@ -664,7 +664,7 @@ func TestCancelKeepsSandbox(t *testing.T) {
 	}
 	waitSandboxExec(ctx, t, &ing, sid)
 	start := time.Now()
-	if err := ing.Call(ctx, "Run", second.RunID, "Cancel", nil, nil); err != nil {
+	if err := ing.Call(ctx, "Run", second.RunID, "Cancel", agent.RunCancelInput{TenantKey: testTenantKey("t1")}, nil); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1541,6 +1541,28 @@ func bridgeIngress(ing *restatex.Ingress) bridge.Ingress {
 	c := *ing
 	c.Caller = callerauthtest.Signer(callerauth.RoleBridge)
 	return bridge.RestateIngress{Ingress: &c}
+}
+
+// runtimeIngress is a copy of ing signed as runtime-internal, the caller
+// the runtime's own goroutines (the in-flight stopper, the hold and abandon
+// sweeps) sign their gate calls with, as cmd/runtime runs them.
+func runtimeIngress(ing *restatex.Ingress) *restatex.Ingress {
+	c := *ing
+	c.Caller = callerauthtest.Signer(callerauth.RoleRuntimeInternal)
+	return &c
+}
+
+// runGate is RunGate over the test caller registry: the gateway's CancelRun,
+// the in-flight stopper and the abandon sweep reach Run/Cancel and
+// Run/Abandon through it (R3 Task 16g).
+func runGate() restate.ServiceDefinition {
+	return agent.RunGateDefinition(&agent.RunGate{Callers: callerauthtest.Verifier()})
+}
+
+// approvalGate is ApprovalDeliveryGate over the test caller registry: the
+// gateway's approval delivery goes through it (R3 Task 16g).
+func approvalGate() restate.ServiceDefinition {
+	return agent.ApprovalDeliveryGateDefinition(&agent.ApprovalDeliveryGate{Callers: callerauthtest.Verifier()})
 }
 
 // sandboxGate is SandboxGate over the test caller registry: the bridge

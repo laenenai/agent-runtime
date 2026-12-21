@@ -404,9 +404,9 @@ func run() error {
 		Audit:     true,
 		Backlog:   signalBacklog,
 	}
-	// One verifier for every public handler that requires a signed caller
-	// (RunSignalsGate/Transition, AppControl/Cancel and EndThread,
-	// SandboxGate/DeliverResult and StopCommand).
+	// One verifier for every public handler: public means signed (R3 Task
+	// 16g), so every gate (RunGate, ThreadGate, RunSignalsGate,
+	// ApprovalDeliveryGate, SandboxGate) and AppControl verifies with it.
 	callerVerifier := &callerauth.Verifier{Registry: callerRegistry, Replay: callerReplay}
 	if err := signalObject.Validate(); err != nil {
 		return fmt.Errorf("runtime: run signals: %w", err)
@@ -450,6 +450,7 @@ func run() error {
 	registered := newRestateServer(identityKey)
 	for _, def := range restateDefinitions(restateServices{
 		Run:              workflow,
+		RunGate:          &agent.RunGate{Callers: callerVerifier},
 		Thread:           &agent.ThreadObject{},
 		ThreadIndex:      &agent.ThreadIndexObject{},
 		ThreadGate:       &agent.ThreadGate{Callers: callerVerifier},
@@ -458,6 +459,7 @@ func run() error {
 		SignalDelivery:   signalDelivery,
 		SignalAudit:      &runsignals.AuditService{JS: js},
 		ApprovalDelivery: &agent.ApprovalDelivery{Approvals: approvals, Resolver: ingress},
+		ApprovalGate:     &agent.ApprovalDeliveryGate{Callers: callerVerifier},
 		AppControl: &agent.AppControl{
 			Controls:  appControls,
 			Records:   records,

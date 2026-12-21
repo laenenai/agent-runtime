@@ -25,6 +25,7 @@ import (
 // Services are the receivers of every Restate service the runtime serves.
 type Services struct {
 	Run              *agent.RunWorkflow
+	RunGate          *agent.RunGate
 	Thread           *agent.ThreadObject
 	ThreadIndex      *agent.ThreadIndexObject
 	ThreadGate       *agent.ThreadGate
@@ -33,6 +34,7 @@ type Services struct {
 	SignalDelivery   *runsignals.Delivery
 	SignalAudit      *runsignals.AuditService
 	ApprovalDelivery *agent.ApprovalDelivery
+	ApprovalGate     *agent.ApprovalDeliveryGate
 	AppControl       *agent.AppControl
 	Sandbox          *session.Object
 	SandboxGate      *session.Gate
@@ -45,6 +47,7 @@ type Services struct {
 func Definitions(s Services) []restate.ServiceDefinition {
 	return []restate.ServiceDefinition{
 		agent.RunDefinition(s.Run),
+		agent.RunGateDefinition(s.RunGate),
 		agent.ThreadDefinition(s.Thread),
 		agent.ThreadIndexDefinition(s.ThreadIndex),
 		agent.ThreadGateDefinition(s.ThreadGate),
@@ -53,6 +56,7 @@ func Definitions(s Services) []restate.ServiceDefinition {
 		runsignals.DeliveryDefinition(s.SignalDelivery),
 		runsignals.AuditDefinition(s.SignalAudit),
 		agent.ApprovalDeliveryDefinition(s.ApprovalDelivery),
+		agent.ApprovalDeliveryGateDefinition(s.ApprovalGate),
 		agent.AppControlDefinition(s.AppControl),
 		session.Definition(s.Sandbox),
 		session.GateDefinition(s.SandboxGate),
@@ -64,6 +68,7 @@ func Definitions(s Services) []restate.ServiceDefinition {
 func ShapeServices() Services {
 	return Services{
 		Run:              &agent.RunWorkflow{},
+		RunGate:          &agent.RunGate{},
 		Thread:           &agent.ThreadObject{},
 		ThreadIndex:      &agent.ThreadIndexObject{},
 		ThreadGate:       &agent.ThreadGate{},
@@ -72,6 +77,7 @@ func ShapeServices() Services {
 		SignalDelivery:   &runsignals.Delivery{},
 		SignalAudit:      &runsignals.AuditService{},
 		ApprovalDelivery: &agent.ApprovalDelivery{},
+		ApprovalGate:     &agent.ApprovalDeliveryGate{},
 		AppControl:       &agent.AppControl{},
 		Sandbox:          &session.Object{},
 		SandboxGate:      &session.Gate{},
@@ -93,6 +99,9 @@ func RequiredCallers() []RequiredCaller {
 	return []RequiredCaller{
 		{callerauth.RoleRuntimeInternal, runsignals.TransitionAudience},
 		{callerauth.RoleRuntimeInternal, session.StopCommandAudience},
+		{callerauth.RoleRuntimeInternal, agent.RunGateCancelAudience},
+		{callerauth.RoleRuntimeInternal, agent.RunGateAbandonAudience},
+		{callerauth.RoleRuntimeInternal, runsignals.QueueStateAudience},
 		{callerauth.RoleBridge, session.DeliverResultAudience},
 		{callerauth.RoleBridge, session.GetAssignmentAudience},
 		{callerauth.RoleAPIGW, runsignals.TransitionAudience},
@@ -103,6 +112,71 @@ func RequiredCallers() []RequiredCaller {
 		{callerauth.RoleAPIGW, agent.ThreadGateCreateThreadAudience},
 		{callerauth.RoleAPIGW, agent.ThreadGatePutSettingsAudience},
 		{callerauth.RoleAPIGW, agent.ThreadGateClaimAudience},
+		{callerauth.RoleAPIGW, agent.ThreadGateCapabilitiesAudience},
+		{callerauth.RoleAPIGW, agent.ThreadGateSettingsAudience},
+		{callerauth.RoleAPIGW, agent.ThreadGateOwnerAudience},
+		{callerauth.RoleAPIGW, agent.RunGateCancelAudience},
+		{callerauth.RoleAPIGW, agent.ApprovalDeliveryGateDeliverAudience},
+	}
+}
+
+// PermittedCallers is every (role, aud) pair a registry may list: the
+// handlers each role's process actually calls. A registry that lists any other
+// pair, or an aud no role calls, stops the runtime, in production and in
+// development: a bridge or runtime-internal key listed for ThreadGate/Send
+// could start a run as any tenant.
+func PermittedCallers() map[callerauth.Role]map[string]bool {
+	return map[callerauth.Role]map[string]bool{
+		callerauth.RoleAPIGW: {
+			runsignals.TransitionAudience:                  true,
+			callerauth.Audience("AppControl", "Cancel"):    true,
+			callerauth.Audience("AppControl", "EndThread"): true,
+			agent.ThreadGateSendAudience:                   true,
+			agent.ThreadGateEndAudience:                    true,
+			agent.ThreadGateCreateThreadAudience:           true,
+			agent.ThreadGatePutSettingsAudience:            true,
+			agent.ThreadGateClaimAudience:                  true,
+			agent.ThreadGateCapabilitiesAudience:           true,
+			agent.ThreadGateSettingsAudience:               true,
+			agent.ThreadGateOwnerAudience:                  true,
+			agent.RunGateCancelAudience:                    true,
+			agent.ApprovalDeliveryGateDeliverAudience:      true,
+		},
+		callerauth.RoleRuntimeInternal: {
+			runsignals.TransitionAudience: true,
+			session.StopCommandAudience:   true,
+			agent.RunGateCancelAudience:   true,
+			agent.RunGateAbandonAudience:  true,
+			runsignals.QueueStateAudience: true,
+		},
+		callerauth.RoleBridge: {
+			session.DeliverResultAudience: true,
+			session.GetAssignmentAudience: true,
+		},
+	}
+}
+
+// ExclusiveCallers names the handlers a production registry may list for
+// one caller only: the sandbox gate's (R3 Task 16c), and since R3 Task 16g
+// the stuck-run sweep's RunGate/Abandon and the ops scanner's
+// RunSignalsGate/QueueState (runtime-internal), and the gateway's
+// ApprovalDeliveryGate/Deliver and ThreadGate reads (apigw). Another role
+// there would let a leaked key of that role deliver results, stop commands,
+// end runs or read a thread.
+// PermittedCallers already implies it; this check states it on its own, so
+// widening PermittedCallers cannot widen the sandbox gate by accident.
+func ExclusiveCallers() map[string]callerauth.Role {
+	return map[string]callerauth.Role{
+		session.DeliverResultAudience: callerauth.RoleBridge,
+		session.GetAssignmentAudience: callerauth.RoleBridge,
+		session.StopCommandAudience:   callerauth.RoleRuntimeInternal,
+
+		agent.RunGateAbandonAudience:              callerauth.RoleRuntimeInternal,
+		runsignals.QueueStateAudience:             callerauth.RoleRuntimeInternal,
+		agent.ApprovalDeliveryGateDeliverAudience: callerauth.RoleAPIGW,
+		agent.ThreadGateCapabilitiesAudience:      callerauth.RoleAPIGW,
+		agent.ThreadGateSettingsAudience:          callerauth.RoleAPIGW,
+		agent.ThreadGateOwnerAudience:             callerauth.RoleAPIGW,
 	}
 }
 

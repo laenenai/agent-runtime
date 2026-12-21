@@ -14,16 +14,18 @@ import (
 // can bound its labels by it; cmd/runtime TestRegisteredHandlersMatchDefinitions
 // fails when the two differ.
 var registeredHandlers = map[string][]string{
-	"Run":               {"Abandon", "Cancel", "DeliveryExhausted", "Run"},
-	"Thread":            {"Capabilities", "Complete", "CreateThread", "End", "Expire", "PutSettings", "Send", "SetIdleTimeout", "Settings", "StateKeys"},
-	"ThreadIndex":       {"Claim", "Owner"},
-	"ThreadGate":        {"Claim", "CreateThread", "End", "PutSettings", "Send"},
-	"RunSignals":        {"Ack", "Drop", "Enqueue", "Fail", "Head", "QueueState", "Rearm", "TransitionInternal"},
-	"RunSignalsGate":    {"Transition"},
-	"RunSignalDelivery": {"Attempt"},
-	"RunSignalAudit":    {"Publish"},
-	"ApprovalDelivery":  {"Deliver"},
-	"AppControl":        {"Cancel", "EndThread"},
+	"Run":                  {"Abandon", "Cancel", "DeliveryExhausted", "Run"},
+	"RunGate":              {"Abandon", "Cancel"},
+	"Thread":               {"Capabilities", "Complete", "CreateThread", "End", "Expire", "PutSettings", "Send", "SetIdleTimeout", "Settings", "StateKeys"},
+	"ThreadIndex":          {"Claim", "Owner"},
+	"ThreadGate":           {"Capabilities", "Claim", "CreateThread", "End", "Owner", "PutSettings", "Send", "Settings"},
+	"RunSignals":           {"Ack", "Drop", "Enqueue", "Fail", "Head", "QueueState", "Rearm", "TransitionInternal"},
+	"RunSignalsGate":       {"QueueState", "Transition"},
+	"RunSignalDelivery":    {"Attempt"},
+	"RunSignalAudit":       {"Publish"},
+	"ApprovalDelivery":     {"Deliver"},
+	"ApprovalDeliveryGate": {"Deliver"},
+	"AppControl":           {"Cancel", "EndThread"},
 	"SandboxSession": {
 		"Archive", "CancelCommand", "DeliverResult", "Destroy", "Do", "Ensure", "Expire", "GetAssignment",
 		"ImageView", "Interrupt", "MarkExpired", "RelayView", "SetIdleTimeout", "StopCommand",

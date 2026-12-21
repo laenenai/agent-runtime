@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -166,8 +167,9 @@ func TestRunSignalOutbox(t *testing.T) {
 	t.Run("TestIngressRefusesDeliveryHandlers", func(t *testing.T) {
 		// R3 Task 16: Enqueue and the delivery path's own handlers are
 		// ingress-private.
-		// The ingress refuses each with a 4xx before the handler runs, and
-		// the public QueueState still answers.
+		// The ingress refuses each with a 4xx before the handler runs. R3
+		// Task 16g: QueueState is private too; the ops scanner reads it only
+		// through the signed RunSignalsGate/QueueState, as runtime-internal.
 		reset(t)
 		run := "run-private"
 		h.putRun(t, run)
@@ -185,6 +187,7 @@ func TestRunSignalOutbox(t *testing.T) {
 			{"RunSignals", key, "Fail", runsignals.FailInput{ChainID: "c", SignalID: sigID, Attempt: 1}},
 			{"RunSignals", key, "Drop", runsignals.DropInput{ChainID: "c", SignalID: sigID, Attempt: 1, Reason: runsignals.DropExpired}},
 			{runsignals.DeliveryServiceName, "", "Attempt", runsignals.AttemptInput{TK: h.tk, Run: run, ChainID: "c"}},
+			{"RunSignals", key, "QueueState", nil},
 		}
 		for _, r := range refused {
 			err := h.ing.Call(ctx, r.service, r.key, r.handler, r.in, nil)
@@ -194,8 +197,17 @@ func TestRunSignalOutbox(t *testing.T) {
 			}
 		}
 		var qs runsignals.QueueState
-		if err := h.ing.Call(ctx, "RunSignals", key, "QueueState", nil, &qs); err != nil {
-			t.Fatalf("QueueState through the ingress: %v", err)
+		unsigned := h.ing
+		unsigned.Caller = nil
+		for name, c := range map[string]*restatex.Ingress{"unsigned": &unsigned, "apigw": &h.ing} {
+			err := runsignals.CallQueueState(ctx, c, key, &qs)
+			var httpErr *restatex.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status != http.StatusForbidden {
+				t.Fatalf("%s RunSignalsGate/QueueState = %v, want the opaque 403", name, err)
+			}
+		}
+		if err := runsignals.CallQueueState(ctx, h.runtimeIngress(), key, &qs); err != nil {
+			t.Fatalf("runtime-internal RunSignalsGate/QueueState: %v", err)
 		}
 	})
 
@@ -1050,7 +1062,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var raw json.RawMessage
-		if err := h.ing.Call(ctx, "RunSignals", h.objKey(t, run), "QueueState", nil, &raw); err != nil {
+		if err := h.runtimeIngress().Call(ctx, runsignals.GateServiceName, "", "QueueState", runsignals.GateQueueInput{ObjectKey: h.objKey(t, run)}, &raw); err != nil {
 			t.Fatalf("QueueState: %v", err)
 		}
 		var fields map[string]any
@@ -1067,13 +1079,13 @@ func TestRunSignalOutbox(t *testing.T) {
 				t.Errorf("QueueState answer carries %q: %s", leak, raw)
 			}
 		}
-		present, err := runsignals.Heads{Ingress: &h.ing}.QueuePresent(ctx, h.tk, run)
+		present, err := runsignals.Heads{Ingress: h.runtimeIngress()}.QueuePresent(ctx, h.tk, run)
 		if err != nil || !present || fields["length"] != float64(1) {
 			t.Fatalf("QueuePresent = %v, %v; answer %s; want present, length 1", present, err, raw)
 		}
 		h.app.setAnswer(run, nil)
 		h.waitDrained(t, run)
-		if present, err := (runsignals.Heads{Ingress: &h.ing}).QueuePresent(ctx, h.tk, run); err != nil || present {
+		if present, err := (runsignals.Heads{Ingress: h.runtimeIngress()}).QueuePresent(ctx, h.tk, run); err != nil || present {
 			t.Fatalf("QueuePresent after the drain = %v, %v; want absent", present, err)
 		}
 	})
@@ -1101,7 +1113,7 @@ func TestRunSignalOutbox(t *testing.T) {
 		}
 		scanner := &opsgauges.Scanner{
 			Backlog: h.backlog,
-			Heads:   runsignals.Heads{Ingress: &h.ing},
+			Heads:   runsignals.Heads{Ingress: h.runtimeIngress()},
 			Apps:    backlogApps{name: app},
 			Now:     func() time.Time { return time.Now().Add(10 * time.Minute) },
 		}

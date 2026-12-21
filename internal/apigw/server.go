@@ -90,14 +90,10 @@ const (
 	maxMessageBytes = 2 << 20
 )
 
-// Restate names the gateway addresses. They are the registered service name and
-// handler name, not Go identifiers. Thread/Send and Thread/End are
-// ingress-private: the gateway reaches them through the signed ThreadGate
-// (agent.CallThreadSend, agent.CallThreadEnd).
+// Every Thread, ThreadIndex and Run handler is ingress-private: the gateway
+// reaches them through the signed ThreadGate (agent.CallThreadSend,
+// agent.CallThreadEnd, the reads) and RunGate (agent.CallRunCancel).
 const (
-	threadService = "Thread"
-	runService    = "Run"
-	cancelHandler = "Cancel"
 	uploadsPrefix = "uploads/"
 
 	// artifactChunkBytes is the read size of one GetArtifact chunk. It keeps
@@ -618,7 +614,7 @@ func (a *api) CancelRun(
 	if tenantKey != c.tenantKey {
 		return nil, runNotFound()
 	}
-	if err := a.sender.Call(ctx, runService, runID, cancelHandler, nil, nil); err != nil {
+	if err := agent.CallRunCancel(ctx, a.sender, tenantKey, runID); err != nil {
 		return nil, cancelError(err)
 	}
 	return connect.NewResponse(&v1.CancelRunResponse{}), nil
@@ -855,23 +851,23 @@ func (a *api) approvalStore(ctx context.Context) (*approvalstate.Store, error) {
 	return approvalstate.Open(ctx, a.js)
 }
 
-// deliverApproval sends the durable one-way Restate call that resolves the
-// run's awakeable, with idempotency key = the approval key. A transport that
-// supports idempotent one-way sends uses them; a test sender that only has
-// Call still works.
+// deliverApproval asks the signed ApprovalDeliveryGate/Deliver to wake the
+// run of the decided approval approvalKey. The gate verifies the gateway's
+// caller token while this call waits, then sends the durable one-way
+// ApprovalDelivery/Deliver from inside Restate. No idempotency key: a
+// repeated delivery is harmless, and a predictable key would let anyone at
+// the ingress cache a refusal under it (R3 Task 16g).
 func (a *api) deliverApproval(ctx context.Context, approvalKey string) error {
-	if s, ok := a.sender.(interface {
-		SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error
-	}); ok {
-		return s.SendIdempotent(ctx, "ApprovalDelivery", "", "Deliver", approvalKey, approvalKey)
-	}
-	if s, ok := a.sender.(interface {
-		Send(ctx context.Context, service, key, handler string, in any) error
-	}); ok {
-		return s.Send(ctx, "ApprovalDelivery", "", "Deliver", approvalKey)
-	}
-	return a.sender.Call(ctx, "ApprovalDelivery", "", "Deliver", approvalKey, nil)
+	dctx, cancel := context.WithTimeout(ctx, deliverApprovalTimeout)
+	defer cancel()
+	return agent.CallApprovalDelivery(dctx, a.sender, approvalKey)
 }
+
+// deliverApprovalTimeout bounds the wait for ApprovalDeliveryGate/Deliver,
+// which only verifies the caller and queues the delivery. A runtime that
+// cannot answer in time gets Unavailable back to the app, which re-signs the
+// same decision; the re-sent decision takes the re-delivery path (E-3).
+const deliverApprovalTimeout = 10 * time.Second
 
 // approvalNotFound is the one answer for an approval that is no longer pending,
 // because it was already answered or timed out.

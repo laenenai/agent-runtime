@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
@@ -75,7 +76,11 @@ func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 	_, apigwPub := writeCallerKey(t, t.TempDir())
 	_, bridgePub := writeCallerKey(t, t.TempDir())
 	const (
-		runtimeAllow = `"RunSignalsGate/Transition","SandboxGate/StopCommand"`
+		// R3 Task 16g: the runtime's own goroutines cancel runs (in-flight
+		// stopper), abandon stuck runs (sweep) and read queue state (ops
+		// scanner) through signed gates.
+		runtime16g   = `"RunGate/Cancel","RunGate/Abandon","RunSignalsGate/QueueState"`
+		runtimeAllow = `"RunSignalsGate/Transition","SandboxGate/StopCommand",` + runtime16g
 		bridgeAllow  = `"SandboxGate/DeliverResult","SandboxGate/GetAssignment"`
 	)
 	writeFull := func(name, apigwAllow, rtAllow, brAllow string) string {
@@ -91,10 +96,12 @@ func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 	}
 	write := func(name, apigwAllow string) string { return writeFull(name, apigwAllow, runtimeAllow, bridgeAllow) }
 	// M3: apigw must be listed for every public signed handler it calls.
-	// R3 Task 16d adds the ThreadGate handlers.
+	// R3 Task 16d adds the ThreadGate handlers; R3 Task 16g the ThreadGate
+	// reads, RunGate/Cancel and ApprovalDeliveryGate/Deliver.
 	apigwAllow := []string{
 		"RunSignalsGate/Transition", "AppControl/Cancel", "AppControl/EndThread",
 		"ThreadGate/Send", "ThreadGate/End", "ThreadGate/CreateThread", "ThreadGate/PutSettings", "ThreadGate/Claim",
+		"ThreadGate/Capabilities", "ThreadGate/Settings", "ThreadGate/Owner", "RunGate/Cancel", "ApprovalDeliveryGate/Deliver",
 	}
 	allowExcept := func(drop string, extra ...string) string {
 		var parts []string
@@ -129,7 +136,7 @@ func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 	// with exactly one thing wrong, so each tests what its name says.
 	full := allowExcept("")
 	for name, path := range map[string]string{
-		"runtime without stop":         writeFull("partial.json", full, `"RunSignalsGate/Transition"`, bridgeAllow),
+		"runtime without stop":         writeFull("partial.json", full, `"RunSignalsGate/Transition",`+runtime16g, bridgeAllow),
 		"bridge without delivery":      writeFull("partial2.json", full, runtimeAllow, `"SandboxGate/GetAssignment"`),
 		"bridge without the read":      writeFull("partial3.json", full, runtimeAllow, `"SandboxGate/DeliverResult"`),
 		"delivery under apigw too":     writeFull("partial4.json", full+`,"SandboxGate/DeliverResult"`, runtimeAllow, bridgeAllow),
@@ -138,6 +145,18 @@ func TestEmptyCallerRegistryFailsProduction(t *testing.T) {
 		"stop under the bridge too":    writeFull("partial7.json", full, runtimeAllow, bridgeAllow+`,"SandboxGate/StopCommand"`),
 		"stop under apigw too":         writeFull("partial8.json", full+`,"SandboxGate/StopCommand"`, runtimeAllow, bridgeAllow),
 		"old public mark expired only": writeFull("partial9.json", full, runtimeAllow, `"SandboxSession/MarkExpired"`),
+		// R3 Task 16g: the runtime's own gate calls are required; Abandon and
+		// QueueState are runtime-internal's alone, Deliver and the
+		// ThreadGate reads apigw's alone.
+		"runtime without cancel":     writeFull("p10.json", full, `"RunSignalsGate/Transition","SandboxGate/StopCommand","RunGate/Abandon","RunSignalsGate/QueueState"`, bridgeAllow),
+		"runtime without abandon":    writeFull("p11.json", full, `"RunSignalsGate/Transition","SandboxGate/StopCommand","RunGate/Cancel","RunSignalsGate/QueueState"`, bridgeAllow),
+		"runtime without queue read": writeFull("p12.json", full, `"RunSignalsGate/Transition","SandboxGate/StopCommand","RunGate/Cancel","RunGate/Abandon"`, bridgeAllow),
+		"abandon under apigw too":    writeFull("p13.json", full+`,"RunGate/Abandon"`, runtimeAllow, bridgeAllow),
+		"queue read under apigw too": writeFull("p14.json", full+`,"RunSignalsGate/QueueState"`, runtimeAllow, bridgeAllow),
+		"deliver under runtime too":  writeFull("p15.json", full, runtimeAllow+`,"ApprovalDeliveryGate/Deliver"`, bridgeAllow),
+		"owner under runtime too":    writeFull("p16.json", full, runtimeAllow+`,"ThreadGate/Owner"`, bridgeAllow),
+		"old public Run/Cancel":      writeFull("p17.json", full+`,"Run/Cancel"`, runtimeAllow, bridgeAllow),
+		"old public deliver":         writeFull("p18.json", full+`,"ApprovalDelivery/Deliver"`, runtimeAllow, bridgeAllow),
 	} {
 		t.Setenv(callerauth.EnvRegistryFile, path)
 		if _, _, err := loadCallerAuth(ctx, true); err == nil {
@@ -174,6 +193,12 @@ func TestDevCallerAuthTrustsOnlyItself(t *testing.T) {
 		!reg.Allows(callerauth.RoleRuntimeInternal, session.StopCommandAudience) || reg.Allows(callerauth.RoleBridge, session.DeliverResultAudience) {
 		t.Errorf("dev registry callers = %v, want runtime-internal only", reg.Callers())
 	}
+	// R3 Task 16g: and for every gate its own goroutines call.
+	for _, aud := range []string{agent.RunGateCancelAudience, agent.RunGateAbandonAudience, runsignals.QueueStateAudience} {
+		if !reg.Allows(callerauth.RoleRuntimeInternal, aud) {
+			t.Errorf("dev registry does not trust the runtime's own key for %s", aud)
+		}
+	}
 }
 
 // TestCallerRegistryRefusesUnpermittedPairs (Kin I1): a registry that lists a
@@ -192,7 +217,8 @@ func TestCallerRegistryRefusesUnpermittedPairs(t *testing.T) {
 	t.Setenv(callerauth.EnvSigningKeyID, "rt-1")
 
 	required := `"RunSignalsGate/Transition","AppControl/Cancel","AppControl/EndThread",` +
-		`"ThreadGate/Send","ThreadGate/End","ThreadGate/CreateThread","ThreadGate/PutSettings","ThreadGate/Claim"`
+		`"ThreadGate/Send","ThreadGate/End","ThreadGate/CreateThread","ThreadGate/PutSettings","ThreadGate/Claim",` +
+		`"ThreadGate/Capabilities","ThreadGate/Settings","ThreadGate/Owner","RunGate/Cancel","ApprovalDeliveryGate/Deliver"`
 	write := func(apigwAllow, runtimeAllow, bridgeAllow string) string {
 		path := filepath.Join(dir, "registry.json")
 		doc := `{"callers":{` +
@@ -206,7 +232,7 @@ func TestCallerRegistryRefusesUnpermittedPairs(t *testing.T) {
 	}
 	// R3 Task 16c: runtime-internal also stops sandbox commands; the bridge
 	// delivers results and reads the relay view.
-	rt := `"RunSignalsGate/Transition","SandboxGate/StopCommand"`
+	rt := `"RunSignalsGate/Transition","SandboxGate/StopCommand","RunGate/Cancel","RunGate/Abandon","RunSignalsGate/QueueState"`
 	br := `"SandboxGate/DeliverResult","SandboxGate/GetAssignment"`
 	t.Setenv(callerauth.EnvRegistryFile, write(required, rt, br))
 	if _, _, err := loadCallerAuth(ctx, true); err != nil {
@@ -220,6 +246,18 @@ func TestCallerRegistryRefusesUnpermittedPairs(t *testing.T) {
 		"bridge on an unknown aud":              {required, rt, br + `,"Nope/Handler"`},
 		"apigw on SandboxGate/DeliverResult":    {required + `,"SandboxGate/DeliverResult"`, rt, br},
 		"bridge on SandboxGate/StopCommand":     {required, rt, br + `,"SandboxGate/StopCommand"`},
+		// R3 Task 16g.
+		"bridge on RunGate/Cancel":                   {required, rt, br + `,"RunGate/Cancel"`},
+		"bridge on RunGate/Abandon":                  {required, rt, br + `,"RunGate/Abandon"`},
+		"apigw on RunGate/Abandon":                   {required + `,"RunGate/Abandon"`, rt, br},
+		"apigw on RunSignalsGate/QueueState":         {required + `,"RunSignalsGate/QueueState"`, rt, br},
+		"runtime-internal on ApprovalDeliveryGate":   {required, rt + `,"ApprovalDeliveryGate/Deliver"`, br},
+		"runtime-internal on ThreadGate/Settings":    {required, rt + `,"ThreadGate/Settings"`, br},
+		"bridge on ThreadGate/Capabilities":          {required, rt, br + `,"ThreadGate/Capabilities"`},
+		"apigw on the now-private Run/Cancel":        {required + `,"Run/Cancel"`, rt, br},
+		"apigw on the now-private Thread/Settings":   {required + `,"Thread/Settings"`, rt, br},
+		"runtime on the now-private Run/Abandon":     {required, rt + `,"Run/Abandon"`, br},
+		"runtime on the now-private QueueState read": {required, rt + `,"RunSignals/QueueState"`, br},
 	} {
 		t.Setenv(callerauth.EnvRegistryFile, write(reg[0], reg[1], reg[2]))
 		if _, _, err := loadCallerAuth(ctx, true); err == nil {

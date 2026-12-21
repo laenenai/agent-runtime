@@ -470,6 +470,17 @@ func bridgeIngress(ing *restatex.Ingress) bridge.Ingress {
 	return bridge.RestateIngress{Ingress: &c}
 }
 
+// runGate and approvalGate are RunGate and ApprovalDeliveryGate over the
+// test caller registry: the gateway's CancelRun and approval delivery go
+// through them (R3 Task 16g).
+func runGate() restate.ServiceDefinition {
+	return agent.RunGateDefinition(&agent.RunGate{Callers: callerauthtest.Verifier()})
+}
+
+func approvalGate() restate.ServiceDefinition {
+	return agent.ApprovalDeliveryGateDefinition(&agent.ApprovalDeliveryGate{Callers: callerauthtest.Verifier()})
+}
+
 // sandboxGate is SandboxGate over the test caller registry: the bridge
 // delivers results and the in-flight stopper stops commands through it.
 func sandboxGate() restate.ServiceDefinition {

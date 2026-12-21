@@ -332,6 +332,7 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
+		runGate(),
 	)
 
 	return &e2eWorld{

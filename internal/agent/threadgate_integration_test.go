@@ -105,7 +105,14 @@ func newGateWorld(t *testing.T) *gateWorld {
 // returns the HTTP status.
 func (w *gateWorld) post(ctx context.Context, t *testing.T, handler string, body []byte, token string) int {
 	t.Helper()
-	u := strings.TrimSuffix(w.ing.BaseURL, "/") + "/" + agent.ThreadGateServiceName + "/" + handler
+	return w.postTo(ctx, t, agent.ThreadGateServiceName, handler, body, token)
+}
+
+// postTo sends body to service/handler with an optional caller header and
+// returns the HTTP status.
+func (w *gateWorld) postTo(ctx context.Context, t *testing.T, service, handler string, body []byte, token string) int {
+	t.Helper()
+	u := strings.TrimSuffix(w.ing.BaseURL, "/") + "/" + service + "/" + handler
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)

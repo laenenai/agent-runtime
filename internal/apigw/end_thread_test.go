@@ -159,6 +159,8 @@ func newEndThreadWorld(t *testing.T) *endThreadWorld {
 		restate.Reflect(&runsignals.Object{Approvals: approvals}),
 		restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.AppControl{Controls: store, Records: records, JS: js, Keys: keys, Callers: callerauthtest.Verifier()}),
+		runGate(),
+		approvalGate(),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 		sandboxGate(),
 	)
@@ -1007,10 +1009,6 @@ func (s *endThreadRaceSender) Call(ctx context.Context, service, key, handler st
 
 func (s *endThreadRaceSender) ResolveAwakeable(ctx context.Context, id string, payload any) error {
 	return s.ing.ResolveAwakeable(ctx, id, payload)
-}
-
-func (s *endThreadRaceSender) SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error {
-	return s.ing.SendIdempotent(ctx, service, key, handler, idempotencyKey, in)
 }
 
 func startEndThreadGatewayWithSender(t *testing.T, w *endThreadWorld, sender apigw.ThreadSender) e2eGateway {

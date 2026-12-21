@@ -142,7 +142,7 @@ func TestCancelledRunEmitsRunStopped(t *testing.T) {
 	mjti = w.newMJTI()
 	runID = w.start(mjti)
 	waitApprovalRequest(w.ctx, t, w.js, runID)
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)

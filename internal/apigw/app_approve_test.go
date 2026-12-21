@@ -66,6 +66,7 @@ type approveSender struct {
 	transitionOut  runsignals.TransitionResult
 	deliverKey     string
 	deliverIdem    string
+	deliverInput   string
 	deliverHits    int
 	deliverErr     error
 	resolves       int
@@ -106,6 +107,13 @@ func (s *approveSender) Call(ctx context.Context, service, key, handler string, 
 		}
 		return nil
 	}
+	if service == agent.ApprovalDeliveryGateServiceName {
+		s.deliverHits++
+		s.deliverKey = service + "/" + key + "/" + handler
+		gi, _ := in.(agent.GateDeliverInput)
+		s.deliverInput = gi.ApprovalKey
+		return s.deliverErr
+	}
 	return nil
 }
 
@@ -116,6 +124,8 @@ func (s *approveSender) ResolveAwakeable(context.Context, string, any) error {
 	return nil
 }
 
+// SendIdempotent records a one-way send with an idempotency key, which the
+// gateway no longer makes (R3 Task 16g): a test asserts deliverIdem is empty.
 func (s *approveSender) SendIdempotent(_ context.Context, service, key, handler, idempotencyKey string, _ any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1037,11 +1047,17 @@ func TestAppApproveRecordsApprover(t *testing.T) {
 	if want := "RunSignalsGate//Transition object " + objKey; f.sender.transitionKeys != want {
 		t.Errorf("transition call = %q, want %q", f.sender.transitionKeys, want)
 	}
-	if f.sender.deliverKey != "ApprovalDelivery//Deliver" {
-		t.Errorf("delivery key = %q, want ApprovalDelivery/Deliver", f.sender.deliverKey)
+	// R3 Task 16g: the delivery is a call to the signed gate, naming the
+	// approval key in its input, with no idempotency key (an outsider could
+	// predict the approval key and cache a refusal under it).
+	if f.sender.deliverKey != "ApprovalDeliveryGate//Deliver" {
+		t.Errorf("delivery key = %q, want ApprovalDeliveryGate/Deliver", f.sender.deliverKey)
 	}
-	if f.sender.deliverIdem != f.approvalKey {
-		t.Errorf("delivery idempotency key = %q, want approval key", f.sender.deliverIdem)
+	if f.sender.deliverInput != f.approvalKey {
+		t.Errorf("delivery input = %q, want the approval key", f.sender.deliverInput)
+	}
+	if f.sender.deliverIdem != "" {
+		t.Errorf("delivery idempotency key = %q, want none", f.sender.deliverIdem)
 	}
 	if strings.Contains(logs.String(), approvalApprover) {
 		t.Errorf("the approver id appeared in the gateway logs")

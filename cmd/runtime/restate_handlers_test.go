@@ -18,27 +18,28 @@ import (
 var publicHandlers = []string{
 	"AppControl/Cancel",
 	"AppControl/EndThread",
-	"ApprovalDelivery/Deliver",
-	"Run/Abandon",
-	"Run/Cancel",
-	"RunSignals/QueueState",
+	"ApprovalDeliveryGate/Deliver",
+	"RunGate/Abandon",
+	"RunGate/Cancel",
+	"RunSignalsGate/QueueState",
 	"RunSignalsGate/Transition",
 	"SandboxGate/DeliverResult",
 	"SandboxGate/GetAssignment",
 	"SandboxGate/StopCommand",
-	"Thread/Capabilities",
-	"Thread/Settings",
+	"ThreadGate/Capabilities",
 	"ThreadGate/Claim",
 	"ThreadGate/CreateThread",
 	"ThreadGate/End",
+	"ThreadGate/Owner",
 	"ThreadGate/PutSettings",
 	"ThreadGate/Send",
-	"ThreadIndex/Owner",
+	"ThreadGate/Settings",
 }
 
 func testRestateServices() restateServices {
 	return restateServices{
 		Run:              &agent.RunWorkflow{},
+		RunGate:          &agent.RunGate{},
 		Thread:           &agent.ThreadObject{},
 		ThreadIndex:      &agent.ThreadIndexObject{},
 		ThreadGate:       &agent.ThreadGate{},
@@ -47,6 +48,7 @@ func testRestateServices() restateServices {
 		SignalDelivery:   &runsignals.Delivery{},
 		SignalAudit:      &runsignals.AuditService{},
 		ApprovalDelivery: &agent.ApprovalDelivery{},
+		ApprovalGate:     &agent.ApprovalDeliveryGate{},
 		AppControl:       &agent.AppControl{},
 		Sandbox:          &session.Object{},
 		SandboxGate:      &session.Gate{},
@@ -118,6 +120,10 @@ func TestRestateHandlersIngressVisibility(t *testing.T) {
 		"SandboxSession/GetAssignment", "SandboxSession/RelayView", "SandboxSession/ImageView",
 		"SandboxSession/DeliverResult", "SandboxSession/CancelCommand", "SandboxSession/StopCommand",
 		"SandboxSession/MarkExpired", "SandboxSession/Interrupt",
+		// R3 Task 16g: public means signed, reads included. Each of these is
+		// reachable from the ingress only through its signed gate.
+		"Run/Cancel", "Run/Abandon", "ApprovalDelivery/Deliver", "Thread/Capabilities", "Thread/Settings",
+		"ThreadIndex/Owner", "RunSignals/QueueState",
 	} {
 		if want[id] {
 			t.Fatalf("%s must be ingress-private", id)
@@ -139,20 +145,24 @@ func TestRestateDefinitionsHaveNoTestRelay(t *testing.T) {
 
 // killedHandlers is every handler whose retry policy kills. A killed callee is
 // a terminal error in a Restate caller that waits on it, so a kill policy is
-// only for work its caller redoes: the reads only the ingress calls
-// (Capabilities, Owner, QueueState, SandboxGate/GetAssignment), Run/Run's
-// own long policy, Run/Cancel and the AppControl handlers (the app re-signs,
-// contract P-4). Every read another handler calls (RunSignals/Head,
-// Thread/Settings, the SandboxSession reads) pauses instead.
+// only for work its caller redoes: the gate reads only the ingress calls
+// (ThreadGate/Capabilities, Settings and Owner, RunSignalsGate/QueueState,
+// SandboxGate/GetAssignment), Run/Run's own long policy, Run/Cancel and
+// RunGate/Cancel, and the AppControl handlers (the app re-signs, contract
+// P-4). Every read another handler calls (RunSignals/Head and QueueState,
+// Thread/Settings and Capabilities, ThreadIndex/Owner, the SandboxSession
+// reads) pauses instead.
 var killedHandlers = []string{
 	"AppControl/Cancel",
 	"AppControl/EndThread",
 	"Run/Cancel",
 	"Run/Run",
-	"RunSignals/QueueState",
+	"RunGate/Cancel",
+	"RunSignalsGate/QueueState",
 	"SandboxGate/GetAssignment",
-	"Thread/Capabilities",
-	"ThreadIndex/Owner",
+	"ThreadGate/Capabilities",
+	"ThreadGate/Owner",
+	"ThreadGate/Settings",
 }
 
 // TestRestateHandlersKillOnlyWhereSafe (R3 Task 16, I1): exactly the handlers

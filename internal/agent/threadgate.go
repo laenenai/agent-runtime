@@ -21,7 +21,29 @@ var (
 	ThreadGateCreateThreadAudience = callerauth.Audience(ThreadGateServiceName, "CreateThread")
 	ThreadGatePutSettingsAudience  = callerauth.Audience(ThreadGateServiceName, "PutSettings")
 	ThreadGateClaimAudience        = callerauth.Audience(ThreadGateServiceName, "Claim")
+	// The reads (R3 Task 16g): public means signed, reads included.
+	ThreadGateCapabilitiesAudience = callerauth.Audience(ThreadGateServiceName, "Capabilities")
+	ThreadGateSettingsAudience     = callerauth.Audience(ThreadGateServiceName, "Settings")
+	ThreadGateOwnerAudience        = callerauth.Audience(ThreadGateServiceName, "Owner")
 )
+
+// GateThreadInput names the Thread object a gate read targets; the caller
+// token's key claim is ThreadKey.
+type GateThreadInput struct {
+	ThreadKey string `json:"thread_key"`
+}
+
+// CallerKey is the target Thread object (restatex.CallerKeyed).
+func (in GateThreadInput) CallerKey() string { return in.ThreadKey }
+
+// GateOwnerInput names the ThreadIndex object (the internal thread id) whose
+// owner the gate reads; the caller token's key claim is ThreadID.
+type GateOwnerInput struct {
+	ThreadID string `json:"thread_id"`
+}
+
+// CallerKey is the target ThreadIndex object (restatex.CallerKeyed).
+func (in GateOwnerInput) CallerKey() string { return in.ThreadID }
 
 // GateSendInput is one Thread/Send a caller outside Restate asks for: the
 // Thread object key it targets and the turn. The caller token's key claim is
@@ -158,6 +180,43 @@ func (g *ThreadGate) Claim(ctx restate.Context, in GateClaimInput) (ThreadOwner,
 	return restate.Object[ThreadOwner](ctx, "ThreadIndex", in.ThreadID, "Claim").Request(in.Owner)
 }
 
+// Capabilities requires a signed caller listed for ThreadGate/Capabilities
+// whose token names in.ThreadKey, then reads the private
+// Thread/Capabilities.
+func (g *ThreadGate) Capabilities(ctx restate.Context, in GateThreadInput) (map[appauth.Capability]appauth.Endpoint, error) {
+	if err := callerauth.Require(ctx, g.Callers, ThreadGateCapabilitiesAudience, in.ThreadKey); err != nil {
+		return nil, err
+	}
+	if _, _, err := parseThreadKey(in.ThreadKey); err != nil {
+		return nil, err
+	}
+	return restate.Object[map[appauth.Capability]appauth.Endpoint](ctx, "Thread", in.ThreadKey, "Capabilities").Request(restate.Void{})
+}
+
+// Settings requires a signed caller listed for ThreadGate/Settings whose
+// token names in.ThreadKey, then reads the private Thread/Settings.
+func (g *ThreadGate) Settings(ctx restate.Context, in GateThreadInput) (appauth.Settings, error) {
+	if err := callerauth.Require(ctx, g.Callers, ThreadGateSettingsAudience, in.ThreadKey); err != nil {
+		return appauth.Settings{}, err
+	}
+	if _, _, err := parseThreadKey(in.ThreadKey); err != nil {
+		return appauth.Settings{}, err
+	}
+	return restate.Object[appauth.Settings](ctx, "Thread", in.ThreadKey, "Settings").Request(restate.Void{})
+}
+
+// Owner requires a signed caller listed for ThreadGate/Owner whose token
+// names in.ThreadID, then reads the private ThreadIndex/Owner.
+func (g *ThreadGate) Owner(ctx restate.Context, in GateOwnerInput) (ThreadOwner, error) {
+	if err := callerauth.Require(ctx, g.Callers, ThreadGateOwnerAudience, in.ThreadID); err != nil {
+		return ThreadOwner{}, err
+	}
+	if !natsx.ValidID(in.ThreadID) {
+		return ThreadOwner{}, restate.TerminalErrorf("thread id: %v", natsx.ErrInvalidID)
+	}
+	return restate.Object[ThreadOwner](ctx, "ThreadIndex", in.ThreadID, "Owner").Request(restate.Void{})
+}
+
 // GateCaller is the ingress call a process outside Restate makes; the
 // restatex.Ingress signs it with the process's caller key.
 type GateCaller interface {
@@ -191,4 +250,22 @@ func CallPutSettings(ctx context.Context, c GateCaller, threadKey string, s appa
 // owner.
 func CallClaim(ctx context.Context, c GateCaller, threadID string, owner ThreadOwner, out *ThreadOwner) error {
 	return c.Call(ctx, ThreadGateServiceName, "", "Claim", GateClaimInput{ThreadID: threadID, Owner: owner}, out)
+}
+
+// CallCapabilities reads the capability snapshot of the Thread threadKey
+// through ThreadGate/Capabilities.
+func CallCapabilities(ctx context.Context, c GateCaller, threadKey string, out *map[appauth.Capability]appauth.Endpoint) error {
+	return c.Call(ctx, ThreadGateServiceName, "", "Capabilities", GateThreadInput{ThreadKey: threadKey}, out)
+}
+
+// CallSettings reads the settings of the Thread threadKey through
+// ThreadGate/Settings.
+func CallSettings(ctx context.Context, c GateCaller, threadKey string, out *appauth.Settings) error {
+	return c.Call(ctx, ThreadGateServiceName, "", "Settings", GateThreadInput{ThreadKey: threadKey}, out)
+}
+
+// CallOwner reads the owner bound to the internal thread id threadID through
+// ThreadGate/Owner.
+func CallOwner(ctx context.Context, c GateCaller, threadID string, out *ThreadOwner) error {
+	return c.Call(ctx, ThreadGateServiceName, "", "Owner", GateOwnerInput{ThreadID: threadID}, out)
 }

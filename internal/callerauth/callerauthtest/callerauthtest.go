@@ -1,9 +1,10 @@
 // Package callerauthtest gives tests fixed caller keys and a registry that
 // trusts them, as production's: apigw may call RunSignalsGate/Transition,
-// AppControl/Cancel, AppControl/EndThread and every ThreadGate handler;
-// runtime-internal may call RunSignalsGate/Transition and
-// SandboxGate/StopCommand; bridge may call SandboxGate/DeliverResult and
-// SandboxGate/GetAssignment. The keys are generated once per test binary and
+// AppControl/Cancel, AppControl/EndThread, every ThreadGate handler,
+// RunGate/Cancel and ApprovalDeliveryGate/Deliver; runtime-internal may call
+// RunSignalsGate/Transition and QueueState, SandboxGate/StopCommand,
+// RunGate/Cancel and RunGate/Abandon; bridge may call
+// SandboxGate/DeliverResult and SandboxGate/GetAssignment. The keys are generated once per test binary and
 // never leave it.
 package callerauthtest
 
@@ -29,6 +30,14 @@ var (
 	DeliverResultAudience = callerauth.Audience("SandboxGate", "DeliverResult")
 	GetAssignmentAudience = callerauth.Audience("SandboxGate", "GetAssignment")
 	StopCommandAudience   = callerauth.Audience("SandboxGate", "StopCommand")
+	// The gates of R3 Task 16g: public means signed, reads included.
+	ThreadCapabilitiesAudience = callerauth.Audience("ThreadGate", "Capabilities")
+	ThreadSettingsAudience     = callerauth.Audience("ThreadGate", "Settings")
+	ThreadOwnerAudience        = callerauth.Audience("ThreadGate", "Owner")
+	RunCancelAudience          = callerauth.Audience("RunGate", "Cancel")
+	RunAbandonAudience         = callerauth.Audience("RunGate", "Abandon")
+	QueueStateAudience         = callerauth.Audience("RunSignalsGate", "QueueState")
+	ApprovalDeliverAudience    = callerauth.Audience("ApprovalDeliveryGate", "Deliver")
 )
 
 var (
@@ -52,8 +61,9 @@ func setup() {
 		callerauth.RoleAPIGW: {
 			TransitionAudience, CancelAudience, EndThreadAudience,
 			ThreadSendAudience, ThreadEndAudience, ThreadCreateThreadAudience, ThreadPutSettingsAudience, ThreadClaimAudience,
+			ThreadCapabilitiesAudience, ThreadSettingsAudience, ThreadOwnerAudience, RunCancelAudience, ApprovalDeliverAudience,
 		},
-		callerauth.RoleRuntimeInternal: {TransitionAudience, StopCommandAudience},
+		callerauth.RoleRuntimeInternal: {TransitionAudience, StopCommandAudience, RunCancelAudience, RunAbandonAudience, QueueStateAudience},
 		callerauth.RoleBridge:          {DeliverResultAudience, GetAssignmentAudience},
 	}, signers[callerauth.RoleAPIGW], signers[callerauth.RoleRuntimeInternal], signers[callerauth.RoleBridge])
 }

@@ -127,7 +127,7 @@ func TestAbandonedAndCancelledEndsAbandoned(t *testing.T) {
 			if n, err := w.wf.AbandonStuckRuns(w.ctx, time.Now()); err != nil || n != 1 {
 				t.Errorf("sweep = %d, %v; want 1", n, err)
 			}
-			if err := w.ing.Call(w.ctx, "Run", runID.Load().(string), "Cancel", nil, nil); err != nil {
+			if err := w.ing.Call(w.ctx, "Run", runID.Load().(string), "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 				t.Errorf("Run/Cancel: %v", err)
 			}
 		})
@@ -178,7 +178,7 @@ func TestCancelWithControlsStoreDownEndsCancelled(t *testing.T) {
 	t.Cleanup(agent.SetAfterApprovalDecidedForTest(func(string) {
 		once.Do(func() {
 			w.runStore.fail.Store(true)
-			if err := w.ing.Call(w.ctx, "Run", runID.Load().(string), "Cancel", nil, nil); err != nil {
+			if err := w.ing.Call(w.ctx, "Run", runID.Load().(string), "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 				t.Errorf("Run/Cancel: %v", err)
 			}
 		})
@@ -230,7 +230,7 @@ func TestAbandonDuringApprovalWaitPublishesNothing(t *testing.T) {
 		t.Fatalf("sweep = %d, %v; want 1", n, err)
 	}
 	restore()
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	var out agent.RunOutput
@@ -257,7 +257,7 @@ func TestNoRecordApprovalWaitCancelEndsRun(t *testing.T) {
 	r.send(ctx, t)
 	asked := waitApprovalRequest(ctx, t, r.js, r.runID)
 	started := time.Now()
-	if err := r.ing.Call(ctx, "Run", r.runID, "Cancel", nil, nil); err != nil {
+	if err := r.ing.Call(ctx, "Run", r.runID, "Cancel", agent.RunCancelInput{TenantKey: testTenantKey("t1")}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)

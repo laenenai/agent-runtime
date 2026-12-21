@@ -355,7 +355,7 @@ func (w *RunWorkflow) AbandonStuckRuns(ctx context.Context, now time.Time) (int,
 		key, kerr := w.abandonIdempotencyKey(cctx, e.Run, now)
 		err := kerr
 		if err == nil {
-			err = w.Ingress.CallIdempotent(cctx, "Run", e.Run, "Abandon", key, nil, &won)
+			err = CallRunAbandon(cctx, w.Ingress, e.Run, key, &won)
 		}
 		cancel()
 		switch {

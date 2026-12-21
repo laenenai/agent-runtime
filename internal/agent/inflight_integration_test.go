@@ -223,6 +223,7 @@ func TestStopToolMidCallInterruptsSandbox(t *testing.T) {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 		sandboxGate(),
+		runGate(),
 	)
 	w.Ingress = &ing
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 1})
@@ -306,6 +307,7 @@ func TestStopToolAbortsMCPCall(t *testing.T) {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 		sandboxGate(),
+		runGate(),
 	)
 	w.Ingress = &ing
 	startInflightStopper(ctx, t, watcher, &ing)
@@ -408,6 +410,7 @@ func TestKillRunsCancelsRunningRuns(t *testing.T) {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 		sandboxGate(),
+		runGate(),
 	)
 	w.Ingress = &ing
 	startDaemon(ctx, t, nc, js, node.Config{NodeID: "n1", Capacity: 3})
@@ -506,6 +509,7 @@ func TestPendingApprovalDeniedWhenToolStopped(t *testing.T) {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: testenv.Keys(t)}),
 		sandboxGate(),
+		runGate(),
 	)
 	w.Ingress = &ing
 	startInflightStopper(ctx, t, watcher, &ing)

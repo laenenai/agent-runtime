@@ -359,9 +359,10 @@ type Caller interface {
 }
 
 // Heads reads the authority on a run's queue, the RunSignals object, through
-// its shared QueueState handler: read-only and metadata only (presence and
-// length), so it never takes the object's lock and never returns a binding,
-// id or body to its caller.
+// the signed RunSignalsGate/QueueState (caller runtime-internal), which reads
+// the object's shared QueueState handler: read-only and metadata only
+// (presence and length), so it never takes the object's lock and never
+// returns a binding, id or body to its caller.
 type Heads struct {
 	Ingress Caller
 }
@@ -380,7 +381,7 @@ func (h Heads) QueuePresent(ctx context.Context, tk tenancy.Key, run string) (bo
 	c, cancel := context.WithTimeout(ctx, queueStateTimeout)
 	defer cancel()
 	var qs QueueState
-	if err := h.Ingress.Call(c, "RunSignals", key, "QueueState", nil, &qs); err != nil {
+	if err := CallQueueState(c, h.Ingress, key, &qs); err != nil {
 		return false, fmt.Errorf("run signals: read queue state: %w", err)
 	}
 	return qs.Present, nil

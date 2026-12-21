@@ -171,7 +171,7 @@ func TestOperatorKillSwitchInFlightIsPolicy(t *testing.T) {
 	w.putTenantSwitch(t, controls.KindRuns, "")
 	waitSwitchSeen(t, w, watcher)
 	// What the switch dispatcher's stopRun does for a run.
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
@@ -211,7 +211,7 @@ func TestCancelReasonReadRetried(t *testing.T) {
 		time.Sleep(700 * time.Millisecond)
 		w.runStore.fail.Store(false)
 	}()
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
@@ -226,7 +226,7 @@ func TestCancelReasonReadRetried(t *testing.T) {
 	waitApprovalRequest(w.ctx, t, w.js, runID)
 	w.runStore.fail.Store(true)
 	defer w.runStore.fail.Store(false)
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
@@ -400,7 +400,7 @@ func TestKeyStoreOutageAtRunEnd(t *testing.T) {
 	waitApprovalRequest(w.ctx, t, w.js, runID)
 	w.waitSignals(t, runID, 1)
 	outage()
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	requireSignals(t, w.waitSignals(t, runID, 3), mjti, "requested", "resolved/cancelled", "stopped/stopped_by_operator")

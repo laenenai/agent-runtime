@@ -60,7 +60,8 @@ func (s *toggleApprovalStore) Get(ctx context.Context, key string) (approvalstat
 }
 
 // orderingSender forwards the gateway's calls to Restate and can drop the
-// one-way delivery, simulating a delivery that never reaches the run.
+// delivery (ApprovalDeliveryGate/Deliver), simulating a delivery that never
+// reaches the run.
 type orderingSender struct {
 	ing          *restatex.Ingress
 	dropDelivery atomic.Bool
@@ -68,6 +69,12 @@ type orderingSender struct {
 }
 
 func (s *orderingSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
+	if service == agent.ApprovalDeliveryGateServiceName {
+		s.deliveries.Add(1)
+		if s.dropDelivery.Load() {
+			return nil
+		}
+	}
 	return s.ing.Call(ctx, service, key, handler, in, out)
 }
 
@@ -78,14 +85,6 @@ func (s *orderingSender) ResolveAwakeable(ctx context.Context, id string, payloa
 // CallIdempotent forwards to Call; the key is not modelled.
 func (s *orderingSender) CallIdempotent(ctx context.Context, service, key, handler, _ string, in, out any) error {
 	return s.Call(ctx, service, key, handler, in, out)
-}
-
-func (s *orderingSender) SendIdempotent(ctx context.Context, service, key, handler, idem string, in any) error {
-	s.deliveries.Add(1)
-	if s.dropDelivery.Load() {
-		return nil
-	}
-	return s.ing.SendIdempotent(ctx, service, key, handler, idem, in)
 }
 
 type orderingOpts struct {
@@ -199,6 +198,8 @@ func startOrderingHarness(t *testing.T, opts orderingOpts) *orderingHarness {
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 		sandboxGate(),
+		runGate(),
+		approvalGate(),
 	)
 	resolver.ing.Store(&ing)
 
@@ -642,7 +643,7 @@ func TestDecideOrderings(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("the run never read the decided approval record")
 		}
-		if err := h.ing.Call(ctx, "Run", h.runID, "Cancel", nil, nil); err != nil {
+		if err := h.ing.Call(ctx, "Run", h.runID, "Cancel", agent.RunCancelInput{TenantKey: h.tk}, nil); err != nil {
 			close(release)
 			t.Fatalf("Run/Cancel: %v", err)
 		}
@@ -792,7 +793,7 @@ func TestPromiseCancelAfterDecisionReadStopsTool(t *testing.T) {
 			// The operator's runs switch is set first, as cmd/runtime's
 			// watcher sees it, then dispatched to the in-flight run.
 			sw := putRunsSwitch(ctx, t, h)
-			agent.StopInFlight(ctx, sw, h.ing)
+			agent.StopInFlight(ctx, sw, runtimeIngress(h.ing))
 			return nil
 		}},
 	}

@@ -59,7 +59,7 @@ func TestInflightStopLogsCarryNoIDs(t *testing.T) {
 
 	const run, sandbox = "run-CANARY-7f1a", "sbx-CANARY-2c4d"
 	ctx := context.Background()
-	agent.StopRunForTest(ctx, run, idIngress{failing: map[string]bool{"Cancel": true}})
+	agent.StopRunForTest(ctx, testTenantKey("t1").String(), run, idIngress{failing: map[string]bool{"Cancel": true}})
 	agent.StopSandboxForTest(ctx, sandbox, idIngress{failing: map[string]bool{"StopCommand": true}})
 
 	out := logs.String()
@@ -88,5 +88,24 @@ func TestStopSandboxUsesSignedGate(t *testing.T) {
 	want := `SandboxGate//StopCommand {"session_id":"sbx1"}`
 	if len(calls) != 1 || calls[0] != want {
 		t.Fatalf("stopper calls = %q, want only %q", calls, want)
+	}
+}
+
+// TestStopRunUsesSignedGate (R3 Task 16g): the in-flight stopper cancels a run
+// with one call to the signed RunGate/Cancel, naming the run and the tenant
+// key its entry holds the run under; an entry whose tenant is not a valid key
+// calls nothing.
+func TestStopRunUsesSignedGate(t *testing.T) {
+	var calls []string
+	tk := testTenantKey("t1")
+	agent.StopRunForTest(context.Background(), tk.String(), "run1", idIngress{calls: &calls})
+	want := `RunGate//Cancel {"tenant_key":"` + tk.String() + `","run_id":"run1"}`
+	if len(calls) != 1 || calls[0] != want {
+		t.Fatalf("stopper calls = %q, want only %q", calls, want)
+	}
+	calls = nil
+	agent.StopRunForTest(context.Background(), "not a key", "run1", idIngress{calls: &calls})
+	if len(calls) != 0 {
+		t.Fatalf("stopper with an invalid tenant called %q", calls)
 	}
 }

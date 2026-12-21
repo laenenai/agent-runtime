@@ -164,6 +164,12 @@ type cancelWorldSender struct {
 }
 
 func (s *cancelWorldSender) Call(ctx context.Context, service, key, handler string, in, out any) error {
+	if service == agent.ApprovalDeliveryGateServiceName {
+		s.deliveries.Add(1)
+		if s.dropDelivery.Load() {
+			return nil
+		}
+	}
 	if service == agent.ThreadGateServiceName && handler == "Send" && s.beforeSend != nil {
 		if err := s.beforeSend(ctx); err != nil {
 			return err
@@ -174,14 +180,6 @@ func (s *cancelWorldSender) Call(ctx context.Context, service, key, handler stri
 		return s.afterCall(service, handler, err)
 	}
 	return err
-}
-
-func (s *cancelWorldSender) SendIdempotent(ctx context.Context, service, key, handler, idempotencyKey string, in any) error {
-	s.deliveries.Add(1)
-	if s.dropDelivery.Load() {
-		return nil
-	}
-	return s.ing.SendIdempotent(ctx, service, key, handler, idempotencyKey, in)
 }
 
 func (s *cancelWorldSender) ResolveAwakeable(ctx context.Context, id string, payload any) error {
@@ -320,6 +318,8 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: resolver}),
 		restate.Reflect(&session.Object{NC: nc, JS: js, Keys: keys}),
 		sandboxGate(),
+		runGate(),
+		approvalGate(),
 	}
 	if opts.signals {
 		sealer := &runsignals.Sealer{JS: js, Keys: keys}
@@ -341,7 +341,7 @@ func newCancelWorld(t *testing.T, opts cancelWorldOpts) *cancelWorld {
 		}))
 	}
 	ing := testenv.RestateEndpoint(t, defs...)
-	w.Ingress = &ing
+	w.Ingress = runtimeIngress(&ing)
 	resolver.ing.Store(&ing)
 
 	settings := appLimitSettings("t1", "s1")

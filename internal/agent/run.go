@@ -1141,13 +1141,34 @@ func (w *RunWorkflow) DeliveryExhausted(ctx restate.WorkflowSharedContext, in Ap
 	return nil
 }
 
+// errCancelTenant refuses a Run/Cancel whose tenant key is not the run's own:
+// the same answer as a run that does not exist, and nothing changes.
+var errCancelTenant = restate.ToTerminalError(errors.New("run not found"), restate.WithErrorCode(http.StatusNotFound))
+
 // Cancel asks the run to stop. It resolves the durable cancel promise the loop
 // peeks before every step, then releases a sandbox command that is waiting on a
 // node so a long exec does not delay the stop. Cancelling twice is a no-op.
-func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext) error {
+//
+// in.TenantKey is the tenant key the caller holds the run under (R3 Task 16g):
+// it is required, and a run that recorded its own tenant key (an App-thread
+// run, in its abandon state) refuses another one before anything changes.
+// A run that recorded none (a legacy thread, or one that has not reached its
+// first state write) is cancelled as before; R3 Task 16i looks the run up
+// under <tenant>.<run>.
+func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInput) error {
 	runID := restate.Key(ctx)
 	if !natsx.ValidID(runID) {
 		return restate.TerminalErrorf("run id: %v", natsx.ErrInvalidID)
+	}
+	if in.TenantKey.IsZero() || !natsx.ValidID(in.TenantKey.String()) {
+		return restate.TerminalErrorf("tenant key: %v", natsx.ErrInvalidID)
+	}
+	owner, err := restate.Get[*abandonInfo](ctx, stateAbandon)
+	if err != nil {
+		return fmt.Errorf("agent: cancel: read the run's tenant: %w", err)
+	}
+	if owner != nil && owner.TenantKey != in.TenantKey {
+		return errCancelTenant
 	}
 
 	promise := restate.Promise[*cancelSignal](ctx, promiseCancel)

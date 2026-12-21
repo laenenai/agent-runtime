@@ -15,6 +15,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // stopTimeout bounds one out-of-run interrupt. A switch watcher must not block
@@ -324,7 +325,8 @@ func ingressFailureReason(err error) string {
 	}
 }
 
-// stopRun resolves a matching run's cancel promise through the workflow's
+// stopRun resolves a matching run's cancel promise through the signed
+// RunGate/Cancel (caller runtime-internal), which forwards to the workflow's
 // existing shared handler, so the run ends the same way a user's /cancel does.
 func stopRun(ctx context.Context, e entry, ing Ingress) {
 	if ing == nil {
@@ -334,9 +336,16 @@ func stopRun(ctx context.Context, e entry, ing Ingress) {
 		slog.Warn("agent: stop run: invalid run id", "error", natsx.ErrInvalidID)
 		return
 	}
+	// The entry's tenant is the run's tenant key: the gate's token binds it
+	// with the run id, and Run/Cancel refuses a run of another tenant.
+	tk, err := tenancy.ParseKey(e.tenant)
+	if err != nil || !natsx.ValidID(tk.String()) {
+		slog.Warn("agent: stop run: invalid tenant key", "error", natsx.ErrInvalidID)
+		return
+	}
 	callCtx, cancel := context.WithTimeout(ctx, stopTimeout)
 	defer cancel()
-	if err := ing.Call(callCtx, "Run", e.run, "Cancel", nil, nil); err != nil {
+	if err := CallRunCancel(callCtx, ing, tk, e.run); err != nil {
 		slog.Warn("agent: stop run: ingress", "reason", ingressFailureReason(err))
 	}
 }

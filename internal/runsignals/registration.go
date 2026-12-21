@@ -19,16 +19,18 @@ import (
 // cause (NATS, the runtime) is fixed; PausedInvocationsQuery shows it.
 func outboxStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
-// queueStateRetryPolicy is QueueState's policy: kill after about half a
-// minute. Only the ops scanner reads it, through the ingress, and reads again
-// next scan; the read changes nothing.
+// queueStateRetryPolicy is RunSignalsGate/QueueState's policy: kill after
+// about half a minute. Only the ops scanner reads it, through the ingress, and
+// reads again next scan; the read changes nothing.
 func queueStateRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
 
-// headRetryPolicy is Head's policy: pause after about an hour, though it only
-// reads. RunSignalDelivery/Attempt waits on it from inside its invocation, and
+// headRetryPolicy is the policy of Head and QueueState: pause after about an
+// hour, though both only read. RunSignalDelivery/Attempt waits on Head and
+// RunSignalsGate/QueueState on QueueState from inside their invocations, and
 // a killed callee is a terminal error in its caller: a Head killed during a
 // runtime restart longer than half a minute would end the Attempt and stall
-// the chain for good.
+// the chain for good. Both are shared handlers, so a paused one blocks
+// nothing.
 func headRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
 // deliveryRetryPolicy is RunSignalDelivery/Attempt's policy: pause after about
@@ -42,11 +44,12 @@ func deliveryRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnH
 func auditRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
 // ObjectDefinition is the RunSignals object as the runtime registers it.
-// Every handler but QueueState is ingress-private. TransitionInternal is
+// Every handler is ingress-private. TransitionInternal is
 // called by the run, Run/Abandon and AppControl from Restate, and by the
 // public, signed RunSignalsGate/Transition for callers outside Restate. Rearm
-// is called only by the run, to register the awakeable it waits on. QueueState is public: the ops scanner
-// reads it through the ingress. Enqueue is private: only Restate invocations
+// is called only by the run, to register the awakeable it waits on. QueueState
+// is read only through the signed RunSignalsGate/QueueState (the ops scanner,
+// R3 Task 16g). Enqueue is private: only Restate invocations
 // (the run, Run/Abandon, AppControl) call it, and from the ingress it would let
 // anyone queue a forged signal to a real app and take its signal id. Head,
 // Ack, Fail and Drop are the delivery path's own handlers, called only by
@@ -56,7 +59,7 @@ func ObjectDefinition(o *Object) restate.ServiceDefinition {
 		"TransitionInternal": {Retry: outboxStateRetryPolicy()},
 		"Rearm":              {Retry: outboxStateRetryPolicy()},
 		"Enqueue":            {Retry: outboxStateRetryPolicy()},
-		"QueueState":         {Public: true, Retry: queueStateRetryPolicy()},
+		"QueueState":         {Retry: headRetryPolicy()},
 		"Head":               {Retry: headRetryPolicy()},
 		"Ack":                {Retry: outboxStateRetryPolicy()},
 		"Fail":               {Retry: outboxStateRetryPolicy()},
@@ -80,12 +83,14 @@ func AuditDefinition(a *AuditService) restate.ServiceDefinition {
 	})
 }
 
-// GateDefinition is RunSignalsGate as the runtime registers it. Transition is
-// public and requires a signed caller (callerauth); it pauses after about an
-// hour like the object handler it forwards to: a kill after the forward was
-// journaled would lose the caller's answer, not the transition.
+// GateDefinition is RunSignalsGate as the runtime registers it. Both handlers
+// are public and require a signed caller (callerauth). Transition pauses after
+// about an hour like the object handler it forwards to: a kill after the
+// forward was journaled would lose the caller's answer, not the transition.
+// QueueState kills like any read only the ingress calls.
 func GateDefinition(g *Gate) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
 		"Transition": {Public: true, Retry: outboxStateRetryPolicy()},
+		"QueueState": {Public: true, Retry: queueStateRetryPolicy()},
 	})
 }

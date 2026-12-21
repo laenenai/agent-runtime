@@ -351,7 +351,7 @@ func TestCancelledRunAudited(t *testing.T) {
 		t.Fatalf("Send: %v", err)
 	}
 	waitSandboxExec(ctx, t, &ing, sid)
-	if err := ing.Call(ctx, "Run", send.RunID, "Cancel", nil, nil); err != nil {
+	if err := ing.Call(ctx, "Run", send.RunID, "Cancel", agent.RunCancelInput{TenantKey: testTenantKey("t1")}, nil); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	waitCtx, waitCancel := context.WithTimeout(ctx, 20*time.Second)

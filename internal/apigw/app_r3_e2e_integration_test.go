@@ -312,6 +312,8 @@ func startR3WorldWith(t *testing.T, opts r3WorldOptions) *r3World {
 		}),
 		restate.Reflect(&runsignals.AuditService{JS: js}),
 		restate.Reflect(&agent.ApprovalDelivery{Approvals: approvals, Resolver: ing}),
+		runGate(),
+		approvalGate(),
 		agent.AppControlDefinition(&agent.AppControl{
 			Controls:  appControls,
 			Records:   records,

@@ -113,7 +113,7 @@ func operatorCancelledRun(t *testing.T, w *cancelWorld) (runID, mjti string) {
 		return restate.TerminalErrorf("the signal store is unavailable")
 	})
 	defer restore()
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
@@ -670,7 +670,7 @@ func TestRunCancelDuringApprovalWaitEndsPromptly(t *testing.T) {
 	// Let the run settle into its wait before the cancel lands.
 	time.Sleep(300 * time.Millisecond)
 	started := time.Now()
-	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", nil, nil); err != nil {
+	if err := w.ing.Call(w.ctx, "Run", runID, "Cancel", agent.RunCancelInput{TenantKey: w.tk}, nil); err != nil {
 		t.Fatalf("Run/Cancel: %v", err)
 	}
 	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)

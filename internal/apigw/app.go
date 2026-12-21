@@ -39,16 +39,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
-// Restate names the App thread handlers use. They address the registered
-// objects, not Go identifiers. The handlers that change state
-// (ThreadIndex/Claim, Thread/CreateThread, Thread/PutSettings) are
-// ingress-private and reached through the signed ThreadGate (agent.CallClaim,
-// agent.CallCreateThread, agent.CallPutSettings).
-const (
-	threadIndexService  = "ThreadIndex"
-	threadIndexOwner    = "Owner"
-	capabilitiesHandler = "Capabilities"
-)
+// Every Thread and ThreadIndex handler the App thread paths use is
+// ingress-private and reached through the signed ThreadGate: the writes
+// (agent.CallClaim, agent.CallCreateThread, agent.CallPutSettings) and, since
+// R3 Task 16g, the reads (agent.CallOwner, agent.CallCapabilities,
+// agent.CallSettings).
 
 // peerTLSKey carries the TLS connection state from the HTTP layer into the
 // Connect handler. Connect's Peer exposes the address and protocol only, and
@@ -165,7 +160,7 @@ func (a *api) UpdateThreadSettings(
 		return nil, err
 	}
 	var owner agent.ThreadOwner
-	if err := a.sender.Call(ctx, threadIndexService, internalID, threadIndexOwner, nil, &owner); err != nil {
+	if err := agent.CallOwner(ctx, a.sender, internalID, &owner); err != nil {
 		// An unknown thread id names a thread that was never created.
 		return nil, appIngressError(err, connect.CodeInvalidArgument,
 			"the thread id is not known")
@@ -182,7 +177,7 @@ func (a *api) UpdateThreadSettings(
 
 	key := agent.ThreadKey(tenancy.KeyFor(settings.Iss, settings.Tenant), internalID)
 	var snapshot map[appauth.Capability]appauth.Endpoint
-	if err := a.sender.Call(ctx, threadService, key, capabilitiesHandler, nil, &snapshot); err != nil {
+	if err := agent.CallCapabilities(ctx, a.sender, key, &snapshot); err != nil {
 		return nil, appIngressError(err, connect.CodeFailedPrecondition,
 			"the thread settings are unavailable")
 	}
@@ -429,10 +424,6 @@ func (a *api) ShredRun(
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("run shredding is not implemented"))
 }
 
-// settingsHandler is the Thread object's shared handler that returns the
-// newest verified App settings. A legacy thread has none and fails closed.
-const settingsHandler = "Settings"
-
 // appThreadIDPrefix marks the runtime's derived id for a App thread. A legacy
 // run token must never name one: its Restate object is reachable only through
 // the verified App message path.
@@ -615,7 +606,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	}
 	key := agent.ThreadKey(tenantKey, internalID)
 	var stored appauth.Settings
-	if err := a.sender.Call(ctx, threadService, key, settingsHandler, nil, &stored); err != nil {
+	if err := agent.CallSettings(ctx, a.sender, key, &stored); err != nil {
 		return "", unauthenticated("the thread was refused")
 	}
 	if stored.Tenant != token.Tenant {
@@ -625,7 +616,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 		return "", unauthenticated("the thread was refused")
 	}
 	var snapshot map[appauth.Capability]appauth.Endpoint
-	if err := a.sender.Call(ctx, threadService, key, capabilitiesHandler, nil, &snapshot); err != nil {
+	if err := agent.CallCapabilities(ctx, a.sender, key, &snapshot); err != nil {
 		return "", unauthenticated("the thread was refused")
 	}
 

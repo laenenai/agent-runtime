@@ -104,7 +104,8 @@ func (s *controlSender) Call(ctx context.Context, service, key, handler string, 
 		*result = s.appCancelResult
 		return nil
 	}
-	if service == "ThreadIndex" && handler == "Owner" {
+	if service == agent.ThreadGateServiceName && handler == "Owner" {
+		key = in.(agent.GateOwnerInput).ThreadID
 		owner, ok := s.owners[key]
 		if !ok {
 			for threadKey, settings := range s.settings {
@@ -122,7 +123,8 @@ func (s *controlSender) Call(ctx context.Context, service, key, handler string, 
 		}
 		return nil
 	}
-	if service == "Thread" && handler == "Settings" {
+	if service == agent.ThreadGateServiceName && handler == "Settings" {
+		key = in.(agent.GateThreadInput).ThreadKey
 		got, ok := s.settings[key]
 		if !ok {
 			return restatex.NewHTTPError(http.StatusNotFound, "thread has no App settings")

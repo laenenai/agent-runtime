@@ -146,6 +146,7 @@ func startTwoAppsWorld(t *testing.T) *twoAppsWorld {
 		restate.Reflect(&agent.ThreadObject{}),
 		restate.Reflect(&agent.ThreadGate{Callers: callerauthtest.Verifier()}),
 		restate.Reflect(&agent.ThreadIndexObject{}),
+		runGate(),
 	)
 
 	skillsDir := filepath.Join(t.TempDir(), "skills")

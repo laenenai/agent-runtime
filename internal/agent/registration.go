@@ -41,19 +41,32 @@ func runCancelRetryPolicy() restate.HandlerOption {
 	return restatex.KillAfter(runCancelRetryInitial, runCancelRetryMaxInterval, runCancelRetryMaxAttempts)
 }
 
-// RunDefinition is the Run workflow as the runtime registers it. Run is
-// started only by Thread/Send from inside its invocation, so it is private;
-// Cancel (the gateway, the in-flight stopper) and Abandon (the stuck-run
-// sweep, sent with the idempotency key abandon:<run>:<hour>:<MAC>) are called
-// through the ingress. Abandon checks its own eligibility inside its record CAS, so an
-// ingress caller cannot end a live run; making it private behind a scheduled
-// singleton sweeper is R4.
+// RunDefinition is the Run workflow as the runtime registers it. Every
+// handler is ingress-private (R3 Task 16g): Run is started only by
+// Thread/Send from inside its invocation; Cancel is called by AppControl from
+// Restate and, for callers outside Restate (the gateway, the in-flight
+// stopper), by the signed RunGate/Cancel; Abandon only by the signed
+// RunGate/Abandon (the stuck-run sweep). Abandon still checks its own
+// eligibility inside its record CAS, as defence in depth.
 func RunDefinition(w *RunWorkflow) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(w), map[string]restatex.Handler{
 		"Run":               {Retry: RunInvocationRetryPolicy()},
-		"Abandon":           {Public: true, Retry: runSharedStateRetryPolicy()},
-		"Cancel":            {Public: true, Retry: runCancelRetryPolicy()},
+		"Abandon":           {Retry: runSharedStateRetryPolicy()},
+		"Cancel":            {Retry: runCancelRetryPolicy()},
 		"DeliveryExhausted": {Retry: runSharedStateRetryPolicy()},
+	})
+}
+
+// RunGateDefinition is RunGate as the runtime registers it. Both handlers are
+// public and require a signed caller (callerauth). Cancel kills like
+// Run/Cancel: its caller sees the failure and cancels again. Abandon pauses
+// like Run/Abandon: a kill after the forward was journaled would lose only the
+// sweep's answer, but one before it would drop an abandon the next sweep
+// attaches to under the same idempotency key for the rest of the hour.
+func RunGateDefinition(g *RunGate) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
+		"Cancel":  {Public: true, Retry: runCancelRetryPolicy()},
+		"Abandon": {Public: true, Retry: runSharedStateRetryPolicy()},
 	})
 }
 
@@ -64,33 +77,36 @@ func RunDefinition(w *RunWorkflow) restate.ServiceDefinition {
 // nothing redoes any of them. PausedInvocationsQuery shows a paused one.
 func threadStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
-// threadIngressReadRetryPolicy is the policy of Thread/Capabilities and
-// ThreadIndex/Owner: kill after about half a minute. Only the gateway calls
-// them, through the ingress; a read changes nothing and the gateway sees the
-// failure. A read another handler waits on must not use it: a killed callee
-// is a terminal error in its Restate caller.
+// threadIngressReadRetryPolicy is the policy of the ThreadGate reads
+// (Capabilities, Settings, Owner): kill after about half a minute. Only the
+// gateway calls them, through the ingress; a read changes nothing and the
+// gateway sees the failure. A read another handler waits on must not use it:
+// a killed callee is a terminal error in its Restate caller.
 func threadIngressReadRetryPolicy() restate.HandlerOption { return restatex.KillReadAfterRetries() }
 
-// threadHandlerReadRetryPolicy is the policy of Thread/Settings and
-// Thread/StateKeys: pause after about an hour. The run waits on Settings from
-// inside its invocation, so a kill during a runtime restart longer than half
-// a minute would fail the run for good; StateKeys follows the same rule.
+// threadHandlerReadRetryPolicy is the policy of Thread/Settings,
+// Thread/Capabilities, ThreadIndex/Owner and Thread/StateKeys: pause after
+// about an hour. The run waits on Settings from inside its invocation and the
+// ThreadGate reads wait on all three, so a kill during a runtime restart
+// longer than half a minute would fail the caller for good; StateKeys follows
+// the same rule. All four are shared handlers: a paused one blocks nothing.
 func threadHandlerReadRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
-// ThreadDefinition is the Thread object as the runtime registers it. Send,
-// End, CreateThread and PutSettings trust the tenant, identity and grants
-// their input names, so they are ingress-private: the gateway reaches them
-// only through the signed ThreadGate. The gateway reads Capabilities and
-// Settings directly; SetIdleTimeout and Complete are called by the run, Expire
-// by the thread's own timer and StateKeys by nothing outside tests.
+// ThreadDefinition is the Thread object as the runtime registers it. Every
+// handler is ingress-private. Send, End, CreateThread and PutSettings trust
+// the tenant, identity and grants their input names; the gateway reaches
+// them, and the Capabilities and Settings reads (R3 Task 16g), only through
+// the signed ThreadGate. SetIdleTimeout and Complete are called by the run,
+// Settings also by the run, Expire by the thread's own timer and StateKeys by
+// nothing outside tests.
 func ThreadDefinition(o *ThreadObject) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
 		"Send":           {Retry: threadStateRetryPolicy()},
 		"End":            {Retry: threadStateRetryPolicy()},
 		"CreateThread":   {Retry: threadStateRetryPolicy()},
 		"PutSettings":    {Retry: threadStateRetryPolicy()},
-		"Capabilities":   {Public: true, Retry: threadIngressReadRetryPolicy()},
-		"Settings":       {Public: true, Retry: threadHandlerReadRetryPolicy()},
+		"Capabilities":   {Retry: threadHandlerReadRetryPolicy()},
+		"Settings":       {Retry: threadHandlerReadRetryPolicy()},
 		"SetIdleTimeout": {Retry: threadStateRetryPolicy()},
 		"Complete":       {Retry: threadStateRetryPolicy()},
 		"Expire":         {Retry: threadStateRetryPolicy()},
@@ -99,21 +115,23 @@ func ThreadDefinition(o *ThreadObject) restate.ServiceDefinition {
 }
 
 // ThreadIndexDefinition is the ThreadIndex object as the runtime registers
-// it. Claim binds a thread id to the tenant its input names, so it is
-// ingress-private and reached only through ThreadGate/Claim; the gateway reads
-// Owner directly.
+// it. Both handlers are ingress-private: Claim binds a thread id to the tenant
+// its input names and is reached only through ThreadGate/Claim, and the
+// gateway reads Owner only through ThreadGate/Owner.
 func ThreadIndexDefinition(o *ThreadIndexObject) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(o), map[string]restatex.Handler{
 		"Claim": {Retry: threadStateRetryPolicy()},
-		"Owner": {Public: true, Retry: threadIngressReadRetryPolicy()},
+		"Owner": {Retry: threadHandlerReadRetryPolicy()},
 	})
 }
 
 // ThreadGateDefinition is ThreadGate as the runtime registers it. Every
-// handler is public and requires a signed caller (callerauth); each pauses
-// after about an hour like the object handler it forwards to: a kill after
-// the forward was journaled would lose the caller's answer, and a kill before
-// it would drop a turn or an end the gateway already reported as accepted.
+// handler is public and requires a signed caller (callerauth). Each write
+// pauses after about an hour like the object handler it forwards to: a kill
+// after the forward was journaled would lose the caller's answer, and a kill
+// before it would drop a turn or an end the gateway already reported as
+// accepted. The reads kill after about half a minute: only the gateway calls
+// them, and it sees the failure.
 func ThreadGateDefinition(g *ThreadGate) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
 		"Send":         {Public: true, Retry: threadStateRetryPolicy()},
@@ -121,6 +139,9 @@ func ThreadGateDefinition(g *ThreadGate) restate.ServiceDefinition {
 		"CreateThread": {Public: true, Retry: threadStateRetryPolicy()},
 		"PutSettings":  {Public: true, Retry: threadStateRetryPolicy()},
 		"Claim":        {Public: true, Retry: threadStateRetryPolicy()},
+		"Capabilities": {Public: true, Retry: threadIngressReadRetryPolicy()},
+		"Settings":     {Public: true, Retry: threadIngressReadRetryPolicy()},
+		"Owner":        {Public: true, Retry: threadIngressReadRetryPolicy()},
 	})
 }
 
@@ -132,9 +153,20 @@ func ThreadGateDefinition(g *ThreadGate) restate.ServiceDefinition {
 func approvalDeliveryRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
 // ApprovalDeliveryDefinition is ApprovalDelivery as the runtime registers it.
-// The gateway sends Deliver through the ingress.
+// Deliver is ingress-private: the gateway reaches it only through the signed
+// ApprovalDeliveryGate/Deliver (R3 Task 16g).
 func ApprovalDeliveryDefinition(s *ApprovalDelivery) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(s), map[string]restatex.Handler{
+		"Deliver": {Retry: approvalDeliveryRetryPolicy()},
+	})
+}
+
+// ApprovalDeliveryGateDefinition is ApprovalDeliveryGate as the runtime
+// registers it. Deliver is public and requires a signed caller; it pauses
+// like ApprovalDelivery/Deliver: a kill before the one-way send was journaled
+// would leave a decided approval whose run never hears of it.
+func ApprovalDeliveryGateDefinition(g *ApprovalDeliveryGate) restate.ServiceDefinition {
+	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
 		"Deliver": {Public: true, Retry: approvalDeliveryRetryPolicy()},
 	})
 }

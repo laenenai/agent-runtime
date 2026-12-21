@@ -77,6 +77,8 @@ func (f *fakeSender) Call(_ context.Context, service, key, handler string, in, o
 		f.last.in = gi.Send
 	case agent.GateEndInput:
 		f.last.target = gi.ThreadKey
+	case agent.GateRunCancelInput:
+		f.last.target = gi.RunID
 	}
 	f.last.err = f.err
 	if f.err != nil {
@@ -534,7 +536,7 @@ func TestListModels(t *testing.T) {
 }
 
 // TestCancelRunCallsWorkflow proves a run in the caller's tenant is cancelled
-// through the workflow's Cancel handler.
+// through the workflow's Cancel handler, reached through RunGate/Cancel.
 func TestCancelRunCallsWorkflow(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
@@ -551,8 +553,9 @@ func TestCancelRunCallsWorkflow(t *testing.T) {
 		t.Fatalf("CancelRun: %v", err)
 	}
 	got := fs.snapshot()
-	if got.service != "Run" || got.key != "r1" || got.handler != "Cancel" {
-		t.Errorf("call = %s/%s/%s, want Run/r1/Cancel", got.service, got.key, got.handler)
+	// R3 Task 16g: through the signed RunGate, naming the run in its input.
+	if got.service != agent.RunGateServiceName || got.key != "" || got.handler != "Cancel" || got.target != "r1" {
+		t.Errorf("call = %s/%s/%s for %q, want RunGate//Cancel for r1", got.service, got.key, got.handler, got.target)
 	}
 }
 

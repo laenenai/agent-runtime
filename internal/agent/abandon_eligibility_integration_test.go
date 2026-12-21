@@ -132,7 +132,8 @@ func (testAbandonKeys) AbandonKeyMAC(_ context.Context, run string, hour int64) 
 // TestAbandonPlantedRefusalDoesNotDelay (R3 Task 16, I-A): a refusal cached
 // under a key someone at the ingress can guess (the plain abandon:<run>, or
 // the right hour with a wrong MAC) is never the key the sweep uses, so it
-// does not delay the real abandon.
+// does not delay the real abandon. R3 Task 16g: planted at the RunGate the
+// sweep calls as well as at the (test-registered public) Run/Abandon.
 func TestAbandonPlantedRefusalDoesNotDelay(t *testing.T) {
 	if testing.Short() {
 		t.Skip("run end-to-end test needs Docker for Restate")
@@ -154,6 +155,11 @@ func TestAbandonPlantedRefusalDoesNotDelay(t *testing.T) {
 		if err := w.ing.CallIdempotent(w.ctx, "Run", runID, "Abandon", key, nil, &won); err != nil || won {
 			t.Fatalf("planted Abandon under %q = %v, %v; want a refusal", key, won, err)
 		}
+		// R3 Task 16g: the sweep calls RunGate/Abandon, so plant there too,
+		// unsigned (a 403 is cached under the key).
+		unsigned := *w.ing
+		unsigned.Caller = nil
+		requireCallerRefused(t, "planted RunGate/Abandon under "+key, agent.CallRunAbandon(w.ctx, &unsigned, runID, key, &won))
 	}
 
 	t.Cleanup(agent.SetStuckRunGraceForTest(-time.Hour))

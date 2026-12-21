@@ -539,7 +539,7 @@ func (a *api) controlThreadOwner(ctx context.Context, at, tenant string, matchTh
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var owner agent.ThreadOwner
-	if err := a.sender.Call(cctx, threadIndexService, at, threadIndexOwner, nil, &owner); err != nil {
+	if err := agent.CallOwner(cctx, a.sender, at, &owner); err != nil {
 		var httpErr *restatex.HTTPError
 		if errors.As(err, &httpErr) {
 			switch httpErr.Status {
@@ -587,7 +587,7 @@ func (a *api) controlThreadSettings(ctx context.Context, tk tenancy.Key, at stri
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var settings appauth.Settings
-	if err := a.sender.Call(cctx, threadService, agent.ThreadKey(tk, at), settingsHandler, nil, &settings); err != nil {
+	if err := agent.CallSettings(cctx, a.sender, agent.ThreadKey(tk, at), &settings); err != nil {
 		var httpErr *restatex.HTTPError
 		if errors.As(err, &httpErr) {
 			switch httpErr.Status {

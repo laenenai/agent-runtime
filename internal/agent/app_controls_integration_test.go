@@ -377,6 +377,7 @@ func TestAppStopCancelsPendingApproval(t *testing.T) {
 				restate.Reflect(&appSettingsThread{}),
 				restate.Reflect(&runsignals.Object{Approvals: approvals}),
 				restate.Reflect(&runsignals.Gate{Callers: callerauthtest.Verifier()}),
+				runGate(),
 			)
 			w.Ingress = &ing
 			startInflightStopper(ctx, t, watcher, &ing)
