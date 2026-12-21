@@ -19,6 +19,95 @@ refuses to start without `ISSUERS_FILE`.
   invocation retries until killed and the chat reports a deadline error.
   Fixed by R3 Task 12a-nats.
 
+### A default-deny guard in front of the Restate ingress (R3 Task 16h)
+
+Restate 1.8.1's ingress cancels any invocation whose id is known: POSTing an
+awakeable-shaped id for signal index 1 to `/restate/awakeables/{id}/resolve`
+or `/reject` resolves that invocation's built-in cancel signal. No handler can
+defend against it, so the ingress now sits behind a guard.
+
+- **New process: `agent-runtime serve restate-ingress-guard`** (Standalone:
+  never under `serve all`, never beside another component). It forwards only
+  `POST /<Service>/<Handler>` (no `/send`) for the signed public gates of the
+  runtime's registration (`restatereg.GuardRoutes`: today `ThreadGate`,
+  `RunSignalsGate`, `SandboxGate` and `AppControl`), with no query and no
+  escaped characters. Every `/restate/*` route (awakeables, signals,
+  invocation, attach, output), any other path and any other method is a `403`;
+  a body over 16 MiB is a `413`; a request beyond 32 in flight is a `503`;
+  Restate is not contacted. Only `Content-Type`, `X-Internal-Caller`, a
+  strict W3C `traceparent` and, on `SandboxGate/DeliverResult` only (declared
+  in `restatereg`), `Idempotency-Key` reach Restate, never one the
+  `Connection` header names; only `Content-Type` comes back. Refusals are
+  counted in the new `agentruntime.restate.ingress_guard.refused{reason}` and
+  logged at most once per reason per 10 s. Settings: `RESTATE_INGRESS_GUARD_ADDR`
+  (default `127.0.0.1:19072`; loopback or a private address, never all
+  interfaces), `RESTATE_INGRESS_GUARD_UPSTREAM` (the Restate ingress),
+  `RESTATE_INGRESS_GUARD_TLS_CERT_FILE` + `_KEY_FILE` (required on a private
+  address). It refuses any Restate admin setting.
+- **Clients verify an https guard.** `cmd/apigw`, `cmd/bridge` and
+  `cmd/runtime` take `RESTATE_INGRESS_CA_FILE` (the bridge also
+  `--restate-ingress-ca`); with it the ingress URL must be `https` and only
+  that CA is trusted. An `https` ingress without it refuses the start. Plain
+  `http` without it works as before.
+- **The bridge's `--restate-ingress` is required** (default
+  `RESTATE_INGRESS`). It used to default to Restate's own
+  `127.0.0.1:8080`, so an unset flag bypassed the guard; now an unset one
+  refuses the start. **Upgrade: set it** (or `RESTATE_INGRESS`) to the guard.
+- **Who goes through the guard now: the bridge.** In dev, `mise run dev`
+  starts the guard and points the bridge at it. **apigw and the runtime still
+  reach the ingress directly**: apigw calls unsigned public handlers
+  (`ApprovalDelivery/Deliver`, `Run/Cancel`, `Thread/Settings`,
+  `Thread/Capabilities`, `ThreadIndex/Owner`) until R3 Task 16g signs them,
+  and the runtime resolves approval awakeables through
+  `/restate/awakeables/{id}/resolve` (`ApprovalDelivery/Deliver`, the
+  in-flight stopper) and calls `Run/Cancel`, `Run/Abandon` and
+  `RunSignals/QueueState` unsigned. Until both move, the network policy must
+  still let apigw and the runtime reach the ingress, so the index-1 cancel
+  stays reachable from those two workloads.
+- **Deploy:** run one guard per Restate cluster (a sidecar on loopback beside
+  Restate, or its own workload on a private address with TLS); bind Restate's
+  ingress to loopback or a private address (`RESTATE_INGRESS__BIND_ADDRESS`,
+  verified on 1.8.1) and let network policy admit only the guard (and, until
+  the above moves, apigw and the runtime). Point the bridge at the guard
+  (`--restate-ingress https://<guard>` and the CA). Nothing needs a
+  re-register and no journal changes. Order (Kin): this release with the
+  bridge behind the guard, then 16g (signed gates), then 16f (the awakeable
+  resolves move inside Restate), then apigw and the runtime switch to the
+  guard.
+- **Ingress errors no longer carry Restate's body.** `restatex.HTTPError`'s
+  `Error()` (and every fmt verb, slog and JSON) names the status only; the raw
+  body is behind `Debug()`. A transport failure no longer names the URL or the
+  path (an awakeable id embeds an invocation id). Log lines that printed an
+  ingress error now show `restatex: ingress returned <status>`.
+- **No run id or at_ thread key above DEBUG.** The log handler
+  (`telemetry.NewLogHandler`, every process's stdout and OTLP logs) keeps
+  `run`, `at`, `agentruntime.run_id` and `agentruntime.thread` on DEBUG lines
+  only, whether on the record, bound with `With`, or in a group; INFO and
+  above correlate through `trace_id` and `correlation_id` (the run span still
+  carries the run id and thread). The run's own lines (`run started`, `run
+  finished`, `run step ...`) are written once, at INFO, without the ids;
+  only when DEBUG is enabled does a DEBUG line with just the ids follow. Approval, session and tenant ids were already off the log
+  allow-list. A legacy (non-App) run's `correlation_id` is its run id, so
+  it too appears on DEBUG lines only (`telemetry.WithRunIDCorrelation`); an
+  App run's `correlation_id` (its mjti) stays on every line. A dashboard or
+  alert that filtered INFO logs on `run`, `at` or a legacy run's
+  `correlation_id` must use the trace instead.
+- **Guardrail: no `/restate/` routes outside the guard.** `cmd/runtime`
+  `TestNoRestateRoutesOutsideGuard` scans the Go source: only the ingress
+  client's `ResolveAwakeable` and `WorkflowOutput` spell a `/restate/` path,
+  and only three listed call sites (the approval-awakeable resolves in
+  `ApprovalDelivery/Deliver`, the in-flight stopper and the operator approval
+  stop) may call them. The list is temporary: R3 Task 16f removes the three
+  and empties it.
+- **No Restate id in log text above DEBUG.** The Restate SDK's wasm core
+  writes free text with its span fields (the invocation id) into the
+  message. Every log handler now redacts `inv_...` and `sign_1...` ids in the
+  message and string attributes of lines above DEBUG
+  (`telemetry.RedactRestateIDs`).
+- **No invocation id above DEBUG in test logs either.** `internal/testenv`'s
+  Restate endpoint logs through the same filter as the runtime
+  (`restatex.InvocationIDAtDebug`).
+
 ### Thread writes require a signed caller (R3 Task 16d)
 
 `Thread/Send` trusted the tenant key, roles, LiteLLM key reference, skills

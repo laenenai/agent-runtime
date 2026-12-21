@@ -106,8 +106,11 @@ RUNTIME_URL=http://<runtime-internal-address>:9080 \
 register` does the same thing if the pipeline already uses it).
 
 - The Restate admin API and ingress stay on the private network, never
-  exposed outside it. Only our own components reach the ingress
-  (`cmd/runtime`, `cmd/apigw`, `cmd/bridge`). The admin API is reached only
+  exposed outside it. **The ingress sits behind the restate-ingress-guard**
+  ([below](#the-ingress-guard)): network policy admits only the guard to the
+  ingress, and, until their remaining direct calls move (see there),
+  `cmd/apigw` and `cmd/runtime`. `cmd/bridge` reaches Restate only through
+  the guard. The admin API is reached only
   by the deploy pipeline, operators, and the **restate-query-proxy**
   (below): network policy must allow the proxy's process and nothing else of
   ours to reach it. The runtime refuses to start with any admin setting, but
@@ -179,10 +182,159 @@ upgrade, and ticks each item off:
     --data-binary @/tmp/big.bin http://<restate-ingress>:8080/ThreadGate/Send
   # want: 413
   ```
+- [ ] **Ingress bound to loopback or a private address, behind the guard.**
+  Restate 1.8.1 setting `[ingress] bind-address` (or
+  `RESTATE_INGRESS__BIND_ADDRESS`, for example `127.0.0.1:8080` when the guard
+  is a sidecar). Verify with `restate-server --dump-config | grep -A3
+  '^\[ingress\]'` (want `bind-address = "<address>"`) and, on the host, that
+  nothing but the guard (and, for now, apigw and the runtime) can open a
+  connection to it. See [The ingress guard](#the-ingress-guard).
 - [ ] **Request identity key** is set (`RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE`;
   [Trust](#trust-between-restate-and-the-runtime)).
 - [ ] **Registered** after the runtime rollout, and verified as described
   under [Production](#production).
+
+## The ingress guard
+
+On Restate 1.8.1 the ingress's `/restate/awakeables/{id}/resolve` and
+`/reject` address signals by index, and index 1 is every invocation's
+built-in cancel signal: anyone who can reach the ingress and knows an
+invocation id can cancel it
+(`internal/sandbox/session` `TestKnownPlatformBehaviourAwakeableIndex1Cancels`
+pins this). Invocation ids are returned by `/send`. No handler can defend
+against it; Restate's own guidance is a gateway in front of the ingress that
+strips infrastructure headers (<https://docs.restate.dev/server/security>).
+The guard is that gateway.
+
+`agent-runtime serve restate-ingress-guard`, a Standalone component (its own
+process; `serve all` never starts it, and `serve` refuses it beside another
+component).
+
+| Setting | Meaning |
+|---|---|
+| `RESTATE_INGRESS_GUARD_ADDR` | listen address, default `127.0.0.1:19072`; loopback or a private IP with a port 1-65535. `0.0.0.0`, `::`, an empty host, a public or link-local address, a hostname other than `localhost`, or port 0 refuses the start |
+| `RESTATE_INGRESS_GUARD_UPSTREAM` | the Restate ingress, `http(s)://host:port` with no userinfo or path (required) |
+| `RESTATE_INGRESS_GUARD_TLS_CERT_FILE`, `RESTATE_INGRESS_GUARD_TLS_KEY_FILE` | required (together) on a private address; optional on loopback. TLS 1.2 at least. The certificate must name the address clients dial (an IP SAN for an IP) |
+
+It refuses to start with any Restate admin setting in its environment.
+
+**What it forwards (default deny).** Only `POST /<Service>/<Handler>` for
+the public handlers of the runtime's registration that require a signed
+caller (`restatereg.GuardRoutes`: today `ThreadGate/*`,
+`RunSignalsGate/Transition`, `SandboxGate/*`, `AppControl/Cancel` and
+`AppControl/EndThread`), compared exactly: no query, no fragment, no escaped
+character. **No `/send` form**: it returns an invocation id to the caller and,
+with an `Idempotency-Key`, attaches to an earlier invocation without the gate
+running. The set is derived from the registration, never configured.
+`cmd/runtime` `TestIngressGuardRoutesAreTheSignedPublicHandlers` checks it
+against a route list written out by hand in the test (an independent
+oracle), with an empty list of exceptions (an exception needs Kin's written
+approval and its reason in that test file), and holds a shrink-only ratchet
+of the public handlers that are not yet signed gates (`ApprovalDelivery/
+Deliver`, `Run/Abandon`, `Run/Cancel`, `RunSignals/QueueState`,
+`Thread/Capabilities`, `Thread/Settings`, `ThreadIndex/Owner`; 16g empties
+it): a new public handler that is neither fails. **No `/restate/*` route is
+forwarded**: not awakeables, signals, invocation, attach or output. A test or
+the CLI that needs the workflow-output read uses the direct ingress in dev or
+test only. `cmd/runtime` `TestNoRestateRoutesOutsideGuard` fails on any Go
+code that builds a `/restate/` path outside the ingress client, or calls it
+outside three listed, temporary call sites (the approval-awakeable resolves;
+16f removes them and empties the list).
+
+**Refusals.** Any other path or method is a `403`; a body over 16 MiB (the
+ingress's own limit) is a `413`; a repeated forwarded header is a `403`; a
+request beyond the 32 the guard holds at once is a `503` (each may buffer a
+whole body, so the guard's memory stays under 32 x 16 MiB). Restate is not
+contacted. Every refusal is counted in
+`agentruntime.restate.ingress_guard.refused{reason=method|path|header|body|body_too_large|busy|other}`
+(alert on a sustained `path` or `method` rate: someone is probing). The log
+line is fixed and rate-limited, at most one per reason per 10 s with the
+count held back since:
+`restate ingress guard: refused reason=<reason> suppressed=<n>`; it never
+names the path (a path can carry an awakeable id, which embeds an invocation
+id). An unreachable Restate is an opaque `502`
+(`restate ingress guard: upstream unreachable`).
+
+**Headers.** Only `Content-Type`, `X-Internal-Caller`, a `traceparent` and,
+on a route that declares it, `Idempotency-Key` reach Restate. The
+Idempotency-Key routes are declared in `restatereg` next to the route: today
+`SandboxGate/DeliverResult` only (the bridge's result key). `traceparent` is
+forwarded only in the strict W3C version-00 form (`00-` + 32 lower-case hex +
+`-` + 16 lower-case hex + `-` + 2 lower-case hex, ids not all zero), so a
+caller's trace continues into Restate and the runtime; the guard starts no
+span of its own, and `tracestate` and `baggage` are dropped. A header the
+`Connection` header names is hop-by-hop and dropped, even an allowed one.
+Everything else (`Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`,
+any `X-Restate-*`) is dropped. Only `Content-Type` comes back (no
+`X-Restate-Id`).
+
+**Bounds.** Read-header 5 s, read 60 s, write 2 min 30 s (the 2-minute
+upstream call plus the answer), idle 60 s, headers 16 KiB, 32 requests in
+flight. The upstream transport ignores `HTTP_PROXY`/`HTTPS_PROXY`, sends no
+compression or user-agent header and never follows a redirect.
+
+**Clients.** `cmd/apigw` and `cmd/runtime` (`RESTATE_INGRESS`) and
+`cmd/bridge` (`--restate-ingress`, default `RESTATE_INGRESS`, **required**:
+an unset value refuses the start rather than fall through to Restate's own
+ingress) point at the guard. For an `https` guard
+they need `RESTATE_INGRESS_CA_FILE` (bridge: `--restate-ingress-ca`, default
+the same variable) and trust only that CA; an `https` ingress without it
+refuses the start.
+
+**Who uses it today.** The bridge (only signed `SandboxGate` calls). **apigw
+and the runtime still use the direct ingress**, and network policy must admit
+them until:
+
+- R3 Task 16g signs their remaining public calls (`ApprovalDelivery/Deliver`,
+  `Run/Cancel`, `Run/Abandon`, `Thread/Settings`, `Thread/Capabilities`,
+  `ThreadIndex/Owner`, `RunSignals/QueueState`); the guard's routes follow the
+  registration, so they are forwarded once they are signed gates; and
+- the runtime's approval-awakeable resolves (`ApprovalDelivery/Deliver` and
+  the in-flight stopper call `/restate/awakeables/{id}/resolve`) move inside
+  Restate. That needs a decision; the guard never forwards them.
+
+Until then the index-1 cancel is reachable from those two workloads only.
+
+**Restate's side.** Restate 1.8.1 has no setting that restricts ingress
+paths. It can restrict where the ingress listens: `[ingress] bind-address`
+(`RESTATE_INGRESS__BIND_ADDRESS`, for example `127.0.0.1:8080`; verified on
+1.8.1, it binds only that address), and `--listen-mode unix` serves the
+ingress on a Unix socket only (`restate-data/<node>/ingress.sock`). Use the
+bind address in addition to the guard: loopback when the guard is a sidecar
+beside Restate, otherwise a private address that only the guard's network
+policy reaches.
+
+**Deploy.** One guard per Restate cluster: a sidecar on loopback beside
+Restate (plain HTTP to Restate) and a private listen address with TLS for
+its clients, or its own workload. Issue the guard a server certificate for
+the address clients dial, mount the certificate and key into the guard and
+the CA into every client (`RESTATE_INGRESS_CA_FILE`). Certificates are read
+at start: renewing one needs a restart. Nothing needs a re-register.
+
+**Dev.** `mise run dev` starts the guard on `127.0.0.1:19072`
+(`AR_RESTATE_INGRESS_GUARD_PORT`, plain HTTP; log
+`build/dev/logs/restate-ingress-guard.log`) in front of Restate's ingress,
+which `deploy/dev/compose.yaml` binds to `127.0.0.1` only, and points the
+bridge at it.
+
+**Threat note: caller tokens in the journal (accepted).** Restate 1.8.1 keeps
+an invocation's request headers in its `Input` journal entry, so a gate
+invocation's `X-Internal-Caller` token stays in Restate for the journal
+retention (1 day by default), after admission no longer needs it
+(`internal/ingressguard` `TestCallerTokenJournaled`). The runtime itself
+never journals it: `callerauth.Require` records only the outcome. This is
+accepted because:
+
+- the token is single-use (its `jti` is claimed at admission), lives at most
+  60 s, and is bound to its handler (`aud`), its target key and the SHA-256
+  of its exact body, so a copy read later can be replayed nowhere; and
+- the admin API, and with it `sys_journal`, is reached only through the
+  restate-query-proxy (which answers one fixed query, never `sys_journal`),
+  plus the deploy pipeline and operators, by network policy
+  ([Production](#production)).
+
+Revisit it if either changes (a longer token life, reusable tokens, or wider
+admin access).
 
 ## Paused-invocation alerting: the query proxy and the exporter
 

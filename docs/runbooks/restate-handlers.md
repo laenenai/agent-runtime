@@ -136,6 +136,11 @@ agree, so a gate invocation's journal (its `callerauth.verify` outcome and the
 forwarded call) can be inspected for as long as the Thread invocation it
 started.
 
+The restate-ingress-guard ([restate.md](restate.md#the-ingress-guard))
+forwards exactly the signed public handlers above, derived from the
+registration, and no `/restate/*` route. An unsigned public handler is not
+reachable through it.
+
 Still public and unsigned: the reads `Thread/Settings`,
 `Thread/Capabilities` and `ThreadIndex/Owner`; `Run/Cancel` (signing it is
 R3 Task 16g), `Run/Abandon`, `ApprovalDelivery/Deliver` and
