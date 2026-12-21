@@ -594,7 +594,9 @@ func (a *api) ListModels(
 // CancelRun asks a run's workflow to stop. The run's owner is read from its
 // events, the same rule WatchRun applies, so another tenant's run is NotFound
 // and its workflow is never called. Run/Cancel stops a running run through
-// its cancel promise and ends a held run itself (stopped_by_operator).
+// its cancel promise and ends a held run itself, with the reason the run
+// would take (stopped_by_operator unless an app record or switch says
+// otherwise); a held run a continuation won answers FailedPrecondition.
 func (a *api) CancelRun(
 	ctx context.Context,
 	req *connect.Request[v1.CancelRunRequest],
@@ -1240,12 +1242,22 @@ func runNotFound() error {
 }
 
 // cancelError maps an ingress failure onto a Connect code without forwarding
-// the ingress body.
+// the ingress body: an unknown run is NotFound, Run/Cancel's run_not_held
+// (409) FailedPrecondition so the caller knows its cancel lost, an invalid
+// run record (422) Internal, anything else Unavailable.
 func cancelError(err error) error {
 	var httpErr *restatex.HTTPError
 	if errors.As(err, &httpErr) {
-		if httpErr.Status == http.StatusNotFound {
+		switch httpErr.Status {
+		case http.StatusNotFound:
 			return runNotFound()
+		case http.StatusConflict:
+			// Run/Cancel's run_not_held: the run was held, and a continuation
+			// or the hold's expiry decided its approval before the cancel did.
+			return connect.NewError(connect.CodeFailedPrecondition,
+				errors.New("the run is no longer held: a continuation or the hold's expiry decided its approval first"))
+		case http.StatusUnprocessableEntity:
+			return connect.NewError(connect.CodeInternal, errors.New("the run cannot be cancelled: its run record is invalid"))
 		}
 		return connect.NewError(
 			connect.CodeUnavailable,

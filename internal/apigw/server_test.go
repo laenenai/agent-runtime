@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -556,6 +557,45 @@ func TestCancelRunCallsWorkflow(t *testing.T) {
 	// R3 Task 16g: through the signed RunGate, naming the run in its input.
 	if got.service != agent.RunGateServiceName || got.key != "" || got.handler != "Cancel" || got.target != "r1" {
 		t.Errorf("call = %s/%s/%s for %q, want RunGate//Cancel for r1", got.service, got.key, got.handler, got.target)
+	}
+}
+
+// TestCancelRunErrorAnswers (R3 Task 16i, M1 and M4) maps Run/Cancel's
+// refusals onto their own Connect answers instead of a generic Unavailable:
+// a held run a continuation or its expiry decided first (409) is
+// FailedPrecondition "no longer held", so the caller knows the cancel lost; an
+// invalid run record (422) is Internal with its own text; an unknown run is
+// NotFound; anything else stays Unavailable. No ingress body is forwarded.
+func TestCancelRunErrorAnswers(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	cases := []struct {
+		status int
+		code   connect.Code
+		text   string
+	}{
+		{http.StatusConflict, connect.CodeFailedPrecondition, "no longer held"},
+		{http.StatusUnprocessableEntity, connect.CodeInternal, "run record is invalid"},
+		{http.StatusNotFound, connect.CodeNotFound, ""},
+		{http.StatusServiceUnavailable, connect.CodeUnavailable, ""},
+	}
+	for _, tc := range cases {
+		fs := &fakeSender{err: &restatex.HTTPError{Status: tc.status, Body: "secret-ingress-body"}}
+		c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+		run := fmt.Sprintf("r%d", tc.status)
+		publishAll(t, events.NewPublisher(js), "t1", run, events.RunStarted)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := c.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{RunId: run}), "t1"))
+		cancel()
+		if code := connect.CodeOf(err); code != tc.code {
+			t.Errorf("ingress %d: code = %v (err %v), want %v", tc.status, code, err, tc.code)
+		}
+		if tc.text != "" && (err == nil || !strings.Contains(err.Error(), tc.text)) {
+			t.Errorf("ingress %d: error = %v, want it to say %q", tc.status, err, tc.text)
+		}
+		if err != nil && strings.Contains(err.Error(), "secret-ingress-body") {
+			t.Errorf("ingress %d: error %v forwards the ingress body", tc.status, err)
+		}
 	}
 }
 
