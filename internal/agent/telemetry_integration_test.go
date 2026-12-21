@@ -413,7 +413,7 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 	prev := slog.Default()
 	// The Restate server built by startTelemetryRun captures the default
 	// handler, so it must be installed first.
-	slog.SetDefault(slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(sink, nil))))
+	slog.SetDefault(slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(sink, &slog.HandlerOptions{Level: slog.LevelDebug}))))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	runID := startTelemetryRun(t, func(int32) []string { return withUsage(text("done")) }, prompt)
@@ -433,7 +433,12 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 	traceID := runSpan.SpanContext.TraceID().String()
 
 	base := map[string]bool{"time": true, "level": true, "msg": true, "trace_id": true, "span_id": true}
+	// This is a legacy run: its correlation_id is its run id, which (R3
+	// Task 16h) leaves on DEBUG lines only. Its INFO lines are found by the
+	// run's trace_id and must carry neither the run id nor the
+	// correlation_id; its DEBUG lines carry the correlation_id.
 	seen := map[string]map[string]any{}
+	debugCorrelated := false
 	for _, fields := range sink.lines(t) {
 		for key, value := range fields {
 			if !base[key] && !telemetry.Allowed(telemetry.SignalLogs, key) {
@@ -443,8 +448,15 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 				t.Errorf("log line carries the prompt: %v", fields)
 			}
 		}
-		if fields["correlation_id"] != runID {
+		if fields["level"] == "DEBUG" {
+			debugCorrelated = debugCorrelated || fields["correlation_id"] == runID
 			continue
+		}
+		if fields["trace_id"] != traceID {
+			continue
+		}
+		if _, ok := fields["correlation_id"]; ok {
+			t.Errorf("an INFO-or-above line of the legacy run carries correlation_id: %v", fields)
 		}
 		msg, _ := fields["msg"].(string)
 		if _, dup := seen[msg]; !dup {
@@ -465,7 +477,7 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 	for msg, spanID := range want {
 		fields, ok := seen[msg]
 		if !ok {
-			t.Errorf("no %q line with correlation_id %s", msg, runID)
+			t.Errorf("no %q line in the run's trace %s", msg, traceID)
 			continue
 		}
 		if got := fields["span_id"]; got != spanID {
@@ -478,6 +490,9 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 		if _, named := f["run"]; named || f["at"] != nil || f[telemetry.AttrOutcome] != string(telemetry.OutcomeFinal) {
 			t.Errorf("run finished = %v, want outcome %s and no run or at", f, telemetry.OutcomeFinal)
 		}
+	}
+	if !debugCorrelated {
+		t.Errorf("no DEBUG line carries the run's correlation_id %s", runID)
 	}
 	if f := seen["run step finished"]; f != nil && f[telemetry.AttrStep] == nil {
 		t.Errorf("run step finished has no %s: %v", telemetry.AttrStep, f)

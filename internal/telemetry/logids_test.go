@@ -2,7 +2,10 @@ package telemetry_test
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -42,5 +45,37 @@ func TestNoRunOrThreadIDsAboveDebug(t *testing.T) {
 		if telemetry.Allowed(telemetry.SignalLogs, key) {
 			t.Errorf("%q is on the log allow-list", key)
 		}
+	}
+}
+
+// TestLegacyRunCorrelationOnlyAtDebug (R3 Task 16h, Kin): a legacy run's
+// correlation_id is its run id, so it leaves on DEBUG lines only, from the
+// run's own context and from the Restate SDK's lines through the log scope.
+// An App run's correlation_id (its mjti) stays on every line.
+func TestLegacyRunCorrelationOnlyAtDebug(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	legacy := telemetry.WithRunIDCorrelation(context.Background(), "run-SECRET8")
+	log.InfoContext(legacy, "run started")
+	log.WarnContext(legacy, "run attempt failed")
+	// The SDK's own lines take the ids its handler bound to the request.
+	h := telemetry.LogScopeHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		telemetry.BindLogScope(telemetry.WithRunIDCorrelation(r.Context(), "run-SECRET9"))
+		log.InfoContext(r.Context(), "Invocation completed successfully")
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", nil))
+	if strings.Contains(buf.String(), "SECRET") {
+		t.Fatalf("a line above DEBUG carries a legacy run's correlation_id: %s", buf.String())
+	}
+	buf.Reset()
+	log.DebugContext(legacy, "run step")
+	if !strings.Contains(buf.String(), `"correlation_id":"run-SECRET8"`) {
+		t.Errorf("the DEBUG line lost the correlation_id: %s", buf.String())
+	}
+	buf.Reset()
+	log.InfoContext(telemetry.WithCorrelation(context.Background(), "mjti-1"), "run started")
+	if !strings.Contains(buf.String(), `"correlation_id":"mjti-1"`) {
+		t.Errorf("an App run's INFO line lost its mjti correlation_id: %s", buf.String())
 	}
 }

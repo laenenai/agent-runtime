@@ -35,6 +35,7 @@ type logScope struct {
 type scopeIDs struct {
 	span        trace.SpanContext
 	correlation string
+	runID       bool
 }
 
 // LogScopeHandler gives every request handled by next its own log scope. Wrap
@@ -56,7 +57,7 @@ func BindLogScope(ctx context.Context) {
 	if scope == nil {
 		return
 	}
-	ids := &scopeIDs{span: trace.SpanContextFromContext(ctx), correlation: CorrelationFrom(ctx)}
+	ids := &scopeIDs{span: trace.SpanContextFromContext(ctx), correlation: CorrelationFrom(ctx), runID: correlationIsRunID(ctx)}
 	if !ids.span.IsValid() && ids.correlation == "" {
 		return
 	}
@@ -81,7 +82,10 @@ func withLogScope(ctx context.Context) context.Context {
 	if ids.span.IsValid() {
 		ctx = trace.ContextWithSpanContext(ctx, ids.span)
 	}
-	if ids.correlation != "" {
+	switch {
+	case ids.correlation != "" && ids.runID:
+		ctx = WithRunIDCorrelation(ctx, ids.correlation)
+	case ids.correlation != "":
 		ctx = WithCorrelation(ctx, ids.correlation)
 	}
 	return ctx

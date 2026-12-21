@@ -154,7 +154,8 @@ func addLogContextAttrs(ctx context.Context, r *slog.Record, withTrace bool) {
 			)
 		}
 	}
-	if id := CorrelationFrom(ctx); id != "" {
+	// A legacy run's correlation id is its run id: DEBUG lines only.
+	if id := CorrelationFrom(ctx); id != "" && (r.Level <= slog.LevelDebug || !correlationIsRunID(ctx)) {
 		r.AddAttrs(slog.String(AttrCorrelationID, id))
 	}
 }

@@ -467,7 +467,13 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 	}
 	in.AppName = runAppName(in)
 	correlation := runCorrelationID(in, runID)
-	ctx = restate.WrapContext(ctx, telemetry.WithCorrelation(ctx, correlation))
+	if correlation == runID {
+		// A legacy run correlates by its run id, which leaves on DEBUG log
+		// lines only (R3 Task 16h).
+		ctx = restate.WrapContext(ctx, telemetry.WithRunIDCorrelation(ctx, correlation))
+	} else {
+		ctx = restate.WrapContext(ctx, telemetry.WithCorrelation(ctx, correlation))
+	}
 	attempt := invocationAttempt(ctx)
 	// Our own hop is trusted: the request's span is the parent. A missing or
 	// malformed value leaves whatever context Restate supplied.
