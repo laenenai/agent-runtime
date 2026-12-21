@@ -453,6 +453,19 @@ func appThreadRefused() error {
 	return connect.NewError(connect.CodePermissionDenied, errors.New(legacyAppThreadRefusal))
 }
 
+// appThreadArtifactRefusal is GetArtifact's answer for a App thread: the fixed
+// refusal, plus where an app thread's exports go instead. It names no value
+// from the token or the request.
+const appThreadArtifactRefusal = legacyAppThreadRefusal +
+	": GetArtifact serves legacy threads only; an app thread's exports are delivered" +
+	" only through the SendMessage output_grant, to the app's own storage, so fetch them there"
+
+// appThreadArtifactRefused refuses GetArtifact for a App thread and points the
+// caller at the output grant, the only egress for an app thread's exports.
+func appThreadArtifactRefused() error {
+	return connect.NewError(connect.CodePermissionDenied, errors.New(appThreadArtifactRefusal))
+}
+
 // appIssuer reads iss from an unverified compact JWS and returns it only when
 // the gateway's registry already trusts that issuer. It exists to route
 // SendMessage between the App and legacy authentication paths; nothing in the

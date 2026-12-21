@@ -422,6 +422,9 @@ func TestLegacyTokenCannotReachAppThread(t *testing.T) {
 		err = stream.Err()
 	}
 	check("GetArtifact", err)
+	if !strings.Contains(err.Error(), "output_grant") {
+		t.Fatalf("GetArtifact error = %q, want it to point at the output grant", err)
+	}
 
 	if got := fs.snapshot(); got.service != "" {
 		t.Fatalf("a legacy path reached %s/%s/%s", got.service, got.key, got.handler)

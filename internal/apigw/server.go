@@ -922,7 +922,7 @@ func (a *api) GetArtifact(
 	}
 	threadID := req.Msg.GetThreadId()
 	if isAppThreadID(threadID) {
-		return appThreadRefused()
+		return appThreadArtifactRefused()
 	}
 	if !natsx.ValidID(threadID) {
 		return invalidArgument("thread id")
