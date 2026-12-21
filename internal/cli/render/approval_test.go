@@ -2,6 +2,7 @@ package render_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -134,4 +135,62 @@ func TestApprovalDisplayAgreesWithRenderer(t *testing.T) {
 	if _, err := render.ApprovalDisplay("t", args, ""); err == nil {
 		t.Error("an approval without a hash was accepted")
 	}
+}
+
+// TestApprovalEscapesDefaultIgnorableAndOddSpaces proves the prompt also
+// escapes runes that render as nothing or as an ordinary space: default
+// ignorable code points (Hangul fillers, the combining grapheme joiner,
+// variation selectors, Mongolian free variation selectors), spaces other than
+// U+0020, the braille blank, private use and unassigned code points.
+func TestApprovalEscapesDefaultIgnorableAndOddSpaces(t *testing.T) {
+	t.Parallel()
+	runes := []rune{
+		0x115F, 0x1160, 0x3164, 0xFFA0, // Hangul fillers
+		0x034F,         // combining grapheme joiner
+		0xFE00, 0xFE0F, // variation selectors
+		0xE0100, 0xE01EF, // variation selectors supplement
+		0x180B, 0x180F, // Mongolian free variation selectors
+		0x00A0, 0x2003, 0x3000, // spaces other than U+0020
+		0x2800,          // braille pattern blank
+		0xE000, 0xF0000, // private use
+		0x0378, 0x50000, // unassigned
+	}
+	for _, r := range runes {
+		args := `{"v":"a` + string(r) + `b"}`
+		shown, err := render.ApprovalDisplay("t", json.RawMessage(args), mustHash(t, "t", args))
+		if err != nil {
+			t.Fatalf("%U: ApprovalDisplay: %v", r, err)
+		}
+		if strings.ContainsRune(shown, r) {
+			t.Errorf("%U is shown raw: %q", r, shown)
+		}
+		want := escaped(r)
+		if !strings.Contains(shown, "a"+want+"b") {
+			t.Errorf("%U: shown %q, want it to contain a%sb", r, shown, want)
+		}
+	}
+	// An ordinary space and ordinary text stay as they are.
+	args := `{"v":"a b é 中"}`
+	shown, err := render.ApprovalDisplay("t", json.RawMessage(args), mustHash(t, "t", args))
+	if err != nil || shown != `{"v":"a b é 中"}` {
+		t.Fatalf("ordinary text = %q, %v", shown, err)
+	}
+}
+
+func mustHash(t *testing.T, tool, args string) string {
+	t.Helper()
+	hash, err := appauth.ActionHash(tool, json.RawMessage(args))
+	if err != nil {
+		t.Fatalf("ActionHash(%s): %v", args, err)
+	}
+	return hash
+}
+
+// escaped is r as \uXXXX, with a surrogate pair above U+FFFF.
+func escaped(r rune) string {
+	if r <= 0xFFFF {
+		return fmt.Sprintf(`\u%04x`, r)
+	}
+	r -= 0x10000
+	return fmt.Sprintf(`\u%04x\u%04x`, 0xD800+(r>>10), 0xDC00+(r&0x3FF))
 }

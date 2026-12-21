@@ -438,14 +438,13 @@ func ApprovalDisplay(tool string, arguments json.RawMessage, actionHash string) 
 	return escapeInvisible(string(canonical)), nil
 }
 
-// escapeInvisible writes control, format (bidi and zero-width) and line or
-// paragraph separator runes as \uXXXX (a surrogate pair above U+FFFF), so the
-// terminal shows every rune the person is asked about. Everything else is
-// kept as is.
+// escapeInvisible writes every rune that could hide or disguise what the
+// person approves as \uXXXX (a surrogate pair above U+FFFF), so the terminal
+// shows each one; everything else is kept as is. See invisible for the set.
 func escapeInvisible(s string) string {
 	var b strings.Builder
 	for _, r := range s {
-		if !unicode.IsControl(r) && !unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) && r != utf8.RuneError {
+		if !invisible(r) {
 			b.WriteRune(r)
 			continue
 		}
@@ -457,6 +456,30 @@ func escapeInvisible(s string) string {
 		fmt.Fprintf(&b, `\u%04x`, r)
 	}
 	return b.String()
+}
+
+// invisible reports whether r renders as nothing, as an ordinary space, or
+// not reliably at all: controls (Cc), format characters (Cf, which hold the
+// bidi controls and zero-width characters), line and paragraph separators,
+// the other default ignorable code points (Hangul fillers, the combining
+// grapheme joiner, variation selectors, Mongolian free variation selectors),
+// spaces other than U+0020, the braille blank U+2800, private use (Co),
+// unassigned code points (Cn) and the replacement character, which stands in
+// for invalid input.
+func invisible(r rune) bool {
+	switch {
+	case r == ' ':
+		return false
+	case r == 0x2800, r == utf8.RuneError:
+		return true
+	case unicode.IsControl(r),
+		unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp, unicode.Zs, unicode.Co,
+			unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector):
+		return true
+	}
+	// Unassigned (Cn): in no other general category.
+	return !unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z,
+		unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
 }
 
 // runFinished prints the closing line: step count and wall time. It then
