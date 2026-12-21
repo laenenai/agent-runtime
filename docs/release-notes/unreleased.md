@@ -13,11 +13,56 @@ with `end_thread` and lists models through `threads.v1` `ListModels`; only
 and controls (`POST /watch`, `/approval`, `/control`). The runtime now
 refuses to start without `ISSUERS_FILE`.
 
-- **Known limit: `/cancel` hangs on the dev stack.** `AppControl/Cancel`
-  runs in the runtime and writes `appcancel.*` into the `controls` bucket,
-  which the dev `nats.conf` denies the runtime (`$KV.controls.>`): the
-  invocation retries until killed and the chat reports a deadline error.
-  Fixed by R3 Task 12a-nats.
+- `/cancel` hung on the dev stack until R3 Task 12a-nats (below).
+
+### App cancel records in their own bucket; the runtime cannot touch controls (R3 Task 12a-nats)
+
+The runtime's `AppControl/Cancel` wrote its cancel records
+(`appcancel.<tenant key>.<thread>.<mjti>`) into the `controls` KV bucket,
+which is the API gateway's: with the NATS permissions that deny the runtime
+`$KV.controls.>`, every `cancel_run` retried until killed. The records now
+live in a new bucket, `app_cancels` (history 10, file storage, like
+`controls`), created by the runtime's `EnsureStreams`; the controls watcher
+reads both buckets and is ready once both have loaded.
+
+- **NATS permissions.** The runtime is denied every `$KV.controls.>` and
+  `$KV.issuers.>` subject, whatever the key's prefix, and writes
+  `$KV.app_cancels.>`. Every identity that runs the controls watcher (the
+  runtime, gatewayctl, toolgw) also reads and watches `app_cancels`: give
+  the production NATS credentials the same subjects as
+  `deploy/dev/nats/nats.conf` (for toolgw, the `KV_app_cancels` stream
+  info, consumer create, info and delete, direct-get, message-get, ack and
+  flow-control subjects, and `$KV.app_cancels.>`).
+- **Stream management.** The runtime is denied `$JS.API.STREAM.UPDATE`,
+  `STREAM.PURGE`, `STREAM.DELETE` and `STREAM.MSG.DELETE` on `KV_controls`
+  and `KV_issuers`, so it cannot wipe a kill switch or an issuer entry
+  through the JetStream API. Its `EnsureStreams` now creates those two
+  buckets only when they are missing and leaves an existing one as it is:
+  a configuration change to either is an operator's job, with an identity
+  allowed to update the stream. `artctl issuers apply` also creates the
+  issuers bucket when it is missing.
+- **The issuer registry is required.** The runtime loads its registry from
+  the issuers bucket unconditionally (`ISSUERS_FILE` no longer gates it) and
+  refuses to start when it cannot be read or holds no issuer. An app run that
+  still reaches a workflow without a registry stops with reason `policy` and
+  one fixed error line; nothing skips the check for an app thread.
+- **Upgrade order.** (1) Grant the production credentials the new subjects
+  (app_cancels for the runtime, gatewayctl and toolgw) and apply the stream
+  denies. (2) Run `artctl issuers apply`, so the registry is in place before
+  any runtime starts. (3) Drain in-flight runs, then deploy the runtime,
+  then the gateways.
+- **Old records: a drain, no migration.** Existing `appcancel.*` keys in
+  `controls` are orphaned: nothing reads them any more (the watcher ignores
+  them) and an operator may delete them at leisure. A cancel record matters
+  in three ways, and a drain covers each: (1) a run cancelled while running
+  with nothing pending ends at its next cancel check, which reads the
+  record; (2) `SendMessage` refuses a message token whose mjti was
+  cancelled before its run started, which matters for the token's life
+  (900 s); (3) a re-signed command is ordered against the record's seq.
+  So **before deploying, drain in-flight runs and accept no `cancel_run` for
+  the 15 minutes before the deploy** (the message token's life plus
+  leeway). A held run whose cancel was applied is already cancelled in its
+  run record and needs nothing.
 
 ### A default-deny guard in front of the Restate ingress (R3 Task 16h)
 

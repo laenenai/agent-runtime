@@ -98,10 +98,8 @@ message token (`SendMessage`), follows the run with an app watch token
 (`/cancel`) and ends the thread (`/end`) with control commands
 (`ApplyAppControl`), and lists models through `threads.v1` `ListModels`. The
 dev app has no certificate pin, so these calls need no client certificate on
-loopback. **Known limit:** `/cancel` hangs on the dev stack and ends in a
-deadline error: the runtime's `AppControl/Cancel` writes its cancel record
-into the `controls` bucket, which the dev NATS permissions deny the runtime,
-so the invocation retries until it is killed (fixed by R3 Task 12a-nats).
+loopback. `TestChatCancelAndEndThroughDevNATS` drives `/cancel` and `/end`
+through the real dev NATS permissions.
 
 Exports: every message carries an output grant the dev issuer mints (`POST
 /grant`: a presigned POST into the dev SeaweedFS bucket `app-artifacts` under
@@ -253,8 +251,12 @@ The dev stack does not run a plaintext or unauthenticated NATS.
 `scripts/dev.sh` generates the JetStream encryption key once into
 `build/dev/secrets/js.key` (mode 0600) and starts NATS with the per-identity
 users and subject permissions in `deploy/dev/nats/nats.conf`. The runtime may
-read and watch the controls bucket but not write it; only `apigw` puts or
-deletes kill switches; `gatewayctl` only reads controls; a `node-<id>` identity
+read and watch the controls and issuers buckets but never write them; it
+writes its own app cancel records (from `AppControl/Cancel`) to the separate
+`app_cancels` bucket. It creates the controls and issuers streams only when
+they are missing and may not update, purge or delete them, or delete a
+message from them. Only `apigw` puts or deletes kill switches and app stop
+records, and only `artctl` writes the issuer registry; `gatewayctl` only reads controls; a `node-<id>` identity
 reaches only its own `sandbox.node.<id>.>`, `sandbox.results.<id>.>`, the
 session work queue and its own `sandbox_nodes` heartbeat key.
 
