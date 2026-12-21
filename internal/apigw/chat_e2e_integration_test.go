@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -21,6 +23,8 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/outputgrant"
+	"github.com/laenenai/agent-runtime/internal/runrecord"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
 // buildArtctl builds cmd/artctl into a temporary directory. The chat runs as
@@ -127,6 +131,17 @@ func (i *chatE2EIssuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			claims[k] = str(k)
 		}
 		answer(i.app.SignApproval(claims), jti)
+	case "/control":
+		jti := i.jti("cjti")
+		target := map[string]any{"kind": "thread", "id": str("thread")}
+		if m := str("mjti"); m != "" {
+			target["mjti"] = m
+		}
+		answer(i.app.SignControl(map[string]any{
+			"tenant": str("tenant"), "action": str("action"), "target": target,
+			"seq": now.UnixNano() / 1000, "decided": now.Unix(),
+			"jti": jti, "iat": now.Unix(), "exp": now.Unix() + 300,
+		}), jti)
 	case "/token":
 		// The legacy run token a chat before the app path asked for. The
 		// gateway refuses it on every call the chat makes with it.
@@ -137,7 +152,8 @@ func (i *chatE2EIssuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // TestChatAppPathEndToEnd drives artctl chat's REPL (internal/cli/chat, run as
-// the artctl binary) against the real gateway and the real runtime on Restate and NATS: /models
+// the artctl binary) against the real gateway and the real runtime on Restate
+// and NATS, with the real dev nats.conf users: /models
 // lists the catalog through threads.v1 ListModels, a message starts a run
 // whose events arrive through WatchRun with an app watch token, the run asks
 // for approval of a write tool, the person's "y" reaches Approve as an
@@ -146,25 +162,9 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("the chat end-to-end test needs Docker for Restate")
 	}
-	w := startR3World(t)
-
-	storage := httptest.NewServer(&fakeOutputStorage{objects: map[string][]byte{}, fields: map[string]string{}})
-	t.Cleanup(storage.Close)
-	grants := outputgrant.NewUploader(outputgrant.Config{
-		RequireEncryption: true,
-		AllowedHosts:      []string{strings.TrimPrefix(storage.URL, "http://")},
-		AllowPrivate:      true,
-	})
-	cfg := w.cfg
-	cfg.Models = []string{e2eModel}
-	cfg.DefaultModel = e2eModel
-	cfg.ModelClasses = map[string]string{e2eModel: agent.ModelClassLocal}
-	cfg.OutputGrants = grants
-	gw := httptest.NewServer(apigw.New(cfg, w.js, w.ing))
-	t.Cleanup(gw.Close)
-	issuer := &exportIssuer{chatE2EIssuer: &chatE2EIssuer{app: w.app, hits: map[string]int{}}, storage: storage.URL}
-	issuerSrv := httptest.NewServer(issuer)
-	t.Cleanup(issuerSrv.Close)
+	w := startR3WorldWith(t, r3WorldOptions{devNATS: true})
+	c := startChatE2E(t, w)
+	issuer := c.issuer
 
 	args := `{"title":"from the chat"}`
 	w.write.reset()
@@ -175,18 +175,9 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 		return e2eText("chat done")
 	})
 
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("NO_COLOR", "1")
-	bin := buildArtctl(w.ctx, t)
 	ctx, cancel := context.WithTimeout(w.ctx, e2eRunDeadline)
 	defer cancel()
-	text, err := runChat(ctx, bin, "/models\nplease write a note\ny\n/quit\n",
-		"--api", gw.URL,
-		"--issuer", issuerSrv.URL,
-		"--tenant", "chattenant",
-		"--user", "chatuser",
-		"--space", "chatspace",
-	)
+	text, err := runChat(ctx, c.bin, "/models\nplease write a note\ny\n/quit\n", c.args...)
 	if err != nil {
 		t.Fatalf("artctl chat: %v\n%s", err, text)
 	}
@@ -214,5 +205,171 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 	}
 	if n := issuer.asked("/token"); n != 0 {
 		t.Errorf("the chat asked for %d legacy run tokens, want none", n)
+	}
+}
+
+// chatE2E is the chat's side of an R3 world: a gateway on the world's
+// gateway JetStream, the stand-in dev issuer and the artctl binary and flags.
+type chatE2E struct {
+	issuer *chatE2EIssuer
+	bin    string
+	args   []string
+}
+
+func startChatE2E(t *testing.T, w *r3World) chatE2E {
+	t.Helper()
+	storage := httptest.NewServer(&fakeOutputStorage{objects: map[string][]byte{}, fields: map[string]string{}})
+	t.Cleanup(storage.Close)
+	grants := outputgrant.NewUploader(outputgrant.Config{
+		RequireEncryption: true,
+		AllowedHosts:      []string{strings.TrimPrefix(storage.URL, "http://")},
+		AllowPrivate:      true,
+	})
+	cfg := w.cfg
+	cfg.Models = []string{e2eModel}
+	cfg.DefaultModel = e2eModel
+	cfg.ModelClasses = map[string]string{e2eModel: agent.ModelClassLocal}
+	cfg.OutputGrants = grants
+	gw := httptest.NewServer(apigw.New(cfg, w.gwJS, w.ing))
+	t.Cleanup(gw.Close)
+	issuer := &exportIssuer{chatE2EIssuer: &chatE2EIssuer{app: w.app, hits: map[string]int{}}, storage: storage.URL}
+	issuerSrv := httptest.NewServer(issuer)
+	t.Cleanup(issuerSrv.Close)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("NO_COLOR", "1")
+	return chatE2E{
+		issuer: issuer.chatE2EIssuer,
+		bin:    buildArtctl(w.ctx, t),
+		args: []string{
+			"--api", gw.URL,
+			"--issuer", issuerSrv.URL,
+			"--tenant", chatE2ETenant,
+			"--user", "chatuser",
+			"--space", "chatspace",
+		},
+	}
+}
+
+const chatE2ETenant = "chattenant"
+
+// TestChatCancelAndEndThroughDevNATS drives the chat's /cancel and /end
+// against the real gateway and runtime with NATS running the real dev
+// nats.conf, each side connected as its own user. It is the regression test
+// for the dev stack's /cancel hang: the runtime's AppControl/Cancel must be
+// able to write its cancel record with the runtime's permissions.
+//
+// The run blocks in a tool; the viewer presses Ctrl+C and answers "y" to
+// "cancel the run?"; the run ends cancelled. /end then ends the thread, and a
+// second /end finds it already ended.
+func TestChatCancelAndEndThroughDevNATS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("the chat end-to-end test needs Docker for Restate")
+	}
+	w := startR3WorldWith(t, r3WorldOptions{devNATS: true})
+	c := startChatE2E(t, w)
+	w.llm.script(func(call int) []string {
+		if call == 1 {
+			return r3ToolCall("wait_here", `{}`)
+		}
+		return e2eText("not cancelled")
+	})
+
+	inR, inW := io.Pipe()
+	defer func() { _ = inW.Close() }()
+	var out syncBuffer
+	viewer, cancel := context.WithCancel(w.ctx)
+	defer cancel()
+	cmd := exec.CommandContext(viewer, c.bin, append([]string{"chat"}, c.args...)...) // #nosec G204 -- the artctl this test built, with the test's own flags.
+	cmd.Stdin = inR
+	cmd.Stdout, cmd.Stderr = &out, &out
+	cmd.WaitDelay = 5 * time.Second
+	done := make(chan error, 1)
+	go func() { done <- cmd.Run() }()
+
+	write := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, line+"\n"); err != nil {
+			t.Fatalf("write %q: %v", line, err)
+		}
+	}
+	write("please wait")
+	select {
+	case <-w.wait.started:
+	case <-time.After(e2eRunDeadline):
+		t.Fatalf("the run never reached its tool:\n%s", out.String())
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil { // Ctrl+C while the run waits in its tool.
+		t.Fatalf("interrupt artctl chat: %v", err)
+	}
+	waitFor(t, &out, "cancel the run? [y/N]")
+	write("y")
+	waitFor(t, &out, "cancel requested for run ")
+	w.wait.open()
+
+	runID := strings.Fields(out.String()[strings.Index(out.String(), "cancel requested for run ")+len("cancel requested for run "):])[0]
+	tk := tenancy.KeyFor(e2eIss, chatE2ETenant)
+	deadline := time.Now().Add(e2eRunDeadline)
+	for {
+		rec, err := w.records.Get(w.ctx, tk, runID)
+		if err == nil && rec.State == runrecord.StateCancelled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %s did not end cancelled: %+v, %v\n%s", runID, rec, err, out.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	write("/end")
+	waitFor(t, &out, "thread ended")
+	// A second end_thread finds the tombstone the first one wrote.
+	write("/end")
+	waitFor(t, &out, "thread had already ended")
+	write("/quit")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("artctl chat: %v\n%s", err, out.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("artctl chat did not return")
+	}
+	text := out.String()
+	t.Logf("chat transcript:\n%s", text)
+	if strings.Contains(text, "deadline_exceeded") || strings.Contains(text, "unavailable") {
+		t.Errorf("a control failed:\n%s", text)
+	}
+	if strings.Contains(text, "not cancelled") {
+		t.Errorf("the run answered after the cancel:\n%s", text)
+	}
+}
+
+// syncBuffer is a strings.Builder safe for the chat goroutine and the test.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// waitFor waits until the chat has written want.
+func waitFor(t *testing.T, out *syncBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(e2eRunDeadline)
+	for !strings.Contains(out.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the chat never wrote %q:\n%s", want, out.String())
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

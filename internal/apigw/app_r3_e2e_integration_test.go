@@ -188,13 +188,30 @@ type r3World struct {
 	write    *r3WriteTool
 	wait     *r3WaitTool
 	gwA, gwB e2eGateway
-	tk       tenancy.Key
+	// gwJS is the gateways' JetStream: the runtime's js unless the world runs
+	// on the dev nats.conf, where each side connects as its own user.
+	gwJS jetstream.JetStream
+	tk   tenancy.Key
 	// cfg is the gateways' configuration, for a test that starts its own.
 	cfg   apigw.Config
 	mjtis atomic.Int64
 }
 
 func startR3World(t *testing.T) *r3World {
+	t.Helper()
+	return startR3WorldWith(t, r3WorldOptions{})
+}
+
+// r3WorldOptions varies the R3 world.
+type r3WorldOptions struct {
+	// devNATS runs NATS from the real deploy/dev/nats/nats.conf: the runtime's
+	// side (its stores, controls watcher and Restate handlers) connects as the
+	// runtime user and the gateways as the apigw user, so a permission the dev
+	// stack lacks fails here as it would there.
+	devNATS bool
+}
+
+func startR3WorldWith(t *testing.T, opts r3WorldOptions) *r3World {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	t.Cleanup(cancel)
@@ -211,9 +228,20 @@ func startR3World(t *testing.T) *r3World {
 	app := appfake.Start(t, appfake.Options{Iss: e2eIss, DeploymentID: e2eDeployment, RuntimeJWKSURL: runtimeJWKS.URL})
 	registry := e2eRegistry(t, app, e2eDeployment)
 
-	_, js := testenv.NATS(t)
+	var js, gwJS jetstream.JetStream
+	if opts.devNATS {
+		dev := testenv.NATSDevConfig(t)
+		_, js = dev.Core(t)
+		gwJS, err = jetstream.New(dev.Connect(t, "apigw"))
+		if err != nil {
+			t.Fatalf("apigw jetstream: %v", err)
+		}
+	} else {
+		_, js = testenv.NATS(t)
+		gwJS = js
+	}
 	keys := testenv.Keys(t)
-	replay, err := authn.NewNATSReplayCache(ctx, js, 1)
+	replay, err := authn.NewNATSReplayCache(ctx, gwJS, 1)
 	if err != nil {
 		t.Fatalf("NewNATSReplayCache: %v", err)
 	}
@@ -332,8 +360,9 @@ func startR3World(t *testing.T) *r3World {
 		outbound: outbound,
 		write:    write,
 		wait:     wait,
-		gwA:      startE2EGateway(t, cfg, js, ing),
-		gwB:      startE2EGateway(t, cfg, js, ing),
+		gwA:      startE2EGateway(t, cfg, gwJS, ing),
+		gwB:      startE2EGateway(t, cfg, gwJS, ing),
+		gwJS:     gwJS,
 		tk:       tenancy.KeyFor(e2eIss, r3CanaryTenant),
 		cfg:      cfg,
 	}
