@@ -179,6 +179,18 @@ func (c *Client) UpdateThreadSettingsWithSigner(ctx context.Context, signer *cor
 	return c.UpdateThreadSettings(ctx, raw)
 }
 
+// ListModels returns the deployment's model catalog: the allowlisted models
+// in configuration order, the default and whether the catalog is stale
+// (contract §2.11). It carries no signed object; the gateway authenticates the
+// app by its pinned client certificate (WithClientCertificate).
+func (c *Client) ListModels(ctx context.Context) (*threadsv1.ListModelsResponse, error) {
+	res, err := c.threads.ListModels(ctx, connect.NewRequest(&threadsv1.ListModelsRequest{}))
+	if err != nil {
+		return nil, err
+	}
+	return res.Msg, nil
+}
+
 // SendMessageRequest is one SendMessage call. When passed to SendMessage, the
 // token claims fields (Iss, Aud, Sub, Tenant, SettingsVersion, Agent, Grant,
 // Ctx) build the message token whose digests are derived from exactly
@@ -252,6 +264,46 @@ func (c *Client) SendMessage(ctx context.Context, signer *core.Signer, req SendM
 		return nil, err
 	}
 	return c.sendMessage(ctx, raw, req)
+}
+
+// MessageDigests are the request digests an app-message+jwt names (contract
+// §2.4): Messages always, Inputs only when the request carries input files and
+// Outputs only when it carries an output grant. An empty digest is omitted
+// from the token.
+type MessageDigests struct {
+	Messages string
+	Inputs   string
+	Outputs  string
+}
+
+// Digests returns the digests a message token for r must name, derived from
+// exactly r's Messages, InputFiles and OutputGrant the way SendMessage derives
+// them. It is for an app whose signing key lives elsewhere (a token service or
+// an HSM): it sends these digests to its signer and passes the token it gets
+// back to SendMessageWithToken. The runtime recomputes every digest from the
+// request and refuses a mismatch.
+func (r SendMessageRequest) Digests() (MessageDigests, error) {
+	var out MessageDigests
+	messages, err := core.MessagesDigest(digestMessages(r.Messages))
+	if err != nil {
+		return MessageDigests{}, err
+	}
+	out.Messages = messages
+	if inputs := digestInputs(r.InputFiles); len(inputs) > 0 {
+		if out.Inputs, err = core.InputsDigest(inputs); err != nil {
+			return MessageDigests{}, err
+		}
+	}
+	grant, err := digestOutputGrant(r.OutputGrant)
+	if err != nil {
+		return MessageDigests{}, err
+	}
+	if grant != nil {
+		if out.Outputs, err = core.OutputsDigest(*grant); err != nil {
+			return MessageDigests{}, err
+		}
+	}
+	return out, nil
 }
 
 // SendMessageWithToken starts a run with an already-signed app-message+jwt.
