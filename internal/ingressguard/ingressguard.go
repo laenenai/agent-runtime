@@ -197,15 +197,17 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.refuse(w, r, RefusedBody, http.StatusBadRequest)
 		return
 	}
-	g.forward(w, r.Context(), path, headers, body)
+	g.forward(r.Context(), w, path, headers, body)
 }
 
 // forward sends the request upstream and copies the status, Content-Type and
 // body back.
-func (g *Guard) forward(w http.ResponseWriter, ctx context.Context, path string, headers http.Header, body []byte) {
+func (g *Guard) forward(ctx context.Context, w http.ResponseWriter, path string, headers http.Header, body []byte) {
 	ctx, cancel := context.WithTimeout(ctx, UpstreamTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.upstream+path, bytes.NewReader(body))
+	// The URL is the operator's upstream and a path from the fixed route
+	// set, never the client's request target.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.upstream+path, bytes.NewReader(body)) //nolint:gosec // G704: see above
 	if err != nil {
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
@@ -213,7 +215,7 @@ func (g *Guard) forward(w http.ResponseWriter, ctx context.Context, path string,
 	req.Header = headers
 	// An explicitly empty User-Agent sends none.
 	req.Header.Set("User-Agent", "")
-	res, err := g.client.Do(req)
+	res, err := g.client.Do(req) //nolint:gosec // G704: the operator's upstream and a fixed route path
 	if err != nil {
 		// The error names the upstream URL and the path; log neither.
 		g.log.WarnContext(ctx, "restate ingress guard: upstream unreachable")

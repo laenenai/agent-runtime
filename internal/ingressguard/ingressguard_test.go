@@ -194,7 +194,7 @@ func TestGuardRefusesOtherMethodsAndPaths(t *testing.T) {
 	up := newUpstream(t)
 	_, base := newGuard(t, up)
 	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead, http.MethodOptions, "CONNECT", "TRACE"} {
-		if code := rawRequest(t, base, method, "/ThreadGate/Send", nil, ""); code != http.StatusForbidden && !(method == "CONNECT" && code == http.StatusBadRequest) {
+		if code := rawRequest(t, base, method, "/ThreadGate/Send", nil, ""); code != http.StatusForbidden && (method != "CONNECT" || code != http.StatusBadRequest) {
 			t.Errorf("%s /ThreadGate/Send = %d, want 403", method, code)
 		}
 	}
@@ -242,9 +242,8 @@ func TestGuardForwardsOnlyAllowedHeaders(t *testing.T) {
 	}
 	for _, p := range []string{"/ThreadGate/Send", "/SandboxGate/DeliverResult/send"} {
 		res := post(t, base+p, in, `{"thread_key":"tk"}`)
-		body, _ := io.ReadAll(res.Body)
-		if res.StatusCode != http.StatusAccepted || string(body) != `{"ok":true}` {
-			t.Fatalf("POST %s = %d %s, want the upstream's 202", p, res.StatusCode, body)
+		if res.StatusCode != http.StatusAccepted || string(res.Body) != `{"ok":true}` {
+			t.Fatalf("POST %s = %d %s, want the upstream's 202", p, res.StatusCode, res.Body)
 		}
 		if res.Header.Get("X-Restate-Id") != "" || res.Header.Get("Set-Cookie") != "" || res.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("response headers %v, want Content-Type only", res.Header)
@@ -323,9 +322,8 @@ func TestGuardUpstreamDown(t *testing.T) {
 	srv := httptest.NewServer(g)
 	t.Cleanup(srv.Close)
 	res := post(t, srv.URL+"/ThreadGate/Send", nil, `{}`)
-	body, _ := io.ReadAll(res.Body)
-	if res.StatusCode != http.StatusBadGateway || strings.Contains(string(body), deadURL) {
-		t.Errorf("unreachable upstream = %d %q, want an opaque 502", res.StatusCode, body)
+	if res.StatusCode != http.StatusBadGateway || strings.Contains(string(res.Body), deadURL) {
+		t.Errorf("unreachable upstream = %d %q, want an opaque 502", res.StatusCode, res.Body)
 	}
 	if strings.Contains(logs.String(), "ThreadGate") || strings.Contains(logs.String(), deadURL) {
 		t.Errorf("log names the path or upstream: %s", logs.String())
@@ -357,7 +355,14 @@ func TestGuardConfig(t *testing.T) {
 	}
 }
 
-func post(t *testing.T, target string, headers map[string]string, body string) *http.Response {
+// result is a response with its body already read and closed.
+type result struct {
+	StatusCode int
+	Header     http.Header
+	Body       []byte
+}
+
+func post(t *testing.T, target string, headers map[string]string, body string) result {
 	t.Helper()
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, target, strings.NewReader(body))
 	if err != nil {
@@ -370,8 +375,9 @@ func post(t *testing.T, target string, headers map[string]string, body string) *
 	if err != nil {
 		t.Fatalf("POST %s: %v", target, err)
 	}
-	t.Cleanup(func() { _ = res.Body.Close() })
-	return res
+	defer func() { _ = res.Body.Close() }()
+	b, _ := io.ReadAll(res.Body)
+	return result{StatusCode: res.StatusCode, Header: res.Header, Body: b}
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

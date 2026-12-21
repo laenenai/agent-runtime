@@ -172,7 +172,7 @@ func TestGuardServesTLS(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	client := func(caFile string) *http.Client {
-		pem, err := os.ReadFile(caFile)
+		pem, err := os.ReadFile(caFile) //nolint:gosec // the test's own temp file
 		if err != nil {
 			t.Fatal(err)
 		}
