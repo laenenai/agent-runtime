@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### `artctl chat` speaks the app protocol (R3 Task 12a)
+
+`artctl chat` was broken since `WatchRun` accepted only app watch tokens. It
+now follows a run with an app watch token, answers approvals with an
+app-signed approval command (after recomputing the action hash and showing
+the canonical arguments in full), cancels with `cancel_run`, ends a thread
+with `end_thread` and lists models through `threads.v1` `ListModels`; only
+`/get` keeps a legacy run token. The dev issuer signs watch tokens, approvals
+and controls (`POST /watch`, `/approval`, `/control`). The runtime now
+refuses to start without `ISSUERS_FILE`.
+
+- **Known limit: `/cancel` hangs on the dev stack.** `AppControl/Cancel`
+  runs in the runtime and writes `appcancel.*` into the `controls` bucket,
+  which the dev `nats.conf` denies the runtime (`$KV.controls.>`): the
+  invocation retries until killed and the chat reports a deadline error.
+  Fixed by R3 Task 12a-nats.
+
 ### Thread writes require a signed caller (R3 Task 16d)
 
 `Thread/Send` trusted the tenant key, roles, LiteLLM key reference, skills

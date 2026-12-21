@@ -96,7 +96,10 @@ message token (`SendMessage`), follows the run with an app watch token
 (`ApplyAppControl`), and lists models through `threads.v1` `ListModels`. The
 dev app has no certificate pin, so these calls need no client certificate on
 loopback. Only `/get` still uses a legacy run token: `GetArtifact` has no app
-path yet.
+path yet. **Known limit:** `/cancel` hangs on the dev stack and ends in a
+deadline error: the runtime's `AppControl/Cancel` writes its cancel record
+into the `controls` bucket, which the dev NATS permissions deny the runtime,
+so the invocation retries until it is killed (fixed by R3 Task 12a-nats).
 
 The runtime's sandbox-image settings:
 
@@ -224,9 +227,8 @@ The dev stack does not run a plaintext or unauthenticated NATS.
 `scripts/dev.sh` generates the JetStream encryption key once into
 `build/dev/secrets/js.key` (mode 0600) and starts NATS with the per-identity
 users and subject permissions in `deploy/dev/nats/nats.conf`. The runtime may
-read and watch the controls bucket and write only its own app cancel records
-there (`appcancel.>`, from `AppControl/Cancel`); only `apigw` puts or deletes
-kill switches and app stop records; `gatewayctl` only reads controls; a `node-<id>` identity
+read and watch the controls bucket but not write it; only `apigw` puts or
+deletes kill switches; `gatewayctl` only reads controls; a `node-<id>` identity
 reaches only its own `sandbox.node.<id>.>`, `sandbox.results.<id>.>`, the
 session work queue and its own `sandbox_nodes` heartbeat key.
 

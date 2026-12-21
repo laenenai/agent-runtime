@@ -12,9 +12,6 @@ import (
 
 	"github.com/nats-io/nats.go"
 
-	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/appcontrols"
-	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -73,7 +70,7 @@ func TestRuntimeCannotWriteControls(t *testing.T) {
 			t.Fatalf("runtime publish to a run subject was denied: %v", err)
 		}
 
-		if err := nc.Publish("$KV.controls.global.tool.fx_convert", []byte("stopped")); err != nil {
+		if err := nc.Publish("$KV.controls.tool.fx_convert", []byte("stopped")); err != nil {
 			t.Fatalf("publish controls: %v", err)
 		}
 		_ = nc.FlushTimeout(2 * time.Second)
@@ -349,71 +346,5 @@ func TestNodeDeniedOnEveryNonObjectStream(t *testing.T) {
 			}
 			t.Run(subject, func(t *testing.T) { assertPublishDenied(t, dev, "node-a", subject) })
 		}
-	}
-}
-
-// TestRuntimeWritesOnlyItsAppControlRecords runs the real dev nats.conf: the
-// runtime's AppControl/Cancel handler writes its own cancel records
-// (appcancel.<tenant key>.…) through the same appcontrols store it uses in
-// production, while every other key in the controls bucket stays the API
-// gateway's: the operator kill switches (global.… and tenant.…) and the app
-// stop and resume records (app.…).
-func TestRuntimeWritesOnlyItsAppControlRecords(t *testing.T) {
-	dev := testenv.NATSDevConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	nc := dev.Connect(t, "runtime")
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
-		t.Fatalf("runtime EnsureStreams: %v", err)
-	}
-	tk := tenancy.KeyFor("https://issuer.test", "t1")
-
-	store, err := appcontrols.Open(ctx, js)
-	if err != nil {
-		t.Fatalf("appcontrols.Open: %v", err)
-	}
-	now := time.Now()
-	res, err := store.ApplyCancel(ctx, tk, "at_1", appauth.ControlCommand{
-		Iss: "https://issuer.test", Tenant: "t1", Action: "cancel_run",
-		Target: appauth.ControlTarget{Kind: "thread", ID: "thr_1", MJTI: "mjti_1"},
-		Seq:    1, Decided: now.Unix(),
-	}, now)
-	if err != nil || res != appcontrols.Applied {
-		t.Fatalf("runtime ApplyCancel = %q, %v; want applied", res, err)
-	}
-
-	kv, err := js.KeyValue(ctx, natsx.KVControls)
-	if err != nil {
-		t.Fatalf("open controls: %v", err)
-	}
-	globalTool, err := controls.Key(controls.KindTool, "fx_convert", tenancy.Key{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tenantRuns, err := controls.Key(controls.KindRuns, "", tk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{
-		globalTool,
-		tenantRuns,
-		appcontrols.StopKey(tk, "thread", "thr_1", "", ""),
-		"runs",
-	} {
-		t.Run("deny "+key, func(t *testing.T) {
-			wctx, wcancel := context.WithTimeout(ctx, 2*time.Second)
-			defer wcancel()
-			if _, err := kv.Put(wctx, key, []byte(`{"state":"stopped"}`)); err == nil {
-				t.Fatalf("runtime put %s succeeded, want it denied", key)
-			}
-			if _, err := kv.Get(ctx, key); !errors.Is(err, jetstream.ErrKeyNotFound) {
-				t.Fatalf("after the denied put, get %s = %v, want not found", key, err)
-			}
-		})
 	}
 }
