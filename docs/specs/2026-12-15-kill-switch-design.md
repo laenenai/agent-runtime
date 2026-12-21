@@ -78,7 +78,7 @@ global.model.zai-org/GLM-5.3        (stored with "/" escaped, see §4.1)
 
 ### 4.2 Who writes
 
-Only the **control API** writes (§7). No runtime component writes to `controls`. The NATS permissions: the API gateway's account may `put` and `delete` on `$KV.controls.>`; the runtime and the gateway watcher may only read and watch.
+Only the **control API** writes (§7). No runtime component writes a switch to `controls` (the runtime's R3 `AppControl/Cancel` handler writes only its own `appcancel.` records there). The NATS permissions: the API gateway's account may `put` and `delete` on `$KV.controls.>`; the runtime and the gateway watcher may only read and watch.
 
 ## 5. Enforcement points
 

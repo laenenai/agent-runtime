@@ -224,8 +224,9 @@ The dev stack does not run a plaintext or unauthenticated NATS.
 `scripts/dev.sh` generates the JetStream encryption key once into
 `build/dev/secrets/js.key` (mode 0600) and starts NATS with the per-identity
 users and subject permissions in `deploy/dev/nats/nats.conf`. The runtime may
-read and watch the controls bucket but not write it; only `apigw` puts or
-deletes kill switches; `gatewayctl` only reads controls; a `node-<id>` identity
+read and watch the controls bucket and write only its own app cancel records
+there (`appcancel.>`, from `AppControl/Cancel`); only `apigw` puts or deletes
+kill switches and app stop records; `gatewayctl` only reads controls; a `node-<id>` identity
 reaches only its own `sandbox.node.<id>.>`, `sandbox.results.<id>.>`, the
 session work queue and its own `sandbox_nodes` heartbeat key.
 
