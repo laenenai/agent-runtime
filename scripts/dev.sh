@@ -456,6 +456,9 @@ done
   # RESTATE_ADMIN_* left in the developer's shell (for register.sh) is not
   # its to hold.
   drop_admin_env
+  # ISSUERS_FILE turns on the runtime's issuer registry, which it reads from the
+  # issuers KV bucket artctl fills below. Without it every app run stops at its
+  # first step with reason policy (issuer removed).
   export NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=runtime \
@@ -468,6 +471,7 @@ done
     MODEL="$model" \
     MODELS="$models_csv" \
     MODEL_CLASSES="${AR_MODEL_CLASSES:-$model_classes}" \
+    ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
     SANDBOX_IMAGES=base,docs \
     SANDBOX_TOOLS_DIR="$PWD/images" \
     SEARXNG_URL="$searxng_url" \
