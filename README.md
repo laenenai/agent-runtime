@@ -43,7 +43,7 @@ Agreed, not built yet: the rest of R3 (`cancel_run`, holding a run for approval,
 | `cmd/toolsd` | Small utility tools (currency, time, holidays, weather, units) as Connect RPCs and as MCP tools behind agentgateway |
 | `cmd/sandboxd` | Per-node daemon: claims sandbox sessions from NATS and runs them in a backend |
 | `cmd/envd` | The agent inside each sandbox: exec (bash, persistent python), files |
-| `cmd/artctl` | Operator CLI: `chat`, `kill`, `resume`, `controls`, `issuers apply`, `tenancy-tag init` and `rotate` |
+| `cmd/artctl` | CLI: `chat` (the Go SDK reference app), and the operator commands `kill`, `resume`, `controls`, `issuers apply`, `tools apply`, `tenancy-tag init` and `rotate` |
 | `cmd/gatewayctl` | Renders the kill-switch deny list into agentgateway's config (dev compose sidecar) |
 | `cmd/skillbundle` | Packages one skill folder and prints its canonical hash (`scripts/skill-bundle.sh` wraps it) |
 | `cmd/devissuer` | Development only: plays the app on 127.0.0.1. Signs thread settings and message tokens, presigns input links and output grants on the dev SeaweedFS, and still mints legacy run tokens |
@@ -86,20 +86,44 @@ SeaweedFS, SearXNG, the notes MCP server, toolsd (with Frankfurter for rates),
 agentgateway, gatewayctl and our OpenObserve. Before the Go processes start, the launcher applies
 `deploy/dev/issuers.yaml` (one dev app, no capabilities) with
 `artctl issuers apply` and creates the tenancy-tag secret with
-`artctl tenancy-tag init`. `mise run chat` (`artctl chat`) speaks the app
-protocol as the dev app, with every signed object from the dev issuer, fresh
-per call: it creates an app thread (`CreateThread`), sends each message with a
+`artctl tenancy-tag init`. `mise run chat` (`artctl chat`) is the reference
+app of the Go SDK (`sdk/go`): it makes every gateway call through
+`sdk/go/client`, takes digests and action hashes from `sdk/go/core`, and a lint
+rule keeps the runtime's own auth code and generated clients out of it. It
+speaks the app protocol as the dev app, with every signed object from the dev
+issuer (which signs with the SDK's `core.Signer`), fresh per call: it creates an app thread (`CreateThread`), sends each message with a
 message token (`SendMessage`), follows the run with an app watch token
 (`WatchRun`), answers approvals with an app-signed approval command
 (`Approve`, `--yes` and `--yes-destructive` for scripts), cancels a run
 (`/cancel`) and ends the thread (`/end`) with control commands
 (`ApplyAppControl`), and lists models through `threads.v1` `ListModels`. The
 dev app has no certificate pin, so these calls need no client certificate on
-loopback. Only `/get` still uses a legacy run token: `GetArtifact` has no app
-path yet. **Known limit:** `/cancel` hangs on the dev stack and ends in a
+loopback. **Known limit:** `/cancel` hangs on the dev stack and ends in a
 deadline error: the runtime's `AppControl/Cancel` writes its cancel record
 into the `controls` bucket, which the dev NATS permissions deny the runtime,
 so the invocation retries until it is killed (fixed by R3 Task 12a-nats).
+
+Exports: every message carries an output grant the dev issuer mints (`POST
+/grant`: a presigned POST into the dev SeaweedFS bucket `app-artifacts` under
+`dev/<thread>/<grant>/`, plus a fresh age identity that only the chat process
+keeps). The grant is the only way an app thread's exports leave the runtime:
+the run age-encrypts each export to the grant's recipient and posts it to that
+storage, and its events report the object key, size and sha256. `/get <name>`
+asks the dev issuer, standing in for the app's backend, for a presigned GET of
+that key (`POST /export`), downloads it, decrypts it with the grant's identity,
+checks it against the reported size and sha256, and saves it (`/get!`
+overwrites; quote names with spaces). `/get` knows the exports of the runs in
+the current session. `--output-grant=false` sends no grant, and then a run's
+exports go nowhere. The runtime's legacy `GetArtifact` serves legacy threads
+only and refuses an app thread with a pointer to the output grant.
+
+**Build your own app.** Start from the Go SDK: `sdk/go/client` for the gateway
+calls, `sdk/go/core` for signing (`core.NewSigner`, then the client's
+`*WithSigner` methods) and `sdk/go/callbacks` for the runtime's calls back to
+the app. `internal/cli/chat/app.go` is a working example of every chat call; an
+app whose key lives in a separate signer computes the message token's digests
+with `client.SendMessageRequest.Digests` and sends with `SendMessageWithToken`,
+as artctl does with the dev issuer.
 
 The runtime's sandbox-image settings:
 
@@ -430,8 +454,11 @@ In development `cmd/devissuer` plays the app. It publishes its keys at
 /settings`), message tokens (`POST /message`, whose answer also carries the
 token's `jti`, the run's `mjti`), watch tokens (`POST /watch`), approval
 commands (`POST /approval`) and the `cancel_run` and `end_thread` control
-commands (`POST /control`). It still mints a legacy run token per `POST
-/token`, which only `artctl chat`'s `/get` uses. `DEV_AUTH=true` only lets apigw accept that issuer's
+commands (`POST /control`), all with the Go SDK's `core.Signer`. As the app's
+backend it also mints output grants (`POST /grant`), stores `/attach` uploads
+(`POST /input`) and presigns a download of a delivered export (`POST
+/export`). It still mints a legacy run token per `POST /token` for the legacy
+API; `artctl chat` no longer uses it. `DEV_AUTH=true` only lets apigw accept that issuer's
 plaintext-http JWKS URL; it never turns authentication off. Never enable it
 outside local development, and never let the dev issuer listen beyond
 127.0.0.1.
