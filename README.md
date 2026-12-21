@@ -256,8 +256,9 @@ writes its own app cancel records (from `AppControl/Cancel`) to the separate
 `app_cancels` bucket. It creates the controls and issuers streams only when
 they are missing and may not update, purge or delete them, or delete a
 message from them. Only `apigw` puts or deletes kill switches and app stop
-records, and only `artctl` writes the issuer registry; `gatewayctl` only reads controls; a `node-<id>` identity
-reaches only its own `sandbox.node.<id>.>`, `sandbox.results.<id>.>`, the
+records, and only `artctl` writes the issuer registry; `gatewayctl` only reads
+controls and app_cancels; a `node-<id>` identity reaches only its own
+`sandbox.node.<id>.>`, `sandbox.results.<id>.>`, the
 session work queue and its own `sandbox_nodes` heartbeat key.
 
 Every NATS client goes through `natsx.Connect`. It takes `--nats-ca`,
