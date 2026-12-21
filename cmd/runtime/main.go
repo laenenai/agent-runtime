@@ -91,13 +91,6 @@ func run() error {
 	if err := agent.ValidateModelSettings(models, modelClasses); err != nil {
 		return fmt.Errorf("runtime: %w", err)
 	}
-	// Without an issuer registry no app issuer can be checked, and every app
-	// run would stop at its first step. The registry itself is read from the
-	// issuers KV bucket (artctl issuers apply fills it); ISSUERS_FILE names
-	// the file that bucket is applied from and switches the registry on.
-	if os.Getenv("ISSUERS_FILE") == "" {
-		return errors.New("runtime: ISSUERS_FILE is required: without an issuer registry every app run stops")
-	}
 	image := envOr("SANDBOX_IMAGE", agent.DefaultSandboxImage)
 	sandboxImages, err := parseSandboxImages(os.Getenv("SANDBOX_IMAGES"), image)
 	if err != nil {
@@ -206,9 +199,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	appIssuers, err := appauth.LoadIssuersFromKV(ctx, js, production)
+	appIssuers, err := loadIssuerRegistry(ctx, js, production)
 	if err != nil {
-		return fmt.Errorf("runtime: app issuers: %w", err)
+		return err
 	}
 	// The core holds the unwrap step: sandbox nodes only ever receive the
 	// plaintext DEK for the threads they were assigned.
@@ -1025,4 +1018,20 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// loadIssuerRegistry loads the issuer registry from the issuers KV bucket,
+// always: there is no setting that turns it off. It refuses an unreachable,
+// undecodable or empty registry, because without an issuer no app run can be
+// checked and every one would stop at its first step. Apply the registry
+// with `artctl issuers apply` before the runtime starts.
+func loadIssuerRegistry(ctx context.Context, js jetstream.JetStream, production bool) (*appauth.Registry, error) {
+	reg, err := appauth.LoadIssuersFromKV(ctx, js, production)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: app issuers: %w", err)
+	}
+	if len(reg.Issuers()) == 0 {
+		return nil, errors.New("runtime: the issuer registry is empty: apply it with artctl issuers apply before starting the runtime")
+	}
+	return reg, nil
 }

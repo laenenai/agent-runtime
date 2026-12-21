@@ -259,6 +259,11 @@ func ApplyIssuers(ctx context.Context, js jetstream.JetStream, desired *Registry
 	if js == nil || desired == nil {
 		return fmt.Errorf("appauth: apply issuers: %w", ErrRefused)
 	}
+	// The registry may be applied before the runtime first starts, so the
+	// bucket is created here when it is missing.
+	if err := natsx.EnsureIssuersBucket(ctx, js, 1); err != nil {
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
 	current, err := readKVEntries(ctx, js)
 	if err != nil {
 		return err

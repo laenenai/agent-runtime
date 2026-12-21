@@ -377,23 +377,25 @@ mise run dev-up                                         # certs + JS key, then t
 mise run image-docker                                   # sandbox image for the docker backend
 mise run image-docker -- docs                           # the docs image (Office, fonts, OCR)
 
-# 1. runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
+# 1. the dev app's issuer entry (the runtime refuses to start without one; artctl
+#    creates the issuers bucket when it is missing), and the tenancy-tag secret
+#    every model call needs
+ISSUERS_FILE=deploy/dev/issuers.yaml NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
+  NATS_USER=artctl NATS_PASSWORD=dev-artctl-password mise exec -- go run ./cmd/artctl issuers apply
+OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
+  mise exec -- go run ./cmd/artctl tenancy-tag init
+
+# runtime (an OpenAI-compatible endpoint such as LiteLLM; URL without /v1)
 NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   NATS_USER=runtime NATS_PASSWORD=dev-runtime-password \
   OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
   RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
   LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
-  RESTATE_INGRESS=http://127.0.0.1:18080 ISSUERS_FILE=deploy/dev/issuers.yaml \
+  RESTATE_INGRESS=http://127.0.0.1:18080 \
   MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples,skills/vendor/anthropic \
   SKILL_URL_HOSTS=file \
   mise exec -- go run ./cmd/runtime
 mise run restate:register                               # register it with Restate (after each restart or runtime change; docs/runbooks/restate.md)
-
-# the dev app's issuer entry, and the tenancy-tag secret every model call needs
-ISSUERS_FILE=deploy/dev/issuers.yaml NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
-  NATS_USER=artctl NATS_PASSWORD=dev-artctl-password mise exec -- go run ./cmd/artctl issuers apply
-OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
-  mise exec -- go run ./cmd/artctl tenancy-tag init
 
 # 2. the ingress guard, bridge, sandbox node, dev issuer, API gateway
 #    (the bridge reaches Restate only through the guard; docs/runbooks/restate.md)

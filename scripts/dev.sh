@@ -471,6 +471,22 @@ for _m in "${_models[@]}"; do
   [ -n "$_m" ] && model_classes="${model_classes:+$model_classes,}${_m}=public"
 done
 
+# Apply the dev issuer file through artctl, the only writer of the issuers
+# bucket (it creates the bucket when missing), before the runtime starts: the
+# runtime loads the registry from that bucket and refuses to start when it is
+# empty. apigw and the runtime then load the same entries.
+if ! (
+  export ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
+    NATS_URL="$nats_url" \
+    NATS_CA="$nats_ca" \
+    NATS_USER=artctl \
+    NATS_PASSWORD="$nats_artctl_password"
+  build/bin/artctl issuers apply
+) >>"$logs/artctl.log" 2>&1; then
+  echo "dev: applying the issuer registry failed — see $logs/artctl.log" >&2
+  exit 1
+fi
+
 # The key is exported in a subshell and the binary exec'd, so it reaches the
 # runtime process's environment and no other child's.
 #
@@ -485,8 +501,6 @@ done
   # RESTATE_ADMIN_* left in the developer's shell (for register.sh) is not
   # its to hold.
   drop_admin_env
-  # ISSUERS_FILE turns on the runtime's issuer registry, which it reads from the
-  # issuers KV bucket artctl fills below; the runtime refuses to start without it.
   export NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=runtime \
@@ -499,7 +513,6 @@ done
     MODEL="$model" \
     MODELS="$models_csv" \
     MODEL_CLASSES="${AR_MODEL_CLASSES:-$model_classes}" \
-    ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
     SANDBOX_IMAGES=base,docs \
     SANDBOX_TOOLS_DIR="$PWD/images" \
     SEARXNG_URL="$searxng_url" \
@@ -532,20 +545,6 @@ fi
 
 if ! RESTATE_ADMIN_URL="http://localhost:${admin_port}" RUNTIME_URL="http://host.docker.internal:${runtime_port}" deploy/dev/register.sh >>"$logs/register.log" 2>&1; then
   echo "dev: registering the runtime with Restate failed — see $logs/register.log" >&2
-  exit 1
-fi
-
-# The runtime creates the issuers bucket in EnsureStreams; apply the dev issuer
-# file through artctl, the only writer, so both processes load the same entries.
-if ! (
-  export ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
-    NATS_URL="$nats_url" \
-    NATS_CA="$nats_ca" \
-    NATS_USER=artctl \
-    NATS_PASSWORD="$nats_artctl_password"
-  build/bin/artctl issuers apply
-) >>"$logs/artctl.log" 2>&1; then
-  echo "dev: applying the issuer registry failed — see $logs/artctl.log" >&2
   exit 1
 fi
 

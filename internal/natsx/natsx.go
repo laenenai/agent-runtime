@@ -232,15 +232,9 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 	if _, err := js.CreateOrUpdateStream(ctx, ThreadEndsStreamConfig(replicas)); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVThreadEnds, err)
 	}
-	// issuers holds the operator-managed issuer registry. Only artctl writes
-	// it; every node watches it. History 1 keeps just the current entry per
-	// key. Like controls, it is only created when missing.
-	if err := createKVIfMissing(ctx, js, jetstream.KeyValueConfig{
-		Bucket:   KVIssuers,
-		History:  1,
-		Storage:  jetstream.FileStorage,
-		Replicas: replicas,
-	}); err != nil {
+	// issuers holds the operator-managed issuer registry. Like controls, it
+	// is only created when missing.
+	if err := EnsureIssuersBucket(ctx, js, replicas); err != nil {
 		return err
 	}
 	// tool_providers holds the operator-managed provider records. Only artctl
@@ -383,4 +377,18 @@ func createKVIfMissing(ctx context.Context, js jetstream.JetStream, cfg jetstrea
 		return nil
 	}
 	return fmt.Errorf("natsx: ensure kv %s: %w", cfg.Bucket, err)
+}
+
+// EnsureIssuersBucket creates the issuer registry bucket when it is missing.
+// Only artctl writes it; every node watches it. History 1 keeps just the
+// current entry per key. artctl calls it before it applies the registry, so
+// the registry can be in place before the runtime, which refuses to start
+// without one, comes up.
+func EnsureIssuersBucket(ctx context.Context, js jetstream.JetStream, replicas int) error {
+	return createKVIfMissing(ctx, js, jetstream.KeyValueConfig{
+		Bucket:   KVIssuers,
+		History:  1,
+		Storage:  jetstream.FileStorage,
+		Replicas: replicas,
+	})
 }
