@@ -156,11 +156,11 @@ func cancelRunRecordError(err error) error {
 }
 
 // readCancelRunState re-reads the durable run record in a journaled step.
-func (s *AppControl) readCancelRunState(ctx restate.Context, tk tenancy.Key, runID string) (cancelRunState, error) {
+func (h *heldCanceller) readCancelRunState(ctx restate.Context, tk tenancy.Key, runID string) (cancelRunState, error) {
 	return restate.Run(ctx, func(rc restate.RunContext) (cancelRunState, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		rec, err := s.Records.Get(cctx, tk, runID)
+		rec, err := h.Records.Get(cctx, tk, runID)
 		if errors.Is(err, runrecord.ErrNotFound) {
 			return cancelRunState{}, nil
 		}
@@ -303,7 +303,7 @@ func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup ca
 	// Step 3: re-read the run record after the cancel is written. The run may
 	// have moved on to a new pending approval between the lookup and now; that
 	// approval must be cancelled too rather than left open until its timeout.
-	current, stateErr := s.readCancelRunState(ctx, in.TK, lookup.RunID)
+	current, stateErr := s.held().readCancelRunState(ctx, in.TK, lookup.RunID)
 	if stateErr != nil {
 		return "", stateErr
 	}
@@ -315,7 +315,7 @@ func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup ca
 		return appcontrols.Stale, nil
 	case runrecord.StateCancelled:
 		if repeat {
-			if err := s.reemitRunStopped(ctx, in.TK, lookup.RunID); err != nil {
+			if err := s.held().reemitRunStopped(ctx, in.TK, lookup.RunID); err != nil {
 				return "", err
 			}
 		}
@@ -325,7 +325,7 @@ func (s *AppControl) finishCancel(ctx restate.Context, in CancelInput, lookup ca
 		if pending == "" {
 			pending = lookup.PendingApproval
 		}
-		return s.cancelHeld(ctx, in.TK, in.AT, lookup.RunID, objKey, author, runsignals.ReasonStoppedByApp, pending)
+		return s.held().cancelHeld(ctx, in.TK, in.AT, lookup.RunID, objKey, author, runsignals.ReasonStoppedByApp, pending)
 	case runrecord.StateRunning:
 		return s.cancelRunning(ctx, in.TK, in.AT, lookup.RunID, objKey, author, current.PendingApproval, lookup.PendingApproval)
 	default:
@@ -352,7 +352,7 @@ func (s *AppControl) repeatOnCancelled(ctx restate.Context, in CancelInput, runI
 		return "", err
 	}
 	if peek == appcontrols.Repeat {
-		if err := s.reemitRunStopped(ctx, in.TK, runID); err != nil {
+		if err := s.held().reemitRunStopped(ctx, in.TK, runID); err != nil {
 			return "", err
 		}
 	}
@@ -365,11 +365,11 @@ func (s *AppControl) repeatOnCancelled(ctx restate.Context, in CancelInput, runI
 // whose approval is still pending or held get nothing: the reason is never
 // guessed, and approval_resolved must come first. The signal id is fixed per
 // run, so a run_stopped already queued makes this a no-op.
-func (s *AppControl) reemitRunStopped(ctx restate.Context, tk tenancy.Key, runID string) error {
+func (h *heldCanceller) reemitRunStopped(ctx restate.Context, tk tenancy.Key, runID string) error {
 	reason, err := restate.Run(ctx, func(rc restate.RunContext) (string, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		rec, err := s.Records.Get(cctx, tk, runID)
+		rec, err := h.Records.Get(cctx, tk, runID)
 		if errors.Is(err, runrecord.ErrNotFound) {
 			return "", nil
 		}
@@ -380,7 +380,7 @@ func (s *AppControl) reemitRunStopped(ctx restate.Context, tk tenancy.Key, runID
 			return "", nil
 		}
 		if rec.PendingApproval != "" {
-			open, err := s.approvalOpen(cctx, tk, runID, rec.PendingApproval)
+			open, err := h.approvalOpen(cctx, tk, runID, rec.PendingApproval)
 			if err != nil || open {
 				return "", err
 			}
@@ -411,13 +411,13 @@ func (s *AppControl) reemitRunStopped(ctx restate.Context, tk tenancy.Key, runID
 // approvalOpen reports whether a run's approval is still pending or held. With
 // no approval store configured it answers open, so nothing is re-sent ahead of
 // an unresolved approval. A missing record is not open.
-func (s *AppControl) approvalOpen(ctx context.Context, tk tenancy.Key, runID, approvalID string) (bool, error) {
-	store := s.Approvals
+func (h *heldCanceller) approvalOpen(ctx context.Context, tk tenancy.Key, runID, approvalID string) (bool, error) {
+	store := h.Approvals
 	if store == nil {
-		if s.JS == nil {
+		if h.JS == nil {
 			return true, nil
 		}
-		opened, err := approvalstate.Open(ctx, s.JS)
+		opened, err := approvalstate.Open(ctx, h.JS)
 		if err != nil {
 			return false, err
 		}
@@ -439,10 +439,11 @@ func (s *AppControl) approvalOpen(ctx context.Context, tk tenancy.Key, runID, ap
 
 // cancelHeld cancels a held run's approval (held -> cancelled through
 // Transition) and discards its sealed state with the owner-free Discard. The
-// held run has ended, so this handler emits its last signals in the same
+// held run has ended, so the canceller emits its last signals in the same
 // Transition, in order: approval_resolved{cancelled}, then run_stopped with
-// stopReason (stopped_by_app for cancel_run, thread_ended for end_thread).
-func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, objKey, author, stopReason, approvalID string) (appcontrols.Result, error) {
+// stopReason (stopped_by_app for cancel_run, thread_ended for end_thread,
+// stopped_by_operator for Run/Cancel).
+func (h *heldCanceller) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, objKey, author, stopReason, approvalID string) (appcontrols.Result, error) {
 	if approvalID != "" {
 		approvalKey, keyErr := approvalstate.Key(tk, runID, approvalID)
 		if keyErr != nil {
@@ -480,7 +481,7 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 	won, err := restate.Run(ctx, func(rc restate.RunContext) (bool, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		return s.Records.SetCancelled(cctx, tk, runID, runrecord.StateHeld, stopReason)
+		return h.Records.SetCancelled(cctx, tk, runID, runrecord.StateHeld, stopReason)
 	})
 	if err != nil {
 		return "", fmt.Errorf("app control: cancel held run record: %w", err)
@@ -494,22 +495,22 @@ func (s *AppControl) cancelHeld(ctx restate.Context, tk tenancy.Key, at, runID, 
 		// the won Transition above already ended the run and sent its
 		// signals; a record still running (a cancel between the hold's two
 		// CASes) is ended by the run itself.
-		current, readErr := s.readCancelRunState(ctx, tk, runID)
+		current, readErr := h.readCancelRunState(ctx, tk, runID)
 		if readErr != nil {
 			return "", readErr
 		}
 		if !current.Found || current.State != runrecord.StateCancelled {
 			return appcontrols.Stale, nil
 		}
-		if err := s.discardHeld(ctx, tk, at, runID); err != nil {
+		if err := h.discardHeld(ctx, tk, at, runID); err != nil {
 			return "", err
 		}
-		if err := s.reemitRunStopped(ctx, tk, runID); err != nil {
+		if err := h.reemitRunStopped(ctx, tk, runID); err != nil {
 			return "", err
 		}
 		return appcontrols.Applied, nil
 	}
-	if err := s.discardHeld(ctx, tk, at, runID); err != nil {
+	if err := h.discardHeld(ctx, tk, at, runID); err != nil {
 		return "", err
 	}
 	if approvalID == "" {
@@ -576,7 +577,7 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 			// The approval timer moved the approval to held between the
 			// lookup and this CAS. Take the held branch so the held state and
 			// its claim do not survive an acknowledged cancel.
-			return s.cancelHeld(ctx, tk, at, runID, objKey, author, runsignals.ReasonStoppedByApp, approvalID)
+			return s.held().cancelHeld(ctx, tk, at, runID, objKey, author, runsignals.ReasonStoppedByApp, approvalID)
 		default:
 			// The approval won (for example Approve moved it to decided). The
 			// cancel record is written; the run's post-decision checks end it
@@ -586,7 +587,7 @@ func (s *AppControl) cancelRunning(ctx restate.Context, tk tenancy.Key, at, runI
 		}
 	}
 	if lost {
-		current, err := s.readCancelRunState(ctx, tk, runID)
+		current, err := s.held().readCancelRunState(ctx, tk, runID)
 		if err != nil {
 			return "", err
 		}
@@ -697,7 +698,7 @@ func (s *AppControl) cancelEndedThreadRuns(ctx restate.Context, in EndThreadInpu
 // cancelEndedThreadRun cancels one running or held run after re-reading its
 // record in a journaled step. A run that already finished is skipped.
 func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput, run endThreadRun, author string) error {
-	current, err := s.readCancelRunState(ctx, in.TK, run.Run)
+	current, err := s.held().readCancelRunState(ctx, in.TK, run.Run)
 	if err != nil {
 		return err
 	}
@@ -734,7 +735,7 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 				// is no longer this cancel's to discard.
 				return nil
 			}
-			if err := s.discardHeld(ctx, in.TK, in.AT, run.Run); err != nil {
+			if err := s.held().discardHeld(ctx, in.TK, in.AT, run.Run); err != nil {
 				return err
 			}
 			// The held run ended: its run_stopped comes from this handler.
@@ -747,7 +748,7 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 			}
 			return nil
 		}
-		if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, runsignals.ReasonThreadEnded, pending); err != nil {
+		if _, err := s.held().cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, runsignals.ReasonThreadEnded, pending); err != nil {
 			return err
 		}
 		return nil
@@ -781,7 +782,7 @@ func (s *AppControl) cancelEndedThreadRun(ctx restate.Context, in EndThreadInput
 					By:       "app",
 				})
 			case transition.Current.State == approvalstate.StateHeld:
-				if _, err := s.cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, runsignals.ReasonThreadEnded, pending); err != nil {
+				if _, err := s.held().cancelHeld(ctx, in.TK, in.AT, run.Run, objKey, author, runsignals.ReasonThreadEnded, pending); err != nil {
 					return err
 				}
 				return nil
@@ -838,22 +839,49 @@ func (s *AppControl) heldStateStore() *heldstate.Store {
 	return s.HeldStore
 }
 
+// heldCanceller is the one implementation of cancelling a held run: its held
+// approval through RunSignals/TransitionInternal, its record, its sealed state
+// and its run_stopped. AppControl's cancel_run and end_thread use it, and so
+// does Run/Cancel (the tenant's CancelRun RPC), so every canceller of a held
+// run follows the same record path.
+type heldCanceller struct {
+	Records *runrecord.Store
+	// Approvals reads approval records before run_stopped is re-sent; nil
+	// opens the store from JS.
+	Approvals *approvalstate.Store
+	// Held is the tenant's held-state store; nil opens it from JS and Keys.
+	Held *heldstate.Store
+	JS   jetstream.JetStream
+	Keys keyring.KeyManager
+}
+
+// held returns the held-run canceller over this service's stores.
+func (s *AppControl) held() *heldCanceller {
+	return &heldCanceller{
+		Records:   s.Records,
+		Approvals: s.Approvals,
+		Held:      s.heldStateStore(),
+		JS:        s.JS,
+		Keys:      s.Keys,
+	}
+}
+
 // discardHeld removes a held run's sealed state with heldstate.Discard
 // (owner-free delete), journaled so a replay after a crash finishes the job.
-func (s *AppControl) discardHeld(ctx restate.Context, tk tenancy.Key, at, run string) error {
-	if s.heldStateStore() == nil && (s.JS == nil || s.Keys == nil) {
+func (h *heldCanceller) discardHeld(ctx restate.Context, tk tenancy.Key, at, run string) error {
+	if h.Held == nil && (h.JS == nil || h.Keys == nil) {
 		return nil
 	}
 	_, err := restate.Run(ctx, func(rc restate.RunContext) (struct{}, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		store := s.heldStateStore()
+		store := h.Held
 		if store == nil {
-			keys, err := runkeys.Open(cctx, s.JS, s.Keys, tk)
+			keys, err := runkeys.Open(cctx, h.JS, h.Keys, tk)
 			if err != nil {
 				return struct{}{}, err
 			}
-			store, err = heldstate.Open(cctx, s.JS, keys, tk)
+			store, err = heldstate.Open(cctx, h.JS, keys, tk)
 			if err != nil {
 				return struct{}{}, err
 			}
