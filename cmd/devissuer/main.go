@@ -58,6 +58,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 const (
@@ -241,8 +242,10 @@ type devIssuer struct {
 	key    ed25519.PrivateKey
 	kid    string
 	issuer string
-	// appKey signs the two objects App signs; appKid names it in the JWKS.
-	appKey       *ecdsa.PrivateKey
+	// app is the dev app's ES256 signer (sdk/go/core): it signs every object
+	// App signs, the way an app built on the Go SDK does. appKid names its key
+	// in the JWKS.
+	app          *core.Signer
 	appKid       string
 	deploymentID string
 	// skills are the bundles --skills-from advertised. A token that names no
@@ -320,6 +323,10 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if err != nil {
 		return nil, err
 	}
+	app, err := core.NewSigner(appKey, appKid)
+	if err != nil {
+		return nil, fmt.Errorf("devissuer: app signer: %w", err)
+	}
 	advertised, cleanup, err := loadAdvertisedSkills(cfg.SkillsFrom)
 	if err != nil {
 		return nil, err
@@ -328,7 +335,7 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 		key:          key,
 		kid:          kid,
 		issuer:       cfg.Issuer,
-		appKey:       appKey,
+		app:          app,
 		appKid:       appKid,
 		deploymentID: cfg.DeploymentID,
 		skills:       advertised,
@@ -569,23 +576,20 @@ func validInputName(name string) bool {
 	return true
 }
 
-// serveJWKS publishes both public keys: the Ed25519 key that signs run tokens
-// and the ES256 key that signs the objects App signs. The runtime tells them
-// apart by kid and typ.
+// serveJWKS publishes both public keys: the Ed25519 key that signs legacy run
+// tokens and the ES256 key that signs the objects App signs, as the SDK
+// signer's JWK. The runtime tells them apart by kid and typ.
 func (d *devIssuer) serveJWKS(w http.ResponseWriter, _ *http.Request) {
-	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-		{
+	set := struct {
+		Keys []any `json:"keys"`
+	}{Keys: []any{
+		jose.JSONWebKey{
 			Key:       d.key.Public(),
 			KeyID:     d.kid,
 			Algorithm: string(jose.EdDSA),
 			Use:       "sig",
 		},
-		{
-			Key:       &d.appKey.PublicKey,
-			KeyID:     d.appKid,
-			Algorithm: string(jose.ES256),
-			Use:       "sig",
-		},
+		d.app.JWK(),
 	}}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -676,41 +680,6 @@ type settingsResponse struct {
 	SettingsVersion uint64 `json:"settings_version"`
 }
 
-// devSettings is the wire form of the settings document, by contract name.
-type devSettings struct {
-	Iss                 string            `json:"iss"`
-	Aud                 string            `json:"aud"`
-	IAT                 int64             `json:"iat"`
-	Thread              string            `json:"thread"`
-	Tenant              string            `json:"tenant"`
-	Space               string            `json:"space"`
-	Owner               string            `json:"owner"`
-	SettingsVersion     uint64            `json:"settings_version"`
-	Ceiling             devLabel          `json:"ceiling"`
-	Limits              devLimits         `json:"limits"`
-	ApprovalWaitSeconds uint32            `json:"approval_wait_seconds"`
-	ApprovalHoldSeconds uint32            `json:"approval_hold_seconds"`
-	Ctx                 map[string]string `json:"ctx,omitempty"`
-	ModelPolicy         devModelPolicy    `json:"model_policy"`
-}
-
-type devLabel struct {
-	Level        string   `json:"level"`
-	Compartments []string `json:"compartments"`
-}
-
-type devLimits struct {
-	ModelCalls         uint32 `json:"model_calls"`
-	Seconds            uint32 `json:"seconds"`
-	MaxApprovalsPerRun uint32 `json:"max_approvals_per_run"`
-	MaxRunSeconds      uint32 `json:"max_run_seconds"`
-}
-
-type devModelPolicy struct {
-	AllowedClasses []string `json:"allowed_classes"`
-	AllowedModels  []string `json:"allowed_models"`
-}
-
 // serveSettings signs one thread's first settings document. It is the dev
 // issuer standing in for App; the runtime's CreateThread verifies it exactly as
 // it verifies App's.
@@ -744,17 +713,17 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	payload, err := json.Marshal(devSettings{
-		Iss:             d.issuer,
-		Aud:             d.deploymentID,
-		IAT:             time.Now().Unix(),
-		Thread:          req.Thread,
-		Tenant:          req.Tenant,
-		Space:           req.Space,
-		Owner:           req.Owner,
-		SettingsVersion: version,
-		Ceiling:         devLabel{Level: devCeilingLevel, Compartments: []string{}},
-		Limits: devLimits{
+	raw, err := d.app.Sign(core.TypThreadSettings, core.Settings{
+		Iss:     d.issuer,
+		Aud:     d.deploymentID,
+		IAT:     time.Now().Unix(),
+		Thread:  req.Thread,
+		Tenant:  req.Tenant,
+		Space:   req.Space,
+		Owner:   req.Owner,
+		Version: version,
+		Ceiling: core.Label{Level: devCeilingLevel, Compartments: []string{}},
+		Limits: core.Limits{
 			ModelCalls:         200,
 			Seconds:            1800,
 			MaxApprovalsPerRun: 10,
@@ -765,16 +734,10 @@ func (d *devIssuer) serveSettings(w http.ResponseWriter, r *http.Request) {
 		// hold an approval (design §12.1); a positive hold would be refused.
 		ApprovalHoldSeconds: 0,
 		Ctx:                 req.Ctx,
-		ModelPolicy: devModelPolicy{
+		ModelPolicy: core.ModelPolicy{
 			AllowedClasses: []string{"MODEL_CLASS_LOCAL", "MODEL_CLASS_PUBLIC"},
-			AllowedModels:  []string{},
 		},
 	})
-	if err != nil {
-		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
-		return
-	}
-	raw, err := d.signApp("app-thread-settings+jwt", payload)
 	if err != nil {
 		http.Error(w, "cannot sign a settings document", http.StatusInternalServerError)
 		return
@@ -803,22 +766,6 @@ type messageRequest struct {
 	Inputs          string `json:"inputs"`
 	Messages        string `json:"messages"`
 	Outputs         string `json:"outputs"`
-}
-
-// devMessage is the wire form of a message token.
-type devMessage struct {
-	Iss             string `json:"iss"`
-	Aud             string `json:"aud"`
-	Sub             string `json:"sub"`
-	Tenant          string `json:"tenant"`
-	Thread          string `json:"thread"`
-	SettingsVersion uint64 `json:"settings_version"`
-	Inputs          string `json:"inputs,omitempty"`
-	Messages        string `json:"messages"`
-	Outputs         string `json:"outputs,omitempty"`
-	JTI             string `json:"jti"`
-	IAT             int64  `json:"iat"`
-	EXP             int64  `json:"exp"`
 }
 
 // serveMessage signs one message token for SendMessage. jti is fresh for every
@@ -871,7 +818,7 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	expires := now.Add(messageTTL)
-	payload, err := json.Marshal(devMessage{
+	raw, err := d.app.Sign(core.TypMessage, core.MessageToken{
 		Iss:             d.issuer,
 		Aud:             d.deploymentID,
 		Sub:             req.User,
@@ -889,11 +836,6 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
 		return
 	}
-	raw, err := d.signApp("app-message+jwt", payload)
-	if err != nil {
-		http.Error(w, "cannot mint a message token", http.StatusInternalServerError)
-		return
-	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -905,30 +847,6 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		return
 	}
-}
-
-// signApp produces a compact ES256 JWS with the contract's typ header. A
-// settings document and a message token differ only by typ, so the runtime's
-// verifier can never accept one as the other.
-func (d *devIssuer) signApp(typ string, payload []byte) (string, error) {
-	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.ES256, Key: d.appKey},
-		(&jose.SignerOptions{}).
-			WithType(jose.ContentType(typ)).
-			WithHeader("kid", d.appKid),
-	)
-	if err != nil {
-		return "", fmt.Errorf("devissuer: app signer: %w", err)
-	}
-	signed, err := signer.Sign(payload)
-	if err != nil {
-		return "", fmt.Errorf("devissuer: sign app object: %w", err)
-	}
-	raw, err := signed.CompactSerialize()
-	if err != nil {
-		return "", fmt.Errorf("devissuer: serialize app object: %w", err)
-	}
-	return raw, nil
 }
 
 // advertisedFor returns the skills a token should carry. With --skills-from,

@@ -8,6 +8,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/sdk/go/core"
 )
 
 const (
@@ -27,17 +28,6 @@ type watchRequest struct {
 	Run    string `json:"run"`
 }
 
-// devWatch is the wire form of an app-watch+jwt token (§2.2).
-type devWatch struct {
-	Iss    string `json:"iss"`
-	Aud    string `json:"aud"`
-	Tenant string `json:"tenant"`
-	Run    string `json:"run"`
-	JTI    string `json:"jti"`
-	IAT    int64  `json:"iat"`
-	EXP    int64  `json:"exp"`
-}
-
 // approvalRequest asks for one approval command. Thread is App's thread id,
 // mjti the jti of the message token that started the run, and action_hash the
 // hash from the run's approval.requested event.
@@ -53,25 +43,6 @@ type approvalRequest struct {
 	Confirmation string `json:"confirmation"`
 }
 
-// devApproval is the wire form of an app-approval+jwt command (§9). It has no
-// nbf: the runtime refuses one as an unknown member.
-type devApproval struct {
-	Iss          string `json:"iss"`
-	Aud          string `json:"aud"`
-	Tenant       string `json:"tenant"`
-	Thread       string `json:"thread"`
-	MJTI         string `json:"mjti"`
-	Run          string `json:"run"`
-	Approval     string `json:"approval"`
-	ActionHash   string `json:"action_hash"`
-	Approver     string `json:"approver"`
-	Decision     string `json:"decision"`
-	Confirmation string `json:"confirmation"`
-	JTI          string `json:"jti"`
-	IAT          int64  `json:"iat"`
-	EXP          int64  `json:"exp"`
-}
-
 // controlRequest asks for one control command. The dev issuer signs only the
 // two thread actions the CLI offers: cancel_run (with the run's mjti) and
 // end_thread.
@@ -80,27 +51,6 @@ type controlRequest struct {
 	Action string `json:"action"`
 	Thread string `json:"thread"`
 	MJTI   string `json:"mjti"`
-}
-
-// devControlTarget is the wire form of a thread control target (§10, §10a).
-type devControlTarget struct {
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
-	MJTI string `json:"mjti,omitempty"`
-}
-
-// devControl is the wire form of an app-control+jwt command (§10).
-type devControl struct {
-	Iss     string           `json:"iss"`
-	Aud     string           `json:"aud"`
-	Tenant  string           `json:"tenant"`
-	Action  string           `json:"action"`
-	Target  devControlTarget `json:"target"`
-	Seq     int64            `json:"seq"`
-	Decided int64            `json:"decided"`
-	JTI     string           `json:"jti"`
-	IAT     int64            `json:"iat"`
-	EXP     int64            `json:"exp"`
 }
 
 // decodeStrict reads one bounded JSON body that names only known fields.
@@ -123,8 +73,9 @@ func writeSigned(w http.ResponseWriter, raw, jti string, expires time.Time, ttl 
 	})
 }
 
-// signFresh marshals the payload built for a fresh jti and time, signs it with
-// typ and answers it. build gets the jti, iat and exp to put in the object.
+// signFresh signs the payload built for a fresh jti and time with the SDK
+// signer under typ and answers it. build gets the jti, iat and exp to put in
+// the object.
 func (d *devIssuer) signFresh(w http.ResponseWriter, typ string, ttl time.Duration, build func(jti string, now, exp time.Time) any) {
 	jti, err := newJTI()
 	if err != nil {
@@ -133,12 +84,7 @@ func (d *devIssuer) signFresh(w http.ResponseWriter, typ string, ttl time.Durati
 	}
 	now := time.Now()
 	expires := now.Add(ttl)
-	payload, err := json.Marshal(build(jti, now, expires))
-	if err != nil {
-		http.Error(w, "cannot sign the object", http.StatusInternalServerError)
-		return
-	}
-	raw, err := d.signApp(typ, payload)
+	raw, err := d.app.Sign(typ, build(jti, now, expires))
 	if err != nil {
 		http.Error(w, "cannot sign the object", http.StatusInternalServerError)
 		return
@@ -162,8 +108,8 @@ func (d *devIssuer) serveWatch(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "run must be a valid identifier")
 		return
 	}
-	d.signFresh(w, "app-watch+jwt", watchTTL, func(jti string, now, exp time.Time) any {
-		return devWatch{
+	d.signFresh(w, core.TypWatch, watchTTL, func(jti string, now, exp time.Time) any {
+		return core.WatchToken{
 			Iss: d.issuer, Aud: d.deploymentID,
 			Tenant: req.Tenant, Run: req.Run,
 			JTI: jti, IAT: now.Unix(), EXP: exp.Unix(),
@@ -207,8 +153,8 @@ func (d *devIssuer) serveApproval(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "confirmation must be printable ASCII of at most 200 characters")
 		return
 	}
-	d.signFresh(w, "app-approval+jwt", commandTTL, func(jti string, now, exp time.Time) any {
-		return devApproval{
+	d.signFresh(w, core.TypApproval, commandTTL, func(jti string, now, exp time.Time) any {
+		return core.Approval{
 			Iss: d.issuer, Aud: d.deploymentID,
 			Tenant: req.Tenant, Thread: req.Thread, MJTI: req.MJTI,
 			Run: req.Run, Approval: req.Approval, ActionHash: req.ActionHash,
@@ -250,12 +196,12 @@ func (d *devIssuer) serveControl(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "action must be cancel_run or end_thread")
 		return
 	}
-	d.signFresh(w, "app-control+jwt", commandTTL, func(jti string, now, exp time.Time) any {
-		return devControl{
+	d.signFresh(w, core.TypControl, commandTTL, func(jti string, now, exp time.Time) any {
+		return core.Control{
 			Iss: d.issuer, Aud: d.deploymentID,
 			Tenant: req.Tenant, Action: req.Action,
-			Target:  devControlTarget{Kind: "thread", ID: req.Thread, MJTI: req.MJTI},
-			Seq:     now.UnixMilli(),
+			Target:  core.ControlTarget{Kind: "thread", ID: req.Thread, MJTI: req.MJTI},
+			Seq:     uint64(now.UnixMilli()), // #nosec G115 -- the clock is after 1970.
 			Decided: now.Unix(),
 			JTI:     jti, IAT: now.Unix(), EXP: exp.Unix(),
 		}
