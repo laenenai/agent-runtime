@@ -32,9 +32,20 @@ type logSink struct {
 // correlation id (and, for stdout, the trace and span ids), then fans the record
 // out to each sink. The allow-list is applied once, so a drop is counted once
 // even when both sinks are active.
+//
+// The run id and the at_ thread key (idLogKeys) leave only on DEBUG lines (R3
+// Task 16h): an id bound with With is held back (ids) and added to a record
+// only at DEBUG, and one on the record or in a group is dropped above DEBUG.
 type logHandler struct {
 	sinks []logSink
+	ids   []slog.Attr
 }
+
+// idLogKeys are the allowed log keys that carry a run id or an at_ thread
+// key. They appear on DEBUG lines only; INFO and above, which reach shared log
+// storage, correlate through trace_id and correlation_id instead (the run
+// span carries the run id and thread).
+var idLogKeys = map[string]bool{"run": true, "at": true, AttrRunID: true, AttrThread: true}
 
 // NewLogHandler wraps next so the log record carries trace_id, span_id and
 // correlation_id when they are present in the context, and so every attribute
@@ -76,6 +87,9 @@ func (h *logHandler) Handle(ctx context.Context, r slog.Record) error {
 	var errs []error
 	for _, s := range h.sinks {
 		rec := r.Clone()
+		if r.Level <= slog.LevelDebug {
+			rec.AddAttrs(h.ids...)
+		}
 		addLogContextAttrs(ctx, &rec, s.traceAttrs)
 		if err := s.next.Handle(ctx, rec); err != nil {
 			errs = append(errs, err)
@@ -91,10 +105,15 @@ func (h *logHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		return h
 	}
 	kept := make([]slog.Attr, 0, len(attrs))
+	ids := append([]slog.Attr{}, h.ids...)
 	var dropped int64
 	for _, a := range attrs {
-		fa, n := filterLogAttr(a)
+		fa, n := filterLogAttr(a, slog.LevelDebug)
 		dropped += n
+		if idLogKeys[fa.Key] && fa.Value.Kind() != slog.KindGroup {
+			ids = append(ids, fa)
+			continue
+		}
 		kept = append(kept, fa)
 	}
 	if dropped > 0 {
@@ -104,7 +123,7 @@ func (h *logHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	for i, s := range h.sinks {
 		sinks[i] = logSink{next: s.next.WithAttrs(kept), traceAttrs: s.traceAttrs}
 	}
-	return &logHandler{sinks: sinks}
+	return &logHandler{sinks: sinks, ids: ids}
 }
 
 // WithGroup returns a handler that nests subsequent attrs under name in every
@@ -117,7 +136,7 @@ func (h *logHandler) WithGroup(name string) slog.Handler {
 	for i, s := range h.sinks {
 		sinks[i] = logSink{next: s.next.WithGroup(name), traceAttrs: s.traceAttrs}
 	}
-	return &logHandler{sinks: sinks}
+	return &logHandler{sinks: sinks, ids: h.ids}
 }
 
 // addLogContextAttrs adds the ids from ctx to r. The stdout sink gets trace_id
@@ -145,18 +164,21 @@ func addLogContextAttrs(ctx context.Context, r *slog.Record, withTrace bool) {
 func filterLogRecord(ctx context.Context, r slog.Record) slog.Record {
 	kept := make([]slog.Attr, 0, r.NumAttrs())
 	var dropped int64
+	changed := false
 	r.Attrs(func(a slog.Attr) bool {
-		fa, n := filterLogAttr(a)
+		fa, n := filterLogAttr(a, r.Level)
 		dropped += n
 		if fa.Key != "" || fa.Value.Kind() == slog.KindGroup {
 			kept = append(kept, fa)
+		} else if a.Key != "" {
+			changed = true
 		}
 		return true
 	})
 	if dropped > 0 {
 		addLogRedacted(ctx, dropped)
 	}
-	if dropped == 0 {
+	if dropped == 0 && !changed {
 		return r
 	}
 	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
@@ -165,8 +187,10 @@ func filterLogRecord(ctx context.Context, r slog.Record) slog.Record {
 }
 
 // filterLogAttr filters one attribute, recursing into groups. It returns the
-// kept attribute and how many attributes were dropped.
-func filterLogAttr(a slog.Attr) (slog.Attr, int64) {
+// kept attribute and how many attributes were dropped. An id attribute
+// (idLogKeys) above DEBUG is dropped too, without counting as a redaction: it
+// is allowed, only not at that level.
+func filterLogAttr(a slog.Attr, level slog.Level) (slog.Attr, int64) {
 	if a.Value.Kind() == slog.KindGroup {
 		members := a.Value.Group()
 		if !Allowed(SignalLogs, a.Key) {
@@ -178,7 +202,7 @@ func filterLogAttr(a slog.Attr) (slog.Attr, int64) {
 		kept := make([]slog.Attr, 0, len(members))
 		var dropped int64
 		for _, m := range members {
-			fm, n := filterLogAttr(m)
+			fm, n := filterLogAttr(m, level)
 			dropped += n
 			if fm.Key != "" || fm.Value.Kind() == slog.KindGroup {
 				kept = append(kept, fm)
@@ -191,6 +215,9 @@ func filterLogAttr(a slog.Attr) (slog.Attr, int64) {
 	}
 	if !Allowed(SignalLogs, a.Key) {
 		return slog.Attr{}, 1
+	}
+	if idLogKeys[a.Key] && level > slog.LevelDebug {
+		return slog.Attr{}, 0
 	}
 	return a, 0
 }

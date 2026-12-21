@@ -1420,8 +1420,14 @@ func traceIDFromContext(ctx context.Context) string {
 // a line already written by an earlier attempt is not repeated while the SDK
 // replays the journal. logCtx supplies the trace, span and correlation ids; the
 // attrs must be allow-listed ids or enums, never content.
+//
+// The INFO line reaches shared log storage, so the process's log handler
+// drops its run id and at_ thread key (R3 Task 16h: they leave on DEBUG lines
+// only); it correlates through trace_id and correlation_id. The same line at
+// DEBUG keeps the ids for local diagnosis.
 func runLog(logCtx context.Context, rc restate.Context, msg string, attrs ...slog.Attr) {
 	rc.Log().LogAttrs(logCtx, slog.LevelInfo, msg, attrs...)
+	rc.Log().LogAttrs(logCtx, slog.LevelDebug, msg, attrs...)
 }
 
 // runLogAttrs identifies a run in its log lines: the run id and, for a App

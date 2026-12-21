@@ -92,14 +92,16 @@ func TestStdoutLogFilter(t *testing.T) {
 
 	var buf bytes.Buffer
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(&buf, nil)))
-	logger.Info("stdout", "prompt", "secret", "run", "run-1")
+	// "app" is an allowed key; "run" is allowed only at DEBUG since R3 Task
+	// 16h (TestNoRunOrThreadIDsAboveDebug).
+	logger.Info("stdout", "prompt", "secret", "app", "kin")
 
 	fields := decodeLogLine(t, buf.Bytes())
 	if _, ok := fields["prompt"]; ok {
 		t.Errorf("stdout log line carries prompt: %v", fields)
 	}
-	if got := fields["run"]; got != "run-1" {
-		t.Errorf("run = %v, want %q", got, "run-1")
+	if got := fields["app"]; got != "kin" {
+		t.Errorf("app = %v, want %q", got, "kin")
 	}
 
 	var rm metricdata.ResourceMetrics
@@ -151,7 +153,7 @@ func TestOTLPLogFilter(t *testing.T) {
 	t.Setenv("OTEL_LOGS_EXPORTER", "otlp")
 	telemetry.InstallLogger("test")
 
-	slog.Default().Info("exported", "prompt", "secret", "run", "run-1")
+	slog.Default().Info("exported", "prompt", "secret", "app", "kin")
 
 	records := exp.snapshot()
 	if len(records) != 1 {
@@ -165,8 +167,8 @@ func TestOTLPLogFilter(t *testing.T) {
 	if _, ok := attrs["prompt"]; ok {
 		t.Errorf("exported log record carries prompt: %v", attrs)
 	}
-	if v, ok := attrs["run"]; !ok || v.AsString() != "run-1" {
-		t.Errorf("exported run = %v, want %q", attrs["run"], "run-1")
+	if v, ok := attrs["app"]; !ok || v.AsString() != "kin" {
+		t.Errorf("exported app = %v, want %q", attrs["app"], "kin")
 	}
 	for key := range attrs {
 		if !telemetry.Allowed(telemetry.SignalLogs, key) {

@@ -473,8 +473,10 @@ func TestRunLogsCarryTraceContext(t *testing.T) {
 		}
 	}
 	if f := seen["run finished"]; f != nil {
-		if f["run"] != runID || f[telemetry.AttrOutcome] != string(telemetry.OutcomeFinal) {
-			t.Errorf("run finished = %v, want run %s and outcome %s", f, runID, telemetry.OutcomeFinal)
+		// R3 Task 16h: the INFO line carries no run id or at_ key; it
+		// correlates through correlation_id (checked above) and trace_id.
+		if _, named := f["run"]; named || f["at"] != nil || f[telemetry.AttrOutcome] != string(telemetry.OutcomeFinal) {
+			t.Errorf("run finished = %v, want outcome %s and no run or at", f, telemetry.OutcomeFinal)
 		}
 	}
 	if f := seen["run step finished"]; f != nil && f[telemetry.AttrStep] == nil {
