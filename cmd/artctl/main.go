@@ -249,11 +249,11 @@ func controlCmd(
 func chatCmd(args []string) error {
 	fs := flag.NewFlagSet("artctl chat", flag.ContinueOnError)
 	api := fs.String("api", "http://localhost:8088", "API gateway base URL")
-	issuer := fs.String("issuer", "http://127.0.0.1:18095", "dev issuer that mints this client's run tokens")
-	tenant := fs.String("tenant", "dev", "tenant the run token names")
-	user := fs.String("user", "dev", "user the run token names")
-	space := fs.String("space", "dev", "space the run token names")
-	roles := fs.String("roles", "member", "comma-separated roles the run token carries")
+	issuer := fs.String("issuer", "http://127.0.0.1:18095", "dev issuer that signs this client's app objects")
+	tenant := fs.String("tenant", "dev", "tenant the signed objects name")
+	user := fs.String("user", "dev", "user (and approver) the signed objects name")
+	space := fs.String("space", "dev", "space the thread belongs to")
+	roles := fs.String("roles", "member", "comma-separated roles of the legacy run token /get still uses")
 	thread := fs.String("thread", "", "thread ID to continue (default: a new one)")
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
 	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
@@ -292,9 +292,12 @@ func chatCmd(args []string) error {
 		},
 		os.Stdin,
 		os.Stdout,
-		v1connect.NewThreadServiceClient(hc, *api),
-		v1connect.NewRunServiceClient(hc, *api),
-		threadsv1connect.NewThreadServiceClient(hc, *api),
+		chat.Clients{
+			Threads: v1connect.NewThreadServiceClient(hc, *api),
+			Runs:    v1connect.NewRunServiceClient(hc, *api),
+			App:     threadsv1connect.NewThreadServiceClient(hc, *api),
+			Control: v1connect.NewControlServiceClient(hc, *api),
+		},
 	)
 }
 

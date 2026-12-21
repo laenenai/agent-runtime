@@ -36,12 +36,31 @@ import (
 // has its own request and response types.
 type fakeAppThreads struct{ *fakeThreads }
 
-// ListModels implements the App ThreadService's deployment-catalog call.
+// ListModels implements the App ThreadService's deployment-catalog call from
+// the fake's model list. It records the Authorization header: the app path
+// carries none.
 func (f *fakeAppThreads) ListModels(
-	context.Context,
-	*connect.Request[threadsv1.ListModelsRequest],
+	_ context.Context,
+	req *connect.Request[threadsv1.ListModelsRequest],
 ) (*connect.Response[threadsv1.ListModelsResponse], error) {
-	return connect.NewResponse(&threadsv1.ListModelsResponse{}), nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listAuths = append(f.listAuths, req.Header().Get("Authorization"))
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	models := make([]*threadsv1.ModelInfo, 0, len(f.models))
+	for _, name := range f.models {
+		models = append(models, &threadsv1.ModelInfo{
+			Name:      name,
+			Class:     threadsv1.ModelClass_MODEL_CLASS_LOCAL,
+			Available: name != f.unavailable,
+		})
+	}
+	return connect.NewResponse(&threadsv1.ListModelsResponse{
+		Models:       models,
+		DefaultModel: f.defaultModel,
+	}), nil
 }
 
 // fakeThreads records every SendMessage request.
@@ -57,11 +76,14 @@ type fakeThreads struct {
 	models       []string
 	defaultModel string
 	listErr      error
-	artifacts    map[string][]byte
-	get          *v1.GetArtifactRequest
-	getErr       error
-	ended        []string
-	endErr       error
+	// unavailable is a model the catalog lists as not available.
+	unavailable string
+	listAuths   []string
+	artifacts   map[string][]byte
+	get         *v1.GetArtifactRequest
+	getErr      error
+	ended       []string
+	endErr      error
 	// createdSettings is every settings document CreateThread received.
 	createdSettings []string
 }
@@ -257,6 +279,14 @@ type fakeRuns struct {
 	cancel   context.CancelFunc
 	canceled []string
 	answered []approvalAnswer
+	// watchAuths is the Authorization header of every WatchRun; approveAuths
+	// and appApprovals are every Approve's header and app_approval.
+	watchAuths   []string
+	approveAuths []string
+	appApprovals []string
+	// controls is every ApplyAppControl command; controlResult answers them.
+	controls      []string
+	controlResult v1.ApplyAppControlResponse_Result
 	// requireConfirmation, when set, makes Approve refuse any other
 	// confirmation the way the gateway does.
 	requireConfirmation string
@@ -272,9 +302,12 @@ type approvalAnswer struct {
 
 func (f *fakeRuns) WatchRun(
 	ctx context.Context,
-	_ *connect.Request[v1.WatchRunRequest],
+	req *connect.Request[v1.WatchRunRequest],
 	stream *connect.ServerStream[v1.RunEvent],
 ) error {
+	f.mu.Lock()
+	f.watchAuths = append(f.watchAuths, req.Header().Get("Authorization"))
+	f.mu.Unlock()
 	for _, e := range f.events {
 		if err := stream.Send(e); err != nil {
 			return err
@@ -322,6 +355,8 @@ func (f *fakeRuns) Approve(
 		approved:     req.Msg.GetApproved(),
 		confirmation: req.Msg.GetConfirmation(),
 	})
+	f.approveAuths = append(f.approveAuths, req.Header().Get("Authorization"))
+	f.appApprovals = append(f.appApprovals, req.Msg.GetAppApproval())
 	if want := f.requireConfirmation; want != "" && req.Msg.GetApproved() && req.Msg.GetConfirmation() != want {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("confirmation does not match"))
 	}
@@ -332,6 +367,72 @@ func (f *fakeRuns) cancelledRuns() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.canceled...)
+}
+
+func (f *fakeRuns) controlCommands() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.controls...)
+}
+
+// fakeControl is the ControlService: it records ApplyAppControl commands on
+// the test's fakeRuns.
+type fakeControl struct {
+	v1connect.UnimplementedControlServiceHandler
+	runs *fakeRuns
+}
+
+func (f *fakeControl) ApplyAppControl(
+	_ context.Context,
+	req *connect.Request[v1.ApplyAppControlRequest],
+) (*connect.Response[v1.ApplyAppControlResponse], error) {
+	f.runs.mu.Lock()
+	defer f.runs.mu.Unlock()
+	f.runs.controls = append(f.runs.controls, req.Msg.GetCommand())
+	result := f.runs.controlResult
+	if result == v1.ApplyAppControlResponse_RESULT_UNSPECIFIED {
+		result = v1.ApplyAppControlResponse_RESULT_APPLIED
+	}
+	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: result}), nil
+}
+
+// issuerRequest is one request the shared test issuer answered.
+type issuerRequest struct {
+	path string
+	body map[string]any
+}
+
+// issuerRecorder is what TestMain's issuer saw since the last newClients.
+type issuerRecorder struct {
+	mu       sync.Mutex
+	requests []issuerRequest
+}
+
+var issuerLog issuerRecorder
+
+func (l *issuerRecorder) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.requests = nil
+}
+
+func (l *issuerRecorder) add(req issuerRequest) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.requests = append(l.requests, req)
+}
+
+// at returns the bodies of every request to path, in order.
+func (l *issuerRecorder) at(path string) []map[string]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []map[string]any
+	for _, r := range l.requests {
+		if r.path == path {
+			out = append(out, r.body)
+		}
+	}
+	return out
 }
 
 func (f *fakeRuns) answers() []approvalAnswer {
@@ -353,11 +454,24 @@ func TestMain(m *testing.M) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/input" {
+			var body map[string]any
+			_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body)
+			issuerLog.add(issuerRequest{path: r.URL.Path, body: body})
+		}
 		switch r.URL.Path {
 		case "/settings":
 			_, _ = io.WriteString(w, `{"settings":"test-settings","settings_version":1}`)
-		case "/token", "/message":
-			_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+		case "/token":
+			_, _ = io.WriteString(w, `{"token":"run-token","expires_in":900}`)
+		case "/message":
+			_, _ = io.WriteString(w, `{"token":"test-token","jti":"mjti-test","expires_in":900}`)
+		case "/watch":
+			_, _ = io.WriteString(w, `{"token":"watch-token","jti":"wjti","expires_in":60}`)
+		case "/approval":
+			_, _ = io.WriteString(w, `{"token":"approval-token","jti":"ajti","expires_in":300}`)
+		case "/control":
+			_, _ = io.WriteString(w, `{"token":"control-token","jti":"cjti","expires_in":300}`)
 		case "/input":
 			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			if err != nil {
@@ -445,6 +559,8 @@ func (f *fakeIssuer) start(t *testing.T) string {
 				"token":      fmt.Sprintf("token-%d", n),
 				"expires_in": 900,
 			})
+		case "/watch":
+			_, _ = io.WriteString(w, `{"token":"watch-token","jti":"wjti","expires_in":60}`)
 		case "/grant":
 			f.mu.Lock()
 			grant := f.grant
@@ -475,23 +591,23 @@ func (f *fakeIssuer) settingsRequests() int {
 	return f.settings
 }
 
-// TestChatFetchesTokenPerMessage proves the CLI asks the issuer for a fresh run
-// token for every message it sends, and that each request carries the thread,
-// tenant, space and roles the token must prove. One token per message is a
+// TestChatFetchesTokenPerMessage proves the CLI asks the issuer for a fresh
+// message token for every message it sends, and that each request carries the
+// thread, tenant, space and settings version the token must prove. One token per message is a
 // correctness requirement, not a nicety: the gateway records every jti, so a
 // reused token is a replay.
 func TestChatFetchesTokenPerMessage(t *testing.T) {
 	threads := &fakeThreads{}
 	testIssuer := &fakeIssuer{}
 	apiIssuer := testIssuer.start(t)
-	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
 
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = apiIssuer
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\nagain\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -544,13 +660,13 @@ func TestChatSendsMessagesDigest(t *testing.T) {
 	t.Chdir(t.TempDir())
 	threads := &fakeThreads{}
 	testIssuer := &fakeIssuer{}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = testIssuer.start(t)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\nagain\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	requests := testIssuer.requested()
@@ -611,14 +727,14 @@ func TestChatSignsOutputsDigest(t *testing.T) {
 		Identity:  "AGE-SECRET-KEY-1",
 	}}
 	threads := &fakeThreads{}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = issuer.start(t)
 	cfg.OutputGrant = true
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	got, _ := threads.snapshot()
@@ -671,28 +787,38 @@ func TestChatSignsOutputsDigest(t *testing.T) {
 func TestChatWritesNothingSecret(t *testing.T) {
 	threads := &fakeThreads{}
 	testIssuer := &fakeIssuer{}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
 
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = testIssuer.start(t)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if strings.Contains(out.String(), "token-1") {
-		t.Errorf("the terminal output contains the run token:\n%s", out.String())
+		t.Errorf("the terminal output contains the message token:\n%s", out.String())
 	}
 }
 
 // newClients mounts the public services and App's thread service behind one
 // httptest server.
+// directClients are clients for base with no fake behind them.
+func directClients(base string) chat.Clients {
+	return chat.Clients{
+		Threads: v1connect.NewThreadServiceClient(http.DefaultClient, base),
+		Runs:    v1connect.NewRunServiceClient(http.DefaultClient, base),
+		App:     threadsv1connect.NewThreadServiceClient(http.DefaultClient, base),
+		Control: v1connect.NewControlServiceClient(http.DefaultClient, base),
+	}
+}
+
 func newClients(
 	t *testing.T,
 	threads *fakeThreads,
 	runs *fakeRuns,
-) (v1connect.ThreadServiceClient, v1connect.RunServiceClient, threadsv1connect.ThreadServiceClient) {
+) chat.Clients {
 	t.Helper()
 	// A saved conversation must never land in the developer's own state
 	// directory, and one test's history must not leak into another's. A test
@@ -705,11 +831,17 @@ func newClients(
 	mux.Handle(runPath, runHandler)
 	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(&fakeAppThreads{threads})
 	mux.Handle(appPath, appHandler)
+	controlPath, controlHandler := v1connect.NewControlServiceHandler(&fakeControl{runs: runs})
+	mux.Handle(controlPath, controlHandler)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return v1connect.NewThreadServiceClient(srv.Client(), srv.URL),
-		v1connect.NewRunServiceClient(srv.Client(), srv.URL),
-		threadsv1connect.NewThreadServiceClient(srv.Client(), srv.URL)
+	issuerLog.reset()
+	return chat.Clients{
+		Threads: v1connect.NewThreadServiceClient(srv.Client(), srv.URL),
+		Runs:    v1connect.NewRunServiceClient(srv.Client(), srv.URL),
+		App:     threadsv1connect.NewThreadServiceClient(srv.Client(), srv.URL),
+		Control: v1connect.NewControlServiceClient(srv.Client(), srv.URL),
+	}
 }
 
 // runEvents is one finished run with a single text message.
@@ -751,7 +883,7 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	err := chat.Run(
@@ -759,9 +891,7 @@ func TestChatSendsAttachmentsAndRendersRun(t *testing.T) {
 		testConfig("http://api.test"),
 		strings.NewReader("/attach f.csv\nhi\n/quit\n"),
 		&out,
-		sc,
-		rc,
-		kc,
+		cl,
 	)
 	if err != nil {
 		t.Fatalf("chat.Run: %v", err)
@@ -802,11 +932,11 @@ func TestHistorySentAndAppended(t *testing.T) {
 	t.Chdir(t.TempDir())
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\nagain\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\nagain\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -839,14 +969,14 @@ func TestHistorySentAndAppended(t *testing.T) {
 // directory is 0700 and its file 0600.
 func TestThreadFilePermissions(t *testing.T) {
 	threads := &fakeThreads{}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
 	stateDir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateDir)
 	t.Chdir(t.TempDir())
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -873,11 +1003,11 @@ func TestChatRunInProgressMessage(t *testing.T) {
 	threads := &fakeThreads{
 		err: connect.NewError(connect.CodeFailedPrecondition, errors.New("run in progress")),
 	}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{})
+	cl := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -892,11 +1022,11 @@ var threadIDRe = regexp.MustCompile(`thread (s-[0-9a-z]+)`)
 
 func TestChatNewThreadChangesID(t *testing.T) {
 	threads := &fakeThreads{}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{})
+	cl := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/thread\n/new\n/thread\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("/thread\n/new\n/thread\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -923,9 +1053,7 @@ func TestChatUnreachableAPI(t *testing.T) {
 	var out strings.Builder
 	err := chat.Run(context.Background(), testConfig(url),
 		strings.NewReader("hi\n/quit\n"), &out,
-		v1connect.NewThreadServiceClient(http.DefaultClient, url),
-		v1connect.NewRunServiceClient(http.DefaultClient, url),
-		threadsv1connect.NewThreadServiceClient(http.DefaultClient, url),
+		directClients(url),
 	)
 	if err != nil {
 		t.Fatalf("chat.Run: %v", err)
@@ -941,13 +1069,13 @@ func TestChatInterruptedRunReturnsToPrompt(t *testing.T) {
 
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents(), cancel: cancel}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	done := make(chan error, 1)
 	go func() {
 		done <- chat.Run(ctx, testConfig("http://api.test"),
-			strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc)
+			strings.NewReader("hi\n/quit\n"), &out, cl)
 	}()
 
 	select {
@@ -967,11 +1095,11 @@ func TestChatInterruptedRunReturnsToPrompt(t *testing.T) {
 
 func TestChatRejectsInvalidRunID(t *testing.T) {
 	threads := &fakeThreads{runID: "not a run id"}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{})
+	cl := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "invalid run ID") {
@@ -987,11 +1115,11 @@ func TestModelCommand(t *testing.T) {
 		models:       []string{"test-model", "glm"},
 		defaultModel: "test-model",
 	}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
 
 	var out strings.Builder
 	err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/models\n/model not-a-model\n/model glm\nhi\n/quit\n"), &out, sc, rc, kc)
+		strings.NewReader("/models\n/model not-a-model\n/model glm\nhi\n/quit\n"), &out, cl)
 	if err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
@@ -1027,17 +1155,15 @@ func TestCancelCommandCallsCancelRun(t *testing.T) {
 	runs := &fakeRuns{events: []*v1.RunEvent{
 		{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`},
 	}}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n/cancel\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/cancel\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
-	if got, want := runs.cancelledRuns(), []string{"r1"}; !slices.Equal(got, want) {
-		t.Fatalf("CancelRun calls = %v, want %v", got, want)
-	}
+	requireCancelRun(t, runs)
 	if !strings.Contains(out.String(), "cancel requested for run r1") {
 		t.Errorf("output lacks the cancel acknowledgement:\n%s", out.String())
 	}
@@ -1054,13 +1180,13 @@ func TestChatInterruptOffersCancel(t *testing.T) {
 		events: []*v1.RunEvent{{Type: "TEXT_MESSAGE_CONTENT", PayloadJson: `{"delta":"hi"}`}},
 		cancel: cancel,
 	}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	done := make(chan error, 1)
 	go func() {
 		done <- chat.Run(ctx, testConfig("http://api.test"),
-			strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc, kc)
+			strings.NewReader("hi\ny\n/quit\n"), &out, cl)
 	}()
 
 	select {
@@ -1075,8 +1201,30 @@ func TestChatInterruptOffersCancel(t *testing.T) {
 	if !strings.Contains(out.String(), "cancel the run? [y/N]") {
 		t.Errorf("output does not offer to cancel the run:\n%s", out.String())
 	}
-	if got, want := runs.cancelledRuns(), []string{"r1"}; !slices.Equal(got, want) {
-		t.Fatalf("CancelRun calls = %v, want %v", got, want)
+	requireCancelRun(t, runs)
+}
+
+// requireCancelRun proves the run was cancelled through the app path: one
+// ApplyAppControl with the issuer's signed cancel_run for the run's thread and
+// mjti, and no legacy CancelRun or run token.
+func requireCancelRun(t *testing.T, runs *fakeRuns) {
+	t.Helper()
+	if got := runs.cancelledRuns(); len(got) != 0 {
+		t.Errorf("legacy CancelRun calls = %v, want none", got)
+	}
+	if got, want := runs.controlCommands(), []string{"control-token"}; !slices.Equal(got, want) {
+		t.Fatalf("ApplyAppControl commands = %v, want %v", got, want)
+	}
+	asked := issuerLog.at("/control")
+	if len(asked) != 1 {
+		t.Fatalf("control requests = %d, want 1", len(asked))
+	}
+	want := map[string]any{"tenant": "dev", "action": "cancel_run", "thread": "s-test", "mjti": "mjti-test"}
+	if !reflect.DeepEqual(asked[0], want) {
+		t.Errorf("control request = %v, want %v", asked[0], want)
+	}
+	if n := len(issuerLog.at("/token")); n != 0 {
+		t.Errorf("run-token requests = %d, want 0", n)
 	}
 }
 
@@ -1090,11 +1238,11 @@ func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
 	threads := &fakeThreads{artifacts: map[string][]byte{
 		"s-test//out/a.txt": []byte("new"),
 	}}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{})
+	cl := newClients(t, threads, &fakeRuns{})
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get out/a.txt\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("/get out/a.txt\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "exists; use /get!") {
@@ -1106,7 +1254,7 @@ func TestGetWritesFileAndRefusesOverwrite(t *testing.T) {
 
 	out.Reset()
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get! out/a.txt\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("/get! out/a.txt\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if got, err := os.ReadFile("a.txt"); err != nil || string(got) != "new" {
@@ -1124,11 +1272,11 @@ func TestGetQuotedNameWithSpaces(t *testing.T) {
 	threads := &fakeThreads{artifacts: map[string][]byte{
 		"s-test//04 - Deck vF7.pdf": []byte("pdf"),
 	}}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{})
+	cl := newClients(t, threads, &fakeRuns{})
 	var out strings.Builder
 	in := "/get \"04 - Deck vF7.pdf\"\n/get '04 - Deck vF7.pdf' 'my copy.pdf'\n/quit\n"
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader(in), &out, sc, rc, kc); err != nil {
+		strings.NewReader(in), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	for _, name := range []string{"04 - Deck vF7.pdf", "my copy.pdf"} {
@@ -1138,7 +1286,7 @@ func TestGetQuotedNameWithSpaces(t *testing.T) {
 	}
 	out.Reset()
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/get \"unterminated\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("/get \"unterminated\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "usage: /get") {
@@ -1149,18 +1297,37 @@ func TestGetQuotedNameWithSpaces(t *testing.T) {
 // TestEndCommand ends the current thread and says the files are kept.
 func TestEndCommand(t *testing.T) {
 	threads := &fakeThreads{}
-	sc, rc, kc := newClients(t, threads, &fakeRuns{})
+	runs := &fakeRuns{}
+	cl := newClients(t, threads, runs)
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("/end\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("/end\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
-	if got, want := threads.endedThreads(), []string{"s-test"}; !slices.Equal(got, want) {
-		t.Errorf("EndThread calls = %v, want %v", got, want)
+	if got := threads.endedThreads(); len(got) != 0 {
+		t.Errorf("legacy EndThread calls = %v, want none", got)
 	}
-	if !strings.Contains(out.String(), "thread ended; files are kept for 24 h") {
+	if got, want := runs.controlCommands(), []string{"control-token"}; !slices.Equal(got, want) {
+		t.Fatalf("ApplyAppControl commands = %v, want %v", got, want)
+	}
+	want := []map[string]any{{"tenant": "dev", "action": "end_thread", "thread": "s-test"}}
+	if got := issuerLog.at("/control"); !reflect.DeepEqual(got, want) {
+		t.Errorf("control requests = %v, want %v", got, want)
+	}
+	if !strings.Contains(out.String(), "thread ended") {
 		t.Errorf("output lacks the end acknowledgement:\n%s", out.String())
 	}
+}
+
+// actionHash is the README §9.1 hash the runtime puts in approval.requested.
+// A fixture it cannot hash gets a hash no action has, so the test that uses it
+// fails on the refused approval instead of passing on a wrong one.
+func actionHash(tool, args string) string {
+	hash, err := appauth.ActionHash(tool, json.RawMessage(args))
+	if err != nil {
+		return "sha256:" + strings.Repeat("0", 64)
+	}
+	return hash
 }
 
 // approvalRequest is one run that asks to write a note and then finishes.
@@ -1170,7 +1337,7 @@ func approvalRequest() []*v1.RunEvent {
 		{Type: "TOOL_CALL_START", StepId: "t1-0", PayloadJson: `{"tool_call_id":"c1","name":"mcp_notes_create"}`, Ts: ts},
 		{
 			Type: "CUSTOM", StepId: "t1-0", Ts: ts,
-			PayloadJson: `{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_create","arguments":{"title":"test"},"timeout_sec":600}`,
+			PayloadJson: `{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_create","arguments":{"title":"test"},"action_hash":"` + actionHash("mcp_notes_create", `{"title":"test"}`) + `","timeout_sec":600}`,
 		},
 		{Type: "RUN_FINISHED", PayloadJson: `{"final":"done"}`, Ts: timestamppb.New(ts.AsTime().Add(time.Second))},
 	}
@@ -1181,11 +1348,11 @@ func approvalRequest() []*v1.RunEvent {
 func TestApprovalPromptYes(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: approvalRequest()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\ny\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\ny\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -1203,11 +1370,11 @@ func TestApprovalPromptYes(t *testing.T) {
 func TestApprovalPromptDefaultNo(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: approvalRequest()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\n\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "[y/N]") {
@@ -1223,14 +1390,14 @@ func TestApprovalPromptDefaultNo(t *testing.T) {
 func TestApprovalAutoApprove(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: approvalRequest()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	cfg := testConfig("http://api.test")
 	cfg.Yes = true
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "(auto-approved)") {
@@ -1249,7 +1416,7 @@ func destructiveApprovalRequest() []*v1.RunEvent {
 		{Type: "TOOL_CALL_START", StepId: "t1-0", PayloadJson: `{"tool_call_id":"c1","name":"mcp_notes_delete"}`, Ts: ts},
 		{
 			Type: "CUSTOM", StepId: "t1-0", Ts: ts,
-			PayloadJson: `{"name":"approval.requested","approval_id":"aw-2","tool":"mcp_notes_delete","level":"double","phrase":"delete 7","arguments":{"id":"7"},"args":{"id":"7"},"args_sha256":"abc","timeout_sec":600}`,
+			PayloadJson: `{"name":"approval.requested","approval_id":"aw-2","tool":"mcp_notes_delete","level":"double","phrase":"delete 7","arguments":{"id":"7"},"args":{"id":"7"},"args_sha256":"abc","action_hash":"` + actionHash("mcp_notes_delete", `{"id":"7"}`) + `","timeout_sec":600}`,
 		},
 		{Type: "RUN_FINISHED", PayloadJson: `{"final":"done"}`, Ts: timestamppb.New(ts.AsTime().Add(time.Second))},
 	}
@@ -1260,11 +1427,11 @@ func destructiveApprovalRequest() []*v1.RunEvent {
 func TestApprovalDestructivePhrase(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: destructiveApprovalRequest()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\ny\ndelete 7\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\ny\ndelete 7\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	const want = "Type  delete 7  to confirm:"
@@ -1282,11 +1449,11 @@ func TestApprovalDestructivePhrase(t *testing.T) {
 func TestApprovalDestructiveRetriesPhrase(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: destructiveApprovalRequest(), requireConfirmation: "delete 7"}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), testConfig("http://api.test"),
-		strings.NewReader("hi\ny\ndelete 6\ndelete 7\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\ny\ndelete 6\ndelete 7\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if !strings.Contains(out.String(), "confirmation does not match") {
@@ -1306,14 +1473,14 @@ func TestApprovalDestructiveRetriesPhrase(t *testing.T) {
 func TestYesDoesNotConfirmDestructive(t *testing.T) {
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: destructiveApprovalRequest()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	cfg := testConfig("http://api.test")
 	cfg.Yes = true
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("hi\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 	if strings.Contains(out.String(), "(auto-approved)") {
@@ -1334,9 +1501,7 @@ func TestChatRejectsInvalidThreadID(t *testing.T) {
 	cfg.Thread = "not a thread id"
 	var out strings.Builder
 	err := chat.Run(context.Background(), cfg, strings.NewReader(""), &out,
-		v1connect.NewThreadServiceClient(http.DefaultClient, cfg.API),
-		v1connect.NewRunServiceClient(http.DefaultClient, cfg.API),
-		threadsv1connect.NewThreadServiceClient(http.DefaultClient, cfg.API),
+		directClients(cfg.API),
 	)
 	if !errors.Is(err, natsx.ErrInvalidID) {
 		t.Fatalf("chat.Run error = %v, want %v", err, natsx.ErrInvalidID)
@@ -1363,6 +1528,9 @@ func (f *inputIssuer) start(t *testing.T) string {
 		case r.Method == http.MethodPost && r.URL.Path == "/message":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"token":"test-token","expires_in":900}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/watch":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"token":"watch-token","expires_in":60}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/input":
 			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			if err != nil {
@@ -1401,14 +1569,14 @@ func TestAttachWithInputURLsQueuesLink(t *testing.T) {
 	issuer := &inputIssuer{}
 	threads := &fakeThreads{}
 	runs := &fakeRuns{events: runEvents()}
-	sc, rc, kc := newClients(t, threads, runs)
+	cl := newClients(t, threads, runs)
 
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = issuer.start(t)
 	cfg.InputURLs = true
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
-		strings.NewReader("/attach f.pdf\nconvert it\n/quit\n"), &out, sc, rc, kc); err != nil {
+		strings.NewReader("/attach f.pdf\nconvert it\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
 
@@ -1469,10 +1637,10 @@ func TestInputErrorsShownAsSent(t *testing.T) {
 	}
 	for _, c := range cases {
 		threads := &fakeThreads{err: c.err}
-		sc, rc, kc := newClients(t, threads, &fakeRuns{})
+		cl := newClients(t, threads, &fakeRuns{})
 		var out strings.Builder
 		if err := chat.Run(context.Background(), testConfig("http://api.test"),
-			strings.NewReader("hello\n/quit\n"), &out, sc, rc, kc); err != nil {
+			strings.NewReader("hello\n/quit\n"), &out, cl); err != nil {
 			t.Fatalf("chat.Run: %v", err)
 		}
 		if !strings.Contains(out.String(), c.want) {
@@ -1501,10 +1669,10 @@ func TestAttachURLCommand(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			threads := &fakeThreads{}
 			runs := &fakeRuns{events: runEvents()}
-			sc, rc, kc := newClients(t, threads, runs)
+			cl := newClients(t, threads, runs)
 			var out strings.Builder
 			if err := chat.Run(context.Background(), testConfig("http://api.test"),
-				strings.NewReader(tt.line+"\nhi\n/quit\n"), &out, sc, rc, kc); err != nil {
+				strings.NewReader(tt.line+"\nhi\n/quit\n"), &out, cl); err != nil {
 				t.Fatalf("chat.Run: %v", err)
 			}
 			got, _ := threads.snapshot()
@@ -1537,5 +1705,164 @@ func TestAttachURLCommand(t *testing.T) {
 				t.Errorf("output lacks %q:\n%s", "attached "+tt.want+" (link)", out.String())
 			}
 		})
+	}
+}
+
+// TestWatchUsesAppWatchToken proves the chat's WatchRun request carries the
+// dev issuer's app watch token for the run as a Bearer token, fresh per watch,
+// and that nothing in the turn asks for a legacy run token.
+func TestWatchUsesAppWatchToken(t *testing.T) {
+	runs := &fakeRuns{events: runEvents()}
+	cl := newClients(t, &fakeThreads{}, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\nagain\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	runs.mu.Lock()
+	auths := append([]string(nil), runs.watchAuths...)
+	runs.mu.Unlock()
+	if want := []string{"Bearer watch-token", "Bearer watch-token"}; !slices.Equal(auths, want) {
+		t.Errorf("WatchRun authorization = %q, want %q", auths, want)
+	}
+	want := []map[string]any{{"tenant": "dev", "run": "r1"}, {"tenant": "dev", "run": "r1"}}
+	if got := issuerLog.at("/watch"); !reflect.DeepEqual(got, want) {
+		t.Errorf("watch-token requests = %v, want one per watch: %v", got, want)
+	}
+	if n := len(issuerLog.at("/token")); n != 0 {
+		t.Errorf("run-token requests = %d, want 0", n)
+	}
+	if strings.Contains(out.String(), "watch-token") {
+		t.Error("the watch token was printed")
+	}
+}
+
+// TestApprovalIsAppSigned proves an answer to an approval is an app-signed
+// approval command: the issuer is asked for one with the run's thread, mjti,
+// run, approval, action hash, approver, decision and phrase, and Approve
+// carries it as app_approval with no run token.
+func TestApprovalIsAppSigned(t *testing.T) {
+	runs := &fakeRuns{events: destructiveApprovalRequest()}
+	cl := newClients(t, &fakeThreads{}, runs)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\ny\ndelete 7\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	runs.mu.Lock()
+	appApprovals := append([]string(nil), runs.appApprovals...)
+	approveAuths := append([]string(nil), runs.approveAuths...)
+	runs.mu.Unlock()
+	if want := []string{"approval-token"}; !slices.Equal(appApprovals, want) {
+		t.Fatalf("Approve app_approval = %q, want %q", appApprovals, want)
+	}
+	if want := []string{""}; !slices.Equal(approveAuths, want) {
+		t.Errorf("Approve authorization = %q, want none", approveAuths)
+	}
+	want := []map[string]any{{
+		"tenant": "dev", "thread": "s-test", "mjti": "mjti-test", "run": "r1", "approval": "aw-2",
+		"action_hash": actionHash("mcp_notes_delete", `{"id":"7"}`), "approver": "dev",
+		"decision": "approve", "confirmation": "delete 7",
+	}}
+	if got := issuerLog.at("/approval"); !reflect.DeepEqual(got, want) {
+		t.Errorf("approval requests = %v, want %v", got, want)
+	}
+	if n := len(issuerLog.at("/token")); n != 0 {
+		t.Errorf("run-token requests = %d, want 0", n)
+	}
+}
+
+// TestApprovalDeniedIsAppSigned proves a "no" is signed as a reject.
+func TestApprovalDeniedIsAppSigned(t *testing.T) {
+	runs := &fakeRuns{events: approvalRequest()}
+	cl := newClients(t, &fakeThreads{}, runs)
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\nn\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	asked := issuerLog.at("/approval")
+	if len(asked) != 1 || asked[0]["decision"] != "reject" || asked[0]["confirmation"] != "" {
+		t.Errorf("approval requests = %v, want one reject without a phrase", asked)
+	}
+}
+
+// TestApprovalWithWrongHashIsNotAnswered proves the CLI signs nothing for an
+// approval whose action hash it cannot reproduce from the tool and arguments,
+// and that the typed answer is not sent as the next message.
+func TestApprovalWithWrongHashIsNotAnswered(t *testing.T) {
+	ts := timestamppb.New(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+	threads := &fakeThreads{}
+	runs := &fakeRuns{events: []*v1.RunEvent{
+		{
+			Type: "CUSTOM", StepId: "t1-0", Ts: ts,
+			PayloadJson: `{"name":"approval.requested","approval_id":"aw-1","tool":"mcp_notes_create","arguments":{"title":"test"},"action_hash":"` +
+				actionHash("mcp_notes_create", `{"title":"other"}`) + `","timeout_sec":600}`,
+		},
+		{Type: "RUN_FINISHED", PayloadJson: `{"final":"done"}`, Ts: ts},
+	}}
+	cl := newClients(t, threads, runs)
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\ny\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if n := len(issuerLog.at("/approval")); n != 0 {
+		t.Errorf("approval requests = %d, want 0", n)
+	}
+	if got := runs.answers(); len(got) != 0 {
+		t.Errorf("Approve calls = %+v, want none", got)
+	}
+	if !strings.Contains(out.String(), "does not match its tool and arguments") {
+		t.Errorf("output lacks the hash refusal:\n%s", out.String())
+	}
+	if n := len(threads.sendRequests()); n != 1 {
+		t.Errorf("SendMessage calls = %d, want 1: the answer must not become a message", n)
+	}
+}
+
+// TestModelsUseAppCatalog proves /models reads the app protocol's catalog with
+// no credential and marks an unavailable model.
+func TestModelsUseAppCatalog(t *testing.T) {
+	threads := &fakeThreads{models: []string{"a", "b"}, defaultModel: "a", unavailable: "b"}
+	cl := newClients(t, threads, &fakeRuns{})
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("/models\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	for _, want := range []string{"* a\n", "  b (unavailable)\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	threads.mu.Lock()
+	auths := append([]string(nil), threads.listAuths...)
+	threads.mu.Unlock()
+	if want := []string{""}; !slices.Equal(auths, want) {
+		t.Errorf("ListModels authorization = %q, want none", auths)
+	}
+	if n := len(issuerLog.at("/token")); n != 0 {
+		t.Errorf("run-token requests = %d, want 0", n)
+	}
+}
+
+// TestUnauthenticatedShowsGatewayReason proves an app-path refusal shows the
+// gateway's own safe reason and no longer blames a run token.
+func TestUnauthenticatedShowsGatewayReason(t *testing.T) {
+	threads := &fakeThreads{err: connect.NewError(connect.CodeUnauthenticated, errors.New("the message token was refused"))}
+	cl := newClients(t, threads, &fakeRuns{})
+	var out strings.Builder
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader("hi\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "the message token was refused") {
+		t.Errorf("output lacks the gateway's reason:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "run token") {
+		t.Errorf("output still blames a run token:\n%s", out.String())
 	}
 }

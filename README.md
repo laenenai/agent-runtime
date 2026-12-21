@@ -86,10 +86,17 @@ SeaweedFS, SearXNG, the notes MCP server, toolsd (with Frankfurter for rates),
 agentgateway, gatewayctl and our OpenObserve. Before the Go processes start, the launcher applies
 `deploy/dev/issuers.yaml` (one dev app, no capabilities) with
 `artctl issuers apply` and creates the tenancy-tag secret with
-`artctl tenancy-tag init`. `mise run chat` (`artctl chat`) creates an app
-thread and sends app-signed messages through `threads.v1`, with tokens from
-the dev issuer; its other calls (watch, approve, models) still use the dev
-issuer's legacy run token until R3 Task 12.
+`artctl tenancy-tag init`. `mise run chat` (`artctl chat`) speaks the app
+protocol as the dev app, with every signed object from the dev issuer, fresh
+per call: it creates an app thread (`CreateThread`), sends each message with a
+message token (`SendMessage`), follows the run with an app watch token
+(`WatchRun`), answers approvals with an app-signed approval command
+(`Approve`, `--yes` and `--yes-destructive` for scripts), cancels a run
+(`/cancel`) and ends the thread (`/end`) with control commands
+(`ApplyAppControl`), and lists models through `threads.v1` `ListModels`. The
+dev app has no certificate pin, so these calls need no client certificate on
+loopback. Only `/get` still uses a legacy run token: `GetArtifact` has no app
+path yet.
 
 The runtime's sandbox-image settings:
 
@@ -416,9 +423,12 @@ mise run kernel && limactl shell agent-runtime-fc sudo images/build.sh aarch64
 ```
 
 In development `cmd/devissuer` plays the app. It publishes its keys at
-`/.well-known/jwks.json`, signs thread settings (`POST /settings`) and message
-tokens (`POST /message`), and still mints a legacy run token per `POST /token`
-(removed in R3 Task 12). `DEV_AUTH=true` only lets apigw accept that issuer's
+`/.well-known/jwks.json` and signs the app's objects: thread settings (`POST
+/settings`), message tokens (`POST /message`, whose answer also carries the
+token's `jti`, the run's `mjti`), watch tokens (`POST /watch`), approval
+commands (`POST /approval`) and the `cancel_run` and `end_thread` control
+commands (`POST /control`). It still mints a legacy run token per `POST
+/token`, which only `artctl chat`'s `/get` uses. `DEV_AUTH=true` only lets apigw accept that issuer's
 plaintext-http JWKS URL; it never turns authentication off. Never enable it
 outside local development, and never let the dev issuer listen beyond
 127.0.0.1.

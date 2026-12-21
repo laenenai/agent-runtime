@@ -189,7 +189,9 @@ type r3World struct {
 	wait     *r3WaitTool
 	gwA, gwB e2eGateway
 	tk       tenancy.Key
-	mjtis    atomic.Int64
+	// cfg is the gateways' configuration, for a test that starts its own.
+	cfg   apigw.Config
+	mjtis atomic.Int64
 }
 
 func startR3World(t *testing.T) *r3World {
@@ -333,6 +335,7 @@ func startR3World(t *testing.T) *r3World {
 		gwA:      startE2EGateway(t, cfg, js, ing),
 		gwB:      startE2EGateway(t, cfg, js, ing),
 		tk:       tenancy.KeyFor(e2eIss, r3CanaryTenant),
+		cfg:      cfg,
 	}
 }
 

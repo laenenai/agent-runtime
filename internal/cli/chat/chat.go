@@ -3,14 +3,18 @@
 // events through internal/cli/render while they arrive.
 //
 // The package exists separately from cmd/artctl so the REPL is testable without
-// a terminal: input and output are io.Reader and io.Writer, and the two Connect
+// a terminal: input and output are io.Reader and io.Writer, and the Connect
 // clients are interfaces a test can fake over httptest.
 //
 // Invariants. A thread and tenant ID that reach the API are validated with
-// natsx.ValidID first, because both become Restate keys. Every request carries a
-// run token the dev issuer minted, fetched fresh for that request: the gateway
-// records each jti, so reusing one would be refused as a replay. The token is a
-// credential and is never printed. Rendering is delegated to render, so no event
+// natsx.ValidID first, because both become Restate keys. The chat speaks the
+// app protocol as the dev app: every call carries an object the dev issuer
+// signed for that one call (a message token for SendMessage, a watch token for
+// WatchRun, an approval command for Approve, a control command for cancel and
+// end), fetched fresh because the gateway records each jti and refuses a
+// replay. ListModels needs no signed object on loopback in development. Only
+// /get still uses a legacy run token: GetArtifact has no app path. Tokens are
+// credentials and are never printed. Rendering is delegated to render, so no event
 // payload is printed through an error. A cancelled context is a viewer leaving,
 // not a failed run: the REPL prints that it stopped watching, offers to cancel
 // the run, and returns to the prompt; the run continues on the server. The model
@@ -69,7 +73,7 @@ const (
 type Config struct {
 	// API is the gateway base URL, shown when it cannot be reached.
 	API string
-	// Issuer is the dev issuer that mints this client's run tokens; the
+	// Issuer is the dev issuer that signs this client's app objects; the
 	// gateway verifies them against the same issuer's JWKS.
 	Issuer string
 	// Tenant, User, Space and Roles are the identity its tokens carry. The
@@ -129,6 +133,19 @@ type storedToolCall struct {
 	Arguments string `json:"arguments,omitempty"`
 }
 
+// Clients are the gateway services the chat calls.
+type Clients struct {
+	// Threads is the legacy thread service; only /get (GetArtifact) uses it.
+	Threads v1connect.ThreadServiceClient
+	// Runs serves WatchRun and Approve.
+	Runs v1connect.RunServiceClient
+	// App is the app protocol's thread service: CreateThread, SendMessage and
+	// ListModels.
+	App threadsv1connect.ThreadServiceClient
+	// Control serves ApplyAppControl, which cancels a run and ends a thread.
+	Control v1connect.ControlServiceClient
+}
+
 // repl holds the state one Run shares across turns.
 type repl struct {
 	cfg     Config
@@ -136,7 +153,8 @@ type repl struct {
 	runs    v1connect.RunServiceClient
 	// app creates the thread at the runtime from the dev issuer's signed
 	// settings, the way App does before it sends a message.
-	app threadsv1connect.ThreadServiceClient
+	app     threadsv1connect.ThreadServiceClient
+	control v1connect.ControlServiceClient
 	// settingsVersion is the version the thread's message tokens name. A new
 	// thread gets it from CreateThread; an existing thread starts at 1.
 	settingsVersion uint64
@@ -149,8 +167,10 @@ type repl struct {
 	// default.
 	model string
 	// runID and runActive name the run whose watch ended without a terminal
-	// event, which is what /cancel can still stop.
+	// event, which is what /cancel can still stop. runMJTI is the jti of the
+	// message token that started it: approvals and cancels name the run by it.
 	runID     string
+	runMJTI   string
 	runActive bool
 	// timeout is the requester's sandbox idle timeout for the following
 	// messages; zero means the server's default.
@@ -174,11 +194,9 @@ func Run(
 	cfg Config,
 	in io.Reader,
 	out io.Writer,
-	threads v1connect.ThreadServiceClient,
-	runs v1connect.RunServiceClient,
-	app threadsv1connect.ThreadServiceClient,
+	clients Clients,
 ) error {
-	if threads == nil || runs == nil {
+	if clients.Threads == nil || clients.Runs == nil || clients.App == nil || clients.Control == nil {
 		return errors.New("chat: missing API client")
 	}
 	if cfg.API == "" {
@@ -215,9 +233,10 @@ func Run(
 
 	r := &repl{
 		cfg:             cfg,
-		threads:         threads,
-		runs:            runs,
-		app:             app,
+		threads:         clients.Threads,
+		runs:            clients.Runs,
+		app:             clients.App,
+		control:         clients.Control,
 		settingsVersion: 1,
 		http:            &http.Client{Timeout: 10 * time.Second},
 	}
@@ -376,7 +395,7 @@ const help = `commands:
   /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
   /get <name|path> [local]  (quote names with spaces)   download an exported file; /get! overwrites
   /cancel               cancel the run whose watch you stopped
-  /end                  end this thread (files are kept for 24 h)
+  /end                  end this thread (it takes no more messages)
   /new                  start a new thread
   /thread [id]          print the current thread, or resume a saved one
   /verbose              show tool arguments and live sandbox output
@@ -396,17 +415,33 @@ func (r *repl) printModels(ctx context.Context, out io.Writer) {
 		current = models.GetDefaultModel()
 	}
 	writef(out, "models (current: %s):\n", current)
+	if models.GetCatalogStale() {
+		writef(out, "  (the catalog is stale; availability is unknown)\n")
+	}
 	if len(models.GetModels()) == 0 {
 		writef(out, "  (none configured)\n")
 		return
 	}
 	for _, m := range models.GetModels() {
 		mark := "  "
-		if m == current {
+		if m.GetName() == current {
 			mark = "* "
 		}
-		writef(out, "%s%s\n", mark, m)
+		note := ""
+		if !m.GetAvailable() && !models.GetCatalogStale() {
+			note = " (unavailable)"
+		}
+		writef(out, "%s%s%s\n", mark, m.GetName(), note)
 	}
+}
+
+// modelNames returns the catalog's model names in its order.
+func modelNames(models *threadsv1.ListModelsResponse) []string {
+	names := make([]string, 0, len(models.GetModels()))
+	for _, m := range models.GetModels() {
+		names = append(names, m.GetName())
+	}
+	return names
 }
 
 // setModel chooses the model for the following messages. The API's list is the
@@ -418,10 +453,11 @@ func (r *repl) setModel(ctx context.Context, name string, out io.Writer) {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
 	}
-	if !slices.Contains(models.GetModels(), name) {
+	names := modelNames(models)
+	if !slices.Contains(names, name) {
 		allowed := "(none configured)"
-		if len(models.GetModels()) > 0 {
-			allowed = strings.Join(models.GetModels(), ", ")
+		if len(names) > 0 {
+			allowed = strings.Join(names, ", ")
 		}
 		writef(out, "  ✗ unknown model %q; allowed: %s\n", name, allowed)
 		return
@@ -430,16 +466,16 @@ func (r *repl) setModel(ctx context.Context, name string, out io.Writer) {
 	writef(out, "model %s\n", name)
 }
 
-// listModels asks the API for the allowlist. It is detached from a cancelled
-// viewer context: the prompt still works after Ctrl+C.
-func (r *repl) listModels(ctx context.Context) (*v1.ListModelsResponse, error) {
-	req := connect.NewRequest(&v1.ListModelsRequest{})
+// listModels asks the API for the deployment's model catalog through the app
+// protocol. It carries no signed object: the gateway authenticates the app by
+// its pinned client certificate, and allows a loopback call without one only
+// in development, for an issuer without a pin (README §2.11). It is detached
+// from a cancelled viewer context: the prompt still works after Ctrl+C.
+func (r *repl) listModels(ctx context.Context) (*threadsv1.ListModelsResponse, error) {
+	req := connect.NewRequest(&threadsv1.ListModelsRequest{})
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := r.authorize(cctx, req); err != nil {
-		return nil, err
-	}
-	res, err := r.threads.ListModels(cctx, req)
+	res, err := r.app.ListModels(cctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -455,22 +491,48 @@ func (r *repl) cancelCurrent(ctx context.Context, out io.Writer) {
 	r.cancelRun(ctx, r.runID, out)
 }
 
-// cancelRun asks the API to stop one run. It runs detached from the viewer's
-// context: the point of cancelling is that the viewer already gave up.
+// cancelRun asks the API to stop one run with an app-signed cancel_run
+// command (README §10a), which names the run by its thread and mjti. It runs
+// detached from the viewer's context: the point of cancelling is that the
+// viewer already gave up.
 func (r *repl) cancelRun(ctx context.Context, runID string, out io.Writer) {
-	req := connect.NewRequest(&v1.CancelRunRequest{RunId: runID})
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := r.authorize(cctx, req); err != nil {
-		writef(out, "  ✗ %s\n", r.errorLine(err))
+	if r.runMJTI == "" {
+		writef(out, "  ✗ the run's message token is not known; cannot cancel run %s\n", runID)
 		return
 	}
-	if _, err := r.runs.CancelRun(cctx, req); err != nil {
+	result, err := r.applyControl(cctx, "cancel_run", r.runMJTI)
+	if err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
 	}
 	r.runActive = false
+	if result == v1.ApplyAppControlResponse_RESULT_STALE {
+		writef(out, "run %s had already ended\n", runID)
+		return
+	}
 	writef(out, "cancel requested for run %s\n", runID)
+}
+
+// applyControl sends one app-signed control command for the current thread.
+func (r *repl) applyControl(ctx context.Context, action, mjti string) (v1.ApplyAppControlResponse_Result, error) {
+	signed, err := r.issuerSign(ctx, "/control", controlRequest{
+		Tenant: r.cfg.Tenant,
+		Action: action,
+		Thread: r.cfg.Thread,
+		MJTI:   mjti,
+	}, "a control command")
+	if err != nil {
+		return v1.ApplyAppControlResponse_RESULT_UNSPECIFIED, err
+	}
+	res, err := r.control.ApplyAppControl(ctx, connect.NewRequest(&v1.ApplyAppControlRequest{
+		Command: signed.Token,
+	}))
+	if err != nil {
+		return v1.ApplyAppControlResponse_RESULT_UNSPECIFIED, err
+	}
+	return res.Msg.GetResult(), nil
 }
 
 // getArtifact downloads one exported file. arg is "<path>" or
@@ -718,22 +780,23 @@ func isRunID(s string) bool {
 	return true
 }
 
-// endThread archives the thread's workspace and destroys its sandbox. The
-// archive outlives the thread for the bucket's TTL.
+// endThread ends the thread with an app-signed end_thread command (README
+// §10): the runtime cancels its running and held runs and refuses every later
+// message to it.
 func (r *repl) endThread(ctx context.Context, out io.Writer) {
-	req := connect.NewRequest(&v1.EndThreadRequest{ThreadId: r.cfg.Thread})
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if err := r.authorize(cctx, req); err != nil {
-		writef(out, "  ✗ %s\n", r.errorLine(err))
-		return
-	}
-	if _, err := r.threads.EndThread(cctx, req); err != nil {
+	result, err := r.applyControl(cctx, "end_thread", "")
+	if err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
 	}
 	r.runActive = false
-	writef(out, "thread ended; files are kept for 24 h\n")
+	if result == v1.ApplyAppControlResponse_RESULT_STALE {
+		writef(out, "thread had already ended\n")
+		return
+	}
+	writef(out, "thread ended\n")
 }
 
 // attach reads one local file into the next message's upload set.
@@ -946,7 +1009,8 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	runCtx, cancel := r.turnContext(ctx)
 	defer cancel()
 
-	if err := r.authorizeMessage(runCtx, req, inputs, messages, outputs); err != nil {
+	mjti, err := r.authorizeMessage(runCtx, req, inputs, messages, outputs)
+	if err != nil {
 		if runCtx.Err() != nil {
 			stopped(out)
 			return
@@ -974,10 +1038,11 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		return
 	}
 	r.runID = runID
+	r.runMJTI = mjti
 	r.runActive = true
 
 	watch := connect.NewRequest(&v1.WatchRunRequest{RunId: runID})
-	if err := r.authorize(runCtx, watch); err != nil {
+	if err := r.authorizeWatch(runCtx, watch, runID); err != nil {
 		if runCtx.Err() != nil {
 			r.afterInterrupt(ctx, runID, out)
 			return
@@ -1007,7 +1072,7 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 		e := stream.Msg()
 		rd.Event(e)
 		if approval, ok := pendingApprovalOf(e); ok {
-			r.answerApproval(ctx, runID, approval, rd, out)
+			r.answerApproval(ctx, runRef{id: runID, mjti: mjti}, approval, rd, out)
 		}
 		if e.GetType() == string(events.RunFinished) {
 			r.appendNewMessages(e.GetPayloadJson())
@@ -1029,10 +1094,21 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 
 // pendingApproval is the part of an approval.requested event the CLI needs to
 // answer. The phrase was generated by the runtime; the CLI only shows it.
+// actionHash is the runtime's hash of the action, which the signed approval
+// must repeat; hashErr is set when the CLI's own hash of the tool and
+// arguments does not reproduce it, and then nothing is signed (README §9.1).
 type pendingApproval struct {
-	id     string
-	level  string
-	phrase string
+	id         string
+	level      string
+	phrase     string
+	actionHash string
+	hashErr    error
+}
+
+// runRef names the run an approval belongs to: its id and the jti of the
+// message token that started it.
+type runRef struct {
+	id, mjti string
 }
 
 // pendingApprovalOf returns the approval an approval.requested event asks
@@ -1043,15 +1119,30 @@ func pendingApprovalOf(e *v1.RunEvent) (pendingApproval, bool) {
 		return pendingApproval{}, false
 	}
 	var p struct {
-		Name       string `json:"name"`
-		ApprovalID string `json:"approval_id"`
-		Level      string `json:"level"`
-		Phrase     string `json:"phrase"`
+		Name       string          `json:"name"`
+		ApprovalID string          `json:"approval_id"`
+		Tool       string          `json:"tool"`
+		Level      string          `json:"level"`
+		Phrase     string          `json:"phrase"`
+		Arguments  json.RawMessage `json:"arguments"`
+		ActionHash string          `json:"action_hash"`
 	}
 	if json.Unmarshal([]byte(e.GetPayloadJson()), &p) != nil || p.Name != "approval.requested" {
 		return pendingApproval{}, false
 	}
-	return pendingApproval{id: p.ApprovalID, level: p.Level, phrase: p.Phrase}, true
+	approval := pendingApproval{id: p.ApprovalID, level: p.Level, phrase: p.Phrase, actionHash: p.ActionHash}
+	// Like App, the CLI recomputes the action hash before it signs a decision
+	// about the action, so it never approves something other than what it
+	// showed.
+	switch got, err := appauth.ActionHash(p.Tool, p.Arguments); {
+	case p.ActionHash == "":
+		approval.hashErr = errors.New("the approval request carries no action hash")
+	case err != nil:
+		approval.hashErr = fmt.Errorf("cannot hash the action: %w", err)
+	case got != p.ActionHash:
+		approval.hashErr = errors.New("the approval request's action hash does not match its tool and arguments")
+	}
+	return approval, true
 }
 
 // maxConfirmationAttempts mirrors the gateway's limit. The server is the
@@ -1064,28 +1155,39 @@ const maxConfirmationAttempts = 3
 // and the renderer has already said so; a destructive action needs both --yes
 // and --yes-destructive. For a destructive action the person must then type the
 // runtime's phrase, and a mismatch is sent to the server and asked again.
-func (r *repl) answerApproval(ctx context.Context, runID string, approval pendingApproval, rd *render.Renderer, out io.Writer) {
+func (r *repl) answerApproval(ctx context.Context, run runRef, approval pendingApproval, rd *render.Renderer, out io.Writer) {
 	destructive := approval.level == "double"
+	if approval.hashErr != nil {
+		// Nothing can be signed for an action the CLI cannot identify; the
+		// approval waits out its time and the run goes on without it. The
+		// renderer already asked, so the answer is read and dropped rather
+		// than sent as the next message.
+		if !r.cfg.Yes && r.readAnswer() && destructive {
+			_ = r.readConfirmation()
+		}
+		writef(out, "\n  ✗ not answering: %v\n", approval.hashErr)
+		return
+	}
 	switch {
 	case r.cfg.Yes && destructive && r.cfg.YesDestructive:
-		_ = r.sendApproval(ctx, runID, approval.id, true, approval.phrase, out)
+		_ = r.sendApproval(ctx, run, approval, true, approval.phrase, out)
 		return
 	case r.cfg.Yes && destructive:
 		// --yes alone is not enough for a destructive action; the renderer
 		// already said why, so this sends the refusal.
-		_ = r.sendApproval(ctx, runID, approval.id, false, "", out)
+		_ = r.sendApproval(ctx, run, approval, false, "", out)
 		return
 	case r.cfg.Yes:
-		_ = r.sendApproval(ctx, runID, approval.id, true, "", out)
+		_ = r.sendApproval(ctx, run, approval, true, "", out)
 		return
 	}
 
 	if !r.readAnswer() {
-		_ = r.sendApproval(ctx, runID, approval.id, false, "", out)
+		_ = r.sendApproval(ctx, run, approval, false, "", out)
 		return
 	}
 	if !destructive {
-		_ = r.sendApproval(ctx, runID, approval.id, true, "", out)
+		_ = r.sendApproval(ctx, run, approval, true, "", out)
 		return
 	}
 
@@ -1095,7 +1197,7 @@ func (r *repl) answerApproval(ctx context.Context, runID string, approval pendin
 			// pending, so ask again in the same place.
 			rd.Confirm(approval.phrase)
 		}
-		err := r.sendApproval(ctx, runID, approval.id, true, r.readConfirmation(), out)
+		err := r.sendApproval(ctx, run, approval, true, r.readConfirmation(), out)
 		if err == nil {
 			return
 		}
@@ -1105,22 +1207,45 @@ func (r *repl) answerApproval(ctx context.Context, runID string, approval pendin
 	}
 }
 
-// sendApproval delivers one answer and reports a failure to the user. It
-// returns the error so the destructive path can tell a wrong phrase, which is
-// worth another attempt, from a failure that is not.
-func (r *repl) sendApproval(ctx context.Context, runID, approvalID string, approved bool, confirmation string, out io.Writer) error {
-	req := connect.NewRequest(&v1.ApproveRequest{
-		RunId:        runID,
-		ApprovalId:   approvalID,
-		Approved:     approved,
-		Confirmation: confirmation,
-	})
+// sendApproval delivers one answer as an app-signed approval command (README
+// §9) and reports a failure to the user. The request's run, approval, decision
+// and confirmation repeat the command's, as the gateway requires. It returns
+// the error so the destructive path can tell a wrong phrase, which is worth
+// another attempt, from a failure that is not.
+func (r *repl) sendApproval(ctx context.Context, run runRef, approval pendingApproval, approved bool, confirmation string, out io.Writer) error {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := r.authorize(cctx, req); err != nil {
+	if run.mjti == "" {
+		err := fmt.Errorf("chat: the issuer at %s returned no jti with the message token, so the approval cannot name the run", r.cfg.Issuer)
+		writef(out, "\n  ✗ %v\n", err)
+		return err
+	}
+	decision := "reject"
+	if approved {
+		decision = "approve"
+	}
+	signed, err := r.issuerSign(cctx, "/approval", approvalCommandRequest{
+		Tenant:       r.cfg.Tenant,
+		Thread:       r.cfg.Thread,
+		MJTI:         run.mjti,
+		Run:          run.id,
+		Approval:     approval.id,
+		ActionHash:   approval.actionHash,
+		Approver:     r.cfg.User,
+		Decision:     decision,
+		Confirmation: confirmation,
+	}, "an approval command")
+	if err != nil {
 		writef(out, "\n  ✗ %s\n", r.errorLine(err))
 		return err
 	}
+	req := connect.NewRequest(&v1.ApproveRequest{
+		RunId:        run.id,
+		ApprovalId:   approval.id,
+		Approved:     approved,
+		Confirmation: confirmation,
+		AppApproval:  signed.Token,
+	})
 	if _, err := r.runs.Approve(cctx, req); err != nil {
 		writef(out, "\n  ✗ %s\n", r.errorLine(err))
 		return err
@@ -1291,8 +1416,9 @@ func (r *repl) fetchSettings(ctx context.Context) (string, uint64, error) {
 	return out.Settings, out.SettingsVersion, nil
 }
 
-// tokenRequest is the body the dev issuer expects. It carries no credential:
-// it is the CLI's stand-in for the app identifying its user.
+// tokenRequest is the body of the dev issuer's legacy POST /token. It carries
+// no credential: it is the CLI's stand-in for the app identifying its user.
+// Only /get still needs a run token: GetArtifact has no app path.
 type tokenRequest struct {
 	User   string   `json:"user"`
 	Tenant string   `json:"tenant"`
@@ -1301,9 +1427,11 @@ type tokenRequest struct {
 	Roles  []string `json:"roles,omitempty"`
 }
 
-// tokenResponse is what the issuer answers with.
+// tokenResponse is what the issuer answers with for every signed object. JTI
+// is the object's jti; for a message token it is the run's mjti.
 type tokenResponse struct {
 	Token     string `json:"token"`
+	JTI       string `json:"jti"`
 	ExpiresIn int    `json:"expires_in"`
 }
 
@@ -1320,73 +1448,109 @@ type messageRequest struct {
 	Outputs         string `json:"outputs,omitempty"`
 }
 
-// authorize fetches a fresh run token for the current thread and attaches it to
-// one request. It is fetched per request, not per turn: the gateway records
-// every jti it accepts, so a token used twice is refused as a replay.
-func (r *repl) authorize(ctx context.Context, req interface{ Header() http.Header }) error {
-	token, err := r.fetchToken(ctx)
-	if err != nil {
-		return err
-	}
-	req.Header().Set("Authorization", "Bearer "+token)
-	return nil
+// watchRequest is the body of POST /watch: one run in one tenant.
+type watchRequest struct {
+	Tenant string `json:"tenant"`
+	Run    string `json:"run"`
 }
 
-// fetchToken asks the issuer for one token. The token is a credential: it goes
-// into the request header and nowhere else — not the terminal, not an error.
-func (r *repl) fetchToken(ctx context.Context) (string, error) {
-	body, err := json.Marshal(tokenRequest{
+// approvalCommandRequest is the body of POST /approval, the claims of one
+// app-signed approval command (README §9).
+type approvalCommandRequest struct {
+	Tenant       string `json:"tenant"`
+	Thread       string `json:"thread"`
+	MJTI         string `json:"mjti"`
+	Run          string `json:"run"`
+	Approval     string `json:"approval"`
+	ActionHash   string `json:"action_hash"`
+	Approver     string `json:"approver"`
+	Decision     string `json:"decision"`
+	Confirmation string `json:"confirmation"`
+}
+
+// controlRequest is the body of POST /control: cancel_run (with the run's
+// mjti) or end_thread on the current thread.
+type controlRequest struct {
+	Tenant string `json:"tenant"`
+	Action string `json:"action"`
+	Thread string `json:"thread"`
+	MJTI   string `json:"mjti,omitempty"`
+}
+
+// issuerSign asks the dev issuer to sign one object. what names the object in
+// an error. The answer is a credential: it goes into one request and nowhere
+// else, not the terminal and not an error; an error names the issuer and the
+// status only.
+func (r *repl) issuerSign(ctx context.Context, path string, body any, what string) (tokenResponse, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return tokenResponse{}, fmt.Errorf("chat: encode the request for %s", what)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
+		strings.TrimRight(r.cfg.Issuer, "/")+path, bytes.NewReader(raw))
+	if err != nil {
+		return tokenResponse{}, fmt.Errorf("chat: build the request for %s", what)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := r.http.Do(req)
+	if err != nil {
+		return tokenResponse{}, fmt.Errorf("chat: ask the issuer at %s for %s: %w", r.cfg.Issuer, what, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return tokenResponse{}, fmt.Errorf("chat: the issuer at %s refused to sign %s (%d)", r.cfg.Issuer, what, res.StatusCode)
+	}
+	var out tokenResponse
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
+		return tokenResponse{}, errors.New("chat: the issuer's answer is not JSON")
+	}
+	if out.Token == "" {
+		return tokenResponse{}, fmt.Errorf("chat: the issuer's answer for %s holds no token", what)
+	}
+	return out, nil
+}
+
+// authorize attaches a fresh legacy run token for the current thread to one
+// request. Only /get uses it. It is fetched per request: the gateway records
+// every jti it accepts, so a token used twice is refused as a replay.
+func (r *repl) authorize(ctx context.Context, req interface{ Header() http.Header }) error {
+	signed, err := r.issuerSign(ctx, "/token", tokenRequest{
 		User:   r.cfg.User,
 		Tenant: r.cfg.Tenant,
 		Space:  r.cfg.Space,
 		Thread: r.cfg.Thread,
 		Roles:  r.cfg.Roles,
-	})
-	if err != nil {
-		return "", errors.New("chat: encode the token request")
-	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
-		strings.TrimRight(r.cfg.Issuer, "/")+"/token", bytes.NewReader(body))
-	if err != nil {
-		return "", errors.New("chat: build the token request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := r.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("chat: ask the issuer at %s for a run token: %w", r.cfg.Issuer, err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("chat: the token issuer at %s refused the request (%d)", r.cfg.Issuer, res.StatusCode)
-	}
-	var out tokenResponse
-	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
-		return "", errors.New("chat: the token issuer's answer is not JSON")
-	}
-	if out.Token == "" {
-		return "", errors.New("chat: the token issuer returned no token")
-	}
-	return out.Token, nil
-}
-
-// authorizeMessage attaches a fresh message token to SendMessage. Unlike a run
-// token, a message token names the run's input manifest, so it is fetched after
-// the request's files are known and can be spent only once.
-func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() http.Header }, inputs, messages, outputs string) error {
-	token, err := r.fetchMessageToken(ctx, inputs, messages, outputs)
+	}, "a run token")
 	if err != nil {
 		return err
 	}
-	req.Header().Set("Authorization", "Bearer "+token)
+	req.Header().Set("Authorization", "Bearer "+signed.Token)
 	return nil
 }
 
-// fetchMessageToken asks the dev issuer for one message token. The token is a
-// credential: it goes into the request header and nowhere else.
-func (r *repl) fetchMessageToken(ctx context.Context, inputs, messages, outputs string) (string, error) {
-	body, err := json.Marshal(messageRequest{
+// authorizeWatch attaches a fresh app watch token for runID to a WatchRun
+// request (README §2.2). Each token opens one stream: the gateway records its
+// jti.
+func (r *repl) authorizeWatch(ctx context.Context, req interface{ Header() http.Header }, runID string) error {
+	signed, err := r.issuerSign(ctx, "/watch", watchRequest{
+		Tenant: r.cfg.Tenant,
+		Run:    runID,
+	}, "a watch token")
+	if err != nil {
+		return err
+	}
+	req.Header().Set("Authorization", "Bearer "+signed.Token)
+	return nil
+}
+
+// authorizeMessage attaches a fresh message token to SendMessage and returns
+// its jti, the run's mjti. A message token names the run's input manifest, so
+// it is fetched after the request's files are known and can be spent only
+// once.
+func (r *repl) authorizeMessage(ctx context.Context, req interface{ Header() http.Header }, inputs, messages, outputs string) (string, error) {
+	signed, err := r.issuerSign(ctx, "/message", messageRequest{
 		User:            r.cfg.User,
 		Tenant:          r.cfg.Tenant,
 		Space:           r.cfg.Space,
@@ -1395,34 +1559,12 @@ func (r *repl) fetchMessageToken(ctx context.Context, inputs, messages, outputs 
 		Inputs:          inputs,
 		Messages:        messages,
 		Outputs:         outputs,
-	})
+	}, "a message token")
 	if err != nil {
-		return "", errors.New("chat: encode the message-token request")
+		return "", err
 	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
-		strings.TrimRight(r.cfg.Issuer, "/")+"/message", bytes.NewReader(body))
-	if err != nil {
-		return "", errors.New("chat: build the message-token request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := r.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("chat: ask the issuer at %s for a message token: %w", r.cfg.Issuer, err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("chat: the token issuer at %s refused the message (%d)", r.cfg.Issuer, res.StatusCode)
-	}
-	var out tokenResponse
-	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
-		return "", errors.New("chat: the token issuer's answer is not JSON")
-	}
-	if out.Token == "" {
-		return "", errors.New("chat: the token issuer returned no message token")
-	}
-	return out.Token, nil
+	req.Header().Set("Authorization", "Bearer "+signed.Token)
+	return signed.JTI, nil
 }
 
 // messageInputs is the canonical input manifest digest the message token must
@@ -1721,7 +1863,13 @@ func (r *repl) errorLine(err error) string {
 		}
 		return "a run is still in progress in this thread — wait or /new"
 	case connect.CodeUnauthenticated:
-		return "the API refused the run token — is the dev issuer running at " + r.cfg.Issuer + "?"
+		// The gateway's refusal is a fixed, safe description ("the watch token
+		// was refused"); it never echoes the credential.
+		reason := "the request was refused"
+		if ce != nil && ce.Message() != "" {
+			reason = ce.Message()
+		}
+		return "the API refused the app's credential: " + reason + " — is the dev issuer running at " + r.cfg.Issuer + "?"
 	case connect.CodeUnavailable:
 		return "cannot reach " + r.cfg.API + " — is mise run dev running?"
 	default:
