@@ -147,15 +147,15 @@ func TestRestateDefinitionsHaveNoTestRelay(t *testing.T) {
 // a terminal error in a Restate caller that waits on it, so a kill policy is
 // only for work its caller redoes: the gate reads only the ingress calls
 // (ThreadGate/Capabilities, Settings and Owner, RunSignalsGate/QueueState,
-// SandboxGate/GetAssignment), Run/Run's own long policy, Run/Cancel and
-// RunGate/Cancel, and the AppControl handlers (the app re-signs, contract
-// P-4). Every read another handler calls (RunSignals/Head and QueueState,
-// Thread/Settings and Capabilities, ThreadIndex/Owner, the SandboxSession
-// reads) pauses instead.
+// SandboxGate/GetAssignment), Run/Run's own long policy, RunGate/Cancel, and
+// the AppControl handlers (the app re-signs, contract P-4). Every read another
+// handler calls (RunSignals/Head and QueueState, Thread/Settings and
+// Capabilities, ThreadIndex/Owner, the SandboxSession reads) pauses instead,
+// and so does Run/Cancel, which does a held run's durable cancel itself
+// (R3 Task 16i).
 var killedHandlers = []string{
 	"AppControl/Cancel",
 	"AppControl/EndThread",
-	"Run/Cancel",
 	"Run/Run",
 	"RunGate/Cancel",
 	"RunSignalsGate/QueueState",

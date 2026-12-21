@@ -24,22 +24,14 @@ import (
 // nothing else; PausedInvocationsQuery shows it.
 func runSharedStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
-// The Run/Cancel policy: 200 ms doubling to 10 s, 20 attempts (about two and
-// a half minutes), then kill.
-const (
-	runCancelRetryInitial     = 200 * time.Millisecond
-	runCancelRetryMaxInterval = 10 * time.Second
-	runCancelRetryMaxAttempts = 20
-)
-
-// runCancelRetryPolicy is Run/Cancel's policy: kill after about two and a
-// half minutes. Resolving the durable cancel promise is Cancel's first
-// journaled effect, and the run's own cancel check also reads its cancel
-// records, so a Cancel killed after that point still stops the run; the
-// sandbox interrupt that follows only shortens the wait.
-func runCancelRetryPolicy() restate.HandlerOption {
-	return restatex.KillAfter(runCancelRetryInitial, runCancelRetryMaxInterval, runCancelRetryMaxAttempts)
-}
+// runCancelRetryPolicy is Run/Cancel's policy: pause after about an hour, as
+// Run/Abandon. Cancel resolves the cancel promise first, and for a held run it
+// then does durable work of its own (the approval Transition, the record CAS,
+// the held-state discard), so it is not killed while it can still finish: a
+// paused Cancel is resumed by an operator, and a held run whose approval is
+// cancelled but whose record is still held is completed by the hold
+// sweeper's pass at held_until (expireOneHeld).
+func runCancelRetryPolicy() restate.HandlerOption { return runSharedStateRetryPolicy() }
 
 // RunDefinition is the Run workflow as the runtime registers it. Every
 // handler is ingress-private (R3 Task 16g): Run is started only by
