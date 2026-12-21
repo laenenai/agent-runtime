@@ -10,8 +10,8 @@ app-signed approval command (after recomputing the action hash and showing
 the canonical arguments in full), cancels with `cancel_run`, ends a thread
 with `end_thread` and lists models through `threads.v1` `ListModels`; only
 `/get` keeps a legacy run token. The dev issuer signs watch tokens, approvals
-and controls (`POST /watch`, `/approval`, `/control`). The runtime now
-refuses to start without `ISSUERS_FILE`.
+and controls (`POST /watch`, `/approval`, `/control`). The runtime now always
+requires a non-empty issuer registry in the issuers KV bucket.
 
 - `/cancel` hung on the dev stack until R3 Task 12a-nats (below).
 
@@ -60,9 +60,10 @@ reads both buckets and is ready once both have loaded.
   cancelled before its run started, which matters for the token's life
   (900 s); (3) a re-signed command is ordered against the record's seq.
   So **before deploying, drain in-flight runs and accept no `cancel_run` for
-  the 15 minutes before the deploy** (the message token's life plus
-  leeway). A held run whose cancel was applied is already cancelled in its
-  run record and needs nothing.
+  the 20 minutes before the deploy**. This rounds up the 17-minute maximum:
+  a token may live 900 s, its `iat` may be 60 s ahead, and its `exp` is accepted
+  for another 60 s of leeway. A held run whose cancel was applied is already
+  cancelled in its run record and needs nothing.
 
 ### A default-deny guard in front of the Restate ingress (R3 Task 16h)
 
