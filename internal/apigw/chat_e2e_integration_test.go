@@ -35,7 +35,7 @@ func buildArtctl(ctx context.Context, t *testing.T) string {
 	bin := filepath.Join(t.TempDir(), "artctl")
 	bctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(bctx, goBin, "build", "-o", bin, "github.com/laenenai/agent-runtime/cmd/artctl")
+	cmd := exec.CommandContext(bctx, goBin, "build", "-o", bin, "github.com/laenenai/agent-runtime/cmd/artctl") // #nosec G204 -- the go command and a test temp dir.
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./cmd/artctl: %v\n%s", err, out)
 	}
@@ -45,7 +45,7 @@ func buildArtctl(ctx context.Context, t *testing.T) string {
 // runChat runs `artctl chat` with in as its terminal input. stdout is the
 // chat's transcript; a failed run reports stderr too.
 func runChat(ctx context.Context, bin string, in string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, bin, append([]string{"chat"}, args...)...)
+	cmd := exec.CommandContext(ctx, bin, append([]string{"chat"}, args...)...) // #nosec G204 -- the artctl this test built, with the test's own flags.
 	cmd.Stdin = strings.NewReader(in)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

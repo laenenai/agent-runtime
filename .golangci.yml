@@ -55,6 +55,27 @@ linters:
             # trusts them; a production binary must never sign with them.
             - pkg: github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest
               desc: "internal/callerauth/callerauthtest is test-only (test caller keys); import it only from _test.go files or internal/testenv"
+        # artctl is the Go SDK's reference app: its app side speaks to the
+        # gateway only through sdk/go (client, core and the SDK's generated
+        # code). The runtime's own auth code, generated clients and gateway are
+        # off limits, tests included, so a private path cannot creep back in.
+        # Operator commands that write the runtime's registries live in
+        # internal/opscli. internal/conformance's TestRuntimeImportsOnlySDKCore
+        # and TestNoProtoRegisteredTwice check the dependency closures.
+        artctl-sdk-only:
+          list-mode: lax
+          files:
+            - "**/cmd/artctl/**"
+            - "**/internal/cli/**"
+          deny:
+            - pkg: github.com/laenenai/agent-runtime/internal/appauth
+              desc: "artctl is the Go SDK reference app: sign and digest with sdk/go/core, not internal/appauth"
+            - pkg: github.com/laenenai/agent-runtime/gen/go
+              desc: "artctl is the Go SDK reference app: use sdk/go/client and sdk/go/gen, not the runtime's generated code"
+            - pkg: github.com/go-jose/go-jose
+              desc: "artctl is the Go SDK reference app: sign with sdk/go/core's Signer"
+            - pkg: github.com/laenenai/agent-runtime/internal/apigw
+              desc: "artctl is the Go SDK reference app: call the gateway through sdk/go/client"
   exclusions:
     rules:
       # panic is allowed only in the main package itself: files directly
