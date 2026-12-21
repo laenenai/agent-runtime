@@ -6,6 +6,8 @@
 FROM golang:1.27.5-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+# go.mod replaces the Go SDK with ./sdk/go, so its module files must be present for go mod download.
+COPY sdk/go/go.mod sdk/go/go.sum ./sdk/go/
 RUN go mod download
 COPY . .
 ENV CGO_ENABLED=0
