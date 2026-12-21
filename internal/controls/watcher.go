@@ -161,9 +161,9 @@ func (w *Watcher) Subscribe() (<-chan Switch, func()) {
 	return ch, cancel
 }
 
-// StaleSeconds is zero while the watch is connected, and the time since the
-// disconnect otherwise. While stale, the snapshot keeps enforcing the last
-// known state.
+// StaleSeconds is zero once both buckets' current snapshot is installed, and
+// the time since a disconnect or snapshot rebuild began otherwise. While stale,
+// the snapshot keeps enforcing the last completely loaded state.
 func (w *Watcher) StaleSeconds() float64 {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -194,6 +194,10 @@ func (w *Watcher) run(ctx context.Context) {
 		}
 
 		watchCtx, stopWatch := context.WithCancel(ctx)
+		// A rebuilt snapshot is not fresh until both buckets' initial values
+		// have installed. Until then consumers keep enforcing the old maps and
+		// readiness reports the staleness rather than exposing them as current.
+		w.markStale()
 		kwControls, errControls := w.watchBucket(watchCtx, natsx.KVControls)
 		kwCancels, errCancels := w.watchBucket(watchCtx, natsx.KVAppCancels)
 		if errControls != nil || errCancels != nil {
@@ -210,7 +214,6 @@ func (w *Watcher) run(ctx context.Context) {
 			}
 			continue
 		}
-		w.markLive()
 		w.consume(watchCtx, kwControls, kwCancels, statusCh)
 		_ = kwControls.Stop()
 		_ = kwCancels.Stop()
@@ -256,8 +259,8 @@ func (w *Watcher) consume(ctx context.Context, kwControls, kwCancels jetstream.K
 			switch status {
 			case nats.CONNECTED:
 				// Back online: rebuild from the current values so a switch set
-				// during the outage takes effect immediately.
-				w.markLive()
+				// during the outage takes effect. Stay stale until both buckets'
+				// initial values have installed the replacement snapshot.
 				return
 			default:
 				w.markStale()
@@ -290,6 +293,7 @@ func (w *Watcher) consume(ctx context.Context, kwControls, kwCancels jetstream.K
 			w.apps = freshApps
 			w.mu.Unlock()
 			loading = false
+			w.markLive()
 			w.readyOnce.Do(func() { close(w.ready) })
 			for _, sw := range pending {
 				w.publish(sw)

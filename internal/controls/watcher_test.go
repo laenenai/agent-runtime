@@ -229,6 +229,57 @@ func TestWatcherReadsAppCancelsBucket(t *testing.T) {
 	}, "a later undecodable app_cancels record fails its tenant closed")
 }
 
+// TestWatcherStaysStaleUntilBothSnapshotsLoad proves rebuilding the two-bucket
+// snapshot never reports the previous snapshot as fresh. In particular, a
+// gateway stays unready while the second bucket is still loading, then becomes
+// fresh when both initial markers have installed the replacement atomically.
+func TestWatcherStaysStaleUntilBothSnapshotsLoad(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	controlsUpdates := make(chan jetstream.KeyValueEntry)
+	cancelsUpdates := make(chan jetstream.KeyValueEntry)
+	w := &Watcher{ready: make(chan struct{}), staleSince: time.Now()}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.consume(ctx,
+			channelKeyWatcher{updates: controlsUpdates},
+			channelKeyWatcher{updates: cancelsUpdates}, nil)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("watcher consume did not stop")
+		}
+	}()
+
+	controlsUpdates <- nil
+	if w.StaleSeconds() == 0 {
+		t.Fatal("watcher became fresh after only the controls initial marker")
+	}
+	select {
+	case <-w.Ready():
+		t.Fatal("watcher became ready before app_cancels loaded")
+	default:
+	}
+
+	cancelsUpdates <- nil
+	waitFor(t, time.Second, func() bool { return w.StaleSeconds() == 0 },
+		"staleness clears after both initial snapshots install")
+	waitReady(t, w, time.Second)
+}
+
+type channelKeyWatcher struct {
+	updates <-chan jetstream.KeyValueEntry
+}
+
+func (w channelKeyWatcher) Updates() <-chan jetstream.KeyValueEntry { return w.updates }
+func (channelKeyWatcher) Stop() error                               { return nil }
+
 func startServer(t *testing.T, storeDir string, port int) *natsserver.Server {
 	t.Helper()
 	srv, err := natsserver.NewServer(&natsserver.Options{
