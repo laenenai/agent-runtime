@@ -91,6 +91,13 @@ func run() error {
 	if err := agent.ValidateModelSettings(models, modelClasses); err != nil {
 		return fmt.Errorf("runtime: %w", err)
 	}
+	// Without an issuer registry no app issuer can be checked, and every app
+	// run would stop at its first step. The registry itself is read from the
+	// issuers KV bucket (artctl issuers apply fills it); ISSUERS_FILE names
+	// the file that bucket is applied from and switches the registry on.
+	if os.Getenv("ISSUERS_FILE") == "" {
+		return errors.New("runtime: ISSUERS_FILE is required: without an issuer registry every app run stops")
+	}
 	image := envOr("SANDBOX_IMAGE", agent.DefaultSandboxImage)
 	sandboxImages, err := parseSandboxImages(os.Getenv("SANDBOX_IMAGES"), image)
 	if err != nil {
@@ -195,16 +202,13 @@ func run() error {
 	// The issuer registry is loaded from the issuers KV bucket and watched: a
 	// bad entry stops the runtime at start-up and a later change reaches the run
 	// step before it uses an issuer.
-	var appIssuers *appauth.Registry
-	if os.Getenv("ISSUERS_FILE") != "" {
-		production, err := productionEnv()
-		if err != nil {
-			return err
-		}
-		appIssuers, err = appauth.LoadIssuersFromKV(ctx, js, production)
-		if err != nil {
-			return fmt.Errorf("runtime: app issuers: %w", err)
-		}
+	production, err := productionEnv()
+	if err != nil {
+		return err
+	}
+	appIssuers, err := appauth.LoadIssuersFromKV(ctx, js, production)
+	if err != nil {
+		return fmt.Errorf("runtime: app issuers: %w", err)
 	}
 	// The core holds the unwrap step: sandbox nodes only ever receive the
 	// plaintext DEK for the threads they were assigned.
@@ -239,10 +243,6 @@ func run() error {
 	// interrupts a sandbox, denies an approval, or asks a run to cancel.
 	// Every handler call this process makes through the ingress carries a
 	// runtime-internal caller token; RunSignals/Transition requires one.
-	production, err := productionEnv()
-	if err != nil {
-		return err
-	}
 	callerSigner, callerRegistry, err := loadCallerAuth(ctx, production)
 	if err != nil {
 		return err
@@ -399,9 +399,7 @@ func run() error {
 		DeploymentID: envOr("DEPLOYMENT_ID", "agent-runtime:dev"),
 		Sealer:       signalSealer,
 	}
-	if appIssuers != nil {
-		signalDelivery.Issuers = appIssuers
-	}
+	signalDelivery.Issuers = appIssuers
 	signalObject := &runsignals.Object{
 		Approvals: approvals,
 		Sealer:    signalSealer,
@@ -439,9 +437,7 @@ func run() error {
 		Controls:  watcher,
 		Leader:    repairer.Holding,
 	}
-	if appIssuers != nil {
-		ops.Apps = appIssuers
-	}
+	ops.Apps = appIssuers
 	go func() {
 		if err := ops.Run(ctx); err != nil {
 			slog.Warn("runtime: ops gauges unavailable")

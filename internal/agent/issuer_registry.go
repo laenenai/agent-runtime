@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"reflect"
 
 	restate "github.com/restatedev/sdk-go"
 
@@ -14,6 +16,17 @@ import (
 // registry reads the generation from NATS before answering.
 type IssuerRegistry interface {
 	Current(ctx context.Context, iss string) (appauth.Issuer, error)
+}
+
+// noIssuerRegistryMsg is the one fixed log line for an app run stopped because
+// the runtime holds a nil issuer registry.
+const noIssuerRegistryMsg = "run stopped: the runtime has no issuer registry (ISSUERS_FILE is unset), so no app issuer can be checked"
+
+// nilRegistry reports whether r is an interface holding a nil pointer, such
+// as a nil *appauth.Registry: such an interface is not == nil.
+func nilRegistry(r IssuerRegistry) bool {
+	v := reflect.ValueOf(r)
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 // registryDecision is the journaled answer to one run step's registry check.
@@ -35,6 +48,13 @@ type registryDecision struct {
 func (d *durableRun) checkIssuerRegistry() (string, error) {
 	if !d.appThread || d.w.Issuers == nil {
 		return "", nil
+	}
+	if nilRegistry(d.w.Issuers) {
+		// cmd/runtime refuses to start without a registry; this is the
+		// defence if a nil one still reaches the workflow. Its Current would
+		// answer "removed" and stop every app run with no word why.
+		slog.Default().Error(noIssuerRegistryMsg)
+		return stopRegistryPolicy, nil
 	}
 	decision, err := restate.Run(d.ctx, func(rc restate.RunContext) (registryDecision, error) {
 		iss, err := d.w.Issuers.Current(rc, d.startedSettings.Iss)

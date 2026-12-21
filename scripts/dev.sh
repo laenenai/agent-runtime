@@ -457,8 +457,7 @@ done
   # its to hold.
   drop_admin_env
   # ISSUERS_FILE turns on the runtime's issuer registry, which it reads from the
-  # issuers KV bucket artctl fills below. Without it every app run stops at its
-  # first step with reason policy (issuer removed).
+  # issuers KV bucket artctl fills below; the runtime refuses to start without it.
   export NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
     NATS_USER=runtime \

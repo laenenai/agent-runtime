@@ -355,7 +355,7 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
   RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
   LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
-  RESTATE_INGRESS=http://127.0.0.1:18080 \
+  RESTATE_INGRESS=http://127.0.0.1:18080 ISSUERS_FILE=deploy/dev/issuers.yaml \
   MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples,skills/vendor/anthropic \
   SKILL_URL_HOSTS=file \
   mise exec -- go run ./cmd/runtime
