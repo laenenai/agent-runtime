@@ -179,6 +179,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.restate.exporter.scrape_age":      {"s", nil},
 		"agentruntime.restate.query_proxy.refused":      {"", []string{"reason"}},
 		"agentruntime.restate.exporter.scrape_failures": {"", []string{"reason"}},
+		"agentruntime.restate.ingress_guard.refused":    {"", []string{"reason"}},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("collected %d metrics (%v), want %d", len(got), metricNames(got), len(want))
@@ -407,6 +408,7 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.restate.exporter.scrape_age":      true,
 		"agentruntime.restate.query_proxy.refused":      true,
 		"agentruntime.restate.exporter.scrape_failures": true,
+		"agentruntime.restate.ingress_guard.refused":    true,
 		"agentruntime.sandbox.signal_refused":           true,
 	}
 	_, apps := loadTestRegistry(t)

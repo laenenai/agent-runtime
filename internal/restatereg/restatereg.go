@@ -115,15 +115,51 @@ const serviceType = "SERVICE"
 // guard cannot bound, so it must sit behind an unkeyed gate instead.
 var ErrKeyedGate = errors.New("restatereg: a signed public handler is on a keyed service")
 
-// GuardRoutes is every "Service/Handler" the restate ingress guard forwards:
-// the public handlers of the runtime's registration that require a signed
-// caller (RequiredCallers). Nothing else, and no /restate/* route.
-func GuardRoutes() ([]string, error) {
+// GuardRoute is one handler the restate ingress guard forwards.
+type GuardRoute struct {
+	// Handler is "Service/Handler".
+	Handler string
+	// IdempotencyKey is set when the handler's callers send an
+	// Idempotency-Key; the guard forwards that header for this route only.
+	// Restate attaches a repeated key to the first invocation without
+	// running the gate again, so a route that does not need it never gets
+	// it.
+	IdempotencyKey bool
+}
+
+// idempotentGuardRoutes are the guard routes whose callers send an
+// Idempotency-Key, declared here next to the routes: SandboxGate/
+// DeliverResult (the bridge's result key, sandbox/bridge IdempotencyKey).
+// GuardRoutes refuses an entry that is not a guard route.
+var idempotentGuardRoutes = map[string]bool{
+	session.DeliverResultAudience: true,
+}
+
+// GuardRoutes is every route the restate ingress guard forwards: the public
+// handlers of the runtime's registration that require a signed caller
+// (RequiredCallers), each with whether it takes an Idempotency-Key. Nothing
+// else, and no /restate/* route.
+func GuardRoutes() ([]GuardRoute, error) {
 	signed := map[string]bool{}
 	for _, rc := range RequiredCallers() {
 		signed[rc.Aud] = true
 	}
-	return GuardRoutesOf(Definitions(ShapeServices()), signed)
+	handlers, err := GuardRoutesOf(Definitions(ShapeServices()), signed)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]GuardRoute, 0, len(handlers))
+	known := map[string]bool{}
+	for _, h := range handlers {
+		known[h] = true
+		out = append(out, GuardRoute{Handler: h, IdempotencyKey: idempotentGuardRoutes[h]})
+	}
+	for h := range idempotentGuardRoutes {
+		if !known[h] {
+			return nil, fmt.Errorf("restatereg: %s takes an Idempotency-Key but is not a guard route", h)
+		}
+	}
+	return out, nil
 }
 
 // GuardRoutesOf is GuardRoutes over defs and the signed audiences: each public

@@ -216,3 +216,61 @@ func (m RestateScrapeFailuresCounter) Add(ctx context.Context, reason RestateScr
 	}
 	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", string(reason))))
 }
+
+// IngressGuardRefusal is the reason label of
+// agentruntime.restate.ingress_guard.refused.
+type IngressGuardRefusal string
+
+// The ingress guard's refusal reasons (R3 Task 16h): a method other than
+// POST, a path outside its routes (every /restate/* route included), a
+// repeated forwarded header, an unreadable body, a body over the size limit,
+// or no free request slot.
+const (
+	IngressGuardRefusedMethod IngressGuardRefusal = "method"
+	IngressGuardRefusedPath   IngressGuardRefusal = "path"
+	IngressGuardRefusedHeader IngressGuardRefusal = "header"
+	IngressGuardRefusedBody   IngressGuardRefusal = "body"
+	IngressGuardRefusedSize   IngressGuardRefusal = "body_too_large"
+	IngressGuardRefusedBusy   IngressGuardRefusal = "busy"
+	IngressGuardRefusedOther  IngressGuardRefusal = "other"
+)
+
+// IngressGuardRefusals returns every refusal reason label value.
+func IngressGuardRefusals() []IngressGuardRefusal {
+	return []IngressGuardRefusal{
+		IngressGuardRefusedMethod, IngressGuardRefusedPath, IngressGuardRefusedHeader,
+		IngressGuardRefusedBody, IngressGuardRefusedSize, IngressGuardRefusedBusy, IngressGuardRefusedOther,
+	}
+}
+
+// IngressGuardRefusedCounter records agentruntime.restate.ingress_guard.refused.
+type IngressGuardRefusedCounter struct{ c metric.Int64Counter }
+
+// NewIngressGuardRefusedCounter returns the counter on mp (the global meter
+// provider when nil).
+func NewIngressGuardRefusedCounter(mp metric.MeterProvider) IngressGuardRefusedCounter {
+	if mp == nil {
+		mp = otel.GetMeterProvider()
+	}
+	return IngressGuardRefusedCounter{c: counter(mp.Meter(metricMeterName),
+		"agentruntime.restate.ingress_guard.refused",
+		"Requests the restate ingress guard refused, by reason.")}
+}
+
+// Add records one refused request. A reason outside IngressGuardRefusals()
+// is recorded as other.
+func (m IngressGuardRefusedCounter) Add(ctx context.Context, reason IngressGuardRefusal) {
+	if m.c == nil {
+		return
+	}
+	known := false
+	for _, r := range IngressGuardRefusals() {
+		if r == reason {
+			known = true
+		}
+	}
+	if !known {
+		reason = IngressGuardRefusedOther
+	}
+	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", string(reason))))
+}

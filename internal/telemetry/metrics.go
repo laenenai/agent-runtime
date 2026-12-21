@@ -368,6 +368,9 @@ func MetricNames() []string {
 		"agentruntime.restate.exporter.scrape_age",
 		"agentruntime.restate.query_proxy.refused",
 		"agentruntime.restate.exporter.scrape_failures",
+		// The ingress guard's refusals (R3 Task 16h,
+		// NewIngressGuardRefusedCounter).
+		"agentruntime.restate.ingress_guard.refused",
 	}
 }
 

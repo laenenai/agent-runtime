@@ -146,6 +146,8 @@ var allowList = []allowEntry{
 	{"node", false, true, false},
 	{"err", false, true, false},
 	{"at", false, true, false},
+	// A count of log lines a rate limiter held back (the ingress guard).
+	{"suppressed", false, true, false},
 
 	// §4.6 metric labels: bounded enums only, never ids.
 	{"outcome", false, false, true},

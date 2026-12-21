@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -100,7 +99,7 @@ func TestGuardBlocksIndex1CancelAgainstRealRestate(t *testing.T) {
 
 	g, err := ingressguard.New(ingressguard.Config{
 		Upstream: direct.BaseURL,
-		Routes:   []string{"GuardProbeGate/Hello"},
+		Routes:   []ingressguard.Route{{Handler: "GuardProbeGate/Hello"}},
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -218,7 +217,7 @@ func TestCallerTokenJournaled(t *testing.T) {
 	}
 	gate := &guardProbeGate{v: &callerauth.Verifier{Registry: reg, Replay: callerauth.NewMemoryReplay()}}
 	direct := testenv.RestateEndpoint(t, restate.Reflect(gate))
-	g, err := ingressguard.New(ingressguard.Config{Upstream: direct.BaseURL, Routes: []string{"GuardProbeGate/Hello"}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	g, err := ingressguard.New(ingressguard.Config{Upstream: direct.BaseURL, Routes: []ingressguard.Route{{Handler: "GuardProbeGate/Hello"}}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,48 +229,44 @@ func TestCallerTokenJournaled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, guardSrv.URL+"/GuardProbeGate/Hello/send", bytes.NewReader(body))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, guardSrv.URL+"/GuardProbeGate/Hello", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(callerauth.Header, token)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sent struct {
-		InvocationID string `json:"invocationId"`
-	}
-	raw, _ := io.ReadAll(res.Body)
+	_, _ = io.Copy(io.Discard, res.Body)
 	_ = res.Body.Close()
-	if res.StatusCode != http.StatusAccepted && res.StatusCode != http.StatusOK {
-		t.Fatalf("send through the guard = %d", res.StatusCode)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("gate call through the guard = %d", res.StatusCode)
 	}
-	if err := jsonUnmarshal(raw, &sent); err != nil || sent.InvocationID == "" {
-		t.Fatalf("send answer has no invocation id: %v", err)
-	}
-	var st string
-	for i := 0; i < 100 && st != "completed"; i++ {
-		rows := testenv.RestateQuery(t, direct, "SELECT status FROM sys_invocation WHERE id = '"+sent.InvocationID+"'")
+	// The guard returns no invocation id; find the one gate invocation.
+	var id string
+	for i := 0; i < 100 && id == ""; i++ {
+		rows := testenv.RestateQuery(t, direct, "SELECT id FROM sys_invocation WHERE target_service_name = 'GuardProbeGate' AND status = 'completed'")
 		if len(rows) == 1 {
-			st, _ = rows[0]["status"].(string)
+			id, _ = rows[0]["id"].(string)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if st != "completed" {
-		t.Fatalf("gate invocation status %q, want completed", st)
+	if id == "" {
+		t.Fatal("the completed gate invocation is not visible")
 	}
-	journal := testenv.RestateQuery(t, direct, "SELECT * FROM sys_journal WHERE id = '"+sent.InvocationID+"'")
-	inv := testenv.RestateQuery(t, direct, "SELECT * FROM sys_invocation WHERE id = '"+sent.InvocationID+"'")
-	in := func(rows []map[string]any) bool { return strings.Contains(fmt.Sprint(rows), token) }
+	journal := testenv.RestateQuery(t, direct, "SELECT * FROM sys_journal WHERE id = '"+id+"'")
 	var holding []string
 	for _, row := range journal {
 		if strings.Contains(fmt.Sprint(row), token) {
 			holding = append(holding, fmt.Sprint(row["entry_type"]))
 		}
 	}
-	t.Logf("caller token present after completion: sys_journal=%v (entry types %v of %d entries), sys_invocation=%v",
-		in(journal), holding, len(journal), in(inv))
+	// The documented, accepted outcome (docs/runbooks/restate.md, threat
+	// note): Restate 1.8.1 keeps the request headers, the caller token
+	// included, in the Input entry after completion. A Restate upgrade that
+	// changes this fails here: revisit the note.
+	if strings.Join(holding, ",") != "Command: Input" {
+		t.Fatalf("caller token found in journal entry types %v of %d entries, want exactly the Input entry (the documented outcome)", holding, len(journal))
+	}
 }
 
 func asHTTPError(err error, target **restatex.HTTPError) bool { return errors.As(err, target) }
-
-func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }

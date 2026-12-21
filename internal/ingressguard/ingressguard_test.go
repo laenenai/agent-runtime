@@ -16,9 +16,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/ingressguard"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // fakeUpstream records every request that reaches it.
@@ -66,7 +68,12 @@ func (u *fakeUpstream) last() seenRequest {
 
 // testRoutes stand in for restatereg.GuardRoutes in the unit tests;
 // cmd/runtime's guardrail pins the real set.
-var testRoutes = []string{"ThreadGate/Send", "RunSignalsGate/Transition", "SandboxGate/DeliverResult"}
+// SandboxGate/DeliverResult declares its Idempotency-Key, as in production.
+var testRoutes = []ingressguard.Route{
+	{Handler: "ThreadGate/Send"},
+	{Handler: "RunSignalsGate/Transition"},
+	{Handler: "SandboxGate/DeliverResult", IdempotencyKey: true},
+}
 
 func newGuard(t *testing.T, up *fakeUpstream) (*ingressguard.Guard, string) {
 	t.Helper()
@@ -203,6 +210,9 @@ func TestGuardRefusesOtherMethodsAndPaths(t *testing.T) {
 		"/SandboxSession/s/DeliverResult", "/ThreadGate/k/Send", "/ThreadGate/Send/", "/ThreadGate/Send/extra",
 		"/ThreadGate/Send/send/x", "/threadgate/send", "/ThreadGate", "/ThreadGate/End", "/Run/r1/Cancel",
 		"/ApprovalDelivery/Deliver",
+		// No /send form: it returns an invocation id and, with an
+		// Idempotency-Key, attaches without the gate running.
+		"/ThreadGate/Send/send", "/SandboxGate/DeliverResult/send", "/RunSignalsGate/Transition/send",
 	} {
 		if res := post(t, base+p, nil, `{}`); res.StatusCode != http.StatusForbidden {
 			t.Errorf("POST %s = %d, want 403", p, res.StatusCode)
@@ -214,10 +224,12 @@ func TestGuardRefusesOtherMethodsAndPaths(t *testing.T) {
 }
 
 // TestGuardForwardsOnlyAllowedHeaders (R3 Task 16h): an allowed POST reaches
-// the upstream on the same path with exactly Content-Type, X-Internal-Caller
-// and Idempotency-Key (plus the transport's Content-Length and Host); every
-// other inbound header is dropped. Only Content-Type comes back. A repeated
-// forwarded header is refused.
+// the upstream on the same path with exactly Content-Type, X-Internal-Caller,
+// a well-formed traceparent and, on SandboxGate/DeliverResult only (it
+// declares it), Idempotency-Key, plus the transport's Content-Length and
+// Host; every other inbound header is dropped, Idempotency-Key on an
+// undeclared route too. Only Content-Type comes back. A repeated forwarded
+// header is refused.
 func TestGuardForwardsOnlyAllowedHeaders(t *testing.T) {
 	t.Parallel()
 	up := newUpstream(t)
@@ -231,7 +243,9 @@ func TestGuardForwardsOnlyAllowedHeaders(t *testing.T) {
 		"X-Forwarded-For":       "1.2.3.4",
 		"X-Forwarded-Host":      "evil.example",
 		"Forwarded":             "for=1.2.3.4",
-		"Traceparent":           "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+		"Traceparent":           validTraceparent,
+		"Tracestate":            "vendor=x",
+		"Baggage":               "user=1",
 		"X-Restate-Id":          "inv_1x",
 		"X-Restate-Delay":       "1h",
 		"Accept":                "text/plain",
@@ -240,7 +254,7 @@ func TestGuardForwardsOnlyAllowedHeaders(t *testing.T) {
 		"Proxy-Authorization":   "Basic x",
 		"X-Internal-Caller-Alt": "x",
 	}
-	for _, p := range []string{"/ThreadGate/Send", "/SandboxGate/DeliverResult/send"} {
+	for p, idem := range map[string]bool{"/ThreadGate/Send": false, "/SandboxGate/DeliverResult": true} {
 		res := post(t, base+p, in, `{"thread_key":"tk"}`)
 		if res.StatusCode != http.StatusAccepted || string(res.Body) != `{"ok":true}` {
 			t.Fatalf("POST %s = %d %s, want the upstream's 202", p, res.StatusCode, res.Body)
@@ -257,13 +271,20 @@ func TestGuardForwardsOnlyAllowedHeaders(t *testing.T) {
 		}
 		for name := range got.header {
 			switch name {
-			case "Content-Type", callerauth.Header, "Idempotency-Key", "Content-Length":
+			case "Content-Type", callerauth.Header, "Traceparent", "Content-Length":
+			case "Idempotency-Key":
+				if !idem {
+					t.Errorf("%s: Idempotency-Key reached the upstream on a route that does not declare it", p)
+				}
 			default:
-				t.Errorf("header %s reached the upstream", name)
+				t.Errorf("%s: header %s reached the upstream", p, name)
 			}
 		}
-		if got.header.Get(callerauth.Header) != "caller-token" || got.header.Get("Idempotency-Key") != "idem-1" || got.header.Get("Content-Type") != "application/json" {
-			t.Errorf("forwarded headers = %v", got.header)
+		if got.header.Get(callerauth.Header) != "caller-token" || got.header.Get("Content-Type") != "application/json" || got.header.Get("Traceparent") != validTraceparent {
+			t.Errorf("%s: forwarded headers = %v", p, got.header)
+		}
+		if idem && got.header.Get("Idempotency-Key") != "idem-1" {
+			t.Errorf("%s: Idempotency-Key = %q, want forwarded", p, got.header.Get("Idempotency-Key"))
 		}
 	}
 	before := up.count()
@@ -273,6 +294,210 @@ func TestGuardForwardsOnlyAllowedHeaders(t *testing.T) {
 	if up.count() != before {
 		t.Error("a repeated caller header reached the upstream")
 	}
+}
+
+const validTraceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+// TestGuardTraceparent (R3 Task 16h): the guard forwards a traceparent only
+// in the strict W3C version-00 form with non-zero ids; any other value is
+// dropped and the request still goes through.
+func TestGuardTraceparent(t *testing.T) {
+	t.Parallel()
+	up := newUpstream(t)
+	_, base := newGuard(t, up)
+	for v, want := range map[string]bool{
+		validTraceparent: true,
+		"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00":    true,
+		"01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01":    false, // unknown version
+		"00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01":    false, // upper case
+		"00-00000000000000000000000000000000-b7ad6b7169203331-01":    false, // zero trace id
+		"00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01":    false, // zero parent id
+		"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-xx": false,
+		"00-0af7651916cd43dd8448eb211c80319c-b7ad6b716920333-01":     false,
+		"inv_1SECRET": false,
+	} {
+		if res := post(t, base+"/ThreadGate/Send", map[string]string{"Traceparent": v}, `{}`); res.StatusCode != http.StatusAccepted {
+			t.Fatalf("traceparent %q: status %d", v, res.StatusCode)
+		}
+		if got := up.last().header.Get("Traceparent"); (got == v) != want || (!want && got != "") {
+			t.Errorf("traceparent %q forwarded as %q, want forwarded %v", v, got, want)
+		}
+	}
+}
+
+// TestGuardDropsHopByHopHeaders (R3 Task 16h): an allowed header that the
+// Connection header names is hop-by-hop and never reaches Restate.
+func TestGuardDropsHopByHopHeaders(t *testing.T) {
+	t.Parallel()
+	up := newUpstream(t)
+	_, base := newGuard(t, up)
+	code := rawRequest(t, base, http.MethodPost, "/SandboxGate/DeliverResult", map[string]string{
+		"Content-Type":     "application/json",
+		callerauth.Header:  "caller-token",
+		"Idempotency-Key":  "idem-1",
+		"Traceparent":      validTraceparent,
+		"X-Connection-Pad": "x",
+	}, `{}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("status %d", code)
+	}
+	// rawRequest always sends "Connection: close"; send the hop-by-hop list
+	// on its own request.
+	code = rawRequestConn(t, base, "/SandboxGate/DeliverResult", "close, X-Internal-Caller, idempotency-key, Traceparent", map[string]string{
+		"Content-Type":    "application/json",
+		callerauth.Header: "caller-token",
+		"Idempotency-Key": "idem-1",
+		"Traceparent":     validTraceparent,
+	}, `{}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("status %d", code)
+	}
+	got := up.last().header
+	if got.Get(callerauth.Header) != "" || got.Get("Idempotency-Key") != "" || got.Get("Traceparent") != "" {
+		t.Errorf("hop-by-hop headers reached the upstream: %v", got)
+	}
+	if got.Get("Content-Type") != "application/json" {
+		t.Errorf("Content-Type lost: %v", got)
+	}
+}
+
+// TestGuardBoundsRequestsInFlight (R3 Task 16h): with every slot held by a
+// request the upstream has not answered, one more request is a 503 before
+// its body is read, and the upstream sees only the held ones.
+func TestGuardBoundsRequestsInFlight(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	var mu sync.Mutex
+	arrived := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		arrived++
+		mu.Unlock()
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+	g, err := ingressguard.New(ingressguard.Config{
+		Upstream: upstream.URL, Routes: testRoutes, MaxInFlight: 2,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+	// Registered last, so it runs first: the held requests finish before
+	// the servers close.
+	t.Cleanup(func() { close(release) })
+	for range 2 {
+		go func() {
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/ThreadGate/Send", strings.NewReader(`{}`))
+			if res, err := http.DefaultClient.Do(req); err == nil {
+				_ = res.Body.Close()
+			}
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := arrived
+		mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d requests reached the upstream", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The request over the limit must be answered at once, not wait.
+	quick := &http.Client{Timeout: 3 * time.Second}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/ThreadGate/Send", strings.NewReader(`{}`))
+	res, err := quick.Do(req)
+	if err != nil {
+		t.Fatalf("a request over the limit was not answered at once: %v", err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("a request over the limit = %d, want 503", res.StatusCode)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if arrived != 2 {
+		t.Errorf("upstream saw %d requests, want 2", arrived)
+	}
+}
+
+// TestGuardCountsRefusalsAndLimitsLogs (R3 Task 16h): every refusal is
+// counted under its bounded reason; the log line for one reason is written
+// at most once per LogEvery, then again with how many were held back.
+func TestGuardCountsRefusalsAndLimitsLogs(t *testing.T) {
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	up := newUpstream(t)
+	var logs syncBuffer
+	now := time.Unix(1000, 0)
+	var clock sync.Mutex
+	g, err := ingressguard.New(ingressguard.Config{
+		Upstream: up.srv.URL, Routes: testRoutes, LogEvery: time.Minute,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Now: func() time.Time {
+			clock.Lock()
+			defer clock.Unlock()
+			return now
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+	for range 5 {
+		post(t, srv.URL+"/restate/awakeables/x/resolve", nil, `{}`)
+	}
+	rawRequest(t, srv.URL, http.MethodGet, "/ThreadGate/Send", nil, "")
+	if n := strings.Count(logs.String(), "reason=path"); n != 1 {
+		t.Errorf("path refusals logged %d times within LogEvery, want 1: %s", n, logs.String())
+	}
+	clock.Lock()
+	now = now.Add(time.Minute)
+	clock.Unlock()
+	post(t, srv.URL+"/restate/invocation/x/cancel", nil, `{}`)
+	if !strings.Contains(logs.String(), "reason=path suppressed=4") {
+		t.Errorf("the next path log does not report the 4 held back: %s", logs.String())
+	}
+	counts := map[string]int64{}
+	for _, p := range collect() {
+		if p.Name == "agentruntime.restate.ingress_guard.refused" {
+			if len(p.Labels) != 1 {
+				t.Errorf("labels %v, want reason only", p.Labels)
+			}
+			counts[p.Labels["reason"]] += p.Value
+		}
+	}
+	if counts["path"] != 6 || counts["method"] != 1 || len(counts) != 2 {
+		t.Errorf("refused counts = %v, want path 6 and method 1", counts)
+	}
+	if up.count() != 0 {
+		t.Errorf("upstream contacted %d times", up.count())
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 // TestGuardBodyLimit (R3 Task 16h): a body over 16 MiB is a 413 before the
@@ -333,7 +558,7 @@ func TestGuardUpstreamDown(t *testing.T) {
 // TestGuardConfig (R3 Task 16h): the guard refuses an upstream with
 // userinfo, a path, a query or a non-http scheme, no routes, and a route that
 // is not a plain Service/Handler (a /restate one included); Paths is exactly
-// each route and its /send form.
+// each route, with no /send form.
 func TestGuardConfig(t *testing.T) {
 	t.Parallel()
 	for _, up := range []string{"", "ftp://h:1", "http://u:p@h:1", "http://h:1/x", "http://h:1?a=b", "h:1", "http://h:1#f"} {
@@ -341,16 +566,20 @@ func TestGuardConfig(t *testing.T) {
 			t.Errorf("upstream %q accepted", up)
 		}
 	}
-	for _, routes := range [][]string{nil, {"ThreadGate"}, {"restate/awakeables"}, {"A/B/C"}, {"/A/B"}, {"A/B?x"}, {"A%2F/B"}} {
+	for _, h := range []string{"", "ThreadGate", "restate/awakeables", "A/B/C", "/A/B", "A/B?x", "A%2F/B"} {
+		routes := []ingressguard.Route{{Handler: h}}
+		if h == "" {
+			routes = nil
+		}
 		if _, err := ingressguard.New(ingressguard.Config{Upstream: "http://127.0.0.1:1", Routes: routes}); err == nil {
-			t.Errorf("routes %q accepted", routes)
+			t.Errorf("route %q accepted", h)
 		}
 	}
-	g, err := ingressguard.New(ingressguard.Config{Upstream: "http://127.0.0.1:1/", Routes: []string{"B/H", "A/H"}})
+	g, err := ingressguard.New(ingressguard.Config{Upstream: "http://127.0.0.1:1/", Routes: []ingressguard.Route{{Handler: "B/H"}, {Handler: "A/H", IdempotencyKey: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(g.Paths(), " "); got != "/A/H /A/H/send /B/H /B/H/send" {
+	if got := strings.Join(g.Paths(), " "); got != "/A/H /B/H" {
 		t.Errorf("Paths = %s", got)
 	}
 }
@@ -383,3 +612,32 @@ func post(t *testing.T, target string, headers map[string]string, body string) r
 func itoa(n int) string { return strconv.Itoa(n) }
 
 func bufioReader(r io.Reader) *bufio.Reader { return bufio.NewReader(r) }
+
+// rawRequestConn is rawRequest (POST) with its own Connection header value.
+func rawRequestConn(t *testing.T, base, target, connection string, headers map[string]string, body string) int {
+	t.Helper()
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	var b strings.Builder
+	b.WriteString("POST " + target + " HTTP/1.1\r\nHost: " + u.Host + "\r\nConnection: " + connection + "\r\n")
+	for k, v := range headers {
+		b.WriteString(k + ": " + v + "\r\n")
+	}
+	b.WriteString("Content-Length: " + itoa(len(body)) + "\r\n\r\n" + body)
+	if _, err := io.WriteString(conn, b.String()); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufioReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	_ = res.Body.Close()
+	return res.StatusCode
+}

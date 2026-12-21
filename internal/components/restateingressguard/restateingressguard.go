@@ -28,6 +28,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/serve"
 	"github.com/laenenai/agent-runtime/internal/settings"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // The component's setting names.
@@ -118,14 +119,25 @@ func (c *Component) Configure(fs *pflag.FlagSet) error {
 	return restateadmin.ValidateListenAddr(c.addr)
 }
 
-// Routes is the "Service/Handler" set the guard forwards: the runtime's
-// signed public handlers (restatereg.GuardRoutes).
-func Routes() ([]string, error) { return restatereg.GuardRoutes() }
+// Routes are the routes the guard forwards: the runtime's signed public
+// handlers, each with whether it takes an Idempotency-Key
+// (restatereg.GuardRoutes).
+func Routes() ([]ingressguard.Route, error) {
+	rs, err := restatereg.GuardRoutes()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ingressguard.Route, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, ingressguard.Route{Handler: r.Handler, IdempotencyKey: r.IdempotencyKey})
+	}
+	return out, nil
+}
 
 // Start implements serve.Component. It validates the listen address, the TLS
 // pair and the upstream URL, builds the guard from the registration, and
 // listens; a bad setting fails start-up before the listener opens.
-func (c *Component) Start(ctx context.Context, _ *serve.Shared) (serve.Running, error) {
+func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Running, error) {
 	if err := restateadmin.ValidateListenAddr(c.addr); err != nil {
 		return nil, fmt.Errorf("restate-ingress-guard: %w", err)
 	}
@@ -140,7 +152,16 @@ func (c *Component) Start(ctx context.Context, _ *serve.Shared) (serve.Running, 
 	if err != nil {
 		return nil, fmt.Errorf("restate-ingress-guard: %w", err)
 	}
-	guard, err := ingressguard.New(ingressguard.Config{Upstream: c.upstream, Routes: routes})
+	var refused *telemetry.IngressGuardRefusedCounter
+	if deps != nil {
+		prov, err := deps.Telemetry(c.Name())
+		if err != nil {
+			return nil, fmt.Errorf("restate-ingress-guard: %w", err)
+		}
+		r := telemetry.NewIngressGuardRefusedCounter(prov.Meter)
+		refused = &r
+	}
+	guard, err := ingressguard.New(ingressguard.Config{Upstream: c.upstream, Routes: routes, Refused: refused})
 	if err != nil {
 		return nil, fmt.Errorf("restate-ingress-guard: %w", err)
 	}

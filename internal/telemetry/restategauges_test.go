@@ -31,6 +31,7 @@ func registerRestate(t *testing.T, snap telemetry.RestateSnapshot) {
 	t.Cleanup(unregister)
 	telemetry.NewQueryProxyRefusedCounter(nil).Add(context.Background(), telemetry.QueryProxyRefusedPath)
 	telemetry.NewRestateScrapeFailuresCounter(nil).Add(context.Background(), telemetry.RestateScrapeForbidden)
+	telemetry.NewIngressGuardRefusedCounter(nil).Add(context.Background(), telemetry.IngressGuardRefusedPath)
 }
 
 // TestRestateGauges (R3 Task 16e): the exporter's gauges carry only the
