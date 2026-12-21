@@ -1,9 +1,9 @@
 // Command devissuer is the development app that issues run tokens, and the
 // reference implementation for the user's real app (design §17a, option B).
 //
-// The run-token path (POST /token and the Ed25519 run-token key) is legacy:
-// it goes away in R3 Task 12, after which the dev issuer signs only app
-// objects (settings, message tokens, approvals, controls, watch tokens).
+// It signs the app objects (POST /settings, /message, /watch, /approval and
+// /control). The run-token path (POST /token and the Ed25519 run-token key) is
+// legacy: `artctl chat` still uses it for /get only, which has no app path.
 //
 // It listens on the loopback interface only, publishes its Ed25519 public key
 // at /.well-known/jwks.json and mints one short-lived token per POST /token.
@@ -275,7 +275,10 @@ type tokenRequest struct {
 
 // tokenResponse is what a caller receives. It never carries key material.
 type tokenResponse struct {
-	Token     string    `json:"token"`
+	Token string `json:"token"`
+	// JTI is the signed object's jti, for the objects App must refer to later:
+	// a message token's jti is the run's mjti, which approvals and cancels name.
+	JTI       string    `json:"jti,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 	ExpiresIn int       `json:"expires_in"`
 }
@@ -340,7 +343,8 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 }
 
 // handler is the HTTP surface: the JWKS the gateway fetches, the token
-// endpoint the CLI calls, the output grant that points a run at the
+// endpoints the CLI calls (legacy run token, settings, message, watch,
+// approval and control), the output grant that points a run at the
 // development app's storage, and the input upload that returns a presigned
 // link to a file in that storage.
 func (d *devIssuer) handler() http.Handler {
@@ -351,6 +355,9 @@ func (d *devIssuer) handler() http.Handler {
 	mux.HandleFunc("POST /message", d.serveMessage)
 	mux.HandleFunc("POST /grant", d.serveGrant)
 	mux.HandleFunc("POST /input", d.serveInput)
+	mux.HandleFunc("POST /watch", d.serveWatch)
+	mux.HandleFunc("POST /approval", d.serveApproval)
+	mux.HandleFunc("POST /control", d.serveControl)
 	return mux
 }
 
@@ -892,6 +899,7 @@ func (d *devIssuer) serveMessage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(tokenResponse{
 		Token:     raw,
+		JTI:       jti,
 		ExpiresAt: expires.UTC(),
 		ExpiresIn: int(messageTTL.Seconds()),
 	}); err != nil {
