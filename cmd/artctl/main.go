@@ -298,7 +298,6 @@ func chatCmd(args []string) error {
 		os.Stdin,
 		os.Stdout,
 		chat.Clients{
-			Threads: v1connect.NewThreadServiceClient(hc, *api),
 			Runs:    v1connect.NewRunServiceClient(hc, *api),
 			App:     threadsv1connect.NewThreadServiceClient(hc, *api),
 			Control: v1connect.NewControlServiceClient(hc, *api),

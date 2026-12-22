@@ -26,7 +26,7 @@ func TestMessagesDigestFullHistory(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	res, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	res, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: msgs,
 	}))
@@ -100,7 +100,7 @@ func TestMessagesDigestMismatch(t *testing.T) {
 			ctx, cancel := appTestContext(t)
 			defer cancel()
 
-			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+			_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: changed,
 			}))
@@ -133,7 +133,7 @@ func TestMessagesHistoryClaimRefused(t *testing.T) {
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: msgs,
 		}))
@@ -157,7 +157,7 @@ func TestMessagesHistoryClaimRefused(t *testing.T) {
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: msgs,
 		}))
@@ -187,7 +187,7 @@ func TestMessagesClaimRequired(t *testing.T) {
 			ctx, cancel := appTestContext(t)
 			defer cancel()
 
-			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+			_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: userMessages("hi"),
 			}))
@@ -217,7 +217,7 @@ func TestMessagesLabelledAtCeiling(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: msgs,
 	})); err != nil {
@@ -243,7 +243,7 @@ func TestMessagesLabelAboveCeilingRefused(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: msgs,
 	}))
@@ -269,7 +269,7 @@ func TestMessagesUnknownLevelRefused(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: msgs,
 	}))

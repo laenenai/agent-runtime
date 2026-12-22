@@ -189,7 +189,6 @@ func newApproveFixture(t *testing.T, opts approveFixtureOpts) *approveFixture {
 		},
 	}}
 	cfg := apigw.Config{
-		DevAuth:      true,
 		App:          reg,
 		DeploymentID: approvalDeployment,
 		Replay:       authn.NewMemoryReplayCache(),

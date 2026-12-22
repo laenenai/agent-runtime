@@ -91,7 +91,7 @@ func TestApproveRoleDoesNotBypassSignedCommand(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	c := newClients(t, apigw.Config{}, js, fs)
 	publishRunStarted(t, js, "t1", "r1", "u1", "sp1")
 	publishPendingApproval(t, js, "t1", "r1", "aw1")
 
@@ -125,7 +125,7 @@ func TestApproveOtherUserWithoutRoleRefused(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
+	c := newClients(t, apigw.Config{}, js, fs)
 	publishRunStarted(t, js, "t1", "r1", "u1", "sp1")
 	publishPendingApproval(t, js, "t1", "r1", "aw1")
 

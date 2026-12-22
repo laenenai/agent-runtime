@@ -571,69 +571,6 @@ components:
       title: CancelRunResponse
       additionalProperties: false
       description: 'CancelRunResponse is empty: delivery is the acknowledgement.'
-    laenenai.agentruntime.v1.Continuation:
-      type: object
-      properties:
-        prevRunId:
-          type: string
-          title: prev_run_id
-          description: PrevRunId is the run id of the run that ended awaiting approval.
-        appApproval:
-          type: string
-          title: app_approval
-          description: |-
-            AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
-             on that run's pending approval.
-      title: Continuation
-      additionalProperties: false
-      description: |-
-        Continuation continues a run that ended awaiting approval (§9a). It travels
-         as SendMessageRequest.continuation (field 9), with a fresh message token and
-         no new message. Its fields match laenenai.agentruntime.threads.v1.Continuation.
-    laenenai.agentruntime.v1.DevFile:
-      type: object
-      properties:
-        name:
-          type: string
-          title: name
-          description: Name is the client's file name. The server keeps only its base name.
-        content:
-          type: string
-          title: content
-          format: byte
-          description: Content is the file body. The server caps the total per request.
-        level:
-          type: string
-          title: level
-          description: |-
-            Level is the file's data-classification level (§11.1). The runtime
-             accepts it now and applies it when the Kin label path lands.
-        compartments:
-          type: array
-          items:
-            type: string
-          title: compartments
-          description: Compartments are the label's compartments (§11.1).
-      title: DevFile
-      additionalProperties: false
-      description: DevFile is one file uploaded with a message. DEV ONLY.
-    laenenai.agentruntime.v1.EndThreadRequest:
-      type: object
-      properties:
-        threadId:
-          type: string
-          title: thread_id
-          description: |-
-            ThreadId names the thread. The server validates it and scopes it to the
-             caller's tenant.
-      title: EndThreadRequest
-      additionalProperties: false
-      description: EndThreadRequest ends one thread.
-    laenenai.agentruntime.v1.EndThreadResponse:
-      type: object
-      title: EndThreadResponse
-      additionalProperties: false
-      description: 'EndThreadResponse is empty: the archive and destroy have completed.'
     laenenai.agentruntime.v1.GetArtifactRequest:
       type: object
       properties:
@@ -731,27 +668,6 @@ components:
       title: InputFile
       additionalProperties: false
       description: InputFile is one presigned GET URL for a file the run should receive.
-    laenenai.agentruntime.v1.ListModelsRequest:
-      type: object
-      title: ListModelsRequest
-      additionalProperties: false
-      description: ListModelsRequest asks for the allowed models.
-    laenenai.agentruntime.v1.ListModelsResponse:
-      type: object
-      properties:
-        models:
-          type: array
-          items:
-            type: string
-          title: models
-          description: Models are the model names a run may use, in configuration order.
-        defaultModel:
-          type: string
-          title: default_model
-          description: DefaultModel is the model a request that names none gets.
-      title: ListModelsResponse
-      additionalProperties: false
-      description: ListModelsResponse is the allowlist and the default.
     laenenai.agentruntime.v1.ListRequest:
       type: object
       properties:
@@ -818,44 +734,6 @@ components:
       description: |-
         Message is one item of the caller-held conversation, following AG-UI's
          message shape.
-    laenenai.agentruntime.v1.OutputGrant:
-      type: object
-      properties:
-        url:
-          type: string
-          title: url
-          description: Url is the bucket's POST endpoint, e.g. https://s3.example/app-artifacts.
-        fields:
-          type: object
-          title: fields
-          additionalProperties:
-            type: string
-            title: value
-          description: |-
-            Fields are the signed form fields. Fields["key"] contains the literal
-             ${filename}, which the runtime replaces with each export's base name.
-        maxBytes:
-          type: string
-          title: max_bytes
-          format: int64
-          description: MaxBytes is the largest export the policy accepts.
-        expires:
-          title: expires
-          description: Expires is when the policy stops accepting uploads.
-          $ref: '#/components/schemas/google.protobuf.Timestamp'
-        recipient:
-          type: string
-          title: recipient
-          description: |-
-            Recipient is the app's age X25519 public key ("age1..."). The runtime
-             encrypts every export to it while uploading; an empty recipient is
-             refused unless the tenant explicitly opts out of output encryption.
-      title: OutputGrant
-      additionalProperties: false
-      description: |-
-        OutputGrant is one S3 presigned POST policy for a run's exports (spec §13a).
-         The app owns the bucket and the policy; S3 enforces the key prefix, the size
-         and the expiry.
     laenenai.agentruntime.v1.ResumeRequest:
       type: object
       properties:
@@ -921,83 +799,6 @@ components:
       title: RunEvent
       additionalProperties: false
       description: RunEvent is one AG-UI event of a run.
-    laenenai.agentruntime.v1.SendMessageRequest:
-      type: object
-      properties:
-        threadId:
-          type: string
-          title: thread_id
-          description: ThreadId names the conversation. The server validates it.
-        devFiles:
-          type: array
-          items:
-            $ref: '#/components/schemas/laenenai.agentruntime.v1.DevFile'
-          title: dev_files
-          description: |-
-            DevFiles are staged into the sandbox workspace before the run starts.
-             DEV ONLY: replaced by the app's signed presigned-URL manifest (spec §13a)
-             in a later stage.
-        messages:
-          type: array
-          items:
-            $ref: '#/components/schemas/laenenai.agentruntime.v1.Message'
-          title: messages
-          description: |-
-            Messages is the full conversation, oldest first, including the new user
-             message as the last element. The runtime keeps no transcript.
-        model:
-          type: string
-          title: model
-          description: |-
-            Model names the model for this run. Empty means the default; a name
-             outside ListModels' list is refused.
-        sandboxIdleTimeoutSec:
-          type: string
-          title: sandbox_idle_timeout_sec
-          format: int64
-          description: |-
-            SandboxIdleTimeoutSec sets the thread's idle timeout for this and later
-             messages. Zero means the platform default (or an activated skill's
-             suggestion); the server clamps every value to [1 minute, the platform
-             maximum].
-        outputGrant:
-          title: output_grant
-          description: |-
-            OutputGrant, when present, is the app's presigned POST policy that
-             receives every file the run exports. It is a bearer credential: the
-             runtime never logs it, events it or shows it to the model.
-          $ref: '#/components/schemas/laenenai.agentruntime.v1.OutputGrant'
-        inputFiles:
-          type: array
-          items:
-            $ref: '#/components/schemas/laenenai.agentruntime.v1.InputFile'
-          title: input_files
-          description: |-
-            InputFiles are fetched by the runtime at intake from the app's storage
-             and staged into the sandbox workspace. Each URL is a bearer credential:
-             the runtime never logs it, events it, journals it or shows it to the model.
-        continuation:
-          title: continuation
-          description: |-
-            Continuation continues a run that ended awaiting approval (§9a). It
-             carries no new message. The runtime refuses it as unimplemented until the
-             continuation path lands.
-          $ref: '#/components/schemas/laenenai.agentruntime.v1.Continuation'
-      title: SendMessageRequest
-      additionalProperties: false
-      description: |-
-        SendMessageRequest is one user turn, carrying the full conversation the
-         caller owns. The last message is the new user message.
-    laenenai.agentruntime.v1.SendMessageResponse:
-      type: object
-      properties:
-        runId:
-          type: string
-          title: run_id
-          description: RunId is the started run's ID.
-      title: SendMessageResponse
-      additionalProperties: false
-      description: SendMessageResponse names the run the message started.
     laenenai.agentruntime.v1.StopRequest:
       type: object
       properties:
@@ -1626,6 +1427,112 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/laenenai.agentruntime.v1.CancelRunResponse'
+  /laenenai.agentruntime.v1.RunService/GetArtifact:
+    post:
+      tags:
+        - RunService
+      summary: GetArtifact
+      description: |-
+        GetArtifact streams one exported file from the thread's run. An empty
+         run_id means the most recent run that exported path. E-6 moved it here
+         from the removed legacy ThreadService: its caller is an app watch token,
+         verified exactly like WatchRun's.
+      operationId: laenenai.agentruntime.v1.RunService.GetArtifact
+      parameters:
+        - name: Connect-Protocol-Version
+          in: header
+          description: Define the version of the Connect protocol
+          schema:
+            $ref: '#/components/schemas/connect-protocol-version'
+          example: 1
+        - name: Connect-Timeout-Ms
+          in: header
+          description: Define the timeout, in ms
+          schema:
+            $ref: '#/components/schemas/connect-timeout-header'
+          example: 1000
+      requestBody:
+        content:
+          application/connect+json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+          application/connect+proto:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+          application/grpc:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+          application/grpc+proto:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+          application/grpc+json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+          application/grpc-web:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+          application/grpc-web+proto:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+          application/grpc-web+json:
+            schema:
+              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
+        required: true
+      responses:
+        default:
+          description: Error
+          content:
+            application/connect+json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+            application/connect+proto:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+            application/grpc:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+            application/grpc+proto:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+            application/grpc+json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+            application/grpc-web:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+            application/grpc-web+proto:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+            application/grpc-web+json:
+              schema:
+                $ref: '#/components/schemas/connect.error'
+        "200":
+          description: Success
+          content:
+            application/connect+json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
+            application/connect+proto:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
+            application/grpc:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
+            application/grpc+proto:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
+            application/grpc+json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
+            application/grpc-web:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
+            application/grpc-web+proto:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
+            application/grpc-web+json:
+              schema:
+                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
   /laenenai.agentruntime.v1.RunService/GetRunStatus:
     post:
       tags:
@@ -1777,235 +1684,7 @@ paths:
             application/grpc-web+json:
               schema:
                 $ref: '#/components/schemas/laenenai.agentruntime.v1.RunEvent'
-  /laenenai.agentruntime.v1.ThreadService/EndThread:
-    post:
-      tags:
-        - ThreadService
-      summary: EndThread
-      description: |-
-        EndThread archives the thread's workspace and destroys its sandbox. The
-         archive is kept for the tenant's workspace TTL.
-      operationId: laenenai.agentruntime.v1.ThreadService.EndThread
-      parameters:
-        - name: Connect-Protocol-Version
-          in: header
-          description: Define the version of the Connect protocol
-          schema:
-            $ref: '#/components/schemas/connect-protocol-version'
-          example: 1
-        - name: Connect-Timeout-Ms
-          in: header
-          description: Define the timeout, in ms
-          schema:
-            $ref: '#/components/schemas/connect-timeout-header'
-          example: 1000
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.EndThreadRequest'
-        required: true
-      responses:
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-        "200":
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.EndThreadResponse'
-  /laenenai.agentruntime.v1.ThreadService/GetArtifact:
-    post:
-      tags:
-        - ThreadService
-      summary: GetArtifact
-      description: |-
-        GetArtifact streams one exported file from the thread's run. An empty
-         run_id means the most recent run that exported path.
-      operationId: laenenai.agentruntime.v1.ThreadService.GetArtifact
-      parameters:
-        - name: Connect-Protocol-Version
-          in: header
-          description: Define the version of the Connect protocol
-          schema:
-            $ref: '#/components/schemas/connect-protocol-version'
-          example: 1
-        - name: Connect-Timeout-Ms
-          in: header
-          description: Define the timeout, in ms
-          schema:
-            $ref: '#/components/schemas/connect-timeout-header'
-          example: 1000
-      requestBody:
-        content:
-          application/connect+json:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-          application/connect+proto:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-          application/grpc:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-          application/grpc+proto:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-          application/grpc+json:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-          application/grpc-web:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-          application/grpc-web+proto:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-          application/grpc-web+json:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest'
-        required: true
-      responses:
-        default:
-          description: Error
-          content:
-            application/connect+json:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-            application/connect+proto:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-            application/grpc:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-            application/grpc+proto:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-            application/grpc+json:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-            application/grpc-web:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-            application/grpc-web+proto:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-            application/grpc-web+json:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-        "200":
-          description: Success
-          content:
-            application/connect+json:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-            application/connect+proto:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-            application/grpc:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-            application/grpc+proto:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-            application/grpc+json:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-            application/grpc-web:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-            application/grpc-web+proto:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-            application/grpc-web+json:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk'
-  /laenenai.agentruntime.v1.ThreadService/ListModels:
-    post:
-      tags:
-        - ThreadService
-      summary: ListModels
-      description: |-
-        ListModels returns the models a run may use and the one it gets when the
-         request names none. Legacy: use
-         laenenai.agentruntime.threads.v1.ThreadService/ListModels.
-      operationId: laenenai.agentruntime.v1.ThreadService.ListModels
-      parameters:
-        - name: Connect-Protocol-Version
-          in: header
-          description: Define the version of the Connect protocol
-          schema:
-            $ref: '#/components/schemas/connect-protocol-version'
-          example: 1
-        - name: Connect-Timeout-Ms
-          in: header
-          description: Define the timeout, in ms
-          schema:
-            $ref: '#/components/schemas/connect-timeout-header'
-          example: 1000
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.ListModelsRequest'
-        required: true
-      responses:
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-        "200":
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.ListModelsResponse'
-  /laenenai.agentruntime.v1.ThreadService/SendMessage:
-    post:
-      tags:
-        - ThreadService
-      summary: SendMessage
-      description: SendMessage stages any uploaded files and starts a run for one user turn.
-      operationId: laenenai.agentruntime.v1.ThreadService.SendMessage
-      parameters:
-        - name: Connect-Protocol-Version
-          in: header
-          description: Define the version of the Connect protocol
-          schema:
-            $ref: '#/components/schemas/connect-protocol-version'
-          example: 1
-        - name: Connect-Timeout-Ms
-          in: header
-          description: Define the timeout, in ms
-          schema:
-            $ref: '#/components/schemas/connect-timeout-header'
-          example: 1000
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/laenenai.agentruntime.v1.SendMessageRequest'
-        required: true
-      responses:
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/connect.error'
-        "200":
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/laenenai.agentruntime.v1.SendMessageResponse'
 tags:
-  - name: ThreadService
-    description: ThreadService is the client-facing entry point for a conversation.
   - name: RunService
     description: |-
       RunService streams a run's events to a viewer, stops a run on request and
@@ -2015,3 +1694,14 @@ tags:
       ControlService is the operator's kill switch: it stops and resumes a tool,
        skill, model or every run, globally or for one tenant, and lists the
        switches in force.
+  - name: ThreadService
+    description: |-
+      ThreadService is an app's API to its threads on this runtime: it creates
+       threads, changes their settings, reports the deployment's model catalog,
+       starts runs (SendMessage) and shreds threads and runs. Each request carries
+       an app-signed object (compact JWS, ES256, verified against the app's pinned
+       JWKS): a settings document (typ "app-thread-settings+jwt"), a message token
+       ("app-message+jwt") or a control command ("app-control+jwt"), whose aud is
+       this runtime's deployment id; any other aud is refused. The signature is the
+       authority; the caller is also authenticated with the app's service
+       credential (mTLS) as defence in depth. POST only.

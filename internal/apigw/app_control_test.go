@@ -186,7 +186,6 @@ func newControlAppFixture(t *testing.T, opts controlAppOpts) *controlAppFixture 
 		sender.settings = map[string]appauth.Settings{}
 	}
 	srv := httptest.NewUnstartedServer(apigw.New(apigw.Config{
-		DevAuth:      true,
 		App:          reg,
 		DeploymentID: controlAppDeployment,
 		Replay:       authn.NewMemoryReplayCache(),

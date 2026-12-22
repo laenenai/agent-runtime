@@ -3,24 +3,31 @@ package apigw_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
-	"connectrpc.com/connect"
 	"filippo.io/age"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agex"
-	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
 // TestEncryptedInputDecryptedAtIntake proves the app may encrypt an uploaded
 // file to the runtime's published recipient: the bytes staged in the tenant's
 // workspace are the plaintext, so a run's tools never see ciphertext. A
-// plaintext upload is still accepted unchanged.
+// plaintext upload is still accepted unchanged. E-6 removed the inline dev
+// file; the link the app sends is fetched with the same decrypting intake.
 func TestEncryptedInputDecryptedAtIntake(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
@@ -28,33 +35,47 @@ func TestEncryptedInputDecryptedAtIntake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	fs := &fakeSender{runID: "r1"}
-	keys := testenv.Keys(t)
-	c := newClients(t, apigw.Config{DevAuth: true, InputIdentity: identity, Keys: keys}, js, fs)
 
 	plaintext := []byte("name,value\nalpha,1\n")
 	encrypted := encryptTo(t, agex.Recipient(identity), plaintext)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(encrypted)
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	inputs := inputfetch.New(inputfetch.Config{
+		AllowedHosts: []string{u.Hostname()},
+		AllowPrivate: true,
+		Identity:     identity,
+	})
+
+	f := appSendInputsFixture(t, js, inputs)
+	sum := sha256.Sum256(plaintext)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("summarise"),
-		DevFiles: []*v1.DevFile{{Name: "data.csv", Content: encrypted}},
-	}), "t1"))
+	err = sendAppInputs(ctx, t, f, []*v1.InputFile{{
+		Name: "data.csv", Url: srv.URL + "/data.csv",
+		Sha256: hex.EncodeToString(sum[:]), Level: "public",
+	}}, userMessages("summarise")...)
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
 
-	got := fs.snapshot()
-	if len(got.in.Files) != 1 {
-		t.Fatalf("files = %d, want 1", len(got.in.Files))
+	sent := f.sender.sentInput()
+	if len(sent.Files) != 1 {
+		t.Fatalf("files = %d, want 1", len(sent.Files))
 	}
-	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), keys)
+	tenantKey := tenancy.KeyFor(appSendIssuer, "t1")
+	internalID := appauth.InternalThreadID(appSendIssuer, "s1")
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, f.clients.keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	rc, err := store.Get(ctx, testTenantKey("t1"), "s1", got.in.Files[0].ObjectKey)
+	rc, err := store.Get(ctx, tenantKey, internalID, sent.Files[0].ObjectKey)
 	if err != nil {
 		t.Fatalf("get staged file: %v", err)
 	}
@@ -79,27 +100,42 @@ func TestPlaintextInputStillAccepted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	fs := &fakeSender{runID: "r1"}
-	keys := testenv.Keys(t)
-	c := newClients(t, apigw.Config{DevAuth: true, InputIdentity: identity, Keys: keys}, js, fs)
 
 	plaintext := []byte("plain,text\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(plaintext)
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	inputs := inputfetch.New(inputfetch.Config{
+		AllowedHosts: []string{u.Hostname()},
+		AllowPrivate: true,
+		Identity:     identity,
+	})
+
+	f := appSendInputsFixture(t, js, inputs)
+	sum := sha256.Sum256(plaintext)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("read it"),
-		DevFiles: []*v1.DevFile{{Name: "data.csv", Content: plaintext}},
-	}), "t1"))
+	err = sendAppInputs(ctx, t, f, []*v1.InputFile{{
+		Name: "data.csv", Url: srv.URL + "/data.csv",
+		Sha256: hex.EncodeToString(sum[:]), Level: "public",
+	}}, userMessages("read it")...)
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
-	got := fs.snapshot()
-	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), keys)
+	sent := f.sender.sentInput()
+	tenantKey := tenancy.KeyFor(appSendIssuer, "t1")
+	internalID := appauth.InternalThreadID(appSendIssuer, "s1")
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, f.clients.keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
-	rc, err := store.Get(ctx, testTenantKey("t1"), "s1", got.in.Files[0].ObjectKey)
+	rc, err := store.Get(ctx, tenantKey, internalID, sent.Files[0].ObjectKey)
 	if err != nil {
 		t.Fatalf("get staged file: %v", err)
 	}

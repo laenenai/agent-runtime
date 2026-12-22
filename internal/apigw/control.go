@@ -109,14 +109,12 @@ func (c controlCaller) authorizeIssuer(issuer string) error {
 	return nil
 }
 
-// issuerKnown reports whether iss names an app this gateway trusts: the
-// run-token verifier's issuer (the dev/lite app) or one in the App registry.
+// issuerKnown reports whether iss names an app this gateway trusts: one in the
+// App registry. E-6 removed the run-token verifier's dev/lite issuer, so the
+// registry is the whole trust set.
 func (a *api) issuerKnown(iss string) bool {
 	if iss == "" {
 		return false
-	}
-	if a.liteIssuer != "" && iss == a.liteIssuer {
-		return true
 	}
 	if a.app == nil {
 		return false

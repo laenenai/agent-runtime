@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,8 +19,6 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/skills"
-	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -31,7 +28,6 @@ func startDevIssuer(t *testing.T) (*httptest.Server, config) {
 	cfg := config{
 		Addr:         "127.0.0.1:0",
 		Issuer:       "https://dev.example",
-		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
 		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
 		DeploymentID: "agent-runtime:dev",
 	}
@@ -46,30 +42,6 @@ func startDevIssuer(t *testing.T) (*httptest.Server, config) {
 	dev.issuer = srv.URL
 	cfg.Issuer = srv.URL
 	return srv, cfg
-}
-
-// postToken asks the issuer for a run token. The response body is consumed and
-// closed here, so no caller can leak it.
-func postToken(t *testing.T, srv *httptest.Server, body string) (int, tokenResponse) {
-	t.Helper()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
-		srv.URL+"/token", strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("build POST /token: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatalf("POST /token: %v", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	var got tokenResponse
-	if res.StatusCode == http.StatusOK {
-		if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
-			t.Fatalf("decode token response: %v", err)
-		}
-	}
-	return res.StatusCode, got
 }
 
 // TestDevIssuerGrantsOutputStorage proves the development reference for the
@@ -135,58 +107,41 @@ func TestDevIssuerGrantsOutputStorage(t *testing.T) {
 	}
 }
 
-// TestDevIssuerMintsAVerifiableToken is the reference implementation's contract:
-// a token it issues carries every claim the runtime checks, lives no longer than
-// the limit and has a jti, so the authn verifier accepts it exactly once.
-func TestDevIssuerMintsAVerifiableToken(t *testing.T) {
+// TestDevIssuerKeyFileIsPrivateAndStable proves the signing key survives a
+// restart (so objects already issued stay verifiable) and is readable only by
+// its owner.
+func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
 	t.Parallel()
-	srv, cfg := startDevIssuer(t)
-
-	status, got := postToken(t, srv, `{
-		"user":"u1","tenant":"t1","space":"s1","thread":"th1",
-		"roles":["member","approver"],
-		"skills":[{"name":"contract-review","hash":"sha256:abc","url":"https://skills.example/b?sig=x"}]
-	}`)
-	if status != http.StatusOK {
-		t.Fatalf("status = %d, want 200", status)
+	cfg := config{
+		Addr:         "127.0.0.1:0",
+		Issuer:       "https://dev.example",
+		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
+		DeploymentID: "agent-runtime:dev",
 	}
-	if got.Token == "" {
-		t.Fatal("no token in the response")
-	}
-
-	verifier := authn.NewVerifier(
-		srv.URL+"/.well-known/jwks.json",
-		cfg.Issuer,
-		authn.Audience,
-		authn.NewMemoryReplayCache(),
-	)
-	claims, err := verifier.Verify(context.Background(), got.Token)
+	first, err := newDevIssuer(cfg)
 	if err != nil {
-		t.Fatalf("Verify: %v", err)
+		t.Fatalf("newDevIssuer: %v", err)
 	}
-	if claims.Subject != "u1" || claims.Tenant != "t1" || claims.Space != "s1" || claims.Thread != "th1" {
-		t.Errorf("claims = %+v, want u1/t1/s1/th1", claims)
+	appInfo, err := os.Stat(cfg.ES256KeyFile)
+	if err != nil {
+		t.Fatalf("stat ES256 key file: %v", err)
 	}
-	if strings.Join(claims.Roles, ",") != "member,approver" {
-		t.Errorf("roles = %v, want [member approver]", claims.Roles)
-	}
-	if len(claims.Skills) != 1 || claims.Skills[0].Name != "contract-review" {
-		t.Errorf("skills = %v, want contract-review", claims.Skills)
-	}
-	if claims.JTI == "" {
-		t.Error("jti is empty")
-	}
-	if lifetime := claims.ExpiresAt.Sub(claims.IssuedAt); lifetime > authn.MaxLifetime || lifetime <= 0 {
-		t.Errorf("lifetime = %v, want within (0, %v]", lifetime, authn.MaxLifetime)
+	if perm := appInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("ES256 key file mode = %04o, want 0600", perm)
 	}
 
-	// One token, one use: presenting the same token again is a replay.
-	if _, err := verifier.Verify(context.Background(), got.Token); err == nil {
-		t.Fatal("the same token was accepted twice")
+	second, err := newDevIssuer(cfg)
+	if err != nil {
+		t.Fatalf("newDevIssuer again: %v", err)
+	}
+	if first.appKid != second.appKid {
+		t.Errorf("App key id changed across restarts: %q then %q", first.appKid, second.appKid)
 	}
 }
 
-// TestDevIssuerJWKS proves the key set is published and is a JSON key list.
+// TestDevIssuerJWKS proves the key set is published and is a JSON key list:
+// the ES256 key that signs the app objects. E-6 removed the Ed25519 run-token
+// key outright.
 func TestDevIssuerJWKS(t *testing.T) {
 	t.Parallel()
 	srv, _ := startDevIssuer(t)
@@ -217,102 +172,26 @@ func TestDevIssuerJWKS(t *testing.T) {
 	if err := json.NewDecoder(res.Body).Decode(&set); err != nil {
 		t.Fatalf("decode jwks: %v", err)
 	}
-	if len(set.Keys) != 2 {
-		t.Fatalf("jwks = %+v, want the Ed25519 run-token key and the ES256 App key", set.Keys)
+	if len(set.Keys) != 1 {
+		t.Fatalf("jwks = %+v, want exactly the ES256 App key", set.Keys)
 	}
-	seen := make(map[string]bool, len(set.Keys))
 	for _, key := range set.Keys {
 		if key.Kid == "" {
 			t.Errorf("a published key has no kid: %+v", key)
 		}
-		seen[key.Kty+"/"+key.Crv] = true
-	}
-	if !seen["OKP/Ed25519"] || !seen["EC/P-256"] {
-		t.Fatalf("jwks = %+v, want OKP/Ed25519 and EC/P-256", set.Keys)
-	}
-}
-
-// TestDevIssuerRejectsBadRequests proves a token request is refused when an
-// identifier it would put in the claims is not one the runtime can carry.
-func TestDevIssuerRejectsBadRequests(t *testing.T) {
-	t.Parallel()
-	srv, _ := startDevIssuer(t)
-
-	tests := []struct{ name, body string }{
-		{name: "not JSON", body: `{`},
-		{name: "no user", body: `{"tenant":"t1","space":"s1","thread":"th1"}`},
-		{name: "no tenant", body: `{"user":"u1","space":"s1","thread":"th1"}`},
-		{name: "no space", body: `{"user":"u1","tenant":"t1","thread":"th1"}`},
-		{name: "no thread", body: `{"user":"u1","tenant":"t1","space":"s1"}`},
-		{name: "tenant with a wildcard", body: `{"user":"u1","tenant":"t*","space":"s1","thread":"th1"}`},
-		{name: "thread with a slash", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"a/b"}`},
-		{name: "role with a space", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","roles":["a b"]}`},
-		{name: "skill name with a dot", body: `{"user":"u1","tenant":"t1","space":"s1","thread":"th1","skills":[{"name":"a.b"}]}`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			status, got := postToken(t, srv, tt.body)
-			if status != http.StatusBadRequest {
-				t.Errorf("status = %d, want 400", status)
-			}
-			if got.Token != "" {
-				t.Error("a refused request returned a token")
-			}
-		})
-	}
-}
-
-// TestDevIssuerKeyFileIsPrivateAndStable proves the signing key survives a
-// restart (so tokens already issued stay verifiable) and is readable only by
-// its owner.
-func TestDevIssuerKeyFileIsPrivateAndStable(t *testing.T) {
-	t.Parallel()
-	cfg := config{
-		Addr:         "127.0.0.1:0",
-		Issuer:       "https://dev.example",
-		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
-		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
-		DeploymentID: "agent-runtime:dev",
-	}
-	first, err := newDevIssuer(cfg)
-	if err != nil {
-		t.Fatalf("newDevIssuer: %v", err)
-	}
-	info, err := os.Stat(cfg.KeyFile)
-	if err != nil {
-		t.Fatalf("stat key file: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf("key file mode = %04o, want 0600", perm)
-	}
-	appInfo, err := os.Stat(cfg.ES256KeyFile)
-	if err != nil {
-		t.Fatalf("stat ES256 key file: %v", err)
-	}
-	if perm := appInfo.Mode().Perm(); perm != 0o600 {
-		t.Errorf("ES256 key file mode = %04o, want 0600", perm)
-	}
-
-	second, err := newDevIssuer(cfg)
-	if err != nil {
-		t.Fatalf("newDevIssuer again: %v", err)
-	}
-	if first.kid != second.kid {
-		t.Errorf("key id changed across restarts: %q then %q", first.kid, second.kid)
-	}
-	if first.appKid != second.appKid {
-		t.Errorf("App key id changed across restarts: %q then %q", first.appKid, second.appKid)
+		if key.Kty+"/"+key.Crv != "EC/P-256" {
+			t.Errorf("jwks = %+v, want EC/P-256 only", set.Keys)
+		}
 	}
 }
 
 // TestDevIssuerRefusesNonLoopback proves the server never listens beyond the
-// loopback interface: it hands out tokens without authenticating anyone.
+// loopback interface: it hands out signed objects without authenticating anyone.
 func TestDevIssuerRefusesNonLoopback(t *testing.T) {
 	t.Parallel()
 	cfg := config{
 		Addr:         ":0",
 		Issuer:       "https://dev.example",
-		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
 		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
 		DeploymentID: "agent-runtime:dev",
 	}
@@ -322,126 +201,30 @@ func TestDevIssuerRefusesNonLoopback(t *testing.T) {
 	}
 }
 
-// TestDevIssuerAdvertisesSkillsFromDirectory proves --skills-from fills a
-// token's skills with the bundle's canonical hash and a file:// URL the
-// runtime's signed-URL source accepts.
-func TestDevIssuerAdvertisesSkillsFromDirectory(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	skillDir := filepath.Join(root, "demo")
-	if err := os.MkdirAll(filepath.Join(skillDir, "scripts"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: demo\ndescription: Demonstrate.\n---\nDo it.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(skillDir, "scripts", "run.sh"), []byte("#!/bin/sh\necho hi\n"), 0o700); err != nil { //nolint:gosec // test data needs an executable bit.
-		t.Fatal(err)
-	}
-
-	cfg := config{
-		Addr:         "127.0.0.1:0",
-		Issuer:       "https://dev.example",
-		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
-		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
-		DeploymentID: "agent-runtime:dev",
-		SkillsFrom:   root,
-	}
-	dev, err := newDevIssuer(cfg)
-	if err != nil {
-		t.Fatalf("newDevIssuer: %v", err)
-	}
-	t.Cleanup(dev.close)
-	srv := httptest.NewServer(dev.handler())
-	t.Cleanup(srv.Close)
-
-	status, got := postToken(t, srv, `{"user":"u1","tenant":"t1","space":"s1","thread":"th1"}`)
-	if status != http.StatusOK {
-		t.Fatalf("status = %d, want 200", status)
-	}
-	verifier := authn.NewVerifier(
-		srv.URL+"/.well-known/jwks.json",
-		cfg.Issuer,
-		authn.Audience,
-		authn.NewMemoryReplayCache(),
-	)
-	claims, err := verifier.Verify(context.Background(), got.Token)
-	if err != nil {
-		t.Fatalf("Verify: %v", err)
-	}
-	if len(claims.Skills) != 1 {
-		t.Fatalf("skills = %v, want one", claims.Skills)
-	}
-	ref := claims.Skills[0]
-	if ref.Name != "demo" || !strings.HasPrefix(ref.Hash, "sha256:") || !strings.HasPrefix(ref.URL, "file://") {
-		t.Fatalf("skill ref = %v, want demo with a sha256 hash and a file URL", ref)
-	}
-
-	cache, err := skills.NewCache(t.TempDir(), 16<<20)
-	if err != nil {
-		t.Fatalf("NewCache: %v", err)
-	}
-	source := skills.NewSignedURLSource(skills.SourceConfig{
-		AllowedHosts: []string{"file"},
-		Cache:        cache,
-	})
-	fsys, err := source.Fetch(context.Background(), tenancy.KeyFor("https://issuer.test", "t1"), ref)
-	if err != nil {
-		t.Fatalf("Fetch advertised bundle: %v", err)
-	}
-	document, err := fs.ReadFile(fsys, "SKILL.md")
-	if err != nil || !strings.Contains(string(document), "name: demo") {
-		t.Fatalf("advertised bundle is not the skill: %v", err)
-	}
-}
-
-// TestDevIssuerSkillsFromSeveralDirectories proves --skills-from takes a
-// comma-separated list: every directory's skills are advertised, and a skill
-// name in two directories is refused with both paths.
-func TestDevIssuerSkillsFromSeveralDirectories(t *testing.T) {
-	t.Parallel()
-
-	write := func(dir, name string) string {
-		skillDir := filepath.Join(dir, name)
-		if err := os.MkdirAll(skillDir, 0o750); err != nil {
-			t.Fatal(err)
-		}
-		document := "---\nname: " + name + "\ndescription: Demonstrate.\n---\nDo it.\n"
-		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(document), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return skillDir
-	}
-	first, second := t.TempDir(), t.TempDir()
-	alpha := write(first, "alpha")
-	write(second, "beta")
-
-	refs, cleanup, err := loadAdvertisedSkills(first + "," + second)
-	if err != nil {
-		t.Fatalf("loadAdvertisedSkills: %v", err)
-	}
-	t.Cleanup(cleanup)
-	if len(refs) != 2 || refs[0].Name != "alpha" || refs[1].Name != "beta" {
-		t.Fatalf("advertised = %v, want alpha and beta", refs)
-	}
-
-	duplicate := write(t.TempDir(), "alpha")
-	_, cleanup, err = loadAdvertisedSkills(first + "," + filepath.Dir(duplicate))
-	if cleanup != nil {
-		cleanup()
-	}
-	if err == nil || !strings.Contains(err.Error(), alpha) || !strings.Contains(err.Error(), duplicate) {
-		t.Fatalf("duplicate error = %v, want both %s and %s", err, alpha, duplicate)
-	}
-}
-
 // TestTokenResponseHasNoPrivateKey proves the HTTP surface never returns key
-// material: only the token and its lifetime.
+// material: only the signed object and its lifetime. /watch stands in for
+// every object endpoint, which all answer in the same shape.
 func TestTokenResponseHasNoPrivateKey(t *testing.T) {
 	t.Parallel()
 	srv, _ := startDevIssuer(t)
-	_, got := postToken(t, srv, `{"user":"u1","tenant":"t1","space":"s1","thread":"th1"}`)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		srv.URL+"/watch", strings.NewReader(`{"tenant":"t1","run":"r1"}`))
+	if err != nil {
+		t.Fatalf("build POST /watch: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /watch: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	var got tokenResponse
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+		t.Fatalf("decode token response: %v", err)
+	}
 	encoded, err := json.Marshal(got)
 	if err != nil {
 		t.Fatalf("marshal response: %v", err)
@@ -463,7 +246,6 @@ func TestIssuerInputPresigns(t *testing.T) {
 	dev, err := newDevIssuer(config{
 		Addr:         "127.0.0.1:0",
 		Issuer:       "https://dev.example",
-		KeyFile:      filepath.Join(t.TempDir(), "devissuer.pem"),
 		ES256KeyFile: filepath.Join(t.TempDir(), "devissuer-es256.pem"),
 		DeploymentID: "agent-runtime:dev",
 		S3URL:        sw.S3URL,

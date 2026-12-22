@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -21,7 +20,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -83,8 +81,9 @@ func requireSameConnectError(t *testing.T, what string, got, want error) {
 
 // TestRunOwnershipAcrossIssuers proves a caller of issuer B with tenant t1 can
 // never reach a run started by issuer A with the same tenant id: WatchRun,
-// CancelRun, Approve and GetArtifact answer exactly as they do for a run that
-// does not exist.
+// Approve and GetArtifact answer exactly as they do for a run that does not
+// exist. E-6 removed CancelRun's caller outright, so its rows are gone with the
+// run-token path; the ownership surface is the watch-token pair.
 func TestRunOwnershipAcrossIssuers(t *testing.T) {
 	t.Parallel()
 
@@ -120,21 +119,7 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 		t.Fatalf("publish RUN_STARTED: %v", err)
 	}
 
-	// A gateway that trusts issuer B, and a caller token issued by it.
-	issB, err := authtest.New()
-	if err != nil {
-		t.Fatalf("authtest.New: %v", err)
-	}
-	jwks, err := issB.JWKS()
-	if err != nil {
-		t.Fatalf("issuer B JWKS: %v", err)
-	}
-	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(jwks)
-	}))
-	t.Cleanup(jwksSrv.Close)
-
+	// A gateway that trusts issuer B, whose watch tokens name B's tenant.
 	appB := appfake.Start(t, appfake.Options{Iss: issuerB, DeploymentID: "agent-runtime:test"})
 	issuersPath := filepath.Join(t.TempDir(), "issuers.yaml")
 	issuersDoc := fmt.Sprintf("deployment_id: agent-runtime:test\nissuers:\n  - iss: %s\n    name: app-b\n    jwks_url: %s\n    dev: true\n", issuerB, appB.JWKSURL())
@@ -147,9 +132,6 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 	}
 	sender := &ownershipSender{}
 	srv := httptest.NewServer(New(Config{
-		DevAuth:      true,
-		JWKSURL:      jwksSrv.URL,
-		Issuer:       issuerB,
 		App:          reg,
 		DeploymentID: "agent-runtime:test",
 		Replay:       authn.NewMemoryReplayCache(),
@@ -158,33 +140,7 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
 	runs := v1connect.NewRunServiceClient(hc, srv.URL)
-	threads := v1connect.NewThreadServiceClient(hc, srv.URL)
 
-	// token mints one fresh issuer B token per request, so a replay-cache
-	// refusal cannot be mistaken for an ownership refusal.
-	token := func() string {
-		t.Helper()
-		raw, err := issB.Mint(authn.RunClaims{
-			Issuer:  issuerB,
-			Subject: "u1",
-			Tenant:  tenant,
-			Space:   "sp1",
-			Thread:  "th1",
-			Label:   "internal",
-			Roles:   []string{"member"},
-		}, authtest.Options{})
-		if err != nil {
-			t.Fatalf("mint issuer B token: %v", err)
-		}
-		return raw
-	}
-
-	cancelRun := func(runID string) error {
-		_, err := runs.CancelRun(ctx, withOwnershipToken(connect.NewRequest(&v1.CancelRunRequest{
-			RunId: runID,
-		}), token()))
-		return err
-	}
 	actionHash, err := appauth.ActionHash("write_note", json.RawMessage(`{"title":"test"}`))
 	if err != nil {
 		t.Fatalf("ActionHash: %v", err)
@@ -208,19 +164,10 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 		}))
 		return err
 	}
-	getArtifact := func(runID string) error {
-		stream, err := threads.GetArtifact(ctx, withOwnershipToken(connect.NewRequest(&v1.GetArtifactRequest{
-			ThreadId: "th1",
-			RunId:    runID,
-			Path:     "out/a.txt",
-		}), token()))
-		if err == nil {
-			for stream.Receive() {
-			}
-			err = stream.Err()
-		}
-		return err
-	}
+	// A watch token is minted fresh per request, so a replay-cache refusal
+	// cannot be mistaken for an ownership refusal. GetArtifact shares WatchRun's
+	// credential: the token grants the tenant scope, and the run it names is
+	// not a binding for the download.
 	watchSeq := 0
 	watchToken := func(runID string) string {
 		watchSeq++
@@ -233,6 +180,19 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 			IAT:    now.Unix(),
 			EXP:    now.Unix() + 60,
 		})
+	}
+	getArtifact := func(runID string) error {
+		stream, err := runs.GetArtifact(ctx, withOwnershipToken(connect.NewRequest(&v1.GetArtifactRequest{
+			ThreadId: "th1",
+			RunId:    runID,
+			Path:     "out/a.txt",
+		}), watchToken(runID)))
+		if err == nil {
+			for stream.Receive() {
+			}
+			err = stream.Err()
+		}
+		return err
 	}
 	watchRun := func(runID string) error {
 		stream, err := runs.WatchRun(ctx, withOwnershipToken(connect.NewRequest(&v1.WatchRunRequest{
@@ -252,14 +212,11 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 	}
 
 	// The canonical answer for an absent run is runNotFound.
-	cancelMissing := cancelRun("r404")
-	requireSameConnectError(t, "CancelRun absent", cancelMissing, runNotFound())
 	requireSameConnectError(t, "Approve absent", approve("r404"), runNotFound())
 	requireSameConnectError(t, "GetArtifact absent", getArtifact("r404"), runNotFound())
 
 	// Every operation of issuer B on issuer A's run answers identically.
 	requireSameConnectError(t, "WatchRun other issuer", watchRun("r1"), runNotFound())
-	requireSameConnectError(t, "CancelRun other issuer", cancelRun("r1"), runNotFound())
 	requireSameConnectError(t, "Approve other issuer", approve("r1"), runNotFound())
 	requireSameConnectError(t, "GetArtifact other issuer", getArtifact("r1"), runNotFound())
 
@@ -297,12 +254,6 @@ func TestRunOwnershipAcrossIssuers(t *testing.T) {
 	}
 	if err := own.Err(); err != nil || received != 2 {
 		t.Fatalf("WatchRun own run: %d events, err %v; want 2 and no error", received, err)
-	}
-	if err := cancelRun("r2"); err != nil {
-		t.Fatalf("CancelRun own run: %v", err)
-	}
-	if calls, _ := sender.counts(); calls != 1 {
-		t.Errorf("CancelRun own run reached the sender %d times, want once", calls)
 	}
 }
 

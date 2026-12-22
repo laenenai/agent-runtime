@@ -27,7 +27,7 @@ func TestCapabilityOffNoCallback(t *testing.T) {
 
 	ctx, cancel := appTestContext(t)
 	defer cancel()
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	}))
@@ -55,7 +55,7 @@ func TestCallerSentHistoryLabelledAtCeiling(t *testing.T) {
 
 	ctx, cancel := appTestContext(t)
 	defer cancel()
-	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi", Label: "public"}},
 	})); err != nil {

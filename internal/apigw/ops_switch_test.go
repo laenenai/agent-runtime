@@ -15,12 +15,14 @@ import (
 	opsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1"
 	opsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1/opsv1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
-	agentruntimev1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
+	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
-	"github.com/laenenai/agent-runtime/internal/authn"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -41,18 +43,16 @@ const (
 // the unpinned development operator configured: a loopback caller with no
 // certificate is that operator (design D10's development rule).
 type opsGateway struct {
-	ops     opsv1connect.SwitchServiceClient
-	threads agentruntimev1connect.ThreadServiceClient
+	ops opsv1connect.SwitchServiceClient
+	app threadsv1connect.ThreadServiceClient
 }
 
 // startOpsGateway starts the e2e world's gateway with the development operator
-// configured, so the ops service answers a loopback caller with no certificate.
+// configured, so the ops service answers a loopback caller with no certificate,
+// and creates the tenant's thread the app-path runs use.
 func startOpsGateway(t *testing.T, w *e2eWorld) opsGateway {
 	t.Helper()
 	srv := httptest.NewServer(apigw.New(apigw.Config{
-		DevAuth:      true,
-		JWKSURL:      w.devJWKSURL,
-		Issuer:       authtest.DefaultIssuer,
 		App:          w.registry,
 		DeploymentID: e2eDeployment,
 		AppSigner:    w.signer,
@@ -62,48 +62,76 @@ func startOpsGateway(t *testing.T, w *e2eWorld) opsGateway {
 	}, w.js, &w.ing))
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
-	return opsGateway{
-		ops:     opsv1connect.NewSwitchServiceClient(hc, srv.URL),
-		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
+	g := opsGateway{
+		ops: opsv1connect.NewSwitchServiceClient(hc, srv.URL),
+		app: threadsv1connect.NewThreadServiceClient(hc, srv.URL),
+	}
+	settings := opsSettings(1)
+	raw := w.app.SignSettings(settings)
+	w.app.SetSettings(opsThread, raw)
+	if _, err := g.app.CreateThread(t.Context(), connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: raw})); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	return g
+}
+
+// opsSettings is the ops switch test's thread settings as the App signs them.
+func opsSettings(version uint64) appauth.Settings {
+	return appauth.Settings{
+		Iss:     e2eIss,
+		Aud:     e2eDeployment,
+		Thread:  opsThread,
+		Tenant:  opsTenant,
+		Space:   e2eSpace,
+		Owner:   e2eOwner,
+		IAT:     time.Now().Unix(),
+		Version: version,
+		Ceiling: labels.Label{Level: "internal"},
+		Limits: appauth.Limits{
+			ModelCalls:         10,
+			Seconds:            60,
+			MaxApprovalsPerRun: 1,
+			MaxRunSeconds:      600,
+		},
+		ApprovalWaitSeconds: 10,
+		ApprovalHoldSeconds: 600,
+		ModelPolicy:         appauth.ModelPolicy{AllowedClasses: []string{"MODEL_CLASS_LOCAL"}},
 	}
 }
 
-// opsRun sends one user turn through the legacy run-token path and waits for
-// the run's output: its messages are what the model saw, which is where a
-// switch's refusal surfaces.
+// opsMessage signs a fresh message token for the ops switch test's thread.
+func (w *e2eWorld) opsMessage(t *testing.T, messagesDigest string) string {
+	t.Helper()
+	w.jtis++
+	now := time.Now()
+	return w.app.SignMessage(appauth.MessageToken{
+		Iss:             e2eIss,
+		Sub:             "ops_user",
+		Tenant:          opsTenant,
+		Thread:          opsThread,
+		SettingsVersion: 1,
+		Inputs:          "",
+		Messages:        messagesDigest,
+		JTI:             fmt.Sprintf("jti_ops_%d_%d", now.UnixNano(), w.jtis),
+		IAT:             now.Unix(),
+		EXP:             now.Unix() + 900,
+	})
+}
+
+// run sends one user turn through the app path and waits for the run's output:
+// its messages are what the model saw, which is where a switch's refusal
+// surfaces.
 func (g opsGateway) run(ctx context.Context, t *testing.T, w *e2eWorld, content string) agent.RunOutput {
 	t.Helper()
-	sent, err := g.threads.SendMessage(ctx, withBearer(connect.NewRequest(&v1.SendMessageRequest{
+	msgs := []*v1.Message{{Id: "m1", Role: "user", Content: content}}
+	sent, err := g.app.SendMessage(ctx, appThreadRequest(w.opsMessage(t, messagesDigestOf(t, msgs)), &threadsv1.SendMessageRequest{
 		ThreadId: opsThread,
-		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: content}},
-	}), w.opsDevToken(t)))
+		Messages: msgs,
+	}))
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
 	return w.runOutput(ctx, t, sent.Msg.GetRunId())
-}
-
-// opsDevToken mints a fresh legacy run token for the ops switch test's tenant.
-func (w *e2eWorld) opsDevToken(t *testing.T) string {
-	t.Helper()
-	w.jtis++
-	now := time.Now()
-	raw, err := w.devIssuer.Mint(authn.RunClaims{
-		Issuer:    authtest.DefaultIssuer,
-		Subject:   "ops_user",
-		Tenant:    opsTenant,
-		Space:     e2eSpace,
-		Thread:    opsThread,
-		Label:     "internal",
-		Roles:     []string{"member"},
-		IssuedAt:  now,
-		ExpiresAt: now.Add(15 * time.Minute),
-		JTI:       fmt.Sprintf("jti_ops_%d_%d", now.UnixNano(), w.jtis),
-	}, authtest.Options{})
-	if err != nil {
-		t.Fatalf("mint the dev run token: %v", err)
-	}
-	return raw
 }
 
 // waitOpsTool blocks until the controls watcher reports the named tool's global
@@ -111,7 +139,7 @@ func (w *e2eWorld) opsDevToken(t *testing.T) string {
 // the test must wait for it, not for the KV write.
 func waitOpsTool(ctx context.Context, t *testing.T, w *e2eWorld, name string, stopped bool) {
 	t.Helper()
-	tk := tenancy.KeyFor(authtest.DefaultIssuer, opsTenant)
+	tk := tenancy.KeyFor(e2eIss, opsTenant)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if _, isStopped := w.ctl.Snapshot().Stopped(controls.KindTool, name, tk, time.Now().UTC()); isStopped == stopped {

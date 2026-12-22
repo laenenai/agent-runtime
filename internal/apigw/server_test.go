@@ -22,18 +22,21 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/keyring"
 
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
-	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
@@ -118,21 +121,31 @@ func (f *fakeSender) snapshot() call {
 }
 
 type clients struct {
-	threads agentruntimev1connect.ThreadServiceClient
-	app     threadsv1connect.ThreadServiceClient
-	runs    agentruntimev1connect.RunServiceClient
-	keys    keyring.KeyManager
+	// fake signs the app objects the test's calls carry.
+	fake *appfake.App
+	app  threadsv1connect.ThreadServiceClient
+	runs agentruntimev1connect.RunServiceClient
+	keys keyring.KeyManager
+	// watchSeq keeps every minted watch token's jti unique: the gateway
+	// records each jti it accepts.
+	watchSeq int
 }
 
 // newClients mounts apigw.New behind an httptest server and returns Connect
-// clients for both services. A development config is pointed at the shared test
-// issuer, so every test that asks for DevAuth gets a working verifier without
-// naming the JWKS URL itself.
+// clients for its services. The gateway trusts one development app issuer
+// (authtest.DefaultIssuer), so a test mints the app objects its calls carry —
+// watch tokens for WatchRun and GetArtifact, message tokens for the app
+// SendMessage — through clients.app.
 func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.ThreadSender) clients {
 	t.Helper()
-	if cfg.DevAuth && cfg.JWKSURL == "" {
-		cfg.JWKSURL = testJWKSURL
-		cfg.Issuer = authtest.DefaultIssuer
+	app := appfake.Start(t, appfake.Options{
+		Iss:          authtest.DefaultIssuer,
+		DeploymentID: "agent-runtime:test",
+	})
+	if cfg.App == nil {
+		cfg.App = appTestRegistry(t, app)
+	}
+	if cfg.Replay == nil {
 		cfg.Replay = authn.NewMemoryReplayCache()
 	}
 	if cfg.Keys == nil {
@@ -142,11 +155,52 @@ func newClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream, s apigw.
 	t.Cleanup(srv.Close)
 	hc := srv.Client()
 	return clients{
-		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
-		app:     threadsv1connect.NewThreadServiceClient(hc, srv.URL),
-		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
-		keys:    cfg.Keys,
+		fake: app,
+		app:  threadsv1connect.NewThreadServiceClient(hc, srv.URL),
+		runs: agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
+		keys: cfg.Keys,
 	}
+}
+
+// appTestRegistry is the development registry that trusts the shared test
+// issuer, with no client-certificate pin: a loopback caller may identify
+// itself by its signed objects alone, which is what these tests do.
+func appTestRegistry(t *testing.T, app *appfake.App) *appauth.Registry {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    name: app\n    jwks_url: %s\n    dev: true\n",
+		"agent-runtime:test", authtest.DefaultIssuer, app.JWKSURL())
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write issuers: %v", err)
+	}
+	reg, err := appauth.LoadIssuers(path, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
+	return reg
+}
+
+// watchToken mints one fresh app watch token for tenant. The token names a
+// run of the caller's choice; GetArtifact takes the tenant scope only, so the
+// run it names is not a binding for a download.
+func (c *clients) watchToken(t *testing.T, tenant string) string {
+	t.Helper()
+	c.watchSeq++
+	now := time.Now()
+	return c.fake.SignWatch(appauth.WatchToken{
+		Iss:    authtest.DefaultIssuer,
+		Tenant: tenant,
+		Run:    "r1",
+		JTI:    fmt.Sprintf("watch-clients-%d-%d", now.UnixNano(), c.watchSeq),
+		IAT:    now.Unix(),
+		EXP:    now.Unix() + 60,
+	})
+}
+
+// withWatch attaches a fresh app watch token for tenant to one request.
+func withWatch[T any](t *testing.T, req *connect.Request[T], c clients, tenant string) *connect.Request[T] {
+	t.Helper()
+	return withBearer(req, c.watchToken(t, tenant))
 }
 
 // userMessages is one user turn as the caller-held conversation sends it.
@@ -155,11 +209,14 @@ func userMessages(text string) []*v1.Message {
 }
 
 // TestSendMessageValidatesMessages refuses a conversation the runtime cannot
-// safely model, before the Thread object is asked to start a run.
+// safely model, before the Thread object is asked to start a run. E-6 removed
+// the legacy route that once carried it; the check itself still guards the app
+// SendMessage, so the table runs there, through a message token and a thread
+// without the context capability (which sends the whole history).
 func TestSendMessageValidatesMessages(t *testing.T) {
 	t.Parallel()
-	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs) //nolint:contextcheck // the test helper builds an in-memory key manager
+	_, js := testenv.NATS(t)
+	f := newAppSendFixtureWithContext(t, js, storedSettings("t1", "s1", 1, labels.Label{Level: "internal"}), false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -191,15 +248,16 @@ func TestSendMessageValidatesMessages(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+			token := f.message("s1", "t1", 1, "", tt.messages...)
+			_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: tt.messages,
-			}), "t1"))
+			}))
 			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
 			}
-			if got := fs.snapshot(); got.service != "" {
-				t.Errorf("Thread was called for a refused conversation: %s/%s/%s", got.service, got.key, got.handler)
+			if key := f.sender.keyOfSend(); key != "" {
+				t.Errorf("Thread was called for a refused conversation: %s", key)
 			}
 		})
 	}
@@ -209,6 +267,8 @@ func TestSendMessageValidatesMessages(t *testing.T) {
 // unsound. A caller owns its history, so it can hand back an orphaned result,
 // two results for one call, or arguments that are not JSON; the runtime rejects
 // all three before the history reaches a model that might answer with a 400.
+// E-6 removed the legacy route; the check still guards the app SendMessage, so
+// the table runs there, through a thread without the context capability.
 func TestHistoryStructureValidation(t *testing.T) {
 	t.Parallel()
 
@@ -253,18 +313,19 @@ func TestHistoryStructureValidation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			fs := &fakeSender{runID: "r1"}
-			c := newClients(t, apigw.Config{DevAuth: true}, nil, fs) //nolint:contextcheck // the test helper builds an in-memory key manager
+			_, js := testenv.NATS(t)
+			f := newAppSendFixtureWithContext(t, js, storedSettings("t1", "s1", 1, labels.Label{Level: "internal"}), false)
 
-			_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+			token := f.message("s1", "t1", 1, "", tt.messages...)
+			_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: tt.messages,
-			}), "t1"))
+			}))
 			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
 			}
-			if got := fs.snapshot(); got.service != "" {
-				t.Errorf("Thread was called for a refused history: %s/%s/%s", got.service, got.key, got.handler)
+			if key := f.sender.keyOfSend(); key != "" {
+				t.Errorf("Thread was called for a refused history: %s", key)
 			}
 		})
 	}
@@ -273,332 +334,28 @@ func TestHistoryStructureValidation(t *testing.T) {
 	// check refuses the unsound graph rather than every tool message.
 	t.Run("matched tool result", func(t *testing.T) {
 		t.Parallel()
-		fs := &fakeSender{runID: "r1"}
-		c := newClients(t, apigw.Config{DevAuth: true}, nil, fs) //nolint:contextcheck // the test helper builds an in-memory key manager
+		_, js := testenv.NATS(t)
+		f := newAppSendFixtureWithContext(t, js, storedSettings("t1", "s1", 1, labels.Label{Level: "internal"}), false)
 
-		_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
+		messages := []*v1.Message{
+			{Id: "m1", Role: "user", Content: "hi"},
+			{Id: "m2", Role: "assistant", ToolCalls: []*v1.ToolCall{
+				{Id: "call_1", Name: "python", ArgumentsJson: `{"code":"print(1)"}`},
+			}},
+			{Id: "m3", Role: "tool", ToolCallId: "call_1", Content: "1"},
+			{Id: "m4", Role: "user", Content: "thanks"},
+		}
+		token := f.message("s1", "t1", 1, "", messages...)
+		if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 			ThreadId: "s1",
-			Messages: []*v1.Message{
-				{Id: "m1", Role: "user", Content: "hi"},
-				{Id: "m2", Role: "assistant", ToolCalls: []*v1.ToolCall{
-					{Id: "call_1", Name: "python", ArgumentsJson: `{"code":"print(1)"}`},
-				}},
-				{Id: "m3", Role: "tool", ToolCallId: "call_1", Content: "1"},
-				{Id: "m4", Role: "user", Content: "thanks"},
-			},
-		}), "t1"))
-		if err != nil {
+			Messages: messages,
+		})); err != nil {
 			t.Fatalf("SendMessage: %v", err)
 		}
-		if got := fs.snapshot(); got.service != agent.ThreadGateServiceName {
-			t.Errorf("ThreadGate was not called for a valid history: %s/%s/%s", got.service, got.key, got.handler)
+		if key := f.sender.keyOfSend(); key == "" {
+			t.Error("ThreadGate was not called for a valid history")
 		}
 	})
-}
-
-func TestSendMessageStoresDevFiles(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	res, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("count rows"),
-		DevFiles: []*v1.DevFile{{Name: "../../etc/data.csv", Content: []byte("a\n1\n")}},
-	}), "t1"))
-	if err != nil {
-		t.Fatalf("SendMessage: %v", err)
-	}
-	if res.Msg.RunId != "r1" {
-		t.Errorf("run id = %q, want %q", res.Msg.RunId, "r1")
-	}
-
-	got := fs.snapshot()
-	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
-	if got.service != agent.ThreadGateServiceName || got.key != "" || got.target != wantKey || got.handler != "Send" {
-		t.Errorf("call = %s/%s/%s for %s, want ThreadGate//Send for %s", got.service, got.key, got.handler, got.target, wantKey)
-	}
-	if len(got.in.Messages) != 1 || got.in.Messages[0].Content != "count rows" {
-		t.Errorf("messages = %+v, want one user message %q", got.in.Messages, "count rows")
-	}
-	if len(got.in.Files) != 1 {
-		t.Fatalf("files = %d, want 1", len(got.in.Files))
-	}
-	file := got.in.Files[0]
-	if file.Path != "data.csv" {
-		t.Errorf("file path = %q, want %q", file.Path, "data.csv")
-	}
-	if !strings.HasPrefix(file.ObjectKey, "uploads/s1/") || !strings.HasSuffix(file.ObjectKey, "/data.csv") {
-		t.Errorf("object key = %q, want uploads/s1/<random>/data.csv", file.ObjectKey)
-	}
-
-	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), c.keys)
-	if err != nil {
-		t.Fatalf("workspace bucket ws-t1: %v", err)
-	}
-	content, err := readWorkspaceObject(ctx, store, testTenantKey("t1"), "s1", file.ObjectKey)
-	if err != nil {
-		t.Fatalf("get %q: %v", file.ObjectKey, err)
-	}
-	if content != "a\n1\n" {
-		t.Errorf("stored content = %q, want %q", content, "a\n1\n")
-	}
-}
-
-func TestAuthAndValidation(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{runID: "r1"}
-	dev := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-	noAuth := newClients(t, apigw.Config{}, js, fs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	tests := []struct {
-		name string
-		run  func() error
-		want connect.Code
-	}{
-		{
-			name: "dev auth disabled",
-			run: func() error {
-				_, err := noAuth.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Messages: userMessages("hi"),
-				}), "t1"))
-				return err
-			},
-			want: connect.CodeUnauthenticated,
-		},
-		{
-			name: "no run token",
-			run: func() error {
-				_, err := dev.threads.SendMessage(ctx, connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Messages: userMessages("hi"),
-				}))
-				return err
-			},
-			want: connect.CodeUnauthenticated,
-		},
-		{
-			name: "the token's thread is not an identifier",
-			run: func() error {
-				// The gateway no longer reads thread_id from the request, so an
-				// unusable thread can only arrive in the token, and the verifier
-				// refuses that token before a run starts.
-				_, err := dev.threads.SendMessage(ctx, withBearer(connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "a.b", Messages: userMessages("hi"),
-				}), tokenFor(t, "t1", "a.b")))
-				return err
-			},
-			want: connect.CodeUnauthenticated,
-		},
-		{
-			name: "cancel an invalid run id",
-			run: func() error {
-				_, err := dev.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
-					RunId: "a.b",
-				}), "t1"))
-				return err
-			},
-			want: connect.CodeInvalidArgument,
-		},
-		{
-			name: "invalid tenant",
-			run: func() error {
-				// A tenant the verifier refuses is a refused token, not a
-				// refused message: nothing downstream ever sees the value.
-				_, err := dev.threads.SendMessage(ctx, withBearer(connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Messages: userMessages("hi"),
-				}), tokenFor(t, "x*y", "s1")))
-				return err
-			},
-			want: connect.CodeUnauthenticated,
-		},
-		{
-			name: "dev file escapes the workspace",
-			run: func() error {
-				_, err := dev.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Messages: userMessages("hi"),
-					DevFiles: []*v1.DevFile{{Name: "..", Content: []byte("x")}},
-				}), "t1"))
-				return err
-			},
-			want: connect.CodeInvalidArgument,
-		},
-		{
-			name: "dev files exceed the cap",
-			run: func() error {
-				_, err := dev.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-					ThreadId: "s1", Messages: userMessages("hi"),
-					DevFiles: []*v1.DevFile{
-						{Name: "a.csv", Content: make([]byte, 6<<20)},
-						{Name: "b.csv", Content: make([]byte, 5<<20)},
-					},
-				}), "t1"))
-				return err
-			},
-			want: connect.CodeResourceExhausted,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.run()
-			if got := connect.CodeOf(err); got != tt.want {
-				t.Fatalf("code = %v, want %v (err: %v)", got, tt.want, err)
-			}
-		})
-	}
-}
-
-func TestRunInProgress(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{err: &restatex.HTTPError{Status: 409}}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1", Messages: userMessages("hi"),
-	}), "t1"))
-	if got := connect.CodeOf(err); got != connect.CodeFailedPrecondition {
-		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", got, err)
-	}
-	if !strings.Contains(err.Error(), "run in progress") {
-		t.Fatalf("error %q does not name the run in progress", err)
-	}
-}
-
-// TestSendMessageRejectsUnknownModel proves the gateway refuses a model that is
-// not on the allowlist before a run is started, and that its message lists the
-// models the caller may use.
-func TestSendMessageRejectsUnknownModel(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{
-		DevAuth:      true,
-		Models:       []string{"test-model", "glm"},
-		DefaultModel: "test-model",
-	}, js, fs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("hi"),
-		Model:    "not-a-model",
-	}), "t1"))
-	if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {
-		t.Fatalf("code = %v, want InvalidArgument (err: %v)", got, err)
-	}
-	for _, want := range []string{"test-model", "glm"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not list the allowed model %q", err, want)
-		}
-	}
-	if got := fs.snapshot(); got.service != "" {
-		t.Errorf("Thread was called for a refused model: %s/%s/%s", got.service, got.key, got.handler)
-	}
-}
-
-func TestListModels(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{
-		DevAuth:      true,
-		Models:       []string{"test-model", "glm"},
-		DefaultModel: "test-model",
-	}, js, &fakeSender{})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	res, err := c.threads.ListModels(ctx, withDev(t, connect.NewRequest(&v1.ListModelsRequest{}), "t1"))
-	if err != nil {
-		t.Fatalf("ListModels: %v", err)
-	}
-	if got, want := res.Msg.GetModels(), []string{"test-model", "glm"}; !slices.Equal(got, want) {
-		t.Errorf("models = %v, want %v", got, want)
-	}
-	if res.Msg.GetDefaultModel() != "test-model" {
-		t.Errorf("default model = %q, want %q", res.Msg.GetDefaultModel(), "test-model")
-	}
-}
-
-// TestCancelRunCallsWorkflow proves a run in the caller's tenant is cancelled
-// through the workflow's Cancel handler.
-func TestCancelRunCallsWorkflow(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	if _, err := c.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
-		RunId: "r1",
-	}), "t1")); err != nil {
-		t.Fatalf("CancelRun: %v", err)
-	}
-	got := fs.snapshot()
-	if got.service != "Run" || got.key != "r1" || got.handler != "Cancel" {
-		t.Errorf("call = %s/%s/%s, want Run/r1/Cancel", got.service, got.key, got.handler)
-	}
-}
-
-// TestCancelRunOtherTenantNotFound proves the owner check is the run's first
-// event: another tenant's CancelRun learns nothing and cancels nothing.
-func TestCancelRunOtherTenantNotFound(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err := c.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
-		RunId: "r1",
-	}), "t2"))
-	if code := connect.CodeOf(err); code != connect.CodeNotFound {
-		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
-	}
-	if got := fs.snapshot(); got.service != "" {
-		t.Errorf("CancelRun reached the workflow for another tenant: %s/%s/%s", got.service, got.key, got.handler)
-	}
-}
-
-// TestCancelRunUnknownRunNotFound proves a run with no events is refused
-// instead of being handed to the workflow as if it were the caller's.
-func TestCancelRunUnknownRunNotFound(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err := c.runs.CancelRun(ctx, withDev(t, connect.NewRequest(&v1.CancelRunRequest{
-		RunId: "r404",
-	}), "t1"))
-	if code := connect.CodeOf(err); code != connect.CodeNotFound {
-		t.Fatalf("code = %v, want NotFound (err: %v)", code, err)
-	}
-	if got := fs.snapshot(); got.service != "" {
-		t.Errorf("CancelRun reached the workflow for an unknown run: %s/%s/%s", got.service, got.key, got.handler)
-	}
 }
 
 // TestApproveOtherTenantNotFound proves a signed command naming another
@@ -668,45 +425,22 @@ func TestApproveRejectsInvalidApprovalID(t *testing.T) {
 	}
 }
 
-// TestEndThread proves the gateway asks the caller's own Thread object to end
-// the thread.
-func TestEndThread(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{}
-	c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	if _, err := c.threads.EndThread(ctx, withDev(t, connect.NewRequest(&v1.EndThreadRequest{
-		ThreadId: "s1",
-	}), "t1")); err != nil {
-		t.Fatalf("EndThread: %v", err)
-	}
-	got := fs.snapshot()
-	wantKey := agent.ThreadKey(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
-	if got.service != agent.ThreadGateServiceName || got.key != "" || got.target != wantKey || got.handler != "End" {
-		t.Errorf("call = %s/%s/%s for %s, want ThreadGate//End for %s", got.service, got.key, got.handler, got.target, wantKey)
-	}
-}
-
 // TestGetArtifactStreams streams one exported file, with the first chunk
 // carrying the total size and the base name.
 func TestGetArtifactStreams(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "hello")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		RunId:    "r1",
 		Path:     "out/a.txt",
-	}), "t1"))
+	}), c, "t1"))
 	got, err := drainArtifact(stream, err)
 	if err != nil {
 		t.Fatalf("GetArtifact: %v", err)
@@ -727,17 +461,17 @@ func TestGetArtifactStreams(t *testing.T) {
 func TestGetArtifactLatestRunByPath(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "first")
 	time.Sleep(10 * time.Millisecond)
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r2/out/a.txt", "second")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		Path:     "out/a.txt",
-	}), "t1"))
+	}), c, "t1"))
 	got, err := drainArtifact(stream, err)
 	if err != nil {
 		t.Fatalf("GetArtifact: %v", err)
@@ -752,7 +486,7 @@ func TestGetArtifactLatestRunByPath(t *testing.T) {
 func TestGetArtifactByBaseName(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/deck.pdf", "pdf")
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/notes.txt", "notes")
@@ -761,11 +495,11 @@ func TestGetArtifactByBaseName(t *testing.T) {
 	defer cancel()
 
 	for _, runID := range []string{"", "r1"} {
-		stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+		stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 			ThreadId: "th1",
 			RunId:    runID,
 			Path:     "deck.pdf",
-		}), "t1"))
+		}), c, "t1"))
 		got, err := drainArtifact(stream, err)
 		if err != nil {
 			t.Fatalf("GetArtifact(run %q): %v", runID, err)
@@ -784,7 +518,7 @@ func TestGetArtifactByBaseName(t *testing.T) {
 func TestGetArtifactAmbiguousBaseName(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/deck.pdf", "first")
 	time.Sleep(10 * time.Millisecond)
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/final/deck.pdf", "second")
@@ -792,10 +526,10 @@ func TestGetArtifactAmbiguousBaseName(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		Path:     "deck.pdf",
-	}), "t1"))
+	}), c, "t1"))
 	if err == nil {
 		for stream.Receive() {
 		}
@@ -815,17 +549,17 @@ func TestGetArtifactAmbiguousBaseName(t *testing.T) {
 func TestGetArtifactBaseNameStaysInThread(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "mine")
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th2/r1/out/deck.pdf", "secret")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		Path:     "deck.pdf",
-	}), "t1"))
+	}), c, "t1"))
 	if err == nil {
 		for stream.Receive() {
 		}
@@ -841,15 +575,15 @@ func TestGetArtifactBaseNameStaysInThread(t *testing.T) {
 func TestGetArtifactRejectsTraversal(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, p := range []string{"../x", "/etc/passwd", "a/../../x", "", "a//b"} {
-		stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+		stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 			ThreadId: "th1",
 			Path:     p,
-		}), "t1"))
+		}), c, "t1"))
 		if err == nil {
 			for stream.Receive() {
 			}
@@ -866,17 +600,17 @@ func TestGetArtifactRejectsTraversal(t *testing.T) {
 func TestGetArtifactOtherThreadNotFound(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/other/r1/out/a.txt", "secret")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		RunId:    "r1",
 		Path:     "out/a.txt",
-	}), "t1"))
+	}), c, "t1"))
 	if err == nil {
 		for stream.Receive() {
 		}
@@ -892,17 +626,17 @@ func TestGetArtifactOtherThreadNotFound(t *testing.T) {
 func TestGetArtifactOtherTenantNotFound(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newClients(t, apigw.Config{DevAuth: true}, js, &fakeSender{})
+	c := newClients(t, apigw.Config{}, js, &fakeSender{})
 	publishAll(t, events.NewPublisher(js), "t1", "r1", events.RunStarted)
 	putArtifact(t, js, c.keys, testTenantKey("t1"), "artifacts/th1/r1/out/a.txt", "secret")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := c.threads.GetArtifact(ctx, withDev(t, connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: "th1",
 		RunId:    "r1",
 		Path:     "out/a.txt",
-	}), "t2"))
+	}), c, "t2"))
 	if err == nil {
 		for stream.Receive() {
 		}
@@ -1088,13 +822,57 @@ func seqsOf(events []*v1.RunEvent) []uint64 {
 	return seqs
 }
 
+// sendAppInputs sends one app message for thread s1 of tenant t1 carrying
+// input files, through a fixture whose gateway fetches with inputs. The
+// message token commits to the manifest the request's files recompute.
+func sendAppInputs(ctx context.Context, t *testing.T, f *appSendFixture, files []*v1.InputFile, msgs ...*v1.Message) error {
+	t.Helper()
+	entries := make([]appauth.InputEntry, 0, len(files))
+	for _, file := range files {
+		label, err := labels.Parse(file.GetLevel(), file.GetCompartments())
+		if err != nil {
+			t.Fatalf("test label: %v", err)
+		}
+		entries = append(entries, appauth.InputEntry{
+			Set: "input", Name: file.GetName(), SHA256: file.GetSha256(), Label: label,
+		})
+	}
+	digest := ""
+	if len(entries) > 0 {
+		digest = inputsDigest(t, entries...)
+	}
+	token := f.message("s1", "t1", 1, digest, msgs...)
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
+		ThreadId:   "s1",
+		Messages:   msgs,
+		InputFiles: files,
+	}))
+	return err
+}
+
+// appSendInputsFixture is the app-send fixture whose gateway fetches inputs
+// with the given fetcher and stages into its own keys.
+func appSendInputsFixture(t *testing.T, js jetstream.JetStream, inputs *inputfetch.Fetcher) *appSendFixture {
+	t.Helper()
+	return newAppSendFixtureWithCapabilities(t, js, storedSettings("t1", "s1", 1, labels.Label{Level: "internal"}), false, false,
+		func(cfg *apigw.Config) {
+			cfg.Inputs = inputs
+			cfg.Keys = testenv.Keys(t)
+		})
+}
+
+// zeroSHA is a well-formed sha-256 claim for rows whose hash is never
+// compared: the intake refuses them before it, but the manifest the message
+// token commits to still requires the shape.
+const zeroSHA = "0000000000000000000000000000000000000000000000000000000000000000"
+
 // TestSendMessageInputErrorCodes pins the mapping from each inputfetch Kind to
 // the Connect code a caller sees, and that the message is exactly the typed
-// error's text: the file's name, never the URL.
+// error's text: the file's name, never the URL. E-6 removed the legacy route;
+// the mapping still guards the app SendMessage, so the table runs there.
 func TestSendMessageInputErrorCodes(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	keys := testenv.Keys(t)
 
 	ciphertext := func() []byte {
 		other, err := agex.Generate()
@@ -1141,25 +919,25 @@ func TestSendMessageInputErrorCodes(t *testing.T) {
 	}{
 		{
 			name: "invalid name",
-			file: &v1.InputFile{Name: "../x", Url: srv.URL + "/hash"},
+			file: &v1.InputFile{Name: "../x", Url: srv.URL + "/hash", Sha256: zeroSHA},
 			want: connect.CodeInvalidArgument,
 			msg:  `input "../x": invalid file name`,
 		},
 		{
 			name: "host not allowed",
-			file: &v1.InputFile{Name: "a.txt", Url: "https://evil.example/x"},
+			file: &v1.InputFile{Name: "a.txt", Url: "https://evil.example/x", Sha256: zeroSHA},
 			want: connect.CodeInvalidArgument,
 			msg:  `input "a.txt": host not allowed`,
 		},
 		{
 			name: "refused",
-			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/refused"},
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/refused", Sha256: zeroSHA},
 			want: connect.CodeFailedPrecondition,
 			msg:  `input "a.txt": the link was refused or has expired`,
 		},
 		{
 			name: "too large",
-			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/large"},
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/large", Sha256: zeroSHA},
 			want: connect.CodeResourceExhausted,
 			msg:  `input "a.txt": larger than 1 KiB`,
 		},
@@ -1171,13 +949,13 @@ func TestSendMessageInputErrorCodes(t *testing.T) {
 		},
 		{
 			name: "unavailable",
-			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/unavailable"},
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/unavailable", Sha256: zeroSHA},
 			want: connect.CodeUnavailable,
 			msg:  `input "a.txt": could not be downloaded`,
 		},
 		{
 			name: "undecryptable",
-			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/encrypted"},
+			file: &v1.InputFile{Name: "a.txt", Url: srv.URL + "/encrypted", Sha256: zeroSHA},
 			want: connect.CodeInvalidArgument,
 			msg:  `input "a.txt": cannot be decrypted`,
 		},
@@ -1185,16 +963,11 @@ func TestSendMessageInputErrorCodes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fs := &fakeSender{runID: "r1"}
-			c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: keys}, js, fs)
+			f := appSendInputsFixture(t, js, inputs)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-				ThreadId:   "s1",
-				Messages:   userMessages("read it"),
-				InputFiles: []*v1.InputFile{tt.file},
-			}), "t1"))
+			err := sendAppInputs(ctx, t, f, []*v1.InputFile{tt.file}, userMessages("read it")...)
 			if got := connect.CodeOf(err); got != tt.want {
 				t.Fatalf("code = %v, want %v (err: %v)", got, tt.want, err)
 			}
@@ -1205,8 +978,8 @@ func TestSendMessageInputErrorCodes(t *testing.T) {
 			if got := connectErr.Message(); got != tt.msg {
 				t.Errorf("message = %q, want %q", got, tt.msg)
 			}
-			if got := fs.snapshot(); got.service != "" {
-				t.Errorf("Thread was called for a refused input: %s/%s/%s", got.service, got.key, got.handler)
+			if key := f.sender.keyOfSend(); key != "" {
+				t.Errorf("Thread was called for a refused input: %s", key)
 			}
 		})
 	}
@@ -1214,11 +987,11 @@ func TestSendMessageInputErrorCodes(t *testing.T) {
 
 // TestSendMessageInputFailureStartsNoRun proves a failed intake is atomic
 // across the request: the first file's object is deleted, no run is started and
-// nothing remains under the thread's upload prefix.
+// nothing remains under the thread's upload prefix. E-6 removed the legacy
+// route; the guarantee still guards the app SendMessage.
 func TestSendMessageInputFailureStartsNoRun(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	keys := testenv.Keys(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/boom" {
@@ -1237,27 +1010,23 @@ func TestSendMessageInputFailureStartsNoRun(t *testing.T) {
 		AllowPrivate: true,
 	})
 
-	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: keys}, js, fs)
+	f := appSendInputsFixture(t, js, inputs)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("read both"),
-		InputFiles: []*v1.InputFile{
-			{Name: "first.txt", Url: srv.URL + "/first"},
-			{Name: "second.txt", Url: srv.URL + "/boom"},
-		},
-	}), "t1"))
+	firstSum := sha256.Sum256([]byte("first file"))
+	err = sendAppInputs(ctx, t, f, []*v1.InputFile{
+		{Name: "first.txt", Url: srv.URL + "/first", Sha256: hex.EncodeToString(firstSum[:])},
+		{Name: "second.txt", Url: srv.URL + "/boom", Sha256: zeroSHA},
+	}, userMessages("read both")...)
 	if got := connect.CodeOf(err); got != connect.CodeUnavailable {
 		t.Fatalf("code = %v, want Unavailable (err: %v)", got, err)
 	}
-	if got := fs.snapshot(); got.service != "" {
-		t.Errorf("Thread was called despite a failed input: %s/%s/%s", got.service, got.key, got.handler)
+	if key := f.sender.keyOfSend(); key != "" {
+		t.Errorf("Thread was called despite a failed input: %s", key)
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), c.keys)
+	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey("t1"), f.clients.keys)
 	if err != nil {
 		t.Fatalf("workspace bucket: %v", err)
 	}
@@ -1266,16 +1035,17 @@ func TestSendMessageInputFailureStartsNoRun(t *testing.T) {
 		t.Fatalf("list the workspace: %v", err)
 	}
 	for _, info := range infos {
-		if strings.HasPrefix(info.Name, "uploads/s1/") {
+		if strings.HasPrefix(info.Name, "uploads/") {
 			t.Errorf("refused intake left object %q staged", info.Name)
 		}
 	}
 }
 
-// TestSendMessageDuplicateNamesAcrossDevAndInputFiles proves the two file lists
-// share one namespace: a duplicate is refused before the object store or the
-// network is touched.
-func TestSendMessageDuplicateNamesAcrossDevAndInputFiles(t *testing.T) {
+// TestSendMessageDuplicateInputNames proves the request's file list is one
+// namespace: a duplicate is refused before the object store or the network is
+// touched. E-6 removed the dev-file list that shared it; the rule stands for
+// the input files an app sends.
+func TestSendMessageDuplicateInputNames(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
 
@@ -1294,147 +1064,23 @@ func TestSendMessageDuplicateNamesAcrossDevAndInputFiles(t *testing.T) {
 		AllowPrivate: true,
 	})
 
-	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: testenv.Keys(t)}, js, fs)
+	f := appSendInputsFixture(t, js, inputs)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("read it"),
-		DevFiles: []*v1.DevFile{{Name: "../../data.csv", Content: []byte("inline")}},
-		InputFiles: []*v1.InputFile{
-			{Name: "data.csv", Url: srv.URL + "/data.csv"},
-		},
-	}), "t1"))
+	dataSum := sha256.Sum256([]byte("from the link"))
+	err = sendAppInputs(ctx, t, f, []*v1.InputFile{
+		{Name: "data.csv", Url: srv.URL + "/data.csv", Sha256: hex.EncodeToString(dataSum[:])},
+		{Name: "data.csv", Url: srv.URL + "/data.csv", Sha256: hex.EncodeToString(dataSum[:])},
+	}, userMessages("read it")...)
 	if got := connect.CodeOf(err); got != connect.CodeInvalidArgument {
 		t.Fatalf("code = %v, want InvalidArgument (err: %v)", got, err)
 	}
 	if got := fetches.Load(); got != 0 {
 		t.Errorf("the duplicate was fetched %d times, want none", got)
 	}
-	if got := fs.snapshot(); got.service != "" {
-		t.Errorf("Thread was called for a duplicate name: %s/%s/%s", got.service, got.key, got.handler)
+	if key := f.sender.keyOfSend(); key != "" {
+		t.Errorf("Thread was called for a duplicate name: %s", key)
 	}
 }
 
-// TestAuditInputRecord proves a successful intake publishes exactly one record
-// on audit.<tenant key>.input with each file's name, size and plaintext SHA-256,
-// and that neither the URL nor its host reaches the record.
-func TestAuditInputRecord(t *testing.T) {
-	t.Parallel()
-	const marker = "SECRETMARKER-audit"
-	body := []byte("audit input body\n")
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(body)
-	}))
-	t.Cleanup(srv.Close)
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatalf("parse input server URL: %v", err)
-	}
-	inputs := inputfetch.New(inputfetch.Config{
-		AllowedHosts: []string{u.Hostname()},
-		AllowPrivate: true,
-	})
-
-	_, js := testenv.NATS(t)
-	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: testenv.Keys(t)}, js, fs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("read it"),
-		InputFiles: []*v1.InputFile{{
-			Name: "report.txt",
-			Url:  srv.URL + "/report.txt?token=" + marker,
-		}},
-	}), "t1")); err != nil {
-		t.Fatalf("SendMessage: %v", err)
-	}
-
-	stream, err := js.Stream(ctx, natsx.StreamAuditEvents)
-	if err != nil {
-		t.Fatalf("audit stream: %v", err)
-	}
-	info, err := stream.Info(ctx)
-	if err != nil {
-		t.Fatalf("audit stream info: %v", err)
-	}
-	wantKey := tenancy.KeyFor(authtest.DefaultIssuer, "t1")
-	wantSubject := audit.InputSubject(wantKey)
-	var found []json.RawMessage
-	for seq := uint64(1); seq <= info.State.LastSeq; seq++ {
-		msg, err := stream.GetMsg(ctx, seq)
-		if err != nil {
-			continue
-		}
-		if msg.Subject == wantSubject {
-			found = append(found, json.RawMessage(msg.Data))
-		}
-	}
-	if len(found) != 1 {
-		t.Fatalf("%s holds %d records, want one", wantSubject, len(found))
-	}
-
-	var rec struct {
-		TenantKey tenancy.Key `json:"tenant_key"`
-		Thread    string      `json:"thread"`
-		Run       string      `json:"run"`
-		Files     []struct {
-			Name   string `json:"name"`
-			Size   int64  `json:"size"`
-			SHA256 string `json:"sha256"`
-		} `json:"files"`
-	}
-	if err := json.Unmarshal(found[0], &rec); err != nil {
-		t.Fatalf("decode input record: %v", err)
-	}
-	if rec.TenantKey != wantKey || rec.Thread != "s1" || rec.Run != "r1" {
-		t.Errorf("record identity = %s/%s/%s, want %s/s1/r1", rec.TenantKey, rec.Thread, rec.Run, wantKey)
-	}
-	if len(rec.Files) != 1 {
-		t.Fatalf("files = %d, want one", len(rec.Files))
-	}
-	sum := sha256.Sum256(body)
-	if rec.Files[0].Name != "report.txt" ||
-		rec.Files[0].Size != int64(len(body)) ||
-		rec.Files[0].SHA256 != hex.EncodeToString(sum[:]) {
-		t.Errorf("file record = %+v, want report.txt/%d/%x", rec.Files[0], len(body), sum)
-	}
-	raw := string(found[0])
-	for _, forbidden := range []string{marker, srv.URL, u.Hostname(), "token="} {
-		if strings.Contains(raw, forbidden) {
-			t.Errorf("input record contains %q: %s", forbidden, raw)
-		}
-	}
-}
-
-// TestLegacySendMessageLabelledLegacy proves the legacy run-token SendMessage
-// starts its run with the reserved app label legacy and no model-key
-// reference, so the run uses the deployment key and computes its tenancy tag
-// with app legacy (TODO(R3 Task 12): removed with the legacy path).
-func TestLegacySendMessageLabelledLegacy(t *testing.T) {
-	t.Parallel()
-	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs) //nolint:contextcheck // the test helper builds an in-memory key manager
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := c.threads.SendMessage(ctx, withDev(t, connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: userMessages("hello"),
-	}), "t1")); err != nil {
-		t.Fatalf("SendMessage: %v", err)
-	}
-	got := fs.snapshot()
-	if got.in.AppName != telemetry.LegacyAppName() {
-		t.Errorf("SendInput.AppName = %q, want legacy", got.in.AppName)
-	}
-	if got.in.LiteLLMKeyRef != "" {
-		t.Errorf("SendInput.LiteLLMKeyRef = %q, want none: the legacy path uses the deployment key", got.in.LiteLLMKeyRef)
-	}
-}

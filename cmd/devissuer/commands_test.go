@@ -170,7 +170,6 @@ func TestDevWatchTokenOpensRealWatchRun(t *testing.T) {
 	_, js := testenv.NATS(t)
 
 	gw := httptest.NewServer(apigw.New(apigw.Config{
-		DevAuth:      true,
 		App:          reg,
 		DeploymentID: cfg.DeploymentID,
 		Replay:       authn.NewMemoryReplayCache(),

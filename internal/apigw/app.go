@@ -6,9 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -453,48 +451,16 @@ func appThreadRefused() error {
 	return connect.NewError(connect.CodePermissionDenied, errors.New(legacyAppThreadRefusal))
 }
 
-// appIssuer reads iss from an unverified compact JWS and returns it only when
-// the gateway's registry already trusts that issuer. It exists to route
-// SendMessage between the App and legacy authentication paths; nothing in the
-// payload is trusted until VerifyMessage has checked the signature.
-func appIssuer(reg *appauth.Registry, raw string) string {
-	if reg == nil || raw == "" || len(raw) > appauth.MaxTokenBytes {
-		return ""
-	}
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 || parts[1] == "" {
-		return ""
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return ""
-	}
-	var env struct {
-		Iss string `json:"iss"`
-	}
-	if err := json.Unmarshal(payload, &env); err != nil || env.Iss == "" {
-		return ""
-	}
-	if _, ok := reg.Lookup(env.Iss); !ok {
-		return ""
-	}
-	return env.Iss
-}
-
 // appSendRequest is the part of a message request the App start-run path uses.
-// The threads.v1 handler has no dev files; the legacy v1 handler still carries
-// them until R3 Task 12 removes the app use of that path.
+// The threads.v1 request has no dev files, model or sandbox timeout: the model
+// comes from the signed thread settings.
 type appSendRequest struct {
 	threadID        string
 	messages        []*v1.Message
 	inputFiles      []*v1.InputFile
-	devFiles        []*v1.DevFile
 	hasContinuation bool
-	// continuation is the threads.v1 continuation (§9a); legacy marks the v1
-	// SendMessage path, which refuses a continuation (README §2.4: the app
-	// start-run call is threads.v1 only).
+	// continuation is the threads.v1 continuation (§9a).
 	continuation *threadsv1.Continuation
-	legacy       bool
 	outputGrant  *threadsv1.OutputGrant
 }
 
@@ -564,11 +530,8 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	if req.hasContinuation && len(req.inputFiles) != 0 {
 		return "", invalidMessage("a continuation carries no input files")
 	}
-	if req.hasContinuation && len(req.devFiles) != 0 {
-		return "", invalidMessage("a continuation carries no dev files")
-	}
-	if req.hasContinuation && (req.legacy || req.continuation == nil) {
-		return "", connect.NewError(connect.CodeUnimplemented, errors.New("a continuation is accepted on the threads.v1 SendMessage only"))
+	if req.hasContinuation && req.continuation == nil {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("a continuation request carries no continuation"))
 	}
 	if hasContext && len(req.messages) > 1 {
 		return "", invalidMessage("a App message carries exactly one new user message")
@@ -727,7 +690,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	// lower. The ceiling covers the inputs, so the join is the ceiling.
 	start = effective.Ceiling
 
-	files, _, err := a.stageFiles(ctx, tenantKey, internalID, appName, req.devFiles, req.inputFiles)
+	files, _, err := a.stageFiles(ctx, tenantKey, internalID, appName, req.inputFiles)
 	if err != nil {
 		return "", err
 	}
@@ -962,10 +925,9 @@ func appMessageLabels(messages []*v1.Message, ceiling labels.Label) error {
 }
 
 // appInputEntries is the canonical input manifest the message token commits
-// to (README §11.1). An input file must carry its sha256; a dev file's is
-// computed from its content.
+// to (README §11.1). An input file must carry its sha256.
 func appInputEntries(req appSendRequest) ([]appauth.InputEntry, error) {
-	entries := make([]appauth.InputEntry, 0, len(req.inputFiles)+len(req.devFiles))
+	entries := make([]appauth.InputEntry, 0, len(req.inputFiles))
 	for _, f := range req.inputFiles {
 		label, err := labels.Parse(f.GetLevel(), f.GetCompartments())
 		if err != nil {
@@ -975,19 +937,6 @@ func appInputEntries(req appSendRequest) ([]appauth.InputEntry, error) {
 			Set:    "input",
 			Name:   f.GetName(),
 			SHA256: f.GetSha256(),
-			Label:  label,
-		})
-	}
-	for _, f := range req.devFiles {
-		label, err := labels.Parse(f.GetLevel(), f.GetCompartments())
-		if err != nil {
-			return nil, err
-		}
-		sum := sha256.Sum256(f.GetContent())
-		entries = append(entries, appauth.InputEntry{
-			Set:    "dev",
-			Name:   f.GetName(),
-			SHA256: hex.EncodeToString(sum[:]),
 			Label:  label,
 		})
 	}

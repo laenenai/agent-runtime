@@ -3,6 +3,8 @@ package apigw_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,14 +25,17 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
+	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/events"
 	"github.com/laenenai/agent-runtime/internal/inputfetch"
+	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -50,10 +55,15 @@ type inputRun struct {
 	ing     restatex.Ingress
 	clients clients
 	base    string
+	// sendSeq keeps every minted message token's jti unique: the gateway
+	// records each jti it accepts.
+	sendSeq int
 }
 
 // startInputRun starts the full path: a real apigw, a real Restate container
-// and a local sandbox backend whose workspace directory the test can read.
+// and a local sandbox backend whose workspace directory the test can read. The
+// app path needs the thread to exist, so the run signs and creates tenant t1's
+// thread s1 the way its App does.
 func startInputRun(t *testing.T, inputs *inputfetch.Fetcher) *inputRun {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -86,15 +96,71 @@ func startInputRun(t *testing.T, inputs *inputfetch.Fetcher) *inputRun {
 	waitInputNode(ctx, t, js, "n1")
 	startInputBridge(ctx, t, js, nc, bridgeIngress(&ing), events.NewPublisher(js))
 
-	c := newClients(t, apigw.Config{DevAuth: true, Inputs: inputs, Keys: keys}, js, &ing)
-	return &inputRun{js: js, ing: ing, clients: c, base: base}
+	c := newClients(t, apigw.Config{Inputs: inputs, Keys: keys}, js, &ing)
+	r := &inputRun{js: js, ing: ing, clients: c, base: base}
+	r.seedThread(ctx, t)
+	return r
 }
 
-// send starts one run through the gateway for tenant t1 and thread s1.
-func (r *inputRun) send(ctx context.Context, t *testing.T, req *v1.SendMessageRequest) (*v1.SendMessageResponse, error) {
+// seedThread signs the settings document for tenant t1's thread s1, publishes
+// it where the App serves GetThreadSettings, and creates the thread, so the
+// app SendMessage path finds a verified document at version 1.
+func (r *inputRun) seedThread(ctx context.Context, t *testing.T) {
 	t.Helper()
-	req.ThreadId = "s1"
-	res, err := r.clients.threads.SendMessage(ctx, withDev(t, connect.NewRequest(req), "t1"))
+	settings := storedSettings("t1", "s1", 1, labels.Label{Level: "public", Compartments: []string{}})
+	settings.Iss = authtest.DefaultIssuer
+	settings.Aud = "agent-runtime:test"
+	raw := r.clients.fake.SignSettings(settings)
+	r.clients.fake.SetSettings("s1", raw)
+	if _, err := r.clients.app.CreateThread(ctx, connect.NewRequest(&threadsv1.CreateThreadRequest{Settings: raw})); err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+}
+
+// internalThreadID is the derived internal id the runtime keys tenant t1's
+// thread s1 under: staged uploads and the sandbox both name it.
+func (r *inputRun) internalThreadID() string {
+	return appauth.InternalThreadID(authtest.DefaultIssuer, "s1")
+}
+
+// send starts one run through the app path for tenant t1 on thread s1. The
+// message token commits to the manifest the request's input files recompute
+// and to the messages digest.
+func (r *inputRun) send(ctx context.Context, t *testing.T, files []*v1.InputFile, msgs ...*v1.Message) (*threadsv1.SendMessageResponse, error) {
+	t.Helper()
+	entries := make([]appauth.InputEntry, 0, len(files))
+	for _, file := range files {
+		label, err := labels.Parse(file.GetLevel(), file.GetCompartments())
+		if err != nil {
+			t.Fatalf("test label: %v", err)
+		}
+		entries = append(entries, appauth.InputEntry{
+			Set: "input", Name: file.GetName(), SHA256: file.GetSha256(), Label: label,
+		})
+	}
+	inputs := ""
+	if len(entries) > 0 {
+		inputs = inputsDigest(t, entries...)
+	}
+	r.sendSeq++
+	now := time.Now()
+	token := r.clients.fake.SignMessage(appauth.MessageToken{
+		Iss:             authtest.DefaultIssuer,
+		Sub:             "u1",
+		Tenant:          "t1",
+		Thread:          "s1",
+		SettingsVersion: 1,
+		Inputs:          inputs,
+		Messages:        messagesDigestOf(t, msgs),
+		JTI:             fmt.Sprintf("jti-input-%d-%d", now.UnixNano(), r.sendSeq),
+		IAT:             now.Unix(),
+		EXP:             now.Unix() + 900,
+	})
+	res, err := r.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
+		ThreadId:   "s1",
+		Messages:   msgs,
+		InputFiles: files,
+	}))
 	if err != nil {
 		return nil, err
 	}
@@ -161,21 +227,22 @@ func TestSendMessageStagesInputFiles(t *testing.T) {
 	})
 	run := startInputRun(t, inputs)
 
+	shaOf := func(body []byte) string {
+		sum := sha256.Sum256(body)
+		return hex.EncodeToString(sum[:])
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	res, err := run.send(ctx, t, &v1.SendMessageRequest{
-		Messages: userMessages("read both files"),
-		InputFiles: []*v1.InputFile{
-			{Name: "alpha.txt", Url: link("alpha.txt")},
-			{Name: "beta.csv", Url: link("beta.csv")},
-		},
-	})
+	res, err := run.send(ctx, t, []*v1.InputFile{
+		{Name: "alpha.txt", Url: link("alpha.txt"), Sha256: shaOf(want["alpha.txt"]), Level: "public"},
+		{Name: "beta.csv", Url: link("beta.csv"), Sha256: shaOf(want["beta.csv"]), Level: "public"},
+	}, userMessages("read both files")...)
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
 	run.waitFinished(ctx, t, res.GetRunId())
 
-	sid := session.SandboxID(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), "s1")
+	sid := session.SandboxID(tenancy.KeyFor(authtest.DefaultIssuer, "t1"), run.internalThreadID())
 	if sid == "" {
 		t.Fatal("sandbox ID is empty")
 	}
@@ -197,15 +264,16 @@ func TestSendMessageStagesInputFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list the workspace: %v", err)
 	}
+	uploads := "uploads/" + run.internalThreadID() + "/"
 	staged := map[string]bool{}
 	for _, info := range infos {
-		if strings.HasPrefix(info.Name, "uploads/s1/") {
+		if strings.HasPrefix(info.Name, uploads) {
 			staged[filepath.Base(info.Name)] = true
 		}
 	}
 	for name := range want {
 		if !staged[name] {
-			t.Errorf("no object under uploads/s1/ is named %q; staged = %v", name, staged)
+			t.Errorf("no object under %s is named %q; staged = %v", uploads, name, staged)
 		}
 	}
 }
@@ -243,25 +311,21 @@ func TestInputURLNeverLeaks(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	res, err := run.send(ctx, t, &v1.SendMessageRequest{
-		Messages: userMessages("read it"),
-		InputFiles: []*v1.InputFile{{
-			Name: "ok.txt",
-			Url:  srv.URL + "/ok.txt?token=" + marker,
-		}},
-	})
+	okSHA := func() string {
+		sum := sha256.Sum256([]byte("the fetched body\n"))
+		return hex.EncodeToString(sum[:])
+	}()
+	res, err := run.send(ctx, t, []*v1.InputFile{{
+		Name: "ok.txt", Url: srv.URL + "/ok.txt?token=" + marker, Sha256: okSHA, Level: "public",
+	}}, userMessages("read it")...)
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
 	run.waitFinished(ctx, t, res.GetRunId())
 
-	_, sendErr := run.send(ctx, t, &v1.SendMessageRequest{
-		Messages: userMessages("read the refused one"),
-		InputFiles: []*v1.InputFile{{
-			Name: "bad.txt",
-			Url:  srv.URL + "/refused?token=" + marker,
-		}},
-	})
+	_, sendErr := run.send(ctx, t, []*v1.InputFile{{
+		Name: "bad.txt", Url: srv.URL + "/refused?token=" + marker, Sha256: okSHA, Level: "public",
+	}}, userMessages("read the refused one")...)
 	if got := connect.CodeOf(sendErr); got != connect.CodeFailedPrecondition {
 		t.Fatalf("refused input code = %v, want FailedPrecondition (err: %v)", got, sendErr)
 	}

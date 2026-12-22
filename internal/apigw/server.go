@@ -1,36 +1,29 @@
-// Package apigw is the public Connect API of the runtime: the calls that start
-// a run, list the allowed models and cancel a run, and the stream that follows
-// a run's events.
+// Package apigw is the public Connect API of the runtime: the streams that
+// watch a run's events and download its exports, the calls that answer an
+// approval and a run's state, and the operator's kill switches.
 //
 // It is a thin translation layer and deliberately holds no state. Every value a
 // client sends that becomes a NATS subject, an object-store bucket or key, or a
 // Restate key is validated here first — tenant, thread and run IDs through
-// natsx.ValidID, and a dev file's name reduced to a single path segment — so
-// the API is the one place a malformed identifier can enter the system. A model
-// a message names is checked against the configured allowlist before any run is
-// started; the runtime checks the same list again.
+// natsx.ValidID — so the API is the one place a malformed identifier can enter
+// the system.
 //
 // Invariant: a caller only ever sees or stops its own tenant's runs. WatchRun
-// checks the replayed events' tenant before sending anything, CancelRun checks
-// it before calling the workflow, and both return NotFound for a run belonging
-// to someone else — the same answer as for a run that does not exist.
+// and GetArtifact check the replayed events' tenant before sending anything,
+// CancelRun checks it before calling the workflow, and all return NotFound for
+// a run belonging to someone else — the same answer as for a run that does not
+// exist.
 package apigw
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"net/http"
-	"net/url"
 	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -39,7 +32,6 @@ import (
 
 	"connectrpc.com/connect"
 	"connectrpc.com/otelconnect"
-	"filippo.io/age"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -51,10 +43,8 @@ import (
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
-	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
-	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/cmdjournal"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -72,17 +62,9 @@ import (
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
-// DefaultMaxDevFileBytes is the total size of dev files one SendMessage accepts
-// when Config names none.
-const DefaultMaxDevFileBytes int64 = 10 << 20
-
 // DefaultWatchMaxStreamsPerIssuer is the default cap on concurrent WatchRun
 // streams per issuer on one gateway node.
 const DefaultWatchMaxStreamsPerIssuer = 500
-
-// maxNameBytes caps one dev file's base name, so an upload key stays a sane
-// length for the object store.
-const maxNameBytes = 255
 
 // Conversation limits. The gateway checks them before a run starts, so a
 // conversation the model could never accept does not reach Restate.
@@ -119,21 +101,10 @@ type ThreadSender interface {
 
 // Config configures the gateway.
 type Config struct {
-	// DevAuth allows an http JWKS URL, which is how the local dev issuer
-	// serves its key. It never disables verification: every call still needs a
-	// valid run token.
-	DevAuth bool
-	// JWKSURL is the app's published key set and Issuer the iss its tokens
-	// carry. Both are required for any call to be authenticated; when either
-	// is missing the gateway refuses every request.
-	JWKSURL string
-	Issuer  string
-	// Replay records every accepted token's jti so one token cannot be used
-	// twice, also at another replica in front of the same store. Required.
+	// Replay records every accepted watch, message and approval token's jti
+	// so one token cannot be used twice, also at another replica in front of
+	// the same store. Required.
 	Replay authn.ReplayCache
-	// MaxDevFileBytes caps the total dev-file content of one request; zero
-	// means DefaultMaxDevFileBytes.
-	MaxDevFileBytes int64
 	// Models is the allowlist a message may name, in configuration order. It
 	// is the same list the runtime enforces.
 	Models []string
@@ -148,9 +119,6 @@ type Config struct {
 	// required by every call that touches the workspace: without it the
 	// gateway cannot read or write a sealed object, and it fails closed.
 	Keys keyring.KeyManager
-	// InputIdentity opens input files the app encrypted to the runtime's age
-	// recipient. Nil accepts plaintext only.
-	InputIdentity *age.X25519Identity
 	// OutputGrants validates a SendMessageRequest's output grant. Nil refuses
 	// every grant: without the policy the gateway cannot decide whether the
 	// upload target and recipient are acceptable.
@@ -198,34 +166,27 @@ type Config struct {
 	Production bool
 }
 
-// New builds the HTTP handler for both Connect services.
+// New builds the HTTP handler for the Connect services.
 func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
-	maxBytes := cfg.MaxDevFileBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxDevFileBytes
-	}
 	watchMaxStreams := cfg.WatchMaxStreamsPerIssuer
 	if watchMaxStreams <= 0 {
 		watchMaxStreams = DefaultWatchMaxStreamsPerIssuer
 	}
 	api := &api{
-		js:              js,
-		keys:            cfg.Keys,
-		sender:          s,
-		maxDevFileBytes: maxBytes,
-		models:          cfg.Models,
-		defaultModel:    cfg.DefaultModel,
-		modelClasses:    cloneModelClasses(cfg.ModelClasses),
-		inputIdentity:   cfg.InputIdentity,
-		outputGrants:    cfg.OutputGrants,
-		inputs:          cfg.Inputs,
-		app:             cfg.App,
-		appDeployment:   cfg.DeploymentID,
-		appSigner:       cfg.AppSigner,
-		replay:          cfg.Replay,
-		journal:         cfg.Journal,
-		liteIssuer:      cfg.Issuer,
-		clock:           cfg.Clock,
+		js:             js,
+		keys:           cfg.Keys,
+		sender:         s,
+		models:         cfg.Models,
+		defaultModel:   cfg.DefaultModel,
+		modelClasses:   cloneModelClasses(cfg.ModelClasses),
+		outputGrants:   cfg.OutputGrants,
+		inputs:         cfg.Inputs,
+		app:            cfg.App,
+		appDeployment:  cfg.DeploymentID,
+		appSigner:      cfg.AppSigner,
+		replay:         cfg.Replay,
+		journal:        cfg.Journal,
+		clock:          cfg.Clock,
 		watchMaxStreams: watchMaxStreams,
 	}
 	if api.defaultModel == "" && len(api.models) > 0 {
@@ -233,36 +194,38 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	}
 	// The telemetry interceptor is outermost so its server span covers the
 	// authentication and handler work. Default options keep an inbound trace
-	// context untrusted: it becomes a link, never a parent.
+	// context untrusted: it becomes a link, never a parent. Every handler
+	// authenticates its own caller (E-6 removed the run-token interceptor):
+	// WatchRun and GetArtifact verify an app watch token, Approve and
+	// ApplyAppControl a signed command, GetRunStatus the issuer's pinned
+	// certificate; the legacy CancelRun and the ControlService switches find
+	// no caller and refuse.
 	otelOpts := []connect.HandlerOption{}
 	if ti, err := otelconnect.NewInterceptor(); err == nil {
 		otelOpts = append(otelOpts, connect.WithInterceptors(ti))
 	}
 	opts := otelOpts
-	opts = append(opts, connect.WithInterceptors(newAuthInterceptor(runTokenVerifier(cfg), cfg.App)))
 
 	mux := http.NewServeMux()
-	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
-	mux.Handle(threadPath, threadHandler)
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
 	mux.Handle(runPath, postOnlyStatus(appPeerTLS(runHandler)))
-	// ControlService shares the run-token verifier: its roles come from the
-	// token, never from a request header.
+	// ControlService still carries the switch handlers the rework (R3) will
+	// move; with the run-token caller gone, a switch request finds no caller
+	// and is refused. ApplyAppControl authenticates itself from its signed
+	// command, and may pin the issuer's client certificate; expose the peer
+	// chain like the App API.
 	controlPath, controlHandler := v1connect.NewControlServiceHandler(api, opts...)
-	// ControlService carries app-signed control commands, which may pin the
-	// issuer's client certificate; expose the peer chain like the App API.
 	mux.Handle(controlPath, appPeerTLS(controlHandler))
 	// ops.v1.SwitchService is the operator surface: the same kill switches
-	// with their own authentication (design D10). No run-token interceptor
-	// wraps it; operatorAuth identifies the caller from the pinned operator
-	// registry — a presented client certificate, or a loopback peer on a
-	// non-production deployment — and nothing in the request names scope.
+	// with their own authentication (design D10). operatorAuth identifies the
+	// caller from the pinned operator registry — a presented client
+	// certificate, or a loopback peer on a non-production deployment — and
+	// nothing in the request names scope.
 	opsPath, opsHandler := opsv1connect.NewSwitchServiceHandler(&switchService{api}, otelOpts...)
 	mux.Handle(opsPath, operatorAuth(cfg.Operators, cfg.Production, opsHandler))
-	// ThreadService is App's API: its calls carry a App-signed document, not a
-	// run token, so it deliberately has no run-token interceptor. The handler
-	// verifies the document and, when the issuer pins one, the client
-	// certificate.
+	// threads.v1.ThreadService is the app's API: its calls carry a App-signed
+	// document. The handler verifies the document and, when the issuer pins
+	// one, the client certificate.
 	appPath, appHandler := threadsv1connect.NewThreadServiceHandler(&appThreadService{api}, otelOpts...)
 	mux.Handle(appPath, appPeerTLS(appHandler))
 	if cfg.Docs {
@@ -326,19 +289,17 @@ func validTracestate(v string) bool {
 	return true
 }
 
-// api serves both Connect services.
+// api serves the Connect services.
 type api struct {
-	js              jetstream.JetStream
-	keys            keyring.KeyManager
-	sender          ThreadSender
-	maxDevFileBytes int64
-	models          []string
-	defaultModel    string
-	modelClasses    map[string]string
+	js            jetstream.JetStream
+	keys          keyring.KeyManager
+	sender        ThreadSender
+	models        []string
+	defaultModel  string
+	modelClasses  map[string]string
 	// catalogMu guards lastCatalog, the last catalog document ListModels read.
 	catalogMu     sync.RWMutex
 	lastCatalog   *modelcatalog.Document
-	inputIdentity *age.X25519Identity
 	outputGrants  *outputgrant.Uploader
 	inputs        *inputfetch.Fetcher
 	app           *appauth.Registry
@@ -346,10 +307,6 @@ type api struct {
 	appSigner     *toolauth.Signer
 	replay        authn.ReplayCache
 	journal       *cmdjournal.Journal
-	// liteIssuer is the iss the run-token verifier accepts (the dev/lite app).
-	// It is a known issuer for an operator tenant target even though it has no
-	// App registry entry.
-	liteIssuer string
 	// clock supplies the current time for watch-token verification; nil means
 	// time.Now.
 	clock func() time.Time
@@ -394,52 +351,6 @@ func (a *api) releaseWatchStream(iss string) {
 	a.watchStreams[iss]--
 }
 
-// runTokenVerifier builds the verifier for cfg's app, or nil when the gateway
-// is not configured to verify anything. A nil verifier refuses every call, so a
-// missing setting fails closed rather than open. A plaintext JWKS URL is
-// accepted only with DevAuth, which is what the local dev issuer serves.
-func runTokenVerifier(cfg Config) *authn.Verifier {
-	if cfg.JWKSURL == "" || cfg.Issuer == "" || cfg.Replay == nil {
-		return nil
-	}
-	u, err := url.Parse(cfg.JWKSURL)
-	if err != nil || u.Host == "" {
-		return nil
-	}
-	switch u.Scheme {
-	case "https":
-	case "http":
-		if !cfg.DevAuth {
-			return nil
-		}
-	default:
-		return nil
-	}
-	return authn.NewVerifier(cfg.JWKSURL, cfg.Issuer, authn.Audience, cfg.Replay)
-}
-
-// outputGrant converts and validates the request's presigned POST policy. A
-// nil grant means the run keeps exports in temporary storage. Every refusal is
-// InvalidArgument with a message safe to show: the grant itself is never
-// quoted back.
-func (a *api) outputGrant(raw *v1.OutputGrant, tenant string) (*outputgrant.Grant, error) {
-	if raw == nil {
-		return nil, nil
-	}
-	fields := make(map[string]string, len(raw.GetFields()))
-	for name, value := range raw.GetFields() {
-		fields[name] = value
-	}
-	grant := &outputgrant.Grant{
-		URL:       raw.GetUrl(),
-		Fields:    fields,
-		MaxBytes:  raw.GetMaxBytes(),
-		Expires:   raw.GetExpires().AsTime(),
-		Recipient: raw.GetRecipient(),
-	}
-	return a.checkOutputGrant(grant, tenant)
-}
-
 // checkOutputGrant validates one converted grant before a run starts.
 func (a *api) checkOutputGrant(grant *outputgrant.Grant, tenant string) (*outputgrant.Grant, error) {
 	if grant == nil {
@@ -460,158 +371,6 @@ func (a *api) checkOutputGrant(grant *outputgrant.Grant, tenant string) (*output
 		}
 	}
 	return grant, nil
-}
-
-// SendMessage stages the request's dev files, then asks the tenant's Thread
-// object to start a run.
-//
-// The thread, tenant, user, space, roles and skills all come from the verified
-// run token. A request that names a different thread is refused: a token is
-// minted for one thread, and a caller must not be able to spend it on another.
-func (a *api) SendMessage(
-	ctx context.Context,
-	req *connect.Request[v1.SendMessageRequest],
-) (*connect.Response[v1.SendMessageResponse], error) {
-	// A bearer whose iss is a configured App issuer is a message token; the
-	// interceptor deliberately let it through without a run token. Anything
-	// else keeps the legacy run-token path until R2.
-	if raw, ok := bearerToken(req.Header()); ok && a.app != nil && appIssuer(a.app, raw) != "" {
-		runID, err := a.appSend(ctx, raw, appSendRequest{
-			threadID:        req.Msg.GetThreadId(),
-			messages:        req.Msg.GetMessages(),
-			inputFiles:      req.Msg.GetInputFiles(),
-			devFiles:        req.Msg.GetDevFiles(),
-			hasContinuation: req.Msg.GetContinuation() != nil,
-			legacy:          true,
-		})
-		if err != nil {
-			return nil, err
-		}
-		return connect.NewResponse(&v1.SendMessageResponse{RunId: runID}), nil
-	}
-	c, err := callerFrom(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if isAppThreadID(c.claims.Thread) || isAppThreadID(req.Msg.GetThreadId()) {
-		return nil, appThreadRefused()
-	}
-	if req.Msg.GetContinuation() != nil {
-		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("approval continuation is not implemented"))
-	}
-	threadID := c.claims.Thread
-	if requested := req.Msg.GetThreadId(); requested != "" && requested != threadID {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("the run token names a different thread"))
-	}
-	if !natsx.ValidID(c.tenant) {
-		return nil, invalidArgument("tenant")
-	}
-	if !natsx.ValidID(c.user) {
-		return nil, invalidArgument("user")
-	}
-	if !natsx.ValidID(threadID) {
-		return nil, invalidArgument("thread id")
-	}
-	if err := validateMessages(req.Msg.GetMessages()); err != nil {
-		return nil, err
-	}
-	model := req.Msg.GetModel()
-	if model != "" && !a.allowsModel(model) {
-		return nil, connect.NewError(
-			connect.CodeInvalidArgument,
-			fmt.Errorf("model %q is not allowed; allowed models: %s", model, a.modelList()),
-		)
-	}
-	idleSec := req.Msg.GetSandboxIdleTimeoutSec()
-	if idleSec < 0 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("sandbox idle timeout must not be negative"))
-	}
-	grant, err := a.outputGrant(req.Msg.GetOutputGrant(), c.tenant)
-	if err != nil {
-		return nil, err
-	}
-
-	// The legacy run-token path has no issuer entry: its runs carry the
-	// reserved label legacy, use the deployment LiteLLM key and compute their
-	// tenancy tag with app legacy. TODO(R3 Task 12): remove with this path.
-	files, storedInputs, err := a.stageFiles(ctx, c.tenantKey, threadID, telemetry.LegacyAppName(), req.Msg.GetDevFiles(), req.Msg.GetInputFiles())
-	if err != nil {
-		return nil, err
-	}
-
-	out := agent.SendOutput{}
-	err = agent.CallThreadSend(
-		ctx,
-		a.sender,
-		agent.ThreadKey(c.tenantKey, threadID),
-		agent.SendInput{
-			Messages:    toLLMMessages(req.Msg.GetMessages()),
-			User:        c.user,
-			Model:       model,
-			Files:       files,
-			IdleTimeout: time.Duration(idleSec) * time.Second,
-			Tenant:      c.tenant,
-			TenantKey:   c.tenantKey,
-			Space:       c.claims.Space,
-			AppName:     telemetry.LegacyAppName(),
-			Roles:       c.claims.Roles,
-			Label:       c.claims.Label,
-			Skills:      c.claims.Skills,
-			OutputGrant: grant,
-			// The gateway's RPC span becomes the run's parent: Restate does not
-			// carry the trace across its hops on its own in every deployment.
-			TraceContext: telemetry.TraceContext(ctx),
-		},
-		&out,
-	)
-	if err != nil {
-		return nil, senderError(err)
-	}
-	if !natsx.ValidID(out.RunID) {
-		return nil, connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
-	}
-	if len(storedInputs) > 0 && a.js != nil {
-		rec := audit.InputRecord{
-			Schema:    audit.InputSchema,
-			TenantKey: c.tenantKey,
-			Thread:    threadID,
-			Run:       out.RunID,
-			Files:     make([]audit.InputFileRecord, 0, len(storedInputs)),
-		}
-		for _, stored := range storedInputs {
-			rec.Files = append(rec.Files, audit.InputFileRecord{
-				Name:   stored.Name,
-				Size:   stored.Size,
-				SHA256: stored.SHA256,
-			})
-		}
-		if err := audit.PublishInput(ctx, a.js, rec); err != nil {
-			// The run has started; a failed audit write must not invite a retry
-			// that would be refused as a run in progress. Log the identity of
-			// the record, never the input URL.
-			attrs := []any{"run", out.RunID, "error", err}
-			if isAppThreadID(threadID) {
-				attrs = append(attrs, "at", threadID)
-			}
-			slog.Warn("apigw: publish the input audit record", attrs...)
-		}
-	}
-	return connect.NewResponse(&v1.SendMessageResponse{RunId: out.RunID}), nil
-}
-
-// ListModels returns the model allowlist and the model a message that names
-// none gets. It is deliberately not tenant-scoped: it describes the deployment.
-func (a *api) ListModels(
-	ctx context.Context,
-	_ *connect.Request[v1.ListModelsRequest],
-) (*connect.Response[v1.ListModelsResponse], error) {
-	if _, err := callerFrom(ctx); err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(&v1.ListModelsResponse{
-		Models:       append([]string(nil), a.models...),
-		DefaultModel: a.defaultModel,
-	}), nil
 }
 
 // CancelRun asks a run's workflow to stop. The run's owner is read from its
@@ -902,43 +661,39 @@ func approvalNotFound() error {
 // approval is held, expired, cancelled, unknown or already decided differently.
 func approvalNotPending() error { return approvalNotFound() }
 
-// EndThread archives the thread's workspace and destroys its sandbox. The
-// key is the caller's own tenant key plus the thread, so one tenant can never
-// end another's thread.
-func (a *api) EndThread(
-	ctx context.Context,
-	req *connect.Request[v1.EndThreadRequest],
-) (*connect.Response[v1.EndThreadResponse], error) {
-	c, err := callerFrom(ctx)
-	if err != nil {
-		return nil, err
-	}
-	threadID := req.Msg.GetThreadId()
-	if isAppThreadID(threadID) {
-		return nil, appThreadRefused()
-	}
-	if !natsx.ValidID(threadID) {
-		return nil, invalidArgument("thread id")
-	}
-	if err := agent.CallThreadEnd(ctx, a.sender, agent.ThreadKey(c.tenantKey, threadID)); err != nil {
-		return nil, senderError(err)
-	}
-	return connect.NewResponse(&v1.EndThreadResponse{}), nil
-}
-
 // GetArtifact streams one exported file. A path is a clean, relative workspace
 // path; a run ID, when present, is checked against the run's events so another
 // tenant's run is NotFound. With no run ID, the newest run in this tenant's
 // thread that exported path is chosen from the object-store listing.
+//
+// E-6 moved it from the removed legacy ThreadService to RunService. Its caller
+// is an app watch token, verified exactly like WatchRun's: the token grants the
+// tenant scope of its (iss, tenant) pair, and the named thread and run are
+// checked against that scope below — the same scope the run-token path granted.
 func (a *api) GetArtifact(
 	ctx context.Context,
 	req *connect.Request[v1.GetArtifactRequest],
 	stream *connect.ServerStream[v1.ArtifactChunk],
 ) error {
-	c, err := callerFrom(ctx)
+	if a.app == nil {
+		return unauthenticated("App is not configured")
+	}
+	raw, ok := bearerToken(req.Header())
+	if !ok {
+		return unauthenticated("a watch token is required")
+	}
+	token, err := a.app.VerifyWatch(ctx, raw, a.now(), a.replay)
 	if err != nil {
+		return appAuthError(err, "the watch token was refused")
+	}
+	if err := requireIssuerCert(ctx, token.Iss, a.app); err != nil {
 		return err
 	}
+	if !natsx.ValidID(token.Tenant) {
+		return unauthenticated("the watch token was refused")
+	}
+	tenantKey := tenancy.KeyFor(token.Iss, token.Tenant)
+
 	threadID := req.Msg.GetThreadId()
 	if isAppThreadID(threadID) {
 		return appThreadRefused()
@@ -955,31 +710,31 @@ func (a *api) GetArtifact(
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("artifact path"))
 	}
 
-	store, err := natsx.WorkspaceBucket(ctx, a.js, c.tenantKey, a.keys)
+	store, err := natsx.WorkspaceBucket(ctx, a.js, tenantKey, a.keys)
 	if err != nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("open the tenant's workspace"))
 	}
 
 	if runID != "" {
-		tenantKey, err := a.runTenant(ctx, runID)
+		runTenantKey, err := a.runTenant(ctx, runID)
 		if err != nil {
 			return err
 		}
-		if tenantKey != c.tenantKey {
+		if runTenantKey != tenantKey {
 			return runNotFound()
 		}
-		key, err := a.runArtifact(ctx, store, c.tenantKey, threadID, runID, artifactPath)
+		key, err := a.runArtifact(ctx, store, tenantKey, threadID, runID, artifactPath)
 		if err != nil {
 			return err
 		}
-		return a.streamArtifact(ctx, stream, store, c.tenantKey, threadID, key, artifactPath)
+		return a.streamArtifact(ctx, stream, store, tenantKey, threadID, key, artifactPath)
 	}
 
-	key, err := a.latestArtifact(ctx, store, c.tenantKey, threadID, artifactPath)
+	key, err := a.latestArtifact(ctx, store, tenantKey, threadID, artifactPath)
 	if err != nil {
 		return err
 	}
-	return a.streamArtifact(ctx, stream, store, c.tenantKey, threadID, key, artifactPath)
+	return a.streamArtifact(ctx, stream, store, tenantKey, threadID, key, artifactPath)
 }
 
 // streamArtifact decrypts one exported object and streams it. Size is the
@@ -1528,49 +1283,6 @@ func toLLMMessages(messages []*v1.Message) []llm.Message {
 	return out
 }
 
-// preparedDevFile is one validated dev file, still in memory.
-type preparedDevFile struct {
-	name    string
-	content []byte
-}
-
-// prepareDevFiles validates and decrypts every dev file without writing
-// anything. Splitting it from the store lets the gateway refuse a duplicate
-// name or an unacceptable input URL before the first object is staged.
-func (a *api) prepareDevFiles(files []*v1.DevFile) ([]preparedDevFile, error) {
-	if len(files) == 0 {
-		return nil, nil
-	}
-
-	prepared := make([]preparedDevFile, len(files))
-	var total int64
-	for i, f := range files {
-		content, err := agex.DecryptIfEncrypted(f.GetContent(), a.inputIdentity)
-		if err != nil {
-			// An input the app encrypted to us but we cannot open is refused
-			// here; staging it as ciphertext would fail the run later, after
-			// the user has waited for a sandbox.
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("encrypted input cannot be decrypted"))
-		}
-		total += int64(len(content))
-		if total > a.maxDevFileBytes {
-			return nil, connect.NewError(
-				connect.CodeResourceExhausted,
-				fmt.Errorf("dev files exceed %d bytes", a.maxDevFileBytes),
-			)
-		}
-		name, ok := baseName(f.GetName())
-		if !ok {
-			return nil, connect.NewError(
-				connect.CodeInvalidArgument,
-				fmt.Errorf("dev file name %q is not a plain file name", f.GetName()),
-			)
-		}
-		prepared[i] = preparedDevFile{name: name, content: content}
-	}
-	return prepared, nil
-}
-
 // inputFilesOf maps the wire type to the fetch package's input.
 func inputFilesOf(files []*v1.InputFile) []inputfetch.File {
 	if len(files) == 0 {
@@ -1583,13 +1295,10 @@ func inputFilesOf(files []*v1.InputFile) []inputfetch.File {
 	return out
 }
 
-// uniqueInputNames refuses an input whose workspace name a dev file already
-// uses, and an input listed twice. The two lists share one workspace.
-func uniqueInputNames(dev []preparedDevFile, inputs []inputfetch.File) error {
-	seen := make(map[string]struct{}, len(dev)+len(inputs))
-	for _, file := range dev {
-		seen[file.name] = struct{}{}
-	}
+// uniqueInputNames refuses an input listed twice: every staged file shares one
+// workspace.
+func uniqueInputNames(inputs []inputfetch.File) error {
+	seen := make(map[string]struct{}, len(inputs))
 	for _, file := range inputs {
 		if _, dup := seen[file.Name]; dup {
 			return connect.NewError(
@@ -1622,24 +1331,19 @@ func inputError(err error) error {
 	return connect.NewError(code, typed)
 }
 
-// stageFiles validates every dev file and input, then stages them into the
+// stageFiles validates every input, then fetches and stages it into the
 // tenant's workspace bucket under "uploads/<thread>/<random>/<base name>".
 //
-// Nothing is written until both lists have passed validation. If an input
-// fails part-way, inputfetch deletes its own objects and this function deletes
-// the dev files it already stored, so a refused request leaves nothing staged.
+// Nothing is written until the list has passed validation. If an input fails
+// part-way, inputfetch deletes its own objects, so a refused request leaves
+// nothing staged.
 func (a *api) stageFiles(
 	ctx context.Context,
 	tenantKey tenancy.Key,
 	threadID string,
 	appName telemetry.AppName,
-	dev []*v1.DevFile,
 	inputFiles []*v1.InputFile,
 ) ([]sandboxproto.StageFile, []inputfetch.Stored, error) {
-	prepared, err := a.prepareDevFiles(dev)
-	if err != nil {
-		return nil, nil, err
-	}
 	requested := inputFilesOf(inputFiles)
 	if len(requested) > 0 && a.inputs == nil {
 		return nil, nil, connect.NewError(
@@ -1647,16 +1351,14 @@ func (a *api) stageFiles(
 			errors.New("input files are not configured"),
 		)
 	}
-	if err := uniqueInputNames(prepared, requested); err != nil {
+	if err := uniqueInputNames(requested); err != nil {
 		return nil, nil, err
 	}
-	if len(requested) > 0 {
-		if err := a.inputs.Validate(requested); err != nil {
-			return nil, nil, inputError(err)
-		}
-	}
-	if len(prepared) == 0 && len(requested) == 0 {
+	if len(requested) == 0 {
 		return nil, nil, nil
+	}
+	if err := a.inputs.Validate(requested); err != nil {
+		return nil, nil, inputError(err)
 	}
 
 	store, err := natsx.WorkspaceBucket(ctx, a.js, tenantKey, a.keys)
@@ -1664,78 +1366,15 @@ func (a *api) stageFiles(
 		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("open the tenant's workspace"))
 	}
 
-	staged := make([]sandboxproto.StageFile, 0, len(prepared)+len(requested))
-	devKeys := make([]string, 0, len(prepared))
-	for _, file := range prepared {
-		dir, err := randomName()
-		if err != nil {
-			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("generate an upload path"))
-		}
-		key := uploadsPrefix + threadID + "/" + dir + "/" + file.name
-		// The upload is age-decrypted above; the sealed store is what
-		// envelope-encrypts the plaintext for the workspace. Neither raw
-		// plaintext nor age ciphertext reaches the bucket.
-		if _, err := store.Put(ctx, tenantKey, threadID, key, bytes.NewReader(file.content)); err != nil {
-			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("store an uploaded file"))
-		}
-		devKeys = append(devKeys, key)
-		staged = append(staged, sandboxproto.StageFile{ObjectKey: key, Path: file.name})
-	}
-
-	if len(requested) == 0 {
-		return staged, nil, nil
-	}
 	stored, err := a.inputs.FetchForApp(ctx, appName, store, tenantKey, threadID, uploadsPrefix+threadID+"/", requested)
 	if err != nil {
-		deleteStaged(ctx, store, tenantKey, threadID, devKeys)
 		return nil, nil, inputError(err)
 	}
+	staged := make([]sandboxproto.StageFile, 0, len(stored))
 	for _, one := range stored {
 		staged = append(staged, sandboxproto.StageFile{ObjectKey: one.ObjectKey, Path: one.Name})
 	}
 	return staged, stored, nil
-}
-
-// deleteStaged removes objects this request stored before a later step failed.
-// It runs detached from the caller's cancellation, so a timed-out request still
-// cleans up after itself.
-func deleteStaged(ctx context.Context, store *natsx.SealedStore, tenantKey tenancy.Key, threadID string, keys []string) {
-	if len(keys) == 0 {
-		return
-	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	for _, key := range keys {
-		_ = store.Delete(cleanupCtx, tenantKey, threadID, key)
-	}
-}
-
-// baseName reduces a client-supplied file name to one path segment. Windows and
-// POSIX separators are normalised before filepath.Base, so neither "../../x"
-// nor "..\\x" can address a directory outside the thread's upload prefix.
-func baseName(name string) (string, bool) {
-	base := filepath.Base(strings.ReplaceAll(name, `\`, "/"))
-	switch {
-	case base == "" || base == "." || base == ".." || base == "/":
-		return "", false
-	case len(base) > maxNameBytes:
-		return "", false
-	}
-	for i := 0; i < len(base); i++ {
-		if base[i] < 0x20 || base[i] == 0x7f {
-			return "", false
-		}
-	}
-	return base, true
-}
-
-// randomName returns a fresh hex identifier for one upload directory.
-func randomName() (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
 }
 
 // toRunEvent maps a stored event onto the wire type, passing the AG-UI payload

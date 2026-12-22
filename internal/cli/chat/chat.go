@@ -10,10 +10,10 @@
 // natsx.ValidID first, because both become Restate keys. The chat speaks the
 // app protocol as the dev app: every call carries an object the dev issuer
 // signed for that one call (a message token for SendMessage, a watch token for
-// WatchRun, an approval command for Approve, a control command for cancel and
-// end), fetched fresh because the gateway records each jti and refuses a
-// replay. ListModels needs no signed object on loopback in development. Only
-// /get still uses a legacy run token: GetArtifact has no app path. Tokens are
+// WatchRun and /get, an approval command for Approve, a control command for
+// cancel and end), fetched fresh because the gateway records each jti and
+// refuses a replay. ListModels needs no signed object on loopback in
+// development. Tokens are
 // credentials and are never printed. Rendering is delegated to render, so no event
 // payload is printed through an error. A cancelled context is a viewer leaving,
 // not a failed run: the REPL prints that it stopped watching, offers to cancel
@@ -135,9 +135,8 @@ type storedToolCall struct {
 
 // Clients are the gateway services the chat calls.
 type Clients struct {
-	// Threads is the legacy thread service; only /get (GetArtifact) uses it.
-	Threads v1connect.ThreadServiceClient
-	// Runs serves WatchRun and Approve.
+	// Runs serves WatchRun, Approve and GetArtifact (E-6 moved it there from
+	// the removed legacy ThreadService).
 	Runs v1connect.RunServiceClient
 	// App is the app protocol's thread service: CreateThread, SendMessage and
 	// ListModels.
@@ -148,9 +147,8 @@ type Clients struct {
 
 // repl holds the state one Run shares across turns.
 type repl struct {
-	cfg     Config
-	threads v1connect.ThreadServiceClient
-	runs    v1connect.RunServiceClient
+	cfg  Config
+	runs v1connect.RunServiceClient
 	// app creates the thread at the runtime from the dev issuer's signed
 	// settings, the way App does before it sends a message.
 	app     threadsv1connect.ThreadServiceClient
@@ -196,7 +194,7 @@ func Run(
 	out io.Writer,
 	clients Clients,
 ) error {
-	if clients.Threads == nil || clients.Runs == nil || clients.App == nil || clients.Control == nil {
+	if clients.Runs == nil || clients.App == nil || clients.Control == nil {
 		return errors.New("chat: missing API client")
 	}
 	if cfg.API == "" {
@@ -233,7 +231,6 @@ func Run(
 
 	r := &repl{
 		cfg:             cfg,
-		threads:         clients.Threads,
 		runs:            clients.Runs,
 		app:             clients.App,
 		control:         clients.Control,
@@ -550,6 +547,19 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 		local = fields[1]
 	}
 
+	// GetArtifact's caller is an app watch token (E-6), and a watch token
+	// names one run: the explicit one, or the run this REPL last watched. The
+	// server still resolves the exporting run from the thread when the request
+	// names none; the token only proves the tenant.
+	watchRun := runID
+	if watchRun == "" {
+		watchRun = r.runID
+	}
+	if watchRun == "" {
+		writef(out, "  ✗ /get needs a run: use /get <run>:<path>, or start one first\n")
+		return
+	}
+
 	if !force {
 		if _, err := os.Stat(local); err == nil {
 			writef(out, "  ✗ %s exists; use /get! to overwrite\n", local)
@@ -564,11 +574,11 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 	})
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
-	if err := r.authorize(cctx, req); err != nil {
+	if err := r.authorizeWatch(cctx, req, watchRun); err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
 	}
-	stream, err := r.threads.GetArtifact(cctx, req)
+	stream, err := r.runs.GetArtifact(cctx, req)
 	if err != nil {
 		writef(out, "  ✗ %s\n", r.errorLine(err))
 		return
@@ -976,13 +986,13 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 			return
 		}
 		r.ageIdentity = identity
-		digestGrant := v1OutputDigestGrant(g)
+		var digestGrant appauth.DigestOutputGrant
+		grant, digestGrant = threadOutputGrant(g)
 		outputs, err = appauth.OutputsDigest(digestGrant)
 		if err != nil {
 			writef(out, "  ✗ %v\n", err)
 			return
 		}
-		grant = threadOutputGrant(g)
 	}
 
 	inputFiles, err := r.readyInputFiles(ctx)
@@ -1407,17 +1417,6 @@ func (r *repl) fetchSettings(ctx context.Context) (string, uint64, error) {
 	return out.Settings, out.SettingsVersion, nil
 }
 
-// tokenRequest is the body of the dev issuer's legacy POST /token. It carries
-// no credential: it is the CLI's stand-in for the app identifying its user.
-// Only /get still needs a run token: GetArtifact has no app path.
-type tokenRequest struct {
-	User   string   `json:"user"`
-	Tenant string   `json:"tenant"`
-	Space  string   `json:"space"`
-	Thread string   `json:"thread"`
-	Roles  []string `json:"roles,omitempty"`
-}
-
 // tokenResponse is what the issuer answers with for every signed object. JTI
 // is the object's jti; for a message token it is the run's mjti.
 type tokenResponse struct {
@@ -1503,27 +1502,9 @@ func (r *repl) issuerSign(ctx context.Context, path string, body any, what strin
 	return out, nil
 }
 
-// authorize attaches a fresh legacy run token for the current thread to one
-// request. Only /get uses it. It is fetched per request: the gateway records
-// every jti it accepts, so a token used twice is refused as a replay.
-func (r *repl) authorize(ctx context.Context, req interface{ Header() http.Header }) error {
-	signed, err := r.issuerSign(ctx, "/token", tokenRequest{
-		User:   r.cfg.User,
-		Tenant: r.cfg.Tenant,
-		Space:  r.cfg.Space,
-		Thread: r.cfg.Thread,
-		Roles:  r.cfg.Roles,
-	}, "a run token")
-	if err != nil {
-		return err
-	}
-	req.Header().Set("Authorization", "Bearer "+signed.Token)
-	return nil
-}
-
-// authorizeWatch attaches a fresh app watch token for runID to a WatchRun
-// request (README §2.2). Each token opens one stream: the gateway records its
-// jti.
+// authorizeWatch attaches a fresh app watch token for runID to a WatchRun or
+// GetArtifact request (README §2.2). Each token is spent once: the gateway
+// records its jti.
 func (r *repl) authorizeWatch(ctx context.Context, req interface{ Header() http.Header }, runID string) error {
 	signed, err := r.issuerSign(ctx, "/watch", watchRequest{
 		Tenant: r.cfg.Tenant,
@@ -1600,43 +1581,37 @@ type grantResponse struct {
 // fetchGrant asks the dev issuer for this message's output grant. A failure is
 // reported by class only: the response carries the signed fields, and those are
 // bearer secrets.
-func (r *repl) fetchGrant(ctx context.Context) (*v1.OutputGrant, string, error) {
+func (r *repl) fetchGrant(ctx context.Context) (grantResponse, string, error) {
 	body, err := json.Marshal(struct {
 		Thread string `json:"thread"`
 	}{Thread: r.cfg.Thread})
 	if err != nil {
-		return nil, "", errors.New("chat: encode the grant request")
+		return grantResponse{}, "", errors.New("chat: encode the grant request")
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
 		strings.TrimRight(r.cfg.Issuer, "/")+"/grant", bytes.NewReader(body))
 	if err != nil {
-		return nil, "", errors.New("chat: build the grant request")
+		return grantResponse{}, "", errors.New("chat: build the grant request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := r.http.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("chat: ask the issuer at %s for an output grant: %w", r.cfg.Issuer, err)
+		return grantResponse{}, "", fmt.Errorf("chat: ask the issuer at %s for an output grant: %w", r.cfg.Issuer, err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("chat: the issuer at %s refused the output grant (%d)", r.cfg.Issuer, res.StatusCode)
+		return grantResponse{}, "", fmt.Errorf("chat: the issuer at %s refused the output grant (%d)", r.cfg.Issuer, res.StatusCode)
 	}
 	var out grantResponse
 	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
-		return nil, "", errors.New("chat: the issuer's grant is not JSON")
+		return grantResponse{}, "", errors.New("chat: the issuer's grant is not JSON")
 	}
 	if out.URL == "" || out.Fields["key"] == "" || out.MaxBytes <= 0 || out.Recipient == "" {
-		return nil, "", errors.New("chat: the issuer returned an incomplete output grant")
+		return grantResponse{}, "", errors.New("chat: the issuer returned an incomplete output grant")
 	}
-	return &v1.OutputGrant{
-		Url:       out.URL,
-		Fields:    out.Fields,
-		MaxBytes:  out.MaxBytes,
-		Expires:   timestamppb.New(out.Expires),
-		Recipient: out.Recipient,
-	}, out.Identity, nil
+	return out, out.Identity, nil
 }
 
 // readyInputFiles returns the pending attachments as input links. The app path
@@ -1658,36 +1633,33 @@ func (r *repl) readyInputFiles(ctx context.Context) ([]*v1.InputFile, error) {
 	return files, nil
 }
 
-// outputGrantFields returns an output grant's form fields in a deterministic
-// request order (sorted by name), as the ordered output grant carries them.
-func outputGrantFields(g *v1.OutputGrant) []appauth.DigestFormField {
-	names := make([]string, 0, len(g.GetFields()))
-	for name := range g.GetFields() {
+// digestGrantFields returns the issuer's map-form grant fields in a
+// deterministic request order (sorted by name), as the outputs digest and the
+// ordered grant carry them.
+func digestGrantFields(fields map[string]string) []appauth.DigestFormField {
+	names := make([]string, 0, len(fields))
+	for name := range fields {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	fields := make([]appauth.DigestFormField, 0, len(names))
+	out := make([]appauth.DigestFormField, 0, len(names))
 	for _, name := range names {
-		fields = append(fields, appauth.DigestFormField{Name: name, Value: g.GetFields()[name]})
+		out = append(out, appauth.DigestFormField{Name: name, Value: fields[name]})
 	}
-	return fields
+	return out
 }
 
-// v1OutputDigestGrant maps the v1 output grant onto the outputs digest's input
-// shape with whole-second expiry.
-func v1OutputDigestGrant(g *v1.OutputGrant) appauth.DigestOutputGrant {
-	return appauth.DigestOutputGrant{
-		URL:         g.GetUrl(),
-		Fields:      outputGrantFields(g),
-		MaxBytes:    g.GetMaxBytes(),
-		ExpiresUnix: g.GetExpires().AsTime().Unix(),
-		Recipient:   g.GetRecipient(),
+// threadOutputGrant maps the issuer's grant answer onto the threads.v1 ordered
+// form the app request carries, and returns the digest form the message
+// token's outputs claim binds, with whole-second expiry.
+func threadOutputGrant(g grantResponse) (*threadsv1.OutputGrant, appauth.DigestOutputGrant) {
+	digest := appauth.DigestOutputGrant{
+		URL:         g.URL,
+		Fields:      digestGrantFields(g.Fields),
+		MaxBytes:    g.MaxBytes,
+		ExpiresUnix: g.Expires.Unix(),
+		Recipient:   g.Recipient,
 	}
-}
-
-// threadOutputGrant maps the v1 output grant onto the threads.v1 ordered form.
-func threadOutputGrant(g *v1.OutputGrant) *threadsv1.OutputGrant {
-	digest := v1OutputDigestGrant(g)
 	fields := make([]*threadsv1.FormField, 0, len(digest.Fields))
 	for _, f := range digest.Fields {
 		fields = append(fields, &threadsv1.FormField{Name: f.Name, Value: f.Value})
@@ -1699,7 +1671,7 @@ func threadOutputGrant(g *v1.OutputGrant) *threadsv1.OutputGrant {
 		MaxBytes:  digest.MaxBytes,
 		Expires:   timestamppb.New(expires),
 		Recipient: digest.Recipient,
-	}
+	}, digest
 }
 
 // storedHistory converts the saved conversation to the messages digest's input

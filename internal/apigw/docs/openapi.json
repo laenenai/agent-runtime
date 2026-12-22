@@ -602,75 +602,6 @@
         "additionalProperties": false,
         "description": "CancelRunResponse is empty: delivery is the acknowledgement."
       },
-      "laenenai.agentruntime.v1.Continuation": {
-        "type": "object",
-        "properties": {
-          "prevRunId": {
-            "type": "string",
-            "title": "prev_run_id",
-            "description": "PrevRunId is the run id of the run that ended awaiting approval."
-          },
-          "appApproval": {
-            "type": "string",
-            "title": "app_approval",
-            "description": "AppApproval is the compact JWS (typ \"app-approval+jwt\") with the decision\n on that run's pending approval."
-          }
-        },
-        "title": "Continuation",
-        "additionalProperties": false,
-        "description": "Continuation continues a run that ended awaiting approval (§9a). It travels\n as SendMessageRequest.continuation (field 9), with a fresh message token and\n no new message. Its fields match laenenai.agentruntime.threads.v1.Continuation."
-      },
-      "laenenai.agentruntime.v1.DevFile": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "name",
-            "description": "Name is the client's file name. The server keeps only its base name."
-          },
-          "content": {
-            "type": "string",
-            "title": "content",
-            "format": "byte",
-            "description": "Content is the file body. The server caps the total per request."
-          },
-          "level": {
-            "type": "string",
-            "title": "level",
-            "description": "Level is the file's data-classification level (§11.1). The runtime\n accepts it now and applies it when the Kin label path lands."
-          },
-          "compartments": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "title": "compartments",
-            "description": "Compartments are the label's compartments (§11.1)."
-          }
-        },
-        "title": "DevFile",
-        "additionalProperties": false,
-        "description": "DevFile is one file uploaded with a message. DEV ONLY."
-      },
-      "laenenai.agentruntime.v1.EndThreadRequest": {
-        "type": "object",
-        "properties": {
-          "threadId": {
-            "type": "string",
-            "title": "thread_id",
-            "description": "ThreadId names the thread. The server validates it and scopes it to the\n caller's tenant."
-          }
-        },
-        "title": "EndThreadRequest",
-        "additionalProperties": false,
-        "description": "EndThreadRequest ends one thread."
-      },
-      "laenenai.agentruntime.v1.EndThreadResponse": {
-        "type": "object",
-        "title": "EndThreadResponse",
-        "additionalProperties": false,
-        "description": "EndThreadResponse is empty: the archive and destroy have completed."
-      },
       "laenenai.agentruntime.v1.GetArtifactRequest": {
         "type": "object",
         "properties": {
@@ -779,33 +710,6 @@
         "additionalProperties": false,
         "description": "InputFile is one presigned GET URL for a file the run should receive."
       },
-      "laenenai.agentruntime.v1.ListModelsRequest": {
-        "type": "object",
-        "title": "ListModelsRequest",
-        "additionalProperties": false,
-        "description": "ListModelsRequest asks for the allowed models."
-      },
-      "laenenai.agentruntime.v1.ListModelsResponse": {
-        "type": "object",
-        "properties": {
-          "models": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "title": "models",
-            "description": "Models are the model names a run may use, in configuration order."
-          },
-          "defaultModel": {
-            "type": "string",
-            "title": "default_model",
-            "description": "DefaultModel is the model a request that names none gets."
-          }
-        },
-        "title": "ListModelsResponse",
-        "additionalProperties": false,
-        "description": "ListModelsResponse is the allowlist and the default."
-      },
       "laenenai.agentruntime.v1.ListRequest": {
         "type": "object",
         "properties": {
@@ -881,44 +785,6 @@
         "additionalProperties": false,
         "description": "Message is one item of the caller-held conversation, following AG-UI's\n message shape."
       },
-      "laenenai.agentruntime.v1.OutputGrant": {
-        "type": "object",
-        "properties": {
-          "url": {
-            "type": "string",
-            "title": "url",
-            "description": "Url is the bucket's POST endpoint, e.g. https://s3.example/app-artifacts."
-          },
-          "fields": {
-            "type": "object",
-            "title": "fields",
-            "additionalProperties": {
-              "type": "string",
-              "title": "value"
-            },
-            "description": "Fields are the signed form fields. Fields[\"key\"] contains the literal\n ${filename}, which the runtime replaces with each export's base name."
-          },
-          "maxBytes": {
-            "type": "string",
-            "title": "max_bytes",
-            "format": "int64",
-            "description": "MaxBytes is the largest export the policy accepts."
-          },
-          "expires": {
-            "title": "expires",
-            "description": "Expires is when the policy stops accepting uploads.",
-            "$ref": "#/components/schemas/google.protobuf.Timestamp"
-          },
-          "recipient": {
-            "type": "string",
-            "title": "recipient",
-            "description": "Recipient is the app's age X25519 public key (\"age1...\"). The runtime\n encrypts every export to it while uploading; an empty recipient is\n refused unless the tenant explicitly opts out of output encryption."
-          }
-        },
-        "title": "OutputGrant",
-        "additionalProperties": false,
-        "description": "OutputGrant is one S3 presigned POST policy for a run's exports (spec §13a).\n The app owns the bucket and the policy; S3 enforces the key prefix, the size\n and the expiry."
-      },
       "laenenai.agentruntime.v1.ResumeRequest": {
         "type": "object",
         "properties": {
@@ -991,77 +857,6 @@
         "title": "RunEvent",
         "additionalProperties": false,
         "description": "RunEvent is one AG-UI event of a run."
-      },
-      "laenenai.agentruntime.v1.SendMessageRequest": {
-        "type": "object",
-        "properties": {
-          "threadId": {
-            "type": "string",
-            "title": "thread_id",
-            "description": "ThreadId names the conversation. The server validates it."
-          },
-          "devFiles": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/laenenai.agentruntime.v1.DevFile"
-            },
-            "title": "dev_files",
-            "description": "DevFiles are staged into the sandbox workspace before the run starts.\n DEV ONLY: replaced by the app's signed presigned-URL manifest (spec §13a)\n in a later stage."
-          },
-          "messages": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/laenenai.agentruntime.v1.Message"
-            },
-            "title": "messages",
-            "description": "Messages is the full conversation, oldest first, including the new user\n message as the last element. The runtime keeps no transcript."
-          },
-          "model": {
-            "type": "string",
-            "title": "model",
-            "description": "Model names the model for this run. Empty means the default; a name\n outside ListModels' list is refused."
-          },
-          "sandboxIdleTimeoutSec": {
-            "type": "string",
-            "title": "sandbox_idle_timeout_sec",
-            "format": "int64",
-            "description": "SandboxIdleTimeoutSec sets the thread's idle timeout for this and later\n messages. Zero means the platform default (or an activated skill's\n suggestion); the server clamps every value to [1 minute, the platform\n maximum]."
-          },
-          "outputGrant": {
-            "title": "output_grant",
-            "description": "OutputGrant, when present, is the app's presigned POST policy that\n receives every file the run exports. It is a bearer credential: the\n runtime never logs it, events it or shows it to the model.",
-            "$ref": "#/components/schemas/laenenai.agentruntime.v1.OutputGrant"
-          },
-          "inputFiles": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/laenenai.agentruntime.v1.InputFile"
-            },
-            "title": "input_files",
-            "description": "InputFiles are fetched by the runtime at intake from the app's storage\n and staged into the sandbox workspace. Each URL is a bearer credential:\n the runtime never logs it, events it, journals it or shows it to the model."
-          },
-          "continuation": {
-            "title": "continuation",
-            "description": "Continuation continues a run that ended awaiting approval (§9a). It\n carries no new message. The runtime refuses it as unimplemented until the\n continuation path lands.",
-            "$ref": "#/components/schemas/laenenai.agentruntime.v1.Continuation"
-          }
-        },
-        "title": "SendMessageRequest",
-        "additionalProperties": false,
-        "description": "SendMessageRequest is one user turn, carrying the full conversation the\n caller owns. The last message is the new user message."
-      },
-      "laenenai.agentruntime.v1.SendMessageResponse": {
-        "type": "object",
-        "properties": {
-          "runId": {
-            "type": "string",
-            "title": "run_id",
-            "description": "RunId is the started run's ID."
-          }
-        },
-        "title": "SendMessageResponse",
-        "additionalProperties": false,
-        "description": "SendMessageResponse names the run the message started."
       },
       "laenenai.agentruntime.v1.StopRequest": {
         "type": "object",
@@ -1955,6 +1750,173 @@
         "deprecated": true
       }
     },
+    "/laenenai.agentruntime.v1.RunService/GetArtifact": {
+      "post": {
+        "tags": [
+          "App protocol"
+        ],
+        "summary": "GetArtifact",
+        "description": "GetArtifact streams one exported file from the thread's run. An empty\n run_id means the most recent run that exported path. E-6 moved it here\n from the removed legacy ThreadService: its caller is an app watch token,\n verified exactly like WatchRun's.",
+        "operationId": "laenenai.agentruntime.v1.RunService.GetArtifact",
+        "parameters": [
+          {
+            "name": "Connect-Protocol-Version",
+            "in": "header",
+            "description": "Define the version of the Connect protocol",
+            "schema": {
+              "$ref": "#/components/schemas/connect-protocol-version"
+            },
+            "example": 1
+          },
+          {
+            "name": "Connect-Timeout-Ms",
+            "in": "header",
+            "description": "Define the timeout, in ms",
+            "schema": {
+              "$ref": "#/components/schemas/connect-timeout-header"
+            },
+            "example": 1000
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/connect+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/connect+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc-web": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc-web+proto": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            },
+            "application/grpc-web+json": {
+              "schema": {
+                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/connect+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/connect+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              },
+              "application/grpc-web+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/connect.error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/connect+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/connect+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc-web": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc-web+proto": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              },
+              "application/grpc-web+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/laenenai.agentruntime.v1.RunService/GetRunStatus": {
       "post": {
         "tags": [
@@ -2182,363 +2144,6 @@
             }
           }
         }
-      }
-    },
-    "/laenenai.agentruntime.v1.ThreadService/EndThread": {
-      "post": {
-        "tags": [
-          "Legacy (removed in R3)"
-        ],
-        "summary": "EndThread",
-        "description": "EndThread archives the thread's workspace and destroys its sandbox. The\n archive is kept for the tenant's workspace TTL.\n\nRemoved in R3 (one protocol); use ApplyAppControl with an app-signed end_thread control command.",
-        "operationId": "laenenai.agentruntime.v1.ThreadService.EndThread",
-        "parameters": [
-          {
-            "name": "Connect-Protocol-Version",
-            "in": "header",
-            "description": "Define the version of the Connect protocol",
-            "schema": {
-              "$ref": "#/components/schemas/connect-protocol-version"
-            },
-            "example": 1
-          },
-          {
-            "name": "Connect-Timeout-Ms",
-            "in": "header",
-            "description": "Define the timeout, in ms",
-            "schema": {
-              "$ref": "#/components/schemas/connect-timeout-header"
-            },
-            "example": 1000
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.EndThreadRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              }
-            }
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.EndThreadResponse"
-                }
-              }
-            }
-          }
-        },
-        "deprecated": true
-      }
-    },
-    "/laenenai.agentruntime.v1.ThreadService/GetArtifact": {
-      "post": {
-        "tags": [
-          "Legacy (removed in R3)"
-        ],
-        "summary": "GetArtifact",
-        "description": "GetArtifact streams one exported file from the thread's run. An empty\n run_id means the most recent run that exported path.\n\nRemoved in R3 (one protocol); use output grants on SendMessage.",
-        "operationId": "laenenai.agentruntime.v1.ThreadService.GetArtifact",
-        "parameters": [
-          {
-            "name": "Connect-Protocol-Version",
-            "in": "header",
-            "description": "Define the version of the Connect protocol",
-            "schema": {
-              "$ref": "#/components/schemas/connect-protocol-version"
-            },
-            "example": 1
-          },
-          {
-            "name": "Connect-Timeout-Ms",
-            "in": "header",
-            "description": "Define the timeout, in ms",
-            "schema": {
-              "$ref": "#/components/schemas/connect-timeout-header"
-            },
-            "example": 1000
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/connect+json": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            },
-            "application/connect+proto": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            },
-            "application/grpc": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            },
-            "application/grpc+proto": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            },
-            "application/grpc+json": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            },
-            "application/grpc-web": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            },
-            "application/grpc-web+proto": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            },
-            "application/grpc-web+json": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.GetArtifactRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/connect+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              },
-              "application/connect+proto": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              },
-              "application/grpc": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              },
-              "application/grpc+proto": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              },
-              "application/grpc+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              },
-              "application/grpc-web": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              },
-              "application/grpc-web+proto": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              },
-              "application/grpc-web+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              }
-            }
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/connect+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              },
-              "application/connect+proto": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              },
-              "application/grpc": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              },
-              "application/grpc+proto": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              },
-              "application/grpc+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              },
-              "application/grpc-web": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              },
-              "application/grpc-web+proto": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              },
-              "application/grpc-web+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ArtifactChunk"
-                }
-              }
-            }
-          }
-        },
-        "deprecated": true
-      }
-    },
-    "/laenenai.agentruntime.v1.ThreadService/ListModels": {
-      "post": {
-        "tags": [
-          "Legacy (removed in R3)"
-        ],
-        "summary": "ListModels",
-        "description": "ListModels returns the models a run may use and the one it gets when the\n request names none. Legacy: use\n laenenai.agentruntime.threads.v1.ThreadService/ListModels.\n\nRemoved in R3 (one protocol); use laenenai.agentruntime.threads.v1.ThreadService/ListModels with the app's client certificate.",
-        "operationId": "laenenai.agentruntime.v1.ThreadService.ListModels",
-        "parameters": [
-          {
-            "name": "Connect-Protocol-Version",
-            "in": "header",
-            "description": "Define the version of the Connect protocol",
-            "schema": {
-              "$ref": "#/components/schemas/connect-protocol-version"
-            },
-            "example": 1
-          },
-          {
-            "name": "Connect-Timeout-Ms",
-            "in": "header",
-            "description": "Define the timeout, in ms",
-            "schema": {
-              "$ref": "#/components/schemas/connect-timeout-header"
-            },
-            "example": 1000
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.ListModelsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              }
-            }
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.ListModelsResponse"
-                }
-              }
-            }
-          }
-        },
-        "deprecated": true
-      }
-    },
-    "/laenenai.agentruntime.v1.ThreadService/SendMessage": {
-      "post": {
-        "tags": [
-          "Legacy (removed in R3)"
-        ],
-        "summary": "SendMessage",
-        "description": "SendMessage stages any uploaded files and starts a run for one user turn.\n\nRemoved in R3 (one protocol); use laenenai.agentruntime.threads.v1.ThreadService/SendMessage (apps).",
-        "operationId": "laenenai.agentruntime.v1.ThreadService.SendMessage",
-        "parameters": [
-          {
-            "name": "Connect-Protocol-Version",
-            "in": "header",
-            "description": "Define the version of the Connect protocol",
-            "schema": {
-              "$ref": "#/components/schemas/connect-protocol-version"
-            },
-            "example": 1
-          },
-          {
-            "name": "Connect-Timeout-Ms",
-            "in": "header",
-            "description": "Define the timeout, in ms",
-            "schema": {
-              "$ref": "#/components/schemas/connect-timeout-header"
-            },
-            "example": 1000
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/laenenai.agentruntime.v1.SendMessageRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/connect.error"
-                }
-              }
-            }
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/laenenai.agentruntime.v1.SendMessageResponse"
-                }
-              }
-            }
-          }
-        },
-        "deprecated": true
       }
     }
   },

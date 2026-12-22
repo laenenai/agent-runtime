@@ -51,32 +51,15 @@ var operationGroups = []operationGroup{
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ShredRun", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.v1.RunService/WatchRun", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.v1.RunService/GetRunStatus", tag: tagAppProtocol},
+	{path: "/laenenai.agentruntime.v1.RunService/GetArtifact", tag: tagAppProtocol},
 	{path: "/laenenai.agentruntime.v1.ControlService/ApplyAppControl", tag: tagAppProtocol},
 
 	// Deployment: deployment information only, no tenant data.
 	{path: "/laenenai.agentruntime.threads.v1.ThreadService/ListModels", tag: tagDeployment},
 
-	// Legacy: run-token or operator-only paths removed in R3.
-	{
-		path:   "/laenenai.agentruntime.v1.ThreadService/SendMessage",
-		tag:    tagLegacy,
-		suffix: "Removed in R3 (one protocol); use laenenai.agentruntime.threads.v1.ThreadService/SendMessage (apps).",
-	},
-	{
-		path:   "/laenenai.agentruntime.v1.ThreadService/ListModels",
-		tag:    tagLegacy,
-		suffix: "Removed in R3 (one protocol); use laenenai.agentruntime.threads.v1.ThreadService/ListModels with the app's client certificate.",
-	},
-	{
-		path:   "/laenenai.agentruntime.v1.ThreadService/EndThread",
-		tag:    tagLegacy,
-		suffix: "Removed in R3 (one protocol); use ApplyAppControl with an app-signed end_thread control command.",
-	},
-	{
-		path:   "/laenenai.agentruntime.v1.ThreadService/GetArtifact",
-		tag:    tagLegacy,
-		suffix: "Removed in R3 (one protocol); use output grants on SendMessage.",
-	},
+	// Legacy: run-token or operator-only paths removed in R3. The legacy
+	// ThreadService routes are gone outright (E-6); these entries are the
+	// paths still served until their rework removes them.
 	{
 		path:   "/laenenai.agentruntime.v1.RunService/CancelRun",
 		tag:    tagLegacy,

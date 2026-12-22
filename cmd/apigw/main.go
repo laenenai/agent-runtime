@@ -1,14 +1,15 @@
-// Command apigw is the public Connect gateway: clients call SendMessage to start
-// a run and WatchRun to follow it. It translates to the Thread object through
-// the Restate ingress and reads run events straight from JetStream.
+// Command apigw is the public Connect gateway: an app starts runs on the
+// threads.v1 ThreadService and follows them with RunService's WatchRun, which
+// also streams exported artifacts. The gateway translates to the Thread object
+// through the Restate ingress and reads run events straight from JetStream.
 //
-// Every call must carry a run token the user's app issued; the gateway verifies
-// it against the app's JWKS (APP_JWKS_URL) and requires its iss to be
-// APP_ISSUER. DEV_AUTH only permits the plaintext JWKS URL the local dev issuer
-// serves — it never turns authentication off. The operator switches
-// (ops.v1.SwitchService) are the exception by design: their callers are pinned
-// operators, authenticated by OPERATORS_FILE's client-certificate pins or, on
-// a non-production deployment only, the loopback development rule. Configuration
+// Every call carries its own credential, verified by its own handler (E-6
+// removed the run-token path outright): a watch token for WatchRun and
+// GetArtifact, an app-message token for SendMessage, an app-signed command for
+// Approve and ApplyAppControl, the issuer's pinned client certificate for
+// GetRunStatus and ListModels. The operator switches (ops.v1.SwitchService)
+// are authenticated by OPERATORS_FILE's client-certificate pins or, on a
+// non-production deployment only, the loopback development rule. Configuration
 // comes from the environment, never from flags.
 package main
 
@@ -18,7 +19,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -73,19 +73,6 @@ func run() error {
 	ingress := os.Getenv("RESTATE_INGRESS")
 	if ingress == "" {
 		return errors.New("apigw: RESTATE_INGRESS is required")
-	}
-	devAuth := false
-	if raw := os.Getenv("DEV_AUTH"); raw != "" {
-		v, err := strconv.ParseBool(raw)
-		if err != nil {
-			return fmt.Errorf("apigw: DEV_AUTH: %w", err)
-		}
-		devAuth = v
-	}
-	jwksURL := os.Getenv("APP_JWKS_URL")
-	issuer := os.Getenv("APP_ISSUER")
-	if err := checkTokenAuth(jwksURL, issuer, devAuth); err != nil {
-		return err
 	}
 	docs, err := docsEnabled()
 	if err != nil {
@@ -242,22 +229,13 @@ func run() error {
 
 	handler := apigw.New(
 		apigw.Config{
-			DevAuth:       devAuth,
-			JWKSURL:       jwksURL,
-			Issuer:        issuer,
 			Replay:        replay,
 			Models:        models,
 			DefaultModel:  defaultModel,
 			ModelClasses:  modelClasses,
 			Keys:          keys,
-			InputIdentity: inputIdentity,
 			OutputGrants:  grants,
-			// MAX_DEV_FILE_BYTES raises the inline attachment cap (default
-			// 10 MiB). Inline files are held in memory while they are sealed,
-			// so this is a development convenience; large production inputs
-			// come as presigned URLs.
-			MaxDevFileBytes: int64Env("MAX_DEV_FILE_BYTES", 0),
-			Inputs:          inputs,
+			Inputs:        inputs,
 			// DOCS_ENABLED (default true) serves the API reference at /docs
 			// without a run token; false leaves the routes unregistered.
 			Docs: docs,
@@ -285,7 +263,7 @@ func run() error {
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
-	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models),
+	slog.Info("apigw: listening", "addr", listen, "models", len(models),
 		"docs", docs, "issuers", app != nil)
 
 	select {
@@ -386,47 +364,6 @@ func boolEnv(key string, fallback bool) bool {
 		return fallback
 	}
 	return v
-}
-
-// int64Env reads a positive integer; unset or malformed returns fallback.
-func int64Env(key string, fallback int64) int64 {
-	raw := os.Getenv(key)
-	if raw == "" {
-		return fallback
-	}
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || v <= 0 {
-		slog.Warn("apigw: ignoring malformed size", "key", key)
-		return fallback
-	}
-	return v
-}
-
-// checkTokenAuth refuses a start-up whose run-token verification cannot work.
-// Starting anyway would leave a gateway that answers every call with
-// Unauthenticated, which looks like a client problem rather than a
-// configuration one. A plaintext JWKS URL is permitted only in dev.
-func checkTokenAuth(jwksURL, issuer string, devAuth bool) error {
-	if jwksURL == "" || issuer == "" {
-		return errors.New("apigw: APP_JWKS_URL and APP_ISSUER are required")
-	}
-	u, err := url.Parse(jwksURL)
-	if err != nil || u.Host == "" {
-		return errors.New("apigw: APP_JWKS_URL must be an http or https URL")
-	}
-	switch u.Scheme {
-	case "https":
-	case "http":
-		if !devAuth {
-			return errors.New("apigw: APP_JWKS_URL must use https unless DEV_AUTH is set")
-		}
-	default:
-		return errors.New("apigw: APP_JWKS_URL must be an http or https URL")
-	}
-	if iu, err := url.Parse(issuer); err != nil || iu.Host == "" {
-		return errors.New("apigw: APP_ISSUER must be an http or https URL")
-	}
-	return nil
 }
 
 // loadCallerSigner loads the gateway's apigw caller key. Production refuses to

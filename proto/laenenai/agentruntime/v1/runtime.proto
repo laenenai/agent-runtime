@@ -1,5 +1,7 @@
-// The public Connect API of the runtime: one call to start a run and one
-// stream to watch it.
+// The runtime-facing Connect API of the runtime: runs are watched, stopped,
+// answered, approved and asked their state, and exported artifacts are
+// streamed. A conversation starts its runs through the app API,
+// laenenai.agentruntime.threads.v1.ThreadService.
 //
 // The messages mirror internal/agent's SendInput/SendOutput and
 // internal/events' Event; the JSON field names there and the field numbers here
@@ -13,21 +15,12 @@ import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1;agentruntimev1";
 
-// ThreadService is the client-facing entry point for a conversation.
-service ThreadService {
-  // SendMessage stages any uploaded files and starts a run for one user turn.
-  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
-  // ListModels returns the models a run may use and the one it gets when the
-  // request names none. Legacy: use
-  // laenenai.agentruntime.threads.v1.ThreadService/ListModels.
-  rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
-  // EndThread archives the thread's workspace and destroys its sandbox. The
-  // archive is kept for the tenant's workspace TTL.
-  rpc EndThread(EndThreadRequest) returns (EndThreadResponse);
-  // GetArtifact streams one exported file from the thread's run. An empty
-  // run_id means the most recent run that exported path.
-  rpc GetArtifact(GetArtifactRequest) returns (stream ArtifactChunk);
-}
+// E-6 removed the legacy run-token ThreadService outright: SendMessage,
+// ListModels, EndThread and GetArtifact are gone with no shims and no
+// aliases. GetArtifact moved to RunService below; an app's calls live in
+// laenenai.agentruntime.threads.v1.ThreadService. proto3 has no syntax to
+// reserve a deleted service's methods or a deleted message's fields, so this
+// comment marks where the service and its request messages stood.
 
 // RunService streams a run's events to a viewer, stops a run on request and
 // answers a run's state.
@@ -52,54 +45,11 @@ service RunService {
   rpc GetRunStatus(GetRunStatusRequest) returns (GetRunStatusResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
-}
-
-// SendMessageRequest is one user turn, carrying the full conversation the
-// caller owns. The last message is the new user message.
-message SendMessageRequest {
-  // ThreadId names the conversation. The server validates it.
-  string thread_id = 1;
-  // Field 2 was the single user message; callers now send Messages.
-  reserved 2;
-  reserved "message";
-  // DevFiles are staged into the sandbox workspace before the run starts.
-  // DEV ONLY: replaced by the app's signed presigned-URL manifest (spec §13a)
-  // in a later stage.
-  repeated DevFile dev_files = 3;
-  // Messages is the full conversation, oldest first, including the new user
-  // message as the last element. The runtime keeps no transcript.
-  repeated Message messages = 4;
-  // Model names the model for this run. Empty means the default; a name
-  // outside ListModels' list is refused.
-  string model = 5;
-  // SandboxIdleTimeoutSec sets the thread's idle timeout for this and later
-  // messages. Zero means the platform default (or an activated skill's
-  // suggestion); the server clamps every value to [1 minute, the platform
-  // maximum].
-  int64 sandbox_idle_timeout_sec = 6;
-  // OutputGrant, when present, is the app's presigned POST policy that
-  // receives every file the run exports. It is a bearer credential: the
-  // runtime never logs it, events it or shows it to the model.
-  OutputGrant output_grant = 7;
-  // InputFiles are fetched by the runtime at intake from the app's storage
-  // and staged into the sandbox workspace. Each URL is a bearer credential:
-  // the runtime never logs it, events it, journals it or shows it to the model.
-  repeated InputFile input_files = 8;
-  // Continuation continues a run that ended awaiting approval (§9a). It
-  // carries no new message. The runtime refuses it as unimplemented until the
-  // continuation path lands.
-  Continuation continuation = 9;
-}
-
-// Continuation continues a run that ended awaiting approval (§9a). It travels
-// as SendMessageRequest.continuation (field 9), with a fresh message token and
-// no new message. Its fields match laenenai.agentruntime.threads.v1.Continuation.
-message Continuation {
-  // PrevRunId is the run id of the run that ended awaiting approval.
-  string prev_run_id = 1;
-  // AppApproval is the compact JWS (typ "app-approval+jwt") with the decision
-  // on that run's pending approval.
-  string app_approval = 2;
+  // GetArtifact streams one exported file from the thread's run. An empty
+  // run_id means the most recent run that exported path. E-6 moved it here
+  // from the removed legacy ThreadService: its caller is an app watch token,
+  // verified exactly like WatchRun's.
+  rpc GetArtifact(GetArtifactRequest) returns (stream ArtifactChunk);
 }
 
 // InputFile is one presigned GET URL for a file the run should receive.
@@ -116,25 +66,6 @@ message InputFile {
   string level = 4;
   // Compartments are the label's compartments (§11.1).
   repeated string compartments = 5;
-}
-
-// OutputGrant is one S3 presigned POST policy for a run's exports (spec §13a).
-// The app owns the bucket and the policy; S3 enforces the key prefix, the size
-// and the expiry.
-message OutputGrant {
-  // Url is the bucket's POST endpoint, e.g. https://s3.example/app-artifacts.
-  string url = 1;
-  // Fields are the signed form fields. Fields["key"] contains the literal
-  // ${filename}, which the runtime replaces with each export's base name.
-  map<string, string> fields = 2;
-  // MaxBytes is the largest export the policy accepts.
-  int64 max_bytes = 3;
-  // Expires is when the policy stops accepting uploads.
-  google.protobuf.Timestamp expires = 4;
-  // Recipient is the app's age X25519 public key ("age1..."). The runtime
-  // encrypts every export to it while uploading; an empty recipient is
-  // refused unless the tenant explicitly opts out of output encryption.
-  string recipient = 5;
 }
 
 // Message is one item of the caller-held conversation, following AG-UI's
@@ -163,36 +94,6 @@ message ToolCall {
   string name = 2;
   // ArgumentsJson is the call's arguments as a JSON object.
   string arguments_json = 3;
-}
-
-// ListModelsRequest asks for the allowed models.
-message ListModelsRequest {}
-
-// ListModelsResponse is the allowlist and the default.
-message ListModelsResponse {
-  // Models are the model names a run may use, in configuration order.
-  repeated string models = 1;
-  // DefaultModel is the model a request that names none gets.
-  string default_model = 2;
-}
-
-// DevFile is one file uploaded with a message. DEV ONLY.
-message DevFile {
-  // Name is the client's file name. The server keeps only its base name.
-  string name = 1;
-  // Content is the file body. The server caps the total per request.
-  bytes content = 2;
-  // Level is the file's data-classification level (§11.1). The runtime
-  // accepts it now and applies it when the Kin label path lands.
-  string level = 3;
-  // Compartments are the label's compartments (§11.1).
-  repeated string compartments = 4;
-}
-
-// SendMessageResponse names the run the message started.
-message SendMessageResponse {
-  // RunId is the started run's ID.
-  string run_id = 1;
 }
 
 // WatchRunRequest asks for one run's events.
@@ -277,16 +178,6 @@ message GetRunStatusResponse {
   // state is STATE_HELD.
   google.protobuf.Timestamp held_until = 2;
 }
-
-// EndThreadRequest ends one thread.
-message EndThreadRequest {
-  // ThreadId names the thread. The server validates it and scopes it to the
-  // caller's tenant.
-  string thread_id = 1;
-}
-
-// EndThreadResponse is empty: the archive and destroy have completed.
-message EndThreadResponse {}
 
 // GetArtifactRequest asks for one exported artifact.
 message GetArtifactRequest {

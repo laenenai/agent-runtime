@@ -1,19 +1,19 @@
-// Command devissuer is the development app that issues run tokens, and the
-// reference implementation for the user's real app (design §17a, option B).
+// Command devissuer is the development app that signs the app objects the
+// runtime verifies (design §17a, option B), and the reference implementation
+// for the user's real app.
 //
 // It signs the app objects (POST /settings, /message, /watch, /approval and
-// /control). The run-token path (POST /token and the Ed25519 run-token key) is
-// legacy: `artctl chat` still uses it for /get only, which has no app path.
+// /control), publishes its ES256 public key at /.well-known/jwks.json, signs
+// each run's output-storage POST policy (POST /grant) and serves input-file
+// uploads (POST /input). E-6 removed the legacy run-token endpoint (POST
+// /token) and the Ed25519 run-token key outright: no gateway path accepts a
+// run token anymore.
 //
-// It listens on the loopback interface only, publishes its Ed25519 public key
-// at /.well-known/jwks.json and mints one short-lived token per POST /token.
-// The token's claims, lifetime and jti are exactly what the API gateway
-// verifies; `artctl chat` is its client and `scripts/dev.sh` starts it.
-//
-// The private key lives in a file the operator can persist across restarts
-// (build/dev/secrets/devissuer.key by default), is created 0600 and is never
-// logged, printed or returned over HTTP. The server refuses to start on any
-// interface but loopback: it hands out tokens without authenticating anyone, so
+// It listens on the loopback interface only. The private key lives in a file
+// the operator can persist across restarts (build/dev/secrets/
+// devissuer-es256.key by default), is created 0600 and is never logged,
+// printed or returned over HTTP. The server refuses to start on any interface
+// but loopback: it hands out signed objects without authenticating anyone, so
 // reaching it must mean being on this machine.
 package main
 
@@ -22,7 +22,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -52,19 +51,12 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/agex"
 	"github.com/laenenai/agent-runtime/internal/appauth"
-	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/s3post"
-	"github.com/laenenai/agent-runtime/internal/skillhash"
-	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 const (
-	// tokenTTL is the app's lifetime for one run token. The runtime refuses
-	// anything longer than authn.MaxLifetime, so the reference implementation
-	// stays at the limit and no further.
-	tokenTTL = authn.MaxLifetime
 	// grantTTL is the lifetime of one output grant. It spans the longest
 	// sandbox lifetime, because the app cannot know when the agent decides to
 	// export; S3 still enforces the exact expiry.
@@ -73,8 +65,6 @@ const (
 	maxGrantBytes int64 = 100 << 20
 	// maxRequestBytes bounds a token request before it is decoded.
 	maxRequestBytes = 64 << 10
-	// maxSkillFieldBytes bounds the opaque hash and URL of one skill.
-	maxSkillFieldBytes = 4096
 	// requestTimeout bounds how long one request may take to arrive.
 	requestTimeout = 10 * time.Second
 	// maxInputBytes bounds one file POST /input accepts; it matches the
@@ -125,25 +115,17 @@ func serve() error {
 type config struct {
 	// Addr is the listen address. It must be loopback.
 	Addr string
-	// Issuer is the iss every token carries, and the URL the app answers on.
+	// Issuer is the iss every signed object carries, and the URL the app
+	// answers on.
 	Issuer string
-	// KeyFile is the PEM-encoded Ed25519 private key. It is created when it
-	// does not exist and reused otherwise, so a restart does not invalidate
-	// tokens the gateway has already cached keys for.
-	KeyFile string
 	// ES256KeyFile is the PEM-encoded P-256 private key that signs the objects
-	// App signs: thread settings and message tokens. It is created 0600 when
-	// absent and reused across restarts, so a thread App already created stays
-	// verifiable.
+	// App signs: thread settings, message, watch, approval and control tokens.
+	// It is created 0600 when absent and reused across restarts, so a thread
+	// App already created stays verifiable.
 	ES256KeyFile string
 	// DeploymentID is the aud of every App-shaped object and the iss of every
 	// runtime call token. The dev stack uses agent-runtime:dev.
 	DeploymentID string
-	// SkillsFrom is a comma-separated list of directories of skill folders.
-	// When set, the issuer
-	// advertises every skill in it with its canonical hash and a file:// URL,
-	// so a development run exercises the signed-URL source without an app.
-	SkillsFrom string
 	// S3URL, S3Bucket, S3AccessKey and S3SecretKey describe the development
 	// app's storage. POST /grant signs a POST policy for it; the values are
 	// disposable placeholders from deploy/dev/compose.yaml.
@@ -158,15 +140,11 @@ func configFromFlags(args []string) config {
 	fs := flag.NewFlagSet("devissuer", flag.ContinueOnError)
 	cfg := config{}
 	fs.StringVar(&cfg.Addr, "addr", "127.0.0.1:18095", "loopback address to listen on")
-	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18095", "public URL, used as the token's iss")
-	fs.StringVar(&cfg.KeyFile, "key-file", filepath.Join("build", "dev", "secrets", "devissuer.key"),
-		"Ed25519 private key file (created 0600 when absent)")
+	fs.StringVar(&cfg.Issuer, "issuer", "http://127.0.0.1:18095", "public URL, used as the signed objects' iss")
 	fs.StringVar(&cfg.ES256KeyFile, "es256-key-file", filepath.Join("build", "dev", "secrets", "devissuer-es256.key"),
 		"P-256 private key file for App-shaped objects (created 0600 when absent)")
 	fs.StringVar(&cfg.DeploymentID, "deployment-id", "agent-runtime:dev",
 		"deployment id every App-shaped object names as aud")
-	fs.StringVar(&cfg.SkillsFrom, "skills-from", "",
-		"comma-separated directories of skill folders to advertise (name, canonical hash and file:// URL)")
 	fs.StringVar(&cfg.S3URL, "s3-url", "http://127.0.0.1:18333",
 		"S3 endpoint POST /grant signs uploads for (development SeaweedFS)")
 	fs.StringVar(&cfg.S3Bucket, "s3-bucket", "app-artifacts", "bucket POST /grant uploads into")
@@ -196,7 +174,6 @@ func run(ctx context.Context, cfg config) error {
 	if err != nil {
 		return err
 	}
-	defer dev.close()
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("devissuer: listen %s: %w", cfg.Addr, err)
@@ -236,41 +213,16 @@ func run(ctx context.Context, cfg config) error {
 	}
 }
 
-// devIssuer holds the signing key and mints tokens.
+// devIssuer signs the objects the runtime verifies.
 type devIssuer struct {
-	key    ed25519.PrivateKey
-	kid    string
 	issuer string
 	// appKey signs the two objects App signs; appKid names it in the JWKS.
 	appKey       *ecdsa.PrivateKey
 	appKid       string
 	deploymentID string
-	// skills are the bundles --skills-from advertised. A token that names no
-	// skills gets all of them; a token that names some gets its empty hash and
-	// URL fields filled from this list.
-	skills []authn.SkillRef
 	// storage signs each run's POST policy. Its secret key is the dev
 	// placeholder from compose, never logged.
 	storage s3post.Config
-	cleanup func()
-}
-
-// close removes the temporary bundle directory --skills-from created.
-func (d *devIssuer) close() {
-	if d.cleanup != nil {
-		d.cleanup()
-	}
-}
-
-// tokenRequest is the body of POST /token. It carries no credential: it is the
-// dev stand-in for an authenticated user the app has already identified.
-type tokenRequest struct {
-	User   string           `json:"user"`
-	Tenant string           `json:"tenant"`
-	Space  string           `json:"space"`
-	Thread string           `json:"thread"`
-	Roles  []string         `json:"roles"`
-	Skills []authn.SkillRef `json:"skills"`
 }
 
 // tokenResponse is what a caller receives. It never carries key material.
@@ -304,14 +256,6 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if !deploymentRE.MatchString(cfg.DeploymentID) {
 		return nil, errors.New("devissuer: deployment id is invalid")
 	}
-	key, err := loadOrCreateKey(cfg.KeyFile)
-	if err != nil {
-		return nil, err
-	}
-	kid, err := keyID(key.Public().(ed25519.PublicKey))
-	if err != nil {
-		return nil, err
-	}
 	appKey, err := loadOrCreateES256Key(cfg.ES256KeyFile)
 	if err != nil {
 		return nil, err
@@ -320,37 +264,27 @@ func newDevIssuer(cfg config) (*devIssuer, error) {
 	if err != nil {
 		return nil, err
 	}
-	advertised, cleanup, err := loadAdvertisedSkills(cfg.SkillsFrom)
-	if err != nil {
-		return nil, err
-	}
 	return &devIssuer{
-		key:          key,
-		kid:          kid,
 		issuer:       cfg.Issuer,
 		appKey:       appKey,
 		appKid:       appKid,
 		deploymentID: cfg.DeploymentID,
-		skills:       advertised,
 		storage: s3post.Config{
 			Endpoint:  cfg.S3URL,
 			Bucket:    cfg.S3Bucket,
 			AccessKey: cfg.S3AccessKey,
 			SecretKey: cfg.S3SecretKey,
 		},
-		cleanup: cleanup,
 	}, nil
 }
 
-// handler is the HTTP surface: the JWKS the gateway fetches, the token
-// endpoints the CLI calls (legacy run token, settings, message, watch,
-// approval and control), the output grant that points a run at the
-// development app's storage, and the input upload that returns a presigned
-// link to a file in that storage.
+// handler is the HTTP surface: the JWKS the gateway fetches, the object
+// endpoints the CLI calls (settings, message, watch, approval and control),
+// the output grant that points a run at the development app's storage, and the
+// input upload that returns a presigned link to a file in that storage.
 func (d *devIssuer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/jwks.json", d.serveJWKS)
-	mux.HandleFunc("POST /token", d.serveToken)
 	mux.HandleFunc("POST /settings", d.serveSettings)
 	mux.HandleFunc("POST /message", d.serveMessage)
 	mux.HandleFunc("POST /grant", d.serveGrant)
@@ -569,17 +503,9 @@ func validInputName(name string) bool {
 	return true
 }
 
-// serveJWKS publishes both public keys: the Ed25519 key that signs run tokens
-// and the ES256 key that signs the objects App signs. The runtime tells them
-// apart by kid and typ.
+// serveJWKS publishes the ES256 public key that signs the objects App signs.
 func (d *devIssuer) serveJWKS(w http.ResponseWriter, _ *http.Request) {
 	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-		{
-			Key:       d.key.Public(),
-			KeyID:     d.kid,
-			Algorithm: string(jose.EdDSA),
-			Use:       "sig",
-		},
 		{
 			Key:       &d.appKey.PublicKey,
 			KeyID:     d.appKid,
@@ -591,68 +517,6 @@ func (d *devIssuer) serveJWKS(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(set); err != nil {
 		// The response is already underway; there is nothing to recover.
-		return
-	}
-}
-
-// serveToken mints one run token.
-func (d *devIssuer) serveToken(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
-	var req tokenRequest
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		badRequest(w, "request body must be JSON with user, tenant, space and thread")
-		return
-	}
-	if err := req.validate(); err != nil {
-		badRequest(w, err.Error())
-		return
-	}
-	skills, err := d.advertisedFor(req.Skills)
-	if err != nil {
-		badRequest(w, err.Error())
-		return
-	}
-
-	now := time.Now()
-	expires := now.Add(tokenTTL)
-	jti, err := newJTI()
-	if err != nil {
-		http.Error(w, "cannot mint a token", http.StatusInternalServerError)
-		return
-	}
-	payload, err := json.Marshal(mintedClaims{
-		Iss:    d.issuer,
-		Sub:    req.User,
-		Aud:    authn.Audience,
-		Exp:    expires.Unix(),
-		Nbf:    now.Unix(),
-		Iat:    now.Unix(),
-		JTI:    jti,
-		Tenant: req.Tenant,
-		Space:  req.Space,
-		Thread: req.Thread,
-		Roles:  req.Roles,
-		Skills: skills,
-	})
-	if err != nil {
-		http.Error(w, "cannot mint a token", http.StatusInternalServerError)
-		return
-	}
-	raw, err := d.sign(payload)
-	if err != nil {
-		http.Error(w, "cannot mint a token", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	if err := json.NewEncoder(w).Encode(tokenResponse{
-		Token:     raw,
-		ExpiresAt: expires.UTC(),
-		ExpiresIn: int(tokenTTL.Seconds()),
-	}); err != nil {
 		return
 	}
 }
@@ -931,249 +795,9 @@ func (d *devIssuer) signApp(typ string, payload []byte) (string, error) {
 	return raw, nil
 }
 
-// advertisedFor returns the skills a token should carry. With --skills-from,
-// an empty request gets every advertised skill; a request that names skills
-// gets its empty hash and URL fields filled from the matching bundle.
-func (d *devIssuer) advertisedFor(requested []authn.SkillRef) ([]authn.SkillRef, error) {
-	if len(d.skills) == 0 {
-		return requested, nil
-	}
-	if len(requested) == 0 {
-		return append([]authn.SkillRef(nil), d.skills...), nil
-	}
-	known := make(map[string]authn.SkillRef, len(d.skills))
-	for _, ref := range d.skills {
-		known[ref.Name] = ref
-	}
-	out := append([]authn.SkillRef(nil), requested...)
-	for i := range out {
-		if out[i].Hash != "" && out[i].URL != "" {
-			continue
-		}
-		advertised, ok := known[out[i].Name]
-		if !ok {
-			return nil, fmt.Errorf("devissuer: skill %q is not in --skills-from", out[i].Name)
-		}
-		if out[i].Hash == "" {
-			out[i].Hash = advertised.Hash
-		}
-		if out[i].URL == "" {
-			out[i].URL = advertised.URL
-		}
-	}
-	return out, nil
-}
-
-// loadAdvertisedSkills packages every skill folder below the comma-separated
-// directories in dirList and returns the reference a run token should carry.
-// A skill name in two of the directories is an error naming both paths. The
-// URL is a file:// URL, which the runtime only accepts when SKILL_URL_HOSTS
-// contains "file"; development sets it. The temporary bundle directory is the
-// returned cleanup function's to remove.
-func loadAdvertisedSkills(dirList string) (refs []authn.SkillRef, cleanup func(), err error) {
-	dirs := skills.ParseDirList(dirList)
-	if len(dirs) == 0 {
-		return nil, nil, nil
-	}
-	located, err := skills.FindSkillDirs(dirs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("devissuer: read --skills-from: %w", err)
-	}
-	tmp, err := os.MkdirTemp("", "devissuer-skills-")
-	if err != nil {
-		return nil, nil, fmt.Errorf("devissuer: create bundle directory: %w", err)
-	}
-	cleanup = func() { _ = os.RemoveAll(tmp) }
-
-	for _, found := range located {
-		name, skillDir := found.Name, found.Path
-		document, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md")) // #nosec G304 -- the developer named the directory.
-		if err != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("devissuer: read %s/SKILL.md: %w", name, err)
-		}
-		if _, err := skills.Parse(name, document); err != nil {
-			cleanup()
-			return nil, nil, err
-		}
-
-		fsys := os.DirFS(skillDir)
-		hashed, err := skillhash.FromDir(fsys)
-		if err != nil {
-			cleanup()
-			return nil, nil, err
-		}
-		bundle := filepath.Join(tmp, name+".tar.gz")
-		file, err := os.OpenFile(bundle, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // the path is the operator's --skills-from directory and a validated skill name.
-		if err != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("devissuer: create bundle: %w", err)
-		}
-		writeErr := skills.WriteBundle(file, fsys)
-		closeErr := file.Close()
-		if writeErr != nil {
-			cleanup()
-			return nil, nil, writeErr
-		}
-		if closeErr != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("devissuer: close bundle: %w", closeErr)
-		}
-		refs = append(refs, authn.SkillRef{
-			Name: name,
-			Hash: hashed.Hash,
-			URL:  (&url.URL{Scheme: "file", Path: bundle}).String(),
-		})
-	}
-	return refs, cleanup, nil
-}
-
-// sign produces the compact JWS. EdDSA is the only algorithm the dev issuer
-// uses; the gateway accepts it along with the app's ES256 and RS256.
-func (d *devIssuer) sign(payload []byte) (string, error) {
-	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.EdDSA, Key: d.key},
-		(&jose.SignerOptions{}).WithHeader("kid", d.kid),
-	)
-	if err != nil {
-		return "", fmt.Errorf("devissuer: signer: %w", err)
-	}
-	signed, err := signer.Sign(payload)
-	if err != nil {
-		return "", fmt.Errorf("devissuer: sign: %w", err)
-	}
-	raw, err := signed.CompactSerialize()
-	if err != nil {
-		return "", fmt.Errorf("devissuer: serialize: %w", err)
-	}
-	return raw, nil
-}
-
-// mintedClaims is the wire form of a run token.
-type mintedClaims struct {
-	Iss    string           `json:"iss"`
-	Sub    string           `json:"sub"`
-	Aud    string           `json:"aud"`
-	Exp    int64            `json:"exp"`
-	Nbf    int64            `json:"nbf"`
-	Iat    int64            `json:"iat"`
-	JTI    string           `json:"jti"`
-	Tenant string           `json:"tenant"`
-	Space  string           `json:"space"`
-	Thread string           `json:"thread"`
-	Label  string           `json:"label,omitempty"`
-	Roles  []string         `json:"roles,omitempty"`
-	Skills []authn.SkillRef `json:"skills,omitempty"`
-}
-
-// validate refuses a request whose identifiers the runtime could not carry. It
-// names the field and never echoes the value: the value came from outside.
-func (r tokenRequest) validate() error {
-	for _, f := range []struct{ name, value string }{
-		{"user", r.User},
-		{"tenant", r.Tenant},
-		{"space", r.Space},
-		{"thread", r.Thread},
-	} {
-		if !natsx.ValidID(f.value) {
-			return fmt.Errorf("%s: %w", f.name, natsx.ErrInvalidID)
-		}
-	}
-	for _, role := range r.Roles {
-		if !natsx.ValidID(role) {
-			return fmt.Errorf("role: %w", natsx.ErrInvalidID)
-		}
-	}
-	for _, skill := range r.Skills {
-		if !natsx.ValidID(skill.Name) {
-			return fmt.Errorf("skill name: %w", natsx.ErrInvalidID)
-		}
-		if len(skill.Hash) > maxSkillFieldBytes || len(skill.URL) > maxSkillFieldBytes {
-			return errors.New("skill hash or url is longer than 4096 bytes")
-		}
-	}
-	return nil
-}
-
 // badRequest answers a refused request with a short, content-free reason.
 func badRequest(w http.ResponseWriter, reason string) {
 	http.Error(w, reason, http.StatusBadRequest)
-}
-
-// loadOrCreateKey reads an Ed25519 private key from path, creating one when the
-// file does not exist. The file is 0600 and its directory 0700.
-func loadOrCreateKey(path string) (ed25519.PrivateKey, error) {
-	if path == "" {
-		return generateKey()
-	}
-	data, err := os.ReadFile(path) // #nosec G304 -- the path is the operator's --key-file.
-	switch {
-	case err == nil:
-		return parseKey(data)
-	case !errors.Is(err, os.ErrNotExist):
-		return nil, fmt.Errorf("devissuer: read key file: %w", err)
-	}
-
-	key, err := generateKey()
-	if err != nil {
-		return nil, err
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		return nil, fmt.Errorf("devissuer: encode key: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("devissuer: create the key directory: %w", err)
-	}
-	// O_EXCL rather than a truncating write: a key that already exists is
-	// never replaced, even if another process created it since the ReadFile.
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- see loadOrCreateKey.
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			// Lost the creation race; use the winner's key.
-			existing, readErr := os.ReadFile(path) // #nosec G304 -- see loadOrCreateKey.
-			if readErr != nil {
-				return nil, fmt.Errorf("devissuer: read the key file: %w", readErr)
-			}
-			return parseKey(existing)
-		}
-		return nil, fmt.Errorf("devissuer: create the key file: %w", err)
-	}
-	block := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	if _, err := f.Write(block); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("devissuer: write the key file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("devissuer: close the key file: %w", err)
-	}
-	return key, nil
-}
-
-// parseKey decodes a PEM PKCS#8 Ed25519 private key.
-func parseKey(data []byte) (ed25519.PrivateKey, error) {
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, errors.New("devissuer: key file is not PEM")
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("devissuer: parse key: %w", err)
-	}
-	key, ok := parsed.(ed25519.PrivateKey)
-	if !ok {
-		return nil, errors.New("devissuer: key file is not an Ed25519 private key")
-	}
-	return key, nil
-}
-
-// generateKey returns a fresh Ed25519 private key.
-func generateKey() (ed25519.PrivateKey, error) {
-	_, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("devissuer: generate key: %w", err)
-	}
-	return key, nil
 }
 
 // loadOrCreateES256Key reads a P-256 private key from path, creating one when

@@ -23,17 +23,20 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// opsGatewayCfg is the gateway configuration the operator-auth tests share: a
-// working run-token verifier (the legacy services stay mounted) plus the
-// operator registry under test and the production flag that closes the
-// loopback development rule.
-func opsGatewayCfg(operators []apigw.Operator, production bool) apigw.Config {
+// opsGatewayCfg is the gateway configuration the operator-auth tests share:
+// the development App registry (so a tenant scope names an issuer the runtime
+// may key, E-6's whole trust set) plus the operator registry under test and the
+// production flag that closes the loopback development rule.
+func opsGatewayCfg(t *testing.T, operators []apigw.Operator, production bool) apigw.Config {
+	t.Helper()
+	app := appfake.Start(t, appfake.Options{
+		Iss:          authtest.DefaultIssuer,
+		DeploymentID: "agent-runtime:test",
+	})
 	return apigw.Config{
-		DevAuth:    true,
-		JWKSURL:    testJWKSURL,
-		Issuer:     authtest.DefaultIssuer,
-		Replay:     authn.NewMemoryReplayCache(),
-		Operators:  operators,
+		App:       appTestRegistry(t, app),
+		Replay:    authn.NewMemoryReplayCache(),
+		Operators: operators,
 		Production: production,
 	}
 }
@@ -45,7 +48,7 @@ func opsGatewayCfg(operators []apigw.Operator, production bool) apigw.Config {
 func startOpsTLSServer(t *testing.T, operators []apigw.Operator) (*httptest.Server, jetstream.JetStream) {
 	t.Helper()
 	_, js := testenv.NATS(t)
-	srv := httptest.NewUnstartedServer(apigw.New(opsGatewayCfg(operators, false), js, &fakeSender{}))
+	srv := httptest.NewUnstartedServer(apigw.New(opsGatewayCfg(t, operators, false), js, &fakeSender{}))
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
@@ -129,7 +132,7 @@ func TestLoopbackNoCertDevOnly(t *testing.T) {
 	operators := []apigw.Operator{{Name: "dev", PlatformAdmin: true}}
 
 	_, js := testenv.NATS(t)
-	dev := httptest.NewServer(apigw.New(opsGatewayCfg(operators, false), js, &fakeSender{}))
+	dev := httptest.NewServer(apigw.New(opsGatewayCfg(t, operators, false), js, &fakeSender{}))
 	t.Cleanup(dev.Close)
 	ctx := controlTestContext(t)
 	ops := opsv1connect.NewSwitchServiceClient(dev.Client(), dev.URL)
@@ -141,7 +144,7 @@ func TestLoopbackNoCertDevOnly(t *testing.T) {
 	}
 
 	_, jsProd := testenv.NATS(t)
-	prod := httptest.NewServer(apigw.New(opsGatewayCfg(operators, true), jsProd, &fakeSender{}))
+	prod := httptest.NewServer(apigw.New(opsGatewayCfg(t, operators, true), jsProd, &fakeSender{}))
 	t.Cleanup(prod.Close)
 	opsProd := opsv1connect.NewSwitchServiceClient(prod.Client(), prod.URL)
 	if _, err := opsProd.Stop(ctx, opsStopTool("python", "", "prod loopback stop")); connect.CodeOf(err) != connect.CodeUnauthenticated {

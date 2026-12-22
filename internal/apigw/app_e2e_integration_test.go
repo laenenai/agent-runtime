@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,10 +33,10 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appclient"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/authn/authtest"
 	"github.com/laenenai/agent-runtime/internal/callerauth/callerauthtest"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
+	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/llm"
@@ -212,10 +215,9 @@ func e2eRegistry(t *testing.T, app *appfake.App, deployment string) *appauth.Reg
 }
 
 // e2eGateway is one apigw instance: the App-facing thread service and the
-// runtime API's thread, run and control services.
+// runtime's run and control services.
 type e2eGateway struct {
 	app     threadsv1connect.ThreadServiceClient
-	threads agentruntimev1connect.ThreadServiceClient
 	runs    agentruntimev1connect.RunServiceClient
 	control agentruntimev1connect.ControlServiceClient
 }
@@ -227,7 +229,6 @@ func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing
 	hc := srv.Client()
 	return e2eGateway{
 		app:     threadsv1connect.NewThreadServiceClient(hc, srv.URL),
-		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
 		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
 		control: agentruntimev1connect.NewControlServiceClient(hc, srv.URL),
 	}
@@ -236,19 +237,21 @@ func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing
 // e2eWorld is the whole R1 slice: a fake App, the runtime's call-token signer,
 // NATS, Restate with the real Thread, ThreadIndex and Run, and gateways.
 type e2eWorld struct {
-	app        *appfake.App
-	signer     *toolauth.Signer
-	registry   *appauth.Registry
-	client     *appclient.Client
-	devIssuer  *authtest.Issuer
-	devJWKSURL string
-	llm        *e2eLLM
-	ing        restatex.Ingress
-	js         jetstream.JetStream
-	keys       keyring.KeyManager
-	replay     authn.ReplayCache
-	ctl        *controls.Watcher
-	jtis       int
+	app      *appfake.App
+	signer   *toolauth.Signer
+	registry *appauth.Registry
+	client   *appclient.Client
+	// inputs serves the presigned-URL inputs a message stages, the way the
+	// development issuer's /input does.
+	inputSrv *httptest.Server
+	inputs   *inputfetch.Fetcher
+	llm      *e2eLLM
+	ing      restatex.Ingress
+	js       jetstream.JetStream
+	keys     keyring.KeyManager
+	replay   authn.ReplayCache
+	ctl      *controls.Watcher
+	jtis     int
 }
 
 func startE2EWorld(t *testing.T) *e2eWorld {
@@ -274,20 +277,30 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 		t.Fatalf("app client: %v", err)
 	}
 
-	// The dev run-token issuer (issuer B in the tenant-isolation proof).
-	devIssuer, err := authtest.New()
-	if err != nil {
-		t.Fatalf("authtest.New: %v", err)
-	}
-	devJWKS, err := devIssuer.JWKS()
-	if err != nil {
-		t.Fatalf("dev issuer JWKS: %v", err)
-	}
-	devJWKSSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(devJWKS)
+	// The input server stands in for the app's storage: every input a message
+	// names is served from it and fetched through the same policy the runtime
+	// applies in production.
+	inputSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/") {
+		case "brief.txt":
+			_, _ = w.Write([]byte("brief"))
+		case "salaries.txt":
+			_, _ = w.Write([]byte("salaries"))
+		case "secret.txt":
+			_, _ = w.Write([]byte("secret"))
+		default:
+			http.NotFound(w, r)
+		}
 	}))
-	t.Cleanup(devJWKSSrv.Close)
+	t.Cleanup(inputSrv.Close)
+	inputURL, err := url.Parse(inputSrv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	inputs := inputfetch.New(inputfetch.Config{
+		AllowedHosts: []string{inputURL.Hostname()},
+		AllowPrivate: true,
+	})
 
 	_, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -331,18 +344,18 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 	)
 
 	return &e2eWorld{
-		app:        app,
-		signer:     signer,
-		registry:   e2eRegistry(t, app, e2eDeployment),
-		client:     client,
-		devIssuer:  devIssuer,
-		devJWKSURL: devJWKSSrv.URL,
-		llm:        model,
-		ing:        ing,
-		js:         js,
-		keys:       keys,
-		replay:     replay,
-		ctl:        ctl,
+		app:      app,
+		signer:   signer,
+		registry: e2eRegistry(t, app, e2eDeployment),
+		client:   client,
+		inputSrv: inputSrv,
+		inputs:   inputs,
+		llm:      model,
+		ing:      ing,
+		js:       js,
+		keys:     keys,
+		replay:   replay,
+		ctl:      ctl,
 	}
 }
 
@@ -351,14 +364,12 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 func (w *e2eWorld) gateway(t *testing.T) e2eGateway {
 	t.Helper()
 	return startE2EGateway(t, apigw.Config{
-		DevAuth:      true,
-		JWKSURL:      w.devJWKSURL,
-		Issuer:       authtest.DefaultIssuer,
 		App:          w.registry,
 		DeploymentID: e2eDeployment,
 		AppSigner:    w.signer,
 		Replay:       w.replay,
 		Keys:         w.keys,
+		Inputs:       w.inputs,
 	}, w.js, &w.ing)
 }
 
@@ -448,11 +459,34 @@ func requireRefusal(t *testing.T, what string, err error, want connect.Code) {
 	}
 }
 
-func e2eSend(token string, dev ...*v1.DevFile) *connect.Request[v1.SendMessageRequest] {
-	return appSendRequest(token, &v1.SendMessageRequest{
-		ThreadId: e2eThread,
-		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "summarise"}},
-		DevFiles: dev,
+// e2eInput is one input the world's input server serves, with the manifest
+// entry the message token commits to for it. The caller names the content the
+// sha256 claims, which is the served body unless a case deliberately lies.
+func (w *e2eWorld) input(t *testing.T, name, content, level string, compartments []string) (*v1.InputFile, appauth.InputEntry) {
+	t.Helper()
+	label, err := labels.Parse(level, compartments)
+	if err != nil {
+		t.Fatalf("test label: %v", err)
+	}
+	sum := sha256.Sum256([]byte(content))
+	sha := hex.EncodeToString(sum[:])
+	file := &v1.InputFile{
+		Name:         name,
+		Url:          w.inputSrv.URL + "/" + name,
+		Sha256:       sha,
+		Level:        level,
+		Compartments: compartments,
+	}
+	return file, appauth.InputEntry{Set: "input", Name: name, SHA256: sha, Label: label}
+}
+
+// e2eSend builds one app SendMessage for the thread: the one message and the
+// inputs the token commits to.
+func e2eSend(token string, input ...*v1.InputFile) *connect.Request[threadsv1.SendMessageRequest] {
+	return appThreadRequest(token, &threadsv1.SendMessageRequest{
+		ThreadId:   e2eThread,
+		Messages:   []*v1.Message{{Id: "m1", Role: "user", Content: "summarise"}},
+		InputFiles: input,
 	})
 }
 
@@ -502,8 +536,8 @@ func TestAppR1EndToEnd(t *testing.T) {
 
 	// 2. A message with two labelled inputs. The token commits to the input
 	// manifest; the start label is their join, which the ceiling covers.
-	brief, briefEntry := devInput(t, "brief.txt", "brief", "internal", nil)
-	salaries, salariesEntry := devInput(t, "salaries.txt", "salaries", "confidential", []string{"hr"})
+	brief, briefEntry := w.input(t, "brief.txt", "brief", "internal", nil)
+	salaries, salariesEntry := w.input(t, "salaries.txt", "salaries", "confidential", []string{"hr"})
 	digest := inputsDigest(t, briefEntry, salariesEntry)
 	first := w.message(1, digest, e2eSendDigest(t))
 	w.llm.script(func(call int) []string {
@@ -512,7 +546,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 		}
 		return e2eText("done")
 	})
-	sent, err := gwA.threads.SendMessage(ctx, e2eSend(first, brief, salaries))
+	sent, err := gwA.app.SendMessage(ctx, e2eSend(first, brief, salaries))
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
@@ -532,19 +566,21 @@ func TestAppR1EndToEnd(t *testing.T) {
 
 	// 5. REP-1: a second gateway instance sharing NATS refuses the replayed
 	// message token, and so does the first.
-	_, err = gwB.threads.SendMessage(ctx, e2eSend(first, brief, salaries))
+	_, err = gwB.app.SendMessage(ctx, e2eSend(first, brief, salaries))
 	requireRefusal(t, "replay at the second gateway", err, connect.CodeUnauthenticated)
-	_, err = gwA.threads.SendMessage(ctx, e2eSend(first, brief, salaries))
+	_, err = gwA.app.SendMessage(ctx, e2eSend(first, brief, salaries))
 	requireRefusal(t, "replay at the first gateway", err, connect.CodeUnauthenticated)
 
-	// INP-1: a manifest that does not hash to the token's inputs claim.
-	changed, _ := devInput(t, "brief.txt", "changed", "internal", nil)
-	_, err = gwB.threads.SendMessage(ctx, e2eSend(w.message(1, digest, e2eSendDigest(t)), changed, salaries))
+	// INP-1: a manifest that does not hash to the token's inputs claim. The
+	// request's brief claims another content, so the recomputed manifest
+	// differs and nothing is fetched.
+	changed, _ := w.input(t, "brief.txt", "changed", "internal", nil)
+	_, err = gwB.app.SendMessage(ctx, e2eSend(w.message(1, digest, e2eSendDigest(t)), changed, salaries))
 	requireRefusal(t, "changed input", err, connect.CodeUnauthenticated)
 
 	// A start label above the ceiling is refused before any run starts.
-	secret, secretEntry := devInput(t, "secret.txt", "secret", "restricted", nil)
-	_, err = gwB.threads.SendMessage(ctx, e2eSend(w.message(1, inputsDigest(t, secretEntry), e2eSendDigest(t)), secret))
+	secret, secretEntry := w.input(t, "secret.txt", "secret", "restricted", nil)
+	_, err = gwB.app.SendMessage(ctx, e2eSend(w.message(1, inputsDigest(t, secretEntry), e2eSendDigest(t)), secret))
 	requireRefusal(t, "input above the ceiling", err, connect.CodeFailedPrecondition)
 
 	// Tightening mid-run: App lowers model_calls to 1 while the run's first
@@ -562,7 +598,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 		}
 		return e2eText("done")
 	})
-	second, err := gwB.threads.SendMessage(ctx, e2eSend(w.message(1, "", e2eSendDigest(t))))
+	second, err := gwB.app.SendMessage(ctx, e2eSend(w.message(1, "", e2eSendDigest(t))))
 	if err != nil {
 		t.Fatalf("second SendMessage: %v", err)
 	}
@@ -608,7 +644,7 @@ func TestAppR1EndToEnd(t *testing.T) {
 		}
 		return e2eText("done")
 	})
-	third, err := gwA.threads.SendMessage(ctx, e2eSend(w.message(3, "", e2eSendDigest(t))))
+	third, err := gwA.app.SendMessage(ctx, e2eSend(w.message(3, "", e2eSendDigest(t))))
 	if err != nil {
 		t.Fatalf("SendMessage naming v3: %v", err)
 	}
@@ -675,13 +711,13 @@ func TestAppR1EndToEnd(t *testing.T) {
 		Settings: w.app.SignSettings(e2eSettings(4, hr, 5)),
 	}))
 	requireRefusal(t, "UpdateThreadSettings at another deployment", err, connect.CodeUnauthenticated)
-	_, err = gwOther.threads.SendMessage(ctx, e2eSend(unused))
+	_, err = gwOther.app.SendMessage(ctx, e2eSend(unused))
 	requireRefusal(t, "SendMessage at another deployment", err, connect.CodeUnauthenticated)
 
 	// The refusal there spent nothing: the same token still starts a run at
 	// this deployment, which now holds v3 and asks App nothing more.
 	w.llm.script(func(int) []string { return e2eText("done") })
-	fourth, err := gwB.threads.SendMessage(ctx, e2eSend(unused))
+	fourth, err := gwB.app.SendMessage(ctx, e2eSend(unused))
 	if err != nil {
 		t.Fatalf("SendMessage of the token another deployment refused: %v", err)
 	}

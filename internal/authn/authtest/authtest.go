@@ -1,9 +1,11 @@
-// Package authtest mints run tokens for tests. It follows the shape the app
-// (and cmd/devissuer, the reference implementation) must follow: EdDSA over the
-// claims the runtime verifies, a short lifetime and a fresh jti per token.
+// Package authtest mints run tokens in the legacy shape cmd/devissuer's
+// removed POST /token used to produce: EdDSA over the run claims, a short
+// lifetime and a fresh jti per token. E-6 removed every verifier that accepted
+// them, so these tokens exist for tests that prove the refusal — and for the
+// runtime's internal tool tokens, which embed the same claims shape.
 //
 // It is a sibling package rather than a _test.go file so the authn, apigw and
-// devissuer tests can share it; nothing in the production code imports it.
+// agent tests can share it; nothing in the production code imports it.
 package authtest
 
 import (
@@ -24,6 +26,10 @@ import (
 
 // DefaultIssuer is the iss a test that does not name one gets.
 const DefaultIssuer = "https://app.example"
+
+// runTokenAudience is the aud the legacy run token carried. It stays the shape's
+// default so a minted token is exactly what the removed path used to accept.
+const runTokenAudience = "agent-runtime"
 
 // Issuer holds one Ed25519 key pair and the kid its JWKS publishes.
 type Issuer struct {
@@ -70,10 +76,10 @@ func (i *Issuer) JWKS() ([]byte, error) {
 }
 
 // Options overrides what Mint would otherwise take from the issuer or the
-// claims. The zero value is a token the verifier accepts.
+// claims. The zero value is a token in the legacy run-token shape.
 type Options struct {
-	// Audience defaults to authn.Audience. A tool token or another service's
-	// token is minted by naming its audience here.
+	// Audience defaults to the legacy run token's. A tool token or another
+	// service's token is minted by naming its audience here.
 	Audience string
 	// KeyID and Key default to the issuer's. Another kid or key mints a token
 	// whose signature cannot be checked against this issuer's JWKS.
@@ -110,7 +116,7 @@ func (i *Issuer) Mint(c authn.RunClaims, o Options) (string, error) {
 		c.JTI = jti
 	}
 	if o.Audience == "" {
-		o.Audience = authn.Audience
+		o.Audience = runTokenAudience
 	}
 	if o.KeyID == "" {
 		o.KeyID = i.kid

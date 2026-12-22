@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -28,6 +29,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
+	"github.com/laenenai/agent-runtime/internal/inputfetch"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -219,7 +221,6 @@ func newAppSendFixtureWithCapabilities(
 
 	sender := &appSender{settings: stored, capabilities: caps}
 	cfg := apigw.Config{
-		DevAuth:      true,
 		App:          registry,
 		DeploymentID: appSendDeployment,
 		AppSigner:    signer,
@@ -340,17 +341,62 @@ func storedSettings(tenant, thread string, version uint64, ceiling labels.Label)
 	}
 }
 
-// devInput builds one dev file and the manifest entry the message token commits
-// to for it.
-func devInput(t *testing.T, name, content, level string, compartments []string) (*v1.DevFile, appauth.InputEntry) {
+// appInputs serves named files over links the fixture's gateway may fetch,
+// standing in for the App's storage the way a presigned upload does.
+type appInputs struct {
+	fetcher *inputfetch.Fetcher
+	base    string
+}
+
+// startAppInputs starts one input server serving files and returns it with the
+// fetcher the gateway needs to reach it.
+func startAppInputs(t *testing.T, files map[string]string) appInputs {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := files[strings.TrimPrefix(r.URL.Path, "/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse input server URL: %v", err)
+	}
+	return appInputs{
+		fetcher: inputfetch.New(inputfetch.Config{
+			AllowedHosts: []string{u.Hostname()},
+			AllowPrivate: true,
+		}),
+		base: srv.URL,
+	}
+}
+
+// urlOf is the link one input file carries. The content the sha256 claims is
+// what the server serves for the name.
+func (in appInputs) urlOf(name string) string { return in.base + "/" + name }
+
+// file builds one input file and the manifest entry the message token commits
+// to for it. E-6 removed the inline dev file; a fetched link with the same
+// content serves the same intake.
+func (in appInputs) file(t *testing.T, name, content, level string, compartments []string) (*v1.InputFile, appauth.InputEntry) {
 	t.Helper()
 	sum := sha256.Sum256([]byte(content))
-	file := &v1.DevFile{Name: name, Content: []byte(content), Level: level, Compartments: compartments}
+	sha := hex.EncodeToString(sum[:])
 	label, err := labels.Parse(level, compartments)
 	if err != nil {
 		t.Fatalf("test label: %v", err)
 	}
-	return file, appauth.InputEntry{Set: "dev", Name: name, SHA256: hex.EncodeToString(sum[:]), Label: label}
+	file := &v1.InputFile{
+		Name:         name,
+		Url:          in.urlOf(name),
+		Sha256:       sha,
+		Level:        level,
+		Compartments: compartments,
+	}
+	return file, appauth.InputEntry{Set: "input", Name: name, SHA256: sha, Label: label}
 }
 
 func inputsDigest(t *testing.T, entries ...appauth.InputEntry) string {
@@ -360,12 +406,6 @@ func inputsDigest(t *testing.T, entries ...appauth.InputEntry) string {
 		t.Fatalf("InputsDigest: %v", err)
 	}
 	return digest
-}
-
-func appSendRequest(token string, req *v1.SendMessageRequest) *connect.Request[v1.SendMessageRequest] {
-	out := connect.NewRequest(req)
-	out.Header().Set("Authorization", "Bearer "+token)
-	return out
 }
 
 func appThreadRequest(token string, req *threadsv1.SendMessageRequest) *connect.Request[threadsv1.SendMessageRequest] {
@@ -379,52 +419,39 @@ func appTestContext(t *testing.T) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 10*time.Second)
 }
 
-// TestLegacyTokenCannotReachAppThread proves a run token naming a derived App
-// thread id (`at_...`) cannot reach that thread through any legacy path. The
-// answer is one fixed PermissionDenied and no Restate call.
-func TestLegacyTokenCannotReachAppThread(t *testing.T) {
+// TestGetArtifactCannotNameAppThread proves a watch token for an App thread —
+// one of the runtime's internal `at_...` ids — cannot download from that
+// thread: the answer is one fixed PermissionDenied and no Restate call. E-6
+// removed the legacy SendMessage and EndThread rows that shared the refusal;
+// the routes' disappearance is pinned by TestUnsignedRPCsNotServed.
+func TestGetArtifactCannotNameAppThread(t *testing.T) {
 	t.Parallel()
 	fs := &fakeSender{runID: "r1"}
-	c := newClients(t, apigw.Config{DevAuth: true}, nil, fs)
+	c := newClients(t, apigw.Config{}, nil, fs)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
 	const refusal = "the thread id is not available to this caller"
 	threadID := "at_" + strings.Repeat("0", 61)
-	check := func(name string, err error) {
-		t.Helper()
-		if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
-			t.Fatalf("%s code = %v, want PermissionDenied (err: %v)", name, code, err)
-		}
-		if !strings.Contains(err.Error(), refusal) {
-			t.Fatalf("%s error = %q, want the fixed refusal %q", name, err, refusal)
-		}
-	}
 
-	_, err := c.threads.SendMessage(ctx, withBearer(connect.NewRequest(&v1.SendMessageRequest{
-		ThreadId: threadID,
-		Messages: userMessages("hi"),
-	}), tokenFor(t, "t1", threadID)))
-	check("SendMessage", err)
-
-	_, err = c.threads.EndThread(ctx, withBearer(connect.NewRequest(&v1.EndThreadRequest{
-		ThreadId: threadID,
-	}), tokenFor(t, "t1", threadID)))
-	check("EndThread", err)
-
-	stream, err := c.threads.GetArtifact(ctx, withBearer(connect.NewRequest(&v1.GetArtifactRequest{
+	stream, err := c.runs.GetArtifact(ctx, withWatch(t, connect.NewRequest(&v1.GetArtifactRequest{
 		ThreadId: threadID,
 		Path:     "export.txt",
-	}), tokenFor(t, "t1", threadID)))
+	}), c, "t1"))
 	if err == nil {
 		for stream.Receive() {
 		}
 		err = stream.Err()
 	}
-	check("GetArtifact", err)
+	if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
+		t.Fatalf("GetArtifact code = %v, want PermissionDenied (err: %v)", code, err)
+	}
+	if !strings.Contains(err.Error(), refusal) {
+		t.Fatalf("GetArtifact error = %q, want the fixed refusal %q", err, refusal)
+	}
 
 	if got := fs.snapshot(); got.service != "" {
-		t.Fatalf("a legacy path reached %s/%s/%s", got.service, got.key, got.handler)
+		t.Fatalf("the download reached %s/%s/%s", got.service, got.key, got.handler)
 	}
 }
 
@@ -435,18 +462,21 @@ func TestAppSendHappy(t *testing.T) {
 	_, js := testenv.NATS(t)
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "confidential", Compartments: []string{"hr"}})
-	f := newAppSendFixture(t, js, stored)
+	inputs := startAppInputs(t, map[string]string{"brief.txt": "brief", "salaries.txt": "salaries"})
+	f := newAppSendFixtureWithCapabilities(t, js, stored, true, false, func(cfg *apigw.Config) {
+		cfg.Inputs = inputs.fetcher
+	})
 
-	dev, first := devInput(t, "brief.txt", "brief", "internal", nil)
-	dev2, second := devInput(t, "salaries.txt", "salaries", "confidential", []string{"hr"})
+	brief, first := inputs.file(t, "brief.txt", "brief", "internal", nil)
+	salaries, second := inputs.file(t, "salaries.txt", "salaries", "confidential", []string{"hr"})
 	token := f.message("s1", "t1", 1, inputsDigest(t, first, second), userMessages("summarise")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	res, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "summarise"}},
-		DevFiles: []*v1.DevFile{dev, dev2},
+	res, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
+		ThreadId:   "s1",
+		Messages:   []*v1.Message{{Id: "m1", Role: "user", Content: "summarise"}},
+		InputFiles: []*v1.InputFile{brief, salaries},
 	}))
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
@@ -487,7 +517,7 @@ func TestAppSendThreadMismatch(t *testing.T) {
 	// A matching message proves the App path itself works; the mismatch below
 	// must then add no second send.
 	good := f.message("s1", "t1", 1, "", userMessages("hi")...)
-	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(good, &v1.SendMessageRequest{
+	if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(good, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	})); err != nil {
@@ -496,7 +526,7 @@ func TestAppSendThreadMismatch(t *testing.T) {
 	before := f.sender.sendCount()
 
 	token := f.message("s1", "t1", 1, "", userMessages("hi")...)
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s2",
 		Messages: []*v1.Message{{Id: "m2", Role: "user", Content: "hi"}},
 	}))
@@ -519,7 +549,7 @@ func TestAppSendTenantMismatch(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	}))
@@ -546,7 +576,7 @@ func TestAppSendUnusableTenant(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	}))
@@ -591,7 +621,7 @@ func TestAppSendStoredThreadMismatch(t *testing.T) {
 			ctx, cancel := appTestContext(t)
 			defer cancel()
 
-			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+			_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 				ThreadId: "s1",
 				Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 			}))
@@ -620,7 +650,7 @@ func TestAppSendUnknownThread(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	}))
@@ -643,7 +673,7 @@ func TestAppSendInputsMismatch(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		token func(t *testing.T) string
-		req   func(t *testing.T) *v1.SendMessageRequest
+		req   func(t *testing.T) *threadsv1.SendMessageRequest
 	}{
 		{
 			name: "changed sha256",
@@ -654,7 +684,7 @@ func TestAppSendInputsMismatch(t *testing.T) {
 					Label: labels.Label{Level: "public", Compartments: []string{}},
 				})
 			},
-			req: func(*testing.T) *v1.SendMessageRequest {
+			req: func(*testing.T) *threadsv1.SendMessageRequest {
 				sum := sha256.Sum256([]byte("different"))
 				return &v1.SendMessageRequest{
 					ThreadId: "s1",
@@ -669,11 +699,14 @@ func TestAppSendInputsMismatch(t *testing.T) {
 		{
 			name: "claim without inputs",
 			token: func(t *testing.T) string {
-				_, one := devInput(t, "brief.txt", "brief", "public", nil)
-				return inputsDigest(t, one)
+				sum := sha256.Sum256([]byte("brief"))
+				return inputsDigest(t, appauth.InputEntry{
+					Set: "input", Name: "brief.txt", SHA256: hex.EncodeToString(sum[:]),
+					Label: labels.Label{Level: "public", Compartments: []string{}},
+				})
 			},
-			req: func(*testing.T) *v1.SendMessageRequest {
-				return &v1.SendMessageRequest{
+			req: func(*testing.T) *threadsv1.SendMessageRequest {
+				return &threadsv1.SendMessageRequest{
 					ThreadId: "s1",
 					Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 				}
@@ -682,12 +715,15 @@ func TestAppSendInputsMismatch(t *testing.T) {
 		{
 			name:  "inputs without a claim",
 			token: func(*testing.T) string { return "" },
-			req: func(t *testing.T) *v1.SendMessageRequest {
-				file, _ := devInput(t, "brief.txt", "brief", "public", nil)
-				return &v1.SendMessageRequest{
+			req: func(t *testing.T) *threadsv1.SendMessageRequest {
+				sum := sha256.Sum256([]byte("brief"))
+				return &threadsv1.SendMessageRequest{
 					ThreadId: "s1",
 					Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
-					DevFiles: []*v1.DevFile{file},
+					InputFiles: []*v1.InputFile{{
+						Name: "brief.txt", Url: "https://files.example/brief",
+						Sha256: hex.EncodeToString(sum[:]), Level: "public",
+					}},
 				}
 			},
 		},
@@ -699,7 +735,7 @@ func TestAppSendInputsMismatch(t *testing.T) {
 			ctx, cancel := appTestContext(t)
 			defer cancel()
 
-			_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, tt.req(t)))
+			_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, tt.req(t)))
 			if code := connect.CodeOf(err); code != connect.CodeUnauthenticated {
 				t.Fatalf("code = %v, want Unauthenticated (err: %v)", code, err)
 			}
@@ -719,16 +755,18 @@ func TestAppSendAboveCeiling(t *testing.T) {
 	t.Parallel()
 	stored := storedSettings("t1", "s1", 1,
 		labels.Label{Level: "public", Compartments: []string{}})
+	inputs := startAppInputs(t, map[string]string{"brief.txt": "brief"})
 	f := newAppSendFixture(t, nil, stored)
-	dev, entry := devInput(t, "brief.txt", "brief", "internal", nil)
+	brief, entry := inputs.file(t, "brief.txt", "brief", "internal", nil)
 	token := f.message("s1", "t1", 1, inputsDigest(t, entry), userMessages("hi")...)
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
-		ThreadId: "s1",
-		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
-		DevFiles: []*v1.DevFile{dev},
+	// The link is never fetched: the ceiling refuses the message first.
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
+		ThreadId:   "s1",
+		Messages:   []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
+		InputFiles: []*v1.InputFile{brief},
 	}))
 	if code := connect.CodeOf(err); code != connect.CodeFailedPrecondition {
 		t.Fatalf("code = %v, want FailedPrecondition (err: %v)", code, err)
@@ -757,7 +795,7 @@ func TestAppSendNewerSettings(t *testing.T) {
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		})); err != nil {
@@ -789,7 +827,7 @@ func TestAppSendNewerSettings(t *testing.T) {
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		}))
@@ -812,7 +850,7 @@ func TestAppSendNewerSettings(t *testing.T) {
 		ctx, cancel := appTestContext(t)
 		defer cancel()
 
-		_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+		_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		}))
@@ -867,7 +905,7 @@ func TestRuntimeCallTokenCarriesKeyVectorApp(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	})); err != nil {
@@ -898,7 +936,7 @@ func TestSendMessageAfterSpaceMove(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	})); err != nil {
@@ -932,7 +970,7 @@ func TestSendMessageSpaceLessNewerSettings(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	if _, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	if _, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 	})); err != nil {
@@ -963,7 +1001,7 @@ func TestAppSendOneMessageOnly(t *testing.T) {
 	ctx, cancel := appTestContext(t)
 	defer cancel()
 
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
+	_, err := f.clients.app.SendMessage(ctx, appThreadRequest(token, &threadsv1.SendMessageRequest{
 		ThreadId: "s1",
 		Messages: []*v1.Message{
 			{Id: "m1", Role: "user", Content: "earlier"},
@@ -978,31 +1016,6 @@ func TestAppSendOneMessageOnly(t *testing.T) {
 	}
 }
 
-// TestAppSendContinuationRefused proves a continuation is refused until R3.
-func TestAppSendContinuationRefused(t *testing.T) {
-	t.Parallel()
-	stored := storedSettings("t1", "s1", 1,
-		labels.Label{Level: "public", Compartments: []string{}})
-	f := newAppSendFixture(t, nil, stored)
-	token := f.message("s1", "t1", 1, "")
-	ctx, cancel := appTestContext(t)
-	defer cancel()
-
-	_, err := f.clients.threads.SendMessage(ctx, appSendRequest(token, &v1.SendMessageRequest{
-		ThreadId: "s1",
-		Continuation: &v1.Continuation{
-			PrevRunId:   "r0",
-			AppApproval: "compact-app-approval-jws",
-		},
-	}))
-	if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
-		t.Fatalf("code = %v, want Unimplemented (err: %v)", code, err)
-	}
-	if f.sender.started() {
-		t.Error("the run started from a continuation")
-	}
-}
-
 // TestAppSendReplay proves the same message token is refused the second time.
 func TestAppSendReplay(t *testing.T) {
 	t.Parallel()
@@ -1010,8 +1023,8 @@ func TestAppSendReplay(t *testing.T) {
 		labels.Label{Level: "public", Compartments: []string{}})
 	f := newAppSendFixture(t, nil, stored)
 	token := f.message("s1", "t1", 1, "", userMessages("hi")...)
-	request := func() *connect.Request[v1.SendMessageRequest] {
-		return appSendRequest(token, &v1.SendMessageRequest{
+	request := func() *connect.Request[threadsv1.SendMessageRequest] {
+		return appThreadRequest(token, &threadsv1.SendMessageRequest{
 			ThreadId: "s1",
 			Messages: []*v1.Message{{Id: "m1", Role: "user", Content: "hi"}},
 		})
