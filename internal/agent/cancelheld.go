@@ -38,13 +38,10 @@ type heldCancelTarget struct {
 	PendingApproval string `json:"pending_approval,omitempty"`
 }
 
-// heldRunRecord reads the run record Run/Cancel acts on. It is the one place
-// the record is looked up: today from the run id alone (runrecord.FindRun);
-// once Run/Cancel is signed (Task 16g) it becomes Records.Get with the signed
-// tenant key.
-func (w *RunWorkflow) heldRunRecord(ctx context.Context, runID string) (runrecord.Record, error) {
-	entry, err := w.Records.FindRun(ctx, runID)
-	return entry.Record, err
+// heldRunRecord reads the run record Run/Cancel acts on under the tenant key
+// from its signed input. A run id by itself never selects another tenant's run.
+func (w *RunWorkflow) heldRunRecord(ctx context.Context, tenantKey tenancy.Key, runID string) (runrecord.Record, error) {
+	return w.Records.Get(ctx, tenantKey, runID)
 }
 
 // cancelHeldRun ends a HELD run for Run/Cancel (the tenant's CancelRun RPC):
@@ -62,10 +59,10 @@ func (w *RunWorkflow) heldRunRecord(ctx context.Context, runID string) (runrecor
 // approval already decided or expired is left alone and answered with a
 // terminal 409 (errRunNotHeldMessage). An invalid record is a terminal 422.
 //
-// The record is found from the run id alone (heldRunRecord), not from the
+// The record is read under the signed tenant key (heldRunRecord), not from the
 // workflow's state: a hold outlives the Run invocation by up to seven days,
 // longer than Restate keeps a finished workflow's state.
-func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, runID string) error {
+func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string) error {
 	if w.Records == nil {
 		return nil
 	}
@@ -75,7 +72,7 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, runID str
 	target, err := restate.Run(ctx, func(rc restate.RunContext) (heldCancelTarget, error) {
 		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
 		defer cancel()
-		rec, err := w.heldRunRecord(cctx, runID)
+		rec, err := w.heldRunRecord(cctx, tenantKey, runID)
 		if errors.Is(err, runrecord.ErrNotFound) {
 			return heldCancelTarget{}, nil
 		}

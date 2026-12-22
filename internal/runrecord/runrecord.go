@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -645,56 +644,6 @@ func (s *Store) List(ctx context.Context) ([]Entry, error) {
 		out = append(out, Entry{Run: run, Record: rec})
 	}
 	return out, nil
-}
-
-// FindRun reads a run's record from its run id alone, whatever tenant key it
-// is stored under, for a caller keyed by the run id only (Run/Cancel, once the
-// run's workflow state may be gone). It lists the keys "<tenant key>.<run>"
-// with a server-side filter, never the whole bucket; the mjti index has more
-// tokens and never matches. A missing run is ErrNotFound. Run ids are unique,
-// so a run id under two tenant keys, or a record whose tenant key differs from
-// its key, is ErrInvalidRecord rather than a guess.
-func (s *Store) FindRun(ctx context.Context, run string) (Entry, error) {
-	if !natsx.ValidID(run) {
-		return Entry{}, fmt.Errorf("runrecord: run: %w", natsx.ErrInvalidID)
-	}
-	lister, err := s.kv.ListKeysFiltered(ctx, "*."+run)
-	if err != nil {
-		return Entry{}, fmt.Errorf("runrecord: find run: %w", err)
-	}
-	var keys []string
-	for key := range lister.Keys() {
-		keys = append(keys, key)
-	}
-	if err := ctx.Err(); err != nil {
-		// The lister closes its channel on a cancelled context too: an
-		// unfinished listing is not "no such run".
-		return Entry{}, fmt.Errorf("runrecord: find run: %w", err)
-	}
-	// A listing may report a key twice under concurrent writes.
-	keys = slices.Compact(slices.Sorted(slices.Values(keys)))
-	switch len(keys) {
-	case 0:
-		return Entry{}, ErrNotFound
-	case 1:
-	default:
-		return Entry{}, fmt.Errorf("%w: run id under more than one tenant key", ErrInvalidRecord)
-	}
-	tk, err := tenancy.ParseKey(strings.TrimSuffix(keys[0], "."+run))
-	if err != nil {
-		return Entry{}, fmt.Errorf("%w: run key: %w", ErrInvalidRecord, err)
-	}
-	rec, err := s.Get(ctx, tk, run)
-	if err != nil {
-		return Entry{}, err
-	}
-	if err := validateRecord(rec); err != nil {
-		return Entry{}, fmt.Errorf("%w: %w", ErrInvalidRecord, err)
-	}
-	if rec.TenantKey != tk {
-		return Entry{}, fmt.Errorf("%w: tenant key differs from its run key", ErrInvalidRecord)
-	}
-	return Entry{Run: run, Record: rec}, nil
 }
 
 // PutMJTIIndex writes the index entry an early cancel uses to find the run for

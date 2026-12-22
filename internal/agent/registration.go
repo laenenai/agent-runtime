@@ -33,6 +33,19 @@ func runSharedStateRetryPolicy() restate.HandlerOption { return restatex.PauseAf
 // sweeper's pass at held_until (expireOneHeld).
 func runCancelRetryPolicy() restate.HandlerOption { return runSharedStateRetryPolicy() }
 
+// The RunGate/Cancel policy: 200 ms doubling to 10 s, 20 attempts (about two
+// and a half minutes), then kill. Its caller sees the failure and cancels again;
+// the private Run/Cancel behind it pauses so its durable held cancel can finish.
+const (
+	runGateCancelRetryInitial     = 200 * time.Millisecond
+	runGateCancelRetryMaxInterval = 10 * time.Second
+	runGateCancelRetryMaxAttempts = 20
+)
+
+func runGateCancelRetryPolicy() restate.HandlerOption {
+	return restatex.KillAfter(runGateCancelRetryInitial, runGateCancelRetryMaxInterval, runGateCancelRetryMaxAttempts)
+}
+
 // RunDefinition is the Run workflow as the runtime registers it. Every
 // handler is ingress-private (R3 Task 16g): Run is started only by
 // Thread/Send from inside its invocation; Cancel is called by AppControl from
@@ -50,14 +63,15 @@ func RunDefinition(w *RunWorkflow) restate.ServiceDefinition {
 }
 
 // RunGateDefinition is RunGate as the runtime registers it. Both handlers are
-// public and require a signed caller (callerauth). Cancel kills like
-// Run/Cancel: its caller sees the failure and cancels again. Abandon pauses
+// public and require a signed caller (callerauth). Cancel kills after about two
+// and a half minutes: its caller sees the failure and cancels again, while the
+// private Run/Cancel behind it pauses after about an hour. Abandon pauses
 // like Run/Abandon: a kill after the forward was journaled would lose only the
 // sweep's answer, but one before it would drop an abandon the next sweep
 // attaches to under the same idempotency key for the rest of the hour.
 func RunGateDefinition(g *RunGate) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
-		"Cancel":  {Public: true, Retry: runCancelRetryPolicy()},
+		"Cancel":  {Public: true, Retry: runGateCancelRetryPolicy()},
 		"Abandon": {Public: true, Retry: runSharedStateRetryPolicy()},
 	})
 }

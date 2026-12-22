@@ -580,7 +580,7 @@ func TestCancelRunErrorAnswers(t *testing.T) {
 		{http.StatusServiceUnavailable, connect.CodeUnavailable, ""},
 	}
 	for _, tc := range cases {
-		fs := &fakeSender{err: &restatex.HTTPError{Status: tc.status, Body: "secret-ingress-body"}}
+		fs := &fakeSender{err: restatex.NewHTTPError(tc.status, "secret-ingress-body")}
 		c := newClients(t, apigw.Config{DevAuth: true}, js, fs)
 		run := fmt.Sprintf("r%d", tc.status)
 		publishAll(t, events.NewPublisher(js), "t1", run, events.RunStarted)

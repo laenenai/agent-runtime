@@ -37,6 +37,77 @@ func heldSignalWorld(t *testing.T) (*cancelWorld, *approvalTool) {
 	return w, tool
 }
 
+// TestCancelRunCannotReachOtherTenantsHeldRun proves the signed tenant key,
+// not the run id alone, scopes Run/Cancel's held-run lookup. The held run has
+// no surviving workflow state, so Run/Cancel's state guard cannot mask a
+// cross-tenant record lookup.
+func TestCancelRunCannotReachOtherTenantsHeldRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{signals: true})
+	runID := "run_cross_tenant"
+	approvalID := "approval_cross_tenant"
+	mjti := w.newMJTI()
+	w.seedRun(t, runID, mjti, runrecord.StateHeld, approvalID)
+	seeded := w.runRecord(t, runID)
+	seeded.HeldUntil = time.Now().Add(time.Hour).Unix()
+	if err := w.records.Put(w.ctx, runID, seeded); err != nil {
+		t.Fatalf("set held_until: %v", err)
+	}
+	approvalKey := w.approvalKey(t, runID, approvalID)
+	if _, err := w.approvals.Create(w.ctx, approvalKey, "run:"+runID, "action-hash"); err != nil {
+		t.Fatalf("create approval: %v", err)
+	}
+	if won, _, err := w.approvals.Transition(w.ctx, approvalKey,
+		approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{State: approvalstate.StateHeld, Author: "run:" + runID}); err != nil || !won {
+		t.Fatalf("hold approval: won=%v, err=%v", won, err)
+	}
+	objKey, err := runsignals.ObjectKey(w.tk, runID)
+	if err != nil {
+		t.Fatalf("run signals key: %v", err)
+	}
+	if err := w.ing.Call(w.ctx, "RunSignals", objKey, "Enqueue", runsignals.EnqueueInput{
+		Binding: &runsignals.Binding{
+			Iss: appTestIssuer, AppName: "app", Sub: "u1", Tenant: "t1", Thread: "s1",
+			Space: w.settings.Space, MJTI: mjti, AT: w.at, Signals: w.caps["signals"],
+			MaxEnd: time.Now().Add(time.Hour).Unix(),
+		},
+	}, nil); err != nil {
+		t.Fatalf("seed signal binding: %v", err)
+	}
+	tenantA := testTenantKey("tenant-a")
+	if tenantA == w.tk {
+		t.Fatal("tenant A equals tenant B")
+	}
+
+	if err := agent.CallRunCancel(w.ctx, w.ing, tenantA, runID); err != nil {
+		t.Fatalf("tenant A RunGate/Cancel: %v", err)
+	}
+	if got := w.runRecord(t, runID); got.State != runrecord.StateHeld {
+		t.Fatalf("tenant B run after tenant A cancel = %q/%q, want held", got.State, got.StopReason)
+	}
+	if got := w.approvalRecord(t, approvalKey); got.State != approvalstate.StateHeld {
+		t.Fatalf("tenant B approval after tenant A cancel = %q, want held", got.State)
+	}
+	if got := w.app.Signals(runID); len(got) != 0 {
+		t.Fatalf("tenant A cancel emitted %d tenant B signals, want none", len(got))
+	}
+
+	if err := agent.CallRunCancel(w.ctx, w.ing, w.tk, runID); err != nil {
+		t.Fatalf("tenant B RunGate/Cancel: %v", err)
+	}
+	waitRunState(w.ctx, t, w.records, w.tk, runID, runrecord.StateCancelled)
+	if got := w.runRecord(t, runID); got.StopReason != runsignals.ReasonStoppedByOperator {
+		t.Errorf("tenant B run stop reason = %q, want %q", got.StopReason, runsignals.ReasonStoppedByOperator)
+	}
+	if got := w.approvalRecord(t, approvalKey); got.State != approvalstate.StateCancelled {
+		t.Errorf("tenant B approval = %q, want cancelled", got.State)
+	}
+	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "resolved/cancelled", "stopped/stopped_by_operator")
+}
+
 // TestCancelRunOnHeldRunCancels (R3 Task 16i): the tenant's CancelRun RPC on a
 // HELD run, whose Run invocation has already ended, cancels it the way the
 // app's cancel_run does: the held approval moves to cancelled through

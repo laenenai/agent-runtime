@@ -185,7 +185,7 @@ delivery would attach to it).
     `natsx.ValidID` and forwards the tenant key to `Run/Cancel`, which now
     takes `{tenant_key}`: it refuses an empty one (400), and a run that
     recorded its own tenant (an App-thread run) refuses another tenant's
-    with 404 before anything changes. R3 Task 16i will look the run up under
+    with 404 before anything changes. R3 Task 16i looks the run up under
     `<tenant>.<run>` only. AppControl passes its tenant key too.
   - `RunGate/Abandon({run_id})` (runtime-internal only, the stuck-run
     sweep, with the same `abandon:<run>:<hour>:<MAC>` idempotency key, now
@@ -289,18 +289,17 @@ held action. Only the app's `cancel_run` ended a held run.
   gateway's `CancelRun`, the in-flight stopper, `AppControl/EndThread`),
   for the run named by its key. No new handler, caller-registry entry or
   gateway call.
-- **The run is found from its id alone (until Task 16g).** A hold outlives
-  the `Run` invocation by up to seven days, longer than Restate keeps a
-  finished workflow's state, so `Run/Cancel` reads the record with the new
-  `runrecord.FindRun`: a server-side filtered key listing (`*.<run>`) of the
-  `runs` bucket, never a full scan. A run id under two tenant keys is
-  refused, never guessed. Once 16g signs `Run/Cancel`, the lookup becomes
-  `Records.Get` with the signed tenant key.
+- **The signed tenant scopes the record lookup.** A hold outlives the `Run`
+  invocation by up to seven days, longer than Restate keeps a finished
+  workflow's state, so `Run/Cancel` reads the record with `Records.Get` under
+  `<tenant>.<run>`, using the tenant key from its signed `RunCancelInput`.
+  A run id by itself never selects another tenant's held run.
 - **`Run/Cancel` now pauses instead of being killed.** It does durable work
   for a held run, so its retry policy is pause-1h (as `Run/Abandon`), no
   longer kill after about 2.5 minutes. A paused `Run/Cancel` waits for an
-  operator ([Paused invocations](../runbooks/restate-handlers.md)); the
-  runbook's `kill-cancel` row is out of date until it is updated.
+  operator ([Paused invocations](../runbooks/restate-handlers.md)).
+  `RunGate/Cancel` keeps the 2.5-minute kill policy: its caller sees the
+  failure and cancels again.
 - **The hold sweeper finishes an interrupted cancel.** If a canceller
   (`Run/Cancel`, or `AppControl` out of retries) stopped between the held
   approval's Transition and the run-record CAS, the approval is cancelled

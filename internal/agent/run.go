@@ -1158,8 +1158,8 @@ var errCancelTenant = restate.ToTerminalError(errors.New("run not found"), resta
 // it is required, and a run that recorded its own tenant key (an App-thread
 // run, in its abandon state) refuses another one before anything changes.
 // A run that recorded none (a legacy thread, or one that has not reached its
-// first state write) is cancelled as before; R3 Task 16i looks the run up
-// under <tenant>.<run>.
+// first state write) is cancelled as before; the held-run record is read only
+// under <tenant>.<run>, never by run id alone (R3 Task 16i).
 func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInput) error {
 	runID := restate.Key(ctx)
 	if !natsx.ValidID(runID) {
@@ -1188,7 +1188,7 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInpu
 	}
 	// After the promise: a run still moving to held checks for the cancel
 	// after its record CAS, so either it sees the promise or this sees held.
-	if err := w.cancelHeldRun(ctx, runID); err != nil {
+	if err := w.cancelHeldRun(ctx, in.TenantKey, runID); err != nil {
 		return err
 	}
 
