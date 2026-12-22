@@ -203,9 +203,11 @@ type GuardRoute struct {
 
 // idempotentGuardRoutes are the guard routes whose callers send an
 // Idempotency-Key, declared here next to the routes: SandboxGate/
-// DeliverResult (the bridge's result key, sandbox/bridge IdempotencyKey).
+// DeliverResult (the bridge's result key, sandbox/bridge IdempotencyKey) and
+// RunGate/Abandon (the sweep's run-and-hour key, agent.CallRunAbandon).
 // GuardRoutes refuses an entry that is not a guard route.
 var idempotentGuardRoutes = map[string]bool{
+	agent.RunGateAbandonAudience:  true,
 	session.DeliverResultAudience: true,
 }
 

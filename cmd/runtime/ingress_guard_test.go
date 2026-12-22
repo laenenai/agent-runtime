@@ -25,33 +25,32 @@ var approvedGuardExceptions = map[string]string{}
 var wantGuardRoutes = []ingressguard.Route{
 	{Handler: "AppControl/Cancel"},
 	{Handler: "AppControl/EndThread"},
+	{Handler: "ApprovalDeliveryGate/Deliver"},
+	{Handler: "RunGate/Abandon", IdempotencyKey: true},
+	{Handler: "RunGate/Cancel"},
+	{Handler: "RunSignalsGate/QueueState"},
 	{Handler: "RunSignalsGate/Transition"},
 	{Handler: "SandboxGate/DeliverResult", IdempotencyKey: true},
 	{Handler: "SandboxGate/GetAssignment"},
 	{Handler: "SandboxGate/StopCommand"},
+	{Handler: "ThreadGate/Capabilities"},
 	{Handler: "ThreadGate/Claim"},
 	{Handler: "ThreadGate/CreateThread"},
 	{Handler: "ThreadGate/End"},
+	{Handler: "ThreadGate/Owner"},
 	{Handler: "ThreadGate/PutSettings"},
 	{Handler: "ThreadGate/Send"},
+	{Handler: "ThreadGate/Settings"},
 }
 
-// unsignedPublicRatchet is every public handler that is not a signed gate
-// today: the guard does not forward them. It is a RATCHET: it may only
-// shrink. R3 Task 16g signs each behind a gate and empties it; nothing may be
-// added.
-var unsignedPublicRatchet = []string{
-	"ApprovalDelivery/Deliver",
-	"Run/Abandon",
-	"Run/Cancel",
-	"RunSignals/QueueState",
-	"Thread/Capabilities",
-	"Thread/Settings",
-	"ThreadIndex/Owner",
-}
+// unsignedPublicRatchet is every public handler that is not a signed gate:
+// the guard does not forward them. It is a RATCHET: it may only shrink. R3
+// Task 16g signs each behind a gate, so it is now empty; nothing may be added.
+var unsignedPublicRatchet []string
 
 // TestIngressGuardRoutesAreTheSignedPublicHandlers (R3 Task 16h): the guard
-// forwards exactly wantGuardRoutes (Idempotency-Key on DeliverResult only),
+// forwards exactly wantGuardRoutes (Idempotency-Key on DeliverResult and
+// RunGate/Abandon only),
 // at exactly "/Service/Handler" with no /send form and no /restate/ route;
 // every one of them is a public handler a production registry must sign
 // (requiredCallers); and every other public handler of the registration is
