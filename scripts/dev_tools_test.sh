@@ -52,6 +52,20 @@ for tool in "${offered[@]}"; do
   fi
 done
 
+# dev-reset must use the controls owner: runtime is denied KV_controls stream
+# deletion, so reset would abort before compose down. Both app-control buckets
+# must be deleted or stale cancels survive the reset.
+reset="$(<scripts/dev-reset.sh)"
+if [[ $reset != *'NATS_USER="${NATS_USER:-apigw}"'* ||
+  $reset != *'NATS_PASSWORD="${NATS_PASSWORD:-dev-apigw-password}"'* ]]; then
+  err "dev-reset does not default to the apigw identity that manages controls"
+fi
+for bucket in KVControls KVAppCancels; do
+  if [[ $reset != *"js.DeleteKeyValue(ctx, natsx.${bucket})"* ]]; then
+    err "dev-reset does not delete natsx.${bucket}"
+  fi
+done
+
 if ((fail)); then
   exit 1
 fi

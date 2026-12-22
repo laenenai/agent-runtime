@@ -6,7 +6,7 @@
 #   1. refuses to run unless RUNTIME_ENV is empty or dev;
 #   2. stops the dev stack;
 #   3. deletes the JetStream object stores named ws-* (each name is printed),
-#      the controls KV ("controls") and the RUN_EVENTS stream, and, in the
+#      the controls and app_cancels KVs and the RUN_EVENTS stream, and, in the
 #      SKILLS account (as runtime-skills), the skill stores named skills-*;
 #   4. removes the Restate container and any state volume (compose down
 #      --volumes), so Restate's state is reset as well;
@@ -35,9 +35,9 @@ for name in runtime bridge sandboxd devissuer apigw artctl; do
   pkill -f "build/bin/$name" 2>/dev/null || true
 done
 
-# Delete the JetStream resources while NATS is still running. The runtime identity
-# owns stream and bucket lifecycle in dev. If NATS is not running, its state is
-# removed with its container below.
+# Delete the JetStream resources while NATS is still running. The apigw identity
+# manages the controls bucket and may remove the other CORE resources deleted
+# here. If NATS is not running, its state is removed with its container below.
 if "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx nats; then
   mkdir -p build
   tmp="$(mktemp "$PWD/build/dev-reset-XXXXXX.go")"
@@ -141,6 +141,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVControls, err)
 		os.Exit(1)
 	}
+	fmt.Println("dev-reset: deleting app cancels KV", natsx.KVAppCancels)
+	if err := js.DeleteKeyValue(ctx, natsx.KVAppCancels); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
+		fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVAppCancels, err)
+		os.Exit(1)
+	}
 	fmt.Println("dev-reset: deleting stream", natsx.StreamRunEvents)
 	if err := js.DeleteStream(ctx, natsx.StreamRunEvents); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
 		fmt.Fprintf(os.Stderr, "dev-reset: delete stream %s: %v\n", natsx.StreamRunEvents, err)
@@ -150,8 +155,8 @@ func main() {
 GO
   NATS_URL="${NATS_URL:-nats://127.0.0.1:${AR_NATS_PORT:-14222}}" \
     NATS_CA="${NATS_CA:-build/dev/certs/ca.pem}" \
-    NATS_USER="${NATS_USER:-runtime}" \
-    NATS_PASSWORD="${NATS_PASSWORD:-dev-runtime-password}" \
+    NATS_USER="${NATS_USER:-apigw}" \
+    NATS_PASSWORD="${NATS_PASSWORD:-dev-apigw-password}" \
     SKILL_STORE_NATS_USER="${SKILL_STORE_NATS_USER:-runtime-skills}" \
     SKILL_STORE_NATS_PASSWORD="${SKILL_STORE_NATS_PASSWORD:-dev-runtime-skills-password}" \
     mise exec -- go run "$tmp"

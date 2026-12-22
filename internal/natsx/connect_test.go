@@ -341,7 +341,7 @@ func rjsStore(ctx context.Context, t *testing.T, js jetstream.JetStream) jetstre
 // closed to nodes.
 func TestNodeDeniedOnEveryNonObjectStream(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
-	for _, stream := range []string{"RUN_EVENTS", "AUDIT_EVENTS", "SANDBOX_RESULTS", "KV_controls", "KV_token_jti"} {
+	for _, stream := range []string{"RUN_EVENTS", "AUDIT_EVENTS", "SANDBOX_RESULTS", "KV_controls", "KV_app_cancels", "KV_token_jti"} {
 		for _, api := range []string{"STREAM.INFO.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE.", "STREAM.PURGE.", "STREAM.DELETE.", "CONSUMER.DELETE."} {
 			subject := "$JS.API." + api + stream
 			if api == "CONSUMER.CREATE." || api == "CONSUMER.DELETE." {
