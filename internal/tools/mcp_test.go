@@ -3,6 +3,7 @@ package tools_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/tools"
@@ -342,12 +344,45 @@ func TestMCPIdempotencyHeader(t *testing.T) {
 	mu.Unlock()
 	none.RunID, none.StepID, none.Context.Run = "run-42", "step-9", "run-42"
 	res, err := tool.Invoke(context.Background(), none, json.RawMessage(`{}`))
-	if err != nil || !res.IsError || !strings.Contains(res.Content, "idempotency key unavailable") {
-		t.Fatalf("Invoke without a keyer = %+v, %v; want refused", res, err)
+	if err == nil || restate.IsTerminalError(err) || res.IsError {
+		t.Fatalf("Invoke without a keyer = %+v, %v; want a retryable error", res, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if reqs != 0 {
 		t.Fatalf("Invoke without a keyer sent %d requests", reqs)
 	}
+}
+
+// TestMCPIdempotencyKeyFailureIsRetryable: a key-store outage must fail the
+// step for Restate to retry, not produce a successful journal entry containing
+// a terminal tool failure. The tool server is never called.
+func TestMCPIdempotencyKeyFailureIsRetryable(t *testing.T) {
+	t.Parallel()
+
+	var reqs int
+	ts := newMCPTestServer(t, func(*http.Request) { reqs++ })
+	tool := discoverForTarget(t, ts.URL, "notes")["mcp_notes_list"]
+	env, _ := mcpTestEnv(t, "notes.list")
+	keyErr := errors.New("key store unavailable")
+	env.MCP.IdempotencyKeys = mcpKeyerFunc(func(context.Context, string, string) (string, error) {
+		return "", keyErr
+	})
+	reqs = 0 // discovery already happened; only the failing invocation is in scope
+	res, err := tool.Invoke(context.Background(), env, json.RawMessage(`{}`))
+	if !errors.Is(err, keyErr) || restate.IsTerminalError(err) {
+		t.Fatalf("Invoke with an unavailable key store = %v, want the wrapped retryable cause", err)
+	}
+	if res.IsError || res.Content != "" {
+		t.Fatalf("Invoke returned a journaled tool result: %+v", res)
+	}
+	if reqs != 0 {
+		t.Fatalf("Invoke sent %d requests without an idempotency key", reqs)
+	}
+}
+
+type mcpKeyerFunc func(context.Context, string, string) (string, error)
+
+func (f mcpKeyerFunc) MCPIdempotencyKey(ctx context.Context, run, step string) (string, error) {
+	return f(ctx, run, step)
 }

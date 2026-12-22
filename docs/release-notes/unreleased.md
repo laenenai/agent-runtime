@@ -238,7 +238,9 @@ delivery would attach to it).
   It is the same on every replica and replay, and nobody without the secret
   can derive it. A tool server that deduplicated on the old format sees a
   new key for a step retried across the upgrade. Rotating the tenancy-tag
-  secret changes the key for a step retried after the rotation.
+  secret changes the key for a step retried after the rotation. If the key
+  cannot be derived, the step now fails retryably instead of journaling a
+  terminal tool failure.
 - **Orphaned backstop archives are swept.** The ops-lease holder deletes,
   every hour and at most 500 per pass, every
   `threads/<t>/backstop/<claim>.tar.gz` older than the sandbox maximum
@@ -262,8 +264,9 @@ delivery would attach to it).
   register the runtime, then start the new gateway: once registered, the
   ingress refuses the old gateway's direct calls to the now-private handlers
   with a 4xx (`CancelRun`, approvals and thread reads answer `unavailable`
-  in that window). An MCP call in flight across the upgrade is retried with
-  the new key format.
+  in that window). **Drain in-flight MCP steps before deploying**: a call
+  retried across the upgrade uses the new key format, so a tool server that
+  already performed the old-key call may perform it again.
 - **Rollback: the gateway first, then the runtime**, re-registering the old
   runtime so the handlers become public again.
 

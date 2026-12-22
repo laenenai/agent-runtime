@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -313,11 +314,14 @@ func (t *mcpTool) Invoke(ctx context.Context, env Env, args json.RawMessage) (Re
 	// recognise the call it may already have performed, while nobody without
 	// the runtime's secret can compute it in advance.
 	if env.MCP.IdempotencyKeys == nil {
-		return Result{IsError: true, Content: "mcp: idempotency key unavailable"}, nil
+		return Result{}, errors.New("tools: mcp: idempotency key unavailable")
 	}
 	idem, err := env.MCP.IdempotencyKeys.MCPIdempotencyKey(ctx, env.RunID, env.StepID)
-	if err != nil || idem == "" {
-		return Result{IsError: true, Content: "mcp: idempotency key unavailable"}, nil
+	if err != nil {
+		return Result{}, fmt.Errorf("tools: mcp: derive idempotency key: %w", err)
+	}
+	if idem == "" {
+		return Result{}, errors.New("tools: mcp: idempotency key unavailable")
 	}
 	sess, err := mcpConnect(ctx, t.endpoint, idem, token, mcpCallTimeout)
 	if err != nil {
