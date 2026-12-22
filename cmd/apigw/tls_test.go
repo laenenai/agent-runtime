@@ -70,7 +70,7 @@ func TestDevelopmentPlainHTTPStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plain HTTP request: %v", err)
 	}
-	defer resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusNoContent)
 	}
@@ -180,7 +180,7 @@ func TestHTTPServerBounds(t *testing.T) {
 
 func startGatewayTestServer(t *testing.T, handler http.Handler, tlsConfig *tls.Config) (string, *http.Server) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
