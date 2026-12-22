@@ -88,6 +88,9 @@ const maxNameBytes = 255
 const (
 	maxMessages     = 500
 	maxMessageBytes = 2 << 20
+	// maxUnaryRequestOverheadBytes leaves room for envelopes and settings above
+	// the conversation and inline-file content limits.
+	maxUnaryRequestOverheadBytes int64 = 1 << 20
 )
 
 // Every Thread, ThreadIndex and Run handler is ingress-private: the gateway
@@ -245,7 +248,26 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	if cfg.Docs {
 		registerDocs(mux)
 	}
-	return withInboundTraceContext(mux)
+	maxBodyBytes := maxBytes + maxMessageBytes + maxUnaryRequestOverheadBytes
+	return limitUnaryRequestBody(withInboundTraceContext(mux), maxBodyBytes)
+}
+
+// limitUnaryRequestBody caps a unary Connect body before authentication or
+// payload decoding. WatchRun is excluded because it is a long-lived stream; the
+// server's write deadline is likewise left unset for it.
+func limitUnaryRequestBody(next http.Handler, maxBytes int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path == v1connect.RunServiceWatchRunProcedure || r.Body == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.ContentLength > maxBytes {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // postOnlyStatus refuses anything but POST for GetRunStatus (§17: POST only).
