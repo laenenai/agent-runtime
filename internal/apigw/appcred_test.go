@@ -24,6 +24,12 @@ import (
 
 func credTestCert(t *testing.T, name string) (tls.Certificate, string) {
 	t.Helper()
+	now := time.Now()
+	return credTestCertValidity(t, name, now.Add(-time.Hour), now.Add(time.Hour))
+}
+
+func credTestCertValidity(t *testing.T, name string, notBefore, notAfter time.Time) (tls.Certificate, string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
@@ -31,8 +37,8 @@ func credTestCert(t *testing.T, name string) (tls.Certificate, string) {
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: name},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
@@ -80,6 +86,32 @@ func TestRequireIssuerCert(t *testing.T) {
 	}
 	if err := requireIssuerCert(ctxWithCert, "https://app.example", nil); connect.CodeOf(err) != connect.CodeUnauthenticated {
 		t.Fatalf("nil registry: code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+	}
+}
+
+// TestRequireIssuerCertRejectsInvalidLeafValidity proves a certificate whose
+// hash still matches the issuer pin cannot authenticate outside its validity
+// period.
+func TestRequireIssuerCertRejectsInvalidLeafValidity(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		notBefore time.Time
+		notAfter  time.Time
+	}{
+		{name: "expired", notBefore: now.Add(-2 * time.Hour), notAfter: now.Add(-time.Hour)},
+		{name: "not yet valid", notBefore: now.Add(time.Hour), notAfter: now.Add(2 * time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert, pin := credTestCertValidity(t, "app-a", tc.notBefore, tc.notAfter)
+			reg := credTestRegistry(t, pin)
+			ctx := context.WithValue(context.Background(), peerTLSKey{}, &tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{mustParseCert(t, cert)},
+			})
+			if err := requireIssuerCert(ctx, "https://app.example", reg); connect.CodeOf(err) != connect.CodeUnauthenticated {
+				t.Fatalf("code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+			}
+		})
 	}
 }
 

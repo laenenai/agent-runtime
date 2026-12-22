@@ -1037,7 +1037,12 @@ func appClientCertOK(ctx context.Context, issuer appauth.Issuer) error {
 	if state == nil || len(state.PeerCertificates) == 0 {
 		return unauthenticated("App's client certificate is required")
 	}
-	sum := sha256.Sum256(state.PeerCertificates[0].Raw)
+	leaf := state.PeerCertificates[0]
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return unauthenticated("App's client certificate was refused")
+	}
+	sum := sha256.Sum256(leaf.Raw)
 	got := hex.EncodeToString(sum[:])
 	if subtle.ConstantTimeCompare([]byte(got), []byte(pin)) != 1 {
 		return unauthenticated("App's client certificate was refused")
