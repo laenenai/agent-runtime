@@ -507,22 +507,28 @@ func (w *RunWorkflow) Run(ctx restate.WorkflowContext, in RunInput) (result RunO
 		}
 	}()
 
+	if w.Records != nil && appThreadInput(in) {
+		// Cancel's tenant check needs the owner before the first external
+		// record write, not only once the run has reached its main loop.
+		restate.Set(ctx, stateAbandon, abandonInfo{
+			TenantKey: in.TenantKey,
+			ThreadID:  in.ThreadID,
+			Binding:   w.identityRun(ctx, runID, attempt, in).signalBinding(),
+		})
+	}
 	sandboxID := session.SandboxID(in.TenantKey, in.ThreadID)
 	if !natsx.ValidID(sandboxID) {
 		return RunOutput{}, restate.TerminalErrorf("sandbox id: %v", natsx.ErrInvalidID)
 	}
 	// The Cancel shared handler reads this to release an in-flight command.
 	restate.Set(ctx, stateSandboxID, sandboxID)
+	if runFailForTest != nil {
+		if herr := runFailForTest("before-record"); herr != nil {
+			return RunOutput{}, herr
+		}
+	}
 	if err := w.putRunRecord(ctx, runID, in); err != nil {
 		return RunOutput{}, err
-	}
-	if w.Records != nil && appThreadInput(in) {
-		// What Abandon needs if this invocation can never end the run itself.
-		restate.Set(ctx, stateAbandon, abandonInfo{
-			TenantKey: in.TenantKey,
-			ThreadID:  in.ThreadID,
-			Binding:   w.identityRun(ctx, runID, attempt, in).signalBinding(),
-		})
 	}
 
 	image := w.Image
@@ -1157,9 +1163,10 @@ var errCancelTenant = restate.ToTerminalError(errors.New("run not found"), resta
 // in.TenantKey is the tenant key the caller holds the run under (R3 Task 16g):
 // it is required, and a run that recorded its own tenant key (an App-thread
 // run, in its abandon state) refuses another one before anything changes.
-// A run that recorded none (a legacy thread, or one that has not reached its
-// first state write) is cancelled as before; the held-run record is read only
-// under <tenant>.<run>, never by run id alone (R3 Task 16i).
+// A live legacy thread keeps no owner and is cancelled as before. Otherwise a
+// missing record is not-found, including an aged-out held run named by the
+// wrong tenant; records are read only under <tenant>.<run>, never by run id
+// alone (R3 Task 16i).
 func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInput) error {
 	runID := restate.Key(ctx)
 	if !natsx.ValidID(runID) {
@@ -1175,6 +1182,14 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInpu
 	if owner != nil && owner.TenantKey != in.TenantKey {
 		return errCancelTenant
 	}
+	sandboxID, err := restate.Get[string](ctx, stateSandboxID)
+	if err != nil {
+		return fmt.Errorf("agent: cancel: read sandbox id: %w", err)
+	}
+	// A live legacy run has no owner state but does have its sandbox state.
+	// With neither, require a record under the signed tenant: a completed
+	// app run's workflow state may have aged out while its held record lives on.
+	recordRequired := owner == nil && !natsx.ValidID(sandboxID)
 
 	promise := restate.Promise[*cancelSignal](ctx, promiseCancel)
 	resolved, err := promise.Peek()
@@ -1188,17 +1203,13 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInpu
 	}
 	// After the promise: a run still moving to held checks for the cancel
 	// after its record CAS, so either it sees the promise or this sees held.
-	if err := w.cancelHeldRun(ctx, in.TenantKey, runID); err != nil {
+	if err := w.cancelHeldRun(ctx, in.TenantKey, runID, recordRequired); err != nil {
 		return err
 	}
 
 	// Releasing an in-flight command runs on every call, not only the one that
 	// resolved the promise: a retry after a failed assignment read must still
 	// interrupt the exec, or the run would wait it out.
-	sandboxID, err := restate.Get[string](ctx, stateSandboxID)
-	if err != nil {
-		return fmt.Errorf("agent: cancel: read sandbox id: %w", err)
-	}
 	if !natsx.ValidID(sandboxID) {
 		// The run has not reached the sandbox yet; the resolved promise is
 		// enough for the loop to stop at its next step.

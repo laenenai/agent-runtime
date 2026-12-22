@@ -31,6 +31,7 @@ const errRunNotHeldMessage = "run_not_held: a continuation or the hold's expiry 
 // and a run that is not held has none.
 type heldCancelTarget struct {
 	Held            bool   `json:"held"`
+	Missing         bool   `json:"missing,omitempty"`
 	TK              string `json:"tk,omitempty"`
 	IssuerKey       string `json:"issuer_key,omitempty"`
 	AT              string `json:"at,omitempty"`
@@ -62,7 +63,7 @@ func (w *RunWorkflow) heldRunRecord(ctx context.Context, tenantKey tenancy.Key, 
 // The record is read under the signed tenant key (heldRunRecord), not from the
 // workflow's state: a hold outlives the Run invocation by up to seven days,
 // longer than Restate keeps a finished workflow's state.
-func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string) error {
+func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string, recordRequired bool) error {
 	if w.Records == nil {
 		return nil
 	}
@@ -74,7 +75,7 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey
 		defer cancel()
 		rec, err := w.heldRunRecord(cctx, tenantKey, runID)
 		if errors.Is(err, runrecord.ErrNotFound) {
-			return heldCancelTarget{}, nil
+			return heldCancelTarget{Missing: true}, nil
 		}
 		if errors.Is(err, runrecord.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) {
 			return heldCancelTarget{}, invalidHeldRecord()
@@ -96,6 +97,9 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey
 	})
 	if err != nil {
 		return fmt.Errorf("agent: cancel: read run record: %w", err)
+	}
+	if target.Missing && recordRequired {
+		return errCancelTenant
 	}
 	if !target.Held {
 		return nil

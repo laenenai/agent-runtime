@@ -3,6 +3,7 @@ package agent_test
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/heldstate"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/runrecord"
 	"github.com/laenenai/agent-runtime/internal/runsignals"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -35,6 +37,37 @@ func heldSignalWorld(t *testing.T) (*cancelWorld, *approvalTool) {
 		signals:  true,
 	})
 	return w, tool
+}
+
+// TestCancelBeforeFirstRecordRequiresRecordedOwner pauses an app run after its
+// sandbox state but before its first run record. Run must already have written
+// the owner: another tenant's genuinely signed cancel gets the same 404 as an
+// absent run and cannot leave a cancel promise that stops this run when it resumes.
+func TestCancelBeforeFirstRecordRequiresRecordedOwner(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	hook, entered, release := blockOnce(t)
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "before-record" {
+			hook()
+		}
+		return nil
+	}))
+	runID := w.start(w.newMJTI())
+	waitClosed(t, entered, "the run's first record write")
+
+	err := agent.CallRunCancel(w.ctx, w.ing, testTenantKey("tenant-b"), runID)
+	var httpErr *restatex.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+		t.Fatalf("another tenant's cancel before the first record = %v, want 404", err)
+	}
+	release()
+	if err := agent.CallRunCancel(w.ctx, w.ing, w.tk, runID); err != nil {
+		t.Fatalf("the owner's cancel: %v", err)
+	}
+	w.waitRunCancelled(t, runID)
 }
 
 // TestCancelRunCannotReachOtherTenantsHeldRun proves the signed tenant key,
@@ -82,8 +115,10 @@ func TestCancelRunCannotReachOtherTenantsHeldRun(t *testing.T) {
 		t.Fatal("tenant A equals tenant B")
 	}
 
-	if err := agent.CallRunCancel(w.ctx, w.ing, tenantA, runID); err != nil {
-		t.Fatalf("tenant A RunGate/Cancel: %v", err)
+	err = agent.CallRunCancel(w.ctx, w.ing, tenantA, runID)
+	var cancelErr *restatex.HTTPError
+	if !errors.As(err, &cancelErr) || cancelErr.Status != http.StatusNotFound {
+		t.Fatalf("tenant A RunGate/Cancel = %v, want 404", err)
 	}
 	if got := w.runRecord(t, runID); got.State != runrecord.StateHeld {
 		t.Fatalf("tenant B run after tenant A cancel = %q/%q, want held", got.State, got.StopReason)
