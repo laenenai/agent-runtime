@@ -20,6 +20,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
 	"github.com/laenenai/agent-runtime/internal/labels"
+	"github.com/laenenai/agent-runtime/internal/outputgrant"
 )
 
 // buildArtctl builds cmd/artctl into a temporary directory. The chat runs as
@@ -147,13 +148,21 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 	}
 	w := startR3World(t)
 
+	storage := httptest.NewServer(&fakeOutputStorage{objects: map[string][]byte{}, fields: map[string]string{}})
+	t.Cleanup(storage.Close)
+	grants := outputgrant.NewUploader(outputgrant.Config{
+		RequireEncryption: true,
+		AllowedHosts:      []string{strings.TrimPrefix(storage.URL, "http://")},
+		AllowPrivate:      true,
+	})
 	cfg := w.cfg
 	cfg.Models = []string{e2eModel}
 	cfg.DefaultModel = e2eModel
 	cfg.ModelClasses = map[string]string{e2eModel: agent.ModelClassLocal}
+	cfg.OutputGrants = grants
 	gw := httptest.NewServer(apigw.New(cfg, w.js, w.ing))
 	t.Cleanup(gw.Close)
-	issuer := &chatE2EIssuer{app: w.app, hits: map[string]int{}}
+	issuer := &exportIssuer{chatE2EIssuer: &chatE2EIssuer{app: w.app, hits: map[string]int{}}, storage: storage.URL}
 	issuerSrv := httptest.NewServer(issuer)
 	t.Cleanup(issuerSrv.Close)
 
@@ -177,9 +186,6 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 		"--tenant", "chattenant",
 		"--user", "chatuser",
 		"--space", "chatspace",
-		// This issuer stand-in mints no grants; the export path has its own
-		// test, TestChatGetsExportFromAppStorage.
-		"--output-grant=false",
 	)
 	if err != nil {
 		t.Fatalf("artctl chat: %v\n%s", err, text)
@@ -201,7 +207,7 @@ func TestChatAppPathEndToEnd(t *testing.T) {
 	if got, _ := w.write.calls(); len(got) != 1 || got[0] != args {
 		t.Errorf("Approve: write_note ran with %q, want once with %s", got, args)
 	}
-	for _, path := range []string{"/watch", "/approval"} {
+	for _, path := range []string{"/grant", "/watch", "/approval"} {
 		if issuer.asked(path) != 1 {
 			t.Errorf("issuer %s asked %d times, want 1", path, issuer.asked(path))
 		}

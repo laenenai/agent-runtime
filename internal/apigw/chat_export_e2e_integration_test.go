@@ -140,7 +140,7 @@ func TestChatGetsExportFromAppStorage(t *testing.T) {
 	defer cancel()
 	bin := buildArtctl(ctx, t)
 	dir := t.TempDir()
-	text, err := runChatIn(ctx, dir, bin, "please export the report\n/get out.txt\n/quit\n",
+	text, err := runChatIn(ctx, dir, bin, "please export the report\n/get\n/get out.txt\n/quit\n",
 		"--api", world.gw.url,
 		"--issuer", issuerSrv.URL,
 		"--tenant", "chattenant",
@@ -153,6 +153,10 @@ func TestChatGetsExportFromAppStorage(t *testing.T) {
 	t.Logf("chat transcript:\n%s", text)
 	if strings.Contains(text, "✗") {
 		t.Errorf("the chat reported a failure:\n%s", text)
+	}
+	listed, saved := strings.Index(text, "out.txt"), strings.Index(text, "saved ./out.txt")
+	if listed < 0 || saved < 0 || listed >= saved {
+		t.Errorf("bare /get did not list the export before it was downloaded:\n%s", text)
 	}
 
 	got, err := os.ReadFile(filepath.Join(dir, "out.txt")) // #nosec G304 -- the test's own temp dir.

@@ -112,10 +112,12 @@ storage, and its events report the object key, size and sha256. `/get <name>`
 asks the dev issuer, standing in for the app's backend, for a presigned GET of
 that key (`POST /export`), downloads it, decrypts it with the grant's identity,
 checks it against the reported size and sha256, and saves it (`/get!`
-overwrites; quote names with spaces). `/get` knows the exports of the runs in
-the current session. `--output-grant=false` sends no grant, and then a run's
-exports go nowhere. The runtime's legacy `GetArtifact` serves legacy threads
-only and refuses an app thread with a pointer to the output grant.
+overwrites; quote names with spaces). Bare `/get` lists the last run's exports
+with their names, sizes and sha256 prefixes; `/get <run>` lists any earlier run
+the chat remembers from this session. `/get <name>` still downloads, including
+`/get <run>/<name>` for a particular run. The runtime's legacy `GetArtifact`
+serves legacy threads only and refuses an app thread with a pointer to the
+output grant.
 
 **Build your own app.** Start from the Go SDK: `sdk/go/client` for the gateway
 calls, `sdk/go/core` for signing (`core.NewSigner`, then the client's

@@ -20,8 +20,8 @@
 // WatchRun, an approval command for Approve, a control command for cancel and
 // end), fetched fresh because the gateway records each jti and refuses a
 // replay. ListModels needs no signed object on loopback in development. Every
-// message carries an output grant unless OutputGrant is off, because the grant
-// is the only way an app thread's exports leave the runtime: /get fetches an
+// message carries an output grant because the grant is the only way an app
+// thread's exports leave the runtime: /get fetches an
 // export from the dev app's storage and decrypts it with the grant's age
 // identity, which lives only in this process. Tokens, links and identities are
 // credentials and are never printed. Rendering is delegated to render, so no event
@@ -96,11 +96,6 @@ type Config struct {
 	// YesDestructive lets a scripted run type the phrase for a destructive
 	// action without a person.
 	YesDestructive bool
-	// OutputGrant asks the dev issuer for a presigned POST grant per message,
-	// so exports go to the development app's storage encrypted to a key the
-	// CLI keeps for /get. artctl turns it on; without it a run's exports have
-	// nowhere to go and /get has nothing to fetch.
-	OutputGrant bool
 	// InputURLs makes /attach upload the file to the dev issuer's storage and
 	// send the presigned link it returns as an InputFile, instead of sending
 	// the content inline as a DevFile.
@@ -434,7 +429,8 @@ const help = `commands:
   /model <name>         choose the model for the following messages
   /models               list the allowed models
   /timeout <duration>   set the sandbox idle timeout (e.g. 45m)
-  /get <name|path> [local]  (quote names with spaces)   fetch an export from the app's storage; /get! overwrites
+  /get [run]            list exports from the last run, or a remembered run
+  /get <name|run/name> [local]  (quote names with spaces)  fetch an export; /get! overwrites
   /cancel               cancel the run whose watch you stopped
   /end                  end this thread (it takes no more messages)
   /new                  start a new thread
@@ -549,13 +545,22 @@ func (r *repl) cancelRun(ctx context.Context, runID string, out io.Writer) {
 	writef(out, "cancel requested for run %s\n", runID)
 }
 
-// getArtifact downloads one exported file. arg is "<path>" or
-// "<run>/<path>", optionally followed by a local path. force overwrites an
-// existing local file; without it the command refuses.
+// getArtifact lists a run's exports, or downloads one exported file. A
+// download arg is "<path>" or "<run>/<path>", optionally followed by a local
+// path. force overwrites an existing local file; without it the command
+// refuses.
 func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.Writer) {
 	fields, ok := splitQuoted(arg)
-	if !ok || len(fields) == 0 || len(fields) > 2 {
-		writef(out, "usage: /get <path> [local-path] (or /get! to overwrite)\n")
+	if !ok || len(fields) > 2 {
+		writef(out, "usage: /get [run] | /get <path> [local-path] (or /get! to overwrite)\n")
+		return
+	}
+	if len(fields) == 0 {
+		r.listExports(r.runID, out)
+		return
+	}
+	if len(fields) == 1 && isRunID(fields[0]) {
+		r.listExports(fields[0], out)
 		return
 	}
 	remote, runID := splitArtifactArg(fields[0])
@@ -573,10 +578,6 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 
 	x, found := r.findExport(remote, runID)
 	if !found {
-		if !r.cfg.OutputGrant {
-			writef(out, "  ✗ no exports: this chat sends no output grant, the only way a run's exports leave the runtime\n")
-			return
-		}
 		writef(out, "  ✗ no export named %q in this session; /get fetches what this session's runs delivered to the app's storage\n", path.Base(remote))
 		return
 	}
@@ -589,6 +590,34 @@ func (r *repl) getArtifact(ctx context.Context, arg string, force bool, out io.W
 	}
 	defer func() { _ = body.Close() }()
 	r.saveExport(body, x, local, force, out)
+}
+
+// listExports prints the artifacts one run of the current thread reported.
+// Empty runID means no run has been started in this session.
+func (r *repl) listExports(runID string, out io.Writer) {
+	listed := false
+	for _, x := range r.exports {
+		if x.thread != r.cfg.Thread || x.run != runID {
+			continue
+		}
+		if !listed {
+			writef(out, "exports for run %s:\n", runID)
+			listed = true
+		}
+		digest := "unknown"
+		if isSHA256Hex(x.sha256) {
+			digest = x.sha256[:12]
+		}
+		writef(out, "  %s (%s, sha256:%s)\n", x.name, formatBytes(int(x.size)), digest)
+	}
+	if listed {
+		return
+	}
+	if runID == "" {
+		writef(out, "no exports: no run has been started in this session\n")
+		return
+	}
+	writef(out, "no exports remembered for run %s\n", runID)
 }
 
 // ageHeader is the first line of every age file (age-encryption.org/v1).
@@ -897,18 +926,10 @@ func (r *repl) send(ctx context.Context, text string, out io.Writer) {
 	user := storedMessage{ID: newMessageID(), Role: "user", Content: text}
 	conversation := append(append([]storedMessage(nil), r.history...), user)
 
-	var (
-		grant         *threadsv1.OutputGrant
-		grantIdentity string
-	)
-	if r.cfg.OutputGrant {
-		g, identity, err := r.app.OutputGrant(ctx, r.cfg.Thread)
-		if err != nil {
-			writef(out, "  ✗ %s\n", r.errorLine(err))
-			return
-		}
-		grantIdentity = identity
-		grant = g
+	grant, grantIdentity, err := r.app.OutputGrant(ctx, r.cfg.Thread)
+	if err != nil {
+		writef(out, "  ✗ %s\n", r.errorLine(err))
+		return
 	}
 
 	inputFiles, err := r.readyInputFiles(ctx)

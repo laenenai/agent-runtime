@@ -471,6 +471,15 @@ func TestMain(m *testing.M) {
 			_, _ = io.WriteString(w, `{"token":"test-token","jti":"mjti-test","expires_in":900}`)
 		case "/watch":
 			_, _ = io.WriteString(w, `{"token":"watch-token","jti":"wjti","expires_in":60}`)
+		case "/grant":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"url":       "https://s3.example/app-artifacts",
+				"fields":    map[string]string{"key": "dev/s-test/grant/${filename}", "policy": "policy"},
+				"max_bytes": 1 << 20,
+				"expires":   time.Now().Add(time.Hour).UTC().Truncate(time.Second),
+				"recipient": "age1testrecipient",
+				"identity":  "AGE-SECRET-KEY-TEST",
+			})
 		case "/approval":
 			_, _ = io.WriteString(w, `{"token":"approval-token","jti":"ajti","expires_in":300}`)
 		case "/control":
@@ -569,8 +578,14 @@ func (f *fakeIssuer) start(t *testing.T) string {
 			grant := f.grant
 			f.mu.Unlock()
 			if grant == nil {
-				http.NotFound(w, r)
-				return
+				grant = &chatGrantResponse{
+					URL:       "https://s3.example/app-artifacts",
+					Fields:    map[string]string{"key": "dev/s-test/grant/${filename}", "policy": "policy"},
+					MaxBytes:  1 << 20,
+					Expires:   time.Now().Add(time.Hour).UTC().Truncate(time.Second),
+					Recipient: "age1testrecipient",
+					Identity:  "AGE-SECRET-KEY-TEST",
+				}
 			}
 			_ = json.NewEncoder(w).Encode(grant)
 		default:
@@ -704,15 +719,47 @@ func TestChatSendsMessagesDigest(t *testing.T) {
 		if got := requests[i].Messages; got != want {
 			t.Errorf("message %d messages = %q, want %q", i, got, want)
 		}
-		if requests[i].Outputs != "" {
-			t.Errorf("message %d outputs = %q, want none without an output grant", i, requests[i].Outputs)
+		if requests[i].Outputs == "" {
+			t.Errorf("message %d has no outputs digest for its mandatory output grant", i)
 		}
 	}
 }
 
-// TestChatSignsOutputsDigest proves that with --output-grant the CLI sends the
-// dev grant as the ordered threads.v1 output grant and signs the outputs digest
-// of exactly that grant in the message token.
+// TestChatAlwaysSendsOutputGrant proves an app send without an output grant
+// cannot be produced by the chat, including when its Config leaves no opt-in.
+func TestChatAlwaysSendsOutputGrant(t *testing.T) {
+	t.Chdir(t.TempDir())
+	issuer := &fakeIssuer{grant: &chatGrantResponse{
+		URL:       "https://s3.example/app-artifacts",
+		Fields:    map[string]string{"key": "dev/s-test/grant/${filename}", "policy": "policy"},
+		MaxBytes:  1 << 20,
+		Expires:   time.Now().Add(time.Hour).UTC().Truncate(time.Second),
+		Recipient: "age1testrecipient",
+		Identity:  "AGE-SECRET-KEY-TEST",
+	}}
+	threads := &fakeThreads{}
+	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
+	cfg := testConfig("http://api.test")
+	cfg.Issuer = issuer.start(t)
+
+	var out strings.Builder
+	if err := chat.Run(context.Background(), cfg,
+		strings.NewReader("hi\nagain\n/quit\n"), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	for i, req := range threads.sendRequests() {
+		if req.GetOutputGrant() == nil {
+			t.Errorf("send %d carries no output grant", i)
+		}
+	}
+	if got := len(threads.sendRequests()); got != 2 {
+		t.Fatalf("SendMessage calls = %d, want 2", got)
+	}
+}
+
+// TestChatSignsOutputsDigest proves the CLI sends the dev grant as the ordered
+// threads.v1 output grant and signs the outputs digest of exactly that grant in
+// the message token.
 func TestChatSignsOutputsDigest(t *testing.T) {
 	t.Chdir(t.TempDir())
 	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
@@ -733,7 +780,6 @@ func TestChatSignsOutputsDigest(t *testing.T) {
 	cl := newClients(t, threads, &fakeRuns{events: runEvents()})
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = issuer.start(t)
-	cfg.OutputGrant = true
 
 	var out strings.Builder
 	if err := chat.Run(context.Background(), cfg,
@@ -1327,12 +1373,43 @@ func newExportStore(t *testing.T, files map[string][]byte) (*exportStore, string
 	return f, issuer.URL, []*v1.RunEvent{{Type: "RUN_FINISHED", PayloadJson: string(payload), Ts: ts}}
 }
 
-// exportConfig is testConfig with an output grant from issuer.
+// exportConfig is testConfig with the export test's issuer.
 func exportConfig(issuer string) chat.Config {
 	cfg := testConfig("http://api.test")
 	cfg.Issuer = issuer
-	cfg.OutputGrant = true
 	return cfg
+}
+
+// TestGetListsRecordedExports proves bare /get lists the last run's exports,
+// and /get <run> lists a remembered run, using both event forms that report
+// artifacts without duplicating an export reported by both.
+func TestGetListsRecordedExports(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const (
+		runID   = "0123456789abcdef0123456789abcdef"
+		artwork = `"name":"a.txt","key":"dev/s-test/grant/a.txt","size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`
+	)
+	events := []*v1.RunEvent{
+		{Type: "CUSTOM", PayloadJson: `{"name":"artifact.exported","artifacts":[{` + artwork + `}]}`},
+		{Type: "RUN_FINISHED", PayloadJson: `{"final":"exported","artifacts":[{` + artwork + `}],"new_messages":[]}`},
+	}
+	threads := &fakeThreads{runID: runID}
+	cl := newClients(t, threads, &fakeRuns{events: events})
+	var out strings.Builder
+	in := "export it\n/get\n/get " + runID + "\n/quit\n"
+	if err := chat.Run(context.Background(), testConfig("http://api.test"),
+		strings.NewReader(in), &out, cl); err != nil {
+		t.Fatalf("chat.Run: %v", err)
+	}
+	text := out.String()
+	if got := strings.Count(text, "exports for run "+runID); got != 2 {
+		t.Fatalf("run export headings = %d, want one for each listing:\n%s", got, text)
+	}
+	for _, want := range []string{"a.txt", "3 B", "sha256:ba7816bf8f01"} {
+		if got := strings.Count(text, want); got != 2 {
+			t.Errorf("listings contain %q %d times, want 2:\n%s", want, got, text)
+		}
+	}
 }
 
 // TestGetWritesFileAndRefusesOverwrite proves /get saves an export the run
@@ -1443,9 +1520,9 @@ func TestGetRefusesTamperedExport(t *testing.T) {
 	}
 }
 
-// TestGetWithoutGrantExplains proves /get without an output grant says why
-// there is nothing to fetch, and calls nothing.
-func TestGetWithoutGrantExplains(t *testing.T) {
+// TestGetWithoutRememberedExportExplains proves /get names the session as its
+// boundary when a run reported no matching export.
+func TestGetWithoutRememberedExportExplains(t *testing.T) {
 	t.Chdir(t.TempDir())
 	cl := newClients(t, &fakeThreads{}, &fakeRuns{events: runEvents()})
 	var out strings.Builder
@@ -1453,8 +1530,8 @@ func TestGetWithoutGrantExplains(t *testing.T) {
 		strings.NewReader("hi\n/get a.txt\n/quit\n"), &out, cl); err != nil {
 		t.Fatalf("chat.Run: %v", err)
 	}
-	if !strings.Contains(out.String(), "sends no output grant") {
-		t.Errorf("/get without a grant does not explain:\n%s", out.String())
+	if !strings.Contains(out.String(), `no export named "a.txt" in this session`) {
+		t.Errorf("/get without a remembered export does not explain:\n%s", out.String())
 	}
 }
 
@@ -1695,6 +1772,16 @@ func (f *inputIssuer) start(t *testing.T) string {
 		case r.Method == http.MethodPost && r.URL.Path == "/watch":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"token":"watch-token","expires_in":60}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/grant":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"url":       "https://s3.example/app-artifacts",
+				"fields":    map[string]string{"key": "dev/s-test/grant/${filename}", "policy": "policy"},
+				"max_bytes": 1 << 20,
+				"expires":   time.Now().Add(time.Hour).UTC().Truncate(time.Second),
+				"recipient": "age1testrecipient",
+				"identity":  "AGE-SECRET-KEY-TEST",
+			})
 		case r.Method == http.MethodPost && r.URL.Path == "/input":
 			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			if err != nil {

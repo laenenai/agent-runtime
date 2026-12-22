@@ -112,8 +112,6 @@ chat flags:
   --issuer URL          dev issuer that signs the dev app's objects (default http://127.0.0.1:18095)
   --tenant, --user      identity the signed objects name
   --space               space the thread belongs to (default dev)
-  --output-grant        send exports to the dev app's storage (default true;
-                        /get fetches them from there); =false sends none
 `)
 }
 
@@ -250,7 +248,6 @@ func chatCmd(args []string) error {
 	verbose := fs.Bool("verbose", false, "show tool arguments and live sandbox output")
 	yes := fs.Bool("yes", false, "approve every write tool without asking (for scripted runs)")
 	yesDestructive := fs.Bool("yes-destructive", false, "with --yes, also approve destructive tools by repeating their phrase")
-	outputGrant := fs.Bool("output-grant", true, "send each message with an output grant, the only way a run's exports reach the dev app's storage (and /get); --output-grant=false sends none")
 	inputURLs := fs.Bool("input-urls", false, "/attach uploads to the dev app's storage and sends a presigned link instead of the file")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -281,7 +278,6 @@ func chatCmd(args []string) error {
 			Verbose:        *verbose,
 			Yes:            *yes,
 			YesDestructive: *yesDestructive,
-			OutputGrant:    *outputGrant,
 			InputURLs:      *inputURLs,
 			Color:          colorEnabled(os.Stdout),
 		},
