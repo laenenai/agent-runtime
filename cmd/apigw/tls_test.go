@@ -321,3 +321,30 @@ func (p *gatewayTestPKI) httpClient(cert *tls.Certificate) *http.Client {
 		Timeout:   10 * time.Second,
 	}
 }
+
+// TestPartialTLSConfigRefused proves every incomplete combination of the three
+// TLS settings is refused in development and production alike, never treated
+// as plain HTTP or as TLS without client-certificate verification.
+func TestPartialTLSConfigRefused(t *testing.T) {
+	cases := []struct{ name, cert, key, ca string }{
+		{"cert only", "cert.pem", "", ""},
+		{"key only", "", "key.pem", ""},
+		{"ca only", "", "", "ca.pem"},
+		{"cert and key, no ca", "cert.pem", "key.pem", ""},
+		{"cert and ca, no key", "cert.pem", "", "ca.pem"},
+		{"key and ca, no cert", "", "key.pem", "ca.pem"},
+	}
+	for _, production := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/production=%v", tc.name, production), func(t *testing.T) {
+				t.Setenv("APIGW_TLS_CERT_FILE", tc.cert)
+				t.Setenv("APIGW_TLS_KEY_FILE", tc.key)
+				t.Setenv("APIGW_CLIENT_CA_FILE", tc.ca)
+				cfg, err := serverTLSConfigFromEnv(production)
+				if err == nil {
+					t.Fatalf("partial TLS settings accepted (config nil=%v)", cfg == nil)
+				}
+			})
+		}
+	}
+}
