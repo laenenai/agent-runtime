@@ -490,12 +490,11 @@ fi
 # The key is exported in a subshell and the binary exec'd, so it reaches the
 # runtime process's environment and no other child's.
 #
-# The runtime still reaches the ingress directly, not through the guard: it
-# resolves approval awakeables through /restate/awakeables (ApprovalDelivery,
-# the in-flight stopper) and calls Run/Cancel, Run/Abandon and
-# RunSignals/QueueState unsigned, all of which the guard refuses. It moves to
-# "$guard_url" once those calls are signed gates (R3 Task 16g) and the
-# awakeable resolves run inside Restate (open, see the 16h report).
+# The runtime still reaches the ingress directly, not through the guard, only
+# to resolve approval awakeables through /restate/awakeables (ApprovalDelivery
+# and the in-flight stopper). Its gate calls are all signed and forwardable.
+# It moves to "$guard_url" once the awakeable resolves run inside Restate
+# (open, see the 16h report).
 (
   # The runtime refuses to start with any Restate admin setting; a
   # RESTATE_ADMIN_* left in the developer's shell (for register.sh) is not
@@ -564,9 +563,9 @@ if ! await_port "${devissuer_addr##*:}" 30 devissuer; then
   echo "dev: the dev issuer did not listen on ${devissuer_addr} within 30s — see $logs/devissuer.log" >&2
   exit 1
 fi
-# apigw still reaches the ingress directly: it calls ApprovalDelivery/Deliver,
-# Run/Cancel, Thread/Settings, Thread/Capabilities and ThreadIndex/Owner
-# unsigned, which the guard refuses. It moves to "$guard_url" with R3 Task 16g.
+# apigw still reaches the ingress directly as a deployment choice: all of its
+# public calls now use signed gates, which the guard forwards. It can move to
+# "$guard_url" when the direct-ingress network path is retired.
 (
   export DEV_AUTH=true \
     LISTEN="$apigw_addr" \

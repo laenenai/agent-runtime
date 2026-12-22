@@ -377,8 +377,9 @@ tenant, owner, settings and capability snapshot in their input.
   `ThreadIndex/Claim` are ingress-private.** The gateway calls them only
   through the gate. A script that called them through the ingress must call
   the gate with an `apigw` caller token. `Thread/Settings`,
-  `Thread/Capabilities` and `ThreadIndex/Owner` (reads) stay public and
-  unsigned. **Re-register after upgrade.**
+  `Thread/Capabilities` and `ThreadIndex/Owner` (reads) are likewise
+  ingress-private behind the signed `ThreadGate` read handlers: every public
+  handler is signed. **Re-register after upgrade.**
 - **Deploy order: drain, runtime, register, then gateway.** No existing
   handler's journal changes: the Thread and ThreadIndex handlers keep their
   code, so an invocation already admitted to them before the deploy
@@ -401,9 +402,12 @@ tenant, owner, settings and capability snapshot in their input.
 - **Registry: only permitted pairs.** The runtime now refuses to start, in
   production and in development, with a caller registry that lists any
   (role, handler) pair outside the role's permitted set: `apigw` may be
-  listed for `RunSignalsGate/Transition`, `AppControl/Cancel`,
-  `AppControl/EndThread` and the five `ThreadGate` handlers;
-  `runtime-internal` for `RunSignalsGate/Transition`; `bridge` for nothing.
+  listed for 13 handlers (`RunSignalsGate/Transition`, both `AppControl`
+  handlers, all eight `ThreadGate` handlers, `RunGate/Cancel` and
+  `ApprovalDeliveryGate/Deliver`); `runtime-internal` for five
+  (`RunSignalsGate/Transition` and `QueueState`, `SandboxGate/StopCommand`,
+  and `RunGate/Cancel` and `Abandon`); `bridge` for two
+  (`SandboxGate/DeliverResult` and `GetAssignment`).
   An unknown handler is refused the same way. Remove any extra entries
   before upgrading.
 - **Ingress request-size limit.** Set the Restate ingress's

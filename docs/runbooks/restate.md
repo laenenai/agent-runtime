@@ -220,20 +220,19 @@ It refuses to start with any Restate admin setting in its environment.
 
 **What it forwards (default deny).** Only `POST /<Service>/<Handler>` for
 the public handlers of the runtime's registration that require a signed
-caller (`restatereg.GuardRoutes`: today `ThreadGate/*`,
-`RunSignalsGate/Transition`, `SandboxGate/*`, `AppControl/Cancel` and
-`AppControl/EndThread`), compared exactly: no query, no fragment, no escaped
+caller (`restatereg.GuardRoutes`: today `RunGate/*`, `ThreadGate/*`,
+`RunSignalsGate/*`, `ApprovalDeliveryGate/*`, `SandboxGate/*`,
+`AppControl/Cancel` and `AppControl/EndThread`; every public handler is
+signed), compared exactly: no query, no fragment, no escaped
 character. **No `/send` form**: it returns an invocation id to the caller and,
 with an `Idempotency-Key`, attaches to an earlier invocation without the gate
 running. The set is derived from the registration, never configured.
 `cmd/runtime` `TestIngressGuardRoutesAreTheSignedPublicHandlers` checks it
 against a route list written out by hand in the test (an independent
 oracle), with an empty list of exceptions (an exception needs Kin's written
-approval and its reason in that test file), and holds a shrink-only ratchet
-of the public handlers that are not yet signed gates (`ApprovalDelivery/
-Deliver`, `Run/Abandon`, `Run/Cancel`, `RunSignals/QueueState`,
-`Thread/Capabilities`, `Thread/Settings`, `ThreadIndex/Owner`; 16g empties
-it): a new public handler that is neither fails. **No `/restate/*` route is
+approval and its reason in that test file), and holds an empty shrink-only
+ratchet of unsigned public handlers: every public handler is a signed gate,
+and a new one outside the guard's routes fails. **No `/restate/*` route is
 forwarded**: not awakeables, signals, invocation, attach or output. A test or
 the CLI that needs the workflow-output read uses the direct ingress in dev or
 test only. `cmd/runtime` `TestNoRestateRoutesOutsideGuard` fails on any Go
@@ -282,18 +281,12 @@ the same variable) and trust only that CA; an `https` ingress without it
 refuses the start.
 
 **Who uses it today.** The bridge (only signed `SandboxGate` calls). **apigw
-and the runtime still use the direct ingress**, and network policy must admit
-them until:
-
-- R3 Task 16g signs their remaining public calls (`ApprovalDelivery/Deliver`,
-  `Run/Cancel`, `Run/Abandon`, `Thread/Settings`, `Thread/Capabilities`,
-  `ThreadIndex/Owner`, `RunSignals/QueueState`); the guard's routes follow the
-  registration, so they are forwarded once they are signed gates; and
-- the runtime's approval-awakeable resolves (`ApprovalDelivery/Deliver` and
-  the in-flight stopper call `/restate/awakeables/{id}/resolve`) move inside
-  Restate. That needs a decision; the guard never forwards them.
-
-Until then the index-1 cancel is reachable from those two workloads only.
+and the runtime still use the direct ingress**, but no unsigned public call
+holds them there: apigw can move to the guard without a registration change.
+The runtime still needs direct access for its approval-awakeable resolves
+(`/restate/awakeables/{id}/resolve`), until those move inside Restate. That
+needs a decision; the guard never forwards them, so network policy must
+continue to admit the runtime to the direct ingress until then.
 
 **Restate's side.** Restate 1.8.1 has no setting that restricts ingress
 paths. It can restrict where the ingress listens: `[ingress] bind-address`
