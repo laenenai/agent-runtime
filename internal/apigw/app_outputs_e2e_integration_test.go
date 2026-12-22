@@ -173,7 +173,6 @@ func startOutputWorld(t *testing.T, grants *outputgrant.Uploader) *outputWorld {
 		t.Fatalf("runrecord.Open: %v", err)
 	}
 	run := &agent.RunWorkflow{
-		Issuers:      anyIssuer{},
 		LLM:          llm.NewOpenAICompatible(llmSrv.URL, "test-key", nil),
 		Model:        e2eModel,
 		Models:       []string{e2eModel},

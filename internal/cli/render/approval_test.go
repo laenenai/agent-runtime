@@ -179,7 +179,7 @@ func TestApprovalEscapesDefaultIgnorableAndOddSpaces(t *testing.T) {
 
 func mustHash(t *testing.T, tool, args string) string {
 	t.Helper()
-	hash, err := appauth.ActionHash(tool, json.RawMessage(args))
+	hash, err := core.ActionHash(tool, json.RawMessage(args))
 	if err != nil {
 		t.Fatalf("ActionHash(%s): %v", args, err)
 	}

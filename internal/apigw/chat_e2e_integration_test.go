@@ -326,6 +326,9 @@ func TestChatCancelAndEndThroughDevNATS(t *testing.T) {
 	write("/end")
 	waitFor(t, &out, "thread had already ended")
 	write("/quit")
+	if err := inW.Close(); err != nil {
+		t.Fatalf("close chat input: %v", err)
+	}
 	select {
 	case err := <-done:
 		if err != nil {
