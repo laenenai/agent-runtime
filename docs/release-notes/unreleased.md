@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### The API gateway terminates TLS and bounds inbound requests (S-1/S-11)
+
+Production `apigw` now refuses to start without `APIGW_TLS_CERT_FILE`,
+`APIGW_TLS_KEY_FILE` and `APIGW_CLIENT_CA_FILE`. All three settings must be set
+together in every environment. Development with none of them keeps plain HTTP.
+The listener requires TLS 1.2 or newer (TLS 1.3 when available) and verifies any
+presented client certificate against the configured app-client CA without
+requiring a certificate for non-app documentation routes. App routes still
+enforce their issuer pin, now including the leaf certificate's validity period.
+See `docs/runbooks/apigw-tls.md` for rollout and certificate rotation.
+
+This implements the unsigned draft architecture's gateway TLS decision (O-6 in
+the current draft). **Owner sign-off is still required.**
+
+The gateway now bounds header reads, whole request reads, idle connections and
+header size, and rejects oversized request bodies before authentication. Its
+body allowance follows `MAX_DEV_FILE_BYTES`, so development's larger inline
+uploads remain supported. `WriteTimeout` remains deliberately unset because it
+would terminate long-lived `WatchRun` streams.
+
 ### `artctl chat` speaks the app protocol (R3 Task 12a)
 
 `artctl chat` was broken since `WatchRun` accepted only app watch tokens. It
