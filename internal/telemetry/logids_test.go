@@ -8,6 +8,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	otelattribute "go.opentelemetry.io/otel/attribute"
+	sdklogn "go.opentelemetry.io/otel/sdk/log"
 
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
@@ -46,6 +51,83 @@ func TestNoRunOrThreadIDsAboveDebug(t *testing.T) {
 			t.Errorf("%q is on the log allow-list", key)
 		}
 	}
+}
+
+// TestBoundGroupRunAndThreadIDsOnlyAtDebug verifies that With cannot install a
+// group on a sink before the record's level has filtered its run and thread ids.
+func TestBoundGroupRunAndThreadIDsOnlyAtDebug(t *testing.T) {
+	logLines := func(log *slog.Logger, runID, atID string) {
+		log = log.With(slog.Group("app", "run", runID, "at", atID, "reason", "bound-reason"))
+		log.Info("bound group info")
+		log.Warn("bound group warn")
+		log.Error("bound group error")
+	}
+
+	t.Run("stdout", func(t *testing.T) {
+		var buf bytes.Buffer
+		base := slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+		log := slog.New(telemetry.NewLogHandler(base))
+		logLines(log, "run-BOUNDSECRET1", "at_BOUNDSECRET2")
+
+		above := buf.String()
+		if strings.Contains(above, "BOUNDSECRET") {
+			t.Fatalf("a bound group above DEBUG carries a run or thread id: %s", above)
+		}
+		if got := strings.Count(above, `"reason":"bound-reason"`); got != 3 {
+			t.Errorf("bound reason appears on %d lines, want 3: %s", got, above)
+		}
+
+		buf.Reset()
+		log.With(slog.Group("app", "run", "run-ALLOWEDDEBUG1", "at", "at_ALLOWEDDEBUG2", "reason", "bound-reason")).Debug("bound group debug")
+		debug := buf.String()
+		for _, want := range []string{"run-ALLOWEDDEBUG1", "at_ALLOWEDDEBUG2", `"reason":"bound-reason"`} {
+			if !strings.Contains(debug, want) {
+				t.Errorf("the DEBUG line lost %s: %s", want, debug)
+			}
+		}
+	})
+
+	t.Run("OTLP", func(t *testing.T) {
+		exp := &captureLogExporter{}
+		provider := sdklogn.NewLoggerProvider(sdklogn.WithProcessor(sdklogn.NewSimpleProcessor(exp)))
+		prevProvider := otel.GetLoggerProvider()
+		otel.SetLoggerProvider(provider)
+		prevDefault := slog.Default()
+		t.Cleanup(func() {
+			slog.SetDefault(prevDefault)
+			otel.SetLoggerProvider(prevProvider)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = provider.Shutdown(ctx)
+		})
+		t.Setenv("OTEL_LOGS_EXPORTER", "otlp")
+		telemetry.InstallLogger("test")
+
+		logLines(slog.Default(), "run-BOUNDSECRET3", "at_BOUNDSECRET4")
+		records := exp.snapshot()
+		if len(records) != 3 {
+			t.Fatalf("got %d exported log records, want 3", len(records))
+		}
+		var above strings.Builder
+		reasons := 0
+		for i := range records {
+			records[i].WalkAttributes(func(kv otelattribute.KeyValue) bool {
+				above.WriteString(string(kv.Key))
+				value := kv.Value.String()
+				above.WriteString(value)
+				if strings.Contains(value, "bound-reason") {
+					reasons++
+				}
+				return true
+			})
+		}
+		if strings.Contains(above.String(), "BOUNDSECRET") {
+			t.Errorf("a bound group above DEBUG carries a run or thread id: %s", above.String())
+		}
+		if reasons != 3 {
+			t.Errorf("bound reason appears in %d records, want 3: %s", reasons, above.String())
+		}
+	})
 }
 
 // TestLegacyRunCorrelationOnlyAtDebug (R3 Task 16h, Kin): a legacy run's
@@ -103,5 +185,26 @@ func TestNoInvocationIDTextAboveDebug(t *testing.T) {
 	log.Debug("vm{restate.invocation.id=inv_1SECRETdebug}")
 	if !strings.Contains(buf.String(), "inv_1SECRETdebug") {
 		t.Errorf("the DEBUG line lost the invocation id: %s", buf.String())
+	}
+}
+
+func TestNoInvocationIDInsideGroupAboveDebug(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	log.With(slog.Group("app", "reason", "inv_1BOUNDSECRET")).Info("bound group")
+	log.Info("record group", slog.Group("app", "reason", "inv_1RECORDSECRET"))
+
+	above := buf.String()
+	if strings.Contains(above, "SECRET") {
+		t.Fatalf("a group above DEBUG carries an invocation id: %s", above)
+	}
+	if got := strings.Count(above, `"reason":`); got != 2 {
+		t.Errorf("the redacted group members were dropped: %s", above)
+	}
+
+	buf.Reset()
+	log.Debug("debug group", slog.Group("app", "reason", "inv_1DEBUGSECRET"))
+	if !strings.Contains(buf.String(), "inv_1DEBUGSECRET") {
+		t.Errorf("the DEBUG group lost the invocation id: %s", buf.String())
 	}
 }

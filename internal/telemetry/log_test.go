@@ -70,6 +70,38 @@ func TestLogHandlerAddsIDs(t *testing.T) {
 	}
 }
 
+func TestLogHandlerPreservesWithGroupComposition(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(&buf, nil)))
+	logger.With("app", "kin").WithGroup("request").Info("hello", "reason", "r")
+
+	fields := decodeLogLine(t, buf.Bytes())
+	if got := fields["app"]; got != "kin" {
+		t.Errorf("app = %v, want a top-level %q", got, "kin")
+	}
+	group, ok := fields["request"].(map[string]any)
+	if !ok {
+		t.Fatalf("request = %v, want a group", fields["request"])
+	}
+	if _, ok := group["app"]; ok {
+		t.Errorf("an attribute bound before WithGroup moved into the group: %v", fields)
+	}
+	if got := group["reason"]; got != "r" {
+		t.Errorf("request.reason = %v, want %q", got, "r")
+	}
+}
+
+func TestLogHandlerNonComparableAttr(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(&buf, nil)))
+	logger.Info("hello", slog.Any("app", []string{"kin"}))
+
+	fields := decodeLogLine(t, buf.Bytes())
+	if _, ok := fields["app"]; !ok {
+		t.Errorf("the allowed non-comparable attribute was dropped: %v", fields)
+	}
+}
+
 func TestLogHandlerNoSpan(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(&buf, nil)))
