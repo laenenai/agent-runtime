@@ -349,6 +349,7 @@ func MetricNames() []string {
 		"agentruntime.signals.attempts",
 		"agentruntime.callerauth.verify",
 		"agentruntime.sandbox.signal_refused",
+		"agentruntime.sandbox.backstop_sweep.errors",
 		// The observable ops gauges (RegisterOpsGauges).
 		"agentruntime.runs.in_progress",
 		"agentruntime.approvals.pending",

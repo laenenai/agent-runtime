@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
+	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
 
 // Backstop sweep defaults (R3 Task 16g, item 6).
@@ -22,6 +25,9 @@ const (
 	BackstopSweepMaxDeletes = 500
 	// BackstopSweepMaxBuckets bounds the tenant workspaces one pass lists.
 	BackstopSweepMaxBuckets = 2000
+	// BackstopSweepMaxObjectsPerBucket bounds one bucket's object batch. The
+	// JetStream version in use has no prefix-filtered object List operation.
+	BackstopSweepMaxObjectsPerBucket = 10000
 	// BackstopSweepBudget bounds one pass's wall time.
 	BackstopSweepBudget = time.Minute
 	// backstopRestoreWindow is how long after it was written a backstop
@@ -67,14 +73,20 @@ type BackstopSweeper struct {
 	// MaxAge is the archive age past which it is deleted; zero is
 	// BackstopMaxAge().
 	MaxAge time.Duration
-	// MaxDeletes, MaxBuckets, Budget and Interval bound and pace the passes;
-	// zero is the package default.
-	MaxDeletes int
-	MaxBuckets int
-	Budget     time.Duration
-	Interval   time.Duration
+	// MaxDeletes, MaxBuckets, MaxObjectsPerBucket, Budget and Interval bound
+	// and pace the passes; zero is the package default.
+	MaxDeletes          int
+	MaxBuckets          int
+	MaxObjectsPerBucket int
+	Budget              time.Duration
+	Interval            time.Duration
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// Errors counts failed per-bucket operations. Its zero value discards them.
+	Errors telemetry.BackstopSweepErrorsCounter
+
+	cursorMu     sync.Mutex
+	bucketCursor string
 }
 
 // IsBackstopArchive reports whether name is a backstop archive's object
@@ -93,6 +105,8 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 	if s.JS == nil || s.Leader == nil || !s.Leader() {
 		return 0, nil
 	}
+	s.cursorMu.Lock()
+	defer s.cursorMu.Unlock()
 	now := time.Now
 	if s.Now != nil {
 		now = s.Now
@@ -104,6 +118,7 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 	cutoff := now().Add(-maxAge)
 	maxDeletes := orDefaultInt(s.MaxDeletes, BackstopSweepMaxDeletes)
 	maxBuckets := orDefaultInt(s.MaxBuckets, BackstopSweepMaxBuckets)
+	maxObjects := orDefaultInt(s.MaxObjectsPerBucket, BackstopSweepMaxObjectsPerBucket)
 	budget := s.Budget
 	if budget <= 0 {
 		budget = BackstopSweepBudget
@@ -114,12 +129,29 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 	var buckets []string
 	names := s.JS.ObjectStoreNames(ctx)
 	for name := range names.Name() {
-		if natsx.IsWorkspaceBucket(name) && len(buckets) < maxBuckets {
+		if natsx.IsWorkspaceBucket(name) {
 			buckets = append(buckets, name)
 		}
 	}
 	if err := names.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return 0, fmt.Errorf("session: backstop sweep: list buckets: %w", err)
+	}
+	sort.Strings(buckets)
+	if len(buckets) > 0 {
+		start := 0
+		if s.bucketCursor != "" {
+			start = sort.SearchStrings(buckets, s.bucketCursor)
+			if start == len(buckets) {
+				start = 0
+			}
+		}
+		count := min(maxBuckets, len(buckets))
+		selected := make([]string, count)
+		for i := range selected {
+			selected[i] = buckets[(start+i)%len(buckets)]
+		}
+		s.bucketCursor = buckets[(start+count)%len(buckets)]
+		buckets = selected
 	}
 	deleted := 0
 	for _, bucket := range buckets {
@@ -128,11 +160,18 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 		}
 		store, err := s.JS.ObjectStore(ctx, bucket)
 		if err != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
 			continue
 		}
 		infos, err := store.List(ctx)
 		if err != nil {
+			if !errors.Is(err, jetstream.ErrNoObjectsFound) {
+				s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			}
 			continue
+		}
+		if len(infos) > maxObjects {
+			infos = infos[:maxObjects]
 		}
 		for _, info := range infos {
 			if deleted >= maxDeletes || ctx.Err() != nil {
@@ -141,8 +180,11 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 			if info == nil || !IsBackstopArchive(info.Name) || !info.ModTime.Before(cutoff) {
 				continue
 			}
-			if err := store.Delete(ctx, info.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
-				continue
+			if err := store.Delete(ctx, info.Name); err != nil {
+				if !errors.Is(err, jetstream.ErrObjectNotFound) {
+					s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+					continue
+				}
 			}
 			deleted++
 		}

@@ -430,7 +430,9 @@ func run() error {
 	// Backstop archives no Ensure restored (R3 Task 16g): the lease holder
 	// deletes those older than the sandbox maximum lifetime plus a day, hourly
 	// and bounded per pass.
-	go (&session.BackstopSweeper{JS: js, Leader: repairer.Holding}).Run(ctx)
+	go (&session.BackstopSweeper{
+		JS: js, Leader: repairer.Holding, Errors: telemetry.NewBackstopSweepErrorsCounter(nil),
+	}).Run(ctx)
 	ops := &opsgauges.Scanner{
 		Runs:      records,
 		Records:   records,

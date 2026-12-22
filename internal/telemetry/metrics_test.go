@@ -74,6 +74,7 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.SignalAttempts.Add(ctx, app, telemetry.SignalKindApprovalRequested, telemetry.SignalAttemptApplied)
 	m.CallerAuthVerify.Add(ctx, telemetry.CallerAuthOK)
 	m.SandboxSignalRefused.Add(ctx, telemetry.SignalUndecodable)
+	telemetry.NewBackstopSweepErrorsCounter(nil).Add(ctx, telemetry.BackstopSweepOpenBucket)
 	registerOps(t, opsSnapshotFor(app))
 	registerRestate(t, restateSnapshot())
 }
@@ -163,6 +164,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.signals.attempts":                 {"", []string{"app", "kind", "outcome"}},
 		"agentruntime.callerauth.verify":                {"", []string{"outcome"}},
 		"agentruntime.sandbox.signal_refused":           {"", []string{"reason"}},
+		"agentruntime.sandbox.backstop_sweep.errors":    {"", []string{"reason"}},
 		"agentruntime.runs.in_progress":                 {"", []string{"age", "app"}},
 		"agentruntime.approvals.pending":                {"", []string{"age", "app"}},
 		"agentruntime.runs.held":                        {"", []string{"age", "app"}},
