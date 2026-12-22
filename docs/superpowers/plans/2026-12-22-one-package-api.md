@@ -179,6 +179,23 @@ The person path: Dex in dev, device-code login for `artctl`, the IdP token accep
 - [ ] **Step 4: Run** the same commands; expect PASS.
 - [ ] **Step 5: Commit** `feat(ops): OIDC operator login with Dex in dev; cert break-glass kept (E-6)`
 
+### Task 8b: rename devissuer to devapp (owner decision, 2026-12-22)
+
+The dev fixture's name should say what it stands in for — the app — not one of its roles (holding the issuer's keys) and not something that collides with the dev IdP (Dex, Task 8). Mechanical rename, one commit, DeepSeek tier.
+
+**Files:**
+- Move: `cmd/devissuer` → `cmd/devapp` (`git mv`; package and type names follow: `devissuer` → `devapp`, `devIssuer` → `devApp`); its tests move with it
+- Modify: every tracked reference — `scripts/dev.sh`, the dev compose service and config under `deploy/dev/`, `README.md` (pieces table, dev sections), `docs/api/guide.md`, `mise.toml` dev tasks, `internal/cli/chat` error strings that name the issuer, the ES256 key filename (`devissuer-es256.key` → `devapp-es256.key`; dev data is reset via `mise run dev:reset`, no migration — the one-protocol precedent)
+- Do NOT touch: release-notes and contract history mentions (history stays true to what shipped), and anything under `docs/contracts/`
+- Test: no new tests — a rename is compile- and suite-gated, with a grep proving zero `devissuer` references remain outside history files
+
+**Interfaces:**
+- The binary serves the same endpoints on the same port; only names change. Chat's `cfg.Issuer` default stays `http://127.0.0.1:18095`.
+
+- [ ] **Step 1: Grep** for `devissuer`, `devIssuer`, `DEV_ISSUER` and `devissuer-es256` across tracked files; list every hit that is not history.
+- [ ] **Step 2: Rename** with `git mv` and fix every non-history hit; run `mise exec -- go test ./cmd/devapp/... ./internal/cli/...`, then the full `./internal/... ./cmd/...` once; `mise run fmt && mise run lint`.
+- [ ] **Step 3: Grep again** — zero non-history hits — then commit `refactor(dev): devissuer becomes devapp — the fixture that plays the app (E-6)`
+
 ### Task 9: docs and the R3 re-base
 
 **Files:**
@@ -192,4 +209,4 @@ The person path: Dex in dev, device-code login for `artctl`, the IdP token accep
 
 ## Order
 
-Task 1 (independent, may start now) → 3 → 2 → 4 → 5 → 6 → 7 → 8 → 9. Task 3 runs **before** the merge because two services named `ThreadService` cannot share package `laenenai.agentruntime.v1`: the legacy service must be gone (with `GetArtifact` moved to `RunService`) first. Tasks 6 and 7 are independent of each other and may interleave after 5; 8 after 1; 9 last.
+Task 1 (independent, may start now) → 3 → 2 → 4 → 5 → 6 → 7 → 8 → 8b → 9. Task 3 runs **before** the merge because two services named `ThreadService` cannot share package `laenenai.agentruntime.v1`: the legacy service must be gone (with `GetArtifact` moved to `RunService`) first. Task 8b (owner decision, 2026-12-22: rename devissuer to devapp) runs after 8 — Tasks 3 and 5 edit devissuer and must not race it — and before 9, so the docs write the final name. Tasks 6 and 7 are independent of each other and may interleave after 5; 8 after 1; 9 last.
