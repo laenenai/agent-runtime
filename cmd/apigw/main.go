@@ -11,9 +11,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -67,6 +70,14 @@ func run() error {
 
 	natsURL := envOr("NATS_URL", nats.DefaultURL)
 	listen := envOr("LISTEN", ":8088")
+	production, err := productionEnv()
+	if err != nil {
+		return err
+	}
+	tlsConfig, err := serverTLSConfigFromEnv(production)
+	if err != nil {
+		return err
+	}
 	ingress := os.Getenv("RESTATE_INGRESS")
 	if ingress == "" {
 		return errors.New("apigw: RESTATE_INGRESS is required")
@@ -141,10 +152,6 @@ func run() error {
 		return fmt.Errorf("apigw: jetstream: %w", err)
 	}
 	if appIssuersFile != "" {
-		production, err := productionEnv()
-		if err != nil {
-			return err
-		}
 		app, err = appauth.LoadIssuersFromKV(ctx, js, production)
 		if err != nil {
 			return fmt.Errorf("apigw: app issuers: %w", err)
@@ -251,14 +258,14 @@ func run() error {
 		js,
 		&restatex.Ingress{BaseURL: ingress, HC: ingressHC, Caller: callerSigner},
 	)
-	httpSrv := &http.Server{
-		Addr:              listen,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
+	httpSrv := newHTTPServer(listen, handler, tlsConfig)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", listen)
+	if err != nil {
+		return fmt.Errorf("apigw: listen: %w", err)
 	}
 	errCh := make(chan error, 1)
-	go func() { errCh <- httpSrv.ListenAndServe() }()
-	slog.Info("apigw: listening", "addr", listen, "dev_auth", devAuth, "models", len(models),
+	go func() { errCh <- serve(httpSrv, listener) }()
+	slog.Info("apigw: listening", "addr", listen, "tls", tlsConfig != nil, "dev_auth", devAuth, "models", len(models),
 		"docs", docs, "issuers", app != nil)
 
 	select {
@@ -279,6 +286,73 @@ func run() error {
 		}
 		return nil
 	}
+}
+
+const (
+	gatewayReadHeaderTimeout = 10 * time.Second
+	gatewayReadTimeout       = 2 * time.Minute
+	gatewayIdleTimeout       = 2 * time.Minute
+	gatewayMaxHeaderBytes    = 32 << 10
+)
+
+// serverTLSConfigFromEnv loads apigw's optional TLS listener. Production needs
+// the server pair and the CA that issues app client certificates. A partial TLS
+// configuration is an error in every environment rather than a silent fallback
+// to plain HTTP or unverified client certificates.
+func serverTLSConfigFromEnv(production bool) (*tls.Config, error) {
+	certFile := os.Getenv("APIGW_TLS_CERT_FILE")
+	keyFile := os.Getenv("APIGW_TLS_KEY_FILE")
+	clientCAFile := os.Getenv("APIGW_CLIENT_CA_FILE")
+	if certFile == "" && keyFile == "" && clientCAFile == "" {
+		if production {
+			return nil, errors.New("apigw: production requires APIGW_TLS_CERT_FILE, APIGW_TLS_KEY_FILE and APIGW_CLIENT_CA_FILE")
+		}
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" || clientCAFile == "" {
+		return nil, errors.New("apigw: APIGW_TLS_CERT_FILE, APIGW_TLS_KEY_FILE and APIGW_CLIENT_CA_FILE must be set together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("apigw: cannot load the TLS certificate and key: %w", err)
+	}
+	clientCAPEM, err := os.ReadFile(clientCAFile) //nolint:gosec // the operator's own setting
+	if err != nil {
+		return nil, fmt.Errorf("apigw: cannot read APIGW_CLIENT_CA_FILE: %w", err)
+	}
+	clientCAs := x509.NewCertPool()
+	if !clientCAs.AppendCertsFromPEM(clientCAPEM) {
+		return nil, errors.New("apigw: APIGW_CLIENT_CA_FILE holds no certificates")
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientCAs:    clientCAs,
+	}, nil
+}
+
+// newHTTPServer bounds request reading, connection idling and header size.
+// WriteTimeout stays unset: it is a whole-response deadline and would cut off a
+// healthy long-lived WatchRun stream.
+func newHTTPServer(listen string, handler http.Handler, tlsConfig *tls.Config) *http.Server {
+	return &http.Server{
+		Addr:              listen,
+		Handler:           handler,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: gatewayReadHeaderTimeout,
+		ReadTimeout:       gatewayReadTimeout,
+		IdleTimeout:       gatewayIdleTimeout,
+		MaxHeaderBytes:    gatewayMaxHeaderBytes,
+	}
+}
+
+// serve runs the listener with TLS when it was configured, plain HTTP otherwise.
+func serve(srv *http.Server, listener net.Listener) error {
+	if srv.TLSConfig != nil {
+		return srv.ServeTLS(listener, "", "")
+	}
+	return srv.Serve(listener)
 }
 
 // productionEnv reads RUNTIME_ENV. An unknown value is a start-up error, not a
