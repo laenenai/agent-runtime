@@ -28,13 +28,12 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/cli/chat"
-	controlcli "github.com/laenenai/agent-runtime/internal/cli/control"
 	"github.com/laenenai/agent-runtime/internal/modelkeys"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	controlcli "github.com/laenenai/agent-runtime/internal/opscli/control"
 	"github.com/laenenai/agent-runtime/internal/opscli/issuers"
 	toolscli "github.com/laenenai/agent-runtime/internal/opscli/tools"
 	"github.com/laenenai/agent-runtime/sdk/go/client"
-	v1connect "github.com/laenenai/agent-runtime/sdk/go/gen/laenenai/agentruntime/v1/agentruntimev1connect"
 )
 
 func main() {
@@ -101,12 +100,13 @@ tenancy-tag commands (OPENBAO_ADDR and an operator OPENBAO_TOKEN):
   artctl tenancy-tag rotate   write a new version; new tags carry tm<v+1>_
   The secret's value is generated in OpenBao's request and never printed.
 
-control commands:
+control commands (laenenai.agentruntime.ops.v1.SwitchService; the gateway
+authenticates the operator from its OPERATORS_FILE registry — in development a
+loopback caller needs no certificate, production requires the pinned one):
   artctl kill <tool|skill|model> <name> [--tenant T] --reason R [--for D]
   artctl kill runs [--tenant T] --reason R [--for D]
   artctl resume <tool|skill|model|runs> [name] [--tenant T]
   artctl controls [--tenant T]
-  --role (default platform-admin) sets X-Role for development
 
 chat flags:
   --issuer URL          dev issuer that signs the dev app's objects (default http://127.0.0.1:18095)
@@ -220,7 +220,12 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// controlCmd runs one ControlService command with a bounded request context.
+// controlCmd runs one ops SwitchService command with a bounded request context.
+// The operator's identity is the gateway's to decide (its pinned operator
+// registry, or the loopback development rule), so the client sends no
+// credential of its own. The dial comes from the control package: the ops
+// client is the operator surface's, not the app SDK's, so artctl's app side
+// never imports it.
 func controlCmd(
 	args []string,
 	command func(context.Context, controlcli.Config, []string, io.Writer, controlcli.Dial) error,
@@ -230,10 +235,7 @@ func controlCmd(
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	dial := func(base string) controlcli.Client {
-		return v1connect.NewControlServiceClient(hc, base)
-	}
-	return command(ctx, controlcli.Config{}, args, os.Stdout, dial)
+	return command(ctx, controlcli.Config{}, args, os.Stdout, controlcli.NewDial(hc))
 }
 
 // chatCmd runs the interactive client against the gateway.

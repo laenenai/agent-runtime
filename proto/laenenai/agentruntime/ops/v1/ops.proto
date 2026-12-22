@@ -1,0 +1,109 @@
+// The operator surface of the runtime: the kill switches, served as
+// laenenai.agentruntime.ops.v1.SwitchService. The runtime owns this file
+// outright — it has no mirror in docs/contracts (the contract keeps the
+// operator switches runtime-local, README §10) and no place in the app SDK.
+//
+// The messages are the control block of laenenai/agentruntime/v1/runtime.proto
+// with their field numbers preserved, so a switch written through either
+// service is the same switch in the same store. The caller is an operator
+// (artctl kill/resume/controls, later the operator console), authenticated by
+// the gateway's pinned operator certificates: a client certificate pinned in
+// the operator registry, or — only on a non-production deployment — a
+// loopback peer without one. No run token reaches this service and no request
+// field names the caller's scope.
+syntax = "proto3";
+
+package laenenai.agentruntime.ops.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1;opsv1";
+
+// SwitchService is the operator's kill switch: it stops and resumes a tool,
+// skill, model or every run, globally or for one tenant, and lists the
+// switches in force.
+service SwitchService {
+  // Stop sets a switch. The reason is required and is shown to the model and
+  // the user.
+  rpc Stop(StopRequest) returns (StopResponse);
+  // Resume removes a switch.
+  rpc Resume(ResumeRequest) returns (ResumeResponse);
+  // List returns the active switches for the requested scope.
+  rpc List(ListRequest) returns (ListResponse);
+}
+
+// StopRequest sets one switch.
+message StopRequest {
+  // Kind is tool, skill, model or runs.
+  string kind = 1;
+  // Name is the tool, skill or model name. It is empty for runs.
+  string name = 2;
+  // Tenant scopes the switch. Empty means global.
+  string tenant = 3;
+  // Reason says why the switch was set. It is required and at most 200
+  // characters.
+  string reason = 4;
+  // DurationSec expires the switch after this many seconds. Zero means no
+  // expiry; the server caps it at 30 days.
+  int64 duration_sec = 5;
+  // Issuer names the app whose tenant key the switch is stored under. Required
+  // when Tenant is non-empty: the switch is keyed by (issuer, tenant), never
+  // the raw tenant alone. It must name an issuer the gateway trusts.
+  string issuer = 6;
+}
+
+// StopResponse is empty: the switch is in the control store.
+message StopResponse {}
+
+// ResumeRequest removes one switch.
+message ResumeRequest {
+  // Kind is tool, skill, model or runs.
+  string kind = 1;
+  // Name is the tool, skill or model name. It is empty for runs.
+  string name = 2;
+  // Tenant scopes the switch. Empty means global.
+  string tenant = 3;
+  // Issuer names the app whose tenant key the switch is stored under. Required
+  // when Tenant is non-empty, for the same reason a stop needs it.
+  string issuer = 4;
+}
+
+// ResumeResponse is empty: the switch is gone.
+message ResumeResponse {}
+
+// ListRequest asks for the switches in force.
+message ListRequest {
+  // Tenant scopes the answer. Empty means the global scope.
+  string tenant = 1;
+  // Issuer names the app whose tenant key the requested tenant's switches are
+  // stored under. Required when Tenant is non-empty, for the same reason a
+  // stop needs it.
+  string issuer = 2;
+}
+
+// ListResponse carries the active switches.
+message ListResponse {
+  // Switches are the global switches plus the requested tenant's, sorted by
+  // scope, kind and name.
+  repeated Switch switches = 1;
+}
+
+// Switch is one switch in force. It mirrors controls.Switch.
+message Switch {
+  // Kind is tool, skill, model or runs.
+  string kind = 1;
+  // Name is the tool, skill or model name. It is empty for runs.
+  string name = 2;
+  // Tenant is the scope; empty means global.
+  string tenant = 3;
+  // State is "stopped".
+  string state = 4;
+  // Reason is why the switch was set.
+  string reason = 5;
+  // By identifies who set it.
+  string by = 6;
+  // At is when it was set.
+  google.protobuf.Timestamp at = 7;
+  // Until is when it expires. Absent means it does not.
+  google.protobuf.Timestamp until = 8;
+}

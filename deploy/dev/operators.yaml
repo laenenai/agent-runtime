@@ -1,0 +1,14 @@
+# The development operator registry for ops.v1.SwitchService (the kill
+# switches, artctl kill/resume/controls). One operator with no
+# client_cert_sha256: the gateway's loopback no-certificate rule (design D10)
+# makes it the identity of a dev artctl on this machine, so dev needs zero
+# setup. Production refuses an unpinned operator and refuses to start without
+# this file; a production entry pins the operator's client certificate:
+#
+# operators:
+#   - name: oncall
+#     client_cert_sha256: <hex sha-256 of the operator client certificate>
+#     platform_admin: true
+operators:
+  - name: dev
+    platform_admin: true

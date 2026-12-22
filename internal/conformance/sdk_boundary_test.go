@@ -2,10 +2,12 @@ package conformance_test
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -112,24 +114,83 @@ func TestRuntimeImportsOnlySDKCore(t *testing.T) {
 	}
 }
 
-// TestNoProtoRegisteredTwice proves no binary or test binary links both the
-// root module's generated code and the SDK's: they register the same proto
-// files, and a second registration panics at init.
+// protoFilesOfGenTree maps each generated package of one gen tree (tree, under
+// the repository root) to the proto files its *.pb.go files say they register,
+// read from protoc-gen-go's `source:` line. Packages without a .pb.go (the
+// generated Connect clients) register nothing and stay absent. A .pb.go with
+// no scannable source line fails the scan: the test's decision must rest on
+// the real registration, never on a guess.
+func protoFilesOfGenTree(t *testing.T, root, tree, importPrefix string) map[string]map[string]struct{} {
+	t.Helper()
+	out := map[string]map[string]struct{}{}
+	err := filepath.WalkDir(filepath.Join(root, tree), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".pb.go") {
+			return nil
+		}
+		body, err := os.ReadFile(path) //nolint:gosec // the repository's own generated file
+		if err != nil {
+			return err
+		}
+		var sources []string
+		for _, line := range strings.Split(string(body), "\n") {
+			if src, ok := strings.CutPrefix(strings.TrimSpace(line), "// source: "); ok {
+				sources = append(sources, strings.TrimSpace(src))
+			}
+		}
+		if len(sources) == 0 {
+			return fmt.Errorf("%s: no protoc-gen-go source line", path)
+		}
+		rel, err := filepath.Rel(filepath.Join(root, tree), filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		pkg := importPrefix + "/" + filepath.ToSlash(rel)
+		if out[pkg] == nil {
+			out[pkg] = map[string]struct{}{}
+		}
+		for _, src := range sources {
+			out[pkg][src] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan the generated tree %s: %v", tree, err)
+	}
+	return out
+}
+
+// TestNoProtoRegisteredTwice proves no binary or test binary registers one
+// proto file through both generated trees: the root module's and the SDK's
+// gen packages each register the files they were generated from, and a second
+// registration of the same file panics at init. Linking both trees is safe
+// exactly when their file sets are disjoint — the operator surface ops.v1 is
+// root-only by design (D3/D10) — so the check is per proto file, not per
+// tree.
 func TestNoProtoRegisteredTwice(t *testing.T) {
 	root := filepath.Join("..", "..")
+	rootFiles := protoFilesOfGenTree(t, root, filepath.Join("gen", "go"), rootGen)
+	sdkFiles := protoFilesOfGenTree(t, root, filepath.Join("sdk", "go", "gen"), sdkGen)
 	for pkg, closures := range listWithDeps(t, root) {
 		for _, deps := range closures {
-			var rootDep, sdkDep string
+			registrations := map[string]string{} // proto file -> the tree that linked it
 			for _, dep := range deps {
+				files, tree := rootFiles, "root"
 				switch {
 				case hasPrefixPath(dep, rootGen):
-					rootDep = dep
 				case hasPrefixPath(dep, sdkGen):
-					sdkDep = dep
+					files, tree = sdkFiles, "sdk"
+				default:
+					continue
 				}
-			}
-			if rootDep != "" && sdkDep != "" {
-				t.Errorf("%s links both %s and %s; the same protos would register twice", pkg, rootDep, sdkDep)
+				for file := range files[dep] {
+					if prev, dup := registrations[file]; dup && prev != tree {
+						t.Errorf("%s links proto file %s from both gen trees; it would register twice", pkg, file)
+					}
+					registrations[file] = tree
+				}
 			}
 		}
 	}

@@ -39,7 +39,10 @@ plugins:
       - laenenai.tools.v1
   # The OpenAPI 3.1 document of the public API, served by apigw at /docs: every
   # Connect service package internal/apigw/server.go registers. The tool protos
-  # are MCP tools, not this API. strategy all hands every file to one
+  # are MCP tools, not this API. laenenai.agentruntime.ops.v1 (SwitchService) is
+  # mounted but deliberately absent: it is the operator surface, owned by the
+  # runtime with no contract mirror, and it never appears in the app SDK or the
+  # public reference (design D3/D10). strategy all hands every file to one
   # invocation, so `path` writes a single document instead of one per proto
   # file.
   - local: protoc-gen-connect-openapi
