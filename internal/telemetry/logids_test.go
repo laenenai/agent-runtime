@@ -130,6 +130,143 @@ func TestBoundGroupRunAndThreadIDsOnlyAtDebug(t *testing.T) {
 	})
 }
 
+// TestGroupedRunAndThreadIDsOnlyAtDebug verifies that filtering reaches ids in
+// attributes bound after WithGroup and in arbitrarily nested groups, whether
+// those groups are bound with With or attached to the record.
+func TestGroupedRunAndThreadIDsOnlyAtDebug(t *testing.T) {
+	tests := []struct {
+		name         string
+		above        func(log *slog.Logger, runID, atID string)
+		debug        func(log *slog.Logger, runID, atID string)
+		aboveReasons int
+	}{
+		{
+			name: "WithGroup",
+			above: func(log *slog.Logger, runID, atID string) {
+				bound := log.WithGroup("req").With("run", runID, "at", atID, "reason", "r")
+				bound.Info("x")
+				bound.Warn("x")
+				bound.Error("x")
+				log = log.WithGroup("req")
+				log.Info("x", "run", runID)
+				log.Warn("x", "run", runID)
+				log.Error("x", "run", runID)
+			},
+			debug: func(log *slog.Logger, runID, atID string) {
+				log.WithGroup("req").With("run", runID, "at", atID, "reason", "r").Debug("x")
+				log.WithGroup("req").Debug("x", "run", runID)
+			},
+			aboveReasons: 3,
+		},
+		{
+			name: "nested groups",
+			above: func(log *slog.Logger, runID, atID string) {
+				group := func() slog.Attr {
+					return slog.Group("outer", slog.Group("inner", "run", runID, "at", atID), "reason", "r")
+				}
+				bound := log.With(group())
+				bound.Info("x")
+				bound.Warn("x")
+				bound.Error("x")
+				log.Info("x", group())
+				log.Warn("x", group())
+				log.Error("x", group())
+			},
+			debug: func(log *slog.Logger, runID, atID string) {
+				group := func() slog.Attr {
+					return slog.Group("outer", slog.Group("inner", "run", runID, "at", atID), "reason", "r")
+				}
+				log.With(group()).Debug("x")
+				log.Debug("x", group())
+			},
+			aboveReasons: 6,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Run("stdout", func(t *testing.T) {
+				var buf bytes.Buffer
+				base := slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+				log := slog.New(telemetry.NewLogHandler(base))
+				runID, atID := "run-GROUPSECRET1", "at_GROUPSECRET2"
+
+				tt.above(log, runID, atID)
+				above := buf.String()
+				if got := strings.Count(above, "\n"); got != 6 {
+					t.Fatalf("got %d lines above DEBUG, want 6: %s", got, above)
+				}
+				buf.Reset()
+				tt.debug(log, runID, atID)
+				debug := buf.String()
+				if got := strings.Count(debug, "\n"); got != 2 {
+					t.Fatalf("got %d DEBUG lines, want 2: %s", got, debug)
+				}
+				assertGroupedIDsOnlyAtDebug(t, above, debug, runID, atID, tt.aboveReasons)
+			})
+
+			t.Run("OTLP", func(t *testing.T) {
+				exp := &captureLogExporter{}
+				provider := sdklogn.NewLoggerProvider(sdklogn.WithProcessor(sdklogn.NewSimpleProcessor(exp)))
+				prevProvider := otel.GetLoggerProvider()
+				otel.SetLoggerProvider(provider)
+				prevDefault := slog.Default()
+				t.Cleanup(func() {
+					slog.SetDefault(prevDefault)
+					otel.SetLoggerProvider(prevProvider)
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					_ = provider.Shutdown(ctx)
+				})
+				t.Setenv("OTEL_LOGS_EXPORTER", "otlp")
+				telemetry.InstallLogger("test")
+				runID, atID := "run-GROUPSECRET3", "at_GROUPSECRET4"
+
+				tt.above(slog.Default(), runID, atID)
+				records := exp.snapshot()
+				if len(records) != 6 {
+					t.Fatalf("got %d exported records above DEBUG, want 6", len(records))
+				}
+				var above strings.Builder
+				writeOTLPAttrs(&above, records)
+				tt.debug(slog.Default(), runID, atID)
+				records = exp.snapshot()
+				if len(records) != 8 {
+					t.Fatalf("got %d exported records after DEBUG, want 8", len(records))
+				}
+				var debug strings.Builder
+				writeOTLPAttrs(&debug, records[6:])
+				assertGroupedIDsOnlyAtDebug(t, above.String(), debug.String(), runID, atID, tt.aboveReasons)
+			})
+		})
+	}
+}
+
+func writeOTLPAttrs(out *strings.Builder, records []sdklogn.Record) {
+	for i := range records {
+		records[i].WalkAttributes(func(kv otelattribute.KeyValue) bool {
+			out.WriteString(string(kv.Key))
+			out.WriteString(kv.Value.String())
+			return true
+		})
+	}
+}
+
+func assertGroupedIDsOnlyAtDebug(t *testing.T, above, debug, runID, atID string, aboveReasons int) {
+	t.Helper()
+	if strings.Contains(above, runID) || strings.Contains(above, atID) {
+		t.Errorf("a grouped line above DEBUG carries a run or thread id: %s", above)
+	}
+	if got := strings.Count(above, "reason"); got != aboveReasons {
+		t.Errorf("grouped reason appears on %d lines above DEBUG, want %d: %s", got, aboveReasons, above)
+	}
+	for _, want := range []string{runID, atID, "reason"} {
+		if !strings.Contains(debug, want) {
+			t.Errorf("the DEBUG lines lost %s: %s", want, debug)
+		}
+	}
+}
+
 // TestLegacyRunCorrelationOnlyAtDebug (R3 Task 16h, Kin): a legacy run's
 // correlation_id is its run id, so it leaves on DEBUG lines only, from the
 // run's own context and from the Restate SDK's lines through the log scope.

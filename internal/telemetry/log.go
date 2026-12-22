@@ -216,13 +216,8 @@ func filterLogRecord(ctx context.Context, r slog.Record) slog.Record {
 // redaction: it is allowed, only not at that level.
 func filterLogAttr(a slog.Attr, level slog.Level) (slog.Attr, int64, bool) {
 	if a.Value.Kind() == slog.KindGroup {
+		// Group names are structural; the allow-list applies to their members.
 		members := a.Value.Group()
-		if !Allowed(SignalLogs, a.Key) {
-			if len(members) == 0 {
-				return slog.Attr{}, 1, true
-			}
-			return slog.Attr{}, int64(len(members)), true
-		}
 		kept := make([]slog.Attr, 0, len(members))
 		var dropped int64
 		changed := false
