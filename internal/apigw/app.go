@@ -560,6 +560,9 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	if err != nil {
 		return "", appAuthError(err, "the message token was refused")
 	}
+	if err := appClientCertOK(ctx, issuer); err != nil {
+		return "", err
+	}
 	appName := issuer.AppName()
 	hasContext := issuer.Has(appauth.CapContext)
 	if req.hasContinuation && len(req.messages) != 0 {

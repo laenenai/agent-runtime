@@ -88,9 +88,9 @@ const maxNameBytes = 255
 const (
 	maxMessages     = 500
 	maxMessageBytes = 2 << 20
-	// maxUnaryRequestOverheadBytes leaves room for envelopes and settings above
-	// the conversation and inline-file content limits.
-	maxUnaryRequestOverheadBytes int64 = 1 << 20
+	// maxRequestOverheadBytes leaves room for envelopes and settings above the
+	// conversation and inline-file content limits.
+	maxRequestOverheadBytes int64 = 1 << 20
 )
 
 // Every Thread, ThreadIndex and Run handler is ingress-private: the gateway
@@ -195,6 +195,11 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	if watchMaxStreams <= 0 {
 		watchMaxStreams = DefaultWatchMaxStreamsPerIssuer
 	}
+	maxBodyBytes := requestBodyLimit(maxBytes)
+	maxConnectReadBytes := maxBodyBytes
+	if maxInt := int64(^uint(0) >> 1); maxConnectReadBytes > maxInt {
+		maxConnectReadBytes = maxInt
+	}
 	api := &api{
 		js:              js,
 		keys:            cfg.Keys,
@@ -218,10 +223,12 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	if api.defaultModel == "" && len(api.models) > 0 {
 		api.defaultModel = api.models[0]
 	}
+	// The HTTP boundary limits the whole (possibly compressed) request;
+	// WithReadMaxBytes applies the same compatible bound after decompression.
 	// The telemetry interceptor is outermost so its server span covers the
 	// authentication and handler work. Default options keep an inbound trace
 	// context untrusted: it becomes a link, never a parent.
-	otelOpts := []connect.HandlerOption{}
+	otelOpts := []connect.HandlerOption{connect.WithReadMaxBytes(int(maxConnectReadBytes))}
 	if ti, err := otelconnect.NewInterceptor(); err == nil {
 		otelOpts = append(otelOpts, connect.WithInterceptors(ti))
 	}
@@ -230,7 +237,9 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 
 	mux := http.NewServeMux()
 	threadPath, threadHandler := v1connect.NewThreadServiceHandler(api, opts...)
-	mux.Handle(threadPath, threadHandler)
+	// Legacy SendMessage also accepts an app message token and shares its pin
+	// check with the threads.v1 service.
+	mux.Handle(threadPath, appPeerTLS(threadHandler))
 	runPath, runHandler := v1connect.NewRunServiceHandler(api, opts...)
 	mux.Handle(runPath, postOnlyStatus(appPeerTLS(runHandler)))
 	// ControlService shares the run-token verifier: its roles come from the
@@ -248,16 +257,35 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	if cfg.Docs {
 		registerDocs(mux)
 	}
-	maxBodyBytes := maxBytes + maxMessageBytes + maxUnaryRequestOverheadBytes
-	return limitUnaryRequestBody(withInboundTraceContext(mux), maxBodyBytes)
+	return limitRequestBody(withInboundTraceContext(mux), maxBodyBytes)
 }
 
-// limitUnaryRequestBody caps a unary Connect body before authentication or
-// payload decoding. WatchRun is excluded because it is a long-lived stream; the
-// server's write deadline is likewise left unset for it.
-func limitUnaryRequestBody(next http.Handler, maxBytes int64) http.Handler {
+// requestBodyLimit budgets protobuf JSON's worst-case string escaping plus
+// padded base64 for inline files. It saturates rather than overflowing into a
+// reject-all transport limit for an extreme operator-configured file cap.
+func requestBodyLimit(maxDevFileBytes int64) int64 {
+	// JSON escapes can use six bytes per input byte; base64 uses four bytes
+	// per three input bytes.
+	baseLimit := int64(maxMessageBytes)*6 + maxRequestOverheadBytes
+	maxInt64 := int64(^uint64(0) >> 1)
+	// Four is also the padding allowance for a partial base64 block. Check
+	// before multiplying so a huge MaxDevFileBytes cannot wrap the result.
+	if maxDevFileBytes/3 > (maxInt64-baseLimit-4)/4 {
+		return maxInt64
+	}
+	limit := baseLimit + (maxDevFileBytes/3)*4
+	if maxDevFileBytes%3 != 0 {
+		limit += 4
+	}
+	return limit
+}
+
+// limitRequestBody caps a finite Connect request before authentication or
+// payload decoding. WatchRun needs the same request cap; only its response is a
+// long-lived stream, which is why the server has no whole-response write timeout.
+func limitRequestBody(next http.Handler, maxBytes int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path == v1connect.RunServiceWatchRunProcedure || r.Body == nil {
+		if r.Method != http.MethodPost || r.Body == nil {
 			next.ServeHTTP(w, r)
 			return
 		}

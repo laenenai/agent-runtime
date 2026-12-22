@@ -66,10 +66,12 @@ and header bytes. `WriteTimeout` is deliberately unset: it covers an entire HTTP
 response and would terminate a healthy long-lived `WatchRun` stream. Shutdown
 still has a deadline and forcibly closes streams that outlive its grace period.
 
-Unary request bodies have a hard boundary before authentication and payload
-decoding. The limit includes the configured inline development-file allowance,
-the conversation allowance, and protocol overhead; it follows
-`MAX_DEV_FILE_BYTES` instead of silently breaking the development stack's larger
-inline uploads. A request whose declared content length exceeds the boundary
-gets HTTP 413. The standard library's `MaxBytesReader` also enforces the
-boundary when the content length is absent or false.
+Connect request bodies have a hard boundary before authentication and payload
+decoding, including the finite message that opens `WatchRun`; only its response
+is long-lived. The limit includes worst-case JSON string escaping, base64 inline
+file encoding, and envelope overhead. It follows `MAX_DEV_FILE_BYTES` instead of
+silently breaking the development stack's larger inline uploads. A request whose
+declared content length exceeds the boundary gets HTTP 413. The standard
+library's `MaxBytesReader` also enforces the boundary when the content length is
+absent or false, and Connect's decoded-message limit applies the same compatible
+ceiling after gzip decompression so compression cannot bypass it.

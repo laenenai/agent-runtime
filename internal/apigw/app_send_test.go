@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,11 +24,14 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
+	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/agent"
 	"github.com/laenenai/agent-runtime/internal/apigw"
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appfake"
+	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/labels"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -428,6 +432,86 @@ func TestLegacyTokenCannotReachAppThread(t *testing.T) {
 
 	if got := fs.snapshot(); got.service != "" {
 		t.Fatalf("a legacy path reached %s/%s/%s", got.service, got.key, got.handler)
+	}
+}
+
+// TestAppSendRequiresPinnedClientCert proves both SendMessage entry points carry
+// the TLS peer into the shared pin check. A missing or wrong certificate cannot
+// start a run with an otherwise valid message token.
+func TestAppSendRequiresPinnedClientCert(t *testing.T) {
+	app := appfake.Start(t, appfake.Options{Iss: appSendIssuer, DeploymentID: appSendDeployment})
+	cert, pin := listModelsClientCert(t, "app-a")
+	otherCert, _ := listModelsClientCert(t, "app-b")
+	path := filepath.Join(t.TempDir(), "issuers.yaml")
+	doc := fmt.Sprintf("deployment_id: %s\nissuers:\n  - iss: %s\n    name: app\n    jwks_url: %s\n    client_cert_sha256: %q\n    dev: true\n",
+		appSendDeployment, appSendIssuer, app.JWKSURL(), pin)
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write issuer file: %v", err)
+	}
+	registry, err := appauth.LoadIssuers(path, false)
+	if err != nil {
+		t.Fatalf("load issuers: %v", err)
+	}
+	stored := storedSettings("t1", "s1", 1, labels.Label{Level: "public"})
+	sender := &appSender{settings: stored, capabilities: map[appauth.Capability]appauth.Endpoint{}}
+	srv := httptest.NewUnstartedServer(apigw.New(apigw.Config{
+		DevAuth:      true,
+		App:          registry,
+		DeploymentID: appSendDeployment,
+		Replay:       authn.NewMemoryReplayCache(),
+	}, nil, sender))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	fixture := &appSendFixture{t: t, app: app, sender: sender}
+
+	for _, tc := range []struct {
+		name string
+		send func(context.Context, *http.Client, string) error
+	}{
+		{
+			name: "legacy ThreadService",
+			send: func(ctx context.Context, client *http.Client, token string) error {
+				_, err := v1connect.NewThreadServiceClient(client, srv.URL).SendMessage(ctx,
+					appSendRequest(token, &v1.SendMessageRequest{ThreadId: "s1", Messages: userMessages("hi")}))
+				return err
+			},
+		},
+		{
+			name: "app threads.v1 ThreadService",
+			send: func(ctx context.Context, client *http.Client, token string) error {
+				_, err := threadsv1connect.NewThreadServiceClient(client, srv.URL).SendMessage(ctx,
+					appThreadRequest(token, &threadsv1.SendMessageRequest{ThreadId: "s1", Messages: userMessages("hi")}))
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := appTestContext(t)
+			defer cancel()
+			before := sender.sendCount()
+			if err := tc.send(ctx, clientWithCert(t, srv, cert),
+				fixture.message("s1", "t1", 1, "", userMessages("hi")...)); err != nil {
+				t.Fatalf("SendMessage with pinned certificate: %v", err)
+			}
+			for _, refusal := range []struct {
+				name   string
+				client *http.Client
+			}{
+				{name: "missing certificate", client: srv.Client()},
+				{name: "wrong certificate", client: clientWithCert(t, srv, otherCert)},
+			} {
+				t.Run(refusal.name, func(t *testing.T) {
+					err := tc.send(ctx, refusal.client, fixture.message("s1", "t1", 1, "", userMessages("hi")...))
+					if connect.CodeOf(err) != connect.CodeUnauthenticated {
+						t.Fatalf("code = %v, want Unauthenticated (err: %v)", connect.CodeOf(err), err)
+					}
+				})
+			}
+			if got := sender.sendCount(); got != before+1 {
+				t.Fatalf("started runs = %d, want exactly the pinned request (%d)", got-before, 1)
+			}
+		})
 	}
 }
 

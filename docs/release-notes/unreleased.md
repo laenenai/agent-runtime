@@ -17,10 +17,16 @@ This implements the unsigned draft architecture's gateway TLS decision (O-6 in
 the current draft). **Owner sign-off is still required.**
 
 The gateway now bounds header reads, whole request reads, idle connections and
-header size, and rejects oversized request bodies before authentication. Its
-body allowance follows `MAX_DEV_FILE_BYTES`, so development's larger inline
-uploads remain supported. `WriteTimeout` remains deliberately unset because it
-would terminate long-lived `WatchRun` streams.
+header size, and rejects oversized request bodies before authentication. The
+body allowance includes base64 and JSON escaping and follows
+`MAX_DEV_FILE_BYTES`, so development's larger inline uploads remain supported.
+The compatible decoded-message ceiling also applies after gzip decompression,
+including when `WatchRun` opens its stream. `WriteTimeout` remains deliberately
+unset because it would terminate long-lived `WatchRun` responses.
+
+App-signed `SendMessage` now enforces the issuer's pinned client certificate on
+both its `threads.v1` and legacy entry points, matching the other authenticated
+app calls; missing, wrong and expired certificates cannot start a run.
 
 ### `artctl chat` speaks the app protocol (R3 Task 12a)
 
