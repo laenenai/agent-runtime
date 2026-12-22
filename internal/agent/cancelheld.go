@@ -32,6 +32,7 @@ const errRunNotHeldMessage = "run_not_held: a continuation or the hold's expiry 
 type heldCancelTarget struct {
 	Held            bool   `json:"held"`
 	Missing         bool   `json:"missing,omitempty"`
+	WrongTenant     bool   `json:"wrong_tenant,omitempty"`
 	TK              string `json:"tk,omitempty"`
 	IssuerKey       string `json:"issuer_key,omitempty"`
 	AT              string `json:"at,omitempty"`
@@ -83,6 +84,9 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey
 		if err != nil {
 			return heldCancelTarget{}, err
 		}
+		if rec.TenantKey != tenantKey {
+			return heldCancelTarget{WrongTenant: true}, nil
+		}
 		if rec.State != runrecord.StateHeld {
 			return heldCancelTarget{}, nil
 		}
@@ -97,6 +101,9 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey
 	})
 	if err != nil {
 		return fmt.Errorf("agent: cancel: read run record: %w", err)
+	}
+	if target.WrongTenant {
+		return errCancelTenant
 	}
 	if target.Missing && recordRequired {
 		return errCancelTenant

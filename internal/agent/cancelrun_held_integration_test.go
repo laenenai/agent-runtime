@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -141,6 +142,84 @@ func TestCancelRunCannotReachOtherTenantsHeldRun(t *testing.T) {
 		t.Errorf("tenant B approval = %q, want cancelled", got.State)
 	}
 	requireSignals(t, w.waitSignals(t, runID, 2), mjti, "resolved/cancelled", "stopped/stopped_by_operator")
+}
+
+// TestCancelHeldRunRejectsRecordTenantMismatch writes a valid record under
+// the signed tenant's key but with another tenant inside the record. The
+// signed key, not that corrupt field, must scope every held-cancel write.
+func TestCancelHeldRunRejectsRecordTenantMismatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{signals: true})
+	runID := "run_mismatched_record_tenant"
+	approvalID := "approval_mismatched_record_tenant"
+	mjti := w.newMJTI()
+	w.seedRun(t, runID, mjti, runrecord.StateHeld, approvalID)
+	seeded := w.runRecord(t, runID)
+	seeded.HeldUntil = time.Now().Add(time.Hour).Unix()
+	if err := w.records.Put(w.ctx, runID, seeded); err != nil {
+		t.Fatalf("set held_until: %v", err)
+	}
+	approvalKey := w.approvalKey(t, runID, approvalID)
+	if _, err := w.approvals.Create(w.ctx, approvalKey, "run:"+runID, "action-hash"); err != nil {
+		t.Fatalf("create approval: %v", err)
+	}
+	if won, _, err := w.approvals.Transition(w.ctx, approvalKey,
+		approvalstate.Record{State: approvalstate.StatePending},
+		approvalstate.Record{State: approvalstate.StateHeld, Author: "run:" + runID}); err != nil || !won {
+		t.Fatalf("hold approval: won=%v, err=%v", won, err)
+	}
+	objKey, err := runsignals.ObjectKey(w.tk, runID)
+	if err != nil {
+		t.Fatalf("run signals key: %v", err)
+	}
+	if err := w.ing.Call(w.ctx, "RunSignals", objKey, "Enqueue", runsignals.EnqueueInput{
+		Binding: &runsignals.Binding{
+			Iss: appTestIssuer, AppName: "app", Sub: "u1", Tenant: "t1", Thread: "s1",
+			Space: w.settings.Space, MJTI: mjti, AT: w.at, Signals: w.caps["signals"],
+			MaxEnd: time.Now().Add(time.Hour).Unix(),
+		},
+	}, nil); err != nil {
+		t.Fatalf("seed signal binding: %v", err)
+	}
+
+	key, err := runrecord.Key(w.tk, runID)
+	if err != nil {
+		t.Fatalf("runrecord.Key: %v", err)
+	}
+	kv, err := w.js.KeyValue(w.ctx, runrecord.BucketRuns)
+	if err != nil {
+		t.Fatalf("KeyValue(runs): %v", err)
+	}
+	entry, err := kv.Get(w.ctx, key)
+	if err != nil {
+		t.Fatalf("Get run record: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(entry.Value(), &raw); err != nil {
+		t.Fatalf("decode run record: %v", err)
+	}
+	raw["tenant_key"] = testTenantKey("wrong-record-tenant").String()
+	corrupt, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatalf("encode run record: %v", err)
+	}
+	if _, err := kv.Put(w.ctx, key, corrupt); err != nil {
+		t.Fatalf("write mismatched run record: %v", err)
+	}
+
+	err = agent.CallRunCancel(w.ctx, w.ing, w.tk, runID)
+	var httpErr *restatex.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+		t.Fatalf("cancel with mismatched record tenant = %v, want 404", err)
+	}
+	if got := w.runRecord(t, runID); got.State != runrecord.StateHeld {
+		t.Fatalf("record after refused cancel = %q/%q, want held", got.State, got.StopReason)
+	}
+	if got := w.approvalRecord(t, approvalKey); got.State != approvalstate.StateHeld {
+		t.Fatalf("approval after refused cancel = %q, want held", got.State)
+	}
 }
 
 // TestCancelRunOnHeldRunCancels (R3 Task 16i): the tenant's CancelRun RPC on a
