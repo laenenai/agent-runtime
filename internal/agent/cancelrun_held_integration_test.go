@@ -142,14 +142,14 @@ func TestCancelRunRacesContinuation(t *testing.T) {
 	}()
 	close(start)
 	wg.Wait()
-	if cancelErr != nil {
-		t.Fatalf("CancelRun: %v", cancelErr)
-	}
 
 	approval := w.approvalRecord(t, w.approvalKey(t, runID, asked.ApprovalID))
 	switch approval.State {
 	case approvalstate.StateCancelled:
 		t.Logf("the cancel won")
+		if cancelErr != nil {
+			t.Fatalf("CancelRun after the cancel won: %v", cancelErr)
+		}
 		if contErr == nil {
 			t.Fatalf("continuation started run %s after the cancel won", newRun)
 		}
@@ -166,6 +166,9 @@ func TestCancelRunRacesContinuation(t *testing.T) {
 		}
 	case approvalstate.StateDecided:
 		t.Logf("the continuation won")
+		if connect.CodeOf(cancelErr) != connect.CodeFailedPrecondition || !strings.Contains(cancelErr.Error(), "no longer held") {
+			t.Fatalf("CancelRun after the continuation won = %v, want FailedPrecondition: the run is no longer held", cancelErr)
+		}
 		if contErr != nil {
 			t.Fatalf("continuation: %v", contErr)
 		}
