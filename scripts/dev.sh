@@ -543,6 +543,7 @@ fi
     APP_JWKS_URL="$issuer_url/.well-known/jwks.json" \
     APP_ISSUER="$issuer_url" \
     ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
+    OPERATORS_FILE="$PWD/deploy/dev/operators.yaml" \
     DEPLOYMENT_ID="agent-runtime:dev" \
     TOOL_SIGNING_KEY_FILE="$certs_dir/tool-signing.pem" \
     CALLER_SIGNING_KEY_FILE="$certs_dir/caller-apigw.pem" \

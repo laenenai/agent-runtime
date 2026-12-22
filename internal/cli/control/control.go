@@ -1,7 +1,7 @@
 // Package control is the operator client behind artctl's kill, resume and
-// controls commands. It parses the command line, builds the ControlService
-// request and, for a stop, warns when the reason looks like it contains a
-// secret before anything is sent.
+// controls commands. It parses the command line, builds the
+// laenenai.agentruntime.ops.v1.SwitchService request and, for a stop, warns
+// when the reason looks like it contains a secret before anything is sent.
 //
 // The package exists separately from cmd/artctl so the commands are testable
 // without a gateway: the caller supplies a Dial function and an io.Writer.
@@ -10,7 +10,9 @@
 // controls.Key the server uses, so a malformed request never leaves the CLI.
 // The reason is never printed back, not even in the secret warning: it is
 // echoed to the model and the user by design, so the warning must not repeat a
-// value that may be the secret it is warning about.
+// value that may be the secret it is warning about. The operator's identity
+// and scope are never request fields: the gateway takes them from its pinned
+// operator registry (design D10), so the CLI sends no identity headers at all.
 package control
 
 import (
@@ -26,35 +28,28 @@ import (
 
 	"connectrpc.com/connect"
 
-	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
-	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
+	opsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1"
+	opsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1/opsv1connect"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
-const (
-	// DefaultAPI is the gateway a command talks to when --api names none.
-	DefaultAPI = "http://localhost:8088"
-	// DefaultUser is the development identity sent as X-User.
-	DefaultUser = "dev"
-	// DefaultRole is the development role sent as X-Role.
-	DefaultRole = "platform-admin"
-	// maxStopDuration mirrors the server's thirty-day cap.
-	maxStopDuration = 30 * 24 * time.Hour
-)
+// DefaultAPI is the gateway a command talks to when --api names none.
+const DefaultAPI = "http://localhost:8088"
+
+// maxStopDuration mirrors the server's thirty-day cap.
+const maxStopDuration = 30 * 24 * time.Hour
 
 // Config carries the defaults one command starts from; flags override them.
 type Config struct {
 	API    string
 	Issuer string
 	Tenant string
-	User   string
-	Role   string
 }
 
-// Client is the subset of ControlService the CLI uses.
-type Client = agentruntimev1connect.ControlServiceClient
+// Client is the subset of the ops SwitchService the CLI uses.
+type Client = opsv1connect.SwitchServiceClient
 
 // Dial builds a client for one API base URL. cmd/artctl supplies the real one.
 type Dial func(baseURL string) Client
@@ -81,7 +76,7 @@ func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Di
 		return errors.New("kill: --for must be between 0 and 30 days")
 	}
 
-	base, tenant, issuer, user, role := common.values()
+	base, tenant, issuer := common.values()
 	if err := validateTarget(kind, name, tenant, issuer); err != nil {
 		return fmt.Errorf("kill: %w", err)
 	}
@@ -90,7 +85,7 @@ func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Di
 	}
 
 	client := dial(base)
-	req := connect.NewRequest(&v1.StopRequest{
+	req := connect.NewRequest(&opsv1.StopRequest{
 		Kind:        string(kind),
 		Name:        name,
 		Tenant:      tenant,
@@ -98,7 +93,6 @@ func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Di
 		Reason:      *reason,
 		DurationSec: int64(*ttl / time.Second),
 	})
-	withDevHeaders(req, role, tenant, user)
 	if _, err := client.Stop(ctx, req); err != nil {
 		return fmt.Errorf("kill: %w", err)
 	}
@@ -120,19 +114,18 @@ func Resume(ctx context.Context, cfg Config, args []string, out io.Writer, dial 
 		return err
 	}
 
-	base, tenant, issuer, user, role := common.values()
+	base, tenant, issuer := common.values()
 	if err := validateTarget(kind, name, tenant, issuer); err != nil {
 		return fmt.Errorf("resume: %w", err)
 	}
 
 	client := dial(base)
-	req := connect.NewRequest(&v1.ResumeRequest{
+	req := connect.NewRequest(&opsv1.ResumeRequest{
 		Kind:   string(kind),
 		Name:   name,
 		Tenant: tenant,
 		Issuer: issuer,
 	})
-	withDevHeaders(req, role, tenant, user)
 	if _, err := client.Resume(ctx, req); err != nil {
 		return fmt.Errorf("resume: %w", err)
 	}
@@ -152,7 +145,7 @@ func Controls(ctx context.Context, cfg Config, args []string, out io.Writer, dia
 		return err
 	}
 
-	base, tenant, issuer, user, role := common.values()
+	base, tenant, issuer := common.values()
 	if tenant != "" {
 		if !natsx.ValidID(tenant) {
 			return fmt.Errorf("controls: tenant: %w", natsx.ErrInvalidID)
@@ -162,8 +155,7 @@ func Controls(ctx context.Context, cfg Config, args []string, out io.Writer, dia
 		}
 	}
 	client := dial(base)
-	req := connect.NewRequest(&v1.ListRequest{Tenant: tenant, Issuer: issuer})
-	withDevHeaders(req, role, tenant, user)
+	req := connect.NewRequest(&opsv1.ListRequest{Tenant: tenant, Issuer: issuer})
 	res, err := client.List(ctx, req)
 	if err != nil {
 		return fmt.Errorf("controls: %w", err)
@@ -194,8 +186,6 @@ type commonFlags struct {
 	api    *string
 	issuer *string
 	tenant *string
-	user   *string
-	role   *string
 }
 
 func registerCommon(fs *flag.FlagSet, cfg Config) commonFlags {
@@ -203,13 +193,11 @@ func registerCommon(fs *flag.FlagSet, cfg Config) commonFlags {
 		api:    fs.String("api", orDefault(cfg.API, DefaultAPI), "API gateway base URL"),
 		issuer: fs.String("issuer", cfg.Issuer, "verified issuer the tenant key is derived from (required with --tenant)"),
 		tenant: fs.String("tenant", cfg.Tenant, "tenant scope (empty means global)"),
-		user:   fs.String("user", orDefault(cfg.User, DefaultUser), "user sent as X-User"),
-		role:   fs.String("role", orDefault(cfg.Role, DefaultRole), "development role sent as X-Role"),
 	}
 }
 
-func (f commonFlags) values() (base, tenant, issuer, user, role string) {
-	return *f.api, *f.tenant, *f.issuer, *f.user, *f.role
+func (f commonFlags) values() (base, tenant, issuer string) {
+	return *f.api, *f.tenant, *f.issuer
 }
 
 // parseTarget validates the positional kind and name. Runs has no name; every
@@ -270,13 +258,6 @@ func describe(kind controls.Kind, name, tenant string) string {
 		return fmt.Sprintf("all runs %s", scope)
 	}
 	return fmt.Sprintf("%s %s %s", kind, name, scope)
-}
-
-// withDevHeaders attaches the development identity and role to a request.
-func withDevHeaders[T any](req *connect.Request[T], role, tenant, user string) {
-	req.Header().Set("X-Role", role)
-	req.Header().Set("X-Tenant", tenant)
-	req.Header().Set("X-User", user)
 }
 
 // newFlagSet returns a FlagSet whose diagnostics go to out rather than the

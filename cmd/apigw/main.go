@@ -5,8 +5,11 @@
 // Every call must carry a run token the user's app issued; the gateway verifies
 // it against the app's JWKS (APP_JWKS_URL) and requires its iss to be
 // APP_ISSUER. DEV_AUTH only permits the plaintext JWKS URL the local dev issuer
-// serves — it never turns authentication off. Configuration comes from the
-// environment, never from flags.
+// serves — it never turns authentication off. The operator switches
+// (ops.v1.SwitchService) are the exception by design: their callers are pinned
+// operators, authenticated by OPERATORS_FILE's client-certificate pins or, on
+// a non-production deployment only, the loopback development rule. Configuration
+// comes from the environment, never from flags.
 package main
 
 import (
@@ -100,6 +103,36 @@ func run() error {
 	if (appIssuersFile == "") != (deploymentID == "") {
 		return errors.New("apigw: ISSUERS_FILE and DEPLOYMENT_ID must be set together")
 	}
+	// RUNTIME_ENV is read once here: it selects the production checks for
+	// every configuration this gateway loads — the App issuer registry below
+	// and the operator registry after it.
+	production, err := productionEnv()
+	if err != nil {
+		return err
+	}
+	// OPERATORS_FILE pins who may flip the kill switches (ops.v1.SwitchService,
+	// design D10). Development may omit it: the ops service then mounts and
+	// refuses every call. Production refuses to start without it, and every
+	// operator in it must pin a client certificate — the loopback
+	// no-certificate path is closed there, so an unpinned operator could never
+	// be reached.
+	var operators []apigw.Operator
+	if operatorsFile := os.Getenv("OPERATORS_FILE"); operatorsFile != "" {
+		// LoadOperators' errors already carry the apigw: prefix.
+		operators, err = apigw.LoadOperators(operatorsFile)
+		if err != nil {
+			return err
+		}
+		if production {
+			for _, op := range operators {
+				if op.ClientCertSHA256 == "" {
+					return fmt.Errorf("apigw: production requires every operator to pin a client certificate (%s has none)", op.Name)
+				}
+			}
+		}
+	} else if production {
+		return errors.New("apigw: production requires OPERATORS_FILE (the kill switches must keep their operators)")
+	}
 	var app *appauth.Registry
 	var appSigner *toolauth.Signer
 	// The allowlist the gateway enforces is the runtime's, read from the same
@@ -135,10 +168,6 @@ func run() error {
 		return fmt.Errorf("apigw: jetstream: %w", err)
 	}
 	if appIssuersFile != "" {
-		production, err := productionEnv()
-		if err != nil {
-			return err
-		}
 		app, err = appauth.LoadIssuersFromKV(ctx, js, production)
 		if err != nil {
 			return fmt.Errorf("apigw: app issuers: %w", err)
@@ -241,6 +270,10 @@ func run() error {
 			AppSigner:    appSigner,
 			DeploymentID: deploymentID,
 			Journal:      journal,
+			// The operator registry behind ops.v1.SwitchService, and the
+			// production flag that closes its loopback development rule.
+			Operators:  operators,
+			Production: production,
 		},
 		js,
 		&restatex.Ingress{BaseURL: ingress, Caller: callerSigner},

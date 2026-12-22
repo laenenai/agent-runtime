@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -50,13 +51,17 @@ const (
 	controlRoleTenant
 )
 
-// controlCaller is the authenticated identity of one control request, derived
-// entirely from the verified run token.
+// controlCaller is the authenticated identity of one control request. The
+// run-token path derives it from the token's roles (one home tenant, one home
+// issuer); the operator path derives it from the pinned operator certificate
+// (a set of tenants, no home issuer: an operator is a runtime-side identity,
+// never an app's). The switch bodies take this one type, so the scope rules
+// have a single implementation.
 type controlCaller struct {
-	role   controlRole
-	tenant string
-	issuer string
-	user   string
+	role    controlRole
+	tenants []string
+	issuer  string
+	user    string
 }
 
 // controlCallerFrom builds the control caller from the run token the shared
@@ -71,20 +76,20 @@ func controlCallerFrom(ctx context.Context) (controlCaller, error) {
 	case hasRole(c.claims.Roles, rolePlatformAdmin):
 		return controlCaller{role: controlRolePlatform, issuer: c.claims.Issuer, user: c.user}, nil
 	case hasRole(c.claims.Roles, roleAdmin):
-		return controlCaller{role: controlRoleTenant, tenant: c.tenant, issuer: c.claims.Issuer, user: c.user}, nil
+		return controlCaller{role: controlRoleTenant, tenants: []string{c.tenant}, issuer: c.claims.Issuer, user: c.user}, nil
 	default:
 		return controlCaller{}, permissionDenied("a control role is required")
 	}
 }
 
 // authorize permits a platform_admin any scope, and an admin only its own
-// tenant. A global scope is never a tenant admin's.
+// tenants. A global scope is never a tenant admin's.
 func (c controlCaller) authorize(tenant string) error {
 	switch c.role {
 	case controlRolePlatform:
 		return nil
 	case controlRoleTenant:
-		if tenant == "" || tenant != c.tenant {
+		if tenant == "" || !slices.Contains(c.tenants, tenant) {
 			return permissionDenied("admin may only manage its own tenant's switches")
 		}
 		return nil
@@ -95,9 +100,10 @@ func (c controlCaller) authorize(tenant string) error {
 
 // authorizeIssuer keeps a tenant admin inside its own app: the same tenant id
 // under another issuer is another tenant, so naming that issuer must not widen
-// the admin's scope.
+// the admin's scope. An operator (no home issuer) is confined by its registry
+// entry's tenant ids alone.
 func (c controlCaller) authorizeIssuer(issuer string) error {
-	if c.role == controlRoleTenant && issuer != c.issuer {
+	if c.role == controlRoleTenant && c.issuer != "" && issuer != c.issuer {
 		return permissionDenied("admin may only manage its own issuer's switches")
 	}
 	return nil
@@ -139,7 +145,8 @@ func (a *api) tenantKeyFor(tenant, issuer string) (tenancy.Key, error) {
 	return tenancy.KeyFor(issuer, tenant), nil
 }
 
-// Stop sets a switch, then publishes its audit record.
+// Stop sets a switch on behalf of the run token's roles, then publishes its
+// audit record.
 func (a *api) Stop(
 	ctx context.Context,
 	req *connect.Request[v1.StopRequest],
@@ -148,32 +155,42 @@ func (a *api) Stop(
 	if err != nil {
 		return nil, err
 	}
-	tenant := req.Msg.GetTenant()
+	if err := a.stopSwitch(ctx, c,
+		req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), req.Msg.GetIssuer(),
+		req.Msg.GetReason(), req.Msg.GetDurationSec()); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.StopResponse{}), nil
+}
+
+// stopSwitch validates one stop for the authenticated caller c, writes it to
+// the control store and publishes its audit record. ControlService/Stop (the
+// run token's roles) and SwitchService/Stop (a pinned operator) share this
+// body; only the caller differs.
+func (a *api) stopSwitch(ctx context.Context, c controlCaller, rawKind, rawName, tenant, issuer, reason string, seconds int64) error {
 	if err := c.authorize(tenant); err != nil {
-		return nil, err
+		return err
 	}
-	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
-		return nil, err
+	if err := c.authorizeIssuer(issuer); err != nil {
+		return err
 	}
-	kind, name, tenantKey, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
+	kind, name, tenantKey, key, err := a.controlTarget(rawKind, rawName, tenant, issuer)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	reason := req.Msg.GetReason()
 	if strings.TrimSpace(reason) == "" {
-		return nil, controlInvalid("reason is required")
+		return controlInvalid("reason is required")
 	}
 	if utf8.RuneCountInString(reason) > maxReasonChars {
-		return nil, controlInvalid("reason must be at most 200 characters")
+		return controlInvalid("reason must be at most 200 characters")
 	}
-	seconds := req.Msg.GetDurationSec()
 	if seconds < 0 || seconds > maxStopSeconds {
-		return nil, controlInvalid("duration must be between 0 and 30 days")
+		return controlInvalid("duration must be between 0 and 30 days")
 	}
 
 	kv, err := a.controlKV(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	now := time.Now().UTC()
 	var until *time.Time
@@ -190,11 +207,11 @@ func (a *api) Stop(
 		Until:  until,
 	})
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, errors.New("encode the switch"))
+		return connect.NewError(connect.CodeInternal, errors.New("encode the switch"))
 	}
 	revision, err := kv.Put(ctx, key, data)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("write the switch"))
+		return connect.NewError(connect.CodeUnavailable, errors.New("write the switch"))
 	}
 
 	rec := audit.ControlRecord{
@@ -210,12 +227,13 @@ func (a *api) Stop(
 		PreviousReason: previous,
 	}
 	if err := audit.PublishControl(ctx, a.js, rec, revision); err != nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("publish the control audit record"))
+		return connect.NewError(connect.CodeUnavailable, errors.New("publish the control audit record"))
 	}
-	return connect.NewResponse(&v1.StopResponse{}), nil
+	return nil
 }
 
-// Resume deletes a switch, then publishes its audit record.
+// Resume removes a switch on behalf of the run token's roles, then publishes
+// its audit record.
 func (a *api) Resume(
 	ctx context.Context,
 	req *connect.Request[v1.ResumeRequest],
@@ -224,30 +242,40 @@ func (a *api) Resume(
 	if err != nil {
 		return nil, err
 	}
-	tenant := req.Msg.GetTenant()
+	if err := a.resumeSwitch(ctx, c,
+		req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), req.Msg.GetIssuer()); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.ResumeResponse{}), nil
+}
+
+// resumeSwitch removes one switch for the authenticated caller c, then
+// publishes its audit record. ControlService/Resume and SwitchService/Resume
+// share this body; only the caller differs.
+func (a *api) resumeSwitch(ctx context.Context, c controlCaller, rawKind, rawName, tenant, issuer string) error {
 	if err := c.authorize(tenant); err != nil {
-		return nil, err
+		return err
 	}
-	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
-		return nil, err
+	if err := c.authorizeIssuer(issuer); err != nil {
+		return err
 	}
-	kind, name, tenantKey, key, err := a.controlTarget(req.Msg.GetKind(), req.Msg.GetName(), tenant, req.Msg.GetIssuer())
+	kind, name, tenantKey, key, err := a.controlTarget(rawKind, rawName, tenant, issuer)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	kv, err := a.controlKV(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	previous := previousReason(ctx, kv, key)
 	if err := kv.Delete(ctx, key); err != nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("delete the switch"))
+		return connect.NewError(connect.CodeUnavailable, errors.New("delete the switch"))
 	}
 	// The delete marker carries the revision the audit record is keyed by.
 	revision, err := deletedRevision(ctx, kv, key)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, errors.New("read the deleted switch's revision"))
+		return connect.NewError(connect.CodeInternal, errors.New("read the deleted switch's revision"))
 	}
 
 	now := time.Now().UTC()
@@ -262,9 +290,9 @@ func (a *api) Resume(
 		PreviousReason: previous,
 	}
 	if err := audit.PublishControl(ctx, a.js, rec, revision); err != nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("publish the control audit record"))
+		return connect.NewError(connect.CodeUnavailable, errors.New("publish the control audit record"))
 	}
-	return connect.NewResponse(&v1.ResumeResponse{}), nil
+	return nil
 }
 
 // ApplyAppControl applies one app-signed control command (§10). Every app
@@ -616,17 +644,33 @@ func (a *api) List(
 	if err != nil {
 		return nil, err
 	}
-	tenant := req.Msg.GetTenant()
+	switches, err := a.listSwitches(ctx, c, req.Msg.GetTenant(), req.Msg.GetIssuer())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*v1.Switch, 0, len(switches))
+	for _, sw := range switches {
+		out = append(out, toControlSwitch(sw))
+	}
+	return connect.NewResponse(&v1.ListResponse{Switches: out}), nil
+}
+
+// listSwitches returns the switches visible to the caller: the global ones
+// plus the requested tenant's, sorted by scope, kind and name. A tenant's
+// switches report the raw tenant id the caller named, never the opaque key the
+// switch is stored under. ControlService/List and SwitchService/List share this
+// body; only the caller differs.
+func (a *api) listSwitches(ctx context.Context, c controlCaller, tenant, issuer string) ([]controls.Switch, error) {
 	if tenant != "" && !natsx.ValidID(tenant) {
 		return nil, invalidArgument("tenant")
 	}
 	if err := c.authorize(tenant); err != nil {
 		return nil, err
 	}
-	if err := c.authorizeIssuer(req.Msg.GetIssuer()); err != nil {
+	if err := c.authorizeIssuer(issuer); err != nil {
 		return nil, err
 	}
-	tenantKey, err := a.tenantKeyFor(tenant, req.Msg.GetIssuer())
+	tenantKey, err := a.tenantKeyFor(tenant, issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -640,7 +684,7 @@ func (a *api) List(
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("list the switches"))
 	}
 	now := time.Now().UTC()
-	out := make([]*v1.Switch, 0, len(keys))
+	out := make([]controls.Switch, 0, len(keys))
 	for _, key := range keys {
 		kind, name, switchKey, err := controls.ParseKey(key)
 		if err != nil {
@@ -663,26 +707,26 @@ func (a *api) List(
 		if sw.Until != nil && !now.Before(*sw.Until) {
 			continue
 		}
-		sw.Kind, sw.Name, sw.Tenant = kind, name, switchKey.String()
-		outSwitch := toControlSwitch(sw)
+		// The switch key is an address, not a label. The caller asked for
+		// this tenant by its raw id and is authorised for it, so report
+		// that scope back rather than the opaque key; a global switch keeps
+		// the empty global scope.
+		sw.Kind, sw.Name, sw.Tenant = kind, name, ""
 		if !switchKey.IsZero() {
-			// The switch key is an address, not a label. The caller asked for
-			// this tenant by its raw id and is authorised for it, so report
-			// that scope back rather than the opaque key.
-			outSwitch.Tenant = tenant
+			sw.Tenant = tenant
 		}
-		out = append(out, outSwitch)
+		out = append(out, sw)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].GetTenant() != out[j].GetTenant() {
-			return out[i].GetTenant() < out[j].GetTenant()
+		if out[i].Tenant != out[j].Tenant {
+			return out[i].Tenant < out[j].Tenant
 		}
-		if out[i].GetKind() != out[j].GetKind() {
-			return out[i].GetKind() < out[j].GetKind()
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
 		}
-		return out[i].GetName() < out[j].GetName()
+		return out[i].Name < out[j].Name
 	})
-	return connect.NewResponse(&v1.ListResponse{Switches: out}), nil
+	return out, nil
 }
 
 // controlTarget validates a kind, name and tenant and builds the switch key

@@ -9,98 +9,87 @@ import (
 
 	"connectrpc.com/connect"
 
-	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	opsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1"
 	"github.com/laenenai/agent-runtime/internal/cli/control"
 )
 
 // fakeClient records the request it was asked to send.
 type fakeClient struct {
-	stop    *v1.StopRequest
-	resume  *v1.ResumeRequest
-	list    *v1.ListRequest
+	stop    *opsv1.StopRequest
+	resume  *opsv1.ResumeRequest
+	list    *opsv1.ListRequest
 	headers http.Header
 	err     error
 }
 
-func (f *fakeClient) Stop(_ context.Context, req *connect.Request[v1.StopRequest]) (*connect.Response[v1.StopResponse], error) {
+func (f *fakeClient) Stop(_ context.Context, req *connect.Request[opsv1.StopRequest]) (*connect.Response[opsv1.StopResponse], error) {
 	f.stop = req.Msg
 	f.headers = req.Header()
 	if f.err != nil {
 		return nil, f.err
 	}
-	return connect.NewResponse(&v1.StopResponse{}), nil
+	return connect.NewResponse(&opsv1.StopResponse{}), nil
 }
 
-func (f *fakeClient) Resume(_ context.Context, req *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error) {
+func (f *fakeClient) Resume(_ context.Context, req *connect.Request[opsv1.ResumeRequest]) (*connect.Response[opsv1.ResumeResponse], error) {
 	f.resume = req.Msg
 	f.headers = req.Header()
 	if f.err != nil {
 		return nil, f.err
 	}
-	return connect.NewResponse(&v1.ResumeResponse{}), nil
+	return connect.NewResponse(&opsv1.ResumeResponse{}), nil
 }
 
-func (f *fakeClient) List(_ context.Context, req *connect.Request[v1.ListRequest]) (*connect.Response[v1.ListResponse], error) {
+func (f *fakeClient) List(_ context.Context, req *connect.Request[opsv1.ListRequest]) (*connect.Response[opsv1.ListResponse], error) {
 	f.list = req.Msg
 	f.headers = req.Header()
 	if f.err != nil {
 		return nil, f.err
 	}
-	return connect.NewResponse(&v1.ListResponse{}), nil
-}
-
-// ApplyAppControl completes the generated client interface; artctl does not
-// send App control commands.
-func (f *fakeClient) ApplyAppControl(_ context.Context, _ *connect.Request[v1.ApplyAppControlRequest]) (*connect.Response[v1.ApplyAppControlResponse], error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return connect.NewResponse(&v1.ApplyAppControlResponse{}), nil
+	return connect.NewResponse(&opsv1.ListResponse{}), nil
 }
 
 // TestKillCommandBuildsRequest proves artctl kill turns its positional kind and
-// name, --tenant, --reason and --for into one StopRequest with the development
-// headers.
+// name, --tenant, --reason and --for into one ops StopRequest, and that the CLI
+// sends no identity header at all: the operator's scope comes from the
+// gateway's registry, never from the request.
 func TestKillCommandBuildsRequest(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name     string
-		args     []string
-		want     *v1.StopRequest
-		wantRole string
+		name string
+		args []string
+		want *opsv1.StopRequest
 	}{
 		{
 			name: "a tenant tool for two hours",
 			args: []string{"tool", "python", "--tenant", "t1", "--issuer", "https://a.example", "--reason", "INC-2041 duplicate bookings", "--for", "2h"},
-			want: &v1.StopRequest{
+			want: &opsv1.StopRequest{
 				Kind: "tool", Name: "python", Tenant: "t1", Issuer: "https://a.example",
 				Reason: "INC-2041 duplicate bookings", DurationSec: 7200,
 			},
-			wantRole: control.DefaultRole,
 		},
 		{
 			name: "all runs globally",
 			args: []string{"runs", "--reason", "suspected prompt injection"},
-			want: &v1.StopRequest{
+			want: &opsv1.StopRequest{
 				Kind: "runs", Name: "", Tenant: "", Reason: "suspected prompt injection",
 			},
-			wantRole: control.DefaultRole,
 		},
 		{
-			name: "a model name with a slash and a tenant admin",
-			args: []string{"model", "zai-org/GLM-5.3", "--tenant", "t1", "--issuer", "https://a.example", "--reason", "cost", "--user", "op", "--role", "tenant-admin"},
-			want: &v1.StopRequest{
+			name: "a model name with a slash",
+			args: []string{"model", "zai-org/GLM-5.3", "--tenant", "t1", "--issuer", "https://a.example", "--reason", "cost"},
+			want: &opsv1.StopRequest{
 				Kind: "model", Name: "zai-org/GLM-5.3", Tenant: "t1", Issuer: "https://a.example", Reason: "cost",
 			},
-			wantRole: "tenant-admin",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			fake := &fakeClient{}
 			var out bytes.Buffer
-			cfg := control.Config{API: "http://example.test", User: "op", Role: control.DefaultRole}
+			cfg := control.Config{API: "http://example.test"}
 			ctx := context.Background()
 
 			err := control.Kill(ctx, cfg, tt.args, &out, func(base string) control.Client {
@@ -123,15 +112,10 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 				got.GetDurationSec() != tt.want.GetDurationSec() {
 				t.Errorf("StopRequest = %+v, want %+v", got, tt.want)
 			}
-			if got := fake.headers.Get("X-Role"); got != tt.wantRole {
-				t.Errorf("X-Role = %q, want %q", got, tt.wantRole)
-			}
-			if got := fake.headers.Get("X-Tenant"); got != tt.want.GetTenant() {
-				t.Errorf("X-Tenant = %q, want %q", got, tt.want.GetTenant())
-			}
-			wantUser := "op"
-			if got := fake.headers.Get("X-User"); got != wantUser {
-				t.Errorf("X-User = %q, want %q", got, wantUser)
+			for _, header := range []string{"X-Role", "X-Tenant", "X-User"} {
+				if got := fake.headers.Get(header); got != "" {
+					t.Errorf("%s = %q, want none: the operator's scope is never a request field", header, got)
+				}
 			}
 		})
 	}
@@ -157,6 +141,7 @@ func TestKillCommandValidatesLocally(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			fake := &fakeClient{}
 			var out bytes.Buffer
 			err := control.Kill(context.Background(), control.Config{API: "http://example.test"}, tt.args, &out,
@@ -190,6 +175,7 @@ func TestReasonSecretWarning(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got := control.SecretWarning(tt.reason)
 			if (got != "") != tt.warn {
 				t.Fatalf("SecretWarning(%q) = %q, want warning %v", tt.reason, got, tt.warn)

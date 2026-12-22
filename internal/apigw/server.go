@@ -46,6 +46,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/keyring"
 
+	opsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1/opsv1connect"
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
@@ -184,6 +185,17 @@ type Config struct {
 	// WatchMaxStreamsPerIssuer caps concurrent WatchRun streams for one issuer
 	// on this gateway node. Zero uses DefaultWatchMaxStreamsPerIssuer.
 	WatchMaxStreamsPerIssuer int
+	// Operators are the pinned operator identities that may flip the kill
+	// switches through ops.v1.SwitchService (design D10). An empty list mounts
+	// the service and refuses every call: no operator is configured, so the
+	// switches keep their auth path and lose their callers.
+	Operators []Operator
+	// Production closes the operator auth's loopback no-certificate path: the
+	// development rule (a loopback peer is the registry's one unpinned
+	// operator) exists only on a non-production deployment, so dev artctl
+	// needs zero setup while production always requires the pinned client
+	// certificate.
+	Production bool
 }
 
 // New builds the HTTP handler for both Connect services.
@@ -240,6 +252,13 @@ func New(cfg Config, js jetstream.JetStream, s ThreadSender) http.Handler {
 	// ControlService carries app-signed control commands, which may pin the
 	// issuer's client certificate; expose the peer chain like the App API.
 	mux.Handle(controlPath, appPeerTLS(controlHandler))
+	// ops.v1.SwitchService is the operator surface: the same kill switches
+	// with their own authentication (design D10). No run-token interceptor
+	// wraps it; operatorAuth identifies the caller from the pinned operator
+	// registry — a presented client certificate, or a loopback peer on a
+	// non-production deployment — and nothing in the request names scope.
+	opsPath, opsHandler := opsv1connect.NewSwitchServiceHandler(&switchService{api}, otelOpts...)
+	mux.Handle(opsPath, operatorAuth(cfg.Operators, cfg.Production, opsHandler))
 	// ThreadService is App's API: its calls carry a App-signed document, not a
 	// run token, so it deliberately has no run-token interceptor. The handler
 	// verifies the document and, when the issuer pins one, the client

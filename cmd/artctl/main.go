@@ -24,6 +24,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	opsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1/opsv1connect"
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/appauth"
@@ -98,12 +99,13 @@ tenancy-tag commands (OPENBAO_ADDR and an operator OPENBAO_TOKEN):
   artctl tenancy-tag rotate   write a new version; new tags carry tm<v+1>_
   The secret's value is generated in OpenBao's request and never printed.
 
-control commands:
+control commands (laenenai.agentruntime.ops.v1.SwitchService; the gateway
+authenticates the operator from its OPERATORS_FILE registry — in development a
+loopback caller needs no certificate, production requires the pinned one):
   artctl kill <tool|skill|model> <name> [--tenant T] --reason R [--for D]
   artctl kill runs [--tenant T] --reason R [--for D]
   artctl resume <tool|skill|model|runs> [name] [--tenant T]
   artctl controls [--tenant T]
-  --role (default platform-admin) sets X-Role for development
 
 chat flags:
   --issuer URL          dev issuer that mints run tokens (default http://127.0.0.1:18095)
@@ -229,7 +231,10 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// controlCmd runs one ControlService command with a bounded request context.
+// controlCmd runs one ops SwitchService command with a bounded request context.
+// The operator's identity is the gateway's to decide (its pinned operator
+// registry, or the loopback development rule), so the client sends no
+// credential of its own.
 func controlCmd(
 	args []string,
 	command func(context.Context, controlcli.Config, []string, io.Writer, controlcli.Dial) error,
@@ -240,7 +245,7 @@ func controlCmd(
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	dial := func(base string) controlcli.Client {
-		return v1connect.NewControlServiceClient(hc, base)
+		return opsv1connect.NewSwitchServiceClient(hc, base)
 	}
 	return command(ctx, controlcli.Config{}, args, os.Stdout, dial)
 }
