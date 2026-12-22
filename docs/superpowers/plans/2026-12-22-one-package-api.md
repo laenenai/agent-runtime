@@ -78,11 +78,11 @@ Mechanical: the app protocol moves into the `v1` package in the contract and the
 
 ### Task 3: delete the legacy run-token path (D1 core)
 
-The legacy `ThreadService` (minus `GetArtifact`, which Task 5 removes) and the run-token verifier go; every remaining consumer already has an app-path twin.
+The legacy `ThreadService` and the run-token verifier go (with `GetArtifact` moved to `RunService`, so the legacy service block dies entirely and the next task's package merge compiles); every remaining consumer already has an app-path twin.
 
 **Files:**
-- Modify: `docs/contracts/app-runtime-v1/laenenai/agentruntime/v1/runtime.proto` + its `proto/` mirror: delete `ThreadService` RPCs `SendMessage`, `ListModels`, `EndThread` and the messages used only by them (`SendMessageRequest`, `SendMessageResponse`, `DevFile`, the v1 `ListModelsRequest`/`ListModelsResponse`, `EndThreadRequest`, `EndThreadResponse`, the v1 `OutputGrant` (map form), the v1 `Continuation`); `reserved` the freed field/service numbers with a comment naming E-6
-- Modify: `docs/contracts/app-runtime-v1/README.md` legacy notes (the "refused for apps from R3 Task 12" sentences become "removed (E-6)"), `internal/apigw/server.go` (unmount the legacy routes), `internal/apigw/auth.go` (delete the run-token branch), `internal/authn/` (delete the run-token verifier and `RunClaims`; keep `ReplayCache`, `SkillRef` and the claims struct — `internal/tools`/`internal/toolauth` still consume them), `cmd/devissuer` (delete `POST /token` and role minting), `internal/cli/`, the ~9 apigw test files still on the legacy client (migrate to `appclient`/`appfake`)
+- Modify: `docs/contracts/app-runtime-v1/laenenai/agentruntime/v1/runtime.proto` + its `proto/` mirror: delete `ThreadService` RPCs `SendMessage`, `ListModels`, `EndThread` and the messages used only by them (`SendMessageRequest`, `SendMessageResponse`, `DevFile`, the v1 `ListModelsRequest`/`ListModelsResponse`, `EndThreadRequest`, `EndThreadResponse`, the v1 `OutputGrant` (map form), the v1 `Continuation`); `reserved` the freed field/service numbers with a comment naming E-6. Move `GetArtifact` (with `GetArtifactRequest`, `ArtifactChunk`) from `ThreadService` to `RunService` unchanged, so the whole legacy `ThreadService` block goes — the next task's package merge needs it gone, because two services named `ThreadService` cannot share package `laenenai.agentruntime.v1`
+- Modify: `docs/contracts/app-runtime-v1/README.md` legacy notes (the "refused for apps from R3 Task 12" sentences become "removed (E-6)"), `internal/apigw/server.go` (unmount the legacy routes), `internal/apigw/auth.go` (delete the run-token branch), `internal/authn/` (delete the run-token verifier and `RunClaims`; keep `ReplayCache`, `SkillRef` and the claims struct — `internal/tools`/`internal/toolauth` still consume them), `cmd/devissuer` (delete `POST /token` and role minting), `internal/cli/` (chat `/get` calls `RunService/GetArtifact` now), the ~9 apigw test files still on the legacy client (migrate to `appclient`/`appfake`)
 - Test: `internal/apigw/legacy_removed_test.go`
 
 **Interfaces:**
@@ -111,7 +111,7 @@ The app's control surface becomes typed; `ApplyAppControl` shrinks to `Apply`; t
 
 - [ ] **Step 1: Write failing tests:** `TestTypedEndThread` (an `end_thread` command on the typed RPC ends the thread; a `cancel_run` command posted there is `invalid_argument` — Review Focus 3); `TestTypedCancelRunStoppedByApp` (replaces `TestCancelRunRPCEmitsStoppedByOperator`; the run ends `stopped_by_app`, SIG-35's new meaning); `TestApproveRequiresSignedApproval` (no `app-approval+jwt` → `unauthenticated`, RM-2); `TestApplyRenamed` (`ControlService/Apply` applies a `stop` command; the old path is gone).
 - [ ] **Step 2: Run** `mise exec -- go test ./internal/apigw/... ./internal/agent/...`; expect FAIL.
-- [ ] **Step 3: Implement** the proto changes in both trees, the handlers, devissuer/artctl wiring; `mise run generate`; update SIG-35's Go tests.
+- [ ] **Step 3: Implement** the proto changes in both trees, the handlers, devissuer/artctl wiring; `mise run generate`; update SIG-35's Go tests. Update `TestUnsignedRPCsNotServed`'s EndThread row: the typed route serves again, so the assertion becomes `unauthenticated` without a signed command, not not-served.
 - [ ] **Step 4: Run** `mise exec -- go test ./internal/... ./cmd/...`; expect PASS.
 - [ ] **Step 5: Commit** `feat(api): typed lifecycle verbs and Apply; signed-only approve and cancel (E-6; buf breaking waived)`
 
@@ -120,7 +120,7 @@ The app's control surface becomes typed; `ApplyAppControl` shrinks to `Apply`; t
 The last legacy RPC goes; exports leave through output grants only, and dev fetches them where they were uploaded.
 
 **Files:**
-- Modify: contract + mirror `runtime.proto`: delete `GetArtifact`, `GetArtifactRequest`, `ArtifactChunk` (reserved with a comment)
+- Modify: contract + mirror `runtime.proto`: delete `GetArtifact`, `GetArtifactRequest`, `ArtifactChunk` (reserved with a comment; the RPC sits on `RunService` since Task 3's move)
 - Modify: `cmd/devissuer` (`POST /get` takes `{name}` and answers `{"url": <presigned GET on the dev SeaweedFS>}` — devissuer already presigns there; the URL is returned, never logged), `internal/cli/` chat `/get` (GET the URL devissuer returns), `internal/apigw/server.go` (unmount)
 - Test: `cmd/devissuer/get_test.go`, `internal/cli` chat test
 
@@ -192,4 +192,4 @@ The person path: Dex in dev, device-code login for `artctl`, the IdP token accep
 
 ## Order
 
-Task 1 (independent, may start now) → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9. Tasks 6 and 7 are independent of each other and may interleave after 5; 8 after 1; 9 last.
+Task 1 (independent, may start now) → 3 → 2 → 4 → 5 → 6 → 7 → 8 → 9. Task 3 runs **before** the merge because two services named `ThreadService` cannot share package `laenenai.agentruntime.v1`: the legacy service must be gone (with `GetArtifact` moved to `RunService`) first. Tasks 6 and 7 are independent of each other and may interleave after 5; 8 after 1; 9 last.
