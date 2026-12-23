@@ -25,6 +25,9 @@ uv = "0.13.6"
 "pypi:protoc-gen-connectrpc" = "0.14.0"
 "pypi:protoc-gen-py" = "0.7.0"
 protoc = "37.0"
+# GNU-compatible process deadlines for the pn55 lab scripts on macOS.
+# 0.13.0 has no macOS release assets; 0.12.0 provides both macOS architectures.
+coreutils = "0.12.0"
 "go:google.golang.org/protobuf/cmd/protoc-gen-go"        = "1.36.11"
 "go:connectrpc.com/connect/cmd/protoc-gen-connect-go"    = "1.21.1"
 # No tagged releases: pin the exact pseudo-version whose output is committed.
@@ -118,6 +121,7 @@ description = "Dev-script guards: default ports unique and outside Kin's list, e
 run = """
 bash scripts/dev_ports_test.sh
 bash scripts/dev_tools_test.sh
+bash scripts/lab_scripts_test.sh
 bash scripts/observe_dashboards_test.sh
 bash scripts/litellm_callbacks_check.sh
 """

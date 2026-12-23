@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Deploy the sandboxd product manifests to the isolated lab namespace. Existing
+# credentials are preserved; new Secrets are generated locally and sent through
+# stdin without ever being rendered to the terminal.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/lab-timeout.sh
+lab_timeout_init
+umask 077
+
+KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
+kube=(kubectl --kubeconfig "$KUBECONFIG" --request-timeout=20s)
+namespace=sandboxd-lab
+work="$PWD/build/lab"
+digests="$work/image-digests.env"
+if [ ! -s "$KUBECONFIG" ]; then
+  echo "lab deploy: kubeconfig is missing" >&2
+  exit 1
+fi
+if [ ! -s "$digests" ]; then
+  echo "lab deploy: run scripts/lab-build-push.sh first" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+. "$digests"
+
+mkdir -p "$work/rendered"
+secret_work="$(mktemp -d "${TMPDIR:-/tmp}/sandboxd-lab-secrets.XXXXXX")"
+chmod 700 "$secret_work"
+cleanup() { rm -rf "$secret_work"; }
+trap cleanup EXIT
+for tool in kubectl openssl; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "lab deploy: $tool is required" >&2; exit 1; }
+done
+
+lab_run 60s "${kube[@]}" apply -f deploy/k8s/sandboxd/namespace.yaml
+
+nats_tls_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-tls -o name --ignore-not-found)"
+if [ -z "$nats_tls_name" ]; then
+  openssl genrsa -out "$secret_work/ca.key" 2048 >/dev/null 2>&1
+  openssl req -x509 -new -key "$secret_work/ca.key" -sha256 -days 3650 \
+    -subj "/CN=agent-runtime-sandboxd-lab-ca" -out "$secret_work/ca.pem"
+  openssl genrsa -out "$secret_work/server.key" 2048 >/dev/null 2>&1
+  openssl req -new -key "$secret_work/server.key" -subj "/CN=nats" -out "$secret_work/server.csr"
+  cat > "$secret_work/server.ext" <<'EOF'
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:nats,DNS:nats.sandboxd-lab,DNS:nats.sandboxd-lab.svc,DNS:localhost,IP:127.0.0.1
+EOF
+  openssl x509 -req -in "$secret_work/server.csr" -CA "$secret_work/ca.pem" \
+    -CAkey "$secret_work/ca.key" -CAcreateserial -out "$secret_work/server.pem" \
+    -days 825 -sha256 -extfile "$secret_work/server.ext" >/dev/null 2>&1
+  "${kube[@]}" -n "$namespace" create secret generic nats-tls \
+    --from-file=tls.crt="$secret_work/server.pem" \
+    --from-file=tls.key="$secret_work/server.key" \
+    --from-file=ca.pem="$secret_work/ca.pem" \
+    --dry-run=client -o yaml | lab_run 60s "${kube[@]}" apply -f - >/dev/null
+fi
+
+nats_accounts_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-accounts -o name --ignore-not-found)"
+if [ -z "$nats_accounts_name" ]; then
+  account_args=()
+  for identity in RUNTIME APIGW ARTCTL TOOLGW BRIDGE GATEWAYCTL NODE_DEV_1 NODE_A NODE_B RUNTIME_SKILLS; do
+    key="NATS_${identity}_PASSWORD"
+    openssl rand -hex 32 > "$secret_work/$key"
+    account_args+=(--from-file="$key=$secret_work/$key")
+  done
+  "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
+    "${account_args[@]}" --dry-run=client -o yaml | lab_run 60s "${kube[@]}" apply -f - >/dev/null
+fi
+nats_jetstream_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-jetstream -o name --ignore-not-found)"
+if [ -z "$nats_jetstream_name" ]; then
+  printf 'k%s\n' "$(openssl rand -hex 32)" > "$secret_work/JS_KEY"
+  "${kube[@]}" -n "$namespace" create secret generic nats-jetstream \
+    --from-file=JS_KEY="$secret_work/JS_KEY" --dry-run=client -o yaml | \
+    lab_run 60s "${kube[@]}" apply -f - >/dev/null
+fi
+
+render() {
+  "${kube[@]}" kustomize deploy/k8s/sandboxd | sed \
+    -e "s|zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0|$SANDBOXD_IMAGES_IMAGE|g" \
+    -e "s|zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0|$SANDBOXD_IMAGE|g" \
+    -e "s|zot.home.laenen.ai/agent-runtime/nats:2.15.3-alpine|$NATS_IMAGE|g"
+}
+render > "$work/rendered/manifests.yaml"
+lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml"
+lab_run 200s "${kube[@]}" -n "$namespace" rollout status statefulset/nats --timeout=180s
+
+# The same test-driver Job provisions the runtime-owned streams before the node
+# reports ready. Re-running deploy replaces only this completed one-shot Job.
+lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null
+lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml" >/dev/null
+lab_run 60s "${kube[@]}" -n "$namespace" patch job sandboxd-lab-driver --type=json -p '[
+  {"op":"replace","path":"/spec/template/spec/containers/0/args","value":["provision"]},
+  {"op":"replace","path":"/spec/suspend","value":false}
+]' >/dev/null
+lab_run 140s "${kube[@]}" -n "$namespace" wait --for=condition=complete job/sandboxd-lab-driver --timeout=120s
+lab_run 260s "${kube[@]}" -n "$namespace" rollout status daemonset/sandboxd --timeout=240s
+lab_run 140s "${kube[@]}" -n "$namespace" wait --for=condition=ready pod -l app.kubernetes.io/name=sandboxd --timeout=120s
+lab_run 30s "${kube[@]}" -n "$namespace" get statefulset/nats daemonset/sandboxd pods -o wide
