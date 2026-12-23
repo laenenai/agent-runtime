@@ -37,21 +37,21 @@ wait_job() {
 
 run_driver() {
   local mode="$1" timeout="$2" pod phase
-  lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null
-  lab_run 60s "${kube[@]}" apply -f "$rendered" >/dev/null
+  lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || return
+  lab_run 60s "${kube[@]}" apply -f "$rendered" >/dev/null || return
   if [ "$mode" = conformance ]; then
     lab_run 60s "${kube[@]}" -n "$namespace" patch job sandboxd-lab-driver --type=json -p "[
       {\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/command\",\"value\":[\"/usr/local/bin/node.test\"]},
       {\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":[\"-test.v\",\"-test.count=1\",\"-test.timeout=14m\",\"-test.run=TestFirecracker\"]},
       {\"op\":\"replace\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$timeout},
       {\"op\":\"replace\",\"path\":\"/spec/suspend\",\"value\":false}
-    ]" >/dev/null
+    ]" >/dev/null || return
   else
     lab_run 60s "${kube[@]}" -n "$namespace" patch job sandboxd-lab-driver --type=json -p "[
       {\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":[\"$mode\"]},
       {\"op\":\"replace\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$timeout},
       {\"op\":\"replace\",\"path\":\"/spec/suspend\",\"value\":false}
-    ]" >/dev/null
+    ]" >/dev/null || return
   fi
   phase=0
   wait_job "$timeout" || phase=$?

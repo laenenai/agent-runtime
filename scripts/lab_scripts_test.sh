@@ -56,6 +56,8 @@ for file in scripts/lab-deploy.sh scripts/lab-baseline.sh; do
 done
 require_literal scripts/lab-baseline.sh 'if [ -n "$pod" ]; then'
 require_literal scripts/lab-baseline.sh 'lab baseline: no driver pod found'
+require_literal scripts/lab-baseline.sh 'lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || return'
+require_literal scripts/lab-baseline.sh 'lab_run 60s "${kube[@]}" apply -f "$rendered" >/dev/null || return'
 
 initializer=deploy/k8s/sandboxd/images-entrypoint.sh
 require_literal "$initializer" "tmp=\"\$destination.\$\$\""
