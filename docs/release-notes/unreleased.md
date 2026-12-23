@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### NATS permissions are narrowed per identity (S-5 / F2 / F7 / F10)
+
+The development NATS identities no longer receive blanket `>`, `$JS.API.>`, or
+`$JS.ACK.>` grants. Bridge, `artctl`, `gatewayctl`, the runtime and its skill
+connection, `toolgw`, `apigw`, and sandbox nodes are restricted to the
+operations their clients use. `artctl` can now maintain `tool_providers`, and
+`gatewayctl` has the required watch flow-control grants. Runtime retains the
+controls/issuers write and management denies.
+
+Tests create `FUTURE_X` and `KV_future` after startup and derive node control
+stream coverage from the actual startup streams. Static identities are denied
+all probed APIs. Nodes can no longer publish directly to the runtime inbox;
+they get one response only after receiving a request, which preserves command
+ACKs. Bridge and `apigw` can no longer publish arbitrary sandbox commands or
+thread-key data.
+
+**Production:** reissue per-identity JWTs using
+`docs/runbooks/nats-permissions.md`; there is no generator. Apply the subject
+sets and bounded node response permission with this change, and verify the
+production `_INBOX.sandboxd-<id>.>` prefix.
+
+**Remaining gap:** NATS cannot select `OBJ_ws-<tenant>`,
+`KV_threadkeys-<tenant>`, or similar resources by prefix within one token.
+Required runtime, `apigw`, and node wildcards consequently still cover some
+future/non-workstream APIs and object purge requests. The runbook enumerates
+those operations, their impact, and the account/per-session-credential/runtime-
+proxy fixes. Statically named control streams are additionally denied as
+belt-and-braces; this release does not claim full tenant isolation for the
+remaining dynamic paths.
+
 ### The API gateway terminates TLS and bounds inbound requests (S-1/S-11)
 
 Production `apigw` now refuses to start without `APIGW_TLS_CERT_FILE`,

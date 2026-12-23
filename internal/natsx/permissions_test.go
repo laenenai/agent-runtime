@@ -1,8 +1,19 @@
 package natsx_test
 
 import (
+	"context"
+	"errors"
+	"sort"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/agent-runtime/internal/controls"
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -17,6 +28,33 @@ func TestNodeCannotAnswerRuntimeInbox(t *testing.T) {
 	}
 }
 
+// TestNodeCanAnswerRuntimeInboxOnlyAfterRequest retains a normal command ACK:
+// allow_responses unlocks only the reply address of a request received by the
+// node, without permitting an unsolicited runtime-inbox publish.
+func TestNodeCanAnswerRuntimeInboxOnlyAfterRequest(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	node := dev.Connect(t, "node-a")
+	sub, err := node.Subscribe("sandbox.node.a.s1.cmd", func(msg *nats.Msg) {
+		_ = msg.Respond([]byte("accepted"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	if err := node.FlushTimeout(2 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime := dev.Connect(t, "runtime")
+	msg, err := runtime.Request("sandbox.node.a.s1.cmd", []byte("command"), 2*time.Second)
+	if err != nil {
+		t.Fatalf("runtime command request: %v", err)
+	}
+	if string(msg.Data) != "accepted" {
+		t.Fatalf("node reply = %q, want accepted", msg.Data)
+	}
+}
+
 // TestBridgeAndGatewayPublishOnlyListed proves that neither public-facing
 // identity can publish tenant data or sandbox commands outside its inventory.
 func TestBridgeAndGatewayPublishOnlyListed(t *testing.T) {
@@ -27,5 +65,289 @@ func TestBridgeAndGatewayPublishOnlyListed(t *testing.T) {
 				assertPublishDenied(t, dev, identity, subject)
 			})
 		}
+	}
+}
+
+// TestBridgeCanConsumeAndPublish retains the bridge's complete NATS workflow
+// after removing its broad publish and subscribe permissions.
+func TestBridgeCanConsumeAndPublish(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	_, coreJS := dev.Core(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	node := dev.Connect(t, "node-a")
+	if err := node.Publish("sandbox.results.a.s1", []byte("result")); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.FlushTimeout(2 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	nc := dev.Connect(t, "bridge")
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := js.CreateOrUpdateConsumer(ctx, natsx.StreamSandboxResults, jetstream.ConsumerConfig{
+		Durable:       "bridge",
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		t.Fatalf("create or update bridge consumer: %v", err)
+	}
+	batch, err := consumer.Fetch(1, jetstream.FetchMaxWait(2*time.Second))
+	if err != nil {
+		t.Fatalf("fetch sandbox result: %v", err)
+	}
+	fetched := 0
+	for msg := range batch.Messages() {
+		fetched++
+		if err := msg.Ack(); err != nil {
+			t.Fatalf("ack sandbox result: %v", err)
+		}
+	}
+	if fetched != 1 {
+		t.Fatalf("fetched %d sandbox results, want 1", fetched)
+	}
+	if err := batch.Error(); err != nil {
+		t.Fatalf("consume sandbox result: %v", err)
+	}
+
+	if _, err := js.Publish(ctx, "run.r1.events", []byte("event")); err != nil {
+		t.Fatalf("publish run event: %v", err)
+	}
+	if _, err := coreJS.Stream(ctx, natsx.StreamRunEvents); err != nil {
+		t.Fatalf("run event stream: %v", err)
+	}
+	output, err := nc.SubscribeSync("sandbox.node.*.*.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = output.Unsubscribe() }()
+	assertSubscribeAllowed(t, output)
+}
+
+// TestNodeCannotPurgeOrReadControlStreams derives its coverage from the real
+// startup topology instead of a fixed list. The only two non-object streams a
+// node uses are its work queue and heartbeat bucket, each with narrow API
+// exceptions; every object store remains outside this control-stream guard.
+func TestNodeCannotPurgeOrReadControlStreams(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	_, js := dev.Core(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tenantKey := tenancy.KeyFor("https://issuer.test", "t1")
+	if _, err := natsx.WorkspaceBucket(ctx, js, tenantKey, testKeys(t)); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	threadKeys := "threadkeys-" + tenantKey.String()
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: threadKeys}); err != nil {
+		t.Fatalf("create thread-key bucket: %v", err)
+	}
+
+	// A node cannot reach thread keys over Core NATS either. The JetStream API
+	// wildcard gap for dynamically named non-workspace streams is deliberately
+	// documented in the permissions runbook rather than hidden by a prefix rule
+	// that NATS cannot enforce.
+	assertPublishDenied(t, dev, "node-a", "$KV."+threadKeys+".at_1")
+	assertSubscribeDenied(t, dev.Connect(t, "node-a"), "$KV."+threadKeys+".>")
+
+	var names []string
+	for name := range js.StreamNames(ctx).Name() {
+		if strings.HasPrefix(name, "OBJ_") || strings.HasPrefix(name, "KV_threadkeys-") {
+			// OBJ_* keeps nodes' workspace permissions working. Dynamic
+			// thread-key streams are the unavoidable residual gap described
+			// above; prefix token rules cannot select them in NATS.
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) < 10 {
+		t.Fatalf("derived only %d non-object streams; startup topology is incomplete", len(names))
+	}
+
+	for _, stream := range names {
+		for _, api := range []string{"STREAM.INFO.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE.", "STREAM.PURGE.", "STREAM.DELETE.", "CONSUMER.DELETE."} {
+			if stream == "KV_"+natsx.KVSandboxNodes && api == "STREAM.INFO." {
+				continue
+			}
+			subject := "$JS.API." + api + stream
+			if api == "CONSUMER.CREATE." || api == "CONSUMER.DELETE." {
+				subject += ".node-a"
+			}
+			t.Run(stream+"/"+api, func(t *testing.T) {
+				assertPublishDenied(t, dev, "node-a", subject)
+			})
+		}
+	}
+}
+
+// TestArtctlCanMaintainRegistries retains the two NATS-backed artctl
+// workflows: issuer maintenance and tool-provider maintenance.
+func TestArtctlCanMaintainRegistries(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	_, _ = dev.Core(t)
+	js, err := jetstream.New(dev.Connect(t, "artctl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := natsx.EnsureIssuersBucket(ctx, js, 1); err != nil {
+		t.Fatalf("ensure issuers: %v", err)
+	}
+
+	for _, bucket := range []string{natsx.KVIssuers, natsx.KVToolProviders} {
+		kv, err := js.KeyValue(ctx, bucket)
+		if err != nil {
+			t.Fatalf("open %s: %v", bucket, err)
+		}
+		if _, err := kv.Put(ctx, "probe", []byte(bucket)); err != nil {
+			t.Fatalf("write %s: %v", bucket, err)
+		}
+		entry, err := kv.Get(ctx, "probe")
+		if err != nil || string(entry.Value()) != bucket {
+			t.Fatalf("read %s: %v", bucket, err)
+		}
+		watchCtx, stopWatch := context.WithTimeout(ctx, 5*time.Second)
+		watch, err := kv.WatchAll(watchCtx)
+		if err != nil {
+			stopWatch()
+			t.Fatalf("watch %s: %v", bucket, err)
+		}
+		select {
+		case update := <-watch.Updates():
+			if update == nil || update.Key() != "probe" {
+				stopWatch()
+				t.Fatalf("watch %s returned the wrong update", bucket)
+			}
+		case <-watchCtx.Done():
+			stopWatch()
+			t.Fatalf("watch %s did not load its initial entry", bucket)
+		}
+		if err := watch.Stop(); err != nil {
+			stopWatch()
+			t.Fatalf("stop watch %s: %v", bucket, err)
+		}
+		stopWatch()
+	}
+}
+
+// TestGatewayctlCanWatchControls proves the watcher starts and reads both of
+// its buckets with only gatewayctl's two-stream allow-list.
+func TestGatewayctlCanWatchControls(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	_, _ = dev.Core(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	gatewayJS, err := jetstream.New(dev.Connect(t, "apigw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := gatewayJS.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := controls.Key(controls.KindTool, "fx_convert", tenancy.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put(ctx, key, []byte(`{"state":"stopped","reason":"probe","by":"op"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	gatewayctlJS, err := jetstream.New(dev.Connect(t, "gatewayctl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	watcher, err := controls.NewWatcher(watchCtx, gatewayctlJS)
+	if err != nil {
+		t.Fatalf("start gatewayctl watcher: %v", err)
+	}
+	select {
+	case <-watcher.Ready():
+	case <-ctx.Done():
+		t.Fatal("gatewayctl watcher did not become ready")
+	}
+	if _, ok := watcher.Snapshot().Stopped(controls.KindTool, "fx_convert", tenancy.Key{}, time.Now()); !ok {
+		t.Fatal("gatewayctl watcher did not read controls")
+	}
+}
+
+// TestEveryIdentityDeniedOnUnlistedStream creates resources only after server
+// startup so no static resource declaration can accidentally grant access.
+// The runtime owns the fixture; runtime-skills is isolated by its account.
+func TestEveryIdentityDeniedOnUnlistedStream(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	_, js := dev.Core(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	streams := []struct {
+		name    string
+		subject string
+	}{
+		{name: "FUTURE_X", subject: "future.x"},
+		{name: "KV_future", subject: "$KV.future.>"},
+	}
+	for _, stream := range streams {
+		if _, err := js.CreateStream(ctx, jetstream.StreamConfig{
+			Name: stream.name, Subjects: []string{stream.subject},
+		}); err != nil {
+			t.Fatalf("create future stream %s: %v", stream.name, err)
+		}
+	}
+
+	for _, identity := range dev.Users() {
+		if identity == "runtime" {
+			continue
+		}
+		if identity == testenv.SkillStoreUser {
+			t.Run(identity, func(t *testing.T) {
+				skillsJS, err := jetstream.New(dev.Connect(t, identity))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, stream := range streams {
+					if _, err := skillsJS.Stream(ctx, stream.name); !errors.Is(err, jetstream.ErrStreamNotFound) {
+						t.Fatalf("runtime-skills sees CORE stream %s: %v", stream.name, err)
+					}
+				}
+			})
+			continue
+		}
+		t.Run(identity, func(t *testing.T) {
+			// apigw and nodes must retain whole-token wildcards for tenant
+			// workspaces. Their unavoidable INFO/PURGE/DIRECT/CONSUMER gap is
+			// documented in the runbook; every other operation must be denied.
+			dynamicObjects := identity == "apigw" || strings.HasPrefix(identity, "node-")
+			for _, stream := range streams {
+				for _, api := range []string{"STREAM.INFO.", "STREAM.PURGE.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE.", "CONSUMER.DELETE.", "STREAM.DELETE."} {
+					if dynamicObjects && api != "STREAM.DELETE." && (identity != "apigw" || api != "STREAM.MSG.GET.") {
+						continue
+					}
+					subject := "$JS.API." + api + stream.name
+					if api == "CONSUMER.CREATE." || api == "CONSUMER.DELETE." {
+						subject += "." + identity
+					}
+					t.Run(stream.name+"/"+api, func(t *testing.T) {
+						assertPublishDenied(t, dev, identity, subject)
+					})
+
+				}
+				if !dynamicObjects {
+					t.Run(stream.name+"/DIRECT.GET.filtered", func(t *testing.T) {
+						assertPublishDenied(t, dev, identity, "$JS.API.DIRECT.GET."+stream.name+".future.x")
+					})
+				}
+			}
+		})
 	}
 }

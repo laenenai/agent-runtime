@@ -43,8 +43,10 @@ func TestCreateAssignsAndStagesFiles(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 	coreNC, js := dev.Core(t)
 	nc := dev.Connect(t, "node-a")
+	nodeJS, err := jetstream.New(nc)
+	must(t, err)
 	putObject(t, js, testTenantKey, "th1", "uploads/s1/a.csv", "x,y\n1,2\n")
-	startDaemon(t, nc, js, node.Config{NodeID: "a", Capacity: 2})
+	startDaemon(t, nc, nodeJS, node.Config{NodeID: "a", Capacity: 2})
 
 	res := createSession(t, js, proto.CreateMsg{
 		SessionID: "s1",

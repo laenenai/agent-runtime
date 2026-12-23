@@ -295,11 +295,17 @@ limits (file storage only):
 nsc add account SKILLS
 nsc edit account SKILLS --js-disk-storage 2G --js-mem-storage 0 --js-streams -1 --js-consumer -1
 nsc add user --account SKILLS runtime-skills \
-  --allow-pub '$JS.API.>,$O.>,$JS.FC.>,_INBOX.runtime-skills.>' \
+  --allow-pub '$JS.API.INFO,$JS.API.STREAM.NAMES,$JS.API.STREAM.CREATE.*,$JS.API.STREAM.UPDATE.*,$JS.API.STREAM.INFO.*,$JS.API.STREAM.PURGE.*,$JS.API.DIRECT.GET.*.>,$JS.API.CONSUMER.CREATE.*.>,$JS.API.CONSUMER.DELETE.*.*,$JS.FC.>,$O.*.C.*,$O.*.M.*' \
   --allow-sub '_INBOX.runtime-skills.>'
 nsc push -a SKILLS   # or add the account JWT to the resolver preload
 nsc generate creds --account SKILLS --name runtime-skills > runtime-skills.creds
 ```
+
+The operation inventory for every identity is the production permission source
+in `docs/runbooks/nats-permissions.md`; there is no in-repository JWT generator.
+It also records the bounded node response permission, the production sandboxd
+inbox prefix, and the residual tenant-name wildcard gaps that exact per-tenant
+or per-session credentials must close.
 
 Mount that file into the runtime and set `SKILL_STORE_NATS_CREDS`; add no
 exports or imports between `SKILLS` and the other account. With

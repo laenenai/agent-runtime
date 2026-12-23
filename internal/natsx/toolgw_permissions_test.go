@@ -56,7 +56,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 	if _, err := cancelsKV.Put(ctx, "appcancel.probe", []byte("cancels-probe")); err != nil {
 		t.Fatalf("seed app_cancels: %v", err)
 	}
-	providersKV, err := coreJS.KeyValue(ctx, natsx.KVToolProviders)
+	providersKV, err := artctlJS.KeyValue(ctx, natsx.KVToolProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
