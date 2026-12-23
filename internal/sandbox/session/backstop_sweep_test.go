@@ -230,15 +230,18 @@ func TestBackstopSweepCursorAdvancesAfterBoundedAttempt(t *testing.T) {
 		firstPassDeletes  int
 		prepareBusyBucket func(context.Context, *testing.T, jetstream.ObjectStore)
 	}{
-		{name: "delete ceiling", maxObjects: 10, maxDeletes: 1, firstPassDeletes: 1,
+		{
+			name: "delete ceiling", maxObjects: 10, maxDeletes: 1, firstPassDeletes: 1,
 			prepareBusyBucket: func(ctx context.Context, t *testing.T, store jetstream.ObjectStore) {
 				for _, thread := range []string{"thr1", "thr2"} {
 					if _, err := store.PutString(ctx, proto.BackstopArchiveKey(thread, "claim"), "x"); err != nil {
 						t.Fatalf("put busy backstop: %v", err)
 					}
 				}
-			}},
-		{name: "full object batch", maxObjects: 1, maxDeletes: 10, firstPassDeletes: 0,
+			},
+		},
+		{
+			name: "full object batch", maxObjects: 1, maxDeletes: 10, firstPassDeletes: 0,
 			prepareBusyBucket: func(ctx context.Context, t *testing.T, store jetstream.ObjectStore) {
 				if _, err := store.PutString(ctx, "threads/thr1/workspace.tar.gz", "x"); err != nil {
 					t.Fatalf("put ordinary object: %v", err)
@@ -246,7 +249,8 @@ func TestBackstopSweepCursorAdvancesAfterBoundedAttempt(t *testing.T) {
 				if _, err := store.PutString(ctx, proto.BackstopArchiveKey("thr2", "claim"), "x"); err != nil {
 					t.Fatalf("put busy backstop: %v", err)
 				}
-			}},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
