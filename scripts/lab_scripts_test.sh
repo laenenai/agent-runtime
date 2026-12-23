@@ -53,6 +53,16 @@ initializer=deploy/k8s/sandboxd/images-entrypoint.sh
 require_literal "$initializer" "tmp=\"\$destination.\$\$\""
 require_literal "$initializer" "trap 'rm -f \"\$tmp\"' EXIT HUP INT TERM"
 
+configmap_namespace="$(kubectl kustomize deploy/k8s/sandboxd | awk '
+  /^kind: ConfigMap$/ { generated = 1; ns = "" }
+  generated && /^  namespace:/ { ns = $2 }
+  generated && /^---$/ { print ns; found = 1; exit }
+  END { if (generated && !found) print ns }
+')"
+if [ "$configmap_namespace" != sandboxd-lab ]; then
+  err "generated NATS ConfigMap namespace = ${configmap_namespace:-unset}, want sandboxd-lab"
+fi
+
 manifest=deploy/k8s/sandboxd/sandboxd-daemonset.yaml
 require_literal "$manifest" 'name: openobserve-otlp'
 require_literal "$manifest" 'optional: true'
