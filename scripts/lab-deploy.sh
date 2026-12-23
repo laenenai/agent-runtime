@@ -104,6 +104,9 @@ render() {
 lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null
 render > "$work/rendered/manifests.yaml"
 lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml"
+# envFrom and the fixed-name ConfigMap do not alter the StatefulSet pod
+# template. Restart so updated account passwords/config are actually loaded.
+lab_run 30s "${kube[@]}" -n "$namespace" rollout restart statefulset/nats
 lab_run 200s "${kube[@]}" -n "$namespace" rollout status statefulset/nats --timeout=180s
 
 # Provision before the node reports ready. The suspended Job's provision args

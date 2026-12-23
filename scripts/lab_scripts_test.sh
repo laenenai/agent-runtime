@@ -109,6 +109,7 @@ require_literal "$manifest" 'value: readiness-dev-1'
 require_literal "$manifest" 'key: NATS_READINESS_DEV_1_PASSWORD'
 require_literal scripts/lab-deploy.sh 'READINESS_DEV_1'
 require_literal scripts/lab-deploy.sh '--type=merge --patch-file=/dev/stdin'
+require_literal scripts/lab-deploy.sh 'rollout restart statefulset/nats'
 require_literal deploy/k8s/sandboxd/nats.conf 'user: readiness-dev-1'
 # shellcheck disable=SC2016
 require_literal deploy/k8s/sandboxd/nats.conf '"$JS.API.DIRECT.GET.KV_sandbox_nodes.$KV.sandbox_nodes.dev-1"'
