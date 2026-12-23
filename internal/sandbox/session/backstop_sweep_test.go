@@ -3,15 +3,13 @@ package session_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
-	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
@@ -79,8 +77,7 @@ func TestBackstopSweep(t *testing.T) {
 	}
 	// The lease holder, archives younger than the maximum age: nothing.
 	leader = true
-	young := *s
-	young.Now = time.Now
+	young := &session.BackstopSweeper{JS: js, Leader: s.Leader, MaxAge: maxAge, MaxDeletes: 1, Now: time.Now}
 	if n, err := young.Sweep(ctx); err != nil || n != 0 {
 		t.Fatalf("sweep of young archives = %d, %v; want 0", n, err)
 	}
@@ -146,10 +143,87 @@ func TestBackstopSweepCursor(t *testing.T) {
 	}
 }
 
+// TestBackstopSweepObjectBatchCursor resumes within a bucket, so ordinary
+// objects ahead of the per-bucket batch bound cannot hide an archive forever.
+func TestBackstopSweepObjectBatchCursor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
+	if err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	for _, name := range []string{"threads/thr1/workspace.tar.gz", "threads/thr1/runs/r1/out/a.txt"} {
+		if _, err := store.PutString(ctx, name, "x"); err != nil {
+			t.Fatalf("put ordinary object: %v", err)
+		}
+	}
+	if _, err := store.PutString(ctx, proto.BackstopArchiveKey("thr2", "claim1"), "x"); err != nil {
+		t.Fatalf("put backstop: %v", err)
+	}
+	const maxAge = 32 * time.Hour
+	s := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, MaxAge: maxAge, MaxObjectsPerBucket: 2,
+		Now: func() time.Time { return time.Now().Add(maxAge + time.Hour) },
+	}
+	if n, err := s.Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("first bounded batch = %d, %v; want 0", n, err)
+	}
+	if n, err := s.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("second bounded batch = %d, %v; want the archive beyond the first batch", n, err)
+	}
+}
+
+// TestBackstopSweepCursorIncludesUnprocessedBucket does not advance over a
+// selected bucket that the delete ceiling prevented the pass from attempting.
+func TestBackstopSweepCursorIncludesUnprocessedBucket(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	stores := make([]jetstream.ObjectStore, 4)
+	for i, bucket := range []string{"ws-tenantA", "ws-tenantB", "ws-tenantC", "ws-tenantD"} {
+		store, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: bucket})
+		if err != nil {
+			t.Fatalf("create %s: %v", bucket, err)
+		}
+		stores[i] = store
+		name := proto.BackstopArchiveKey(fmt.Sprintf("thr%d", i+1), "claim")
+		if _, err := store.PutString(ctx, name, "x"); err != nil {
+			t.Fatalf("put backstop in %s: %v", bucket, err)
+		}
+	}
+	const maxAge = 32 * time.Hour
+	s := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, MaxAge: maxAge, MaxDeletes: 1, MaxBuckets: 2,
+		Now: func() time.Time { return time.Now().Add(maxAge + time.Hour) },
+	}
+	for pass := 1; pass <= 6; pass++ {
+		if n, err := s.Sweep(ctx); err != nil || n != 1 {
+			t.Fatalf("pass %d = %d, %v; want one actually attempted bucket", pass, n, err)
+		}
+		// Replenishing the first bucket of each stale batch makes the old
+		// pre-selected cursor starve B and D forever.
+		busy := 0
+		if pass%2 == 0 {
+			busy = 2
+		}
+		name := proto.BackstopArchiveKey(fmt.Sprintf("thr%d", busy+1), fmt.Sprintf("retry%d", pass))
+		if _, err := stores[busy].PutString(ctx, name, "x"); err != nil {
+			t.Fatalf("replenish bucket %d: %v", busy, err)
+		}
+	}
+	for _, i := range []int{1, 3} {
+		if got := backstopObjects(ctx, t, stores[i]); len(got) != 0 {
+			t.Errorf("bucket %d still has backstop objects %v", i, got)
+		}
+	}
+}
+
 type failingBackstopJS struct {
 	jetstream.JetStream
-	store   jetstream.ObjectStore
-	openErr error
+	store             jetstream.ObjectStore
+	openErr           error
+	createConsumerErr error
 }
 
 func (f failingBackstopJS) ObjectStore(context.Context, string) (jetstream.ObjectStore, error) {
@@ -157,6 +231,26 @@ func (f failingBackstopJS) ObjectStore(context.Context, string) (jetstream.Objec
 		return nil, f.openErr
 	}
 	return f.store, nil
+}
+
+func (f failingBackstopJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := f.JetStream.Stream(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return failingBackstopStream{Stream: stream, createErr: f.createConsumerErr}, nil
+}
+
+type failingBackstopStream struct {
+	jetstream.Stream
+	createErr error
+}
+
+func (f failingBackstopStream) CreateConsumer(ctx context.Context, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	return f.Stream.CreateConsumer(ctx, cfg)
 }
 
 type failingBackstopStore struct {
@@ -184,13 +278,16 @@ func TestBackstopSweepErrorCounter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	_, js := testenv.NATS(t)
-	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"}); err != nil {
+	workspace, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
+	if err != nil {
 		t.Fatalf("create workspace: %v", err)
 	}
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
-	errorsCounter := telemetry.NewBackstopSweepErrorsCounter(mp)
+	if _, err := workspace.PutString(ctx, proto.BackstopArchiveKey("thr1", "claim1"), "x"); err != nil {
+		t.Fatalf("put backstop: %v", err)
+	}
+	collect, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	errorsCounter := telemetry.NewBackstopSweepErrorsCounter(nil)
 
 	cases := []struct {
 		name string
@@ -198,10 +295,9 @@ func TestBackstopSweepErrorCounter(t *testing.T) {
 		want string
 	}{
 		{name: "open", js: failingBackstopJS{JetStream: js, openErr: errors.New("open failed")}, want: "open_bucket"},
-		{name: "list", js: failingBackstopJS{JetStream: js, store: failingBackstopStore{listErr: errors.New("list failed")}}, want: "list_objects"},
+		{name: "list", js: failingBackstopJS{JetStream: js, store: workspace, createConsumerErr: errors.New("list failed")}, want: "list_objects"},
 		{name: "delete", js: failingBackstopJS{JetStream: js, store: failingBackstopStore{
-			info:      &jetstream.ObjectInfo{Name: proto.BackstopArchiveKey("thr1", "claim1"), ModTime: time.Now().Add(-100 * time.Hour)},
-			deleteErr: errors.New("delete failed"),
+			ObjectStore: workspace, deleteErr: errors.New("delete failed"),
 		}}, want: "delete_object"},
 	}
 	for _, tc := range cases {
@@ -209,6 +305,7 @@ func TestBackstopSweepErrorCounter(t *testing.T) {
 			s := &session.BackstopSweeper{
 				JS: tc.js, Leader: func() bool { return true }, MaxAge: time.Hour,
 				MaxDeletes: 10, Errors: errorsCounter,
+				Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
 			}
 			if n, err := s.Sweep(ctx); err != nil || n != 0 {
 				t.Fatalf("Sweep = %d, %v; want 0, nil", n, err)
@@ -217,28 +314,16 @@ func TestBackstopSweepErrorCounter(t *testing.T) {
 	}
 	errorsCounter.Add(ctx, telemetry.BackstopSweepError("unbounded"))
 
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(context.Background(), &rm); err != nil {
-		t.Fatalf("collect metrics: %v", err)
-	}
 	got := map[string]int64{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, met := range sm.Metrics {
-			if met.Name != "agentruntime.sandbox.backstop_sweep.errors" {
-				continue
-			}
-			sum, ok := met.Data.(metricdata.Sum[int64])
-			if !ok {
-				t.Fatalf("error counter data = %T, want int64 sum", met.Data)
-			}
-			for _, p := range sum.DataPoints {
-				reason, ok := p.Attributes.Value(attribute.Key("reason"))
-				if !ok {
-					t.Fatal("error counter has no reason label")
-				}
-				got[reason.AsString()] += p.Value
-			}
+	for _, p := range collect() {
+		if p.Name != "agentruntime.sandbox.backstop_sweep.errors" {
+			continue
 		}
+		reason, ok := p.Labels["reason"]
+		if !ok {
+			t.Fatal("error counter has no reason label")
+		}
+		got[reason] += p.Value
 	}
 	for _, tc := range append(cases, struct {
 		name string

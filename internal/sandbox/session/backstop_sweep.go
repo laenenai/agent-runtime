@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,7 +30,9 @@ const (
 	// JetStream version in use has no prefix-filtered object List operation.
 	BackstopSweepMaxObjectsPerBucket = 10000
 	// BackstopSweepBudget bounds one pass's wall time.
-	BackstopSweepBudget = time.Minute
+	BackstopSweepBudget            = time.Minute
+	backstopFetchMaxWait           = 250 * time.Millisecond
+	backstopConsumerCleanupTimeout = 2 * time.Second
 	// backstopRestoreWindow is how long after it was written a backstop
 	// archive may still be restored: the thread's coordination state lives
 	// 24 h idle (agent threadStateTTL), which is also the default workspace
@@ -87,6 +90,7 @@ type BackstopSweeper struct {
 
 	cursorMu     sync.Mutex
 	bucketCursor string
+	objectCursor map[string]uint64
 }
 
 // IsBackstopArchive reports whether name is a backstop archive's object
@@ -137,6 +141,7 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("session: backstop sweep: list buckets: %w", err)
 	}
 	sort.Strings(buckets)
+	deleted := 0
 	if len(buckets) > 0 {
 		start := 0
 		if s.bucketCursor != "" {
@@ -145,54 +150,137 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 				start = 0
 			}
 		}
-		count := min(maxBuckets, len(buckets))
-		selected := make([]string, count)
-		for i := range selected {
-			selected[i] = buckets[(start+i)%len(buckets)]
-		}
-		s.bucketCursor = buckets[(start+count)%len(buckets)]
-		buckets = selected
-	}
-	deleted := 0
-	for _, bucket := range buckets {
-		if deleted >= maxDeletes || ctx.Err() != nil {
-			break
-		}
-		store, err := s.JS.ObjectStore(ctx, bucket)
-		if err != nil {
-			s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
-			continue
-		}
-		infos, err := store.List(ctx)
-		if err != nil {
-			if !errors.Is(err, jetstream.ErrNoObjectsFound) {
-				s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-			}
-			continue
-		}
-		if len(infos) > maxObjects {
-			infos = infos[:maxObjects]
-		}
-		for _, info := range infos {
+		for attempted := 0; attempted < min(maxBuckets, len(buckets)); {
 			if deleted >= maxDeletes || ctx.Err() != nil {
 				break
 			}
-			if info == nil || !IsBackstopArchive(info.Name) || !info.ModTime.Before(cutoff) {
+			bucket := buckets[(start+attempted)%len(buckets)]
+			// Retain the current bucket until its batch was actually attempted.
+			s.bucketCursor = bucket
+			next := buckets[(start+attempted+1)%len(buckets)]
+			store, err := s.JS.ObjectStore(ctx, bucket)
+			if err != nil {
+				s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
+				attempted++
+				s.bucketCursor = next
 				continue
 			}
-			if err := store.Delete(ctx, info.Name); err != nil {
-				if !errors.Is(err, jetstream.ErrObjectNotFound) {
-					s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
-					continue
-				}
+			retry := s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted)
+			attempted++
+			if !retry {
+				s.bucketCursor = next
 			}
-			deleted++
 		}
 	}
 	if deleted > 0 {
 		slog.Info("sandbox: backstop sweep deleted orphaned archives", "count", deleted)
 	}
 	return deleted, nil
+}
+
+// sweepBucket reads at most maxObjects metadata messages from this bucket's
+// saved stream position. Object names are base64-encoded into NATS subjects,
+// so this store cannot filter the decoded threads/ prefix: the bounded
+// per-bucket fallback resumes by sequence instead of re-listing every pass.
+// After a full cycle it starts over so young backstops age into deletion.
+// Its result says whether the next pass must retain this bucket for unfinished
+// work. Failures are retried on a later visit rather than starving other buckets.
+func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store jetstream.ObjectStore, cutoff time.Time, maxObjects, maxDeletes int, deleted *int) (retry bool) {
+	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
+		return false
+	}
+	if s.objectCursor == nil {
+		s.objectCursor = make(map[string]uint64)
+	}
+	start := s.objectCursor[bucket]
+	config := jetstream.ConsumerConfig{
+		DeliverPolicy: jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckNonePolicy,
+		FilterSubject: fmt.Sprintf("$O.%s.M.>", bucket), MaxAckPending: maxObjects,
+		InactiveThreshold: 2 * backstopFetchMaxWait,
+	}
+	if start > 0 {
+		config.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
+		config.OptStartSeq = start
+	}
+	consumer, err := stream.CreateConsumer(ctx, config)
+	if err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+		return false
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backstopConsumerCleanupTimeout)
+		defer cancel()
+		_ = stream.DeleteConsumer(cctx, consumer.CachedInfo().Name)
+	}()
+	fetchCtx, stopFetch := context.WithTimeout(ctx, backstopFetchMaxWait)
+	defer stopFetch()
+	batch, err := consumer.Fetch(maxObjects, jetstream.FetchContext(fetchCtx))
+	if err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+		return false
+	}
+	received := 0
+	stopping := false
+	for msg := range batch.Messages() {
+		received++
+		if stopping {
+			continue
+		}
+		if ctx.Err() != nil {
+			retry, stopping = true, true
+			stopFetch()
+			continue
+		}
+		metadata, err := msg.Metadata()
+		if err != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			stopping = true
+			stopFetch()
+			continue
+		}
+		var info jetstream.ObjectInfo
+		if err := json.Unmarshal(msg.Data(), &info); err != nil {
+			// A malformed metadata entry cannot be acted on. Count and skip it
+			// instead of letting one poison record strand this bucket forever.
+			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			s.objectCursor[bucket] = metadata.Sequence.Stream + 1
+			continue
+		}
+		info.ModTime = metadata.Timestamp
+		if info.Deleted || !IsBackstopArchive(info.Name) || !info.ModTime.Before(cutoff) {
+			s.objectCursor[bucket] = metadata.Sequence.Stream + 1
+			continue
+		}
+		if *deleted >= maxDeletes {
+			retry, stopping = true, true
+			stopFetch()
+			continue
+		}
+		s.objectCursor[bucket] = metadata.Sequence.Stream + 1
+		if err := store.Delete(ctx, info.Name); err != nil {
+			if !errors.Is(err, jetstream.ErrObjectNotFound) {
+				s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+				stopping = true
+				stopFetch()
+				continue
+			}
+		}
+		(*deleted)++
+	}
+	if err := batch.Error(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+	}
+	if received >= maxObjects {
+		// An exactly full batch may have successors. Confirm an empty fetch
+		// before moving on; this also keeps up with a continuously written bucket.
+		retry = true
+	}
+	if !retry {
+		s.objectCursor[bucket] = 0
+	}
+	return retry
 }
 
 // Run sweeps every Interval until ctx ends.

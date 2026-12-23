@@ -412,6 +412,8 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.restate.exporter.scrape_failures": true,
 		"agentruntime.restate.ingress_guard.refused":    true,
 		"agentruntime.sandbox.signal_refused":           true,
+		// The backstop sweeper crosses tenants and records no tenant label.
+		"agentruntime.sandbox.backstop_sweep.errors": true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()
