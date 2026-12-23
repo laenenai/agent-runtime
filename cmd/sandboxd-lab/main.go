@@ -510,6 +510,22 @@ func promise9(ctx context.Context) error {
 	})
 }
 
+type f1Outcome struct {
+	CommandError          string
+	CommandWaitError      string
+	FullOutputKeyReturned bool
+	OutputObjectCleanup   string
+}
+
+func newF1Outcome(res proto.Result, waitErr, cleanupErr error) f1Outcome {
+	return f1Outcome{
+		CommandError:          res.Error,
+		CommandWaitError:      errorText(waitErr),
+		FullOutputKeyReturned: res.FullOutputKey != "",
+		OutputObjectCleanup:   errorText(cleanupErr),
+	}
+}
+
 func spoolBaseline(ctx context.Context) error {
 	lab, err := connectLab(ctx)
 	if err != nil {
@@ -577,8 +593,20 @@ loop:
 		return fmt.Errorf("stop experiment VM: %w", err)
 	}
 	waitCTX, waitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	_, waitErr := s.await(waitCTX, cmd.JobID, proto.ResultCommand)
+	res, waitErr := s.await(waitCTX, cmd.JobID, proto.ResultCommand)
 	waitCancel()
+	outputKey := "outputs/" + s.id + "/" + cmd.JobID + ".log"
+	cleanupCTX, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	store, storeErr := natsx.WorkspaceBucket(cleanupCTX, lab.js, lab.tenant, lab.km)
+	var outputCleanupErr error
+	if storeErr != nil {
+		outputCleanupErr = storeErr
+	} else {
+		// Delete is idempotent and covers both a returned FullOutputKey and a
+		// store which completed just before its result publication was lost.
+		outputCleanupErr = store.Delete(cleanupCTX, lab.tenant, s.thread, outputKey)
+	}
+	cleanupCancel()
 	if err := observe(); err != nil {
 		return fmt.Errorf("final output spool observation: %w", err)
 	}
@@ -586,13 +614,22 @@ loop:
 	if seconds <= 0 {
 		return errors.New("spool measurement produced no timestamped sample")
 	}
-	return emit(map[string]any{
+	outcome := newF1Outcome(res, waitErr, outputCleanupErr)
+	if err := emit(map[string]any{
 		"test": "promise2-f1", "seconds": seconds, "stop_reason": reason,
 		"peak_spool_bytes": sample.bytes, "spool_growth_bytes_per_second": int64(float64(sample.bytes) / seconds),
 		"stop_limit_bytes": maxSpoolBytes, "safety_ceiling_bytes": int64(2 << 30),
-		"producer_kill_error": errorText(waitErr), "full_output_upload_avoided": waitErr != nil,
-		"expected_failure": "output spool is not capped; write errors are ignored",
-	})
+		"command_error": outcome.CommandError, "command_wait_error": outcome.CommandWaitError,
+		"full_output_key_returned": outcome.FullOutputKeyReturned,
+		"output_object_cleanup":    outcome.OutputObjectCleanup,
+		"expected_failure":         "output spool is not capped; write errors are ignored",
+	}); err != nil {
+		return err
+	}
+	if outputCleanupErr != nil {
+		return fmt.Errorf("remove synthetic full-output object: %w", outputCleanupErr)
+	}
+	return nil
 }
 
 var spoolDir = "/var/lib/sandboxd/tmp"

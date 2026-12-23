@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )
 
 func TestPercentileUsesNearestRank(t *testing.T) {
@@ -77,6 +79,21 @@ func TestLabSessionCloseWithoutThreadKey(t *testing.T) {
 	t.Parallel()
 	if err := (&labSession{}).close(); err != nil {
 		t.Fatalf("close before thread key initialization: %v", err)
+	}
+}
+
+func TestF1OutcomeUsesCommandResultError(t *testing.T) {
+	t.Parallel()
+	res := proto.Result{Error: "sandboxd: exec failed", FullOutputKey: "outputs/f1abc/job1.log"}
+	got := newF1Outcome(res, nil, errors.New("injected delete failure"))
+	if got.CommandError != "sandboxd: exec failed" {
+		t.Fatalf("command error = %q, want the result error even without a transport error", got.CommandError)
+	}
+	if !got.FullOutputKeyReturned {
+		t.Fatal("full-output key presence was lost")
+	}
+	if got.OutputObjectCleanup != "injected delete failure" {
+		t.Fatalf("output cleanup error = %q, want injected delete failure", got.OutputObjectCleanup)
 	}
 }
 
