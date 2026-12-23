@@ -29,10 +29,12 @@ for text in \
   '--name pn55-lab' \
   'namespace=sandboxd-lab' \
   'rootless=false' \
+  'image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' \
   'nodeselector=kin.sandbox=true' \
   'limits.cpu=4' \
   'limits.memory=8Gi' \
   '--builder pn55-lab' \
+  'docker buildx inspect pn55-lab --bootstrap' \
   '--push' \
   'docker login zot.home.laenen.ai -u admin --password-stdin'; do
   require_literal "$build" "$text"
@@ -46,6 +48,10 @@ for file in scripts/lab-deploy.sh scripts/lab-baseline.sh; do
   require_literal "$file" '--request-timeout=20s'
 done
 require_literal "$build" 'lab_timeout_init'
+
+initializer=deploy/k8s/sandboxd/images-entrypoint.sh
+require_literal "$initializer" "tmp=\"\$destination.\$\$\""
+require_literal "$initializer" "trap 'rm -f \"\$tmp\"' EXIT HUP INT TERM"
 
 manifest=deploy/k8s/sandboxd/sandboxd-daemonset.yaml
 require_literal "$manifest" 'name: openobserve-otlp'

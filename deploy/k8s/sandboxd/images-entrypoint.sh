@@ -17,10 +17,15 @@ while read -r expected artifact; do
       images/*) mode=0644 ;;
       *) echo "guest images: unexpected artifact path" >&2; exit 1 ;;
     esac
-    cp "/payload/$artifact" "$destination.tmp"
-    chmod "$mode" "$destination.tmp"
-    echo "$expected  $destination.tmp" | sha256sum -c - >/dev/null
-    mv "$destination.tmp" "$destination"
+    # DaemonSet and driver initializers may share this hostPath on first run.
+    # Unique spools plus an atomic rename keep both writers checksum-safe.
+    tmp="$destination.$$"
+    trap 'rm -f "$tmp"' EXIT HUP INT TERM
+    cp "/payload/$artifact" "$tmp"
+    chmod "$mode" "$tmp"
+    echo "$expected  $tmp" | sha256sum -c - >/dev/null
+    mv "$tmp" "$destination"
+    trap - EXIT HUP INT TERM
     echo "guest images: installed $artifact"
   else
     echo "guest images: $artifact is current"

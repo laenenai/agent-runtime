@@ -43,10 +43,13 @@ trap cleanup EXIT
 
 # The product manifest creates the only namespace this procedure may touch.
 lab_run 60s "${kube[@]}" apply -f deploy/k8s/sandboxd/namespace.yaml
-if ! lab_run 30s env KUBECONFIG="$KUBECONFIG" docker buildx inspect pn55-lab >/dev/null 2>&1; then
+if ! lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx inspect pn55-lab --bootstrap >/dev/null 2>&1; then
+  # buildx 0.38.1 picks the rootless image whenever the rootless key exists,
+  # even when its value is false, unless image is explicitly set.
   lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx create \
     --name pn55-lab \
     --driver kubernetes \
+    --driver-opt image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c \
     --driver-opt namespace=sandboxd-lab,replicas=1,rootless=false,nodeselector=kin.sandbox=true,requests.cpu=500m,requests.memory=2Gi,limits.cpu=4,limits.memory=8Gi
 fi
 
