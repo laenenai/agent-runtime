@@ -1,0 +1,13 @@
+# BuildKit has its own resolver; containerd's mirrors do not apply to RUN or
+# FROM. Route every upstream registry allowed by the lab through Zot's cache.
+[registry."docker.io"]
+  mirrors = ["zot.home.laenen.ai/docker.io"]
+
+[registry."ghcr.io"]
+  mirrors = ["zot.home.laenen.ai/ghcr.io"]
+
+[registry."registry.k8s.io"]
+  mirrors = ["zot.home.laenen.ai/registry.k8s.io"]
+
+[registry."quay.io"]
+  mirrors = ["zot.home.laenen.ai/quay.io"]

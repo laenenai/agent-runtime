@@ -43,15 +43,44 @@ trap cleanup EXIT
 
 # The product manifest creates the only namespace this procedure may touch.
 lab_run 60s "${kube[@]}" apply -f deploy/k8s/sandboxd/namespace.yaml
-if ! lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx inspect pn55-lab --bootstrap >/dev/null 2>&1; then
+buildkit_image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+config_signature="$(sha256sum deploy/k8s/sandboxd/buildkitd.toml | awk '{print $1}')"
+buildx_stamp="$work/applied-buildkit-config.sha256"
+applied_signature=""
+if [ -f "$buildx_stamp" ]; then
+  applied_signature="$(cat "$buildx_stamp")"
+fi
+if [ "$applied_signature" != "$config_signature" ] || \
+  ! lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx inspect pn55-lab --bootstrap >/dev/null 2>&1; then
+  # Replace only this task's dedicated builder when its mirror configuration
+  # changes. Resource and placement drift is checked separately below.
+  lab_run 60s env KUBECONFIG="$KUBECONFIG" docker buildx rm --force pn55-lab >/dev/null 2>&1 || true
   # buildx 0.38.1 picks the rootless image whenever the rootless key exists,
   # even when its value is false, unless image is explicitly set.
   lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx create \
     --name pn55-lab \
     --driver kubernetes \
-    --driver-opt image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c \
+    --buildkitd-config deploy/k8s/sandboxd/buildkitd.toml --bootstrap \
+    --driver-opt "image=$buildkit_image" \
     --driver-opt namespace=sandboxd-lab,replicas=1,rootless=false,nodeselector=kin.sandbox=true,requests.cpu=500m,requests.memory=2Gi,limits.cpu=4,limits.memory=8Gi
 fi
+
+lab_run 30s "${kube[@]}" -n sandboxd-lab get deployment pn55-lab0 -o json > "$work/meta/buildkit.json"
+jq -e --arg image "$buildkit_image" '
+  .spec.replicas == 1 and
+  .spec.template.spec.nodeSelector["kin.sandbox"] == "true" and
+  (.spec.template.spec.containers | length == 1) and
+  .spec.template.spec.containers[0].image == $image and
+  .spec.template.spec.containers[0].securityContext.privileged == true and
+  .spec.template.spec.containers[0].resources.requests.cpu == "500m" and
+  .spec.template.spec.containers[0].resources.requests.memory == "2Gi" and
+  .spec.template.spec.containers[0].resources.limits.cpu == "4" and
+  .spec.template.spec.containers[0].resources.limits.memory == "8Gi"
+' "$work/meta/buildkit.json" >/dev/null || {
+  echo 'lab build: pn55-lab builder does not match the required rootful amd64 node configuration' >&2
+  exit 1
+}
+printf '%s\n' "$config_signature" > "$buildx_stamp"
 
 # Compile the unchanged daemon, driver and tests natively in BuildKit. The
 # artifact export is a file transfer, never an execution on this Mac.

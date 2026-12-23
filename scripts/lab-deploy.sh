@@ -86,14 +86,15 @@ render() {
     -e "s|zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0|$SANDBOXD_IMAGE|g" \
     -e "s|zot.home.laenen.ai/agent-runtime/nats:2.15.3-alpine|$NATS_IMAGE|g"
 }
+# The immutable one-shot Job must be absent before an apply carrying a new mode
+# or image digest; otherwise that first apply itself is rejected.
+lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null
 render > "$work/rendered/manifests.yaml"
 lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml"
 lab_run 200s "${kube[@]}" -n "$namespace" rollout status statefulset/nats --timeout=180s
 
-# The same test-driver Job provisions the runtime-owned streams before the node
-# reports ready. Re-running deploy replaces only this completed one-shot Job.
-lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null
-lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml" >/dev/null
+# Provision before the node reports ready. The suspended Job's provision args
+# already match the rendered manifest; only suspension needs patching.
 lab_run 60s "${kube[@]}" -n "$namespace" patch job sandboxd-lab-driver --type=json -p '[
   {"op":"replace","path":"/spec/template/spec/containers/0/args","value":["provision"]},
   {"op":"replace","path":"/spec/suspend","value":false}

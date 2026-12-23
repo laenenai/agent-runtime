@@ -15,6 +15,8 @@ spec:
         app.kubernetes.io/part-of: agent-runtime
     spec:
       automountServiceAccountToken: false
+      # Signal-aware driver cleanup includes VM stop, result wait and destroy.
+      terminationGracePeriodSeconds: 90
       restartPolicy: Never
       hostPID: true
       nodeSelector:

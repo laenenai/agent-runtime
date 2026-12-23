@@ -15,6 +15,18 @@ mkdir -p "$results" "$work/rendered"
 # shellcheck source=/dev/null
 . "$work/image-digests.env"
 
+# Invoked indirectly by the signal trap below.
+# shellcheck disable=SC2329
+cleanup_driver() {
+  trap - INT TERM
+  # Deleting the pod delivers SIGTERM to the signal-aware driver. Foreground
+  # deletion then bounds the wait while it destroys its synthetic VMs.
+  lab_run 150s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver \
+    --ignore-not-found --cascade=foreground --wait=true >/dev/null 2>&1 || true
+  exit 143
+}
+trap cleanup_driver INT TERM
+
 wait_job() {
   local timeout="$1" phase start=$SECONDS
   while (( SECONDS - start < timeout )); do
@@ -30,37 +42,39 @@ wait_job() {
 }
 
 run_driver() {
-  local mode="$1" timeout="$2" pod phase job_manifest
-  local args_expr
-  # Bash 3.2 treats expanding an empty array under `set -u` as unbound. A
-  # no-op sed expression keeps the same final argument layout in every mode.
-  local -a command_expr=(-e '')
+  local mode="$1" timeout="$2" pod phase=0 job_manifest args_expr
   case "$mode" in
-    provision | cold-start | promise1 | promise9 | f1)
-      args_expr="s|args: \[\"provision\"\]|args: [\"$mode\"]|"
-      ;;
-    conformance)
-      command_expr=(-e 's|command: \["/usr/local/bin/sandboxd-lab"\]|command: ["/usr/local/bin/node.test"]|')
-      args_expr='s|args: \["provision"\]|args: ["-test.v", "-test.count=1", "-test.timeout=14m", "-test.run=TestFirecracker"]|'
-      ;;
+    provision | conformance | cold-start | promise1 | promise9 | f1) ;;
     *) echo "lab baseline: unknown driver mode $mode" >&2; return 2 ;;
   esac
+  args_expr="s|args: \[\"provision\"\]|args: [\"$mode\"]|"
 
   # A running Job's pod template is immutable. Render the final template before
   # creation instead of applying the base template and patching it per mode.
   job_manifest="$work/rendered/driver-$mode.yaml"
-  sed \
+  if ! sed \
     -e "s|zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0|$SANDBOXD_IMAGES_IMAGE|g" \
     -e "s|zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0|$SANDBOXD_IMAGE|g" \
     -e "s|activeDeadlineSeconds: 900|activeDeadlineSeconds: $timeout|" \
     -e 's|suspend: true|suspend: false|' \
-    "${command_expr[@]}" -e "$args_expr" \
-    deploy/k8s/sandboxd/test-driver-job.yaml > "$job_manifest"
+    -e "$args_expr" \
+    deploy/k8s/sandboxd/test-driver-job.yaml > "$job_manifest"; then
+    printf 'lab baseline: render failed for %s\n' "$mode" > "$results/$mode.log"
+    printf '1\n' > "$results/$mode.exit"
+    return 1
+  fi
 
-  lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || return
-  lab_run 60s "${kube[@]}" create -f "$job_manifest" >/dev/null || return
+  lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || phase=$?
+  if [ "$phase" -eq 0 ]; then
+    lab_run 60s "${kube[@]}" create -f "$job_manifest" >/dev/null || phase=$?
+  fi
+  if [ "$phase" -ne 0 ]; then
+    printf 'lab baseline: driver preparation failed for %s with status %d\n' "$mode" "$phase" > "$results/$mode.log"
+    printf '%s\n' "$phase" > "$results/$mode.exit"
+    echo "lab baseline: $mode preparation failed with status $phase" >&2
+    return "$phase"
+  fi
 
-  phase=0
   wait_job "$timeout" || phase=$?
   pod="$(lab_run 30s "${kube[@]}" -n "$namespace" get pods -l job-name=sandboxd-lab-driver -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
   if [ -n "$pod" ]; then
@@ -79,14 +93,24 @@ wait_sandboxd() {
     -l app.kubernetes.io/name=sandboxd --timeout=150s >/dev/null
 }
 
-run_driver provision 120
-run_driver conformance 900 || true
-run_driver cold-start 900 || true
-run_driver promise1 240 || true
+failed_stages=0
+run_mode() {
+  local mode="$1" timeout="$2" phase
+  phase=0
+  run_driver "$mode" "$timeout" || phase=$?
+  if [ "$phase" -ne 0 ]; then
+    failed_stages=$((failed_stages + 1))
+  fi
+}
+
+run_mode provision 120
+run_mode conformance 900
+run_mode cold-start 900
+run_mode promise1 240
 wait_sandboxd
-run_driver promise9 240 || true
+run_mode promise9 240
 wait_sandboxd
-run_driver f1 240 || true
+run_mode f1 240
 wait_sandboxd
 
 # Structured JSON result lines are safe to summarize: the experiments contain
@@ -95,3 +119,7 @@ grep -h '^{' "$results"/*.log > "$results/summary.jsonl" || true
 cat "$results/summary.jsonl"
 lab_run 30s "${kube[@]}" -n "$namespace" get statefulset,daemonset,pods -o wide
 echo "lab baseline: evidence in $results"
+if [ "$failed_stages" -ne 0 ]; then
+  echo "lab baseline: $failed_stages required stage(s) failed or did not run" >&2
+fi
+exit "$failed_stages"

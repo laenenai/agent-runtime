@@ -1,6 +1,11 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -37,5 +42,73 @@ func TestSpoolByteTotal(t *testing.T) {
 	t.Parallel()
 	if got := spoolByteTotal([]int64{128, 0, 512}); got != 640 {
 		t.Fatalf("spoolByteTotal = %d, want 640", got)
+	}
+}
+
+func TestSpoolSampleKeepsHighWater(t *testing.T) {
+	t.Parallel()
+	start := time.Unix(100, 0)
+	var sample spoolSample
+	sample.observe(128, start.Add(time.Second))
+	sample.observe(0, start.Add(10*time.Second))
+	if sample.bytes != 128 {
+		t.Fatalf("high-water bytes = %d, want 128 after spool deletion", sample.bytes)
+	}
+	if got := sample.at.Sub(start); got != time.Second {
+		t.Fatalf("high-water timestamp = %v, want 1s", got)
+	}
+}
+
+func TestCurrentSpoolBytesReportsStatErrors(t *testing.T) {
+	dir := t.TempDir()
+	oldDir, oldStat := spoolDir, statFile
+	spoolDir = dir
+	statFile = func(string) (os.FileInfo, error) { return nil, errors.New("injected stat failure") }
+	t.Cleanup(func() { spoolDir, statFile = oldDir, oldStat })
+	if err := os.WriteFile(filepath.Join(dir, "sandboxd-output-test.log"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := currentSpoolBytes(); err == nil || !strings.Contains(err.Error(), "injected stat failure") {
+		t.Fatalf("currentSpoolBytes error = %v, want injected stat failure", err)
+	}
+}
+
+func TestLabSessionCloseWithoutThreadKey(t *testing.T) {
+	t.Parallel()
+	if err := (&labSession{}).close(); err != nil {
+		t.Fatalf("close before thread key initialization: %v", err)
+	}
+}
+
+func TestRunConformanceUsesUnchangedNodeTest(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	script := filepath.Join(dir, "node.test")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CONFORMANCE_ARGS_FILE\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(script, 0o700); err != nil { // #nosec G302 -- the node.test stand-in must be executable.
+		t.Fatal(err)
+	}
+	t.Setenv("CONFORMANCE_ARGS_FILE", argsFile)
+	t.Setenv("FC_CHROOT_BASE", filepath.Join(dir, "jails"))
+	t.Setenv("FC_FIRECRACKER", filepath.Join(dir, "firecracker"))
+	oldBinary := nodeTestBinary
+	nodeTestBinary = script
+	t.Cleanup(func() { nodeTestBinary = oldBinary })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var output strings.Builder
+	if err := runConformance(ctx, &output); err != nil {
+		t.Fatalf("runConformance: %v", err)
+	}
+	data, err := os.ReadFile(argsFile) // #nosec G304 -- argsFile is inside this test's t.TempDir.
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "-test.v\n-test.count=1\n-test.timeout=14m\n-test.run=TestFirecracker\n"
+	if string(data) != want {
+		t.Fatalf("node.test args = %q, want %q", data, want)
 	}
 }

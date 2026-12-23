@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
@@ -34,7 +36,9 @@ import (
 
 const (
 	defaultNodeID = "dev-1"
-	maxSpoolBytes = int64(2 << 30)
+	// Stop well below the brief's 2 GiB safety ceiling. Killing the experiment
+	// VM at this point prevents sandboxd's truncated-output object-store upload.
+	maxSpoolBytes = int64(1 << 30)
 )
 
 func main() {
@@ -46,7 +50,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: sandboxd-lab provision|ready|cold-start|promise1|promise9|f1")
+		return errors.New("usage: sandboxd-lab provision|ready|conformance|cold-start|promise1|promise9|f1")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -65,6 +69,10 @@ func run(args []string) error {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		return checkReadiness(ctx)
+	case "conformance":
+		ctx, cancel := context.WithTimeout(ctx, 14*time.Minute)
+		defer cancel()
+		return runConformance(ctx, os.Stdout)
 	case "cold-start":
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 		defer cancel()
@@ -215,26 +223,38 @@ func (l *lab) startSession(ctx context.Context, prefix string) (*labSession, err
 		_ = s.close()
 		return nil, fmt.Errorf("encode create: %w", err)
 	}
-	if _, err := l.js.Publish(ctx, proto.SubjCreate, body, jetstream.WithMsgID(sid)); err != nil {
+	abort := func() {
+		// Once create is published, the daemon may finish the assignment even
+		// after this caller stops waiting. Remove that VM before unsubscribing.
+		killFirecracker(sid)
+		_ = removeJails(sid)
 		_ = s.close()
+	}
+	if _, err := l.js.Publish(ctx, proto.SubjCreate, body, jetstream.WithMsgID(sid)); err != nil {
+		abort()
 		return nil, fmt.Errorf("publish create: %w", err)
 	}
 	res, err := s.await(ctx, "", proto.ResultAssigned)
 	if err != nil {
-		_ = s.close()
+		abort()
 		return nil, fmt.Errorf("await assignment: %w", err)
 	}
 	if res.NodeID != l.nodeID || res.SessionID != sid {
-		_ = s.close()
+		abort()
 		return nil, errors.New("assignment did not match the lab node and session")
 	}
 	return s, nil
 }
 
 func (s *labSession) close() error {
-	dek, _ := s.key.DEK()
-	dek.Destroy()
-	return s.results.Unsubscribe()
+	if s.key != nil {
+		dek, _ := s.key.DEK()
+		dek.Destroy()
+	}
+	if s.results != nil {
+		return s.results.Unsubscribe()
+	}
+	return nil
 }
 
 func (s *labSession) beginCommand(ctx context.Context, op proto.Op, exec *proto.ExecRequest) (proto.Command, error) {
@@ -314,6 +334,38 @@ func randomID(prefix string) (string, error) {
 		return "", fmt.Errorf("random lab id: %w", err)
 	}
 	return prefix + hex.EncodeToString(raw[:]), nil
+}
+
+var nodeTestBinary = "/usr/local/bin/node.test"
+
+// These are the fixed session IDs used by firecracker_linux_test.go and the
+// nodetest suite. The supervisor sweeps only these synthetic IDs after every
+// exit, including SIGTERM and its own deadline.
+var conformanceSessionIDs = []string{
+	"exec-bash", "python-state", "files", "escape", "destroy", "share-a",
+	"share-b", "network", "rootfs", "doc-tools", "fc1", "fc2",
+}
+
+func cleanupConformanceSession(sid string) {
+	killFirecracker(sid)
+	_ = removeJails(sid)
+}
+
+func runConformance(ctx context.Context, output io.Writer) error {
+	for _, sid := range conformanceSessionIDs {
+		defer cleanupConformanceSession(sid)
+	}
+	// The immutable test binary and its assertions are unchanged. This wrapper
+	// only supplies a signal-aware parent and bounded cleanup.
+	cmd := exec.CommandContext(ctx, nodeTestBinary,
+		"-test.v", "-test.count=1", "-test.timeout=14m", "-test.run=TestFirecracker")
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stdout = output
+	cmd.Stderr = output
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("run unchanged Firecracker tests: %w", err)
+	}
+	return nil
 }
 
 func coldStart(ctx context.Context) error {
@@ -474,7 +526,9 @@ func spoolBaseline(ctx context.Context) error {
 	}
 	start := time.Now()
 	cmd, err := s.beginCommand(ctx, proto.OpExec, &proto.ExecRequest{
-		Lang: "bash", Code: "while :; do head -c 4096 /dev/zero | tr '\\0' x; done", TimeoutSec: 55,
+		// The observer always stops this producer first; the guest timeout must
+		// not win and trigger the full-output upload before the VM is killed.
+		Lang: "bash", Code: "while :; do head -c 4096 /dev/zero | tr '\\0' x; done", TimeoutSec: 120,
 	})
 	if err != nil {
 		return err
@@ -483,7 +537,15 @@ func spoolBaseline(ctx context.Context) error {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer deadline.Stop()
 	defer ticker.Stop()
-	var peak, elapsed int64
+	var sample spoolSample
+	observe := func() error {
+		bytes, err := currentSpoolBytes()
+		if err != nil {
+			return err
+		}
+		sample.observe(bytes, time.Now())
+		return nil
+	}
 	reason := "60s deadline"
 loop:
 	for {
@@ -494,33 +556,41 @@ loop:
 		case <-deadline.C:
 			break loop
 		case <-ticker.C:
-			peak = currentSpoolBytes()
-			elapsed = time.Since(start).Milliseconds()
-			if peak >= maxSpoolBytes {
-				reason = "2 GiB stop"
+			if err := observe(); err != nil {
+				return fmt.Errorf("observe output spool: %w", err)
+			}
+			if sample.bytes >= maxSpoolBytes {
+				reason = "1 GiB conservative stop"
 				break loop
 			}
 		}
 	}
-	interruptCTX, interruptCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	_, _ = s.beginCommand(interruptCTX, proto.OpInterrupt, nil)
-	interruptCancel()
-	waitCTX, waitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	_, _ = s.await(waitCTX, cmd.JobID, proto.ResultCommand)
-	waitCancel()
-	peak = max(peak, currentSpoolBytes())
-	if elapsed == 0 {
-		elapsed = time.Since(start).Milliseconds()
+
+	// Killing only this experiment's VM makes Exec fail before sandboxd can
+	// upload a truncated spool to the tenant object store. Destroying the
+	// session and removing its spool then leaves no large artifact behind.
+	pids := firecrackerPIDs(s.id)
+	if len(pids) != 1 {
+		return fmt.Errorf("expected one experiment Firecracker before stop, found %d", len(pids))
 	}
-	seconds := float64(elapsed) / 1000
-	rate := int64(0)
-	if seconds > 0 {
-		rate = int64(float64(peak) / seconds)
+	if err := killPIDs(pids); err != nil {
+		return fmt.Errorf("stop experiment VM: %w", err)
+	}
+	waitCTX, waitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	_, waitErr := s.await(waitCTX, cmd.JobID, proto.ResultCommand)
+	waitCancel()
+	if err := observe(); err != nil {
+		return fmt.Errorf("final output spool observation: %w", err)
+	}
+	seconds := sample.at.Sub(start).Seconds()
+	if seconds <= 0 {
+		return errors.New("spool measurement produced no timestamped sample")
 	}
 	return emit(map[string]any{
 		"test": "promise2-f1", "seconds": seconds, "stop_reason": reason,
-		"peak_spool_bytes": peak, "spool_growth_bytes_per_second": rate,
-		"stop_limit_bytes": maxSpoolBytes,
+		"peak_spool_bytes": sample.bytes, "spool_growth_bytes_per_second": int64(float64(sample.bytes) / seconds),
+		"stop_limit_bytes": maxSpoolBytes, "safety_ceiling_bytes": int64(2 << 30),
+		"producer_kill_error": errorText(waitErr), "full_output_upload_avoided": waitErr != nil,
 		"expected_failure": "output spool is not capped; write errors are ignored",
 	})
 }
@@ -538,19 +608,36 @@ func clearSpoolMarkers() error {
 	return nil
 }
 
-func currentSpoolBytes() int64 {
+type spoolSample struct {
+	bytes int64
+	at    time.Time
+}
+
+func (s *spoolSample) observe(bytes int64, at time.Time) {
+	if bytes > s.bytes {
+		s.bytes = bytes
+		s.at = at
+	}
+}
+
+var statFile = os.Stat
+
+func currentSpoolBytes() (int64, error) {
 	entries, err := filepath.Glob(filepath.Join(spoolDir, "sandboxd-output-*.log"))
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("spool glob: %w", err)
 	}
 	sizes := make([]int64, 0, len(entries))
 	for _, name := range entries {
-		info, err := os.Stat(name)
-		if err == nil && info.Mode().IsRegular() {
+		info, err := statFile(name)
+		if err != nil {
+			return 0, fmt.Errorf("stat spool: %w", err)
+		}
+		if info.Mode().IsRegular() {
 			sizes = append(sizes, info.Size())
 		}
 	}
-	return spoolByteTotal(sizes)
+	return spoolByteTotal(sizes), nil
 }
 
 func spoolByteTotal(sizes []int64) int64 {

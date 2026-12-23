@@ -50,6 +50,13 @@ done
 require_literal scripts/lab-deploy.sh "printf '%s' \"\$(openssl rand -hex 32)\" > \"\$secret_work/\$key\""
 require_literal scripts/lab-deploy.sh "printf 'k%s' \"\$(openssl rand -hex 32)\" > \"\$secret_work/JS_KEY\""
 require_literal "$build" 'lab_timeout_init'
+require_literal "$build" '--buildkitd-config deploy/k8s/sandboxd/buildkitd.toml'
+require_literal "$build" 'get deployment pn55-lab0 -o json'
+require_literal "$build" 'applied-buildkit-config.sha256'
+require_literal deploy/k8s/sandboxd/buildkitd.toml 'mirrors = ["zot.home.laenen.ai/docker.io"]'
+require_literal deploy/k8s/sandboxd/buildkitd.toml 'mirrors = ["zot.home.laenen.ai/ghcr.io"]'
+require_literal deploy/k8s/sandboxd/buildkitd.toml 'mirrors = ["zot.home.laenen.ai/registry.k8s.io"]'
+require_literal deploy/k8s/sandboxd/buildkitd.toml 'mirrors = ["zot.home.laenen.ai/quay.io"]'
 for file in scripts/lab-deploy.sh scripts/lab-baseline.sh; do
   require_literal "$file" 'get statefulset,daemonset,pods -o wide'
   forbid_literal "$file" 'get statefulset/nats daemonset/sandboxd pods'
@@ -59,10 +66,23 @@ done
 require_literal scripts/lab-baseline.sh 'if [ -n "$pod" ]; then'
 require_literal scripts/lab-baseline.sh 'lab baseline: no driver pod found'
 # shellcheck disable=SC2016
-require_literal scripts/lab-baseline.sh 'lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || return'
+require_literal scripts/lab-baseline.sh 'lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || phase=$?'
 # shellcheck disable=SC2016
-require_literal scripts/lab-baseline.sh 'lab_run 60s "${kube[@]}" create -f "$job_manifest" >/dev/null || return'
+require_literal scripts/lab-baseline.sh 'lab_run 60s "${kube[@]}" create -f "$job_manifest" >/dev/null || phase=$?'
 forbid_literal scripts/lab-baseline.sh 'patch job sandboxd-lab-driver'
+forbid_literal scripts/lab-baseline.sh '/usr/local/bin/node.test'
+require_literal scripts/lab-baseline.sh 'failed_stages=0'
+require_literal scripts/lab-baseline.sh 'trap cleanup_driver INT TERM'
+# shellcheck disable=SC2016
+require_literal scripts/lab-baseline.sh 'exit "$failed_stages"'
+require_literal deploy/k8s/sandboxd/test-driver-job.yaml 'terminationGracePeriodSeconds: 90'
+
+# shellcheck disable=SC2016
+initial_apply="$(grep -nF 'lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml"' scripts/lab-deploy.sh | head -n1 | cut -d: -f1)"
+driver_delete="$(grep -nF 'delete job sandboxd-lab-driver' scripts/lab-deploy.sh | head -n1 | cut -d: -f1)"
+if [ -z "$initial_apply" ] || [ -z "$driver_delete" ] || [ "$driver_delete" -ge "$initial_apply" ]; then
+  err 'deploy must delete the completed immutable driver Job before its first full apply'
+fi
 
 initializer=deploy/k8s/sandboxd/images-entrypoint.sh
 require_literal "$initializer" "tmp=\"\$destination.\$\$\""
@@ -85,6 +105,8 @@ require_literal "$manifest" 'name: OTEL_EXPORTER_OTLP_ENDPOINT'
 require_literal "$manifest" 'value: http://openobserve.openobserve.svc.cluster.local:5080/api/default'
 require_literal "$manifest" 'name: OTEL_EXPORTER_OTLP_PROTOCOL'
 require_literal "$manifest" 'value: http/protobuf'
+# shellcheck disable=SC2016
+forbid_literal "$manifest" 'key: NATS_RUNTIME_PASSWORD'
 if grep -Fq 'key: OTEL_EXPORTER_OTLP_HEADERS' "$manifest"; then
   err 'the optional Secret must use envFrom; an env key reference would make it mandatory'
 fi
