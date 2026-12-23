@@ -64,7 +64,9 @@ if [ -z "$nats_accounts_name" ]; then
   account_args=()
   for identity in RUNTIME APIGW ARTCTL TOOLGW BRIDGE GATEWAYCTL NODE_DEV_1 NODE_A NODE_B RUNTIME_SKILLS; do
     key="NATS_${identity}_PASSWORD"
-    openssl rand -hex 32 > "$secret_work/$key"
+    # NATS expands the password into line-oriented config syntax; a trailing
+    # file newline is removed there but preserved in a Kubernetes env value.
+    printf '%s' "$(openssl rand -hex 32)" > "$secret_work/$key"
     account_args+=(--from-file="$key=$secret_work/$key")
   done
   "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
@@ -72,7 +74,7 @@ if [ -z "$nats_accounts_name" ]; then
 fi
 nats_jetstream_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-jetstream -o name --ignore-not-found)"
 if [ -z "$nats_jetstream_name" ]; then
-  printf 'k%s\n' "$(openssl rand -hex 32)" > "$secret_work/JS_KEY"
+  printf 'k%s' "$(openssl rand -hex 32)" > "$secret_work/JS_KEY"
   "${kube[@]}" -n "$namespace" create secret generic nats-jetstream \
     --from-file=JS_KEY="$secret_work/JS_KEY" --dry-run=client -o yaml | \
     lab_run 60s "${kube[@]}" apply -f - >/dev/null

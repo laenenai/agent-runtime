@@ -47,6 +47,8 @@ for file in scripts/lab-deploy.sh scripts/lab-baseline.sh; do
   require_literal "$file" 'lab_timeout_init'
   require_literal "$file" '--request-timeout=20s'
 done
+require_literal scripts/lab-deploy.sh "printf '%s' \"\$(openssl rand -hex 32)\" > \"\$secret_work/\$key\""
+require_literal scripts/lab-deploy.sh "printf 'k%s' \"\$(openssl rand -hex 32)\" > \"\$secret_work/JS_KEY\""
 require_literal "$build" 'lab_timeout_init'
 
 initializer=deploy/k8s/sandboxd/images-entrypoint.sh
