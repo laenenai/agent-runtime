@@ -15,12 +15,6 @@ mkdir -p "$results" "$work/rendered"
 # shellcheck source=/dev/null
 . "$work/image-digests.env"
 
-rendered="$work/rendered/manifests.yaml"
-"${kube[@]}" kustomize deploy/k8s/sandboxd | sed \
-  -e "s|zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0|$SANDBOXD_IMAGES_IMAGE|g" \
-  -e "s|zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0|$SANDBOXD_IMAGE|g" \
-  -e "s|zot.home.laenen.ai/agent-runtime/nats:2.15.3-alpine|$NATS_IMAGE|g" > "$rendered"
-
 wait_job() {
   local timeout="$1" phase start=$SECONDS
   while (( SECONDS - start < timeout )); do
@@ -36,23 +30,34 @@ wait_job() {
 }
 
 run_driver() {
-  local mode="$1" timeout="$2" pod phase
+  local mode="$1" timeout="$2" pod phase job_manifest
+  local args_expr
+  local -a command_expr=()
+  case "$mode" in
+    provision | cold-start | promise1 | promise9 | f1)
+      args_expr="s|args: \[\"provision\"\]|args: [\"$mode\"]|"
+      ;;
+    conformance)
+      command_expr=(-e 's|command: \["/usr/local/bin/sandboxd-lab"\]|command: ["/usr/local/bin/node.test"]|')
+      args_expr='s|args: \["provision"\]|args: ["-test.v", "-test.count=1", "-test.timeout=14m", "-test.run=TestFirecracker"]|'
+      ;;
+    *) echo "lab baseline: unknown driver mode $mode" >&2; return 2 ;;
+  esac
+
+  # A running Job's pod template is immutable. Render the final template before
+  # creation instead of applying the base template and patching it per mode.
+  job_manifest="$work/rendered/driver-$mode.yaml"
+  sed \
+    -e "s|zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0|$SANDBOXD_IMAGES_IMAGE|g" \
+    -e "s|zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0|$SANDBOXD_IMAGE|g" \
+    -e "s|activeDeadlineSeconds: 900|activeDeadlineSeconds: $timeout|" \
+    -e 's|suspend: true|suspend: false|' \
+    "${command_expr[@]}" -e "$args_expr" \
+    deploy/k8s/sandboxd/test-driver-job.yaml > "$job_manifest"
+
   lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || return
-  lab_run 60s "${kube[@]}" apply -f "$rendered" >/dev/null || return
-  if [ "$mode" = conformance ]; then
-    lab_run 60s "${kube[@]}" -n "$namespace" patch job sandboxd-lab-driver --type=json -p "[
-      {\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/command\",\"value\":[\"/usr/local/bin/node.test\"]},
-      {\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":[\"-test.v\",\"-test.count=1\",\"-test.timeout=14m\",\"-test.run=TestFirecracker\"]},
-      {\"op\":\"replace\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$timeout},
-      {\"op\":\"replace\",\"path\":\"/spec/suspend\",\"value\":false}
-    ]" >/dev/null || return
-  else
-    lab_run 60s "${kube[@]}" -n "$namespace" patch job sandboxd-lab-driver --type=json -p "[
-      {\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":[\"$mode\"]},
-      {\"op\":\"replace\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$timeout},
-      {\"op\":\"replace\",\"path\":\"/spec/suspend\",\"value\":false}
-    ]" >/dev/null || return
-  fi
+  lab_run 60s "${kube[@]}" create -f "$job_manifest" >/dev/null || return
+
   phase=0
   wait_job "$timeout" || phase=$?
   pod="$(lab_run 30s "${kube[@]}" -n "$namespace" get pods -l job-name=sandboxd-lab-driver -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"

@@ -61,7 +61,8 @@ require_literal scripts/lab-baseline.sh 'lab baseline: no driver pod found'
 # shellcheck disable=SC2016
 require_literal scripts/lab-baseline.sh 'lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || return'
 # shellcheck disable=SC2016
-require_literal scripts/lab-baseline.sh 'lab_run 60s "${kube[@]}" apply -f "$rendered" >/dev/null || return'
+require_literal scripts/lab-baseline.sh 'lab_run 60s "${kube[@]}" create -f "$job_manifest" >/dev/null || return'
+forbid_literal scripts/lab-baseline.sh 'patch job sandboxd-lab-driver'
 
 initializer=deploy/k8s/sandboxd/images-entrypoint.sh
 require_literal "$initializer" "tmp=\"\$destination.\$\$\""
