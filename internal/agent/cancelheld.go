@@ -46,6 +46,51 @@ func (w *RunWorkflow) heldRunRecord(ctx context.Context, tenantKey tenancy.Key, 
 	return w.Records.Get(ctx, tenantKey, runID)
 }
 
+func (w *RunWorkflow) readHeldCancelTarget(ctx context.Context, tenantKey tenancy.Key, runID string) (heldCancelTarget, error) {
+	cctx, cancel := context.WithTimeout(ctx, cancelKVTimeout)
+	defer cancel()
+	rec, err := w.heldRunRecord(cctx, tenantKey, runID)
+	if errors.Is(err, runrecord.ErrNotFound) {
+		return heldCancelTarget{Missing: true}, nil
+	}
+	if errors.Is(err, runrecord.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) {
+		return heldCancelTarget{}, invalidHeldRecord()
+	}
+	if err != nil {
+		return heldCancelTarget{}, err
+	}
+	if rec.TenantKey != tenantKey {
+		return heldCancelTarget{WrongTenant: true}, nil
+	}
+	if rec.State != runrecord.StateHeld {
+		return heldCancelTarget{}, nil
+	}
+	return heldCancelTarget{
+		Held:            true,
+		TK:              rec.TenantKey.String(),
+		IssuerKey:       rec.IssuerKey.String(),
+		AT:              rec.AT,
+		MJTI:            rec.MJTI,
+		PendingApproval: rec.PendingApproval,
+	}, nil
+}
+
+// checkCancelRecord validates an unknown or aged-out workflow's keyed record
+// before Run/Cancel may resolve its durable promise. The held cancellation
+// still re-reads it after the promise to preserve the hold/cancel ordering.
+func (w *RunWorkflow) checkCancelRecord(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string) error {
+	target, err := restate.Run(ctx, func(rc restate.RunContext) (heldCancelTarget, error) {
+		return w.readHeldCancelTarget(rc, tenantKey, runID)
+	})
+	if err != nil {
+		return fmt.Errorf("agent: cancel: read run record: %w", err)
+	}
+	if target.Missing || target.WrongTenant {
+		return errCancelTenant
+	}
+	return nil
+}
+
 // cancelHeldRun ends a HELD run for Run/Cancel (the tenant's CancelRun RPC):
 // the same heldCanceller path the app's cancel_run takes. The stop reason is
 // decided the way the run decides it (decideCancelReason: thread_ended for an
@@ -72,32 +117,7 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey
 		beforeCancelHeldRunLookupForTest(runID)
 	}
 	target, err := restate.Run(ctx, func(rc restate.RunContext) (heldCancelTarget, error) {
-		cctx, cancel := context.WithTimeout(rc, cancelKVTimeout)
-		defer cancel()
-		rec, err := w.heldRunRecord(cctx, tenantKey, runID)
-		if errors.Is(err, runrecord.ErrNotFound) {
-			return heldCancelTarget{Missing: true}, nil
-		}
-		if errors.Is(err, runrecord.ErrInvalidRecord) || errors.Is(err, natsx.ErrInvalidID) {
-			return heldCancelTarget{}, invalidHeldRecord()
-		}
-		if err != nil {
-			return heldCancelTarget{}, err
-		}
-		if rec.TenantKey != tenantKey {
-			return heldCancelTarget{WrongTenant: true}, nil
-		}
-		if rec.State != runrecord.StateHeld {
-			return heldCancelTarget{}, nil
-		}
-		return heldCancelTarget{
-			Held:            true,
-			TK:              rec.TenantKey.String(),
-			IssuerKey:       rec.IssuerKey.String(),
-			AT:              rec.AT,
-			MJTI:            rec.MJTI,
-			PendingApproval: rec.PendingApproval,
-		}, nil
+		return w.readHeldCancelTarget(rc, tenantKey, runID)
 	})
 	if err != nil {
 		return fmt.Errorf("agent: cancel: read run record: %w", err)

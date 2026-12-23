@@ -257,10 +257,13 @@ delivery would attach to it).
   that is not from a registered builder (an HMAC or a hash over
   secret-bearing content).
 - **Deploy order: drain, runtime, register, then gateway.** Drain in-flight
-  `Run/Cancel` invocations (they are short; `restate invocations list`)
-  before deploying: its input and journal change (a `{tenant_key}` input
-  and a state read before the promise). No other existing handler's journal
-  changes. Stop the old gateway (or let its calls finish), deploy and
+  `Run` and `Run/Cancel` invocations before deploying (`restate invocations
+  list`). `Run` now writes its abandon/owner state before the sandbox id and
+  the first run record. `Run/Cancel` takes a `{tenant_key}` input and reads
+  state before the promise. Their journals are incompatible across this
+  upgrade. Alternatively, register the new code as a new deployment endpoint
+  and let the old one finish those invocations. No other existing handler's
+  journal changes. Stop the old gateway (or let its calls finish), deploy and
   register the runtime, then start the new gateway: once registered, the
   ingress refuses the old gateway's direct calls to the now-private handlers
   with a 4xx (`CancelRun`, approvals and thread reads answer `unavailable`
@@ -338,10 +341,12 @@ held action. Only the app's `cancel_run` ended a held run.
   the held state. `run_stopped` went out in that Transition already and is
   not sent again.
 
-**Journal changes:** `Run/Cancel` journals, after it resolves the cancel
-promise and before it reads the sandbox id, one run step (the record
-lookup) and, for a held run, the stop-reason step, then the calls and steps
-of the held cancel (`RunSignals/TransitionInternal`, the record CAS, the
+**Journal changes:** `Run/Cancel` reads the abandon/owner state and sandbox id
+before the promise. If neither identifies a live run, it also journals a
+keyed-record validation before resolving that promise, so a 404 cannot leave a
+cancel behind. After the promise it journals the held-run record lookup and,
+for a held run, the stop-reason step, then the calls and steps of the held
+cancel (`RunSignals/TransitionInternal`, the record CAS, the
 held-state discard, and `RunSignals/Enqueue` when the run has no pending
 approval). The `Run` handler's stop-reason step is unchanged (same step,
 same retry options; the code moved into `decideCancelReason`), and the

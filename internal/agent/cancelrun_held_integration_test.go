@@ -71,6 +71,35 @@ func TestCancelBeforeFirstRecordRequiresRecordedOwner(t *testing.T) {
 	w.waitRunCancelled(t, runID)
 }
 
+// TestCancelUnknownRunLeavesNoPromise: a 404 for an unknown workflow must be
+// side-effect free. Starting the genuine run under that id afterwards must not
+// consume a cancel promise planted by another tenant's refused request.
+func TestCancelUnknownRunLeavesNoPromise(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	runID := "run_cancelled_before_it_existed"
+	err := agent.CallRunCancel(w.ctx, w.ing, testTenantKey("tenant-b"), runID)
+	var httpErr *restatex.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+		t.Fatalf("cancel of an unknown run = %v, want 404", err)
+	}
+
+	var started agent.SendOutput
+	err = w.ing.Call(w.ctx, "Thread", w.threadKey, "Send", agent.SendInput{
+		RunID: runID, Tenant: "t1", TenantKey: w.tk, User: "u1", Space: w.settings.Space,
+		AppName: testAppName, MessageIAT: time.Now().Unix(), MJTI: w.newMJTI(),
+		StartedSettings: w.settings, StartLabel: w.settings.Ceiling,
+	}, &started)
+	if err != nil {
+		t.Fatalf("start the genuine run: %v", err)
+	}
+	if out := w.waitRunOutput(t, runID); out.StopReason != "final" {
+		t.Fatalf("genuine run StopReason = %q, want final: the refused cancel left a promise", out.StopReason)
+	}
+}
+
 // TestCancelRunCannotReachOtherTenantsHeldRun proves the signed tenant key,
 // not the run id alone, scopes Run/Cancel's held-run lookup. The held run has
 // no surviving workflow state, so Run/Cancel's state guard cannot mask a

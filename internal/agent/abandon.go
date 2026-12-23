@@ -19,8 +19,9 @@ import (
 )
 
 // stateAbandon is the run's identity for the Abandon shared handler, written
-// once after the run record: the tenant key, the thread and the signal binding
-// the run's own final step would use. A replaying invocation never needs it.
+// once before the first run record: the tenant key, the thread and the signal
+// binding the run's own final step would use. A replaying invocation never
+// needs it.
 const stateAbandon = "abandon"
 
 // abandonInfo is what Abandon needs to end a run its own invocation cannot

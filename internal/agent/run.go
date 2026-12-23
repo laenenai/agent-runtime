@@ -1190,6 +1190,11 @@ func (w *RunWorkflow) Cancel(ctx restate.WorkflowSharedContext, in RunCancelInpu
 	// With neither, require a record under the signed tenant: a completed
 	// app run's workflow state may have aged out while its held record lives on.
 	recordRequired := owner == nil && !natsx.ValidID(sandboxID)
+	if recordRequired && w.Records != nil {
+		if err := w.checkCancelRecord(ctx, in.TenantKey, runID); err != nil {
+			return err
+		}
+	}
 
 	promise := restate.Promise[*cancelSignal](ctx, promiseCancel)
 	resolved, err := promise.Peek()
