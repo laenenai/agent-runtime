@@ -54,9 +54,13 @@ for file in scripts/lab-deploy.sh scripts/lab-baseline.sh; do
   require_literal "$file" 'get statefulset,daemonset,pods -o wide'
   forbid_literal "$file" 'get statefulset/nats daemonset/sandboxd pods'
 done
+# These fixtures assert literal shell syntax; expansion is intentional nowhere.
+# shellcheck disable=SC2016
 require_literal scripts/lab-baseline.sh 'if [ -n "$pod" ]; then'
 require_literal scripts/lab-baseline.sh 'lab baseline: no driver pod found'
+# shellcheck disable=SC2016
 require_literal scripts/lab-baseline.sh 'lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null || return'
+# shellcheck disable=SC2016
 require_literal scripts/lab-baseline.sh 'lab_run 60s "${kube[@]}" apply -f "$rendered" >/dev/null || return'
 
 initializer=deploy/k8s/sandboxd/images-entrypoint.sh
