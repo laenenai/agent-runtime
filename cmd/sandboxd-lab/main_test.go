@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )
 
@@ -79,6 +80,27 @@ func TestLabSessionCloseWithoutThreadKey(t *testing.T) {
 	t.Parallel()
 	if err := (&labSession{}).close(); err != nil {
 		t.Fatalf("close before thread key initialization: %v", err)
+	}
+}
+
+type successfulColdStartVM struct{}
+
+func (successfulColdStartVM) Envd() *envd.Client            { return nil }
+func (successfulColdStartVM) Destroy(context.Context) error { return nil }
+
+func TestDestroyColdStartVMRemovesJailAfterSuccessfulDestroy(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("FC_CHROOT_BASE", base)
+	t.Setenv("FC_FIRECRACKER", filepath.Join(base, "firecracker"))
+	jail := filepath.Join(base, "firecracker", "coldtest")
+	if err := os.MkdirAll(filepath.Join(jail, "root"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := destroyColdStartVM(t.Context(), successfulColdStartVM{}, "coldtest"); err != nil {
+		t.Fatalf("destroyColdStartVM: %v", err)
+	}
+	if _, err := os.Stat(jail); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cold-start jail still exists after successful Destroy: %v", err)
 	}
 }
 

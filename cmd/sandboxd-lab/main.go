@@ -368,6 +368,23 @@ func runConformance(ctx context.Context, output io.Writer) error {
 	return nil
 }
 
+func destroyColdStartVM(ctx context.Context, vm node.VM, sid string) error {
+	destroyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := vm.Destroy(destroyCtx); err != nil {
+		killFirecracker(sid)
+		_ = removeJails(sid)
+		return fmt.Errorf("destroy VM: %w", err)
+	}
+	// Firecracker Destroy currently snapshots but can leave its jail behind.
+	// That product behaviour is measured by the conformance suite; the lab must
+	// nevertheless remove its own synthetic jail after every timing sample.
+	if err := removeJails(sid); err != nil {
+		return fmt.Errorf("remove cold-start jail: %w", err)
+	}
+	return nil
+}
+
 func coldStart(ctx context.Context) error {
 	vms, _, err := firecrackerConfig()
 	if err != nil {
@@ -396,12 +413,7 @@ func coldStart(ctx context.Context) error {
 		if err := emit(map[string]any{"test": "cold-start", "sample": i, "milliseconds": elapsed.Milliseconds()}); err != nil {
 			return err
 		}
-		destroyCtx, destroyCancel := context.WithTimeout(ctx, 30*time.Second)
-		err = vm.Destroy(destroyCtx)
-		destroyCancel()
-		if err != nil {
-			killFirecracker(sid)
-			_ = removeJails(sid)
+		if err := destroyColdStartVM(ctx, vm, sid); err != nil {
 			return fmt.Errorf("destroy cold start sample %d: %w", i, err)
 		}
 	}
