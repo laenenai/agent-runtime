@@ -219,6 +219,70 @@ func TestBackstopSweepCursorIncludesUnprocessedBucket(t *testing.T) {
 	}
 }
 
+// TestBackstopSweepCursorAdvancesAfterBoundedAttempt prevents one bucket with
+// unfinished work from monopolizing later passes. Its intra-bucket cursor
+// retains that work; the bucket cursor must nevertheless visit its peer next.
+func TestBackstopSweepCursorAdvancesAfterBoundedAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		maxObjects        int
+		maxDeletes        int
+		firstPassDeletes  int
+		prepareBusyBucket func(context.Context, *testing.T, jetstream.ObjectStore)
+	}{
+		{name: "delete ceiling", maxObjects: 10, maxDeletes: 1, firstPassDeletes: 1,
+			prepareBusyBucket: func(ctx context.Context, t *testing.T, store jetstream.ObjectStore) {
+				for _, thread := range []string{"thr1", "thr2"} {
+					if _, err := store.PutString(ctx, proto.BackstopArchiveKey(thread, "claim"), "x"); err != nil {
+						t.Fatalf("put busy backstop: %v", err)
+					}
+				}
+			}},
+		{name: "full object batch", maxObjects: 1, maxDeletes: 10, firstPassDeletes: 0,
+			prepareBusyBucket: func(ctx context.Context, t *testing.T, store jetstream.ObjectStore) {
+				if _, err := store.PutString(ctx, "threads/thr1/workspace.tar.gz", "x"); err != nil {
+					t.Fatalf("put ordinary object: %v", err)
+				}
+				if _, err := store.PutString(ctx, proto.BackstopArchiveKey("thr2", "claim"), "x"); err != nil {
+					t.Fatalf("put busy backstop: %v", err)
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			_, js := testenv.NATS(t)
+			busy, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
+			if err != nil {
+				t.Fatalf("create busy bucket: %v", err)
+			}
+			peer, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantB"})
+			if err != nil {
+				t.Fatalf("create peer bucket: %v", err)
+			}
+			tc.prepareBusyBucket(ctx, t, busy)
+			if _, err := peer.PutString(ctx, proto.BackstopArchiveKey("thr3", "claim"), "x"); err != nil {
+				t.Fatalf("put peer backstop: %v", err)
+			}
+			const maxAge = 32 * time.Hour
+			s := &session.BackstopSweeper{
+				JS: js, Leader: func() bool { return true }, MaxAge: maxAge,
+				MaxBuckets: 1, MaxObjectsPerBucket: tc.maxObjects, MaxDeletes: tc.maxDeletes,
+				Now: func() time.Time { return time.Now().Add(maxAge + time.Hour) },
+			}
+			if n, err := s.Sweep(ctx); err != nil || n != tc.firstPassDeletes {
+				t.Fatalf("first bounded attempt = %d, %v; want %d", n, err, tc.firstPassDeletes)
+			}
+			if n, err := s.Sweep(ctx); err != nil || n != 1 {
+				t.Fatalf("peer's bounded attempt = %d, %v; want its one archive deleted", n, err)
+			}
+			if got := backstopObjects(ctx, t, peer); len(got) != 0 {
+				t.Fatalf("busy bucket starved its peer: peer still has %v", got)
+			}
+		})
+	}
+}
+
 type failingBackstopJS struct {
 	jetstream.JetStream
 	store             jetstream.ObjectStore

@@ -155,7 +155,9 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 				break
 			}
 			bucket := buckets[(start+attempted)%len(buckets)]
-			// Retain the current bucket until its batch was actually attempted.
+			// Record the current bucket until its batch was actually attempted.
+			// Once that bounded attempt ends, visit the peer even when this
+			// bucket has more work: its object cursor preserves that work.
 			s.bucketCursor = bucket
 			next := buckets[(start+attempted+1)%len(buckets)]
 			store, err := s.JS.ObjectStore(ctx, bucket)
@@ -165,11 +167,9 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 				s.bucketCursor = next
 				continue
 			}
-			retry := s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted)
+			s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted)
 			attempted++
-			if !retry {
-				s.bucketCursor = next
-			}
+			s.bucketCursor = next
 		}
 	}
 	if deleted > 0 {
@@ -183,13 +183,13 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 // so this store cannot filter the decoded threads/ prefix: the bounded
 // per-bucket fallback resumes by sequence instead of re-listing every pass.
 // After a full cycle it starts over so young backstops age into deletion.
-// Its result says whether the next pass must retain this bucket for unfinished
-// work. Failures are retried on a later visit rather than starving other buckets.
-func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store jetstream.ObjectStore, cutoff time.Time, maxObjects, maxDeletes int, deleted *int) (retry bool) {
+// Unfinished work keeps its object cursor; the outer bucket cursor advances
+// independently so one busy bucket cannot starve its peers.
+func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store jetstream.ObjectStore, cutoff time.Time, maxObjects, maxDeletes int, deleted *int) {
 	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
-		return false
+		return
 	}
 	if s.objectCursor == nil {
 		s.objectCursor = make(map[string]uint64)
@@ -207,7 +207,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	consumer, err := stream.CreateConsumer(ctx, config)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-		return false
+		return
 	}
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backstopConsumerCleanupTimeout)
@@ -219,9 +219,10 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	batch, err := consumer.Fetch(maxObjects, jetstream.FetchContext(fetchCtx))
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-		return false
+		return
 	}
 	received := 0
+	retry := false
 	stopping := false
 	for msg := range batch.Messages() {
 		received++
@@ -280,7 +281,6 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	if !retry {
 		s.objectCursor[bucket] = 0
 	}
-	return retry
 }
 
 // Run sweeps every Interval until ctx ends.
