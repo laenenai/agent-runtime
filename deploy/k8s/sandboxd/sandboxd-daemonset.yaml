@@ -44,7 +44,15 @@ spec:
             - --fc-chroot-base=/var/lib/sandboxd/jails
             - --fc-uid=65534
             - --fc-gid=65534
+          envFrom:
+            - secretRef:
+                name: openobserve-otlp
+                optional: true
           env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://openobserve.openobserve.svc.cluster.local:5080/api/default
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: http/protobuf
             - name: NATS_CA
               value: /etc/agent-runtime/nats/ca.pem
             - name: NATS_USER
