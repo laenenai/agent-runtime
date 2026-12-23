@@ -68,6 +68,150 @@ func TestBridgeAndGatewayPublishOnlyListed(t *testing.T) {
 	}
 }
 
+// TestBridgeCannotAckAnotherConsumer proves the bridge cannot acknowledge or
+// terminate deliveries belonging to a different result consumer.
+func TestBridgeCannotAckAnotherConsumer(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	assertPublishDenied(t, dev, "bridge", "$JS.ACK.SANDBOX_RESULTS.other.1.2.3.4.5")
+}
+
+// TestApigwCannotAdministerUnownedStaticStreams derives the fixed startup
+// streams and closes configuration/destructive operations without denying the
+// gateway's required owned dynamic buckets or read-only watchers.
+func TestApigwCannotAdministerUnownedStaticStreams(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	_, js := dev.Core(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var streams []string
+	for name := range js.StreamNames(ctx).Name() {
+		if !strings.HasPrefix(name, "OBJ_") {
+			streams = append(streams, name)
+		}
+	}
+	sort.Strings(streams)
+	if len(streams) < 10 {
+		t.Fatalf("derived only %d fixed streams", len(streams))
+	}
+	for _, stream := range streams {
+		for _, api := range []string{"CREATE", "UPDATE", "PURGE"} {
+			t.Run(stream+"/"+api, func(t *testing.T) {
+				assertPublishDenied(t, dev, "apigw", "$JS.API.STREAM."+api+"."+stream)
+			})
+		}
+	}
+}
+
+// TestNodeResponsePermissionIsBounded pins both the parsed one-reply bound and
+// its enforcement. Receiving a request unlocks its reply subject only.
+func TestNodeResponsePermissionIsBounded(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	t.Run("configured response bound", func(t *testing.T) {
+		for _, username := range []string{"node-dev-1", "node-a", "node-b"} {
+			found := false
+			for _, user := range dev.Options.Users {
+				if user.Username != username {
+					continue
+				}
+				found = true
+				if user.Permissions == nil || user.Permissions.Response == nil {
+					t.Fatalf("%s has no response permission", username)
+				}
+				response := user.Permissions.Response
+				if response.MaxMsgs != 1 || response.Expires != time.Minute {
+					t.Fatalf("%s response permission = max %d, expiry %s; want one reply for one minute", username, response.MaxMsgs, response.Expires)
+				}
+			}
+			if !found {
+				t.Fatalf("%s missing from dev config", username)
+			}
+		}
+	})
+
+	t.Run("second response is denied", func(t *testing.T) {
+		node := dev.Connect(t, "node-a")
+		sub, err := node.Subscribe("sandbox.node.a.s1.cmd", func(msg *nats.Msg) {
+			_ = msg.Respond([]byte("first"))
+			_ = msg.Respond([]byte("second"))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub.Unsubscribe() }()
+		runtime := dev.Connect(t, "runtime")
+		msg, err := runtime.Request("sandbox.node.a.s1.cmd", []byte("command"), 2*time.Second)
+		if err != nil {
+			t.Fatalf("runtime request: %v", err)
+		}
+		if string(msg.Data) != "first" {
+			t.Fatalf("first response = %q, want first", msg.Data)
+		}
+		if err := node.FlushTimeout(2 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if !isPermissionViolation(node.LastError()) {
+			t.Fatalf("second response error = %v, want permission violation", node.LastError())
+		}
+	})
+
+	t.Run("request does not unlock another reply subject", func(t *testing.T) {
+		node := dev.Connect(t, "node-a")
+		received := make(chan struct{})
+		release := make(chan struct{})
+		sub, err := node.Subscribe("sandbox.node.a.s2.cmd", func(msg *nats.Msg) {
+			close(received)
+			<-release
+			_ = msg.Respond([]byte("accepted"))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub.Unsubscribe() }()
+		if err := node.FlushTimeout(2 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+
+		runtime := dev.Connect(t, "runtime")
+		reply := runtime.NewRespInbox()
+		responses, err := runtime.SubscribeSync(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = responses.Unsubscribe() }()
+		if err := runtime.PublishRequest("sandbox.node.a.s2.cmd", reply, []byte("command")); err != nil {
+			t.Fatal(err)
+		}
+		if err := runtime.FlushTimeout(2 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-received:
+		case <-time.After(2 * time.Second):
+			t.Fatal("node did not receive request")
+		}
+
+		if err := node.Publish("_INBOX.apigw.unrelated", []byte("spoof")); err != nil {
+			t.Fatal(err)
+		}
+		if err := node.FlushTimeout(2 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if !isPermissionViolation(node.LastError()) {
+			close(release)
+			t.Fatalf("unrelated reply error = %v, want permission violation", node.LastError())
+		}
+		close(release)
+		msg, err := responses.NextMsg(2 * time.Second)
+		if err != nil {
+			t.Fatalf("valid response after unrelated denial: %v", err)
+		}
+		if string(msg.Data) != "accepted" {
+			t.Fatalf("valid response = %q, want accepted", msg.Data)
+		}
+	})
+}
+
 // TestBridgeCanConsumeAndPublish retains the bridge's complete NATS workflow
 // after removing its broad publish and subscribe permissions.
 func TestBridgeCanConsumeAndPublish(t *testing.T) {
@@ -127,6 +271,9 @@ func TestBridgeCanConsumeAndPublish(t *testing.T) {
 	}
 	defer func() { _ = output.Unsubscribe() }()
 	assertSubscribeAllowed(t, output)
+	if err := nc.LastError(); err != nil {
+		t.Fatalf("bridge NATS workflow: %v", err)
+	}
 }
 
 // TestNodeCannotPurgeOrReadControlStreams derives its coverage from the real

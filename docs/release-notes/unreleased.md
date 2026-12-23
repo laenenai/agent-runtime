@@ -9,7 +9,9 @@ The development NATS identities no longer receive blanket `>`, `$JS.API.>`, or
 connection, `toolgw`, `apigw`, and sandbox nodes are restricted to the
 operations their clients use. `artctl` can now maintain `tool_providers`, and
 `gatewayctl` has the required watch flow-control grants. Runtime retains the
-controls/issuers write and management denies.
+controls/issuers write and management denies. `apigw` is also denied
+CREATE/UPDATE/PURGE on every fixed startup stream, and bridge ACKs are limited
+to its own durable `bridge` consumer.
 
 Tests create `FUTURE_X` and `KV_future` after startup and derive node control
 stream coverage from the actual startup streams. Static identities are denied

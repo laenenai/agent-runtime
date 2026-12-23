@@ -33,7 +33,7 @@ NATS match whole tokens, never a prefix inside a token.
 | `apigw` | PUB run events, `audit._global.control`, `audit.*.control`, `audit.*.input`; writes controls, token_jti, cmdjournal, watch-leases, `runs.appmjti.*` and ws objects; SUB issuers, controls, app_cancels, cmdjournal, watch-leases and ws/held object deliveries. | RUN_EVENTS INFO/MSG.GET plus ordered-consumer create/MSG.NEXT/delete; `GETKV` issuers/controls/app_cancels/threadends/model_catalog/watch-leases/token_jti/cmdjournal/runs/approvals and tenant threadkeys/heldclaim; CU for token_jti, cmdjournal, runs/live, approvals/live, tenant threadkeys/heldclaim/ws/held; watches listed in Core and object consumers/deletes/FC; filtered ws object purges. | `TestReplayCacheUnderApigwDevPermissions`, `TestRuntimeAppControlPermissions`, `TestBridgeAndGatewayPublishOnlyListed` |
 | `artctl` | PUB/SUB issuers and tool_providers only. Other artctl commands use HTTP/OpenBao, not NATS. | `INFO`, issuer CU/INFO, provider INFO, `GETKV` and `WATCHKV` on those two buckets. It cannot create/update/purge the provider stream. | `TestArtctlCanMaintainRegistries`, `TestToolgwNATSPermissions` |
 | `toolgw` | SUB issuers, controls, app_cancels, tool_providers; no KV writes. | `GETKV` on those four buckets (including the positive direct-read matrix) and `WATCHKV`; no stream lifecycle or pull/ACK APIs. | `TestToolgwNATSPermissions` |
-| `bridge` | PUB `run.*.events`; SUB `sandbox.node.*.*.out`. | Exactly `CONSUMER.CREATE.SANDBOX_RESULTS.bridge`, `CONSUMER.MSG.NEXT.SANDBOX_RESULTS.bridge` and `$JS.ACK.SANDBOX_RESULTS.>`. | `TestBridgeCanConsumeAndPublish` |
+| `bridge` | PUB `run.*.events`; SUB `sandbox.node.*.*.out`. | Exactly `CONSUMER.CREATE.SANDBOX_RESULTS.bridge`, `CONSUMER.MSG.NEXT.SANDBOX_RESULTS.bridge` and `$JS.ACK.SANDBOX_RESULTS.bridge.>`. | `TestBridgeCanConsumeAndPublish` |
 | `gatewayctl` | SUB controls and app_cancels; no KV writes. | Exactly INFO and `WATCHKV` on controls/app_cancels. | `TestGatewayctlCanWatchControls` |
 | `node-<id>` | PUB `sandbox.results.<id>.*`, its `sandbox.node.<id>.*.out`, `$KV.sandbox_nodes.<id>` and ws object chunks/meta; SUB `sandbox.node.<id>.*.cmd` and its inbox. One command ACK may be sent only through `allow_responses: {max: 1, ttl: "1m"}`, after receiving a request; there is no direct runtime-inbox grant. Credentials-file production uses `_INBOX.sandboxd-<id>.>` (the client Name), not `_INBOX.node-<id>.>`. | Work queue `CONSUMER.INFO/MSG.NEXT.SANDBOX_SESSIONS.sandboxd` plus matching ACK; `STREAM.INFO.KV_sandbox_nodes`; `OBJ(ws-<tenant>)` open/direct metadata/message-get fallback, filtered chunk purge, consumer create/info/delete and FC. No stream/consumer administration on named work/control streams. | `TestNodeCanDoItsWork`, `TestNodeCanAnswerRuntimeInboxOnlyAfterRequest`, `TestCreateAssignsAndStagesFiles`, `TestNodeCannotPurgeOrReadControlStreams` |
 
@@ -59,7 +59,9 @@ The residual is therefore explicit:
 - A node can consequently use JetStream APIs on `KV_threadkeys-<tenant>`, held
   or future streams, although direct Core `$KV.threadkeys-...` publish and
   subscribe are denied. All statically named non-object streams are denied as
-  belt-and-braces over the required object wildcard grants.
+  belt-and-braces over the required object wildcard grants. Separately, apigw
+  is denied CREATE/UPDATE/PURGE on every statically named startup stream; its
+  lifecycle grants remain only on owned dynamic/initialized resources.
 - Prefix permissions such as `STREAM.INFO.OBJ_ws-*`,
   `STREAM.INFO.KV_threadkeys-*`, and `$O.ws-*.>` **do not work**. A subject
   filter in an object purge request cannot be restricted by NATS permissions;
