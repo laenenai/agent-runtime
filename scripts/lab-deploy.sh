@@ -101,4 +101,4 @@ lab_run 60s "${kube[@]}" -n "$namespace" patch job sandboxd-lab-driver --type=js
 lab_run 140s "${kube[@]}" -n "$namespace" wait --for=condition=complete job/sandboxd-lab-driver --timeout=120s
 lab_run 260s "${kube[@]}" -n "$namespace" rollout status daemonset/sandboxd --timeout=240s
 lab_run 140s "${kube[@]}" -n "$namespace" wait --for=condition=ready pod -l app.kubernetes.io/name=sandboxd --timeout=120s
-lab_run 30s "${kube[@]}" -n "$namespace" get statefulset/nats daemonset/sandboxd pods -o wide
+lab_run 30s "${kube[@]}" -n "$namespace" get statefulset,daemonset,pods -o wide

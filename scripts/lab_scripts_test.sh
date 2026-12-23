@@ -50,6 +50,12 @@ done
 require_literal scripts/lab-deploy.sh "printf '%s' \"\$(openssl rand -hex 32)\" > \"\$secret_work/\$key\""
 require_literal scripts/lab-deploy.sh "printf 'k%s' \"\$(openssl rand -hex 32)\" > \"\$secret_work/JS_KEY\""
 require_literal "$build" 'lab_timeout_init'
+for file in scripts/lab-deploy.sh scripts/lab-baseline.sh; do
+  require_literal "$file" 'get statefulset,daemonset,pods -o wide'
+  forbid_literal "$file" 'get statefulset/nats daemonset/sandboxd pods'
+done
+require_literal scripts/lab-baseline.sh 'if [ -n "$pod" ]; then'
+require_literal scripts/lab-baseline.sh 'lab baseline: no driver pod found'
 
 initializer=deploy/k8s/sandboxd/images-entrypoint.sh
 require_literal "$initializer" "tmp=\"\$destination.\$\$\""

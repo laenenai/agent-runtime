@@ -55,8 +55,13 @@ run_driver() {
   fi
   phase=0
   wait_job "$timeout" || phase=$?
-  pod="$(lab_run 30s "${kube[@]}" -n "$namespace" get pods -l job-name=sandboxd-lab-driver -o jsonpath='{.items[0].metadata.name}')"
-  lab_run 30s "${kube[@]}" -n "$namespace" logs "$pod" > "$results/$mode.log" 2>&1 || true
+  pod="$(lab_run 30s "${kube[@]}" -n "$namespace" get pods -l job-name=sandboxd-lab-driver -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+  if [ -n "$pod" ]; then
+    lab_run 30s "${kube[@]}" -n "$namespace" logs "$pod" > "$results/$mode.log" 2>&1 || true
+  else
+    printf 'lab baseline: no driver pod found for %s\n' "$mode" > "$results/$mode.log"
+    echo "lab baseline: no driver pod found for $mode" >&2
+  fi
   printf '%s\n' "$phase" > "$results/$mode.exit"
   echo "lab baseline: $mode exit=$phase log=$results/$mode.log"
   return "$phase"
@@ -81,5 +86,5 @@ wait_sandboxd
 # synthetic output only and never print credentials or guest file content.
 grep -h '^{' "$results"/*.log > "$results/summary.jsonl" || true
 cat "$results/summary.jsonl"
-lab_run 30s "${kube[@]}" -n "$namespace" get statefulset/nats daemonset/sandboxd pods -o wide
+lab_run 30s "${kube[@]}" -n "$namespace" get statefulset,daemonset,pods -o wide
 echo "lab baseline: evidence in $results"
