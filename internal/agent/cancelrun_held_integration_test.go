@@ -213,29 +213,8 @@ func TestCancelHeldRunRejectsRecordTenantMismatch(t *testing.T) {
 		t.Fatalf("seed signal binding: %v", err)
 	}
 
-	key, err := runrecord.Key(w.tk, runID)
-	if err != nil {
-		t.Fatalf("runrecord.Key: %v", err)
-	}
-	kv, err := w.js.KeyValue(w.ctx, runrecord.BucketRuns)
-	if err != nil {
-		t.Fatalf("KeyValue(runs): %v", err)
-	}
-	entry, err := kv.Get(w.ctx, key)
-	if err != nil {
-		t.Fatalf("Get run record: %v", err)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(entry.Value(), &raw); err != nil {
-		t.Fatalf("decode run record: %v", err)
-	}
-	raw["tenant_key"] = testTenantKey("wrong-record-tenant").String()
-	corrupt, err := json.Marshal(raw)
-	if err != nil {
-		t.Fatalf("encode run record: %v", err)
-	}
-	if _, err := kv.Put(w.ctx, key, corrupt); err != nil {
-		t.Fatalf("write mismatched run record: %v", err)
+	if err := corruptRecordTenant(w, runID); err != nil {
+		t.Fatal(err)
 	}
 
 	err = agent.CallRunCancel(w.ctx, w.ing, w.tk, runID)
@@ -249,6 +228,107 @@ func TestCancelHeldRunRejectsRecordTenantMismatch(t *testing.T) {
 	if got := w.approvalRecord(t, approvalKey); got.State != approvalstate.StateHeld {
 		t.Fatalf("approval after refused cancel = %q, want held", got.State)
 	}
+}
+
+func corruptRecordTenant(w *cancelWorld, runID string) error {
+	key, err := runrecord.Key(w.tk, runID)
+	if err != nil {
+		return fmt.Errorf("run record key: %w", err)
+	}
+	kv, err := w.js.KeyValue(w.ctx, runrecord.BucketRuns)
+	if err != nil {
+		return fmt.Errorf("open run records: %w", err)
+	}
+	entry, err := kv.Get(w.ctx, key)
+	if err != nil {
+		return fmt.Errorf("read run record: %w", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(entry.Value(), &raw); err != nil {
+		return fmt.Errorf("decode run record: %w", err)
+	}
+	raw["tenant_key"] = testTenantKey("wrong-record-tenant").String()
+	corrupt, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("encode run record: %w", err)
+	}
+	if _, err := kv.Put(w.ctx, key, corrupt); err != nil {
+		return fmt.Errorf("write mismatched run record: %w", err)
+	}
+	return nil
+}
+
+// TestCancelLiveRunRejectsRecordTenantMismatchWithoutCancelling exercises the
+// live-owner path separately from an aged-out workflow. The stable mismatch is
+// a 404 before the promise, so releasing the genuine run must end it normally.
+func TestCancelLiveRunRejectsRecordTenantMismatchWithoutCancelling(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	hook, entered, release := blockOnce(t)
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "after-skills" {
+			hook()
+		}
+		return nil
+	}))
+	runID := w.start(w.newMJTI())
+	waitClosed(t, entered, "the live run's first model call")
+	if err := corruptRecordTenant(w, runID); err != nil {
+		t.Fatal(err)
+	}
+
+	err := agent.CallRunCancel(w.ctx, w.ing, w.tk, runID)
+	var httpErr *restatex.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+		t.Fatalf("cancel with a live mismatched record = %v, want 404", err)
+	}
+	release()
+	if out := w.waitRunOutput(t, runID); out.StopReason != "final" {
+		t.Fatalf("run after refused cancel StopReason = %q, want final: the refusal resolved its promise", out.StopReason)
+	}
+}
+
+// TestCancelRecordChangeAfterValidationIsAcceptedOnce proves the post-promise
+// reread cannot turn an already accepted cancel into a refusal. Validation is
+// the linearization point; a record corrupted afterward is never acted on, and
+// the live run still observes the accepted cancel when it resumes.
+func TestCancelRecordChangeAfterValidationIsAcceptedOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("run end-to-end test needs Docker for Restate")
+	}
+	w := newCancelWorld(t, cancelWorldOpts{waitSecs: 10})
+	hook, entered, release := blockOnce(t)
+	t.Cleanup(agent.SetRunFailForTest(func(step string) error {
+		if step == "after-skills" {
+			hook()
+		}
+		return nil
+	}))
+	runID := w.start(w.newMJTI())
+	waitClosed(t, entered, "the live run's first model call")
+	corrupted := make(chan error, 1)
+	t.Cleanup(agent.SetBeforeCancelHeldRunLookupForTest(func(run string) {
+		if run == runID {
+			corrupted <- corruptRecordTenant(w, runID)
+		}
+	}))
+
+	cancelErr := agent.CallRunCancel(w.ctx, w.ing, w.tk, runID)
+	select {
+	case err := <-corrupted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("post-validation record lookup never happened")
+	}
+	if cancelErr != nil {
+		t.Fatalf("cancel accepted before the record changed = %v, want success", cancelErr)
+	}
+	release()
+	w.waitRunCancelled(t, runID)
 }
 
 // TestCancelRunOnHeldRunCancels (R3 Task 16i): the tenant's CancelRun RPC on a

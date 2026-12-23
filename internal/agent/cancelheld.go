@@ -75,17 +75,20 @@ func (w *RunWorkflow) readHeldCancelTarget(ctx context.Context, tenantKey tenanc
 	}, nil
 }
 
-// checkCancelRecord validates an unknown or aged-out workflow's keyed record
-// before Run/Cancel may resolve its durable promise. The held cancellation
-// still re-reads it after the promise to preserve the hold/cancel ordering.
-func (w *RunWorkflow) checkCancelRecord(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string) error {
+// checkCancelRecord validates the keyed record before Run/Cancel may resolve
+// its durable promise. A tenant mismatch is always a refusal; a missing record
+// is one only when no live workflow state identifies the run. Validation is
+// the cancel's linearization point. The held cancellation still re-reads after
+// the promise to preserve hold/cancel ordering, but a record that disappeared
+// or changed tenant after acceptance makes no held-write and is not a refusal.
+func (w *RunWorkflow) checkCancelRecord(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string, missingIsNotFound bool) error {
 	target, err := restate.Run(ctx, func(rc restate.RunContext) (heldCancelTarget, error) {
 		return w.readHeldCancelTarget(rc, tenantKey, runID)
 	})
 	if err != nil {
 		return fmt.Errorf("agent: cancel: read run record: %w", err)
 	}
-	if target.Missing || target.WrongTenant {
+	if target.WrongTenant || (missingIsNotFound && target.Missing) {
 		return errCancelTenant
 	}
 	return nil
@@ -109,7 +112,7 @@ func (w *RunWorkflow) checkCancelRecord(ctx restate.WorkflowSharedContext, tenan
 // The record is read under the signed tenant key (heldRunRecord), not from the
 // workflow's state: a hold outlives the Run invocation by up to seven days,
 // longer than Restate keeps a finished workflow's state.
-func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string, recordRequired bool) error {
+func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey tenancy.Key, runID string) error {
 	if w.Records == nil {
 		return nil
 	}
@@ -122,12 +125,9 @@ func (w *RunWorkflow) cancelHeldRun(ctx restate.WorkflowSharedContext, tenantKey
 	if err != nil {
 		return fmt.Errorf("agent: cancel: read run record: %w", err)
 	}
-	if target.WrongTenant {
-		return errCancelTenant
-	}
-	if target.Missing && recordRequired {
-		return errCancelTenant
-	}
+	// WrongTenant and Missing both have Held false. They can only reach here
+	// after a successful pre-promise validation, so the cancel was already
+	// accepted; do not mutate the record and do not retroactively refuse it.
 	if !target.Held {
 		return nil
 	}

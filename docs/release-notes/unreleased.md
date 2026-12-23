@@ -341,11 +341,14 @@ held action. Only the app's `cancel_run` ended a held run.
   the held state. `run_stopped` went out in that Transition already and is
   not sent again.
 
-**Journal changes:** `Run/Cancel` reads the abandon/owner state and sandbox id
-before the promise. If neither identifies a live run, it also journals a
-keyed-record validation before resolving that promise, so a 404 cannot leave a
-cancel behind. After the promise it journals the held-run record lookup and,
-for a held run, the stop-reason step, then the calls and steps of the held
+**Journal changes:** `Run/Cancel` reads the abandon/owner state and sandbox id,
+then journals a keyed-record validation before resolving the promise. A record
+whose tenant differs from the signed tenant is always a 404 there; a missing
+record is a 404 only when neither state identifies a live run. Validation is
+the cancel's linearization point, so a 404 cannot leave a cancel behind. After
+the promise it journals the held-run record lookup (a subsequent record change
+cannot turn the accepted cancel into a refusal) and, for a held run, the
+stop-reason step, then the calls and steps of the held
 cancel (`RunSignals/TransitionInternal`, the record CAS, the
 held-state discard, and `RunSignals/Enqueue` when the run has no pending
 approval). The `Run` handler's stop-reason step is unchanged (same step,
