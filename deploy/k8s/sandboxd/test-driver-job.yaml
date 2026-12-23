@@ -1,0 +1,113 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sandboxd-lab-driver
+  namespace: sandboxd-lab
+spec:
+  suspend: true
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sandboxd-lab-driver
+        app.kubernetes.io/part-of: agent-runtime
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      hostPID: true
+      nodeSelector:
+        kin.sandbox: "true"
+      initContainers:
+        - name: guest-images
+          image: zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/sandboxd
+      containers:
+        - name: driver
+          image: zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/sandboxd-lab"]
+          args: ["provision"]
+          env:
+            - name: NATS_URL
+              value: tls://nats.sandboxd-lab.svc:4222
+            - name: NATS_CA
+              value: /etc/agent-runtime/nats/ca.pem
+            - name: NATS_USER
+              value: runtime
+            - name: NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_RUNTIME_PASSWORD
+            - name: LAB_NODE_ID
+              value: dev-1
+            - name: FC_FIRECRACKER
+              value: /var/lib/sandboxd/bin/firecracker
+            - name: FC_JAILER
+              value: /var/lib/sandboxd/bin/jailer
+            - name: FC_KERNEL
+              value: /var/lib/sandboxd/images/vmlinux
+            - name: FC_IMAGES_DIR
+              value: /var/lib/sandboxd/images
+            - name: FC_CHROOT_BASE
+              value: /var/lib/sandboxd/jails
+            - name: FC_UID
+              value: "65534"
+            - name: FC_GID
+              value: "65534"
+            - name: TMPDIR
+              value: /var/lib/sandboxd/tmp
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/sandboxd
+            - name: nats-ca
+              mountPath: /etc/agent-runtime/nats
+              readOnly: true
+            - name: kvm
+              mountPath: /dev/kvm
+            - name: tun
+              mountPath: /dev/net/tun
+            - name: vhost-vsock
+              mountPath: /dev/vhost-vsock
+            - name: vhost-net
+              mountPath: /dev/vhost-net
+      volumes:
+        - name: state
+          hostPath:
+            path: /var/lib/sandboxd
+            type: DirectoryOrCreate
+        - name: nats-ca
+          secret:
+            secretName: nats-tls
+            items:
+              - key: ca.pem
+                path: ca.pem
+        - name: kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        - name: vhost-vsock
+          hostPath:
+            path: /dev/vhost-vsock
+            type: CharDevice
+        - name: vhost-net
+          hostPath:
+            path: /dev/vhost-net
+            type: CharDevice

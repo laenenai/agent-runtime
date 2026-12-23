@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - service.yaml
+  - nats-statefulset.yaml
+  - sandboxd-daemonset.yaml
+  - test-driver-job.yaml
+configMapGenerator:
+  - name: nats-config
+    files:
+      - nats.conf
+generatorOptions:
+  disableNameSuffixHash: true
