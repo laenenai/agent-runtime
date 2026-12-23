@@ -32,7 +32,9 @@ wait_job() {
 run_driver() {
   local mode="$1" timeout="$2" pod phase job_manifest
   local args_expr
-  local -a command_expr=()
+  # Bash 3.2 treats expanding an empty array under `set -u` as unbound. A
+  # no-op sed expression keeps the same final argument layout in every mode.
+  local -a command_expr=(-e '')
   case "$mode" in
     provision | cold-start | promise1 | promise9 | f1)
       args_expr="s|args: \[\"provision\"\]|args: [\"$mode\"]|"
