@@ -127,12 +127,12 @@ spec:
             - name: NATS_CA
               value: /etc/agent-runtime/nats/ca.pem
             - name: NATS_USER
-              value: node-dev-1
+              value: readiness-dev-1
             - name: NATS_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: nats-accounts
-                  key: NATS_NODE_DEV_1_PASSWORD
+                  key: NATS_READINESS_DEV_1_PASSWORD
           resources:
             requests:
               cpu: 10m

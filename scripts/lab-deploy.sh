@@ -30,7 +30,7 @@ secret_work="$(mktemp -d "${TMPDIR:-/tmp}/sandboxd-lab-secrets.XXXXXX")"
 chmod 700 "$secret_work"
 cleanup() { rm -rf "$secret_work"; }
 trap cleanup EXIT
-for tool in kubectl openssl; do
+for tool in kubectl openssl jq; do
   command -v "$tool" >/dev/null 2>&1 || { echo "lab deploy: $tool is required" >&2; exit 1; }
 done
 
@@ -62,7 +62,7 @@ fi
 nats_accounts_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-accounts -o name --ignore-not-found)"
 if [ -z "$nats_accounts_name" ]; then
   account_args=()
-  for identity in RUNTIME APIGW ARTCTL TOOLGW BRIDGE GATEWAYCTL NODE_DEV_1 NODE_A NODE_B RUNTIME_SKILLS; do
+  for identity in RUNTIME APIGW ARTCTL TOOLGW BRIDGE GATEWAYCTL NODE_DEV_1 NODE_A NODE_B RUNTIME_SKILLS READINESS_DEV_1; do
     key="NATS_${identity}_PASSWORD"
     # NATS expands the password into line-oriented config syntax; a trailing
     # file newline is removed there but preserved in a Kubernetes env value.
@@ -71,6 +71,19 @@ if [ -z "$nats_accounts_name" ]; then
   done
   "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
     "${account_args[@]}" --dry-run=client -o yaml | lab_run 60s "${kube[@]}" apply -f - >/dev/null
+fi
+# Add the dedicated readiness credential to pre-existing deployments without
+# reading, replacing, or printing any of their established credentials.
+readiness_key=NATS_READINESS_DEV_1_PASSWORD
+readiness_state="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-accounts \
+  -o go-template='{{if index .data "NATS_READINESS_DEV_1_PASSWORD"}}present{{end}}')"
+if [ "$readiness_state" != present ]; then
+  printf '%s' "$(openssl rand -hex 32)" > "$secret_work/$readiness_key"
+  "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
+    --from-file="$readiness_key=$secret_work/$readiness_key" \
+    --dry-run=client -o json | jq -c '{data: .data}' | \
+    lab_run 60s "${kube[@]}" -n "$namespace" patch secret nats-accounts \
+      --type=merge --patch-file=/dev/stdin >/dev/null
 fi
 nats_jetstream_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-jetstream -o name --ignore-not-found)"
 if [ -z "$nats_jetstream_name" ]; then

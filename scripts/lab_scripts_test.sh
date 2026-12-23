@@ -105,6 +105,13 @@ require_literal "$manifest" 'name: OTEL_EXPORTER_OTLP_ENDPOINT'
 require_literal "$manifest" 'value: http://openobserve.openobserve.svc.cluster.local:5080/api/default'
 require_literal "$manifest" 'name: OTEL_EXPORTER_OTLP_PROTOCOL'
 require_literal "$manifest" 'value: http/protobuf'
+require_literal "$manifest" 'value: readiness-dev-1'
+require_literal "$manifest" 'key: NATS_READINESS_DEV_1_PASSWORD'
+require_literal scripts/lab-deploy.sh 'READINESS_DEV_1'
+require_literal scripts/lab-deploy.sh '--type=merge --patch-file=/dev/stdin'
+require_literal deploy/k8s/sandboxd/nats.conf 'user: readiness-dev-1'
+# shellcheck disable=SC2016
+require_literal deploy/k8s/sandboxd/nats.conf '"$JS.API.DIRECT.GET.KV_sandbox_nodes.$KV.sandbox_nodes.dev-1"'
 # shellcheck disable=SC2016
 forbid_literal "$manifest" 'key: NATS_RUNTIME_PASSWORD'
 if grep -Fq 'key: OTEL_EXPORTER_OTLP_HEADERS' "$manifest"; then
