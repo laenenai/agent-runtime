@@ -6,6 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 . scripts/lab-timeout.sh
+# shellcheck source=/dev/null
+. scripts/lab-zot-login.sh
 lab_timeout_init
 
 KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
@@ -119,7 +121,7 @@ cp "$context/envd" "$work/base-context/envd"
 
 # Credentials are supplied only when pushing begins, through stdin, and are
 # removed from the local Docker configuration on every exit path.
-lab_run 60s docker login zot.home.laenen.ai -u admin --password-stdin < "$HOME/.talos/pn55/zot-admin-password"
+lab_zot_login "$HOME/.talos/pn55/zot-admin-password"
 logged_in=1
 
 lab_run 60m "${buildx[@]}" --build-arg ENVD=envd \

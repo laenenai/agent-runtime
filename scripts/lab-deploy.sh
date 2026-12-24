@@ -52,7 +52,7 @@ EOF
   openssl x509 -req -in "$secret_work/server.csr" -CA "$secret_work/ca.pem" \
     -CAkey "$secret_work/ca.key" -CAcreateserial -out "$secret_work/server.pem" \
     -days 825 -sha256 -extfile "$secret_work/server.ext" >/dev/null 2>&1
-  "${kube[@]}" -n "$namespace" create secret generic nats-tls \
+  lab_run 30s "${kube[@]}" -n "$namespace" create secret generic nats-tls \
     --from-file=tls.crt="$secret_work/server.pem" \
     --from-file=tls.key="$secret_work/server.key" \
     --from-file=ca.pem="$secret_work/ca.pem" \
@@ -69,7 +69,7 @@ if [ -z "$nats_accounts_name" ]; then
     printf '%s' "$(openssl rand -hex 32)" > "$secret_work/$key"
     account_args+=(--from-file="$key=$secret_work/$key")
   done
-  "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
+  lab_run 30s "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
     "${account_args[@]}" --dry-run=client -o yaml | lab_run 60s "${kube[@]}" apply -f - >/dev/null
 fi
 # Add the dedicated readiness credential to pre-existing deployments without
@@ -79,7 +79,7 @@ readiness_state="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-acco
   -o go-template='{{if index .data "NATS_READINESS_DEV_1_PASSWORD"}}present{{end}}')"
 if [ "$readiness_state" != present ]; then
   printf '%s' "$(openssl rand -hex 32)" > "$secret_work/$readiness_key"
-  "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
+  lab_run 30s "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
     --from-file="$readiness_key=$secret_work/$readiness_key" \
     --dry-run=client -o json | jq -c '{data: .data}' | \
     lab_run 60s "${kube[@]}" -n "$namespace" patch secret nats-accounts \
@@ -88,7 +88,7 @@ fi
 nats_jetstream_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-jetstream -o name --ignore-not-found)"
 if [ -z "$nats_jetstream_name" ]; then
   printf 'k%s' "$(openssl rand -hex 32)" > "$secret_work/JS_KEY"
-  "${kube[@]}" -n "$namespace" create secret generic nats-jetstream \
+  lab_run 30s "${kube[@]}" -n "$namespace" create secret generic nats-jetstream \
     --from-file=JS_KEY="$secret_work/JS_KEY" --dry-run=client -o yaml | \
     lab_run 60s "${kube[@]}" apply -f - >/dev/null
 fi

@@ -35,10 +35,10 @@ for text in \
   'limits.memory=8Gi' \
   '--builder pn55-lab' \
   'docker buildx inspect pn55-lab --bootstrap' \
-  '--push' \
-  'docker login zot.home.laenen.ai -u admin --password-stdin'; do
+  '--push'; do
   require_literal "$build" "$text"
 done
+require_literal scripts/lab-zot-login.sh 'docker login zot.home.laenen.ai -u admin --password-stdin'
 for text in 'heavy-lock.sh' 'heavy_acquire' 'docker push' '--load'; do
   forbid_literal "$build" "$text"
 done
@@ -115,6 +115,57 @@ require_literal deploy/k8s/sandboxd/nats.conf '"$JS.API.DIRECT.GET.KV_sandbox_no
 forbid_literal "$manifest" 'key: NATS_RUNTIME_PASSWORD'
 if grep -Fq 'key: OTEL_EXPORTER_OTLP_HEADERS' "$manifest"; then
   err 'the optional Secret must use envFrom; an env key reference would make it mandatory'
+fi
+
+require_literal scripts/lab-zot-login.sh 'set +x'
+# shellcheck disable=SC2016
+require_literal scripts/lab-zot-login.sh '--password-stdin < "$password_file"'
+login_xtrace="$(sed '/docker login/q' scripts/lab-zot-login.sh | \
+  grep -E 'set[[:space:]]+-x|set[[:space:]]+-o[[:space:]]+xtrace' || true)"
+if [ -n "$login_xtrace" ]; then
+  err "xtrace is enabled in the Zot login region: $login_xtrace"
+fi
+
+login_bin="$test_work/bin"
+mkdir -p "$login_bin"
+cat > "$login_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf 'argv:'
+printf ' <%s>' "$@"
+printf '\n'
+env
+EOF
+chmod 700 "$login_bin/docker"
+login_password='zot-login-test-password-7f42c918'
+printf '%s' "$login_password" > "$test_work/zot-password"
+cat > "$test_work/login-test.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+. scripts/lab-timeout.sh
+lab_timeout_init
+. scripts/lab-zot-login.sh
+set -x
+lab_zot_login "$1"
+EOF
+set +e
+login_output="$(/usr/bin/env -i PATH="$login_bin:$PATH" LAB_LOGIN_TEST_ENV=present \
+  bash "$test_work/login-test.sh" "$test_work/zot-password" 2>&1)"
+login_status=$?
+set -e
+if [ "$login_status" -ne 0 ]; then
+  err "Zot login helper failed with status $login_status: $login_output"
+fi
+case "$login_output" in
+  *"$login_password"*) err 'Zot password appeared in docker argv, environment or xtrace output' ;;
+esac
+case "$login_output" in
+  *'<login> <zot.home.laenen.ai> <-u> <admin> <--password-stdin>'*) ;;
+  *) err "Zot login did not use docker --password-stdin: $login_output" ;;
+esac
+
+if ! ruby scripts/lab_command_guards_test.rb \
+  scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh; then
+  err 'a kubectl, docker or buildx invocation lacks its own timeout'
 fi
 
 # The timeout wrapper itself must return promptly with an explicit error. This
