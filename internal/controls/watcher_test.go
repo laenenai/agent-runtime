@@ -126,13 +126,14 @@ func TestWatcherKeepsLastKnownStateWhenDisconnected(t *testing.T) {
 }
 
 func TestWatcherStaleOnKeysOnlyOutage(t *testing.T) {
-	dev := testenv.NATSDevConfig(t)
-	coreNC := dev.Connect(t, "runtime")
+	coreDev := testenv.NATSDevConfig(t)
+	coreNC := coreDev.Connect(t, "runtime")
 	coreJS, err := jetstream.New(coreNC)
 	if err != nil {
 		t.Fatal(err)
 	}
-	keysNC := dev.Connect(t, "runtime-keys")
+	keysDev := testenv.NATSDevConfig(t)
+	keysNC := keysDev.Connect(t, "runtime-keys")
 	keysJS, err := jetstream.New(keysNC)
 	if err != nil {
 		t.Fatal(err)
@@ -150,9 +151,18 @@ func TestWatcherStaleOnKeysOnlyOutage(t *testing.T) {
 		t.Fatalf("NewWatcher: %v", err)
 	}
 	waitReady(t, w, 5*time.Second)
-	keysNC.Close()
+	if w.StaleSeconds() != 0 {
+		t.Fatal("watcher started stale before the outage")
+	}
+	// Shut down only the KEYS server, not the client: closing keysNC would
+	// close the watch channels and let a CORE-pointing status watcher go stale
+	// through an unrelated path. The reconnecting client leaves them open.
+	keysDev.Server.Shutdown()
 	if !coreNC.IsConnected() {
 		t.Fatal("CORE disconnected during the KEYS-only outage")
+	}
+	if err := coreNC.FlushTimeout(time.Second); err != nil {
+		t.Fatalf("CORE is not operational during the KEYS-only outage: %v", err)
 	}
 	waitFor(t, 10*time.Second, func() bool { return w.StaleSeconds() > 0 },
 		"KEYS-only outage starts the controls stale clock")
