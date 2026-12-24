@@ -92,7 +92,7 @@ test_work="$(mktemp -d "${TMPDIR:-/tmp}/sandboxd-lab-scripts-test.XXXXXX")"
 trap 'rm -rf "$test_work"' EXIT
 if ! kubectl kustomize deploy/k8s/sandboxd > "$test_work/rendered.yaml"; then
   err 'could not render the lab manifests'
-elif ! ruby scripts/lab_manifest_test.rb "$test_work/rendered.yaml" deploy/k8s/sandboxd; then
+elif ! mise exec -- go run ./scripts/labguards manifest "$test_work/rendered.yaml" deploy/k8s/sandboxd; then
   err 'raw or rendered lab manifests violate their structural invariants'
 fi
 
@@ -163,7 +163,7 @@ case "$login_output" in
   *) err "Zot login did not use docker --password-stdin: $login_output" ;;
 esac
 
-if ! ruby scripts/lab_command_guards_test.rb \
+if ! mise exec -- go run ./scripts/labguards commands \
   scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh; then
   err 'a kubectl, docker or buildx invocation lacks its own timeout'
 fi
