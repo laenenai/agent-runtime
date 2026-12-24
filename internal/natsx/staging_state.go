@@ -279,9 +279,10 @@ func ReleaseRetiredStaging(ctx context.Context, js jetstream.JetStream, bucket, 
 }
 
 type stagingPendingReleaseRecord struct {
-	Bucket  string `json:"bucket"`
-	Session string `json:"session"`
-	ID      string `json:"id"`
+	Bucket      string `json:"bucket"`
+	Session     string `json:"session"`
+	ID          string `json:"id"`
+	PurgeChunks bool   `json:"purge_chunks,omitempty"`
 }
 
 // releaseStagingClaimObject is idempotent for one claim tag and object ID. A
@@ -297,14 +298,10 @@ func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, buck
 	}
 	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
 	if releaseErr != nil {
-		raw, marshalErr := json.Marshal(stagingPendingReleaseRecord{Bucket: bucket, Session: session, ID: id})
-		if marshalErr != nil {
-			return errors.Join(releaseErr, fmt.Errorf("natsx: encode pending staging release: %w", marshalErr))
-		}
-		if _, err := kv.Create(ctx, key, raw); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
-			return errors.Join(releaseErr, fmt.Errorf("natsx: record pending staging release: %w", err))
-		}
-		return releaseErr
+		recordErr := putStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
+			Bucket: bucket, Session: session, ID: id,
+		})
+		return errors.Join(releaseErr, recordErr)
 	}
 	if err := kv.Delete(ctx, key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return fmt.Errorf("natsx: clear pending staging release: %w", err)
@@ -312,20 +309,60 @@ func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, buck
 	return nil
 }
 
-// RetryStagingReleases releases every durable pending claim/object pair for a
-// bucket. Purged chunks are not needed, so an empty later sweep still retries.
-func RetryStagingReleases(ctx context.Context, js jetstream.JetStream, bucket string) error {
+func validStagingReleaseSession(session string) bool {
+	if session == "unscoped" {
+		return true
+	}
+	if len(session) != 16 {
+		return false
+	}
+	_, err := hex.DecodeString(session)
+	return err == nil
+}
+
+func putStagingPendingRelease(ctx context.Context, kv jetstream.KeyValue, key string, record stagingPendingReleaseRecord) error {
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("natsx: encode pending staging release: %w", err)
+	}
+	if _, err := kv.Put(ctx, key, raw); err != nil {
+		return fmt.Errorf("natsx: record pending staging release: %w", err)
+	}
+	return nil
+}
+
+// PrepareStagingRelease durably records an authorized orphan retirement before
+// its destructive purge. The retry path rechecks finalization references.
+func PrepareStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, session, id string) error {
+	if !ValidID(id) || !validStagingReleaseSession(session) {
+		return fmt.Errorf("natsx: prepare staging release: %w", ErrInvalidID)
+	}
 	kv, err := stagingKV(ctx, js)
 	if err != nil {
 		return err
 	}
+	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
+	return putStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
+		Bucket: bucket, Session: session, ID: id, PurgeChunks: true,
+	})
+}
+
+// RetryStagingReleases releases every durable pending claim/object pair for a
+// bucket. Its count includes only chunk purges completed by this call, never a
+// release whose purge already succeeded on an earlier pass.
+func RetryStagingReleases(ctx context.Context, js jetstream.JetStream, bucket string) (int, error) {
+	kv, err := stagingKV(ctx, js)
+	if err != nil {
+		return 0, err
+	}
 	keys, err := kv.Keys(ctx)
 	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return fmt.Errorf("natsx: list pending staging releases: %w", err)
+		return 0, fmt.Errorf("natsx: list pending staging releases: %w", err)
 	}
+	purgedCount := 0
 	var errs []error
 	for _, key := range keys {
 		if !strings.HasPrefix(key, "pending-release.") {
@@ -347,21 +384,54 @@ func RetryStagingReleases(ctx context.Context, js jetstream.JetStream, bucket st
 		if record.Bucket != bucket {
 			continue
 		}
-		if !ValidID(record.ID) || (record.Session != "unscoped" && len(record.Session) != 16) {
+		if !ValidID(record.ID) || !validStagingReleaseSession(record.Session) {
 			errs = append(errs, errors.New("natsx: invalid pending staging release"))
 			continue
 		}
-		if record.Session != "unscoped" {
-			if _, err := hex.DecodeString(record.Session); err != nil {
-				errs = append(errs, errors.New("natsx: invalid pending staging release"))
+		countPurge := false
+		if record.PurgeChunks {
+			stream, err := js.Stream(ctx, "OBJ_"+record.Bucket)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("natsx: open pending staging chunks: %w", err))
 				continue
+			}
+			purged, err := RetireStagingChunks(ctx, js, record.Bucket, record.ID, func() error {
+				return stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+record.Bucket+".C."+record.ID))
+			})
+			if err != nil {
+				errs = append(errs, fmt.Errorf("natsx: retry staging chunk retirement: %w", err))
+				continue
+			}
+			countPurge = purged
+			if !purged {
+				referenced, refErr := StagingReferencedForGC(ctx, js, record.Bucket, record.ID)
+				if refErr != nil {
+					errs = append(errs, fmt.Errorf("natsx: recheck pending staging reference: %w", refErr))
+					continue
+				}
+				if referenced {
+					continue
+				}
+				// A cancelled earlier purge can leave its retirement fence behind.
+				// Only a confirmed absent chunk set and absent live reference may
+				// complete the pending release without acquiring that fence again.
+				if _, err := stream.GetLastMsgForSubject(ctx, "$O."+record.Bucket+".C."+record.ID); err == nil {
+					continue
+				} else if !errors.Is(err, jetstream.ErrMsgNotFound) {
+					errs = append(errs, fmt.Errorf("natsx: inspect pending staging chunks: %w", err))
+					continue
+				}
 			}
 		}
 		if err := releaseStagingClaimObject(ctx, js, record.Bucket, record.Session, record.ID); err != nil {
 			errs = append(errs, fmt.Errorf("natsx: retry staging release: %w", err))
+			continue
+		}
+		if countPurge {
+			purgedCount++
 		}
 	}
-	return errors.Join(errs...)
+	return purgedCount, errors.Join(errs...)
 }
 
 func stagingSessionForObject(name string) string {

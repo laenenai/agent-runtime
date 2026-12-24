@@ -70,6 +70,9 @@ func TestSandboxSessionEndToEnd(t *testing.T) {
 	if a.NodeID != "n1" {
 		t.Fatalf("assignment node = %q, want n1", a.NodeID)
 	}
+	if nodeID := stagingClaimForTest(ctx, t, js, "s1")["node_id"]; nodeID != "n1" {
+		t.Fatalf("accepted claim node = %q, want runtime-bound n1", nodeID)
+	}
 
 	var r proto.Result
 	cmd := proto.Command{Op: proto.OpExec, Exec: &proto.ExecRequest{Lang: "bash", Code: "echo hi"}}

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
+
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -120,4 +122,34 @@ func TestBackstopSweepBoundsLiveClaimLifetime(t *testing.T) {
 			}
 		})
 	}
+}
+
+func stagingClaimForTest(ctx context.Context, t *testing.T, js jetstream.JetStream, sessionID string) map[string]any {
+	t.Helper()
+	registry, err := js.KeyValue(ctx, natsx.KVWorkspaceStaging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := registry.Keys(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if !strings.HasPrefix(key, "claim.") {
+			continue
+		}
+		entry, err := registry.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["session_id"] == sessionID {
+			return record
+		}
+	}
+	t.Fatalf("no staging claim for %s", sessionID)
+	return nil
 }

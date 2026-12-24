@@ -9,6 +9,8 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -69,4 +71,17 @@ func TestDeleteRetriesStagingReleaseAfterTombstone(t *testing.T) {
 		t.Fatalf("release retry left deleted object quota behind: %v", err)
 	}
 	readRetryPayload(ctx, t, core, tenant, "outputs/second")
+}
+
+func TestStagingOwnershipAndReleaseValidateIDs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	tenant := tenancy.KeyFor("https://issuer.test", "validation")
+	if err := natsx.BindStagingClaimNode(ctx, js, tenant, "th1", "claim1", "bad.id"); !errors.Is(err, natsx.ErrInvalidID) {
+		t.Fatalf("invalid claim node = %v, want ErrInvalidID", err)
+	}
+	if err := natsx.PrepareStagingRelease(ctx, js, "stage-"+tenant.String(), "unscoped", "bad.id"); !errors.Is(err, natsx.ErrInvalidID) {
+		t.Fatalf("invalid pending release ID = %v, want ErrInvalidID", err)
+	}
 }

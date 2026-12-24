@@ -1070,6 +1070,7 @@ type purgeFaultJS struct {
 	jetstream.JetStream
 	stream             *purgeFaultStream
 	failFinalizeDelete bool
+	afterPurge         func()
 }
 
 func (j *purgeFaultJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
@@ -1102,13 +1103,15 @@ func (j *purgeFaultJS) Stream(ctx context.Context, name string) (jetstream.Strea
 		j.stream = &purgeFaultStream{Stream: stream}
 	}
 	j.stream.Stream = stream
+	j.stream.afterPurge = j.afterPurge
 	return j.stream, nil
 }
 
 type purgeFaultStream struct {
 	jetstream.Stream
-	fail  bool
-	calls int
+	fail       bool
+	calls      int
+	afterPurge func()
 }
 
 func (s *purgeFaultStream) Purge(ctx context.Context, opts ...jetstream.StreamPurgeOpt) error {
@@ -1117,7 +1120,11 @@ func (s *purgeFaultStream) Purge(ctx context.Context, opts ...jetstream.StreamPu
 		s.fail = false
 		return errors.New("injected staging purge failure")
 	}
-	return s.Stream.Purge(ctx, opts...)
+	err := s.Stream.Purge(ctx, opts...)
+	if err == nil && s.afterPurge != nil {
+		s.afterPurge()
+	}
+	return err
 }
 
 func TestBackstopSweepReleasesUsageAfterPostPurgeFenceFailure(t *testing.T) {

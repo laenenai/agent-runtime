@@ -170,6 +170,20 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 	sort.Strings(buckets)
 	sort.Strings(stagingBuckets)
 	deleted := 0
+	// Durable recovery has its own scheduling ahead of ordinary archive work.
+	// Otherwise a full deletion budget could postpone it indefinitely.
+	for _, group := range [][]string{buckets, stagingBuckets} {
+		for attempted := 0; attempted < min(maxBuckets, len(group)); attempted++ {
+			if ctx.Err() != nil {
+				break
+			}
+			recovered, err := natsx.RetryStagingReleases(ctx, s.JS, group[attempted])
+			deleted += recovered
+			if err != nil {
+				s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+			}
+		}
+	}
 	if len(buckets) > 0 {
 		start := 0
 		if s.bucketCursor != "" {
@@ -223,9 +237,6 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 // chunk is unreferenced, even if the injected ObjectStore view disagrees.
 func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store jetstream.ObjectStore, cutoff time.Time, maxObjects, maxDeletes int, deleted *int) (healthy bool) {
 	healthy = true
-	if err := natsx.RetryStagingReleases(ctx, s.JS, bucket); err != nil {
-		s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
-	}
 	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
@@ -411,9 +422,6 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 	if *deleted >= maxDeletes || ctx.Err() != nil {
 		return
 	}
-	if err := natsx.RetryStagingReleases(ctx, s.JS, bucket); err != nil {
-		s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
-	}
 	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
@@ -575,6 +583,10 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 		if session == "" || !retirable[id] {
 			continue
 		}
+		if err := natsx.PrepareStagingRelease(ctx, s.JS, bucket, session, id); err != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+			continue
+		}
 		if s.beforeStagingRetire != nil {
 			s.beforeStagingRetire()
 		}
@@ -594,7 +606,7 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 		}
 		if err := natsx.ReleaseStagingOrphan(ctx, s.JS, bucket, session, id); err != nil {
 			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
-			slog.Warn("sandbox: staging usage release failed; registry TTL will reconcile", "reason", "nats")
+			slog.Warn("sandbox: staging usage release failed; pending release will retry", "reason", "nats")
 			continue
 		}
 		(*deleted)++

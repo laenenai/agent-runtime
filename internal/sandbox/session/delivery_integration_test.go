@@ -1010,6 +1010,9 @@ func TestCancelledEnsureOrphansNothing(t *testing.T) {
 	if s := w.state(); s.CommandID != "" || s.Waiter != "" || s.Status == session.StatusActive || s.Status == session.StatusPending {
 		t.Fatalf("session after a cancelled Ensure: status %q, command pending %v", s.Status, s.CommandID != "")
 	}
+	if nodeID := stagingClaimForTest(w.ctx, t, w.js, w.sid)["node_id"]; nodeID != "n1" {
+		t.Fatalf("compensated claim node = %q, want runtime-bound n1", nodeID)
+	}
 	waitNodeIdle(t, w)
 	if v, err := w.ensure(); err != nil || v.Status != session.StatusActive {
 		t.Fatalf("Ensure after the cancelled one = %+v, %v", v, err)
