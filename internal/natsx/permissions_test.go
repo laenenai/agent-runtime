@@ -18,19 +18,24 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// TestDevAndLabBridgeAndNodePermissionsMatch loads both committed configs and
-// pins the complete bridge and node permission sets. The live denials exercise
-// the same identity boundary in each file, so a lab-only broad grant fails even
-// when the development permission suite is green.
-func TestDevAndLabBridgeAndNodePermissionsMatch(t *testing.T) {
+// TestDevAndLabSharedIdentityPermissionsMatch loads both committed configs and
+// pins every shared identity's complete permission set. Only explicitly named
+// development reset/test administrators may be absent from the lab config.
+func TestDevAndLabSharedIdentityPermissionsMatch(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 	lab := testenv.NATSLabConfig(t)
-	for _, username := range []string{"bridge", "node-dev-1", "node-a", "node-b"} {
+	devOnly := map[string]bool{
+		"core-reset": true, "keys-reset": true, "skills-reset": true, "skills-test-admin": true,
+	}
+	for _, username := range dev.Users() {
+		if devOnly[username] {
+			continue
+		}
 		t.Run(username, func(t *testing.T) {
 			devPermissions := dev.User(t, username).Permissions
 			labPermissions := lab.User(t, username).Permissions
 			if !reflect.DeepEqual(devPermissions, labPermissions) {
-				t.Fatalf("bridge/node permissions drifted between dev and lab")
+				t.Fatalf("shared identity permissions drifted between dev and lab")
 			}
 		})
 	}
@@ -46,6 +51,37 @@ func TestDevAndLabBridgeAndNodePermissionsMatch(t *testing.T) {
 				assertPublishDenied(t, config.env, node, "$O.ws-tenant.M.bmFtZQ")
 				assertPublishDenied(t, config.env, node, "$JS.API.STREAM.PURGE.OBJ_ws-tenant")
 			}
+		})
+	}
+}
+
+func TestOnlyRuntimeWritesStagingClaims(t *testing.T) {
+	for _, config := range []struct {
+		name string
+		env  *testenv.DevConfig
+	}{{"dev", testenv.NATSDevConfig(t)}, {"lab", testenv.NATSLabConfig(t)}} {
+		t.Run(config.name, func(t *testing.T) {
+			for _, identity := range config.env.Users() {
+				if identity == "runtime" {
+					continue
+				}
+				t.Run(identity, func(t *testing.T) {
+					subject := "$KV.workspace_staging.claim." + strings.Repeat("c", 64)
+					assertPublishDenied(t, config.env, identity, subject)
+				})
+			}
+		})
+	}
+}
+
+func TestNodeCannotWriteAnotherNodesHeartbeat(t *testing.T) {
+	for _, config := range []struct {
+		name string
+		env  *testenv.DevConfig
+	}{{"dev", testenv.NATSDevConfig(t)}, {"lab", testenv.NATSLabConfig(t)}} {
+		t.Run(config.name, func(t *testing.T) {
+			assertPublishDenied(t, config.env, "node-a", "$KV.sandbox_nodes.b")
+			assertPublishDenied(t, config.env, "node-a", "$KV.sandbox_nodes.dev-1")
 		})
 	}
 }
