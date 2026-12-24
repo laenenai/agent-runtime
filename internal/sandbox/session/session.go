@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -705,9 +706,13 @@ func (o *Object) MarkExpired(ctx restate.ObjectContext, in DeliverInput) error {
 	}
 	if err := restate.RunVoid(ctx, func(rctx restate.RunContext) error {
 		return o.finalizeResult(rctx, a, in.Result)
-	}, restate.WithName("sandbox.finalize_expiry")); err != nil {
-		ctx.Log().Warn("sandbox: security: refused a staged expiry", "session", sid)
-		return errResultRefused
+	}, restate.WithName("sandbox.finalize_expiry"), restate.WithMaxRetryAttempts(1)); err != nil {
+		if terminal := restate.AsTerminalError(err); terminal != nil && terminal.Code() == http.StatusUnprocessableEntity {
+			ctx.Log().Warn("sandbox: security: refused a staged expiry", "session", sid)
+			return errResultRefused
+		}
+		ctx.Log().Warn("sandbox: staged expiry finalization unavailable", "session", sid)
+		return err
 	}
 	a.BackstopArchive = acceptedBackstopArchive(a, in.Result)
 	a.Status = StatusExpired

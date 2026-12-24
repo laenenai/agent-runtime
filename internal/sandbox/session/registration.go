@@ -1,6 +1,8 @@
 package session
 
 import (
+	"time"
+
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/restatex"
@@ -19,6 +21,13 @@ import (
 // caller, so a runtime restart longer than half a minute would fail it.
 func sessionStateRetryPolicy() restate.HandlerOption { return restatex.PauseAfterAnHour() }
 
+// resultDeliveryRetryPolicy gives the bridge the refusal or transient failure
+// after one attempt. Redelivery, not another hour-long invocation, retries a
+// transient finalize error without caching it under the gate's idempotency key.
+func resultDeliveryRetryPolicy() restate.HandlerOption {
+	return restatex.KillAfter(200*time.Millisecond, 5*time.Second, 1)
+}
+
 // Definition is the SandboxSession object as the runtime registers it and its
 // retry policy per handler. Every handler is ingress-private: callers outside
 // Restate reach the session only through the signed SandboxGate. The reads
@@ -29,10 +38,10 @@ func Definition(o *Object) restate.ServiceDefinition {
 		"GetAssignment":  {Retry: sessionStateRetryPolicy()},
 		"RelayView":      {Retry: sessionStateRetryPolicy()},
 		"ImageView":      {Retry: sessionStateRetryPolicy()},
-		"DeliverResult":  {Retry: sessionStateRetryPolicy()},
+		"DeliverResult":  {Retry: resultDeliveryRetryPolicy()},
 		"CancelCommand":  {Retry: sessionStateRetryPolicy()},
 		"StopCommand":    {Retry: sessionStateRetryPolicy()},
-		"MarkExpired":    {Retry: sessionStateRetryPolicy()},
+		"MarkExpired":    {Retry: resultDeliveryRetryPolicy()},
 		"Interrupt":      {Retry: sessionStateRetryPolicy()},
 		"Ensure":         {Retry: sessionStateRetryPolicy()},
 		"Do":             {Retry: sessionStateRetryPolicy()},
@@ -52,7 +61,7 @@ func Definition(o *Object) restate.ServiceDefinition {
 // again on the next frame.
 func GateDefinition(g *Gate) restate.ServiceDefinition {
 	return restatex.Configure(restate.Reflect(g), map[string]restatex.Handler{
-		"DeliverResult": {Public: true, Retry: sessionStateRetryPolicy()},
+		"DeliverResult": {Public: true, Retry: resultDeliveryRetryPolicy()},
 		"GetAssignment": {Public: true, Retry: restatex.KillReadAfterRetries()},
 		"StopCommand":   {Public: true, Retry: sessionStateRetryPolicy()},
 	})

@@ -219,9 +219,13 @@ func (o *Object) DeliverResult(ctx restate.ObjectSharedContext, in DeliverInput)
 	}
 	if err := restate.RunVoid(ctx, func(rctx restate.RunContext) error {
 		return o.finalizeResult(rctx, a, in.Result)
-	}, restate.WithName("sandbox.finalize_result")); err != nil {
-		ctx.Log().Warn("sandbox: security: refused a staged result", "session", sid)
-		return errResultRefused
+	}, restate.WithName("sandbox.finalize_result"), restate.WithMaxRetryAttempts(1)); err != nil {
+		if terminal := restate.AsTerminalError(err); terminal != nil && terminal.Code() == http.StatusUnprocessableEntity {
+			ctx.Log().Warn("sandbox: security: refused a staged result", "session", sid)
+			return errResultRefused
+		}
+		ctx.Log().Warn("sandbox: staged result finalization unavailable", "session", sid)
+		return err
 	}
 	body, err := json.Marshal(in.Result)
 	if err != nil {

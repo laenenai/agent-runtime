@@ -2,11 +2,14 @@ package session
 
 import (
 	"context"
+	"errors"
+	"net/http"
 
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/restatex"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )
 
@@ -76,7 +79,16 @@ func (g *Gate) DeliverResult(ctx restate.Context, in GateResult) error {
 	}
 	_, err := restate.Object[restate.Void](ctx, "SandboxSession", in.SessionID, handler).
 		Request(DeliverInput{NodeID: in.NodeID, Result: in.Result})
-	return err
+	if err == nil {
+		return nil
+	}
+	if terminal := restate.AsTerminalError(err); terminal != nil &&
+		(terminal.Code() == http.StatusConflict || terminal.Code() == http.StatusUnprocessableEntity) {
+		return err
+	}
+	// Unlike an integrity refusal, a transient 503 is not retained under the
+	// idempotency key. The bridge receives its retryable status and NAKs.
+	return restate.ToTerminalError(errors.New("sandbox result delivery unavailable"), restate.WithErrorCode(http.StatusServiceUnavailable))
 }
 
 // GetAssignment requires a caller listed for SandboxGate/GetAssignment (the
@@ -122,7 +134,15 @@ func CallDeliverResult(ctx context.Context, c Caller, idempotencyKey, sid, nodeI
 	if idempotencyKey == "" {
 		return c.Call(ctx, GateServiceName, "", "DeliverResult", in, nil)
 	}
-	return c.CallIdempotent(ctx, GateServiceName, "", "DeliverResult", idempotencyKey, in, nil)
+	err := c.CallIdempotent(ctx, GateServiceName, "", "DeliverResult", idempotencyKey, in, nil)
+	var httpErr *restatex.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Status == http.StatusServiceUnavailable {
+		// Restate retains terminal errors, including 503. A cached transient
+		// answer must never make recovery impossible: execute afresh, with no
+		// idempotency key, after the object invocation failed without delivery.
+		return c.Call(ctx, GateServiceName, "", "DeliverResult", in, nil)
+	}
+	return err
 }
 
 // CallGetAssignment reads a session's relay view through the gate.

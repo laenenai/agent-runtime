@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -770,6 +771,79 @@ func TestStaleInterruptDoesNothing(t *testing.T) {
 	}
 }
 
+// unavailableFinalizeKeys injects a key-manager outage after the sandbox and
+// its thread key exist. Other key operations retain their real behavior.
+type unavailableFinalizeKeys struct {
+	keyring.KeyManager
+	down *atomic.Bool
+}
+
+func (k unavailableFinalizeKeys) UnwrapDEK(ctx context.Context, wrapped keyring.WrappedDEK) (keyring.DEK, error) {
+	if k.down.Load() {
+		return keyring.DEK{}, errors.New("injected key-manager outage")
+	}
+	return k.KeyManager.UnwrapDEK(ctx, wrapped)
+}
+
+// TestDeliverResultRetriesTransientFinalizeFailure proves a key-manager outage
+// is not cached as a terminal refusal: the same result and idempotency key are
+// deliverable once the key manager recovers.
+func TestDeliverResultRetriesTransientFinalizeFailure(t *testing.T) {
+	down := &atomic.Bool{}
+	w := newDeliveryWorld(t, func(o *session.Object) {
+		o.Keys = unavailableFinalizeKeys{KeyManager: o.Keys, down: down}
+	})
+	done := w.start("sleep 30")
+	a := w.waitPending()
+	core, err := natsx.WorkspaceBucket(w.ctx, w.js, a.TenantKey, w.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, wrapped, err := core.ThreadKey(w.ctx, a.Thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(w.ctx, w.js, a.TenantKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := base.WithSessionKey(a.Thread, a.ClaimID, dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "outputs/s1/retry.log"
+	info, err := view.Put(w.ctx, a.TenantKey, a.Thread, name, strings.NewReader("retried output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := proto.Result{
+		V: proto.ProtocolVersion, Kind: proto.ResultCommand, NodeID: "n1", SessionID: w.sid,
+		CommandID: a.CommandID, FullOutputKey: name, Staged: info.Staged,
+	}
+	caller := signedAs(&w.ing, callerauth.RoleBridge)
+	down.Store(true)
+	err = session.CallDeliverResult(w.ctx, caller, "transient-finalize", w.sid, "n1", result)
+	if err == nil {
+		t.Fatal("finalize succeeded during the injected key-manager outage")
+	}
+	wantStatus(t, err, http.StatusServiceUnavailable)
+	if current := w.state(); current.CommandID != a.CommandID {
+		t.Fatalf("transient finalize failure changed the pending command: %+v", current)
+	}
+	down.Store(false)
+	if err := session.CallDeliverResult(w.ctx, caller, "transient-finalize", w.sid, "n1", result); err != nil {
+		t.Fatalf("retry with the same idempotency key: %v", err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("delivered command: %v", got.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the retried result did not release the waiting command")
+	}
+}
+
 // TestDeliverResultRejectsWrongStagedDigest proves the gate finalizes a staged
 // object only after authenticating its chunks against the result's digest.
 func TestDeliverResultRejectsWrongStagedDigest(t *testing.T) {
@@ -804,10 +878,12 @@ func TestDeliverResultRejectsWrongStagedDigest(t *testing.T) {
 		V: proto.ProtocolVersion, Kind: proto.ResultCommand, NodeID: "n1", SessionID: w.sid,
 		CommandID: a.CommandID, FullOutputKey: name, Staged: &bad,
 	}
-	err = session.CallDeliverResult(w.ctx, signedAs(&w.ing, callerauth.RoleBridge), "", w.sid, "n1", forged)
-	if err == nil {
-		t.Fatal("wrong digest was delivered")
-	}
+	caller := signedAs(&w.ing, callerauth.RoleBridge)
+	err = session.CallDeliverResult(w.ctx, caller, "wrong-digest", w.sid, "n1", forged)
+	wantStatus(t, err, http.StatusUnprocessableEntity)
+	// A terminal integrity refusal is stable under the same idempotency key.
+	err = session.CallDeliverResult(w.ctx, caller, "wrong-digest", w.sid, "n1", forged)
+	wantStatus(t, err, http.StatusUnprocessableEntity)
 	raw, err := w.js.ObjectStore(w.ctx, "ws-"+tk.String())
 	if err != nil {
 		t.Fatal(err)

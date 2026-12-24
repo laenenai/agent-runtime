@@ -148,7 +148,9 @@ func TestRestateDefinitionsHaveNoTestRelay(t *testing.T) {
 // only for work its caller redoes: the gate reads only the ingress calls
 // (ThreadGate/Capabilities, Settings and Owner, RunSignalsGate/QueueState,
 // SandboxGate/GetAssignment), Run/Run's own long policy, RunGate/Cancel, and
-// the AppControl handlers (the app re-signs, contract P-4). Every read another
+// the AppControl handlers (the app re-signs, contract P-4). Result delivery is
+// also safe to kill after one attempt: the bridge NAKs transient failures and
+// redelivers them with backoff, rather than losing the NATS message. Every read another
 // handler calls (RunSignals/Head and QueueState, Thread/Settings and
 // Capabilities, ThreadIndex/Owner, the SandboxSession reads) pauses instead,
 // and so does Run/Cancel, which does a held run's durable cancel itself
@@ -159,7 +161,10 @@ var killedHandlers = []string{
 	"Run/Run",
 	"RunGate/Cancel",
 	"RunSignalsGate/QueueState",
+	"SandboxGate/DeliverResult",
 	"SandboxGate/GetAssignment",
+	"SandboxSession/DeliverResult",
+	"SandboxSession/MarkExpired",
 	"ThreadGate/Capabilities",
 	"ThreadGate/Owner",
 	"ThreadGate/Settings",
