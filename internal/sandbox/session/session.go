@@ -468,6 +468,9 @@ func (o *Object) ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		return Assignment{}, restate.TerminalErrorf("sandbox assignment for %s carried no valid node", sid)
 	}
 
+	if err := o.bindStagingClaim(ctx, a.TenantKey, a.Thread, claim, res.NodeID); err != nil {
+		return Assignment{}, err
+	}
 	a.NodeID = res.NodeID
 	a.Status = StatusActive
 	a.ClaimID = claim
@@ -1100,6 +1103,15 @@ func workspaceKeyOp(op proto.Op) bool {
 	}
 }
 
+func (o *Object) bindStagingClaim(ctx restate.ObjectContext, tenantKey tenancy.Key, thread, claim, nodeID string) error {
+	return restate.RunVoid(ctx, func(rctx restate.RunContext) error {
+		if err := natsx.BindStagingClaimNode(rctx, o.JS, tenantKey, thread, claim, nodeID); err != nil {
+			return fmt.Errorf("bind staging claim node: %w", err)
+		}
+		return nil
+	}, restate.WithName("sandbox.bind_staging_claim"))
+}
+
 func (o *Object) endStagingClaim(ctx restate.ObjectContext, a Assignment) error {
 	claim := a.ClaimID
 	if claim == "" {
@@ -1165,6 +1177,9 @@ func (o *Object) abandonClaim(ctx restate.ObjectContext, sid string, a Assignmen
 	ctx.Log().Info("sandbox: Ensure cancelled while waiting for a claim; compensating", "session", sid)
 	res, outcome, _ := o.await(ctx, wait, restate.After(ctx, claimTimeout))
 	if outcome == waitResult && natsx.ValidID(res.NodeID) {
+		if bindErr := o.bindStagingClaim(ctx, a.TenantKey, a.Thread, a.CommandID, res.NodeID); bindErr != nil {
+			return errors.Join(cause, bindErr)
+		}
 		a.NodeID = res.NodeID
 		a.Status = StatusActive
 		a.ClaimID = a.CommandID

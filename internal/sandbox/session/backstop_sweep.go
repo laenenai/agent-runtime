@@ -223,6 +223,9 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 // chunk is unreferenced, even if the injected ObjectStore view disagrees.
 func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store jetstream.ObjectStore, cutoff time.Time, maxObjects, maxDeletes int, deleted *int) (healthy bool) {
 	healthy = true
+	if err := natsx.RetryStagingReleases(ctx, s.JS, bucket); err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+	}
 	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
@@ -407,6 +410,9 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 ) {
 	if *deleted >= maxDeletes || ctx.Err() != nil {
 		return
+	}
+	if err := natsx.RetryStagingReleases(ctx, s.JS, bucket); err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
 	}
 	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
 	if err != nil {

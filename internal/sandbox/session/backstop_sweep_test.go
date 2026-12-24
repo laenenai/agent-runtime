@@ -717,6 +717,9 @@ func TestBackstopSweepPurgesAfterStaleNodeGrace(t *testing.T) {
 	if err := natsx.BeginStagingClaim(ctx, js, tenant, "session1", "th1", "claim1", start); err != nil {
 		t.Fatal(err)
 	}
+	if err := natsx.BindStagingClaimNode(ctx, js, tenant, "th1", "claim1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := node.Put(ctx, tenant, "th1", "outputs/slow", strings.NewReader("payload")); err != nil {
 		t.Fatal(err)
 	}
@@ -754,6 +757,9 @@ func TestBackstopSweepSkipsMalformedNodeHeartbeat(t *testing.T) {
 	_, node, tenant := stagingSweepWorkspace(ctx, t, js)
 	start := time.Now()
 	if err := natsx.BeginStagingClaim(ctx, js, tenant, "session1", "th1", "claim1", start); err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.BindStagingClaimNode(ctx, js, tenant, "th1", "claim1", "node-a"); err != nil {
 		t.Fatal(err)
 	}
 	staged, err := node.Put(ctx, tenant, "th1", "outputs/stale", strings.NewReader("payload"))

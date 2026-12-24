@@ -434,12 +434,14 @@ func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, na
 		if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 			return fmt.Errorf("natsx: delete workspace object: %w", err)
 		}
-		if source := info.Metadata[metadataStagedSource]; source != "" {
-			parts := strings.Split(source, "/")
-			if len(parts) == 3 {
-				if err := ReleaseRetiredStaging(ctx, s.js, s.stagingBucket, source, parts[2]); err != nil {
-					return fmt.Errorf("natsx: release finalized staging quota: %w", err)
-				}
+	}
+	// Tombstones retain the staged source. Repeating this release after the
+	// original delete is what repairs a post-delete quota failure.
+	if source := info.Metadata[metadataStagedSource]; source != "" {
+		parts := strings.Split(source, "/")
+		if len(parts) == 3 {
+			if err := ReleaseRetiredStaging(ctx, s.js, s.stagingBucket, source, parts[2]); err != nil {
+				return fmt.Errorf("natsx: release finalized staging quota: %w", err)
 			}
 		}
 	}

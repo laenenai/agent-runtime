@@ -20,6 +20,7 @@ const (
 	stagingFenceStateCommitted  = "committed"
 	maxStagingUsageJSON         = 64 << 10
 	maxUnscopedUsageEntries     = 64
+	maxStagingClaimLifetime     = 8 * time.Hour
 )
 
 var errStagingFenced = errors.New("natsx: staged object is fenced")
@@ -91,6 +92,46 @@ func BeginStagingClaim(ctx context.Context, js jetstream.JetStream, tenant tenan
 		return fmt.Errorf("natsx: begin staging claim: %w", err)
 	}
 	return nil
+}
+
+// BindStagingClaimNode records the node that claimed a session. Ownership is
+// write-once: subsequent heartbeats may refresh HeartbeatAt, never replace it.
+func BindStagingClaimNode(ctx context.Context, js jetstream.JetStream, tenant tenancy.Key, thread, claim, nodeID string) error {
+	if tenant.IsZero() || !ValidID(tenant.String()) || !ValidID(thread) || !ValidID(claim) || !ValidID(nodeID) {
+		return fmt.Errorf("natsx: staging claim node: %w", ErrInvalidID)
+	}
+	kv, err := stagingKV(ctx, js)
+	if err != nil {
+		return err
+	}
+	key := stagingClaimKey(stagingBucketPrefix+tenant.String(), stagingSessionTag(thread, claim))
+	for range 32 {
+		entry, err := kv.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("natsx: read staging claim for node binding: %w", err)
+		}
+		var record stagingClaimRecord
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			return fmt.Errorf("natsx: decode staging claim for node binding: %w", err)
+		}
+		if !record.Live || record.NodeID == nodeID {
+			return nil
+		}
+		if record.NodeID != "" {
+			return errors.New("natsx: staging claim already has a node")
+		}
+		record.NodeID = nodeID
+		raw, err := json.Marshal(record)
+		if err != nil {
+			return fmt.Errorf("natsx: encode staging claim node binding: %w", err)
+		}
+		if _, err := kv.Update(ctx, key, raw, entry.Revision()); err == nil {
+			return nil
+		} else if !errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
+			return fmt.Errorf("natsx: bind staging claim node: %w", err)
+		}
+	}
+	return errors.New("natsx: staging claim node binding is contended")
 }
 
 // StagingClaimLive reads the runtime-owned liveness bit without consulting
@@ -180,56 +221,41 @@ func StagingClaimRetirable(ctx context.Context, js jetstream.JetStream, bucket, 
 	if !record.Live {
 		return true, !now.Before(record.EndedAt.Add(grace)), nil
 	}
+	// No heartbeat, including one supplied by another node, can extend a claim
+	// beyond the sandbox's absolute maximum session lifetime plus GC grace.
+	if !now.Before(record.StartedAt.Add(maxStagingClaimLifetime + grace)) {
+		return true, true, nil
+	}
+	if !ValidID(record.NodeID) {
+		// An assignment has not bound an owner yet. The absolute bound above is
+		// also the limit for a claim that is never observed by any heartbeat.
+		return true, false, nil
+	}
 	nodes, err := js.KeyValue(ctx, KVSandboxNodes)
 	if err != nil {
 		return true, false, fmt.Errorf("natsx: open node presence for staging GC: %w", err)
 	}
-	keys, err := nodes.Keys(ctx)
-	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
-		return true, false, fmt.Errorf("natsx: list node presence for staging GC: %w", err)
+	latest := record.HeartbeatAt
+	heartbeat, err := nodes.Get(ctx, record.NodeID)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return true, false, fmt.Errorf("natsx: read node presence for staging GC: %w", err)
 	}
-	var latest time.Time
-	var nodeID string
-	for _, node := range keys {
-		if !ValidID(node) {
-			continue
-		}
-		heartbeat, err := nodes.Get(ctx, node)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			continue
-		}
-		if err != nil {
-			return true, false, fmt.Errorf("natsx: read node presence for staging GC: %w", err)
-		}
+	if err == nil {
 		var body struct {
 			Sandboxes []struct {
 				ID string `json:"id"`
 			} `json:"sandboxes"`
 		}
-		if err := json.Unmarshal(heartbeat.Value(), &body); err != nil {
-			// A node controls its own presence value. Malformed data from one
-			// node must not prevent unrelated claims from being collected.
-			continue
-		}
-		for _, sandbox := range body.Sandboxes {
-			if sandbox.ID == record.SessionID && heartbeat.Created().After(latest) {
-				latest, nodeID = heartbeat.Created(), node
+		if json.Unmarshal(heartbeat.Value(), &body) == nil {
+			for _, sandbox := range body.Sandboxes {
+				if sandbox.ID == record.SessionID && heartbeat.Created().After(latest) {
+					latest = heartbeat.Created()
+				}
 			}
 		}
 	}
-	if latest.IsZero() {
-		latest = record.HeartbeatAt
-	}
-	if latest.IsZero() {
-		// The claim is live in runtime state and has never been observed on a
-		// node. Age cannot prove that its in-flight upload is abandoned.
-		return true, false, nil
-	}
-	if latest != record.HeartbeatAt || (nodeID != "" && nodeID != record.NodeID) {
+	if latest.After(record.HeartbeatAt) {
 		record.HeartbeatAt = latest
-		if nodeID != "" {
-			record.NodeID = nodeID
-		}
 		raw, err := json.Marshal(record)
 		if err != nil {
 			return true, false, fmt.Errorf("natsx: encode staging heartbeat: %w", err)
@@ -237,6 +263,9 @@ func StagingClaimRetirable(ctx context.Context, js jetstream.JetStream, bucket, 
 		if _, err := kv.Update(ctx, key, raw, entry.Revision()); err != nil {
 			return true, false, fmt.Errorf("natsx: record staging heartbeat: %w", err)
 		}
+	}
+	if latest.IsZero() {
+		return true, false, nil
 	}
 	return true, !now.Before(latest.Add(sandboxNodesTTL + grace)), nil
 }
@@ -246,9 +275,93 @@ func ReleaseRetiredStaging(ctx context.Context, js jetstream.JetStream, bucket, 
 	if id == "" || !ValidID(id) {
 		return nil
 	}
-	referenceErr := SetStagingReference(ctx, js, bucket, id, 0, false)
-	usageErr := releaseStagingUsage(ctx, js, bucket, stagingSessionForObject(name), id)
-	return errors.Join(referenceErr, usageErr)
+	return releaseStagingClaimObject(ctx, js, bucket, stagingSessionForObject(name), id)
+}
+
+type stagingPendingReleaseRecord struct {
+	Bucket  string `json:"bucket"`
+	Session string `json:"session"`
+	ID      string `json:"id"`
+}
+
+// releaseStagingClaimObject is idempotent for one claim tag and object ID. A
+// failure leaves a durable retry record; success clears any earlier record.
+func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, bucket, session, id string) error {
+	releaseErr := errors.Join(
+		SetStagingReference(ctx, js, bucket, id, 0, false),
+		releaseStagingUsage(ctx, js, bucket, session, id),
+	)
+	kv, err := stagingKV(ctx, js)
+	if err != nil {
+		return errors.Join(releaseErr, err)
+	}
+	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
+	if releaseErr != nil {
+		raw, marshalErr := json.Marshal(stagingPendingReleaseRecord{Bucket: bucket, Session: session, ID: id})
+		if marshalErr != nil {
+			return errors.Join(releaseErr, fmt.Errorf("natsx: encode pending staging release: %w", marshalErr))
+		}
+		if _, err := kv.Create(ctx, key, raw); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+			return errors.Join(releaseErr, fmt.Errorf("natsx: record pending staging release: %w", err))
+		}
+		return releaseErr
+	}
+	if err := kv.Delete(ctx, key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return fmt.Errorf("natsx: clear pending staging release: %w", err)
+	}
+	return nil
+}
+
+// RetryStagingReleases releases every durable pending claim/object pair for a
+// bucket. Purged chunks are not needed, so an empty later sweep still retries.
+func RetryStagingReleases(ctx context.Context, js jetstream.JetStream, bucket string) error {
+	kv, err := stagingKV(ctx, js)
+	if err != nil {
+		return err
+	}
+	keys, err := kv.Keys(ctx)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("natsx: list pending staging releases: %w", err)
+	}
+	var errs []error
+	for _, key := range keys {
+		if !strings.HasPrefix(key, "pending-release.") {
+			continue
+		}
+		entry, err := kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("natsx: read pending staging release: %w", err))
+			continue
+		}
+		var record stagingPendingReleaseRecord
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			errs = append(errs, fmt.Errorf("natsx: decode pending staging release: %w", err))
+			continue
+		}
+		if record.Bucket != bucket {
+			continue
+		}
+		if !ValidID(record.ID) || (record.Session != "unscoped" && len(record.Session) != 16) {
+			errs = append(errs, errors.New("natsx: invalid pending staging release"))
+			continue
+		}
+		if record.Session != "unscoped" {
+			if _, err := hex.DecodeString(record.Session); err != nil {
+				errs = append(errs, errors.New("natsx: invalid pending staging release"))
+				continue
+			}
+		}
+		if err := releaseStagingClaimObject(ctx, js, record.Bucket, record.Session, record.ID); err != nil {
+			errs = append(errs, fmt.Errorf("natsx: retry staging release: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func stagingSessionForObject(name string) string {
@@ -408,9 +521,13 @@ func RegisterStagingOrphan(ctx context.Context, js jetstream.JetStream, bucket, 
 	return session, over, nil
 }
 
-// ReleaseStagingOrphan removes a purged ID from its usage record.
+// ReleaseStagingOrphan removes a purged ID from its usage record and durably
+// schedules a retry if either quota or its reference cannot be released.
 func ReleaseStagingOrphan(ctx context.Context, js jetstream.JetStream, bucket, session, id string) error {
-	return releaseStagingUsage(ctx, js, bucket, session, id)
+	if id == "" || !ValidID(id) {
+		return nil
+	}
+	return releaseStagingClaimObject(ctx, js, bucket, session, id)
 }
 
 // updateStagingUsage atomically reconciles one ID without ever double counting
