@@ -236,7 +236,7 @@ func TestRunConformanceUsesUnchangedNodeTest(t *testing.T) {
 	nodeTestBinary = script
 	t.Cleanup(func() { nodeTestBinary = oldBinary })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a hang ceiling only; the stand-in exits at once, but full-gate load starved 5s
 	defer cancel()
 	var output strings.Builder
 	if err := runConformance(ctx, &output); err != nil {
