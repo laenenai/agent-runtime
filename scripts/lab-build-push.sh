@@ -103,7 +103,7 @@ cp "$kernel" "$context/vmlinux"
 # reserved for the amd64 KVM node.
 archive="$downloads/firecracker-${fc_version}-x86_64.tgz"
 if [ ! -s "$archive" ]; then
-  lab_run 20m curl -fsSL --connect-timeout 15s --max-time 18m \
+  lab_run 20m curl -fsSL --connect-timeout 15 --max-time 1080 \
     "https://github.com/firecracker-microvm/firecracker/releases/download/${fc_version}/firecracker-${fc_version}-x86_64.tgz" \
     -o "$archive.tmp"
   mv "$archive.tmp" "$archive"
