@@ -160,8 +160,10 @@ Both F1 runs killed the experiment VM, returned no full-output key and cleaned
 up the synthetic object successfully. The re-run's new sandboxd pod had zero
 restarts after rollout and one after P1's intentional `kill -9`. Its sandboxd
 container had the required OTLP endpoint/protocol and optional `envFrom` Secret;
-current logs contained no exporter or telemetry errors. Post-run verification
-found **0 Firecracker processes, 0 jails, 0 spool files and 0 spool bytes**. The
+current logs contained no exporter or telemetry errors, but no explicit startup
+record is emitted, so positive exporter-startup confirmation remains unverified.
+Post-run verification found **0 Firecracker processes, 0 jails, 0 spool files
+and 0 spool bytes**. The
 one-shot driver was deleted; NATS, BuildKit and sandboxd were left running and
 ready.
 
