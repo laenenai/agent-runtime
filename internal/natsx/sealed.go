@@ -69,11 +69,11 @@ const (
 
 	// metadataWrappedDEK and metadataPlaintextSize are the object metadata
 	// keys this store owns. Object names themselves are IDs only.
-	metadataWrappedDEK     = "ar-wrapped-dek"
-	metadataPlaintextSize  = "ar-plaintext-bytes"
-	metadataStaged         = "ar-staged"
-	metadataSuperseded     = "ar-superseded"
-	metadataSupersededNUID = "ar-superseded-nuid"
+	metadataWrappedDEK    = "ar-wrapped-dek"
+	metadataPlaintextSize = "ar-plaintext-bytes"
+	metadataStaged        = "ar-staged"
+	metadataStagedSource  = "ar-staged-source"
+	metadataRetiredNUID   = "ar-retired-nuid"
 
 	// maxObjectNameBytes bounds an object key. It is generous for the
 	// deepest artifact path the API accepts and keeps a bad name from
@@ -127,10 +127,12 @@ type ObjectInfo struct {
 //
 // It is safe for concurrent use.
 type SealedStore struct {
-	js     jetstream.JetStream
-	store  jetstream.ObjectStore
-	bucket string
-	tenant tenancy.Key
+	js            jetstream.JetStream
+	store         jetstream.ObjectStore
+	stagingStore  jetstream.ObjectStore
+	bucket        string
+	stagingBucket string
+	tenant        tenancy.Key
 
 	// km is nil on a node, which has no path to the tenant's KEK.
 	km keyring.KeyManager
@@ -166,7 +168,7 @@ type threadKey struct {
 // an existing bucket: it has no permission to create or update streams, and a
 // missing bucket is an error rather than a quietly unencrypted workspace.
 func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key, km keyring.KeyManager) (*SealedStore, error) {
-	if k.IsZero() || !ValidID(k.String()) {
+	if k.IsZero() || !ValidID(k.String()) || strings.HasPrefix(k.String(), stagingBucketPrefix) {
 		return nil, fmt.Errorf("natsx: workspace bucket: tenant key: %w", ErrInvalidID)
 	}
 	name := workspaceBucketPrefix + k.String()
@@ -176,8 +178,10 @@ func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key,
 	if err != nil {
 		return nil, err
 	}
+	stagingName := stagingBucketPrefix + k.String()
+	var stagingStore jetstream.ObjectStore
 	if km != nil {
-		// The core owns the bucket's lifecycle, retention and disk ceiling.
+		// The core owns both buckets' lifecycles and independent disk ceilings.
 		ttl, terr := WorkspaceTTLFromEnv()
 		if terr != nil {
 			return nil, terr
@@ -192,21 +196,43 @@ func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key,
 			MaxBytes: maxBytes,
 			Storage:  jetstream.FileStorage,
 		})
+		if err == nil {
+			stageMaxBytes, stageErr := StagingBucketMaxBytesFromEnv()
+			if stageErr != nil {
+				return nil, stageErr
+			}
+			stagingStore, err = js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{
+				Bucket: stagingName, MaxBytes: stageMaxBytes, Storage: jetstream.FileStorage,
+			})
+		}
 	} else {
-		// A node may only open what the core created, and it has no business
-		// reading the runtime's retention setting.
+		// Nodes read finalized objects but can publish only to the separate
+		// runtime-created staging bucket.
 		store, err = js.ObjectStore(ctx, name)
+		if err == nil {
+			stagingStore, err = js.ObjectStore(ctx, stagingName)
+		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("natsx: open bucket %s: %w", name, err)
+		return nil, fmt.Errorf("natsx: open workspace or staging bucket: %w", err)
 	}
-	return &SealedStore{js: js, store: store, bucket: name, tenant: k, km: km, staging: limits, keys: make(map[string]threadKey)}, nil
+	return &SealedStore{
+		js: js, store: store, stagingStore: stagingStore, bucket: name,
+		stagingBucket: stagingName, tenant: k, km: km, staging: limits, keys: make(map[string]threadKey),
+	}, nil
 }
 
 // IsWorkspaceBucket reports whether name is a tenant's workspace object
 // store, as WorkspaceBucket names it.
 func IsWorkspaceBucket(name string) bool {
 	rest, ok := strings.CutPrefix(name, workspaceBucketPrefix)
+	return ok && rest != "" && ValidID(rest) && !strings.HasPrefix(rest, stagingBucketPrefix)
+}
+
+// IsStagingBucket reports whether name is a tenant's private chunk staging
+// bucket. In particular a stage-prefixed name is never a workspace bucket.
+func IsStagingBucket(name string) bool {
+	rest, ok := strings.CutPrefix(name, stagingBucketPrefix)
 	return ok && rest != "" && ValidID(rest)
 }
 
@@ -219,7 +245,7 @@ func (s *SealedStore) WithThreadKey(thread string, dek keyring.DEK, wrapped keyr
 		return nil, err
 	}
 	return &SealedStore{
-		js: s.js, store: s.store, bucket: s.bucket,
+		js: s.js, store: s.store, stagingStore: s.stagingStore, bucket: s.bucket, stagingBucket: s.stagingBucket,
 		tenant: s.tenant, thread: thread, dek: dek, wrapped: wrapped, staging: s.staging,
 	}, nil
 }
@@ -406,6 +432,14 @@ func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, na
 	if !info.Deleted {
 		if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 			return fmt.Errorf("natsx: delete workspace object: %w", err)
+		}
+		if source := info.Metadata[metadataStagedSource]; source != "" {
+			parts := strings.Split(source, "/")
+			if len(parts) == 3 {
+				if err := ReleaseRetiredStaging(ctx, s.js, s.stagingBucket, source, parts[2]); err != nil {
+					return fmt.Errorf("natsx: release finalized staging quota: %w", err)
+				}
+			}
 		}
 	}
 	if info.Opts != nil && info.Opts.Link != nil && info.Opts.Link.Name != "" && info.Opts.Link.Bucket == s.bucket {

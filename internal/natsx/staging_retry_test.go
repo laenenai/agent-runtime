@@ -18,14 +18,13 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// stagingFaultJS lets tests acknowledge an AddLink and then lose its response,
-// and fail one body delete. Every other operation uses the real JetStream.
+// stagingFaultJS lets tests acknowledge a workspace Put and then lose its
+// response, reject a Put before applying it, and fail one object delete.
 type stagingFaultJS struct {
 	jetstream.JetStream
-	store         *stagingFaultStore
-	linkErr       bool
-	linkBeforeErr bool
-	manualLinkErr bool
+	store        *stagingFaultStore
+	putErr       bool
+	putBeforeErr bool
 }
 
 type stagingFaultStore struct {
@@ -39,30 +38,22 @@ func (j *stagingFaultJS) CreateOrUpdateObjectStore(ctx context.Context, cfg jets
 	if err != nil {
 		return nil, err
 	}
-	j.store = &stagingFaultStore{ObjectStore: store, owner: j}
-	return j.store, nil
+	faultStore := &stagingFaultStore{ObjectStore: store, owner: j}
+	if len(cfg.Bucket) >= 3 && cfg.Bucket[:3] == "ws-" {
+		j.store = faultStore
+	}
+	return faultStore, nil
 }
 
-func (j *stagingFaultJS) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
-	if j.manualLinkErr {
-		var info jetstream.ObjectInfo
-		if json.Unmarshal(msg.Data, &info) == nil && info.Opts != nil && info.Opts.Link != nil {
-			j.manualLinkErr = false
-			return nil, errors.New("injected unapplied manual link failure")
-		}
+func (s *stagingFaultStore) Put(ctx context.Context, meta jetstream.ObjectMeta, r io.Reader) (*jetstream.ObjectInfo, error) {
+	if s.owner.putBeforeErr {
+		s.owner.putBeforeErr = false
+		return nil, errors.New("injected unapplied object Put failure")
 	}
-	return j.JetStream.PublishMsg(ctx, msg, opts...)
-}
-
-func (s *stagingFaultStore) AddLink(ctx context.Context, name string, obj *jetstream.ObjectInfo) (*jetstream.ObjectInfo, error) {
-	if s.owner.linkBeforeErr {
-		s.owner.linkBeforeErr = false
-		return nil, errors.New("injected unapplied AddLink failure")
-	}
-	info, err := s.ObjectStore.AddLink(ctx, name, obj)
-	if err == nil && s.owner.linkErr {
-		s.owner.linkErr = false
-		return nil, errors.New("injected lost AddLink acknowledgement")
+	info, err := s.ObjectStore.Put(ctx, meta, r)
+	if err == nil && s.owner.putErr {
+		s.owner.putErr = false
+		return nil, errors.New("injected lost object Put acknowledgement")
 	}
 	return info, err
 }
@@ -101,7 +92,7 @@ func retryWorkspaceJS(ctx context.Context, t *testing.T, js jetstream.JetStream)
 	return core, node, tk
 }
 
-func TestFinalizeStagedReconcilesLostLinkAck(t *testing.T) {
+func TestFinalizeStagedReconcilesLostPutAck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
@@ -112,14 +103,14 @@ func TestFinalizeStagedReconcilesLostLinkAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	faults.linkErr = true
+	faults.putErr = true
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", info.Staged); err != nil {
 		t.Fatalf("finalization did not reconcile the applied link: %v", err)
 	}
 	readRetryPayload(ctx, t, core, tk, name)
 }
 
-func TestDeleteStagedRetriesBodyAfterLinkDeletion(t *testing.T) {
+func TestDeleteStagedRetriesOrdinaryObject(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
@@ -133,7 +124,7 @@ func TestDeleteStagedRetriesBodyAfterLinkDeletion(t *testing.T) {
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", info.Staged); err != nil {
 		t.Fatal(err)
 	}
-	faults.store.failDelete = info.Staged.Staging
+	faults.store.failDelete = name
 	if err := core.Delete(ctx, tk, "th1", name); err == nil {
 		t.Fatal("injected body deletion failure was not returned")
 	}
@@ -171,7 +162,7 @@ func TestFinalizeStagedReplacesOrdinaryObject(t *testing.T) {
 	readRetryPayload(ctx, t, core, tk, name)
 }
 
-func TestOverwriteStagedRetriesSupersededBodyCleanup(t *testing.T) {
+func TestOverwriteStagedRetriesUnappliedPut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
@@ -189,23 +180,18 @@ func TestOverwriteStagedRetriesSupersededBodyCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	faults.store.failDelete = first.Staged.Staging
+	faults.putBeforeErr = true
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", second.Staged); err == nil {
-		t.Fatal("superseded body deletion failure was not returned")
+		t.Fatal("unapplied replacement Put failure was not returned")
 	}
+	readRetryPayload(ctx, t, core, tk, name)
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", second.Staged); err != nil {
 		t.Fatalf("overwrite retry: %v", err)
 	}
-	raw, err := js.ObjectStore(ctx, "ws-"+tk.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.GetInfo(ctx, first.Staged.Staging); !errors.Is(err, jetstream.ErrObjectNotFound) {
-		t.Fatalf("overwrite retry left superseded body: %v", err)
-	}
+	readRetryValue(ctx, t, core, tk, name, "replacement")
 }
 
-func TestFinalizeStagedRetainsBodyAfterUnappliedLinkFailure(t *testing.T) {
+func TestFinalizeStagedRetainsChunksAfterUnappliedPutFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
@@ -216,7 +202,7 @@ func TestFinalizeStagedRetainsBodyAfterUnappliedLinkFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	faults.linkBeforeErr = true
+	faults.putBeforeErr = true
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", info.Staged); err == nil {
 		t.Fatal("unapplied AddLink failure was not returned")
 	}
@@ -226,7 +212,7 @@ func TestFinalizeStagedRetainsBodyAfterUnappliedLinkFailure(t *testing.T) {
 	readRetryPayload(ctx, t, core, tk, name)
 }
 
-func TestFinalizeStagedRetainsLegacyAfterUnappliedLinkFailure(t *testing.T) {
+func TestFinalizeStagedRetainsOrdinaryObjectAfterUnappliedPutFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
@@ -240,7 +226,7 @@ func TestFinalizeStagedRetainsLegacyAfterUnappliedLinkFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	faults.manualLinkErr = true
+	faults.putBeforeErr = true
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", info.Staged); err == nil {
 		t.Fatal("unapplied manual link failure was not returned")
 	}
@@ -271,7 +257,7 @@ func TestOverwriteStagedPurgesTombstonedBodyChunks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := raw.GetInfo(ctx, first.Staged.Staging)
+	body, err := raw.GetInfo(ctx, name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,6 +269,7 @@ func TestOverwriteStagedPurgesTombstonedBodyChunks(t *testing.T) {
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", second.Staged); err != nil {
 		t.Fatal(err)
 	}
+	readRetryValue(ctx, t, core, tk, name, "replacement")
 	assertChunksGone(ctx, t, js, "ws-"+tk.String(), body.NUID)
 }
 
@@ -316,6 +303,11 @@ func assertChunksGone(ctx context.Context, t *testing.T, js jetstream.JetStream,
 
 func readRetryPayload(ctx context.Context, t *testing.T, store *natsx.SealedStore, tk tenancy.Key, name string) {
 	t.Helper()
+	readRetryValue(ctx, t, store, tk, name, "payload")
+}
+
+func readRetryValue(ctx context.Context, t *testing.T, store *natsx.SealedStore, tk tenancy.Key, name, want string) {
+	t.Helper()
 	rc, err := store.Get(ctx, tk, "th1", name)
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +316,7 @@ func readRetryPayload(ctx context.Context, t *testing.T, store *natsx.SealedStor
 	if err == nil {
 		err = rc.Close()
 	}
-	if err != nil || string(got) != "payload" {
-		t.Fatalf("read finalized object = %q, %v", got, err)
+	if err != nil || string(got) != want {
+		t.Fatalf("read finalized object = %q, %v; want %q", got, err, want)
 	}
 }

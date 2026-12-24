@@ -261,7 +261,17 @@ func isPermissionViolation(err error) bool {
 // archives, exports). NATS wildcards match whole tokens only, so a rule such
 // as "OBJ_ws-*" would silently match nothing; this test catches that.
 func TestNodeCanDoItsWork(t *testing.T) {
-	dev := testenv.NATSDevConfig(t)
+	for _, config := range []struct {
+		name string
+		dev  func(*testing.T) *testenv.DevConfig
+	}{{"dev", testenv.NATSDevConfig}, {"lab", testenv.NATSLabConfig}} {
+		t.Run(config.name, func(t *testing.T) {
+			testNodeCanDoItsWork(t, config.dev(t))
+		})
+	}
+}
+
+func testNodeCanDoItsWork(t *testing.T, dev *testenv.DevConfig) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

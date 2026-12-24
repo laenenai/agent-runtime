@@ -52,6 +52,7 @@ const (
 	subjectSandboxResults = "sandbox.results.>"
 	subjectAudit          = "audit.>"
 	workspaceBucketPrefix = "ws-"
+	stagingBucketPrefix   = "stage-"
 
 	// runEventsMaxAge keeps a run's events for the max_run_seconds ceiling
 	// (604,800 s) plus one day of margin: 8 days (contract §17). WatchRun
@@ -285,7 +286,7 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		return err
 	}
 	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket: KVWorkspaceStaging, TTL: workspaceTTL + stagingLimits.MaxAge + 24*time.Hour,
+		Bucket: KVWorkspaceStaging, TTL: workspaceTTL + stagingLimits.GracePeriod + time.Hour + 24*time.Hour,
 		History: 1, Storage: jetstream.FileStorage, Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVWorkspaceStaging, err)

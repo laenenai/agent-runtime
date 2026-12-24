@@ -24,7 +24,10 @@ func Run(ctx context.Context, core, keys, skills jetstream.JetStream, out io.Wri
 		out = io.Discard
 	}
 	if err := deleteObjects(ctx, core, "ws-", out); err != nil {
-		return fmt.Errorf("devreset: CORE object stores: %w", err)
+		return fmt.Errorf("devreset: CORE workspace object stores: %w", err)
+	}
+	if err := deleteObjects(ctx, core, "stage-", out); err != nil {
+		return fmt.Errorf("devreset: CORE staging object stores: %w", err)
 	}
 	if err := deleteObjects(ctx, skills, "skills-", out); err != nil {
 		return fmt.Errorf("devreset: SKILLS object stores: %w", err)

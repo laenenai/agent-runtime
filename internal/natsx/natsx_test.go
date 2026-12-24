@@ -89,7 +89,7 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 
 func TestWorkspaceStagingRegistryExpires(t *testing.T) {
 	t.Setenv("WORKSPACE_TTL", "24h")
-	t.Setenv("STAGING_ORPHAN_MAX_AGE", "2h")
+	t.Setenv("STAGING_GRACE_PERIOD", "2h")
 	_, js := testenv.NATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -104,7 +104,7 @@ func TestWorkspaceStagingRegistryExpires(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := natsx.DefaultWorkspaceTTL + 26*time.Hour
+	want := natsx.DefaultWorkspaceTTL + 27*time.Hour
 	if info.Config.MaxAge != want {
 		t.Fatalf("staging registry MaxAge = %v, want %v", info.Config.MaxAge, want)
 	}

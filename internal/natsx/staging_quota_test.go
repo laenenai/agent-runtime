@@ -3,6 +3,8 @@ package natsx_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -67,7 +69,7 @@ func TestFinalizeStagedRetryDoesNotDoubleCountCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	faults.linkBeforeErr = true
+	faults.putBeforeErr = true
 	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", staged.Staged); err == nil {
 		t.Fatal("injected pointer failure was not returned")
 	}
@@ -82,8 +84,8 @@ func TestFinalizeMigratesUnscopedOrphanUsage(t *testing.T) {
 	defer cancel()
 	_, js := testenv.NATS(t)
 	core, node, tenant := retryWorkspaceJS(ctx, t, &stagingFaultJS{JetStream: js})
-	limits := natsx.StagingLimits{MaxBytes: 1048576, MaxObjects: 1, MaxAge: 24 * time.Hour}
-	bucket := "ws-" + tenant.String()
+	limits := natsx.StagingLimits{MaxBytes: 1048576, MaxObjects: 1, GracePeriod: 24 * time.Hour}
+	bucket := "stage-" + tenant.String()
 	first, err := node.Put(ctx, tenant, "th1", "outputs/first", strings.NewReader("payload"))
 	if err != nil {
 		t.Fatal(err)
@@ -153,8 +155,8 @@ func TestStagingRegistrationRechecksTagOwnershipAfterWrite(t *testing.T) {
 	_, js := testenv.NATS(t)
 	faults := &finalizeDuringTagCheckJS{JetStream: js}
 	core, node, tenant := retryWorkspaceJS(ctx, t, faults)
-	limits := natsx.StagingLimits{MaxBytes: 1048576, MaxObjects: 1, MaxAge: 24 * time.Hour}
-	bucket := "ws-" + tenant.String()
+	limits := natsx.StagingLimits{MaxBytes: 1048576, MaxObjects: 1, GracePeriod: 24 * time.Hour}
+	bucket := "stage-" + tenant.String()
 	first, err := node.Put(ctx, tenant, "th1", "outputs/first", strings.NewReader("payload"))
 	if err != nil {
 		t.Fatal(err)
@@ -225,18 +227,18 @@ func TestFinalizeStagedAcceptsLegacyNUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	parts := strings.Split(staged.Staged.Staging, "/")
-	stream, err := js.Stream(ctx, "OBJ_ws-"+tenant.String())
+	stream, err := js.Stream(ctx, "OBJ_stage-"+tenant.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	chunk, err := stream.GetLastMsgForSubject(ctx, "$O.ws-"+tenant.String()+".C."+parts[2])
+	chunk, err := stream.GetLastMsgForSubject(ctx, "$O.stage-"+tenant.String()+".C."+parts[2])
 	if err != nil {
 		t.Fatal(err)
 	}
 	const legacyID = "0123456789ABCDEFGHJKMN"
 	legacy := *staged.Staged
 	legacy.Staging = "th1/claim1/" + legacyID
-	if _, err := js.Publish(ctx, "$O.ws-"+tenant.String()+".C."+legacyID, chunk.Data); err != nil {
+	if _, err := js.Publish(ctx, "$O.stage-"+tenant.String()+".C."+legacyID, chunk.Data); err != nil {
 		t.Fatal(err)
 	}
 	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", &legacy); err != nil {
@@ -300,7 +302,7 @@ func TestStagingReferenceRejectsStaleTombstone(t *testing.T) {
 	}
 }
 
-func TestRetireStagingChunksRechecksStaleUnreferencedDecision(t *testing.T) {
+func TestRetireStagingChunksAfterFinalizeKeepsWorkspaceCopy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, js := testenv.NATS(t)
@@ -314,20 +316,117 @@ func TestRetireStagingChunksRechecksStaleUnreferencedDecision(t *testing.T) {
 	faults.finalize = func() error {
 		return core.FinalizeStaged(ctx, tenant, "th1", "claim1", staged.Staged)
 	}
-	stream, err := js.Stream(ctx, "OBJ_ws-"+tenant.String())
+	stream, err := js.Stream(ctx, "OBJ_stage-"+tenant.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	purged, err := natsx.RetireStagingChunks(ctx, faults, "ws-"+tenant.String(), id, func() error {
-		return stream.Purge(ctx, jetstream.WithPurgeSubject("$O.ws-"+tenant.String()+".C."+id))
+	purged, err := natsx.RetireStagingChunks(ctx, faults, "stage-"+tenant.String(), id, func() error {
+		return stream.Purge(ctx, jetstream.WithPurgeSubject("$O.stage-"+tenant.String()+".C."+id))
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if purged || !faults.fired.Load() {
-		t.Fatalf("stale GC decision purged=%v hook=%v, want preserved live object", purged, faults.fired.Load())
+	if !purged || !faults.fired.Load() {
+		t.Fatalf("post-finalize staging retirement purged=%v hook=%v, want retired staging", purged, faults.fired.Load())
 	}
 	readRetryPayload(ctx, t, core, tenant, "outputs/stale-gc")
+}
+
+func TestUnscopedStagingUsageRefusesOversizeRecords(t *testing.T) {
+	t.Run("aggregate bytes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, js := testenv.NATS(t)
+		limits := natsx.StagingLimits{MaxBytes: 16, MaxObjects: 64}
+		if _, _, err := natsx.RegisterStagingOrphan(ctx, js, "stage-tenant", "0000000000000000000001", 16, limits); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := natsx.RegisterStagingOrphan(ctx, js, "stage-tenant", "0000000000000000000002", 1, limits); !errors.Is(err, natsx.ErrStagingQuota) {
+			t.Fatalf("unscoped bytes exceeded the bound: %v", err)
+		}
+	})
+	t.Run("entries", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, js := testenv.NATS(t)
+		limits := natsx.StagingLimits{MaxBytes: 1 << 20, MaxObjects: 100}
+		for i := range 65 {
+			id := fmt.Sprintf("%022d", i+1)
+			_, _, err := natsx.RegisterStagingOrphan(ctx, js, "stage-tenant", id, 1, limits)
+			if i == 64 {
+				if !errors.Is(err, natsx.ErrStagingQuota) {
+					t.Fatalf("65th unscoped entry = %v, want ErrStagingQuota", err)
+				}
+			} else if err != nil {
+				t.Fatalf("entry %d: %v", i+1, err)
+			}
+		}
+	})
+	t.Run("encoded JSON", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, js := testenv.NATS(t)
+		limits := natsx.StagingLimits{MaxBytes: 1 << 20, MaxObjects: 64}
+		if _, _, err := natsx.RegisterStagingOrphan(ctx, js, "stage-tenant", "0000000000000000000001", 1, limits); err != nil {
+			t.Fatal(err)
+		}
+		kv, err := js.KeyValue(ctx, natsx.KVWorkspaceStaging)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys, err := kv.Keys(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range keys {
+			if strings.HasPrefix(key, "usage.") {
+				if _, err := kv.Put(ctx, key, make([]byte, 128<<10)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, _, err := natsx.RegisterStagingOrphan(ctx, js, "stage-tenant", "0000000000000000000002", 1, limits); !errors.Is(err, natsx.ErrStagingQuota) {
+			t.Fatalf("oversize usage JSON = %v, want ErrStagingQuota", err)
+		}
+	})
+}
+
+func TestFullStagingBucketDoesNotBlockWorkspace(t *testing.T) {
+	t.Setenv("STAGING_BUCKET_MAX_BYTES", "4096")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	core, node, tenant := retryWorkspace(ctx, t, &stagingFaultJS{JetStream: js})
+	if _, err := core.Put(ctx, tenant, "th1", "outputs/existing", strings.NewReader("before")); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := node.Put(ctx, tenant, "th1", "outputs/staged", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Publish(ctx, "$O.stage-"+tenant.String()+".C.filler", make([]byte, 3000)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.Put(ctx, tenant, "th1", "outputs/blocked", strings.NewReader(string(make([]byte, 5000)))); err == nil {
+		t.Fatal("new upload succeeded despite the full staging bucket")
+	}
+	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", staged.Staged); err != nil {
+		t.Fatalf("full staging bucket blocked finalization of an already-staged set: %v", err)
+	}
+	if _, err := core.Put(ctx, tenant, "th1", "outputs/metadata", strings.NewReader("runtime")); err != nil {
+		t.Fatalf("full staging bucket blocked workspace metadata writes: %v", err)
+	}
+	rc, err := core.Get(ctx, tenant, "th1", "outputs/existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	if closeErr := rc.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil || string(got) != "before" {
+		t.Fatalf("workspace read during full staging = %q, %v", got, err)
+	}
 }
 
 func TestWorkspaceBucketHasConfiguredByteCeiling(t *testing.T) {

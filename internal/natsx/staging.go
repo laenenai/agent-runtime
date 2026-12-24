@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -17,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 
@@ -25,31 +23,35 @@ import (
 )
 
 const (
-	workspaceChunkSize  = 128 * 1024
-	maxStagedChunks     = 1 << 20
-	stagedVerifyTimeout = 30 * time.Second
+	workspaceChunkSize   = 128 * 1024
+	maxStagedChunks      = 1 << 20
+	stagedVerifyTimeout  = 30 * time.Second
+	stagedCleanupTimeout = 30 * time.Second
 
 	// DefaultStagingMaxBytes bounds one claim's sealed staging bytes.
 	DefaultStagingMaxBytes = uint64(1 << 30)
 	// DefaultStagingMaxObjects bounds one claim's immutable chunk bodies.
 	DefaultStagingMaxObjects = 64
-	// DefaultStagingMaxAge bounds metadata-less chunks left by failed nodes.
-	DefaultStagingMaxAge = time.Hour
-	// DefaultWorkspaceMaxBytes is the NATS-level per-tenant disk ceiling.
+	// DefaultStagingGracePeriod protects chunks after their claim or node stops
+	// being live. It is never an age limit for a live claim's upload.
+	DefaultStagingGracePeriod = 15 * time.Minute
+	// DefaultWorkspaceMaxBytes is the NATS-level per-tenant finalized-data ceiling.
 	DefaultWorkspaceMaxBytes = int64(10 << 30)
+	// DefaultStagingBucketMaxBytes bounds one tenant's separate staging bucket.
+	DefaultStagingBucketMaxBytes = int64(4 << 30)
 )
 
-// StagingLimits bounds one session's chunks and the age of unreferenced chunks.
+// StagingLimits bounds one claim's chunks and the post-liveness grace period.
 type StagingLimits struct {
-	MaxBytes   uint64
-	MaxObjects int
-	MaxAge     time.Duration
+	MaxBytes    uint64
+	MaxObjects  int
+	GracePeriod time.Duration
 }
 
 // StagingLimitsFromEnv reads STAGING_MAX_BYTES, STAGING_MAX_OBJECTS and
-// STAGING_ORPHAN_MAX_AGE. Byte counts are integers; the age is a Go duration.
+// STAGING_GRACE_PERIOD. Byte counts are integers; grace is a Go duration.
 func StagingLimitsFromEnv() (StagingLimits, error) {
-	limits := StagingLimits{MaxBytes: DefaultStagingMaxBytes, MaxObjects: DefaultStagingMaxObjects, MaxAge: DefaultStagingMaxAge}
+	limits := StagingLimits{MaxBytes: DefaultStagingMaxBytes, MaxObjects: DefaultStagingMaxObjects, GracePeriod: DefaultStagingGracePeriod}
 	var err error
 	if limits.MaxBytes, err = positiveEnvUint("STAGING_MAX_BYTES", limits.MaxBytes); err != nil {
 		return StagingLimits{}, err
@@ -59,13 +61,13 @@ func StagingLimitsFromEnv() (StagingLimits, error) {
 		return StagingLimits{}, err
 	}
 	limits.MaxObjects = int(objects)
-	if raw := os.Getenv("STAGING_ORPHAN_MAX_AGE"); raw != "" {
-		limits.MaxAge, err = time.ParseDuration(raw)
+	if raw := os.Getenv("STAGING_GRACE_PERIOD"); raw != "" {
+		limits.GracePeriod, err = time.ParseDuration(raw)
 		if err != nil {
-			return StagingLimits{}, fmt.Errorf("natsx: STAGING_ORPHAN_MAX_AGE: %w", err)
+			return StagingLimits{}, fmt.Errorf("natsx: STAGING_GRACE_PERIOD: %w", err)
 		}
-		if limits.MaxAge <= 0 {
-			return StagingLimits{}, errors.New("natsx: STAGING_ORPHAN_MAX_AGE must be positive")
+		if limits.GracePeriod <= 0 {
+			return StagingLimits{}, errors.New("natsx: STAGING_GRACE_PERIOD must be positive")
 		}
 	}
 	return limits, nil
@@ -75,6 +77,12 @@ func StagingLimitsFromEnv() (StagingLimits, error) {
 // ws-* stream's discard-new byte ceiling.
 func WorkspaceMaxBytesFromEnv() (int64, error) {
 	return positiveEnvBytes("WORKSPACE_MAX_BYTES", DefaultWorkspaceMaxBytes)
+}
+
+// StagingBucketMaxBytesFromEnv reads STAGING_BUCKET_MAX_BYTES, the independent
+// NATS-level discard-new ceiling for one tenant's stage-* stream.
+func StagingBucketMaxBytesFromEnv() (int64, error) {
+	return positiveEnvBytes("STAGING_BUCKET_MAX_BYTES", DefaultStagingBucketMaxBytes)
 }
 
 func positiveEnvUint(name string, fallback uint64) (uint64, error) {
@@ -175,7 +183,7 @@ func (s *SealedStore) stageChunks(ctx context.Context, r io.Reader) (*StagedObje
 	}
 	id := stagingID(s.thread, s.generation)
 	w := &chunkWriter{
-		ctx: ctx, js: s.js, subject: "$O." + s.bucket + ".C." + id, buf: make([]byte, 0, workspaceChunkSize),
+		ctx: ctx, js: s.js, subject: "$O." + s.stagingBucket + ".C." + id, buf: make([]byte, 0, workspaceChunkSize),
 		hash: sha256.New(), staging: s.thread + "/" + s.generation + "/" + id,
 	}
 	if _, err := io.Copy(w, r); err != nil {
@@ -223,9 +231,9 @@ func objectDigest(h hash.Hash) string {
 	return "SHA-256=" + base64.URLEncoding.EncodeToString(h.Sum(nil))
 }
 
-// FinalizeStaged verifies a node's immutable chunks before creating metadata,
-// then replaces the current object through a JetStream object link. All deletes,
-// overwrites and failed-verification purges use this runtime-side view.
+// FinalizeStaged authenticates a node's private chunks while the runtime copies
+// them through an ordinary workspace ObjectStore.Put. Nodes never write ws-*
+// chunks or metadata; only the acknowledged runtime copy becomes visible.
 func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key, thread, generation string, staged *StagedObject) error {
 	if s.km == nil {
 		return ErrKeyManagerRequired
@@ -243,51 +251,59 @@ func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key,
 	if staged.PlaintextBytes < 0 || staged.Chunks > maxStagedChunks {
 		return ErrObjectDigest
 	}
-	published, err := s.stagedIsCurrent(ctx, staged.Name, staged.Staging)
-	if err != nil {
-		return fmt.Errorf("natsx: inspect current staged pointer: %w", err)
-	}
-	if published {
-		return s.cleanupSuperseded(ctx, staged.Staging)
-	}
-	fence, err := beginStagingFinalize(ctx, s.js, s.bucket, parts[2])
+	fence, err := beginStagingFinalize(ctx, s.js, s.stagingBucket, parts[2])
 	if err != nil {
 		return fmt.Errorf("natsx: begin staged finalization: %w", err)
 	}
-	if err := s.verifyChunks(ctx, s.bucket, parts[2], staged); err != nil {
-		if errors.Is(err, ErrObjectDigest) {
-			abandonStagingFinalize(context.WithoutCancel(ctx), s.js, s.bucket, parts[2], fence)
-			// A lost acknowledgement can make a valid delivery look new on a
-			// later attempt. Re-read before deleting anything: only a staging
-			// set proven not to be current is safe to discard.
-			published, currentErr := s.stagedIsCurrent(context.WithoutCancel(ctx), staged.Name, staged.Staging)
+	published, err := s.stagedIsCurrent(ctx, staged.Name, staged.Staging)
+	if err != nil {
+		return fmt.Errorf("natsx: inspect current staged object: %w", err)
+	}
+	if !published {
+		session := stagingSessionTag(thread, generation)
+		if _, err := updateStagingUsage(ctx, s.js, s.stagingBucket, session, parts[2], staged.CipherBytes, s.staging, true); err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stagedCleanupTimeout)
+			defer cancel()
+			abandonStagingFinalize(cleanupCtx, s.js, s.stagingBucket, parts[2], fence)
+			return err
+		}
+		copyCtx, cancel := context.WithTimeout(ctx, stagedVerifyTimeout)
+		err = s.copyStaged(copyCtx, thread, staged, parts[2])
+		cancel()
+		if err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stagedCleanupTimeout)
+			defer cancel()
+			// A lost acknowledgement may have completed the copy. Never let a
+			// conflicting duplicate erase that visible object or fail its retry.
+			published, currentErr := s.stagedIsCurrent(cleanupCtx, staged.Name, staged.Staging)
 			if currentErr != nil {
+				return errors.Join(err, currentErr)
+			}
+			if !published {
+				if !errors.Is(err, ErrObjectDigest) {
+					return err
+				}
+				abandonStagingFinalize(cleanupCtx, s.js, s.stagingBucket, parts[2], fence)
+				s.discardStaged(cleanupCtx, staged.Staging, s.stagingBucket, parts[2], true)
 				return err
 			}
-			if published {
-				return s.cleanupSuperseded(ctx, staged.Staging)
-			}
-			s.discardStaged(context.WithoutCancel(ctx), staged.Staging, s.bucket, parts[2])
 		}
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stagedCleanupTimeout)
+	defer cancel()
+	if err := s.purgeRetiredChunks(cleanupCtx, staged.Name); err != nil {
 		return err
 	}
-	session := stagingSessionTag(thread, generation)
-	if _, err := updateStagingUsage(ctx, s.js, s.bucket, session, parts[2], staged.CipherBytes, s.staging, true); err != nil {
-		abandonStagingFinalize(context.WithoutCancel(ctx), s.js, s.bucket, parts[2], fence)
-		return err
-	}
-	if err := s.publishStaged(ctx, thread, staged, parts[2]); err != nil {
-		return err
-	}
-	if err := finishStagingFinalize(ctx, s.js, s.bucket, parts[2], fence); err != nil {
+	s.discardStaged(cleanupCtx, staged.Staging, s.stagingBucket, parts[2], false)
+	if err := finishStagingFinalize(cleanupCtx, s.js, s.stagingBucket, parts[2], fence); err != nil {
 		return fmt.Errorf("natsx: finish staged finalization: %w", err)
 	}
 	return nil
 }
 
-// stagedIsCurrent reports whether name already points at a metadata-bearing
-// staging body. A false answer is returned with an error only when the server
-// could not be inspected, so callers never infer "unreferenced" from an outage.
+// stagedIsCurrent recognizes a copy whose acknowledgement was lost before the
+// staging chunks were purged. The source ID, rather than caller-supplied digest
+// fields, authenticates the duplicate delivery against the completed object.
 func (s *SealedStore) stagedIsCurrent(ctx context.Context, name, staging string) (bool, error) {
 	current, err := s.store.GetInfo(ctx, name)
 	if errors.Is(err, jetstream.ErrObjectNotFound) {
@@ -296,58 +312,71 @@ func (s *SealedStore) stagedIsCurrent(ctx context.Context, name, staging string)
 	if err != nil {
 		return false, err
 	}
-	if current.Deleted || current.Opts == nil || current.Opts.Link == nil ||
-		current.Opts.Link.Bucket != s.bucket || current.Opts.Link.Name != staging {
-		return false, nil
-	}
-	body, err := s.store.GetInfo(ctx, staging)
-	if errors.Is(err, jetstream.ErrObjectNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return !body.Deleted, nil
+	return !current.Deleted && current.Metadata[metadataStagedSource] == staging, nil
 }
 
-func (s *SealedStore) verifyChunks(ctx context.Context, bucket, id string, staged *StagedObject) error {
-	ctx, cancel := context.WithTimeout(ctx, stagedVerifyTimeout)
-	defer cancel()
-	h := sha256.New()
-	var size uint64
-	stream, err := s.js.Stream(ctx, "OBJ_"+bucket)
+func (s *SealedStore) copyStaged(ctx context.Context, thread string, staged *StagedObject, id string) error {
+	key, err := s.ensureThreadKey(ctx, thread)
 	if err != nil {
-		return fmt.Errorf("natsx: open staged stream: %w", err)
+		return err
 	}
-	sequence := uint64(1)
-	subject := "$O." + bucket + ".C." + id
-	for range staged.Chunks {
-		msg, err := stream.GetMsg(ctx, sequence, jetstream.WithGetMsgSubject(subject))
-		if errors.Is(err, jetstream.ErrMsgNotFound) {
+	wrapped, err := encodeWrapped(key.wrapped)
+	if err != nil {
+		return err
+	}
+	source := &jetstream.ObjectInfo{
+		Bucket: s.stagingBucket, NUID: id, Size: staged.CipherBytes, Chunks: staged.Chunks, Digest: staged.Digest,
+	}
+	r, err := newDirectObjectReaderBucket(ctx, s, s.stagingBucket, source)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	meta := jetstream.ObjectMeta{Name: staged.Name, Metadata: map[string]string{
+		metadataWrappedDEK: wrapped, metadataPlaintextSize: strconv.FormatInt(staged.PlaintextBytes, 10),
+		metadataStagedSource: staged.Staging,
+	}}
+	previous, err := s.store.GetInfo(ctx, staged.Name, jetstream.GetObjectInfoShowDeleted())
+	if err == nil && (previous.Opts == nil || previous.Opts.Link == nil) && previous.NUID != "" {
+		meta.Metadata[metadataRetiredNUID] = previous.NUID
+	} else if err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+		return fmt.Errorf("natsx: inspect replaced workspace object: %w", err)
+	}
+	if _, err := s.store.Put(ctx, meta, r); err != nil {
+		if errors.Is(err, ErrObjectDigest) {
 			return ErrObjectDigest
 		}
-		if err != nil {
-			return fmt.Errorf("natsx: read staged chunk: %w", err)
-		}
-		sequence = msg.Sequence + 1
-		_, _ = h.Write(msg.Data)
-		size += uint64(len(msg.Data))
+		return fmt.Errorf("natsx: copy staged object: %w", err)
 	}
-	if _, err := stream.GetMsg(ctx, sequence, jetstream.WithGetMsgSubject(subject)); err == nil {
-		return ErrObjectDigest
-	} else if !errors.Is(err, jetstream.ErrMsgNotFound) {
-		return fmt.Errorf("natsx: finish staged chunks: %w", err)
+	return s.purgeRetiredChunks(ctx, staged.Name)
+}
+
+func (s *SealedStore) purgeRetiredChunks(ctx context.Context, name string) error {
+	current, err := s.store.GetInfo(ctx, name)
+	if errors.Is(err, jetstream.ErrObjectNotFound) {
+		return nil
 	}
-	if size != staged.CipherBytes {
-		return ErrObjectDigest
+	if err != nil {
+		return fmt.Errorf("natsx: inspect retired chunks: %w", err)
 	}
-	got := objectDigest(h)
-	if subtle.ConstantTimeCompare([]byte(got), []byte(staged.Digest)) != 1 {
-		return ErrObjectDigest
+	id := current.Metadata[metadataRetiredNUID]
+	if id == "" || id == current.NUID {
+		return nil
 	}
+	stream, err := s.js.Stream(ctx, "OBJ_"+s.bucket)
+	if err != nil {
+		return fmt.Errorf("natsx: open retired chunks: %w", err)
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+s.bucket+".C."+id)); err != nil {
+		return fmt.Errorf("natsx: purge retired chunks: %w", err)
+	}
+	// Keep the marker: replacing metadata through a plain-object request can
+	// unlink its chunks. Repeating this subject purge is idempotent and cannot
+	// touch the current object's different NUID.
 	return nil
 }
 
+// The reader below performs the only staged verification pass as it streams into Put.
 // directObjectReader reads an object's chunks without creating a consumer.
 // Besides avoiding consumer-delete rights on nodes, its explicit size/digest
 // check preserves ObjectStore.Get's integrity check at end of stream.
@@ -359,25 +388,28 @@ type directObjectReader struct {
 	buf      []byte
 	hash     hash.Hash
 	size     uint64
+	chunks   uint32
 	info     *jetstream.ObjectInfo
 	closed   bool
 }
 
 func newDirectObjectReader(ctx context.Context, store *SealedStore, info *jetstream.ObjectInfo) (*directObjectReader, error) {
+	return newDirectObjectReaderBucket(ctx, store, store.bucket, info)
+}
+
+func newDirectObjectReaderBucket(ctx context.Context, store *SealedStore, bucket string, info *jetstream.ObjectInfo) (*directObjectReader, error) {
 	if info.NUID == "" {
 		return nil, jetstream.ErrBadObjectMeta
 	}
 	r := &directObjectReader{
-		ctx: ctx, sequence: 1, subject: "$O." + store.bucket + ".C." + info.NUID,
+		ctx: ctx, sequence: 1, subject: "$O." + bucket + ".C." + info.NUID,
 		hash: sha256.New(), info: info,
 	}
-	if info.Size > 0 {
-		stream, err := store.js.Stream(ctx, "OBJ_"+store.bucket)
-		if err != nil {
-			return nil, fmt.Errorf("natsx: open workspace chunks: %w", err)
-		}
-		r.stream = stream
+	stream, err := store.js.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		return nil, fmt.Errorf("natsx: open workspace chunks: %w", err)
 	}
+	r.stream = stream
 	return r, nil
 }
 
@@ -389,7 +421,8 @@ func (r *directObjectReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	if len(r.buf) == 0 {
-		if r.stream == nil {
+		if r.stream == nil || r.chunks > r.info.Chunks {
+			r.stream = nil
 			return 0, r.finish()
 		}
 		msg, err := r.stream.GetMsg(r.ctx, r.sequence, jetstream.WithGetMsgSubject(r.subject))
@@ -401,6 +434,7 @@ func (r *directObjectReader) Read(p []byte) (int, error) {
 			return 0, fmt.Errorf("natsx: read workspace chunk: %w", err)
 		}
 		r.sequence = msg.Sequence + 1
+		r.chunks++
 		r.buf = msg.Data
 		_, _ = r.hash.Write(msg.Data)
 		r.size += uint64(len(msg.Data))
@@ -411,7 +445,7 @@ func (r *directObjectReader) Read(p []byte) (int, error) {
 }
 
 func (r *directObjectReader) finish() error {
-	if r.size != r.info.Size {
+	if r.chunks != r.info.Chunks || r.size != r.info.Size {
 		return ErrObjectDigest
 	}
 	got := objectDigest(r.hash)
@@ -427,143 +461,9 @@ func (r *directObjectReader) Close() error {
 	return nil
 }
 
-func (s *SealedStore) publishStaged(ctx context.Context, thread string, staged *StagedObject, id string) error {
-	key, err := s.ensureThreadKey(ctx, thread)
-	if err != nil {
-		return err
-	}
-	wrapped, err := encodeWrapped(key.wrapped)
-	if err != nil {
-		return err
-	}
-	var previous, previousNUID string
-	legacy := false
-	if old, err := s.store.GetInfo(ctx, staged.Name, jetstream.GetObjectInfoShowDeleted()); err == nil {
-		if old.Opts != nil && old.Opts.Link != nil {
-			previous = old.Opts.Link.Name
-			body, bodyErr := s.store.GetInfo(ctx, previous, jetstream.GetObjectInfoShowDeleted())
-			if bodyErr == nil {
-				previousNUID = body.NUID
-			} else if !errors.Is(bodyErr, jetstream.ErrObjectNotFound) {
-				return fmt.Errorf("natsx: read previous workspace body: %w", bodyErr)
-			}
-		} else {
-			previous, previousNUID, legacy = old.Name, old.NUID, true
-		}
-	} else if !errors.Is(err, jetstream.ErrObjectNotFound) {
-		return fmt.Errorf("natsx: read current workspace object: %w", err)
-	}
-	metadata := map[string]string{
-		metadataWrappedDEK: wrapped, metadataPlaintextSize: fmt.Sprintf("%d", staged.PlaintextBytes),
-		metadataStaged: "1",
-	}
-	if !legacy && previous != "" && previous != staged.Staging {
-		metadata[metadataSuperseded] = previous
-	}
-	if previousNUID != "" && previousNUID != id {
-		metadata[metadataSupersededNUID] = previousNUID
-	}
-	meta := &jetstream.ObjectInfo{
-		ObjectMeta: jetstream.ObjectMeta{Name: staged.Staging, Metadata: metadata},
-		Bucket:     s.bucket, NUID: id, Size: staged.CipherBytes, Chunks: staged.Chunks, Digest: staged.Digest,
-	}
-	raw, err := json.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("natsx: encode staged metadata: %w", err)
-	}
-	msg := nats.NewMsg("$O." + s.bucket + ".M." + base64.URLEncoding.EncodeToString([]byte(staged.Staging)))
-	msg.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
-	msg.Data = raw
-	ack, err := s.js.PublishMsg(ctx, msg)
-	if err != nil {
-		return fmt.Errorf("natsx: publish staged metadata: %w", err)
-	}
-	info, err := s.store.GetInfo(ctx, staged.Staging)
-	if err != nil {
-		return fmt.Errorf("natsx: read staged metadata: %w", err)
-	}
-	if err := SetStagingReference(ctx, s.js, s.bucket, id, ack.Sequence, true); err != nil {
-		return fmt.Errorf("natsx: index staged metadata: %w", err)
-	}
-	// Legacy ordinary objects stay readable until the pointer publish is
-	// acknowledged or reconciled. Their chunks are purged afterward by NUID.
-	if err := s.addCurrentLink(ctx, staged.Name, info, legacy); err != nil {
-		published, currentErr := s.stagedIsCurrent(context.WithoutCancel(ctx), staged.Name, staged.Staging)
-		if currentErr != nil {
-			return fmt.Errorf("natsx: publish workspace pointer: %w", errors.Join(err, currentErr))
-		}
-		if !published {
-			// Verified staging remains intact for the retry even when the server
-			// definitively says no pointer exists. Only failed digest checks may
-			// clean a staging set, and those also prove it is not current first.
-			return fmt.Errorf("natsx: publish workspace pointer: %w", err)
-		}
-	}
-	return s.cleanupSuperseded(ctx, staged.Staging)
-}
-
-func (s *SealedStore) addCurrentLink(ctx context.Context, name string, body *jetstream.ObjectInfo, replaceLegacy bool) error {
-	if !replaceLegacy {
-		_, err := s.store.AddLink(ctx, name, body)
-		return err
-	}
-	link := &jetstream.ObjectInfo{
-		ObjectMeta: jetstream.ObjectMeta{Name: name, Opts: &jetstream.ObjectMetaOptions{
-			Link: &jetstream.ObjectLink{Bucket: s.bucket, Name: body.Name},
-		}},
-		Bucket: s.bucket, NUID: nuid.Next(),
-	}
-	raw, err := json.Marshal(link)
-	if err != nil {
-		return err
-	}
-	msg := nats.NewMsg("$O." + s.bucket + ".M." + base64.URLEncoding.EncodeToString([]byte(name)))
-	msg.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
-	msg.Data = raw
-	_, err = s.js.PublishMsg(ctx, msg)
-	return err
-}
-
-// cleanupSuperseded is stored with the new body so an acknowledged or uncertain
-// publish can be retried without forgetting the body it replaced.
-func (s *SealedStore) cleanupSuperseded(ctx context.Context, staging string) error {
-	info, err := s.store.GetInfo(ctx, staging)
-	if err != nil {
-		return fmt.Errorf("natsx: inspect superseded body: %w", err)
-	}
-	previous := info.Metadata[metadataSuperseded]
-	if previous != "" && previous != staging {
-		old, err := s.store.GetInfo(ctx, previous, jetstream.GetObjectInfoShowDeleted())
-		if err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
-			return fmt.Errorf("natsx: inspect previous workspace body: %w", err)
-		}
-		if err == nil && !old.Deleted {
-			if err := s.store.Delete(ctx, previous); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
-				return fmt.Errorf("natsx: delete superseded workspace body: %w", err)
-			}
-		}
-	}
-	previousNUID := info.Metadata[metadataSupersededNUID]
-	if previousNUID == "" {
-		return nil
-	}
-	stream, err := s.js.Stream(ctx, "OBJ_"+s.bucket)
-	if err != nil {
-		return fmt.Errorf("natsx: open superseded chunks: %w", err)
-	}
-	if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+s.bucket+".C."+previousNUID)); err != nil {
-		return fmt.Errorf("natsx: purge superseded workspace chunks: %w", err)
-	}
-	if err := ReleaseRetiredStaging(ctx, s.js, s.bucket, previous, previousNUID); err != nil {
-		return fmt.Errorf("natsx: release superseded staging: %w", err)
-	}
-	return nil
-}
-
-func (s *SealedStore) discardStaged(ctx context.Context, name, bucket, id string) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+// New writes are ordinary objects; legacy workspace links remain read-compatible.
+func (s *SealedStore) discardStaged(ctx context.Context, name, bucket, id string, releaseUsage bool) {
+	if err := s.stagingStore.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 		slog.Warn("natsx: staged metadata cleanup failed; sweep will retry", "reason", "nats")
 	}
 	if id == "" {
@@ -577,7 +477,9 @@ func (s *SealedStore) discardStaged(ctx context.Context, name, bucket, id string
 	if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+bucket+".C."+id)); err != nil {
 		slog.Warn("natsx: staged chunk purge failed; sweep will retry", "reason", "nats")
 	}
-	if err := ReleaseRetiredStaging(ctx, s.js, bucket, name, id); err != nil {
-		slog.Warn("natsx: staged usage cleanup failed; sweep will reconcile", "reason", "nats")
+	if releaseUsage {
+		if err := ReleaseRetiredStaging(ctx, s.js, bucket, name, id); err != nil {
+			slog.Warn("natsx: staged usage cleanup failed; sweep will reconcile", "reason", "nats")
+		}
 	}
 }

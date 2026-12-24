@@ -25,6 +25,9 @@ func TestRunDeletesAllDevAccounts(t *testing.T) {
 	if _, err := core.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-reset-test"}); err != nil {
 		t.Fatalf("create workspace: %v", err)
 	}
+	if _, err := core.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "stage-reset-test"}); err != nil {
+		t.Fatalf("create staging workspace: %v", err)
+	}
 	skillsAdmin, err := jetstream.New(dev.Connect(t, testenv.SkillStoreUser))
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +57,9 @@ func TestRunDeletesAllDevAccounts(t *testing.T) {
 	}
 	if _, err := core.ObjectStore(ctx, "ws-reset-test"); !errors.Is(err, jetstream.ErrBucketNotFound) {
 		t.Fatalf("workspace survived reset: %v", err)
+	}
+	if _, err := core.ObjectStore(ctx, "stage-reset-test"); !errors.Is(err, jetstream.ErrBucketNotFound) {
+		t.Fatalf("staging workspace survived reset: %v", err)
 	}
 	if names := streamNames(ctx, t, keysReset); len(names) != 0 {
 		t.Fatalf("KEYS streams survived reset: %v", names)
