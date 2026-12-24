@@ -844,6 +844,73 @@ func TestDeliverResultRetriesTransientFinalizeFailure(t *testing.T) {
 	}
 }
 
+type deliveryFaultJS struct {
+	jetstream.JetStream
+	failMetadata atomic.Int32
+}
+
+func (j *deliveryFaultJS) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	ack, err := j.JetStream.PublishMsg(ctx, msg, opts...)
+	var info jetstream.ObjectInfo
+	if err == nil && strings.HasPrefix(msg.Subject, "$O.ws-") && strings.Contains(msg.Subject, ".M.") &&
+		json.Unmarshal(msg.Data, &info) == nil && info.Opts == nil && j.failMetadata.Add(-1) >= 0 {
+		return ack, errors.New("injected lost staging metadata acknowledgement")
+	}
+	return ack, err
+}
+
+func TestDeliverResultRetriesAfterMetadataAtExactQuota(t *testing.T) {
+	t.Setenv("STAGING_MAX_BYTES", "1048576")
+	t.Setenv("STAGING_MAX_OBJECTS", "1")
+	faults := &deliveryFaultJS{}
+	w := newDeliveryWorld(t, func(o *session.Object) {
+		faults.JetStream = o.JS
+		o.JS = faults
+	})
+	done := w.start("sleep 30")
+	a := w.waitPending()
+	core, err := natsx.WorkspaceBucket(w.ctx, w.js, a.TenantKey, w.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, wrapped, err := core.ThreadKey(w.ctx, a.Thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(w.ctx, w.js, a.TenantKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := base.WithSessionKey(a.Thread, a.ClaimID, dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "outputs/s1/metadata-retry.log"
+	info, err := view.Put(w.ctx, a.TenantKey, a.Thread, name, strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := proto.Result{
+		V: proto.ProtocolVersion, Kind: proto.ResultCommand, NodeID: "n1", SessionID: w.sid,
+		CommandID: a.CommandID, FullOutputKey: name, Staged: info.Staged,
+	}
+	caller := signedAs(&w.ing, callerauth.RoleBridge)
+	faults.failMetadata.Store(2) // defeat both the keyed call and its immediate fallback
+	err = session.CallDeliverResult(w.ctx, caller, "metadata-retry", w.sid, "n1", result)
+	wantStatus(t, err, http.StatusServiceUnavailable)
+	if err := session.CallDeliverResult(w.ctx, caller, "metadata-retry", w.sid, "n1", result); err != nil {
+		t.Fatalf("same-key retry after published metadata: %v", err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("delivered command: %v", got.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the retried result did not release the waiting command")
+	}
+}
+
 // TestDeliverResultRejectsWrongStagedDigest proves the gate finalizes a staged
 // object only after authenticating its chunks against the result's digest.
 func TestDeliverResultRejectsWrongStagedDigest(t *testing.T) {

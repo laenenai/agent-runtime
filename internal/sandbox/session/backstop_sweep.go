@@ -84,7 +84,8 @@ type BackstopSweeper struct {
 	Budget              time.Duration
 	Interval            time.Duration
 	// StagingMaxBytes and StagingMaxObjects bound unreferenced chunks per
-	// claim tag. StagingMaxAge expires metadata-less chunk sets. Zero values
+	// runtime-reserved claim IDs. StagingMaxAge expires metadata-less chunk sets,
+	// including unreserved IDs that cannot safely share a claim quota. Zero values
 	// use the STAGING_* environment configuration and its package defaults.
 	StagingMaxBytes   uint64
 	StagingMaxObjects int
@@ -94,9 +95,13 @@ type BackstopSweeper struct {
 	// Errors counts failed per-bucket operations. Its zero value discards them.
 	Errors telemetry.BackstopSweepErrorsCounter
 
-	cursorMu     sync.Mutex
-	bucketCursor string
-	objectCursor map[string]uint64
+	cursorMu            sync.Mutex
+	bucketCursor        string
+	objectCursor        map[string]uint64
+	stagingCursor       map[string]uint64
+	stagingPending      map[string]map[string]*stagingChunkUsage
+	referenceReady      map[string]bool
+	beforeStagingRetire func()
 }
 
 // IsBackstopArchive reports whether name is a backstop archive's object
@@ -187,8 +192,8 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 				s.bucketCursor = next
 				continue
 			}
-			if s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted) {
-				s.sweepStagingBucket(ctx, bucket, store, current, staging, maxObjects, maxDeletes, &deleted)
+			if s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted) && s.referenceReady[bucket] {
+				s.sweepStagingBucket(ctx, bucket, current, staging, maxObjects, maxDeletes, &deleted)
 			}
 			attempted++
 			s.bucketCursor = next
@@ -277,6 +282,15 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 			continue
 		}
 		info.ModTime = metadata.Timestamp
+		if info.NUID != "" {
+			if err := natsx.SetStagingReference(ctx, s.JS, bucket, info.NUID, metadata.Sequence.Stream, !info.Deleted); err != nil {
+				s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+				healthy = false
+				stopping = true
+				stopFetch()
+				continue
+			}
+		}
 		// A tombstoned current link still names the immutable body whose
 		// deletion may have failed on an earlier pass, so Deleted is not skipped.
 		if !IsBackstopArchive(info.Name) || !info.ModTime.Before(cutoff) {
@@ -292,6 +306,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 		linked := info.Opts != nil && info.Opts.Link != nil && info.Opts.Link.Name != "" && info.Opts.Link.Bucket == bucket
 		if info.Deleted {
 			nuid := info.NUID
+			bodyName := info.Name
 			if linked {
 				body, err := store.GetInfo(ctx, info.Opts.Link.Name, jetstream.GetObjectInfoShowDeleted())
 				if errors.Is(err, jetstream.ErrObjectNotFound) {
@@ -316,8 +331,9 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 					continue
 				}
 				nuid = body.NUID
+				bodyName = body.Name
 			}
-			purged, err := s.purgeDeletedBodyChunks(ctx, bucket, nuid)
+			purged, err := s.purgeDeletedBodyChunks(ctx, bucket, bodyName, nuid)
 			if err != nil {
 				s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
 				healthy = false
@@ -357,48 +373,56 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 		// before moving on; this also keeps up with a continuously written bucket.
 		retry = true
 	}
-	if !retry {
+	if s.referenceReady == nil {
+		s.referenceReady = make(map[string]bool)
+	}
+	if !healthy {
+		s.referenceReady[bucket] = false
+	} else if !retry {
+		// A full metadata cycle has indexed every current reference. Later
+		// cycles update that index incrementally before each chunk page.
+		s.referenceReady[bucket] = true
 		s.objectCursor[bucket] = 0
 	}
 	return healthy
 }
 
 type stagingChunkUsage struct {
-	session string
-	bytes   uint64
-	latest  time.Time
+	bytes  uint64
+	latest time.Time
 }
 
-// sweepStagingBucket scans chunk subjects, not object metadata. A chunk is
-// considered unreferenced only after a complete metadata list and a complete
-// bounded chunk scan; an error or truncated scan deletes nothing.
-func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string, store jetstream.ObjectStore,
+// sweepStagingBucket scans one bounded chunk page per pass. Orphan usage is
+// evaluated only at a complete cycle, after the metadata cursor built its
+// reference index. Every retirement re-checks that index under the finalize fence.
+func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 	now time.Time, limits natsx.StagingLimits, maxMessages, maxDeletes int, deleted *int,
 ) {
 	if *deleted >= maxDeletes || ctx.Err() != nil {
 		return
-	}
-	infos, err := store.List(ctx)
-	if err != nil && !errors.Is(err, jetstream.ErrNoObjectsFound) {
-		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-		return
-	}
-	referenced := make(map[string]struct{}, len(infos))
-	for _, info := range infos {
-		if !info.Deleted && (info.Opts == nil || info.Opts.Link == nil) && natsx.ValidID(info.NUID) {
-			referenced[info.NUID] = struct{}{}
-		}
 	}
 	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
 		return
 	}
-	consumer, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
+	if s.stagingCursor == nil {
+		s.stagingCursor = make(map[string]uint64)
+	}
+	if s.stagingPending == nil {
+		s.stagingPending = make(map[string]map[string]*stagingChunkUsage)
+	}
+	start := s.stagingCursor[bucket]
+	config := jetstream.ConsumerConfig{
 		DeliverPolicy: jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckNonePolicy,
 		FilterSubject: fmt.Sprintf("$O.%s.C.>", bucket), MaxAckPending: maxMessages,
 		InactiveThreshold: 2 * backstopFetchMaxWait,
-	})
+	}
+	if start > 0 {
+		config.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
+		config.OptStartSeq = start
+	}
+	consumer, err := stream.CreateConsumer(ctx, config)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
 		return
@@ -415,41 +439,49 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
 		return
 	}
-	usage := make(map[string]*stagingChunkUsage)
+	page := make(map[string]*stagingChunkUsage)
+	truncated, failed := false, false
 	received := 0
-	incomplete := false
+	var lastSequence uint64
 	prefix := fmt.Sprintf("$O.%s.C.", bucket)
 	for msg := range batch.Messages() {
-		received++
-		if received >= maxMessages {
-			incomplete = true
-			stopFetch()
-			continue
-		}
-		id, ok := strings.CutPrefix(msg.Subject(), prefix)
-		if !ok || id == "" || strings.Contains(id, ".") || !natsx.ValidID(id) {
-			incomplete = true
-			stopFetch()
-			continue
-		}
-		if _, live := referenced[id]; live {
+		if truncated {
 			continue
 		}
 		metadata, err := msg.Metadata()
 		if err != nil {
-			incomplete = true
-			stopFetch()
 			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			failed = true
+			stopFetch()
 			continue
 		}
-		entry := usage[id]
+		lastSequence = metadata.Sequence.Stream
+		received++
+		id, ok := strings.CutPrefix(msg.Subject(), prefix)
+		if !ok || id == "" || strings.Contains(id, ".") || !natsx.ValidID(id) {
+			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			failed = true
+			stopFetch()
+			continue
+		}
+		referenced, err := natsx.StagingReferencedForGC(ctx, s.JS, bucket, id)
+		if err != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			failed = true
+			stopFetch()
+			continue
+		}
+		if received >= maxMessages {
+			truncated = true
+			stopFetch()
+		}
+		if referenced {
+			continue
+		}
+		entry := page[id]
 		if entry == nil {
-			session, tagged := natsx.StagingSessionKey(id)
-			if !tagged {
-				session = "unscoped"
-			}
-			entry = &stagingChunkUsage{session: session}
-			usage[id] = entry
+			entry = &stagingChunkUsage{}
+			page[id] = entry
 		}
 		entry.bytes += uint64(len(msg.Data()))
 		if metadata.Timestamp.After(entry.latest) {
@@ -458,45 +490,90 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 	}
 	if err := batch.Error(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-		incomplete = true
+		failed = true
 	}
-	if incomplete || received == 0 {
+	if failed {
+		return
+	}
+	pending := s.stagingPending[bucket]
+	if pending == nil {
+		pending = make(map[string]*stagingChunkUsage)
+		s.stagingPending[bucket] = pending
+	}
+	for id, entry := range page {
+		current := pending[id]
+		if current == nil {
+			current = &stagingChunkUsage{}
+			pending[id] = current
+		}
+		current.bytes += entry.bytes
+		if entry.latest.After(current.latest) {
+			current.latest = entry.latest
+		}
+	}
+	if truncated {
+		s.stagingCursor[bucket] = lastSequence + 1
 		return
 	}
 
-	type sessionUsage struct {
-		bytes   uint64
-		objects int
-	}
-	sessions := make(map[string]sessionUsage)
-	for _, entry := range usage {
-		u := sessions[entry.session]
-		u.bytes += entry.bytes
-		u.objects++
-		sessions[entry.session] = u
-	}
-	overQuota := make(map[string]bool)
-	for session, u := range sessions {
-		if u.bytes > limits.MaxBytes || u.objects > limits.MaxObjects {
-			overQuota[session] = true
-			slog.Warn("sandbox: security: staging quota exceeded during sweep",
-				"session", session, "objects", u.objects, "bytes", u.bytes)
-		}
-	}
-	ids := make([]string, 0, len(usage))
-	for id, entry := range usage {
-		if overQuota[entry.session] || entry.latest.Before(now.Add(-limits.MaxAge)) {
-			ids = append(ids, id)
-		}
+	delete(s.stagingPending, bucket)
+	s.stagingCursor[bucket] = 0
+	ids := make([]string, 0, len(pending))
+	for id := range pending {
+		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	sessions := make(map[string]string, len(ids))
+	overSessions := make(map[string]bool)
+	for _, id := range ids {
+		usage := pending[id]
+		session, over, err := natsx.RegisterStagingOrphan(ctx, s.JS, bucket, id, usage.bytes, limits)
+		if err != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			continue
+		}
+		sessions[id] = session
+		if over && !overSessions[session] {
+			overSessions[session] = true
+			slog.Warn("sandbox: security: staging quota exceeded during sweep", "session", session)
+		}
+	}
 	for _, id := range ids {
 		if *deleted >= maxDeletes || ctx.Err() != nil {
 			return
 		}
-		if err := stream.Purge(ctx, jetstream.WithPurgeSubject(prefix+id)); err != nil {
+		session := sessions[id]
+		if session == "" {
+			continue
+		}
+		usage := pending[id]
+		overQuota := session != "unscoped" && overSessions[session]
+		if !overQuota && !usage.latest.Before(now.Add(-limits.MaxAge)) {
+			// Unknown tags are not proof of a claim. Aggregating them into a hard
+			// quota would let distinct valid first-use claims delete each other;
+			// age and the tenant-wide stream ceiling bound them until finalization.
+			continue
+		}
+		if s.beforeStagingRetire != nil {
+			s.beforeStagingRetire()
+		}
+		purged, err := natsx.RetireStagingChunks(ctx, s.JS, bucket, id, func() error {
+			return stream.Purge(ctx, jetstream.WithPurgeSubject(prefix+id))
+		})
+		if err != nil {
 			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
-			slog.Warn("sandbox: staging chunk purge failed; will retry", "reason", "nats")
+			if purged {
+				slog.Warn("sandbox: staging chunk retirement reported an error; will reconcile", "reason", "nats")
+			} else {
+				slog.Warn("sandbox: staging chunk purge failed; will retry", "reason", "nats")
+			}
+		}
+		if !purged {
+			continue
+		}
+		if err := natsx.ReleaseStagingOrphan(ctx, s.JS, bucket, session, id); err != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+			slog.Warn("sandbox: staging usage release failed; registry TTL will reconcile", "reason", "nats")
 			continue
 		}
 		(*deleted)++
@@ -506,7 +583,7 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 // purgeDeletedBodyChunks finishes a tombstone-only delete without publishing
 // another metadata record. Checking first prevents old tombstones from consuming
 // the delete bound on every pass after their chunks are already gone.
-func (s *BackstopSweeper) purgeDeletedBodyChunks(ctx context.Context, bucket, id string) (bool, error) {
+func (s *BackstopSweeper) purgeDeletedBodyChunks(ctx context.Context, bucket, name, id string) (bool, error) {
 	if id == "" {
 		return false, nil
 	}
@@ -516,14 +593,14 @@ func (s *BackstopSweeper) purgeDeletedBodyChunks(ctx context.Context, bucket, id
 	}
 	subject := "$O." + bucket + ".C." + id
 	if _, err := stream.GetLastMsgForSubject(ctx, subject); errors.Is(err, jetstream.ErrMsgNotFound) {
-		return false, nil
+		return false, natsx.ReleaseRetiredStaging(ctx, s.JS, bucket, name, id)
 	} else if err != nil {
 		return false, err
 	}
 	if err := stream.Purge(ctx, jetstream.WithPurgeSubject(subject)); err != nil {
 		return false, err
 	}
-	return true, nil
+	return true, natsx.ReleaseRetiredStaging(ctx, s.JS, bucket, name, id)
 }
 
 // Run sweeps every Interval until ctx ends.

@@ -114,7 +114,14 @@ refuses a claim over either session bound. The hourly backstop scan also finds
 chunks by NUID, aggregates their non-reversible claim tag, reports over-quota
 sessions at WARN, and purges only a completely scanned, unreferenced set. A purge
 failure is logged at WARN and retried on the next pass; chunk contents, object
-names, tenant IDs and claims are never logged.
+names, tenant IDs and claims are never logged. Hard scan-time quota deletion applies
+only to exact chunk IDs reserved by runtime finalization. Before that reservation,
+a claim tag is not authentication: independent valid claims and copied-tag forgeries
+must not delete valid output, so unreserved orphans are reclaimed by age rather
+than a shared hard quota. The
+per-tenant disk ceiling bounds that pre-finalization window. A runtime-owned,
+TTL-expiring CORE registry holds reference, usage and finalization fences; apigw
+can maintain only its own objects' reference records, never usage or fences.
 
 Each `ws-*` JetStream stream has a separate **10 GiB** `max_bytes` ceiling with
 NATS's discard-new policy, so a node cannot consume unbounded disk before the

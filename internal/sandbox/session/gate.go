@@ -86,8 +86,9 @@ func (g *Gate) DeliverResult(ctx restate.Context, in GateResult) error {
 		(terminal.Code() == http.StatusConflict || terminal.Code() == http.StatusUnprocessableEntity) {
 		return err
 	}
-	// Unlike an integrity refusal, a transient 503 is not retained under the
-	// idempotency key. The bridge receives its retryable status and NAKs.
+	// Restate caches this terminal 503 like an integrity refusal. The bridge
+	// receives its retryable status and NAKs; CallDeliverResult deliberately
+	// retries this status without the idempotency key.
 	return restate.ToTerminalError(errors.New("sandbox result delivery unavailable"), restate.WithErrorCode(http.StatusServiceUnavailable))
 }
 
@@ -126,9 +127,9 @@ type Caller interface {
 }
 
 // CallDeliverResult delivers one node result through the gate. A non-empty
-// idempotencyKey makes Restate run one gate invocation per key: the bridge
-// passes one per stream message, so a redelivered message attaches to the
-// first delivery's answer.
+// idempotencyKey makes Restate retain the first terminal answer per key. A cached
+// transient 503 is the exception: it is deliberately executed afresh without
+// the key; cached success, 409 and integrity 422 answers are returned unchanged.
 func CallDeliverResult(ctx context.Context, c Caller, idempotencyKey, sid, nodeID string, r proto.Result) error {
 	in := GateResult{SessionID: sid, NodeID: nodeID, Result: r}
 	if idempotencyKey == "" {

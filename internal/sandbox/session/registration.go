@@ -11,7 +11,8 @@ import (
 // sessionStateRetryPolicy is the policy of the SandboxSession handlers that
 // change the session (Ensure, Do, Archive, Interrupt, SetIdleTimeout, Expire,
 // MarkExpired, Destroy) or hand a waiting command its answer (DeliverResult,
-// StopCommand): pause after about an hour. A kill part-way through would
+// StopCommand): pause after about an hour. DeliverResult and MarkExpired are
+// registered separately below with resultDeliveryRetryPolicy. A kill would
 // leave a VM the session no longer knows of, a workspace never archived, a
 // timer generation out of step or a result lost, and nothing redoes any of
 // them. A paused one keeps the object's lock, so later calls for the same
@@ -53,10 +54,11 @@ func Definition(o *Object) restate.ServiceDefinition {
 }
 
 // GateDefinition is SandboxGate as the runtime registers it. Every handler is
-// public and requires a signed caller (callerauth). DeliverResult and
-// StopCommand pause after about an hour like the object handlers they forward
-// to: a kill after the forward was journaled loses only the caller's answer,
-// and the caller redelivers. GetAssignment, a read only the bridge calls
+// public and requires a signed caller (callerauth). DeliverResult returns after
+// one attempt for bridge redelivery; its cached transient 503 is retried by the
+// client without the idempotency key. StopCommand pauses after about an hour:
+// a kill after the forward was journaled loses only the caller's answer, and
+// the caller redelivers. GetAssignment, a read only the bridge calls
 // through the ingress, kills after about half a minute; the bridge reads
 // again on the next frame.
 func GateDefinition(g *Gate) restate.ServiceDefinition {

@@ -7,18 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/sandbox/session"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
+	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
@@ -601,11 +605,174 @@ func TestBackstopSweepEnforcesStagingObjectQuota(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	_, js := testenv.NATS(t)
+	core, node, tenant := stagingSweepWorkspace(ctx, t, js)
+	live, err := node.Put(ctx, tenant, "th1", "outputs/live", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", live.Staged); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"outputs/orphan-one", "outputs/orphan-two"} {
+		info, err := node.Put(ctx, tenant, "th1", name, strings.NewReader("orphaned chunk"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", info.Staged); err != nil {
+			t.Fatal(err)
+		}
+		tombstoneMetadataPreservingChunks(ctx, t, js, "ws-"+tenant.String(), name, info.Staged.Staging)
+	}
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxObjects: 1,
+		StagingMaxAge: 24 * time.Hour, Now: time.Now,
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 2 {
+		t.Fatalf("authenticated over-quota staging sweep = %d, %v; want both chunk sets purged", n, err)
+	}
+	readSweepPayload(ctx, t, core, tenant, "outputs/live")
+}
+
+func stagingSweepWorkspace(ctx context.Context, t *testing.T, js jetstream.JetStream) (*natsx.SealedStore, *natsx.SealedStore, tenancy.Key) {
+	t.Helper()
+	tenant := tenancy.KeyFor("https://issuer.test", "sweep-staging")
+	core, err := natsx.WorkspaceBucket(ctx, js, tenant, testenv.KeysContext(ctx, t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, wrapped, err := core.ThreadKey(ctx, "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(ctx, js, tenant, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := base.WithSessionKey("th1", "claim1", dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return core, node, tenant
+}
+
+func readSweepPayload(ctx context.Context, t *testing.T, core *natsx.SealedStore, tenant tenancy.Key, name string) {
+	t.Helper()
+	r, err := core.Get(ctx, tenant, "th1", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(r)
+	if err == nil {
+		err = r.Close()
+	}
+	if err != nil || string(body) != "payload" {
+		t.Fatalf("read finalized object = %q, %v", body, err)
+	}
+}
+
+func tombstoneMetadataPreservingChunks(ctx context.Context, t *testing.T, js jetstream.JetStream, bucket string, names ...string) {
+	t.Helper()
+	store, err := js.ObjectStore(ctx, bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		info, err := store.GetInfo(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info.Deleted = true
+		raw, err := json.Marshal(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := nats.NewMsg("$O." + bucket + ".M." + base64.URLEncoding.EncodeToString([]byte(name)))
+		msg.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
+		msg.Data = raw
+		if _, err := js.PublishMsg(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBackstopSweepFinalizeRaceCannotPurgeLiveChunks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	core, node, tenant := stagingSweepWorkspace(ctx, t, js)
+	const name = "outputs/race"
+	staged, err := node.Put(ctx, tenant, "th1", name, strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxAge: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	var once sync.Once
+	session.SetBeforeStagingRetireForTest(sweeper, func() {
+		once.Do(func() {
+			if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", staged.Staged); err != nil {
+				t.Fatalf("finalize during sweep: %v", err)
+			}
+		})
+	})
+	if _, err := sweeper.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	readSweepPayload(ctx, t, core, tenant, name)
+}
+
+func TestBackstopSweepCountsLiveAndOrphanUsageTogether(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	core, node, tenant := stagingSweepWorkspace(ctx, t, js)
+	first, err := node.Put(ctx, tenant, "th1", "outputs/live", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", first.Staged); err != nil {
+		t.Fatal(err)
+	}
+	second, err := node.Put(ctx, tenant, "th1", "outputs/orphan", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", second.Staged); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneMetadataPreservingChunks(ctx, t, js, "ws-"+tenant.String(), "outputs/orphan", second.Staged.Staging)
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxObjects: 1,
+		StagingMaxAge: 24 * time.Hour, Now: time.Now,
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("mixed live/orphan sweep = %d, %v; want one orphan retired", n, err)
+	}
+	readSweepPayload(ctx, t, core, tenant, "outputs/live")
+	stream, err := js.Stream(ctx, "OBJ_ws-"+tenant.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Split(second.Staged.Staging, "/")[2]
+	if _, err := stream.GetLastMsgForSubject(ctx, "$O.ws-"+tenant.String()+".C."+id); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("over-quota orphan remains: %v", err)
+	}
+}
+
+func TestBackstopSweepUnknownSessionTagsUseAgeNotSharedQuota(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
 	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"orphanednuid12345678901", "orphanednuid12345678902"} {
-		if _, err := js.Publish(ctx, "$O.ws-tenantA.C."+id, []byte("orphaned chunk")); err != nil {
+	for _, id := range []string{
+		"0123456789abcdef_0123456789ABCDEFGHJKMN",
+		"fedcba9876543210_0123456789ABCDEFGHJKMR",
+	} {
+		if _, err := js.Publish(ctx, "$O.ws-tenantA.C."+id, []byte("orphan")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -613,14 +780,127 @@ func TestBackstopSweepEnforcesStagingObjectQuota(t *testing.T) {
 		JS: js, Leader: func() bool { return true }, StagingMaxObjects: 1,
 		StagingMaxAge: 24 * time.Hour, Now: time.Now,
 	}
-	if n, err := sweeper.Sweep(ctx); err != nil || n != 2 {
-		t.Fatalf("over-quota staging sweep = %d, %v; want both chunk sets purged", n, err)
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("young independent first-use claims = %d, %v; want no shared-quota purge", n, err)
 	}
+	old := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxObjects: 1,
+		StagingMaxAge: time.Hour, Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := old.Sweep(ctx); err != nil || n != 2 {
+		t.Fatalf("aged unknown-tag sweep = %d, %v; want both orphans retired by age", n, err)
+	}
+}
+
+func TestBackstopSweepKnownTagDoesNotAuthenticateFreshIDs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	core, node, tenant := stagingSweepWorkspace(ctx, t, js)
+	live, err := node.Put(ctx, tenant, "th1", "outputs/live", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", live.Staged); err != nil {
+		t.Fatal(err)
+	}
+	victim, err := node.Put(ctx, tenant, "th1", "outputs/victim", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimID := strings.Split(victim.Staged.Staging, "/")[2]
+	tag, ok := natsx.StagingSessionKey(victimID)
+	if !ok {
+		t.Fatal("missing tagged staging ID")
+	}
+	forgedID := tag + "_0123456789ABCDEFGHJKMR"
+	bucket := "ws-" + tenant.String()
+	if _, err := js.Publish(ctx, "$O."+bucket+".C."+forgedID, []byte("forged orphan")); err != nil {
+		t.Fatal(err)
+	}
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxObjects: 1,
+		StagingMaxAge: 24 * time.Hour, Now: time.Now,
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("forged known-tag ID caused immediate quota purge = %d, %v", n, err)
+	}
+	if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", victim.Staged); err != nil {
+		t.Fatalf("forged known-tag ID consumed victim reservation: %v", err)
+	}
+	readSweepPayload(ctx, t, core, tenant, "outputs/victim")
+	old := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxObjects: 1,
+		StagingMaxAge: time.Hour, Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := old.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("aged forged ID sweep = %d, %v; want only the forged orphan retired", n, err)
+	}
+	readSweepPayload(ctx, t, core, tenant, "outputs/victim")
+}
+
+func TestBackstopSweepPaginatesPastReferencedChunks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutString(ctx, "threads/th1/workspace.tar.gz", "live"); err != nil {
+		t.Fatal(err)
+	}
+	const orphan = "$O.ws-tenantA.C.orphanednuid12345678901"
+	if _, err := js.Publish(ctx, orphan, []byte("orphan")); err != nil {
+		t.Fatal(err)
+	}
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, MaxObjectsPerBucket: 1,
+		StagingMaxAge: time.Hour, Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	stream, err := js.Stream(ctx, "OBJ_ws-tenantA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 10; pass++ {
+		n, err := sweeper.Sweep(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, lookupErr := stream.GetLastMsgForSubject(ctx, orphan)
+		t.Logf("pass %d deleted=%d lookup=%v", pass, n, lookupErr)
+		if errors.Is(lookupErr, jetstream.ErrMsgNotFound) {
+			return
+		}
+	}
+	t.Fatalf("orphan behind a full referenced page was never swept: %#v", sweeper)
 }
 
 type purgeFaultJS struct {
 	jetstream.JetStream
-	stream *purgeFaultStream
+	stream             *purgeFaultStream
+	failFinalizeDelete bool
+}
+
+func (j *purgeFaultJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	kv, err := j.JetStream.KeyValue(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	return &purgeFaultKV{KeyValue: kv, owner: j}, nil
+}
+
+type purgeFaultKV struct {
+	jetstream.KeyValue
+	owner *purgeFaultJS
+}
+
+func (k *purgeFaultKV) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	if k.owner.failFinalizeDelete && strings.HasPrefix(key, "finalize.") {
+		k.owner.failFinalizeDelete = false
+		return errors.New("injected post-purge fence deletion failure")
+	}
+	return k.KeyValue.Delete(ctx, key, opts...)
 }
 
 func (j *purgeFaultJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
@@ -648,6 +928,31 @@ func (s *purgeFaultStream) Purge(ctx context.Context, opts ...jetstream.StreamPu
 		return errors.New("injected staging purge failure")
 	}
 	return s.Stream.Purge(ctx, opts...)
+}
+
+func TestBackstopSweepReleasesUsageAfterPostPurgeFenceFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Publish(ctx, "$O.ws-tenantA.C.orphanednuid12345678901", []byte("orphan")); err != nil {
+		t.Fatal(err)
+	}
+	faults := &purgeFaultJS{JetStream: js, failFinalizeDelete: true}
+	sweeper := &session.BackstopSweeper{
+		JS: faults, Leader: func() bool { return true }, StagingMaxAge: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("post-purge fence failure = %d, %v; want chunks deleted and usage released", n, err)
+	}
+	limits := natsx.StagingLimits{MaxBytes: 1024, MaxObjects: 1, MaxAge: time.Hour}
+	_, over, err := natsx.RegisterStagingOrphan(ctx, js, "ws-tenantA", "neworphannuid123456789012", 10, limits)
+	if err != nil || over {
+		t.Fatalf("purged ID left phantom quota: over=%v err=%v", over, err)
+	}
 }
 
 func TestBackstopSweepRetriesFailedStagingPurge(t *testing.T) {

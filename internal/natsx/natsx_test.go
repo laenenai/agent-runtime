@@ -76,7 +76,7 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 			t.Errorf("stream %s: %v", name, err)
 		}
 	}
-	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls, natsx.KVAppCancels, natsx.KVIssuers, natsx.KVModelCatalog, natsx.KVWatchLeases, natsx.KVToolProviders} {
+	for _, bucket := range []string{natsx.KVSandboxNodes, natsx.KVControls, natsx.KVAppCancels, natsx.KVIssuers, natsx.KVModelCatalog, natsx.KVWatchLeases, natsx.KVToolProviders, natsx.KVWorkspaceStaging} {
 		if _, err := js.KeyValue(context.Background(), bucket); err != nil {
 			t.Errorf("kv %s: %v", bucket, err)
 		}
@@ -84,6 +84,29 @@ func TestEnsureStreamsIdempotent(t *testing.T) {
 	// The core owns the durable sandbox consumer; nodes only look it up.
 	if _, err := js.Consumer(context.Background(), natsx.StreamSandboxSessions, natsx.SandboxConsumer); err != nil {
 		t.Errorf("consumer %s: %v", natsx.SandboxConsumer, err)
+	}
+}
+
+func TestWorkspaceStagingRegistryExpires(t *testing.T) {
+	t.Setenv("WORKSPACE_TTL", "24h")
+	t.Setenv("STAGING_ORPHAN_MAX_AGE", "2h")
+	_, js := testenv.NATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.Stream(ctx, "KV_"+natsx.KVWorkspaceStaging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := natsx.DefaultWorkspaceTTL + 26*time.Hour
+	if info.Config.MaxAge != want {
+		t.Fatalf("staging registry MaxAge = %v, want %v", info.Config.MaxAge, want)
 	}
 }
 

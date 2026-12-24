@@ -76,6 +76,10 @@ func (s *stagingFaultStore) Delete(ctx context.Context, name string) error {
 }
 
 func retryWorkspace(ctx context.Context, t *testing.T, js *stagingFaultJS) (*natsx.SealedStore, *natsx.SealedStore, tenancy.Key) {
+	return retryWorkspaceJS(ctx, t, js)
+}
+
+func retryWorkspaceJS(ctx context.Context, t *testing.T, js jetstream.JetStream) (*natsx.SealedStore, *natsx.SealedStore, tenancy.Key) {
 	t.Helper()
 	tk := tenancy.KeyFor("https://issuer.test", "retry")
 	core, err := natsx.WorkspaceBucket(ctx, js, tk, testKeysContext(ctx, t))
@@ -86,7 +90,7 @@ func retryWorkspace(ctx context.Context, t *testing.T, js *stagingFaultJS) (*nat
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := natsx.WorkspaceBucket(ctx, js.JetStream, tk, nil)
+	base, err := natsx.WorkspaceBucket(ctx, js, tk, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,12 +34,13 @@ const (
 	// KVAppCancels holds the runtime's own app cancel records
 	// (appcancel.<tenant key>.<thread>.<mjti>), apart from controls, which
 	// only the API gateway writes.
-	KVAppCancels    = "app_cancels"
-	KVThreadEnds    = "threadends"
-	KVIssuers       = "issuers"
-	KVModelCatalog  = "model_catalog"
-	KVWatchLeases   = "watch-leases"
-	KVToolProviders = "tool_providers"
+	KVAppCancels       = "app_cancels"
+	KVThreadEnds       = "threadends"
+	KVIssuers          = "issuers"
+	KVModelCatalog     = "model_catalog"
+	KVWatchLeases      = "watch-leases"
+	KVToolProviders    = "tool_providers"
+	KVWorkspaceStaging = "workspace_staging"
 
 	// SandboxConsumer is the single durable pull consumer over
 	// SANDBOX_SESSIONS that every sandbox node shares. The runtime creates it
@@ -270,6 +271,24 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVWatchLeases, err)
+	}
+	// workspace_staging contains runtime-owned usage, reference and GC fence
+	// records. Its per-record TTL outlives both workspace retention and the stale
+	// finalize-fence grace, so records left by expired objects or failed cleanup
+	// cannot accumulate permanently. CAS closes concurrent updates.
+	workspaceTTL, err := WorkspaceTTLFromEnv()
+	if err != nil {
+		return err
+	}
+	stagingLimits, err := StagingLimitsFromEnv()
+	if err != nil {
+		return err
+	}
+	if _, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: KVWorkspaceStaging, TTL: workspaceTTL + stagingLimits.MaxAge + 24*time.Hour,
+		History: 1, Storage: jetstream.FileStorage, Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("natsx: ensure kv %s: %w", KVWorkspaceStaging, err)
 	}
 	// The node identities may only fetch from this consumer, not create it.
 	// The runtime owns its lifecycle so a compromised node cannot redefine the

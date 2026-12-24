@@ -358,6 +358,12 @@ func (s *SealedStore) Put(ctx context.Context, tenant tenancy.Key, thread, name 
 	if putErr != nil {
 		return ObjectInfo{}, fmt.Errorf("natsx: put workspace object: %w", putErr)
 	}
+	if info != nil {
+		if err := s.indexWorkspaceReference(ctx, name, info.NUID); err != nil {
+			s.discard(ctx, name)
+			return ObjectInfo{}, fmt.Errorf("natsx: index workspace object: %w", err)
+		}
+	}
 
 	// The size is only known once the stream ended, so it is a second write.
 	// It is metadata, not authentication: a tampered size can only misreport
@@ -388,6 +394,15 @@ func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, na
 	if err != nil {
 		return fmt.Errorf("natsx: inspect workspace object for delete: %w", err)
 	}
+	var body *jetstream.ObjectInfo
+	if info.Opts != nil && info.Opts.Link != nil && info.Opts.Link.Name != "" && info.Opts.Link.Bucket == s.bucket {
+		body, err = s.store.GetInfo(ctx, info.Opts.Link.Name, jetstream.GetObjectInfoShowDeleted())
+		if errors.Is(err, jetstream.ErrObjectNotFound) {
+			body = nil
+		} else if err != nil {
+			return fmt.Errorf("natsx: inspect workspace body for delete: %w", err)
+		}
+	}
 	if !info.Deleted {
 		if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 			return fmt.Errorf("natsx: delete workspace object: %w", err)
@@ -396,6 +411,11 @@ func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, na
 	if info.Opts != nil && info.Opts.Link != nil && info.Opts.Link.Name != "" && info.Opts.Link.Bucket == s.bucket {
 		if err := s.store.Delete(ctx, info.Opts.Link.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 			return fmt.Errorf("natsx: delete workspace object body: %w", err)
+		}
+		if body != nil {
+			if err := ReleaseRetiredStaging(ctx, s.js, s.bucket, body.Name, body.NUID); err != nil {
+				return fmt.Errorf("natsx: release deleted staging: %w", err)
+			}
 		}
 	} else if info.Deleted {
 		// A non-link body may have been tombstoned before its chunks were
@@ -667,6 +687,19 @@ func (s *SealedStore) unwrapMarker(ctx context.Context, thread string, info *jet
 		return threadKey{}, fmt.Errorf("natsx: unwrap workspace DEK: %w", err)
 	}
 	return threadKey{dek: dek, wrapped: wrapped}, nil
+}
+
+func (s *SealedStore) indexWorkspaceReference(ctx context.Context, name, id string) error {
+	stream, err := s.js.Stream(ctx, "OBJ_"+s.bucket)
+	if err != nil {
+		return err
+	}
+	subject := "$O." + s.bucket + ".M." + base64.URLEncoding.EncodeToString([]byte(name))
+	msg, err := stream.GetLastMsgForSubject(ctx, subject)
+	if err != nil {
+		return err
+	}
+	return SetStagingReference(ctx, s.js, s.bucket, id, msg.Sequence, true)
 }
 
 // discard removes a partially written object. It is best effort: the caller is

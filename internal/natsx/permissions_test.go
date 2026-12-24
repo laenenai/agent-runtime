@@ -50,6 +50,40 @@ func TestDevAndLabBridgeAndNodePermissionsMatch(t *testing.T) {
 	}
 }
 
+func TestGatewayCanMaintainOnlyWorkspaceReferences(t *testing.T) {
+	for _, config := range []struct {
+		name string
+		env  *testenv.DevConfig
+	}{{"dev", testenv.NATSDevConfig(t)}, {"lab", testenv.NATSLabConfig(t)}} {
+		t.Run(config.name, func(t *testing.T) {
+			_, _ = config.env.Core(t)
+			nc := config.env.Connect(t, "apigw")
+			js, err := jetstream.New(nc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			kv, err := js.KeyValue(ctx, natsx.KVWorkspaceStaging)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reference := "reference." + strings.Repeat("a", 64)
+			if _, err := kv.Put(ctx, reference, []byte(`{"sequence":1,"live":true}`)); err != nil {
+				t.Fatalf("gateway could not maintain its own object reference: %v", err)
+			}
+			if _, err := kv.Get(ctx, reference); err != nil {
+				t.Fatalf("gateway could not read its own reference for CAS: %v", err)
+			}
+			for _, kind := range []string{"usage", "finalize"} {
+				key := kind + "." + strings.Repeat("b", 64)
+				assertPublishDenied(t, config.env, "apigw", "$KV.workspace_staging."+key)
+			}
+			assertPublishDenied(t, config.env, "apigw", "$JS.API.CONSUMER.DURABLE.CREATE.KV_workspace_staging.steal")
+		})
+	}
+}
+
 // TestNodeCannotAnswerRuntimeInbox proves that a compromised node cannot
 // impersonate a JetStream response or another reply addressed to the runtime.
 func TestNodeCannotAnswerRuntimeInbox(t *testing.T) {

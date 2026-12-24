@@ -10,3 +10,7 @@ func SetAfterSendForTest(o *Object, f func(cmd proto.Command, err error) error) 
 func AcceptedBackstopArchive(a Assignment, r proto.Result) string {
 	return acceptedBackstopArchive(a, r)
 }
+
+// SetBeforeStagingRetireForTest pauses immediately before the sweeper's
+// retirement fence, allowing a deterministic finalize/GC interleaving.
+func SetBeforeStagingRetireForTest(s *BackstopSweeper, f func()) { s.beforeStagingRetire = f }
