@@ -26,7 +26,8 @@ import (
 
 func TestRouteAccountsConnIsKeys(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
-	core, err := jetstream.New(dev.Connect(t, "runtime"))
+	coreNC := dev.Connect(t, "runtime")
+	core, err := jetstream.New(coreNC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,8 +36,12 @@ func TestRouteAccountsConnIsKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := natsx.RouteAccounts(core, keys).Conn(); got != keysNC {
-		t.Fatal("routed Conn is not the KEYS connection watched for authority outages")
+	router := natsx.RouteAccounts(core, keys)
+	if got := natsx.ConnForBucket(router, natsx.KVIssuers); got != keysNC {
+		t.Fatal("authority bucket does not select the KEYS connection")
+	}
+	if got := natsx.ConnForBucket(router, natsx.KVToolProviders); got != coreNC {
+		t.Fatal("CORE provider bucket does not select the CORE connection")
 	}
 }
 

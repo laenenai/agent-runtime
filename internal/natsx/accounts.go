@@ -90,9 +90,19 @@ func (r *accountRouter) DeleteKeyValue(ctx context.Context, bucket string) error
 	return r.forBucket(bucket).DeleteKeyValue(ctx, bucket)
 }
 
-// Conn returns the authority connection. Watchers use it for their stale clock:
-// their KV handles are KEYS-bound, so CORE health says nothing about their data.
-func (r *accountRouter) Conn() *nats.Conn { return r.keys.Conn() }
+// ConnForBucket selects the connection that serves bucket. Watchers whose
+// JetStream may be an accountRouter must use it for their stale clock: CORE's
+// health says nothing about a KEYS bucket, and vice versa.
+func ConnForBucket(js jetstream.JetStream, bucket string) *nats.Conn {
+	if routed, ok := js.(interface{ ConnForBucket(string) *nats.Conn }); ok {
+		return routed.ConnForBucket(bucket)
+	}
+	return js.Conn()
+}
+
+func (r *accountRouter) ConnForBucket(bucket string) *nats.Conn {
+	return r.forBucket(bucket).Conn()
+}
 
 func (r *accountRouter) KeyValueStoreNames(ctx context.Context) jetstream.KeyValueNamesLister {
 	return r.keys.KeyValueStoreNames(ctx)

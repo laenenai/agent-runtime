@@ -423,7 +423,7 @@ func (b *kvBackend) markLive() {
 func (r *Registry) watch(ctx context.Context) {
 	b := r.kv
 	var statusCh chan nats.Status
-	if nc := b.js.Conn(); nc != nil {
+	if nc := natsx.ConnForBucket(b.js, natsx.KVIssuers); nc != nil {
 		statusCh = nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.DISCONNECTED, nats.CLOSED)
 		defer nc.RemoveStatusListener(statusCh)
 	}
@@ -431,7 +431,7 @@ func (r *Registry) watch(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if nc := b.js.Conn(); nc != nil && !nc.IsConnected() {
+		if nc := natsx.ConnForBucket(b.js, natsx.KVIssuers); nc != nil && !nc.IsConnected() {
 			b.markStale()
 			if !registrySleep(ctx, registryReconnectWait) {
 				return

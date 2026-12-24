@@ -174,7 +174,7 @@ func (w *Watcher) StaleSeconds() float64 {
 }
 
 func (w *Watcher) run(ctx context.Context) {
-	nc := w.js.Conn()
+	nc := natsx.ConnForBucket(w.js, natsx.KVControls)
 	var statusCh chan nats.Status
 	if nc != nil {
 		statusCh = nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.DISCONNECTED, nats.CLOSED)

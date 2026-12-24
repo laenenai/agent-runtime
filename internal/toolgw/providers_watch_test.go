@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 	"github.com/laenenai/agent-runtime/internal/toolgw"
@@ -174,6 +177,41 @@ func TestDevProviderDroppedInProduction(t *testing.T) {
 				t.Fatalf("provider loaded = %v, want %v", ok, tc.wantLoaded)
 			}
 		})
+	}
+}
+
+func TestProviderSetStaleOnCoreOnlyOutage(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	_, _ = dev.Core(t)
+	coreNC := dev.Connect(t, "toolgw")
+	coreJS, err := jetstream.New(coreNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keysNC := dev.Connect(t, "toolgw-keys")
+	keysJS, err := jetstream.New(keysNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	t.Cleanup(stopWatch)
+	providers, err := toolgw.WatchProviders(watchCtx, natsx.RouteAccounts(coreJS, keysJS), nil)
+	if err != nil {
+		t.Fatalf("WatchProviders: %v", err)
+	}
+	if got := providers.StaleSeconds(); got != 0 {
+		t.Fatalf("providers stale before outage: %v", got)
+	}
+	coreNC.Close()
+	if !keysNC.IsConnected() {
+		t.Fatal("KEYS disconnected during the CORE-only outage")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for providers.StaleSeconds() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if providers.StaleSeconds() == 0 {
+		t.Fatal("CORE-only outage did not start the provider stale clock")
 	}
 }
 

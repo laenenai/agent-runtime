@@ -658,7 +658,7 @@ func WatchProviders(ctx context.Context, js jetstream.JetStream, changed func(na
 }
 
 func (s *ProviderSet) run(ctx context.Context) {
-	nc := s.js.Conn()
+	nc := natsx.ConnForBucket(s.js, KVProviders)
 	var statusCh chan nats.Status
 	if nc != nil {
 		statusCh = nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.DISCONNECTED, nats.CLOSED)
