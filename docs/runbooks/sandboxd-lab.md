@@ -143,20 +143,27 @@ $kc logs job/sandboxd-lab-driver
 
 ## Results from this checkout
 
-Final evidence is in `build/lab/results/20261223T181825Z/`. The baseline script
-returns nonzero because it aggregates the real conformance failure; provision,
-cold start, promise1, promise9 and F1 each returned zero.
+Stable-node re-run evidence is in `build/lab/results/20261224T112049Z/`; the
+previous, reboot-tainted run was `20261223T181825Z`. Each baseline returned
+nonzero because it aggregated the real conformance failure; provision, cold
+start, promise1, promise9 and F1 each returned zero in the re-run.
 
-| Promise / test | Test | Today's result | Evidence |
-|---|---|---|---|
-| Firecracker + `node/nodetest` | Real KVM conformance | All 9 nodetest cases and Exec/isolation passed; `TestFirecrackerDestroyCleansUp` failed: the fc2 Firecracker process remained | `conformance.log` |
-| Cold start to envd ready | 30 samples; p50 target 1.5 s, p99 4 s | **p50 1140 ms; p99 1271 ms; both targets met** | `cold-start.log` |
-| 1: no VM notices daemon `kill -9` | Two VMs, count orphans and jails | Two VMs before kill; after 2 s: **0 orphan processes, 2 jails** | `promise1.log` |
-| 9: dead VM noticed within 15 s | Kill Firecracker, observe 20 s | **Not noticed after 20015 ms**; session remained in heartbeat and Exec failed | `promise9.log` |
-| 2 / F1: no disk exhaustion | Unlimited writer, stop at 1 GiB or 60 s (2 GiB ceiling) | 60 s; peak **453672960 B** (432.66 MiB), growth **7586324 B/s**; experiment VM killed, no full-output key, object cleanup successful | `f1.log` |
+| Promise / test | Test | Previous run (reboot-tainted) | Stable re-run, 2026-12-24 | Evidence |
+|---|---|---|---|---|
+| Firecracker + `node/nodetest` | Real KVM conformance | All 9 nodetest cases and Exec/isolation passed; `TestFirecrackerDestroyCleansUp` failed: fc2 remained | All 9 nodetest cases and Exec/isolation passed; `TestFirecrackerDestroyCleansUp` failed: fc2 remained | `conformance.log` |
+| Cold start to envd ready | 30 samples; p50 target 1.5 s, p99 4 s | **p50 1140 ms; p99 1271 ms; both targets met** | **p50 1129 ms; p99 1194 ms; both targets met** | `cold-start.log` |
+| 1: no VM notices daemon `kill -9` | Two VMs, count orphans and jails | Two VMs before kill; after 2 s: **0 orphan processes, 2 jails** | Two VMs before kill; after 2 s: **0 orphan processes, 2 jails** | `promise1.log` |
+| 9: dead VM noticed within 15 s | Kill Firecracker, observe 20 s | **Not noticed after 20015 ms**; session remained in heartbeat and Exec failed | **Not noticed after 20013 ms**; session remained in heartbeat and Exec failed | `promise9.log` |
+| 2 / F1: no disk exhaustion | Unlimited writer, stop at 1 GiB or 60 s (2 GiB ceiling) | 60 s; peak **453672960 B** (432.66 MiB), growth **7586324 B/s** | 60 s; peak **459919360 B** (438.61 MiB), growth **7690739 B/s** | `f1.log` |
 
-Post-run verification found **0 Firecracker processes, 0 jails, 0 spool files
-and 0 spool bytes**. NATS, BuildKit and sandboxd were left running and ready.
+Both F1 runs killed the experiment VM, returned no full-output key and cleaned
+up the synthetic object successfully. The re-run's new sandboxd pod had zero
+restarts after rollout and one after P1's intentional `kill -9`. Its sandboxd
+container had the required OTLP endpoint/protocol and optional `envFrom` Secret;
+current logs contained no exporter or telemetry errors. Post-run verification
+found **0 Firecracker processes, 0 jails, 0 spool files and 0 spool bytes**. The
+one-shot driver was deleted; NATS, BuildKit and sandboxd were left running and
+ready.
 
 ## Tear down
 
