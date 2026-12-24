@@ -63,7 +63,8 @@ to preserve their existing issuer-writer and controls-reader operations.
 | `threadkeys-*` (`KV_threadkeys-*`) | `runkeys`; runtime/apigw | KEYS | Wrapped thread/run key material. |
 | `heldclaim-*` (`KV_heldclaim-*`) | `heldstate`; runtime/apigw | KEYS | Exactly-once continuation claim/replay guard. |
 | `held-*` (`OBJ_held-*`) | `heldstate`; runtime/apigw | KEYS | Sealed held state carrying continuation authority and wrapped run keys. |
-| `ws-*` (`OBJ_ws-*`) | `natsx`; runtime/apigw, nodes chunk-only | CORE | Sealed uploads, archives, tool output and exports are work data. |
+| `ws-*` (`OBJ_ws-*`) | `natsx`; runtime/apigw writes, nodes read-only | CORE | Finalized sealed uploads, archives, tool output and exports. |
+| `stage-*` (`OBJ_stage-*`) | `natsx`; runtime owns, nodes publish chunks only | CORE | Unfinalized sealed chunks; never read by restore and never visible as workspace objects. |
 | `skills-*` (`OBJ_skills-*`) | `natsx` skill store; runtime-skills | SKILLS | Sealed skill work data, behind its pre-existing dedicated account. |
 | `walk`, `slow`, `future`, `FUTURE_X`, `KV_future` | Test fixtures only; test-local administrators | Ephemeral test account | Negative/default-deny and walker fixtures, never deployment resources. |
 
@@ -76,7 +77,7 @@ NATS; the issuer registry above is the NATS-resident signing material.
 
 | Identity | Work and authority actually reachable | Positive dev-config coverage |
 |---|---|---|
-| `runtime` (CORE) | Four streams, `sandbox_nodes`, `tool_providers`, `model_catalog`, `watch-leases`; run events/audit, sandbox commands/results and `ws-*` objects. No KEYS streams exist in this account. | `TestNodeCanDoItsWork`, `TestCreateAssignsAndStagesFiles` |
+| `runtime` (CORE) | Four streams, `sandbox_nodes`, `tool_providers`, `model_catalog`, `watch-leases`; run events/audit, sandbox commands/results and `ws-*`/`stage-*` objects. No KEYS streams exist in this account. | `TestNodeCanDoItsWork`, `TestCreateAssignsAndStagesFiles` |
 | `runtime-keys` | Owns runtime KEY buckets except create-only `controls`/`issuers`; reads both. Covers runs/live, approvals/live, app cancels, thread ends, caller replay, ops leases, thread keys and held state. | `TestRuntimeAppControlPermissions`, `TestRuntimeCannotManageControlsOrIssuers`, `TestRouteAccountsUsesKeysForEveryAuthorityBucket` |
 | `apigw` (CORE) | Run events, audit control/input, watch leases and sealed `ws-*` work objects. | `TestBridgeAndGatewayPublishOnlyListed` |
 | `gateway-keys` | Existing gateway controls, issuer reads, app cancels, thread ends, runs/live, approvals/live, token replay, command journal, thread keys and held state. | `TestReplayCacheUnderApigwDevPermissions`, `TestRuntimeAppControlPermissions`, `TestRouteAccountsUsesKeysForEveryAuthorityBucket` |
@@ -84,7 +85,7 @@ NATS; the issuer registry above is the NATS-resident signing material.
 | `toolgw` / `toolgw-keys` | Provider registry in CORE; read/watch issuers, controls and app cancels in KEYS. No KV writes or stream lifecycle rights. | `TestToolgwNATSPermissions` |
 | `gatewayctl-keys` | Read/watch controls and app cancels only. | `TestGatewayctlCanWatchControls` |
 | `bridge` (CORE) | Result consumption ACKs, node output subscription and run-event writes. No KEYS identity. | `TestBridgeCanConsumeAndPublish` |
-| `node-<id>` (CORE) | One session pull consumer, own results/output/heartbeat and `ws-*` **chunk publishes only**. Nodes cannot publish object metadata, purge streams/messages or delete consumers. No KEYS identity. | `TestNodeCanDoItsWork`, `TestNodeWriteOnceWorkspacePermissions`, `TestKeysAccountDeniesNodesAndBridge` |
+| `node-<id>` (CORE) | One session pull consumer, own results/output/heartbeat, read `ws-*`, and exact-tenant `stage-*` **chunk publishes only**. Nodes cannot publish any ws chunks/metadata, purge either bucket, delete messages or delete consumers. No KEYS identity. | `TestNodeCanDoItsWork`, `TestNodeWriteOnceWorkspacePermissions`, `TestKeysAccountDeniesNodesAndBridge` |
 | `runtime-skills` (SKILLS) | Shared skill object store only, in its pre-existing separate account. | `TestSkillStoreAccountDevConfig` |
 
 `RouteAccounts` is the production JetStream facade: it classifies each resource
@@ -96,48 +97,59 @@ an additional internal staging reference, verified before normal delivery or
 backstop restore.
 
 Node output/archive/export writes are immutable `<thread>/<claim>/<nuid>` chunk
-sets. The runtime direct-gets those chunks in sequence, checks their claimed
-size/digest, publishes body metadata and replaces the current object link;
-wrong-digest chunks become visible nowhere and are purged only when the current
-pointer proves they are unreferenced. Applied links with lost acknowledgements
-are reconciled on retry, and superseded/deleted bodies retain enough metadata
-for cleanup retries. Sealed reads use the same direct chunk iteration and
-validate size/digest at EOF, so nodes need no read-consumer deletion grant.
-Runtime deletes and sweeps remove both links and their bodies.
+sets in `stage-<tenant>`. On result delivery, the runtime direct-gets those
+chunks once in sequence, checks their claimed size/digest while streaming them
+through an ordinary runtime `ws-<tenant>` ObjectStore Put, and purges only the
+staged set afterward. New visible objects are therefore runtime-written ordinary
+objects, never links or metadata over node chunks. Wrong digests produce no ws
+object and their staged chunks are purged. Lost Put acknowledgements are
+reconciled by the staging source ID on retry. Backstop archives use this same
+path; restore and all node/core reads use only ws-*.
 
-### Staging storage bounds
+### Staging storage bounds and blast radius
 
-The runtime defaults are deliberately below the per-tenant ceiling: one claim may
-hold **1 GiB** of sealed chunks across at most **64 objects**, and a chunk set
-with no live metadata becomes eligible for deletion after **1 hour**. Finalize
-refuses a claim over either session bound. The hourly backstop scan also finds
-chunks by NUID, aggregates their non-reversible claim tag, reports over-quota
-sessions at WARN, and purges only a completely scanned, unreferenced set. A purge
-failure is logged at WARN and retried on the next pass; chunk contents, object
-names, tenant IDs and claims are never logged. Hard scan-time quota deletion applies
-only to exact chunk IDs reserved by runtime finalization. Before that reservation,
-a claim tag is not authentication: independent valid claims and copied-tag forgeries
-must not delete valid output, so unreserved orphans are reclaimed by age rather
-than a shared hard quota. The
-per-tenant disk ceiling bounds that pre-finalization window. A runtime-owned,
-TTL-expiring CORE registry holds reference, usage and finalization fences; apigw
-can maintain only its own objects' reference records, never usage or fences.
+Every tenant has independent **10 GiB ws-*** and **4 GiB stage-*** `max_bytes`
+ceilings with discard-new. A full `stage-<tenant>` blocks only **new uploads for
+that tenant**. It does not block reads or runtime writes in `ws-<tenant>`,
+finalization of sets already staged, or workspace metadata writes. Successful
+runtime finalization purges its staged set, immediately freeing staging bytes.
+The separate buckets also cap the finalize copy's bytes moved: archives can be
+500 MiB, so finalization streams up to that amount from CORE staging and writes it
+again as a runtime-owned ws object; no third full-size in-memory copy is made.
 
-Each `ws-*` JetStream stream has a separate **10 GiB** `max_bytes` ceiling with
-NATS's discard-new policy, so a node cannot consume unbounded disk before the
-sweeper runs. Operators can tune all four values without changing code:
+The **1 GiB / 64-object per-claim** limits are still checked at finalize; they
+are not a sweep-time deletion policy. Untrusted unscoped usage records are capped
+at 64 entries and 64 KiB JSON and refuse overflow.
+
+The runtime-owned CORE claim registry records create, expiry, destroy and
+abandonment transitions. The hourly bounded backstop scan runs separately on
+stage-* and applies these rules after completely scanning a chunk set:
+
+- A live claim's chunks are **never purged by age**, including arbitrarily slow
+  multi-hour uploads.
+- An ended/expired/destroyed claim becomes eligible after **15 minutes** grace.
+- A claim last heartbeat becomes eligible after the existing **30-second**
+  `sandbox_nodes` dead bound **plus 15 minutes** grace.
+- Data with no claim record, including copied/forged tags or legacy bare NUIDs,
+  becomes eligible after **15 minutes plus one hour** (1h15m total). Only this
+  unattributable case uses chunk age.
+- Purges are runtime-only, fenced against finalization, bounded per pass and
+  retried on failure. Wrong-digest finalization also purges staging immediately.
+  Logs never contain chunk content, object names, tenant IDs or claims.
+
+`stage-*` deliberately has no workspace age TTL: age expiry would violate the
+live-upload rule. Operators can tune these values without changing code:
 
 | Setting | Default | Meaning |
 |---|---:|---|
-| `STAGING_MAX_BYTES` | `1073741824` | Sealed staging bytes per claim. |
-| `STAGING_MAX_OBJECTS` | `64` | Immutable staged bodies per claim. |
-| `STAGING_ORPHAN_MAX_AGE` | `1h` | Minimum age before metadata-less chunks are purged. |
-| `WORKSPACE_MAX_BYTES` | `10737418240` | NATS-level maximum bytes in every `ws-*` stream. |
+| `STAGING_MAX_BYTES` | `1073741824` | Sealed staging bytes per claim, checked at finalize. |
+| `STAGING_MAX_OBJECTS` | `64` | Staged object count per claim, checked at finalize. |
+| `STAGING_GRACE_PERIOD` | `15m` | Grace after claim end or node-dead bound; plus 1h for no record. |
+| `STAGING_BUCKET_MAX_BYTES` | `4294967296` | Independent NATS-level bytes in every `stage-*` stream. |
+| `WORKSPACE_MAX_BYTES` | `10737418240` | Independent NATS-level bytes in every `ws-*` stream. |
 
-Keep the tenant ceiling above the expected number of concurrent claims times
-`STAGING_MAX_BYTES`; runtime-side opens apply a lowered ceiling to an existing
-bucket. `WORKSPACE_TTL` remains the normal retention control and is independent
-of the disk ceiling.
+Keep the stage ceiling above expected concurrent claims times
+`STAGING_MAX_BYTES`. `WORKSPACE_TTL` applies to finalized ws data, not staging.
 
 ## Default-deny coverage and unavoidable residuals
 
@@ -159,19 +171,18 @@ The remaining wildcard boundary is smaller than before:
 - Runtime and gateway are trusted administrators of their respective accounts.
   Their wildcards also match future resources in those accounts, not another
   account. Review every new bucket's account placement in the table above.
-- Per-tenant `ws-*` reads remain shared at the NATS layer between nodes. Chunk
-  publish likewise needs the whole-token `$O.*.C.*` grant: `$O.ws-*.C.>` matches
-  no real bucket because NATS `*` does not match a prefix inside a token. This
-  grant cannot publish metadata and no longer reaches authority in KEYS.
-  Per-thread envelope encryption protects plaintext, not cross-tenant
-  availability or authorization; exact per-session node JWTs remain the future
-  tightening. Nodes can no longer publish metadata, purge or overwrite workspace
-  objects. A node that knows an existing NUID can still append chunks to that
-  NUID's subject. Runtime digest/size/chunk-count verification makes the result
-  unusable, and the staging quotas plus orphan sweep bound the storage impact,
-  so this is an **availability-only residual** until per-session credentials on
-  2027-02-15. We retain that documented residual rather than add a claim-time,
-  runtime-random staging record, which would change the create/result contract.
+- Per-tenant `ws-*` reads remain shared at the NATS layer between nodes; envelope
+  encryption protects plaintext, not cross-tenant read authorization. Nodes have
+  **no ws chunk or metadata publish grants**, so they cannot append to a visible
+  object. Production credentials must include an exact
+  `$O.stage-<tenant key>.C.>` allow for every tenant assigned to that node, and
+  no `$O.*.C.*` grant. NATS `*` matches only a whole token: the requested
+  `$O.stage-*.C.>` entry is retained as inert defense-in-depth and never replaces
+  exact grants. Before assigning a new tenant, reissue/reload the node's
+  credential with that exact grant; otherwise its new uploads fail closed while
+  existing runtime finalization and ws reads continue. Dev/lab files render the
+  exact test-tenant grant. Node purge/message-delete and object metadata attempts
+  are denied in both configurations.
 - Prefix subjects such as `STREAM.INFO.KV_threadkeys-*` still do not work and
   are never used as a security control.
 

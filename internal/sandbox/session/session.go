@@ -435,6 +435,9 @@ func (o *Object) ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 			// out, so compensate as for a cancellation during the wait.
 			return Assignment{}, o.abandonClaim(ctx, sid, a, wait, err)
 		}
+		if endErr := o.endStagingClaim(ctx, a); endErr != nil {
+			return Assignment{}, errors.Join(err, endErr)
+		}
 		setAssignment(ctx, Assignment{TenantKey: req.TenantKey, Thread: req.Thread, Gen: a.Gen, BackstopArchive: a.BackstopArchive})
 		return Assignment{}, err
 	}
@@ -451,6 +454,9 @@ func (o *Object) ensure(ctx restate.ObjectContext, req EnsureRequest) (Assignmen
 		// it pending, so a later claim's result is rejected instead of
 		// completing a GiveUp that nobody is waiting for, and a retried Ensure
 		// starts from scratch.
+		if err := o.endStagingClaim(ctx, a); err != nil {
+			return Assignment{}, err
+		}
 		setAssignment(ctx, Assignment{TenantKey: req.TenantKey, Thread: req.Thread, Gen: a.Gen, BackstopArchive: a.BackstopArchive})
 		return Assignment{}, restate.ToTerminalError(
 			errors.New("no sandbox capacity"),
@@ -680,7 +686,7 @@ func (o *Object) Expire(ctx restate.ObjectContext, in ExpireInput) error {
 	a.Restored = false
 	a.clearCommand()
 	setAssignment(ctx, a)
-	return nil
+	return o.endStagingClaim(ctx, a)
 }
 
 // MarkExpired records that sandboxd's backstop archived and destroyed the
@@ -719,7 +725,7 @@ func (o *Object) MarkExpired(ctx restate.ObjectContext, in DeliverInput) error {
 	a.Restored = false
 	a.clearCommand()
 	setAssignment(ctx, a)
-	return nil
+	return o.endStagingClaim(ctx, a)
 }
 
 // Destroy removes the session's sandbox and marks the session destroyed. The
@@ -743,7 +749,7 @@ func (o *Object) Destroy(ctx restate.ObjectContext) error {
 	a.Status = StatusDestroyed
 	a.clearCommand()
 	setAssignment(ctx, a)
-	return nil
+	return o.endStagingClaim(ctx, a)
 }
 
 // GetAssignment reads the session's assignment without its internal fields.
@@ -889,7 +895,7 @@ func (o *Object) destroyActive(ctx restate.ObjectContext, sid string, a Assignme
 	if _, err := o.runOp(ctx, sid, a, proto.OpDestroy, proto.DefaultExecTimeout); err != nil {
 		return err
 	}
-	return nil
+	return o.endStagingClaim(ctx, a)
 }
 
 // runOp sends one non-exec operation and waits for the node's result.
@@ -1094,11 +1100,30 @@ func workspaceKeyOp(op proto.Op) bool {
 	}
 }
 
+func (o *Object) endStagingClaim(ctx restate.ObjectContext, a Assignment) error {
+	claim := a.ClaimID
+	if claim == "" {
+		claim = a.CommandID
+	}
+	if claim == "" {
+		return nil
+	}
+	return restate.RunVoid(ctx, func(rctx restate.RunContext) error {
+		if err := natsx.EndStagingClaim(rctx, o.JS, a.TenantKey, a.Thread, claim, time.Now().UTC()); err != nil {
+			return fmt.Errorf("end staging claim: %w", err)
+		}
+		return nil
+	}, restate.WithName("sandbox.end_staging_claim"))
+}
+
 // publishCreate asks any node with capacity for a VM. The JetStream message ID
 // includes the journaled creation instant: a retried publish for one creation
 // is deduplicated, while a sandbox recreated after expiry inside the stream's
 // dedup window still reaches a node.
 func (o *Object) publishCreate(ctx context.Context, create proto.CreateMsg) error {
+	if err := natsx.BeginStagingClaim(ctx, o.JS, create.TenantKey, create.SessionID, create.Thread, create.CommandID, time.Now().UTC()); err != nil {
+		return fmt.Errorf("record staging claim: %w", err)
+	}
 	key, err := o.threadKey(ctx, create.TenantKey, create.Thread)
 	if err != nil {
 		return fmt.Errorf("workspace key: %w", err)
@@ -1153,6 +1178,9 @@ func (o *Object) abandonClaim(ctx restate.ObjectContext, sid string, a Assignmen
 		a.ClaimID = ""
 		setAssignment(ctx, a)
 		return cause
+	}
+	if err := o.endStagingClaim(ctx, a); err != nil {
+		return errors.Join(cause, err)
 	}
 	setAssignment(ctx, Assignment{TenantKey: a.TenantKey, Thread: a.Thread, Gen: a.Gen, BackstopArchive: a.BackstopArchive})
 	return cause

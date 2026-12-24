@@ -83,13 +83,12 @@ type BackstopSweeper struct {
 	MaxObjectsPerBucket int
 	Budget              time.Duration
 	Interval            time.Duration
-	// StagingMaxBytes and StagingMaxObjects bound unreferenced chunks per
-	// runtime-reserved claim IDs. StagingMaxAge expires metadata-less chunk sets,
-	// including unreserved IDs that cannot safely share a claim quota. Zero values
-	// use the STAGING_* environment configuration and its package defaults.
-	StagingMaxBytes   uint64
-	StagingMaxObjects int
-	StagingMaxAge     time.Duration
+	// StagingMaxBytes and StagingMaxObjects bound per-claim finalize usage.
+	// StagingGracePeriod delays collection after claim or node liveness ends.
+	// Zero values use STAGING_* environment configuration and package defaults.
+	StagingMaxBytes    uint64
+	StagingMaxObjects  int
+	StagingGracePeriod time.Duration
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 	// Errors counts failed per-bucket operations. Its zero value discards them.
@@ -142,8 +141,8 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 	if s.StagingMaxObjects > 0 {
 		staging.MaxObjects = s.StagingMaxObjects
 	}
-	if s.StagingMaxAge > 0 {
-		staging.MaxAge = s.StagingMaxAge
+	if s.StagingGracePeriod > 0 {
+		staging.GracePeriod = s.StagingGracePeriod
 	}
 	maxDeletes := orDefaultInt(s.MaxDeletes, BackstopSweepMaxDeletes)
 	maxBuckets := orDefaultInt(s.MaxBuckets, BackstopSweepMaxBuckets)
@@ -155,17 +154,21 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
-	var buckets []string
+	var buckets, stagingBuckets []string
 	names := s.JS.ObjectStoreNames(ctx)
 	for name := range names.Name() {
-		if natsx.IsWorkspaceBucket(name) {
+		switch {
+		case natsx.IsWorkspaceBucket(name):
 			buckets = append(buckets, name)
+		case natsx.IsStagingBucket(name):
+			stagingBuckets = append(stagingBuckets, name)
 		}
 	}
 	if err := names.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return 0, fmt.Errorf("session: backstop sweep: list buckets: %w", err)
 	}
 	sort.Strings(buckets)
+	sort.Strings(stagingBuckets)
 	deleted := 0
 	if len(buckets) > 0 {
 		start := 0
@@ -192,12 +195,16 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 				s.bucketCursor = next
 				continue
 			}
-			if s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted) && s.referenceReady[bucket] {
-				s.sweepStagingBucket(ctx, bucket, current, staging, maxObjects, maxDeletes, &deleted)
-			}
+			s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted)
 			attempted++
 			s.bucketCursor = next
 		}
+	}
+	for attempted := 0; attempted < min(maxBuckets, len(stagingBuckets)); attempted++ {
+		if deleted >= maxDeletes || ctx.Err() != nil {
+			break
+		}
+		s.sweepStagingBucket(ctx, stagingBuckets[attempted], current, staging, maxObjects, maxDeletes, &deleted)
 	}
 	if deleted > 0 {
 		slog.Info("sandbox: backstop sweep deleted orphaned archives", "count", deleted)
@@ -524,34 +531,42 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 	}
 	sort.Strings(ids)
 	sessions := make(map[string]string, len(ids))
-	overSessions := make(map[string]bool)
+	retirable := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		usage := pending[id]
-		session, over, err := natsx.RegisterStagingOrphan(ctx, s.JS, bucket, id, usage.bytes, limits)
-		if err != nil {
+		tag, tagged := natsx.StagingSessionKey(id)
+		if tagged {
+			found, eligible, err := natsx.StagingClaimRetirable(ctx, s.JS, bucket, tag, now, limits.GracePeriod)
+			if err != nil {
+				s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+				continue
+			}
+			if found {
+				retirable[id] = eligible
+			} else {
+				retirable[id] = usage.latest.Before(now.Add(-(limits.GracePeriod + time.Hour)))
+			}
+		} else {
+			retirable[id] = usage.latest.Before(now.Add(-(limits.GracePeriod + time.Hour)))
+		}
+		session, _, err := natsx.RegisterStagingOrphan(ctx, s.JS, bucket, id, usage.bytes, limits)
+		if err != nil && !errors.Is(err, natsx.ErrStagingQuota) {
 			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
 			continue
 		}
-		sessions[id] = session
-		if over && !overSessions[session] {
-			overSessions[session] = true
-			slog.Warn("sandbox: security: staging quota exceeded during sweep", "session", session)
+		if err != nil {
+			// A full usage record must never prevent collection of data already
+			// proven dead. Release below still removes any prior entry for this ID.
+			session = "unscoped"
 		}
+		sessions[id] = session
 	}
 	for _, id := range ids {
 		if *deleted >= maxDeletes || ctx.Err() != nil {
 			return
 		}
 		session := sessions[id]
-		if session == "" {
-			continue
-		}
-		usage := pending[id]
-		overQuota := session != "unscoped" && overSessions[session]
-		if !overQuota && !usage.latest.Before(now.Add(-limits.MaxAge)) {
-			// Unknown tags are not proof of a claim. Aggregating them into a hard
-			// quota would let distinct valid first-use claims delete each other;
-			// age and the tenant-wide stream ceiling bound them until finalization.
+		if session == "" || !retirable[id] {
 			continue
 		}
 		if s.beforeStagingRetire != nil {

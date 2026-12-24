@@ -563,6 +563,11 @@ func TestExpiredThroughGate(t *testing.T) {
 	if claim == "" {
 		t.Fatal("the active session records no claim")
 	}
+	tenant := tenancy.KeyFor("https://issuer.test", "t1")
+	live, err := natsx.StagingClaimLive(w.ctx, w.js, tenant, "th1", claim)
+	if err != nil || !live {
+		t.Fatalf("active claim staging liveness = %v, %v; want live", live, err)
+	}
 	expired := proto.Result{V: proto.ProtocolVersion, Kind: proto.ResultExpired, NodeID: "n1", SessionID: w.sid, CommandID: claim}
 
 	for _, role := range []callerauth.Role{"", callerauth.RoleAPIGW} {
@@ -570,7 +575,7 @@ func TestExpiredThroughGate(t *testing.T) {
 		wantStatus(t, err, http.StatusForbidden)
 	}
 	bridgeSigned := signedAs(&w.ing, callerauth.RoleBridge)
-	err := session.CallDeliverResult(w.ctx, bridgeSigned, "", w.sid, "n2", expired)
+	err = session.CallDeliverResult(w.ctx, bridgeSigned, "", w.sid, "n2", expired)
 	wantStatus(t, err, http.StatusUnprocessableEntity)
 	earlier := expired
 	earlier.CommandID = "11111111111111111111111111111111"
@@ -579,12 +584,20 @@ func TestExpiredThroughGate(t *testing.T) {
 	if v := w.view(); v.Status != session.StatusActive {
 		t.Fatalf("status after forged expiries = %q, want active", v.Status)
 	}
+	live, err = natsx.StagingClaimLive(w.ctx, w.js, tenant, "th1", claim)
+	if err != nil || !live {
+		t.Fatalf("forged expiry ended staging claim: live=%v err=%v", live, err)
+	}
 
 	if err := session.CallDeliverResult(w.ctx, bridgeSigned, "", w.sid, "n1", expired); err != nil {
 		t.Fatalf("genuine expiry: %v", err)
 	}
 	if v := w.view(); v.Status != session.StatusExpired {
 		t.Fatalf("status after the genuine expiry = %q, want expired", v.Status)
+	}
+	live, err = natsx.StagingClaimLive(w.ctx, w.js, tenant, "th1", claim)
+	if err != nil || live {
+		t.Fatalf("genuine expiry left staging claim live: live=%v err=%v", live, err)
 	}
 }
 
@@ -849,17 +862,27 @@ type deliveryFaultJS struct {
 	failMetadata atomic.Int32
 }
 
-func (j *deliveryFaultJS) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
-	ack, err := j.JetStream.PublishMsg(ctx, msg, opts...)
-	var info jetstream.ObjectInfo
-	if err == nil && strings.HasPrefix(msg.Subject, "$O.ws-") && strings.Contains(msg.Subject, ".M.") &&
-		json.Unmarshal(msg.Data, &info) == nil && info.Opts == nil && j.failMetadata.Add(-1) >= 0 {
-		return ack, errors.New("injected lost staging metadata acknowledgement")
+func (j *deliveryFaultJS) CreateOrUpdateObjectStore(ctx context.Context, cfg jetstream.ObjectStoreConfig) (jetstream.ObjectStore, error) {
+	store, err := j.JetStream.CreateOrUpdateObjectStore(ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
-	return ack, err
+	return &deliveryFaultStore{ObjectStore: store, owner: j}, nil
 }
 
-func TestDeliverResultRetriesAfterMetadataAtExactQuota(t *testing.T) {
+type deliveryFaultStore struct {
+	jetstream.ObjectStore
+	owner *deliveryFaultJS
+}
+
+func (s *deliveryFaultStore) Put(ctx context.Context, meta jetstream.ObjectMeta, r io.Reader) (*jetstream.ObjectInfo, error) {
+	if strings.HasPrefix(meta.Name, "outputs/") && s.owner.failMetadata.Add(-1) >= 0 {
+		return nil, errors.New("injected unapplied workspace Put failure")
+	}
+	return s.ObjectStore.Put(ctx, meta, r)
+}
+
+func TestDeliverResultRetriesAfterPutAtExactQuota(t *testing.T) {
 	t.Setenv("STAGING_MAX_BYTES", "1048576")
 	t.Setenv("STAGING_MAX_OBJECTS", "1")
 	faults := &deliveryFaultJS{}
@@ -899,7 +922,7 @@ func TestDeliverResultRetriesAfterMetadataAtExactQuota(t *testing.T) {
 	err = session.CallDeliverResult(w.ctx, caller, "metadata-retry", w.sid, "n1", result)
 	wantStatus(t, err, http.StatusServiceUnavailable)
 	if err := session.CallDeliverResult(w.ctx, caller, "metadata-retry", w.sid, "n1", result); err != nil {
-		t.Fatalf("same-key retry after published metadata: %v", err)
+		t.Fatalf("same-key retry after retained staging: %v", err)
 	}
 	select {
 	case got := <-done:
