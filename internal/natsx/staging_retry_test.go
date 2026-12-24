@@ -92,6 +92,53 @@ func retryWorkspaceJS(ctx context.Context, t *testing.T, js jetstream.JetStream)
 	return core, node, tk
 }
 
+type finalizeFenceFaultJS struct {
+	jetstream.JetStream
+	failDelete bool
+}
+
+type finalizeFenceFaultKV struct {
+	jetstream.KeyValue
+	owner *finalizeFenceFaultJS
+}
+
+func (j *finalizeFenceFaultJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	kv, err := j.JetStream.KeyValue(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	return &finalizeFenceFaultKV{KeyValue: kv, owner: j}, nil
+}
+
+func (k *finalizeFenceFaultKV) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	if k.owner.failDelete && strings.HasPrefix(key, "finalize.") {
+		k.owner.failDelete = false
+		return errors.New("injected finalize fence delete failure")
+	}
+	return k.KeyValue.Delete(ctx, key, opts...)
+}
+
+func TestFinalizeStagedRetriesCommittedFenceCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	faults := &finalizeFenceFaultJS{JetStream: js}
+	core, node, tk := retryWorkspaceJS(ctx, t, faults)
+	const name = "outputs/retry/committed"
+	info, err := node.Put(ctx, tk, "th1", name, strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	faults.failDelete = true
+	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", info.Staged); err == nil {
+		t.Fatal("injected committed fence cleanup failure was not returned")
+	}
+	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", info.Staged); err != nil {
+		t.Fatalf("committed finalization retry: %v", err)
+	}
+	readRetryPayload(ctx, t, core, tk, name)
+}
+
 func TestFinalizeStagedReconcilesLostPutAck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

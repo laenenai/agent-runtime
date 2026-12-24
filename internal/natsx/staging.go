@@ -251,13 +251,16 @@ func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key,
 	if staged.PlaintextBytes < 0 || staged.Chunks > maxStagedChunks {
 		return ErrObjectDigest
 	}
-	fence, err := beginStagingFinalize(ctx, s.js, s.stagingBucket, parts[2])
+	fence, committed, err := beginStagingFinalize(ctx, s.js, s.stagingBucket, parts[2])
 	if err != nil {
 		return fmt.Errorf("natsx: begin staged finalization: %w", err)
 	}
 	published, err := s.stagedIsCurrent(ctx, staged.Name, staged.Staging)
 	if err != nil {
 		return fmt.Errorf("natsx: inspect current staged object: %w", err)
+	}
+	if committed && !published {
+		return fmt.Errorf("natsx: committed staged object is not current: %w", errStagingFenced)
 	}
 	if !published {
 		session := stagingSessionTag(thread, generation)
@@ -339,6 +342,11 @@ func (s *SealedStore) copyStaged(ctx context.Context, thread string, staged *Sta
 	previous, err := s.store.GetInfo(ctx, staged.Name, jetstream.GetObjectInfoShowDeleted())
 	if err == nil && (previous.Opts == nil || previous.Opts.Link == nil) && previous.NUID != "" {
 		meta.Metadata[metadataRetiredNUID] = previous.NUID
+		if previousSource := previous.Metadata[metadataStagedSource]; previousSource != "" {
+			// Retain the replaced claim binding until its usage release succeeds;
+			// a retry after a lost cleanup acknowledgement must not forget it.
+			meta.Metadata[metadataRetiredStagedSource] = previousSource
+		}
 	} else if err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 		return fmt.Errorf("natsx: inspect replaced workspace object: %w", err)
 	}
@@ -360,19 +368,25 @@ func (s *SealedStore) purgeRetiredChunks(ctx context.Context, name string) error
 		return fmt.Errorf("natsx: inspect retired chunks: %w", err)
 	}
 	id := current.Metadata[metadataRetiredNUID]
-	if id == "" || id == current.NUID {
-		return nil
+	if id != "" && id != current.NUID {
+		stream, err := s.js.Stream(ctx, "OBJ_"+s.bucket)
+		if err != nil {
+			return fmt.Errorf("natsx: open retired chunks: %w", err)
+		}
+		if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+s.bucket+".C."+id)); err != nil {
+			return fmt.Errorf("natsx: purge retired chunks: %w", err)
+		}
+		// Keep the marker: replacing metadata through a plain-object request can
+		// unlink its chunks. Repeating this subject purge is idempotent and cannot
+		// touch the current object's different NUID.
 	}
-	stream, err := s.js.Stream(ctx, "OBJ_"+s.bucket)
-	if err != nil {
-		return fmt.Errorf("natsx: open retired chunks: %w", err)
+	previousSource := current.Metadata[metadataRetiredStagedSource]
+	parts := strings.Split(previousSource, "/")
+	if len(parts) == 3 {
+		if err := ReleaseRetiredStaging(ctx, s.js, s.stagingBucket, previousSource, parts[2]); err != nil {
+			return fmt.Errorf("natsx: release overwritten staging quota: %w", err)
+		}
 	}
-	if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+s.bucket+".C."+id)); err != nil {
-		return fmt.Errorf("natsx: purge retired chunks: %w", err)
-	}
-	// Keep the marker: replacing metadata through a plain-object request can
-	// unlink its chunks. Repeating this subject purge is idempotent and cannot
-	// touch the current object's different NUID.
 	return nil
 }
 

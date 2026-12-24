@@ -464,11 +464,15 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 		}
 		lastSequence = metadata.Sequence.Stream
 		received++
+		if received >= maxMessages {
+			truncated = true
+			stopFetch()
+		}
 		id, ok := strings.CutPrefix(msg.Subject(), prefix)
 		if !ok || id == "" || strings.Contains(id, ".") || !natsx.ValidID(id) {
+			// Nodes may publish additional subject tokens. Such a message cannot
+			// belong to a staged object; skip it without blocking valid orphans.
 			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-			failed = true
-			stopFetch()
 			continue
 		}
 		referenced, err := natsx.StagingReferencedForGC(ctx, s.JS, bucket, id)
@@ -477,10 +481,6 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 			failed = true
 			stopFetch()
 			continue
-		}
-		if received >= maxMessages {
-			truncated = true
-			stopFetch()
 		}
 		if referenced {
 			continue

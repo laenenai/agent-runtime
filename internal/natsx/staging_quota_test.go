@@ -57,6 +57,26 @@ func TestFinalizeStagedEnforcesSessionQuota(t *testing.T) {
 	})
 }
 
+func TestFinalizeStagedOverwriteReleasesPreviousClaimQuota(t *testing.T) {
+	t.Setenv("STAGING_MAX_BYTES", "1048576")
+	t.Setenv("STAGING_MAX_OBJECTS", "2")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	core, node, tenant := retryWorkspace(ctx, t, &stagingFaultJS{JetStream: js})
+	const name = "outputs/repeated-archive"
+	for _, payload := range []string{"first", "second", "third"} {
+		staged, err := node.Put(ctx, tenant, "th1", name, strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := core.FinalizeStaged(ctx, tenant, "th1", "claim1", staged.Staged); err != nil {
+			t.Fatalf("finalize %s overwrite: %v", payload, err)
+		}
+	}
+	readRetryValue(ctx, t, core, tenant, name, "third")
+}
+
 func TestFinalizeStagedRetryDoesNotDoubleCountCandidate(t *testing.T) {
 	t.Setenv("STAGING_MAX_BYTES", "1048576")
 	t.Setenv("STAGING_MAX_OBJECTS", "1")

@@ -69,11 +69,12 @@ const (
 
 	// metadataWrappedDEK and metadataPlaintextSize are the object metadata
 	// keys this store owns. Object names themselves are IDs only.
-	metadataWrappedDEK    = "ar-wrapped-dek"
-	metadataPlaintextSize = "ar-plaintext-bytes"
-	metadataStaged        = "ar-staged"
-	metadataStagedSource  = "ar-staged-source"
-	metadataRetiredNUID   = "ar-retired-nuid"
+	metadataWrappedDEK          = "ar-wrapped-dek"
+	metadataPlaintextSize       = "ar-plaintext-bytes"
+	metadataStaged              = "ar-staged"
+	metadataStagedSource        = "ar-staged-source"
+	metadataRetiredNUID         = "ar-retired-nuid"
+	metadataRetiredStagedSource = "ar-retired-staged-source"
 
 	// maxObjectNameBytes bounds an object key. It is generous for the
 	// deepest artifact path the API accepts and keeps a bad name from

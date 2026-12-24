@@ -17,6 +17,7 @@ import (
 
 const (
 	stagingFenceStateFinalizing = "finalizing"
+	stagingFenceStateCommitted  = "committed"
 	maxStagingUsageJSON         = 64 << 10
 	maxUnscopedUsageEntries     = 64
 )
@@ -206,7 +207,9 @@ func StagingClaimRetirable(ctx context.Context, js jetstream.JetStream, bucket, 
 			} `json:"sandboxes"`
 		}
 		if err := json.Unmarshal(heartbeat.Value(), &body); err != nil {
-			return true, false, fmt.Errorf("natsx: decode node presence for staging GC: %w", err)
+			// A node controls its own presence value. Malformed data from one
+			// node must not prevent unrelated claims from being collected.
+			continue
 		}
 		for _, sandbox := range body.Sandboxes {
 			if sandbox.ID == record.SessionID && heartbeat.Created().After(latest) {
@@ -524,32 +527,35 @@ func releaseStagingUsage(ctx context.Context, js jetstream.JetStream, bucket, se
 	return errors.New("natsx: staging usage release is contended")
 }
 
-func beginStagingFinalize(ctx context.Context, js jetstream.JetStream, bucket, id string) (uint64, error) {
+func beginStagingFinalize(ctx context.Context, js jetstream.JetStream, bucket, id string) (uint64, bool, error) {
 	kv, err := stagingKV(ctx, js)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	key := stagingStateKey("finalize", bucket, id)
 	entry, err := kv.Get(ctx, key)
 	if err == nil {
 		var fence stagingFenceRecord
 		if err := json.Unmarshal(entry.Value(), &fence); err != nil {
-			return 0, fmt.Errorf("natsx: decode finalize fence: %w", err)
+			return 0, false, fmt.Errorf("natsx: decode finalize fence: %w", err)
+		}
+		if fence.State == stagingFenceStateCommitted {
+			return entry.Revision(), true, nil
 		}
 		if fence.State != stagingFenceStateFinalizing {
-			return 0, errStagingFenced
+			return 0, false, errStagingFenced
 		}
-		return entry.Revision(), nil
+		return entry.Revision(), false, nil
 	}
 	if !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return 0, fmt.Errorf("natsx: read finalize fence: %w", err)
+		return 0, false, fmt.Errorf("natsx: read finalize fence: %w", err)
 	}
 	raw, _ := json.Marshal(stagingFenceRecord{State: stagingFenceStateFinalizing, At: time.Now().UnixNano()})
 	revision, err := kv.Create(ctx, key, raw)
 	if err != nil {
-		return 0, fmt.Errorf("natsx: create finalize fence: %w", err)
+		return 0, false, fmt.Errorf("natsx: create finalize fence: %w", err)
 	}
-	return revision, nil
+	return revision, false, nil
 }
 
 func finishStagingFinalize(ctx context.Context, js jetstream.JetStream, bucket, id string, revision uint64) error {
@@ -558,7 +564,7 @@ func finishStagingFinalize(ctx context.Context, js jetstream.JetStream, bucket, 
 		return err
 	}
 	key := stagingStateKey("finalize", bucket, id)
-	raw, _ := json.Marshal(stagingFenceRecord{State: "committed", At: time.Now().UnixNano()})
+	raw, _ := json.Marshal(stagingFenceRecord{State: stagingFenceStateCommitted, At: time.Now().UnixNano()})
 	if _, err := kv.Update(ctx, key, raw, revision); err != nil {
 		return fmt.Errorf("natsx: commit finalize fence: %w", errStagingFenced)
 	}

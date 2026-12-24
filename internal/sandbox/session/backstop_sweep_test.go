@@ -601,6 +601,74 @@ func TestBackstopSweepPurgesOrphanStagingChunks(t *testing.T) {
 	}
 }
 
+func TestBackstopSweepSkipsInvalidChunkSubject(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "stage-tenantA"}); err != nil {
+		t.Fatal(err)
+	}
+	const valid = "$O.stage-tenantA.C.orphanednuid12345678901"
+	if _, err := js.Publish(ctx, valid, []byte("orphaned chunk")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Publish(ctx, "$O.stage-tenantA.C.bad.id", []byte("invalid subject")); err != nil {
+		t.Fatal(err)
+	}
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingGracePeriod: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("invalid chunk subject blocked orphan collection = %d, %v; want 1, nil", n, err)
+	}
+	stream, err := js.Stream(ctx, "OBJ_stage-tenantA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.GetLastMsgForSubject(ctx, valid); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("valid orphan chunks remain: %v", err)
+	}
+}
+
+func TestBackstopSweepInvalidChunkSubjectDoesNotPinPage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "stage-tenantA"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Publish(ctx, "$O.stage-tenantA.C.bad.id", []byte("invalid subject")); err != nil {
+		t.Fatal(err)
+	}
+	const valid = "$O.stage-tenantA.C.orphanednuid12345678901"
+	if _, err := js.Publish(ctx, valid, []byte("orphaned chunk")); err != nil {
+		t.Fatal(err)
+	}
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, MaxObjectsPerBucket: 1, StagingGracePeriod: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	deleted := 0
+	for range 3 {
+		n, err := sweeper.Sweep(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deleted += n
+	}
+	if deleted != 1 {
+		t.Fatalf("full invalid-subject page prevented cursor progress: deleted = %d, want 1", deleted)
+	}
+	stream, err := js.Stream(ctx, "OBJ_stage-tenantA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.GetLastMsgForSubject(ctx, valid); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("valid orphan chunks remain after invalid page: %v", err)
+	}
+}
+
 func TestBackstopSweepStagingUsesClaimLiveness(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -676,6 +744,50 @@ func TestBackstopSweepPurgesAfterStaleNodeGrace(t *testing.T) {
 	}}
 	if n, err := late.Sweep(ctx); err != nil || n != 1 {
 		t.Fatalf("stale node survived dead-bound plus grace: n=%d err=%v", n, err)
+	}
+}
+
+func TestBackstopSweepSkipsMalformedNodeHeartbeat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	_, node, tenant := stagingSweepWorkspace(ctx, t, js)
+	start := time.Now()
+	if err := natsx.BeginStagingClaim(ctx, js, tenant, "session1", "th1", "claim1", start); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := node.Put(ctx, tenant, "th1", "outputs/stale", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVSandboxNodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heartbeat := []byte(`{"node":"node-a","capacity":1,"active":1,"sandboxes":[{"id":"session1","last_activity":"` + start.Format(time.RFC3339Nano) + `","expires_at":"` + start.Add(time.Hour).Format(time.RFC3339Nano) + `"}]}`)
+	if _, err := kv.Put(ctx, "node-a", heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	heartbeatEntry, err := kv.Get(ctx, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put(ctx, "node-b", []byte("not-json")); err != nil {
+		t.Fatal(err)
+	}
+	sweeper := &session.BackstopSweeper{JS: js, Leader: func() bool { return true }, Now: func() time.Time {
+		return heartbeatEntry.Created().Add(30*time.Second + 15*time.Minute)
+	}}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("malformed unrelated heartbeat blocked stale staging collection = %d, %v; want 1, nil", n, err)
+	}
+	stream, err := js.Stream(ctx, "OBJ_stage-"+tenant.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Split(staged.Staged.Staging, "/")[2]
+	if _, err := stream.GetLastMsgForSubject(ctx, "$O.stage-"+tenant.String()+".C."+id); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("stale staging chunks remain: %v", err)
 	}
 }
 
