@@ -934,6 +934,206 @@ func TestDeliverResultRetriesAfterPutAtExactQuota(t *testing.T) {
 	}
 }
 
+// crashFinalizeJS simulates one runtime crash in the window after the staged
+// finalize's workspace Put was acknowledged and before the staged chunks were
+// purged: from that Put on, every workspace metadata read fails until the
+// owner disarms the crash, as a restarted process would. Exactly one crash is
+// injected, so a republishing retry cannot pass as a second crash.
+type crashFinalizeJS struct {
+	jetstream.JetStream
+	crashed  atomic.Bool
+	injected atomic.Bool
+	copies   atomic.Int64
+}
+
+func (j *crashFinalizeJS) CreateOrUpdateObjectStore(ctx context.Context, cfg jetstream.ObjectStoreConfig) (jetstream.ObjectStore, error) {
+	store, err := j.JetStream.CreateOrUpdateObjectStore(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(cfg.Bucket, "ws-") {
+		return store, nil
+	}
+	return &crashFinalizeStore{ObjectStore: store, owner: j}, nil
+}
+
+type crashFinalizeStore struct {
+	jetstream.ObjectStore
+	owner *crashFinalizeJS
+}
+
+// Put counts the finalize copy by the staging-source metadata only it carries,
+// and crashes the process behind the first acknowledged copy.
+func (s *crashFinalizeStore) Put(ctx context.Context, meta jetstream.ObjectMeta, r io.Reader) (*jetstream.ObjectInfo, error) {
+	info, err := s.ObjectStore.Put(ctx, meta, r)
+	if err == nil && meta.Metadata["ar-staged-source"] != "" {
+		s.owner.copies.Add(1)
+		if s.owner.injected.CompareAndSwap(false, true) {
+			s.owner.crashed.Store(true)
+		}
+	}
+	return info, err
+}
+
+func (s *crashFinalizeStore) GetInfo(ctx context.Context, name string, opts ...jetstream.GetObjectInfoOpt) (*jetstream.ObjectInfo, error) {
+	if s.owner.crashed.Load() {
+		return nil, errors.New("injected crash after the workspace finalize Put")
+	}
+	return s.ObjectStore.GetInfo(ctx, name, opts...)
+}
+
+// liveVersions counts the reader-visible records an object store holds under
+// one name: the rollup metadata subject keeps one, and a second finalize Put
+// of the same name must never appear.
+func liveVersions(ctx context.Context, t *testing.T, store jetstream.ObjectStore, name string) int {
+	t.Helper()
+	infos, err := store.List(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoObjectsFound) {
+		t.Fatalf("List workspace objects: %v", err)
+	}
+	live := 0
+	for _, info := range infos {
+		if info.Name == name {
+			live++
+		}
+	}
+	return live
+}
+
+func readDeliveryValue(ctx context.Context, t *testing.T, store *natsx.SealedStore, tenant tenancy.Key, thread, name, want string) {
+	t.Helper()
+	rc, err := store.Get(ctx, tenant, thread, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	if err == nil {
+		err = rc.Close()
+	}
+	if err != nil || string(got) != want {
+		t.Fatalf("read workspace object = %q, %v; want %q", got, err, want)
+	}
+}
+
+// TestDeliverResultSurvivesCrashAfterFinalizePut pins the crash window between
+// the workspace Put of a staged finalize and the staged chunk purge. The crash
+// leaves exactly one visible workspace version and complete reads; a retry of
+// the same DeliverResult converges with no second Put, no second quota slot
+// (the per-claim object bound is 1) and the staging purged.
+func TestDeliverResultSurvivesCrashAfterFinalizePut(t *testing.T) {
+	t.Setenv("STAGING_MAX_BYTES", "1048576")
+	t.Setenv("STAGING_MAX_OBJECTS", "1")
+	faults := &crashFinalizeJS{}
+	w := newDeliveryWorld(t, func(o *session.Object) {
+		faults.JetStream = o.JS
+		o.JS = faults
+	})
+	done := w.start("sleep 30")
+	a := w.waitPending()
+	core, err := natsx.WorkspaceBucket(w.ctx, w.js, a.TenantKey, w.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, wrapped, err := core.ThreadKey(w.ctx, a.Thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(w.ctx, w.js, a.TenantKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := base.WithSessionKey(a.Thread, a.ClaimID, dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "outputs/s1/crash-window.log"
+	const payload = "crashed output"
+	info, err := view.Put(w.ctx, a.TenantKey, a.Thread, name, strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedID := strings.Split(info.Staged.Staging, "/")[2]
+	result := proto.Result{
+		V: proto.ProtocolVersion, Kind: proto.ResultCommand, NodeID: "n1", SessionID: w.sid,
+		CommandID: a.CommandID, FullOutputKey: name, Staged: info.Staged,
+	}
+	caller := signedAs(&w.ing, callerauth.RoleBridge)
+	err = session.CallDeliverResult(w.ctx, caller, "crash-window", w.sid, "n1", result)
+	if err == nil {
+		t.Fatal("delivery survived the injected crash after the workspace Put")
+	}
+	wantStatus(t, err, http.StatusServiceUnavailable)
+	if current := w.state(); current.CommandID != a.CommandID {
+		t.Fatalf("crashed finalize changed the pending command: %+v", current)
+	}
+
+	// Crash state: the acknowledged copy is the one visible workspace version
+	// and decrypts completely for a reader, while the staged chunks survive.
+	wsRaw, err := w.js.ObjectStore(w.ctx, "ws-"+a.TenantKey.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashed, err := wsRaw.GetInfo(w.ctx, name)
+	if err != nil || crashed.Deleted {
+		t.Fatalf("crashed finalize left no visible object: %+v, %v", crashed, err)
+	}
+	if live := liveVersions(w.ctx, t, wsRaw, name); live != 1 {
+		t.Fatalf("visible versions after the crash = %d, want 1", live)
+	}
+	readDeliveryValue(w.ctx, t, core, a.TenantKey, a.Thread, name, payload)
+	if copies := faults.copies.Load(); copies != 1 {
+		t.Fatalf("finalize copies after the crash = %d, want 1", copies)
+	}
+	stageStream, err := w.js.Stream(w.ctx, "OBJ_stage-"+a.TenantKey.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageStream.GetLastMsgForSubject(w.ctx, "$O.stage-"+a.TenantKey.String()+".C."+stagedID); err != nil {
+		t.Fatalf("staged chunks did not survive the crash: %v", err)
+	}
+
+	// The restarted process redelivers the same result and the same key.
+	faults.crashed.Store(false)
+	if err := session.CallDeliverResult(w.ctx, caller, "crash-window", w.sid, "n1", result); err != nil {
+		t.Fatalf("same-key retry after the crash window: %v", err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("delivered command: %v", got.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the retried result did not release the waiting command")
+	}
+
+	// Convergence: no second Put (same NUID and chunks), no leaked staging,
+	// and still exactly one complete visible version.
+	if copies := faults.copies.Load(); copies != 1 {
+		t.Fatalf("retry republished the workspace object: finalize copies = %d, want 1", copies)
+	}
+	final, err := wsRaw.GetInfo(w.ctx, name)
+	if err != nil || final.Deleted {
+		t.Fatalf("retry lost the visible object: %+v, %v", final, err)
+	}
+	if final.NUID != crashed.NUID {
+		t.Fatalf("retry rewrote the object: NUID %s, want the crashed copy's %s", final.NUID, crashed.NUID)
+	}
+	if live := liveVersions(w.ctx, t, wsRaw, name); live != 1 {
+		t.Fatalf("visible versions after the retry = %d, want 1", live)
+	}
+	readDeliveryValue(w.ctx, t, core, a.TenantKey, a.Thread, name, payload)
+	wsStream, err := w.js.Stream(w.ctx, "OBJ_ws-"+a.TenantKey.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wsStream.GetLastMsgForSubject(w.ctx, "$O.ws-"+a.TenantKey.String()+".C."+crashed.NUID); err != nil {
+		t.Fatalf("retry discarded the acknowledged copy's chunks: %v", err)
+	}
+	if _, err := stageStream.GetLastMsgForSubject(w.ctx, "$O.stage-"+a.TenantKey.String()+".C."+stagedID); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("staged chunks survived the retry: %v", err)
+	}
+}
+
 // TestDeliverResultRejectsWrongStagedDigest proves the gate finalizes a staged
 // object only after authenticating its chunks against the result's digest.
 func TestDeliverResultRejectsWrongStagedDigest(t *testing.T) {
