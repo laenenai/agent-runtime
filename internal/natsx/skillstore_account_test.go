@@ -13,6 +13,25 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
+// TestRuntimeSkillsCannotDeleteSkillBucket proves that the production skill
+// identity cannot remove a tenant's whole bucket. Outside deletion is an
+// administrative operation, not part of the skill store's runtime permissions.
+func TestRuntimeSkillsCannotDeleteSkillBucket(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	js, err := jetstream.New(dev.Connect(t, testenv.SkillStoreUser))
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	if _, err := natsx.SkillBucket(ctx, js, tenantKeyT1, testKeys(t)); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	assertPublishDenied(t, dev, testenv.SkillStoreUser,
+		"$JS.API.STREAM.DELETE.OBJ_"+natsx.SkillBucketName(tenantKeyT1))
+}
+
 // TestSkillStoreAccountDevConfig (R3 Task 15, owner decision on I6) runs the
 // real dev nats.conf. The skill store lives in its own SKILLS account, whose
 // only user is runtime-skills: that user can do the store's whole job, and no
