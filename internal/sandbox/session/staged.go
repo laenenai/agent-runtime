@@ -45,7 +45,7 @@ func (o *Object) finalizeResult(ctx context.Context, a Assignment, r proto.Resul
 // outages stay ordinary errors and remain retryable.
 func stagedFailure(err error) error {
 	for _, target := range []error{
-		errStagedResult, natsx.ErrObjectDigest, natsx.ErrInvalidID,
+		errStagedResult, natsx.ErrObjectDigest, natsx.ErrStagingQuota, natsx.ErrInvalidID,
 		natsx.ErrInvalidObjectName, natsx.ErrTenantMismatch, natsx.ErrThreadMismatch,
 		natsx.ErrWorkspaceKeyMismatch,
 	} {

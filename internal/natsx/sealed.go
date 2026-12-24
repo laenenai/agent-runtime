@@ -140,6 +140,7 @@ type SealedStore struct {
 	generation string
 	dek        keyring.DEK
 	wrapped    keyring.WrappedDEK
+	staging    StagingLimits
 
 	mu   sync.Mutex
 	keys map[string]threadKey
@@ -171,16 +172,25 @@ func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key,
 	name := workspaceBucketPrefix + k.String()
 	var store jetstream.ObjectStore
 	var err error
+	limits, err := StagingLimitsFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	if km != nil {
-		// The core owns the bucket's lifecycle, including its retention.
+		// The core owns the bucket's lifecycle, retention and disk ceiling.
 		ttl, terr := WorkspaceTTLFromEnv()
 		if terr != nil {
 			return nil, terr
 		}
+		maxBytes, terr := WorkspaceMaxBytesFromEnv()
+		if terr != nil {
+			return nil, terr
+		}
 		store, err = js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{
-			Bucket:  name,
-			TTL:     ttl,
-			Storage: jetstream.FileStorage,
+			Bucket:   name,
+			TTL:      ttl,
+			MaxBytes: maxBytes,
+			Storage:  jetstream.FileStorage,
 		})
 	} else {
 		// A node may only open what the core created, and it has no business
@@ -190,7 +200,7 @@ func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key,
 	if err != nil {
 		return nil, fmt.Errorf("natsx: open bucket %s: %w", name, err)
 	}
-	return &SealedStore{js: js, store: store, bucket: name, tenant: k, km: km, keys: make(map[string]threadKey)}, nil
+	return &SealedStore{js: js, store: store, bucket: name, tenant: k, km: km, staging: limits, keys: make(map[string]threadKey)}, nil
 }
 
 // IsWorkspaceBucket reports whether name is a tenant's workspace object
@@ -210,7 +220,7 @@ func (s *SealedStore) WithThreadKey(thread string, dek keyring.DEK, wrapped keyr
 	}
 	return &SealedStore{
 		js: s.js, store: s.store, bucket: s.bucket,
-		tenant: s.tenant, thread: thread, dek: dek, wrapped: wrapped,
+		tenant: s.tenant, thread: thread, dek: dek, wrapped: wrapped, staging: s.staging,
 	}, nil
 }
 

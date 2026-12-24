@@ -5,11 +5,15 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,7 +28,84 @@ const (
 	workspaceChunkSize  = 128 * 1024
 	maxStagedChunks     = 1 << 20
 	stagedVerifyTimeout = 30 * time.Second
+
+	// DefaultStagingMaxBytes bounds one claim's sealed staging bytes.
+	DefaultStagingMaxBytes = uint64(1 << 30)
+	// DefaultStagingMaxObjects bounds one claim's immutable chunk bodies.
+	DefaultStagingMaxObjects = 64
+	// DefaultStagingMaxAge bounds metadata-less chunks left by failed nodes.
+	DefaultStagingMaxAge = time.Hour
+	// DefaultWorkspaceMaxBytes is the NATS-level per-tenant disk ceiling.
+	DefaultWorkspaceMaxBytes = int64(10 << 30)
 )
+
+// StagingLimits bounds one session's chunks and the age of unreferenced chunks.
+type StagingLimits struct {
+	MaxBytes   uint64
+	MaxObjects int
+	MaxAge     time.Duration
+}
+
+// StagingLimitsFromEnv reads STAGING_MAX_BYTES, STAGING_MAX_OBJECTS and
+// STAGING_ORPHAN_MAX_AGE. Byte counts are integers; the age is a Go duration.
+func StagingLimitsFromEnv() (StagingLimits, error) {
+	limits := StagingLimits{MaxBytes: DefaultStagingMaxBytes, MaxObjects: DefaultStagingMaxObjects, MaxAge: DefaultStagingMaxAge}
+	var err error
+	if limits.MaxBytes, err = positiveEnvUint("STAGING_MAX_BYTES", limits.MaxBytes); err != nil {
+		return StagingLimits{}, err
+	}
+	objects, err := positiveEnvBytes("STAGING_MAX_OBJECTS", int64(limits.MaxObjects))
+	if err != nil {
+		return StagingLimits{}, err
+	}
+	limits.MaxObjects = int(objects)
+	if raw := os.Getenv("STAGING_ORPHAN_MAX_AGE"); raw != "" {
+		limits.MaxAge, err = time.ParseDuration(raw)
+		if err != nil {
+			return StagingLimits{}, fmt.Errorf("natsx: STAGING_ORPHAN_MAX_AGE: %w", err)
+		}
+		if limits.MaxAge <= 0 {
+			return StagingLimits{}, errors.New("natsx: STAGING_ORPHAN_MAX_AGE must be positive")
+		}
+	}
+	return limits, nil
+}
+
+// WorkspaceMaxBytesFromEnv reads WORKSPACE_MAX_BYTES, the underlying
+// ws-* stream's discard-new byte ceiling.
+func WorkspaceMaxBytesFromEnv() (int64, error) {
+	return positiveEnvBytes("WORKSPACE_MAX_BYTES", DefaultWorkspaceMaxBytes)
+}
+
+func positiveEnvUint(name string, fallback uint64) (uint64, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("natsx: %s: %w", name, err)
+	}
+	if value == 0 {
+		return 0, fmt.Errorf("natsx: %s must be positive", name)
+	}
+	return value, nil
+}
+
+func positiveEnvBytes(name string, fallback int64) (int64, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("natsx: %s: %w", name, err)
+	}
+	if value <= 0 {
+		return 0, fmt.Errorf("natsx: %s must be positive", name)
+	}
+	return value, nil
+}
 
 // StagedObject identifies the immutable chunk set behind a node result. Digest
 // is JetStream's native SHA-256 over the sealed bytes. PlaintextBytes is only a
@@ -42,6 +123,10 @@ type StagedObject struct {
 // by a node result. It carries neither the digest nor any object content.
 var ErrObjectDigest = errors.New("natsx: staged object digest does not match")
 
+// ErrStagingQuota refuses a result after its claim exceeded the runtime's
+// staging byte or object bound. It carries no object name or chunk content.
+var ErrStagingQuota = errors.New("natsx: staged object quota exceeded")
+
 type chunkWriter struct {
 	ctx     context.Context
 	js      jetstream.JetStream
@@ -53,11 +138,37 @@ type chunkWriter struct {
 	staging string
 }
 
+func stagingSessionTag(thread, generation string) string {
+	digest := sha256.Sum256([]byte(thread + "\x00" + generation))
+	return hex.EncodeToString(digest[:8])
+}
+
+func stagingID(thread, generation string) string {
+	return stagingSessionTag(thread, generation) + "_" + nuid.Next()
+}
+
+func validStagingID(thread, generation, id string) bool {
+	tag, ok := StagingSessionKey(id)
+	return ok && tag == stagingSessionTag(thread, generation)
+}
+
+// StagingSessionKey returns the non-reversible claim tag embedded in a staged
+// chunk ID. The sweep aggregates those tags without logging a thread or claim.
+func StagingSessionKey(id string) (string, bool) {
+	if len(id) != 16+1+22 || id[16] != '_' || !ValidID(id) {
+		return "", false
+	}
+	if _, err := hex.DecodeString(id[:16]); err != nil {
+		return "", false
+	}
+	return id[:16], true
+}
+
 func (s *SealedStore) stageChunks(ctx context.Context, r io.Reader) (*StagedObject, error) {
 	if s.generation == "" {
 		return nil, fmt.Errorf("natsx: workspace generation: %w", ErrInvalidID)
 	}
-	id := nuid.Next()
+	id := stagingID(s.thread, s.generation)
 	w := &chunkWriter{
 		ctx: ctx, js: s.js, subject: "$O." + s.bucket + ".C." + id, buf: make([]byte, 0, workspaceChunkSize),
 		hash: sha256.New(), staging: s.thread + "/" + s.generation + "/" + id,
@@ -121,7 +232,7 @@ func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key,
 		return err
 	}
 	parts := strings.Split(staged.Staging, "/")
-	if generation == "" || !ValidID(generation) || len(parts) != 3 || parts[0] != thread || parts[1] != generation || !ValidID(parts[2]) {
+	if generation == "" || !ValidID(generation) || len(parts) != 3 || parts[0] != thread || parts[1] != generation || !validStagingID(thread, generation, parts[2]) {
 		return fmt.Errorf("natsx: staged object generation: %w", ErrInvalidID)
 	}
 	if staged.PlaintextBytes < 0 || staged.Chunks > maxStagedChunks {
@@ -133,6 +244,9 @@ func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key,
 	}
 	if published {
 		return s.cleanupSuperseded(ctx, staged.Staging)
+	}
+	if err := s.checkStagingQuota(ctx, thread, generation, staged); err != nil {
+		return err
 	}
 	if err := s.verifyChunks(ctx, s.bucket, parts[2], staged); err != nil {
 		if errors.Is(err, ErrObjectDigest) {
@@ -151,6 +265,33 @@ func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key,
 		return err
 	}
 	return s.publishStaged(ctx, thread, staged, parts[2])
+}
+
+// checkStagingQuota counts the claim's live immutable bodies before accepting
+// another. The staging sweep independently accounts for abandoned chunk sets.
+func (s *SealedStore) checkStagingQuota(ctx context.Context, thread, generation string, staged *StagedObject) error {
+	limitBytes, limitObjects := s.staging.MaxBytes, s.staging.MaxObjects
+	infos, err := s.store.List(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoObjectsFound) {
+		return fmt.Errorf("natsx: list staged objects for quota: %w", err)
+	}
+	prefix := thread + "/" + generation + "/"
+	usedBytes := uint64(0)
+	usedObjects := 0
+	for _, info := range infos {
+		if info.Deleted || !strings.HasPrefix(info.Name, prefix) || info.Metadata[metadataStaged] != "1" {
+			continue
+		}
+		usedObjects++
+		if usedBytes > limitBytes || info.Size > limitBytes-usedBytes {
+			return ErrStagingQuota
+		}
+		usedBytes += info.Size
+	}
+	if usedObjects >= limitObjects || staged.CipherBytes > limitBytes-usedBytes {
+		return ErrStagingQuota
+	}
+	return nil
 }
 
 // stagedIsCurrent reports whether name already points at a metadata-bearing
@@ -424,10 +565,18 @@ func (s *SealedStore) cleanupSuperseded(ctx context.Context, staging string) err
 func (s *SealedStore) discardStaged(ctx context.Context, name, bucket, id string) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_ = s.store.Delete(ctx, name)
-	if id != "" {
-		if stream, err := s.js.Stream(ctx, "OBJ_"+bucket); err == nil {
-			_ = stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+bucket+".C."+id))
-		}
+	if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+		slog.Warn("natsx: staged metadata cleanup failed; sweep will retry", "reason", "nats")
+	}
+	if id == "" {
+		return
+	}
+	stream, err := s.js.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		slog.Warn("natsx: staged chunk cleanup failed; sweep will retry", "reason", "nats")
+		return
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+bucket+".C."+id)); err != nil {
+		slog.Warn("natsx: staged chunk purge failed; sweep will retry", "reason", "nats")
 	}
 }

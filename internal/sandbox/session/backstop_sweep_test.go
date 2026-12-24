@@ -1,11 +1,13 @@
 package session_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -559,5 +561,130 @@ func TestIsBackstopArchive(t *testing.T) {
 		if got := session.IsBackstopArchive(name); got != want {
 			t.Errorf("IsBackstopArchive(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+func TestBackstopSweepPurgesOrphanStagingChunks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"}); err != nil {
+		t.Fatal(err)
+	}
+	const subject = "$O.ws-tenantA.C.orphanednuid12345678901"
+	if _, err := js.Publish(ctx, subject, []byte("orphaned chunk")); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.Stream(ctx, "OBJ_ws-tenantA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	young := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxAge: time.Hour, Now: time.Now,
+	}
+	if n, err := young.Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("young staging sweep = %d, %v; want 0, nil", n, err)
+	}
+	old := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxAge: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := old.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("orphan staging sweep = %d, %v; want 1, nil", n, err)
+	}
+	if _, err := stream.GetLastMsgForSubject(ctx, subject); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("orphan chunks remain: %v", err)
+	}
+}
+
+func TestBackstopSweepEnforcesStagingObjectQuota(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"orphanednuid12345678901", "orphanednuid12345678902"} {
+		if _, err := js.Publish(ctx, "$O.ws-tenantA.C."+id, []byte("orphaned chunk")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, StagingMaxObjects: 1,
+		StagingMaxAge: 24 * time.Hour, Now: time.Now,
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 2 {
+		t.Fatalf("over-quota staging sweep = %d, %v; want both chunk sets purged", n, err)
+	}
+}
+
+type purgeFaultJS struct {
+	jetstream.JetStream
+	stream *purgeFaultStream
+}
+
+func (j *purgeFaultJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := j.JetStream.Stream(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if j.stream == nil {
+		j.stream = &purgeFaultStream{Stream: stream}
+	}
+	j.stream.Stream = stream
+	return j.stream, nil
+}
+
+type purgeFaultStream struct {
+	jetstream.Stream
+	fail  bool
+	calls int
+}
+
+func (s *purgeFaultStream) Purge(ctx context.Context, opts ...jetstream.StreamPurgeOpt) error {
+	s.calls++
+	if s.fail {
+		s.fail = false
+		return errors.New("injected staging purge failure")
+	}
+	return s.Stream.Purge(ctx, opts...)
+}
+
+func TestBackstopSweepRetriesFailedStagingPurge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"}); err != nil {
+		t.Fatal(err)
+	}
+	const subject = "$O.ws-tenantA.C.orphanednuid12345678901"
+	const payload = "payload-that-must-not-be-logged"
+	if _, err := js.Publish(ctx, subject, []byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	faults := &purgeFaultJS{JetStream: js}
+	now := func() time.Time { return time.Now().Add(2 * time.Hour) }
+	sweeper := &session.BackstopSweeper{
+		JS: faults, Leader: func() bool { return true }, StagingMaxAge: time.Hour, Now: now,
+	}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	faults.stream = &purgeFaultStream{fail: true}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("failed purge = %d, %v; want 0, nil", n, err)
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("retry purge = %d, %v; want 1, nil", n, err)
+	}
+	if faults.stream.calls != 2 {
+		t.Fatalf("purge calls = %d, want failure plus retry", faults.stream.calls)
+	}
+	if !strings.Contains(logs.String(), "staging chunk purge failed") || !strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("purge failure was not reported at WARN: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), payload) {
+		t.Fatalf("purge log contains chunk payload: %s", logs.String())
 	}
 }

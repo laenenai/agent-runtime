@@ -83,6 +83,12 @@ type BackstopSweeper struct {
 	MaxObjectsPerBucket int
 	Budget              time.Duration
 	Interval            time.Duration
+	// StagingMaxBytes and StagingMaxObjects bound unreferenced chunks per
+	// claim tag. StagingMaxAge expires metadata-less chunk sets. Zero values
+	// use the STAGING_* environment configuration and its package defaults.
+	StagingMaxBytes   uint64
+	StagingMaxObjects int
+	StagingMaxAge     time.Duration
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 	// Errors counts failed per-bucket operations. Its zero value discards them.
@@ -119,7 +125,21 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 	if maxAge <= 0 {
 		maxAge = BackstopMaxAge()
 	}
-	cutoff := now().Add(-maxAge)
+	current := now()
+	cutoff := current.Add(-maxAge)
+	staging, err := natsx.StagingLimitsFromEnv()
+	if err != nil {
+		return 0, fmt.Errorf("session: staging sweep limits: %w", err)
+	}
+	if s.StagingMaxBytes > 0 {
+		staging.MaxBytes = s.StagingMaxBytes
+	}
+	if s.StagingMaxObjects > 0 {
+		staging.MaxObjects = s.StagingMaxObjects
+	}
+	if s.StagingMaxAge > 0 {
+		staging.MaxAge = s.StagingMaxAge
+	}
 	maxDeletes := orDefaultInt(s.MaxDeletes, BackstopSweepMaxDeletes)
 	maxBuckets := orDefaultInt(s.MaxBuckets, BackstopSweepMaxBuckets)
 	maxObjects := orDefaultInt(s.MaxObjectsPerBucket, BackstopSweepMaxObjectsPerBucket)
@@ -167,7 +187,9 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 				s.bucketCursor = next
 				continue
 			}
-			s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted)
+			if s.sweepBucket(ctx, bucket, store, cutoff, maxObjects, maxDeletes, &deleted) {
+				s.sweepStagingBucket(ctx, bucket, store, current, staging, maxObjects, maxDeletes, &deleted)
+			}
 			attempted++
 			s.bucketCursor = next
 		}
@@ -184,12 +206,15 @@ func (s *BackstopSweeper) Sweep(ctx context.Context) (int, error) {
 // per-bucket fallback resumes by sequence instead of re-listing every pass.
 // After a full cycle it starts over so young backstops age into deletion.
 // Unfinished work keeps its object cursor; the outer bucket cursor advances
-// independently so one busy bucket cannot starve its peers.
-func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store jetstream.ObjectStore, cutoff time.Time, maxObjects, maxDeletes int, deleted *int) {
+// independently so one busy bucket cannot starve its peers. A false result
+// suppresses the staging scan: an unhealthy metadata pass cannot prove that a
+// chunk is unreferenced, even if the injected ObjectStore view disagrees.
+func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store jetstream.ObjectStore, cutoff time.Time, maxObjects, maxDeletes int, deleted *int) (healthy bool) {
+	healthy = true
 	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
-		return
+		return false
 	}
 	if s.objectCursor == nil {
 		s.objectCursor = make(map[string]uint64)
@@ -207,7 +232,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	consumer, err := stream.CreateConsumer(ctx, config)
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-		return
+		return false
 	}
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backstopConsumerCleanupTimeout)
@@ -219,7 +244,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	batch, err := consumer.Fetch(maxObjects, jetstream.FetchContext(fetchCtx))
 	if err != nil {
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
-		return
+		return false
 	}
 	received := 0
 	retry := false
@@ -237,6 +262,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 		metadata, err := msg.Metadata()
 		if err != nil {
 			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			healthy = false
 			stopping = true
 			stopFetch()
 			continue
@@ -246,6 +272,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 			// A malformed metadata entry cannot be acted on. Count and skip it
 			// instead of letting one poison record strand this bucket forever.
 			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			healthy = false
 			s.objectCursor[bucket] = metadata.Sequence.Stream + 1
 			continue
 		}
@@ -272,6 +299,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 				}
 				if err != nil {
 					s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+					healthy = false
 					stopping = true
 					stopFetch()
 					continue
@@ -279,6 +307,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 				if !body.Deleted {
 					if err := store.Delete(ctx, body.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 						s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+						healthy = false
 						stopping = true
 						stopFetch()
 						continue
@@ -291,6 +320,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 			purged, err := s.purgeDeletedBodyChunks(ctx, bucket, nuid)
 			if err != nil {
 				s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+				healthy = false
 				stopping = true
 				stopFetch()
 				continue
@@ -302,6 +332,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 		}
 		if err := store.Delete(ctx, info.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+			healthy = false
 			stopping = true
 			stopFetch()
 			continue
@@ -309,6 +340,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 		if linked {
 			if err := store.Delete(ctx, info.Opts.Link.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 				s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+				healthy = false
 				stopping = true
 				stopFetch()
 				continue
@@ -318,6 +350,7 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	}
 	if err := batch.Error(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+		healthy = false
 	}
 	if received >= maxObjects {
 		// An exactly full batch may have successors. Confirm an empty fetch
@@ -326,6 +359,147 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	}
 	if !retry {
 		s.objectCursor[bucket] = 0
+	}
+	return healthy
+}
+
+type stagingChunkUsage struct {
+	session string
+	bytes   uint64
+	latest  time.Time
+}
+
+// sweepStagingBucket scans chunk subjects, not object metadata. A chunk is
+// considered unreferenced only after a complete metadata list and a complete
+// bounded chunk scan; an error or truncated scan deletes nothing.
+func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string, store jetstream.ObjectStore,
+	now time.Time, limits natsx.StagingLimits, maxMessages, maxDeletes int, deleted *int,
+) {
+	if *deleted >= maxDeletes || ctx.Err() != nil {
+		return
+	}
+	infos, err := store.List(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoObjectsFound) {
+		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+		return
+	}
+	referenced := make(map[string]struct{}, len(infos))
+	for _, info := range infos {
+		if !info.Deleted && (info.Opts == nil || info.Opts.Link == nil) && natsx.ValidID(info.NUID) {
+			referenced[info.NUID] = struct{}{}
+		}
+	}
+	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepOpenBucket)
+		return
+	}
+	consumer, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		DeliverPolicy: jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckNonePolicy,
+		FilterSubject: fmt.Sprintf("$O.%s.C.>", bucket), MaxAckPending: maxMessages,
+		InactiveThreshold: 2 * backstopFetchMaxWait,
+	})
+	if err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+		return
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backstopConsumerCleanupTimeout)
+		defer cancel()
+		_ = stream.DeleteConsumer(cctx, consumer.CachedInfo().Name)
+	}()
+	fetchCtx, stopFetch := context.WithTimeout(ctx, backstopFetchMaxWait)
+	defer stopFetch()
+	batch, err := consumer.Fetch(maxMessages, jetstream.FetchContext(fetchCtx))
+	if err != nil {
+		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+		return
+	}
+	usage := make(map[string]*stagingChunkUsage)
+	received := 0
+	incomplete := false
+	prefix := fmt.Sprintf("$O.%s.C.", bucket)
+	for msg := range batch.Messages() {
+		received++
+		if received >= maxMessages {
+			incomplete = true
+			stopFetch()
+			continue
+		}
+		id, ok := strings.CutPrefix(msg.Subject(), prefix)
+		if !ok || id == "" || strings.Contains(id, ".") || !natsx.ValidID(id) {
+			incomplete = true
+			stopFetch()
+			continue
+		}
+		if _, live := referenced[id]; live {
+			continue
+		}
+		metadata, err := msg.Metadata()
+		if err != nil {
+			incomplete = true
+			stopFetch()
+			s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+			continue
+		}
+		entry := usage[id]
+		if entry == nil {
+			session, tagged := natsx.StagingSessionKey(id)
+			if !tagged {
+				session = "unscoped"
+			}
+			entry = &stagingChunkUsage{session: session}
+			usage[id] = entry
+		}
+		entry.bytes += uint64(len(msg.Data()))
+		if metadata.Timestamp.After(entry.latest) {
+			entry.latest = metadata.Timestamp
+		}
+	}
+	if err := batch.Error(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
+		incomplete = true
+	}
+	if incomplete || received == 0 {
+		return
+	}
+
+	type sessionUsage struct {
+		bytes   uint64
+		objects int
+	}
+	sessions := make(map[string]sessionUsage)
+	for _, entry := range usage {
+		u := sessions[entry.session]
+		u.bytes += entry.bytes
+		u.objects++
+		sessions[entry.session] = u
+	}
+	overQuota := make(map[string]bool)
+	for session, u := range sessions {
+		if u.bytes > limits.MaxBytes || u.objects > limits.MaxObjects {
+			overQuota[session] = true
+			slog.Warn("sandbox: security: staging quota exceeded during sweep",
+				"session", session, "objects", u.objects, "bytes", u.bytes)
+		}
+	}
+	ids := make([]string, 0, len(usage))
+	for id, entry := range usage {
+		if overQuota[entry.session] || entry.latest.Before(now.Add(-limits.MaxAge)) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if *deleted >= maxDeletes || ctx.Err() != nil {
+			return
+		}
+		if err := stream.Purge(ctx, jetstream.WithPurgeSubject(prefix+id)); err != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+			slog.Warn("sandbox: staging chunk purge failed; will retry", "reason", "nats")
+			continue
+		}
+		(*deleted)++
 	}
 }
 

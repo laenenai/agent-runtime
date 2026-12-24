@@ -105,6 +105,33 @@ for cleanup retries. Sealed reads use the same direct chunk iteration and
 validate size/digest at EOF, so nodes need no read-consumer deletion grant.
 Runtime deletes and sweeps remove both links and their bodies.
 
+### Staging storage bounds
+
+The runtime defaults are deliberately below the per-tenant ceiling: one claim may
+hold **1 GiB** of sealed chunks across at most **64 objects**, and a chunk set
+with no live metadata becomes eligible for deletion after **1 hour**. Finalize
+refuses a claim over either session bound. The hourly backstop scan also finds
+chunks by NUID, aggregates their non-reversible claim tag, reports over-quota
+sessions at WARN, and purges only a completely scanned, unreferenced set. A purge
+failure is logged at WARN and retried on the next pass; chunk contents, object
+names, tenant IDs and claims are never logged.
+
+Each `ws-*` JetStream stream has a separate **10 GiB** `max_bytes` ceiling with
+NATS's discard-new policy, so a node cannot consume unbounded disk before the
+sweeper runs. Operators can tune all four values without changing code:
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `STAGING_MAX_BYTES` | `1073741824` | Sealed staging bytes per claim. |
+| `STAGING_MAX_OBJECTS` | `64` | Immutable staged bodies per claim. |
+| `STAGING_ORPHAN_MAX_AGE` | `1h` | Minimum age before metadata-less chunks are purged. |
+| `WORKSPACE_MAX_BYTES` | `10737418240` | NATS-level maximum bytes in every `ws-*` stream. |
+
+Keep the tenant ceiling above the expected number of concurrent claims times
+`STAGING_MAX_BYTES`; runtime-side opens apply a lowered ceiling to an existing
+bucket. `WORKSPACE_TTL` remains the normal retention control and is independent
+of the disk ceiling.
+
 ## Default-deny coverage and unavoidable residuals
 
 `TestKeysAccountDeniesNodesAndBridge` creates every static and dynamic KEYS
@@ -137,12 +164,15 @@ The remaining wildcard boundary is smaller than before:
 
 ## Development/test-only identities
 
-`skills-test-admin` and `keys-reset` exist only in `deploy/dev/nats/nats.conf`.
-The first simulates outside deletion of a skill bucket; the second lets the dev
-reset list and delete every KEYS stream so no key, replay or held state survives
-a reset. **Do not issue either identity in production.** `runtime-skills` has no
-stream-delete grant; `TestRuntimeSkillsCannotDeleteSkillBucket` guards that
-boundary. Production deletion remains runtime-owned, bounded and resource-local.
+`skills-test-admin`, `core-reset`, `keys-reset` and `skills-reset` exist only in
+`deploy/dev/nats/nats.conf`. The first simulates outside deletion of a skill
+bucket; the three reset identities can list and delete streams only in their
+respective CORE, KEYS and SKILLS accounts, so no work, key, replay, held or skill
+state survives a dev reset. `apigw` and `runtime-skills` retain their narrower
+service grants. **Do not issue any of these identities in production; the lab
+config must not contain the reset identities.**
+`TestResetAdminsAreDevOnlyAndServicesStayNarrow` guards those boundaries.
+Production deletion remains runtime-owned, bounded and resource-local.
 
 ## Future-stream guard
 
