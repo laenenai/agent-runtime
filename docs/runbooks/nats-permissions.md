@@ -24,6 +24,48 @@ NATS match whole tokens, never a prefix inside a token.
 - Every identity subscribes only to `_INBOX.<identity>.>` for API replies plus
   the application subscriptions listed below. Inbox *publish* is not needed.
 
+## Accounts
+
+`KEYS` contains authority, key material, replay guards and decision/idempotency
+records. `CORE` contains work data. The existing `SKILLS` account remains the
+separate work-data boundary for shared skill bundles. There are no account
+exports or imports. Nodes and the bridge have no KEYS identity. Besides the
+three identities named in the task, `artctl-keys` and `toolgw-keys` are required
+to preserve their existing issuer-writer and controls-reader operations.
+
+| NATS stream / bucket | Owner and users | Placement | Why |
+|---|---|---|---|
+| `RUN_EVENTS` | `natsx`; runtime/apigw writers, apigw reader | CORE | Run event work data. |
+| `AUDIT_EVENTS` | `natsx`; runtime/apigw writers | CORE | Audit work data, not an authorization or replay decision. |
+| `SANDBOX_SESSIONS` | `natsx`; runtime writer, nodes consume | CORE | Sandbox work queue. |
+| `SANDBOX_RESULTS` | `natsx`; node writers, runtime/bridge readers | CORE | Sandbox result work data. |
+| `controls` (`KV_controls`) | `appcontrols`/`controls`; apigw writes, runtime/toolgw/gatewayctl read | KEYS | Authoritative kill switches. |
+| `app_cancels` (`KV_app_cancels`) | `appcontrols`; runtime writes, apigw/toolgw/gatewayctl read | KEYS | Authoritative cancel decisions. |
+| `threadends` (`KV_threadends`) | `appcontrols`; runtime/apigw | KEYS | Permanent end-thread replay guard. |
+| `issuers` (`KV_issuers`) | `appauth`; artctl writes, runtime/apigw/toolgw read | KEYS | Issuer signing/JWKS registry. |
+| `sandbox_nodes` (`KV_sandbox_nodes`) | `natsx`/node daemon; runtime owns, nodes heartbeat | CORE | Ephemeral node presence work data. |
+| `tool_providers` (`KV_tool_providers`) | `toolgw`; artctl writes, toolgw reads | CORE | Provider work configuration; no key, signature or replay decision is stored. |
+| `model_catalog` (`KV_model_catalog`) | `modelcatalog`; runtime writes, apigw reads | CORE | Deployment catalog work data. |
+| `watch-leases` (`KV_watch-leases`) | `apigw`; apigw only | CORE | Short-lived stream ownership lease; it cannot authorize or replay a decision. |
+| `runs`, `runs_live` (`KV_runs`, `KV_runs_live`) | `runrecord`; runtime/apigw | KEYS | Run/control authority plus the `appmjti` idempotency index and derived live decisions. |
+| `approvals`, `approvals_live` (`KV_approvals`, `KV_approvals_live`) | `approvalstate`; runtime/apigw | KEYS | Authoritative approval records/decisions and derived live decisions. |
+| `cmdjournal` (`KV_cmdjournal`) | `cmdjournal`; runtime/apigw | KEYS | Sealed applied-command journal used for restore replay. |
+| `token_jti` (`KV_token_jti`) | `authn`; apigw | KEYS | App-token replay cache. |
+| `caller_jti` (`KV_caller_jti`) | `callerauth`; runtime | KEYS | Signed-caller replay cache. |
+| `ops_leases` (`KV_ops_leases`) | `opsgauges`; runtime | KEYS | CAS singleton ownership for repair decisions; conservatively treated as authority. |
+| `signal_backlog` (`KV_signal_backlog`) | `runsignals`; runtime | CORE | Telemetry/backlog work index; no signal body or authorization decision. |
+| `threadkeys-*` (`KV_threadkeys-*`) | `runkeys`; runtime/apigw | KEYS | Wrapped thread/run key material. |
+| `heldclaim-*` (`KV_heldclaim-*`) | `heldstate`; runtime/apigw | KEYS | Exactly-once continuation claim/replay guard. |
+| `held-*` (`OBJ_held-*`) | `heldstate`; runtime/apigw | KEYS | Sealed held state carrying continuation authority and wrapped run keys. |
+| `ws-*` (`OBJ_ws-*`) | `natsx`; runtime/apigw, nodes chunk-only | CORE | Sealed uploads, archives, tool output and exports are work data. |
+| `skills-*` (`OBJ_skills-*`) | `natsx` skill store; runtime-skills | SKILLS | Sealed skill work data, behind its pre-existing dedicated account. |
+| `walk`, `slow`, `future`, `FUTURE_X`, `KV_future` | Test fixtures only; test-local administrators | Ephemeral test account | Negative/default-deny and walker fixtures, never deployment resources. |
+
+Thread settings (including sensitivity policy) are Restate virtual-object state,
+not a NATS stream/KV/object bucket, so there is no NATS inventory row to move.
+Signing private keys and the dev issuer's JWKS files likewise are not stored in
+NATS; the issuer registry above is the NATS-resident signing material.
+
 ## Inventory
 
 | Identity | Core publish / subscribe beyond its inbox | JetStream API actually used | Positive dev-config coverage |
