@@ -12,6 +12,7 @@ Short, immutable records of decisions that shape agent-runtime. A later ADR can 
 | [0006](0006-app-tools.md) | App tools: apps host their own tools, reached through toolgw; agents suggest, people accept | Proposed |
 | [0007](0007-web-session-connections.md) | Web-session connections as a later feature | Accepted (later direction) |
 | [0008](0008-restate-nats-kv-otel.md) | Restate for durable execution, NATS KV for watched control state, OpenTelemetry for metrics | Accepted |
+| [0009](0009-clean-vm-per-active-execution-segment.md) | Clean VM per active execution segment; archive and destroy at terminal endings and approval holds | Accepted |
 
 ## The rule
 
