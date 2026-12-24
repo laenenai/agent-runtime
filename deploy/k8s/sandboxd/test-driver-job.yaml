@@ -25,8 +25,15 @@ spec:
         - name: guest-images
           image: zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0
           imagePullPolicy: IfNotPresent
+          # The root-owned hostPath needs uid 0 for this copy, not privilege.
           securityContext:
-            privileged: true
+            privileged: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
           volumeMounts:
             - name: state
               mountPath: /var/lib/sandboxd

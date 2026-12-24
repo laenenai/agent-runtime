@@ -88,14 +88,12 @@ initializer=deploy/k8s/sandboxd/images-entrypoint.sh
 require_literal "$initializer" "tmp=\"\$destination.\$\$\""
 require_literal "$initializer" "trap 'rm -f \"\$tmp\"' EXIT HUP INT TERM"
 
-configmap_namespace="$(kubectl kustomize deploy/k8s/sandboxd | awk '
-  /^kind: ConfigMap$/ { generated = 1; ns = "" }
-  generated && /^  namespace:/ { ns = $2 }
-  generated && /^---$/ { print ns; found = 1; exit }
-  END { if (generated && !found) print ns }
-')"
-if [ "$configmap_namespace" != sandboxd-lab ]; then
-  err "generated NATS ConfigMap namespace = ${configmap_namespace:-unset}, want sandboxd-lab"
+test_work="$(mktemp -d "${TMPDIR:-/tmp}/sandboxd-lab-scripts-test.XXXXXX")"
+trap 'rm -rf "$test_work"' EXIT
+if ! kubectl kustomize deploy/k8s/sandboxd > "$test_work/rendered.yaml"; then
+  err 'could not render the lab manifests'
+elif ! ruby scripts/lab_manifest_test.rb "$test_work/rendered.yaml" deploy/k8s/sandboxd; then
+  err 'raw or rendered lab manifests violate their structural invariants'
 fi
 
 manifest=deploy/k8s/sandboxd/sandboxd-daemonset.yaml
