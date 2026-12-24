@@ -167,6 +167,11 @@ func TestManifestGuardFailsOnEveryMutation(t *testing.T) {
 			want:     "DaemonSet/sandboxd initContainer/guest-images adds capabilities to a file-copy step",
 		},
 		{
+			name:     "capabilities added as a scalar",
+			rendered: mutate(`drop: ["ALL"]`, "drop: [\"ALL\"]\n              add: NET_RAW"),
+			want:     "DaemonSet/sandboxd initContainer/guest-images adds capabilities to a file-copy step",
+		},
+		{
 			name:     "writable root filesystem",
 			rendered: mutate("readOnlyRootFilesystem: true", "readOnlyRootFilesystem: false"),
 			want:     "DaemonSet/sandboxd initContainer/guest-images root filesystem is writable",

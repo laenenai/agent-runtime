@@ -208,7 +208,7 @@ func auditInitContainers(g *guard, objects []map[string]any) {
 			if !dropsAllCapabilities(capabilities) {
 				g.fail("%s does not drop ALL capabilities", label)
 			}
-			if added, _ := capabilities["add"].([]any); len(added) > 0 {
+			if addsCapabilities(capabilities["add"]) {
 				g.fail("%s adds capabilities to a file-copy step", label)
 			}
 			if security["readOnlyRootFilesystem"] != true {
@@ -328,5 +328,19 @@ func inspectValue(value any) string {
 		return strconv.Quote(typed)
 	default:
 		return fmt.Sprintf("%v", typed)
+	}
+}
+
+// addsCapabilities matches Ruby's Array(x).empty? check it replaced: a
+// missing or null add is empty, an empty list is empty, and any other
+// value (a scalar such as "NET_RAW", a non-empty list, a map) adds one.
+func addsCapabilities(add any) bool {
+	switch v := add.(type) {
+	case nil:
+		return false
+	case []any:
+		return len(v) > 0
+	default:
+		return true
 	}
 }
