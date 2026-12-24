@@ -158,7 +158,13 @@ The remaining wildcard boundary is smaller than before:
   grant cannot publish metadata and no longer reaches authority in KEYS.
   Per-thread envelope encryption protects plaintext, not cross-tenant
   availability or authorization; exact per-session node JWTs remain the future
-  tightening. Nodes can no longer purge or overwrite workspace objects.
+  tightening. Nodes can no longer publish metadata, purge or overwrite workspace
+  objects. A node that knows an existing NUID can still append chunks to that
+  NUID's subject. Runtime digest/size/chunk-count verification makes the result
+  unusable, and the staging quotas plus orphan sweep bound the storage impact,
+  so this is an **availability-only residual** until per-session credentials on
+  2027-02-15. We retain that documented residual rather than add a claim-time,
+  runtime-random staging record, which would change the create/result contract.
 - Prefix subjects such as `STREAM.INFO.KV_threadkeys-*` still do not work and
   are never used as a security control.
 
