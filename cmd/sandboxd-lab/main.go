@@ -385,6 +385,33 @@ func destroyColdStartVM(ctx context.Context, vm node.VM, sid string) error {
 	return nil
 }
 
+func runColdStartSample(
+	ctx context.Context,
+	vms node.VMManager,
+	sid string,
+	sample int,
+	emitSample func(any) error,
+) (elapsed time.Duration, resultErr error) {
+	startCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	begin := time.Now()
+	vm, err := vms.Start(startCtx, node.VMSpec{SessionID: sid, Tenant: "synthetic", Image: "base"})
+	elapsed = time.Since(begin)
+	cancel()
+	if err != nil {
+		killFirecracker(sid)
+		_ = removeJails(sid)
+		return elapsed, fmt.Errorf("cold start sample %d: %w", sample, err)
+	}
+	defer func() {
+		if err := destroyColdStartVM(context.WithoutCancel(ctx), vm, sid); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("destroy cold start sample %d: %w", sample, err))
+		}
+	}()
+	return elapsed, emitSample(map[string]any{
+		"test": "cold-start", "sample": sample, "milliseconds": elapsed.Milliseconds(),
+	})
+}
+
 func coldStart(ctx context.Context) error {
 	vms, _, err := firecrackerConfig()
 	if err != nil {
@@ -399,23 +426,11 @@ func coldStart(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		startCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		begin := time.Now()
-		vm, err := vms.Start(startCtx, node.VMSpec{SessionID: sid, Tenant: "synthetic", Image: "base"})
-		elapsed := time.Since(begin)
-		cancel()
+		elapsed, err := runColdStartSample(ctx, vms, sid, i, emit)
 		if err != nil {
-			killFirecracker(sid)
-			_ = removeJails(sid)
-			return fmt.Errorf("cold start sample %d: %w", i, err)
-		}
-		samples = append(samples, elapsed)
-		if err := emit(map[string]any{"test": "cold-start", "sample": i, "milliseconds": elapsed.Milliseconds()}); err != nil {
 			return err
 		}
-		if err := destroyColdStartVM(ctx, vm, sid); err != nil {
-			return fmt.Errorf("destroy cold start sample %d: %w", i, err)
-		}
+		samples = append(samples, elapsed)
 	}
 	p50, p99 := percentile(samples, 0.50), percentile(samples, 0.99)
 	return emit(map[string]any{

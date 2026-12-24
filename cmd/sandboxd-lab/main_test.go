@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
+	"github.com/laenenai/agent-runtime/internal/sandbox/node"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 )
 
@@ -146,6 +147,42 @@ func TestDestroyColdStartVMRemovesJailAfterSuccessfulDestroy(t *testing.T) {
 	}
 	if _, err := os.Stat(jail); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cold-start jail still exists after successful Destroy: %v", err)
+	}
+}
+
+type recordingColdStartVM struct {
+	destroys int
+}
+
+func (*recordingColdStartVM) Envd() *envd.Client { return nil }
+func (v *recordingColdStartVM) Destroy(context.Context) error {
+	v.destroys++
+	return nil
+}
+
+type successfulColdStartManager struct {
+	vm node.VM
+}
+
+func (m successfulColdStartManager) Start(context.Context, node.VMSpec) (node.VM, error) {
+	return m.vm, nil
+}
+
+func TestColdStartSampleDestroysVMWhenEmitFails(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("FC_CHROOT_BASE", base)
+	t.Setenv("FC_FIRECRACKER", filepath.Join(base, "firecracker"))
+	emitErr := errors.New("injected result emission failure")
+	vm := &recordingColdStartVM{}
+	_, err := runColdStartSample(
+		t.Context(), successfulColdStartManager{vm: vm}, "coldemit", 1,
+		func(any) error { return emitErr },
+	)
+	if !errors.Is(err, emitErr) {
+		t.Fatalf("runColdStartSample error = %v, want injected emission failure", err)
+	}
+	if vm.destroys != 1 {
+		t.Fatalf("VM Destroy calls = %d, want 1 after emission failure", vm.destroys)
 	}
 }
 
