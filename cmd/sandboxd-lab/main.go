@@ -593,6 +593,12 @@ loop:
 	return sample, reason, observationErr
 }
 
+func runF1WithCleanup(stopWriter func(), remoteCleanup func(), experiment func() error) error {
+	defer remoteCleanup()
+	defer stopWriter()
+	return experiment()
+}
+
 func spoolBaseline(ctx context.Context) error {
 	lab, err := connectLab(ctx)
 	if err != nil {
@@ -603,7 +609,14 @@ func spoolBaseline(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer s.cleanup(ctx)
+	return runF1WithCleanup(
+		func() { killFirecracker(s.id) },
+		func() { s.cleanup(ctx) },
+		func() error { return f1Experiment(ctx, lab, s) },
+	)
+}
+
+func f1Experiment(ctx context.Context, lab *lab, s *labSession) error {
 	if err := clearSpoolMarkers(); err != nil {
 		return err
 	}

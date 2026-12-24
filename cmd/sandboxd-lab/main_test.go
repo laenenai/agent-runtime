@@ -77,6 +77,24 @@ func TestCurrentSpoolBytesReportsStatErrors(t *testing.T) {
 	}
 }
 
+func TestRunF1WithCleanupStopsWriterBeforeRemoteCleanupOnStartError(t *testing.T) {
+	t.Parallel()
+
+	startErr := errors.New("post-publication command-start failure")
+	var events []string
+	err := runF1WithCleanup(
+		func() { events = append(events, "direct-stop") },
+		func() { events = append(events, "remote-cleanup") },
+		func() error { return startErr },
+	)
+	if !errors.Is(err, startErr) {
+		t.Fatalf("runF1WithCleanup error = %v, want command-start failure", err)
+	}
+	if got := strings.Join(events, ","); got != "direct-stop,remote-cleanup" {
+		t.Fatalf("cleanup order = %q, want direct stop before remote cleanup", got)
+	}
+}
+
 func TestRunF1ObservationStopsAtSpoolCeiling(t *testing.T) {
 	t.Parallel()
 
