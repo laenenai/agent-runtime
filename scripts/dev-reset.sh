@@ -7,7 +7,7 @@
 #   2. stops the dev stack;
 #   3. deletes the JetStream object stores named ws-* (each name is printed),
 #      the RUN_EVENTS stream and, in the KEYS account, every KV/held object
-#      store, and, in SKILLS (as runtime-skills), the skill stores named skills-*;
+#      store, and, in the SKILLS account, the skill stores named skills-*;
 #   4. removes the Restate container and any state volume (compose down
 #      --volumes), so Restate's state is reset as well;
 #   5. removes agent-runtime's own OpenObserve: its container, its data volume
@@ -35,9 +35,9 @@ for name in runtime bridge sandboxd devissuer apigw artctl; do
   pkill -f "build/bin/$name" 2>/dev/null || true
 done
 
-# Delete the JetStream resources while NATS is still running. The apigw identity
-# manages the controls bucket and may remove the other CORE resources deleted
-# here. If NATS is not running, its state is removed with its container below.
+# Delete the JetStream resources while NATS is still running. Dedicated dev-only
+# reset identities administer CORE, KEYS and SKILLS; apigw and runtime-skills
+# stay narrow. If NATS is not running, its container state is removed below.
 if "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx nats; then
   mkdir -p build
   tmp="$(mktemp "$PWD/build/dev-reset-XXXXXX.go")"
@@ -47,158 +47,67 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/devreset"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "dev-reset:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	nc, err := natsx.Connect(natsx.Options{
-		URL:      os.Getenv("NATS_URL"),
-		Name:     "dev-reset",
-		CAFile:   os.Getenv("NATS_CA"),
-		User:     os.Getenv("NATS_USER"),
-		Password: os.Getenv("NATS_PASSWORD"),
-	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset:", err)
-		os.Exit(1)
-	}
-	defer nc.Close()
-	js, err := jetstream.New(nc)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset:", err)
-		os.Exit(1)
-	}
-
-	stores := js.ObjectStoreNames(ctx)
-	var names []string
-	for name := range stores.Name() {
-		if strings.HasPrefix(name, "ws-") {
-			names = append(names, name)
+	connect := func(name, user, password string) (jetstream.JetStream, *nats.Conn, error) {
+		nc, err := natsx.Connect(natsx.Options{
+			URL: os.Getenv("NATS_URL"), Name: name, CAFile: os.Getenv("NATS_CA"), User: user, Password: password,
+		})
+		if err != nil {
+			return nil, nil, err
 		}
-	}
-	if err := stores.Error(); err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset: list object stores:", err)
-		os.Exit(1)
-	}
-	for _, name := range names {
-		fmt.Println("dev-reset: deleting object store", name)
-		if err := js.DeleteObjectStore(ctx, name); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-			fmt.Fprintf(os.Stderr, "dev-reset: delete object store %s: %v\n", name, err)
-			os.Exit(1)
+		js, err := jetstream.New(nc)
+		if err != nil {
+			nc.Close()
+			return nil, nil, err
 		}
+		return js, nc, nil
 	}
-
-	// The shared skill stores live in the SKILLS account, which only the
-	// runtime-skills identity reaches.
-	snc, err := natsx.Connect(natsx.Options{
-		URL:      os.Getenv("NATS_URL"),
-		Name:     "dev-reset-skills",
-		CAFile:   os.Getenv("NATS_CA"),
-		User:     os.Getenv("SKILL_STORE_NATS_USER"),
-		Password: os.Getenv("SKILL_STORE_NATS_PASSWORD"),
-	})
+	core, cnc, err := connect("dev-reset-core", os.Getenv("CORE_RESET_NATS_USER"), os.Getenv("CORE_RESET_NATS_PASSWORD"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset: skill store:", err)
-		os.Exit(1)
+		return err
 	}
-	defer snc.Close()
-	sjs, err := jetstream.New(snc)
+	defer cnc.Close()
+	keys, knc, err := connect("dev-reset-keys", os.Getenv("KEYS_RESET_NATS_USER"), os.Getenv("KEYS_RESET_NATS_PASSWORD"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset: skill store:", err)
-		os.Exit(1)
-	}
-	skillStores := sjs.ObjectStoreNames(ctx)
-	var skillNames []string
-	for name := range skillStores.Name() {
-		if strings.HasPrefix(name, "skills-") {
-			skillNames = append(skillNames, name)
-		}
-	}
-	if err := skillStores.Error(); err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset: list skill stores:", err)
-		os.Exit(1)
-	}
-	for _, name := range skillNames {
-		fmt.Println("dev-reset: deleting skill store", name)
-		if err := sjs.DeleteObjectStore(ctx, name); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-			fmt.Fprintf(os.Stderr, "dev-reset: delete skill store %s: %v\n", name, err)
-			os.Exit(1)
-		}
-	}
-
-	// KEYS has its own reset-only administrator. Every stream is removed:
-	// replay caches and held state must not survive a development reset.
-	knc, err := natsx.ConnectKeys(natsx.Options{
-		URL:      os.Getenv("NATS_URL"),
-		Name:     "dev-reset-keys",
-		CAFile:   os.Getenv("NATS_CA"),
-		User:     os.Getenv("KEYS_NATS_USER"),
-		Password: os.Getenv("KEYS_NATS_PASSWORD"),
-	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset: KEYS store:", err)
-		os.Exit(1)
+		return err
 	}
 	defer knc.Close()
-	kjs, err := jetstream.New(knc)
+	skills, snc, err := connect("dev-reset-skills", os.Getenv("SKILLS_RESET_NATS_USER"), os.Getenv("SKILLS_RESET_NATS_PASSWORD"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset: KEYS store:", err)
-		os.Exit(1)
+		return err
 	}
-	{
-		js := kjs
-		fmt.Println("dev-reset: deleting controls KV", natsx.KVControls)
-		if err := js.DeleteKeyValue(ctx, natsx.KVControls); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-			fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVControls, err)
-			os.Exit(1)
-		}
-		fmt.Println("dev-reset: deleting app cancels KV", natsx.KVAppCancels)
-		if err := js.DeleteKeyValue(ctx, natsx.KVAppCancels); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-			fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVAppCancels, err)
-			os.Exit(1)
-		}
-	}
-	keyStreams := kjs.StreamNames(ctx)
-	var keyNames []string
-	for name := range keyStreams.Name() {
-		keyNames = append(keyNames, name)
-	}
-	if err := keyStreams.Err(); err != nil {
-		fmt.Fprintln(os.Stderr, "dev-reset: list KEYS streams:", err)
-		os.Exit(1)
-	}
-	for _, name := range keyNames {
-		fmt.Println("dev-reset: deleting KEYS stream", name)
-		if err := kjs.DeleteStream(ctx, name); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
-			fmt.Fprintf(os.Stderr, "dev-reset: delete KEYS stream %s: %v\n", name, err)
-			os.Exit(1)
-		}
-	}
-	fmt.Println("dev-reset: deleting stream", natsx.StreamRunEvents)
-	if err := js.DeleteStream(ctx, natsx.StreamRunEvents); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
-		fmt.Fprintf(os.Stderr, "dev-reset: delete stream %s: %v\n", natsx.StreamRunEvents, err)
-		os.Exit(1)
-	}
+	defer snc.Close()
+	return devreset.Run(ctx, core, keys, skills, os.Stdout)
 }
 GO
   NATS_URL="${NATS_URL:-nats://127.0.0.1:${AR_NATS_PORT:-14222}}" \
     NATS_CA="${NATS_CA:-build/dev/certs/ca.pem}" \
-    NATS_USER="${NATS_USER:-apigw}" \
-    NATS_PASSWORD="${NATS_PASSWORD:-dev-apigw-password}" \
-    KEYS_NATS_USER="${KEYS_NATS_USER:-keys-reset}" \
-    KEYS_NATS_PASSWORD="${KEYS_NATS_PASSWORD:-dev-keys-reset-password}" \
-    SKILL_STORE_NATS_USER="${SKILL_STORE_NATS_USER:-runtime-skills}" \
-    SKILL_STORE_NATS_PASSWORD="${SKILL_STORE_NATS_PASSWORD:-dev-runtime-skills-password}" \
+    CORE_RESET_NATS_USER="${CORE_RESET_NATS_USER:-core-reset}" \
+    CORE_RESET_NATS_PASSWORD="${CORE_RESET_NATS_PASSWORD:-dev-core-reset-password}" \
+    KEYS_RESET_NATS_USER="${KEYS_RESET_NATS_USER:-keys-reset}" \
+    KEYS_RESET_NATS_PASSWORD="${KEYS_RESET_NATS_PASSWORD:-dev-keys-reset-password}" \
+    SKILLS_RESET_NATS_USER="${SKILLS_RESET_NATS_USER:-skills-reset}" \
+    SKILLS_RESET_NATS_PASSWORD="${SKILLS_RESET_NATS_PASSWORD:-dev-skills-reset-password}" \
     mise exec -- go run "$tmp"
 else
   echo "dev-reset: NATS is not running; its state is removed with its container below"
