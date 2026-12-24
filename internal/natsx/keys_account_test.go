@@ -24,6 +24,22 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
+func TestRouteAccountsConnIsKeys(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	core, err := jetstream.New(dev.Connect(t, "runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keysNC := dev.Connect(t, "runtime-keys")
+	keys, err := jetstream.New(keysNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := natsx.RouteAccounts(core, keys).Conn(); got != keysNC {
+		t.Fatal("routed Conn is not the KEYS connection watched for authority outages")
+	}
+}
+
 // TestKeysAccountDeniesNodesAndBridge proves that moving authority state out of
 // CORE closes the old whole-token API wildcard gap. A CORE grant alone cannot
 // reach a stream in another account; the import allowlist below is the second

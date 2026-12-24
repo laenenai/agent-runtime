@@ -247,6 +247,46 @@ func TestVerifyChecksGenerationFirst(t *testing.T) {
 	})
 }
 
+func TestRegistryStaleOnKeysOnlyOutage(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	coreNC := dev.Connect(t, "runtime")
+	coreJS, err := jetstream.New(coreNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keysNC := dev.Connect(t, "runtime-keys")
+	keysJS, err := jetstream.New(keysNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := natsx.RouteAccounts(coreJS, keysJS)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatalf("ensure streams: %v", err)
+	}
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	t.Cleanup(stopWatch)
+	registry, err := appauth.LoadIssuersFromKV(watchCtx, js, false)
+	if err != nil {
+		t.Fatalf("LoadIssuersFromKV: %v", err)
+	}
+	if got := registry.StaleSeconds(); got != 0 {
+		t.Fatalf("registry is stale before the outage: %v", got)
+	}
+	keysNC.Close()
+	if !coreNC.IsConnected() {
+		t.Fatal("CORE disconnected during the KEYS-only outage")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for registry.StaleSeconds() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if registry.StaleSeconds() == 0 {
+		t.Fatal("KEYS-only outage did not start the issuer registry stale clock")
+	}
+}
+
 // TestVerifyRegistryUnavailableFailsClosed proves a signed object is refused
 // with ErrUnavailable when the registry's KV cannot be reached.
 func TestVerifyRegistryUnavailableFailsClosed(t *testing.T) {

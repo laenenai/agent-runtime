@@ -90,6 +90,10 @@ func (r *accountRouter) DeleteKeyValue(ctx context.Context, bucket string) error
 	return r.forBucket(bucket).DeleteKeyValue(ctx, bucket)
 }
 
+// Conn returns the authority connection. Watchers use it for their stale clock:
+// their KV handles are KEYS-bound, so CORE health says nothing about their data.
+func (r *accountRouter) Conn() *nats.Conn { return r.keys.Conn() }
+
 func (r *accountRouter) KeyValueStoreNames(ctx context.Context) jetstream.KeyValueNamesLister {
 	return r.keys.KeyValueStoreNames(ctx)
 }

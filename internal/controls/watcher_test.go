@@ -125,6 +125,39 @@ func TestWatcherKeepsLastKnownStateWhenDisconnected(t *testing.T) {
 	waitFor(t, 10*time.Second, func() bool { return w.StaleSeconds() == 0 }, "staleness returns to zero after reconnect")
 }
 
+func TestWatcherStaleOnKeysOnlyOutage(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	coreNC := dev.Connect(t, "runtime")
+	coreJS, err := jetstream.New(coreNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keysNC := dev.Connect(t, "runtime-keys")
+	keysJS, err := jetstream.New(keysNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := natsx.RouteAccounts(coreJS, keysJS)
+	opCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := natsx.EnsureStreams(opCtx, js, 1); err != nil {
+		t.Fatalf("ensure streams: %v", err)
+	}
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	t.Cleanup(stopWatch)
+	w, err := NewWatcher(watchCtx, js)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	waitReady(t, w, 5*time.Second)
+	keysNC.Close()
+	if !coreNC.IsConnected() {
+		t.Fatal("CORE disconnected during the KEYS-only outage")
+	}
+	waitFor(t, 10*time.Second, func() bool { return w.StaleSeconds() > 0 },
+		"KEYS-only outage starts the controls stale clock")
+}
+
 // TestWatcherFailClosesOnUndecodableAppRecord proves a malformed app-control
 // record in the shared controls bucket fails closed for its whole tenant key in
 // the watcher snapshot and is counted.
