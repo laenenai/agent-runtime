@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -89,6 +90,18 @@ type DevConfig struct {
 // environment variables the config file reads.
 func NATSDevConfig(t *testing.T) *DevConfig {
 	t.Helper()
+	return natsConfig(t, filepath.Join("deploy", "dev", "nats", "nats.conf"))
+}
+
+// NATSLabConfig starts an in-process server from the real sandboxd lab config.
+// Like NATSDevConfig, it is not safe with t.Parallel.
+func NATSLabConfig(t *testing.T) *DevConfig {
+	t.Helper()
+	return natsConfig(t, filepath.Join("deploy", "k8s", "sandboxd", "nats.conf"))
+}
+
+func natsConfig(t *testing.T, name string) *DevConfig {
+	t.Helper()
 	pki := writeTestPKI(t)
 	t.Setenv("NATS_TLS_CERT", pki.certPath)
 	t.Setenv("NATS_TLS_KEY", pki.keyPath)
@@ -100,10 +113,17 @@ func NATSDevConfig(t *testing.T) *DevConfig {
 	if !ok {
 		t.Fatal("testenv: cannot locate the source tree")
 	}
-	confPath := filepath.Join(filepath.Dir(source), "..", "..", "deploy", "dev", "nats", "nats.conf")
+	confPath := filepath.Join(filepath.Dir(source), "..", "..", name)
+	raw, err := os.ReadFile(confPath) //nolint:gosec // fixed repository path
+	if err != nil {
+		t.Fatalf("testenv: read NATS config: %v", err)
+	}
+	for _, variable := range regexp.MustCompile(`\$NATS_[A-Z0-9_]+_PASSWORD`).FindAllString(string(raw), -1) {
+		t.Setenv(strings.TrimPrefix(variable, "$"), "test-only-password")
+	}
 	opts, err := server.ProcessConfigFile(confPath)
 	if err != nil {
-		t.Fatalf("testenv: parse dev nats.conf: %v", err)
+		t.Fatalf("testenv: parse %s: %v", name, err)
 	}
 	opts.Host = "127.0.0.1"
 	opts.Port = -1
@@ -182,6 +202,18 @@ func (d *DevConfig) Users() []string {
 		out = append(out, u.Username)
 	}
 	return out
+}
+
+// User returns one configured identity, including its parsed permissions.
+func (d *DevConfig) User(t *testing.T, username string) *server.User {
+	t.Helper()
+	for _, user := range d.Options.Users {
+		if user.Username == username {
+			return user
+		}
+	}
+	t.Fatalf("testenv: user %q not present in NATS config", username)
+	return nil
 }
 
 // SkillStoreUser is the dev identity of the shared skill store: the production

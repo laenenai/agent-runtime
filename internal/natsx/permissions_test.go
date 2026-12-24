@@ -3,6 +3,7 @@ package natsx_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -16,6 +17,38 @@ import (
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
+
+// TestDevAndLabBridgeAndNodePermissionsMatch loads both committed configs and
+// pins the complete bridge and node permission sets. The live denials exercise
+// the same identity boundary in each file, so a lab-only broad grant fails even
+// when the development permission suite is green.
+func TestDevAndLabBridgeAndNodePermissionsMatch(t *testing.T) {
+	dev := testenv.NATSDevConfig(t)
+	lab := testenv.NATSLabConfig(t)
+	for _, username := range []string{"bridge", "node-dev-1", "node-a", "node-b"} {
+		t.Run(username, func(t *testing.T) {
+			devPermissions := dev.User(t, username).Permissions
+			labPermissions := lab.User(t, username).Permissions
+			if !reflect.DeepEqual(devPermissions, labPermissions) {
+				t.Fatalf("bridge/node permissions drifted between dev and lab")
+			}
+		})
+	}
+	for _, config := range []struct {
+		name string
+		env  *testenv.DevConfig
+	}{{"dev", dev}, {"lab", lab}} {
+		t.Run(config.name, func(t *testing.T) {
+			for _, subject := range []string{"sandbox.results.n1.s1", "sandbox.node.n1.s1.cmd", "$O.ws-tenant.C.nuid", "$KV.controls.kill"} {
+				assertPublishDenied(t, config.env, "bridge", subject)
+			}
+			for _, node := range []string{"node-dev-1", "node-a", "node-b"} {
+				assertPublishDenied(t, config.env, node, "$O.ws-tenant.M.bmFtZQ")
+				assertPublishDenied(t, config.env, node, "$JS.API.STREAM.PURGE.OBJ_ws-tenant")
+			}
+		})
+	}
+}
 
 // TestNodeCannotAnswerRuntimeInbox proves that a compromised node cannot
 // impersonate a JetStream response or another reply addressed to the runtime.
@@ -475,7 +508,7 @@ func TestEveryIdentityDeniedOnUnlistedStream(t *testing.T) {
 		if identity == "runtime" {
 			continue
 		}
-		if strings.HasSuffix(identity, "-keys") || identity == "keys-reset" {
+		if strings.HasSuffix(identity, "-keys") || identity == "keys-reset" || identity == "skills-reset" {
 			t.Run(identity, func(t *testing.T) {
 				nc := dev.Connect(t, identity)
 				for _, stream := range streams {
@@ -505,9 +538,9 @@ func TestEveryIdentityDeniedOnUnlistedStream(t *testing.T) {
 			dynamicObjects := identity == "apigw" || strings.HasPrefix(identity, "node-")
 			for _, stream := range streams {
 				for _, api := range []string{"STREAM.INFO.", "STREAM.PURGE.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE.", "CONSUMER.DELETE.", "STREAM.DELETE."} {
-					// The dev/test-only admin's sole JetStream grant simulates outside
-					// deletion. Every other API remains denied here.
-					if identity == testenv.SkillStoreAdminUser && api == "STREAM.DELETE." {
+					// Dev-only admins deliberately delete development fixtures too;
+					// their exact list/delete-only grants are pinned separately.
+					if (identity == testenv.SkillStoreAdminUser || identity == "core-reset" || identity == "skills-reset") && api == "STREAM.DELETE." {
 						continue
 					}
 					if dynamicObjects && api != "STREAM.DELETE." && (identity != "apigw" || api != "STREAM.MSG.GET.") {
