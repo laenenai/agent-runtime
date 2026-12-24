@@ -391,22 +391,22 @@ func keepClaim(ctx context.Context, msg jetstream.Msg) (stop func()) {
 // The returned DEK is a copy owned by the call, which must destroy it when the
 // operation ends; the session's own copy is zeroized when the sandbox is
 // destroyed, and an operation already in flight must not lose its key under it.
-func (d *Daemon) workspace(ctx context.Context, s *session) (*natsx.SealedStore, keyring.DEK, error) {
+func (d *Daemon) workspace(ctx context.Context, s *session) (*natsx.SealedStore, keyring.DEK, string, error) {
 	dek, wrapped, generation, err := s.workspaceKey()
 	if err != nil {
-		return nil, keyring.DEK{}, err
+		return nil, keyring.DEK{}, "", err
 	}
 	store, err := natsx.WorkspaceBucket(ctx, d.js, s.tenant, nil)
 	if err != nil {
 		dek.Destroy()
-		return nil, keyring.DEK{}, err
+		return nil, keyring.DEK{}, "", err
 	}
 	view, err := store.WithSessionKey(s.thread, generation, dek, wrapped)
 	if err != nil {
 		dek.Destroy()
-		return nil, keyring.DEK{}, err
+		return nil, keyring.DEK{}, "", err
 	}
-	return view, dek, nil
+	return view, dek, generation, nil
 }
 
 // checkCommandKey refuses a command that carries a key other than this
@@ -443,7 +443,7 @@ func (d *Daemon) stage(ctx context.Context, vm VM, cm proto.CreateMsg, s *sessio
 	if len(cm.Files) == 0 {
 		return nil
 	}
-	store, dek, err := d.workspace(ctx, s)
+	store, dek, _, err := d.workspace(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -616,7 +616,7 @@ func (d *Daemon) runExec(ctx context.Context, s *session, cmd proto.Command, res
 	}
 
 	key := fullOutputObject + s.id + "/" + cmd.JobID + ".log"
-	store, dek, err := d.workspace(ctx, s)
+	store, dek, _, err := d.workspace(ctx, s)
 	if err != nil {
 		res.Error = "sandboxd: store full output failed"
 		d.log.Warn("sandboxd: store full output", "error", err)
@@ -683,10 +683,35 @@ func (d *Daemon) archiveWorkspace(ctx context.Context, s *session, res *proto.Re
 }
 
 // writeArchive downloads the workspace archive and puts it in the tenant's
-// workspace bucket under key: the thread's workspace archive for a session's
-// OpArchive, the claim-fenced backstop key for the backstop. It reports
-// tooLarge instead of uploading when the limit is crossed.
+// workspace bucket under key. It reports tooLarge instead of uploading when
+// the limit is crossed.
 func (d *Daemon) writeArchive(ctx context.Context, s *session, key string) (written string, staged *natsx.StagedObject, tooLarge bool, err error) {
+	store, dek, _, err := d.workspace(ctx, s)
+	if err != nil {
+		return "", nil, false, err
+	}
+	defer dek.Destroy()
+	return d.writeArchiveWithStore(ctx, s, store, key)
+}
+
+// writeBackstopArchive takes the claim and workspace view before any archive
+// I/O. A claim redelivery during that I/O therefore cannot pair an expiry for
+// one generation with chunks staged under another.
+func (d *Daemon) writeBackstopArchive(ctx context.Context, s *session) (written string, staged *natsx.StagedObject, claim string, tooLarge bool, err error) {
+	store, dek, claim, err := d.workspace(ctx, s)
+	if err != nil {
+		return "", nil, claim, false, err
+	}
+	defer dek.Destroy()
+	key := proto.BackstopArchiveKey(s.thread, claim)
+	if key == "" {
+		return "", nil, claim, false, nil
+	}
+	written, staged, tooLarge, err = d.writeArchiveWithStore(ctx, s, store, key)
+	return written, staged, claim, tooLarge, err
+}
+
+func (d *Daemon) writeArchiveWithStore(ctx context.Context, s *session, store *natsx.SealedStore, key string) (written string, staged *natsx.StagedObject, tooLarge bool, err error) {
 	rc, err := s.vm.Envd().Archive(ctx)
 	if err != nil {
 		return "", nil, false, err
@@ -713,11 +738,6 @@ func (d *Daemon) writeArchive(ctx context.Context, s *session, key string) (writ
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return "", nil, false, err
 	}
-	store, dek, err := d.workspace(ctx, s)
-	if err != nil {
-		return "", nil, false, err
-	}
-	defer dek.Destroy()
 	info, err := store.Put(ctx, s.tenant, s.thread, key, tmp)
 	if err != nil {
 		return "", nil, false, err
@@ -743,7 +763,7 @@ func (d *Daemon) exportFile(ctx context.Context, s *session, cmd proto.Command, 
 	}
 	defer func() { _ = rc.Close() }()
 
-	store, dek, err := d.workspace(ctx, s)
+	store, dek, _, err := d.workspace(ctx, s)
 	if err != nil {
 		res.Error = "sandboxd: export failed"
 		d.log.Warn("sandboxd: export", "error", err)
@@ -884,21 +904,16 @@ func (d *Daemon) expireSession(ctx context.Context, s *session) {
 	// The backstop is expected to lose the race to Restate's timer; WARN is
 	// for the operator, because a run here means a timer did not fire.
 	d.log.Warn("sandboxd: backstop expired sandbox", "session", s.id)
-	s.mu.Lock()
-	claim := s.claimID
-	s.mu.Unlock()
 	// The backstop archive is fenced by the claim: the node cannot tell
 	// whether its claim is still the session's, so it never writes the
 	// thread's workspace archive. The session restores this one only when the
 	// expiry naming it is for its current claim.
-	archived := ""
-	var staged *natsx.StagedObject
-	if key := proto.BackstopArchiveKey(s.thread, claim); key == "" {
-		d.log.Warn("sandboxd: backstop archive skipped: no valid claim", "session", s.id)
-	} else if written, pending, tooLarge, err := d.writeArchive(ctx, s, key); err != nil {
+	archived, staged, claim, tooLarge, err := d.writeBackstopArchive(ctx, s)
+	switch {
+	case err != nil:
 		d.log.Warn("sandboxd: backstop archive", "session", s.id, "error", err)
-	} else if !tooLarge {
-		archived, staged = written, pending
+	case archived == "" && !tooLarge:
+		d.log.Warn("sandboxd: backstop archive skipped: no valid claim", "session", s.id)
 	}
 	d.destroyVM(ctx, s.vm)
 	d.forgetSession(s)

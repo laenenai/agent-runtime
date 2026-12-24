@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +22,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/keyring/keymanager/local"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/sandbox/envd"
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
@@ -114,6 +119,97 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 			t.Fatal("no expired result after the idle timeout and grace")
 		}
 	}
+}
+
+type archiveTestVM struct{ client *envd.Client }
+
+func (v archiveTestVM) Envd() *envd.Client          { return v.client }
+func (archiveTestVM) Destroy(context.Context) error { return nil }
+
+// TestBackstopArchiveUsesOneClaimSnapshot forces claim redelivery after expiry
+// has begun but before the archive read resumes. The archive must use the same
+// claim as the expiry result, or the runtime correctly refuses its staging
+// generation and the backstop is unusable.
+func TestBackstopArchiveUsesOneClaimSnapshot(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/archive" {
+			http.NotFound(w, r)
+			return
+		}
+		close(entered)
+		<-release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("archive-bytes"))
+	}))
+	t.Cleanup(srv.Close)
+	client := envd.NewClient(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	})
+
+	nc, js := testenv.NATS(t)
+	core, err := natsx.WorkspaceBucket(context.Background(), js, internalTenantKey, nodeTestKeys(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, wrapped, err := core.ThreadKey(context.Background(), "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &session{
+		id: "s1", tenant: internalTenantKey, thread: "th1", claimID: "claim-old",
+		dek: dek, wrapped: wrapped, vm: archiveTestVM{client: client},
+		ctx: context.Background(), running: make(map[string]bool), results: make(map[string]proto.Result),
+	}
+	d := &Daemon{
+		nc: nc, js: js, cfg: Config{NodeID: "n1", Capacity: 1},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)), free: make(chan struct{}, 1),
+	}
+	results := make(chan proto.Result, 1)
+	sub, err := nc.Subscribe(proto.SubjResult("n1", "s1"), func(msg *nats.Msg) {
+		var result proto.Result
+		if json.Unmarshal(msg.Data, &result) == nil {
+			results <- result
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.expireSession(context.Background(), s)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("expiry did not reach the archive")
+	}
+	s.mu.Lock()
+	s.claimID = "claim-new"
+	s.mu.Unlock()
+	unblock()
+
+	var result proto.Result
+	select {
+	case result = <-results:
+	case <-time.After(30 * time.Second):
+		t.Fatal("expiry did not publish its archive")
+	}
+	<-done
+	if result.CommandID != "claim-old" {
+		t.Fatalf("expiry claim = %q, want claim-old", result.CommandID)
+	}
+	finalizeStagedResult(t, js, internalTenantKey, "th1", result.CommandID, result.Staged)
+	assertArchived(t, js, internalTenantKey, "th1", result.ArchiveKey)
 }
 
 // putWorkspaceObject writes one object to the test tenant's workspace bucket.
