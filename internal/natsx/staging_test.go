@@ -106,6 +106,16 @@ func TestFinalizeStagedObject(t *testing.T) {
 
 	info, err = node.Put(ctx, tk, "th1", name, strings.NewReader("payload"))
 	if err != nil {
+		t.Fatalf("node restage for wrong size: %v", err)
+	}
+	wrongSize := *info.Staged
+	wrongSize.CipherBytes++
+	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", &wrongSize); !errors.Is(err, natsx.ErrObjectDigest) {
+		t.Fatalf("wrong size with unchanged chunks and digest = %v, want ErrObjectDigest", err)
+	}
+
+	info, err = node.Put(ctx, tk, "th1", name, strings.NewReader("payload"))
+	if err != nil {
 		t.Fatalf("node restage for wrong digest: %v", err)
 	}
 	parts = strings.Split(info.Staged.Staging, "/")

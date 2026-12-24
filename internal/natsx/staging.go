@@ -23,10 +23,9 @@ import (
 )
 
 const (
-	workspaceChunkSize   = 128 * 1024
-	maxStagedChunks      = 1 << 20
-	stagedVerifyTimeout  = 30 * time.Second
-	stagedCleanupTimeout = 30 * time.Second
+	workspaceChunkSize  = 128 * 1024
+	maxStagedChunks     = 1 << 20
+	stagedVerifyTimeout = 30 * time.Second
 
 	// DefaultStagingMaxBytes bounds one claim's sealed staging bytes.
 	DefaultStagingMaxBytes = uint64(1 << 30)
@@ -40,6 +39,10 @@ const (
 	// DefaultStagingBucketMaxBytes bounds one tenant's separate staging bucket.
 	DefaultStagingBucketMaxBytes = int64(4 << 30)
 )
+
+// Tests shorten this package default to exercise cleanup cancellation without
+// changing the public store contract.
+var stagedCleanupTimeout = 30 * time.Second
 
 // StagingLimits bounds one claim's chunks and the post-liveness grace period.
 type StagingLimits struct {
