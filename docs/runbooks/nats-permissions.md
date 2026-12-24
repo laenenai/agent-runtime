@@ -151,6 +151,37 @@ live-upload rule. Operators can tune these values without changing code:
 Keep the stage ceiling above expected concurrent claims times
 `STAGING_MAX_BYTES`. `WORKSPACE_TTL` applies to finalized ws data, not staging.
 
+## G-NATS-1 residuals until per-session credentials (2027-02-15)
+
+The staging quarantine is in force: nodes publish chunks only to `stage-<tenant>`,
+the runtime verifies each set and copies it into `ws-<tenant>`, and finalization
+is fenced against collection. Four residuals remain until nodes hold
+per-session credentials:
+
+- **The per-claim quota is enforced at finalize.** A hostile node can
+  therefore fill its tenant's 4 GiB `stage-*` bucket before any finalize
+  refuses it. The impact is availability only: new uploads for that tenant are
+  blocked, while already-finalized data in `ws-*`, every read, and every
+  runtime write remain unaffected. The `STAGING_BUCKET_MAX_BYTES` ceiling is
+  what stops the fill.
+- **A node holds stage grants for every tenant it may serve**, not just the
+  tenant of its current assignment: nodes are not tenant-bound (F8), so their
+  credentials cannot be narrowed to one tenant's `stage-*` subject.
+- **A node can append to an existing staging set**: an exact-tenant chunk
+  publish grant cannot be narrowed per claim. This too is availability only —
+  finalize authenticates the whole set against the result's claimed size and
+  digest, and refuses an appended chunk with no ws object published.
+- **New tenants need node credential reissue**: every node that may serve the
+  new tenant must have its credential reissued or reloaded with that tenant's
+  exact `$O.stage-<tenant key>.C.>` grant; until then its uploads for the
+  tenant fail closed.
+
+Owner gap G-NATS-1 status: steps 1 and 2 are done — the separate runtime-owned
+stage bucket with write-once node chunks, and the fenced, reconciled
+finalization and collection this runbook's earlier sections describe.
+Per-session node credentials, which close the residuals above, are owned by
+the agent-runtime lead, target 2027-02-15.
+
 ## Default-deny coverage and unavoidable residuals
 
 `TestKeysAccountDeniesNodesAndBridge` creates every static and dynamic KEYS
