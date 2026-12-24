@@ -13,11 +13,10 @@ configMapGenerator:
       - nats.conf
 generatorOptions:
   disableNameSuffixHash: true
-# lab-build-push.sh replaces these fail-closed placeholders after every build.
 images:
   - name: zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    digest: sha256:b912c9672c2b7da0dc281a7266ed4a9e6e2c0fd22d9990e68c7af803aaa7bfa6
   - name: zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    digest: sha256:eb3e6791a4f9283e4a80a3c62dbf8273000885754d09bf55e3f77d15a363094d
   - name: zot.home.laenen.ai/agent-runtime/nats:2.15.3-alpine
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    digest: sha256:0359c2f681ef607f4d6376a0e462ff10458a91fc8d6b7c84d332136c5f43b8a2
