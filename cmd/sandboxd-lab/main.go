@@ -64,7 +64,7 @@ func run(args []string) error {
 			return err
 		}
 		defer lab.close()
-		return natsx.EnsureStreams(ctx, lab.js, 1)
+		return provisionLab(ctx, lab)
 	case "ready":
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
@@ -95,11 +95,29 @@ func run(args []string) error {
 }
 
 type lab struct {
-	nc     *nats.Conn
-	js     jetstream.JetStream
-	km     *local.KeyManager
-	tenant tenancy.Key
-	nodeID string
+	nc      *nats.Conn
+	js      jetstream.JetStream
+	km      *local.KeyManager
+	tenant  tenancy.Key
+	nodeID  string
+	natsURL string
+}
+
+func provisionLab(ctx context.Context, l *lab) error {
+	nc, err := natsx.ConnectKeys(natsx.Options{
+		URL: l.natsURL, Name: "sandboxd-lab-keys", CAFile: os.Getenv("NATS_CA"),
+		User: os.Getenv("KEYS_NATS_USER"), Password: os.Getenv("KEYS_NATS_PASSWORD"),
+		CredsFile: os.Getenv("KEYS_NATS_CREDS"),
+	})
+	if err != nil {
+		return fmt.Errorf("sandboxd lab: KEYS connection: %w", err)
+	}
+	defer nc.Close()
+	keys, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("sandboxd lab: KEYS jetstream: %w", err)
+	}
+	return natsx.EnsureStreams(ctx, natsx.RouteAccounts(l.js, keys), 1)
 }
 
 func connectLab(ctx context.Context) (*lab, error) {
@@ -136,7 +154,7 @@ func connectLab(ctx context.Context) (*lab, error) {
 		nc.Close()
 		return nil, fmt.Errorf("sandboxd lab: synthetic workspace keys: %w", err)
 	}
-	return &lab{nc: nc, js: js, km: km, tenant: tenancy.KeyFor("https://lab.invalid", "synthetic"), nodeID: nodeID}, nil
+	return &lab{nc: nc, js: js, km: km, tenant: tenancy.KeyFor("https://lab.invalid", "synthetic"), nodeID: nodeID, natsURL: url}, nil
 }
 
 func (l *lab) close() {

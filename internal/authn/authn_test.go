@@ -526,7 +526,7 @@ func TestNATSReplayCacheExpiresAKey(t *testing.T) {
 // bucket, so a gateway start-up in the dev stack cannot fail on permissions.
 func TestReplayCacheUnderApigwDevPermissions(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
-	nc := dev.Connect(t, "apigw")
+	nc := dev.Connect(t, "gateway-keys")
 	js, err := jetstream.New(nc)
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)

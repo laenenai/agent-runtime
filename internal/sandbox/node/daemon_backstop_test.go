@@ -101,6 +101,7 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 			if r.ArchiveKey != fenced {
 				t.Fatalf("expired result names archive %q, want the claim-fenced %q", r.ArchiveKey, fenced)
 			}
+			finalizeStagedResult(t, js, internalTenantKey, "th1", r.CommandID, r.Staged)
 			assertArchived(t, js, internalTenantKey, "th1", fenced)
 			if got := readWorkspaceObject(t, js, "threads/th1/workspace.tar.gz"); got != "newer" {
 				t.Fatalf("the backstop overwrote the thread's workspace archive (%d bytes)", len(got))
@@ -148,6 +149,21 @@ func readWorkspaceObject(t *testing.T, js jetstream.JetStream, key string) strin
 		t.Fatalf("read %s: %v", key, err)
 	}
 	return string(b)
+}
+
+// finalizeStagedResult performs the runtime half of a node result in this
+// daemon-only test, which intentionally runs without SandboxGate.
+func finalizeStagedResult(t *testing.T, js jetstream.JetStream, tenantKey tenancy.Key, thread, generation string, staged *natsx.StagedObject) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, err := natsx.WorkspaceBucket(ctx, js, tenantKey, nodeTestKeys(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinalizeStaged(ctx, tenantKey, thread, generation, staged); err != nil {
+		t.Fatalf("finalize staged result: %v", err)
+	}
 }
 
 // assertArchived checks that an archive object exists.

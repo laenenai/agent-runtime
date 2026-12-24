@@ -23,10 +23,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 	defer cancel()
 
 	// Seed one value in each allowed bucket with the identity that owns it.
-	artctlJS, err := jetstream.New(dev.Connect(t, "artctl"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	artctlJS := dev.Route(t, "artctl", "artctl-keys")
 	issuersKV, err := artctlJS.KeyValue(ctx, natsx.KVIssuers)
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +31,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 	if _, err := issuersKV.Put(ctx, "probe", []byte("issuer-probe")); err != nil {
 		t.Fatalf("seed issuers: %v", err)
 	}
-	apigwJS, err := jetstream.New(dev.Connect(t, "apigw"))
+	apigwJS, err := jetstream.New(dev.Connect(t, "gateway-keys"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +42,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 	if _, err := controlsKV.Put(ctx, "tool.probe", []byte("controls-probe")); err != nil {
 		t.Fatalf("seed controls: %v", err)
 	}
-	runtimeJS, err := jetstream.New(dev.Connect(t, "runtime"))
+	runtimeJS, err := jetstream.New(dev.Connect(t, "runtime-keys"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,10 +87,7 @@ func TestToolgwNATSPermissions(t *testing.T) {
 
 	t.Run("reads and watches allowed buckets", func(t *testing.T) {
 		nc := dev.Connect(t, "toolgw")
-		js, err := jetstream.New(nc)
-		if err != nil {
-			t.Fatal(err)
-		}
+		js := dev.Route(t, "toolgw", "toolgw-keys")
 
 		want := map[string]struct {
 			key   string
@@ -157,8 +151,13 @@ func TestToolgwNATSPermissions(t *testing.T) {
 			t.Fatal("providers watch did not load the seeded provider")
 		}
 
+		keysNC := dev.Connect(t, "toolgw-keys")
 		for _, subject := range []string{"$KV.issuers.>", "$KV.controls.>", "$KV.app_cancels.>", "$KV.tool_providers.>"} {
-			sub, err := nc.SubscribeSync(subject)
+			target := keysNC
+			if subject == "$KV.tool_providers.>" {
+				target = nc
+			}
+			sub, err := target.SubscribeSync(subject)
 			if err != nil {
 				t.Fatalf("toolgw subscribe %s: %v", subject, err)
 			}

@@ -77,6 +77,9 @@ nats_apigw_password="dev-apigw-password"
 nats_bridge_password="dev-bridge-password"
 nats_node_password="dev-node-password"
 nats_artctl_password="dev-artctl-password"
+nats_runtime_keys_password="dev-runtime-keys-password"
+nats_gateway_keys_password="dev-gateway-keys-password"
+nats_artctl_keys_password="dev-artctl-keys-password"
 # The shared skill store's identity, alone in the SKILLS account.
 nats_runtime_skills_password="dev-runtime-skills-password"
 
@@ -479,8 +482,8 @@ if ! (
   export ISSUERS_FILE="$PWD/deploy/dev/issuers.yaml" \
     NATS_URL="$nats_url" \
     NATS_CA="$nats_ca" \
-    NATS_USER=artctl \
-    NATS_PASSWORD="$nats_artctl_password"
+    KEYS_NATS_USER=artctl-keys \
+    KEYS_NATS_PASSWORD="$nats_artctl_keys_password"
   build/bin/artctl issuers apply
 ) >>"$logs/artctl.log" 2>&1; then
   echo "dev: applying the issuer registry failed — see $logs/artctl.log" >&2
@@ -504,6 +507,8 @@ fi
     NATS_CA="$nats_ca" \
     NATS_USER=runtime \
     NATS_PASSWORD="$nats_runtime_password" \
+    KEYS_NATS_USER=runtime-keys \
+    KEYS_NATS_PASSWORD="$nats_runtime_keys_password" \
     SKILL_STORE_NATS_USER=runtime-skills \
     SKILL_STORE_NATS_PASSWORD="$nats_runtime_skills_password" \
     RESTATE_IDENTITY_PUBLIC_KEY="$identity_public_key" \
@@ -590,6 +595,8 @@ fi
     NATS_CA="$nats_ca" \
     NATS_USER=apigw \
     NATS_PASSWORD="$nats_apigw_password" \
+    KEYS_NATS_USER=gateway-keys \
+    KEYS_NATS_PASSWORD="$nats_gateway_keys_password" \
     OTEL_SERVICE_NAME=agent-runtime-apigw
   exec build/bin/apigw
 ) >>"$logs/apigw.log" 2>&1 &

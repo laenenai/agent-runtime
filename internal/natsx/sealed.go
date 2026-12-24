@@ -69,8 +69,11 @@ const (
 
 	// metadataWrappedDEK and metadataPlaintextSize are the object metadata
 	// keys this store owns. Object names themselves are IDs only.
-	metadataWrappedDEK    = "ar-wrapped-dek"
-	metadataPlaintextSize = "ar-plaintext-bytes"
+	metadataWrappedDEK     = "ar-wrapped-dek"
+	metadataPlaintextSize  = "ar-plaintext-bytes"
+	metadataStaged         = "ar-staged"
+	metadataSuperseded     = "ar-superseded"
+	metadataSupersededNUID = "ar-superseded-nuid"
 
 	// maxObjectNameBytes bounds an object key. It is generous for the
 	// deepest artifact path the API accepts and keeps a bad name from
@@ -113,24 +116,30 @@ type ObjectInfo struct {
 	Name    string
 	Size    int64
 	ModTime time.Time
+	// Staged is non-nil only for a node-side Put. The runtime validates it
+	// before any metadata or current pointer becomes visible.
+	Staged *StagedObject
 }
 
 // SealedStore is a tenant's workspace object store with per-thread envelope
 // encryption. A core-side store holds a key manager and unwraps; a node-side
-// store is derived with WithThreadKey and uses only the DEK it was given.
+// store is derived with WithSessionKey and uses only the DEK it was given.
 //
 // It is safe for concurrent use.
 type SealedStore struct {
+	js     jetstream.JetStream
 	store  jetstream.ObjectStore
+	bucket string
 	tenant tenancy.Key
 
 	// km is nil on a node, which has no path to the tenant's KEK.
 	km keyring.KeyManager
 
-	// thread, dek and wrapped are set only on a node-side view.
-	thread  string
-	dek     keyring.DEK
-	wrapped keyring.WrappedDEK
+	// thread, generation, dek and wrapped are set only on a node-side view.
+	thread     string
+	generation string
+	dek        keyring.DEK
+	wrapped    keyring.WrappedDEK
 
 	mu   sync.Mutex
 	keys map[string]threadKey
@@ -146,7 +155,7 @@ type threadKey struct {
 // WorkspaceBucket returns the tenant's temporary object store
 // ("ws-<tenant key>"), creating it on first use with WORKSPACE_TTL. km is
 // required for the core processes that write and read workspace objects; a
-// sandbox node passes nil and derives a per-thread view with WithThreadKey.
+// sandbox node passes nil and derives a per-session view with WithSessionKey.
 //
 // A zero key is refused: it is not an address, and a bucket named "ws-" would
 // be shared by every caller that failed to derive one.
@@ -181,7 +190,7 @@ func WorkspaceBucket(ctx context.Context, js jetstream.JetStream, k tenancy.Key,
 	if err != nil {
 		return nil, fmt.Errorf("natsx: open bucket %s: %w", name, err)
 	}
-	return &SealedStore{store: store, tenant: k, km: km, keys: make(map[string]threadKey)}, nil
+	return &SealedStore{js: js, store: store, bucket: name, tenant: k, km: km, keys: make(map[string]threadKey)}, nil
 }
 
 // IsWorkspaceBucket reports whether name is a tenant's workspace object
@@ -191,7 +200,7 @@ func IsWorkspaceBucket(name string) bool {
 	return ok && rest != "" && ValidID(rest)
 }
 
-// WithThreadKey returns a node-side view of the store that encrypts and
+// WithThreadKey returns a thread-key view of the store that encrypts and
 // decrypts with one thread's plaintext DEK, as delivered in a CreateMsg. It
 // fails closed for a key that does not belong to this tenant and thread, so a
 // message cannot widen a node beyond the thread it was assigned.
@@ -200,12 +209,24 @@ func (s *SealedStore) WithThreadKey(thread string, dek keyring.DEK, wrapped keyr
 		return nil, err
 	}
 	return &SealedStore{
-		store:   s.store,
-		tenant:  s.tenant,
-		thread:  thread,
-		dek:     dek,
-		wrapped: wrapped,
+		js: s.js, store: s.store, bucket: s.bucket,
+		tenant: s.tenant, thread: thread, dek: dek, wrapped: wrapped,
 	}, nil
+}
+
+// WithSessionKey returns a node-side view whose writes use this session's
+// generation in their staging names. The runtime checks the same generation
+// before publishing a result's current pointer.
+func (s *SealedStore) WithSessionKey(thread, generation string, dek keyring.DEK, wrapped keyring.WrappedDEK) (*SealedStore, error) {
+	if !ValidID(generation) {
+		return nil, fmt.Errorf("natsx: workspace generation: %w", ErrInvalidID)
+	}
+	view, err := s.WithThreadKey(thread, dek, wrapped)
+	if err != nil {
+		return nil, err
+	}
+	view.generation = generation
+	return view, nil
 }
 
 // ValidateThreadKey checks that a delivered DEK and its wrapped record belong
@@ -298,6 +319,22 @@ func (s *SealedStore) Put(ctx context.Context, tenant tenancy.Key, thread, name 
 		Name:     name,
 		Metadata: map[string]string{metadataWrappedDEK: wrapped},
 	}
+	if s.km == nil {
+		staged, stageErr := s.stageChunks(ctx, pr)
+		if stageErr != nil {
+			_ = pr.CloseWithError(stageErr)
+			stageErr = errors.Join(stageErr, <-encErr)
+			return ObjectInfo{}, fmt.Errorf("natsx: stage workspace chunks: %w", stageErr)
+		}
+		if err := <-encErr; err != nil {
+			return ObjectInfo{}, fmt.Errorf("natsx: seal workspace object: %w", err)
+		}
+		staged.PlaintextBytes = size
+		return ObjectInfo{Name: name, Size: size, Staged: &StagedObject{
+			Name: name, Staging: staged.Staging, Digest: staged.Digest,
+			Chunks: staged.Chunks, CipherBytes: staged.CipherBytes, PlaintextBytes: size,
+		}}, nil
+	}
 	info, putErr := s.store.Put(ctx, meta, pr)
 	if putErr != nil {
 		// Unblock the encryptor: Put stopped reading, so its next Write
@@ -334,8 +371,28 @@ func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, na
 	if err := s.checkTarget(tenant, thread, name); err != nil {
 		return err
 	}
-	if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
-		return fmt.Errorf("natsx: delete workspace object: %w", err)
+	info, err := s.store.GetInfo(ctx, name, jetstream.GetObjectInfoShowDeleted())
+	if errors.Is(err, jetstream.ErrObjectNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("natsx: inspect workspace object for delete: %w", err)
+	}
+	if !info.Deleted {
+		if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+			return fmt.Errorf("natsx: delete workspace object: %w", err)
+		}
+	}
+	if info.Opts != nil && info.Opts.Link != nil && info.Opts.Link.Name != "" && info.Opts.Link.Bucket == s.bucket {
+		if err := s.store.Delete(ctx, info.Opts.Link.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+			return fmt.Errorf("natsx: delete workspace object body: %w", err)
+		}
+	} else if info.Deleted {
+		// A non-link body may have been tombstoned before its chunks were
+		// purged. Republishing the delete is idempotent and retries that purge.
+		if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+			return fmt.Errorf("natsx: finish workspace object delete: %w", err)
+		}
 	}
 	return nil
 }
@@ -347,14 +404,37 @@ func (s *SealedStore) Get(ctx context.Context, tenant tenancy.Key, thread, name 
 	if err := s.checkTarget(tenant, thread, name); err != nil {
 		return nil, err
 	}
-	obj, err := s.store.Get(ctx, name)
+	meta, err := s.store.GetInfo(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("natsx: get workspace object: %w", err)
 	}
-	info, err := obj.Info()
-	if err != nil {
-		_ = obj.Close()
-		return nil, fmt.Errorf("natsx: workspace object info: %w", err)
+	var obj io.ReadCloser
+	var info *jetstream.ObjectInfo
+	if meta.Opts != nil && meta.Opts.Link != nil && meta.Opts.Link.Bucket != s.bucket {
+		// Preserve pre-existing cross-bucket links. Runtime-written current
+		// pointers are same-bucket and take the consumer-free path below.
+		linked, err := s.store.Get(ctx, name)
+		if err != nil {
+			return nil, fmt.Errorf("natsx: get workspace link: %w", err)
+		}
+		obj = linked
+		info, err = linked.Info()
+		if err != nil {
+			_ = obj.Close()
+			return nil, fmt.Errorf("natsx: workspace object info: %w", err)
+		}
+	} else {
+		info = meta
+		if meta.Opts != nil && meta.Opts.Link != nil {
+			info, err = s.store.GetInfo(ctx, meta.Opts.Link.Name)
+			if err != nil {
+				return nil, fmt.Errorf("natsx: get workspace object body: %w", err)
+			}
+		}
+		obj, err = newDirectObjectReader(ctx, s, info)
+		if err != nil {
+			return nil, err
+		}
 	}
 	wrapped, err := wrappedFromInfo(info)
 	if err != nil {
@@ -399,6 +479,10 @@ func (s *SealedStore) Stat(ctx context.Context, tenant tenancy.Key, thread, name
 	if err != nil {
 		return ObjectInfo{}, fmt.Errorf("natsx: stat workspace object: %w", err)
 	}
+	info, err = s.resolveLink(ctx, info)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
 	return objectInfo(info), nil
 }
 
@@ -417,9 +501,30 @@ func (s *SealedStore) List(ctx context.Context, tenant tenancy.Key) ([]ObjectInf
 	}
 	out := make([]ObjectInfo, 0, len(infos))
 	for _, info := range infos {
+		if info.Metadata[metadataStaged] != "" {
+			// Immutable bodies are addressed through their current links.
+			continue
+		}
+		info, err = s.resolveLink(ctx, info)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, objectInfo(info))
 	}
 	return out, nil
+}
+
+func (s *SealedStore) resolveLink(ctx context.Context, info *jetstream.ObjectInfo) (*jetstream.ObjectInfo, error) {
+	if info.Opts == nil || info.Opts.Link == nil || info.Opts.Link.Name == "" {
+		return info, nil
+	}
+	linkName, modTime := info.Name, info.ModTime
+	resolved, err := s.store.GetInfo(ctx, info.Opts.Link.Name)
+	if err != nil {
+		return nil, fmt.Errorf("natsx: stat workspace link: %w", err)
+	}
+	resolved.Name, resolved.ModTime = linkName, modTime
+	return resolved, nil
 }
 
 // checkTenant rejects a caller addressing a workspace other than this store's.
@@ -565,7 +670,7 @@ func (s *SealedStore) discard(ctx context.Context, name string) {
 // sealedReader closes the sealed stream, the object and the DEK it unwrapped.
 type sealedReader struct {
 	rc   io.ReadCloser
-	obj  jetstream.ObjectResult
+	obj  io.Closer
 	dek  keyring.DEK
 	owns bool
 }

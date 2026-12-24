@@ -144,6 +144,7 @@ func TestExecStreamsAndTruncates(t *testing.T) {
 	defer cancel()
 	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey, workspaceKeys(t))
 	must(t, err)
+	must(t, store.FinalizeStaged(ctx, testTenantKey, "th1", "aw1", r.Staged))
 	full, err := readObject(ctx, store, testTenantKey, "th1", r.FullOutputKey)
 	must(t, err)
 	if len(full) < 100000 {
@@ -192,6 +193,7 @@ func TestExport(t *testing.T) {
 	defer cancel()
 	store, err := natsx.WorkspaceBucket(ctx, js, testTenantKey, workspaceKeys(t))
 	must(t, err)
+	must(t, store.FinalizeStaged(ctx, testTenantKey, "th1", "aw1", r.Staged))
 	got, err := readObject(ctx, store, testTenantKey, "th1", r.ExportKey)
 	must(t, err)
 	if string(got) != content {

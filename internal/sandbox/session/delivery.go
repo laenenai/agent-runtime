@@ -217,6 +217,12 @@ func (o *Object) DeliverResult(ctx restate.ObjectSharedContext, in DeliverInput)
 	if err := VerifyResult(in.NodeID, sid, a, in.Result); err != nil {
 		return refuseResult(ctx, sid, err)
 	}
+	if err := restate.RunVoid(ctx, func(rctx restate.RunContext) error {
+		return o.finalizeResult(rctx, a, in.Result)
+	}, restate.WithName("sandbox.finalize_result")); err != nil {
+		ctx.Log().Warn("sandbox: security: refused a staged result", "session", sid)
+		return errResultRefused
+	}
 	body, err := json.Marshal(in.Result)
 	if err != nil {
 		return restate.TerminalErrorf("sandbox result: encode: %v", err)

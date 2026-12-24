@@ -171,13 +171,13 @@ func issuersCmd(args []string) error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	nc, err := natsx.Connect(natsx.Options{
+	nc, err := natsx.ConnectKeys(natsx.Options{
 		URL:       envOr("NATS_URL", nats.DefaultURL),
-		Name:      "artctl",
+		Name:      "artctl-keys",
 		CAFile:    os.Getenv("NATS_CA"),
-		User:      os.Getenv("NATS_USER"),
-		Password:  os.Getenv("NATS_PASSWORD"),
-		CredsFile: os.Getenv("NATS_CREDS"),
+		User:      os.Getenv("KEYS_NATS_USER"),
+		Password:  os.Getenv("KEYS_NATS_PASSWORD"),
+		CredsFile: os.Getenv("KEYS_NATS_CREDS"),
 	})
 	if err != nil {
 		return fmt.Errorf("artctl: %w", err)

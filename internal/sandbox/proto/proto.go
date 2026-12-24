@@ -184,7 +184,10 @@ type Result struct {
 	ExportKey       string     `json:"export_key,omitempty"`
 	ArchiveKey      string     `json:"archive_key,omitempty"`
 	ArchiveTooLarge bool       `json:"archive_too_large,omitempty"`
-	Error           string     `json:"error,omitempty"`
+	// Staged identifies the immutable chunks backing the one output key in
+	// this result. The runtime verifies and links it before delivery.
+	Staged *natsx.StagedObject `json:"staged,omitempty"`
+	Error  string              `json:"error,omitempty"`
 }
 
 // BackstopArchiveKey is where sandboxd's backstop writes a thread's

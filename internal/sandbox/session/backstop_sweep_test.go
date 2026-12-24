@@ -2,6 +2,8 @@ package session_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
@@ -99,6 +102,129 @@ func TestBackstopSweep(t *testing.T) {
 	if got := backstopObjects(ctx, t, other); len(got) != 1 {
 		t.Fatalf("a non-workspace bucket lost objects: %v", got)
 	}
+}
+
+// TestBackstopSweepDeletesLinkedBody covers the write-once representation:
+// removing a stale current pointer must also remove its immutable chunk body.
+func TestBackstopSweepDeletesLinkedBody(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := store.PutString(ctx, "thr1/claim1/body1", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := proto.BackstopArchiveKey("thr1", "claim1")
+	if _, err := store.AddLink(ctx, name, body); err != nil {
+		t.Fatal(err)
+	}
+	s := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, MaxAge: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := s.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("Sweep = %d, %v; want 1, nil", n, err)
+	}
+	if got := backstopObjects(ctx, t, store); len(got) != 0 {
+		t.Fatalf("linked backstop body remains: %v", got)
+	}
+}
+
+// TestBackstopSweepRetriesLinkedBodyDelete covers a crash/prune split between
+// pointer and body deletion. A tombstoned link retains the body name required
+// by the next pass instead of hiding that body forever.
+func TestBackstopSweepRetriesLinkedBodyDelete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := store.PutString(ctx, "thr1/claim1/body1", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := proto.BackstopArchiveKey("thr1", "claim1")
+	if _, err := store.AddLink(ctx, name, body); err != nil {
+		t.Fatal(err)
+	}
+	flaky := &failingBodyOnceStore{ObjectStore: store, name: body.Name}
+	s := &session.BackstopSweeper{
+		JS: failingBackstopJS{JetStream: js, store: flaky}, Leader: func() bool { return true }, MaxAge: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := s.Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("first Sweep = %d, %v; want body-delete failure", n, err)
+	}
+	flaky.fail = true
+	if n, err := s.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("retry Sweep = %d, %v; want 1, nil", n, err)
+	}
+	if got := backstopObjects(ctx, t, store); len(got) != 0 {
+		t.Fatalf("retry left linked backstop body: %v", got)
+	}
+}
+
+// TestBackstopSweepPurgesTombstonedBodyChunks simulates a crash after its
+// tombstone but before chunk purge. No metadata rewrite is needed to finish it.
+func TestBackstopSweepPurgesTombstonedBodyChunks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := proto.BackstopArchiveKey("thr1", "claim1")
+	body, err := store.PutString(ctx, name, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body.Deleted = true
+	body.Size, body.Chunks, body.Digest = 0, 0, ""
+	body.ModTime = time.Time{}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := nats.NewMsg("$O.ws-tenantA.M." + base64.URLEncoding.EncodeToString([]byte(name)))
+	msg.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
+	msg.Data = raw
+	if _, err := js.PublishMsg(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	s := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, MaxAge: time.Hour,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := s.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("Sweep = %d, %v; want 1, nil", n, err)
+	}
+	stream, err := js.Stream(ctx, "OBJ_ws-tenantA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.GetLastMsgForSubject(ctx, "$O.ws-tenantA.C."+body.NUID); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("tombstoned body chunks remain: %v", err)
+	}
+}
+
+type failingBodyOnceStore struct {
+	jetstream.ObjectStore
+	name string
+	fail bool
+}
+
+func (f *failingBodyOnceStore) Delete(ctx context.Context, name string) error {
+	if name == f.name && !f.fail {
+		return errors.New("injected body deletion failure")
+	}
+	return f.ObjectStore.Delete(ctx, name)
 }
 
 func sortedCopy(in []string) []string {

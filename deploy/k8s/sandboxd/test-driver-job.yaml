@@ -55,6 +55,13 @@ spec:
                 secretKeyRef:
                   name: nats-accounts
                   key: NATS_RUNTIME_PASSWORD
+            - name: KEYS_NATS_USER
+              value: runtime-keys
+            - name: KEYS_NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_RUNTIME_KEYS_PASSWORD
             - name: LAB_NODE_ID
               value: dev-1
             - name: FC_FIRECRACKER

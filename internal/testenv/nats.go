@@ -137,21 +137,42 @@ func (d *DevConfig) Connect(t *testing.T, username string) *nats.Conn {
 	return nc
 }
 
-// Core connects as the runtime identity and ensures the streams and durable
-// sandbox consumer the node expects the core to create.
+// Core connects the runtime's CORE and KEYS identities and ensures the split
+// streams and durable sandbox consumer. It returns the CORE NATS connection and
+// the account-routing JetStream used by the production runtime.
 func (d *DevConfig) Core(t *testing.T) (*nats.Conn, jetstream.JetStream) {
 	t.Helper()
 	nc := d.Connect(t, "runtime")
-	js, err := jetstream.New(nc)
+	coreJS, err := jetstream.New(nc)
 	if err != nil {
 		t.Fatalf("testenv: jetstream: %v", err)
 	}
+	keysJS, err := jetstream.New(d.Connect(t, "runtime-keys"))
+	if err != nil {
+		t.Fatalf("testenv: KEYS jetstream: %v", err)
+	}
+	js := natsx.RouteAccounts(coreJS, keysJS)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
 		t.Fatalf("testenv: ensure streams: %v", err)
 	}
 	return nc, js
+}
+
+// Route returns separate CORE and KEYS identities behind the production
+// account-routing facade.
+func (d *DevConfig) Route(t *testing.T, coreUser, keysUser string) jetstream.JetStream {
+	t.Helper()
+	core, err := jetstream.New(d.Connect(t, coreUser))
+	if err != nil {
+		t.Fatalf("testenv: CORE jetstream: %v", err)
+	}
+	keys, err := jetstream.New(d.Connect(t, keysUser))
+	if err != nil {
+		t.Fatalf("testenv: KEYS jetstream: %v", err)
+	}
+	return natsx.RouteAccounts(core, keys)
 }
 
 // Users lists every user the dev nats.conf defines, in every account.

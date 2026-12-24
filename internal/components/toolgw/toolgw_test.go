@@ -47,19 +47,26 @@ func TestServeToolgwHealth(t *testing.T) {
 			URL:  nc.ConnectedUrl(),
 			Name: "toolgw",
 		},
+		KeysNATS: natsx.Options{
+			URL:  nc.ConnectedUrl(),
+			Name: "toolgw-keys",
+		},
 	})
 	if comp.Name() != "toolgw" {
 		t.Fatalf("Name() = %q", comp.Name())
 	}
 	settings := comp.Settings()
 	wantEnv := map[string]bool{
-		"TOOLGW_ADDR":     false,
-		"TOOLGW_JWKS_URL": false,
-		"NATS_URL":        false,
-		"NATS_CA":         false,
-		"NATS_USER":       false,
-		"NATS_PASSWORD":   false,
-		"NATS_CREDS":      false,
+		"TOOLGW_ADDR":        false,
+		"TOOLGW_JWKS_URL":    false,
+		"NATS_URL":           false,
+		"NATS_CA":            false,
+		"NATS_USER":          false,
+		"NATS_PASSWORD":      false,
+		"NATS_CREDS":         false,
+		"KEYS_NATS_USER":     false,
+		"KEYS_NATS_PASSWORD": false,
+		"KEYS_NATS_CREDS":    false,
 	}
 	for _, s := range settings {
 		if _, ok := wantEnv[s.Env]; ok {

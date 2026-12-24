@@ -27,7 +27,12 @@ import (
 // container, so the envelope-encryption tests run in the fast suite.
 func testKeys(t *testing.T) keyring.KeyManager {
 	t.Helper()
-	km, err := local.Open(context.Background(), local.Config{
+	return testKeysContext(context.Background(), t)
+}
+
+func testKeysContext(ctx context.Context, t *testing.T) keyring.KeyManager {
+	t.Helper()
+	km, err := local.Open(ctx, local.Config{
 		RootKey: bytes.Repeat([]byte{0x42}, local.MinRootKeyLen),
 		Store:   local.NewMemKEKStore(),
 	})

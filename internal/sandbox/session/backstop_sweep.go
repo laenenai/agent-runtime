@@ -250,7 +250,9 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 			continue
 		}
 		info.ModTime = metadata.Timestamp
-		if info.Deleted || !IsBackstopArchive(info.Name) || !info.ModTime.Before(cutoff) {
+		// A tombstoned current link still names the immutable body whose
+		// deletion may have failed on an earlier pass, so Deleted is not skipped.
+		if !IsBackstopArchive(info.Name) || !info.ModTime.Before(cutoff) {
 			s.objectCursor[bucket] = metadata.Sequence.Stream + 1
 			continue
 		}
@@ -260,8 +262,52 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 			continue
 		}
 		s.objectCursor[bucket] = metadata.Sequence.Stream + 1
-		if err := store.Delete(ctx, info.Name); err != nil {
-			if !errors.Is(err, jetstream.ErrObjectNotFound) {
+		linked := info.Opts != nil && info.Opts.Link != nil && info.Opts.Link.Name != "" && info.Opts.Link.Bucket == bucket
+		if info.Deleted {
+			nuid := info.NUID
+			if linked {
+				body, err := store.GetInfo(ctx, info.Opts.Link.Name, jetstream.GetObjectInfoShowDeleted())
+				if errors.Is(err, jetstream.ErrObjectNotFound) {
+					continue
+				}
+				if err != nil {
+					s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+					stopping = true
+					stopFetch()
+					continue
+				}
+				if !body.Deleted {
+					if err := store.Delete(ctx, body.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+						s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+						stopping = true
+						stopFetch()
+						continue
+					}
+					(*deleted)++
+					continue
+				}
+				nuid = body.NUID
+			}
+			purged, err := s.purgeDeletedBodyChunks(ctx, bucket, nuid)
+			if err != nil {
+				s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+				stopping = true
+				stopFetch()
+				continue
+			}
+			if purged {
+				(*deleted)++
+			}
+			continue
+		}
+		if err := store.Delete(ctx, info.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+			stopping = true
+			stopFetch()
+			continue
+		}
+		if linked {
+			if err := store.Delete(ctx, info.Opts.Link.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 				s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
 				stopping = true
 				stopFetch()
@@ -281,6 +327,29 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 	if !retry {
 		s.objectCursor[bucket] = 0
 	}
+}
+
+// purgeDeletedBodyChunks finishes a tombstone-only delete without publishing
+// another metadata record. Checking first prevents old tombstones from consuming
+// the delete bound on every pass after their chunks are already gone.
+func (s *BackstopSweeper) purgeDeletedBodyChunks(ctx context.Context, bucket, id string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	stream, err := s.JS.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		return false, err
+	}
+	subject := "$O." + bucket + ".C." + id
+	if _, err := stream.GetLastMsgForSubject(ctx, subject); errors.Is(err, jetstream.ErrMsgNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeSubject(subject)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Run sweeps every Interval until ctx ends.

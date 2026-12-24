@@ -392,7 +392,7 @@ func keepClaim(ctx context.Context, msg jetstream.Msg) (stop func()) {
 // operation ends; the session's own copy is zeroized when the sandbox is
 // destroyed, and an operation already in flight must not lose its key under it.
 func (d *Daemon) workspace(ctx context.Context, s *session) (*natsx.SealedStore, keyring.DEK, error) {
-	dek, wrapped, err := s.workspaceKey()
+	dek, wrapped, generation, err := s.workspaceKey()
 	if err != nil {
 		return nil, keyring.DEK{}, err
 	}
@@ -401,7 +401,7 @@ func (d *Daemon) workspace(ctx context.Context, s *session) (*natsx.SealedStore,
 		dek.Destroy()
 		return nil, keyring.DEK{}, err
 	}
-	view, err := store.WithThreadKey(s.thread, dek, wrapped)
+	view, err := store.WithSessionKey(s.thread, generation, dek, wrapped)
 	if err != nil {
 		dek.Destroy()
 		return nil, keyring.DEK{}, err
@@ -425,7 +425,7 @@ func checkCommandKey(cmd proto.Command, s *session) error {
 	if err := natsx.ValidateThreadKey(s.tenant, s.thread, dek, wrapped); err != nil {
 		return err
 	}
-	sessionKey, _, err := s.workspaceKey()
+	sessionKey, _, _, err := s.workspaceKey()
 	if err != nil {
 		return err
 	}
@@ -628,12 +628,14 @@ func (d *Daemon) runExec(ctx context.Context, s *session, cmd proto.Command, res
 		d.log.Warn("sandboxd: rewind output", "error", err)
 		return
 	}
-	if _, err := store.Put(ctx, s.tenant, s.thread, key, full); err != nil {
+	info, err := store.Put(ctx, s.tenant, s.thread, key, full)
+	if err != nil {
 		res.Error = "sandboxd: store full output failed"
 		d.log.Warn("sandboxd: store full output", "error", err)
 		return
 	}
 	res.FullOutputKey = key
+	res.Staged = info.Staged
 }
 
 func (d *Daemon) readFile(ctx context.Context, s *session, p string, res *proto.Result) {
@@ -666,7 +668,7 @@ func (d *Daemon) archiveWorkspace(ctx context.Context, s *session, res *proto.Re
 		res.Error = "sandboxd: archive failed"
 		return
 	}
-	key, tooLarge, err := d.writeArchive(ctx, s, archiveObject+s.thread+"/workspace.tar.gz")
+	key, staged, tooLarge, err := d.writeArchive(ctx, s, archiveObject+s.thread+"/workspace.tar.gz")
 	if err != nil {
 		res.Error = "sandboxd: archive failed"
 		d.log.Warn("sandboxd: archive", "session", s.id, "error", err)
@@ -677,22 +679,23 @@ func (d *Daemon) archiveWorkspace(ctx context.Context, s *session, res *proto.Re
 		return
 	}
 	res.ArchiveKey = key
+	res.Staged = staged
 }
 
 // writeArchive downloads the workspace archive and puts it in the tenant's
 // workspace bucket under key: the thread's workspace archive for a session's
 // OpArchive, the claim-fenced backstop key for the backstop. It reports
 // tooLarge instead of uploading when the limit is crossed.
-func (d *Daemon) writeArchive(ctx context.Context, s *session, key string) (written string, tooLarge bool, err error) {
+func (d *Daemon) writeArchive(ctx context.Context, s *session, key string) (written string, staged *natsx.StagedObject, tooLarge bool, err error) {
 	rc, err := s.vm.Envd().Archive(ctx)
 	if err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	defer func() { _ = rc.Close() }()
 
 	tmp, err := os.CreateTemp("", "sandboxd-archive-*.tar.gz")
 	if err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	name := tmp.Name()
 	defer func() {
@@ -702,23 +705,24 @@ func (d *Daemon) writeArchive(ctx context.Context, s *session, key string) (writ
 
 	n, err := io.Copy(tmp, io.LimitReader(rc, maxArchiveBytes+1))
 	if err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	if n > maxArchiveBytes {
-		return "", true, nil
+		return "", nil, true, nil
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	store, dek, err := d.workspace(ctx, s)
 	if err != nil {
-		return "", false, err
+		return "", nil, false, err
 	}
 	defer dek.Destroy()
-	if _, err := store.Put(ctx, s.tenant, s.thread, key, tmp); err != nil {
-		return "", false, err
+	info, err := store.Put(ctx, s.tenant, s.thread, key, tmp)
+	if err != nil {
+		return "", nil, false, err
 	}
-	return key, false, nil
+	return key, info.Staged, false, nil
 }
 
 // exportFile copies one workspace file into the tenant's workspace bucket
@@ -747,12 +751,14 @@ func (d *Daemon) exportFile(ctx context.Context, s *session, cmd proto.Command, 
 	}
 	defer dek.Destroy()
 	key := exportObject + cmd.Thread + "/" + cmd.RunID + "/" + name
-	if _, err := store.Put(ctx, s.tenant, s.thread, key, rc); err != nil {
+	info, err := store.Put(ctx, s.tenant, s.thread, key, rc)
+	if err != nil {
 		res.Error = "sandboxd: export failed"
 		d.log.Warn("sandboxd: export", "error", err)
 		return
 	}
 	res.ExportKey = key
+	res.Staged = info.Staged
 }
 
 // publishFrame sends one output frame to the session's ephemeral output
@@ -886,12 +892,13 @@ func (d *Daemon) expireSession(ctx context.Context, s *session) {
 	// thread's workspace archive. The session restores this one only when the
 	// expiry naming it is for its current claim.
 	archived := ""
+	var staged *natsx.StagedObject
 	if key := proto.BackstopArchiveKey(s.thread, claim); key == "" {
 		d.log.Warn("sandboxd: backstop archive skipped: no valid claim", "session", s.id)
-	} else if _, tooLarge, err := d.writeArchive(ctx, s, key); err != nil {
+	} else if written, pending, tooLarge, err := d.writeArchive(ctx, s, key); err != nil {
 		d.log.Warn("sandboxd: backstop archive", "session", s.id, "error", err)
 	} else if !tooLarge {
-		archived = key
+		archived, staged = written, pending
 	}
 	d.destroyVM(ctx, s.vm)
 	d.forgetSession(s)
@@ -901,6 +908,7 @@ func (d *Daemon) expireSession(ctx context.Context, s *session) {
 		SessionID:  s.id,
 		CommandID:  claim,
 		ArchiveKey: archived,
+		Staged:     staged,
 	}); err != nil {
 		d.log.Warn("sandboxd: publish expired", "session", s.id, "error", err)
 	}
@@ -1078,20 +1086,20 @@ type session struct {
 	running      map[string]bool
 }
 
-// workspaceKey returns a copy of the session's workspace DEK and its wrapped
-// record. The copy is separate key material: zeroizing the session's key does
-// not disturb an operation that already took one.
-func (s *session) workspaceKey() (keyring.DEK, keyring.WrappedDEK, error) {
+// workspaceKey returns the claim, a copy of the session's workspace DEK and its
+// wrapped record from one locked snapshot. The key copy is separate material:
+// zeroizing the session's key does not disturb an operation already in flight.
+func (s *session) workspaceKey() (keyring.DEK, keyring.WrappedDEK, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dek.IsZero() {
-		return keyring.DEK{}, keyring.WrappedDEK{}, natsx.ErrNoWorkspaceKey
+		return keyring.DEK{}, keyring.WrappedDEK{}, "", natsx.ErrNoWorkspaceKey
 	}
 	dek, err := keyring.DEKFrom(s.dek.Bytes())
 	if err != nil {
-		return keyring.DEK{}, keyring.WrappedDEK{}, err
+		return keyring.DEK{}, keyring.WrappedDEK{}, "", err
 	}
-	return dek, s.wrapped, nil
+	return dek, s.wrapped, s.claimID, nil
 }
 
 // activity records that the sandbox just did something: a command arrived or

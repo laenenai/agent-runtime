@@ -62,7 +62,7 @@ fi
 nats_accounts_name="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-accounts -o name --ignore-not-found)"
 if [ -z "$nats_accounts_name" ]; then
   account_args=()
-  for identity in RUNTIME APIGW ARTCTL TOOLGW BRIDGE GATEWAYCTL NODE_DEV_1 NODE_A NODE_B RUNTIME_SKILLS READINESS_DEV_1; do
+  for identity in RUNTIME APIGW ARTCTL TOOLGW BRIDGE GATEWAYCTL NODE_DEV_1 NODE_A NODE_B RUNTIME_SKILLS RUNTIME_KEYS GATEWAY_KEYS ARTCTL_KEYS TOOLGW_KEYS GATEWAYCTL_KEYS READINESS_DEV_1; do
     key="NATS_${identity}_PASSWORD"
     # NATS expands the password into line-oriented config syntax; a trailing
     # file newline is removed there but preserved in a Kubernetes env value.
@@ -72,6 +72,20 @@ if [ -z "$nats_accounts_name" ]; then
   lab_run 30s "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
     "${account_args[@]}" --dry-run=client -o yaml | lab_run 60s "${kube[@]}" apply -f - >/dev/null
 fi
+# Add KEYS identities to pre-existing deployments without replacing any
+# established credentials. Their absence would prevent the new config loading.
+for identity in RUNTIME_KEYS GATEWAY_KEYS ARTCTL_KEYS TOOLGW_KEYS GATEWAYCTL_KEYS; do
+  key="NATS_${identity}_PASSWORD"
+  state="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret nats-accounts \
+    -o go-template="{{if index .data \"$key\"}}present{{end}}")"
+  if [ "$state" != present ]; then
+    printf '%s' "$(openssl rand -hex 32)" > "$secret_work/$key"
+    lab_run 30s "${kube[@]}" -n "$namespace" create secret generic nats-accounts \
+      --from-file="$key=$secret_work/$key" --dry-run=client -o json | jq -c '{data: .data}' | \
+      lab_run 60s "${kube[@]}" -n "$namespace" patch secret nats-accounts \
+        --type=merge --patch-file=/dev/stdin >/dev/null
+  fi
+done
 # Add the dedicated readiness credential to pre-existing deployments without
 # reading, replacing, or printing any of their established credentials.
 readiness_key=NATS_READINESS_DEV_1_PASSWORD

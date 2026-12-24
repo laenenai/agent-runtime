@@ -84,11 +84,24 @@ func TestApigwCannotAdministerUnownedStaticStreams(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	var streams []string
+	identities := map[string]string{}
 	for name := range js.StreamNames(ctx).Name() {
 		if !strings.HasPrefix(name, "OBJ_") {
-			streams = append(streams, name)
+			identities[name] = "apigw"
 		}
+	}
+	keysJS, err := jetstream.New(dev.Connect(t, "runtime-keys"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range keysJS.StreamNames(ctx).Name() {
+		if !strings.HasPrefix(name, "OBJ_") {
+			identities[name] = "gateway-keys"
+		}
+	}
+	streams := make([]string, 0, len(identities))
+	for name := range identities {
+		streams = append(streams, name)
 	}
 	sort.Strings(streams)
 	if len(streams) < 10 {
@@ -97,7 +110,7 @@ func TestApigwCannotAdministerUnownedStaticStreams(t *testing.T) {
 	for _, stream := range streams {
 		for _, api := range []string{"CREATE", "UPDATE", "PURGE"} {
 			t.Run(stream+"/"+api, func(t *testing.T) {
-				assertPublishDenied(t, dev, "apigw", "$JS.API.STREAM."+api+"."+stream)
+				assertPublishDenied(t, dev, identities[stream], "$JS.API.STREAM."+api+"."+stream)
 			})
 		}
 	}
@@ -302,6 +315,10 @@ func TestNodeCannotPurgeOrReadControlStreams(t *testing.T) {
 	assertPublishDenied(t, dev, "node-a", "$KV."+threadKeys+".at_1")
 	assertSubscribeDenied(t, dev.Connect(t, "node-a"), "$KV."+threadKeys+".>")
 
+	keysJS, err := jetstream.New(dev.Connect(t, "runtime-keys"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var names []string
 	for name := range js.StreamNames(ctx).Name() {
 		if strings.HasPrefix(name, "OBJ_") || strings.HasPrefix(name, "KV_threadkeys-") {
@@ -311,6 +328,11 @@ func TestNodeCannotPurgeOrReadControlStreams(t *testing.T) {
 			continue
 		}
 		names = append(names, name)
+	}
+	for name := range keysJS.StreamNames(ctx).Name() {
+		if !strings.HasPrefix(name, "OBJ_") && !strings.HasPrefix(name, "KV_threadkeys-") {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
 	if len(names) < 10 {
@@ -338,10 +360,7 @@ func TestNodeCannotPurgeOrReadControlStreams(t *testing.T) {
 func TestArtctlCanMaintainRegistries(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 	_, _ = dev.Core(t)
-	js, err := jetstream.New(dev.Connect(t, "artctl"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := dev.Route(t, "artctl", "artctl-keys")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := natsx.EnsureIssuersBucket(ctx, js, 1); err != nil {
@@ -392,7 +411,7 @@ func TestGatewayctlCanWatchControls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	gatewayJS, err := jetstream.New(dev.Connect(t, "apigw"))
+	gatewayJS, err := jetstream.New(dev.Connect(t, "gateway-keys"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +427,7 @@ func TestGatewayctlCanWatchControls(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gatewayctlJS, err := jetstream.New(dev.Connect(t, "gatewayctl"))
+	gatewayctlJS, err := jetstream.New(dev.Connect(t, "gatewayctl-keys"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,6 +473,15 @@ func TestEveryIdentityDeniedOnUnlistedStream(t *testing.T) {
 
 	for _, identity := range dev.Users() {
 		if identity == "runtime" {
+			continue
+		}
+		if strings.HasSuffix(identity, "-keys") || identity == "keys-reset" {
+			t.Run(identity, func(t *testing.T) {
+				nc := dev.Connect(t, identity)
+				for _, stream := range streams {
+					assertCrossAccountRequestRefused(t, nc, "$JS.API.STREAM.INFO."+stream.name)
+				}
+			})
 			continue
 		}
 		if identity == testenv.SkillStoreUser {

@@ -4,6 +4,12 @@ This is the production permission source alongside `deploy/dev/nats/nats.conf`.
 Production has **no generator or template**: operators issue one JWT credential
 per identity with these sets. Do not copy an example with `$JS.API.>` or `>`.
 Development passwords exercise the same model through `testenv.NATSDevConfig`.
+`runtime`, `apigw`, `artctl` and `toolgw` hold separate CORE and KEYS connections;
+`ConnectKeys` reads `KEYS_NATS_CREDS` in production and `KEYS_NATS_USER` /
+`KEYS_NATS_PASSWORD` in development (gatewayctl's existing flags default to the
+same variables). The dev launcher and compose sidecar supply the matching
+placeholders. `gatewayctl` uses its single NATS identity in KEYS. Nodes and the
+bridge receive no KEYS credentials.
 
 API forms below are literal except values in angle brackets. Star wildcards in
 NATS match whole tokens, never a prefix inside a token.
@@ -68,68 +74,84 @@ NATS; the issuer registry above is the NATS-resident signing material.
 
 ## Inventory
 
-| Identity | Core publish / subscribe beyond its inbox | JetStream API actually used | Positive dev-config coverage |
-|---|---|---|---|
-| `runtime` | PUB `run.*.events`, `audit.*.run`, `audit.*.signal`, `sandbox.sessions.create`, `sandbox.node.*.*.cmd`; writes model_catalog, runs/runs_live, approvals/approvals_live, app_cancels, threadends, signal_backlog, caller_jti, ops_leases, tenant threadkeys/heldclaim and ws/held objects. SUB `$KV.>` and ws/held object deliveries for its watchers/readers. | `INFO`, `STREAM.NAMES`; CU/INFO/PURGE on its four streams, startup KV set (`sandbox_nodes`, `app_cancels`, `threadends`, `tool_providers`, `model_catalog`, `watch-leases`), runs/live, approvals/live, signal_backlog, caller_jti, ops_leases and tenant threadkeys/heldclaim/ws/held; INFO and create-only controls/issuers; `GETKV` for owned/read-only buckets; `MSG.GET.KV_threadends`; direct gets on KV/objects; creates only `SANDBOX_SESSIONS.sandboxd` durable; ordered pull repair on runs/approvals; read-only sandbox-result observation by the dev integration observer; watches and object consumers/deletes/FC. | `TestRuntimeAppControlPermissions`, `TestRuntimeCannotManageControlsOrIssuers`, `TestNodeCanDoItsWork`, `TestCreateAssignsAndStagesFiles` |
-| `runtime-skills` | PUB/SUB only `skills-<tenant>` object chunks/metadata and its inbox. The separate `SKILLS` account prevents all CORE access. | `INFO`, `STREAM.NAMES` (dev account checks); CU/INFO/PURGE `OBJ_skills-<tenant>`; direct metadata gets; object consumer create/delete and FC; `STREAM.INFO.RUN_EVENTS` as the production wrong-account probe. | `TestSkillStoreAccountDevConfig` |
-| `apigw` | PUB run events, `audit._global.control`, `audit.*.control`, `audit.*.input`; writes controls, token_jti, cmdjournal, watch-leases, `runs.appmjti.*` and ws objects; SUB issuers, controls, app_cancels, cmdjournal, watch-leases and ws/held object deliveries. | RUN_EVENTS INFO/MSG.GET plus ordered-consumer create/MSG.NEXT/delete; `GETKV` issuers/controls/app_cancels/threadends/model_catalog/watch-leases/token_jti/cmdjournal/runs/approvals and tenant threadkeys/heldclaim; CU for token_jti, cmdjournal, runs/live, approvals/live, tenant threadkeys/heldclaim/ws/held; watches listed in Core and object consumers/deletes/FC; filtered ws object purges. | `TestReplayCacheUnderApigwDevPermissions`, `TestRuntimeAppControlPermissions`, `TestBridgeAndGatewayPublishOnlyListed` |
-| `artctl` | PUB/SUB issuers and tool_providers only. Other artctl commands use HTTP/OpenBao, not NATS. | `INFO`, issuer CU/INFO, provider INFO, `GETKV` and `WATCHKV` on those two buckets. It cannot create/update/purge the provider stream. | `TestArtctlCanMaintainRegistries`, `TestToolgwNATSPermissions` |
-| `toolgw` | SUB issuers, controls, app_cancels, tool_providers; no KV writes. | `GETKV` on those four buckets (including the positive direct-read matrix) and `WATCHKV`; no stream lifecycle or pull/ACK APIs. | `TestToolgwNATSPermissions` |
-| `bridge` | PUB `run.*.events`; SUB `sandbox.node.*.*.out`. | Exactly `CONSUMER.CREATE.SANDBOX_RESULTS.bridge`, `CONSUMER.MSG.NEXT.SANDBOX_RESULTS.bridge` and `$JS.ACK.SANDBOX_RESULTS.bridge.>`. | `TestBridgeCanConsumeAndPublish` |
-| `gatewayctl` | SUB controls and app_cancels; no KV writes. | Exactly INFO and `WATCHKV` on controls/app_cancels. | `TestGatewayctlCanWatchControls` |
-| `node-<id>` | PUB `sandbox.results.<id>.*`, its `sandbox.node.<id>.*.out`, `$KV.sandbox_nodes.<id>` and ws object chunks/meta; SUB `sandbox.node.<id>.*.cmd` and its inbox. One command ACK may be sent only through `allow_responses: {max: 1, ttl: "1m"}`, after receiving a request; there is no direct runtime-inbox grant. Credentials-file production uses `_INBOX.sandboxd-<id>.>` (the client Name), not `_INBOX.node-<id>.>`. | Work queue `CONSUMER.INFO/MSG.NEXT.SANDBOX_SESSIONS.sandboxd` plus matching ACK; `STREAM.INFO.KV_sandbox_nodes`; `OBJ(ws-<tenant>)` open/direct metadata/message-get fallback, filtered chunk purge, consumer create/info/delete and FC. No stream/consumer administration on named work/control streams. | `TestNodeCanDoItsWork`, `TestNodeCanAnswerRuntimeInboxOnlyAfterRequest`, `TestCreateAssignsAndStagesFiles`, `TestNodeCannotPurgeOrReadControlStreams` |
+| Identity | Work and authority actually reachable | Positive dev-config coverage |
+|---|---|---|
+| `runtime` (CORE) | Four streams, `sandbox_nodes`, `tool_providers`, `model_catalog`, `watch-leases`; run events/audit, sandbox commands/results and `ws-*` objects. No KEYS streams exist in this account. | `TestNodeCanDoItsWork`, `TestCreateAssignsAndStagesFiles` |
+| `runtime-keys` | Owns runtime KEY buckets except create-only `controls`/`issuers`; reads both. Covers runs/live, approvals/live, app cancels, thread ends, caller replay, ops leases, thread keys and held state. | `TestRuntimeAppControlPermissions`, `TestRuntimeCannotManageControlsOrIssuers`, `TestRouteAccountsUsesKeysForEveryAuthorityBucket` |
+| `apigw` (CORE) | Run events, audit control/input, watch leases and sealed `ws-*` work objects. | `TestBridgeAndGatewayPublishOnlyListed` |
+| `gateway-keys` | Existing gateway controls, issuer reads, app cancels, thread ends, runs/live, approvals/live, token replay, command journal, thread keys and held state. | `TestReplayCacheUnderApigwDevPermissions`, `TestRuntimeAppControlPermissions`, `TestRouteAccountsUsesKeysForEveryAuthorityBucket` |
+| `artctl` / `artctl-keys` | Provider registry in CORE; issuer registry only in KEYS. | `TestArtctlCanMaintainRegistries` |
+| `toolgw` / `toolgw-keys` | Provider registry in CORE; read/watch issuers, controls and app cancels in KEYS. No KV writes or stream lifecycle rights. | `TestToolgwNATSPermissions` |
+| `gatewayctl-keys` | Read/watch controls and app cancels only. | `TestGatewayctlCanWatchControls` |
+| `bridge` (CORE) | Result consumption ACKs, node output subscription and run-event writes. No KEYS identity. | `TestBridgeCanConsumeAndPublish` |
+| `node-<id>` (CORE) | One session pull consumer, own results/output/heartbeat and `ws-*` **chunk publishes only**. Nodes cannot publish object metadata, purge streams/messages or delete consumers. No KEYS identity. | `TestNodeCanDoItsWork`, `TestNodeWriteOnceWorkspacePermissions`, `TestKeysAccountDeniesNodesAndBridge` |
+| `runtime-skills` (SKILLS) | Shared skill object store only, in its pre-existing separate account. | `TestSkillStoreAccountDevConfig` |
 
-## Development/test-only identities
+`RouteAccounts` is the production JetStream facade: it classifies each resource
+by exact bucket name or the `threadkeys-`, `heldclaim-` and `held-` prefixes and
+returns handles bound to the proper account. Every previous internal opener keeps
+its signature. The workspace backstop receives CORE explicitly; held-state
+listers receive KEYS. No public Connect contract changed; the node result carries
+an additional internal staging reference, verified before normal delivery or
+backstop restore.
 
-`skills-test-admin` exists only in `deploy/dev/nats/nats.conf`, so tests can
-simulate an operator deleting a skill bucket over a separate connection. It can
-publish `STREAM.DELETE.*` in the SKILLS account and subscribe to its own inbox.
-**Do not issue this identity in production.** The production `runtime-skills`
-identity has no stream-delete grant; `TestRuntimeSkillsCannotDeleteSkillBucket`
-guards that boundary.
+Node output/archive/export writes are immutable `<thread>/<claim>/<nuid>` chunk
+sets. The runtime direct-gets those chunks in sequence, checks their claimed
+size/digest, publishes body metadata and replaces the current object link;
+wrong-digest chunks become visible nowhere and are purged only when the current
+pointer proves they are unreferenced. Applied links with lost acknowledgements
+are reconciled on retry, and superseded/deleted bodies retain enough metadata
+for cleanup retries. Sealed reads use the same direct chunk iteration and
+validate size/digest at EOF, so nodes need no read-consumer deletion grant.
+Runtime deletes and sweeps remove both links and their bodies.
 
 ## Default-deny coverage and unavoidable residuals
 
-`TestEveryIdentityDeniedOnUnlistedStream` creates `FUTURE_X` and `KV_future`
-after startup. Static identities (`artctl`, `toolgw`, `bridge`, `gatewayctl`)
-are denied every listed API; `runtime-skills` cannot see CORE. For `runtime`,
-`apigw`, and nodes the required tenant wildcards also match unknown streams.
-The test enforces every remaining denied API on those identities rather than
-hiding that gap. `TestNodeDeniedOnEveryNonObjectStream` remains intact, and the
-new derived test adds every statically named startup stream plus a real
-workspace/thread-key setup.
+`TestKeysAccountDeniesNodesAndBridge` creates every static and dynamic KEYS
+resource, then checks INFO, DIRECT.GET, MSG.GET, PURGE, CONSUMER.CREATE,
+STREAM.DELETE and CONSUMER.DELETE for every node identity and the bridge.
+`TestKeysImportsAreExactlyTheApprovedSet` allows **no imports or exports**, so a
+CORE permission edit cannot create a bridge into KEYS by itself.
+`TestNodeWriteOnceWorkspacePermissions` rejects object metadata, stream purge,
+message delete and consumer delete. `TestEveryIdentityDeniedOnUnlistedStream`
+and the original stream-specific permission tests remain in force.
 
-The residual is therefore explicit:
+The remaining wildcard boundary is smaller than before:
 
-- `runtime` is the trusted stream owner, but its CU/INFO/PURGE, direct-get and
-  consumer wildcards can address a future stream. Its `$KV.>` fallback can
-  write an unknown bucket.
-- `apigw` tenant KV/object access requires CU/INFO/PURGE, direct-get and push
-  consumer wildcards. Nodes require INFO/PURGE/MSG.GET, direct-get and push
-  consumer wildcards. These APIs are not limited to `OBJ_ws-*` in practice.
-- A node can consequently use JetStream APIs on `KV_threadkeys-<tenant>`, held
-  or future streams, although direct Core `$KV.threadkeys-...` publish and
-  subscribe are denied. All statically named non-object streams are denied as
-  belt-and-braces over the required object wildcard grants. Separately, apigw
-  is denied CREATE/UPDATE/PURGE on every statically named startup stream; its
-  lifecycle grants remain only on owned dynamic/initialized resources.
-- Prefix permissions such as `STREAM.INFO.OBJ_ws-*`,
-  `STREAM.INFO.KV_threadkeys-*`, and `$O.ws-*.>` **do not work**. A subject
-  filter in an object purge request cannot be restricted by NATS permissions;
-  a compromised identity allowed that API can request an unfiltered purge.
+- Whole-token API wildcards are still needed for tenant `ws-*`, thread-key and
+  held resources. In CORE, nodes can address only work resources; the old path
+  from those wildcards into thread keys, approvals, replay caches or controls is
+  closed because those streams no longer exist in CORE.
+- Runtime and gateway are trusted administrators of their respective accounts.
+  Their wildcards also match future resources in those accounts, not another
+  account. Review every new bucket's account placement in the table above.
+- Per-tenant `ws-*` reads remain shared at the NATS layer between nodes. Chunk
+  publish likewise needs the whole-token `$O.*.C.*` grant: `$O.ws-*.C.>` matches
+  no real bucket because NATS `*` does not match a prefix inside a token. This
+  grant cannot publish metadata and no longer reaches authority in KEYS.
+  Per-thread envelope encryption protects plaintext, not cross-tenant
+  availability or authorization; exact per-session node JWTs remain the future
+  tightening. Nodes can no longer purge or overwrite workspace objects.
+- Prefix subjects such as `STREAM.INFO.KV_threadkeys-*` still do not work and
+  are never used as a security control.
 
-Cost of accepting this residual: a compromised node or gateway can erase
-availability of thread keys and other runtime state and can read or destroy
-future/non-workspace streams. Workspace per-thread sealing protects plaintext
-confidentiality, not availability and not the authorization boundary.
+## Development/test-only identities
 
-Proper fixes, in preference order: (1) per-tenant or workspace-only accounts
-with exact resource names; (2) short-lived per-session node JWTs enumerating
-only assigned `OBJ_ws-<tenant>` streams and matching inbox identity; (3) the
-runtime performing object purges on a node's behalf, removing node purge
-permission. Reissuing exact tenant-scoped gateway/runtime JWTs when tenants are
-added closes the same prefix gap without changing protocol subjects. None of
-these contract changes was made in this task.
+`skills-test-admin` and `keys-reset` exist only in `deploy/dev/nats/nats.conf`.
+The first simulates outside deletion of a skill bucket; the second lets the dev
+reset list and delete every KEYS stream so no key, replay or held state survives
+a reset. **Do not issue either identity in production.** `runtime-skills` has no
+stream-delete grant; `TestRuntimeSkillsCannotDeleteSkillBucket` guards that
+boundary. Production deletion remains runtime-owned, bounded and resource-local.
+
+## Future-stream guard
+
+`TestEveryIdentityDeniedOnUnlistedStream` still creates `FUTURE_X` and
+`KV_future` after startup and checks each identity's denied operations.
+`TestNodeDeniedOnEveryNonObjectStream` also remains intact. KEYS identities
+cannot see those CORE fixtures; CORE identities cannot see authority fixtures
+in KEYS. Account isolation, rather than a subject prefix permission, now closes
+the former node-to-thread-key path.
 
 ## Rollout
 

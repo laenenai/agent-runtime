@@ -69,10 +69,27 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("tools: %w", err)
 	}
 	defer nc.Close()
-	js, err := jetstream.New(nc)
+	coreJS, err := jetstream.New(nc)
 	if err != nil {
 		return fmt.Errorf("tools: %w", err)
 	}
+	keysNC, err := natsx.ConnectKeys(natsx.Options{
+		URL:       envOr("NATS_URL", nats.DefaultURL),
+		Name:      "artctl-keys",
+		CAFile:    os.Getenv("NATS_CA"),
+		User:      os.Getenv("KEYS_NATS_USER"),
+		Password:  os.Getenv("KEYS_NATS_PASSWORD"),
+		CredsFile: os.Getenv("KEYS_NATS_CREDS"),
+	})
+	if err != nil {
+		return fmt.Errorf("tools: KEYS connection: %w", err)
+	}
+	defer keysNC.Close()
+	keysJS, err := jetstream.New(keysNC)
+	if err != nil {
+		return fmt.Errorf("tools: KEYS jetstream: %w", err)
+	}
+	js := natsx.RouteAccounts(coreJS, keysJS)
 	desired, err := toolgw.LoadProvidersFile(*file, production)
 	if err != nil {
 		return err

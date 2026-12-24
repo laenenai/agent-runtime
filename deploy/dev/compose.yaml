@@ -164,8 +164,8 @@ services:
     command:
       - --nats-url=nats://nats:4222
       - --nats-ca=/etc/nats/certs/ca.pem
-      - --nats-user=gatewayctl
-      - --nats-password=dev-gatewayctl-password
+      - --nats-user=gatewayctl-keys
+      - --nats-password=dev-gatewayctl-keys-password
       - --template=/etc/agentgateway/config.tmpl.yaml
       - --out=/etc/agentgateway/config.yaml
       - --listen=:9082

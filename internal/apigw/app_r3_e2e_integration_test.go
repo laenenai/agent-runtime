@@ -232,10 +232,7 @@ func startR3WorldWith(t *testing.T, opts r3WorldOptions) *r3World {
 	if opts.devNATS {
 		dev := testenv.NATSDevConfig(t)
 		_, js = dev.Core(t)
-		gwJS, err = jetstream.New(dev.Connect(t, "apigw"))
-		if err != nil {
-			t.Fatalf("apigw jetstream: %v", err)
-		}
+		gwJS = dev.Route(t, "apigw", "gateway-keys")
 	} else {
 		_, js = testenv.NATS(t)
 		gwJS = js

@@ -81,9 +81,9 @@ func run() (err error) {
 	var (
 		natsURL      = flag.String("nats-url", nats.DefaultURL, "NATS server URL")
 		natsCA       = flag.String("nats-ca", os.Getenv("NATS_CA"), "path to the CA certificate for NATS TLS")
-		natsUser     = flag.String("nats-user", os.Getenv("NATS_USER"), "NATS username")
-		natsPassword = flag.String("nats-password", os.Getenv("NATS_PASSWORD"), "NATS password")
-		natsCreds    = flag.String("nats-creds", os.Getenv("NATS_CREDS"), "path to a NATS credentials file (production)")
+		natsUser     = flag.String("nats-user", os.Getenv("KEYS_NATS_USER"), "KEYS account NATS username")
+		natsPassword = flag.String("nats-password", os.Getenv("KEYS_NATS_PASSWORD"), "KEYS account NATS password")
+		natsCreds    = flag.String("nats-creds", os.Getenv("KEYS_NATS_CREDS"), "path to a KEYS account NATS credentials file (production)")
 		tmplPath     = flag.String("template", "deploy/dev/agentgateway/config.tmpl.yaml", "agentgateway config template to render")
 		outPath      = flag.String("out", "deploy/dev/agentgateway/config.yaml", "path of the rendered agentgateway config")
 		listen       = flag.String("listen", ":9082", "address of the /healthz server")
@@ -131,9 +131,9 @@ func run() (err error) {
 		}
 	}()
 
-	nc, err := natsx.Connect(natsx.Options{
+	nc, err := natsx.ConnectKeys(natsx.Options{
 		URL:           *natsURL,
-		Name:          "gatewayctl",
+		Name:          "gatewayctl-keys",
 		CAFile:        *natsCA,
 		User:          *natsUser,
 		Password:      *natsPassword,

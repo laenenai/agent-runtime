@@ -173,10 +173,27 @@ func run() error {
 		return fmt.Errorf("runtime: %w", err)
 	}
 	defer nc.Close()
-	js, err := jetstream.New(nc)
+	coreJS, err := jetstream.New(nc)
 	if err != nil {
 		return fmt.Errorf("runtime: jetstream: %w", err)
 	}
+	keysNC, err := natsx.ConnectKeys(natsx.Options{
+		URL:       natsURL,
+		Name:      "runtime-keys",
+		CAFile:    os.Getenv("NATS_CA"),
+		User:      os.Getenv("KEYS_NATS_USER"),
+		Password:  os.Getenv("KEYS_NATS_PASSWORD"),
+		CredsFile: os.Getenv("KEYS_NATS_CREDS"),
+	})
+	if err != nil {
+		return fmt.Errorf("runtime: KEYS connection: %w", err)
+	}
+	defer keysNC.Close()
+	keysJS, err := jetstream.New(keysNC)
+	if err != nil {
+		return fmt.Errorf("runtime: KEYS jetstream: %w", err)
+	}
+	js := natsx.RouteAccounts(coreJS, keysJS)
 	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
 		return fmt.Errorf("runtime: ensure streams: %w", err)
 	}
@@ -431,7 +448,7 @@ func run() error {
 	// deletes those older than the sandbox maximum lifetime plus a day, hourly
 	// and bounded per pass.
 	go (&session.BackstopSweeper{
-		JS: js, Leader: repairer.Holding, Errors: telemetry.NewBackstopSweepErrorsCounter(nil),
+		JS: coreJS, Leader: repairer.Holding, Errors: telemetry.NewBackstopSweepErrorsCounter(nil),
 	}).Run(ctx)
 	ops := &opsgauges.Scanner{
 		Runs:      records,

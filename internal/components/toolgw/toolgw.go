@@ -26,6 +26,7 @@ type Config struct {
 	Addr            string
 	JWKSURL         string
 	NATS            natsx.Options
+	KeysNATS        natsx.Options
 	Production      bool
 	AllowLocal      bool
 	StaleAfter      time.Duration
@@ -97,6 +98,27 @@ func (c *Component) Settings() []settings.Setting {
 			Help:    "path to a NATS credentials file",
 			Kind:    settings.KindString,
 		},
+		{
+			Name:    "keys-nats-user",
+			Env:     "KEYS_NATS_USER",
+			Default: "",
+			Help:    "KEYS account NATS username",
+			Kind:    settings.KindString,
+		},
+		{
+			Name:    "keys-nats-password",
+			Env:     "KEYS_NATS_PASSWORD",
+			Default: "",
+			Help:    "KEYS account NATS password",
+			Kind:    settings.KindString,
+		},
+		{
+			Name:    "keys-nats-creds",
+			Env:     "KEYS_NATS_CREDS",
+			Default: "",
+			Help:    "path to a KEYS account NATS credentials file",
+			Kind:    settings.KindString,
+		},
 	}
 }
 
@@ -117,11 +139,22 @@ func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Runnin
 		cancel()
 		return nil, fmt.Errorf("toolgw: %w", err)
 	}
-	js, err := jetstream.New(nc)
+	coreJS, err := jetstream.New(nc)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("toolgw: jetstream: %w", err)
 	}
+	keysNC, err := deps.NATS(c.cfg.KeysNATS)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("toolgw: KEYS connection: %w", err)
+	}
+	keysJS, err := jetstream.New(keysNC)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("toolgw: KEYS jetstream: %w", err)
+	}
+	js := natsx.RouteAccounts(coreJS, keysJS)
 	registry, err := appauth.LoadIssuersFromKV(compCtx, js, c.cfg.Production)
 	if err != nil {
 		cancel()

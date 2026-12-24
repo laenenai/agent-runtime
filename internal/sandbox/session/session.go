@@ -703,6 +703,12 @@ func (o *Object) MarkExpired(ctx restate.ObjectContext, in DeliverInput) error {
 	if err := VerifyResult(in.NodeID, sid, a, in.Result); err != nil {
 		return refuseResult(ctx, sid, err)
 	}
+	if err := restate.RunVoid(ctx, func(rctx restate.RunContext) error {
+		return o.finalizeResult(rctx, a, in.Result)
+	}, restate.WithName("sandbox.finalize_expiry")); err != nil {
+		ctx.Log().Warn("sandbox: security: refused a staged expiry", "session", sid)
+		return errResultRefused
+	}
 	a.BackstopArchive = acceptedBackstopArchive(a, in.Result)
 	a.Status = StatusExpired
 	a.Restored = false

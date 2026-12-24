@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestRuntimeCannotWriteControls(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 
 	t.Run("watch controls is allowed", func(t *testing.T) {
-		nc := dev.Connect(t, "runtime")
+		nc := dev.Connect(t, "runtime-keys")
 		sub, err := nc.SubscribeSync("$KV.controls.>")
 		if err != nil {
 			t.Fatalf("subscribe controls: %v", err)
@@ -62,7 +63,6 @@ func TestRuntimeCannotWriteControls(t *testing.T) {
 
 	t.Run("put controls is denied", func(t *testing.T) {
 		nc := dev.Connect(t, "runtime")
-
 		if err := nc.Publish("run.test.events", []byte("allowed")); err != nil {
 			t.Fatalf("publish run event: %v", err)
 		}
@@ -72,13 +72,17 @@ func TestRuntimeCannotWriteControls(t *testing.T) {
 		if err := nc.LastError(); err != nil {
 			t.Fatalf("runtime publish to a run subject was denied: %v", err)
 		}
-
-		if err := nc.Publish("$KV.controls.tool.fx_convert", []byte("stopped")); err != nil {
-			t.Fatalf("publish controls: %v", err)
-		}
-		_ = nc.FlushTimeout(2 * time.Second)
-		if !isPermissionViolation(nc.LastError()) {
-			t.Fatalf("runtime put to controls: error = %v, want permission violation", nc.LastError())
+		for _, identity := range []string{"runtime", "runtime-keys"} {
+			t.Run(identity, func(t *testing.T) {
+				nc := dev.Connect(t, identity)
+				if err := nc.Publish("$KV.controls.tool.fx_convert", []byte("stopped")); err != nil {
+					t.Fatalf("publish controls: %v", err)
+				}
+				_ = nc.FlushTimeout(2 * time.Second)
+				if !isPermissionViolation(nc.LastError()) {
+					t.Fatalf("%s put to controls: error = %v, want permission violation", identity, nc.LastError())
+				}
+			})
 		}
 	})
 }
@@ -261,13 +265,12 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// The core creates the tenant bucket; the node only uses it.
-	rjs, err := jetstream.New(dev.Connect(t, "runtime"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The runtime's routed pair creates the tenant bucket and its thread key in
+	// their respective accounts; the node only uses the workspace in CORE.
+	_, rjs := dev.Core(t)
 	tenantKey := tenancy.KeyFor("https://issuer.test", "t1")
-	if _, err := natsx.WorkspaceBucket(ctx, rjs, tenantKey, testKeys(t)); err != nil {
+	coreStore, err := natsx.WorkspaceBucket(ctx, rjs, tenantKey, testKeys(t))
+	if err != nil {
 		t.Fatalf("runtime creates the tenant's workspace bucket: %v", err)
 	}
 
@@ -287,53 +290,74 @@ func TestNodeCanDoItsWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("node-a opening the tenant's workspace bucket: %v", err)
 	}
-	if _, err := store.PutBytes(ctx, "outputs/s1/j1.log", []byte("hello")); err != nil {
-		t.Fatalf("node-a writing an object: %v", err)
+	base, err := natsx.WorkspaceBucket(ctx, js, tenantKey, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	got, err := store.GetBytes(ctx, "outputs/s1/j1.log")
-	if err != nil || string(got) != "hello" {
-		t.Fatalf("node-a reading an object: %q, %v", got, err)
+	dek, wrapped, err := coreStore.ThreadKey(ctx, "s1")
+	if err != nil {
+		t.Fatal(err)
 	}
-	// A follow-up run re-archives the workspace under the same name: the
-	// client purges the old object's chunks and deletes its read consumer.
-	if _, err := store.PutBytes(ctx, "outputs/s1/j1.log", []byte("again")); err != nil {
-		t.Fatalf("node-a overwriting an object: %v", err)
+	view, err := base.WithSessionKey("s1", "claim1", dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
 	}
-	got, err = store.GetBytes(ctx, "outputs/s1/j1.log")
-	if err != nil || string(got) != "again" {
-		t.Fatalf("node-a reading an overwritten object: %q, %v", got, err)
+	first, err := view.Put(ctx, tenantKey, "s1", "outputs/s1/j1.log", strings.NewReader("hello"))
+	if err != nil {
+		t.Fatalf("node-a staging an object: %v", err)
+	}
+	if _, err := store.GetInfo(ctx, "outputs/s1/j1.log"); !errors.Is(err, jetstream.ErrObjectNotFound) {
+		t.Fatalf("node-a exposed metadata before runtime finalization: %v", err)
+	}
+	if err := coreStore.FinalizeStaged(ctx, tenantKey, "s1", "claim1", first.Staged); err != nil {
+		t.Fatalf("runtime finalizes first object: %v", err)
+	}
+	read := func(name string) string {
+		t.Helper()
+		rc, err := view.Get(ctx, tenantKey, "s1", name)
+		if err != nil {
+			t.Fatalf("node-a opening an object: %v", err)
+		}
+		got, err := io.ReadAll(rc)
+		if closeErr := rc.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			t.Fatalf("node-a reading an object: %v", err)
+		}
+		return string(got)
+	}
+	if got := read("outputs/s1/j1.log"); got != "hello" {
+		t.Fatalf("node-a reading an object: %q", got)
+	}
+	// A follow-up run re-archives the workspace under the same name. Only the
+	// runtime replaces the current pointer and removes the previous body.
+	second, err := view.Put(ctx, tenantKey, "s1", "outputs/s1/j1.log", strings.NewReader("again"))
+	if err != nil {
+		t.Fatalf("node-a staging a replacement: %v", err)
+	}
+	if err := coreStore.FinalizeStaged(ctx, tenantKey, "s1", "claim1", second.Staged); err != nil {
+		t.Fatalf("runtime finalizes replacement: %v", err)
+	}
+	if got := read("outputs/s1/j1.log"); got != "again" {
+		t.Fatalf("node-a reading an overwritten object: %q", got)
 	}
 	if err := nc.FlushTimeout(2 * time.Second); err != nil || nc.LastError() != nil {
 		t.Fatalf("node-a object-store housekeeping: flush=%v last=%v", err, nc.LastError())
 	}
 
-	// A large object makes JetStream flow-control the reader's ordered
-	// consumer; the node must be allowed to answer on $JS.FC, or staging a
-	// big upload stalls until the claim times out (found live with a 10 MB
-	// deck).
+	// A large object proves direct chunk iteration remains bounded and correct
+	// without the read-consumer delete permission removed by write-once stores.
 	big := bytes.Repeat([]byte("0123456789abcdef"), 1<<20) // 16 MiB
-	if _, err := rjsStore(ctx, t, rjs).PutBytes(ctx, "uploads/s1/big.bin", big); err != nil {
+	if _, err := coreStore.Put(ctx, tenantKey, "s1", "uploads/s1/big.bin", bytes.NewReader(big)); err != nil {
 		t.Fatalf("runtime stores a large object: %v", err)
 	}
-	gotBig, err := store.GetBytes(ctx, "uploads/s1/big.bin")
-	if err != nil || !bytes.Equal(gotBig, big) {
-		t.Fatalf("node-a reading a 16 MiB object: %d bytes, %v", len(gotBig), err)
+	if gotBig := []byte(read("uploads/s1/big.bin")); !bytes.Equal(gotBig, big) {
+		t.Fatalf("node-a reading a 16 MiB object: %d bytes", len(gotBig))
 	}
 	if err := nc.FlushTimeout(2 * time.Second); err != nil || nc.LastError() != nil {
 		t.Fatalf("node-a large read: flush=%v last=%v", err, nc.LastError())
 	}
-}
-
-// rjsStore opens the tenant's workspace bucket as the runtime, to write test
-// objects the node reads.
-func rjsStore(ctx context.Context, t *testing.T, js jetstream.JetStream) jetstream.ObjectStore {
-	t.Helper()
-	name := "ws-" + tenancy.KeyFor("https://issuer.test", "t1").String()
-	os, err := js.ObjectStore(ctx, name)
-	if err != nil {
-		t.Fatalf("runtime opens the tenant's workspace bucket: %v", err)
-	}
-	return os
 }
 
 // TestNodeDeniedOnEveryNonObjectStream guards future streams too: every
@@ -364,14 +388,7 @@ func TestRuntimeAppControlPermissions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	nc := dev.Connect(t, "runtime")
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
-		t.Fatalf("runtime EnsureStreams: %v", err)
-	}
+	_, js := dev.Core(t)
 	tk := tenancy.KeyFor("https://issuer.test", "t1")
 
 	store, err := appcontrols.Open(ctx, js)
@@ -395,22 +412,26 @@ func TestRuntimeAppControlPermissions(t *testing.T) {
 		t.Fatalf("the cancel record is not in app_cancels: %v", err)
 	}
 
-	for _, subject := range []string{
-		"$KV.controls.tool.fx_convert",
-		"$KV.controls.futureprefix.x",
-		"$KV.controls.appcancel." + tk.String() + ".at_1.mjti_2",
-		"$KV.controls.app." + tk.String() + ".thread.thr_1._._",
-		"$KV.controls.global.runs",
-		"$KV.controls.tenant." + tk.String() + ".runs",
-		"$KV.issuers.probe",
-	} {
-		t.Run("deny "+subject, func(t *testing.T) {
-			assertPublishDenied(t, dev, "runtime", subject)
+	for _, identity := range []string{"runtime", "runtime-keys"} {
+		t.Run(identity, func(t *testing.T) {
+			for _, subject := range []string{
+				"$KV.controls.tool.fx_convert",
+				"$KV.controls.futureprefix.x",
+				"$KV.controls.appcancel." + tk.String() + ".at_1.mjti_2",
+				"$KV.controls.app." + tk.String() + ".thread.thr_1._._",
+				"$KV.controls.global.runs",
+				"$KV.controls.tenant." + tk.String() + ".runs",
+				"$KV.issuers.probe",
+			} {
+				t.Run("deny "+subject, func(t *testing.T) {
+					assertPublishDenied(t, dev, identity, subject)
+				})
+			}
 		})
 	}
 
 	t.Run("the runtime's controls watcher reads both buckets", func(t *testing.T) {
-		apigwJS, err := jetstream.New(dev.Connect(t, "apigw"))
+		apigwJS, err := jetstream.New(dev.Connect(t, "gateway-keys"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -465,17 +486,11 @@ func TestRuntimeCannotManageControlsOrIssuers(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	js, err := jetstream.New(dev.Connect(t, "runtime"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := natsx.EnsureStreams(ctx, js, 1); err != nil {
-		t.Fatalf("runtime EnsureStreams: %v", err)
-	}
+	_, js := dev.Core(t)
 	for _, stream := range []string{"KV_" + natsx.KVControls, "KV_" + natsx.KVIssuers} {
 		t.Run(stream, func(t *testing.T) {
 			for _, op := range []string{"UPDATE", "PURGE", "DELETE", "MSG.DELETE"} {
-				assertPublishDenied(t, dev, "runtime", "$JS.API.STREAM."+op+"."+stream)
+				assertPublishDenied(t, dev, "runtime-keys", "$JS.API.STREAM."+op+"."+stream)
 			}
 			s, err := js.Stream(ctx, stream)
 			if err != nil {

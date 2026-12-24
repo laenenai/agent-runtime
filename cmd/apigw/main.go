@@ -147,10 +147,27 @@ func run() error {
 		return fmt.Errorf("apigw: %w", err)
 	}
 	defer nc.Close()
-	js, err := jetstream.New(nc)
+	coreJS, err := jetstream.New(nc)
 	if err != nil {
 		return fmt.Errorf("apigw: jetstream: %w", err)
 	}
+	keysNC, err := natsx.ConnectKeys(natsx.Options{
+		URL:       natsURL,
+		Name:      "gateway-keys",
+		CAFile:    os.Getenv("NATS_CA"),
+		User:      os.Getenv("KEYS_NATS_USER"),
+		Password:  os.Getenv("KEYS_NATS_PASSWORD"),
+		CredsFile: os.Getenv("KEYS_NATS_CREDS"),
+	})
+	if err != nil {
+		return fmt.Errorf("apigw: KEYS connection: %w", err)
+	}
+	defer keysNC.Close()
+	keysJS, err := jetstream.New(keysNC)
+	if err != nil {
+		return fmt.Errorf("apigw: KEYS jetstream: %w", err)
+	}
+	js := natsx.RouteAccounts(coreJS, keysJS)
 	if appIssuersFile != "" {
 		app, err = appauth.LoadIssuersFromKV(ctx, js, production)
 		if err != nil {

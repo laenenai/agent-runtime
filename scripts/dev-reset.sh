@@ -6,8 +6,8 @@
 #   1. refuses to run unless RUNTIME_ENV is empty or dev;
 #   2. stops the dev stack;
 #   3. deletes the JetStream object stores named ws-* (each name is printed),
-#      the controls and app_cancels KVs and the RUN_EVENTS stream, and, in the
-#      SKILLS account (as runtime-skills), the skill stores named skills-*;
+#      the RUN_EVENTS stream and, in the KEYS account, every KV/held object
+#      store, and, in SKILLS (as runtime-skills), the skill stores named skills-*;
 #   4. removes the Restate container and any state volume (compose down
 #      --volumes), so Restate's state is reset as well;
 #   5. removes agent-runtime's own OpenObserve: its container, its data volume
@@ -136,15 +136,53 @@ func main() {
 		}
 	}
 
-	fmt.Println("dev-reset: deleting controls KV", natsx.KVControls)
-	if err := js.DeleteKeyValue(ctx, natsx.KVControls); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-		fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVControls, err)
+	// KEYS has its own reset-only administrator. Every stream is removed:
+	// replay caches and held state must not survive a development reset.
+	knc, err := natsx.ConnectKeys(natsx.Options{
+		URL:      os.Getenv("NATS_URL"),
+		Name:     "dev-reset-keys",
+		CAFile:   os.Getenv("NATS_CA"),
+		User:     os.Getenv("KEYS_NATS_USER"),
+		Password: os.Getenv("KEYS_NATS_PASSWORD"),
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "dev-reset: KEYS store:", err)
 		os.Exit(1)
 	}
-	fmt.Println("dev-reset: deleting app cancels KV", natsx.KVAppCancels)
-	if err := js.DeleteKeyValue(ctx, natsx.KVAppCancels); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-		fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVAppCancels, err)
+	defer knc.Close()
+	kjs, err := jetstream.New(knc)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "dev-reset: KEYS store:", err)
 		os.Exit(1)
+	}
+	{
+		js := kjs
+		fmt.Println("dev-reset: deleting controls KV", natsx.KVControls)
+		if err := js.DeleteKeyValue(ctx, natsx.KVControls); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
+			fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVControls, err)
+			os.Exit(1)
+		}
+		fmt.Println("dev-reset: deleting app cancels KV", natsx.KVAppCancels)
+		if err := js.DeleteKeyValue(ctx, natsx.KVAppCancels); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
+			fmt.Fprintf(os.Stderr, "dev-reset: delete KV %s: %v\n", natsx.KVAppCancels, err)
+			os.Exit(1)
+		}
+	}
+	keyStreams := kjs.StreamNames(ctx)
+	var keyNames []string
+	for name := range keyStreams.Name() {
+		keyNames = append(keyNames, name)
+	}
+	if err := keyStreams.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "dev-reset: list KEYS streams:", err)
+		os.Exit(1)
+	}
+	for _, name := range keyNames {
+		fmt.Println("dev-reset: deleting KEYS stream", name)
+		if err := kjs.DeleteStream(ctx, name); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
+			fmt.Fprintf(os.Stderr, "dev-reset: delete KEYS stream %s: %v\n", name, err)
+			os.Exit(1)
+		}
 	}
 	fmt.Println("dev-reset: deleting stream", natsx.StreamRunEvents)
 	if err := js.DeleteStream(ctx, natsx.StreamRunEvents); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
@@ -157,6 +195,8 @@ GO
     NATS_CA="${NATS_CA:-build/dev/certs/ca.pem}" \
     NATS_USER="${NATS_USER:-apigw}" \
     NATS_PASSWORD="${NATS_PASSWORD:-dev-apigw-password}" \
+    KEYS_NATS_USER="${KEYS_NATS_USER:-keys-reset}" \
+    KEYS_NATS_PASSWORD="${KEYS_NATS_PASSWORD:-dev-keys-reset-password}" \
     SKILL_STORE_NATS_USER="${SKILL_STORE_NATS_USER:-runtime-skills}" \
     SKILL_STORE_NATS_PASSWORD="${SKILL_STORE_NATS_PASSWORD:-dev-runtime-skills-password}" \
     mise exec -- go run "$tmp"

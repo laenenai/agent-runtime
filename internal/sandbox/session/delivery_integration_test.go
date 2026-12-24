@@ -623,7 +623,16 @@ func TestBackstopArchiveIsFencedByClaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the archive: %v", err)
 	}
-	if _, err := store.Put(w.ctx, tenant, "th1", fenced, rc); err != nil {
+	dek, wrapped, err := store.ThreadKey(w.ctx, "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := store.WithSessionKey("th1", claim, dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := view.Put(w.ctx, tenant, "th1", fenced, rc)
+	if err != nil {
 		t.Fatalf("write the backstop archive: %v", err)
 	}
 	_ = rc.Close()
@@ -631,7 +640,7 @@ func TestBackstopArchiveIsFencedByClaim(t *testing.T) {
 	archive()
 
 	bridgeSigned := signedAs(&w.ing, callerauth.RoleBridge)
-	expired := proto.Result{V: proto.ProtocolVersion, Kind: proto.ResultExpired, NodeID: "n1", SessionID: w.sid, CommandID: claim, ArchiveKey: fenced}
+	expired := proto.Result{V: proto.ProtocolVersion, Kind: proto.ResultExpired, NodeID: "n1", SessionID: w.sid, CommandID: claim, ArchiveKey: fenced, Staged: staged.Staged}
 	if err := session.CallDeliverResult(w.ctx, bridgeSigned, "", w.sid, "n1", expired); err != nil {
 		t.Fatalf("expiry: %v", err)
 	}
@@ -758,6 +767,55 @@ func TestStaleInterruptDoesNothing(t *testing.T) {
 	}
 	if out := py("print('marker' in globals())"); !strings.Contains(out, "False") {
 		t.Fatalf("an Interrupt for the current command kept the kernel: %q", out)
+	}
+}
+
+// TestDeliverResultRejectsWrongStagedDigest proves the gate finalizes a staged
+// object only after authenticating its chunks against the result's digest.
+func TestDeliverResultRejectsWrongStagedDigest(t *testing.T) {
+	w := newDeliveryWorld(t)
+	_ = w.start("sleep 30")
+	a := w.waitPending()
+	tk := a.TenantKey
+	core, err := natsx.WorkspaceBucket(w.ctx, w.js, tk, w.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, wrapped, err := core.ThreadKey(w.ctx, a.Thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(w.ctx, w.js, tk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := base.WithSessionKey(a.Thread, a.ClaimID, dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "outputs/s1/forged.log"
+	info, err := view.Put(w.ctx, tk, a.Thread, name, strings.NewReader("forged output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := *info.Staged
+	bad.Digest = "SHA-256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	forged := proto.Result{
+		V: proto.ProtocolVersion, Kind: proto.ResultCommand, NodeID: "n1", SessionID: w.sid,
+		CommandID: a.CommandID, FullOutputKey: name, Staged: &bad,
+	}
+	err = session.CallDeliverResult(w.ctx, signedAs(&w.ing, callerauth.RoleBridge), "", w.sid, "n1", forged)
+	if err == nil {
+		t.Fatal("wrong digest was delivered")
+	}
+	raw, err := w.js.ObjectStore(w.ctx, "ws-"+tk.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range []string{name, bad.Staging} {
+		if _, err := raw.Get(w.ctx, object); !errors.Is(err, jetstream.ErrObjectNotFound) {
+			t.Fatalf("forged object %s became visible: %v", object, err)
+		}
 	}
 }
 
