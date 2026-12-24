@@ -61,6 +61,18 @@ rendered.each do |object|
   end
 end
 
+rendered.each do |object|
+  spec = pod_spec.call(object)
+  %w[initContainers containers].each do |group|
+    Array(spec[group]).each do |container|
+      image = container["image"].to_s
+      unless image.match?(/@sha256:[0-9a-f]{64}\z/)
+        errors << "#{object["kind"]}/#{object.dig("metadata", "name")} #{group}/#{container["name"]} image is not digest-pinned: #{image.inspect}"
+      end
+    end
+  end
+end
+
 unless errors.empty?
   warn errors.join("\n")
   exit 1

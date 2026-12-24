@@ -94,10 +94,7 @@ if [ -z "$nats_jetstream_name" ]; then
 fi
 
 render() {
-  "${kube[@]}" kustomize deploy/k8s/sandboxd | sed \
-    -e "s|zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0|$SANDBOXD_IMAGES_IMAGE|g" \
-    -e "s|zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0|$SANDBOXD_IMAGE|g" \
-    -e "s|zot.home.laenen.ai/agent-runtime/nats:2.15.3-alpine|$NATS_IMAGE|g"
+  lab_run 30s "${kube[@]}" kustomize deploy/k8s/sandboxd
 }
 # The immutable one-shot Job must be absent before an apply carrying a new mode
 # or image digest; otherwise that first apply itself is rejected.

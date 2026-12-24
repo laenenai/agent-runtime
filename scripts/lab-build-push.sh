@@ -145,6 +145,32 @@ nats_digest="$(jq -r '."containerimage.digest"' "$work/meta/nats.json")"
 for digest in "$sandboxd_digest" "$images_digest" "$nats_digest"; do
   case "$digest" in sha256:*) ;; *) echo "lab build: invalid image digest metadata" >&2; exit 1 ;; esac
 done
+kustomization_tmp="$work/kustomization.yaml"
+cat > "$kustomization_tmp" <<EOF
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sandboxd-lab
+resources:
+  - namespace.yaml
+  - service.yaml
+  - nats-statefulset.yaml
+  - sandboxd-daemonset.yaml
+  - test-driver-job.yaml
+configMapGenerator:
+  - name: nats-config
+    files:
+      - nats.conf
+generatorOptions:
+  disableNameSuffixHash: true
+images:
+  - name: $registry/sandboxd:$tag
+    digest: $sandboxd_digest
+  - name: $registry/sandboxd-images:$tag
+    digest: $images_digest
+  - name: $registry/nats:2.15.3-alpine
+    digest: $nats_digest
+EOF
+mv "$kustomization_tmp" deploy/k8s/sandboxd/kustomization.yaml
 cat > "$work/image-digests.env" <<EOF
 SANDBOXD_BASE_IMAGE=$base_ref
 SANDBOXD_IMAGE=$registry/sandboxd:$tag@$sandboxd_digest
