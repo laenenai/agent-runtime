@@ -76,6 +76,51 @@ func TestCurrentSpoolBytesReportsStatErrors(t *testing.T) {
 	}
 }
 
+func TestRunF1ObservationStopsAtSpoolCeiling(t *testing.T) {
+	t.Parallel()
+
+	ticks := make(chan time.Time, 1)
+	ticks <- time.Unix(100, 0)
+	stopped := false
+	sample, reason, err := runF1Observation(
+		context.Background(), ticks, time.After(50*time.Millisecond),
+		func() (int64, error) { return (2 << 30) + 1, nil },
+		func() error { stopped = true; return nil },
+	)
+	if err != nil {
+		t.Fatalf("runF1Observation: %v", err)
+	}
+	if !stopped {
+		t.Fatal("spool producer was not stopped")
+	}
+	if reason != "1 GiB conservative stop" {
+		t.Fatalf("stop reason = %q, want the spool size ceiling", reason)
+	}
+	if sample.bytes <= 2<<30 {
+		t.Fatalf("observed spool bytes = %d, want more than 2 GiB", sample.bytes)
+	}
+}
+
+func TestRunF1ObservationStopsWriterOnReadError(t *testing.T) {
+	t.Parallel()
+
+	readErr := errors.New("injected spool read failure")
+	ticks := make(chan time.Time, 1)
+	ticks <- time.Unix(100, 0)
+	stopped := false
+	_, _, err := runF1Observation(
+		context.Background(), ticks, time.After(time.Second),
+		func() (int64, error) { return 0, readErr },
+		func() error { stopped = true; return nil },
+	)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("runF1Observation error = %v, want injected read failure", err)
+	}
+	if !stopped {
+		t.Fatal("spool producer was not stopped after the read error")
+	}
+}
+
 func TestLabSessionCloseWithoutThreadKey(t *testing.T) {
 	t.Parallel()
 	if err := (&labSession{}).close(); err != nil {

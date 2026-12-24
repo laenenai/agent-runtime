@@ -538,6 +538,46 @@ func newF1Outcome(res proto.Result, waitErr, cleanupErr error) f1Outcome {
 	}
 }
 
+func runF1Observation(
+	ctx context.Context,
+	ticks <-chan time.Time,
+	deadline <-chan time.Time,
+	observe func() (int64, error),
+	stopWriter func() error,
+) (spoolSample, string, error) {
+	var sample spoolSample
+	reason := "60s deadline"
+	var observationErr error
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			reason = "driver context"
+			break loop
+		case <-deadline:
+			break loop
+		case <-ticks:
+			bytes, err := observe()
+			if err != nil {
+				observationErr = fmt.Errorf("observe output spool: %w", err)
+				break loop
+			}
+			sample.observe(bytes, time.Now())
+			if sample.bytes >= maxSpoolBytes {
+				reason = "1 GiB conservative stop"
+				break loop
+			}
+		}
+	}
+
+	// Stop the producer before returning to any later cleanup, including when
+	// observing the spool failed. A deferred session destroy may wait 30 seconds.
+	if err := stopWriter(); err != nil {
+		return sample, reason, errors.Join(observationErr, fmt.Errorf("stop experiment VM: %w", err))
+	}
+	return sample, reason, observationErr
+}
+
 func spoolBaseline(ctx context.Context) error {
 	lab, err := connectLab(ctx)
 	if err != nil {
@@ -565,44 +605,17 @@ func spoolBaseline(ctx context.Context) error {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer deadline.Stop()
 	defer ticker.Stop()
-	var sample spoolSample
-	observe := func() error {
-		bytes, err := currentSpoolBytes()
-		if err != nil {
-			return err
+	sample, reason, err := runF1Observation(ctx, ticker.C, deadline.C, currentSpoolBytes, func() error {
+		// Killing only this experiment's VM makes Exec fail before sandboxd can
+		// upload a truncated spool to the tenant object store.
+		pids := firecrackerPIDs(s.id)
+		if len(pids) != 1 {
+			return fmt.Errorf("expected one experiment Firecracker before stop, found %d", len(pids))
 		}
-		sample.observe(bytes, time.Now())
-		return nil
-	}
-	reason := "60s deadline"
-loop:
-	for {
-		select {
-		case <-ctx.Done():
-			reason = "driver context"
-			break loop
-		case <-deadline.C:
-			break loop
-		case <-ticker.C:
-			if err := observe(); err != nil {
-				return fmt.Errorf("observe output spool: %w", err)
-			}
-			if sample.bytes >= maxSpoolBytes {
-				reason = "1 GiB conservative stop"
-				break loop
-			}
-		}
-	}
-
-	// Killing only this experiment's VM makes Exec fail before sandboxd can
-	// upload a truncated spool to the tenant object store. Destroying the
-	// session and removing its spool then leaves no large artifact behind.
-	pids := firecrackerPIDs(s.id)
-	if len(pids) != 1 {
-		return fmt.Errorf("expected one experiment Firecracker before stop, found %d", len(pids))
-	}
-	if err := killPIDs(pids); err != nil {
-		return fmt.Errorf("stop experiment VM: %w", err)
+		return killPIDs(pids)
+	})
+	if err != nil {
+		return err
 	}
 	waitCTX, waitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	res, waitErr := s.await(waitCTX, cmd.JobID, proto.ResultCommand)
@@ -619,7 +632,7 @@ loop:
 		outputCleanupErr = store.Delete(cleanupCTX, lab.tenant, s.thread, outputKey)
 	}
 	cleanupCancel()
-	if err := observe(); err != nil {
+	if _, err := currentSpoolBytes(); err != nil {
 		return fmt.Errorf("final output spool observation: %w", err)
 	}
 	seconds := sample.at.Sub(start).Seconds()
