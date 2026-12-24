@@ -37,6 +37,15 @@ NATS match whole tokens, never a prefix inside a token.
 | `gatewayctl` | SUB controls and app_cancels; no KV writes. | Exactly INFO and `WATCHKV` on controls/app_cancels. | `TestGatewayctlCanWatchControls` |
 | `node-<id>` | PUB `sandbox.results.<id>.*`, its `sandbox.node.<id>.*.out`, `$KV.sandbox_nodes.<id>` and ws object chunks/meta; SUB `sandbox.node.<id>.*.cmd` and its inbox. One command ACK may be sent only through `allow_responses: {max: 1, ttl: "1m"}`, after receiving a request; there is no direct runtime-inbox grant. Credentials-file production uses `_INBOX.sandboxd-<id>.>` (the client Name), not `_INBOX.node-<id>.>`. | Work queue `CONSUMER.INFO/MSG.NEXT.SANDBOX_SESSIONS.sandboxd` plus matching ACK; `STREAM.INFO.KV_sandbox_nodes`; `OBJ(ws-<tenant>)` open/direct metadata/message-get fallback, filtered chunk purge, consumer create/info/delete and FC. No stream/consumer administration on named work/control streams. | `TestNodeCanDoItsWork`, `TestNodeCanAnswerRuntimeInboxOnlyAfterRequest`, `TestCreateAssignsAndStagesFiles`, `TestNodeCannotPurgeOrReadControlStreams` |
 
+## Development/test-only identities
+
+`skills-test-admin` exists only in `deploy/dev/nats/nats.conf`, so tests can
+simulate an operator deleting a skill bucket over a separate connection. It can
+publish `STREAM.DELETE.*` in the SKILLS account and subscribe to its own inbox.
+**Do not issue this identity in production.** The production `runtime-skills`
+identity has no stream-delete grant; `TestRuntimeSkillsCannotDeleteSkillBucket`
+guards that boundary.
+
 ## Default-deny coverage and unavoidable residuals
 
 `TestEveryIdentityDeniedOnUnlistedStream` creates `FUTURE_X` and `KV_future`

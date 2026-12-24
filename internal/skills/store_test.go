@@ -68,21 +68,23 @@ func productionLogger(w *bytes.Buffer) *slog.Logger {
 // storeWorld is one JetStream and key manager shared by several "nodes", each
 // with its own local cache.
 type storeWorld struct {
-	ctx    context.Context
-	js     jetstream.JetStream
-	km     keyring.KeyManager
-	bundle []byte
-	hash   string
-	url    string
-	host   string
-	logs   *bytes.Buffer
+	ctx     context.Context
+	js      jetstream.JetStream
+	adminJS jetstream.JetStream
+	km      keyring.KeyManager
+	bundle  []byte
+	hash    string
+	url     string
+	host    string
+	logs    *bytes.Buffer
 }
 
 func newStoreWorld(t *testing.T) *storeWorld {
 	t.Helper()
 	// The store runs in the SKILLS account of the real dev nats.conf, as the
-	// runtime's skill-store connection does.
-	js := testenv.SkillStoreNATS(t)
+	// runtime's skill-store connection does. The separate admin connection is
+	// used only by tests that simulate outside administration.
+	js, adminJS := testenv.SkillStoreNATSWithAdmin(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	files := skillFiles("demo")
@@ -90,7 +92,7 @@ func newStoreWorld(t *testing.T) *storeWorld {
 	bundle, hash := testBundle(t, files)
 	srv, _ := bundleServer(t, bundle)
 	return &storeWorld{
-		ctx: ctx, js: js, km: testenv.Keys(t),
+		ctx: ctx, js: js, adminJS: adminJS, km: testenv.Keys(t),
 		bundle: bundle, hash: hash,
 		url: srv.URL + "/demo.tar.gz", host: hostOf(t, srv.URL),
 		logs: &bytes.Buffer{},
@@ -743,7 +745,7 @@ func TestSharedStoreHandleReopensAfterBucketDeleted(t *testing.T) {
 	if _, err := src.Fetch(w.ctx, testTenant, w.ref()); err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if err := w.js.DeleteObjectStore(w.ctx, natsx.SkillBucketName(testTenant)); err != nil {
+	if err := w.adminJS.DeleteObjectStore(w.ctx, natsx.SkillBucketName(testTenant)); err != nil {
 		t.Fatalf("delete bucket: %v", err)
 	}
 	// The next loads hit the local cache; the first finds the handle dead.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -34,10 +35,11 @@ func TestRuntimeSkillsCannotDeleteSkillBucket(t *testing.T) {
 
 // TestSkillStoreAccountDevConfig (R3 Task 15, owner decision on I6) runs the
 // real dev nats.conf. The skill store lives in its own SKILLS account, whose
-// only user is runtime-skills: that user can do the store's whole job, and no
-// other identity (the nodes, the bridge, the gateways, the runtime's own core
-// identity) can see, write, read or purge a skills-* bucket, because in their
-// account the stream does not exist.
+// only production user is runtime-skills: that user can do the store's whole
+// job, and no other production identity (the nodes, the bridge, the gateways,
+// the runtime's own core identity) can see, write, read or purge a skills-*
+// bucket, because in their account the stream does not exist. The second user
+// is a test-only administrator used to simulate outside deletion.
 func TestSkillStoreAccountDevConfig(t *testing.T) {
 	dev := testenv.NATSDevConfig(t)
 	_, _ = dev.Core(t) // CORE has every runtime stream, as at startup.
@@ -54,15 +56,16 @@ func TestSkillStoreAccountDevConfig(t *testing.T) {
 		t.Fatalf("jetstream: %v", err)
 	}
 
-	t.Run("SKILLS has exactly one user", func(t *testing.T) {
+	t.Run("SKILLS has only runtime and test admin users", func(t *testing.T) {
 		var skillsUsers []string
 		for _, u := range dev.Options.Users {
 			if u.Account != nil && u.Account.Name == "SKILLS" {
 				skillsUsers = append(skillsUsers, u.Username)
 			}
 		}
-		if len(skillsUsers) != 1 || skillsUsers[0] != testenv.SkillStoreUser {
-			t.Fatalf("SKILLS users = %v, want only %s", skillsUsers, testenv.SkillStoreUser)
+		want := []string{testenv.SkillStoreUser, "skills-test-admin"}
+		if !slices.Equal(skillsUsers, want) {
+			t.Fatalf("SKILLS users = %v, want %v", skillsUsers, want)
 		}
 	})
 	t.Run("SKILLS has finite JetStream limits", func(t *testing.T) {

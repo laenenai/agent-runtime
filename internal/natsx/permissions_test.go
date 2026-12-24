@@ -477,6 +477,11 @@ func TestEveryIdentityDeniedOnUnlistedStream(t *testing.T) {
 			dynamicObjects := identity == "apigw" || strings.HasPrefix(identity, "node-")
 			for _, stream := range streams {
 				for _, api := range []string{"STREAM.INFO.", "STREAM.PURGE.", "STREAM.MSG.GET.", "DIRECT.GET.", "CONSUMER.CREATE.", "CONSUMER.DELETE.", "STREAM.DELETE."} {
+					// The dev/test-only admin's sole JetStream grant simulates outside
+					// deletion. Every other API remains denied here.
+					if identity == testenv.SkillStoreAdminUser && api == "STREAM.DELETE." {
+						continue
+					}
 					if dynamicObjects && api != "STREAM.DELETE." && (identity != "apigw" || api != "STREAM.MSG.GET.") {
 						continue
 					}

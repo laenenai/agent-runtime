@@ -163,17 +163,35 @@ func (d *DevConfig) Users() []string {
 	return out
 }
 
-// SkillStoreUser is the dev identity of the shared skill store: the only user
-// of the SKILLS account in deploy/dev/nats/nats.conf.
+// SkillStoreUser is the dev identity of the shared skill store: the production
+// runtime's user in the SKILLS account in deploy/dev/nats/nats.conf.
 const SkillStoreUser = "runtime-skills"
+
+// SkillStoreAdminUser is a dev/test-only identity used to simulate outside
+// administration of the SKILLS account. It is never a production identity.
+const SkillStoreAdminUser = "skills-test-admin"
 
 // SkillStoreNATS starts the real dev nats.conf and returns a JetStream context
 // in its SKILLS account, as the runtime's skill-store connection sees it. It
 // is not safe with t.Parallel (see NATSDevConfig).
 func SkillStoreNATS(t *testing.T) jetstream.JetStream {
 	t.Helper()
+	return skillStoreNATS(t, NATSDevConfig(t), SkillStoreUser)
+}
+
+// SkillStoreNATSWithAdmin starts the real dev nats.conf and returns separate
+// JetStream contexts for the runtime and the dev/test-only SKILLS administrator.
+// Both connections share one server, so the admin can simulate outside changes
+// to the store the runtime is using. It is not safe with t.Parallel.
+func SkillStoreNATSWithAdmin(t *testing.T) (jetstream.JetStream, jetstream.JetStream) {
+	t.Helper()
 	dev := NATSDevConfig(t)
-	js, err := jetstream.New(dev.Connect(t, SkillStoreUser))
+	return skillStoreNATS(t, dev, SkillStoreUser), skillStoreNATS(t, dev, SkillStoreAdminUser)
+}
+
+func skillStoreNATS(t *testing.T, dev *DevConfig, username string) jetstream.JetStream {
+	t.Helper()
+	js, err := jetstream.New(dev.Connect(t, username))
 	if err != nil {
 		t.Fatalf("testenv: skill store jetstream: %v", err)
 	}
