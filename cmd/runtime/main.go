@@ -449,6 +449,7 @@ func run() error {
 	// and bounded per pass.
 	go (&session.BackstopSweeper{
 		JS: coreJS, Leader: repairer.Holding, Errors: telemetry.NewBackstopSweepErrorsCounter(nil),
+		StagingCeilingSwept: telemetry.NewStagingCeilingSweptCounter(nil),
 	}).Run(ctx)
 	ops := &opsgauges.Scanner{
 		Runs:      records,

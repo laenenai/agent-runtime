@@ -75,6 +75,7 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.CallerAuthVerify.Add(ctx, telemetry.CallerAuthOK)
 	m.SandboxSignalRefused.Add(ctx, telemetry.SignalUndecodable)
 	telemetry.NewBackstopSweepErrorsCounter(nil).Add(ctx, telemetry.BackstopSweepOpenBucket)
+	telemetry.NewStagingCeilingSweptCounter(nil).Add(ctx, telemetry.StagingCeilingClaimLifetime)
 	registerOps(t, opsSnapshotFor(app))
 	registerRestate(t, restateSnapshot())
 }
@@ -165,6 +166,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.callerauth.verify":                {"", []string{"outcome"}},
 		"agentruntime.sandbox.signal_refused":           {"", []string{"reason"}},
 		"agentruntime.sandbox.backstop_sweep.errors":    {"", []string{"reason"}},
+		"agentruntime.sandbox.staging.ceiling_swept":    {"", []string{"reason"}},
 		"agentruntime.runs.in_progress":                 {"", []string{"age", "app"}},
 		"agentruntime.approvals.pending":                {"", []string{"age", "app"}},
 		"agentruntime.runs.held":                        {"", []string{"age", "app"}},
@@ -414,6 +416,9 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		"agentruntime.sandbox.signal_refused":           true,
 		// The backstop sweeper crosses tenants and records no tenant label.
 		"agentruntime.sandbox.backstop_sweep.errors": true,
+		// Its staging ceiling counter crosses tenants the same way: the only
+		// label is the fixed reason.
+		"agentruntime.sandbox.staging.ceiling_swept": true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()

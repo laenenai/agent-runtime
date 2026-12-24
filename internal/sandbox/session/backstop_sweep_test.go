@@ -750,6 +750,125 @@ func TestBackstopSweepPurgesAfterStaleNodeGrace(t *testing.T) {
 	}
 }
 
+// TestBackstopSweepCountsStagingCeilingSweeps proves the staging ceiling
+// counter increments only for chunk sets the sweep retired because their
+// still-live claim passed the absolute lifetime ceiling: not for an ended
+// claim's ordinary grace retirement, not for a live claim under the ceiling,
+// and not again for a set already swept. Its only label is the fixed reason,
+// never a tenant, thread or claim id.
+func TestBackstopSweepCountsStagingCeilingSweeps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	core, node, tenant := stagingSweepWorkspace(ctx, t, js)
+	dek, wrapped, err := core.ThreadKey(ctx, "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended, err := node.WithSessionKey("th1", "claim2", dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := node.WithSessionKey("th1", "claim3", dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The ceiling claim began far in the past, but its node still heartbeats,
+	// so only the absolute lifetime bound can make it retirable.
+	past := time.Now().Add(-9 * time.Hour)
+	if err := natsx.BeginStagingClaim(ctx, js, tenant, "session1", "th1", "claim1", past); err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.BindStagingClaimNode(ctx, js, tenant, "th1", "claim1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.BeginStagingClaim(ctx, js, tenant, "session2", "th1", "claim2", past); err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.EndStagingClaim(ctx, js, tenant, "th1", "claim2", past); err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.BeginStagingClaim(ctx, js, tenant, "session3", "th1", "claim3", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := natsx.BindStagingClaimNode(ctx, js, tenant, "th1", "claim3", "node-b"); err != nil {
+		t.Fatal(err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVSandboxNodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hb := range []struct{ nodeID, sessionID string }{
+		{"node-a", "session1"}, {"node-b", "session3"},
+	} {
+		now := time.Now()
+		body := []byte(`{"node":"` + hb.nodeID + `","capacity":1,"active":1,"sandboxes":[{"id":"` + hb.sessionID +
+			`","last_activity":"` + now.Format(time.RFC3339Nano) + `","expires_at":"` + now.Add(time.Hour).Format(time.RFC3339Nano) + `"}]}`)
+		if _, err := kv.Put(ctx, hb.nodeID, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stagedIDs []string
+	for _, set := range []struct {
+		view *natsx.SealedStore
+		name string
+	}{
+		{node, "outputs/ceiling"}, {ended, "outputs/ended"}, {live, "outputs/live"},
+	} {
+		info, err := set.view.Put(ctx, tenant, "th1", set.name, strings.NewReader("payload"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stagedIDs = append(stagedIDs, strings.Split(info.Staged.Staging, "/")[2])
+	}
+	reader, restore := telemetry.InstallTestMetricReader()
+	t.Cleanup(restore)
+	sweeper := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true },
+		StagingCeilingSwept: telemetry.NewStagingCeilingSweptCounter(nil),
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 2 {
+		t.Fatalf("ceiling sweep = %d, %v; want the ceiling set and the ended set", n, err)
+	}
+	found, value, labels := ceilingSweptPoint(reader)
+	if !found || value != 1 {
+		t.Fatalf("ceiling-swept counter after the pass = %d (found %v), want 1", value, found)
+	}
+	if len(labels) != 1 || labels["reason"] != "claim_lifetime" {
+		t.Fatalf("ceiling-swept labels = %v, want only reason=claim_lifetime", labels)
+	}
+	if n, err := sweeper.Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("second pass = %d, %v; want nothing left to sweep", n, err)
+	}
+	if _, value, _ := ceilingSweptPoint(reader); value != 1 {
+		t.Fatalf("second pass counted a swept set again: counter = %d, want 1", value)
+	}
+	stream, err := js.Stream(ctx, "OBJ_stage-"+tenant.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := "$O.stage-" + tenant.String() + ".C."
+	for i, id := range stagedIDs {
+		_, err := stream.GetLastMsgForSubject(ctx, subject+id)
+		if i < 2 && !errors.Is(err, jetstream.ErrMsgNotFound) {
+			t.Fatalf("swept chunk set %d remains: %v", i, err)
+		}
+		if i == 2 && err != nil {
+			t.Fatalf("live claim's chunk set was swept: %v", err)
+		}
+	}
+}
+
+// ceilingSweptPoint reads the counter's cumulative value and its label set.
+func ceilingSweptPoint(collect func() []telemetry.TestMetricPoint) (found bool, value int64, labels map[string]string) {
+	for _, point := range collect() {
+		if point.Name == "agentruntime.sandbox.staging.ceiling_swept" {
+			return true, point.Value, point.Labels
+		}
+	}
+	return false, 0, nil
+}
+
 func TestBackstopSweepSkipsMalformedNodeHeartbeat(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

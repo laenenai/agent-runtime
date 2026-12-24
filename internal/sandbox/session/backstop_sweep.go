@@ -93,6 +93,10 @@ type BackstopSweeper struct {
 	Now func() time.Time
 	// Errors counts failed per-bucket operations. Its zero value discards them.
 	Errors telemetry.BackstopSweepErrorsCounter
+	// StagingCeilingSwept counts staging chunk sets this sweep retired because
+	// their still-live claim passed the absolute lifetime ceiling. Its zero
+	// value discards them.
+	StagingCeilingSwept telemetry.StagingCeilingSweptCounter
 
 	cursorMu            sync.Mutex
 	bucketCursor        string
@@ -546,17 +550,19 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 	sort.Strings(ids)
 	sessions := make(map[string]string, len(ids))
 	retirable := make(map[string]bool, len(ids))
+	sweptByCeiling := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		usage := pending[id]
 		tag, tagged := natsx.StagingSessionKey(id)
 		if tagged {
-			found, eligible, err := natsx.StagingClaimRetirable(ctx, s.JS, bucket, tag, now, limits.GracePeriod)
+			found, eligible, ceiling, err := natsx.StagingClaimRetirable(ctx, s.JS, bucket, tag, now, limits.GracePeriod)
 			if err != nil {
 				s.Errors.Add(ctx, telemetry.BackstopSweepListObjects)
 				continue
 			}
 			if found {
 				retirable[id] = eligible
+				sweptByCeiling[id] = ceiling
 			} else {
 				retirable[id] = usage.latest.Before(now.Add(-(limits.GracePeriod + time.Hour)))
 			}
@@ -603,6 +609,11 @@ func (s *BackstopSweeper) sweepStagingBucket(ctx context.Context, bucket string,
 		}
 		if !purged {
 			continue
+		}
+		if sweptByCeiling[id] {
+			// The chunks are gone, so the set counts as swept even if the
+			// release below leaves a durable retry record.
+			s.StagingCeilingSwept.Add(ctx, telemetry.StagingCeilingClaimLifetime)
 		}
 		if err := natsx.ReleaseStagingOrphan(ctx, s.JS, bucket, session, id); err != nil {
 			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)

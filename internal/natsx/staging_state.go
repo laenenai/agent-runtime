@@ -201,44 +201,47 @@ func EndStagingClaim(ctx context.Context, js jetstream.JetStream, tenant tenancy
 
 // StagingClaimRetirable applies claim liveness and the existing 30-second node
 // presence bound. found=false means the chunk tag has no attributable claim.
-func StagingClaimRetirable(ctx context.Context, js jetstream.JetStream, bucket, tag string, now time.Time, grace time.Duration) (found, retirable bool, err error) {
+// ceiling=true reports that eligibility came from the absolute claim-lifetime
+// bound (StartedAt plus the maximum claim lifetime plus grace) while the claim
+// record was still live.
+func StagingClaimRetirable(ctx context.Context, js jetstream.JetStream, bucket, tag string, now time.Time, grace time.Duration) (found, retirable, ceiling bool, err error) {
 	kv, err := stagingKV(ctx, js)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	key := stagingClaimKey(bucket, tag)
 	entry, err := kv.Get(ctx, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	if err != nil {
-		return false, false, fmt.Errorf("natsx: read staging claim for GC: %w", err)
+		return false, false, false, fmt.Errorf("natsx: read staging claim for GC: %w", err)
 	}
 	var record stagingClaimRecord
 	if err := json.Unmarshal(entry.Value(), &record); err != nil {
-		return false, false, fmt.Errorf("natsx: decode staging claim for GC: %w", err)
+		return false, false, false, fmt.Errorf("natsx: decode staging claim for GC: %w", err)
 	}
 	if !record.Live {
-		return true, !now.Before(record.EndedAt.Add(grace)), nil
+		return true, !now.Before(record.EndedAt.Add(grace)), false, nil
 	}
 	// No heartbeat, including one supplied by another node, can extend a claim
 	// beyond the sandbox's absolute maximum session lifetime plus GC grace.
 	if !now.Before(record.StartedAt.Add(maxStagingClaimLifetime + grace)) {
-		return true, true, nil
+		return true, true, true, nil
 	}
 	if !ValidID(record.NodeID) {
 		// An assignment has not bound an owner yet. The absolute bound above is
 		// also the limit for a claim that is never observed by any heartbeat.
-		return true, false, nil
+		return true, false, false, nil
 	}
 	nodes, err := js.KeyValue(ctx, KVSandboxNodes)
 	if err != nil {
-		return true, false, fmt.Errorf("natsx: open node presence for staging GC: %w", err)
+		return true, false, false, fmt.Errorf("natsx: open node presence for staging GC: %w", err)
 	}
 	latest := record.HeartbeatAt
 	heartbeat, err := nodes.Get(ctx, record.NodeID)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return true, false, fmt.Errorf("natsx: read node presence for staging GC: %w", err)
+		return true, false, false, fmt.Errorf("natsx: read node presence for staging GC: %w", err)
 	}
 	if err == nil {
 		var body struct {
@@ -258,16 +261,16 @@ func StagingClaimRetirable(ctx context.Context, js jetstream.JetStream, bucket, 
 		record.HeartbeatAt = latest
 		raw, err := json.Marshal(record)
 		if err != nil {
-			return true, false, fmt.Errorf("natsx: encode staging heartbeat: %w", err)
+			return true, false, false, fmt.Errorf("natsx: encode staging heartbeat: %w", err)
 		}
 		if _, err := kv.Update(ctx, key, raw, entry.Revision()); err != nil {
-			return true, false, fmt.Errorf("natsx: record staging heartbeat: %w", err)
+			return true, false, false, fmt.Errorf("natsx: record staging heartbeat: %w", err)
 		}
 	}
 	if latest.IsZero() {
-		return true, false, nil
+		return true, false, false, nil
 	}
-	return true, !now.Before(latest.Add(sandboxNodesTTL + grace)), nil
+	return true, !now.Before(latest.Add(sandboxNodesTTL + grace)), false, nil
 }
 
 // ReleaseRetiredStaging drops both liveness and usage after their chunks are gone.
