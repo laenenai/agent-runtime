@@ -16,10 +16,10 @@ generatorOptions:
   disableNameSuffixHash: true
 images:
   - name: zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0
-    digest: sha256:b2be9af53089bfc316874cd442fe36adae8b18f69b0cc1b22af1a0815ae123aa
+    digest: sha256:741d1f7e69592484f83c3de4a10c3bd5235c01d0518a30659fb050a66b3dde81
   - name: zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0
-    digest: sha256:05dd8d95bf8aefae0fad2bfa00aaa6e38939196bffac6cc13e7708310a9a3612
+    digest: sha256:ee0d8547e0a9f2005b3d81f0b19e64fce5e745283ab0ac920510b4ffca8dc6f3
   - name: zot.home.laenen.ai/agent-runtime/nats:2.15.3-alpine
-    digest: sha256:4c58ce76fcf1a5635f1df3dc411890a34b7f2113c203024355cabdf5ebf0de6b
+    digest: sha256:db5a6e126dc0a221563ac673207c5c4345e6736fcfab6883f6522e0eeb9df318
   - name: zot.home.laenen.ai/agent-runtime/finalize-measure:lab-l0
-    digest: sha256:aa91c48e8c7fa2859b372994e00ec3e75308cc0bc468f7d181e98965042ccbcf
+    digest: sha256:af4970d4959b0d219a8da0d52fe3f5536c4c4d112cb3cb1d281e879668f856c8

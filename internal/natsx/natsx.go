@@ -277,6 +277,30 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 	// records. Its per-record TTL outlives both workspace retention and the stale
 	// finalize-fence grace, so records left by expired objects or failed cleanup
 	// cannot accumulate permanently. CAS closes concurrent updates.
+	if err := EnsureWorkspaceStaging(ctx, js, replicas); err != nil {
+		return err
+	}
+	// The node identities may only fetch from this consumer, not create it.
+	// The runtime owns its lifecycle so a compromised node cannot redefine the
+	// work queue or its acknowledgement window.
+	if err := EnsureSandboxConsumer(ctx, js, defaultSandboxAckWait); err != nil {
+		return err
+	}
+	return nil
+}
+
+// EnsureWorkspaceStaging creates or updates the workspace staging registry:
+// the runtime-owned usage, reference and GC fence records behind staged
+// finalization (see the staging design in sealed.go and staging.go). It is
+// what the runtime's startup ensures, so a process that measures or exercises
+// staged finalization against an existing NATS can rely on the same bucket
+// shape the runtime itself would have left, instead of a private one.
+//
+// The bucket's per-record TTL outlives both workspace retention and the
+// finalize-fence grace, so records left by expired objects or failed cleanup
+// cannot accumulate permanently. Creation is idempotent: an existing bucket
+// with this configuration is left as it is.
+func EnsureWorkspaceStaging(ctx context.Context, js jetstream.JetStream, replicas int) error {
 	workspaceTTL, err := WorkspaceTTLFromEnv()
 	if err != nil {
 		return err
@@ -290,12 +314,6 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream, replicas int) er
 		History: 1, Storage: jetstream.FileStorage, Replicas: replicas,
 	}); err != nil {
 		return fmt.Errorf("natsx: ensure kv %s: %w", KVWorkspaceStaging, err)
-	}
-	// The node identities may only fetch from this consumer, not create it.
-	// The runtime owns its lifecycle so a compromised node cannot redefine the
-	// work queue or its acknowledgement window.
-	if err := EnsureSandboxConsumer(ctx, js, defaultSandboxAckWait); err != nil {
-		return err
 	}
 	return nil
 }

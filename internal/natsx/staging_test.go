@@ -264,10 +264,19 @@ func TestFinalizeMeasureDefaults(t *testing.T) {
 
 // TestFinalizeStagedMeasureRemotePath drives the URL-configured connection
 // path end to end at 1 MiB against a live local server, so the in-cluster
-// measurement's wiring is exercised in the local suite too.
+// measurement's wiring is exercised in the local suite too. The workspace
+// staging registry is deleted first: a measurement NATS that lacks it (the lab
+// predating the registry) must end up with it, exactly as the production
+// runtime's startup would leave it, not with a refusal.
 func TestFinalizeStagedMeasureRemotePath(t *testing.T) {
-	nc, _ := testenv.NATS(t)
+	nc, js := testenv.NATS(t)
+	if err := js.DeleteStream(context.Background(), "KV_"+natsx.KVWorkspaceStaging); err != nil {
+		t.Fatal(err)
+	}
 	runFinalizeMeasure(t, finalizeMeasureConfig{MiB: 1, URL: nc.ConnectedUrl()})
+	if _, err := js.KeyValue(context.Background(), natsx.KVWorkspaceStaging); err != nil {
+		t.Fatalf("measurement left no %s registry: %v", natsx.KVWorkspaceStaging, err)
+	}
 }
 
 // finalizeMeasureMiBDefault is the local measurement size: large enough to
@@ -390,8 +399,11 @@ func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
 	defer cancel()
 	js := finalizeMeasureJetStream(t, cfg)
 	if cfg.URL != "" {
-		if _, err := js.KeyValue(ctx, natsx.KVWorkspaceStaging); err != nil {
-			t.Fatalf("measurement NATS has no %s bucket: %v", natsx.KVWorkspaceStaging, err)
+		// A measurement NATS that predates the staging registry (the lab did)
+		// gets the same bucket the runtime's own startup would have ensured,
+		// never a private shape.
+		if err := natsx.EnsureWorkspaceStaging(ctx, js, 1); err != nil {
+			t.Fatalf("ensure %s registry: %v", natsx.KVWorkspaceStaging, err)
 		}
 	}
 	tk := tenancy.KeyFor("https://issuer.test", "t1")
