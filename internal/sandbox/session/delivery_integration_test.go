@@ -1185,6 +1185,129 @@ func TestDeliverResultRejectsWrongStagedDigest(t *testing.T) {
 	}
 }
 
+// stagingIntentFaultJS fails the staging registry writes that record a
+// pending release intent. While armed it reproduces, on the refuse path, a
+// release intent that cannot be written: the full-backlog refusal and any
+// other transient registry failure reach the caller the same way.
+type stagingIntentFaultJS struct {
+	jetstream.JetStream
+	failIntent atomic.Bool
+}
+
+type stagingIntentFaultKV struct {
+	jetstream.KeyValue
+	owner *stagingIntentFaultJS
+}
+
+func (j *stagingIntentFaultJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	kv, err := j.JetStream.KeyValue(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	if bucket == natsx.KVWorkspaceStaging {
+		return &stagingIntentFaultKV{KeyValue: kv, owner: j}, nil
+	}
+	return kv, nil
+}
+
+func (k *stagingIntentFaultKV) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	if k.owner.failIntent.Load() && strings.HasPrefix(key, "pending") {
+		return 0, errors.New("injected staging release intent failure")
+	}
+	return k.KeyValue.Put(ctx, key, value)
+}
+
+// TestDeliverResultRetriesRefusedFinalizeUntilIntentRecorded pins the gate
+// behavior of a digest refusal whose release intent cannot be written: the
+// delivery answers a retryable 503 instead of the final digest verdict —
+// nothing is purged, nothing is cached — and the same idempotency key
+// redelivers to the terminal 422 once the intent can be recorded, with the
+// claim quota released and the staging purged.
+func TestDeliverResultRetriesRefusedFinalizeUntilIntentRecorded(t *testing.T) {
+	t.Setenv("STAGING_MAX_BYTES", "1048576")
+	t.Setenv("STAGING_MAX_OBJECTS", "1")
+	faults := &stagingIntentFaultJS{}
+	w := newDeliveryWorld(t, func(o *session.Object) {
+		faults.JetStream = o.JS
+		o.JS = faults
+	})
+	_ = w.start("sleep 30")
+	a := w.waitPending()
+	tk := a.TenantKey
+	core, err := natsx.WorkspaceBucket(w.ctx, w.js, tk, w.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, wrapped, err := core.ThreadKey(w.ctx, a.Thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(w.ctx, w.js, tk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := base.WithSessionKey(a.Thread, a.ClaimID, dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "outputs/s1/refused.log"
+	info, err := view.Put(w.ctx, tk, a.Thread, name, strings.NewReader("refused output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedID := strings.Split(info.Staged.Staging, "/")[2]
+	bad := *info.Staged
+	bad.Digest = "SHA-256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	result := proto.Result{
+		V: proto.ProtocolVersion, Kind: proto.ResultCommand, NodeID: "n1", SessionID: w.sid,
+		CommandID: a.CommandID, FullOutputKey: name, Staged: &bad,
+	}
+	stageStream, err := w.js.Stream(w.ctx, "OBJ_stage-"+tk.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsRaw, err := w.js.ObjectStore(w.ctx, "ws-"+tk.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := signedAs(&w.ing, callerauth.RoleBridge)
+
+	// While the intent cannot be written, the refusal is never final: the
+	// delivery answers 503, the command stays pending and the staged chunks
+	// and the reservation survive for the redelivery.
+	faults.failIntent.Store(true)
+	err = session.CallDeliverResult(w.ctx, caller, "refused-intent", w.sid, "n1", result)
+	wantStatus(t, err, http.StatusServiceUnavailable)
+	if current := w.state(); current.CommandID != a.CommandID {
+		t.Fatalf("the unrecorded refusal changed the pending command: %+v", current)
+	}
+	if _, err := stageStream.GetLastMsgForSubject(w.ctx, "$O.stage-"+tk.String()+".C."+stagedID); err != nil {
+		t.Fatalf("the unrecorded refusal purged the staged chunks: %v", err)
+	}
+	if _, err := wsRaw.GetInfo(w.ctx, name); !errors.Is(err, jetstream.ErrObjectNotFound) {
+		t.Fatalf("the refused output became visible: %v", err)
+	}
+
+	// Once the intent can be recorded, the same idempotency key reaches the
+	// terminal 422, which is stable, and the refusal's cleanup is complete.
+	faults.failIntent.Store(false)
+	err = session.CallDeliverResult(w.ctx, caller, "refused-intent", w.sid, "n1", result)
+	wantStatus(t, err, http.StatusUnprocessableEntity)
+	err = session.CallDeliverResult(w.ctx, caller, "refused-intent", w.sid, "n1", result)
+	wantStatus(t, err, http.StatusUnprocessableEntity)
+	if _, err := stageStream.GetLastMsgForSubject(w.ctx, "$O.stage-"+tk.String()+".C."+stagedID); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("the completed refusal left staged chunks: %v", err)
+	}
+	second, err := view.Put(w.ctx, tk, a.Thread, "outputs/s1/second.log", strings.NewReader("second output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(w.ctx, tk, a.Thread, a.ClaimID, second.Staged); err != nil {
+		t.Fatalf("the refused delivery leaked claim quota: %v", err)
+	}
+	readDeliveryValue(w.ctx, t, core, tk, a.Thread, "outputs/s1/second.log", "second output")
+}
+
 // TestCancelledEnsureOrphansNothing (R3 Task 16c): Restate cancels an Ensure
 // while it waits for a claim. A node that claims afterwards gets its new
 // sandbox destroyed by Ensure's compensation: the session ends with nothing
