@@ -10,8 +10,16 @@ cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 . scripts/lab-timeout.sh
 lab_timeout_init
-KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
-kube=(kubectl --kubeconfig "$KUBECONFIG" --request-timeout=20s)
+# An inherited KUBECONFIG must never redirect this suite: the pn55 path is
+# always passed explicitly and the variable is unset, so no stray kubeconfig
+# can hijack a single kubectl call.
+unset KUBECONFIG
+lab_kubeconfig="$HOME/.talos/pn55/kubeconfig"
+if [ ! -s "$lab_kubeconfig" ]; then
+  echo "finalize measure: kubeconfig is missing" >&2
+  exit 1
+fi
+kube=(kubectl --kubeconfig "$lab_kubeconfig" --request-timeout=20s)
 namespace=sandboxd-lab
 work="$PWD/build/lab"
 results="$work/results/$(date -u +%Y%m%dT%H%M%SZ)-finalize"
@@ -21,16 +29,27 @@ mkdir -p "$results" "$work/rendered"
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$results/steps.log"; }
 
-# Invoked indirectly by the signal trap below.
+# cleanup_job deletes the measurement Job so that no exit path — normal
+# completion, a failed step, or a signal — leaves it on the cluster. It
+# disarms its own traps first so it never runs twice, and its delete is a
+# fast no-op when the Job is already gone. Invoked directly by the signal
+# handler below and indirectly by the EXIT trap.
 # shellcheck disable=SC2329
 cleanup_job() {
-  trap - INT TERM
-  log "signal: deleting job finalize-measure"
+  trap - EXIT INT TERM
+  log "cleanup: deleting job finalize-measure"
   lab_run 150s "${kube[@]}" -n "$namespace" delete job finalize-measure \
     --ignore-not-found --cascade=foreground --wait=true >/dev/null 2>&1 || true
+}
+# A signal aborts the run with the conventional 143 after the cleanup.
+# Invoked indirectly by the signal traps below.
+# shellcheck disable=SC2329
+cleanup_signal() {
+  cleanup_job
   exit 143
 }
-trap cleanup_job INT TERM
+trap cleanup_signal INT TERM
+trap cleanup_job EXIT
 
 # wait_measure polls the Job's terminal status within one outer bound; each
 # poll read carries its own deadline. 0 is success, 1 a failed Job, 124 a

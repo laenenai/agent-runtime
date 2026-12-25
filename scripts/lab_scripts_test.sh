@@ -78,9 +78,23 @@ require_literal scripts/lab-baseline.sh 'exit "$failed_stages"'
 require_literal deploy/k8s/sandboxd/test-driver-job.yaml 'terminationGracePeriodSeconds: 90'
 measure_job=deploy/k8s/sandboxd/finalize-measure-job.yaml
 measure=scripts/lab-finalize-measure.sh
-require_literal "$measure" 'lab_timeout_init'
-require_literal "$measure" '--request-timeout=20s'
-require_literal "$measure" 'namespace=sandboxd-lab'
+# The in-cluster measurement must opt into remote mode explicitly; the Job's
+# own manifest pins the opt-in so a rebuilt image cannot silently measure
+# against an in-process server.
+require_literal "$measure_job" 'name: AR_FINALIZE_MEASURE_REMOTE'
+require_literal "$measure_job" 'value: "1"'
+# The suite must not follow an inherited KUBECONFIG: the pn55 path is always
+# passed explicitly and the variable is unset, so no stray kubeconfig can
+# redirect a single kubectl call.
+# shellcheck disable=SC2016
+for text in 'lab_timeout_init' '--request-timeout=20s' 'namespace=sandboxd-lab' \
+  'unset KUBECONFIG' 'lab_kubeconfig="$HOME/.talos/pn55/kubeconfig"' \
+  '--kubeconfig "$lab_kubeconfig"' \
+  'trap cleanup_signal INT TERM' 'trap cleanup_job EXIT'; do
+  require_literal "$measure" "$text"
+done
+# shellcheck disable=SC2016
+forbid_literal "$measure" 'KUBECONFIG="${KUBECONFIG:-'
 require_literal "$measure_job" 'automountServiceAccountToken: false'
 require_literal "$measure_job" 'runAsNonRoot: true'
 require_literal "$measure_job" 'name: nats-accounts'
@@ -92,8 +106,16 @@ done
 # shellcheck disable=SC2016
 initial_apply="$(grep -nF 'lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml"' scripts/lab-deploy.sh | head -n1 | cut -d: -f1)"
 driver_delete="$(grep -nF 'delete job sandboxd-lab-driver' scripts/lab-deploy.sh | head -n1 | cut -d: -f1)"
+# The finalize-measure grep runs against a line that may legitimately be
+# absent (that is the violation being probed), so unlike the two greps above
+# it tolerates grep's status-1 under set -e and pipefail.
+# shellcheck disable=SC2016
+measure_delete="$({ grep -nF 'delete job finalize-measure' scripts/lab-deploy.sh || true; } | head -n1 | cut -d: -f1)"
 if [ -z "$initial_apply" ] || [ -z "$driver_delete" ] || [ "$driver_delete" -ge "$initial_apply" ]; then
   err 'deploy must delete the completed immutable driver Job before its first full apply'
+fi
+if [ -z "$measure_delete" ] || [ "$measure_delete" -ge "$initial_apply" ]; then
+  err 'deploy must delete the completed immutable finalize-measure Job before its first full apply'
 fi
 
 initializer=deploy/k8s/sandboxd/images-entrypoint.sh

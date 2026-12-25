@@ -110,9 +110,12 @@ fi
 render() {
   lab_run 30s "${kube[@]}" kustomize deploy/k8s/sandboxd
 }
-# The immutable one-shot Job must be absent before an apply carrying a new mode
-# or image digest; otherwise that first apply itself is rejected.
+# The immutable one-shot Jobs must be absent before an apply carrying a new
+# mode or image digest; otherwise that first apply itself is rejected. The
+# finalize-measure Job is created by its own measure script with a rendered
+# digest, so a redeploy after a rebuild must clear it too.
 lab_run 90s "${kube[@]}" -n "$namespace" delete job sandboxd-lab-driver --ignore-not-found --wait=true >/dev/null
+lab_run 90s "${kube[@]}" -n "$namespace" delete job finalize-measure --ignore-not-found --wait=true >/dev/null
 render > "$work/rendered/manifests.yaml"
 lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml"
 # envFrom and the fixed-name ConfigMap do not alter the StatefulSet pod
