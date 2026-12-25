@@ -10,7 +10,9 @@ manifest under `deploy/k8s/sandboxd/`, not a dependency on the homelab repo.
   and `shellcheck` on the operator machine. `mise install coreutils` provides a
   GNU-compatible `timeout` through its multicall binary on macOS.
 - Keep the Talos kubeconfig at `~/.talos/pn55/kubeconfig`. Every script accepts
-  `KUBECONFIG`; do not merge or print it. Zot's admin password must be at
+  `KUBECONFIG`; do not merge or print it. `scripts/lab-finalize-measure.sh`
+  is the exception: it ignores an inherited `KUBECONFIG` and always passes
+  the pn55 path explicitly. Zot's admin password must be at
   `~/.talos/pn55/zot-admin-password` and is read only at push time via stdin.
 - The scripts touch only `sandboxd-lab`; the namespace enforces privileged Pod
   Security. Do not retarget them at another namespace. No node configuration,
@@ -75,7 +77,14 @@ without exposing the others. A bounded StatefulSet restart loads ConfigMap and
 `envFrom` changes. `nats.conf` keeps
 the development identities and subject boundaries but contains only environment
 variable references, never credentials. NATS uses a 5 GiB `local-path` PVC and
-JetStream file storage with encryption at rest.
+JetStream file storage with encryption at rest. Before the full apply, both
+immutable one-shot Jobs — `sandboxd-lab-driver` and `finalize-measure` — are
+deleted when present, so an apply carrying a new image digest never collides
+with a completed Job's frozen pod template. The per-stream ingest queue is
+sized at 640 MiB (`max_buffered_size`): a staged finalize bursts a whole
+object's chunks into `ws-*` at once, and the server's 128 MiB default queue
+drops such a burst whenever the encrypted file store drains slower than the
+publisher (see the staged finalize measurement section).
 
 The DaemonSet selects `kin.sandbox=true`, runs two-slot `sandboxd` privileged,
 and uses the digest-pinned images. `TMPDIR` is on the sandboxd state hostPath so
@@ -172,33 +181,62 @@ ready.
 `scripts/lab-finalize-measure.sh` measures FinalizeStaged on the lab NATS:
 the whole path a node result takes — stage-* chunk publish, digest verify,
 ws-* ObjectStore Put, stage purge. The image is
-`zot.home.laenen.ai/agent-runtime/finalize-measure:lab-l0@sha256:47c5d2e9ba54243df875b58feda5d9b661feadbf3fb37b61195fc8a6a7c469d1`
+`zot.home.laenen.ai/agent-runtime/finalize-measure:lab-l0@sha256:e862addf0e0346a1e4274be90a6c9170e032f94d6e4d9a5084a060b3dadba0f3`
 (only the committed natsx test binary, compiled natively by the in-cluster
 builder), run as the existing `runtime` identity from the `nats-accounts`
-Secret. Size and NATS target come from the test's env knobs
-(`AR_FINALIZE_MEASURE_MIB`, `AR_FINALIZE_NATS_URL`), the payload streams from
-crypto/rand, and the run records upload time, finalize time, throughput, peak
-RSS (`/proc/self/status`) and stream bytes around the run.
+Secret. Size comes from `AR_FINALIZE_MEASURE_MIB`; remote mode is a two-key
+opt-in, so the Job pins `AR_FINALIZE_MEASURE_REMOTE=1` alongside
+`AR_FINALIZE_NATS_URL`, and the script ignores any inherited `KUBECONFIG`
+and passes the pn55 path explicitly. The payload streams from crypto/rand
+through a SHA-256 while it is generated, and after each finalize the object
+is read back through the normal reader: its length and SHA-256 must match
+the generated payload or the run fails, so a passed run proves the finalized
+object came back byte-identical. Each run records upload time, finalize time,
+throughput, peak RSS (`/proc/self/status`), the read-back size, and stream
+bytes at clearly named points: staging bytes before/staged/after, and ws
+stream bytes before the run, after the Put and after the run's own delete.
+Between runs the suite waits 30 s after the sanity run and 60 s after each
+500 MiB run for the lab NATS to drain the previous purges, so no burst
+stacks on a drain.
 
-Results from 2026-12-25 (UTC window 16:16:00Z-16:16:34Z, one 100 MiB sanity
+Results from 2026-12-25 (UTC window 19:44:10Z-19:47:19Z, one 100 MiB sanity
 run then three 500 MiB runs, evidence in
-`build/lab/results/20261225T161600Z-finalize/`):
+`build/lab/results/20261225T194410Z-finalize/`):
 
-| Size | Run | Upload s | Finalize s | Finalize MiB/s | Peak RSS | Stage bytes after |
-|---|---|---:|---:|---:|---:|---:|
-| 100 MiB | 1 | 0.603 | 0.492 | 203.2 | 34.8 MiB | 0 |
-| 500 MiB | 1 | 3.920 | 2.125 | 235.3 | 34.6 MiB | 0 |
-| 500 MiB | 2 | 2.433 | 2.042 | 244.9 | 34.4 MiB | 0 |
-| 500 MiB | 3 | 2.874 | 1.773 | 282.0 | 34.5 MiB | 0 |
+| Size | Run | Upload s | Finalize s | Read-back | ws before | ws after Put | ws after delete | Stage after |
+|---|---|---:|---:|---|---:|---:|---:|---:|
+| 100 MiB | 1 | 0.731 | 0.436 | 104857600 B, SHA-256 match | 2289 | 104938469 | 2240 | 0 |
+| 500 MiB | 1 | 3.654 | 2.113 | 524288000 B, SHA-256 match | 2289 | 524682470 | 2240 | 0 |
+| 500 MiB | 2 | 3.187 | 1.928 | 524288000 B, SHA-256 match | 2289 | 524682470 | 2240 | 0 |
+| 500 MiB | 3 | 2.643 | 1.538 | 524288000 B, SHA-256 match | 2289 | 524682470 | 2240 | 0 |
 
-Median 500 MiB finalize: 2.04 s (~245 MiB/s), far inside the 30 s verify
+Median 500 MiB finalize: 1.93 s (~259 MiB/s), far inside the 30 s verify
 budget FinalizeStaged gives the copy. Peak residency is one staged copy plus
-one finalized copy (1 GiB on the 5 GiB PVC); the staging stream returns to 0
-bytes after every purge and each run deletes its own object and thread-key
-marker, leaving only small tombstones behind. Run 2's supplementary
-`ws_bytes_after` probe read 2.3 KB instead of the expected ~524 MB — a
-one-off in an extra metric; the finalized object's recorded size and the
-staged-chunk emptiness assertions held in every run.
+one finalized copy (~1 GiB on the 5 GiB PVC); the staging stream returns to
+0 bytes after every purge, and each run deletes its own object and
+thread-key marker, leaving only small tombstones: 2289 bytes before each
+run against 2240 after the previous run's delete, the difference being each
+run's fresh thread-key marker.
+
+The first session's 500 MiB run 2 (2026-12-25 16:16Z) recorded 2.3 KB on its
+`ws_bytes_after` probe where ~524 MB was expected. It was not the probe
+running after that run's own delete — its own after-delete probe read a
+different value (2240 B), which rules that out. The lab NATS's log shows
+what it was: at 16:16:22 the server dropped ws chunk publishes during that
+very finalize ("Dropping messages due to excessive stream ingest rate ...
+IPQ size limit reached"), because a 500 MiB finalize bursts all ws chunks at
+once into the server's then-default 128 MiB per-stream ingest queue. The
+dropped chunks never reached the stream, so the ws stream held essentially
+none of that run's Put — a hollow object whose meta still recorded the
+client's intended 500 MiB, which passed that session's recorded-size check
+because Stat reads the client-recorded meta and nothing read the object
+back. Re-runs reproduced the drop on one run of every session (at a
+different position each time) until the ingest queue was sized for the
+burst; the read-back verification fails such a run. The nats.go object-store
+Put still does not surface the server's 429 drop responses, so FinalizeStaged
+reports success for an object the server truncated — reads fail closed on
+the digest check, but the finalize verdict is wrong. That is a product
+finding to carry separately from this lab configuration.
 
 ## Tear down
 
