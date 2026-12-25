@@ -345,6 +345,19 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 					continue
 				}
 				if !body.Deleted {
+					// The body delete strands the release that retires its
+					// chunk set's quota on a later pass, so its durable release
+					// intent is recorded first: a backlog refusal or transient
+					// failure skips the delete whole and leaves it to the next
+					// pass, and a crash after the delete leaves the sweep a
+					// retry key.
+					if err := natsx.PrepareRetiredStagingRelease(ctx, s.JS, bucket, body.Name, body.NUID); err != nil {
+						s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+						healthy = false
+						stopping = true
+						stopFetch()
+						continue
+					}
 					if err := store.Delete(ctx, body.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 						s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
 						healthy = false
@@ -369,6 +382,32 @@ func (s *BackstopSweeper) sweepBucket(ctx context.Context, bucket string, store 
 			if purged {
 				(*deleted)++
 			}
+			continue
+		}
+		// Both deletes below remove the metadata a later pass would need to
+		// pair the archive's chunk set with the release that retires it, so
+		// the durable release intent is recorded first: a backlog refusal or
+		// transient failure skips the archive whole, and a crash between the
+		// deletes and that release leaves the sweep a retry key.
+		prepareErr := error(nil)
+		if linked {
+			body, err := store.GetInfo(ctx, info.Opts.Link.Name, jetstream.GetObjectInfoShowDeleted())
+			switch {
+			case errors.Is(err, jetstream.ErrObjectNotFound):
+				// The body is already gone; the deletes below tolerate that.
+			case err != nil:
+				prepareErr = err
+			default:
+				prepareErr = natsx.PrepareRetiredStagingRelease(ctx, s.JS, bucket, body.Name, body.NUID)
+			}
+		} else if info.NUID != "" {
+			prepareErr = natsx.PrepareRetiredStagingRelease(ctx, s.JS, bucket, info.Name, info.NUID)
+		}
+		if prepareErr != nil {
+			s.Errors.Add(ctx, telemetry.BackstopSweepDeleteObject)
+			healthy = false
+			stopping = true
+			stopFetch()
 			continue
 		}
 		if err := store.Delete(ctx, info.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
@@ -639,6 +678,14 @@ func (s *BackstopSweeper) purgeDeletedBodyChunks(ctx context.Context, bucket, na
 	if _, err := stream.GetLastMsgForSubject(ctx, subject); errors.Is(err, jetstream.ErrMsgNotFound) {
 		return false, natsx.ReleaseRetiredStaging(ctx, s.JS, bucket, name, id)
 	} else if err != nil {
+		return false, err
+	}
+	// The purge below destroys the chunk set that ties this body to the
+	// release that retires its quota, so the durable release intent is
+	// recorded first: a backlog refusal or transient failure purges nothing
+	// and leaves the chunks and their quota paired for the next pass, and a
+	// crash after the purge leaves the sweep a retry key.
+	if err := natsx.PrepareRetiredStagingRelease(ctx, s.JS, bucket, name, id); err != nil {
 		return false, err
 	}
 	if err := stream.Purge(ctx, jetstream.WithPurgeSubject(subject)); err != nil {
