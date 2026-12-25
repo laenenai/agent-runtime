@@ -121,10 +121,25 @@ run_one() {
   fi
 }
 
+# Each 500 MiB run leaves the single-node lab NATS purging about 524 MiB of ws
+# chunks and 524 MiB of staged chunks. The next run's finalize bursts ~524 MiB
+# of ws chunk publishes at once, and while the previous purge is still
+# draining the server's internal ingest queue (bounded at 128 MiB) overflows:
+# the server drops publishes and answers 429s — its log says "Dropping
+# messages due to excessive stream ingest rate ... IPQ size limit reached" —
+# and the run's read-back verification correctly fails the hollow object.
+# Waiting out the drain between runs measures the finalize, not a server
+# under sustained back-to-back load.
 log "finalize measure: start; image=$FINALIZE_MEASURE_IMAGE"
 run_one 100 1
+log "settle: 30s for the lab NATS to drain the sanity run"
+lab_run 60s sleep 30
 run_one 500 1
+log "settle: 60s for the lab NATS to drain the 500 MiB purges"
+lab_run 90s sleep 60
 run_one 500 2
+log "settle: 60s for the lab NATS to drain the 500 MiB purges"
+lab_run 90s sleep 60
 run_one 500 3
 
 log "cleanup: deleting job finalize-measure"

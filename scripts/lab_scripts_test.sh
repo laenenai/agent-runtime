@@ -95,6 +95,14 @@ for text in 'lab_timeout_init' '--request-timeout=20s' 'namespace=sandboxd-lab' 
 done
 # shellcheck disable=SC2016
 forbid_literal "$measure" 'KUBECONFIG="${KUBECONFIG:-'
+# Each 500 MiB finalize leaves ~524 MiB of ws chunks plus ~524 MiB of staged
+# chunks purging on the single-node lab NATS; the next run's publish burst
+# can overflow the server's internal ingest queue (its log then says
+# "Dropping messages due to excessive stream ingest rate") and the read-back
+# verification correctly fails that run. The suite must wait out the drain.
+for text in 'lab_run 60s sleep 30' 'lab_run 90s sleep 60'; do
+  require_literal "$measure" "$text"
+done
 require_literal "$measure_job" 'automountServiceAccountToken: false'
 require_literal "$measure_job" 'runAsNonRoot: true'
 require_literal "$measure_job" 'name: nats-accounts'
