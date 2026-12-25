@@ -267,12 +267,28 @@ func TestFinalizeMeasureDefaults(t *testing.T) {
 // measurement's wiring is exercised in the local suite too. The workspace
 // staging registry is deleted first: a measurement NATS that lacks it (the lab
 // predating the registry) must end up with it, exactly as the production
-// runtime's startup would leave it, not with a refusal.
+// runtime's startup would leave it, not with a refusal. The thread's DEK
+// marker is first left behind wrapped under a key manager that is then
+// discarded, as an earlier measurement process leaves it: the next
+// measurement's own manager cannot unwrap that record, so it must not inherit
+// it. The measurement then runs twice over the same server, as consecutive
+// measurement Jobs do over one lab NATS.
 func TestFinalizeStagedMeasureRemotePath(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	if err := js.DeleteStream(context.Background(), "KV_"+natsx.KVWorkspaceStaging); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tk := tenancy.KeyFor("https://issuer.test", "t1")
+	stale, err := natsx.WorkspaceBucket(ctx, js, tk, testKeys(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stale.ThreadKey(ctx, "th1"); err != nil {
+		t.Fatal(err)
+	}
+	runFinalizeMeasure(t, finalizeMeasureConfig{MiB: 1, URL: nc.ConnectedUrl()})
 	runFinalizeMeasure(t, finalizeMeasureConfig{MiB: 1, URL: nc.ConnectedUrl()})
 	if _, err := js.KeyValue(context.Background(), natsx.KVWorkspaceStaging); err != nil {
 		t.Fatalf("measurement left no %s registry: %v", natsx.KVWorkspaceStaging, err)
@@ -411,6 +427,16 @@ func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The thread's DEK marker outlives the process that wrote it, but the
+	// measurement's test-only key manager holds its KEKs in memory only: a
+	// marker left by an earlier measurement process cannot be unwrapped and
+	// poisons the next one. Remove any stale marker before minting and the
+	// run's own afterwards, so consecutive measurement Jobs over one lab
+	// tenant are independent and leave the workspace as they found it.
+	dekMarker := "threads/th1/dek"
+	if err := core.Delete(ctx, tk, "th1", dekMarker); err != nil {
+		t.Fatalf("clear stale %s: %v", dekMarker, err)
+	}
 	dek, wrapped, err := core.ThreadKey(ctx, "th1")
 	if err != nil {
 		t.Fatal(err)
@@ -475,6 +501,9 @@ func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
 	// Leave the workspace as the run found it.
 	if err := core.Delete(ctx, tk, "th1", name); err != nil {
 		t.Fatalf("delete measured object: %v", err)
+	}
+	if err := core.Delete(ctx, tk, "th1", dekMarker); err != nil {
+		t.Fatalf("delete %s: %v", dekMarker, err)
 	}
 	_, wsAfterDelete := finalizeMeasureStreamInfo(ctx, t, js, wsStream)
 
