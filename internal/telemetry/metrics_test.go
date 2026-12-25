@@ -76,6 +76,7 @@ func recordAll(t *testing.T, m *telemetry.Instruments, app telemetry.AppName) {
 	m.SandboxSignalRefused.Add(ctx, telemetry.SignalUndecodable)
 	telemetry.NewBackstopSweepErrorsCounter(nil).Add(ctx, telemetry.BackstopSweepOpenBucket)
 	telemetry.NewStagingCeilingSweptCounter(nil).Add(ctx, telemetry.StagingCeilingClaimLifetime)
+	telemetry.NewPutVerifyFailedCounter(nil).Add(ctx, telemetry.PutVerifyChunkCount)
 	registerOps(t, opsSnapshotFor(app))
 	registerRestate(t, restateSnapshot())
 }
@@ -167,6 +168,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		"agentruntime.sandbox.signal_refused":           {"", []string{"reason"}},
 		"agentruntime.sandbox.backstop_sweep.errors":    {"", []string{"reason"}},
 		"agentruntime.sandbox.staging.ceiling_swept":    {"", []string{"reason"}},
+		"agentruntime.natsx.put_verify_failed":          {"", []string{"reason"}},
 		"agentruntime.runs.in_progress":                 {"", []string{"age", "app"}},
 		"agentruntime.approvals.pending":                {"", []string{"age", "app"}},
 		"agentruntime.runs.held":                        {"", []string{"age", "app"}},
@@ -419,6 +421,9 @@ func TestEveryInstrumentHasAppLabel(t *testing.T) {
 		// Its staging ceiling counter crosses tenants the same way: the only
 		// label is the fixed reason.
 		"agentruntime.sandbox.staging.ceiling_swept": true,
+		// The natsx object-store put verification sits below the app label's
+		// reach and crosses tenants: the only label is the reason.
+		"agentruntime.natsx.put_verify_failed": true,
 	}
 	_, apps := loadTestRegistry(t)
 	collect, restore := telemetry.InstallTestMetricReader()

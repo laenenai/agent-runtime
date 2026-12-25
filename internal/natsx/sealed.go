@@ -386,6 +386,11 @@ func (s *SealedStore) Put(ctx context.Context, tenant tenancy.Key, thread, name 
 		return ObjectInfo{}, fmt.Errorf("natsx: put workspace object: %w", putErr)
 	}
 	if info != nil {
+		// A Put that acknowledged but left the object hollow must be refused
+		// before it becomes durable state: no reference, no recorded size.
+		if err := verifyStoredPut(ctx, s.js, s.store, s.bucket, name, info); err != nil {
+			return ObjectInfo{}, fmt.Errorf("natsx: put workspace object: %w", err)
+		}
 		if err := s.indexWorkspaceReference(ctx, name, info.NUID); err != nil {
 			s.discard(ctx, name)
 			return ObjectInfo{}, fmt.Errorf("natsx: index workspace object: %w", err)

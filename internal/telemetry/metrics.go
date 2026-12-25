@@ -351,6 +351,8 @@ func MetricNames() []string {
 		"agentruntime.sandbox.signal_refused",
 		"agentruntime.sandbox.backstop_sweep.errors",
 		"agentruntime.sandbox.staging.ceiling_swept",
+		// The natsx object-store put verification (NewPutVerifyFailedCounter).
+		"agentruntime.natsx.put_verify_failed",
 		// The observable ops gauges (RegisterOpsGauges).
 		"agentruntime.runs.in_progress",
 		"agentruntime.approvals.pending",

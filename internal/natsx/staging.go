@@ -331,7 +331,20 @@ func (s *SealedStore) stagedIsCurrent(ctx context.Context, name, staging string)
 	if err != nil {
 		return false, err
 	}
-	return !current.Deleted && current.Metadata[metadataStagedSource] == staging, nil
+	if current.Deleted || current.Metadata[metadataStagedSource] != staging {
+		return false, nil
+	}
+	// The meta alone is not proof of a completed copy: a copy whose chunks
+	// the stream dropped reads as unfinished here, so a redelivery re-copies
+	// it instead of trusting the meta — even if the hollow copy's own
+	// rollback failed halfway.
+	if err := verifyStoredObject(ctx, s.js, s.bucket, current); err != nil {
+		if errors.Is(err, ErrPutIncomplete) {
+			return false, nil
+		}
+		return false, fmt.Errorf("natsx: inspect current staged object: %w", err)
+	}
+	return true, nil
 }
 
 func (s *SealedStore) copyStaged(ctx context.Context, thread string, staged *StagedObject, id string) error {
@@ -366,10 +379,17 @@ func (s *SealedStore) copyStaged(ctx context.Context, thread string, staged *Sta
 	} else if err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 		return fmt.Errorf("natsx: inspect replaced workspace object: %w", err)
 	}
-	if _, err := s.store.Put(ctx, meta, r); err != nil {
+	putInfo, err := s.store.Put(ctx, meta, r)
+	if err != nil {
 		if errors.Is(err, ErrObjectDigest) {
 			return ErrObjectDigest
 		}
+		return fmt.Errorf("natsx: copy staged object: %w", err)
+	}
+	// The copy acknowledged; fail-safe it before any retired chunks are
+	// purged, any staging is discarded or any quota moves. A hollow copy is
+	// rolled back and refused transiently, so the redelivery copies again.
+	if err := verifyStoredPut(ctx, s.js, s.store, s.bucket, staged.Name, putInfo); err != nil {
 		return fmt.Errorf("natsx: copy staged object: %w", err)
 	}
 	return s.purgeRetiredChunks(ctx, staged.Name)
