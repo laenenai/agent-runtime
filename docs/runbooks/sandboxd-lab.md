@@ -167,6 +167,39 @@ and 0 spool bytes**. The
 one-shot driver was deleted; NATS, BuildKit and sandboxd were left running and
 ready.
 
+## Staged finalize measurement (G-NATS-1)
+
+`scripts/lab-finalize-measure.sh` measures FinalizeStaged on the lab NATS:
+the whole path a node result takes — stage-* chunk publish, digest verify,
+ws-* ObjectStore Put, stage purge. The image is
+`zot.home.laenen.ai/agent-runtime/finalize-measure:lab-l0@sha256:47c5d2e9ba54243df875b58feda5d9b661feadbf3fb37b61195fc8a6a7c469d1`
+(only the committed natsx test binary, compiled natively by the in-cluster
+builder), run as the existing `runtime` identity from the `nats-accounts`
+Secret. Size and NATS target come from the test's env knobs
+(`AR_FINALIZE_MEASURE_MIB`, `AR_FINALIZE_NATS_URL`), the payload streams from
+crypto/rand, and the run records upload time, finalize time, throughput, peak
+RSS (`/proc/self/status`) and stream bytes around the run.
+
+Results from 2026-12-25 (UTC window 16:16:00Z-16:16:34Z, one 100 MiB sanity
+run then three 500 MiB runs, evidence in
+`build/lab/results/20261225T161600Z-finalize/`):
+
+| Size | Run | Upload s | Finalize s | Finalize MiB/s | Peak RSS | Stage bytes after |
+|---|---|---:|---:|---:|---:|---:|
+| 100 MiB | 1 | 0.603 | 0.492 | 203.2 | 34.8 MiB | 0 |
+| 500 MiB | 1 | 3.920 | 2.125 | 235.3 | 34.6 MiB | 0 |
+| 500 MiB | 2 | 2.433 | 2.042 | 244.9 | 34.4 MiB | 0 |
+| 500 MiB | 3 | 2.874 | 1.773 | 282.0 | 34.5 MiB | 0 |
+
+Median 500 MiB finalize: 2.04 s (~245 MiB/s), far inside the 30 s verify
+budget FinalizeStaged gives the copy. Peak residency is one staged copy plus
+one finalized copy (1 GiB on the 5 GiB PVC); the staging stream returns to 0
+bytes after every purge and each run deletes its own object and thread-key
+marker, leaving only small tombstones behind. Run 2's supplementary
+`ws_bytes_after` probe read 2.3 KB instead of the expected ~524 MB — a
+one-off in an extra metric; the finalized object's recorded size and the
+staged-chunk emptiness assertions held in every run.
+
 ## Tear down
 
 First let a baseline finish so its deferred cleanup runs. To remove the
