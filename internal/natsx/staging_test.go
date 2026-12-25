@@ -1,10 +1,13 @@
 package natsx_test
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -222,13 +225,175 @@ func TestFinalizeStagedObject(t *testing.T) {
 	}
 }
 
-func TestFinalizeStaged100MiB(t *testing.T) {
-	if testing.Short() {
-		t.Skip("100 MiB finalize measurement")
+// TestFinalizeMeasureDefaults pins the measurement's local behavior: with no
+// env knobs it measures 100 MiB against the in-process server, and the knobs
+// are validated before any value reaches a bucket byte count.
+func TestFinalizeMeasureDefaults(t *testing.T) {
+	t.Setenv("AR_FINALIZE_MEASURE_MIB", "")
+	t.Setenv("AR_FINALIZE_NATS_URL", "")
+	cfg, err := finalizeMeasureFromEnv()
+	if err != nil {
+		t.Fatalf("default measure config: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if cfg.MiB != 100 || cfg.URL != "" {
+		t.Fatalf("default measure config = %+v, want 100 MiB in-process", cfg)
+	}
+	t.Setenv("AR_FINALIZE_MEASURE_MIB", "500")
+	t.Setenv("AR_FINALIZE_NATS_URL", "nats://measure.example:4222")
+	t.Setenv("AR_FINALIZE_NATS_USER", "runtime")
+	t.Setenv("AR_FINALIZE_NATS_PASSWORD", "from-env")
+	t.Setenv("AR_FINALIZE_NATS_CA", "/etc/measure/ca.pem")
+	cfg, err = finalizeMeasureFromEnv()
+	if err != nil {
+		t.Fatalf("remote measure config: %v", err)
+	}
+	want := finalizeMeasureConfig{
+		MiB: 500, URL: "nats://measure.example:4222",
+		User: "runtime", Password: "from-env", CAFile: "/etc/measure/ca.pem",
+	}
+	if cfg != want {
+		t.Fatalf("remote measure config = %+v, want %+v", cfg, want)
+	}
+	for _, raw := range []string{"0", "-1", "abc", "4097"} {
+		t.Setenv("AR_FINALIZE_MEASURE_MIB", raw)
+		if _, err := finalizeMeasureFromEnv(); err == nil {
+			t.Fatalf("AR_FINALIZE_MEASURE_MIB=%q accepted", raw)
+		}
+	}
+}
+
+// TestFinalizeStagedMeasureRemotePath drives the URL-configured connection
+// path end to end at 1 MiB against a live local server, so the in-cluster
+// measurement's wiring is exercised in the local suite too.
+func TestFinalizeStagedMeasureRemotePath(t *testing.T) {
+	nc, _ := testenv.NATS(t)
+	runFinalizeMeasure(t, finalizeMeasureConfig{MiB: 1, URL: nc.ConnectedUrl()})
+}
+
+// finalizeMeasureMiBDefault is the local measurement size: large enough to
+// dominate fixed costs, small enough for the inner test loop.
+const finalizeMeasureMiBDefault = 100
+
+// finalizeMeasureMiBMax bounds the env-selected size. The staged copy and the
+// finalized copy are both resident in JetStream at the finalize peak, and the
+// lab NATS stores every stream on one PVC, so an accidental huge value must
+// be refused rather than fill the server's disk.
+const finalizeMeasureMiBMax = 4096
+
+// finalizeMeasureConfig is one measurement run's knobs.
+type finalizeMeasureConfig struct {
+	MiB      int64
+	URL      string
+	User     string
+	Password string
+	CAFile   string
+}
+
+// finalizeMeasureFromEnv reads AR_FINALIZE_MEASURE_MIB (default 100) and, when
+// set, AR_FINALIZE_NATS_URL with its AR_FINALIZE_NATS_USER,
+// AR_FINALIZE_NATS_PASSWORD and optional AR_FINALIZE_NATS_CA credentials. An
+// empty URL keeps the in-process server: the unchanged local behavior.
+func finalizeMeasureFromEnv() (finalizeMeasureConfig, error) {
+	cfg := finalizeMeasureConfig{MiB: finalizeMeasureMiBDefault}
+	if raw := os.Getenv("AR_FINALIZE_MEASURE_MIB"); raw != "" {
+		mib, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return finalizeMeasureConfig{}, fmt.Errorf("AR_FINALIZE_MEASURE_MIB: %w", err)
+		}
+		if mib <= 0 || mib > finalizeMeasureMiBMax {
+			return finalizeMeasureConfig{}, fmt.Errorf("AR_FINALIZE_MEASURE_MIB must be 1..%d MiB", finalizeMeasureMiBMax)
+		}
+		cfg.MiB = mib
+	}
+	if cfg.URL = os.Getenv("AR_FINALIZE_NATS_URL"); cfg.URL != "" {
+		cfg.User = os.Getenv("AR_FINALIZE_NATS_USER")
+		cfg.Password = os.Getenv("AR_FINALIZE_NATS_PASSWORD")
+		cfg.CAFile = os.Getenv("AR_FINALIZE_NATS_CA")
+	}
+	return cfg, nil
+}
+
+// finalizeMeasureJetStream returns the JetStream context the measurement runs
+// against: the in-process server when no URL is configured, else a client
+// connection to the configured NATS through the production connect path. The
+// remote path never starts a server of its own.
+func finalizeMeasureJetStream(t *testing.T, cfg finalizeMeasureConfig) jetstream.JetStream {
+	t.Helper()
+	if cfg.URL == "" {
+		_, js := testenv.NATS(t)
+		return js
+	}
+	nc, err := natsx.Connect(natsx.Options{
+		URL: cfg.URL, Name: "finalize-measure", CAFile: cfg.CAFile,
+		User: cfg.User, Password: cfg.Password,
+	})
+	if err != nil {
+		t.Fatalf("measurement NATS connect: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatalf("measurement NATS jetstream: %v", err)
+	}
+	return js
+}
+
+// finalizeMeasureStreamInfo returns one stream's byte ceiling and current
+// stored bytes.
+func finalizeMeasureStreamInfo(ctx context.Context, t *testing.T, js jetstream.JetStream, name string) (maxBytes int64, stateBytes uint64) {
+	t.Helper()
+	stream, err := js.Stream(ctx, name)
+	if err != nil {
+		t.Fatalf("open %s: %v", name, err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("info %s: %v", name, err)
+	}
+	return info.Config.MaxBytes, info.State.Bytes
+}
+
+// finalizeMeasurePeakRSS returns the process's peak resident set size from
+// /proc/self/status, or -1 where the kernel reports none (darwin).
+func finalizeMeasurePeakRSS() int64 {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return -1
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		rest, ok := strings.CutPrefix(line, "VmHWM:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 2 && fields[1] == "kB" {
+			kb, err := strconv.ParseInt(fields[0], 10, 64)
+			if err != nil {
+				return -1
+			}
+			return kb * 1024
+		}
+	}
+	return -1
+}
+
+// runFinalizeMeasure stages, finalizes and cleans up one incompressible object,
+// recording the staging upload time, the finalize time (verify + ws-* Put +
+// stage purge), the finalize throughput, the process's peak RSS and the
+// staging stream's bytes before and after. The payload streams from crypto/rand
+// so it is never held whole, let alone twice; a repeated string would flatter
+// the number.
+func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
+	t.Helper()
+	size := cfg.MiB << 20
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute+time.Duration(cfg.MiB)*time.Second)
 	defer cancel()
-	_, js := testenv.NATS(t)
+	js := finalizeMeasureJetStream(t, cfg)
+	if cfg.URL != "" {
+		if _, err := js.KeyValue(ctx, natsx.KVWorkspaceStaging); err != nil {
+			t.Fatalf("measurement NATS has no %s bucket: %v", natsx.KVWorkspaceStaging, err)
+		}
+	}
 	tk := tenancy.KeyFor("https://issuer.test", "t1")
 	core, err := natsx.WorkspaceBucket(ctx, js, tk, testKeysContext(ctx, t))
 	if err != nil {
@@ -246,19 +411,79 @@ func TestFinalizeStaged100MiB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := bytes.Repeat([]byte("measure-100mib"), 100<<20/len("measure-100mib")+1)
-	payload = payload[:100<<20]
-	staged, err := node.Put(ctx, tk, "th1", "outputs/100mib", bytes.NewReader(payload))
+	stageStream, wsStream := "OBJ_stage-"+tk.String(), "OBJ_ws-"+tk.String()
+	// Check the ceilings before writing anything big: the staged copy and the
+	// finalized copy are both resident at the finalize peak, so each stream
+	// must allow 2x the payload (an unlimited -1 ceiling always passes). A
+	// failed check stops the measurement; the Job can raise
+	// WORKSPACE_MAX_BYTES/STAGING_BUCKET_MAX_BYTES instead of shrinking it.
+	for _, name := range []string{stageStream, wsStream} {
+		maxBytes, _ := finalizeMeasureStreamInfo(ctx, t, js, name)
+		if maxBytes != -1 && maxBytes < 2*size {
+			t.Fatalf("stream %s max_bytes %d is below 2x%d MiB", name, maxBytes, cfg.MiB)
+		}
+	}
+	_, stageBefore := finalizeMeasureStreamInfo(ctx, t, js, stageStream)
+
+	name := fmt.Sprintf("outputs/measure-%dmib", cfg.MiB)
+	uploadStarted := time.Now()
+	staged, err := node.Put(ctx, tk, "th1", name, io.LimitReader(rand.Reader, size))
+	if err != nil {
+		t.Fatalf("stage %d MiB: %v", cfg.MiB, err)
+	}
+	upload := time.Since(uploadStarted)
+	_, stageStaged := finalizeMeasureStreamInfo(ctx, t, js, stageStream)
+
+	finalizeStarted := time.Now()
+	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", staged.Staged); err != nil {
+		t.Fatalf("finalize %d MiB: %v", cfg.MiB, err)
+	}
+	finalize := time.Since(finalizeStarted)
+	_, stageAfter := finalizeMeasureStreamInfo(ctx, t, js, stageStream)
+	_, wsAfter := finalizeMeasureStreamInfo(ctx, t, js, wsStream)
+
+	// The staged chunks must be gone: no message on the chunk subject (the
+	// same proof TestFinalizeStagedObject uses) and no staged bytes left
+	// beyond one small delete-marker — ObjectStore.Delete leaves a tombstone.
+	id := strings.Split(staged.Staged.Staging, "/")[2]
+	rawStage, err := js.Stream(ctx, stageStream)
 	if err != nil {
 		t.Fatal(err)
 	}
-	started := time.Now()
-	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", staged.Staged); err != nil {
+	if _, err := rawStage.GetLastMsgForSubject(ctx, "$O.stage-"+tk.String()+".C."+id); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("staged chunks remain after finalize: %v", err)
+	}
+	if stageAfter > stageBefore+4096 {
+		t.Fatalf("staging stream kept %d bytes after purge (before %d)", stageAfter, stageBefore)
+	}
+	info, err := core.Stat(ctx, tk, "th1", name)
+	if err != nil || info.Size != size {
+		t.Fatalf("finalized %d MiB object size = %d, %v", cfg.MiB, info.Size, err)
+	}
+	// Leave the workspace as the run found it.
+	if err := core.Delete(ctx, tk, "th1", name); err != nil {
+		t.Fatalf("delete measured object: %v", err)
+	}
+	_, wsAfterDelete := finalizeMeasureStreamInfo(ctx, t, js, wsStream)
+
+	t.Logf("finalize-measure: {\"mib\":%d,\"upload_s\":%.3f,\"finalize_s\":%.3f,\"finalize_mib_s\":%.2f,\"upload_mib_s\":%.2f,\"peak_rss_bytes\":%d,\"stage_bytes_before\":%d,\"stage_bytes_staged\":%d,\"stage_bytes_after\":%d,\"ws_bytes_after\":%d,\"ws_bytes_after_delete\":%d}",
+		cfg.MiB, upload.Seconds(), finalize.Seconds(),
+		float64(cfg.MiB)/finalize.Seconds(), float64(cfg.MiB)/upload.Seconds(),
+		finalizeMeasurePeakRSS(),
+		stageBefore, stageStaged, stageAfter, wsAfter, wsAfterDelete)
+}
+
+// TestFinalizeStagedMeasure measures the whole staged finalize path
+// (stage-* publish, digest verify, ws-* Put, stage purge). Size and NATS
+// target come from AR_FINALIZE_MEASURE_MIB and AR_FINALIZE_NATS_URL; the
+// default is 100 MiB against the in-process server.
+func TestFinalizeStagedMeasure(t *testing.T) {
+	if testing.Short() {
+		t.Skip("staged finalize measurement; AR_FINALIZE_MEASURE_MIB defaults to 100")
+	}
+	cfg, err := finalizeMeasureFromEnv()
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("100 MiB staging finalize: %s", time.Since(started))
-	info, err := core.Stat(ctx, tk, "th1", "outputs/100mib")
-	if err != nil || info.Size != int64(len(payload)) {
-		t.Fatalf("finalized 100 MiB object size = %d, %v", info.Size, err)
-	}
+	runFinalizeMeasure(t, cfg)
 }
