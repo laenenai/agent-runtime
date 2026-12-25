@@ -287,13 +287,25 @@ func ReleaseRetiredStaging(ctx context.Context, js jetstream.JetStream, bucket, 
 // backlog refusal would otherwise strand that release with no evidence left to
 // retry it from. The session is derived from the name exactly like the
 // release, so the two share one intent key and the release clears what this
-// records. It is a no-op for an invalid ID, mirroring the release it precedes,
-// and idempotent per claim/object pair, so replays never grow the backlog.
+// records. The intent deliberately claims no chunk-purge authority: the
+// release it precedes retires only liveness and quota, the destructive purges
+// stay with their metadata-driven callers, and a replay therefore releases
+// without counting a retirement it did not perform. It is a no-op for an
+// invalid ID, mirroring the release it precedes, and idempotent per
+// claim/object pair, so replays never grow the backlog.
 func PrepareRetiredStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, name, id string) error {
 	if id == "" || !ValidID(id) {
 		return nil
 	}
-	return PrepareStagingRelease(ctx, js, bucket, stagingSessionForObject(name), id)
+	kv, err := stagingKV(ctx, js)
+	if err != nil {
+		return err
+	}
+	session := stagingSessionForObject(name)
+	key := stagingPendingReleaseKey(bucket, session, id)
+	return recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
+		Bucket: bucket, Session: session, ID: id,
+	})
 }
 
 type stagingPendingReleaseRecord struct {
