@@ -151,6 +151,12 @@ require_literal scripts/lab-deploy.sh 'READINESS_DEV_1'
 require_literal scripts/lab-deploy.sh '--type=merge --patch-file=/dev/stdin'
 require_literal scripts/lab-deploy.sh 'rollout restart statefulset/nats'
 require_literal deploy/k8s/sandboxd/nats.conf 'user: readiness-dev-1'
+# The lab measures single-object finalize bursts of 500 MiB; the server's
+# default 128 MiB per-stream ingest queue drops such a burst whenever the
+# encrypted file store drains slower than the publisher. The lab NATS must
+# size the queue to cover one whole burst (bounded by the pod's memory
+# limit), or the measurement fails runs the server silently truncated.
+require_literal deploy/k8s/sandboxd/nats.conf 'max_buffered_size: 640M'
 # shellcheck disable=SC2016
 require_literal deploy/k8s/sandboxd/nats.conf '"$JS.API.DIRECT.GET.KV_sandbox_nodes.$KV.sandbox_nodes.dev-1"'
 # shellcheck disable=SC2016
