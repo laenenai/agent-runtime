@@ -2,11 +2,14 @@ package natsx_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -152,6 +155,162 @@ func TestSweepReleasesCrashedWorkspaceDelete(t *testing.T) {
 		t.Fatalf("replayed crashed-delete sweep = %d, %v; want idempotent no-op", count, err)
 	}
 	assertNoPendingStagingReleases(ctx, t, js)
+}
+
+// wsPurgeCrashJS simulates a process dying right after a destructive
+// workspace chunk purge: the wrapped stream's Purge applies and then the
+// process is gone, so the release that should follow it never runs and only a
+// durable intent recorded before the purge can recover the quota.
+type wsPurgeCrashJS struct {
+	jetstream.JetStream
+	crashed bool
+	purged  bool
+}
+
+type wsPurgeCrashStream struct {
+	jetstream.Stream
+	owner *wsPurgeCrashJS
+}
+
+func (j *wsPurgeCrashJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	kv, err := j.JetStream.KeyValue(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	return &deadOnCrashKV{KeyValue: kv, crashed: &j.crashed}, nil
+}
+
+func (j *wsPurgeCrashJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := j.JetStream.Stream(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(name, "OBJ_ws-") {
+		return stream, nil
+	}
+	return &wsPurgeCrashStream{Stream: stream, owner: j}, nil
+}
+
+func (s *wsPurgeCrashStream) Purge(ctx context.Context, opts ...jetstream.StreamPurgeOpt) error {
+	err := s.Stream.Purge(ctx, opts...)
+	if err == nil && !s.owner.purged {
+		s.owner.purged = true
+		s.owner.crashed = true
+	}
+	return err
+}
+
+// TestSweepReleasesCrashedRetiredChunkPurge covers the overwrite path's crash
+// window: a process dying right after the retired body's chunk purge must
+// leave the sweep a durable intent, recorded before the purge, and the sweep
+// must release the replaced claim's quota from it exactly once.
+func TestSweepReleasesCrashedRetiredChunkPurge(t *testing.T) {
+	t.Setenv("STAGING_MAX_BYTES", "1048576")
+	t.Setenv("STAGING_MAX_OBJECTS", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	faults := &wsPurgeCrashJS{JetStream: js}
+	core, node, key := retryWorkspaceJS(ctx, t, faults)
+	dek, wrapped, err := core.ThreadKey(ctx, "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(ctx, js, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node2, err := base.WithSessionKey("th1", "claim2", dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := node.Put(ctx, key, "th1", "outputs/shared", strings.NewReader("first-payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(ctx, key, "th1", "claim1", first.Staged); err != nil {
+		t.Fatal(err)
+	}
+	// The overwritten body is a crash-window tombstone, so its chunk purge is
+	// the real destructive step the finalize performs.
+	tombstoneWorkspaceObject(ctx, t, js, "ws-"+key.String(), "outputs/shared")
+	ws, err := js.ObjectStore(ctx, "ws-"+key.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, err := ws.GetInfo(ctx, "outputs/shared", jetstream.GetObjectInfoShowDeleted())
+	if err != nil || !stale.Deleted {
+		t.Fatalf("the crash-window tombstone was not published: %v", err)
+	}
+	second, err := node2.Put(ctx, key, "th1", "outputs/shared", strings.NewReader("second-payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(ctx, key, "th1", "claim2", second.Staged); err == nil {
+		t.Fatal("crash after the retired chunk purge was not reported")
+	}
+	if !faults.purged {
+		t.Fatal("the overwrite did not purge the retired chunks")
+	}
+	stream, err := js.Stream(ctx, "OBJ_ws-"+key.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.GetLastMsgForSubject(ctx, "$O.ws-"+key.String()+".C."+stale.NUID); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("the crashed overwrite left retired chunks: %v", err)
+	}
+	readRetryValue(ctx, t, core, key, "outputs/shared", "second-payload")
+
+	// The restarted process replays the durable intent recorded before the
+	// purge, releasing the replaced claim's quota exactly once.
+	faults.crashed = false
+	if count, err := natsx.RetryStagingReleases(ctx, js, "stage-"+key.String()); err != nil || count != 1 {
+		t.Fatalf("crashed-overwrite sweep = %d, %v; want 1 completed retirement", count, err)
+	}
+	assertNoPendingStagingReleases(ctx, t, js)
+	third, err := node.Put(ctx, key, "th1", "outputs/third", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinalizeStaged(ctx, key, "th1", "claim1", third.Staged); err != nil {
+		t.Fatalf("sweep did not release the crashed overwrite's claim quota: %v", err)
+	}
+	readRetryPayload(ctx, t, core, key, "outputs/third")
+
+	// Replaying the sweep cannot release anything a second time.
+	if count, err := natsx.RetryStagingReleases(ctx, js, "stage-"+key.String()); err != nil || count != 0 {
+		t.Fatalf("replayed crashed-overwrite sweep = %d, %v; want idempotent no-op", count, err)
+	}
+	assertNoPendingStagingReleases(ctx, t, js)
+}
+
+// tombstoneWorkspaceObject publishes a crash-window tombstone: the metadata
+// record is replaced by a deleted marker whose chunks were never purged, the
+// state a process dying between a delete's metadata rollup and its chunk
+// purge leaves behind.
+func tombstoneWorkspaceObject(ctx context.Context, t *testing.T, js jetstream.JetStream, bucket, name string) {
+	t.Helper()
+	store, err := js.ObjectStore(ctx, bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := store.GetInfo(ctx, name, jetstream.GetObjectInfoShowDeleted())
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.Deleted = true
+	info.Size, info.Chunks, info.Digest = 0, 0, ""
+	info.ModTime = time.Time{}
+	raw, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := nats.NewMsg("$O." + bucket + ".M." + base64.URLEncoding.EncodeToString([]byte(name)))
+	msg.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
+	msg.Data = raw
+	if _, err := js.PublishMsg(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestSweepReleasesCrashedLinkedBodyDelete covers the legacy linked body's

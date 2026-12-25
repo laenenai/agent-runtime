@@ -312,6 +312,7 @@ func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key,
 	if err := s.purgeRetiredChunks(cleanupCtx, staged.Name); err != nil {
 		return err
 	}
+	// releaseUsage=false is the invariant: the usage now lives on the ws object, so there is nothing to release and nothing a crash can lose; leftover staging chunks after a crash are handled by stagedIsCurrent plus the liveness sweep.
 	s.discardStaged(cleanupCtx, staged.Staging, s.stagingBucket, parts[2], false)
 	if err := finishStagingFinalize(cleanupCtx, s.js, s.stagingBucket, parts[2], fence); err != nil {
 		return fmt.Errorf("natsx: finish staged finalization: %w", err)
@@ -382,6 +383,20 @@ func (s *SealedStore) purgeRetiredChunks(ctx context.Context, name string) error
 	if err != nil {
 		return fmt.Errorf("natsx: inspect retired chunks: %w", err)
 	}
+	previousSource := current.Metadata[metadataRetiredStagedSource]
+	previousParts := strings.Split(previousSource, "/")
+	replaceRelease := len(previousParts) == 3
+	if replaceRelease {
+		// The purge below destroys the retired body's chunk set, and the next
+		// overwrite of this object can drop the marker that carries this
+		// binding, so the replaced claim's durable release intent comes first:
+		// a backlog refusal fails the finalize before anything is purged, and
+		// a crash after the purge leaves the sweep a retry key instead of a
+		// quota leaked for good.
+		if err := PrepareRetiredStagingRelease(ctx, s.js, s.stagingBucket, previousSource, previousParts[2]); err != nil {
+			return fmt.Errorf("natsx: record overwritten staging release intent: %w", err)
+		}
+	}
 	id := current.Metadata[metadataRetiredNUID]
 	if id != "" && id != current.NUID {
 		stream, err := s.js.Stream(ctx, "OBJ_"+s.bucket)
@@ -395,10 +410,8 @@ func (s *SealedStore) purgeRetiredChunks(ctx context.Context, name string) error
 		// unlink its chunks. Repeating this subject purge is idempotent and cannot
 		// touch the current object's different NUID.
 	}
-	previousSource := current.Metadata[metadataRetiredStagedSource]
-	parts := strings.Split(previousSource, "/")
-	if len(parts) == 3 {
-		if err := ReleaseRetiredStaging(ctx, s.js, s.stagingBucket, previousSource, parts[2]); err != nil {
+	if replaceRelease {
+		if err := ReleaseRetiredStaging(ctx, s.js, s.stagingBucket, previousSource, previousParts[2]); err != nil {
 			return fmt.Errorf("natsx: release overwritten staging quota: %w", err)
 		}
 	}
