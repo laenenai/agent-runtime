@@ -289,6 +289,18 @@ func (s *SealedStore) FinalizeStaged(ctx context.Context, tenantKey tenancy.Key,
 				if !errors.Is(err, ErrObjectDigest) {
 					return err
 				}
+				// The refusal is about to purge this claim's staged chunks and
+				// release its reserved quota, so its durable release intent
+				// comes first: a backlog that refuses the intent, or a crash
+				// after the purge, would otherwise leave the reservation with
+				// no chunks and no retry key, and the quota would leak for
+				// good. An intent that cannot be written fails the whole
+				// refusal transiently — the digest verdict stays unreported,
+				// so no caller can cache it as final — and a redelivery
+				// retries once the intent can be recorded.
+				if intentErr := PrepareStagingRelease(cleanupCtx, s.js, s.stagingBucket, session, parts[2]); intentErr != nil {
+					return fmt.Errorf("natsx: record refused staging release intent: %w", intentErr)
+				}
 				abandonStagingFinalize(cleanupCtx, s.js, s.stagingBucket, parts[2], fence)
 				s.discardStaged(cleanupCtx, staged.Staging, s.stagingBucket, parts[2], true)
 				return err
@@ -479,6 +491,9 @@ func (r *directObjectReader) Close() error {
 }
 
 // New writes are ordinary objects; legacy workspace links remain read-compatible.
+// A releaseUsage caller must durably record the pending-release intent before
+// this purge: once the chunks are gone, that intent is the only remaining
+// evidence that the claim's reserved quota still needs releasing.
 func (s *SealedStore) discardStaged(ctx context.Context, name, bucket, id string, releaseUsage bool) {
 	if err := s.stagingStore.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 		slog.Warn("natsx: staged metadata cleanup failed; sweep will retry", "reason", "nats")
