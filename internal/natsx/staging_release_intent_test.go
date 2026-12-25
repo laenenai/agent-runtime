@@ -3,6 +3,7 @@ package natsx_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -106,6 +107,45 @@ func assertNoPendingStagingReleases(ctx context.Context, t *testing.T, js jetstr
 	}
 }
 
+// agePendingStagingReleases rewrites every durable pending release intent's
+// CreatedAt into the past, as if the settle window had passed, so a replay may
+// process intents the crashed operation just recorded.
+func agePendingStagingReleases(ctx context.Context, t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	kv, err := js.KeyValue(ctx, natsx.KVWorkspaceStaging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := kv.Keys(ctx)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if !strings.HasPrefix(key, "pending.") {
+			continue
+		}
+		entry, err := kv.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			t.Fatal(err)
+		}
+		record["created_at"] = 1
+		raw, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := kv.Put(ctx, key, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // stageCrashWindow prepares one finalized claim object whose delete releases
 // claim quota, and returns the stores plus the staging bucket that release
 // retires into.
@@ -129,9 +169,12 @@ func stageCrashWindow(ctx context.Context, t *testing.T, faults *stagingCrashJS)
 // sweepCrashWindow runs the durable release sweep, as a restarted process
 // would, and asserts the quota was released exactly once: the pending key is
 // cleared, a second object fits the one-object claim quota again, and
-// replaying the sweep is an idempotent no-op.
+// replaying the sweep is an idempotent no-op. The crashed release's intent is
+// aged past the settle window first, as the time between a crash and the next
+// sweep always is.
 func sweepCrashWindow(ctx context.Context, t *testing.T, js jetstream.JetStream, core *natsx.SealedStore, node *natsx.SealedStore, key tenancy.Key, bucket string) {
 	t.Helper()
+	agePendingStagingReleases(ctx, t, js)
 	if count, err := natsx.RetryStagingReleases(ctx, js, bucket); err != nil || count != 0 {
 		t.Fatalf("staging release sweep = %d, %v; want 0, no error", count, err)
 	}
@@ -292,10 +335,13 @@ func TestSweepReleasesCrashedRefusedStagingRelease(t *testing.T) {
 	}
 
 	// The restarted process replays the durable intent the refusal recorded
-	// before its purge, releasing the quota exactly once.
+	// before its purge, releasing the quota exactly once. The purge already
+	// happened before the crash, so the replay finds the chunk subject empty
+	// and counts no purge.
 	faults.crashed = false
-	if count, err := natsx.RetryStagingReleases(ctx, js, bucket); err != nil || count != 1 {
-		t.Fatalf("refused-release sweep = %d, %v; want 1 completed retirement", count, err)
+	agePendingStagingReleases(ctx, t, js)
+	if count, err := natsx.RetryStagingReleases(ctx, js, bucket); err != nil || count != 0 {
+		t.Fatalf("refused-release sweep = %d, %v; want 0 counted purges", count, err)
 	}
 	assertNoPendingStagingReleases(ctx, t, js)
 	second, err := node.Put(ctx, key, "th1", "outputs/second", strings.NewReader("payload"))

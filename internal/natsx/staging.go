@@ -386,18 +386,25 @@ func (s *SealedStore) purgeRetiredChunks(ctx context.Context, name string) error
 	previousSource := current.Metadata[metadataRetiredStagedSource]
 	previousParts := strings.Split(previousSource, "/")
 	replaceRelease := len(previousParts) == 3
+	id := current.Metadata[metadataRetiredNUID]
 	if replaceRelease {
 		// The purge below destroys the retired body's chunk set, and the next
 		// overwrite of this object can drop the marker that carries this
 		// binding, so the replaced claim's durable release intent comes first:
 		// a backlog refusal fails the finalize before anything is purged, and
 		// a crash after the purge leaves the sweep a retry key instead of a
-		// quota leaked for good.
-		if err := PrepareRetiredStagingRelease(ctx, s.js, s.stagingBucket, previousSource, previousParts[2]); err != nil {
+		// quota leaked for good. The intent names the retired chunk subject
+		// itself, so a replay rolls that purge forward even after a later
+		// overwrite has replaced the marker and no metadata names the retired
+		// chunks anymore.
+		guard := stagingReleaseGuard{Bucket: s.stagingBucket, Name: previousSource, NUID: previousParts[2]}
+		if ValidID(id) {
+			guard = stagingReleaseGuard{Bucket: s.bucket, Name: name, NUID: id}
+		}
+		if err := prepareRetiredStagingRelease(ctx, s.js, s.stagingBucket, previousSource, previousParts[2], guard); err != nil {
 			return fmt.Errorf("natsx: record overwritten staging release intent: %w", err)
 		}
 	}
-	id := current.Metadata[metadataRetiredNUID]
 	if id != "" && id != current.NUID {
 		stream, err := s.js.Stream(ctx, "OBJ_"+s.bucket)
 		if err != nil {

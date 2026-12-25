@@ -44,6 +44,45 @@ func pendingReleaseKeys(ctx context.Context, t *testing.T, js jetstream.JetStrea
 	return count
 }
 
+// agePendingReleases rewrites every durable pending release intent's
+// CreatedAt into the past, as if the settle window had passed, so a sweep's
+// recovery replay may process intents its own pass just recorded.
+func agePendingReleases(ctx context.Context, t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	registry, err := js.KeyValue(ctx, natsx.KVWorkspaceStaging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := registry.Keys(ctx)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if !strings.HasPrefix(key, "pending.") {
+			continue
+		}
+		entry, err := registry.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			t.Fatal(err)
+		}
+		record["created_at"] = 1
+		raw, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := registry.Put(ctx, key, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // tombstoneWorkspaceObject publishes a crash-window tombstone: the metadata
 // record is replaced by a deleted marker whose chunks were never purged, the
 // state a process dying between a delete's metadata rollup and its chunk
@@ -344,11 +383,12 @@ func TestBackstopSweepReleasesCrashedTombstonePurge(t *testing.T) {
 	}
 
 	// The restarted process replays the durable intent recorded before the
-	// purge, releasing the quota exactly once. The intent claims no purge
-	// authority, so the replay releases without counting a retirement.
+	// purge, releasing the quota exactly once. The replay purges the
+	// tombstoned body's already-empty chunk subject, so it counts no purge.
 	faults.crashed = false
+	agePendingReleases(ctx, t, js)
 	if count, err := natsx.RetryStagingReleases(ctx, js, sweepBucket); err != nil || count != 0 {
-		t.Fatalf("crashed-purge sweep = %d, %v; want 0 counted retirements", count, err)
+		t.Fatalf("crashed-purge sweep = %d, %v; want 0 counted purges", count, err)
 	}
 	if got := pendingReleaseKeys(ctx, t, js); got != 0 {
 		t.Fatalf("pending release keys after the replay = %d, want 0", got)
@@ -453,10 +493,12 @@ func TestBackstopSweepReleasesCrashedArchiveBodyDelete(t *testing.T) {
 	}
 
 	// The durable intent alone must recover the release: no metadata pass
-	// and no reference state may be required.
+	// and no reference state may be required. The replay purges the deleted
+	// body's already-empty chunk subject, so it counts no purge.
 	faults.crashed = false
+	agePendingReleases(ctx, t, js)
 	if count, err := natsx.RetryStagingReleases(ctx, js, sweepBucket); err != nil || count != 0 {
-		t.Fatalf("crashed-archive sweep = %d, %v; want 0 counted retirements", count, err)
+		t.Fatalf("crashed-archive sweep = %d, %v; want 0 counted purges", count, err)
 	}
 	if got := pendingReleaseKeys(ctx, t, js); got != 0 {
 		t.Fatalf("pending release keys after the replay = %d, want 0", got)
@@ -560,11 +602,14 @@ func TestBackstopSweepReleasesCrashedTombstoneBodyDelete(t *testing.T) {
 		t.Fatalf("pending release keys after the crashed body delete = %d, want 1", got)
 	}
 
-	// The durable intent alone must recover the release: no metadata pass
-	// and no reference state may be required.
+	// The restarted process replays the durable intent recorded before the
+	// delete, releasing the body's quota exactly once. The replay purges the
+	// tombstoned body's already-empty chunk subject, so it counts no purge and
+	// consumes no deletion budget.
 	faults.crashed = false
+	agePendingReleases(ctx, t, js)
 	if count, err := natsx.RetryStagingReleases(ctx, js, sweepBucket); err != nil || count != 0 {
-		t.Fatalf("crashed-tombstone-link sweep = %d, %v; want 0 counted retirements", count, err)
+		t.Fatalf("crashed-tombstone-link sweep = %d, %v; want 0 counted purges", count, err)
 	}
 	if got := pendingReleaseKeys(ctx, t, js); got != 0 {
 		t.Fatalf("pending release keys after the replay = %d, want 0", got)
@@ -574,5 +619,60 @@ func TestBackstopSweepReleasesCrashedTombstoneBodyDelete(t *testing.T) {
 	}
 	if count, err := natsx.RetryStagingReleases(ctx, js, sweepBucket); err != nil || count != 0 {
 		t.Fatalf("replayed crashed-tombstone-link sweep = %d, %v; want idempotent no-op", count, err)
+	}
+}
+
+// TestBackstopSweepReplayOnEmptySubjectCostsNoBudget pins the deletion
+// budget's accounting: a recovery replay that finds its named chunk subject
+// already empty counts no purge, so it consumes none of the pass's MaxDeletes
+// budget and cannot starve the archive deletions behind it.
+func TestBackstopSweepReplayOnEmptySubjectCostsNoBudget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, js := testenv.NATS(t)
+	store, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: sweepBucket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "stage-tenantA"}); err != nil {
+		t.Fatal(err)
+	}
+	// One old archive for the pass to delete under a one-delete budget, and one
+	// durable orphan retirement whose chunk subject is already empty: its
+	// release never ran, so only the intent is left behind.
+	if _, err := store.PutString(ctx, proto.BackstopArchiveKey("thr1", "claim1"), "x"); err != nil {
+		t.Fatal(err)
+	}
+	const gone = "purgedorphannuid12345678901"
+	limits := natsx.StagingLimits{MaxBytes: 1024, MaxObjects: 1, GracePeriod: time.Hour}
+	if _, over, err := natsx.RegisterStagingOrphan(ctx, js, "stage-tenantA", gone, 6, limits); err != nil || over {
+		t.Fatalf("register orphan usage: over=%v err=%v", over, err)
+	}
+	if err := natsx.PrepareStagingRelease(ctx, js, "stage-tenantA", "unscoped", gone); err != nil {
+		t.Fatal(err)
+	}
+	agePendingReleases(ctx, t, js)
+
+	// The recovery replay releases the orphan's quota but counts no purge, so
+	// the one-delete budget still covers the archive in the same pass.
+	s := &session.BackstopSweeper{
+		JS: js, Leader: func() bool { return true }, MaxAge: time.Hour, MaxDeletes: 1,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) },
+	}
+	if n, err := s.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("bounded sweep = %d, %v; want the archive alone", n, err)
+	}
+	if got := backstopObjects(ctx, t, store); len(got) != 0 {
+		t.Fatalf("the replay consumed the archive's deletion budget: %v", got)
+	}
+	if _, over, err := natsx.RegisterStagingOrphan(ctx, js, "stage-tenantA", "neworphannuid123456789012", 6, limits); err != nil || over {
+		t.Fatalf("the replay did not release the orphan's quota: over=%v err=%v", over, err)
+	}
+	// A later pass clears the archive's own release intent, so nothing leaks.
+	if n, err := archiveSweepLater(js).Sweep(ctx); err != nil || n != 0 {
+		t.Fatalf("second sweep = %d, %v; want 0, nil", n, err)
+	}
+	if got := pendingReleaseKeys(ctx, t, js); got != 0 {
+		t.Fatalf("pending release keys after the second sweep = %d, want 0", got)
 	}
 }

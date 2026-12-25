@@ -441,7 +441,9 @@ func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, na
 	// already-deleted retry path admitted even against a full backlog.
 	if source := info.Metadata[metadataStagedSource]; source != "" {
 		if parts := strings.Split(source, "/"); len(parts) == 3 {
-			if err := PrepareRetiredStagingRelease(ctx, s.js, s.stagingBucket, source, parts[2]); err != nil {
+			if err := prepareRetiredStagingRelease(ctx, s.js, s.stagingBucket, source, parts[2], stagingReleaseGuard{
+				Bucket: s.bucket, Name: name, NUID: info.NUID,
+			}); err != nil {
 				return fmt.Errorf("natsx: record finalized staging release intent: %w", err)
 			}
 		}

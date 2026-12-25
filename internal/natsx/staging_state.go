@@ -284,18 +284,56 @@ func ReleaseRetiredStaging(ctx context.Context, js jetstream.JetStream, bucket, 
 // PrepareRetiredStagingRelease durably records the release intent that pairs
 // with a later ReleaseRetiredStaging for the same bucket, object name and ID,
 // before the destructive step — a delete or a chunk purge — whose crash or
-// backlog refusal would otherwise strand that release with no evidence left to
-// retry it from. The session is derived from the name exactly like the
+// backlog refusal would otherwise strand that release with no evidence left
+// to retry it from. The session is derived from the name exactly like the
 // release, so the two share one intent key and the release clears what this
-// records. The intent deliberately claims no chunk-purge authority: the
-// release it precedes retires only liveness and quota, the destructive purges
-// stay with their metadata-driven callers, and a replay therefore releases
-// without counting a retirement it did not perform. It is a no-op for an
-// invalid ID, mirroring the release it precedes, and idempotent per
-// claim/object pair, so replays never grow the backlog.
+// records. The intent names the chunk subjects its release depends on and the
+// object whose destruction gates them, so a replay rolls the destruction
+// forward or aborts on an intact object instead of releasing blindly. It is
+// a no-op for an invalid ID, mirroring the release it precedes, and
+// idempotent per claim/object pair, so replays never grow the backlog.
 func PrepareRetiredStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, name, id string) error {
+	return prepareRetiredStagingRelease(ctx, js, bucket, name, id, stagingReleaseGuard{Bucket: bucket, Name: name, NUID: id})
+}
+
+// stagingReleaseGuard identifies the object whose destruction a pending
+// release intent depends on: its chunk subject is what a replay must purge,
+// and its current meta still naming the NUID is what a replay aborts on — the
+// destruction never happened, so the quota is still legitimately held and the
+// caller's own retry re-records the intent.
+type stagingReleaseGuard struct {
+	Bucket string `json:"bucket"`
+	Name   string `json:"name"`
+	NUID   string `json:"nuid"`
+}
+
+type stagingPendingReleaseRecord struct {
+	Bucket        string               `json:"bucket"`
+	Session       string               `json:"session"`
+	ID            string               `json:"id"`
+	ChunkSubjects []string             `json:"chunk_subjects,omitempty"`
+	Guard         *stagingReleaseGuard `json:"guard,omitempty"`
+	CreatedAt     int64                `json:"created_at"`
+}
+
+// stagingReleaseSettleWindow is how long a replay waits before touching a
+// freshly recorded intent: an in-flight operation may still be between
+// prepare and destroy. Twice the staged cleanup timeout covers the bounded
+// cleanup window the operation's own retry path uses.
+func stagingReleaseSettleWindow() time.Duration { return 2 * stagedCleanupTimeout }
+
+// prepareRetiredStagingRelease records the armed form of the intent: the
+// release identity plus the guard object and the chunk subjects the release
+// depends on. The exported wrapper above derives the guard from the release
+// identity for callers whose destroyed object is that identity itself; the
+// cross-bucket forms — a finalized object's staged source, retired by a delete
+// or an overwrite of a different bucket's object — pass the real object.
+func prepareRetiredStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, name, id string, guard stagingReleaseGuard) error {
 	if id == "" || !ValidID(id) {
 		return nil
+	}
+	if !validStagingReleaseGuard(guard) {
+		return fmt.Errorf("natsx: staging release guard: %w", ErrInvalidID)
 	}
 	kv, err := stagingKV(ctx, js)
 	if err != nil {
@@ -305,14 +343,50 @@ func PrepareRetiredStagingRelease(ctx context.Context, js jetstream.JetStream, b
 	key := stagingPendingReleaseKey(bucket, session, id)
 	return recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
 		Bucket: bucket, Session: session, ID: id,
+		ChunkSubjects: stagingReleaseSubjects(bucket, id, guard),
+		Guard:         &guard,
+		CreatedAt:     stagingNow().UnixNano(),
 	})
 }
 
-type stagingPendingReleaseRecord struct {
-	Bucket      string `json:"bucket"`
-	Session     string `json:"session"`
-	ID          string `json:"id"`
-	PurgeChunks bool   `json:"purge_chunks,omitempty"`
+// stagingReleaseSubjects names the chunk subjects that must be gone before a
+// release's quota may be released: the released chunk set itself and, when the
+// guard names a different object, that object's body chunks. Subjects are
+// derived from validated parts only, never assembled from raw names.
+func stagingReleaseSubjects(bucket, id string, guard stagingReleaseGuard) []string {
+	subjects := []string{"$O." + bucket + ".C." + id}
+	if guard.Bucket != bucket || guard.NUID != id {
+		subjects = append(subjects, "$O."+guard.Bucket+".C."+guard.NUID)
+	}
+	return subjects
+}
+
+// validStagingReleaseGuard checks every guard field before it reaches an
+// object store lookup: the bucket must be a runtime bucket shape, the name a
+// valid object key, the NUID a valid identifier.
+func validStagingReleaseGuard(guard stagingReleaseGuard) bool {
+	if !IsWorkspaceBucket(guard.Bucket) && !IsStagingBucket(guard.Bucket) {
+		return false
+	}
+	return validObjectName(guard.Name) && ValidID(guard.NUID)
+}
+
+// stagingChunkSubjectParts validates one durable intent's recorded chunk
+// subject and splits it into its bucket and NUID. Nothing from a registry
+// record reaches a stream or subject unvalidated.
+func stagingChunkSubjectParts(subject string) (bucket string, ok bool) {
+	rest, ok := strings.CutPrefix(subject, "$O.")
+	if !ok {
+		return "", false
+	}
+	bucket, nuid, found := strings.Cut(rest, ".C.")
+	if !found || bucket == "" || nuid == "" || strings.Contains(nuid, ".") || !ValidID(nuid) {
+		return "", false
+	}
+	if !IsWorkspaceBucket(bucket) && !IsStagingBucket(bucket) {
+		return "", false
+	}
+	return bucket, true
 }
 
 // stagingPendingReleaseKeyPrefix opens every durable release intent's key.
@@ -323,6 +397,11 @@ const stagingPendingReleaseKeyPrefix = "pending"
 // maxPendingStagingReleases bounds one bucket's durable pending-release
 // records. Tests shorten this package default; production never changes it.
 var maxPendingStagingReleases = 4096
+
+// stagingNow is the clock the staging registry reads. Durable release intents
+// timestamp themselves with it and their replay measures the settle window
+// against it. Tests fake it to age an intent without sleeping.
+var stagingNow = time.Now
 
 // stagingBucketHash derives one staging bucket's key token. Keys are hashed —
 // never the raw name — so no bucket name reaches a subject verbatim.
@@ -352,9 +431,10 @@ var ErrStagingReleaseBacklog = errors.New("natsx: staging release backlog is ful
 // releaseStagingClaimObject is idempotent for one claim tag and object ID. The
 // pending-release intent is recorded before the first release mutation and
 // cleared only after the release fully succeeds: a crash in between leaves a
-// durable retry key the sweep replays — replaying the release is a no-op —
-// instead of leaking claim quota for good. A failure that leaves the intent in
-// place is returned as is, so the caller retries or the sweep does.
+// durable retry key the sweep replays — every release caller runs after its
+// destructive step, so this bare record replays as a plain roll-forward
+// release — instead of leaking claim quota for good. A failure that leaves the
+// intent in place is returned as is, so the caller retries or the sweep does.
 func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, bucket, session, id string) error {
 	kv, err := stagingKV(ctx, js)
 	if err != nil {
@@ -362,7 +442,7 @@ func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, buck
 	}
 	key := stagingPendingReleaseKey(bucket, session, id)
 	if err := recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
-		Bucket: bucket, Session: session, ID: id,
+		Bucket: bucket, Session: session, ID: id, CreatedAt: stagingNow().UnixNano(),
 	}); err != nil {
 		return err
 	}
@@ -450,7 +530,9 @@ func stagingPendingReleaseCount(ctx context.Context, kv jetstream.KeyValue, buck
 }
 
 // PrepareStagingRelease durably records an authorized orphan retirement before
-// its destructive purge. The retry path rechecks finalization references.
+// its destructive purge. The intent names the orphan's own chunk subject, so a
+// replay purges it — the retirement's reference and liveness checks already
+// ran before this was recorded.
 func PrepareStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, session, id string) error {
 	if !ValidID(id) || !validStagingReleaseSession(session) {
 		return fmt.Errorf("natsx: prepare staging release: %w", ErrInvalidID)
@@ -461,13 +543,32 @@ func PrepareStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, 
 	}
 	key := stagingPendingReleaseKey(bucket, session, id)
 	return recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
-		Bucket: bucket, Session: session, ID: id, PurgeChunks: true,
+		Bucket: bucket, Session: session, ID: id,
+		ChunkSubjects: []string{"$O." + bucket + ".C." + id},
+		CreatedAt:     stagingNow().UnixNano(),
 	})
 }
 
-// RetryStagingReleases releases every durable pending claim/object pair for a
-// bucket. Its count includes only chunk purges completed by this call, never a
-// release whose purge already succeeded on an earlier pass.
+// RetryStagingReleases replays every durable pending release intent for one
+// bucket under a single rule, so a crashed or refused release can never leak
+// claim quota and a crashed or refused destruction can never strand its
+// chunks:
+//
+//  1. Too young: an intent younger than the settle window is skipped whole.
+//     The operation that recorded it may still be between prepare and destroy,
+//     which is what a concurrent sweep would otherwise race.
+//  2. Abort: an intent whose destruction never happened — the guard object's
+//     current meta still exists, is not deleted, and still names that NUID —
+//     is cleared without releasing: the quota is still legitimately held and
+//     the caller's retry re-records the intent.
+//  3. Roll forward: otherwise each named chunk subject is purged idempotently
+//     and confirmed empty, then the quota is released and the intent cleared.
+//     Quota is never released while a named chunk subject still holds
+//     messages.
+//
+// The returned count includes only chunk purges this call actually performed:
+// a replay that finds a subject already empty counts nothing, so it consumes
+// no deletion budget.
 func RetryStagingReleases(ctx context.Context, js jetstream.JetStream, bucket string) (int, error) {
 	kv, err := stagingKV(ctx, js)
 	if err != nil {
@@ -503,50 +604,109 @@ func RetryStagingReleases(ctx context.Context, js jetstream.JetStream, bucket st
 			errs = append(errs, errors.New("natsx: invalid pending staging release"))
 			continue
 		}
-		countPurge := false
-		if record.PurgeChunks {
-			stream, err := js.Stream(ctx, "OBJ_"+record.Bucket)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("natsx: open pending staging chunks: %w", err))
+		// 1. Too young: skip the intent whole. An in-flight operation may
+		// still be between prepare and destroy.
+		if stagingNow().Sub(time.Unix(0, record.CreatedAt)) < stagingReleaseSettleWindow() {
+			continue
+		}
+		// 2. Abort: the destruction never happened, so the release is not due.
+		if record.Guard != nil {
+			if !validStagingReleaseGuard(*record.Guard) {
+				errs = append(errs, errors.New("natsx: invalid pending staging release"))
 				continue
 			}
-			purged, err := RetireStagingChunks(ctx, js, record.Bucket, record.ID, func() error {
-				return stream.Purge(ctx, jetstream.WithPurgeSubject("$O."+record.Bucket+".C."+record.ID))
-			})
+			pending, err := stagingDestructionPending(ctx, js, *record.Guard)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("natsx: retry staging chunk retirement: %w", err))
+				errs = append(errs, fmt.Errorf("natsx: inspect pending staging release guard: %w", err))
 				continue
 			}
-			countPurge = purged
-			if !purged {
-				referenced, refErr := StagingReferencedForGC(ctx, js, record.Bucket, record.ID)
-				if refErr != nil {
-					errs = append(errs, fmt.Errorf("natsx: recheck pending staging reference: %w", refErr))
-					continue
+			if pending {
+				if err := kv.Delete(ctx, key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+					errs = append(errs, fmt.Errorf("natsx: abort pending staging release: %w", err))
 				}
-				if referenced {
-					continue
-				}
-				// A cancelled earlier purge can leave its retirement fence behind.
-				// Only a confirmed absent chunk set and absent live reference may
-				// complete the pending release without acquiring that fence again.
-				if _, err := stream.GetLastMsgForSubject(ctx, "$O."+record.Bucket+".C."+record.ID); err == nil {
-					continue
-				} else if !errors.Is(err, jetstream.ErrMsgNotFound) {
-					errs = append(errs, fmt.Errorf("natsx: inspect pending staging chunks: %w", err))
-					continue
-				}
+				continue
 			}
+		}
+		// 3. Roll forward: purge each named chunk subject, confirm it is
+		// empty, then release the quota and clear the intent.
+		subjects := record.ChunkSubjects
+		if len(subjects) == 0 {
+			// A bare record — a release-path restart or a pre-format intent —
+			// guards only its own released chunk set.
+			subjects = []string{"$O." + record.Bucket + ".C." + record.ID}
+		}
+		performed, empty, err := purgeStagingReleaseSubjects(ctx, js, subjects)
+		purgedCount += performed
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !empty {
+			// A named subject still holds messages. Never release quota while
+			// one does; the retained intent retries on the next pass.
+			continue
 		}
 		if err := releaseStagingClaimObject(ctx, js, record.Bucket, record.Session, record.ID); err != nil {
 			errs = append(errs, fmt.Errorf("natsx: retry staging release: %w", err))
 			continue
 		}
-		if countPurge {
-			purgedCount++
-		}
 	}
 	return purgedCount, errors.Join(errs...)
+}
+
+// stagingDestructionPending reports whether the guard object's destruction
+// never happened: its current meta still exists, is not deleted, and still
+// names that NUID. A tombstone, a missing object or a replacement body all
+// mean the destruction is not pending, because none of them can still be the
+// intact object the release was gated on.
+func stagingDestructionPending(ctx context.Context, js jetstream.JetStream, guard stagingReleaseGuard) (bool, error) {
+	store, err := js.ObjectStore(ctx, guard.Bucket)
+	if err != nil {
+		return false, fmt.Errorf("natsx: open guard object store: %w", err)
+	}
+	info, err := store.GetInfo(ctx, guard.Name)
+	if errors.Is(err, jetstream.ErrObjectNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("natsx: inspect guard object: %w", err)
+	}
+	return !info.Deleted && info.NUID == guard.NUID, nil
+}
+
+// purgeStagingReleaseSubjects purges each named chunk subject and confirms it
+// holds no messages. performed counts only the subjects this call actually
+// purged; empty reports that every subject is confirmed empty, which is the
+// gate the release may pass.
+func purgeStagingReleaseSubjects(ctx context.Context, js jetstream.JetStream, subjects []string) (performed int, empty bool, err error) {
+	empty = true
+	for _, subject := range subjects {
+		bucket, ok := stagingChunkSubjectParts(subject)
+		if !ok {
+			return performed, false, errors.New("natsx: invalid pending staging chunk subject")
+		}
+		stream, err := js.Stream(ctx, "OBJ_"+bucket)
+		if err != nil {
+			return performed, false, fmt.Errorf("natsx: open pending staging chunks: %w", err)
+		}
+		if _, err := stream.GetLastMsgForSubject(ctx, subject); errors.Is(err, jetstream.ErrMsgNotFound) {
+			// Already gone: nothing to perform, nothing to count.
+			continue
+		} else if err != nil {
+			return performed, false, fmt.Errorf("natsx: inspect pending staging chunks: %w", err)
+		}
+		if err := stream.Purge(ctx, jetstream.WithPurgeSubject(subject)); err != nil {
+			return performed, false, fmt.Errorf("natsx: purge pending staging chunks: %w", err)
+		}
+		performed++
+		if _, err := stream.GetLastMsgForSubject(ctx, subject); err == nil {
+			// Messages remain after the purge: the release may not pass.
+			empty = false
+		} else if !errors.Is(err, jetstream.ErrMsgNotFound) {
+			return performed, false, fmt.Errorf("natsx: confirm pending staging chunks: %w", err)
+		}
+	}
+	return performed, empty, nil
 }
 
 func stagingSessionForObject(name string) string {

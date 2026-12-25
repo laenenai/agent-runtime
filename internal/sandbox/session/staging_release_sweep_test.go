@@ -86,8 +86,11 @@ func TestBackstopSweepRetriesPostPurgeRelease(t *testing.T) {
 
 	// A fresh sweeper has no in-memory retry state. It must find the durable
 	// pending release even though the first sweep already removed the chunks.
-	// An expired archive consumes the ordinary deletion bound; recovery must
-	// not be starved behind that unrelated work.
+	// The intent is aged past the settle window first, and an expired archive
+	// consumes the ordinary deletion bound; recovery must not be starved
+	// behind that unrelated work — nor consume any of it, because its chunk
+	// subject is already empty.
+	agePendingReleases(ctx, t, js)
 	workspace, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ws-tenantA"})
 	if err != nil {
 		t.Fatal(err)
@@ -153,6 +156,7 @@ func TestBackstopSweepRecoversReleaseWhenCancelledAfterPurge(t *testing.T) {
 		t.Fatalf("cancelled sweep retained %d pending releases, want 1 (keys %v)", pending, keys)
 	}
 
+	agePendingReleases(ctx, t, js)
 	retry := &session.BackstopSweeper{
 		JS: js, Leader: func() bool { return true }, StagingGracePeriod: time.Hour,
 		Now: func() time.Time { return now },

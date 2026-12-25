@@ -135,11 +135,12 @@ func TestSweepReleasesCrashedWorkspaceDelete(t *testing.T) {
 	}
 
 	// The restarted process replays the durable intent recorded before the
-	// delete, releasing the claim's quota exactly once. The intent claims no
-	// purge authority, so the replay releases without counting a retirement.
+	// delete, releasing the claim's quota exactly once. The replay purges the
+	// deleted object's already-empty chunk subject, so it counts no purge.
 	faults.crashed = false
+	agePendingStagingReleases(ctx, t, js)
 	if count, err := natsx.RetryStagingReleases(ctx, js, bucket); err != nil || count != 0 {
-		t.Fatalf("crashed-delete sweep = %d, %v; want 0 counted retirements", count, err)
+		t.Fatalf("crashed-delete sweep = %d, %v; want 0 counted purges", count, err)
 	}
 	assertNoPendingStagingReleases(ctx, t, js)
 	second, err := node.Put(ctx, key, "th1", "outputs/second", strings.NewReader("payload"))
@@ -263,12 +264,13 @@ func TestSweepReleasesCrashedRetiredChunkPurge(t *testing.T) {
 	readRetryValue(ctx, t, core, key, "outputs/shared", "second-payload")
 
 	// The restarted process replays the durable intent recorded before the
-	// purge, releasing the replaced claim's quota exactly once. The intent
-	// claims no purge authority, so the replay releases without counting a
-	// retirement.
+	// purge, releasing the replaced claim's quota exactly once. The retired
+	// chunks were already purged before the crash, so the replay finds the
+	// chunk subject empty and counts no purge.
 	faults.crashed = false
+	agePendingStagingReleases(ctx, t, js)
 	if count, err := natsx.RetryStagingReleases(ctx, js, "stage-"+key.String()); err != nil || count != 0 {
-		t.Fatalf("crashed-overwrite sweep = %d, %v; want 0 counted retirements", count, err)
+		t.Fatalf("crashed-overwrite sweep = %d, %v; want 0 counted purges", count, err)
 	}
 	assertNoPendingStagingReleases(ctx, t, js)
 	third, err := node.Put(ctx, key, "th1", "outputs/third", strings.NewReader("payload"))
@@ -348,11 +350,12 @@ func TestSweepReleasesCrashedLinkedBodyDelete(t *testing.T) {
 	}
 
 	// The restarted process replays the durable intent recorded before the
-	// deletes, releasing the body's quota exactly once. The intent claims no
-	// purge authority, so the replay releases without counting a retirement.
+	// deletes, releasing the body's quota exactly once. The replay purges the
+	// deleted body's already-empty chunk subject, so it counts no purge.
 	faults.crashed = false
+	agePendingStagingReleases(ctx, t, js)
 	if count, err := natsx.RetryStagingReleases(ctx, js, bucket); err != nil || count != 0 {
-		t.Fatalf("crashed-body sweep = %d, %v; want 0 counted retirements", count, err)
+		t.Fatalf("crashed-body sweep = %d, %v; want 0 counted purges", count, err)
 	}
 	assertNoPendingStagingReleases(ctx, t, js)
 	if _, over, err := natsx.RegisterStagingOrphan(ctx, js, bucket, "neworphannuid123456789012", 6, limits); err != nil || over {
