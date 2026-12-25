@@ -45,6 +45,11 @@ spec:
                   key: NATS_RUNTIME_PASSWORD
             - name: AR_FINALIZE_MEASURE_MIB
               value: "500"
+            # Remote mode is opt-in in the test binary; the Job pins the
+            # opt-in so a rebuilt image can never fall back to measuring an
+            # in-process server and report that as the lab NATS.
+            - name: AR_FINALIZE_MEASURE_REMOTE
+              value: "1"
           securityContext:
             runAsNonRoot: true
             runAsUser: 65534

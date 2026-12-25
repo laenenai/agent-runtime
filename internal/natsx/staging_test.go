@@ -1,8 +1,10 @@
 package natsx_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -226,10 +228,13 @@ func TestFinalizeStagedObject(t *testing.T) {
 }
 
 // TestFinalizeMeasureDefaults pins the measurement's local behavior: with no
-// env knobs it measures 100 MiB against the in-process server, and the knobs
-// are validated before any value reaches a bucket byte count.
+// env knobs it measures 100 MiB against the in-process server. Remote mode is
+// a two-key opt-in — AR_FINALIZE_MEASURE_REMOTE=1 as well as the URL — so an
+// inherited URL can never redirect a normal suite to a foreign server, and
+// every knob is validated before any value reaches a bucket byte count.
 func TestFinalizeMeasureDefaults(t *testing.T) {
 	t.Setenv("AR_FINALIZE_MEASURE_MIB", "")
+	t.Setenv("AR_FINALIZE_MEASURE_REMOTE", "")
 	t.Setenv("AR_FINALIZE_NATS_URL", "")
 	cfg, err := finalizeMeasureFromEnv()
 	if err != nil {
@@ -238,11 +243,21 @@ func TestFinalizeMeasureDefaults(t *testing.T) {
 	if cfg.MiB != 100 || cfg.URL != "" {
 		t.Fatalf("default measure config = %+v, want 100 MiB in-process", cfg)
 	}
-	t.Setenv("AR_FINALIZE_MEASURE_MIB", "500")
+	// A URL on its own, inherited or not, never selects remote mode.
 	t.Setenv("AR_FINALIZE_NATS_URL", "nats://measure.example:4222")
 	t.Setenv("AR_FINALIZE_NATS_USER", "runtime")
 	t.Setenv("AR_FINALIZE_NATS_PASSWORD", "from-env")
 	t.Setenv("AR_FINALIZE_NATS_CA", "/etc/measure/ca.pem")
+	cfg, err = finalizeMeasureFromEnv()
+	if err != nil {
+		t.Fatalf("URL without the opt-in: %v", err)
+	}
+	if cfg != (finalizeMeasureConfig{MiB: 100}) {
+		t.Fatalf("URL without the opt-in was not ignored: %+v", cfg)
+	}
+	// The explicit opt-in turns the same URL into the remote target.
+	t.Setenv("AR_FINALIZE_MEASURE_MIB", "500")
+	t.Setenv("AR_FINALIZE_MEASURE_REMOTE", "1")
 	cfg, err = finalizeMeasureFromEnv()
 	if err != nil {
 		t.Fatalf("remote measure config: %v", err)
@@ -254,6 +269,23 @@ func TestFinalizeMeasureDefaults(t *testing.T) {
 	if cfg != want {
 		t.Fatalf("remote measure config = %+v, want %+v", cfg, want)
 	}
+	// The opt-in without a URL is a configuration error, never a silent
+	// local run.
+	t.Setenv("AR_FINALIZE_NATS_URL", "")
+	if _, err := finalizeMeasureFromEnv(); err == nil {
+		t.Fatal("AR_FINALIZE_MEASURE_REMOTE=1 without AR_FINALIZE_NATS_URL was accepted")
+	}
+	// Only an explicit 1 opts in; any other value is a misconfiguration.
+	for _, raw := range []string{"true", "yes", "0"} {
+		t.Setenv("AR_FINALIZE_MEASURE_REMOTE", raw)
+		if _, err := finalizeMeasureFromEnv(); err == nil {
+			t.Fatalf("AR_FINALIZE_MEASURE_REMOTE=%q accepted", raw)
+		}
+	}
+	t.Setenv("AR_FINALIZE_MEASURE_REMOTE", "")
+	t.Setenv("AR_FINALIZE_NATS_USER", "")
+	t.Setenv("AR_FINALIZE_NATS_PASSWORD", "")
+	t.Setenv("AR_FINALIZE_NATS_CA", "")
 	for _, raw := range []string{"0", "-1", "abc", "4097"} {
 		t.Setenv("AR_FINALIZE_MEASURE_MIB", raw)
 		if _, err := finalizeMeasureFromEnv(); err == nil {
@@ -272,7 +304,8 @@ func TestFinalizeMeasureDefaults(t *testing.T) {
 // discarded, as an earlier measurement process leaves it: the next
 // measurement's own manager cannot unwrap that record, so it must not inherit
 // it. The measurement then runs twice over the same server, as consecutive
-// measurement Jobs do over one lab NATS.
+// measurement Jobs do over one lab NATS, and each run's evidence must show
+// the finalized object read back byte-identical through the normal reader.
 func TestFinalizeStagedMeasureRemotePath(t *testing.T) {
 	nc, js := testenv.NATS(t)
 	if err := js.DeleteStream(context.Background(), "KV_"+natsx.KVWorkspaceStaging); err != nil {
@@ -288,8 +321,13 @@ func TestFinalizeStagedMeasureRemotePath(t *testing.T) {
 	if _, _, err := stale.ThreadKey(ctx, "th1"); err != nil {
 		t.Fatal(err)
 	}
-	runFinalizeMeasure(t, finalizeMeasureConfig{MiB: 1, URL: nc.ConnectedUrl()})
-	runFinalizeMeasure(t, finalizeMeasureConfig{MiB: 1, URL: nc.ConnectedUrl()})
+	for run, ev := 1, (finalizeMeasureEvidence{}); run <= 2; run++ {
+		ev = runFinalizeMeasure(t, finalizeMeasureConfig{MiB: 1, URL: nc.ConnectedUrl()})
+		if !ev.ReadBackSHA256Match || ev.ReadBackBytes != 1<<20 {
+			t.Fatalf("run %d read back %d bytes, sha256 match %v; want %d bytes, match",
+				run, ev.ReadBackBytes, ev.ReadBackSHA256Match, 1<<20)
+		}
+	}
 	if _, err := js.KeyValue(context.Background(), natsx.KVWorkspaceStaging); err != nil {
 		t.Fatalf("measurement left no %s registry: %v", natsx.KVWorkspaceStaging, err)
 	}
@@ -314,10 +352,14 @@ type finalizeMeasureConfig struct {
 	CAFile   string
 }
 
-// finalizeMeasureFromEnv reads AR_FINALIZE_MEASURE_MIB (default 100) and, when
-// set, AR_FINALIZE_NATS_URL with its AR_FINALIZE_NATS_USER,
-// AR_FINALIZE_NATS_PASSWORD and optional AR_FINALIZE_NATS_CA credentials. An
-// empty URL keeps the in-process server: the unchanged local behavior.
+// finalizeMeasureFromEnv reads AR_FINALIZE_MEASURE_MIB (default 100) and the
+// remote knobs. Remote mode is a two-key opt-in: AR_FINALIZE_MEASURE_REMOTE
+// must be exactly 1 and AR_FINALIZE_NATS_URL must be set, with credentials in
+// AR_FINALIZE_NATS_USER, AR_FINALIZE_NATS_PASSWORD and the optional
+// AR_FINALIZE_NATS_CA. A URL without the opt-in is ignored — an inherited URL
+// must never redirect a normal suite to a foreign server — and the opt-in
+// without a URL, or with any value but 1, is a configuration error rather
+// than a silently different measurement.
 func finalizeMeasureFromEnv() (finalizeMeasureConfig, error) {
 	cfg := finalizeMeasureConfig{MiB: finalizeMeasureMiBDefault}
 	if raw := os.Getenv("AR_FINALIZE_MEASURE_MIB"); raw != "" {
@@ -330,7 +372,15 @@ func finalizeMeasureFromEnv() (finalizeMeasureConfig, error) {
 		}
 		cfg.MiB = mib
 	}
-	if cfg.URL = os.Getenv("AR_FINALIZE_NATS_URL"); cfg.URL != "" {
+	remote, url := os.Getenv("AR_FINALIZE_MEASURE_REMOTE"), os.Getenv("AR_FINALIZE_NATS_URL")
+	if remote != "" && remote != "1" {
+		return finalizeMeasureConfig{}, fmt.Errorf("AR_FINALIZE_MEASURE_REMOTE must be 1")
+	}
+	if remote == "1" && url == "" {
+		return finalizeMeasureConfig{}, fmt.Errorf("AR_FINALIZE_MEASURE_REMOTE=1 requires AR_FINALIZE_NATS_URL")
+	}
+	if remote == "1" {
+		cfg.URL = url
 		cfg.User = os.Getenv("AR_FINALIZE_NATS_USER")
 		cfg.Password = os.Getenv("AR_FINALIZE_NATS_PASSWORD")
 		cfg.CAFile = os.Getenv("AR_FINALIZE_NATS_CA")
@@ -402,13 +452,36 @@ func finalizeMeasurePeakRSS() int64 {
 	return -1
 }
 
-// runFinalizeMeasure stages, finalizes and cleans up one incompressible object,
-// recording the staging upload time, the finalize time (verify + ws-* Put +
-// stage purge), the finalize throughput, the process's peak RSS and the
-// staging stream's bytes before and after. The payload streams from crypto/rand
-// so it is never held whole, let alone twice; a repeated string would flatter
-// the number.
-func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
+// finalizeMeasureEvidence is one measurement run's recorded numbers. The ws
+// byte counts are stream-wide State.Bytes probes named for the point in the
+// run each was taken at — before the run's upload, after the finalize's ws
+// Put, and after the run's own delete — so no number can be misread as
+// another probe's. The read-back numbers describe the finalized object
+// itself, read through the normal reader.
+type finalizeMeasureEvidence struct {
+	MiB          int64
+	Upload       time.Duration
+	Finalize     time.Duration
+	PeakRSSBytes int64
+
+	StageBytesBefore, StageBytesStaged, StageBytesAfter uint64
+	WSBytesBefore, WSBytesAfterPut, WSBytesAfterDelete  uint64
+
+	ReadBackBytes       int64
+	ReadBackSHA256Match bool
+}
+
+// runFinalizeMeasure stages, finalizes, verifies and cleans up one
+// incompressible object, and returns the run's evidence. The payload streams
+// from crypto/rand through a SHA-256 while it is generated, so it is never
+// held whole, let alone twice; a repeated string would flatter the number.
+// After the finalize, the object is read back from ws-* through the normal
+// reader and its length and SHA-256 are compared with the payload's — the run
+// fails on any mismatch, so a succeeded run proves the finalized object came
+// back byte-identical. The stage and ws numbers are stream-wide State.Bytes
+// probes taken before the upload, after the Put and after the run's own
+// delete.
+func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) finalizeMeasureEvidence {
 	t.Helper()
 	size := cfg.MiB << 20
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute+time.Duration(cfg.MiB)*time.Second)
@@ -462,10 +535,12 @@ func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
 		}
 	}
 	_, stageBefore := finalizeMeasureStreamInfo(ctx, t, js, stageStream)
+	_, wsBefore := finalizeMeasureStreamInfo(ctx, t, js, wsStream)
 
 	name := fmt.Sprintf("outputs/measure-%dmib", cfg.MiB)
+	payloadSHA := sha256.New()
 	uploadStarted := time.Now()
-	staged, err := node.Put(ctx, tk, "th1", name, io.LimitReader(rand.Reader, size))
+	staged, err := node.Put(ctx, tk, "th1", name, io.TeeReader(io.LimitReader(rand.Reader, size), payloadSHA))
 	if err != nil {
 		t.Fatalf("stage %d MiB: %v", cfg.MiB, err)
 	}
@@ -478,7 +553,7 @@ func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
 	}
 	finalize := time.Since(finalizeStarted)
 	_, stageAfter := finalizeMeasureStreamInfo(ctx, t, js, stageStream)
-	_, wsAfter := finalizeMeasureStreamInfo(ctx, t, js, wsStream)
+	_, wsAfterPut := finalizeMeasureStreamInfo(ctx, t, js, wsStream)
 
 	// The staged chunks must be gone: no message on the chunk subject (the
 	// same proof TestFinalizeStagedObject uses) and no staged bytes left
@@ -498,6 +573,29 @@ func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
 	if err != nil || info.Size != size {
 		t.Fatalf("finalized %d MiB object size = %d, %v", cfg.MiB, info.Size, err)
 	}
+	// Read the finalized object back through the normal reader and compare
+	// its length and SHA-256 with the payload hashed while generating it.
+	// io.Copy into the hash never holds the object whole; any mismatch fails
+	// the run.
+	rc, err := core.Get(ctx, tk, "th1", name)
+	if err != nil {
+		t.Fatalf("read back %d MiB object: %v", cfg.MiB, err)
+	}
+	readBackSHA := sha256.New()
+	readBackBytes, err := io.Copy(readBackSHA, rc)
+	if err == nil {
+		err = rc.Close()
+	}
+	if err != nil {
+		t.Fatalf("read back %d MiB object: %v", cfg.MiB, err)
+	}
+	if readBackBytes != size {
+		t.Fatalf("read back %d bytes, want %d", readBackBytes, size)
+	}
+	readBackMatch := bytes.Equal(readBackSHA.Sum(nil), payloadSHA.Sum(nil))
+	if !readBackMatch {
+		t.Fatalf("read back %d MiB object: SHA-256 mismatch with the generated payload", cfg.MiB)
+	}
 	// Leave the workspace as the run found it.
 	if err := core.Delete(ctx, tk, "th1", name); err != nil {
 		t.Fatalf("delete measured object: %v", err)
@@ -507,11 +605,20 @@ func runFinalizeMeasure(t *testing.T, cfg finalizeMeasureConfig) {
 	}
 	_, wsAfterDelete := finalizeMeasureStreamInfo(ctx, t, js, wsStream)
 
-	t.Logf("finalize-measure: {\"mib\":%d,\"upload_s\":%.3f,\"finalize_s\":%.3f,\"finalize_mib_s\":%.2f,\"upload_mib_s\":%.2f,\"peak_rss_bytes\":%d,\"stage_bytes_before\":%d,\"stage_bytes_staged\":%d,\"stage_bytes_after\":%d,\"ws_bytes_after\":%d,\"ws_bytes_after_delete\":%d}",
-		cfg.MiB, upload.Seconds(), finalize.Seconds(),
-		float64(cfg.MiB)/finalize.Seconds(), float64(cfg.MiB)/upload.Seconds(),
-		finalizeMeasurePeakRSS(),
-		stageBefore, stageStaged, stageAfter, wsAfter, wsAfterDelete)
+	ev := finalizeMeasureEvidence{
+		MiB: cfg.MiB, Upload: upload, Finalize: finalize,
+		PeakRSSBytes:     finalizeMeasurePeakRSS(),
+		StageBytesBefore: stageBefore, StageBytesStaged: stageStaged, StageBytesAfter: stageAfter,
+		WSBytesBefore: wsBefore, WSBytesAfterPut: wsAfterPut, WSBytesAfterDelete: wsAfterDelete,
+		ReadBackBytes: readBackBytes, ReadBackSHA256Match: readBackMatch,
+	}
+	t.Logf("finalize-measure: {\"mib\":%d,\"upload_s\":%.3f,\"finalize_s\":%.3f,\"finalize_mib_s\":%.2f,\"upload_mib_s\":%.2f,\"peak_rss_bytes\":%d,\"stage_bytes_before\":%d,\"stage_bytes_staged\":%d,\"stage_bytes_after\":%d,\"readback_bytes\":%d,\"readback_sha256_match\":%t,\"ws_bytes_before\":%d,\"ws_bytes_after_put\":%d,\"ws_bytes_after_delete\":%d}",
+		ev.MiB, ev.Upload.Seconds(), ev.Finalize.Seconds(),
+		float64(ev.MiB)/ev.Finalize.Seconds(), float64(ev.MiB)/ev.Upload.Seconds(),
+		ev.PeakRSSBytes, ev.StageBytesBefore, ev.StageBytesStaged, ev.StageBytesAfter,
+		ev.ReadBackBytes, ev.ReadBackSHA256Match,
+		ev.WSBytesBefore, ev.WSBytesAfterPut, ev.WSBytesAfterDelete)
+	return ev
 }
 
 // TestFinalizeStagedMeasure measures the whole staged finalize path
