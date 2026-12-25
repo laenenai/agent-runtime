@@ -288,23 +288,35 @@ type stagingPendingReleaseRecord struct {
 	PurgeChunks bool   `json:"purge_chunks,omitempty"`
 }
 
-// releaseStagingClaimObject is idempotent for one claim tag and object ID. A
-// failure leaves a durable retry record; success clears any earlier record.
+// releaseStagingClaimObject is idempotent for one claim tag and object ID. The
+// pending-release intent is recorded before the first release mutation and
+// cleared only after the release fully succeeds: a crash in between leaves a
+// durable retry key the sweep replays — replaying the release is a no-op —
+// instead of leaking claim quota for good. A failure that leaves the intent in
+// place is returned as is, so the caller retries or the sweep does.
+// releaseStagingClaimObject is idempotent for one claim tag and object ID. The
+// pending-release intent is recorded before the first release mutation and
+// cleared only after the release fully succeeds: a crash in between leaves a
+// durable retry key the sweep replays — replaying the release is a no-op —
+// instead of leaking claim quota for good. A failure that leaves the intent in
+// place is returned as is, so the caller retries or the sweep does.
 func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, bucket, session, id string) error {
+	kv, err := stagingKV(ctx, js)
+	if err != nil {
+		return err
+	}
+	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
+	if err := putStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
+		Bucket: bucket, Session: session, ID: id,
+	}); err != nil {
+		return err
+	}
 	releaseErr := errors.Join(
 		SetStagingReference(ctx, js, bucket, id, 0, false),
 		releaseStagingUsage(ctx, js, bucket, session, id),
 	)
-	kv, err := stagingKV(ctx, js)
-	if err != nil {
-		return errors.Join(releaseErr, err)
-	}
-	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
 	if releaseErr != nil {
-		recordErr := putStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
-			Bucket: bucket, Session: session, ID: id,
-		})
-		return errors.Join(releaseErr, recordErr)
+		return releaseErr
 	}
 	if err := kv.Delete(ctx, key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return fmt.Errorf("natsx: clear pending staging release: %w", err)
