@@ -140,11 +140,15 @@ lab_run 30m "${buildx[@]}" \
 lab_run 10m "${buildx[@]}" \
   -f deploy/k8s/sandboxd/nats.Dockerfile -t "$registry/nats:$tag" --push \
   --metadata-file "$work/meta/nats.json" deploy/k8s/sandboxd
+lab_run 30m "${buildx[@]}" --target finalize-measure \
+  -f deploy/k8s/sandboxd/Dockerfile -t "$registry/finalize-measure:$tag" --push \
+  --metadata-file "$work/meta/finalize-measure.json" .
 
 sandboxd_digest="$(jq -r '."containerimage.digest"' "$work/meta/sandboxd.json")"
 images_digest="$(jq -r '."containerimage.digest"' "$work/meta/sandboxd-images.json")"
 nats_digest="$(jq -r '."containerimage.digest"' "$work/meta/nats.json")"
-for digest in "$sandboxd_digest" "$images_digest" "$nats_digest"; do
+finalize_measure_digest="$(jq -r '."containerimage.digest"' "$work/meta/finalize-measure.json")"
+for digest in "$sandboxd_digest" "$images_digest" "$nats_digest" "$finalize_measure_digest"; do
   case "$digest" in sha256:*) ;; *) echo "lab build: invalid image digest metadata" >&2; exit 1 ;; esac
 done
 kustomization_tmp="$work/kustomization.yaml"
@@ -158,6 +162,7 @@ resources:
   - nats-statefulset.yaml
   - sandboxd-daemonset.yaml
   - test-driver-job.yaml
+  - finalize-measure-job.yaml
 configMapGenerator:
   - name: nats-config
     files:
@@ -171,6 +176,8 @@ images:
     digest: $images_digest
   - name: $registry/nats:2.15.3-alpine
     digest: $nats_digest
+  - name: $registry/finalize-measure:$tag
+    digest: $finalize_measure_digest
 EOF
 mv "$kustomization_tmp" deploy/k8s/sandboxd/kustomization.yaml
 cat > "$work/image-digests.env" <<EOF
@@ -178,6 +185,7 @@ SANDBOXD_BASE_IMAGE=$base_ref
 SANDBOXD_IMAGE=$registry/sandboxd:$tag@$sandboxd_digest
 SANDBOXD_IMAGES_IMAGE=$registry/sandboxd-images:$tag@$images_digest
 NATS_IMAGE=$registry/nats:$tag@$nats_digest
+FINALIZE_MEASURE_IMAGE=$registry/finalize-measure:$tag@$finalize_measure_digest
 EOF
 chmod 0644 "$work/image-digests.env"
 cat "$work/image-digests.env"

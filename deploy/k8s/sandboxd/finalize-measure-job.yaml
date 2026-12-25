@@ -1,0 +1,73 @@
+# One-shot staged-finalize measurement: runs the natsx measurement test
+# binary from the finalize-measure image against the lab NATS, as the lab
+# runtime identity (the only lab identity with the runtime's CORE stage-*/ws-*
+# permissions), reading its password from the existing Secret and never
+# printing it. Suspended by default; scripts/lab-finalize-measure.sh renders
+# the digest-pinned image and the run's MiB value before creating it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: finalize-measure
+  namespace: sandboxd-lab
+spec:
+  suspend: true
+  backoffLimit: 0
+  activeDeadlineSeconds: 1200
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: finalize-measure
+        app.kubernetes.io/part-of: agent-runtime
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      restartPolicy: Never
+      nodeSelector:
+        kin.sandbox: "true"
+      containers:
+        - name: measure
+          image: zot.home.laenen.ai/agent-runtime/finalize-measure:lab-l0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/natsx.test"]
+          args: ["-test.v", "-test.run", "^TestFinalizeStagedMeasure$", "-test.timeout", "18m"]
+          env:
+            - name: AR_FINALIZE_NATS_URL
+              value: tls://nats.sandboxd-lab.svc:4222
+            - name: AR_FINALIZE_NATS_CA
+              value: /etc/agent-runtime/nats/ca.pem
+            - name: AR_FINALIZE_NATS_USER
+              value: runtime
+            - name: AR_FINALIZE_NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_RUNTIME_PASSWORD
+            - name: AR_FINALIZE_MEASURE_MIB
+              value: "500"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: nats-ca
+              mountPath: /etc/agent-runtime/nats
+              readOnly: true
+      volumes:
+        - name: nats-ca
+          secret:
+            secretName: nats-tls
+            items:
+              - key: ca.pem
+                path: ca.pem

@@ -7,6 +7,7 @@ resources:
   - nats-statefulset.yaml
   - sandboxd-daemonset.yaml
   - test-driver-job.yaml
+  - finalize-measure-job.yaml
 configMapGenerator:
   - name: nats-config
     files:
@@ -15,8 +16,10 @@ generatorOptions:
   disableNameSuffixHash: true
 images:
   - name: zot.home.laenen.ai/agent-runtime/sandboxd:lab-l0
-    digest: sha256:b912c9672c2b7da0dc281a7266ed4a9e6e2c0fd22d9990e68c7af803aaa7bfa6
+    digest: sha256:b2be9af53089bfc316874cd442fe36adae8b18f69b0cc1b22af1a0815ae123aa
   - name: zot.home.laenen.ai/agent-runtime/sandboxd-images:lab-l0
-    digest: sha256:eb3e6791a4f9283e4a80a3c62dbf8273000885754d09bf55e3f77d15a363094d
+    digest: sha256:05dd8d95bf8aefae0fad2bfa00aaa6e38939196bffac6cc13e7708310a9a3612
   - name: zot.home.laenen.ai/agent-runtime/nats:2.15.3-alpine
-    digest: sha256:0359c2f681ef607f4d6376a0e462ff10458a91fc8d6b7c84d332136c5f43b8a2
+    digest: sha256:4c58ce76fcf1a5635f1df3dc411890a34b7f2113c203024355cabdf5ebf0de6b
+  - name: zot.home.laenen.ai/agent-runtime/finalize-measure:lab-l0
+    digest: sha256:aa91c48e8c7fa2859b372994e00ec3e75308cc0bc468f7d181e98965042ccbcf

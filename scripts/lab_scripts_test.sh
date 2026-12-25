@@ -76,6 +76,18 @@ require_literal scripts/lab-baseline.sh 'trap cleanup_driver INT TERM'
 # shellcheck disable=SC2016
 require_literal scripts/lab-baseline.sh 'exit "$failed_stages"'
 require_literal deploy/k8s/sandboxd/test-driver-job.yaml 'terminationGracePeriodSeconds: 90'
+measure_job=deploy/k8s/sandboxd/finalize-measure-job.yaml
+measure=scripts/lab-finalize-measure.sh
+require_literal "$measure" 'lab_timeout_init'
+require_literal "$measure" '--request-timeout=20s'
+require_literal "$measure" 'namespace=sandboxd-lab'
+require_literal "$measure_job" 'automountServiceAccountToken: false'
+require_literal "$measure_job" 'runAsNonRoot: true'
+require_literal "$measure_job" 'name: nats-accounts'
+require_literal "$measure_job" 'key: NATS_RUNTIME_PASSWORD'
+for text in 'privileged: true' 'hostPath' 'key: NATS_RUNTIME_KEYS_PASSWORD'; do
+  forbid_literal "$measure_job" "$text"
+done
 
 # shellcheck disable=SC2016
 initial_apply="$(grep -nF 'lab_run 60s "${kube[@]}" apply -f "$work/rendered/manifests.yaml"' scripts/lab-deploy.sh | head -n1 | cut -d: -f1)"
@@ -164,7 +176,8 @@ case "$login_output" in
 esac
 
 if ! mise exec -- go run ./scripts/labguards commands \
-  scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh; then
+  scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh \
+  scripts/lab-finalize-measure.sh; then
   err 'a kubectl, docker or buildx invocation lacks its own timeout'
 fi
 

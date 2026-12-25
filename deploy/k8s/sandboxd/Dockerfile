@@ -19,6 +19,19 @@ RUN mkdir /out \
 FROM scratch AS artifacts
 COPY --from=build /out/ /
 
+# The staged-finalize measurement binary: the natsx test binary, compiled
+# natively on pn55 like node.test above and never executed on the Mac.
+FROM build AS natsx-test
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -trimpath -buildvcs=false -o /out/natsx.test ./internal/natsx
+
+# The finalize-measure image: only the measurement test binary, run as nobody.
+# Built with --target finalize-measure; the default target below is unchanged.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS finalize-measure
+COPY --from=natsx-test /out/natsx.test /usr/local/bin/natsx.test
+RUN chmod 0755 /usr/local/bin/natsx.test
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/natsx.test"]
+
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 RUN apt-get update \
