@@ -48,6 +48,13 @@ func TestRunDeletesAllDevAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// dev.Core provisions the app-control buckets in KEYS; stale cancels must
+	// not survive a reset.
+	for _, bucket := range []string{natsx.KVControls, natsx.KVAppCancels} {
+		if _, err := core.KeyValue(ctx, bucket); err != nil {
+			t.Fatalf("%s not provisioned before reset: %v", bucket, err)
+		}
+	}
 	if err := devreset.Run(ctx, coreReset, keysReset, skillsReset, io.Discard); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
@@ -60,6 +67,11 @@ func TestRunDeletesAllDevAccounts(t *testing.T) {
 	}
 	if _, err := core.ObjectStore(ctx, "stage-reset-test"); !errors.Is(err, jetstream.ErrBucketNotFound) {
 		t.Fatalf("staging workspace survived reset: %v", err)
+	}
+	for _, bucket := range []string{natsx.KVControls, natsx.KVAppCancels} {
+		if _, err := core.KeyValue(ctx, bucket); !errors.Is(err, jetstream.ErrBucketNotFound) {
+			t.Fatalf("%s survived reset: %v", bucket, err)
+		}
 	}
 	if names := streamNames(ctx, t, keysReset); len(names) != 0 {
 		t.Fatalf("KEYS streams survived reset: %v", names)

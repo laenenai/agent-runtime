@@ -52,19 +52,18 @@ for tool in "${offered[@]}"; do
   fi
 done
 
-# dev-reset must use the controls owner: runtime is denied KV_controls stream
-# deletion, so reset would abort before compose down. Both app-control buckets
-# must be deleted or stale cancels survive the reset.
+# dev-reset must reset KEYS (which holds the app-control buckets KV_controls
+# and KV_app_cancels) with the dev-only keys-reset admin: apigw and runtime are
+# denied stream deletion there. internal/devreset's TestRunDeletesAllDevAccounts
+# proves both control buckets are deleted.
 reset="$(<scripts/dev-reset.sh)"
-if [[ $reset != *'NATS_USER="${NATS_USER:-apigw}"'* ||
-  $reset != *'NATS_PASSWORD="${NATS_PASSWORD:-dev-apigw-password}"'* ]]; then
-  err "dev-reset does not default to the apigw identity that manages controls"
+if [[ $reset != *'KEYS_RESET_NATS_USER="${KEYS_RESET_NATS_USER:-keys-reset}"'* ||
+  $reset != *'devreset.Run(ctx, core, keys, skills, os.Stdout)'* ]]; then
+  err "dev-reset does not reset KEYS with the keys-reset identity"
 fi
-for bucket in KVControls KVAppCancels; do
-  if [[ $reset != *"js.DeleteKeyValue(ctx, natsx.${bucket})"* ]]; then
-    err "dev-reset does not delete natsx.${bucket}"
-  fi
-done
+if ! grep -q 'natsx.KVControls, natsx.KVAppCancels' internal/devreset/devreset_test.go; then
+  err "the devreset test no longer proves the app-control buckets are deleted"
+fi
 
 if ((fail)); then
   exit 1
