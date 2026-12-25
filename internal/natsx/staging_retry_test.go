@@ -18,8 +18,11 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// stagingFaultJS lets tests acknowledge a workspace Put and then lose its
-// response, reject a Put before applying it, and fail one object delete.
+// stagingFaultJS lets tests fail one verified copy before it commits
+// (putBeforeErr, at the stored-count verification), fail one retire step
+// after the copy committed (putErr, at the replaced version's chunk purge —
+// the lost-acknowledgement class: the new object is durable but its writer
+// reports an error), and fail one object delete.
 type stagingFaultJS struct {
 	jetstream.JetStream
 	store        *stagingFaultStore
@@ -31,6 +34,11 @@ type stagingFaultStore struct {
 	jetstream.ObjectStore
 	owner      *stagingFaultJS
 	failDelete string
+}
+
+type stagingFaultStream struct {
+	jetstream.Stream
+	owner *stagingFaultJS
 }
 
 func (j *stagingFaultJS) CreateOrUpdateObjectStore(ctx context.Context, cfg jetstream.ObjectStoreConfig) (jetstream.ObjectStore, error) {
@@ -45,17 +53,37 @@ func (j *stagingFaultJS) CreateOrUpdateObjectStore(ctx context.Context, cfg jets
 	return faultStore, nil
 }
 
-func (s *stagingFaultStore) Put(ctx context.Context, meta jetstream.ObjectMeta, r io.Reader) (*jetstream.ObjectInfo, error) {
+func (j *stagingFaultJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := j.JetStream.Stream(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(name, "OBJ_ws-") {
+		return &stagingFaultStream{Stream: stream, owner: j}, nil
+	}
+	return stream, nil
+}
+
+// Info is the stored-count verification of a verified write: failing it
+// refuses the copy before its meta commits, the unapplied failure the old
+// store.Put fault simulated.
+func (s *stagingFaultStream) Info(ctx context.Context, opts ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
 	if s.owner.putBeforeErr {
 		s.owner.putBeforeErr = false
-		return nil, errors.New("injected unapplied object Put failure")
+		return nil, errors.New("injected unapplied copy failure")
 	}
-	info, err := s.ObjectStore.Put(ctx, meta, r)
-	if err == nil && s.owner.putErr {
+	return s.Stream.Info(ctx, opts...)
+}
+
+// Purge is the retire step of a committed copy: failing it reports an error
+// after the new object is already durable, the class a lost Put
+// acknowledgement produced before the verified writer.
+func (s *stagingFaultStream) Purge(ctx context.Context, opts ...jetstream.StreamPurgeOpt) error {
+	if s.owner.putErr {
 		s.owner.putErr = false
-		return nil, errors.New("injected lost object Put acknowledgement")
+		return errors.New("injected post-commit retire failure")
 	}
-	return info, err
+	return s.Stream.Purge(ctx, opts...)
 }
 
 func (s *stagingFaultStore) Delete(ctx context.Context, name string) error {
@@ -139,6 +167,10 @@ func TestFinalizeStagedRetriesCommittedFenceCleanup(t *testing.T) {
 	readRetryPayload(ctx, t, core, tk, name)
 }
 
+// TestFinalizeStagedReconcilesLostPutAck: a copy that is already durable
+// while its writer reports an error — now the retire step failing after the
+// verified copy committed — must not fail the finalize: the redelivery
+// recognizes the current object and completes the cleanup instead.
 func TestFinalizeStagedReconcilesLostPutAck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -150,11 +182,32 @@ func TestFinalizeStagedReconcilesLostPutAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	faults.putErr = true
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim1", info.Staged); err != nil {
-		t.Fatalf("finalization did not reconcile the applied link: %v", err)
+		t.Fatalf("first finalization: %v", err)
 	}
-	readRetryPayload(ctx, t, core, tk, name)
+	dek, wrapped, err := core.ThreadKey(ctx, "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := natsx.WorkspaceBucket(ctx, js, tk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := base.WithSessionKey("th1", "claim2", dek, wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := other.Put(ctx, tk, "th1", name, strings.NewReader("replacement"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The overwrite's copy commits; its retire step then fails, so the
+	// finalize reports an error while the new object is already visible.
+	faults.putErr = true
+	if err := core.FinalizeStaged(ctx, tk, "th1", "claim2", second.Staged); err != nil {
+		t.Fatalf("the errored overwrite lost the applied copy: %v", err)
+	}
+	readRetryValue(ctx, t, core, tk, name, "replacement")
 }
 
 func TestDeleteStagedRetriesOrdinaryObject(t *testing.T) {

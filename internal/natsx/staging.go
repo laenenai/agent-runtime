@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 
@@ -140,7 +141,7 @@ var ErrStagingQuota = errors.New("natsx: staged object quota exceeded")
 
 type chunkWriter struct {
 	ctx     context.Context
-	js      jetstream.JetStream
+	pub     *verifiedAckPublisher
 	subject string
 	buf     []byte
 	hash    hash.Hash
@@ -185,8 +186,17 @@ func (s *SealedStore) stageChunks(ctx context.Context, r io.Reader) (*StagedObje
 		return nil, fmt.Errorf("natsx: workspace generation: %w", ErrInvalidID)
 	}
 	id := stagingID(s.thread, s.generation)
+	// The staged uploads use the same checked-ack publisher as VerifiedPut:
+	// every chunk publish is acknowledged before the staged object is
+	// reported. The node's permissions are unchanged — it still publishes
+	// only chunk messages to its own staging subjects.
+	pub, err := newVerifiedAckPublisher(s.js, s.stagingBucket)
+	if err != nil {
+		return nil, err
+	}
+	defer pub.close()
 	w := &chunkWriter{
-		ctx: ctx, js: s.js, subject: "$O." + s.stagingBucket + ".C." + id, buf: make([]byte, 0, workspaceChunkSize),
+		ctx: ctx, pub: pub, subject: "$O." + s.stagingBucket + ".C." + id, buf: make([]byte, 0, workspaceChunkSize),
 		hash: sha256.New(), staging: s.thread + "/" + s.generation + "/" + id,
 	}
 	if _, err := io.Copy(w, r); err != nil {
@@ -194,6 +204,12 @@ func (s *SealedStore) stageChunks(ctx context.Context, r io.Reader) (*StagedObje
 	}
 	if err := w.flush(ctx); err != nil {
 		return nil, err
+	}
+	// Every chunk must be acknowledged before the staged object exists for
+	// the runtime: a result that claims chunks the stream may not hold is
+	// refused at finalize, and failing here keeps the claim retryable.
+	if _, err := pub.drain(ctx); err != nil {
+		return nil, fmt.Errorf("publish workspace chunk: %w", err)
 	}
 	return &StagedObject{
 		Staging: w.staging, Digest: objectDigest(w.hash), Chunks: w.chunks, CipherBytes: w.size,
@@ -220,7 +236,7 @@ func (w *chunkWriter) flush(ctx context.Context) error {
 	if len(w.buf) == 0 {
 		return nil
 	}
-	if _, err := w.js.Publish(ctx, w.subject, w.buf); err != nil {
+	if err := w.pub.publish(ctx, &nats.Msg{Subject: w.subject, Data: w.buf}); err != nil {
 		return fmt.Errorf("publish workspace chunk: %w", err)
 	}
 	_, _ = w.hash.Write(w.buf)
@@ -379,20 +395,23 @@ func (s *SealedStore) copyStaged(ctx context.Context, thread string, staged *Sta
 	} else if err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 		return fmt.Errorf("natsx: inspect replaced workspace object: %w", err)
 	}
-	putInfo, err := s.store.Put(ctx, meta, r)
+	// VerifiedPut commits the new meta under the compare-and-set, and only
+	// then retires the replaced version through the step below: the
+	// replaced claim's durable release intent must be recorded before its
+	// chunks are destroyed, and the replaced version must survive until the
+	// new meta commits — the ordering that makes an interrupted overwrite
+	// retryable instead of destructive.
+	retire := func(rctx context.Context, _ string) error {
+		return s.purgeRetiredChunks(rctx, staged.Name)
+	}
+	_, _, err = VerifiedPut(ctx, s.js, s.bucket, meta, r, WithVerifiedRetire(retire))
 	if err != nil {
 		if errors.Is(err, ErrObjectDigest) {
 			return ErrObjectDigest
 		}
 		return fmt.Errorf("natsx: copy staged object: %w", err)
 	}
-	// The copy acknowledged; fail-safe it before any retired chunks are
-	// purged, any staging is discarded or any quota moves. A hollow copy is
-	// rolled back and refused transiently, so the redelivery copies again.
-	if err := verifyStoredPut(ctx, s.js, s.store, s.bucket, staged.Name, putInfo); err != nil {
-		return fmt.Errorf("natsx: copy staged object: %w", err)
-	}
-	return s.purgeRetiredChunks(ctx, staged.Name)
+	return nil
 }
 
 func (s *SealedStore) purgeRetiredChunks(ctx context.Context, name string) error {

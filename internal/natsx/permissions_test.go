@@ -44,7 +44,7 @@ func TestDevAndLabSharedIdentityPermissionsMatch(t *testing.T) {
 		env  *testenv.DevConfig
 	}{{"dev", dev}, {"lab", lab}} {
 		t.Run(config.name, func(t *testing.T) {
-			for _, subject := range []string{"sandbox.results.n1.s1", "sandbox.node.n1.s1.cmd", "$O.ws-tenant.C.nuid", "$KV.controls.kill"} {
+			for _, subject := range []string{"sandbox.results.n1.s1", "sandbox.node.n1.s1.cmd", "sandbox.node.n1.s1.archived", "$O.ws-tenant.C.nuid", "$KV.controls.kill"} {
 				assertPublishDenied(t, config.env, "bridge", subject)
 			}
 			for _, node := range []string{"node-dev-1", "node-a", "node-b"} {

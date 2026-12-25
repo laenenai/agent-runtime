@@ -2,12 +2,20 @@ package natsx
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"strconv"
+	"sync"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nuid"
 
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 )
@@ -17,28 +25,69 @@ import (
 // ingest queue was full (2026-12-25, pn55): the object's meta still recorded
 // the intended size and chunk count, the chunks were gone, and the finalize
 // reported success — after which the staging purge destroyed the only
-// remaining copy. Whether the drop is surfaced to the publisher depends on
-// versions, timing and the server's reply path, so this package treats every
-// runtime-side Put into an object store as unproven until it has compared
-// the published meta against what the stream actually holds.
+// remaining copy. nats.go's ObjectStore.Put cannot be trusted for runtime
+// objects: it publishes chunks with best-effort acknowledgement, it purges
+// the replaced version's chunks before returning, and its meta publish is
+// not compare-and-set, so a concurrent writer's committed version can be
+// destroyed by a write that never became visible.
+//
+// VerifiedPut below is the runtime's own writer for the same object-store
+// FORMAT (nats.go's readers, GetInfo and Get, keep working on both old and
+// new objects): every chunk publish is acknowledged and checked, the stored
+// chunk count is verified before anything is committed, the meta is
+// published under a compare-and-set on the name's last meta sequence, and
+// the replaced version is retired only after the new meta is committed.
 
-// ErrPutIncomplete refuses an object-store Put whose success acknowledgement
-// did not leave the object's chunks in the stream. It is transient by
-// construction: the caller has changed nothing durable (the partial object is
-// rolled back, the staged chunks stay intact), so a retry — the bridge's
-// redelivery — is always safe and never cached as a verdict about the data.
-// It carries no bucket, object name, NUID or size.
+// ErrPutIncomplete refuses an object-store write whose success
+// acknowledgement did not leave the object's chunks in the stream. It is
+// transient by construction: the caller has changed nothing durable (the
+// refused write's own chunks are purged, the staged chunks stay intact), so
+// a retry — the bridge's redelivery — is always safe and never cached as a
+// verdict about the data. It carries no bucket, object name, NUID or size.
 var ErrPutIncomplete = errors.New("natsx: object store put is incomplete")
 
-// putVerifyRollbackTimeout bounds the removal of a hollow object's remains.
-// The caller is already returning the failure; this only caps the cleanup.
-const putVerifyRollbackTimeout = 10 * time.Second
+// ErrPutUnacknowledged refuses an object-store write one of whose publishes
+// did not receive its success acknowledgement — including a publish the
+// server ingested but never answered. A missing reply is never success: the
+// write is transient and the caller retries.
+var ErrPutUnacknowledged = errors.New("natsx: object store publish was not acknowledged")
 
-// putVerifyTestHook runs between an object-store Put and its fail-safe
-// verification. Production never sets it; tests use it to delete the object's
-// chunk messages so the verification sees exactly the hollow object the lab
-// incident produced.
+// ErrPutConflict reports that a concurrent writer committed its own version
+// of the object first; this write was refused without touching the winner
+// or the replaced version. It is transient: the caller retries.
+var ErrPutConflict = errors.New("natsx: object store put lost a concurrent write")
+
+const (
+	// putVerifyCleanupTimeout bounds the removal of a refused write's own
+	// chunk messages. The caller is already returning the failure; this
+	// only caps the cleanup, which must survive the caller's context so a
+	// cancelled run still leaves no half-written object behind.
+	putVerifyCleanupTimeout = 10 * time.Second
+
+	// verifiedChunkWindow bounds how many chunk publishes may be in flight
+	// before the writer waits for their acknowledgements. The window keeps
+	// a large object's publishes pipelined without letting the reply
+	// inbox run unboundedly ahead of the server.
+	verifiedChunkWindow = 256
+)
+
+// verifiedAckWait bounds how long the checked-ack publisher waits for
+// outstanding acknowledgements before a missing reply fails the write. A
+// variable so tests shorten it; production always uses the default.
+var verifiedAckWait = 10 * time.Second
+
+// putVerifyTestHook runs between a verified write's chunk publications and
+// its stored-count verification. Production never sets it; tests use it to
+// delete the object's chunk messages so the verification sees exactly the
+// hollow object the lab incident produced.
 var putVerifyTestHook func(ctx context.Context, js jetstream.JetStream, bucket string, info *jetstream.ObjectInfo)
+
+// verifiedPublishTestHook runs before every publish the checked-ack
+// publisher sends, after the reply subject is set (chunks and meta alike).
+// Production never sets it; tests use it to strip a reply subject — a
+// publish the server ingests but never acknowledges — and to place
+// barriers between concurrent writers.
+var verifiedPublishTestHook func(m *nats.Msg)
 
 // objectChunkSubject is the subject one object version's chunk messages are
 // stored under.
@@ -46,18 +95,405 @@ func objectChunkSubject(bucket, nuid string) string {
 	return "$O." + bucket + ".C." + nuid
 }
 
-// verifyStoredObject is the fail-safe check behind every runtime-side
-// object-store Put. It compares the chunk count the Put's meta claims with
-// the number of messages the stream actually holds under the object's chunk
-// subject, read through one subject-filtered stream info: no read-back of the
-// data itself. The per-subject answer the server returns is the message count
-// (StreamState.Subjects); per-subject byte totals are not part of it, so the
-// count is the fail-safe comparison.
+// objectMetaSubject is the subject one object name's metadata record is
+// stored under, with the name encoded exactly as nats.go encodes it.
+func objectMetaSubject(bucket, name string) string {
+	return "$O." + bucket + ".M." + base64.URLEncoding.EncodeToString([]byte(name))
+}
+
+// verifiedPubAckResponse is the server's acknowledgement of one JetStream
+// publish: either an ack or an error, never both. The ack is embedded
+// inline — the server answers {"stream":…,"seq":…} — exactly as nats.go's
+// own pubAckResponse parses it.
+type verifiedPubAckResponse struct {
+	Type  string              `json:"type"`
+	Error *jetstream.APIError `json:"error"`
+	*jetstream.PubAck
+}
+
+// verifiedAckPublisher publishes object messages with every acknowledgement
+// checked. It owns one private reply inbox and one subscription on it for
+// its lifetime, so acknowledgements cannot be confused with any other
+// publisher's, and a missing reply is detected by the drain deadline rather
+// than mistaken for success. It is safe for use from one goroutine, the one
+// driving the write.
+type verifiedAckPublisher struct {
+	nc    *nats.Conn
+	inbox string
+	sub   *nats.Subscription
+	acks  chan *nats.Msg
+
+	mu       sync.Mutex
+	inflight int
+}
+
+// newVerifiedAckPublisher opens one publisher over the connection that owns
+// bucket (natsx.ConnForBucket picks the right account). The inbox respects
+// the connection's inbox prefix, so an identity restricted to its own
+// _INBOX.<identity>.> tree may subscribe to it.
+func newVerifiedAckPublisher(js jetstream.JetStream, bucket string) (*verifiedAckPublisher, error) {
+	if !ValidID(bucket) {
+		return nil, fmt.Errorf("natsx: object publisher bucket: %w", ErrInvalidID)
+	}
+	nc := ConnForBucket(js, bucket)
+	if nc == nil {
+		return nil, errors.New("natsx: object publisher: no NATS connection")
+	}
+	p := &verifiedAckPublisher{nc: nc, inbox: nc.NewRespInbox(), acks: make(chan *nats.Msg, verifiedChunkWindow)}
+	sub, err := nc.ChanSubscribe(p.inbox, p.acks)
+	if err != nil {
+		return nil, fmt.Errorf("natsx: object publisher reply inbox: %w", err)
+	}
+	p.sub = sub
+	return p, nil
+}
+
+// close drops the publisher's reply subscription. A late acknowledgement is
+// discarded with it.
+func (p *verifiedAckPublisher) close() {
+	_ = p.sub.Unsubscribe()
+}
+
+// publish sends one message with the publisher's inbox as its reply subject,
+// after waiting for the in-flight window to free a slot. The message is
+// accounted for the moment it is sent; drain collects its acknowledgement.
+func (p *verifiedAckPublisher) publish(ctx context.Context, m *nats.Msg) error {
+	if p.outstanding() >= verifiedChunkWindow {
+		if _, err := p.drain(ctx); err != nil {
+			return err
+		}
+	}
+	m.Reply = p.inbox
+	if verifiedPublishTestHook != nil {
+		verifiedPublishTestHook(m)
+	}
+	if err := p.nc.PublishMsg(m); err != nil {
+		return fmt.Errorf("natsx: object publish: %w", err)
+	}
+	p.mu.Lock()
+	p.inflight++
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *verifiedAckPublisher) outstanding() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inflight
+}
+
+// consume accounts for one acknowledgement message. An error acknowledgement
+// is returned verbatim so the caller can classify it (the meta's
+// compare-and-set conflict); a success acknowledgement must name the stream
+// and a sequence, or it is not proof the server accepted the publish.
+func (p *verifiedAckPublisher) consume(m *nats.Msg) error {
+	var resp verifiedPubAckResponse
+	if err := json.Unmarshal(m.Data, &resp); err != nil {
+		return ErrPutUnacknowledged
+	}
+	if resp.Error != nil {
+		return resp.Error
+	}
+	if resp.PubAck == nil || resp.Stream == "" || resp.Sequence == 0 {
+		return ErrPutUnacknowledged
+	}
+	p.mu.Lock()
+	p.inflight--
+	p.mu.Unlock()
+	return nil
+}
+
+// drain waits until every in-flight publish has been acknowledged. Any error
+// acknowledgement fails the drain; a reply that never arrives fails it once
+// verifiedAckWait (or the context's earlier deadline) passes — a missing
+// reply is never success. It returns the last acknowledgement consumed, so
+// a single-publish drain (the meta's) can read its sequence.
+func (p *verifiedAckPublisher) drain(ctx context.Context) (*jetstream.PubAck, error) {
+	var last *jetstream.PubAck
+	wait := verifiedAckWait
+	if deadline, ok := ctx.Deadline(); ok {
+		if remain := time.Until(deadline); remain < wait {
+			wait = remain
+		}
+	}
+	for p.outstanding() > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case m := <-p.acks:
+			timer.Stop()
+			if err := p.consume(m); err != nil {
+				return nil, err
+			}
+			var resp verifiedPubAckResponse
+			if json.Unmarshal(m.Data, &resp) == nil {
+				last = resp.PubAck
+			}
+		case <-timer.C:
+			return nil, ErrPutUnacknowledged
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("natsx: object publish: %w", ctx.Err())
+		}
+	}
+	return last, nil
+}
+
+// verifiedCASConflict reports whether err is the server's wrong-last-sequence
+// refusal, which is how a compare-and-set publish loses to a concurrent
+// writer (both single-replica and clustered forms).
+func verifiedCASConflict(err error) bool {
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) &&
+		(apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence ||
+			apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequenceConstant)
+}
+
+// VerifiedPutOpt configures one VerifiedPut.
+type VerifiedPutOpt func(*verifiedPutOpts)
+
+type verifiedPutOpts struct {
+	retire func(ctx context.Context, previousNUID string) error
+}
+
+// WithVerifiedRetire replaces the post-commit retire — purging the replaced
+// version's chunk messages — with the caller's own retire step. The staged
+// finalize uses it: the replaced claim's durable release intent must be
+// recorded before its chunks are destroyed, which is exactly the ordering
+// its retire step performs.
+func WithVerifiedRetire(retire func(ctx context.Context, previousNUID string) error) VerifiedPutOpt {
+	return func(o *verifiedPutOpts) { o.retire = retire }
+}
+
+// VerifiedPut writes r as one object into bucket under meta.Name, in the
+// nats.go object-store format so nats.go's Get and GetInfo (and every reader
+// built on them) read what it writes and vice versa. It is the only writer
+// the runtime uses for object-store objects:
+//
+//  1. the bucket and name are validated, and the current meta's stream
+//     sequence is read as the write's compare-and-set baseline (0 if the
+//     name is absent);
+//  2. the chunks are published to $O.<bucket>.C.<newnuid> with every
+//     acknowledgement checked — any error, any server refusal (a 429
+//     included) and any missing reply fail the write before anything is
+//     committed;
+//  3. the stored chunk count for the new NUID is verified against what the
+//     writer published, through one subject-filtered stream info;
+//  4. the meta is published — rollup, the same JSON shape as nats.go —
+//     under Nats-Expected-Last-Subject-Sequence set to the baseline, so a
+//     concurrent writer that commits first makes this write lose cleanly:
+//     its own chunks are purged and ErrPutConflict is returned, and the
+//     winner and the replaced version are left untouched;
+//  5. only after the new meta is committed is the replaced version retired
+//     (its chunk messages purged). A retire failure leaves garbage for the
+//     sweep, never data loss;
+//  6. on any failure before step 4 the write purges only its own new
+//     chunks. It never touches the meta (it never published one) and never
+//     another NUID's chunks.
+//
+// It returns the committed object's information — with a client-side
+// ModTime, exactly as nats.go's Put does — and the committed meta's stream
+// sequence, which a caller that updates the object's metadata afterwards
+// must use as the compare-and-set baseline of that update.
+func VerifiedPut(ctx context.Context, js jetstream.JetStream, bucket string, meta jetstream.ObjectMeta, r io.Reader, opts ...VerifiedPutOpt) (*jetstream.ObjectInfo, uint64, error) {
+	var o verifiedPutOpts
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	if !ValidID(bucket) || !validObjectName(meta.Name) {
+		return nil, 0, fmt.Errorf("natsx: object put: %w", ErrInvalidID)
+	}
+	if meta.Opts != nil && meta.Opts.Link != nil {
+		return nil, 0, fmt.Errorf("natsx: object put: %w", jetstream.ErrLinkNotAllowed)
+	}
+	if meta.Opts == nil {
+		meta.Opts = &jetstream.ObjectMetaOptions{ChunkSize: workspaceChunkSize}
+	} else if meta.Opts.ChunkSize == 0 {
+		meta.Opts.ChunkSize = workspaceChunkSize
+	}
+	stream, err := js.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		return nil, 0, fmt.Errorf("natsx: open object stream for put: %w", err)
+	}
+
+	// Step 1: the compare-and-set baseline. The last message on the meta
+	// subject is the name's current version — a live object or a
+	// tombstone, whose leftover chunks a later overwrite retires too.
+	prevSeq := uint64(0)
+	prevNUID := ""
+	metaSubj := objectMetaSubject(bucket, meta.Name)
+	if msg, merr := stream.GetLastMsgForSubject(ctx, metaSubj); merr == nil {
+		var prev jetstream.ObjectInfo
+		if uerr := json.Unmarshal(msg.Data, &prev); uerr != nil {
+			return nil, 0, fmt.Errorf("natsx: read current object meta: %w", uerr)
+		}
+		prevSeq, prevNUID = msg.Sequence, prev.NUID
+	} else if !errors.Is(merr, jetstream.ErrMsgNotFound) {
+		return nil, 0, fmt.Errorf("natsx: read current object meta: %w", merr)
+	}
+
+	// Steps 2 and 3: publish the chunks with checked acknowledgements,
+	// then verify the stream holds exactly what the meta will claim.
+	pub, err := newVerifiedAckPublisher(js, bucket)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer pub.close()
+	newnuid := nuid.Next()
+	if !ValidID(newnuid) {
+		return nil, 0, fmt.Errorf("natsx: object put nuid: %w", ErrInvalidID)
+	}
+	chunkSubj := objectChunkSubject(bucket, newnuid)
+	purgeOwn := func() error {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), putVerifyCleanupTimeout)
+		defer cancel()
+		return stream.Purge(cctx, jetstream.WithPurgeSubject(chunkSubj))
+	}
+	fail := func(perr error) (*jetstream.ObjectInfo, uint64, error) {
+		// Step 6: purge only this write's own chunks, never the meta
+		// (none was published) and never another NUID's.
+		if cerr := purgeOwn(); cerr != nil {
+			perr = errors.Join(perr, fmt.Errorf("natsx: purge refused object chunks: %w", cerr))
+		}
+		return nil, 0, perr
+	}
+
+	h := sha256.New()
+	buf := make([]byte, meta.Opts.ChunkSize)
+	var total uint64
+	var chunks uint32
+	for {
+		if cerr := ctx.Err(); cerr != nil {
+			return fail(fmt.Errorf("natsx: object put: %w", cerr))
+		}
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			total += uint64(n)
+			chunks++
+			if perr := pub.publish(ctx, &nats.Msg{Subject: chunkSubj, Data: buf[:n]}); perr != nil {
+				return fail(perr)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return fail(fmt.Errorf("natsx: read object data: %w", rerr))
+		}
+	}
+	if _, derr := pub.drain(ctx); derr != nil {
+		return fail(derr)
+	}
+
+	info := &jetstream.ObjectInfo{
+		Bucket: bucket, NUID: newnuid, ObjectMeta: meta,
+		Size: total, Chunks: chunks, Digest: objectDigest(h),
+	}
+	if verr := verifyStoredObject(ctx, js, bucket, info); verr != nil {
+		return fail(verr)
+	}
+
+	// Step 4: commit the meta under the compare-and-set. Losing it is a
+	// clean refusal: only this write's own chunks are purged.
+	data, merr := json.Marshal(info)
+	if merr != nil {
+		return fail(fmt.Errorf("natsx: encode object meta: %w", merr))
+	}
+	mm := nats.NewMsg(metaSubj)
+	mm.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
+	mm.Header.Set(jetstream.ExpectedLastSubjSeqHeader, strconv.FormatUint(prevSeq, 10))
+	mm.Data = data
+	if perr := pub.publish(ctx, mm); perr != nil {
+		return fail(perr)
+	}
+	ack, derr := pub.drain(ctx)
+	if derr != nil {
+		if verifiedCASConflict(derr) {
+			return fail(ErrPutConflict)
+		}
+		return fail(derr)
+	}
+	if ack == nil {
+		return fail(ErrPutUnacknowledged)
+	}
+
+	// Step 5: retire the replaced version, only now that the new meta is
+	// committed. A retire failure leaves garbage for the sweep, never data
+	// loss — the new object is whole and readable either way.
+	if prevNUID != "" && ValidID(prevNUID) && prevNUID != newnuid {
+		retire := o.retire
+		if retire == nil {
+			retire = func(ctx context.Context, previousNUID string) error {
+				return stream.Purge(ctx, jetstream.WithPurgeSubject(objectChunkSubject(bucket, previousNUID)))
+			}
+		}
+		if rerr := retire(ctx, prevNUID); rerr != nil {
+			slog.Warn("natsx: retired object chunk cleanup failed; sweep will retry", "reason", "nats")
+		}
+	}
+
+	info.ModTime = time.Now().UTC() // This time is not actually the server's
+	return info, ack.Sequence, nil
+}
+
+// verifiedUpdateMeta re-publishes one committed object's metadata — the same
+// JSON shape nats.go's UpdateMeta writes — under a compare-and-set on the
+// meta subject's last sequence, so a concurrent writer that replaced the
+// object between the write and this update is never clobbered: the update
+// loses with ErrPutConflict instead. expect is the sequence the committing
+// VerifiedPut returned. It returns the new meta sequence for a further
+// chained update.
+func verifiedUpdateMeta(ctx context.Context, js jetstream.JetStream, bucket, name string, info *jetstream.ObjectInfo, expect uint64) (uint64, error) {
+	if !ValidID(bucket) || !validObjectName(name) || info == nil || !ValidID(info.NUID) {
+		return 0, fmt.Errorf("natsx: update object meta: %w", ErrInvalidID)
+	}
+	// The stored record carries a zero mtime, exactly as nats.go's own meta
+	// publishes do; readers take the time from the message, not the record.
+	stored := *info
+	stored.ModTime = time.Time{}
+	data, err := json.Marshal(&stored)
+	if err != nil {
+		return 0, fmt.Errorf("natsx: encode object meta: %w", err)
+	}
+	pub, err := newVerifiedAckPublisher(js, bucket)
+	if err != nil {
+		return 0, err
+	}
+	defer pub.close()
+	mm := nats.NewMsg(objectMetaSubject(bucket, name))
+	mm.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
+	mm.Header.Set(jetstream.ExpectedLastSubjSeqHeader, strconv.FormatUint(expect, 10))
+	mm.Data = data
+	if err := pub.publish(ctx, mm); err != nil {
+		return 0, err
+	}
+	ack, derr := pub.drain(ctx)
+	if derr != nil {
+		if verifiedCASConflict(derr) {
+			return 0, ErrPutConflict
+		}
+		return 0, derr
+	}
+	if ack == nil {
+		return 0, ErrPutUnacknowledged
+	}
+	return ack.Sequence, nil
+}
+
+// verifyStoredObject is the fail-safe check behind the count verification of
+// every verified write, and the distrust of existing metas: it compares the
+// chunk count a meta claims with the number of messages the stream actually
+// holds under the object's chunk subject, read through one subject-filtered
+// stream info: no read-back of the data itself. The per-subject answer the
+// server returns is the message count (StreamState.Subjects); per-subject
+// byte totals are not part of it, so the count is the fail-safe comparison.
 //
 // A mismatch is recorded (metric and WARN, reason only) and refused with
 // ErrPutIncomplete. A stream info that cannot be read is returned as an
-// ordinary error: the object is not known broken, so nothing is rolled back
-// and the caller retries.
+// ordinary error: the object is not known broken, so nothing is assumed and
+// the caller retries.
 func verifyStoredObject(ctx context.Context, js jetstream.JetStream, bucket string, info *jetstream.ObjectInfo) error {
 	if info == nil || !ValidID(info.NUID) || !ValidID(bucket) {
 		return fmt.Errorf("natsx: verify stored object: %w", ErrInvalidID)
@@ -78,60 +514,6 @@ func verifyStoredObject(ctx context.Context, js jetstream.JetStream, bucket stri
 		telemetry.NewPutVerifyFailedCounter(nil).Add(ctx, telemetry.PutVerifyChunkCount)
 		slog.Warn("natsx: object store put verification failed", "reason", string(telemetry.PutVerifyChunkCount))
 		return ErrPutIncomplete
-	}
-	return nil
-}
-
-// verifyStoredPut runs the fail-safe verification after one object-store Put
-// and, when the stream does not hold what the meta claims, rolls the partial
-// object back: the hollow NUID's chunk messages are purged (the object
-// store's own Put does the same on its error paths) and the meta that points
-// at them is removed — unless a newer version has replaced it meanwhile, in
-// which case the newer object is left alone. The error is ErrPutIncomplete,
-// wrapped with the rollback's error when the rollback itself failed: the
-// caller retries either way, and the redelivery's own verification refuses
-// to treat a surviving hollow object as completed.
-func verifyStoredPut(ctx context.Context, js jetstream.JetStream, store jetstream.ObjectStore, bucket, name string, info *jetstream.ObjectInfo) error {
-	err := verifyStoredObject(ctx, js, bucket, info)
-	if err == nil || !errors.Is(err, ErrPutIncomplete) {
-		return err
-	}
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), putVerifyRollbackTimeout)
-	defer cancel()
-	if rerr := rollbackIncompleteObject(rctx, js, store, bucket, name, info.NUID); rerr != nil {
-		return errors.Join(err, fmt.Errorf("natsx: roll back incomplete object: %w", rerr))
-	}
-	return err
-}
-
-// rollbackIncompleteObject removes one hollow object's remains. It is
-// idempotent: purging an absent chunk subject and deleting an absent meta are
-// both fine to repeat.
-func rollbackIncompleteObject(ctx context.Context, js jetstream.JetStream, store jetstream.ObjectStore, bucket, name, nuid string) error {
-	if !ValidID(nuid) || !ValidID(bucket) || !validObjectName(name) {
-		return fmt.Errorf("natsx: roll back incomplete object: %w", ErrInvalidID)
-	}
-	stream, err := js.Stream(ctx, "OBJ_"+bucket)
-	if err != nil {
-		return fmt.Errorf("natsx: open object stream for rollback: %w", err)
-	}
-	if err := stream.Purge(ctx, jetstream.WithPurgeSubject(objectChunkSubject(bucket, nuid))); err != nil {
-		return fmt.Errorf("natsx: purge incomplete object chunks: %w", err)
-	}
-	current, err := store.GetInfo(ctx, name, jetstream.GetObjectInfoShowDeleted())
-	if errors.Is(err, jetstream.ErrObjectNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("natsx: inspect incomplete object: %w", err)
-	}
-	if current.Deleted || current.NUID != nuid {
-		// The meta is already gone, or a newer version replaced this one;
-		// neither may be disturbed.
-		return nil
-	}
-	if err := store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
-		return fmt.Errorf("natsx: remove incomplete object meta: %w", err)
 	}
 	return nil
 }

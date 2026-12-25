@@ -92,6 +92,8 @@ type State struct {
 type Store struct {
 	keys    *runkeys.Keys
 	tk      tenancy.Key
+	js      jetstream.JetStream
+	bucket  string
 	objects jetstream.ObjectStore
 	claims  jetstream.KeyValue
 
@@ -140,6 +142,8 @@ func Open(ctx context.Context, js jetstream.JetStream, keys *runkeys.Keys, tk te
 	return &Store{
 		keys:    keys,
 		tk:      tk,
+		js:      js,
+		bucket:  bucket,
 		objects: objects,
 		claims:  claims,
 	}, nil
@@ -317,14 +321,16 @@ func (s *Store) Put(ctx context.Context, at, run string, st State) error {
 	if err != nil {
 		return fmt.Errorf("heldstate: seal state: %w", err)
 	}
-	_, err = s.objects.Put(ctx, jetstream.ObjectMeta{
+	// VerifiedPut owns the write: every chunk publish is acknowledged and
+	// checked, the stored chunks are verified before the meta commits, and
+	// a failed write never replaces the continuation it was overwriting.
+	if _, _, err := natsx.VerifiedPut(ctx, s.js, s.bucket, jetstream.ObjectMeta{
 		Name: name,
 		Metadata: map[string]string{
 			metadataSealedRunKey: encodeMetadata(sealedKey),
 			metadataHeldUntil:    strconv.FormatInt(st.HeldUntil, 10),
 		},
-	}, bytes.NewReader(ciphertext))
-	if err != nil {
+	}, bytes.NewReader(ciphertext)); err != nil {
 		return fmt.Errorf("heldstate: put object: %w", err)
 	}
 	return nil

@@ -48,6 +48,48 @@ func (m BackstopSweepErrorsCounter) Add(ctx context.Context, reason BackstopSwee
 	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", string(reason))))
 }
 
+// BackstopArchiveLostReason is the bounded reason label of
+// agentruntime.sandbox.backstop_archive_lost.
+type BackstopArchiveLostReason string
+
+// The backstop archive loss reasons.
+const (
+	// BackstopArchiveLostUnconfirmed: the node destroyed an expired
+	// sandbox's VM after its whole retry window passed without the runtime
+	// confirming the staged archive's finalization.
+	BackstopArchiveLostUnconfirmed BackstopArchiveLostReason = "finalize_unconfirmed"
+)
+
+// BackstopArchiveLostCounter records
+// agentruntime.sandbox.backstop_archive_lost: backstop expiries that
+// destroyed a sandbox before the runtime confirmed its workspace archive
+// was durably finalized. The only label is the reason: tenant keys, thread
+// ids, session ids and claim ids never become metric label values.
+type BackstopArchiveLostCounter struct{ c metric.Int64Counter }
+
+// NewBackstopArchiveLostCounter returns the counter on mp (the global meter
+// provider when nil).
+func NewBackstopArchiveLostCounter(mp metric.MeterProvider) BackstopArchiveLostCounter {
+	if mp == nil {
+		mp = otel.GetMeterProvider()
+	}
+	return BackstopArchiveLostCounter{c: counter(mp.Meter(metricMeterName),
+		"agentruntime.sandbox.backstop_archive_lost",
+		"Backstop expiries that destroyed a sandbox before the runtime confirmed its staged archive was finalized, by reason.")}
+}
+
+// Add records one lost archive. An unknown reason is recorded as the
+// unconfirmed one, never a caller-provided label.
+func (m BackstopArchiveLostCounter) Add(ctx context.Context, reason BackstopArchiveLostReason) {
+	if m.c == nil {
+		return
+	}
+	if reason != BackstopArchiveLostUnconfirmed {
+		reason = BackstopArchiveLostUnconfirmed
+	}
+	m.c.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", string(reason))))
+}
+
 // StagingCeilingSweptReason is the bounded reason label of
 // agentruntime.sandbox.staging.ceiling_swept.
 type StagingCeilingSweptReason string

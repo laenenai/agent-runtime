@@ -857,29 +857,38 @@ func TestDeliverResultRetriesTransientFinalizeFailure(t *testing.T) {
 	}
 }
 
+// deliveryFaultJS fails the next verified workspace copies before they
+// commit, at the stored-count verification of the ws stream — the unapplied
+// failure the old workspace ObjectStore.Put fault simulated.
 type deliveryFaultJS struct {
 	jetstream.JetStream
-	failMetadata atomic.Int32
+	failCopy atomic.Int32
 }
 
-func (j *deliveryFaultJS) CreateOrUpdateObjectStore(ctx context.Context, cfg jetstream.ObjectStoreConfig) (jetstream.ObjectStore, error) {
-	store, err := j.JetStream.CreateOrUpdateObjectStore(ctx, cfg)
+func (j *deliveryFaultJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := j.JetStream.Stream(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	return &deliveryFaultStore{ObjectStore: store, owner: j}, nil
+	if strings.HasPrefix(name, "OBJ_ws-") {
+		return &deliveryFaultStream{Stream: stream, owner: j}, nil
+	}
+	return stream, nil
 }
 
-type deliveryFaultStore struct {
-	jetstream.ObjectStore
+type deliveryFaultStream struct {
+	jetstream.Stream
 	owner *deliveryFaultJS
 }
 
-func (s *deliveryFaultStore) Put(ctx context.Context, meta jetstream.ObjectMeta, r io.Reader) (*jetstream.ObjectInfo, error) {
-	if strings.HasPrefix(meta.Name, "outputs/") && s.owner.failMetadata.Add(-1) >= 0 {
-		return nil, errors.New("injected unapplied workspace Put failure")
+// Info is the stored-count verification of a verified copy: failing it
+// refuses the copy before its meta commits, so nothing about the object
+// changes for a retry.
+func (s *deliveryFaultStream) Info(ctx context.Context, opts ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
+	if s.owner.failCopy.Add(-1) >= 0 {
+		return nil, errors.New("injected unapplied workspace copy failure")
 	}
-	return s.ObjectStore.Put(ctx, meta, r)
+	return s.Stream.Info(ctx, opts...)
 }
 
 func TestDeliverResultRetriesAfterPutAtExactQuota(t *testing.T) {
@@ -918,7 +927,7 @@ func TestDeliverResultRetriesAfterPutAtExactQuota(t *testing.T) {
 		CommandID: a.CommandID, FullOutputKey: name, Staged: info.Staged,
 	}
 	caller := signedAs(&w.ing, callerauth.RoleBridge)
-	faults.failMetadata.Store(2) // defeat both the keyed call and its immediate fallback
+	faults.failCopy.Store(2) // defeat both the keyed call and its immediate fallback
 	err = session.CallDeliverResult(w.ctx, caller, "metadata-retry", w.sid, "n1", result)
 	wantStatus(t, err, http.StatusServiceUnavailable)
 	if err := session.CallDeliverResult(w.ctx, caller, "metadata-retry", w.sid, "n1", result); err != nil {
@@ -935,15 +944,15 @@ func TestDeliverResultRetriesAfterPutAtExactQuota(t *testing.T) {
 }
 
 // crashFinalizeJS simulates one runtime crash in the window after the staged
-// finalize's workspace Put was acknowledged and before the staged chunks were
-// purged: from that Put on, every workspace metadata read fails until the
-// owner disarms the crash, as a restarted process would. Exactly one crash is
-// injected, so a republishing retry cannot pass as a second crash.
+// finalize's verified copy committed and before the staged chunks were
+// purged: the first post-commit read of the copied object arms the crash and
+// fails, and from then on every workspace object read fails until the owner
+// disarms it, as a restarted process would. Exactly one crash is injected,
+// so a republishing retry cannot pass as a second crash.
 type crashFinalizeJS struct {
 	jetstream.JetStream
 	crashed  atomic.Bool
 	injected atomic.Bool
-	copies   atomic.Int64
 }
 
 func (j *crashFinalizeJS) CreateOrUpdateObjectStore(ctx context.Context, cfg jetstream.ObjectStoreConfig) (jetstream.ObjectStore, error) {
@@ -962,24 +971,22 @@ type crashFinalizeStore struct {
 	owner *crashFinalizeJS
 }
 
-// Put counts the finalize copy by the staging-source metadata only it carries,
-// and crashes the process behind the first acknowledged copy.
-func (s *crashFinalizeStore) Put(ctx context.Context, meta jetstream.ObjectMeta, r io.Reader) (*jetstream.ObjectInfo, error) {
-	info, err := s.ObjectStore.Put(ctx, meta, r)
-	if err == nil && meta.Metadata["ar-staged-source"] != "" {
-		s.owner.copies.Add(1)
-		if s.owner.injected.CompareAndSwap(false, true) {
-			s.owner.crashed.Store(true)
-		}
-	}
-	return info, err
-}
-
+// GetInfo arms the crash at the first post-commit read of the finalized
+// output: the copy has landed (the read finds it), and the crash tears the
+// process down before the staged chunks are purged. Reads that find nothing
+// — the pre-copy looks of the same finalize — pass through, so the crash
+// window is exactly the one between the copy's commit and the staged
+// cleanup. The thread-key marker's reads never arm it.
 func (s *crashFinalizeStore) GetInfo(ctx context.Context, name string, opts ...jetstream.GetObjectInfoOpt) (*jetstream.ObjectInfo, error) {
 	if s.owner.crashed.Load() {
-		return nil, errors.New("injected crash after the workspace finalize Put")
+		return nil, errors.New("injected crash after the workspace finalize copy")
 	}
-	return s.ObjectStore.GetInfo(ctx, name, opts...)
+	info, err := s.ObjectStore.GetInfo(ctx, name, opts...)
+	if err == nil && strings.HasPrefix(name, "outputs/") && s.owner.injected.CompareAndSwap(false, true) {
+		s.owner.crashed.Store(true)
+		return nil, errors.New("injected crash after the workspace finalize copy")
+	}
+	return info, err
 }
 
 // liveVersions counts the reader-visible records an object store holds under
@@ -1015,10 +1022,26 @@ func readDeliveryValue(ctx context.Context, t *testing.T, store *natsx.SealedSto
 	}
 }
 
+// wsMetaSequence reads the stream sequence of the object name's current meta
+// record, so a test can prove no second copy committed.
+func wsMetaSequence(ctx context.Context, t *testing.T, js jetstream.JetStream, tenant tenancy.Key, name string) uint64 {
+	t.Helper()
+	stream, err := js.Stream(ctx, "OBJ_ws-"+tenant.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := "$O.ws-" + tenant.String() + ".M." + base64.URLEncoding.EncodeToString([]byte(name))
+	m, err := stream.GetLastMsgForSubject(ctx, subject)
+	if err != nil {
+		t.Fatalf("read the workspace meta record of %s: %v", name, err)
+	}
+	return m.Sequence
+}
+
 // TestDeliverResultSurvivesCrashAfterFinalizePut pins the crash window between
-// the workspace Put of a staged finalize and the staged chunk purge. The crash
+// the verified workspace copy of a staged finalize and the staged chunk purge. The crash
 // leaves exactly one visible workspace version and complete reads; a retry of
-// the same DeliverResult converges with no second Put, no second quota slot
+// the same DeliverResult converges with no second copy, no second quota slot
 // (the per-claim object bound is 1) and the staging purged.
 func TestDeliverResultSurvivesCrashAfterFinalizePut(t *testing.T) {
 	t.Setenv("STAGING_MAX_BYTES", "1048576")
@@ -1081,9 +1104,7 @@ func TestDeliverResultSurvivesCrashAfterFinalizePut(t *testing.T) {
 		t.Fatalf("visible versions after the crash = %d, want 1", live)
 	}
 	readDeliveryValue(w.ctx, t, core, a.TenantKey, a.Thread, name, payload)
-	if copies := faults.copies.Load(); copies != 1 {
-		t.Fatalf("finalize copies after the crash = %d, want 1", copies)
-	}
+	crashSeq := wsMetaSequence(w.ctx, t, w.js, a.TenantKey, name)
 	stageStream, err := w.js.Stream(w.ctx, "OBJ_stage-"+a.TenantKey.String())
 	if err != nil {
 		t.Fatal(err)
@@ -1106,10 +1127,10 @@ func TestDeliverResultSurvivesCrashAfterFinalizePut(t *testing.T) {
 		t.Fatal("the retried result did not release the waiting command")
 	}
 
-	// Convergence: no second Put (same NUID and chunks), no leaked staging,
-	// and still exactly one complete visible version.
-	if copies := faults.copies.Load(); copies != 1 {
-		t.Fatalf("retry republished the workspace object: finalize copies = %d, want 1", copies)
+	// Convergence: no second copy (the same NUID, meta record and chunks), no
+	// leaked staging, and still exactly one complete visible version.
+	if seq := wsMetaSequence(w.ctx, t, w.js, a.TenantKey, name); seq != crashSeq {
+		t.Fatalf("retry republished the workspace object: meta sequence %d, want the crashed copy's %d", seq, crashSeq)
 	}
 	final, err := wsRaw.GetInfo(w.ctx, name)
 	if err != nil || final.Deleted {

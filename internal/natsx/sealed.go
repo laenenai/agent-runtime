@@ -372,44 +372,39 @@ func (s *SealedStore) Put(ctx context.Context, tenant tenancy.Key, thread, name 
 			Chunks: staged.Chunks, CipherBytes: staged.CipherBytes, PlaintextBytes: size,
 		}}, nil
 	}
-	info, putErr := s.store.Put(ctx, meta, pr)
+	// VerifiedPut owns the whole object write: chunks with checked
+	// acknowledgements, the stored-count verification, the compare-and-set
+	// meta commit, and the replaced version's retirement only after the new
+	// meta is committed. A failed write never published a meta, so there is
+	// nothing to roll back and no tombstone to race a concurrent writer.
+	info, seq, putErr := VerifiedPut(ctx, s.js, s.bucket, meta, pr)
 	if putErr != nil {
-		// Unblock the encryptor: Put stopped reading, so its next Write
-		// would otherwise wait forever.
+		// Unblock the encryptor: the writer stopped reading, so its next
+		// Write would otherwise wait forever.
 		_ = pr.CloseWithError(putErr)
 	}
 	if err := <-encErr; err != nil {
-		s.discard(ctx, name)
 		return ObjectInfo{}, fmt.Errorf("natsx: seal workspace object: %w", err)
 	}
 	if putErr != nil {
 		return ObjectInfo{}, fmt.Errorf("natsx: put workspace object: %w", putErr)
 	}
-	if info != nil {
-		// A Put that acknowledged but left the object hollow must be refused
-		// before it becomes durable state: no reference, no recorded size.
-		if err := verifyStoredPut(ctx, s.js, s.store, s.bucket, name, info); err != nil {
-			return ObjectInfo{}, fmt.Errorf("natsx: put workspace object: %w", err)
-		}
-		if err := s.indexWorkspaceReference(ctx, name, info.NUID); err != nil {
-			s.discard(ctx, name)
-			return ObjectInfo{}, fmt.Errorf("natsx: index workspace object: %w", err)
-		}
+	if err := s.indexWorkspaceReference(ctx, name, info.NUID); err != nil {
+		// The object is committed and whole; the backstop sweep reindexes
+		// references on its next pass. The failure is returned for a retry
+		// rather than deleting a name this write may no longer own.
+		return ObjectInfo{}, fmt.Errorf("natsx: index workspace object: %w", err)
 	}
 
-	// The size is only known once the stream ended, so it is a second write.
+	// The size is only known once the stream ended, so it is a second,
+	// compare-and-set meta update chained to the committed write's sequence.
 	// It is metadata, not authentication: a tampered size can only misreport
 	// a download's length, never change what decrypts.
 	meta.Metadata[metadataPlaintextSize] = strconv.FormatInt(size, 10)
-	if err := s.store.UpdateMeta(ctx, name, meta); err != nil {
-		s.discard(ctx, name)
+	if _, err := verifiedUpdateMeta(ctx, s.js, s.bucket, name, info, seq); err != nil {
 		return ObjectInfo{}, fmt.Errorf("natsx: record workspace object size: %w", err)
 	}
-	out := ObjectInfo{Name: name, Size: size}
-	if info != nil {
-		out.ModTime = info.ModTime
-	}
-	return out, nil
+	return ObjectInfo{Name: name, Size: size, ModTime: info.ModTime}, nil
 }
 
 // Delete removes the named object from the tenant's workspace. It validates
@@ -711,7 +706,10 @@ func (s *SealedStore) ensureThreadKey(ctx context.Context, thread string) (threa
 	}
 
 	// First use for this thread: mint the DEK in the key manager (OpenBao
-	// transit generates it server-side) and publish its wrapped form.
+	// transit generates it server-side) and publish its wrapped form. The
+	// marker write is a verified one, so a concurrent first writer that
+	// commits its own marker first wins the compare-and-set; both
+	// processes then converge on it by the re-read below.
 	_, wrapped, err := s.km.GenerateDEK(ctx, WorkspaceKEKID(s.tenant), keyring.KeyID(thread))
 	if err != nil {
 		return threadKey{}, fmt.Errorf("natsx: create workspace DEK: %w", err)
@@ -720,10 +718,10 @@ func (s *SealedStore) ensureThreadKey(ctx context.Context, thread string) (threa
 	if err != nil {
 		return threadKey{}, err
 	}
-	if _, err := s.store.Put(ctx, jetstream.ObjectMeta{
+	if _, _, err := VerifiedPut(ctx, s.js, s.bucket, jetstream.ObjectMeta{
 		Name:     marker,
 		Metadata: map[string]string{metadataWrappedDEK: encoded},
-	}, bytes.NewReader(nil)); err != nil {
+	}, bytes.NewReader(nil)); err != nil && !errors.Is(err, ErrPutConflict) {
 		return threadKey{}, fmt.Errorf("natsx: record workspace DEK: %w", err)
 	}
 	info, err = s.store.GetInfo(ctx, marker)
@@ -765,14 +763,6 @@ func (s *SealedStore) indexWorkspaceReference(ctx context.Context, name, id stri
 		return err
 	}
 	return SetStagingReference(ctx, s.js, s.bucket, id, msg.Sequence, true)
-}
-
-// discard removes a partially written object. It is best effort: the caller is
-// already returning the error that made the write fail.
-func (s *SealedStore) discard(ctx context.Context, name string) {
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	_ = s.store.Delete(dctx, name)
 }
 
 // sealedReader closes the sealed stream, the object and the DEK it unwrapped.

@@ -83,6 +83,20 @@ var (
 	reapInterval  = 30 * time.Second
 )
 
+// The backstop's archive-confirmation window: after an expired sandbox
+// staged its workspace archive, the node republishes the expiry with
+// backoff and keeps the VM — the only other copy of the workspace — alive
+// until the runtime confirms the archive is durably finalized
+// (SandboxSession/MarkExpired's FinalizeStaged on the confirmation subject).
+// Resources are bounded, so the window is too: past it the VM is destroyed
+// anyway and the loss is recorded. All three are variables so tests shorten
+// them; production always uses the defaults.
+var (
+	backstopConfirmWindow   = 2 * time.Minute
+	backstopConfirmRetry    = 2 * time.Second
+	backstopConfirmRetryMax = 15 * time.Second
+)
+
 // ackWait is how long JetStream waits for a session claim to be acknowledged. A
 // session is acked only after its VM booted and its files were staged, which
 // routinely takes longer; the claim loop sends in-progress acks until then, so
@@ -890,8 +904,11 @@ func (d *Daemon) reapOnce(ctx context.Context) {
 }
 
 // expireSession archives and destroys one sandbox, then reports it on the
-// result subject. An archive failure is logged but does not extend the
-// sandbox's lifetime: the maximum is a hard bound.
+// result subject. When the expiry staged an archive, the VM — the only other
+// copy of the workspace — is not destroyed until the runtime confirms the
+// archive is durably finalized, for at most the confirmation window; an
+// archive failure is logged but does not extend the sandbox's lifetime
+// further: the maximum is a hard bound.
 func (d *Daemon) expireSession(ctx context.Context, s *session) {
 	s.mu.Lock()
 	if s.expiring || len(s.running) > 0 {
@@ -915,17 +932,88 @@ func (d *Daemon) expireSession(ctx context.Context, s *session) {
 	case archived == "" && !tooLarge:
 		d.log.Warn("sandboxd: backstop archive skipped: no valid claim", "session", s.id)
 	}
-	d.destroyVM(ctx, s.vm)
-	d.forgetSession(s)
-	if err := d.publishResult(ctx, s.id, proto.Result{
+	res := proto.Result{
 		Kind:       proto.ResultExpired,
 		NodeID:     d.cfg.NodeID,
 		SessionID:  s.id,
 		CommandID:  claim,
 		ArchiveKey: archived,
 		Staged:     staged,
-	}); err != nil {
+	}
+	// An archive was staged: hold the VM until the runtime confirms it is
+	// durably finalized, retrying the expiry publication with backoff.
+	// Without one there is nothing to protect; the expiry is published once.
+	if staged != nil {
+		if !d.awaitArchiveFinalized(ctx, s, res) {
+			// The window passed without a confirmation. Resources are
+			// bounded: destroy anyway, and record the loss.
+			d.log.Error("sandboxd: backstop archive lost: finalize unconfirmed; destroying the sandbox",
+				"session", s.id, "reason", string(telemetry.BackstopArchiveLostUnconfirmed))
+			telemetry.NewBackstopArchiveLostCounter(nil).Add(ctx, telemetry.BackstopArchiveLostUnconfirmed)
+		}
+	} else if err := d.publishResult(ctx, s.id, res); err != nil {
 		d.log.Warn("sandboxd: publish expired", "session", s.id, "error", err)
+	}
+	d.destroyVM(ctx, s.vm)
+	d.forgetSession(s)
+}
+
+// awaitArchiveFinalized publishes the expired result and then waits for the
+// runtime's confirmation that the archive the result carries is durably
+// finalized, republishing with backoff so a lost result gets another
+// chance. It returns true once the confirmation for this expiry's claim
+// arrived, and false when the confirmation window passed (or the subject or
+// subscription could not be used), which means the caller must destroy the
+// sandbox anyway and record the loss. The runtime publishes the
+// confirmation on proto.SubjArchived after MarkExpired's FinalizeStaged
+// succeeded, with the claim as the payload, so a stale confirmation for
+// another claim never releases this sandbox.
+func (d *Daemon) awaitArchiveFinalized(ctx context.Context, s *session, res proto.Result) bool {
+	subj := proto.SubjArchived(d.cfg.NodeID, s.id)
+	if subj == "" || !natsx.ValidID(res.CommandID) {
+		if err := d.publishResult(ctx, s.id, res); err != nil {
+			d.log.Warn("sandboxd: publish expired", "session", s.id, "error", err)
+		}
+		return false
+	}
+	confirm := make(chan *nats.Msg, 1)
+	sub, err := d.nc.ChanSubscribe(subj, confirm)
+	if err != nil {
+		d.log.Warn("sandboxd: archive confirmation subscribe", "session", s.id, "error", err)
+		if err := d.publishResult(ctx, s.id, res); err != nil {
+			d.log.Warn("sandboxd: publish expired", "session", s.id, "error", err)
+		}
+		return false
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+
+	deadline := time.Now().Add(backstopConfirmWindow)
+	retry := backstopConfirmRetry
+	for {
+		if err := d.publishResult(ctx, s.id, res); err != nil {
+			d.log.Warn("sandboxd: publish expired", "session", s.id, "error", err)
+		}
+		wait := min(retry, time.Until(deadline))
+		if wait < 0 {
+			wait = 0
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case m := <-confirm:
+			timer.Stop()
+			if claim := string(m.Data); natsx.ValidID(claim) && claim == res.CommandID {
+				return true
+			}
+			// A confirmation for another claim is not this expiry's; keep
+			// waiting for ours.
+		case <-timer.C:
+			if !time.Now().Before(deadline) {
+				return false
+			}
+			retry = min(2*retry, backstopConfirmRetryMax)
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 

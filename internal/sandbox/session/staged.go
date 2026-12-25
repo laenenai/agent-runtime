@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/nats-io/nats.go"
 	restate "github.com/restatedev/sdk-go"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
@@ -35,6 +36,31 @@ func (o *Object) finalizeResult(ctx context.Context, a Assignment, r proto.Resul
 	}
 	if err := store.FinalizeStaged(ctx, a.TenantKey, a.Thread, a.ClaimID, r.Staged); err != nil {
 		return stagedFailure(fmt.Errorf("sandbox result finalize: %w", err))
+	}
+	return nil
+}
+
+// confirmBackstopArchive tells the node that reported a backstop expiry that
+// the archive its result carried is durably finalized, so it may destroy the
+// sandbox's VM. It is published inside the same journaled run as the
+// finalize: a crash between the two replays the run, the finalize replays as
+// the no-op it already is, and the confirmation is retried — duplicate
+// confirmations are level-triggered on the node, which is waiting for any
+// confirmation naming its expiry's claim. The payload is that claim, so a
+// stale confirmation cannot release a sandbox it does not belong to.
+func confirmBackstopArchive(nc *nats.Conn, nodeID, sid string, r proto.Result) error {
+	subj := proto.SubjArchived(nodeID, sid)
+	if subj == "" || !natsx.ValidID(r.CommandID) {
+		return fmt.Errorf("sandbox archive confirmation: %w", natsx.ErrInvalidID)
+	}
+	if nc == nil {
+		return errors.New("sandbox archive confirmation: no NATS connection")
+	}
+	if err := nc.Publish(subj, []byte(r.CommandID)); err != nil {
+		return fmt.Errorf("sandbox archive confirmation: %w", err)
+	}
+	if err := nc.Flush(); err != nil {
+		return fmt.Errorf("sandbox archive confirmation: %w", err)
 	}
 	return nil
 }

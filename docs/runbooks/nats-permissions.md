@@ -85,7 +85,7 @@ NATS; the issuer registry above is the NATS-resident signing material.
 | `toolgw` / `toolgw-keys` | Provider registry in CORE; read/watch issuers, controls and app cancels in KEYS. No KV writes or stream lifecycle rights. | `TestToolgwNATSPermissions` |
 | `gatewayctl-keys` | Read/watch controls and app cancels only. | `TestGatewayctlCanWatchControls` |
 | `bridge` (CORE) | Result consumption ACKs, node output subscription and run-event writes. No KEYS identity. | `TestBridgeCanConsumeAndPublish` |
-| `node-<id>` (CORE) | One session pull consumer, own results/output/heartbeat, read `ws-*`, and exact-tenant `stage-*` **chunk publishes only**. Nodes cannot publish any ws chunks/metadata, purge either bucket, delete messages or delete consumers. No KEYS identity. | `TestNodeCanDoItsWork`, `TestNodeWriteOnceWorkspacePermissions`, `TestKeysAccountDeniesNodesAndBridge` |
+| `node-<id>` (CORE) | One session pull consumer, own results/output/heartbeat, own archive-confirmation subscribe, read `ws-*`, and exact-tenant `stage-*` **chunk publishes only**. Nodes cannot publish any ws chunks/metadata, publish an archive confirmation, purge either bucket, delete messages or delete consumers. No KEYS identity. | `TestNodeCanDoItsWork`, `TestNodeWriteOnceWorkspacePermissions`, `TestKeysAccountDeniesNodesAndBridge` |
 | `runtime-skills` (SKILLS) | Shared skill object store only, in its pre-existing separate account. | `TestSkillStoreAccountDevConfig` |
 
 `RouteAccounts` is the production JetStream facade: it classifies each resource
@@ -99,12 +99,26 @@ backstop restore.
 Node output/archive/export writes are immutable `<thread>/<claim>/<nuid>` chunk
 sets in `stage-<tenant>`. On result delivery, the runtime direct-gets those
 chunks once in sequence, checks their claimed size/digest while streaming them
-through an ordinary runtime `ws-<tenant>` ObjectStore Put, and purges only the
+into a runtime-written `ws-<tenant>` object, and purges only the
 staged set afterward. New visible objects are therefore runtime-written ordinary
 objects, never links or metadata over node chunks. Wrong digests produce no ws
 object and their staged chunks are purged. Lost Put acknowledgements are
 reconciled by the staging source ID on retry. Backstop archives use this same
 path; restore and all node/core reads use only ws-*.
+
+**Backstop destroy ordering.** When sandboxd's own reaper expires a sandbox
+whose archive it staged, it does **not** destroy the VM immediately: the VM is
+the only other copy of the workspace. It republishes the expired result with
+backoff and holds the VM until the runtime confirms on
+`sandbox.node.<node>.<sid>.archived` (payload: the expiry's claim) that
+`SandboxSession/MarkExpired` finalized the archive into `ws-<tenant>` — for at
+most **2 minutes**. Past the window it destroys the VM anyway, because
+resources are bounded, and records the loss: an ERROR log line plus
+`agentruntime.sandbox.backstop_archive_lost{reason=finalize_unconfirmed}`
+(reason label only). Only the runtime identity may publish the confirmation
+subject; nodes may subscribe to their own, the bridge may neither. Restate's
+own `Expire` timer path is unchanged — the runtime ordered that destroy and
+already holds the finalized archive.
 
 ### Staging storage bounds and blast radius
 

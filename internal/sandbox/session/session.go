@@ -714,7 +714,16 @@ func (o *Object) MarkExpired(ctx restate.ObjectContext, in DeliverInput) error {
 		return refuseResult(ctx, sid, err)
 	}
 	if err := restate.RunVoid(ctx, func(rctx restate.RunContext) error {
-		return o.finalizeResult(rctx, a, in.Result)
+		if err := o.finalizeResult(rctx, a, in.Result); err != nil {
+			return err
+		}
+		if in.Result.Staged != nil {
+			// The node holds the sandbox's VM alive until this
+			// confirmation: the archive the expiry staged is now durably
+			// finalized, so the VM — the only other copy — may go.
+			return confirmBackstopArchive(o.NC, in.NodeID, sid, in.Result)
+		}
+		return nil
 	}, restate.WithName("sandbox.finalize_expiry"), restate.WithMaxRetryAttempts(1)); err != nil {
 		if terminal := restate.AsTerminalError(err); terminal != nil && terminal.Code() == http.StatusUnprocessableEntity {
 			ctx.Log().Warn("sandbox: security: refused a staged expiry", "session", sid)

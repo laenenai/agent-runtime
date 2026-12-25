@@ -210,6 +210,15 @@ func SubjCmd(nodeID, sid string) string { return nodeSubject(nodeID, sid, "cmd")
 // streamed. Frames are ephemeral: losing one only costs UI smoothness.
 func SubjOut(nodeID, sid string) string { return nodeSubject(nodeID, sid, "out") }
 
+// SubjArchived is the subject the runtime confirms a backstop expiry's
+// archive on: the node that reported the expiry subscribes to it before
+// publishing the result and keeps the sandbox's VM alive until the
+// confirmation (or its retry window) arrives, so the workspace archive is
+// durably finalized before the only other copy — the VM — is destroyed.
+// The payload is the claim the expiry named, so a stale confirmation cannot
+// release a sandbox it does not belong to.
+func SubjArchived(nodeID, sid string) string { return nodeSubject(nodeID, sid, "archived") }
+
 // SubjResult is the JetStream subject a node publishes one session's results
 // to. The node is part of the subject so the trusted bridge can tell which
 // node claimed the session.

@@ -236,14 +236,7 @@ func (s *SkillStore) Put(ctx context.Context, tenant tenancy.Key, hash string, d
 			skillBundleSize:    strconv.FormatInt(bundleBytes, 10),
 		},
 	}
-	info, err := s.store.Put(ctx, meta, &sealed)
-	if err != nil {
-		return fmt.Errorf("natsx: put skill object: %w", err)
-	}
-	// A bundle whose chunks the stream does not hold must not become the
-	// stored object a node's next skill load reads; the refusal is transient
-	// and the loader falls back to the source and writes it back.
-	if err := verifyStoredPut(ctx, s.js, s.store, SkillBucketName(s.tenant), name, info); err != nil {
+	if _, _, err := VerifiedPut(ctx, s.js, SkillBucketName(s.tenant), meta, &sealed); err != nil {
 		return fmt.Errorf("natsx: put skill object: %w", err)
 	}
 	return nil

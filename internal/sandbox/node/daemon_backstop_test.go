@@ -107,13 +107,15 @@ func TestSandboxdBackstopExpires(t *testing.T) {
 				t.Fatalf("expired result names archive %q, want the claim-fenced %q", r.ArchiveKey, fenced)
 			}
 			finalizeStagedResult(t, js, internalTenantKey, "th1", r.CommandID, r.Staged)
+			// The runtime's half of the expiry now also confirms the
+			// finalized archive on the archived subject; until then the
+			// node holds the VM alive.
+			confirmArchiveFinalized(t, nc, r.CommandID)
 			assertArchived(t, js, internalTenantKey, "th1", fenced)
 			if got := readWorkspaceObject(t, js, "threads/th1/workspace.tar.gz"); got != "newer" {
 				t.Fatalf("the backstop overwrote the thread's workspace archive (%d bytes)", len(got))
 			}
-			if _, err := os.Stat(filepath.Join(base, "s1")); !os.IsNotExist(err) {
-				t.Fatalf("sandbox workspace still exists after expiry (err %v)", err)
-			}
+			waitWorkspaceGone(t, filepath.Join(base, "s1"))
 			return
 		case <-deadline:
 			t.Fatal("no expired result after the idle timeout and grace")
@@ -131,6 +133,13 @@ func (archiveTestVM) Destroy(context.Context) error { return nil }
 // claim as the expiry result, or the runtime correctly refuses its staging
 // generation and the backstop is unusable.
 func TestBackstopArchiveUsesOneClaimSnapshot(t *testing.T) {
+	// This test does not play the runtime's confirmation, so shorten the
+	// wait: the expiry's result is published before the wait begins, and
+	// the unconfirmed window passes quickly instead of blocking for the
+	// production bound.
+	oldWindow := backstopConfirmWindow
+	backstopConfirmWindow = 250 * time.Millisecond
+	t.Cleanup(func() { backstopConfirmWindow = oldWindow })
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -210,6 +219,35 @@ func TestBackstopArchiveUsesOneClaimSnapshot(t *testing.T) {
 	}
 	finalizeStagedResult(t, js, internalTenantKey, "th1", result.CommandID, result.Staged)
 	assertArchived(t, js, internalTenantKey, "th1", result.ArchiveKey)
+}
+
+// confirmArchiveFinalized plays the runtime's archive confirmation:
+// SandboxSession/MarkExpired publishes it after the staged archive is
+// durably finalized, which releases the node to destroy the sandbox's VM.
+func confirmArchiveFinalized(t *testing.T, nc *nats.Conn, claim string) {
+	t.Helper()
+	if err := nc.Publish(proto.SubjArchived("n1", "s1"), []byte(claim)); err != nil {
+		t.Fatalf("confirm the finalized archive: %v", err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("flush the archive confirmation: %v", err)
+	}
+}
+
+// waitWorkspaceGone waits for the destroyed sandbox's workspace directory to
+// disappear.
+func waitWorkspaceGone(t *testing.T, dir string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sandbox workspace %s still exists after the confirmed expiry", dir)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // putWorkspaceObject writes one object to the test tenant's workspace bucket.

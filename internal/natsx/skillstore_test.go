@@ -189,7 +189,11 @@ func TestSkillBucketCiphertextAndIsolation(t *testing.T) {
 // TestSkillStoreConcurrentWriters (Kin review I3): two nodes writing the same
 // hash at once leave an object both can read. Each write is one Put carrying
 // its own wrapped DEK, so no interleaving can pair data with another write's
-// key.
+// key. Since the verified writer commits its meta under a compare-and-set,
+// a concurrent write may also lose cleanly to the winner with
+// natsx.ErrPutConflict — the loser's copy is refused, not interleaved — so
+// the invariant under test is: no other error, at least one committed
+// writer, and a whole, self-consistent object either node can read.
 func TestSkillStoreConcurrentWriters(t *testing.T) {
 	js := testenv.SkillStoreNATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -219,10 +223,20 @@ func TestSkillStoreConcurrentWriters(t *testing.T) {
 	}
 	wg.Wait()
 	close(errs)
+	committed := 0
 	for err := range errs {
-		if err != nil {
+		switch {
+		case err == nil:
+			committed++
+		case errors.Is(err, natsx.ErrPutConflict):
+			// A concurrent writer committed its own version first; the
+			// loser's write was refused without touching the winner.
+		default:
 			t.Fatalf("concurrent put: %v", err)
 		}
+	}
+	if committed == 0 {
+		t.Fatal("no concurrent put committed a bundle")
 	}
 	for name, node := range map[string]*natsx.SkillStore{"A": nodeA, "B": nodeB} {
 		got, _, err := node.Get(ctx, tenantKeyT1, testSkillHash, 1<<22)

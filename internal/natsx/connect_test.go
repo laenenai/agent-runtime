@@ -17,6 +17,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -290,6 +291,27 @@ func testNodeCanDoItsWork(t *testing.T, dev *testenv.DevConfig) {
 	}
 	if err := nc.FlushTimeout(2 * time.Second); err != nil || nc.LastError() != nil {
 		t.Fatalf("node-a publishing its own output: flush=%v last=%v", err, nc.LastError())
+	}
+
+	// The backstop's archive confirmation: the node may subscribe to its
+	// own archived subject, and the runtime — alone — may publish there
+	// (the permission tests deny every other identity). The node holds an
+	// expired sandbox's VM alive until this confirmation arrives.
+	archivedSub, err := nc.SubscribeSync(proto.SubjArchived("a", "s1"))
+	if err != nil {
+		t.Fatalf("node-a subscribing to its archive confirmations: %v", err)
+	}
+	t.Cleanup(func() { _ = archivedSub.Unsubscribe() })
+	assertSubscribeAllowed(t, archivedSub)
+	runtimeNC, _ := dev.Core(t)
+	if err := runtimeNC.Publish(proto.SubjArchived("a", "s1"), []byte("claim1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtimeNC.FlushTimeout(2 * time.Second); err != nil || runtimeNC.LastError() != nil {
+		t.Fatalf("runtime publishing an archive confirmation: flush=%v last=%v", err, runtimeNC.LastError())
+	}
+	if m, err := archivedSub.NextMsg(5 * time.Second); err != nil || string(m.Data) != "claim1" {
+		t.Fatalf("node-a receiving the archive confirmation: msg=%v err=%v", m, err)
 	}
 
 	js, err := jetstream.New(nc)
