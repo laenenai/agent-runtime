@@ -281,6 +281,21 @@ func ReleaseRetiredStaging(ctx context.Context, js jetstream.JetStream, bucket, 
 	return releaseStagingClaimObject(ctx, js, bucket, stagingSessionForObject(name), id)
 }
 
+// PrepareRetiredStagingRelease durably records the release intent that pairs
+// with a later ReleaseRetiredStaging for the same bucket, object name and ID,
+// before the destructive step — a delete or a chunk purge — whose crash or
+// backlog refusal would otherwise strand that release with no evidence left to
+// retry it from. The session is derived from the name exactly like the
+// release, so the two share one intent key and the release clears what this
+// records. It is a no-op for an invalid ID, mirroring the release it precedes,
+// and idempotent per claim/object pair, so replays never grow the backlog.
+func PrepareRetiredStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, name, id string) error {
+	if id == "" || !ValidID(id) {
+		return nil
+	}
+	return PrepareStagingRelease(ctx, js, bucket, stagingSessionForObject(name), id)
+}
+
 type stagingPendingReleaseRecord struct {
 	Bucket      string `json:"bucket"`
 	Session     string `json:"session"`

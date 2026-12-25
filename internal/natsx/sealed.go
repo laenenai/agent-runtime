@@ -430,6 +430,27 @@ func (s *SealedStore) Delete(ctx context.Context, tenant tenancy.Key, thread, na
 			return fmt.Errorf("natsx: inspect workspace body for delete: %w", err)
 		}
 	}
+	// The deletes below are destructive steps whose paired quota releases —
+	// the staged source's and the linked body's — must not depend on the
+	// tombstones surviving a later overwrite or bucket expiry: a crash between
+	// a delete and its release would leave the claim's quota leaked for good,
+	// so each durable release intent is recorded first. An intent that cannot
+	// be recorded — a full backlog, a transient store failure — fails the
+	// whole delete before anything is destroyed, which keeps the refusal
+	// transient; replays re-record idempotently, which keeps the
+	// already-deleted retry path admitted even against a full backlog.
+	if source := info.Metadata[metadataStagedSource]; source != "" {
+		if parts := strings.Split(source, "/"); len(parts) == 3 {
+			if err := PrepareRetiredStagingRelease(ctx, s.js, s.stagingBucket, source, parts[2]); err != nil {
+				return fmt.Errorf("natsx: record finalized staging release intent: %w", err)
+			}
+		}
+	}
+	if body != nil {
+		if err := PrepareRetiredStagingRelease(ctx, s.js, s.bucket, body.Name, body.NUID); err != nil {
+			return fmt.Errorf("natsx: record deleted body release intent: %w", err)
+		}
+	}
 	if !info.Deleted {
 		if err := s.store.Delete(ctx, name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 			return fmt.Errorf("natsx: delete workspace object: %w", err)
