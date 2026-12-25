@@ -288,9 +288,32 @@ type stagingPendingReleaseRecord struct {
 	PurgeChunks bool   `json:"purge_chunks,omitempty"`
 }
 
+// stagingPendingReleaseKeyPrefix opens every durable release intent's key.
+// The bucket hash follows it, so one bucket's intents share a subject token
+// its count and the sweep's reader can list alone.
+const stagingPendingReleaseKeyPrefix = "pending"
+
 // maxPendingStagingReleases bounds one bucket's durable pending-release
 // records. Tests shorten this package default; production never changes it.
 var maxPendingStagingReleases = 4096
+
+// stagingBucketHash derives one staging bucket's key token. Keys are hashed —
+// never the raw name — so no bucket name reaches a subject verbatim.
+func stagingBucketHash(bucket string) string {
+	digest := sha256.Sum256([]byte(bucket))
+	return hex.EncodeToString(digest[:8])
+}
+
+// stagingPendingReleaseKey derives one claim/object pair's durable release
+// intent. The key names its bucket, so listing pending.<bucket hash>.>
+// touches one bucket's intents alone; the record still carries bucket,
+// session and ID, so a hash collision can never release another bucket's
+// quota. The previous registry-wide format has no reader: it could only be
+// written by unmerged code.
+func stagingPendingReleaseKey(bucket, session, id string) string {
+	digest := sha256.Sum256([]byte(session + "\x00" + id))
+	return stagingPendingReleaseKeyPrefix + "." + stagingBucketHash(bucket) + "." + hex.EncodeToString(digest[:])
+}
 
 // ErrStagingReleaseBacklog refuses a new release intent — the Delete or
 // finalize whose quota release needs one — once its bucket already holds
@@ -310,7 +333,7 @@ func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, buck
 	if err != nil {
 		return err
 	}
-	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
+	key := stagingPendingReleaseKey(bucket, session, id)
 	if err := recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
 		Bucket: bucket, Session: session, ID: id,
 	}); err != nil {
@@ -356,9 +379,10 @@ func putStagingPendingRelease(ctx context.Context, kv jetstream.KeyValue, key st
 // grows the backlog, so the sweep can always drain one. Only a new intent is
 // subject to the per-bucket bound, and beyond it the operation is refused
 // with ErrStagingReleaseBacklog rather than proceeding with no durable
-// intent. Two callers racing past the count may overshoot the bound by the
-// width of that race; the bound guards against unbounded growth, not an
-// exact quota.
+// intent. The bound is deliberately soft: concurrent finalizers racing past
+// the count may exceed it by their number, because it guards against
+// unbounded growth, not an exact quota. There is deliberately no CAS counter
+// on this path.
 func recordStagingPendingRelease(ctx context.Context, kv jetstream.KeyValue, key string, record stagingPendingReleaseRecord) error {
 	_, err := kv.Get(ctx, key)
 	switch {
@@ -378,34 +402,21 @@ func recordStagingPendingRelease(ctx context.Context, kv jetstream.KeyValue, key
 }
 
 // stagingPendingReleaseCount reads one bucket's durable pending-release
-// records. The keys are hashes, so counting per bucket means reading each
-// record; the backlog is bounded, so the scan is too.
+// records. The keys name their bucket, so the filtered lister touches only
+// that bucket's intents — never the whole registry, whatever other buckets
+// hold — and stops at the bound, so even a full backlog costs no more keys
+// than the bound itself.
 func stagingPendingReleaseCount(ctx context.Context, kv jetstream.KeyValue, bucket string) (int, error) {
-	keys, err := kv.Keys(ctx)
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return 0, nil
-	}
+	lister, err := kv.ListKeysFiltered(ctx, stagingPendingReleaseKeyPrefix+"."+stagingBucketHash(bucket)+".>")
 	if err != nil {
 		return 0, fmt.Errorf("natsx: list pending staging releases: %w", err)
 	}
+	defer func() { _ = lister.Stop() }()
 	count := 0
-	for _, key := range keys {
-		if !strings.HasPrefix(key, "pending-release.") {
-			continue
-		}
-		entry, err := kv.Get(ctx, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			continue
-		}
-		if err != nil {
-			return 0, fmt.Errorf("natsx: read pending staging release: %w", err)
-		}
-		var record stagingPendingReleaseRecord
-		if err := json.Unmarshal(entry.Value(), &record); err != nil {
-			return 0, fmt.Errorf("natsx: decode pending staging release: %w", err)
-		}
-		if record.Bucket == bucket {
-			count++
+	for range lister.Keys() {
+		count++
+		if count >= maxPendingStagingReleases {
+			break
 		}
 	}
 	return count, nil
@@ -421,7 +432,7 @@ func PrepareStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, 
 	if err != nil {
 		return err
 	}
-	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
+	key := stagingPendingReleaseKey(bucket, session, id)
 	return recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
 		Bucket: bucket, Session: session, ID: id, PurgeChunks: true,
 	})
@@ -435,19 +446,16 @@ func RetryStagingReleases(ctx context.Context, js jetstream.JetStream, bucket st
 	if err != nil {
 		return 0, err
 	}
-	keys, err := kv.Keys(ctx)
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return 0, nil
-	}
+	// The keys name their bucket, so this lists and replays this bucket's
+	// intents alone; no other bucket's backlog slows the pass.
+	lister, err := kv.ListKeysFiltered(ctx, stagingPendingReleaseKeyPrefix+"."+stagingBucketHash(bucket)+".>")
 	if err != nil {
 		return 0, fmt.Errorf("natsx: list pending staging releases: %w", err)
 	}
+	defer func() { _ = lister.Stop() }()
 	purgedCount := 0
 	var errs []error
-	for _, key := range keys {
-		if !strings.HasPrefix(key, "pending-release.") {
-			continue
-		}
+	for key := range lister.Keys() {
 		entry, err := kv.Get(ctx, key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue

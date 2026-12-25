@@ -76,7 +76,7 @@ func TestBackstopSweepRetriesPostPurgeRelease(t *testing.T) {
 	}
 	pending := 0
 	for _, key := range keys {
-		if strings.HasPrefix(key, "pending-release.") {
+		if strings.HasPrefix(key, "pending.") {
 			pending++
 		}
 	}
@@ -145,7 +145,7 @@ func TestBackstopSweepRecoversReleaseWhenCancelledAfterPurge(t *testing.T) {
 	}
 	pending := 0
 	for _, key := range keys {
-		if strings.HasPrefix(key, "pending-release.") {
+		if strings.HasPrefix(key, "pending.") {
 			pending++
 		}
 	}

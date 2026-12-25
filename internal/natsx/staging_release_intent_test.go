@@ -100,7 +100,7 @@ func assertNoPendingStagingReleases(ctx context.Context, t *testing.T, js jetstr
 		t.Fatal(err)
 	}
 	for _, key := range keys {
-		if strings.HasPrefix(key, "pending-release.") {
+		if strings.HasPrefix(key, "pending.") {
 			t.Fatalf("pending staging release %s was not cleared", key)
 		}
 	}

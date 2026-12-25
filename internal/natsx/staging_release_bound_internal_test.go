@@ -2,6 +2,7 @@ package natsx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -87,5 +88,58 @@ func TestStagingPendingReleaseBacklogIsBounded(t *testing.T) {
 	}
 	if err := PrepareStagingRelease(ctx, js, bucket, session, refused); err != nil {
 		t.Fatalf("new intent after draining = %v, want admitted", err)
+	}
+}
+
+// TestStagingPendingReleaseReaderIsBucketScoped pins the per-bucket key
+// format: an intent left in the previous, registry-wide key format — which
+// cannot exist on a merged main — is invisible to this bucket's reader. It
+// counts toward no bucket's bound and no sweep replays or clears it.
+func TestStagingPendingReleaseReaderIsBucketScoped(t *testing.T) {
+	oldBound := maxPendingStagingReleases
+	maxPendingStagingReleases = 2
+	t.Cleanup(func() { maxPendingStagingReleases = oldBound })
+	js := stagingBacklogNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := EnsureStreams(ctx, js, 1); err != nil {
+		t.Fatal(err)
+	}
+	const bucket = "stage-scoped"
+	const session = "unscoped"
+	kv, err := stagingKV(ctx, js)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One intent of the current format, plus a record left in the previous
+	// registry-wide format claiming the same bucket.
+	if err := PrepareStagingRelease(ctx, js, bucket, session, "0123456789ABCDEFGHJKM1"); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := json.Marshal(stagingPendingReleaseRecord{
+		Bucket: bucket, Session: session, ID: "0123456789ABCDEFGHJKM9",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyKey := stagingStateKey("pending-release", bucket, session+"\x00"+"0123456789ABCDEFGHJKM9")
+	if _, err := kv.Put(ctx, legacyKey, legacy); err != nil {
+		t.Fatal(err)
+	}
+	// The previous-format record fills no bucket's bound ...
+	if err := PrepareStagingRelease(ctx, js, bucket, session, "0123456789ABCDEFGHJKM2"); err != nil {
+		t.Fatalf("previous-format record was counted: %v", err)
+	}
+	// ... and this bucket's durable sweep neither replays nor clears it.
+	for _, id := range []string{"0123456789ABCDEFGHJKM1", "0123456789ABCDEFGHJKM2"} {
+		if err := releaseStagingClaimObject(ctx, js, bucket, session, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count, err := RetryStagingReleases(ctx, js, bucket); err != nil || count != 0 {
+		t.Fatalf("bucket-scoped sweep = %d, %v; want 0, no error", count, err)
+	}
+	if _, err := kv.Get(ctx, legacyKey); err != nil {
+		t.Fatalf("the sweep replayed a previous-format record: %v", err)
 	}
 }

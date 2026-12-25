@@ -151,6 +151,15 @@ live-upload rule. Operators can tune these values without changing code:
 Keep the stage ceiling above expected concurrent claims times
 `STAGING_MAX_BYTES`. `WORKSPACE_TTL` applies to finalized ws data, not staging.
 
+The per-bucket pending-release backlog is bounded at 4096 durable intents: a
+Delete or finalize that cannot record its release intent is refused with the
+retryable `natsx: staging release backlog is full` rather than proceeding
+with no durable retry key, so a stuck refusal redelivers once the sweep has
+drained the backlog. The bound is deliberately soft and unsynchronized: it may
+briefly be exceeded by the number of concurrent finalizers, because it guards
+against unbounded growth rather than an exact quota. There is deliberately no
+CAS counter on that path.
+
 ## G-NATS-1 residuals until per-session credentials (2027-02-15)
 
 The staging quarantine is in force: nodes publish chunks only to `stage-<tenant>`,
