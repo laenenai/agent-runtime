@@ -288,12 +288,17 @@ type stagingPendingReleaseRecord struct {
 	PurgeChunks bool   `json:"purge_chunks,omitempty"`
 }
 
-// releaseStagingClaimObject is idempotent for one claim tag and object ID. The
-// pending-release intent is recorded before the first release mutation and
-// cleared only after the release fully succeeds: a crash in between leaves a
-// durable retry key the sweep replays — replaying the release is a no-op —
-// instead of leaking claim quota for good. A failure that leaves the intent in
-// place is returned as is, so the caller retries or the sweep does.
+// maxPendingStagingReleases bounds one bucket's durable pending-release
+// records. Tests shorten this package default; production never changes it.
+var maxPendingStagingReleases = 4096
+
+// ErrStagingReleaseBacklog refuses a new release intent — the Delete or
+// finalize whose quota release needs one — once its bucket already holds
+// maxPendingStagingReleases durable intents. It is transient, 503-class: the
+// caller retries once the sweep has drained the backlog. It carries no
+// bucket, session or object id.
+var ErrStagingReleaseBacklog = errors.New("natsx: staging release backlog is full")
+
 // releaseStagingClaimObject is idempotent for one claim tag and object ID. The
 // pending-release intent is recorded before the first release mutation and
 // cleared only after the release fully succeeds: a crash in between leaves a
@@ -306,7 +311,7 @@ func releaseStagingClaimObject(ctx context.Context, js jetstream.JetStream, buck
 		return err
 	}
 	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
-	if err := putStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
+	if err := recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
 		Bucket: bucket, Session: session, ID: id,
 	}); err != nil {
 		return err
@@ -346,6 +351,66 @@ func putStagingPendingRelease(ctx context.Context, kv jetstream.KeyValue, key st
 	return nil
 }
 
+// recordStagingPendingRelease durably writes one release intent. An intent
+// whose record already exists is an idempotent replay: overwriting it never
+// grows the backlog, so the sweep can always drain one. Only a new intent is
+// subject to the per-bucket bound, and beyond it the operation is refused
+// with ErrStagingReleaseBacklog rather than proceeding with no durable
+// intent. Two callers racing past the count may overshoot the bound by the
+// width of that race; the bound guards against unbounded growth, not an
+// exact quota.
+func recordStagingPendingRelease(ctx context.Context, kv jetstream.KeyValue, key string, record stagingPendingReleaseRecord) error {
+	_, err := kv.Get(ctx, key)
+	switch {
+	case err == nil:
+		return putStagingPendingRelease(ctx, kv, key, record)
+	case !errors.Is(err, jetstream.ErrKeyNotFound):
+		return fmt.Errorf("natsx: read pending staging release: %w", err)
+	}
+	count, err := stagingPendingReleaseCount(ctx, kv, record.Bucket)
+	if err != nil {
+		return err
+	}
+	if count >= maxPendingStagingReleases {
+		return ErrStagingReleaseBacklog
+	}
+	return putStagingPendingRelease(ctx, kv, key, record)
+}
+
+// stagingPendingReleaseCount reads one bucket's durable pending-release
+// records. The keys are hashes, so counting per bucket means reading each
+// record; the backlog is bounded, so the scan is too.
+func stagingPendingReleaseCount(ctx context.Context, kv jetstream.KeyValue, bucket string) (int, error) {
+	keys, err := kv.Keys(ctx)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("natsx: list pending staging releases: %w", err)
+	}
+	count := 0
+	for _, key := range keys {
+		if !strings.HasPrefix(key, "pending-release.") {
+			continue
+		}
+		entry, err := kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("natsx: read pending staging release: %w", err)
+		}
+		var record stagingPendingReleaseRecord
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			return 0, fmt.Errorf("natsx: decode pending staging release: %w", err)
+		}
+		if record.Bucket == bucket {
+			count++
+		}
+	}
+	return count, nil
+}
+
 // PrepareStagingRelease durably records an authorized orphan retirement before
 // its destructive purge. The retry path rechecks finalization references.
 func PrepareStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, session, id string) error {
@@ -357,7 +422,7 @@ func PrepareStagingRelease(ctx context.Context, js jetstream.JetStream, bucket, 
 		return err
 	}
 	key := stagingStateKey("pending-release", bucket, session+"\x00"+id)
-	return putStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
+	return recordStagingPendingRelease(ctx, kv, key, stagingPendingReleaseRecord{
 		Bucket: bucket, Session: session, ID: id, PurgeChunks: true,
 	})
 }
