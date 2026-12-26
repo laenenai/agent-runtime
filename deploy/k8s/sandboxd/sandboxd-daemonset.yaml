@@ -57,7 +57,7 @@ spec:
                 optional: true
           env:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://openobserve.openobserve.svc.cluster.local:5080/api/default
+              value: https://openobserve.home.laenen.ai/api/default
             - name: OTEL_EXPORTER_OTLP_PROTOCOL
               value: http/protobuf
             - name: NATS_CA

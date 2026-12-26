@@ -94,6 +94,8 @@ This reflects today's heartbeat only; it is not a watchdog for the main daemon
 loop. The readiness sidecar uses the scoped `readiness-dev-1` identity, which
 can read only this node's heartbeat; the daemon separately uses `node-dev-1`.
 Only the main sandboxd container receives OTLP endpoint/protocol values
+(the public TLS endpoint `https://openobserve.home.laenen.ai/api/default`,
+because OpenObserve runs in a separate cluster on ms02 since 2026-12-26)
 and the optional Flux-owned `openobserve-otlp` Secret via `envFrom` (including
 `OTEL_EXPORTER_OTLP_HEADERS` when present). The procedure never creates,
 changes, deletes or logs that Secret.

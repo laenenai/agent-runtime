@@ -142,7 +142,7 @@ manifest=deploy/k8s/sandboxd/sandboxd-daemonset.yaml
 require_literal "$manifest" 'name: openobserve-otlp'
 require_literal "$manifest" 'optional: true'
 require_literal "$manifest" 'name: OTEL_EXPORTER_OTLP_ENDPOINT'
-require_literal "$manifest" 'value: http://openobserve.openobserve.svc.cluster.local:5080/api/default'
+require_literal "$manifest" 'value: https://openobserve.home.laenen.ai/api/default'
 require_literal "$manifest" 'name: OTEL_EXPORTER_OTLP_PROTOCOL'
 require_literal "$manifest" 'value: http/protobuf'
 require_literal "$manifest" 'value: readiness-dev-1'
