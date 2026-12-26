@@ -103,17 +103,12 @@ func newSecretCache(cfg secretCacheConfig, now func() time.Time) (*secretCache, 
 	client := cfg.Client
 	if client == nil {
 		var err error
+		// Provider credentials must never be exposed to an environment
+		// proxy: the shared builder's transport deliberately never uses one.
 		client, err = baoauth.NewHTTPClient(os.Getenv("OPENBAO_CACERT"), openBaoTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("toolgw: OpenBao HTTP client: %w", err)
 		}
-		// Provider credentials must never be exposed to an environment proxy;
-		// preserve toolgw's direct-transport guardrail around the shared builder.
-		transport, ok := client.Transport.(*http.Transport)
-		if !ok {
-			return nil, errors.New("toolgw: OpenBao HTTP client has unexpected transport")
-		}
-		transport.Proxy = nil
 	}
 	mount := cfg.Mount
 	if strings.TrimSpace(mount) == "" {
