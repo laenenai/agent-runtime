@@ -26,7 +26,10 @@ NATS match whole tokens, never a prefix inside a token.
   `$O.<B>.C.<nuid>` and `$O.<B>.M.<base64-name>`. Reads require the
   corresponding chunk/meta delivery subjects. Object writes can also use
   `CU(OBJ_<B>)`. A purge body names one chunk subject, but server permissions
-  cannot constrain that body.
+  cannot constrain that body. Every identity that writes through
+  `natsx.VerifiedPut` also needs `STREAM.MSG.GET.OBJ_<B>`: an unacknowledged
+  meta commit is resolved by a leader read, never a direct get, because a
+  lagging replica could make the writer purge a committed object.
 - Every identity subscribes only to `_INBOX.<identity>.>` for API replies plus
   the application subscriptions listed below. Inbox *publish* is not needed.
 
