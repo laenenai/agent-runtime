@@ -64,6 +64,12 @@ const (
 	// cancelled run still leaves no half-written object behind.
 	putVerifyCleanupTimeout = 10 * time.Second
 
+	// putVerifyResolveTimeout bounds the stream read that resolves an
+	// ambiguous meta commit. Like the cleanup bound it must survive the
+	// caller's context: a cancelled context may be the very reason the
+	// commit's acknowledgement was missed.
+	putVerifyResolveTimeout = 10 * time.Second
+
 	// verifiedChunkWindow bounds how many chunk publishes may be in flight
 	// before the writer waits for their acknowledgements. The window keeps
 	// a large object's publishes pipelined without letting the reply
@@ -279,16 +285,23 @@ func WithVerifiedRetire(retire func(ctx context.Context, previousNUID string) er
 //  3. the stored chunk count for the new NUID is verified against what the
 //     writer published, through one subject-filtered stream info;
 //  4. the meta is published — rollup, the same JSON shape as nats.go —
-//     under Nats-Expected-Last-Subject-Sequence set to the baseline, so a
-//     concurrent writer that commits first makes this write lose cleanly:
-//     its own chunks are purged and ErrPutConflict is returned, and the
-//     winner and the replaced version are left untouched;
+//     under Nats-Expected-Last-Subject-Sequence set to the baseline. An
+//     error or a missing reply on this publish is ambiguous — the server
+//     may have committed the meta and lost only the acknowledgement — so
+//     it is resolved against the stream before anything is purged: a meta
+//     that names this write's NUID committed, and the write continues to
+//     step 5; a meta that names another writer's, or none at all, proves
+//     this write's own meta did not commit (or lost a later race, in which
+//     case the winner has already retired the replaced version), so only
+//     this write's own chunks are purged and the original refusal is
+//     returned — ErrPutConflict when the server named the race. A stream
+//     that cannot answer purges nothing and returns a transient error;
 //  5. only after the new meta is committed is the replaced version retired
 //     (its chunk messages purged). A retire failure leaves garbage for the
 //     sweep, never data loss;
-//  6. on any failure before step 4 the write purges only its own new
-//     chunks. It never touches the meta (it never published one) and never
-//     another NUID's chunks.
+//  6. on any failure before the meta publish the write purges only its own
+//     new chunks. It never touches the meta (it never published one) and
+//     never another NUID's chunks.
 //
 // It returns the committed object's information — with a client-side
 // ModTime, exactly as nats.go's Put does — and the committed meta's stream
@@ -351,8 +364,9 @@ func VerifiedPut(ctx context.Context, js jetstream.JetStream, bucket string, met
 		return stream.Purge(cctx, jetstream.WithPurgeSubject(chunkSubj))
 	}
 	fail := func(perr error) (*jetstream.ObjectInfo, uint64, error) {
-		// Step 6: purge only this write's own chunks, never the meta
-		// (none was published) and never another NUID's.
+		// Step 6, for failures before the meta publish: purge only this
+		// write's own chunks, never the meta (none was published) and never
+		// another NUID's.
 		if cerr := purgeOwn(); cerr != nil {
 			perr = errors.Join(perr, fmt.Errorf("natsx: purge refused object chunks: %w", cerr))
 		}
@@ -395,8 +409,80 @@ func VerifiedPut(ctx context.Context, js jetstream.JetStream, bucket string, met
 		return fail(verr)
 	}
 
-	// Step 4: commit the meta under the compare-and-set. Losing it is a
-	// clean refusal: only this write's own chunks are purged.
+	// retireCommitted runs step 5 for a meta the stream proved committed
+	// at seq: the replaced version is retired only after the commit, and a
+	// retire failure leaves garbage for the sweep, never data loss — the
+	// new object is whole and readable either way.
+	retireCommitted := func(seq uint64) (*jetstream.ObjectInfo, uint64, error) {
+		if prevNUID != "" && ValidID(prevNUID) && prevNUID != newnuid {
+			retire := o.retire
+			if retire == nil {
+				retire = func(ctx context.Context, previousNUID string) error {
+					return stream.Purge(ctx, jetstream.WithPurgeSubject(objectChunkSubject(bucket, previousNUID)))
+				}
+			}
+			if rerr := retire(ctx, prevNUID); rerr != nil {
+				slog.Warn("natsx: retired object chunk cleanup failed; sweep will retry", "reason", "nats")
+			}
+		}
+		info.ModTime = time.Now().UTC() // This time is not actually the server's
+		return info, seq, nil
+	}
+
+	// resolveMetaCommit decides the meta publish's ambiguous failure — an
+	// error or a missing reply, either of which can hide a commit the
+	// server already made — from the stream itself, never from the
+	// failure: purging on the failure alone is how a committed object's
+	// only chunks were destroyed.
+	resolveMetaCommit := func(perr error) (*jetstream.ObjectInfo, uint64, error) {
+		// The caller's context may be the very reason the acknowledgement
+		// was missed, so the deciding read carries its own bound.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), putVerifyResolveTimeout)
+		defer cancel()
+		msg, rerr := stream.GetLastMsgForSubject(rctx, metaSubj)
+		if rerr != nil && !errors.Is(rerr, jetstream.ErrMsgNotFound) {
+			// The commit's outcome is unknown, so nothing is purged: a
+			// purge here could destroy a committed object's only chunks.
+			// The unretired chunks stay as garbage instead, bounded
+			// without the writer's help — the workspace and skill streams
+			// expire every message through their MaxAge TTL
+			// (WORKSPACE_TTL and SkillStoreRetention), and a staging
+			// bucket's orphan chunks, which no TTL covers, are purged by
+			// the sandbox backstop sweep. The error stays transient, so
+			// the redelivery retries.
+			return nil, 0, errors.Join(perr, fmt.Errorf("natsx: resolve object meta commit: %w", rerr))
+		}
+		if rerr == nil {
+			var current jetstream.ObjectInfo
+			if uerr := json.Unmarshal(msg.Data, &current); uerr != nil {
+				return nil, 0, errors.Join(perr, fmt.Errorf("natsx: resolve object meta commit: %w", uerr))
+			}
+			if current.NUID == newnuid {
+				// The meta names this write's NUID: the commit happened,
+				// only its acknowledgement was lost. Complete the write.
+				return retireCommitted(msg.Sequence)
+			}
+		}
+		// No meta at all, or another writer's: this write's meta did not
+		// commit — or it committed and lost a later race, in which case the
+		// winner's own retire has already replaced the previous version.
+		// Either way only this write's own chunks are garbage: purge them
+		// and surface the original refusal, the conflict when the server
+		// named one.
+		if cerr := purgeOwn(); cerr != nil {
+			perr = errors.Join(perr, fmt.Errorf("natsx: purge refused object chunks: %w", cerr))
+		}
+		if verifiedCASConflict(perr) {
+			return nil, 0, ErrPutConflict
+		}
+		return nil, 0, perr
+	}
+
+	// Step 4: commit the meta under the compare-and-set. Losing the race is
+	// a clean refusal — but only once the stream proves this write's meta
+	// did not commit: an error or a missing reply on this publish is
+	// ambiguous, and purging then would destroy the committed object's only
+	// chunks.
 	data, merr := json.Marshal(info)
 	if merr != nil {
 		return fail(fmt.Errorf("natsx: encode object meta: %w", merr))
@@ -406,36 +492,16 @@ func VerifiedPut(ctx context.Context, js jetstream.JetStream, bucket string, met
 	mm.Header.Set(jetstream.ExpectedLastSubjSeqHeader, strconv.FormatUint(prevSeq, 10))
 	mm.Data = data
 	if perr := pub.publish(ctx, mm); perr != nil {
-		return fail(perr)
+		return resolveMetaCommit(perr)
 	}
 	ack, derr := pub.drain(ctx)
 	if derr != nil {
-		if verifiedCASConflict(derr) {
-			return fail(ErrPutConflict)
-		}
-		return fail(derr)
+		return resolveMetaCommit(derr)
 	}
 	if ack == nil {
-		return fail(ErrPutUnacknowledged)
+		return resolveMetaCommit(ErrPutUnacknowledged)
 	}
-
-	// Step 5: retire the replaced version, only now that the new meta is
-	// committed. A retire failure leaves garbage for the sweep, never data
-	// loss — the new object is whole and readable either way.
-	if prevNUID != "" && ValidID(prevNUID) && prevNUID != newnuid {
-		retire := o.retire
-		if retire == nil {
-			retire = func(ctx context.Context, previousNUID string) error {
-				return stream.Purge(ctx, jetstream.WithPurgeSubject(objectChunkSubject(bucket, previousNUID)))
-			}
-		}
-		if rerr := retire(ctx, prevNUID); rerr != nil {
-			slog.Warn("natsx: retired object chunk cleanup failed; sweep will retry", "reason", "nats")
-		}
-	}
-
-	info.ModTime = time.Now().UTC() // This time is not actually the server's
-	return info, ack.Sequence, nil
+	return retireCommitted(ack.Sequence)
 }
 
 // verifiedUpdateMeta re-publishes one committed object's metadata — the same
