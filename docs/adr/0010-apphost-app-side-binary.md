@@ -1,6 +1,6 @@
 # ADR 0010: `apphost`, a separate binary on the app side of the trust boundary, for apps without their own backend
 
-- **Status:** Proposed
+- **Status:** Accepted (agent-runtime lead, 2026-12-26) on the owner's decisions of 2026-12-26
 - **Date:** 2026-12-26
 - **Decided by:** the owner, first-hand, 2026-12-26:
   - to the hdm lead: build the registry now as a separate service, supporting both modes;
@@ -28,6 +28,8 @@ The draft Architecture and API v1 decided one component per process and one bina
 ## Decision
 
 1. **A new binary, `apphost`,** in this repository: `cmd/apphost`, with its own release target and SBOM. `deploy/release/targets.txt` and `TestReleaseBuildExcludesDevTools` are updated with it.
+   - **Optional:** the runtime never needs `apphost` to start or to serve Kin.
+   - **Release:** it is built, signed and SBOM'd the same way as the other release binaries.
    - **Why it is an exception to O-1:** `apphost` is not a runtime component. It sits on the **app** side of the trust boundary and plays the role Kin plays for Kin.
    - In one process with the runtime, a runtime compromise would also be a registry compromise. That would merge the contract's two independent kill switches (§10) into one.
 2. **Public packages only.**
@@ -35,7 +37,7 @@ The draft Architecture and API v1 decided one component per process and one bina
      - the standard library;
      - its own `cmd/apphost/...` and `apphost/...` packages;
      - `sdk/go/...`, including `sdk/go/core/skillhash`, which moves there from `internal/skillhash` in this change;
-     - the generated contract code;
+     - the generated contract code from `sdk/go/gen` only, never the root `gen/go`. Linking both panics at init; `TestNoProtoRegisteredTwice` walks every package, and R1 adds an assertion that `cmd/apphost` is among the packages it checks;
      - named third-party modules.
    - It imports no `internal/...` package.
    - The runtime imports no `apphost` package.
@@ -47,18 +49,26 @@ The draft Architecture and API v1 decided one component per process and one bina
    - This meets the same-origin rule and the duplicate-origin and duplicate-audience refusals (`internal/appauth/registry.go` around L707–724) with no further contract change.
    - A conformance test runs two hosted apps. It shows that app A's credentials and call tokens are refused on app B's host.
 5. **Signing keys** (R3) stay in OpenBao transit: ES256, one key per hosted app, never exported. A test shows that `apphost` cannot sign for app A with app B's key.
-6. **Storage: Postgres** (sqlc and goose, per CONVENTIONS), with bundles in object storage.
+6. **Storage: Postgres**, following CONVENTIONS.md (sqlc and goose).
+   - The database belongs to `apphost` alone: no schema is shared with the runtime or anything else.
+   - Bundles are stored in object storage, in one SeaweedFS bucket per deployment.
+   - Bundles reach the runtime only through `apphost`'s `SkillDelivery` bundle GET. `apphost` serves a bundle only after recomputing its skill hash v1 and matching it to the approved version. There are no presigned URLs to the runtime.
    - Every registry key includes the issuer. Skills are keyed by (issuer, qualified name) and versions by (issuer, qualified name, skill hash v1).
    - `spc_`/`idn_` ids are unique only per issuer (C-1, ISS-1).
    - Revoking an issuer affects only that app (ISS-2).
-7. **No NATS, no Restate.** `apphost` talks to the runtime only over the contract. It has its own OpenBao policy and its own database.
-8. **Phases.**
+7. **Admin API authentication** (R1).
+   - Publish, approve and stop live on a separate admin listener. It is never on the per-app public vhosts.
+   - Each admin authenticates with a pinned client certificate, the same pattern as the operator API (ops.v1, S-2).
+   - Admin rights are keyed by issuer: an approver for app A cannot approve or stop for app B. A test proves the refusal.
+   - Publishing requires a bundle signature by an enrolled publisher key of that issuer. Unsigned bundles, unknown keys and another issuer's keys are refused.
+8. **No NATS, no Restate.** `apphost` talks to the runtime only over the contract. It has its own OpenBao policy and its own database.
+9. **Phases.**
    - **R1:** this ADR, the skeleton (settings, health, Postgres), and the registry: publish, approve and stop, the full `SkillDelivery` server and bundle GET. Conformance-tested against the contract and the skill hash v1 fixtures.
    - **R2:** the runtime's per-issuer `SkillDelivery` client. The agent-runtime lead builds it.
    - **R3:** issuer identity, device enrolment and the relay. It gets its own design review first, covering enrolment, streaming `WatchRun`, `mjti` bookkeeping and per-device rate limits.
    - **R4:** the mode-2 catalog API. This is Kin's call.
-9. **Logging.** Bundle names, publisher keys, search queries, tokens, URLs and user content are content: they are never logged, never put in errors and never put in telemetry attributes.
-10. **Who builds.** The hdm lead's workers build R1 and R3 on a branch in this repository. The agent-runtime lead reviews them and gates the merge with a fresh-reviewer pass, mutation checks and `mise run check`.
+10. **Logging.** Bundle names, publisher keys, search queries, tokens, URLs and user content are content: they are never logged, never put in errors and never put in telemetry attributes.
+11. **Who builds.** The hdm lead's workers build R1 and R3 on a branch in this repository. The agent-runtime lead reviews them and gates the merge with a fresh-reviewer pass, mutation checks and `mise run check`.
 
 ## Alternatives considered
 
