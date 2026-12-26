@@ -1,0 +1,10 @@
+# The operator registry for ops.v1.SwitchService (the kill switches). The
+# client-certificate pin is substituted in the apigw pod's stage-config init
+# container from the lab-pins Secret: the deploy script generates the
+# operator's client certificate, so the pin cannot be committed here.
+# RUNTIME_ENV=production on the gateway refuses an unpinned operator, and the
+# loopback no-certificate rule is closed.
+operators:
+  - name: lab-lead
+    platform_admin: true
+    client_cert_sha256: "@OPERATOR_CLIENT_CERT_SHA256@"

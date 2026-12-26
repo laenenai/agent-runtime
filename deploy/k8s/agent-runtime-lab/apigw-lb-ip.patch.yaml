@@ -1,0 +1,12 @@
+# TODO(homelab): the LoadBalancer address is UNCONFIRMED. How the PN55 assigns
+# Service LoadBalancer IPs is not known in this repository: confirm
+# 192.168.10.253 with the homelab session before the first deploy.
+# This patch is the one place the address appears; nothing else in the lab may
+# name it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+spec:
+  loadBalancerIP: 192.168.10.253

@@ -1,0 +1,64 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The agent-runtime-lab namespace is homelab Flux territory: this kustomization
+# ships no Namespace object and no RBAC binding. It creates exactly the two
+# ServiceAccounts in serviceaccounts.yaml and references the Secrets and the
+# openbao-ca ConfigMap the deploy script and the homelab own.
+namespace: agent-runtime-lab
+generatorOptions:
+  disableNameSuffixHash: true
+resources:
+  - serviceaccounts.yaml
+  - restate-statefulset.yaml
+  - runtime-deployment.yaml
+  - apigw-deployment.yaml
+  - toolsd-deployment.yaml
+  - toolgw-deployment.yaml
+  - apply-issuers-job.yaml
+  - apply-tools-job.yaml
+  - register-restate-job.yaml
+configMapGenerator:
+  - name: issuers
+    files:
+      - issuers.yaml
+  - name: tool-providers
+    files:
+      - tool-providers.yaml
+  - name: operators
+    files:
+      - operators.yaml
+  - name: skills
+    # Byte-for-byte copies of the example skills, so `kubectl kustomize
+    # deploy/k8s/agent-runtime-lab` renders without load-restriction flags.
+    # scripts/lab_scripts_test.sh fails when a copy drifts from
+    # skills/examples; refresh the copy consciously.
+    files:
+      - html-report-SKILL.md=skills/html-report/SKILL.md
+      - html-report-assets-report.html.j2=skills/html-report/assets/report.html.j2
+      - data-analyst-SKILL.md=skills/data-analyst/SKILL.md
+      - data-analyst-scripts-profile.py=skills/data-analyst/scripts/profile.py
+      - doc-converter-SKILL.md=skills/doc-converter/SKILL.md
+      - doc-converter-scripts-convert.py=skills/doc-converter/scripts/convert.py
+      - pdf-translate-SKILL.md=skills/pdf-translate/SKILL.md
+      - pdf-translate-scripts-assemble.py=skills/pdf-translate/scripts/assemble.py
+      - pdf-translate-scripts-pdf2md.py=skills/pdf-translate/scripts/pdf2md.py
+patches:
+  # The LoadBalancer address lives in this patch and nowhere else.
+  - path: apigw-lb-ip.patch.yaml
+# The digest pins below are rewritten by scripts/lab-runtime-build-push.sh
+# after a build. Until then these placeholders are exactly what labguards
+# refuses to deploy ("image is not digest-pinned"): run the build script
+# first, commit its result, then deploy.
+images:
+  - name: zot.home.laenen.ai/agent-runtime/runtime:lab-r0
+    digest: sha256:build-first
+  - name: zot.home.laenen.ai/agent-runtime/apigw:lab-r0
+    digest: sha256:build-first
+  - name: zot.home.laenen.ai/agent-runtime/toolsd:lab-r0
+    digest: sha256:build-first
+  - name: zot.home.laenen.ai/agent-runtime/toolgw:lab-r0
+    digest: sha256:build-first
+  - name: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0
+    digest: sha256:build-first
+  - name: zot.home.laenen.ai/agent-runtime/restate:1.8.1
+    digest: sha256:build-first

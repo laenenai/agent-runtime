@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title|e }}</title>
+<style>
+  :root {
+    --ink: #111827;
+    --muted: #4b5563;
+    --line: #d1d5db;
+    --panel: #f8fafc;
+    --accent: #2563eb;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    padding: 2.5rem 1.5rem;
+    color: var(--ink);
+    background: #ffffff;
+    font-family: "Liberation Sans", "DejaVu Sans", Arial, sans-serif;
+    font-size: 15px;
+    line-height: 1.55;
+  }
+  main { max-width: 60rem; margin: 0 auto; }
+  header { border-bottom: 3px solid var(--accent); padding-bottom: 1rem; margin-bottom: 1.5rem; }
+  h1 { margin: 0 0 .25rem; font-size: 2rem; line-height: 1.15; letter-spacing: -.01em; }
+  .subtitle { margin: 0; color: var(--muted); font-size: 1.05rem; }
+  .meta { margin: .65rem 0 0; color: var(--muted); font-size: .85rem; }
+  .summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+    gap: .75rem;
+    margin: 0 0 2rem;
+    padding: 0;
+    list-style: none;
+  }
+  .summary li { background: var(--panel); border: 1px solid var(--line); border-radius: .5rem; padding: .85rem 1rem; }
+  .summary .label { display: block; color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
+  .summary .value { display: block; font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .summary .note { display: block; color: var(--muted); font-size: .8rem; }
+  section { margin: 0 0 2.25rem; }
+  section h2 { font-size: 1.15rem; margin: 0 0 .35rem; }
+  section .note { margin: 0 0 .75rem; color: var(--muted); }
+  figure { margin: 0 0 .75rem; }
+  figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: .5rem; }
+  figcaption { margin-top: .4rem; color: var(--muted); font-size: .8rem; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  caption { caption-side: bottom; padding-top: .4rem; color: var(--muted); font-size: .8rem; text-align: left; }
+  th, td { padding: .45rem .6rem; border-bottom: 1px solid var(--line); text-align: left; }
+  thead th { background: var(--panel); font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
+  tbody tr:nth-child(even) { background: #fbfdff; }
+  footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
+  @page { size: A4; margin: 16mm; }
+  @media print {
+    body { padding: 0; font-size: 12px; }
+    main { max-width: none; }
+    section, figure, table { break-inside: avoid; }
+    a { color: inherit; text-decoration: none; }
+  }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>{{ title|e }}</h1>
+    {% if subtitle %}<p class="subtitle">{{ subtitle|e }}</p>{% endif %}
+    {% if generated_at %}<p class="meta">Generated {{ generated_at|e }}</p>{% endif %}
+  </header>
+
+  {% if summary %}
+  <ul class="summary">
+    {% for item in summary %}
+    <li>
+      <span class="label">{{ item.label|e }}</span>
+      <span class="value">{{ item.value|e }}</span>
+      {% if item.note %}<span class="note">{{ item.note|e }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  {% for section in sections %}
+  <section>
+    <h2>{{ section.title|e }}</h2>
+    {% if section.note %}<p class="note">{{ section.note|e }}</p>{% endif %}
+    {% if section.chart %}
+    <figure>
+      <img src="{{ section.chart.data_uri|e }}" alt="{{ section.chart.alt|e }}">
+      {% if section.chart.caption %}<figcaption>{{ section.chart.caption|e }}</figcaption>{% endif %}
+    </figure>
+    {% endif %}
+    {% if section.table %}
+    <table>
+      {% if section.table.caption %}<caption>{{ section.table.caption|e }}</caption>{% endif %}
+      <thead>
+        <tr>{% for column in section.table.columns %}<th scope="col">{{ column|e }}</th>{% endfor %}</tr>
+      </thead>
+      <tbody>
+        {% for row in section.table.rows %}
+        <tr>{% for cell in row %}<td>{{ cell|e }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+  {% endfor %}
+
+  {% if footer %}<footer>{{ footer|e }}</footer>{% endif %}
+</main>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# The lab test app's issuer entry, applied to the issuers KV bucket by the
+# apply-issuers Job (artctl is the only writer). The litellm_key_ref keeps the
+# stable logical reference model-keys/lab-app; the physical OpenBao mount
+# (ar-model-keys) comes from the runtime's OPENBAO_MODEL_KEYS_MOUNT.
+#
+# The client-certificate pin is substituted at apply time from the lab-pins
+# Secret: the deploy script generates the certificate, so its hash cannot be
+# committed. The placeholder text below would fail production validation if a
+# substitution ever broke, and nothing would be written.
+deployment_id: agent-runtime:lab
+issuers:
+  - iss: https://lab-app.agent-runtime.home.laenen.ai
+    name: lab-app
+    jwks_url: https://lab-app.agent-runtime.home.laenen.ai/.well-known/jwks.json
+    litellm_key_ref: model-keys/lab-app
+    client_cert_sha256: "@LAB_APP_CLIENT_CERT_SHA256@"

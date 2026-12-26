@@ -1,0 +1,100 @@
+# One-shot: apply the toolsd provider record to the tool_providers KV bucket
+# the runtime's EnsureStreams created, so toolgw can serve the runtime's MCP
+# tools. artctl runs as artctl (CORE) plus artctl-keys (KEYS), because the
+# grants are validated against the issuer registry first.
+#
+# RUNTIME_ENV is deliberately development: the toolsd provider is marked
+# dev:true because it is plain http inside the cluster network, and provider
+# validation refuses dev entries in production mode. No DEV_AUTH or
+# OPENBAO_TOKEN is involved.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: apply-tools
+  namespace: agent-runtime-lab
+  labels:
+    app.kubernetes.io/name: apply-tools
+    app.kubernetes.io/part-of: agent-runtime
+spec:
+  suspend: true
+  backoffLimit: 4
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: apply-tools
+        app.kubernetes.io/part-of: agent-runtime
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: apply
+          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/artctl"]
+          args:
+            - tools
+            - apply
+            - -f
+            - /etc/lab/tool-providers/tool-providers.yaml
+            - --confirm
+          env:
+            - name: RUNTIME_ENV
+              value: development
+            - name: NATS_URL
+              value: tls://nats.sandboxd-lab.svc:4222
+            - name: NATS_CA
+              value: /etc/agent-runtime/nats/ca.pem
+            - name: NATS_USER
+              value: artctl
+            - name: NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_ARTCTL_PASSWORD
+            - name: KEYS_NATS_USER
+              value: artctl-keys
+            - name: KEYS_NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_ARTCTL_KEYS_PASSWORD
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: tool-providers
+              mountPath: /etc/lab/tool-providers
+              readOnly: true
+            - name: nats-ca
+              mountPath: /etc/agent-runtime/nats
+              readOnly: true
+      volumes:
+        - name: tool-providers
+          configMap:
+            name: tool-providers
+            items:
+              - key: tool-providers.yaml
+                path: tool-providers.yaml
+        - name: nats-ca
+          secret:
+            secretName: nats-ca
+            items:
+              - key: ca.pem
+                path: ca.pem

@@ -1,0 +1,55 @@
+# One-shot: register the runtime endpoint with the Restate admin API, the
+# cluster-side form of deploy/dev/register.sh. Runs after the runtime
+# Deployment reports ready; the deploy script unsuspends it in that order.
+# force makes the registration idempotent across redeploys.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: register-restate
+  namespace: agent-runtime-lab
+  labels:
+    app.kubernetes.io/name: register-restate
+    app.kubernetes.io/part-of: agent-runtime
+spec:
+  suspend: true
+  backoffLimit: 4
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: register-restate
+        app.kubernetes.io/part-of: agent-runtime
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: register
+          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              curl --fail --silent --show-error --request POST \
+                --header 'content-type: application/json' \
+                --data '{"uri":"http://runtime:9080","force":true,"use_http_11":true}' \
+                http://restate:9070/deployments
+              curl --fail --silent --show-error http://restate:9070/deployments
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi

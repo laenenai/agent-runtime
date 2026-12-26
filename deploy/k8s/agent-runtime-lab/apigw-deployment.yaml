@@ -1,0 +1,261 @@
+# cmd/apigw: the public Connect gateway. It terminates TLS itself on 8088; the
+# LoadBalancer Service passes 443 through (the IP patch carries the address).
+#
+# RUNTIME_ENV=production: TLS is mandatory, every operator in OPERATORS_FILE
+# must pin a client certificate, and every issuer entry needs a
+# client_cert_sha256. The operator pin and the lab-app issuer pin name
+# certificates scripts/lab-runtime-deploy.sh generates at deploy time, so the
+# operators file is assembled in the stage-config init container and the
+# issuers pin is injected by the apply-issuers Job.
+apiVersion: v1
+kind: Service
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+  labels:
+    app.kubernetes.io/name: apigw
+    app.kubernetes.io/part-of: agent-runtime
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: apigw
+    app.kubernetes.io/part-of: agent-runtime
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8088
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+  labels:
+    app.kubernetes.io/name: apigw
+    app.kubernetes.io/part-of: agent-runtime
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apigw
+      app.kubernetes.io/part-of: agent-runtime
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: apigw
+        app.kubernetes.io/part-of: agent-runtime
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: stage-config
+          image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              sed "s/@OPERATOR_CLIENT_CERT_SHA256@/${OPERATOR_CLIENT_CERT_SHA256:?}/" \
+                /operators-src/operators.yaml > /lab-config/operators.yaml
+              install -m 0600 /secrets/caller/caller-apigw.pem /etc/agent-runtime/keys/caller-apigw.pem
+              install -m 0600 /secrets/tool/tool-signing.pem /etc/agent-runtime/keys/tool-signing.pem
+          env:
+            - name: OPERATOR_CLIENT_CERT_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: lab-pins
+                  key: operator_client_cert_sha256
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: operators-src
+              mountPath: /operators-src
+              readOnly: true
+            - name: caller-key-src
+              mountPath: /secrets/caller
+              readOnly: true
+            - name: tool-key-src
+              mountPath: /secrets/tool
+              readOnly: true
+            - name: lab-config
+              mountPath: /lab-config
+            - name: keys
+              mountPath: /etc/agent-runtime/keys
+      containers:
+        - name: apigw
+          image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/apigw"]
+          env:
+            - name: LISTEN
+              value: ":8088"
+            - name: RUNTIME_ENV
+              value: production
+            - name: DEPLOYMENT_ID
+              value: agent-runtime:lab
+            - name: SERVICE_VERSION
+              value: lab-r0
+            - name: APIGW_TLS_CERT_FILE
+              value: /etc/agent-runtime/apigw/tls.crt
+            - name: APIGW_TLS_KEY_FILE
+              value: /etc/agent-runtime/apigw/tls.key
+            - name: APIGW_CLIENT_CA_FILE
+              value: /etc/agent-runtime/apigw/ca.crt
+            - name: RESTATE_INGRESS
+              value: http://restate:8080
+            # The lab test app's issuer: the same entry the apply-issuers Job
+            # writes to the issuers bucket. https is required because DEV_AUTH
+            # is never set in this lab.
+            - name: APP_JWKS_URL
+              value: https://lab-app.agent-runtime.home.laenen.ai/.well-known/jwks.json
+            - name: APP_ISSUER
+              value: https://lab-app.agent-runtime.home.laenen.ai
+            # Presence of ISSUERS_FILE (with DEPLOYMENT_ID) enables the App
+            # thread path and loads the issuer registry from NATS KV.
+            - name: ISSUERS_FILE
+              value: /etc/agent-runtime/issuers/issuers.yaml
+            - name: OPERATORS_FILE
+              value: /lab-config/operators.yaml
+            - name: TOOL_SIGNING_KEY_FILE
+              value: /etc/agent-runtime/keys/tool-signing.pem
+            - name: CALLER_SIGNING_KEY_FILE
+              value: /etc/agent-runtime/keys/caller-apigw.pem
+            - name: CALLER_SIGNING_KID
+              value: lab-apigw-1
+            - name: MODELS
+              value: qwen3.6-35b,qwen3.6-35b-extract
+            - name: MODEL_CLASSES
+              value: qwen3.6-35b=local,qwen3.6-35b-extract=local
+            - name: NATS_URL
+              value: tls://nats.sandboxd-lab.svc:4222
+            - name: NATS_CA
+              value: /etc/agent-runtime/nats/ca.pem
+            - name: NATS_USER
+              value: apigw
+            - name: NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_APIGW_PASSWORD
+            - name: KEYS_NATS_USER
+              value: gateway-keys
+            - name: KEYS_NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_GATEWAY_KEYS_PASSWORD
+            # TODO(observability): OTLP stays disabled; see
+            # runtime-deployment.yaml.
+          ports:
+            - name: https
+              containerPort: 8088
+          readinessProbe:
+            # /docs is the gateway's unauthenticated endpoint; the TLS
+            # listener is up once it answers.
+            httpGet:
+              path: /docs
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /docs
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: apigw-tls
+              mountPath: /etc/agent-runtime/apigw
+              readOnly: true
+            - name: issuers
+              mountPath: /etc/agent-runtime/issuers
+              readOnly: true
+            - name: lab-config
+              mountPath: /lab-config
+              readOnly: true
+            - name: keys
+              mountPath: /etc/agent-runtime/keys
+              readOnly: true
+            - name: nats-ca
+              mountPath: /etc/agent-runtime/nats
+              readOnly: true
+      volumes:
+        - name: keys
+          emptyDir:
+            medium: Memory
+        - name: lab-config
+          emptyDir:
+            medium: Memory
+        - name: apigw-tls
+          secret:
+            secretName: apigw-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              - key: ca.crt
+                path: ca.crt
+        - name: issuers
+          configMap:
+            name: issuers
+            items:
+              - key: issuers.yaml
+                path: issuers.yaml
+        - name: operators-src
+          configMap:
+            name: operators
+            items:
+              - key: operators.yaml
+                path: operators.yaml
+        - name: caller-key-src
+          secret:
+            secretName: caller-keys-apigw
+            items:
+              - key: caller-apigw.pem
+                path: caller-apigw.pem
+        - name: tool-key-src
+          secret:
+            secretName: tool-signing-key
+            items:
+              - key: tool-signing.pem
+                path: tool-signing.pem
+        - name: nats-ca
+          secret:
+            secretName: nats-ca
+            items:
+              - key: ca.pem
+                path: ca.pem

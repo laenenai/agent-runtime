@@ -1,0 +1,19 @@
+# Tool providers for toolgw (schema v1), applied to the tool_providers KV
+# bucket by the apply-tools Job. The one provider is our own toolsd: plain
+# http inside the cluster network, so the record is dev-marked (toolgw's
+# upstream dialer allows private cluster addresses; loopback stays refused).
+# No secret appears here: runtime_token auth forwards the runtime's own tool
+# token, which toolsd verifies against the runtime's JWKS.
+version: 1
+providers:
+  - name: toolsd
+    endpoint: http://toolsd:13002/mcp
+    dev: true
+    auth:
+      mode: runtime_token
+    default_policy: {risk: read, approval: none}
+    timeout: 15s
+    max_response_bytes: 262144
+    rate_limit: {per_second: 20, burst: 40}
+    grants:
+      - {app: local, tenants: ["*"]}
