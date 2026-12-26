@@ -138,6 +138,165 @@ elif ! mise exec -- go run ./scripts/labguards manifest "$test_work/rendered.yam
   err 'raw or rendered lab manifests violate their structural invariants'
 fi
 
+# ---------------------------------------------------------------- runtime lab
+runtime_lab_dir=deploy/k8s/agent-runtime-lab
+runtime_build=scripts/lab-runtime-build-push.sh
+runtime_deploy=scripts/lab-runtime-deploy.sh
+runtime_lab_manifest="$test_work/runtime-lab-rendered.yaml"
+if ! kubectl kustomize "$runtime_lab_dir" > "$runtime_lab_manifest"; then
+  err 'could not render the runtime-lab manifests'
+else
+  guard_out="$test_work/runtime-lab-guard.out"
+  if mise exec -- go run ./scripts/labguards manifest "$runtime_lab_manifest" "$runtime_lab_dir" > "$guard_out" 2>&1; then
+    # A passing guard means real digests are committed: nothing more to probe.
+    :
+  elif [ -s build/lab/runtime-image-digests.env ]; then
+    err 'raw or rendered runtime-lab manifests violate their structural invariants while build state exists'
+  else
+    # Before the first build the committed kustomization holds placeholders:
+    # the guard must refuse them, and every violation must be an undigested
+    # image (the trailing "exit status 1" is go run's own trailer, not a
+    # violation). Anything else is a real violation.
+    digest_lines="$(grep 'image is not digest-pinned' "$guard_out" || true)"
+    other_lines="$(grep -v 'image is not digest-pinned' "$guard_out" | grep -v '^exit status ' || true)"
+    if [ -z "$digest_lines" ] || [ -n "$other_lines" ]; then
+      err 'raw or rendered runtime-lab manifests violate invariants beyond the unbuilt placeholder digests'
+    fi
+  fi
+fi
+
+# The textual bans cover the generator inputs and the kustomization, which the
+# guard's object audit never parses as raw files.
+while IFS= read -r file; do
+  # Comment lines are stripped first: the bans are about references and
+  # values, and the manifests legitimately explain the ban in comments.
+  for text in 'OPENBAO_TOKEN' 'DEV_AUTH' ':latest' 'namespace: sandboxd-lab' 'openobserve-otlp'; do
+    if grep -v '^[[:space:]]*#' "$file" | grep -Fq -- "$text"; then
+      err "$file must not contain: $text"
+    fi
+  done
+done < <(find "$runtime_lab_dir" -type f \( -name '*.yaml' -o -name '*.yml' \) ! -path '*/skills/*')
+
+# The vendored skills must be byte-for-byte copies of the examples; a drift is
+# a stale ConfigMap, so refresh the copy consciously.
+while IFS= read -r pair; do
+  [ -n "$pair" ] || continue
+  from="${pair%%=*}"
+  to="${pair#*=}"
+  if ! cmp -s "skills/examples/$from" "$runtime_lab_dir/skills/$to"; then
+    err "$runtime_lab_dir/skills/$to differs from skills/examples/$from; refresh the vendored copy"
+  fi
+done <<'EOF'
+html-report/SKILL.md=html-report/SKILL.md
+html-report/assets/report.html.j2=html-report/assets/report.html.j2
+data-analyst/SKILL.md=data-analyst/SKILL.md
+data-analyst/scripts/profile.py=data-analyst/scripts/profile.py
+doc-converter/SKILL.md=doc-converter/SKILL.md
+doc-converter/scripts/convert.py=doc-converter/scripts/convert.py
+pdf-translate/SKILL.md=pdf-translate/SKILL.md
+pdf-translate/scripts/assemble.py=pdf-translate/scripts/assemble.py
+pdf-translate/scripts/pdf2md.py=pdf-translate/scripts/pdf2md.py
+EOF
+
+# The LoadBalancer address lives in exactly one file: the kustomize patch.
+lb_ip_files="$(grep -rlF '192.168.10.253' "$runtime_lab_dir" || true)"
+if [ "$lb_ip_files" != "$runtime_lab_dir/apigw-lb-ip.patch.yaml" ]; then
+  err 'the LoadBalancer IP must appear in exactly one file: apigw-lb-ip.patch.yaml'
+fi
+
+for text in \
+  'namespace: agent-runtime-lab' \
+  'TODO(homelab)' \
+  'loadBalancerIP: 192.168.10.253' \
+  'the homelab session' \
+  'one place the address appears'; do
+  require_literal "$runtime_lab_dir/apigw-lb-ip.patch.yaml" "$text"
+done
+
+for text in \
+  'lab_timeout_init' \
+  '--builder pn55-lab' \
+  '--platform linux/amd64' \
+  'image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' \
+  'namespace=sandboxd-lab,replicas=1,rootless=false,nodeselector=kin.sandbox=true,requests.cpu=500m,requests.memory=2Gi,limits.cpu=4,limits.memory=8Gi' \
+  '--buildkitd-config deploy/k8s/sandboxd/buildkitd.toml' \
+  'get deployment pn55-lab0 -o json' \
+  'applied-buildkit-config.sha256' \
+  '--target runtime-image' \
+  '--target apigw-image' \
+  '--target toolsd-image' \
+  '--target toolgw-image' \
+  '--target ops-image' \
+  '-f "$manifests/restate.Dockerfile" -t "$registry/restate:1.8.1"' \
+  'runtime-image-digests.env' \
+  'RUNTIME_IMAGE=' \
+  'APIGW_IMAGE=' \
+  'TOOLSD_IMAGE=' \
+  'TOOLGW_IMAGE=' \
+  'LAB_OPS_IMAGE=' \
+  'RESTATE_IMAGE=' \
+  '/^images:/{exit} {print}' \
+  '--push'; do
+  require_literal "$runtime_build" "$text"
+done
+for text in 'heavy-lock.sh' 'heavy_acquire' 'docker push' '--load' 'docker pull'; do
+  forbid_literal "$runtime_build" "$text"
+done
+
+# The deploy script: bounded steps, the pn55 kubeconfig, the derived NATS
+# credentials through pipes, the deploy parameter, and the deploy order.
+# shellcheck disable=SC2016
+for text in \
+  'lab_timeout_init' \
+  '--request-timeout=20s' \
+  'KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"' \
+  'namespace=agent-runtime-lab' \
+  'LITELLM_URL is required in the environment' \
+  'create_secret litellm-config' \
+  'get secret nats-tls -o json' \
+  'name: "nats-ca", namespace: $ns' \
+  'get secret nats-accounts -o json' \
+  'name: "nats-accounts", namespace: $ns' \
+  '"NATS_RUNTIME_PASSWORD", "NATS_RUNTIME_KEYS_PASSWORD", "NATS_RUNTIME_SKILLS_PASSWORD"' \
+  '"NATS_APIGW_PASSWORD", "NATS_GATEWAY_KEYS_PASSWORD", "NATS_TOOLGW_PASSWORD"' \
+  '"NATS_TOOLGW_KEYS_PASSWORD", "NATS_ARTCTL_PASSWORD", "NATS_ARTCTL_KEYS_PASSWORD"' \
+  'run scripts/lab-runtime-build-push.sh first' \
+  'mise exec -- go run ./scripts/labguards manifest' \
+  'delete job "$job" --ignore-not-found --wait=true' \
+  'rollout status statefulset/restate' \
+  'rollout status deployment/runtime' \
+  'rollout status deployment/apigw' \
+  'rollout status deployment/toolgw' \
+  'patch job "$1" --type=json' \
+  'wait --for=condition=complete "job/$1" --timeout=120s' \
+  'date -u +%Y-%m-%dT%H:%M:%SZ' \
+  'apply -f "$rendered"' \
+  'get statefulset,deployments,jobs,pods -o wide' \
+  'subjectAltName = DNS:agent-runtime.home.laenen.ai' \
+  'reusing the existing' \
+  'delete every member together to regenerate'; do
+  require_literal "$runtime_deploy" "$text"
+done
+for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '-o yaml" | cat' 'delete namespace' 'apply -f deploy/k8s/agent-runtime-lab/namespace'; do
+  forbid_literal "$runtime_deploy" "$text"
+done
+# The issuer and operator pins are deploy-time values: placeholders are the
+# committed form, and nothing may pre-fill them.
+require_literal "$runtime_lab_dir/issuers.yaml" 'client_cert_sha256: "@LAB_APP_CLIENT_CERT_SHA256@"'
+require_literal "$runtime_lab_dir/operators.yaml" 'client_cert_sha256: "@OPERATOR_CLIENT_CERT_SHA256@"'
+require_literal "$runtime_lab_dir/kustomization.yaml" 'digest: sha256:build-first'
+# No namespace object ships: the kustomization is the only place the namespace
+# is named for the set.
+for file in "$runtime_lab_dir"/[a-z]*.yaml; do
+  case "$file" in
+    */kustomization.yaml) continue ;;
+  esac
+  if grep -Fq 'kind: Namespace' "$file"; then
+    err "$file must not contain: kind: Namespace"
+  fi
+done
+
+
 manifest=deploy/k8s/sandboxd/sandboxd-daemonset.yaml
 require_literal "$manifest" 'name: openobserve-otlp'
 require_literal "$manifest" 'optional: true'
@@ -213,7 +372,7 @@ esac
 
 if ! mise exec -- go run ./scripts/labguards commands \
   scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh \
-  scripts/lab-finalize-measure.sh; then
+  scripts/lab-finalize-measure.sh scripts/lab-runtime-build-push.sh scripts/lab-runtime-deploy.sh; then
   err 'a kubectl, docker or buildx invocation lacks its own timeout'
 fi
 
