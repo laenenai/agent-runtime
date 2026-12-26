@@ -76,6 +76,18 @@ linters:
               desc: "artctl is the Go SDK reference app: sign with sdk/go/core's Signer"
             - pkg: github.com/laenenai/agent-runtime/internal/apigw
               desc: "artctl is the Go SDK reference app: call the gateway through sdk/go/client"
+        # apphost is on the app side of the trust boundary. It may use only
+        # public apphost packages, the SDK and named third-party modules.
+        apphost-public-only:
+          list-mode: lax
+          files:
+            - "**/cmd/apphost/**"
+            - "**/apphost/**"
+          deny:
+            - pkg: github.com/laenenai/agent-runtime/internal
+              desc: "apphost is app-side: use public apphost packages and the SDK, not runtime internals"
+            - pkg: github.com/laenenai/agent-runtime/gen/go
+              desc: "apphost uses sdk/go/gen, never the runtime's generated code"
   exclusions:
     rules:
       # panic is allowed only in the main package itself: files directly

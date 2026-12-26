@@ -1,0 +1,178 @@
+package config_test
+
+import (
+	"errors"
+	"os"
+	"strconv"
+	"testing"
+
+	"github.com/spf13/pflag"
+
+	"github.com/laenenai/agent-runtime/apphost/config"
+)
+
+type flagSpec struct {
+	name, env, def, envValue, flagValue string
+	get                                 func(*config.Settings) string
+}
+
+var flagSpecs = []flagSpec{
+	{name: "apps-file", env: "APPHOST_APPS_FILE", envValue: "env-apps.yaml", flagValue: "flag-apps.yaml", get: func(s *config.Settings) string { return s.AppsFile }},
+	{name: "admins-file", env: "APPHOST_ADMINS_FILE", envValue: "env-admins.yaml", flagValue: "flag-admins.yaml", get: func(s *config.Settings) string { return s.AdminsFile }},
+	{name: "database-url", env: "APPHOST_DATABASE_URL", envValue: "postgres://env.invalid/db", flagValue: "postgres://flag.invalid/db", get: func(s *config.Settings) string { return s.DatabaseURL.Reveal() }},
+	{name: "listen", env: "APPHOST_LISTEN", def: ":8443", envValue: "127.0.0.1:18443", flagValue: "127.0.0.1:28443", get: func(s *config.Settings) string { return s.Listen }},
+	{name: "admin-listen", env: "APPHOST_ADMIN_LISTEN", def: "127.0.0.1:9443", envValue: "127.0.0.1:19443", flagValue: "127.0.0.1:29443", get: func(s *config.Settings) string { return s.AdminListen }},
+	{name: "health-listen", env: "APPHOST_HEALTH_LISTEN", def: "127.0.0.1:9090", envValue: "127.0.0.1:19090", flagValue: "127.0.0.1:29090", get: func(s *config.Settings) string { return s.HealthListen }},
+	{name: "admin-tls-cert-file", env: "APPHOST_ADMIN_TLS_CERT_FILE", envValue: "env-admin.crt", flagValue: "flag-admin.crt", get: func(s *config.Settings) string { return s.AdminTLSCertFile }},
+	{name: "admin-tls-key-file", env: "APPHOST_ADMIN_TLS_KEY_FILE", envValue: "env-admin.key", flagValue: "flag-admin.key", get: func(s *config.Settings) string { return s.AdminTLSKeyFile }},
+	{name: "blob-backend", env: "APPHOST_BLOB_BACKEND", def: "s3", envValue: "fs", flagValue: "s3", get: func(s *config.Settings) string { return s.BlobBackend }},
+	{name: "blob-dir", env: "APPHOST_BLOB_DIR", envValue: "env-blobs", flagValue: "flag-blobs", get: func(s *config.Settings) string { return s.BlobDir }},
+	{name: "s3-endpoint", env: "APPHOST_S3_ENDPOINT", envValue: "env-s3.invalid", flagValue: "flag-s3.invalid", get: func(s *config.Settings) string { return s.S3Endpoint }},
+	{name: "s3-bucket", env: "APPHOST_S3_BUCKET", envValue: "env-bucket", flagValue: "flag-bucket", get: func(s *config.Settings) string { return s.S3Bucket }},
+	{name: "s3-region", env: "APPHOST_S3_REGION", envValue: "env-region", flagValue: "flag-region", get: func(s *config.Settings) string { return s.S3Region }},
+	{name: "s3-credentials-file", env: "APPHOST_S3_CREDENTIALS_FILE", envValue: "env-s3.json", flagValue: "flag-s3.json", get: func(s *config.Settings) string { return s.S3CredentialsFile }},
+	{name: "page-token-key-file", env: "APPHOST_PAGE_TOKEN_KEY_FILE", envValue: "env-page.key", flagValue: "flag-page.key", get: func(s *config.Settings) string { return s.PageTokenKeyFile }},
+	{name: "max-concurrent-bundles", env: "APPHOST_MAX_CONCURRENT_BUNDLES", def: "8", envValue: "9", flagValue: "10", get: func(s *config.Settings) string { return strconv.Itoa(s.MaxConcurrentBundles) }},
+	{name: "production", env: "APPHOST_PRODUCTION", def: "false", envValue: "true", flagValue: "false", get: func(s *config.Settings) string { return strconv.FormatBool(s.Production) }},
+	{name: "log-level", env: "APPHOST_LOG_LEVEL", def: "info", envValue: "debug", flagValue: "warn", get: func(s *config.Settings) string { return s.LogLevel }},
+}
+
+func unsetEnv(t *testing.T, key string) {
+	t.Helper()
+	old, present := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if present {
+			_ = os.Setenv(key, old)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
+func TestEveryFlagHasEnv(t *testing.T) {
+	if len(flagSpecs) != 18 {
+		t.Fatalf("specification table has %d entries, want exactly 18", len(flagSpecs))
+	}
+	for _, spec := range flagSpecs {
+		unsetEnv(t, spec.env)
+	}
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	config.Bind(fs)
+	got := map[string]bool{}
+	fs.VisitAll(func(flag *pflag.Flag) { got[flag.Name] = true })
+	if len(got) != len(flagSpecs) {
+		t.Errorf("registered flags = %v, want exactly the 18 flag/env pairs", got)
+	}
+	for _, spec := range flagSpecs {
+		if spec.env == "" {
+			t.Errorf("--%s has no paired environment variable", spec.name)
+		}
+		if !got[spec.name] {
+			t.Errorf("--%s (%s) is not registered", spec.name, spec.env)
+		}
+	}
+}
+
+func TestFlagOverridesEnvOverridesDefault(t *testing.T) {
+	for _, spec := range flagSpecs {
+		t.Run(spec.name, func(t *testing.T) {
+			t.Run("default", func(t *testing.T) {
+				unsetEnv(t, spec.env)
+				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+				settings := config.Bind(fs)
+				if err := fs.Parse(nil); err != nil {
+					t.Fatal(err)
+				}
+				if got := spec.get(settings); got != spec.def {
+					t.Errorf("default = %q, want %q", got, spec.def)
+				}
+			})
+			t.Run("environment", func(t *testing.T) {
+				t.Setenv(spec.env, spec.envValue)
+				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+				settings := config.Bind(fs)
+				if err := fs.Parse(nil); err != nil {
+					t.Fatal(err)
+				}
+				if got := spec.get(settings); got != spec.envValue {
+					t.Errorf("environment value = %q, want %q", got, spec.envValue)
+				}
+			})
+			t.Run("flag", func(t *testing.T) {
+				t.Setenv(spec.env, spec.envValue)
+				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+				settings := config.Bind(fs)
+				args := []string{"--" + spec.name, spec.flagValue}
+				if spec.name == "production" {
+					args = []string{"--production=" + spec.flagValue}
+				}
+				if err := fs.Parse(args); err != nil {
+					t.Fatal(err)
+				}
+				if got := spec.get(settings); got != spec.flagValue {
+					t.Errorf("flag value = %q, want %q (must override environment)", got, spec.flagValue)
+				}
+			})
+		})
+	}
+}
+
+func TestConfigValidate(t *testing.T) {
+	valid := config.Settings{
+		AppsFile: "apps.yaml", AdminsFile: "admins.yaml", BlobBackend: "s3",
+		MaxConcurrentBundles: 8,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid lab settings: %v", err)
+	}
+	production := valid
+	production.Production = true
+	production.PageTokenKeyFile = "page.key"
+	production.AdminTLSCertFile = "admin.crt"
+	production.AdminTLSKeyFile = "admin.key"
+	if err := production.Validate(); err != nil {
+		t.Fatalf("complete production settings: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*config.Settings)
+	}{
+		{name: "apps file required", mutate: func(s *config.Settings) { s.AppsFile = "" }},
+		{name: "admins file required", mutate: func(s *config.Settings) { s.AdminsFile = "" }},
+		{name: "blob backend", mutate: func(s *config.Settings) { s.BlobBackend = "disk" }},
+		{name: "positive bundle concurrency", mutate: func(s *config.Settings) { s.MaxConcurrentBundles = 0 }},
+		{name: "production s3 only", mutate: func(s *config.Settings) {
+			s.Production = true
+			s.BlobBackend = "fs"
+			s.PageTokenKeyFile = "page.key"
+			s.AdminTLSCertFile = "admin.crt"
+			s.AdminTLSKeyFile = "admin.key"
+		}},
+		{name: "production page key", mutate: func(s *config.Settings) {
+			s.Production = true
+			s.AdminTLSCertFile = "admin.crt"
+			s.AdminTLSKeyFile = "admin.key"
+		}},
+		{name: "production admin cert", mutate: func(s *config.Settings) {
+			s.Production = true
+			s.PageTokenKeyFile = "page.key"
+			s.AdminTLSKeyFile = "admin.key"
+		}},
+		{name: "production admin key", mutate: func(s *config.Settings) {
+			s.Production = true
+			s.PageTokenKeyFile = "page.key"
+			s.AdminTLSCertFile = "admin.crt"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := valid
+			tc.mutate(&settings)
+			if err := settings.Validate(); !errors.Is(err, config.ErrInvalidConfig) {
+				t.Errorf("Validate() error = %v, want ErrInvalidConfig", err)
+			}
+		})
+	}
+}

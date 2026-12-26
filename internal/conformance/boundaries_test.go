@@ -132,7 +132,7 @@ func TestReleaseBuildExcludesDevTools(t *testing.T) {
 		seen[line] = true
 		targets = append(targets, line)
 	}
-	want := []string{"agent-runtime", "artctl", "envd", "sandboxd"}
+	want := []string{"agent-runtime", "apphost", "artctl", "envd", "sandboxd"}
 	if len(targets) != len(want) {
 		t.Fatalf("release build list = %v, want exactly %v", targets, want)
 	}

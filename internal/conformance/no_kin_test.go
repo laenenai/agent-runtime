@@ -12,7 +12,7 @@ import (
 )
 
 // TestNoKinNamesInRuntime guards the no-alias rule: no Go identifier under
-// internal/ or cmd/ names Kin, and no string literal outside tests names Kin
+// internal/, apphost/ or cmd/ names Kin, and no string literal outside tests names Kin
 // except the app-chosen audience values contract §12.5 exempts. Test literals
 // are not scanned because they include the former typ values TestOldTypRefused
 // proves are refused. Comments are not parsed, so comments that cite contract
@@ -22,7 +22,7 @@ func TestNoKinNamesInRuntime(t *testing.T) {
 
 	root := filepath.Join("..", "..")
 	var violations []string
-	for _, dir := range []string{"internal", "cmd"} {
+	for _, dir := range []string{"internal", "apphost", "cmd"} {
 		base := filepath.Join(root, dir)
 		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {

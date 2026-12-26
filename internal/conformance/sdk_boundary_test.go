@@ -58,12 +58,16 @@ const (
 	sdkGen    = sdkModule + "/gen"
 )
 
-// sdkReferenceApp reports whether pkg is part of artctl's app side, the Go
-// SDK's reference app (cmd/artctl and internal/cli/...). Only it may use the
-// SDK beyond sdk/go/core.
+// sdkReferenceApp reports whether pkg is part of artctl's app side or apphost,
+// the two reference apps which may use the SDK client and generated code.
 func sdkReferenceApp(pkg string) bool {
 	const mod = "github.com/laenenai/agent-runtime/"
-	return pkg == mod+"cmd/artctl" || pkg == mod+"internal/cli" || strings.HasPrefix(pkg, mod+"internal/cli/")
+	return pkg == mod+"cmd/artctl" || pkg == mod+"internal/cli" || strings.HasPrefix(pkg, mod+"internal/cli/") || apphostPackage(pkg)
+}
+
+func apphostPackage(pkg string) bool {
+	const mod = "github.com/laenenai/agent-runtime/"
+	return pkg == mod+"cmd/apphost" || pkg == mod+"apphost" || strings.HasPrefix(pkg, mod+"apphost/")
 }
 
 // hasPrefixPath reports whether pkg is prefix or a package under it.
@@ -165,6 +169,81 @@ func protoFilesOfGenTree(t *testing.T, root, tree, importPrefix string) map[stri
 		t.Fatalf("scan the generated tree %s: %v", tree, err)
 	}
 	return out
+}
+
+// TestApphostImportsNoInternal proves apphost stays on the app side of the
+// trust boundary in both production and test dependency closures.
+func TestApphostImportsNoInternal(t *testing.T) {
+	const mod = "github.com/laenenai/agent-runtime/"
+	for pkg, closures := range listWithDeps(t, filepath.Join("..", "..")) {
+		if !apphostPackage(pkg) {
+			continue
+		}
+		for _, deps := range closures {
+			for _, dep := range deps {
+				if hasPrefixPath(dep, mod+"internal") || hasPrefixPath(dep, rootGen) {
+					t.Errorf("%s depends on runtime-only package %s", pkg, dep)
+				}
+			}
+		}
+	}
+}
+
+// TestNothingImportsApphost proves the app-side packages remain one-way: the
+// runtime cannot depend on apphost.
+func TestNothingImportsApphost(t *testing.T) {
+	const mod = "github.com/laenenai/agent-runtime/"
+	for pkg, closures := range listWithDeps(t, filepath.Join("..", "..")) {
+		if apphostPackage(pkg) {
+			continue
+		}
+		for _, deps := range closures {
+			for _, dep := range deps {
+				if hasPrefixPath(dep, mod+"apphost") {
+					t.Errorf("%s depends on app-side package %s", pkg, dep)
+				}
+			}
+		}
+	}
+}
+
+// TestNoProtoRegisteredTwiceCoversApphost proves the duplicate-proto guard
+// cannot silently stop covering apphost's main package.
+func TestNoProtoRegisteredTwiceCoversApphost(t *testing.T) {
+	const apphostMain = "github.com/laenenai/agent-runtime/cmd/apphost"
+	if _, ok := listWithDeps(t, filepath.Join("..", ".."))[apphostMain]; !ok {
+		t.Errorf("TestNoProtoRegisteredTwice dependency list has no %s package", apphostMain)
+	}
+}
+
+// TestOnlyConfigParsesYAML keeps direct YAML imports, including test-only
+// decoding, inside apphost/config and the command's configuration boundary.
+// Transitive dependencies on config itself are intentional.
+func TestOnlyConfigParsesYAML(t *testing.T) {
+	const mod = "github.com/laenenai/agent-runtime/"
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "list", "-test", "-f", "{{.ImportPath}}\t{{join .Imports \" \"}}\t{{join .TestImports \" \"}}\t{{join .XTestImports \" \"}}", "./...")
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list apphost direct imports: %v\n%s", err, out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.Split(line, "\t")
+		pkg, _, _ := strings.Cut(parts[0], " ")
+		pkg = strings.TrimSuffix(strings.TrimSuffix(pkg, ".test"), "_test")
+		if !apphostPackage(pkg) || pkg == mod+"apphost/config" || pkg == mod+"cmd/apphost" {
+			continue
+		}
+		for _, field := range parts[1:] {
+			for _, dep := range strings.Fields(field) {
+				if dep == "gopkg.in/yaml.v3" || hasPrefixPath(dep, "go.yaml.in/yaml") || hasPrefixPath(dep, "sigs.k8s.io/yaml") {
+					t.Errorf("%s directly imports YAML package %s; only apphost/config may parse YAML", pkg, dep)
+				}
+			}
+		}
+	}
 }
 
 // TestSkillhashDepsStayMinimal keeps the public skill hash implementation
