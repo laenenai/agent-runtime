@@ -126,6 +126,25 @@ func (c *Component) Settings() []settings.Setting {
 	}
 }
 
+// baoAuthConfig assembles the component's OpenBao configuration from the
+// environment and the component overrides. The component's own Production
+// flag marks the configuration production too, so static-token auth
+// triggers the S-14 warning on that flag alone even when RUNTIME_ENV does
+// not say production.
+func baoAuthConfig(cfg Config) baoauth.Config {
+	baoCfg := baoauth.ConfigFromEnv()
+	if cfg.OpenBaoAddress != "" {
+		baoCfg.Address = cfg.OpenBaoAddress
+	}
+	if cfg.OpenBaoToken != "" {
+		baoCfg.Token = cfg.OpenBaoToken
+	}
+	if cfg.Production {
+		baoCfg.Production = true
+	}
+	return baoCfg
+}
+
 // Start implements serve.Component. It opens the component's own NATS-backed
 // watchers and the MCP HTTP listener. Readiness is reported by /healthz and
 // /readyz; an invalid configuration fails start-up before a listener opens.
@@ -169,13 +188,7 @@ func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Runnin
 		cancel()
 		return nil, fmt.Errorf("toolgw: controls watcher: %w", err)
 	}
-	baoCfg := baoauth.ConfigFromEnv()
-	if c.cfg.OpenBaoAddress != "" {
-		baoCfg.Address = c.cfg.OpenBaoAddress
-	}
-	if c.cfg.OpenBaoToken != "" {
-		baoCfg.Token = c.cfg.OpenBaoToken
-	}
+	baoCfg := baoAuthConfig(c.cfg)
 	baoTokens := c.cfg.OpenBaoTokenSource
 	if baoTokens == nil && (baoCfg.Address != "" || baoCfg.Token != "" || baoCfg.Auth != "") {
 		baoTokens, err = baoauth.NewTokenSource(baoCfg)
