@@ -1,5 +1,5 @@
-// Package control is the operator client behind artctl's kill, resume and
-// controls commands. It parses the command line, builds the
+// Package control is the operator client behind artctl's control stop, resume
+// and list commands. It parses the command line, builds the
 // laenenai.agentruntime.ops.v1.SwitchService request and, for a stop, warns
 // when the reason looks like it contains a secret before anything is sent.
 //
@@ -58,17 +58,34 @@ type Dial func(baseURL string) Client
 // NewDial returns a Dial that talks to the ops endpoints over hc. The
 // generated client is the operator surface's and deliberately has no place in
 // the app SDK (design D3/D10), so the CLI wraps it here: artctl's app side
-// stays on sdk/go alone.
+// stays on sdk/go alone. The client speaks the Connect protocol's JSON codec:
+// an operator's requests are tiny, and a standard tool can read the wire when
+// an operator is debugging.
 func NewDial(hc *http.Client) Dial {
 	return func(base string) Client {
-		return opsv1connect.NewSwitchServiceClient(hc, base)
+		return opsv1connect.NewSwitchServiceClient(hc, base, connect.WithProtoJSON())
 	}
 }
 
-// Kill implements `artctl kill <kind> [name]`.
-func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Dial) error {
+// operatorCredentialHint names the fix when the gateway refuses the operator
+// credential: where the identity comes from in each environment. It never
+// repeats any credential or configuration value.
+const operatorCredentialHint = "the gateway did not accept the operator credential: in development run artctl on the same machine as the gateway (the loopback rule needs no certificate); in production present the pinned client certificate (set ARTCTL_CLIENT_CERT and ARTCTL_CLIENT_CERT_KEY, and pin its sha-256 in the gateway's OPERATORS_FILE)"
+
+// callError wraps one refused switch call. An unauthenticated answer keeps
+// the gateway's error and appends the one-line fix, so the operator sees
+// what to do instead of a bare refusal.
+func callError(command string, err error) error {
+	if connect.CodeOf(err) == connect.CodeUnauthenticated {
+		return fmt.Errorf("%s: %w\n%s", command, err, operatorCredentialHint)
+	}
+	return fmt.Errorf("%s: %w", command, err)
+}
+
+// Stop implements `artctl control stop <kind> [name]`.
+func Stop(ctx context.Context, cfg Config, args []string, out io.Writer, dial Dial) error {
 	positional, flags := splitArgs(args)
-	fs := newFlagSet("artctl kill", out)
+	fs := newFlagSet("artctl control stop", out)
 	common := registerCommon(fs, cfg)
 	reason := fs.String("reason", "", "why the switch is being set (required)")
 	ttl := fs.Duration("for", 0, "how long the switch lasts, e.g. 2h (default: no expiry)")
@@ -76,20 +93,20 @@ func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Di
 		return err
 	}
 
-	kind, name, err := parseTarget("kill", positional)
+	kind, name, err := parseTarget("control stop", positional)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(*reason) == "" {
-		return errors.New("kill: --reason is required")
+		return errors.New("control stop: --reason is required")
 	}
 	if *ttl < 0 || *ttl > maxStopDuration {
-		return errors.New("kill: --for must be between 0 and 30 days")
+		return errors.New("control stop: --for must be between 0 and 30 days")
 	}
 
 	base, tenant, issuer := common.values()
 	if err := validateTarget(kind, name, tenant, issuer); err != nil {
-		return fmt.Errorf("kill: %w", err)
+		return fmt.Errorf("control stop: %w", err)
 	}
 	if warning := SecretWarning(*reason); warning != "" {
 		_, _ = fmt.Fprintf(out, "warning: %s\n", warning)
@@ -105,29 +122,29 @@ func Kill(ctx context.Context, cfg Config, args []string, out io.Writer, dial Di
 		DurationSec: int64(*ttl / time.Second),
 	})
 	if _, err := client.Stop(ctx, req); err != nil {
-		return fmt.Errorf("kill: %w", err)
+		return callError("control stop", err)
 	}
 	_, _ = fmt.Fprintf(out, "stopped %s\n", describe(kind, name, tenant))
 	return nil
 }
 
-// Resume implements `artctl resume <kind> [name]`.
+// Resume implements `artctl control resume <kind> [name]`.
 func Resume(ctx context.Context, cfg Config, args []string, out io.Writer, dial Dial) error {
 	positional, flags := splitArgs(args)
-	fs := newFlagSet("artctl resume", out)
+	fs := newFlagSet("artctl control resume", out)
 	common := registerCommon(fs, cfg)
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
 
-	kind, name, err := parseTarget("resume", positional)
+	kind, name, err := parseTarget("control resume", positional)
 	if err != nil {
 		return err
 	}
 
 	base, tenant, issuer := common.values()
 	if err := validateTarget(kind, name, tenant, issuer); err != nil {
-		return fmt.Errorf("resume: %w", err)
+		return fmt.Errorf("control resume: %w", err)
 	}
 
 	client := dial(base)
@@ -138,19 +155,19 @@ func Resume(ctx context.Context, cfg Config, args []string, out io.Writer, dial 
 		Issuer: issuer,
 	})
 	if _, err := client.Resume(ctx, req); err != nil {
-		return fmt.Errorf("resume: %w", err)
+		return callError("control resume", err)
 	}
 	_, _ = fmt.Fprintf(out, "resumed %s\n", describe(kind, name, tenant))
 	return nil
 }
 
-// Controls implements `artctl controls`.
-func Controls(ctx context.Context, cfg Config, args []string, out io.Writer, dial Dial) error {
+// List implements `artctl control list`.
+func List(ctx context.Context, cfg Config, args []string, out io.Writer, dial Dial) error {
 	positional, flags := splitArgs(args)
 	if len(positional) > 0 {
-		return fmt.Errorf("controls: unexpected argument %q", positional[0])
+		return fmt.Errorf("control list: unexpected argument %q", positional[0])
 	}
-	fs := newFlagSet("artctl controls", out)
+	fs := newFlagSet("artctl control list", out)
 	common := registerCommon(fs, cfg)
 	if err := fs.Parse(flags); err != nil {
 		return err
@@ -159,17 +176,17 @@ func Controls(ctx context.Context, cfg Config, args []string, out io.Writer, dia
 	base, tenant, issuer := common.values()
 	if tenant != "" {
 		if !natsx.ValidID(tenant) {
-			return fmt.Errorf("controls: tenant: %w", natsx.ErrInvalidID)
+			return fmt.Errorf("control list: tenant: %w", natsx.ErrInvalidID)
 		}
 		if strings.TrimSpace(issuer) == "" {
-			return errors.New("controls: tenant requires --issuer (the app's verified issuer)")
+			return errors.New("control list: tenant requires --issuer (the app's verified issuer)")
 		}
 	}
 	client := dial(base)
 	req := connect.NewRequest(&opsv1.ListRequest{Tenant: tenant, Issuer: issuer})
 	res, err := client.List(ctx, req)
 	if err != nil {
-		return fmt.Errorf("controls: %w", err)
+		return callError("control list", err)
 	}
 
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)

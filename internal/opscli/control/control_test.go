@@ -3,6 +3,7 @@ package control_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -49,11 +50,11 @@ func (f *fakeClient) List(_ context.Context, req *connect.Request[opsv1.ListRequ
 	return connect.NewResponse(&opsv1.ListResponse{}), nil
 }
 
-// TestKillCommandBuildsRequest proves artctl kill turns its positional kind and
+// TestStopCommandBuildsRequest proves `artctl control stop` turns its positional kind and
 // name, --tenant, --reason and --for into one ops StopRequest, and that the CLI
 // sends no identity header at all: the operator's scope comes from the
 // gateway's registry, never from the request.
-func TestKillCommandBuildsRequest(t *testing.T) {
+func TestStopCommandBuildsRequest(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -92,17 +93,17 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 			cfg := control.Config{API: "http://example.test"}
 			ctx := context.Background()
 
-			err := control.Kill(ctx, cfg, tt.args, &out, func(base string) control.Client {
+			err := control.Stop(ctx, cfg, tt.args, &out, func(base string) control.Client {
 				if base != "http://example.test" {
 					t.Errorf("dialled %q, want the configured API", base)
 				}
 				return fake
 			})
 			if err != nil {
-				t.Fatalf("Kill: %v", err)
+				t.Fatalf("Stop: %v", err)
 			}
 			if fake.stop == nil {
-				t.Fatal("Kill sent no request")
+				t.Fatal("Stop sent no request")
 			}
 			if got := fake.stop; got.GetKind() != tt.want.GetKind() ||
 				got.GetName() != tt.want.GetName() ||
@@ -121,9 +122,9 @@ func TestKillCommandBuildsRequest(t *testing.T) {
 	}
 }
 
-// TestKillCommandValidatesLocally proves a malformed command is refused before
+// TestStopCommandValidatesLocally proves a malformed command is refused before
 // a request is built.
-func TestKillCommandValidatesLocally(t *testing.T) {
+func TestStopCommandValidatesLocally(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -144,7 +145,7 @@ func TestKillCommandValidatesLocally(t *testing.T) {
 			t.Parallel()
 			fake := &fakeClient{}
 			var out bytes.Buffer
-			err := control.Kill(context.Background(), control.Config{API: "http://example.test"}, tt.args, &out,
+			err := control.Stop(context.Background(), control.Config{API: "http://example.test"}, tt.args, &out,
 				func(string) control.Client { return fake })
 			if err == nil {
 				t.Fatal("want an error")
@@ -194,7 +195,7 @@ func TestTenantRequiresIssuer(t *testing.T) {
 
 	fake := &fakeClient{}
 	var out bytes.Buffer
-	err := control.Kill(context.Background(), control.Config{API: "http://example.test"},
+	err := control.Stop(context.Background(), control.Config{API: "http://example.test"},
 		[]string{"tool", "python", "--tenant", "t1", "--reason", "x"}, &out,
 		func(string) control.Client { return fake })
 	if err == nil {
@@ -229,22 +230,22 @@ func TestResumeCommandSendsIssuer(t *testing.T) {
 	}
 }
 
-// TestControlsCommandRequiresAndSendsIssuer proves a tenant-scoped list names
+// TestListCommandRequiresAndSendsIssuer proves a tenant-scoped list names
 // its issuer, and that leaving it out is refused before a request is sent.
-func TestControlsCommandRequiresAndSendsIssuer(t *testing.T) {
+func TestListCommandRequiresAndSendsIssuer(t *testing.T) {
 	t.Parallel()
 
 	var out bytes.Buffer
-	if err := control.Controls(context.Background(), control.Config{API: "http://example.test"},
+	if err := control.List(context.Background(), control.Config{API: "http://example.test"},
 		[]string{"--tenant", "t1"}, &out, func(string) control.Client { return &fakeClient{} }); err == nil {
-		t.Fatal("Controls without --issuer: want an error")
+		t.Fatal("List without --issuer: want an error")
 	}
 
 	fake := &fakeClient{}
-	if err := control.Controls(context.Background(), control.Config{API: "http://example.test"},
+	if err := control.List(context.Background(), control.Config{API: "http://example.test"},
 		[]string{"--tenant", "t1", "--issuer", "https://a.example"}, &out,
 		func(string) control.Client { return fake }); err != nil {
-		t.Fatalf("Controls: %v", err)
+		t.Fatalf("List: %v", err)
 	}
 	if fake.list == nil {
 		t.Fatal("Controls sent no request")
@@ -254,19 +255,19 @@ func TestControlsCommandRequiresAndSendsIssuer(t *testing.T) {
 	}
 }
 
-// TestKillWarnsAboutASecret proves the warning reaches the user and still does
+// TestStopWarnsAboutASecret proves the warning reaches the user and still does
 // not print the reason.
-func TestKillWarnsAboutASecret(t *testing.T) {
+func TestStopWarnsAboutASecret(t *testing.T) {
 	t.Parallel()
 
 	const secret = "password: hunter2"
 	fake := &fakeClient{}
 	var out bytes.Buffer
-	err := control.Kill(context.Background(), control.Config{API: "http://example.test"},
+	err := control.Stop(context.Background(), control.Config{API: "http://example.test"},
 		[]string{"tool", "python", "--reason", secret}, &out,
 		func(string) control.Client { return fake })
 	if err != nil {
-		t.Fatalf("Kill: %v", err)
+		t.Fatalf("Stop: %v", err)
 	}
 	if !strings.Contains(out.String(), "secret") {
 		t.Errorf("output = %q, want a secret warning", out.String())
@@ -276,5 +277,26 @@ func TestKillWarnsAboutASecret(t *testing.T) {
 	}
 	if fake.stop.GetReason() != secret {
 		t.Errorf("sent reason = %q, want the operator's reason", fake.stop.GetReason())
+	}
+}
+
+// TestRefusalNamesTheFix proves a refused operator credential comes back as
+// one error that names the fix, without repeating any credential.
+func TestRefusalNamesTheFix(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeClient{err: connect.NewError(connect.CodeUnauthenticated, errors.New("the operator credential was refused"))}
+	var out bytes.Buffer
+	err := control.Stop(context.Background(), control.Config{API: "http://example.test"},
+		[]string{"runs", "--reason", "x"}, &out,
+		func(string) control.Client { return fake })
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if !strings.Contains(err.Error(), "operator credential") || !strings.Contains(err.Error(), "ARTCTL_CLIENT_CERT") {
+		t.Errorf("error = %v, want it to name the operator-credential fix", err)
+	}
+	if !strings.Contains(err.Error(), "unauthenticated") {
+		t.Errorf("error = %v, want it to keep the gateway's refusal", err)
 	}
 }

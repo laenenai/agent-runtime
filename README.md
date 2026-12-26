@@ -40,13 +40,13 @@ Agreed, not built yet: removing the legacy run-token path (R3 Task 12); `ShredTh
 |---|---|
 | `cmd/agent-runtime` | The server binary: `agent-runtime serve <component>` runs one or more server components in one process (Cobra; `agent-runtime -h`). Today it serves the three standalone Restate-edge components — `restate-query-proxy`, `restate-exporter` and `restate-ingress-guard` — each its own process; `serve all` never selects them |
 | `cmd/runtime` | Restate service endpoint: the durable `Thread`, `Run` and `SandboxSession` services, plus their signed gates, run signals, approval delivery and `AppControl` (`docs/runbooks/restate-handlers.md`). The only process that talks to both Restate and the model gateway |
-| `cmd/apigw` | The public Connect API: the app protocol (`threads.v1`, and `Approve`, `ApplyAppControl`, `WatchRun`, `GetRunStatus`), the operator `ControlService` behind `artctl kill/resume/controls`, the legacy v1 calls, and the API reference at `/docs` |
+| `cmd/apigw` | The public Connect API: the app protocol (`threads.v1`, and `Approve`, `ApplyAppControl`, `WatchRun`, `GetRunStatus`), the operator API `ops.v1.SwitchService` behind `artctl control stop/resume/list` (pinned operator certificates, `docs/runbooks/operator-access.md`), the legacy v1 calls, and the API reference at `/docs` |
 | `cmd/bridge` | Consumes sandbox results from NATS and delivers each through the signed `SandboxGate/DeliverResult` gate; relays sandbox output to the run's events |
 | `cmd/toolsd` | Small utility tools (currency, time, holidays, weather, units) as Connect RPCs and as MCP tools behind agentgateway |
 | `cmd/sandboxd` | Per-node daemon: claims sandbox sessions from NATS and runs them in a backend |
 | `cmd/sandboxd-lab` | The synthetic test driver for the sandboxd KVM lab (`provision`, `ready`, `conformance`, `cold-start`, `promise1`, `promise9`, `f1`): measurements and destructive fault injection, deliberately separate from `cmd/sandboxd` (see "Lab (PN55)") |
 | `cmd/envd` | The agent inside each sandbox: exec (bash, persistent python), files |
-| `cmd/artctl` | CLI: `chat` (the Go SDK reference app), and the operator commands `kill`, `resume`, `controls`, `issuers apply`, `tools apply`, `tenancy-tag init` and `tenancy-tag rotate` |
+| `cmd/artctl` | CLI: `chat` (the Go SDK reference app), and the operator commands `control stop/resume/list` (the kill switches, over `laenenai.agentruntime.ops.v1` with a pinned operator certificate), `issuers apply`, `tools apply`, `tenancy-tag init` and `tenancy-tag rotate` |
 | `cmd/gatewayctl` | Renders the kill-switch deny list into agentgateway's config (dev compose sidecar) |
 | `cmd/skillbundle` | Packages one skill folder and prints its canonical hash (`scripts/skill-bundle.sh` wraps it) |
 | `cmd/devissuer` | Development only: plays the app on 127.0.0.1. Signs thread settings and message tokens, presigns input links and output grants on the dev SeaweedFS, and still mints legacy run tokens |
@@ -616,9 +616,9 @@ curl -s -XPOST http://127.0.0.1:8088/laenenai.agentruntime.v1.ThreadService/List
   Connect operator API, built on the Go SDK, after R3 (planned; the roadmap's
   "OC" section has the detail).
 - **API v1**: the unsigned draft "Architecture and API v1" (the next public
-  API surface). Owner decision O-5 plans `artctl control stop|resume|list`; a
-  branch is in review, and main still uses `kill`, `resume`, `controls`. Only
-  decision O-6, gateway TLS, is implemented (`docs/runbooks/apigw-tls.md`). The
+  API surface). Implemented so far: decision O-5 (`artctl control
+  stop|resume|list` over the operator API `ops.v1`, with pinned operator
+  certificates; security fix S-2) and decision O-6, gateway TLS (`docs/runbooks/apigw-tls.md`). The
   draft is not signed, so nothing in it is a promise.
 - **SkillDelivery** (R2): apps deliver skills to the runtime through the
   `skills` capability; the dev issuer will serve it from `SKILLS_DIR` for the

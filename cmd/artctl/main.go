@@ -6,13 +6,14 @@
 // run's AG-UI events back. Colour is enabled only when stdout is a terminal and
 // NO_COLOR is unset.
 //
-// The other commands are operator tools (kill, resume, controls, issuers,
-// tools, tenancy-tag). The ones that write the runtime's own registries live
+// The other commands are operator tools (control, issuers, tools,
+// tenancy-tag). The ones that write the runtime's own registries live
 // in internal/opscli, outside artctl's app side.
 package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -37,27 +38,23 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "artctl: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-// run dispatches one command.
-func run(args []string) error {
+// run dispatches one command. The writers let a test see what a user would.
+func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		usage(os.Stderr)
+		usage(stderr)
 		return errors.New("no command")
 	}
 	switch args[0] {
 	case "chat":
 		return chatCmd(args[1:])
-	case "kill":
-		return controlCmd(args[1:], controlcli.Kill)
-	case "resume":
-		return controlCmd(args[1:], controlcli.Resume)
-	case "controls":
-		return controlCmd(args[1:], controlcli.Controls)
+	case "control":
+		return controlGroup(args[1:], stdout)
 	case "issuers":
 		return issuersCmd(args[1:])
 	case "tools":
@@ -65,10 +62,10 @@ func run(args []string) error {
 	case "tenancy-tag":
 		return tenancyTagCmd(args[1:])
 	case "help", "-h", "--help":
-		usage(os.Stdout)
+		usage(stdout)
 		return nil
 	default:
-		usage(os.Stderr)
+		usage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
 	}
 }
@@ -79,9 +76,7 @@ func usage(w io.Writer) {
 
 commands:
   chat      start an interactive conversation with the runtime
-  kill      stop a tool, skill, model or every run
-  resume    remove a switch
-  controls  list the switches in force
+  control   the operator kill switches: stop, resume, list
   issuers   apply the issuer registry file to NATS KV
   tools     apply the tool-provider file to NATS KV
   tenancy-tag  create or rotate the runtime-only tenancy-tag secret in OpenBao
@@ -103,10 +98,10 @@ tenancy-tag commands (OPENBAO_ADDR and an operator OPENBAO_TOKEN):
 control commands (laenenai.agentruntime.ops.v1.SwitchService; the gateway
 authenticates the operator from its OPERATORS_FILE registry — in development a
 loopback caller needs no certificate, production requires the pinned one):
-  artctl kill <tool|skill|model> <name> [--tenant T] --reason R [--for D]
-  artctl kill runs [--tenant T] --reason R [--for D]
-  artctl resume <tool|skill|model|runs> [name] [--tenant T]
-  artctl controls [--tenant T]
+  artctl control stop <tool|skill|model> <name> [--tenant T] --reason R [--for D]
+  artctl control stop runs [--tenant T] --reason R [--for D]
+  artctl control resume <tool|skill|model|runs> [name] [--tenant T]
+  artctl control list [--tenant T]
 
 chat flags:
   --issuer URL          dev issuer that signs the dev app's objects (default http://127.0.0.1:18095)
@@ -220,22 +215,70 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+// controlGroup runs the operator switch commands against
+// laenenai.agentruntime.ops.v1.SwitchService. The old top-level words (kill,
+// resume, controls) are gone: nothing was deployed with them (O-5).
+func controlGroup(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("artctl: usage: artctl control stop|resume|list")
+	}
+	var command func(context.Context, controlcli.Config, []string, io.Writer, controlcli.Dial) error
+	switch args[0] {
+	case "stop":
+		command = controlcli.Stop
+	case "resume":
+		command = controlcli.Resume
+	case "list":
+		command = controlcli.List
+	default:
+		return fmt.Errorf("unknown control command %q (stop, resume or list)", args[0])
+	}
+	return controlCmd(args[1:], out, command)
+}
+
 // controlCmd runs one ops SwitchService command with a bounded request context.
 // The operator's identity is the gateway's to decide (its pinned operator
 // registry, or the loopback development rule), so the client sends no
-// credential of its own. The dial comes from the control package: the ops
-// client is the operator surface's, not the app SDK's, so artctl's app side
-// never imports it.
+// credential of its own beyond the optional certificate pair below. The dial
+// comes from the control package: the ops client is the operator surface's,
+// not the app SDK's, so artctl's app side never imports it.
 func controlCmd(
 	args []string,
+	out io.Writer,
 	command func(context.Context, controlcli.Config, []string, io.Writer, controlcli.Dial) error,
 ) error {
-	hc := &http.Client{Timeout: 30 * time.Second}
+	hc, err := operatorHTTPClient()
+	if err != nil {
+		return err
+	}
 	ctx, stop := interruptContext()
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return command(ctx, controlcli.Config{}, args, os.Stdout, controlcli.NewDial(hc))
+	return command(ctx, controlcli.Config{}, args, out, controlcli.NewDial(hc))
+}
+
+// operatorHTTPClient is the HTTP client the switch commands use. In
+// production the operator presents the client certificate the gateway's
+// OPERATORS_FILE pins; artctl reads the pair from ARTCTL_CLIENT_CERT and
+// ARTCTL_CLIENT_CERT_KEY (a pair: both or neither).
+func operatorHTTPClient() (*http.Client, error) {
+	hc := &http.Client{Timeout: 30 * time.Second}
+	certFile, keyFile := os.Getenv("ARTCTL_CLIENT_CERT"), os.Getenv("ARTCTL_CLIENT_CERT_KEY")
+	if certFile == "" && keyFile == "" {
+		return hc, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("artctl: ARTCTL_CLIENT_CERT and ARTCTL_CLIENT_CERT_KEY must be set together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("artctl: load the operator client certificate: %w", err)
+	}
+	return &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{Certificates: []tls.Certificate{cert}}},
+		Timeout:   30 * time.Second,
+	}, nil
 }
 
 // chatCmd runs the interactive client against the gateway.
