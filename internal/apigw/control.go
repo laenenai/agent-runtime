@@ -59,23 +59,30 @@ const (
 
 // controlCaller is the authenticated identity of one switch request, derived
 // from the pinned operator the auth middleware verified: the operator's
-// configured scope (platform, or a set of tenants) and its configured name.
-// The switch bodies take this one type, so the scope rules have a single
-// implementation.
+// configured scope (platform, or a set of issuer-qualified tenants) and its
+// configured name. The switch bodies take this one type, so the scope rules
+// have a single implementation.
 type controlCaller struct {
-	role    controlRole
-	tenants []string
-	user    string
+	role   controlRole
+	scopes []OperatorTenant
+	user   string
 }
 
-// authorize permits a platform operator any scope, and a tenant operator only
-// its registry entry's tenants. A global scope is never a tenant operator's.
-func (c controlCaller) authorize(tenant string) error {
+// authorize permits a platform operator any scope, and a tenant operator
+// only the (issuer, tenant) pairs its registry entry pins: the request must
+// name the entry's issuer as well as its tenant, and that issuer must be one
+// the gateway trusts, so two issuers that mint the same tenant id never meet
+// (C-1). A global scope is never a tenant operator's. Every tenant-operator
+// refusal is one message: which check failed is not the caller's to learn.
+func (a *api) authorize(c controlCaller, issuer, tenant string) error {
 	switch c.role {
 	case controlRolePlatform:
 		return nil
 	case controlRoleTenant:
-		if tenant == "" || !slices.Contains(c.tenants, tenant) {
+		if tenant == "" || !a.issuerKnown(issuer) ||
+			!slices.ContainsFunc(c.scopes, func(s OperatorTenant) bool {
+				return s.Issuer == issuer && s.Tenant == tenant
+			}) {
 			return permissionDenied("a tenant-scoped operator may only manage its own tenants' switches")
 		}
 		return nil
@@ -136,7 +143,7 @@ func (a *api) Stop(
 // to the control store and publishes its audit record. SwitchService/Stop is
 // its one caller.
 func (a *api) stopSwitch(ctx context.Context, c controlCaller, rawKind, rawName, tenant, issuer, reason string, seconds int64) error {
-	if err := c.authorize(tenant); err != nil {
+	if err := a.authorize(c, issuer, tenant); err != nil {
 		return err
 	}
 	kind, name, tenantKey, key, err := a.controlTarget(rawKind, rawName, tenant, issuer)
@@ -209,7 +216,7 @@ func (a *api) Resume(
 // resumeSwitch removes one switch for the authenticated operator c, then
 // publishes its audit record. SwitchService/Resume is its one caller.
 func (a *api) resumeSwitch(ctx context.Context, c controlCaller, rawKind, rawName, tenant, issuer string) error {
-	if err := c.authorize(tenant); err != nil {
+	if err := a.authorize(c, issuer, tenant); err != nil {
 		return err
 	}
 	kind, name, tenantKey, key, err := a.controlTarget(rawKind, rawName, tenant, issuer)
@@ -604,7 +611,7 @@ func (a *api) listSwitches(ctx context.Context, c controlCaller, tenant, issuer 
 	if tenant != "" && !natsx.ValidID(tenant) {
 		return nil, invalidArgument("tenant")
 	}
-	if err := c.authorize(tenant); err != nil {
+	if err := a.authorize(c, issuer, tenant); err != nil {
 		return nil, err
 	}
 	tenantKey, err := a.tenantKeyFor(tenant, issuer)

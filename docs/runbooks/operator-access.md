@@ -43,13 +43,19 @@ operators:
     platform_admin: true          # any scope, global included
   - name: acme-admin
     client_cert_sha256: <hex sha-256>
-    tenants: [org_01JFQ7Z8K3M9X2C4V6B8N0P1R3]   # tenant-scoped: never global
+    tenants:                      # tenant-scoped: never global, and each
+                                  # entry names the issuer the tenant belongs to
+      - issuer: https://app.example
+        tenant: org_01JFQ7Z8K3M9X2C4V6B8N0P1R3
 ```
 
 - The pin is the hex SHA-256 of the certificate exactly as presented; colons
   and upper case are accepted and normalised.
-- Every operator needs `platform_admin` or at least one tenant; a tenant id
-  must be a valid runtime id.
+- Every operator needs `platform_admin` or at least one tenant scope. A
+  tenant scope names both the issuer the tenant belongs to and the tenant id
+  (`{issuer: <iss>, tenant: <id>}`); a bare tenant string is refused at
+  start-up, and so is an unknown member. The tenant id must be a valid
+  runtime id, and the issuer one the gateway trusts.
 - Names are unique and at most 128 characters; a name becomes the switch's
   `by` value and its audit record, so it is shown to the model and the user —
   never a secret.
@@ -105,10 +111,13 @@ production.
 
 - A `platform_admin` operator sets, removes and lists switches in any scope,
   global included.
-- A tenant-scoped operator may act only on its registry entry's tenants: a
-  global switch or another tenant's is `permission_denied`, and nothing is
-  written. Its tenant ids are raw ids; the request still names the issuer the
-  tenant key is derived from, and that issuer must be one the gateway trusts.
+- A tenant-scoped operator may act only on the (issuer, tenant) pairs its
+  registry entry pins: the request must name that entry's issuer as well as
+  its tenant, and the issuer must be one the gateway trusts. The same tenant
+  id under any other issuer is `permission_denied` and nothing is written —
+  two issuers may mint the same tenant id, and an operator pinned to one of
+  them never reaches the other's data. A global switch or the global scope is
+  `permission_denied` too.
 - A stop requires a reason (shown to the model and the user, at most 200
   characters) and may carry an expiry of at most 30 days.
 - Every change is audited, with the operator's configured name as `by`.

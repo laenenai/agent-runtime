@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -39,14 +40,22 @@ func opsGatewayCfg(operators []apigw.Operator, production bool) apigw.Config {
 	}
 }
 
-// startOpsTLSServer mounts the gateway on a TLS test server that requests (but
-// does not require) a client certificate, so one test can present a pinned
-// certificate, an unpinned one, or none at all. It returns the server and the
-// JetStream context the switches are written to.
+// startOpsTLSServer mounts the gateway of the operators registry under test on
+// a TLS test server that requests (but does not require) a client
+// certificate, so one test can present a pinned certificate, an unpinned one,
+// or none at all. It returns the server and the JetStream context the
+// switches are written to.
 func startOpsTLSServer(t *testing.T, operators []apigw.Operator) (*httptest.Server, jetstream.JetStream) {
 	t.Helper()
+	return startOpsTLSServerCfg(t, opsGatewayCfg(operators, false))
+}
+
+// startOpsTLSServerCfg is startOpsTLSServer for a full gateway configuration,
+// so a test can also name the issuer registry its tenants belong to.
+func startOpsTLSServerCfg(t *testing.T, cfg apigw.Config) (*httptest.Server, jetstream.JetStream) {
+	t.Helper()
 	_, js := testenv.NATS(t)
-	srv := httptest.NewUnstartedServer(apigw.New(opsGatewayCfg(operators, false), js, &fakeSender{}))
+	srv := httptest.NewUnstartedServer(apigw.New(cfg, js, &fakeSender{}))
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
@@ -157,8 +166,9 @@ func TestLoopbackNoCertDevOnly(t *testing.T) {
 // TestLoadOperatorsFile proves the operator file's validation: only known
 // members, a required unique name, a well-formed unique pin, at most one
 // unpinned operator (the loopback development identity), a scope (platform or
-// at least one tenant the runtime may key), and a normalised pin on the way
-// out.
+// at least one issuer-qualified tenant scope), and a normalised pin on the way
+// out. A tenant scope names both the issuer and the tenant id; a bare tenant
+// string is refused, and so is an unknown member inside the scope.
 func TestLoadOperatorsFile(t *testing.T) {
 	t.Parallel()
 	rawPin := approvalCertPin(approvalClientCert(t, "ops-load"))
@@ -167,7 +177,11 @@ func TestLoadOperatorsFile(t *testing.T) {
     client_cert_sha256: %q
     platform_admin: true
   - name: acme-admin
-    tenants: [t1, t2]
+    tenants:
+      - issuer: https://a.example
+        tenant: t1
+      - issuer: https://b.example
+        tenant: t1
 `, strings.ToUpper(rawPin))
 	path := opsOperatorFile(t, valid)
 	ops, err := apigw.LoadOperators(path)
@@ -183,8 +197,12 @@ func TestLoadOperatorsFile(t *testing.T) {
 	if got := ops[1]; got.Name != "acme-admin" || got.ClientCertSHA256 != "" || got.PlatformAdmin {
 		t.Errorf("operator 1 = %+v, want acme-admin, unpinned, tenant-scoped", got)
 	}
-	if strings.Join(ops[1].Tenants, ",") != "t1,t2" {
-		t.Errorf("operator 1 tenants = %v, want [t1 t2]", ops[1].Tenants)
+	want := []apigw.OperatorTenant{
+		{Issuer: "https://a.example", Tenant: "t1"},
+		{Issuer: "https://b.example", Tenant: "t1"},
+	}
+	if !slices.Equal(ops[1].Tenants, want) {
+		t.Errorf("operator 1 tenants = %v, want the same tenant id under both issuers", ops[1].Tenants)
 	}
 
 	tests := []struct {
@@ -227,8 +245,20 @@ func TestLoadOperatorsFile(t *testing.T) {
 		},
 		{
 			name: "tenant is not a valid id",
-			doc:  "operators:\n  - name: oncall\n    tenants: [a.b]\n",
+			doc:  "operators:\n  - name: oncall\n    tenants:\n      - issuer: https://a.example\n        tenant: a.b\n",
 			want: natsx.ErrInvalidID,
+		},
+		{
+			name: "tenant scope without an issuer",
+			doc:  "operators:\n  - name: oncall\n    tenants:\n      - tenant: t1\n",
+		},
+		{
+			name: "duplicate tenant scope",
+			doc:  "operators:\n  - name: oncall\n    tenants:\n      - issuer: https://a.example\n        tenant: t1\n      - issuer: https://a.example\n        tenant: t1\n",
+		},
+		{
+			name: "unknown member in a tenant scope",
+			doc:  "operators:\n  - name: oncall\n    tenants:\n      - issuer: https://a.example\n        tenant: t1\n        org: x\n",
 		},
 	}
 	for _, tt := range tests {
@@ -246,6 +276,22 @@ func TestLoadOperatorsFile(t *testing.T) {
 
 	if _, err := apigw.LoadOperators(filepath.Join(t.TempDir(), "absent.yaml")); err == nil {
 		t.Fatal("LoadOperators accepted a missing file")
+	}
+}
+
+// TestLoadOperatorsRefusesBareTenant proves the registry refuses the pre-C-1
+// tenant entry — a bare tenant string — at load, with an error that names the
+// expected shape. Loaded, such an entry would let the operator act on the
+// tenant under any trusted issuer, and two issuers may mint the same tenant id.
+func TestLoadOperatorsRefusesBareTenant(t *testing.T) {
+	t.Parallel()
+	doc := "operators:\n  - name: acme-admin\n    tenants: [t1]\n"
+	_, err := apigw.LoadOperators(opsOperatorFile(t, doc))
+	if err == nil {
+		t.Fatal("LoadOperators accepted a bare tenant string")
+	}
+	if !strings.Contains(err.Error(), "issuer") {
+		t.Errorf("LoadOperators error = %v, want it to name the {issuer, tenant} shape", err)
 	}
 }
 

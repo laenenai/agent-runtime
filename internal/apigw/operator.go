@@ -30,16 +30,25 @@ const maxOperatorNameChars = 128
 
 // Operator is one pinned operator identity of the ops.v1 switch service
 // (design D10). The certificate pins the break-glass and machine credential;
-// PlatformAdmin and Tenants are the operator's scope, taken from this
-// configuration and never from a request field. LoadOperators normalises
-// ClientCertSHA256 to lowercase hex without colons; an empty pin is the one
-// loopback development identity (operatorAuth accepts it only on a
-// non-production deployment).
+// PlatformAdmin gives any scope, and Tenants otherwise lists the operator's
+// issuer-qualified tenant scopes (C-1), taken from this configuration and
+// never from a request field. LoadOperators normalises ClientCertSHA256 to
+// lowercase hex without colons; an empty pin is the one loopback development
+// identity (operatorAuth accepts it only on a non-production deployment).
 type Operator struct {
 	Name             string
 	ClientCertSHA256 string
 	PlatformAdmin    bool
-	Tenants          []string
+	Tenants          []OperatorTenant
+}
+
+// OperatorTenant is one tenant scope of an operator's registry entry: the
+// issuer the tenant belongs to and the tenant id (C-1). Two issuers may mint
+// the same tenant id; an operator pinned to one of them never reaches the
+// other's data.
+type OperatorTenant struct {
+	Issuer string
+	Tenant string
 }
 
 // operatorsConfig is the YAML file's shape.
@@ -49,10 +58,41 @@ type operatorsConfig struct {
 
 // operatorConfig is one entry of the YAML file.
 type operatorConfig struct {
-	Name             string   `yaml:"name"`
-	ClientCertSHA256 string   `yaml:"client_cert_sha256"`
-	PlatformAdmin    bool     `yaml:"platform_admin"`
-	Tenants          []string `yaml:"tenants"`
+	Name             string        `yaml:"name"`
+	ClientCertSHA256 string        `yaml:"client_cert_sha256"`
+	PlatformAdmin    bool          `yaml:"platform_admin"`
+	Tenants          []tenantScope `yaml:"tenants"`
+}
+
+// tenantScope is one entry of an operator's tenants list in the YAML file.
+type tenantScope struct {
+	Issuer string `yaml:"issuer"`
+	Tenant string `yaml:"tenant"`
+}
+
+// UnmarshalYAML accepts only an {issuer, tenant} mapping. The pre-C-1 shape —
+// a bare tenant string — would let the operator act on that tenant under any
+// trusted issuer, so it is refused at load with the expected shape named, and
+// an unknown member inside the mapping is refused like an unknown member of
+// the operator entry itself.
+func (s *tenantScope) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return errors.New("a tenant scope must be {issuer: <iss>, tenant: <id>}")
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		switch value.Content[i].Value {
+		case "issuer", "tenant":
+		default:
+			return fmt.Errorf("unknown member %q in a tenant scope", value.Content[i].Value)
+		}
+	}
+	type plain tenantScope
+	var raw plain
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*s = tenantScope(raw)
+	return nil
 }
 
 // LoadOperators reads the operator registry from path, the same way the
@@ -123,15 +163,19 @@ func (c operatorsConfig) operators() ([]Operator, error) {
 		if !oc.PlatformAdmin && len(oc.Tenants) == 0 {
 			return nil, fmt.Errorf("operators[%d]: an operator needs platform_admin or at least one tenant", i)
 		}
-		tenants := make([]string, 0, len(oc.Tenants))
-		for _, tenant := range oc.Tenants {
-			if !natsx.ValidID(tenant) {
+		tenants := make([]OperatorTenant, 0, len(oc.Tenants))
+		for _, scope := range oc.Tenants {
+			if scope.Issuer == "" {
+				return nil, fmt.Errorf("operators[%d]: a tenant scope needs the issuer the tenant belongs to", i)
+			}
+			if !natsx.ValidID(scope.Tenant) {
 				return nil, fmt.Errorf("operators[%d]: tenant: %w", i, natsx.ErrInvalidID)
 			}
-			if slices.Contains(tenants, tenant) {
-				return nil, fmt.Errorf("operators[%d]: tenant %q is duplicated", i, tenant)
+			pair := OperatorTenant(scope)
+			if slices.Contains(tenants, pair) {
+				return nil, fmt.Errorf("operators[%d]: tenant %q is duplicated under issuer %q", i, pair.Tenant, pair.Issuer)
 			}
-			tenants = append(tenants, tenant)
+			tenants = append(tenants, pair)
 		}
 		out = append(out, Operator{
 			Name:             oc.Name,
@@ -223,10 +267,9 @@ func refuseOperator(w http.ResponseWriter) {
 
 // operatorFrom returns the caller the operator middleware verified, as the
 // controlCaller the switch bodies take: the operator's configured scope and
-// name, nothing from the request. An operator has no home issuer: its tenant
-// scope is the raw tenant id its registry entry pins, and the issuer a
-// request names only picks which app's tenant key the switch is stored
-// under (tenantKeyFor checks the gateway trusts it).
+// name, nothing from the request. A tenant operator's scope is
+// issuer-qualified (C-1): each registry entry pins the issuer as well as the
+// tenant id, so two issuers that mint the same tenant id never meet.
 func operatorFrom(ctx context.Context) (controlCaller, error) {
 	op, ok := ctx.Value(operatorKey{}).(Operator)
 	if !ok {
@@ -236,7 +279,7 @@ func operatorFrom(ctx context.Context) (controlCaller, error) {
 	if op.PlatformAdmin {
 		role = controlRolePlatform
 	}
-	return controlCaller{role: role, tenants: op.Tenants, user: op.Name}, nil
+	return controlCaller{role: role, scopes: op.Tenants, user: op.Name}, nil
 }
 
 // switchService serves laenenai.agentruntime.ops.v1.SwitchService: the same

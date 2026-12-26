@@ -9,6 +9,11 @@
 #   - name: oncall
 #     client_cert_sha256: <hex sha-256 of the operator client certificate>
 #     platform_admin: true
+#   - name: acme-admin
+#     client_cert_sha256: <hex sha-256>
+#     tenants:               # each scope names the issuer the tenant belongs to
+#       - issuer: https://app.example
+#         tenant: org_01JFQ7Z8K3M9X2C4V6B8N0P1R3
 operators:
   - name: dev
     platform_admin: true

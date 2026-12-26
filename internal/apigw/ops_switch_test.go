@@ -3,6 +3,7 @@ package apigw_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -227,7 +228,10 @@ func TestOperatorScopeTenantVsPlatform(t *testing.T) {
 	tenantCert := approvalClientCert(t, "ops-tenant")
 	srv, js := startOpsTLSServer(t, []apigw.Operator{
 		{Name: "platform", ClientCertSHA256: approvalCertPin(platformCert), PlatformAdmin: true},
-		{Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert), Tenants: []string{"t1"}},
+		{
+			Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert),
+			Tenants: []apigw.OperatorTenant{{Issuer: authtest.DefaultIssuer, Tenant: "t1"}},
+		},
 	})
 	ctx := controlTestContext(t)
 	tenantOps := opsClientWith(t, srv, &tenantCert)
@@ -261,6 +265,63 @@ func TestOperatorScopeTenantVsPlatform(t *testing.T) {
 	}
 	if keys := opsSwitchKeys(ctx, t, js); len(keys) != 2 {
 		t.Fatalf("the controls bucket holds %v, want the tenant stop and the global stop", keys)
+	}
+}
+
+// TestOperatorScopeIsIssuerQualified proves a tenant operator's scope is
+// pinned to the issuer as well as the tenant id (C-1): an operator for
+// (issuer A, tenant t1) stops t1 under A, and the same tenant id under
+// issuer B — a trusted issuer — is permission_denied, with nothing written
+// under B's key.
+func TestOperatorScopeIsIssuerQualified(t *testing.T) {
+	t.Parallel()
+	const (
+		issA = "https://a.example"
+		issB = "https://b.example"
+	)
+	tenantCert := approvalClientCert(t, "ops-issuer-tenant")
+	cfg := opsGatewayCfg([]apigw.Operator{{
+		Name:             "acme-admin",
+		ClientCertSHA256: approvalCertPin(tenantCert),
+		Tenants:          []apigw.OperatorTenant{{Issuer: issA, Tenant: "t1"}},
+	}}, false)
+	cfg.App = controlRegistry(t, issA, issB)
+	srv, js := startOpsTLSServerCfg(t, cfg)
+	ctx := controlTestContext(t)
+	tenantOps := opsClientWith(t, srv, &tenantCert)
+
+	// Its own issuer's tenant is allowed.
+	if _, err := tenantOps.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
+		Kind: "runs", Tenant: "t1", Issuer: issA, Reason: "own issuer's tenant",
+	})); err != nil {
+		t.Fatalf("Stop t1 under A: %v", err)
+	}
+
+	// The same tenant id under the other trusted issuer is refused.
+	if _, err := tenantOps.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
+		Kind: "runs", Tenant: "t1", Issuer: issB, Reason: "other issuer's tenant",
+	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Errorf("Stop t1 under B: code = %v, want PermissionDenied (err: %v)", connect.CodeOf(err), err)
+	}
+
+	// Nothing was written but its own issuer's stop.
+	if keys := opsSwitchKeys(ctx, t, js); len(keys) != 1 {
+		t.Fatalf("the controls bucket holds %v, want only the own-issuer stop", keys)
+	}
+	stored := opsStoredSwitch(ctx, t, js, controls.KindRuns, "", tenancy.KeyFor(issA, "t1"))
+	if stored.By != "acme-admin" {
+		t.Errorf("by = %q, want the operator's name", stored.By)
+	}
+	bKey, err := controls.Key(controls.KindRuns, "", tenancy.KeyFor(issB, "t1"))
+	if err != nil {
+		t.Fatalf("controls.Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("controls bucket: %v", err)
+	}
+	if _, err := kv.Get(ctx, bKey); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Errorf("the other issuer's key holds a switch: %v", err)
 	}
 }
 

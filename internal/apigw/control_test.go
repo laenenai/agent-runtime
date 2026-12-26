@@ -386,7 +386,10 @@ func TestOperatorCannotTouchOtherTenant(t *testing.T) {
 	tenantCert := approvalClientCert(t, "ops-tenant")
 	srv, js := startOpsTLSServer(t, []apigw.Operator{
 		{Name: "platform", ClientCertSHA256: approvalCertPin(platformCert), PlatformAdmin: true},
-		{Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert), Tenants: []string{"t1"}},
+		{
+			Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert),
+			Tenants: []apigw.OperatorTenant{{Issuer: authtest.DefaultIssuer, Tenant: "t1"}},
+		},
 	})
 	ctx := controlTestContext(t)
 	tenantOps := opsClientWith(t, srv, &tenantCert)
@@ -624,7 +627,10 @@ func TestListScoped(t *testing.T) {
 	tenantCert := approvalClientCert(t, "ops-list-tenant")
 	srv, _ := startOpsTLSServer(t, []apigw.Operator{
 		{Name: "platform", ClientCertSHA256: approvalCertPin(platformCert), PlatformAdmin: true},
-		{Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert), Tenants: []string{"t1"}},
+		{
+			Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert),
+			Tenants: []apigw.OperatorTenant{{Issuer: authtest.DefaultIssuer, Tenant: "t1"}},
+		},
 	})
 	ctx := controlTestContext(t)
 	platformOps := opsClientWith(t, srv, &platformCert)
@@ -691,5 +697,62 @@ func TestListScoped(t *testing.T) {
 				t.Errorf("switches = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestListScopedToOperatorIssuerTenant proves a tenant operator's List is
+// scoped to its own (issuer, tenant) keys (C-1): it sees the global switches
+// and its own issuer's, and the same tenant id under another trusted issuer
+// is permission_denied — never listed.
+func TestListScopedToOperatorIssuerTenant(t *testing.T) {
+	t.Parallel()
+	const (
+		issA = "https://a.example"
+		issB = "https://b.example"
+	)
+	platformCert := approvalClientCert(t, "ops-list-issuer-platform")
+	tenantCert := approvalClientCert(t, "ops-list-issuer-tenant")
+	cfg := opsGatewayCfg([]apigw.Operator{
+		{Name: "platform", ClientCertSHA256: approvalCertPin(platformCert), PlatformAdmin: true},
+		{
+			Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert),
+			Tenants: []apigw.OperatorTenant{{Issuer: issA, Tenant: "t1"}},
+		},
+	}, false)
+	cfg.App = controlRegistry(t, issA, issB)
+	srv, _ := startOpsTLSServerCfg(t, cfg)
+	ctx := controlTestContext(t)
+	platformOps := opsClientWith(t, srv, &platformCert)
+	tenantOps := opsClientWith(t, srv, &tenantCert)
+
+	// One switch in each scope: the global one, and the same tenant id
+	// under both issuers.
+	for _, stop := range []*opsv1.StopRequest{
+		{Kind: "tool", Name: "global_tool", Reason: "global"},
+		{Kind: "tool", Name: "a_tool", Tenant: "t1", Issuer: issA, Reason: "A"},
+		{Kind: "tool", Name: "b_tool", Tenant: "t1", Issuer: issB, Reason: "B"},
+	} {
+		if _, err := platformOps.Stop(ctx, connect.NewRequest(stop)); err != nil {
+			t.Fatalf("Stop %+v: %v", stop, err)
+		}
+	}
+
+	// Its own issuer's tenant: the global switches and its own keys, never
+	// the other issuer's.
+	res, err := tenantOps.List(ctx, connect.NewRequest(&opsv1.ListRequest{Tenant: "t1", Issuer: issA}))
+	if err != nil {
+		t.Fatalf("List t1 under A: %v", err)
+	}
+	got := make([]string, 0, len(res.Msg.GetSwitches()))
+	for _, sw := range res.Msg.GetSwitches() {
+		got = append(got, sw.GetKind()+"/"+sw.GetName()+"/"+sw.GetTenant())
+	}
+	if want := "tool/global_tool/,tool/a_tool/t1"; strings.Join(got, ",") != want {
+		t.Errorf("switches = %v, want %v", got, want)
+	}
+
+	// The same tenant id under the other issuer is refused, never listed.
+	if _, err := tenantOps.List(ctx, connect.NewRequest(&opsv1.ListRequest{Tenant: "t1", Issuer: issB})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Errorf("List t1 under B: code = %v, want PermissionDenied (err: %v)", connect.CodeOf(err), err)
 	}
 }
