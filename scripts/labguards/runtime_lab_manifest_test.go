@@ -1,0 +1,379 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+// runtimeLabRendered mirrors the shape kustomize produces for the runtime lab
+// manifests after a build: every image digest-pinned, the two ServiceAccounts,
+// the Restate StatefulSet, the runtime Deployment with its key-staging init
+// container, one config Job and the LoadBalancer Service. It exercises every
+// audit the agent-runtime-lab policy adds.
+const runtimeLabRendered = `apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: runtime
+  namespace: agent-runtime-lab
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: toolgw
+  namespace: agent-runtime-lab
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: restate
+  namespace: agent-runtime-lab
+spec:
+  clusterIP: None
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: restate
+  namespace: agent-runtime-lab
+spec:
+  serviceName: restate
+  template:
+    spec:
+      containers:
+        - name: restate
+          image: zot.home.laenen.ai/agent-runtime/restate:1.8.1@sha256:3333333333333333333333333333333333333333333333333333333333333333
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runtime
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      serviceAccountName: runtime
+      initContainers:
+        - name: stage-keys
+          image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0@sha256:4444444444444444444444444444444444444444444444444444444444444444
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+      containers:
+        - name: runtime
+          image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0@sha256:4444444444444444444444444444444444444444444444444444444444444444
+          env:
+            - name: NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_RUNTIME_PASSWORD
+            - name: RESTATE_IDENTITY_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: restate-identity-public
+                  key: publickey
+          envFrom:
+            - secretRef:
+                name: litellm-config
+          volumeMounts:
+            - name: openbao-ca
+              mountPath: /etc/agent-runtime/openbao
+      volumes:
+        - name: openbao-ca
+          configMap:
+            name: openbao-ca
+        - name: caller-keys
+          secret:
+            secretName: caller-keys-runtime
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: apply-issuers
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      containers:
+        - name: apply
+          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0@sha256:5555555555555555555555555555555555555555555555555555555555555555
+          env:
+            - name: KEYS_NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_ARTCTL_KEYS_PASSWORD
+`
+
+// runtimeLabRaw holds the committed raw manifests the rendered stream stands
+// for. The kustomization names the namespace the policy is keyed by.
+var runtimeLabRaw = map[string]string{
+	"kustomization.yaml": `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agent-runtime-lab
+resources:
+  - serviceaccounts.yaml
+  - runtime-deployment.yaml
+  - apply-issuers-job.yaml
+`,
+	"serviceaccounts.yaml": `apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: runtime
+  namespace: agent-runtime-lab
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: toolgw
+  namespace: agent-runtime-lab
+`,
+	"runtime-deployment.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runtime
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      serviceAccountName: runtime
+      containers:
+        - name: runtime
+          image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0
+          env:
+            - name: NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nats-accounts
+                  key: NATS_RUNTIME_PASSWORD
+`,
+	"apply-issuers-job.yaml": `apiVersion: batch/v1
+kind: Job
+metadata:
+  name: apply-issuers
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      containers:
+        - name: apply
+          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0
+          envFrom:
+            - secretRef:
+                name: litellm-config
+`,
+}
+
+// runtimeLabTree layers overrides onto the runtime-lab raw fixtures.
+func runtimeLabTree(overrides map[string]string) map[string]string {
+	raw := make(map[string]string, len(runtimeLabRaw)+len(overrides))
+	for name, content := range runtimeLabRaw {
+		raw[name] = content
+	}
+	for name, content := range overrides {
+		raw[name] = content
+	}
+	return raw
+}
+
+// mutateRuntimeLab applies one exact replacement to runtimeLabRendered.
+func mutateRuntimeLab(from, to string) string {
+	return strings.Replace(runtimeLabRendered, from, to, 1)
+}
+
+// TestRuntimeLabGuardAcceptsConformingTree: a fully pinned, fully referenced
+// runtime-lab tree with no Namespace object passes every audit.
+func TestRuntimeLabGuardAcceptsConformingTree(t *testing.T) {
+	t.Parallel()
+	renderedPath, manifestDir := manifestTree(t, runtimeLabRendered, runtimeLabRaw)
+	if err := checkManifest(renderedPath, manifestDir); err != nil {
+		t.Fatalf("checkManifest on the conforming runtime-lab tree = %v, want nil", err)
+	}
+}
+
+// TestRuntimeLabGuardAcceptsUnbuiltPlaceholders: before a build, the rendered
+// stream carries the kustomization's placeholder digests. That is refused as
+// an undigested image (exactly one class of violation) and by nothing else.
+func TestRuntimeLabGuardAcceptsUnbuiltPlaceholders(t *testing.T) {
+	t.Parallel()
+	rendered := strings.ReplaceAll(runtimeLabRendered,
+		"@sha256:4444444444444444444444444444444444444444444444444444444444444444", "@sha256:build-first")
+	renderedPath, manifestDir := manifestTree(t, rendered, runtimeLabRaw)
+	err := checkManifest(renderedPath, manifestDir)
+	if err == nil {
+		t.Fatal("checkManifest on the unbuilt placeholder tree returned nil, want the digest-pin violations")
+	}
+	for _, line := range strings.Split(err.Error(), "\n") {
+		if !strings.Contains(line, "image is not digest-pinned") {
+			t.Fatalf("checkManifest reported a violation beyond the placeholder digests: %s", line)
+		}
+	}
+	if !strings.Contains(err.Error(), "image is not digest-pinned") {
+		t.Fatalf("checkManifest = %q, want the digest-pin violations", err.Error())
+	}
+}
+
+// TestRuntimeLabGuardFailsOnEveryMutation drives one broken tree per new
+// invariant. Each subtest asserts the violation line only its check emits,
+// so removing that check from manifest.go turns exactly that subtest red.
+func TestRuntimeLabGuardFailsOnEveryMutation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		rendered string
+		raw      map[string]string
+		want     string
+	}{
+		{
+			name: "namespace object shipped in the rendered stream",
+			rendered: mutateRuntimeLab(
+				"apiVersion: v1\nkind: ServiceAccount",
+				"apiVersion: v1\nkind: Namespace\nmetadata:\n  name: agent-runtime-lab\n---\napiVersion: v1\nkind: ServiceAccount"),
+			want: "rendered: Namespace/agent-runtime-lab must not be shipped: the agent-runtime-lab namespace is owned by the homelab",
+		},
+		{
+			name: "namespace object shipped as a raw manifest",
+			raw: runtimeLabTree(map[string]string{
+				"namespace.yaml": "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: agent-runtime-lab\n",
+				"kustomization.yaml": `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agent-runtime-lab
+resources:
+  - namespace.yaml
+  - serviceaccounts.yaml
+  - runtime-deployment.yaml
+  - apply-issuers-job.yaml
+`,
+			}),
+			want: "namespace.yaml: Namespace/agent-runtime-lab must not be shipped: the agent-runtime-lab namespace is owned by the homelab",
+		},
+		{
+			name: "kustomization names a namespace outside the allow-list",
+			raw: runtimeLabTree(map[string]string{
+				"kustomization.yaml": "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nnamespace: default\nresources:\n  - serviceaccounts.yaml\n",
+			}),
+			want: `names namespace "default", which is not on the lab namespace allow-list`,
+		},
+		{
+			name:     "raw object in a foreign namespace",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"serviceaccounts.yaml": "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: runtime\n  namespace: sandboxd-lab\n",
+			}),
+			want: `serviceaccounts.yaml: ServiceAccount/runtime has namespace "sandboxd-lab", want agent-runtime-lab in the raw and rendered forms`,
+		},
+		{
+			name:     "secret reference outside the allow-list",
+			rendered: mutateRuntimeLab("name: nats-accounts\n                  key: NATS_RUNTIME_PASSWORD", "name: openobserve-otlp\n                  key: OTEL_EXPORTER_OTLP_HEADERS"),
+			want:     `references Secret "openobserve-otlp", which is not on the agent-runtime-lab reference allow-list`,
+		},
+		{
+			name:     "secret reference from the other lab's inventory",
+			rendered: mutateRuntimeLab("secretName: caller-keys-runtime", "secretName: nats-jetstream"),
+			want:     `references Secret "nats-jetstream", which is not on the agent-runtime-lab reference allow-list`,
+		},
+		{
+			name:     "configMap reference outside the allow-list",
+			rendered: mutateRuntimeLab("          configMap:\n            name: openbao-ca", "          configMap:\n            name: nats-config"),
+			want:     `references ConfigMap "nats-config", which is not on the agent-runtime-lab reference allow-list`,
+		},
+		{
+			name:     "envFrom secret outside the allow-list",
+			rendered: mutateRuntimeLab("name: litellm-config", "name: sandboxd-lab/openobserve-otlp"),
+			want:     `references Secret "sandboxd-lab/openobserve-otlp", which is not on the agent-runtime-lab reference allow-list`,
+		},
+		{
+			name:     "OPENBAO_TOKEN as an env name",
+			rendered: mutateRuntimeLab("name: NATS_PASSWORD\n              valueFrom:", "name: OPENBAO_TOKEN\n              valueFrom:"),
+			want:     `Deployment/runtime container/runtime names the forbidden setting OPENBAO_TOKEN`,
+		},
+		{
+			name:     "DEV_AUTH embedded in a value",
+			rendered: mutateRuntimeLab("key: NATS_ARTCTL_KEYS_PASSWORD", "key: NATS_ARTCTL_KEYS_PASSWORD\n            - name: RUNTIME_SETUP\n              value: set DEV_AUTH=true"),
+			want:     `Job/apply-issuers container/apply embeds the forbidden setting DEV_AUTH`,
+		},
+		{
+			name:     "image with a floating :latest tag in a raw manifest",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"runtime-deployment.yaml": strings.Replace(runtimeLabRaw["runtime-deployment.yaml"],
+					"image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0", "image: zot.home.laenen.ai/agent-runtime/runtime:latest", 1),
+			}),
+			want: `runtime-deployment.yaml: Deployment/runtime container/runtime image uses the floating :latest tag: "zot.home.laenen.ai/agent-runtime/runtime:latest"`,
+		},
+		{
+			name: "rendered image without a digest pin",
+			rendered: mutateRuntimeLab(
+				"      containers:\n        - name: runtime\n          image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0@sha256:4444444444444444444444444444444444444444444444444444444444444444",
+				"      containers:\n        - name: runtime\n          image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0"),
+			want: `containers/runtime image is not digest-pinned: "zot.home.laenen.ai/agent-runtime/runtime:lab-r0"`,
+		},
+		{
+			name:     "service account outside the fixed pair",
+			rendered: mutateRuntimeLab("kind: ServiceAccount\nmetadata:\n  name: toolgw", "kind: ServiceAccount\nmetadata:\n  name: extra"),
+			want:     `rendered: ServiceAccount/extra is not one of the agent-runtime-lab service accounts runtime, toolgw`,
+		},
+		{
+			name:     "service account in a raw manifest outside the fixed pair",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"serviceaccounts.yaml": "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: artctl\n  namespace: agent-runtime-lab\n",
+			}),
+			want: `serviceaccounts.yaml: ServiceAccount/artctl is not one of the agent-runtime-lab service accounts runtime, toolgw`,
+		},
+		{
+			name:     "cluster-scoped object",
+			rendered: mutateRuntimeLab("kind: Service\nmetadata:\n  name: restate", "kind: ClusterRoleBinding\nmetadata:\n  name: restate"),
+			want:     "rendered: ClusterRoleBinding/restate is not an approved namespaced object",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rendered := tc.rendered
+			raw := tc.raw
+			if raw == nil {
+				raw = runtimeLabRaw
+			}
+			renderedPath, manifestDir := manifestTree(t, rendered, raw)
+			err := checkManifest(renderedPath, manifestDir)
+			if err == nil {
+				t.Fatalf("checkManifest passed the %q mutation, want a violation", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("checkManifest = %q, want a violation containing %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// TestSandboxdPolicyStillAllowsItsOwnInventory pins the scoping: the
+// sandboxd-lab policy keeps accepting the Flux-owned openobserve-otlp
+// Secret reference its DaemonSet carries, so the agent-runtime-lab reference
+// allow-list cannot leak into the older lab's audit.
+func TestSandboxdPolicyStillAllowsItsOwnInventory(t *testing.T) {
+	t.Parallel()
+	rendered := goldenRendered + `---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sandboxd-otlp
+  namespace: sandboxd-lab
+spec:
+  template:
+    spec:
+      containers:
+        - name: sandboxd
+          image: zot.home.laenen.ai/agent-runtime/sandboxd@sha256:2222222222222222222222222222222222222222222222222222222222222222
+          envFrom:
+            - secretRef:
+                name: openobserve-otlp
+                optional: true
+`
+	renderedPath, manifestDir := manifestTree(t, rendered, goldenRaw)
+	if err := checkManifest(renderedPath, manifestDir); err != nil {
+		t.Fatalf("checkManifest with the sandboxd openobserve-otlp reference = %v, want nil", err)
+	}
+}
