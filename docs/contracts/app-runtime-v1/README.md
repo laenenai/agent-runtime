@@ -3,7 +3,10 @@
 Any app integrates through this contract as its own issuer (§2.2, §16). Kin, the first app, is the running example; where a section names Kin, §2's note says which rules apply to every app.
 
 - **Status:** **ACCEPTED by both leads; product owner decisions recorded in
-  §8.** Erratum E-1 (after acceptance, accepted by Kin): `exchange_grant`
+  §8.** Change C-1 (2026-12-26): §8 item 3 changed by the product
+  owner first-hand (apps other than Kin; `apphost` for apps without a
+  backend), wording accepted by the Kin lead; §8 item 1 unchanged; no proto,
+  signed-object or fixture change. Erratum E-1 (after acceptance, accepted by Kin): `exchange_grant`
   with RFC 7523 as the default, a connect-time probe and no IdP preview
   features (§12d.1a; Appendix A, Erratum E-1). Draft 9 (a6a5b6e) was accepted by the Kin lead with two last items
   (R9-1, R9-2), added here without a further review round (Appendix A,
@@ -1042,9 +1045,39 @@ python3 -I reference/check_fixtures.py   # run all of them; non-zero on a mismat
    §6. The runtime operators' own `artctl` stop always works immediately,
    whatever Kin's reachability.
 3. Whether the runtime serves only Kin, or other apps too: **DECIDED** by the
-   product owner first-hand on 2026-12-16. Kin only for now; other apps may
-   follow later. The generic sources stay for development, and the
-   per-issuer model (§2.2) keeps other apps possible.
+   product owner first-hand on 2026-12-16 (Kin only for now) and changed by
+   the product owner first-hand on 2026-12-26: the runtime may serve apps
+   other than Kin (change C-1, accepted by the Kin lead).
+   - **One issuer per app.** Each app is its own issuer (§2.2), with its own
+     `iss`, signing keys, JWKS, audiences, capability endpoints on its own
+     origin, and pinned client certificate. The runtime trusts only issuers
+     named explicitly in its issuer registry; nothing is trusted by default.
+     A token, call token or signed object from one issuer is never accepted
+     as another's: every verifier checks `iss` against the registry entry,
+     and audiences and capability origins are unique per issuer (refused at
+     registry load).
+   - **Data separation per issuer.** Everything the runtime stores or routes
+     is keyed by the issuer plus the app's own ids: runs, threads,
+     artifacts, queues, NATS subjects and streams, quotas, controls and
+     metrics. Two issuers may mint the same tenant id or run id, and the two
+     never meet. Conformance: the same tenant id under two issuers sees
+     nothing of the other (ISS-1).
+   - **Apps without a backend.** An app without its own backend may be
+     hosted by `apphost`, a service shipped with the runtime as a separate
+     program. For each hosted app, `apphost` is that app's issuer, on that
+     app's own origin, with keys held only for that app. Being hosted by
+     `apphost` grants no trust beyond that app's own registry entry.
+   - **Blast radius.** `apphost` never holds, signs with or proxies Kin's
+     keys or tokens. A compromise of `apphost` is limited to the apps it
+     hosts. Revoking an issuer (removing it from the registry) cuts that
+     app's runs off at their next verification, without affecting any other
+     issuer.
+   - **Kin is unaffected.** Item 1 holds: Kin's skill registry and every
+     visibility decision stay in Kin, and only Kin issues Kin's tokens. Kin
+     does not depend on `apphost`.
+   - **Names are per issuer.** The same qualified name or space id (§12c) at
+     two issuers names two different things.
+   - The generic sources stay for development only.
 4. **Tool connections: the person's own access first** (§12d): **DECIDED** by
    the product owner first-hand on 2026-12-16, in a changed form. Each
    person's refresh token, for outside **and** inside services, is stored
