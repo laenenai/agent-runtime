@@ -20,6 +20,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
 
+	opsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1/opsv1connect"
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	threadsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1/v1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
@@ -220,6 +221,10 @@ type e2eGateway struct {
 	threads agentruntimev1connect.ThreadServiceClient
 	runs    agentruntimev1connect.RunServiceClient
 	control agentruntimev1connect.ControlServiceClient
+	// ops is the operator switch service: its caller is the unpinned
+	// development operator the e2e gateway configures, over loopback with no
+	// certificate.
+	ops opsv1connect.SwitchServiceClient
 }
 
 func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing *restatex.Ingress) e2eGateway {
@@ -233,6 +238,7 @@ func startE2EGateway(t *testing.T, cfg apigw.Config, js jetstream.JetStream, ing
 		threads: agentruntimev1connect.NewThreadServiceClient(hc, srv.URL),
 		runs:    agentruntimev1connect.NewRunServiceClient(hc, srv.URL),
 		control: agentruntimev1connect.NewControlServiceClient(hc, srv.URL),
+		ops:     opsv1connect.NewSwitchServiceClient(hc, srv.URL),
 	}
 }
 
@@ -352,7 +358,9 @@ func startE2EWorld(t *testing.T) *e2eWorld {
 }
 
 // gateway starts one apigw instance of this deployment. Every instance shares
-// the NATS replay store, as replicas in front of one deployment do.
+// the NATS replay store, as replicas in front of one deployment do. The
+// instance carries the unpinned development operator, so an e2e test's
+// operator calls are loopback calls with no certificate.
 func (w *e2eWorld) gateway(t *testing.T) e2eGateway {
 	t.Helper()
 	return startE2EGateway(t, apigw.Config{
@@ -364,6 +372,7 @@ func (w *e2eWorld) gateway(t *testing.T) e2eGateway {
 		AppSigner:    w.signer,
 		Replay:       w.replay,
 		Keys:         w.keys,
+		Operators:    []apigw.Operator{{Name: "dev-operator", PlatformAdmin: true}},
 	}, w.js, &w.ing)
 }
 

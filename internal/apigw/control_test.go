@@ -15,6 +15,8 @@ import (
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go/jetstream"
 
+	opsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1"
+	opsv1connect "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1/opsv1connect"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1/agentruntimev1connect"
 	"github.com/laenenai/agent-runtime/internal/apigw"
@@ -28,17 +30,47 @@ import (
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
 
-// newControlClient mounts apigw.New and returns a ControlService client.
-func newControlClient(t *testing.T, cfg apigw.Config, js jetstream.JetStream) agentruntimev1connect.ControlServiceClient {
+// The switch tests run the store, audit and validation rules through the
+// operator service that owns the switches (ops.v1.SwitchService): an unpinned
+// platform operator on a non-production gateway, reached over loopback with no
+// certificate — the development rule. The run-token side (the app package's
+// ControlService) appears only in the refusal proofs: no run-token role
+// reaches a switch any more (S-2).
+const switchTestOperator = "dev-operator"
+
+// opsMovedMessage is the one answer the app package's Stop, Resume and List
+// give. The tests assert it verbatim: a caller must learn where the switches
+// went, and nothing else.
+const opsMovedMessage = "operator switches moved to laenenai.agentruntime.ops.v1.SwitchService"
+
+// newSwitchClients mounts one gateway with the unpinned development operator
+// and returns its ops SwitchService client together with the app package's
+// ControlService client, so one test can prove what each caller class may do.
+func newSwitchClients(t *testing.T, cfg apigw.Config, js jetstream.JetStream) (opsv1connect.SwitchServiceClient, agentruntimev1connect.ControlServiceClient) {
 	t.Helper()
 	if cfg.DevAuth && cfg.JWKSURL == "" {
 		cfg.JWKSURL = testJWKSURL
 		cfg.Issuer = authtest.DefaultIssuer
 		cfg.Replay = authn.NewMemoryReplayCache()
 	}
+	if cfg.Operators == nil {
+		cfg.Operators = []apigw.Operator{{Name: switchTestOperator, PlatformAdmin: true}}
+	}
 	srv := httptest.NewServer(apigw.New(cfg, js, &fakeSender{}))
 	t.Cleanup(srv.Close)
-	return agentruntimev1connect.NewControlServiceClient(srv.Client(), srv.URL)
+	hc := srv.Client()
+	return opsv1connect.NewSwitchServiceClient(hc, srv.URL),
+		agentruntimev1connect.NewControlServiceClient(hc, srv.URL)
+}
+
+// newControlClient mounts apigw.New and returns the app package's
+// ControlService client. The app control surface is ApplyAppControl (the
+// switch calls are proven through the ops service), so the tests that use
+// this do not care about the operator registry.
+func newControlClient(t *testing.T, cfg apigw.Config, js jetstream.JetStream) agentruntimev1connect.ControlServiceClient {
+	t.Helper()
+	_, control := newSwitchClients(t, cfg, js)
+	return control
 }
 
 // controlRequest attaches a run token carrying role, for the caller's home
@@ -93,9 +125,21 @@ func controlRegistry(t *testing.T, issuers ...string) *appauth.Registry {
 	return reg
 }
 
+// opsStop builds one stop request for the switch-body tests: a tenant scope
+// names the issuer its tenant key is derived from.
+func opsStop(kind controls.Kind, name, tenant, reason string) *connect.Request[opsv1.StopRequest] {
+	issuer := ""
+	if tenant != "" {
+		issuer = authtest.DefaultIssuer
+	}
+	return connect.NewRequest(&opsv1.StopRequest{
+		Kind: string(kind), Name: name, Tenant: tenant, Issuer: issuer, Reason: reason,
+	})
+}
+
 // TestOperatorStopHitsTenantOfIssuer proves an operator's stop is scoped by the
-// issuer the request names, not by the caller's issuer and not by the raw
-// tenant id alone: two apps with the same tenant id must not share a switch.
+// issuer the request names, not by the raw tenant id alone: two apps with the
+// same tenant id must not share a switch.
 func TestOperatorStopHitsTenantOfIssuer(t *testing.T) {
 	t.Parallel()
 
@@ -104,12 +148,12 @@ func TestOperatorStopHitsTenantOfIssuer(t *testing.T) {
 		issA = "https://a.example"
 		issB = "https://b.example"
 	)
-	c := newControlClient(t, apigw.Config{DevAuth: true, App: controlRegistry(t, issA, issB)}, js)
+	ops, _ := newSwitchClients(t, apigw.Config{DevAuth: true, App: controlRegistry(t, issA, issB)}, js)
 	ctx := controlTestContext(t)
 
-	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+	if _, err := ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
 		Kind: "runs", Tenant: "t1", Issuer: issA, Reason: "A's runs are stopped",
-	}, "platform_admin", "t1", "u1")); err != nil {
+	})); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 
@@ -141,12 +185,12 @@ func TestOperatorStopWithoutIssuerRefused(t *testing.T) {
 	t.Parallel()
 
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ops, _ := newSwitchClients(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
-	_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+	_, err := ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
 		Kind: "runs", Tenant: "t1", Reason: "no issuer",
-	}, "platform_admin", "t1", "u1"))
+	}))
 	if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 		t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
 	}
@@ -165,12 +209,12 @@ func TestOperatorStopUnknownIssuerRefused(t *testing.T) {
 	t.Parallel()
 
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true, App: controlRegistry(t, "https://a.example")}, js)
+	ops, _ := newSwitchClients(t, apigw.Config{DevAuth: true, App: controlRegistry(t, "https://a.example")}, js)
 	ctx := controlTestContext(t)
 
-	_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+	_, err := ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
 		Kind: "runs", Tenant: "t1", Issuer: "https://unknown.example", Reason: "unknown issuer",
-	}, "platform_admin", "t1", "u1"))
+	}))
 	if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 		t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
 	}
@@ -184,23 +228,23 @@ func TestOperatorStopUnknownIssuerRefused(t *testing.T) {
 }
 
 // TestStopWritesKVAndAudits proves Stop stores the switch through controls.Key
-// and publishes one audit record whose message ID is the KV revision.
+// and publishes one audit record whose message ID is the KV revision. The
+// switch records the operator the gateway identified, never a request field.
 func TestStopWritesKVAndAudits(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ops, _ := newSwitchClients(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
 	before := time.Now().UTC()
-	_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+	if _, err := ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
 		Kind:        "tool",
 		Name:        "python",
 		Tenant:      "t1",
 		Issuer:      authtest.DefaultIssuer,
 		Reason:      "INC-2041 duplicate bookings",
 		DurationSec: 3600,
-	}, "platform_admin", "t1", "u1"))
-	if err != nil {
+	})); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 
@@ -223,8 +267,8 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 	if stored.State != "stopped" {
 		t.Errorf("state = %q, want %q", stored.State, "stopped")
 	}
-	if stored.Reason != "INC-2041 duplicate bookings" || stored.By != "u1" {
-		t.Errorf("switch = %+v, want the request's reason and user", stored)
+	if stored.Reason != "INC-2041 duplicate bookings" || stored.By != switchTestOperator {
+		t.Errorf("switch = %+v, want the request's reason and the operator's name", stored)
 	}
 	if stored.At.Before(before.Add(-time.Second)) || stored.At.After(time.Now().Add(time.Second)) {
 		t.Errorf("at = %v, want the time of the request", stored.At)
@@ -258,8 +302,8 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 	if rec.Kind != "tool" || rec.Name != "python" || rec.TenantKey != wantKey {
 		t.Errorf("record scope = %s/%s/%s, want tool/python/%s", rec.Kind, rec.Name, rec.TenantKey, wantKey)
 	}
-	if rec.Reason != "INC-2041 duplicate bookings" || rec.By != "u1" {
-		t.Errorf("record = %+v, want the request's reason and user", rec)
+	if rec.Reason != "INC-2041 duplicate bookings" || rec.By != switchTestOperator {
+		t.Errorf("record = %+v, want the request's reason and the operator's name", rec)
 	}
 	if rec.Until == nil {
 		t.Error("record until is nil, want the switch's expiry")
@@ -271,23 +315,17 @@ func TestStopWritesKVAndAudits(t *testing.T) {
 func TestResumeDeletes(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ops, _ := newSwitchClients(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
-	stop := &v1.StopRequest{
-		Kind:   "skill",
-		Name:   "invoice-intake",
-		Tenant: "t1", Issuer: authtest.DefaultIssuer,
-		Reason: "INC-7 bad skill",
-	}
-	if _, err := c.Stop(ctx, controlRequest(stop, "platform_admin", "t1", "u1")); err != nil {
+	if _, err := ops.Stop(ctx, opsStop(controls.KindSkill, "invoice-intake", "t1", "INC-7 bad skill")); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if _, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
+	if _, err := ops.Resume(ctx, connect.NewRequest(&opsv1.ResumeRequest{
 		Kind:   "skill",
 		Name:   "invoice-intake",
 		Tenant: "t1", Issuer: authtest.DefaultIssuer,
-	}, "platform_admin", "t1", "u2")); err != nil {
+	})); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 
@@ -331,72 +369,32 @@ func TestResumeDeletes(t *testing.T) {
 	if rec.Action != audit.ActionResume || rec.Kind != "skill" || rec.Name != "invoice-intake" || rec.TenantKey != wantKey {
 		t.Errorf("record = %+v, want resume skill/invoice-intake/%s", rec, wantKey)
 	}
-	if rec.By != "u2" {
-		t.Errorf("by = %q, want u2", rec.By)
+	if rec.By != switchTestOperator {
+		t.Errorf("by = %q, want the operator's name", rec.By)
 	}
 	if rec.PreviousReason != "INC-7 bad skill" {
 		t.Errorf("previous reason = %q, want the removed switch's reason", rec.PreviousReason)
 	}
 }
 
-// TestTenantAdminCannotSetGlobal proves a tenant admin can never set a global
-// switch, and that a role the API does not know is refused outright.
-func TestTenantAdminCannotSetGlobal(t *testing.T) {
+// TestOperatorCannotTouchOtherTenant proves a tenant-scoped operator cannot
+// set, remove or list another tenant's switches, and that a platform
+// operator's switch in that other tenant stays.
+func TestOperatorCannotTouchOtherTenant(t *testing.T) {
 	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	platformCert := approvalClientCert(t, "ops-platform")
+	tenantCert := approvalClientCert(t, "ops-tenant")
+	srv, js := startOpsTLSServer(t, []apigw.Operator{
+		{Name: "platform", ClientCertSHA256: approvalCertPin(platformCert), PlatformAdmin: true},
+		{Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert), Tenants: []string{"t1"}},
+	})
 	ctx := controlTestContext(t)
+	tenantOps := opsClientWith(t, srv, &tenantCert)
+	platformOps := opsClientWith(t, srv, &platformCert)
 
-	tests := []struct {
-		name string
-		role string
-	}{
-		{name: "tenant admin", role: "admin"},
-		{name: "unknown role", role: "operator"},
-		{name: "no role", role: ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-				Kind:   "tool",
-				Name:   "python",
-				Tenant: "",
-				Reason: "global stop",
-			}, tt.role, "t1", "u1"))
-			if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
-				t.Fatalf("code = %v, want PermissionDenied (err: %v)", code, err)
-			}
-		})
-	}
-
-	kv, err := js.KeyValue(ctx, natsx.KVControls)
-	if err != nil {
-		t.Fatalf("KeyValue: %v", err)
-	}
-	keys, err := kv.Keys(ctx)
-	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
-		t.Fatalf("Keys: %v", err)
-	}
-	if len(keys) != 0 {
-		t.Errorf("refused stops wrote %v, want no switches", keys)
-	}
-}
-
-// TestTenantAdminCannotTouchOtherTenant proves a tenant admin cannot set,
-// remove or list another tenant's switches.
-func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
-	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
-	ctx := controlTestContext(t)
-
-	// A platform admin sets tenant t2's switch; t1's admin must not remove it.
-	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind:   "tool",
-		Name:   "fetch_url",
-		Tenant: "t2", Issuer: authtest.DefaultIssuer,
-		Reason: "INC-9",
-	}, "platform_admin", "t2", "admin")); err != nil {
+	// The platform operator sets tenant t2's switch; t1's operator must not
+	// touch it.
+	if _, err := platformOps.Stop(ctx, opsStopTool("fetch_url", "t2", "INC-9")); err != nil {
 		t.Fatalf("platform Stop: %v", err)
 	}
 
@@ -407,27 +405,25 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 		{
 			name: "stop another tenant",
 			call: func() error {
-				_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-					Kind: "tool", Name: "python", Tenant: "t2", Issuer: authtest.DefaultIssuer, Reason: "nope",
-				}, "admin", "t1", "u1"))
+				_, err := tenantOps.Stop(ctx, opsStopTool("python", "t2", "nope"))
 				return err
 			},
 		},
 		{
 			name: "resume another tenant",
 			call: func() error {
-				_, err := c.Resume(ctx, controlRequest(&v1.ResumeRequest{
+				_, err := tenantOps.Resume(ctx, connect.NewRequest(&opsv1.ResumeRequest{
 					Kind: "tool", Name: "fetch_url", Tenant: "t2", Issuer: authtest.DefaultIssuer,
-				}, "admin", "t1", "u1"))
+				}))
 				return err
 			},
 		},
 		{
 			name: "list another tenant",
 			call: func() error {
-				_, err := c.List(ctx, controlRequest(&v1.ListRequest{
+				_, err := tenantOps.List(ctx, connect.NewRequest(&opsv1.ListRequest{
 					Tenant: "t2", Issuer: authtest.DefaultIssuer,
-				}, "admin", "t1", "u1"))
+				}))
 				return err
 			},
 		},
@@ -453,42 +449,114 @@ func TestTenantAdminCannotTouchOtherTenant(t *testing.T) {
 	}
 }
 
-// TestControlRolesFromToken proves ControlService takes platform_admin and
-// admin from the verified run token: an admin may stop its own tenant's
-// switches, no token role may be supplied by the removed X-Role header, and
-// only a platform_admin may stop a global switch.
-func TestControlRolesFromToken(t *testing.T) {
+// TestAppAdminTokenCannotStop proves the app path is closed (S-2): a run
+// token's roles — the tenant admin that could stop its own tenant, an
+// unknown role, no role — all answer the one permission_denied that names
+// where the switches went, none of them writes anything, and the header the
+// old development path trusted stays ignored.
+func TestAppAdminTokenCannotStop(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	_, control := newSwitchClients(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
-	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "own tenant",
-	}, "admin", "t1", "u1")); err != nil {
-		t.Fatalf("tenant admin stopping its own tenant: %v", err)
+	tests := []struct {
+		name   string
+		role   string
+		tenant string
+	}{
+		{name: "tenant admin, its own tenant (previously allowed)", role: "admin", tenant: "t1"},
+		{name: "tenant admin, global", role: "admin", tenant: ""},
+		{name: "unknown role", role: "operator", tenant: "t1"},
+		{name: "no role", role: "", tenant: "t1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			issuer := ""
+			if tt.tenant != "" {
+				issuer = authtest.DefaultIssuer
+			}
+			_, err := control.Stop(ctx, controlRequest(&v1.StopRequest{
+				Kind: "tool", Name: "python", Tenant: tt.tenant, Issuer: issuer, Reason: "app stop",
+			}, tt.role, "t1", "u1"))
+			if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
+				t.Fatalf("code = %v, want PermissionDenied (err: %v)", code, err)
+			}
+			if !strings.Contains(err.Error(), opsMovedMessage) {
+				t.Fatalf("error = %v, want it to name where the switches moved", err)
+			}
+		})
 	}
 
-	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "", Reason: "global",
-	}, "admin", "t1", "u1")); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("tenant admin stopping a global switch: code = %v, want PermissionDenied", connect.CodeOf(err))
-	}
-
-	// The header the old development path trusted is gone: a token with no
-	// control role is refused even when it sends X-Role.
+	// The header the old development path trusted stays ignored: a member
+	// token is refused even when it sends X-Role.
 	req := withBearer(connect.NewRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "", Reason: "global",
+		Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "header",
 	}), tokenFor(t, "t1", "s1"))
 	req.Header().Set("X-Role", "platform_admin")
-	if _, err := c.Stop(ctx, req); connect.CodeOf(err) != connect.CodePermissionDenied {
+	if _, err := control.Stop(ctx, req); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("X-Role header: code = %v, want PermissionDenied", connect.CodeOf(err))
 	}
 
-	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "", Reason: "global",
-	}, "platform_admin", "t1", "u1")); err != nil {
-		t.Fatalf("platform admin stopping a global switch: %v", err)
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	keys, err := kv.Keys(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
+		t.Fatalf("Keys: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Errorf("refused stops wrote %v, want no switches", keys)
+	}
+}
+
+// TestAppPlatformAdminTokenCannotResumeOperatorStop proves the S-2 invariant
+// end to end: an operator stops every run over ops.v1, and a run token with
+// roles ["platform_admin"] — which the app's own key can mint — cannot lift
+// the stop through the app package. The stop stays in force.
+func TestAppPlatformAdminTokenCannotResumeOperatorStop(t *testing.T) {
+	t.Parallel()
+	_, js := testenv.NATS(t)
+	ops, control := newSwitchClients(t, apigw.Config{DevAuth: true}, js)
+	ctx := controlTestContext(t)
+
+	// The operator stops all runs globally over ops.v1.
+	if _, err := ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
+		Kind: "runs", Reason: "operator incident stop",
+	})); err != nil {
+		t.Fatalf("ops Stop: %v", err)
+	}
+
+	_, err := control.Resume(ctx, controlRequest(&v1.ResumeRequest{
+		Kind: "runs",
+	}, "platform_admin", "t1", "app-admin"))
+	if code := connect.CodeOf(err); code != connect.CodePermissionDenied {
+		t.Fatalf("platform_admin Resume: code = %v, want PermissionDenied (err: %v)", code, err)
+	}
+	if !strings.Contains(err.Error(), opsMovedMessage) {
+		t.Fatalf("error = %v, want it to name where the switches moved", err)
+	}
+
+	// The operator's stop is still in force.
+	key, err := controls.Key(controls.KindRuns, "", tenancy.Key{})
+	if err != nil {
+		t.Fatalf("controls.Key: %v", err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	entry, err := kv.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("the operator's stop was lifted: %v", err)
+	}
+	var stored controls.Switch
+	if err := json.Unmarshal(entry.Value(), &stored); err != nil {
+		t.Fatalf("decode switch: %v", err)
+	}
+	if stored.State != "stopped" || stored.Reason != "operator incident stop" || stored.By != switchTestOperator {
+		t.Fatalf("switch = %+v, want the operator's global stop still in force", stored)
 	}
 }
 
@@ -497,7 +565,7 @@ func TestControlRolesFromToken(t *testing.T) {
 func TestReasonRequired(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ops, _ := newSwitchClients(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
 	tests := []struct {
@@ -510,9 +578,7 @@ func TestReasonRequired(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-				Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: tt.reason,
-			}, "platform_admin", "t1", "u1"))
+			_, err := ops.Stop(ctx, opsStop(controls.KindTool, "python", "t1", tt.reason))
 			if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 				t.Fatalf("code = %v, want InvalidArgument (err: %v)", code, err)
 			}
@@ -520,9 +586,7 @@ func TestReasonRequired(t *testing.T) {
 	}
 
 	// Exactly 200 characters is allowed.
-	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
-		Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: strings.Repeat("x", 200),
-	}, "platform_admin", "t1", "u1")); err != nil {
+	if _, err := ops.Stop(ctx, opsStop(controls.KindTool, "python", "t1", strings.Repeat("x", 200))); err != nil {
 		t.Fatalf("Stop with a 200-character reason: %v", err)
 	}
 }
@@ -531,80 +595,85 @@ func TestReasonRequired(t *testing.T) {
 func TestStopDurationLimit(t *testing.T) {
 	t.Parallel()
 	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	ops, _ := newSwitchClients(t, apigw.Config{DevAuth: true}, js)
 	ctx := controlTestContext(t)
 
 	const maxStopSeconds = 30 * 24 * 60 * 60
 	for _, seconds := range []int64{-1, maxStopSeconds + 1} {
-		_, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+		_, err := ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
 			Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "x", DurationSec: seconds,
-		}, "platform_admin", "t1", "u1"))
+		}))
 		if code := connect.CodeOf(err); code != connect.CodeInvalidArgument {
 			t.Errorf("duration %ds: code = %v, want InvalidArgument (err: %v)", seconds, code, err)
 		}
 	}
 
-	if _, err := c.Stop(ctx, controlRequest(&v1.StopRequest{
+	if _, err := ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
 		Kind: "tool", Name: "python", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "x", DurationSec: maxStopSeconds,
-	}, "platform_admin", "t1", "u1")); err != nil {
+	})); err != nil {
 		t.Fatalf("Stop for 30 days: %v", err)
 	}
 }
 
 // TestListScoped proves List returns the global switches plus the requested
-// tenant's, never another tenant's, and that a tenant admin cannot ask for the
-// global scope.
+// tenant's, never another tenant's, and that a tenant-scoped operator cannot
+// ask for the global scope.
 func TestListScoped(t *testing.T) {
 	t.Parallel()
-	_, js := testenv.NATS(t)
-	c := newControlClient(t, apigw.Config{DevAuth: true}, js)
+	platformCert := approvalClientCert(t, "ops-list-platform")
+	tenantCert := approvalClientCert(t, "ops-list-tenant")
+	srv, _ := startOpsTLSServer(t, []apigw.Operator{
+		{Name: "platform", ClientCertSHA256: approvalCertPin(platformCert), PlatformAdmin: true},
+		{Name: "acme-admin", ClientCertSHA256: approvalCertPin(tenantCert), Tenants: []string{"t1"}},
+	})
 	ctx := controlTestContext(t)
+	platformOps := opsClientWith(t, srv, &platformCert)
+	tenantOps := opsClientWith(t, srv, &tenantCert)
 
-	stops := []*v1.StopRequest{
+	stops := []*opsv1.StopRequest{
 		{Kind: "tool", Name: "global_tool", Reason: "global"},
 		{Kind: "tool", Name: "t1_tool", Tenant: "t1", Issuer: authtest.DefaultIssuer, Reason: "t1 only"},
 		{Kind: "model", Name: "t2-model", Tenant: "t2", Issuer: authtest.DefaultIssuer, Reason: "t2 only"},
 	}
 	for _, stop := range stops {
-		if _, err := c.Stop(ctx, controlRequest(stop, "platform_admin", "t1", "u1")); err != nil {
+		if _, err := platformOps.Stop(ctx, connect.NewRequest(stop)); err != nil {
 			t.Fatalf("Stop %+v: %v", stop, err)
 		}
 	}
 
 	tests := []struct {
 		name   string
-		role   string
-		home   string
+		ops    opsv1connect.SwitchServiceClient
 		tenant string
 		want   []string
 		code   connect.Code
 	}{
 		{
-			name: "platform admin global scope",
-			role: "platform_admin", home: "t1", tenant: "",
+			name: "platform operator global scope",
+			ops:  platformOps, tenant: "",
 			want: []string{"tool/global_tool/"},
 		},
 		{
-			name: "platform admin one tenant",
-			role: "platform_admin", home: "t1", tenant: "t1",
+			name: "platform operator one tenant",
+			ops:  platformOps, tenant: "t1",
 			want: []string{"tool/global_tool/", "tool/t1_tool/t1"},
 		},
 		{
-			name: "tenant admin own tenant sees globals too",
-			role: "admin", home: "t1", tenant: "t1",
+			name: "tenant operator own tenant sees globals too",
+			ops:  tenantOps, tenant: "t1",
 			want: []string{"tool/global_tool/", "tool/t1_tool/t1"},
 		},
 		{
-			name: "tenant admin cannot list the global scope",
-			role: "admin", home: "t1", tenant: "",
+			name: "tenant operator cannot list the global scope",
+			ops:  tenantOps, tenant: "",
 			code: connect.CodePermissionDenied,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := c.List(ctx, controlRequest(&v1.ListRequest{
+			res, err := tt.ops.List(ctx, connect.NewRequest(&opsv1.ListRequest{
 				Tenant: tt.tenant, Issuer: authtest.DefaultIssuer,
-			}, tt.role, tt.home, "u1"))
+			}))
 			if tt.code != 0 {
 				if got := connect.CodeOf(err); got != tt.code {
 					t.Fatalf("code = %v, want %v (err: %v)", got, tt.code, err)

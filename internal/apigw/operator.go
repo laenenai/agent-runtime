@@ -222,9 +222,11 @@ func refuseOperator(w http.ResponseWriter) {
 }
 
 // operatorFrom returns the caller the operator middleware verified, as the
-// same controlCaller the run-token path builds, so the switch scope rules have
-// one implementation. An operator has no home issuer: its tenant scope is the
-// raw tenant id its registry entry pins.
+// controlCaller the switch bodies take: the operator's configured scope and
+// name, nothing from the request. An operator has no home issuer: its tenant
+// scope is the raw tenant id its registry entry pins, and the issuer a
+// request names only picks which app's tenant key the switch is stored
+// under (tenantKeyFor checks the gateway trusts it).
 func operatorFrom(ctx context.Context) (controlCaller, error) {
 	op, ok := ctx.Value(operatorKey{}).(Operator)
 	if !ok {

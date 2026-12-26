@@ -84,17 +84,6 @@ func (i *authInterceptor) authenticate(ctx context.Context, header http.Header) 
 	}), nil
 }
 
-// hasRole reports whether the verified token carries role. Role names are
-// compared exactly: a role is a claim the runtime acts on, not a job title.
-func hasRole(roles []string, role string) bool {
-	for _, got := range roles {
-		if got == role {
-			return true
-		}
-	}
-	return false
-}
-
 // bearerToken extracts the token from an Authorization header. Only the Bearer
 // scheme is accepted, and the token is never echoed in an error.
 func bearerToken(header http.Header) (string, bool) {

@@ -3,6 +3,7 @@ package apigw_test
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -256,4 +257,60 @@ func opsOperatorFile(t *testing.T, doc string) string {
 		t.Fatalf("write operators file: %v", err)
 	}
 	return path
+}
+
+// TestOpsRefusedInProductionWithoutPinnedCert proves the production rule on a
+// TLS listener like the S-1 one (VerifyClientCertIfGiven with a client CA): a
+// production gateway whose operator is pinned answers a peer with no client
+// certificate unauthenticated — the loopback development rule is closed — a
+// certificate the TLS layer verifies but the registry does not pin is refused
+// the same way, and only the pinned certificate writes a switch.
+func TestOpsRefusedInProductionWithoutPinnedCert(t *testing.T) {
+	t.Parallel()
+	pinned := approvalClientCert(t, "ops-prod-pinned")
+	other := approvalClientCert(t, "ops-prod-other")
+	_, js := testenv.NATS(t)
+	cfg := opsGatewayCfg([]apigw.Operator{{
+		Name:             "oncall",
+		ClientCertSHA256: approvalCertPin(pinned),
+		PlatformAdmin:    true,
+	}}, true)
+	srv := httptest.NewUnstartedServer(apigw.New(cfg, js, &fakeSender{}))
+	// Like the S-1 listener: a presented certificate is verified against the
+	// client CA (each test certificate is its own), but none is required at
+	// the TLS layer — the operator check decides.
+	pool := x509.NewCertPool()
+	for _, cert := range []tls.Certificate{pinned, other} {
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			t.Fatalf("parse the test certificate: %v", err)
+		}
+		pool.AddCert(leaf)
+	}
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.VerifyClientCertIfGiven,
+		ClientCAs:  pool,
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	ctx := controlTestContext(t)
+
+	for name, client := range map[string]opsv1connect.SwitchServiceClient{
+		"no certificate":                        opsClientWith(t, srv, nil),
+		"certificate the registry does not pin": opsClientWith(t, srv, &other),
+	} {
+		if _, err := client.Stop(ctx, opsStopTool("python", "", name)); connect.CodeOf(err) != connect.CodeUnauthenticated {
+			t.Errorf("%s: code = %v, want Unauthenticated (err: %v)", name, connect.CodeOf(err), err)
+		}
+	}
+	if keys := opsSwitchKeys(ctx, t, js); len(keys) != 0 {
+		t.Fatalf("the refused production stops wrote %v", keys)
+	}
+	if _, err := opsClientWith(t, srv, &pinned).Stop(ctx, opsStopTool("python", "", "pinned operator")); err != nil {
+		t.Fatalf("Stop with the pinned certificate: %v", err)
+	}
+	if keys := opsSwitchKeys(ctx, t, js); len(keys) != 1 {
+		t.Fatalf("the controls bucket holds %v, want only the pinned operator's stop", keys)
+	}
 }

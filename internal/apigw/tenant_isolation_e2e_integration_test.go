@@ -18,6 +18,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	opsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/ops/v1"
 	threadsv1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/threads/v1"
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
@@ -461,7 +462,8 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 	requireRunNotFound(t, "Approve issuer A run by issuer B", approve(runA), absentApprove)
 	requireRunNotFound(t, "GetArtifact issuer A run by issuer B", getArtifact(runA), absentGetArtifact)
 
-	// 7. An operator stop for issuer B leaves issuer A running.
+	// An operator stop for issuer B leaves issuer A running. The stop goes
+	// through ops.v1: the run-token roles no longer reach a switch (S-2).
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -494,9 +496,9 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 		t.Fatalf("issuer A's second run never reached its model call: %v", ctx.Err())
 	}
 
-	if _, err := gw.control.Stop(ctx, withBearer(connect.NewRequest(&v1.StopRequest{
+	if _, err := gw.ops.Stop(ctx, connect.NewRequest(&opsv1.StopRequest{
 		Kind: "runs", Tenant: isoTenant, Issuer: authtest.DefaultIssuer, Reason: "operator freeze B",
-	}), w.devToken(t, "admin"))); err != nil {
+	})); err != nil {
 		t.Fatalf("Stop for issuer B: %v", err)
 	}
 	waitDeadline := time.Now().Add(10 * time.Second)

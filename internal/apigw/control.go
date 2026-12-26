@@ -14,7 +14,6 @@ import (
 	"connectrpc.com/connect"
 	"github.com/nats-io/nats.go/jetstream"
 	restate "github.com/restatedev/sdk-go"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
 	"github.com/laenenai/agent-runtime/internal/agent"
@@ -28,13 +27,6 @@ import (
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
 
-// The control roles a verified run token may carry. platform_admin acts
-// globally; admin only within its own tenant. They are claims, not headers.
-const (
-	rolePlatformAdmin = "platform_admin"
-	roleAdmin         = "admin"
-)
-
 // Control API limits. A reason is required and is shown to the model and the
 // user, so it is bounded; a stop may last at most thirty days.
 const (
@@ -42,7 +34,21 @@ const (
 	maxStopSeconds = 30 * 24 * 60 * 60
 )
 
-// controlRole is the scope a caller's token grants.
+// opsSwitchMoved is the one answer the app package's Stop, Resume and List
+// give. The operator switches moved behind ops.v1.SwitchService (security
+// review S-2): its callers are pinned operators, so a run token's roles —
+// platform_admin and admin included, mintable by whichever app signs the
+// token — no longer authorise a switch. No app-signed credential can reach,
+// lift or override an operator's switch; the app's own self-stop
+// (ApplyAppControl, §10) is unchanged and stays app-scoped.
+func opsSwitchMoved() error {
+	return connect.NewError(connect.CodePermissionDenied,
+		errors.New("operator switches moved to laenenai.agentruntime.ops.v1.SwitchService"))
+}
+
+// controlRole is the scope a caller holds. Every switch caller is an
+// operator: the scope comes from the gateway's operator registry, never
+// from a request field or a token claim.
 type controlRole int
 
 const (
@@ -51,62 +57,31 @@ const (
 	controlRoleTenant
 )
 
-// controlCaller is the authenticated identity of one control request. The
-// run-token path derives it from the token's roles (one home tenant, one home
-// issuer); the operator path derives it from the pinned operator certificate
-// (a set of tenants, no home issuer: an operator is a runtime-side identity,
-// never an app's). The switch bodies take this one type, so the scope rules
-// have a single implementation.
+// controlCaller is the authenticated identity of one switch request, derived
+// from the pinned operator the auth middleware verified: the operator's
+// configured scope (platform, or a set of tenants) and its configured name.
+// The switch bodies take this one type, so the scope rules have a single
+// implementation.
 type controlCaller struct {
 	role    controlRole
 	tenants []string
-	issuer  string
 	user    string
 }
 
-// controlCallerFrom builds the control caller from the run token the shared
-// interceptor verified. A token with neither control role is refused: the
-// runtime's public services share one authentication rule.
-func controlCallerFrom(ctx context.Context) (controlCaller, error) {
-	c, err := callerFrom(ctx)
-	if err != nil {
-		return controlCaller{}, err
-	}
-	switch {
-	case hasRole(c.claims.Roles, rolePlatformAdmin):
-		return controlCaller{role: controlRolePlatform, issuer: c.claims.Issuer, user: c.user}, nil
-	case hasRole(c.claims.Roles, roleAdmin):
-		return controlCaller{role: controlRoleTenant, tenants: []string{c.tenant}, issuer: c.claims.Issuer, user: c.user}, nil
-	default:
-		return controlCaller{}, permissionDenied("a control role is required")
-	}
-}
-
-// authorize permits a platform_admin any scope, and an admin only its own
-// tenants. A global scope is never a tenant admin's.
+// authorize permits a platform operator any scope, and a tenant operator only
+// its registry entry's tenants. A global scope is never a tenant operator's.
 func (c controlCaller) authorize(tenant string) error {
 	switch c.role {
 	case controlRolePlatform:
 		return nil
 	case controlRoleTenant:
 		if tenant == "" || !slices.Contains(c.tenants, tenant) {
-			return permissionDenied("admin may only manage its own tenant's switches")
+			return permissionDenied("a tenant-scoped operator may only manage its own tenants' switches")
 		}
 		return nil
 	default:
 		return permissionDenied("a control role is required")
 	}
-}
-
-// authorizeIssuer keeps a tenant admin inside its own app: the same tenant id
-// under another issuer is another tenant, so naming that issuer must not widen
-// the admin's scope. An operator (no home issuer) is confined by its registry
-// entry's tenant ids alone.
-func (c controlCaller) authorizeIssuer(issuer string) error {
-	if c.role == controlRoleTenant && c.issuer != "" && issuer != c.issuer {
-		return permissionDenied("admin may only manage its own issuer's switches")
-	}
-	return nil
 }
 
 // issuerKnown reports whether iss names an app this gateway trusts: the
@@ -145,33 +120,23 @@ func (a *api) tenantKeyFor(tenant, issuer string) (tenancy.Key, error) {
 	return tenancy.KeyFor(issuer, tenant), nil
 }
 
-// Stop sets a switch on behalf of the run token's roles, then publishes its
-// audit record.
+// Stop is closed (S-2): the operator switches live behind
+// laenenai.agentruntime.ops.v1.SwitchService, whose callers are pinned
+// operators. No run-token role authorises this call, so every authenticated
+// caller gets the one answer that names where the switches went. The RPC
+// stays in the contract until the API v1 restructure removes it.
 func (a *api) Stop(
-	ctx context.Context,
-	req *connect.Request[v1.StopRequest],
+	_ context.Context,
+	_ *connect.Request[v1.StopRequest],
 ) (*connect.Response[v1.StopResponse], error) {
-	c, err := controlCallerFrom(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := a.stopSwitch(ctx, c,
-		req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), req.Msg.GetIssuer(),
-		req.Msg.GetReason(), req.Msg.GetDurationSec()); err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(&v1.StopResponse{}), nil
+	return nil, opsSwitchMoved()
 }
 
-// stopSwitch validates one stop for the authenticated caller c, writes it to
-// the control store and publishes its audit record. ControlService/Stop (the
-// run token's roles) and SwitchService/Stop (a pinned operator) share this
-// body; only the caller differs.
+// stopSwitch validates one stop for the authenticated operator c, writes it
+// to the control store and publishes its audit record. SwitchService/Stop is
+// its one caller.
 func (a *api) stopSwitch(ctx context.Context, c controlCaller, rawKind, rawName, tenant, issuer, reason string, seconds int64) error {
 	if err := c.authorize(tenant); err != nil {
-		return err
-	}
-	if err := c.authorizeIssuer(issuer); err != nil {
 		return err
 	}
 	kind, name, tenantKey, key, err := a.controlTarget(rawKind, rawName, tenant, issuer)
@@ -232,31 +197,19 @@ func (a *api) stopSwitch(ctx context.Context, c controlCaller, rawKind, rawName,
 	return nil
 }
 
-// Resume removes a switch on behalf of the run token's roles, then publishes
-// its audit record.
+// Resume is closed (S-2), exactly like Stop: no run-token role can remove a
+// switch an operator set.
 func (a *api) Resume(
-	ctx context.Context,
-	req *connect.Request[v1.ResumeRequest],
+	_ context.Context,
+	_ *connect.Request[v1.ResumeRequest],
 ) (*connect.Response[v1.ResumeResponse], error) {
-	c, err := controlCallerFrom(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := a.resumeSwitch(ctx, c,
-		req.Msg.GetKind(), req.Msg.GetName(), req.Msg.GetTenant(), req.Msg.GetIssuer()); err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(&v1.ResumeResponse{}), nil
+	return nil, opsSwitchMoved()
 }
 
-// resumeSwitch removes one switch for the authenticated caller c, then
-// publishes its audit record. ControlService/Resume and SwitchService/Resume
-// share this body; only the caller differs.
+// resumeSwitch removes one switch for the authenticated operator c, then
+// publishes its audit record. SwitchService/Resume is its one caller.
 func (a *api) resumeSwitch(ctx context.Context, c controlCaller, rawKind, rawName, tenant, issuer string) error {
 	if err := c.authorize(tenant); err != nil {
-		return err
-	}
-	if err := c.authorizeIssuer(issuer); err != nil {
 		return err
 	}
 	kind, name, tenantKey, key, err := a.controlTarget(rawKind, rawName, tenant, issuer)
@@ -634,40 +587,24 @@ func controlTargetNotFound() error {
 	return connect.NewError(connect.CodeNotFound, errors.New("control target not found"))
 }
 
-// List returns the active switches for the caller's scope: the global ones plus
-// the requested tenant's, when the caller may see that tenant.
+// List is closed (S-2), exactly like Stop: no run-token role can see the
+// operator's switches.
 func (a *api) List(
-	ctx context.Context,
-	req *connect.Request[v1.ListRequest],
+	_ context.Context,
+	_ *connect.Request[v1.ListRequest],
 ) (*connect.Response[v1.ListResponse], error) {
-	c, err := controlCallerFrom(ctx)
-	if err != nil {
-		return nil, err
-	}
-	switches, err := a.listSwitches(ctx, c, req.Msg.GetTenant(), req.Msg.GetIssuer())
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*v1.Switch, 0, len(switches))
-	for _, sw := range switches {
-		out = append(out, toControlSwitch(sw))
-	}
-	return connect.NewResponse(&v1.ListResponse{Switches: out}), nil
+	return nil, opsSwitchMoved()
 }
 
-// listSwitches returns the switches visible to the caller: the global ones
+// listSwitches returns the switches visible to the operator c: the global ones
 // plus the requested tenant's, sorted by scope, kind and name. A tenant's
 // switches report the raw tenant id the caller named, never the opaque key the
-// switch is stored under. ControlService/List and SwitchService/List share this
-// body; only the caller differs.
+// switch is stored under. SwitchService/List is its one caller.
 func (a *api) listSwitches(ctx context.Context, c controlCaller, tenant, issuer string) ([]controls.Switch, error) {
 	if tenant != "" && !natsx.ValidID(tenant) {
 		return nil, invalidArgument("tenant")
 	}
 	if err := c.authorize(tenant); err != nil {
-		return nil, err
-	}
-	if err := c.authorizeIssuer(issuer); err != nil {
 		return nil, err
 	}
 	tenantKey, err := a.tenantKeyFor(tenant, issuer)
@@ -795,23 +732,6 @@ func previousReason(ctx context.Context, kv jetstream.KeyValue, key string) stri
 		return ""
 	}
 	return sw.Reason
-}
-
-// toControlSwitch maps a stored switch onto its wire type.
-func toControlSwitch(sw controls.Switch) *v1.Switch {
-	out := &v1.Switch{
-		Kind:   string(sw.Kind),
-		Name:   sw.Name,
-		Tenant: sw.Tenant,
-		State:  sw.State,
-		Reason: sw.Reason,
-		By:     sw.By,
-		At:     timestamppb.New(sw.At),
-	}
-	if sw.Until != nil {
-		out.Until = timestamppb.New(*sw.Until)
-	}
-	return out
 }
 
 // controlInvalid is an InvalidArgument with a short, content-free reason.
