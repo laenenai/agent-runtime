@@ -281,7 +281,7 @@ All three sit behind one `SkillSource` interface; switching is configuration, no
 3. **Signed URLs are bearer secrets:** never logged, never shown to the model, never in events or audit records. The file-input rules apply: allowlisted hosts (`SKILL_URL_HOSTS`), no redirects, ≤ 20 MiB per bundle, tar.gz only, and extraction through `os.Root`, rejecting links, absolute paths and `..`.
 4. **Cache by hash:** a verified bundle is cached on local disk under its hash (a disposable cache, not state), so later runs and turns skip the download and an expired URL doesn't matter once cached. The cache is bounded (LRU, `SKILL_CACHE_MB`, default 512).
 5. **Catalogue for the model:** the names and descriptions come from the verified bundles, only for skills in the token. Activation (`activate_skill`) still requires the skill to be in the token (enforced since the kill-switch work).
-6. **Kill switch:** a stopped skill (`artctl kill skill`) is refused regardless of its source.
+6. **Kill switch:** a stopped skill (`artctl control stop skill`) is refused regardless of its source.
 
 ### Effective permissions
 A skill may run only if it is in the run token for the space (approved version, matching hash), and it is not stopped. Its tools are the ones it declares, intersected with the tenant baseline and the kill switches. agentgateway re-checks every MCP call against the per-tool token (§17a). Skills are activated only when the run's classification level is within the skill's approved maximum.
@@ -669,7 +669,7 @@ Control-plane APIs come first, so everything is scriptable. A CLI (`artctl`) and
 | Skills | Registry, review queue, permission approval, version history, deprecation |
 | Workflows | Review screen (§9a), dry-run results, test fixtures |
 | Knowledge | Collections, ingestion status, re-index |
-| Controls | Kill switches (`artctl kill`, later in the console) and their audit history |
+| Controls | Kill switches (`artctl control stop`, later in the console) and their audit history |
 | Runs | Live run viewer (HOTL), approvals inbox, cancel/steer |
 | Sandbox fleet | Node health, capacity, image versions, drain/cordon |
 | Audit and usage | Audit search and export, spend per tenant (from LiteLLM and run metering) |

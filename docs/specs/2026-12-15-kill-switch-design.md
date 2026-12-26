@@ -1,5 +1,7 @@
 # Kill Switch — Design
 
+> Superseded for operator auth and CLI by S-2: see docs/runbooks/operator-access.md
+
 - **Date:** 2026-12-15
 - **Status:** Approved 2026-12-15
 - **Parent design:** `docs/specs/2026-12-15-agent-runtime-design.md` (§1a stateless scope, §10 tools, §17a identity, §18 security)

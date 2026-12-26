@@ -6,7 +6,7 @@
 // The messages are the control block of laenenai/agentruntime/v1/runtime.proto
 // with their field numbers preserved, so a switch written through either
 // service is the same switch in the same store. The caller is an operator
-// (artctl kill/resume/controls, later the operator console), authenticated by
+// (artctl control stop/resume/list, later the operator console), authenticated by
 // the gateway's pinned operator certificates: a client certificate pinned in
 // the operator registry, or — only on a non-production deployment — a
 // loopback peer without one. No run token reaches this service and no request

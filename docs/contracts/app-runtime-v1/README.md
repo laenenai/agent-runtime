@@ -109,7 +109,7 @@ Any app integrates through this contract as its own issuer (§2.2, §16). Kin, t
 - **The agent runtime executes skills:**
   - it verifies each bundle against its hash;
   - it enforces tools, classification and the thread's settings;
-  - it keeps its own independent kill switch (`artctl kill skill`).
+  - it keeps its own independent kill switch (`artctl control stop skill`).
 - A skill must pass both kill switches (§10).
 - **Policy comes from the approved record.** Everywhere Kin states a skill's
   policy (`SkillHit.policy` in `GetSuggestedSkills` and `SearchSkills`, and

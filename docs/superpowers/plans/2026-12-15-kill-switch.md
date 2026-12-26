@@ -1,5 +1,7 @@
 # Kill Switch — Implementation Plan
 
+> Superseded for operator auth and CLI by S-2: see docs/runbooks/operator-access.md
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Operators can stop a tool, skill, model, or all runs of a tenant, globally or per tenant, within seconds, enforced independently by the runtime and agentgateway.
